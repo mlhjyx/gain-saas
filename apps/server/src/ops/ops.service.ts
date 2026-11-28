@@ -294,11 +294,12 @@ export class OpsService {
   private async engineReadiness(): Promise<Record<string, unknown>> {
     try {
       const res = await fetch(`${this.config.ENGINE_ORIGIN}/api/v1/health/ready`, { signal: AbortSignal.timeout(3000) });
-      const body = (await res.json().catch(() => ({}))) as { status?: string; components?: Record<string, { status?: string }> };
-      const failedComponents = Object.entries(body.components ?? {})
+      const body = (await res.json().catch(() => null)) as { status?: string; components?: Record<string, { status?: string }> } | null;
+      const failedComponents = Object.entries(body?.components ?? {})
         .filter(([, value]) => value.status && value.status !== 'ok')
         .map(([name, value]) => ({ name, status: value.status }));
-      return { reachable: true, httpStatus: res.status, ready: res.status === 200, failedComponents };
+      const ready = res.status === 200 && body?.status === 'ready';
+      return { reachable: true, httpStatus: res.status, ready, failedComponents };
     } catch (error) {
       return { reachable: false, error: error instanceof Error ? error.message : String(error) };
     }
