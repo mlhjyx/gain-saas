@@ -94,7 +94,7 @@ interface InMemoryWalletDb {
 
 function createMockWalletEnv(options?: {
   billingEnabled?: boolean;
-  engineCostRows?: Array<{ workspace_id: string; cost_usd: string | number }>;
+  engineCostRows?: Array<{ workspace_id: string; cost_usd: string | number | null }>;
   engineUnavailable?: boolean;
 }) {
   const db: InMemoryWalletDb = {
@@ -774,6 +774,61 @@ describe('WalletService', () => {
       to: new Date(Date.now() + 86_400_000),
     });
     expect(profit.engineCostStatus).toBe('unavailable');
+  });
+
+  it.each([
+    { haveRow: false, cost: null, unavailable: false, confirmed: false },
+    { haveRow: true, cost: null, unavailable: false, confirmed: false },
+    { haveRow: true, cost: 0, unavailable: false, confirmed: true },
+    { haveRow: false, cost: null, unavailable: true, confirmed: false },
+  ])('keeps revenue and distinguishes unknown costs from explicit zero: %j', async ({
+    haveRow, cost, unavailable, confirmed,
+  }) => {
+    const workspaceId = randomUUID();
+    const { service } = createMockWalletEnv({
+      engineUnavailable: unavailable,
+      engineCostRows: haveRow ? [{ workspace_id: workspaceId, cost_usd: cost }] : [],
+    });
+    await service.topUp(workspaceId, { credits: '100', unitPriceMicros: '10000', externalOrderId: 'order-test' }, 'ops-1');
+    const hold = await service.holdCredits(workspaceId, {
+      idempotencyKey: 'hold-test',
+      actionCode: 'DISCOVERY_QUALIFIED_LEAD',
+      refType: 'discovery_run',
+      refId: 'run-test',
+      credits: '100',
+    });
+    await service.settleHold(workspaceId, { holdId: hold.hold!.id, billableUnits: 10 });
+
+    const view = await service.opsProfitReconciliation({
+      from: new Date(Date.now() - 86_400_000),
+      to: new Date(Date.now() + 86_400_000),
+      workspaceId,
+    });
+    const amounts = {
+      paidRevenueMicros: '1000000',
+      engineCostMicros: confirmed ? '0' : null,
+      grossProfitMicros: confirmed ? '1000000' : null,
+      grossMarginPct: confirmed ? 100 : null,
+    };
+    expect(view.totals).toMatchObject(amounts);
+    expect(view.rows).toMatchObject([{ workspaceId, ...amounts }]);
+  });
+
+  it('leaves aggregate cost unknown when an engine-only workspace has an incomplete cost', async () => {
+    const known = randomUUID();
+    const unknown = randomUUID();
+    const { service } = createMockWalletEnv({
+      engineCostRows: [{ workspace_id: known, cost_usd: '0.35' }, { workspace_id: unknown, cost_usd: null }],
+    });
+    const view = await service.opsProfitReconciliation({
+      from: new Date(Date.now() - 86_400_000),
+      to: new Date(Date.now() + 86_400_000),
+    });
+    expect(view.rows).toMatchObject([
+      { workspaceId: known, engineCostMicros: '350000', grossProfitMicros: '-350000' },
+      { workspaceId: unknown, engineCostMicros: null, grossProfitMicros: null },
+    ]);
+    expect(view.totals).toMatchObject({ engineCostMicros: null, grossProfitMicros: null, grossMarginPct: null });
   });
 
   it('rejects BIGINT overflow inputs and boolean defaultHoldUnits with 400 BadRequestException', async () => {
