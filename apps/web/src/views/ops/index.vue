@@ -1481,7 +1481,7 @@ onMounted(checkSession);
             </article>
             <article class="ops__card">
               <h3>红灯</h3>
-              <p>死信投递:{{ fmt(overview.redLights?.deadDeliveries) }}</p>
+              <p>死信投递:{{ overview.redLights?.deadDeliveries === -1 ? '暂不可用' : fmt(overview.redLights?.deadDeliveries) }}</p>
               <p>预算耗尽账户:{{ fmt(overview.redLights?.exhaustedBudgetAccounts) }}</p>
               <p>未结平台撤销:{{ fmt(overview.redLights?.r4?.openRevocations) }}</p>
               <p>投递结果未知:{{ fmt(overview.redLights?.r4?.deliveryUnknown) }}</p>
