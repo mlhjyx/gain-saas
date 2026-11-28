@@ -121,7 +121,11 @@ describe('运营引擎与队列读回', () => {
     vi.unstubAllGlobals();
   });
 
-  function services({ rejectDeadCount = false, ownerAvailable = true } = {}) {
+  function services({
+    rejectDeadCount = false,
+    ownerAvailable = true,
+    engineOrigin = 'http://engine.test',
+  } = {}) {
     const database = {
       ready: vi.fn(async () => ({})),
       db: {
@@ -135,7 +139,7 @@ describe('运营引擎与队列读回', () => {
         }),
       },
     };
-    const config = { ENGINE_ORIGIN: 'http://engine.test', PLATFORM_AUTHORITY_MODE: 'internal_db' };
+    const config = { ENGINE_ORIGIN: engineOrigin, PLATFORM_AUTHORITY_MODE: 'internal_db' };
     const temporal = { health: vi.fn(async () => true) };
     const prisma = { workspace: { findMany: vi.fn(async () => []) } };
     const alerts = new OpsAlertsService(
@@ -167,6 +171,22 @@ describe('运营引擎与队列读回', () => {
     expect((await ops.overview()).engine).toMatchObject({ ready });
     expect((await alerts.evaluate(NOW)).alerts.find((item) => item.code === 'RUNTIME_ENGINE_AND_QUEUES'))
       .toMatchObject({ severity, metric: { engineReady: ready } });
+  });
+
+  it.each([
+    ['http://engine.test/', 'http://engine.test/api/v1/health/ready'],
+    ['http://engine.test/gateway//', 'http://engine.test/gateway/api/v1/health/ready'],
+  ])('概览与告警统一使用规范化的就绪地址 %s', async (engineOrigin, expectedUrl) => {
+    const fetchReady = vi.fn(async (_url: string) =>
+      new Response('{"status":"ready"}', { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchReady);
+    const { alerts, ops } = services({ engineOrigin });
+
+    await ops.overview();
+    await alerts.evaluate(NOW);
+
+    expect(fetchReady.mock.calls.map(([url]) => url)).toEqual([expectedUrl, expectedUrl]);
   });
 
   it.each([

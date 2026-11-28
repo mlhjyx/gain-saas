@@ -3,6 +3,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsDatabase } from './ops-database.service.js';
+import { fetchEngineReadiness } from './ops-engine-readiness.js';
 
 export type OpsAlertSeverity = 'OK' | 'WARN' | 'CRITICAL';
 
@@ -314,11 +315,8 @@ export class OpsAlertsService {
   ) {}
 
   private async probeEngineReady(): Promise<{ ok: boolean; status?: string; error?: string }> {
-    const base = this.config.ENGINE_ORIGIN.replace(/\/+$/, '');
     try {
-      const res = await fetch(`${base}/api/v1/health/ready`, {
-        signal: AbortSignal.timeout(3_000),
-      });
+      const res = await fetchEngineReadiness(this.config.ENGINE_ORIGIN);
       if (res.status !== 200) return { ok: false, error: `http_${res.status}` };
       const body = (await res.json().catch(() => null)) as { status?: unknown } | null;
       const status = typeof body?.status === 'string' ? body.status : 'unknown';
