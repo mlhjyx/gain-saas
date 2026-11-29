@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
 
 permissions:
   contents: read
@@ -26,55 +27,29 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      # 路径分级（fail-safe）：
-      # - docs_only=true：全部改动均为 *.md（含 docs/、deploy/*.md、README.md、AGENTS.md 等），跳过构建与 E2E，仅走密钥扫描与轻量校验。
-      # - web_e2e_needed=true：改动涉及前端、共享包、合同、锁文件、Playwright 或 CI 编排时运行前端 E2E；纯 server 改动跳过 4 路 E2E。
-      # - 非 PR 事件、拿不到 diff 或 diff 失败时一律全量（docs_only=false, web_e2e_needed=true）。
       - id: scope
-        name: Detect docs-only and web E2E scope
-        shell: bash
+        name: Classify candidate changes
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" != "pull_request" ]] || [[ -z "$BASE_SHA" ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "web_e2e_needed=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            test "$(git show -s --format=%P "$HEAD_SHA")" = "$BASE_SHA $PR_HEAD"
           fi
-          paths="$RUNNER_TEMP/changed-paths.txt"
-          if ! git diff --no-renames --name-only -z "${BASE_SHA}...${HEAD_SHA}" > "$paths"; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "web_e2e_needed=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- scripts/classify-ci.mjs; then
+            node scripts/classify-ci.mjs
+          elif [[ $? == 1 ]]; then
+            printf 'docs_only=false\nweb_e2e_needed=true\n' >> "$GITHUB_OUTPUT"
+          else
+            exit 1
           fi
-          docs_only=true
-          web_e2e_needed=false
-          has_paths=false
-          while IFS= read -r -d '' path; do
-            has_paths=true
-            case "$path" in
-              *.md)
-                ;;
-              *)
-                docs_only=false
-                ;;
-            esac
-            case "$path" in
-              apps/web/* | packages/vben/* | packages/shared/* | packages/engine-client/* | playwright.config.* | package.json | pnpm-lock.yaml | pnpm-workspace.yaml | .github/workflows/ci.yml)
-                web_e2e_needed=true
-                ;;
-            esac
-          done < "$paths"
-          if [[ "$has_paths" != "true" ]]; then
-            docs_only=false
-            web_e2e_needed=true
-          fi
-          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
-          echo "web_e2e_needed=${web_e2e_needed}" >> "$GITHUB_OUTPUT"
 
   # 密钥扫描：文档同样可能泄露凭据，因此不随代码门一起跳过。
   secret-scan:
@@ -82,29 +57,55 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Load committed scanning policy
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${POLICY_SHA}^{commit}"
+          rm -f -- .gitleaksignore .gitleaks.toml
+          git show "${POLICY_SHA}:.gitleaksignore" > .gitleaksignore
+          entry=$(git ls-tree "$POLICY_SHA" -- .gitleaks.toml)
+          if [[ -n "$entry" ]]; then
+            git show "${POLICY_SHA}:.gitleaks.toml" > "$RUNNER_TEMP/scan-policy.toml"
+          else
+            printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/scan-policy.toml"
+          fi
       - name: Gitleaks
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
         env:
+          GITLEAKS_VERSION: "8.24.3"
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+          GITLEAKS_CONFIG: ${{ runner.temp }}/scan-policy.toml
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-test:
     name: build · test · contract
+    outputs:
+      contract_changed: ${{ steps.producer.outputs.changed }}
     needs: classify
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Fail closed when change classification did not succeed
         shell: bash
         env:
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          WEB_E2E_NEEDED: ${{ needs.classify.outputs.web_e2e_needed }}
           SCOPE_RESULT: ${{ needs.classify.result }}
         run: |
           set -euo pipefail
+          case "$DOCS_ONLY/$WEB_E2E_NEEDED" in
+            true/false|false/true|false/false) ;;
+            *) exit 1 ;;
+          esac
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::change classification did not succeed: $SCOPE_RESULT"
             exit 1
@@ -113,28 +114,60 @@ jobs:
       - name: Docs-only fast path（无代码/合同变化）
         if: needs.classify.outputs.docs_only == 'true'
         run: |
-          echo "docs only: build, tests, lint and contract gates are not applicable; the PR only touches Markdown files."
+          echo "说明文档改动，保留离线合同、扫描与治理检查。"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Ensure system workflow parser
+        run: |
+          if ! /usr/bin/python3 -I -c 'import yaml'; then
+            sudo apt-get update
+            sudo apt-get install -y python3-yaml
+          fi
+
+      - name: Compare candidate gates with event base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}"
+          entry=$(git ls-tree "$BASE_SHA" -- scripts/ci_integrity.py)
+          if [[ -z "$entry" ]]; then
+            echo "::notice::Base has no CI integrity policy yet (bootstrap report only)"
+            if ! env -i PATH=/usr/bin:/bin /usr/bin/python3 -I scripts/ci_integrity.py "$BASE_SHA" "$HEAD_SHA"; then
+              echo "Candidate integrity policy reported findings during bootstrap" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            git show "${BASE_SHA}:scripts/ci_integrity.py" > "$RUNNER_TEMP/ci_integrity.py"
+            /usr/bin/python3 -I "$RUNNER_TEMP/ci_integrity.py" "$BASE_SHA" "$HEAD_SHA"
+          fi
+
+      - name: Workflow topology
+        run: |
+          /usr/bin/python3 -I scripts/ci_integrity.py
+          /usr/bin/python3 -B scripts/ci_integrity_test.py
 
       - name: Action pins (40-hex SHA)
         run: node scripts/check-action-pins.mjs
 
+      - name: CI governance tests
+        run: node --test scripts/classify-ci.test.mjs scripts/e2e-gate.test.mjs
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: needs.classify.outputs.docs_only != 'true'
         with:
           node-version: 22
 
       - name: Enable corepack (pnpm 11 per packageManager)
-        if: needs.classify.outputs.docs_only != 'true'
         run: |
           corepack enable
           echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
       - name: Cache pnpm store
-        if: needs.classify.outputs.docs_only != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.STORE_PATH }}
@@ -143,7 +176,6 @@ jobs:
             pnpm-store-${{ runner.os }}-
 
       - name: Install
-        if: needs.classify.outputs.docs_only != 'true'
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
 
       # P6 零术语红线（设计 §4、计划 v1.5 §3.9）：用户可见面禁 run/ICP/canonical/plan_hash/裸 UUID/裸枚举。
@@ -166,6 +198,15 @@ jobs:
         if: needs.classify.outputs.docs_only != 'true'
         run: pnpm build
 
+      - name: Web typecheck
+        if: needs.classify.outputs.docs_only != 'true'
+        run: pnpm --filter @vben/web-antd typecheck
+
+      - name: Engine call surface
+        run: |
+          node --test scripts/engine-call-surface.test.mjs
+          node scripts/engine-call-surface.mjs
+
       - name: Test
         if: needs.classify.outputs.docs_only != 'true'
         run: pnpm test
@@ -173,11 +214,9 @@ jobs:
       # SD7 铁律的 CI 落点（离线、确定性）：固定合同、锁文件哈希与生成类型三方一致。
       # 运行中的引擎只在本机/部署机用 pnpm gen:engine 对账，CI 不再依赖引擎实例。
       - name: Engine contract pin（offline）
-        if: needs.classify.outputs.docs_only != 'true'
         run: node packages/engine-client/scripts/verify-pin.mjs
 
       - name: Engine client types must match the pinned contract
-        if: needs.classify.outputs.docs_only != 'true'
         run: |
           pnpm --filter @gain-saas/engine-client gen:types
           git diff --exit-code -- packages/engine-client/src/schema.d.ts || \
@@ -185,34 +224,36 @@ jobs:
 
       # 破坏性变更拦截：固定合同在 PR 中被更新时，对比 base 分支的合同。
       # 确需破坏 → PR 打 `engine-contract-breaking-approved` label（升级说明见 engine-client README）。
-      - name: Fetch base engine contract（仅 PR）
-        if: github.event_name == 'pull_request' && needs.classify.outputs.docs_only != 'true'
+      - name: Compare producer pin against event base
+        id: producer
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          git fetch --depth=1 origin "$GITHUB_BASE_REF"
-          if git show "origin/$GITHUB_BASE_REF:packages/engine-client/src/openapi.json" > base-engine-openapi.json 2>/dev/null; then
-            if cmp -s base-engine-openapi.json packages/engine-client/src/openapi.json; then
-              echo "engine contract unchanged in this PR"
-            else
-              echo "ENGINE_CONTRACT_CHANGED=1" >> "$GITHUB_ENV"
-            fi
+          set -euo pipefail
+          git show "${BASE_SHA}:packages/engine-client/engine-contract.lock.json" > "$RUNNER_TEMP/base-engine.lock.json"
+          sha256sum "$RUNNER_TEMP/base-engine.lock.json" packages/engine-client/engine-contract.lock.json >> "$GITHUB_STEP_SUMMARY"
+          git show "${BASE_SHA}:packages/engine-client/src/openapi.json" > base-engine-openapi.json
+          sha256sum base-engine-openapi.json packages/engine-client/src/openapi.json >> "$GITHUB_STEP_SUMMARY"
+          if cmp -s base-engine-openapi.json packages/engine-client/src/openapi.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Producer contract unchanged" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: oasdiff engine contract breaking
-        if: >-
-          github.event_name == 'pull_request' &&
-          env.ENGINE_CONTRACT_CHANGED == '1' &&
-          !contains(github.event.pull_request.labels.*.name, 'engine-contract-breaking-approved')
+        if: steps.producer.outputs.changed == 'true'
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
         env:
           OASDIFF_INTERNAL: "1"
         with:
           base: base-engine-openapi.json
           revision: packages/engine-client/src/openapi.json
-          fail-on: ERR
+          fail-on: ${{ !contains(github.event.pull_request.labels.*.name, 'engine-contract-breaking-approved') && 'ERR' || '' }}
           review: "false"
 
   # M2 步 14-3：Playwright 主链路（BFF mock，4 路分片并行 + pnpm/Chromium 缓存）。
-  # 纯文档 PR 或仅改 server 的 PR 跳过，push 到 main 始终全量运行。
+  # PR 与 main push 使用同一分类规则。
   e2e-shard:
     name: e2e (${{ matrix.shard }}/4)
     needs: classify
@@ -269,7 +310,15 @@ jobs:
         run: pnpm exec playwright install-deps chromium
 
       - name: Run Playwright shard ${{ matrix.shard }}/4
-        run: pnpm exec playwright test --shard=${{ matrix.shard }}/4
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/shard.json
+        run: pnpm exec playwright test --shard=${{ matrix.shard }}/4 --reporter=list,html,json
+
+      - name: Verify nonempty shard
+        env:
+          RECEIPT: ${{ runner.temp }}/shard.json
+        run: node scripts/verify-playwright-count.mjs
 
       - name: Upload Playwright artifacts on failure
         if: failure()
@@ -284,28 +333,38 @@ jobs:
   # 稳定汇聚检查名 `e2e`（供后续 Ruleset 纳管且不出现 skipped 死锁）。
   e2e:
     name: e2e
-    needs: [classify, e2e-shard]
-    if: ${{ always() && !cancelled() }}
+    needs: [classify, e2e-shard, build-test, secret-scan]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
       - name: Verify e2e gate result
-        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           WEB_E2E_NEEDED: ${{ needs.classify.outputs.web_e2e_needed }}
           SHARD_RESULT: ${{ needs.e2e-shard.result }}
+          CONTRACT_CHANGED: ${{ needs.build-test.outputs.contract_changed }}
+          BUILD_RESULT: ${{ needs.build-test.result }}
+          SCAN_RESULT: ${{ needs.secret-scan.result }}
         run: |
           set -euo pipefail
-          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
-            echo "::error::classify did not succeed: $CLASSIFY_RESULT"
-            exit 1
-          fi
-          if [[ "$WEB_E2E_NEEDED" != "true" ]]; then
-            echo "web_e2e_needed=false: skipping Playwright E2E for docs-only or server-only PR."
-            exit 0
-          fi
-          if [[ "$SHARD_RESULT" != "success" ]]; then
-            echo "::error::one or more Playwright E2E shards failed: $SHARD_RESULT"
-            exit 1
-          fi
-          echo "All 4 Playwright E2E shards passed."
+          test "$BUILD_RESULT/$SCAN_RESULT" = success/success
+          # 同仓 API 获取固定对象；只有受信树中确实缺少脚本才走首次引入。
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$BASE_SHA?recursive=1")
+          policy=$(jq -er 'if .truncated == false then ([.tree[] | select(.path == "scripts/e2e-gate.mjs")] | length) else error("partial base tree") end' <<< "$tree")
+          ref="$BASE_SHA"
+          if [[ "$policy" == 0 ]]; then ref="$CANDIDATE_SHA"; fi
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/scripts/e2e-gate.mjs?ref=$ref" > "$RUNNER_TEMP/e2e-gate.mjs"
+          node "$RUNNER_TEMP/e2e-gate.mjs"
+      - name: Reject cancelled candidate
+        if: cancelled()
+        run: exit 1
