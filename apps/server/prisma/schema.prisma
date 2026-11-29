@@ -1129,7 +1129,7 @@ model TaskRun {
   /// manual | schedule
   trigger     String    @default("manual")
   requestedBy String    @map("requested_by") @db.Uuid
-  /// RUNNING | DONE | PARTIAL | FAILED | CANCELLED（镜像引擎状态）
+  /// QUEUED | RUNNING | DONE | PARTIAL | FAILED | CANCELLED（镜像引擎状态）
   status      String    @default("RUNNING")
   budgetRef   String?   @map("budget_ref")
   startedAt   DateTime  @default(now()) @map("started_at")

@@ -8,12 +8,13 @@ import {
   type DisposablePostgres,
 } from '../ops/attribution-test-pg.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import type { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 import type { EngineTokenSigner } from './engine-token.signer.js';
 import { EventConsumerService } from './event-consumer.service.js';
 
 const available = dockerAvailable();
 
-describe.skipIf(!available)('EventConsumerService DeletionCompleted PG16 RLS cascade', () => {
+describe.skipIf(!available)('EventConsumerService PG16 RLS projections', () => {
   let pg: DisposablePostgres;
   let adminPrisma: PrismaClient;
   let appPrisma: PrismaService;
@@ -37,6 +38,73 @@ describe.skipIf(!available)('EventConsumerService DeletionCompleted PG16 RLS cas
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+
+  it('records and completes a linked queued run, then ignores replay for projection', async () => {
+    const { id: workspaceId } = await adminPrisma.workspace.create({
+      data: { name: 'Queued discovery projection' },
+    });
+    const requestedBy = randomUUID();
+    const engineRunId = randomUUID();
+    const run = await appPrisma.withWorkspace(workspaceId, async (tx) => {
+      const task = await tx.acquisitionTask.create({
+        data: { workspaceId, name: 'Discovery fixture', createdBy: requestedBy },
+      });
+      const attempt = await tx.taskRun.create({
+        data: { workspaceId, taskId: task.id, requestedBy, status: 'RUNNING' },
+      });
+      return tx.taskRun.update({
+        where: { id: attempt.id },
+        data: { engineRunId, status: 'QUEUED' },
+      });
+    });
+    expect(run.status).toBe('QUEUED');
+    await expect(appPrisma.withWorkspace(workspaceId, (tx) =>
+      tx.taskRun.update({ where: { id: run.id }, data: { status: 'UNKNOWN' } }),
+    )).rejects.toThrow('task_run_status_check');
+
+    const eventId = randomUUID();
+    const event = {
+      event_id: eventId,
+      event_type: 'DiscoveryRunCompleted',
+      workspace_id: workspaceId,
+      occurred_at: new Date().toISOString(),
+      payload: { run_id: engineRunId, status: 'DONE' },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+      new URL(url).pathname.endsWith('/events/ack')
+        ? Response.json({ data: { acked: 1 } })
+        : Response.json({ data: [event], page: { has_more: false } }),
+    ));
+    const publish = vi.fn();
+    const consumer = new EventConsumerService(
+      { ENGINE_ORIGIN: 'http://engine.test', EVENT_CONSUMER_ENABLED: true, EVENT_CONSUMER_PAGE_LIMIT: 10 } as AppConfig,
+      { mint: vi.fn(async () => 'fixture') } as unknown as EngineTokenSigner,
+      appPrisma,
+      undefined,
+      { publish } as unknown as RealtimeEventsService,
+    );
+
+    await adminPrisma.workspaceRegistry.create({ data: { workspaceId, enabled: true } });
+    try {
+      expect(await consumer.consumeOnce()).toEqual({ workspaces: 1, pulled: 1, acked: 1 });
+      const completed = await adminPrisma.taskRun.findUniqueOrThrow({ where: { id: run.id } });
+      expect(completed).toMatchObject({ status: 'DONE', engineRunId, finishedAt: expect.any(Date) });
+      expect(await adminPrisma.eventInbox.findUniqueOrThrow({ where: { eventId } })).toMatchObject({
+        projectionStatus: 'APPLIED', ackedAt: expect.any(Date),
+      });
+      expect(publish).toHaveBeenCalledWith(
+        workspaceId, 'discovery.progress', expect.objectContaining({ runId: engineRunId, status: 'DONE' }),
+        { coalesceKey: `run:${engineRunId}` },
+      );
+      const emissions = publish.mock.calls.length;
+
+      expect(await consumer.consumeOnce()).toEqual({ workspaces: 1, pulled: 0, acked: 1 });
+      expect(await adminPrisma.notification.count({ where: { workspaceId } })).toBe(1);
+      expect(publish).toHaveBeenCalledTimes(emissions);
+    } finally {
+      await adminPrisma.workspaceRegistry.delete({ where: { workspaceId } });
+    }
+  }, 120_000);
 
   it('erases all gain_saas PII for company + erased_contact_refs in WS_A under gain_saas_app RLS without affecting WS_B', async () => {
     const userId = randomUUID();
