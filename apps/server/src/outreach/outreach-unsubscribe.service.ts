@@ -4,6 +4,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 
 /** 退订链接有效期 ≥90 天（CAN-SPAM / GDPR 最低 30 天以上留余，防延迟退订失效）。 */
@@ -115,6 +116,7 @@ export class OutreachUnsubscribeService {
       };
     }
     const used = await this.prisma.withWorkspace(row.workspaceId, async (tx) => {
+      await lockOutreachContact(tx, row.workspaceId, row.contactRef);
       const claimed = await tx.outreachUnsubscribeToken.updateMany({
         where: { id: row.id, usedAt: null },
         data: { usedAt: new Date() },

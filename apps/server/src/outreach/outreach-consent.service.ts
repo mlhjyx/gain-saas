@@ -1,3 +1,4 @@
+import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import {
   BadRequestException,
   Inject,
@@ -78,8 +79,9 @@ export class OutreachConsentService {
     if (!lawfulBasis || lawfulBasis.length > 64) {
       invalid('VALIDATION_ERROR', 'lawfulBasis must be 1..64 characters');
     }
-    const row = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachConsent.create({
+    const row = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      await lockOutreachContact(tx, tenant.workspaceId, input.contactRef);
+      return tx.outreachConsent.create({
         data: {
           workspaceId: tenant.workspaceId,
           contactRef: input.contactRef,
@@ -89,8 +91,8 @@ export class OutreachConsentService {
           lawfulBasis,
           evidence: (input.evidence ?? undefined) as Prisma.InputJsonValue | undefined,
         },
-      }),
-    );
+      });
+    });
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,

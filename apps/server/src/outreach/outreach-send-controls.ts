@@ -318,7 +318,7 @@ export class OutreachSendControls {
     );
     const weekStart = new Date(now.getTime() - 7 * 86_400_000);
     const hourStart = new Date(now.getTime() - 3_600_000);
-    const [ledgerDaily, ledgerWeekly, hourlyRows] = await this.prisma.withWorkspace(
+    const [ledgerDaily, ledgerWeekly, hourlyRows, unconfirmed] = await this.prisma.withWorkspace(
       tenant.workspaceId,
       (tx) =>
         Promise.all([
@@ -347,13 +347,24 @@ export class OutreachSendControls {
             },
             select: { recipientEmail: true },
           }),
+          tx.outreachSend.findMany({
+            where: {
+              workspaceId: tenant.workspaceId,
+              mailboxAddress,
+              status: 'FAILED',
+              deliveryState: 'UNCONFIRMED',
+              createdAt: { gte: weekStart },
+            },
+            select: { recipientEmail: true, createdAt: true },
+          }),
         ]),
     );
-    // 计数表与台账取较大值：计数表跨进程一致，台账覆盖计数表上线前的存量历史。
-    const dailySent = Math.max(options.usage?.dailySent ?? 0, ledgerDaily);
-    const weeklySent = Math.max(options.usage?.weeklySent ?? 0, ledgerWeekly);
+    // 不明交接可能已被接受。只在限额计算中占位，发送指标仍以确认回执为准。
+    const dailySent = Math.max(options.usage?.dailySent ?? 0, ledgerDaily) +
+      unconfirmed.filter((row) => row.createdAt >= dayStart).length;
+    const weeklySent = Math.max(options.usage?.weeklySent ?? 0, ledgerWeekly) + unconfirmed.length;
     const hourlyByDomain = new Map<string, number>();
-    for (const row of hourlyRows as Array<{ recipientEmail: string }>) {
+    for (const row of [...hourlyRows, ...unconfirmed.filter((row) => row.createdAt >= hourStart)]) {
       const email = this.crypto
         ? this.crypto.decryptField(
             tenant.workspaceId,
@@ -397,7 +408,7 @@ export class OutreachSendControls {
     return { action: 'SEND' };
   }
 
-  /** 一封真正投递成功后递进计数（失败/顺延/跳过不占额度）。 */
+  /** 确认接收或可能已接收时，递进本批限额计数。 */
   recordSent(state: BatchControlState, recipientEmail: string): void {
     state.dailySent += 1;
     state.weeklySent += 1;

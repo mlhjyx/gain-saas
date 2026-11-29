@@ -286,6 +286,8 @@ class FakeByoPrisma {
   };
 
   readonly outreachDraft = {
+    findFirst: async ({ where }: { where: Row }) =>
+      this.drafts.find((row) => row.id === where.id && row.workspaceId === where.workspaceId) ?? null,
     count: async ({ where }: { where: Row }) =>
       this.drafts.filter((d) => d.batchId === where.batchId).length,
     create: async ({ data }: { data: Row }) => {
@@ -311,7 +313,8 @@ class FakeByoPrisma {
     updateMany: async ({ where, data }: { where: Row; data: Row }) => {
       let count = 0;
       for (const d of this.drafts) {
-        if ((!where.batchId || d.batchId === where.batchId) && (!where.status || d.status === where.status)) {
+        if ((!where.batchId || d.batchId === where.batchId) && (!where.id || d.id === where.id) &&
+          (!where.status || d.status === where.status || (where.status as { in?: string[] }).in?.includes(d.status as string))) {
           Object.assign(d, data);
           count += 1;
         }
@@ -337,13 +340,25 @@ class FakeByoPrisma {
   };
 
   readonly outreachSendJob = {
+    findFirst: async ({ where }: { where: Row }) =>
+      this.sendJobs.find((row) => row.idempotencyKey === where.idempotencyKey && row.workspaceId === where.workspaceId) ?? null,
+    update: async ({ where, data }: { where: Row; data: Row }) => {
+      const row = this.sendJobs.find((job) => job.id === where.id)!;
+      Object.assign(row, data);
+      return row;
+    },
     createMany: async ({ data }: { data: Row[] }) => {
-      this.sendJobs.push(...data);
+      this.sendJobs.push(...data.map((job) => ({ id: this.uuid(), state: 'PENDING', ...job })));
       return { count: data.length };
     },
   };
 
   readonly outreachSend = {
+    update: async ({ where, data }: { where: Row; data: Row }) => {
+      const row = this.sends.find((row) => row.id === where.id)!;
+      Object.assign(row, data);
+      return row;
+    },
     create: async ({ data }: { data: Row }) => {
       const row = { id: this.uuid(), createdAt: new Date(), ...data };
       this.sends.push(row);
@@ -362,10 +377,13 @@ class FakeByoPrisma {
   };
 
   readonly outreachReply = {
+    findFirst: async () => null,
     count: async () => 0,
   };
 
   readonly outreachConsent = {
+    findFirst: async ({ where }: { where: Row }) =>
+      this.consents.find((row) => row.workspaceId === where.workspaceId && row.contactRef === where.contactRef) ?? null,
     findMany: async ({ where }: { where: Row }) =>
       this.consents.filter(
         (c) =>

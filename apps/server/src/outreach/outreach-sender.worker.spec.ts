@@ -10,7 +10,7 @@ const BATCH = '11111111-1111-4111-8111-111111111111';
 const NOW = new Date('2026-11-11T09:00:00Z');
 
 function job(id: string, draftId: string, attempts = 1, batchId = BATCH, workspaceId = WS): ClaimedSendJob {
-  return { id, workspaceId, batchId, draftId, attempts };
+  return { id, workspaceId, batchId, draftId, attempts, claimToken: `claim-${id}` };
 }
 
 function config(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -34,17 +34,18 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
 function build(options: {
   claimed: ClaimedSendJob[];
   drafts: Array<{ id: string; status: string }>;
+  results?: Array<{ draftId: string; status: string; error: string }>;
   sendError?: { response: { error: { code: string } } };
-  sendBatchImpl?: (tenant: unknown, batchId: string) => Promise<unknown>;
+  sendBatchImpl?: (tenant: unknown, batchId: string, signal: AbortSignal) => Promise<unknown>;
   locked?: boolean;
   configOverrides?: Partial<AppConfig>;
 }) {
   const jobs = {
     claim: vi.fn(async () => options.claimed),
-    markDone: vi.fn(async () => undefined),
-    markFailed: vi.fn(async () => undefined),
-    markCancelled: vi.fn(async () => undefined),
-    reschedule: vi.fn(async () => undefined),
+    markDone: vi.fn(async (_workspaceId: string, claims: ClaimedSendJob[]) => claims.length),
+    markFailed: vi.fn(async (_workspaceId: string, claims: ClaimedSendJob[]) => claims.length),
+    markCancelled: vi.fn(async (_workspaceId: string, claims: ClaimedSendJob[]) => claims.length),
+    reschedule: vi.fn(async (_workspaceId: string, claims: ClaimedSendJob[]) => claims.length),
   };
   const lock: OutreachBatchLock & { withLock: ReturnType<typeof vi.fn> } = {
     withLock: vi.fn(async (_batchId: string, fn: () => Promise<unknown>) => {
@@ -53,10 +54,12 @@ function build(options: {
     }),
   } as never;
   const sends = {
-    sendBatch: vi.fn(async (tenant: unknown, batchId: string) => {
-      if (options.sendBatchImpl) return options.sendBatchImpl(tenant, batchId);
+    sendBatch: vi.fn(async (
+      tenant: unknown, batchId: string, _claims: readonly ClaimedSendJob[], signal: AbortSignal,
+    ) => {
+      if (options.sendBatchImpl) return options.sendBatchImpl(tenant, batchId, signal);
       if (options.sendError) throw options.sendError;
-      return { batchId, status: 'QUEUED', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
+      return { batchId, status: 'QUEUED', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: options.results ?? [] };
     }),
   };
   const prisma: Record<string, unknown> = {
@@ -90,36 +93,34 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
     const summary = await worker.runOnce(NOW);
 
     expect(lock.withLock).toHaveBeenCalledTimes(1);
-    expect(sends.sendBatch).toHaveBeenCalledTimes(1);
+    expect(sends.sendBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: WS }), BATCH, [job('j1', 'd1'), job('j2', 'd2')], expect.any(AbortSignal),
+    );
     expect(summary).toMatchObject({ claimed: 2, done: 1, deferred: 1 });
-    expect(jobs.markDone).toHaveBeenCalledWith(WS, ['j1']);
+    expect(jobs.markDone).toHaveBeenCalledWith(WS, [job('j1', 'd1')]);
     expect(jobs.reschedule).toHaveBeenCalledWith(
       WS,
-      ['j2'],
+      [job('j2', 'd2')],
       new Date(NOW.getTime() + 1800_000),
       'DEFERRED',
     );
   });
 
-  it('发送台账 FAILED：按 attempts 退避重试，达到上限后置 FAILED', async () => {
+  it('交接失败的草稿停在核对或重新审批，不按领取次数自动重发', async () => {
     const { worker, jobs } = build({
       claimed: [job('j1', 'd1', 1), job('j2', 'd2', 3)],
       drafts: [
         { id: 'd1', status: 'FAILED' },
         { id: 'd2', status: 'FAILED' },
       ],
+      results: [
+        { draftId: 'd1', status: 'FAILED', error: 'OUTREACH_HANDOFF_UNCONFIRMED' },
+        { draftId: 'd2', status: 'FAILED', error: 'OUTREACH_REAPPROVAL_REQUIRED' },
+      ],
     });
 
-    const summary = await worker.runOnce(NOW);
-
-    expect(summary).toMatchObject({ retried: 1, failed: 1 });
-    expect(jobs.reschedule).toHaveBeenCalledWith(
-      WS,
-      ['j1'],
-      new Date(NOW.getTime() + 30_000),
-      'SMTP_DELIVERY_FAILED',
-    );
-    expect(jobs.markFailed).toHaveBeenCalledWith(WS, ['j2'], 'SMTP_DELIVERY_FAILED');
+    expect(await worker.runOnce(NOW)).toMatchObject({ retried: 0, failed: 2 });
+    expect(jobs.reschedule).not.toHaveBeenCalled();
   });
 
   it('门拒绝（授权过期）：attempts 未满重试，attempts 已满失败', async () => {
@@ -133,10 +134,20 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
     expect(summary.retried).toBe(1);
     expect(jobs.reschedule).toHaveBeenCalledWith(
       WS,
-      ['j1'],
+      [job('j1', 'd1', 2)],
       new Date(NOW.getTime() + 120_000),
       'CAMPAIGN_AUTHORIZATION_EXPIRED',
     );
+  });
+
+  it('发信交接后作业已停住时，回执异常不会被统计为重新入队', async () => {
+    const { worker, jobs } = build({
+      claimed: [job('j1', 'd1')],
+      drafts: [],
+      sendError: { response: { error: { code: 'OUTREACH_SEND_FAILED' } } },
+    });
+    jobs.reschedule.mockResolvedValueOnce(0);
+    expect(await worker.runOnce(NOW)).toMatchObject({ claimed: 1, retried: 0 });
   });
 
   it('批次不存在：job 置 CANCELLED，不再重试', async () => {
@@ -147,7 +158,7 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
     });
     const summary = await worker.runOnce(NOW);
     expect(summary.cancelled).toBe(1);
-    expect(jobs.markCancelled).toHaveBeenCalledWith(WS, ['j1']);
+    expect(jobs.markCancelled).toHaveBeenCalledWith(WS, [job('j1', 'd1')]);
     expect(jobs.reschedule).not.toHaveBeenCalled();
   });
 
@@ -162,7 +173,7 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
     expect(sends.sendBatch).not.toHaveBeenCalled();
     expect(jobs.reschedule).toHaveBeenCalledWith(
       WS,
-      ['j1'],
+      [job('j1', 'd1')],
       new Date(NOW.getTime() + 60_000),
       'BATCH_LOCK_BUSY',
     );
@@ -233,9 +244,11 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
         OUTREACH_MAILBOX_TIMEOUT_MS: 40,
         OUTREACH_IMAP_BACKOFF_BASE_MS: 30_000,
       },
-      sendBatchImpl: async (_tenant, batchId) => {
+      sendBatchImpl: async (_tenant, batchId, signal) => {
         if (batchId === slowBatch) {
-          await new Promise((r) => setTimeout(r, 5_000));
+          await new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
         }
         return { batchId, status: 'SENT', sent: 1, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
       },
@@ -247,10 +260,10 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
 
     expect(elapsed).toBeLessThan(500);
     expect(s1).toMatchObject({ claimed: 2, done: 1, retried: 1, failed: 0 });
-    expect(jobs.markDone).toHaveBeenCalledWith(WS, ['j-fast']);
+    expect(jobs.markDone).toHaveBeenCalledWith(WS, [job('j-fast', 'd-fast', 1, fastBatch)]);
     expect(jobs.reschedule).toHaveBeenCalledWith(
       WS,
-      ['j-slow'],
+      [job('j-slow', 'd-slow', 1, slowBatch)],
       new Date(NOW.getTime() + 30_000),
       'OUTREACH_MAILBOX_TIMEOUT',
     );
@@ -262,10 +275,12 @@ describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', 
     const s2 = await worker.runOnce(new Date(NOW.getTime() + 10_000));
     expect(s2).toMatchObject({ claimed: 2, done: 1, retried: 1 });
     expect(sends.sendBatch).toHaveBeenCalledTimes(1);
-    expect(sends.sendBatch).toHaveBeenCalledWith(expect.anything(), fastBatch);
+    expect(sends.sendBatch).toHaveBeenCalledWith(
+      expect.anything(), fastBatch, [job('j-fast', 'd-fast', 1, fastBatch)], expect.any(AbortSignal),
+    );
     expect(jobs.reschedule).toHaveBeenCalledWith(
       WS,
-      ['j-slow'],
+      [job('j-slow', 'd-slow', 1, slowBatch)],
       new Date(NOW.getTime() + 30_000),
       'OUTREACH_MAILBOX_BACKOFF',
     );

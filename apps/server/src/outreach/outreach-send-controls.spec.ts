@@ -109,6 +109,25 @@ describe('recipientLocalTime（收件人当地时区，含 DST）', () => {
 });
 
 describe('OutreachSendControls：发送窗口', () => {
+  it('同日一次交接未确认时仍占用信箱额度', async () => {
+    const prisma = new FakeControlsPrisma();
+    prisma.sends = [{
+      workspaceId: tenant.workspaceId,
+      mailboxAddress: 'outreach@example.test',
+      recipientEmail: 'earlier@ziel.de',
+      status: 'FAILED',
+      deliveryState: 'UNCONFIRMED',
+      createdAt: new Date('2026-11-11T08:55:00Z'),
+    }];
+    const sendControls = controls(prisma, { OUTREACH_MAILBOX_DAILY_CAP: 1 });
+    const state = await sendControls.beginBatch(tenant, WEDNESDAY_10_BERLIN);
+    expect(sendControls.checkDraft(state, {
+      recipientEmail: 'buyer@ziel.de',
+      countryCode: 'DE',
+      now: WEDNESDAY_10_BERLIN,
+    })).toEqual({ action: 'DEFER', code: 'OUTREACH_MAILBOX_DAILY_CAP' });
+  });
+
   it('工作日上午（当地 10:00）放行', async () => {
     const state = await controls(new FakeControlsPrisma()).beginBatch(tenant, WEDNESDAY_10_BERLIN);
     expect(

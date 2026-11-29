@@ -17,6 +17,7 @@ import {
   hashOutreachDraftSet,
   hashOutreachDrafts,
 } from '../outreach/outreach-content.js';
+import { lockOutreachBatch } from '../outreach/outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { CampaignTokenSigner } from './campaign-token.signer.js';
 
@@ -67,7 +68,6 @@ export class OutreachAuthorizationIssuer {
           approvals: {
             where: { state: 'APPROVED' },
             orderBy: { decidedAt: 'desc' },
-            take: 1,
           },
         },
       });
@@ -82,11 +82,12 @@ export class OutreachAuthorizationIssuer {
     if (batch.status !== 'QUEUED') {
       conflict('OUTREACH_BATCH_NOT_QUEUED', '只有已批准进入待发队列的批次可以签发执行授权');
     }
-    const approval = batch.approvals[0];
-    if (!approval || !batch.contentHash || approval.contentHash !== batch.contentHash) {
+    const approvals = batch.approvals.filter((approval) => approval.contentHash === batch.contentHash);
+    if (!batch.contentHash || !approvals.length) {
       conflict('OUTREACH_APPROVAL_MISSING', '批次缺少与当前内容匹配的批准，不能签发授权');
     }
-    if (approval.expiresAt.getTime() <= Date.now()) {
+    const approval = approvals.find((row) => row.expiresAt.getTime() > Date.now());
+    if (!approval) {
       conflict('OUTREACH_APPROVAL_EXPIRED', '批准已过期，需重新审批后才能签发授权');
     }
     const decryptedDrafts = batch.drafts.map((draft) => ({
@@ -180,6 +181,14 @@ export class OutreachAuthorizationIssuer {
     );
 
     const authorization = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      await lockOutreachBatch(tx, tenant.workspaceId, batchId);
+      const current = await tx.outreachBatch.findFirst({
+        where: { workspaceId: tenant.workspaceId, id: batchId },
+      });
+      if (current?.status !== 'QUEUED' || current.authorizationId !== batch.authorizationId ||
+        current.contentHash !== batch.contentHash || approval.expiresAt.getTime() <= Date.now()) {
+        conflict('OUTREACH_APPROVAL_CHANGED', '批次的状态、批准或授权已变化，请重新读取后签发');
+      }
       const row = await tx.campaignExecutionAuthorization.create({
         data: {
           id: authorizationId,

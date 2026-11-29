@@ -382,6 +382,8 @@ model OutreachBatch {
   /// Wave 3 I3：PgBouncer 事务池安全的 Worker 批次抢占租约（FOR UPDATE SKIP LOCKED，无会话级 advisory lock）。
   workerLeaseToken String?          @map("worker_lease_token") @db.Uuid
   workerLeaseUntil DateTime?        @map("worker_lease_until") @db.Timestamptz(6)
+  /// 旧发送器已消费授权，但缺少可核对的逐封台账。
+  legacyHandoffUnconfirmed Boolean @default(false) @map("legacy_handoff_unconfirmed")
   name         String              @db.VarChar(200)
   status       OutreachBatchStatus @default(DRAFT)
   contentHash  String?             @map("content_hash") @db.Char(64)
@@ -425,6 +427,8 @@ model OutreachDraft {
   approvedBy      String?             @map("approved_by") @db.VarChar(256)
   approvedAt      DateTime?           @map("approved_at")
   rejectionReason String?             @map("rejection_reason") @db.VarChar(500)
+  /// 同联系人回信入库时写入，在途草稿的停发依据。
+  contactReplyStopId String?           @map("contact_reply_stop_id") @db.Uuid
   createdAt       DateTime            @default(now()) @map("created_at")
   updatedAt       DateTime            @updatedAt @map("updated_at")
 
@@ -433,6 +437,7 @@ model OutreachDraft {
 
   @@unique([batchId, contactRef])
   @@index([workspaceId, batchId, status])
+  @@index([workspaceId, contactRef])
   @@map("outreach_draft")
 }
 
@@ -442,6 +447,8 @@ model OutreachBatchApproval {
   workspaceId    String                    @map("workspace_id") @db.Uuid
   batchId        String                    @map("batch_id") @db.Uuid
   contentHash    String                    @map("content_hash") @db.Char(64)
+  /// 有明确未发证据时，审批仅覆盖这一封的下一次尝试。
+  retryOfSendId  String?                   @map("retry_of_send_id") @db.Uuid
   state          OutreachBatchApprovalState @default(PENDING)
   requestedBy    String                    @map("requested_by") @db.VarChar(256)
   decidedBy      String?                   @map("decided_by") @db.VarChar(256)
@@ -484,18 +491,27 @@ enum OutreachSendStatus {
   SKIPPED
 }
 
-/// 发送台账（append-only）：每次发送尝试一行；同一批次/草稿的重试以 attempt 递增。
+enum OutreachDeliveryState {
+  UNCONFIRMED
+  NOT_SENT
+  ACCEPTED
+}
+
+/// 每次发送尝试独立留存。先写入准发与消息 ID，再回写该次交接结果。
 model OutreachSend {
   id              String             @id @default(uuid()) @db.Uuid
   workspaceId     String             @map("workspace_id") @db.Uuid
   batchId         String             @map("batch_id") @db.Uuid
   draftId         String             @map("draft_id") @db.Uuid
   attempt         Int                @default(1)
+  approvalId      String?            @map("approval_id") @db.Uuid
+  /// NULL 表示旧台账，或在合规预检时跳过，未曾调用传输。
+  deliveryState   OutreachDeliveryState? @map("delivery_state")
   recipientEmail  String             @map("recipient_email") @db.Text
   subjectHash     String             @map("subject_hash") @db.Char(64)
   bodyHash        String             @map("body_hash") @db.Char(64)
   mailboxAddress  String             @map("mailbox_address") @db.VarChar(320)
-  /// P4-03：本封消耗的授权与序号（SKIPPED 为 null；重试沿用首次消费的序号，不重复计数）。
+  /// P4-03：本封消耗的授权与序号。SKIPPED 无消费，同一授权下的重试沿用首次序号。
   authorizationId  String?           @map("authorization_id") @db.Uuid
   authorizationUse Int?              @map("authorization_use")
   messageId       String?            @map("message_id") @db.VarChar(256)
@@ -527,13 +543,14 @@ enum OutreachSendJobState {
   CANCELLED
 }
 
-/// 发送 job（P4-04）：一封草稿一条；claim_token 做原子认领（等价 SKIP LOCKED 语义）。
-/// 幂等键 sha256(batchId|draftId|stepNo) 唯一，重复入队 createMany skipDuplicates 吸收。
+/// 单次发送作业（P4-04）：claim_token 做原子认领，重新批准的尝试使用独立序号。
+/// 幂等键 sha256(batchId|draftId|attempt) 吸收同一次尝试的重复入队。
 model OutreachSendJob {
   id             String               @id @default(uuid()) @db.Uuid
   workspaceId    String               @map("workspace_id") @db.Uuid
   batchId        String               @map("batch_id") @db.Uuid
   draftId        String               @map("draft_id") @db.Uuid
+  approvalId     String?              @map("approval_id") @db.Uuid
   state          OutreachSendJobState @default(PENDING)
   nextAttemptAt  DateTime             @default(now()) @map("next_attempt_at")
   attempts       Int                  @default(0)
@@ -936,7 +953,7 @@ enum OutreachReplyClassification {
   UNKNOWN
 }
 
-/// 入站回复/退信/退订事件（append-only）。任何回复都写入 OPT_OUT 同意，后续批次即停。
+/// 入站回复、退信及退订事件。有效回信入库时为同联系人在途草稿记录停发依据。
 /// 幂等：(workspace_id, external_id) 的部分唯一索引（external_id 非空）由迁移
 /// 20261109220000_outreach_reply_external_id_unique 管理；Prisma 不支持部分索引，勿加 @@unique。
 model OutreachReply {

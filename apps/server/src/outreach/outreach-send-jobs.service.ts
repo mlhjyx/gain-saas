@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../shared/prisma.service.js';
 
-/** 幂等键：同一批次的同一封草稿只入队一次（重复审批/重放被唯一键吸收）。 */
+/** 同批草稿的同一次尝试只入队一次。 */
 export function sendJobKey(batchId: string, draftId: string, stepNo = 1): string {
   return createHash('sha256').update(`${batchId}|${draftId}|${stepNo}`).digest('hex');
 }
@@ -13,12 +14,12 @@ export interface ClaimedSendJob {
   batchId: string;
   draftId: string;
   attempts: number;
+  claimToken: string;
 }
 
 /**
  * 发送 job 队列（P4-04，Postgres 队列，无外部依赖）。
- * 认领用 claim_token 做原子归属：先取到期 PENDING，再以「state=PENDING」守卫批量改 CLAIMED，
- * 最后按 token 回读——并发 worker 各自拿到不相交集合（等价 SKIP LOCKED 的可用语义）。
+ * 数据库隔离领取到期 PENDING 作业。后续更新使用首次拿到的 claim_token 校验归属。
  */
 @Injectable()
 export class OutreachSendJobsService {
@@ -41,52 +42,47 @@ export class OutreachSendJobsService {
       batchId: row.batch_id,
       draftId: row.draft_id,
       attempts: row.attempts,
+      claimToken: token,
     }));
   }
 
-  async markDone(workspaceId: string, ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
-    await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.outreachSendJob.updateMany({
-        where: { id: { in: ids }, workspaceId, state: 'CLAIMED' },
-        data: { state: 'DONE', claimToken: null, lastError: null },
-      }),
-    );
+  async markDone(workspaceId: string, jobs: ClaimedSendJob[]): Promise<number> {
+    return this.updateClaims(workspaceId, jobs, { state: 'DONE', lastError: null });
   }
 
-  async markFailed(workspaceId: string, ids: string[], error: string): Promise<void> {
-    if (ids.length === 0) return;
-    await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.outreachSendJob.updateMany({
-        where: { id: { in: ids }, workspaceId, state: 'CLAIMED' },
-        data: { state: 'FAILED', claimToken: null, lastError: error.slice(0, 1000) },
-      }),
-    );
+  async markFailed(workspaceId: string, jobs: ClaimedSendJob[], error: string): Promise<number> {
+    return this.updateClaims(workspaceId, jobs, { state: 'FAILED', lastError: error.slice(0, 1000) });
   }
 
-  async markCancelled(workspaceId: string, ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
-    await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.outreachSendJob.updateMany({
-        where: { id: { in: ids }, workspaceId, state: 'CLAIMED' },
-        data: { state: 'CANCELLED', claimToken: null },
-      }),
-    );
+  async markCancelled(workspaceId: string, jobs: ClaimedSendJob[]): Promise<number> {
+    return this.updateClaims(workspaceId, jobs, { state: 'CANCELLED' });
   }
 
-  async reschedule(workspaceId: string, ids: string[], nextAttemptAt: Date, error?: string): Promise<void> {
-    if (ids.length === 0) return;
-    await this.prisma.withWorkspace(workspaceId, (tx) =>
+  async reschedule(workspaceId: string, jobs: ClaimedSendJob[], nextAttemptAt: Date, error: string): Promise<number> {
+    return this.updateClaims(workspaceId, jobs, {
+      state: 'PENDING',
+      nextAttemptAt,
+      lastError: error.slice(0, 1000),
+    });
+  }
+
+  private async updateClaims(
+    workspaceId: string,
+    jobs: ClaimedSendJob[],
+    data: Prisma.OutreachSendJobUpdateManyMutationInput,
+  ): Promise<number> {
+    if (jobs.length === 0) return 0;
+    const updated = await this.prisma.withWorkspace(workspaceId, (tx) =>
       tx.outreachSendJob.updateMany({
-        where: { id: { in: ids }, workspaceId, state: 'CLAIMED' },
-        data: {
-          state: 'PENDING',
-          claimToken: null,
-          nextAttemptAt,
-          ...(error ? { lastError: error.slice(0, 1000) } : {}),
+        where: {
+          workspaceId,
+          state: 'CLAIMED',
+          OR: jobs.map(({ id, claimToken }) => ({ id, claimToken })),
         },
+        data: { ...data, claimToken: null },
       }),
     );
+    return updated.count;
   }
 
   async listByBatch(workspaceId: string, batchId: string) {

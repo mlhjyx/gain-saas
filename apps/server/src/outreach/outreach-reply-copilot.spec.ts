@@ -135,7 +135,7 @@ describe('OutreachReplyService：收到回信自动停同公司待发队列', ()
         status: 'APPROVED',
         rejectionReason: null as string | null,
       },
-    ];
+    ].map((draft) => ({ ...draft, contactReplyStopId: null as string | null }));
     const jobs = [
       { id: 'job-a', workspaceId: WS, draftId: 'draft-a-followup', state: 'PENDING', lastError: null as string | null },
       { id: 'job-b', workspaceId: WS, draftId: 'draft-b-sibling', state: 'PENDING', lastError: null as string | null },
@@ -170,14 +170,17 @@ describe('OutreachReplyService：收到回信自动停同公司待发队列', ()
           where,
           data,
         }: {
-          where: { id: { in: string[] }; status: string };
-          data: { status: string; rejectionReason: string };
+          where: { id?: { in: string[] }; status?: string; contactRef?: string };
+          data: { status?: string; rejectionReason?: string; contactReplyStopId?: string };
         }) => {
           let count = 0;
           for (const d of drafts) {
-            if (where.id.in.includes(d.id) && d.status === where.status) {
+            if (where.contactRef === d.contactRef && data.contactReplyStopId && !d.contactReplyStopId) {
+              d.contactReplyStopId = data.contactReplyStopId;
+              count += 1;
+            } else if (where.id?.in.includes(d.id) && d.status === where.status && data.status) {
               d.status = data.status;
-              d.rejectionReason = data.rejectionReason;
+              d.rejectionReason = data.rejectionReason ?? null;
               count += 1;
             }
           }
@@ -266,5 +269,6 @@ describe('OutreachReplyService：收到回信自动停同公司待发队列', ()
 
     expect(jobs.every((j) => j.state === 'PENDING')).toBe(true);
     expect(drafts.every((d) => d.status === 'APPROVED')).toBe(true);
+    expect(drafts.every((d) => d.contactReplyStopId === null)).toBe(true);
   });
 });

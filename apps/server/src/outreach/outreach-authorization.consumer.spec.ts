@@ -355,6 +355,22 @@ describe('OutreachAuthorizationConsumer（执行授权 v2 只读消费）', () =
     expect(prisma.authorizations[0].uses).toBe(1); // 未再次递增
   });
 
+  it('批次检查后撤销授权，已消费的草稿也无法沿用序号再次发送', async () => {
+    const prisma = new FakeAuthzPrisma();
+    const row = authorization(scopeFor(batch(), drafts()), { maxUses: 2, uses: 1 });
+    prisma.authorizations = [row];
+    prisma.sends = [{ batchId: BATCH, draftId: DRAFT_1, authorizationId: AUTHZ, authorizationUse: 1 }];
+    const instance = consumer(prisma);
+    const grant = await instance.authorizeBatch(tenant, batch(), drafts(), [DRAFT_1]);
+    row.state = 'REVOKED';
+
+    await expectReject(
+      instance.consumeForDraft(tenant, grant, DRAFT_1),
+      'CAMPAIGN_AUTHORIZATION_REVOKED',
+    );
+    expect(row.uses).toBe(1);
+  });
+
   it('批次改绑新授权后重试：旧授权的消费记录不抵扣新授权（按 authorizationId 过滤）', async () => {
     const prisma = new FakeAuthzPrisma();
     prisma.authorizations = [authorization(scopeFor(batch(), drafts()), { maxUses: 2, uses: 0 })];
