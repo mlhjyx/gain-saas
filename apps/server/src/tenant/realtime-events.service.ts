@@ -1,0 +1,584 @@
+import { Inject, Injectable, Logger, Optional, type OnModuleDestroy } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import type { Response } from 'express';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
+import { PrismaService } from '../shared/prisma.service.js';
+
+export const REALTIME_EVENT_TYPES = [
+  'discovery.progress',
+  'document.status',
+  'notification.created',
+  'enrichment.ready',
+  'heartbeat',
+] as const;
+
+export type RealtimeEventType = (typeof REALTIME_EVENT_TYPES)[number];
+
+export interface RealtimeEventEnvelope {
+  readonly id: string;
+  readonly type: RealtimeEventType;
+  readonly workspaceId: string;
+  readonly occurredAt: string;
+  readonly data: Record<string, unknown>;
+}
+
+export interface RealtimeClientHandle {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly unsubscribe: () => void;
+}
+
+export type SubscribeResult =
+  | { readonly ok: true; readonly handle: RealtimeClientHandle }
+  | { readonly ok: false; readonly reason: 'WORKSPACE_LIMIT' | 'GLOBAL_LIMIT'; readonly limit: number };
+
+export interface MappedRealtimeSignal {
+  readonly type: Exclude<RealtimeEventType, 'heartbeat'>;
+  readonly data: Record<string, unknown>;
+  readonly coalesceKey: string;
+}
+
+export interface EventInboxRealtimeRow {
+  readonly type: string;
+  readonly aggregateId?: string | null;
+  readonly payload?: unknown;
+}
+
+interface ConnectedClient {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly res: Pick<Response, 'write' | 'end' | 'writableEnded' | 'destroyed'>;
+  closed: boolean;
+}
+
+interface PendingCoalescedEvent {
+  readonly workspaceId: string;
+  readonly type: RealtimeEventType;
+  readonly data: Record<string, unknown>;
+  readonly timer: NodeJS.Timeout;
+}
+
+interface WorkspaceSyncCursor {
+  eventSince: Date;
+  notificationSince: Date;
+  readonly seenEventIds: Set<string>;
+  readonly seenNotificationIds: Set<string>;
+}
+
+const DEFAULT_MAX_PER_WORKSPACE = 25;
+const DEFAULT_MAX_TOTAL = 2000;
+const DEFAULT_HEARTBEAT_MS = 25_000;
+const DEFAULT_COALESCE_MS = 250;
+const DEFAULT_CROSS_PROCESS_SYNC_MS = 5_000;
+const MAX_SEEN_IDS_PER_WORKSPACE = 500;
+const MAX_SYNC_ROWS_PER_TICK = 50;
+
+const NOTIFICATION_PRODUCING_EVENTS = new Set([
+  'LeadQualified',
+  'LeadsScored',
+  'DiscoveryRunCompleted',
+  'SanctionsListStale',
+  'DeletionCompleted',
+  'ClaimRevoked',
+  'CampaignPlanJobFailed',
+]);
+
+function extractOptionalText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function extractRunId(payload: Record<string, unknown>, aggregateId?: string | null): string | null {
+  return (
+    extractOptionalText(payload.run_id) ??
+    extractOptionalText(payload.runId) ??
+    extractOptionalText(payload.discovery_run_id) ??
+    extractOptionalText(payload.discoveryRunId) ??
+    extractOptionalText(aggregateId) ??
+    null
+  );
+}
+
+/**
+ * 将引擎投递的 event_inbox 行映射为租户 SSE 实时事件信号（供 EventConsumerService 同进程直推与双进程 DB 增量桥接复用）。
+ */
+export function mapEventInboxToRealtimeSignals(event: EventInboxRealtimeRow): MappedRealtimeSignal[] {
+  const payload =
+    event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)
+      ? (event.payload as Record<string, unknown>)
+      : {};
+  const refId = event.aggregateId ?? null;
+  const signals: MappedRealtimeSignal[] = [];
+
+  if (event.type.startsWith('DiscoveryRun') || event.type === 'CandidateBatchCompleted') {
+    const runId = extractRunId(payload, event.aggregateId);
+    signals.push({
+      type: 'discovery.progress',
+      data: {
+        eventType: event.type,
+        runId,
+        status: extractOptionalText(payload.status),
+      },
+      coalesceKey: `run:${runId ?? event.type}`,
+    });
+  }
+
+  if (
+    event.type === 'LeadQualified' ||
+    event.type === 'LeadsScored' ||
+    event.type.includes('Enrich') ||
+    event.type.startsWith('Claim') ||
+    event.type.startsWith('Company')
+  ) {
+    signals.push({
+      type: 'enrichment.ready',
+      data: { eventType: event.type, refId },
+      coalesceKey: `enrich:${refId ?? event.type}`,
+    });
+  }
+
+  if (event.type.includes('Document') || event.type.includes('SellerDocument')) {
+    signals.push({
+      type: 'document.status',
+      data: { eventType: event.type, documentId: refId },
+      coalesceKey: `doc:${refId ?? event.type}`,
+    });
+  }
+
+  if (NOTIFICATION_PRODUCING_EVENTS.has(event.type)) {
+    signals.push({
+      type: 'notification.created',
+      data: { eventType: event.type, refId },
+      coalesceKey: `notif:${refId ?? event.type}`,
+    });
+  }
+
+  return signals;
+}
+
+function trackBoundedId(set: Set<string>, id: string): void {
+  set.add(id);
+  if (set.size > MAX_SEEN_IDS_PER_WORKSPACE) {
+    const overflow = set.size - MAX_SEEN_IDS_PER_WORKSPACE;
+    let removed = 0;
+    for (const oldest of set) {
+      set.delete(oldest);
+      removed += 1;
+      if (removed >= overflow) break;
+    }
+  }
+}
+
+export function formatSseFrame(envelope: RealtimeEventEnvelope): string {
+  const payload = JSON.stringify({
+    id: envelope.id,
+    type: envelope.type,
+    occurredAt: envelope.occurredAt,
+    data: envelope.data,
+  });
+  return `id: ${envelope.id}\nevent: ${envelope.type}\ndata: ${payload}\n\n`;
+}
+
+/**
+ * 工作空间强隔离 SSE 实时事件中枢（Wave 3 I4）：
+ * - 按 workspaceId 分桶投递，绝不跨租户泄漏；
+ * - 单工作空间与全局连接上限防 FD/内存耗尽；
+ * - 心跳与双进程 DB 增量桥接定时器均按需懒启停（无连接时 0 个定时器，满足启动零空转约束）；
+ * - 双进程部署（gain-saas-web + gain-saas-worker）下通过 PgBouncer 事务池安全的 `withWorkspace` RLS 短查询
+ *   将 worker 写入的新 `event_inbox` / `notification` 增量实时桥接给本进程已连接的租户客户端；
+ * - 轻量服务端事件合并（coalesce）削峰，连接关闭立即清理全部监听与桶引用。
+ */
+@Injectable()
+export class RealtimeEventsService implements OnModuleDestroy {
+  private readonly logger = new Logger(RealtimeEventsService.name);
+  private readonly clientsByWorkspace = new Map<string, Set<ConnectedClient>>();
+  private readonly workspaceCursors = new Map<string, WorkspaceSyncCursor>();
+  private readonly coalesced = new Map<string, PendingCoalescedEvent>();
+  private totalConnections = 0;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private crossProcessSyncTimer: NodeJS.Timeout | null = null;
+  private syncInFlight = false;
+
+  constructor(
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
+    @Optional() private readonly prisma?: PrismaService,
+  ) {}
+
+  private maxPerWorkspace(): number {
+    const raw = this.config?.SSE_MAX_CONNECTIONS_PER_WORKSPACE;
+    return typeof raw === 'number' && Number.isFinite(raw)
+      ? Math.min(200, Math.max(1, Math.trunc(raw)))
+      : DEFAULT_MAX_PER_WORKSPACE;
+  }
+
+  private maxTotal(): number {
+    const raw = this.config?.SSE_MAX_TOTAL_CONNECTIONS;
+    return typeof raw === 'number' && Number.isFinite(raw)
+      ? Math.min(20_000, Math.max(1, Math.trunc(raw)))
+      : DEFAULT_MAX_TOTAL;
+  }
+
+  private heartbeatMs(): number {
+    const raw = this.config?.SSE_HEARTBEAT_INTERVAL_MS;
+    return typeof raw === 'number' && Number.isFinite(raw)
+      ? Math.min(120_000, Math.max(50, Math.trunc(raw)))
+      : DEFAULT_HEARTBEAT_MS;
+  }
+
+  private coalesceMs(): number {
+    const raw = this.config?.SSE_COALESCE_WINDOW_MS;
+    return typeof raw === 'number' && Number.isFinite(raw)
+      ? Math.min(5_000, Math.max(0, Math.trunc(raw)))
+      : DEFAULT_COALESCE_MS;
+  }
+
+  private crossProcessSyncMs(): number {
+    const raw = this.config?.SSE_CROSS_PROCESS_SYNC_MS;
+    if (raw === 0) return 0;
+    return typeof raw === 'number' && Number.isFinite(raw)
+      ? Math.min(60_000, Math.max(50, Math.trunc(raw)))
+      : DEFAULT_CROSS_PROCESS_SYNC_MS;
+  }
+
+  getConnectionStats(): {
+    total: number;
+    workspaces: number;
+    heartbeatActive: boolean;
+    crossProcessSyncActive: boolean;
+  } {
+    return {
+      total: this.totalConnections,
+      workspaces: this.clientsByWorkspace.size,
+      heartbeatActive: this.heartbeatTimer !== null,
+      crossProcessSyncActive: this.crossProcessSyncTimer !== null,
+    };
+  }
+
+  getWorkspaceConnectionCount(workspaceId: string): number {
+    return this.clientsByWorkspace.get(workspaceId)?.size ?? 0;
+  }
+
+  subscribe(input: {
+    workspaceId: string;
+    userId: string;
+    res: Pick<Response, 'write' | 'end' | 'writableEnded' | 'destroyed'>;
+  }): SubscribeResult {
+    const globalLimit = this.maxTotal();
+    if (this.totalConnections >= globalLimit) {
+      return { ok: false, reason: 'GLOBAL_LIMIT', limit: globalLimit };
+    }
+
+    const wsLimit = this.maxPerWorkspace();
+    let bucket = this.clientsByWorkspace.get(input.workspaceId);
+    if (bucket && bucket.size >= wsLimit) {
+      return { ok: false, reason: 'WORKSPACE_LIMIT', limit: wsLimit };
+    }
+
+    const client: ConnectedClient = {
+      id: randomUUID(),
+      workspaceId: input.workspaceId,
+      userId: input.userId,
+      res: input.res,
+      closed: false,
+    };
+
+    if (!bucket) {
+      bucket = new Set<ConnectedClient>();
+      this.clientsByWorkspace.set(input.workspaceId, bucket);
+      const now = new Date();
+      this.workspaceCursors.set(input.workspaceId, {
+        eventSince: now,
+        notificationSince: now,
+        seenEventIds: new Set<string>(),
+        seenNotificationIds: new Set<string>(),
+      });
+    }
+    bucket.add(client);
+    this.totalConnections += 1;
+    this.ensureHeartbeat();
+    this.ensureCrossProcessSync();
+
+    const unsubscribe = () => this.removeClient(client);
+    return {
+      ok: true,
+      handle: {
+        id: client.id,
+        workspaceId: client.workspaceId,
+        userId: client.userId,
+        unsubscribe,
+      },
+    };
+  }
+
+  /**
+   * 仅向指定 workspaceId 的已连接客户端发送事件；支持轻量合并（coalesceKey）。
+   */
+  publish(
+    workspaceId: string,
+    type: Exclude<RealtimeEventType, 'heartbeat'>,
+    data: Record<string, unknown> = {},
+    options: { coalesceKey?: string; immediate?: boolean } = {},
+  ): void {
+    if (!workspaceId) return;
+    const bucket = this.clientsByWorkspace.get(workspaceId);
+    if (!bucket || bucket.size === 0) return;
+
+    const windowMs = options.immediate ? 0 : this.coalesceMs();
+    if (windowMs <= 0) {
+      this.deliver(workspaceId, type, data);
+      return;
+    }
+
+    const key = `${workspaceId}|${type}|${options.coalesceKey ?? ''}`;
+    const existing = this.coalesced.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+    const timer = setTimeout(() => {
+      const pending = this.coalesced.get(key);
+      if (!pending) return;
+      this.coalesced.delete(key);
+      this.deliver(pending.workspaceId, pending.type, pending.data);
+    }, windowMs);
+    timer.unref?.();
+
+    this.coalesced.set(key, {
+      workspaceId,
+      type,
+      data,
+      timer,
+    });
+  }
+
+  sendHeartbeat(): void {
+    const nowIso = new Date().toISOString();
+    for (const [workspaceId] of this.clientsByWorkspace) {
+      this.deliver(workspaceId, 'heartbeat', { serverTime: nowIso });
+    }
+  }
+
+  /**
+   * 跨进程 DB 增量桥接（PgBouncer 事务池安全，严格按 workspace RLS 隔离）：
+   * 仅在存在活跃 SSE 客户端时运行，逐个对已连接工作空间短事务扫描新落库并已投影的
+   * `event_inbox` 与新创建的 `notification`，避免 worker 与 web 双进程拆分时实时推送失明。
+   */
+  async syncConnectedWorkspaces(): Promise<number> {
+    if (!this.prisma || this.totalConnections === 0 || this.syncInFlight) {
+      return 0;
+    }
+
+    this.syncInFlight = true;
+    let emitted = 0;
+    try {
+      const activeWorkspaceIds = [...this.clientsByWorkspace.keys()];
+      for (const workspaceId of activeWorkspaceIds) {
+        if (!this.clientsByWorkspace.has(workspaceId)) continue;
+        const cursor = this.workspaceCursors.get(workspaceId);
+        if (!cursor) continue;
+
+        try {
+          const delta = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+            const [events, notifications] = await Promise.all([
+              tx.eventInbox.findMany({
+                where: {
+                  workspaceId,
+                  projectionStatus: 'APPLIED',
+                  createdAt: { gte: cursor.eventSince },
+                },
+                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+                take: MAX_SYNC_ROWS_PER_TICK,
+                select: {
+                  id: true,
+                  eventId: true,
+                  type: true,
+                  aggregateId: true,
+                  payload: true,
+                  createdAt: true,
+                },
+              }),
+              tx.notification.findMany({
+                where: {
+                  workspaceId,
+                  createdAt: { gte: cursor.notificationSince },
+                },
+                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+                take: MAX_SYNC_ROWS_PER_TICK,
+                select: {
+                  id: true,
+                  type: true,
+                  refId: true,
+                  createdAt: true,
+                },
+              }),
+            ]);
+            return {
+              events: Array.isArray(events) ? events : [],
+              notifications: Array.isArray(notifications) ? notifications : [],
+            };
+          });
+
+          // 再次确认工作空间在异步查询期间尚未全部断开，防止写入已清理游标。
+          if (!this.clientsByWorkspace.has(workspaceId)) continue;
+
+          for (const ev of delta.events) {
+            if (ev.createdAt > cursor.eventSince) {
+              cursor.eventSince = ev.createdAt;
+            }
+            const dedupeKey = ev.eventId || ev.id;
+            if (cursor.seenEventIds.has(dedupeKey)) continue;
+            trackBoundedId(cursor.seenEventIds, dedupeKey);
+
+            const signals = mapEventInboxToRealtimeSignals(ev);
+            for (const signal of signals) {
+              this.publish(workspaceId, signal.type, signal.data, {
+                coalesceKey: signal.coalesceKey,
+              });
+              emitted += 1;
+            }
+          }
+
+          for (const notif of delta.notifications) {
+            if (notif.createdAt > cursor.notificationSince) {
+              cursor.notificationSince = notif.createdAt;
+            }
+            if (cursor.seenNotificationIds.has(notif.id)) continue;
+            trackBoundedId(cursor.seenNotificationIds, notif.id);
+
+            this.publish(
+              workspaceId,
+              'notification.created',
+              {
+                notificationId: notif.id,
+                eventType: notif.type,
+                refId: notif.refId ?? null,
+              },
+              { coalesceKey: `notif:${notif.refId ?? notif.type}` },
+            );
+            emitted += 1;
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`SSE 跨进程增量同步跳过 workspace=${workspaceId}: ${message}`);
+        }
+      }
+      return emitted;
+    } finally {
+      this.syncInFlight = false;
+    }
+  }
+
+  private deliver(
+    workspaceId: string,
+    type: RealtimeEventType,
+    data: Record<string, unknown>,
+  ): void {
+    const bucket = this.clientsByWorkspace.get(workspaceId);
+    if (!bucket || bucket.size === 0) return;
+
+    const frame = formatSseFrame({
+      id: randomUUID(),
+      type,
+      workspaceId,
+      occurredAt: new Date().toISOString(),
+      data,
+    });
+
+    const stale: ConnectedClient[] = [];
+    for (const client of bucket) {
+      if (client.closed || client.res.writableEnded || client.res.destroyed) {
+        stale.push(client);
+        continue;
+      }
+      try {
+        client.res.write(frame);
+      } catch {
+        stale.push(client);
+      }
+    }
+    for (const dead of stale) {
+      this.removeClient(dead);
+    }
+  }
+
+  private removeClient(client: ConnectedClient): void {
+    if (client.closed) return;
+    client.closed = true;
+
+    const bucket = this.clientsByWorkspace.get(client.workspaceId);
+    if (bucket && bucket.delete(client)) {
+      this.totalConnections = Math.max(0, this.totalConnections - 1);
+      if (bucket.size === 0) {
+        this.clientsByWorkspace.delete(client.workspaceId);
+        this.workspaceCursors.delete(client.workspaceId);
+      }
+    }
+
+    if (this.totalConnections === 0) {
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+      if (this.crossProcessSyncTimer) {
+        clearInterval(this.crossProcessSyncTimer);
+        this.crossProcessSyncTimer = null;
+      }
+    }
+  }
+
+  private ensureHeartbeat(): void {
+    if (this.heartbeatTimer !== null || this.totalConnections === 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      this.sendHeartbeat();
+    }, this.heartbeatMs());
+    this.heartbeatTimer.unref?.();
+  }
+
+  private ensureCrossProcessSync(): void {
+    if (
+      this.crossProcessSyncTimer !== null ||
+      this.totalConnections === 0 ||
+      !this.prisma
+    ) {
+      return;
+    }
+    const intervalMs = this.crossProcessSyncMs();
+    if (intervalMs <= 0) return;
+    this.crossProcessSyncTimer = setInterval(() => {
+      void this.syncConnectedWorkspaces().catch(() => undefined);
+    }, intervalMs);
+    this.crossProcessSyncTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.crossProcessSyncTimer) {
+      clearInterval(this.crossProcessSyncTimer);
+      this.crossProcessSyncTimer = null;
+    }
+    for (const pending of this.coalesced.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.coalesced.clear();
+    this.workspaceCursors.clear();
+
+    for (const bucket of this.clientsByWorkspace.values()) {
+      for (const client of bucket) {
+        client.closed = true;
+        try {
+          if (!client.res.writableEnded && !client.res.destroyed) {
+            client.res.end();
+          }
+        } catch {
+          // 忽略关闭阶段 socket 异常
+        }
+      }
+    }
+    this.clientsByWorkspace.clear();
+    this.totalConnections = 0;
+  }
+}

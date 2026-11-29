@@ -88,6 +88,11 @@ function runRealAppModuleBootstrap(
     import { OpsWalletController } from './dist/wallet/ops-wallet.controller.js';
     import { OpsRevocationController } from './dist/ops/ops-revocation.controller.js';
     import { OpsAlertsService } from './dist/ops/ops-alerts.service.js';
+    import { OpsPlatformCapabilitiesController } from './dist/ops/ops-platform-capabilities.controller.js';
+    import { OpsPlatformCapabilitiesService } from './dist/ops/ops-platform-capabilities.service.js';
+    import { RealtimeEventsController } from './dist/tenant/realtime-events.controller.js';
+    import { RealtimeEventsService } from './dist/tenant/realtime-events.service.js';
+    import { PostgresBatchLeaseLock } from './dist/outreach/outreach-batch-lock.js';
     import { HealthController } from './dist/health/health.controller.js';
     import { R4Keyring } from './dist/r4/r4-keyring.service.js';
     import { startR4TlsServers } from './dist/r4/r4-tls.server.js';
@@ -126,6 +131,11 @@ function runRealAppModuleBootstrap(
         ['OpsWalletController', OpsWalletController],
         ['OpsRevocationController', OpsRevocationController],
         ['OpsAlertsService', OpsAlertsService],
+        ['OpsPlatformCapabilitiesController', OpsPlatformCapabilitiesController],
+        ['OpsPlatformCapabilitiesService', OpsPlatformCapabilitiesService],
+        ['RealtimeEventsController', RealtimeEventsController],
+        ['RealtimeEventsService', RealtimeEventsService],
+        ['PostgresBatchLeaseLock', PostgresBatchLeaseLock],
         ['HealthController', HealthController],
         ['R4Keyring', R4Keyring],
         ['CampaignService', CampaignService],

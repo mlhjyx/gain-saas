@@ -190,6 +190,7 @@ describe.skipIf(!available)('PG16 57-table FORCE RLS, gain_saas_app & SECURITY D
       'outreach_unsubscribe_token',
       'workspace_registry',
       'outreach_mailbox',
+      'outreach_batch',
       'outreach_send_job',
       'outreach_bounce_writeback',
       'campaign_approval',
@@ -199,7 +200,12 @@ describe.skipIf(!available)('PG16 57-table FORCE RLS, gain_saas_app & SECURITY D
       'wallet_hold',
       'wallet_ledger',
     ]);
-    const HELPER_UPDATE_TABLES = new Set(['outreach_send_job', 'outreach_bounce_writeback']);
+    const HELPER_UPDATE_TABLES = new Set([
+      'outreach_mailbox',
+      'outreach_batch',
+      'outreach_send_job',
+      'outreach_bounce_writeback',
+    ]);
     for (const table of TENANT_TABLES) {
       const tablePolicies = policyMap.get(table);
       expect(tablePolicies, `missing policies on ${table}`).toBeDefined();
@@ -548,7 +554,7 @@ describe.skipIf(!available)('PG16 57-table FORCE RLS, gain_saas_app & SECURITY D
     });
   }, 60_000);
 
-  it('keeps all 21 SECURITY DEFINER helpers working when migrations are owned by a NOSUPERUSER NOBYPASSRLS role (production parity)', async () => {
+  it('keeps all 25 SECURITY DEFINER helpers working when migrations are owned by a NOSUPERUSER NOBYPASSRLS role (production parity)', async () => {
     const ownerRole = `gain_saas_owner_${randomUUID().slice(0, 8)}`;
     const ownerPw = `owner-${randomUUID().slice(0, 12)}`;
     const dbName = `gain_saas_nonsuper_${randomUUID().slice(0, 8)}`;
@@ -586,7 +592,7 @@ describe.skipIf(!available)('PG16 57-table FORCE RLS, gain_saas_app & SECURITY D
           AND p.proname LIKE 'app_%'
           AND p.prosecdef = true
       `;
-      expect(fnOwners.length).toBe(21);
+      expect(fnOwners.length).toBe(25);
       for (const fn of fnOwners) {
         expect(fn.owner).toBe(ownerRole);
         expect(fn.rolsuper).toBe(false);
@@ -656,6 +662,102 @@ describe.skipIf(!available)('PG16 57-table FORCE RLS, gain_saas_app & SECURITY D
         SELECT id FROM public.app_list_byo_imap_mailboxes()
       `;
       expect(Array.isArray(byoMailboxes)).toBe(true);
+
+      // Verify Wave 3 I3 FOR UPDATE SKIP LOCKED IMAP & batch lease helpers under NOSUPERUSER NOBYPASSRLS owner
+      const domain = await nonSuperApp.withWorkspace(wsId, (tx) =>
+        tx.outreachDomain.create({
+          data: {
+            workspaceId: wsId,
+            domain: 'nonsuper.example',
+          },
+        }),
+      );
+      const mailbox = await nonSuperApp.withWorkspace(wsId, (tx) =>
+        tx.outreachMailbox.create({
+          data: {
+            workspaceId: wsId,
+            domainId: domain.id,
+            address: 'sales@nonsuper.example',
+            displayName: 'NonSuper Sales',
+            state: 'ACTIVE',
+            smtpHost: 'smtp.nonsuper.example',
+            smtpPort: 587,
+            smtpSecure: false,
+            imapHost: 'imap.nonsuper.example',
+            imapPort: 993,
+            imapSecure: true,
+            imapMailbox: 'INBOX',
+            credentialsCiphertext: 'enc:v2:test:dummy',
+          },
+        }),
+      );
+      const imapLeaseToken = randomUUID();
+      const now = new Date();
+      const leaseUntil = new Date(now.getTime() + 60_000);
+      const claimedMailboxes = await nonSuperApp.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.app_claim_byo_imap_mailboxes(
+          10::integer,
+          ${now}::timestamptz,
+          ${imapLeaseToken}::uuid,
+          ${leaseUntil}::timestamptz
+        )
+      `;
+      expect(claimedMailboxes.map((m) => m.id)).toContain(mailbox.id);
+      // Second concurrent claim with different token must skip the leased mailbox (SKIP LOCKED / active lease)
+      const secondClaim = await nonSuperApp.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.app_claim_byo_imap_mailboxes(
+          10::integer,
+          ${now}::timestamptz,
+          ${randomUUID()}::uuid,
+          ${leaseUntil}::timestamptz
+        )
+      `;
+      expect(secondClaim.map((m) => m.id)).not.toContain(mailbox.id);
+      const releasedCount = await nonSuperApp.$queryRaw<Array<{ app_release_byo_imap_mailbox: number }>>`
+        SELECT public.app_release_byo_imap_mailbox(
+          ${mailbox.id}::uuid,
+          ${imapLeaseToken}::uuid,
+          ${now}::timestamptz,
+          true,
+          NULL::timestamptz,
+          NULL::text
+        )
+      `;
+      expect(releasedCount[0]?.app_release_byo_imap_mailbox).toBe(1);
+
+      const batch = await nonSuperApp.withWorkspace(wsId, (tx) =>
+        tx.outreachBatch.create({
+          data: {
+            workspaceId: wsId,
+            name: 'Wave 3 Lease Batch',
+            status: 'QUEUED',
+            createdBy: reg.user.id,
+          },
+        }),
+      );
+      const batchLeaseToken = randomUUID();
+      const batchClaim1 = await nonSuperApp.$queryRaw<Array<{ outcome: string }>>`
+        SELECT outcome FROM public.app_claim_outreach_batch_lease(
+          ${batch.id}::uuid,
+          ${batchLeaseToken}::uuid,
+          ${now}::timestamptz,
+          ${leaseUntil}::timestamptz
+        )
+      `;
+      expect(batchClaim1[0]?.outcome).toBe('ACQUIRED');
+      const batchClaim2 = await nonSuperApp.$queryRaw<Array<{ outcome: string }>>`
+        SELECT outcome FROM public.app_claim_outreach_batch_lease(
+          ${batch.id}::uuid,
+          ${randomUUID()}::uuid,
+          ${now}::timestamptz,
+          ${leaseUntil}::timestamptz
+        )
+      `;
+      expect(batchClaim2[0]?.outcome).toBe('LOCKED');
+      const batchReleased = await nonSuperApp.$queryRaw<Array<{ app_release_outreach_batch_lease: number }>>`
+        SELECT public.app_release_outreach_batch_lease(${batch.id}::uuid, ${batchLeaseToken}::uuid)
+      `;
+      expect(batchReleased[0]?.app_release_outreach_batch_lease).toBe(1);
 
       // Verify SELECT ... FOR UPDATE SKIP LOCKED helper on outreach_bounce_writeback
       await nonSuperApp.withWorkspace(wsId, (tx) =>

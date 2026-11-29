@@ -10,6 +10,7 @@
 import { ref } from 'vue';
 
 import { gainosApi } from '#/api/gainos';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { acquisitionStep, type AcquisitionProgress } from '#/utils/acquisition-step';
 
 export const CHAIN_CHANGED_EVENT = 'gainos:chain-changed';
@@ -22,7 +23,7 @@ export const STEP_PATHS = ['/companies', '/find-buyers', '/find-buyers', '/tasks
 
 /** 运行还没到终态的状态：这些之外（RUNNING、排队中……）都算还在跑。 */
 const TERMINAL_RUN_STATUSES = new Set(['CANCELLED', 'CANCELED', 'COMPLETED', 'DONE', 'FAILED', 'PARTIAL', 'TIMEOUT']);
-const REFRESH_INTERVAL = 30_000;
+const FALLBACK_DISCONNECTED_INTERVAL = 60_000;
 
 export function isFlowPath(path: string): boolean {
   return FLOW_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
@@ -39,7 +40,8 @@ const latestRunId = ref<null | string>(null);
 const running = ref(false);
 /** 至少取到一次数据后才显示浮窗，免得先画在第 1 步再跳走。 */
 const loaded = ref(false);
-let timer: null | ReturnType<typeof setInterval> = null;
+let unsubscribeSse: (() => void) | null = null;
+let fallbackTask: VisibilityTaskHandle | null = null;
 let requestSeq = 0;
 
 function asArray<T>(value: T[] | { data?: T[] } | null | undefined): T[] {
@@ -100,15 +102,30 @@ function start(): void {
   users += 1;
   if (users > 1) return;
   void refresh();
-  if (!timer) timer = setInterval(() => void refresh(), REFRESH_INTERVAL);
+  if (!unsubscribeSse) {
+    unsubscribeSse = realtimeEventBus.subscribe(
+      ['discovery.progress', 'document.status', 'enrichment.ready'],
+      () => void refresh(),
+    );
+  }
+  if (!fallbackTask) {
+    fallbackTask = realtimeEventBus.registerVisibilityTask({
+      intervalMs: null,
+      disconnectedIntervalMs: FALLBACK_DISCONNECTED_INTERVAL,
+      syncOnVisible: true,
+      tick: () => refresh(),
+    });
+  }
   window.addEventListener(CHAIN_CHANGED_EVENT, refresh);
 }
 
 function stop(): void {
   users = Math.max(0, users - 1);
   if (users > 0) return;
-  if (timer) clearInterval(timer);
-  timer = null;
+  unsubscribeSse?.();
+  unsubscribeSse = null;
+  fallbackTask?.stop();
+  fallbackTask = null;
   requestSeq += 1;
   window.removeEventListener(CHAIN_CHANGED_EVENT, refresh);
 }

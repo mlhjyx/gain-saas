@@ -1,10 +1,11 @@
-import { Controller, Delete, Get, Inject, NotFoundException, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Controller, Delete, Get, Inject, NotFoundException, Optional, Param, Post, Req, UseGuards } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { LEGACY_WORKSPACE_QUOTA_ALERT_TYPES, legacyWorkspaceQuotaAlertsEnabled } from '../shared/legacy-workspace-quota-alerts.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 import { TenantGuard } from './tenant.guard.js';
 
 function linkFor(type: string, refId: string | null): string | undefined {
@@ -25,6 +26,7 @@ export class NotificationsController {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
   private visibleNotifications(workspaceId: string): Prisma.NotificationWhereInput {
@@ -74,6 +76,12 @@ export class NotificationsController {
         data: { readAt: new Date() },
       }),
     );
+    this.realtime?.publish(
+      tenant.workspaceId,
+      'notification.created',
+      { action: 'read_all', updated: result.count },
+      { coalesceKey: 'read_all' },
+    );
     return { data: { updated: result.count } };
   }
 
@@ -93,6 +101,12 @@ export class NotificationsController {
         if (!exists) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'notification not found' } });
       }
     });
+    this.realtime?.publish(
+      tenant.workspaceId,
+      'notification.created',
+      { action: 'read', notificationId },
+      { coalesceKey: `read:${notificationId}` },
+    );
     return { data: { ok: true } };
   }
 
@@ -107,6 +121,12 @@ export class NotificationsController {
     if (result.count === 0) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'notification not found' } });
     }
+    this.realtime?.publish(
+      tenant.workspaceId,
+      'notification.created',
+      { action: 'removed', notificationId },
+      { coalesceKey: `removed:${notificationId}` },
+    );
     return { data: { ok: true } };
   }
 }

@@ -62,6 +62,14 @@ async function installSelfContainedApiMock(
       await route.continue();
       return;
     }
+    if (method === 'GET' && path === '/v1/events/stream') {
+      await route.fulfill({
+        body: 'event: heartbeat\ndata: {"id":"mock","type":"heartbeat","occurredAt":"2026-11-29T06:00:00.000Z","data":{"connected":true}}\n\n',
+        contentType: 'text/event-stream; charset=utf-8',
+        status: 200,
+      });
+      return;
+    }
     let body: unknown = null;
     try {
       body = req.postDataJSON();

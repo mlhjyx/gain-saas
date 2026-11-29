@@ -24,6 +24,7 @@ import GsSegmented from '#/components/gainos/ui/gs-segmented.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import { $t } from '#/locales';
 import { usePendingAction } from '#/composables/use-pending-action';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { newAttemptId } from '#/utils/attempt-id';
@@ -532,7 +533,8 @@ const icps = ref<Icp[]>([]);
 const activeIcpId = ref('');
 const activeRunId = ref<string | null>(null);
 const activeRunStreaming = ref<StreamingProgressDto | null>(null);
-let streamingPollTimer: ReturnType<typeof setInterval> | null = null;
+let streamingSseUnsub: (() => void) | null = null;
+let streamingFallbackTask: VisibilityTaskHandle | null = null;
 
 const liveStreamingProgress = computed(() =>
   activeRunStreaming.value
@@ -541,10 +543,10 @@ const liveStreamingProgress = computed(() =>
 );
 
 function stopStreamingPoll(): void {
-  if (streamingPollTimer) {
-    clearInterval(streamingPollTimer);
-    streamingPollTimer = null;
-  }
+  streamingSseUnsub?.();
+  streamingSseUnsub = null;
+  streamingFallbackTask?.stop();
+  streamingFallbackTask = null;
 }
 
 async function loadActiveStreamingRun(): Promise<void> {
@@ -574,10 +576,24 @@ async function loadActiveStreamingRun(): Promise<void> {
       activeRunStreaming.value = null;
     }
     if (activeRunStreaming.value && !['DONE', 'COMPLETED', 'FAILED', 'CANCELLED'].includes(String(activeRunStreaming.value.runStatus ?? '').toUpperCase())) {
-      if (!streamingPollTimer) {
-        streamingPollTimer = setInterval(() => {
-          void refreshStreamingAndLeads();
-        }, 5000);
+      if (!streamingSseUnsub) {
+        streamingSseUnsub = realtimeEventBus.subscribe(
+          ['discovery.progress', 'enrichment.ready'],
+          () => {
+            void refreshStreamingAndLeads();
+          },
+        );
+      }
+      if (!streamingFallbackTask) {
+        streamingFallbackTask = realtimeEventBus.registerVisibilityTask({
+          intervalMs: 15_000,
+          disconnectedIntervalMs: 8_000,
+          enabled: () => Boolean(activeRunId.value),
+          syncOnVisible: true,
+          tick: () => refreshStreamingAndLeads(),
+        });
+      } else {
+        streamingFallbackTask.refreshSchedule();
       }
     } else {
       stopStreamingPoll();

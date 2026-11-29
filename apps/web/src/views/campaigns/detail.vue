@@ -23,6 +23,7 @@ import {
   type ManualCampaignRevisionInput,
 } from '#/api/gainos';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 
 defineOptions({ name: 'CampaignDetail' });
 
@@ -56,7 +57,8 @@ const showDraftForm = ref(false);
 const draftIcpId = ref('');
 const draftSizeCap = ref<number | undefined>(undefined);
 const draftBudgetUsd = ref<number | undefined>(undefined);
-const pollTimer = ref<ReturnType<typeof setInterval> | null>(null);
+const pollTask = ref<VisibilityTaskHandle | null>(null);
+let pollSseUnsub: (() => void) | null = null;
 const needsHuman = ref(false);
 const pollTimedOut = ref(false);
 const showManualForm = ref(false);
@@ -263,16 +265,18 @@ async function load(): Promise<void> {
 }
 
 function stopPolling(): void {
-  if (pollTimer.value) {
-    clearInterval(pollTimer.value);
-    pollTimer.value = null;
+  pollSseUnsub?.();
+  pollSseUnsub = null;
+  if (pollTask.value) {
+    pollTask.value.stop();
+    pollTask.value = null;
   }
 }
 
 function poll(jobId: string): void {
   stopPolling();
   let pollTicks = 0;
-  pollTimer.value = setInterval(async () => {
+  const checkDraft = async () => {
     pollTicks += 1;
     try {
       const job = await gainosApi.campaignPlanDraft(campaignId.value, jobId);
@@ -312,7 +316,19 @@ function poll(jobId: string): void {
       }
       /* 轮询瞬时失败忽略，下一拍再试 */
     }
-  }, 3000);
+  };
+  pollSseUnsub = realtimeEventBus.subscribe(
+    ['discovery.progress', 'notification.created'],
+    () => {
+      void checkDraft();
+    },
+  );
+  pollTask.value = realtimeEventBus.registerVisibilityTask({
+    intervalMs: 3_000,
+    disconnectedIntervalMs: 3_000,
+    syncOnVisible: true,
+    tick: checkDraft,
+  });
 }
 
 async function startDraft(): Promise<void> {

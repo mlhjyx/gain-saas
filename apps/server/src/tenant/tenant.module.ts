@@ -9,6 +9,8 @@ import { DeletionMirrorsController } from './deletion-mirrors.controller.js';
 import { MembersController } from './members.controller.js';
 import { DiscoveryRunsController } from './discovery-runs.controller.js';
 import { NotificationsController } from './notifications.controller.js';
+import { RealtimeEventsController } from './realtime-events.controller.js';
+import { RealtimeEventsModule } from './realtime-events.module.js';
 import { ClaimDraftsController } from './claim-drafts.controller.js';
 import { RunTraceController } from './run-trace.controller.js';
 import { QgoController } from '../qgo/qgo.controller.js';
@@ -32,9 +34,9 @@ import { WalletModule } from '../wallet/wallet.module.js';
  * 而 BffModule 依赖本模块,不能反向导入。
  */
 @Module({
-  imports: [ConfigModule, forwardRef(() => ServiceModule), forwardRef(() => WalletModule)],
-  controllers: [AuthController, MembersController, AuditController, DeletionMirrorsController, DiscoveryRunsController, NotificationsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, WorkspacesController, WorkspaceContextController],
+  imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule), forwardRef(() => WalletModule)],
+  controllers: [AuthController, MembersController, AuditController, DeletionMirrorsController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, WorkspacesController, WorkspaceContextController],
   providers: [AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, WorkspaceOffboardingService],
-  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp],
+  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule],
 })
 export class TenantModule {}

@@ -20,6 +20,7 @@ import CommandPalette from '#/components/gainos/command-palette.vue';
 import SdrSidebar from '#/components/gainos/sdr-sidebar.vue';
 import UploadQueueTray from '#/components/gainos/upload-queue-tray.vue';
 import { useMenuGroups } from '#/composables/use-menu-groups';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { $t } from '#/locales';
 import { LOGO_SRC } from '#/preferences';
 import { resolveNavTitle } from '#/router/routes/nav';
@@ -28,7 +29,8 @@ import LoginForm from '#/views/_core/authentication/login.vue';
 
 const notifications = ref<NotificationItem[]>([]);
 const notificationLoading = ref(false);
-let notificationTimer: ReturnType<typeof setInterval> | null = null;
+let unsubscribeNotificationsSse: (() => void) | null = null;
+let notificationFallbackTask: VisibilityTaskHandle | null = null;
 let notificationPending = false;
 
 const userStore = useUserStore();
@@ -352,6 +354,7 @@ async function loadNotifications(): Promise<void> {
 }
 
 async function handleLogout() {
+  realtimeEventBus.disconnect();
   await authStore.logout(false);
 }
 
@@ -393,13 +396,24 @@ const onNotificationsChanged = () => {
 onMounted(() => {
   window.addEventListener('gainos:notifications-changed', onNotificationsChanged);
   void loadNotifications();
-  notificationTimer = setInterval(() => void loadNotifications(), 30_000);
+  unsubscribeNotificationsSse = realtimeEventBus.subscribe('notification.created', () => {
+    void loadNotifications();
+  });
+  notificationFallbackTask = realtimeEventBus.registerVisibilityTask({
+    intervalMs: null,
+    disconnectedIntervalMs: 60_000,
+    syncOnVisible: true,
+    tick: () => loadNotifications(),
+  });
 });
 
 onUnmounted(() => {
   tabbarStore.refresh = originalTabbarRefresh;
   window.removeEventListener('gainos:notifications-changed', onNotificationsChanged);
-  if (notificationTimer) clearInterval(notificationTimer);
+  unsubscribeNotificationsSse?.();
+  unsubscribeNotificationsSse = null;
+  notificationFallbackTask?.stop();
+  notificationFallbackTask = null;
 });
 </script>
 

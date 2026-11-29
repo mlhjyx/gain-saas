@@ -12,6 +12,18 @@ import {
   type ClaimedSendJob,
 } from './outreach-send-jobs.service.js';
 import { OutreachSendService } from './outreach-send.service.js';
+import {
+  DEFAULT_OUTREACH_BACKOFF_BASE_MS,
+  DEFAULT_OUTREACH_BACKOFF_MAX_MS,
+  DEFAULT_OUTREACH_CONCURRENCY,
+  DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
+  MailboxBackoffTracker,
+  OutreachOperationTimeoutError,
+  clampConcurrency,
+  resolveRuntimeTimeoutMs,
+  runBoundedPool,
+  runWithHardTimeout,
+} from './outreach-worker-pool.js';
 
 export interface SenderRunSummary {
   claimed: number;
@@ -28,15 +40,21 @@ function noop(): SenderRunSummary {
 }
 
 function errorCodeOf(error: unknown, fallback: string): string {
+  if (error instanceof OutreachOperationTimeoutError) {
+    return error.code;
+  }
   const code = (error as { response?: { error?: { code?: unknown } } })?.response?.error?.code;
   return typeof code === 'string' ? code : fallback;
 }
 
 /**
- * 发送 job worker（P4-04）：认领到期的发送 job → 批次级 advisory lock → 复用
- * OutreachSendService 的完整门序发送 → 按台账结果推进 job。
- * 双开关守卫：只有 OUTREACH_SENDER_ENABLED 且 OUTREACH_SEND_ENABLED 且影子关闭时才启动，
- * 避免影子模式下把 APPROVED 草稿无限顺延。
+ * 发送 job worker（P4-04 + Wave 3 I3）：
+ * - 通过 PostgreSQL `FOR UPDATE SKIP LOCKED` 认领到期发送 job（`app_claim_outreach_send_jobs`）；
+ * - 按批次分组后通过有界并发池（默认 20，OUTREACH_SENDER_CONCURRENCY 可配）并行推进；
+ * - 批次级互斥改用 PgBouncer 事务池安全的 FOR UPDATE SKIP LOCKED 租约（零会话 advisory lock）；
+ * - 单批受 15s 硬超时保护（OUTREACH_MAILBOX_TIMEOUT_MS），重复超时/传输失败触发指数退避隔离，
+ *   防止单个慢/故障海外 SMTP 拖垮其余租户。
+ * - 双开关守卫：只有 OUTREACH_SENDER_ENABLED 且 OUTREACH_SEND_ENABLED 且影子关闭时才启动。
  */
 @Injectable()
 export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
@@ -45,6 +63,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
   private readonly retryBackoff: number[];
   private readonly deferSeconds: number;
   private readonly maxAttempts: number;
+  private readonly batchBackoff = new MailboxBackoffTracker();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -74,6 +93,37 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** 测试或观测用：读取指定批次的指数退避状态。 */
+  getBatchBackoffState(batchId: string) {
+    return this.batchBackoff.get(batchId);
+  }
+
+  private concurrency(): number {
+    return clampConcurrency(this.config.OUTREACH_SENDER_CONCURRENCY, DEFAULT_OUTREACH_CONCURRENCY);
+  }
+
+  private batchTimeoutMs(): number {
+    return resolveRuntimeTimeoutMs(
+      this.config.OUTREACH_MAILBOX_TIMEOUT_MS,
+      DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
+    );
+  }
+
+  private backoffBaseMs(): number {
+    const raw = this.config.OUTREACH_IMAP_BACKOFF_BASE_MS;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 100
+      ? Math.trunc(raw)
+      : DEFAULT_OUTREACH_BACKOFF_BASE_MS;
+  }
+
+  private backoffMaxMs(): number {
+    const raw = this.config.OUTREACH_IMAP_BACKOFF_MAX_MS;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= this.backoffBaseMs()
+      ? Math.trunc(raw)
+      : DEFAULT_OUTREACH_BACKOFF_MAX_MS;
   }
 
   async runOnce(now: Date = new Date()): Promise<SenderRunSummary> {
@@ -89,9 +139,12 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
         list.push(job);
         byBatch.set(job.batchId, list);
       }
-      for (const [batchId, batchJobs] of byBatch) {
+
+      const entries = [...byBatch.entries()];
+      await runBoundedPool(entries, this.concurrency(), async ([batchId, batchJobs]) => {
         await this.processBatch(batchId, batchJobs, now, summary);
-      }
+      });
+
       return summary;
     } finally {
       this.running = false;
@@ -106,36 +159,71 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
   ): Promise<void> {
     const ids = jobs.map((job) => job.id);
     const workspaceId = jobs[0]!.workspaceId;
+    const nowMs = now.getTime();
+
+    // 若该批次因连续超时/SMTP 故障处于退避冷却期，直接重排到冷却结束，不占用并发槽与连接池。
+    if (this.batchBackoff.isInBackoff(batchId, nowMs)) {
+      const entry = this.batchBackoff.get(batchId)!;
+      await this.jobs.reschedule(
+        workspaceId,
+        ids,
+        new Date(entry.backoffUntilMs),
+        'OUTREACH_MAILBOX_BACKOFF',
+      );
+      summary.retried += ids.length;
+      return;
+    }
+
     const tenant: OutreachTenant = {
       userId: 'outreach-worker',
       workspaceId,
       role: 'admin',
     };
+    const timeoutMs = this.batchTimeoutMs();
 
     let sendErrorCode: string | null = null;
+    let timedOut = false;
     const outcome = await this.lock.withLock(batchId, async () => {
       try {
-        await this.sends.sendBatch(tenant, batchId);
+        await runWithHardTimeout(
+          timeoutMs,
+          async () => {
+            await this.sends.sendBatch(tenant, batchId);
+          },
+          { label: `SMTP sendBatch batch=${batchId}` },
+        );
       } catch (error) {
+        timedOut = error instanceof OutreachOperationTimeoutError;
         sendErrorCode = errorCodeOf(error, 'OUTREACH_SEND_FAILED');
       }
     });
 
     if (!outcome.acquired) {
       // 另一个 worker 正在推进该批次：整组推迟，避免与对方竞争台账。
-      await this.jobs.reschedule(workspaceId, ids, new Date(now.getTime() + 60_000), 'BATCH_LOCK_BUSY');
+      await this.jobs.reschedule(workspaceId, ids, new Date(nowMs + 60_000), 'BATCH_LOCK_BUSY');
       summary.locked += ids.length;
       return;
     }
     if (sendErrorCode === 'OUTREACH_BATCH_NOT_FOUND') {
+      this.batchBackoff.recordSuccess(batchId);
       await this.jobs.markCancelled(workspaceId, ids);
       summary.cancelled += ids.length;
       return;
     }
     if (sendErrorCode) {
-      await this.rescheduleOrFail(jobs, now, sendErrorCode, summary);
+      let minDelayMs = 0;
+      if (timedOut || sendErrorCode === 'OUTREACH_SEND_FAILED') {
+        const info = this.batchBackoff.recordFailure(batchId, nowMs, sendErrorCode, {
+          baseMs: this.backoffBaseMs(),
+          maxMs: this.backoffMaxMs(),
+        });
+        minDelayMs = info.backoffMs;
+      }
+      await this.rescheduleOrFail(jobs, now, sendErrorCode, summary, minDelayMs);
       return;
     }
+
+    this.batchBackoff.recordSuccess(batchId);
 
     const drafts = await this.prisma.withWorkspace(workspaceId, (tx) =>
       tx.outreachDraft.findMany({
@@ -157,7 +245,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
           await this.jobs.reschedule(
             workspaceId,
             [job.id],
-            new Date(now.getTime() + this.backoffSeconds(job.attempts) * 1000),
+            new Date(nowMs + this.backoffSeconds(job.attempts) * 1000),
             'SMTP_DELIVERY_FAILED',
           );
           summary.retried += 1;
@@ -167,7 +255,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
         await this.jobs.reschedule(
           workspaceId,
           [job.id],
-          new Date(now.getTime() + this.deferSeconds * 1000),
+          new Date(nowMs + this.deferSeconds * 1000),
           'DEFERRED',
         );
         summary.deferred += 1;
@@ -180,16 +268,18 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     now: Date,
     code: string,
     summary: SenderRunSummary,
+    minDelayMs = 0,
   ): Promise<void> {
     for (const job of jobs) {
       if (job.attempts >= this.maxAttempts) {
         await this.jobs.markFailed(job.workspaceId, [job.id], code);
         summary.failed += 1;
       } else {
+        const delayMs = Math.max(this.backoffSeconds(job.attempts) * 1000, minDelayMs);
         await this.jobs.reschedule(
           job.workspaceId,
           [job.id],
-          new Date(now.getTime() + this.backoffSeconds(job.attempts) * 1000),
+          new Date(now.getTime() + delayMs),
           code,
         );
         summary.retried += 1;
