@@ -24,7 +24,7 @@
 | 官网合作意向 API | [api/cooperation-intents.md](api/cooperation-intents.md) | 给官网前端的公开端点：字段、CORS、限流与 XSS 校验 |
 | 前端发布与页面级回退 | [engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 发布形态、历史深链重定向、revert 流程与演练要求 |
 | Ant Design 系统 | [engineering/ui-design-system.md](engineering/ui-design-system.md) | 页面组件、反馈、响应式和测试锚点 |
-| 界面设计准则 | [engineering/ui-design-guidelines.md](engineering/ui-design-guidelines.md) | 运营台与业务流程的 12 条检查项 |
+| 界面设计准则 | [engineering/ui-design-guidelines.md](engineering/ui-design-guidelines.md) | 运营台与业务流程检查项、[UX-01 至 UX-16](engineering/ui-design-guidelines.md#产品体验执行要求ux-01ux-16)及验收要点 |
 | 文档放置与维护规则 | [documentation-rules.md](documentation-rules.md) | 正文以 backend 仓 `docs/documentation-rules.md` 为准，本仓只记差异 |
 
 ## 跨仓与历史权威入口
