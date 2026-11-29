@@ -23,7 +23,7 @@
 
 - 先读 `/global/AGENTS.md`，再核对两仓 main 和任务 owner。在 `/global/.agy-worktrees/gain-saas/<topic>` 从已核验的提交建隔离工作树。根 checkout 跟随 main，构建产物由部署流程管理。
 - systemd 托管 SaaS Web、事件 Worker 与证书端点。应用数据库、监听和回退以 [当前状态](docs/status/current.md) 与工作区 RUNBOOK 为准。调试进程使用独立端口，保留其他 worktree 和受管进程。
-- 数据库迁移随 PR 前向新增，实际应用经 `prisma migrate deploy` 与部署授权。密钥只走环境或受管存储。
+- 数据库迁移随 PR 前向 Additive，设 `lock_timeout`；新约束先 `NOT VALID` 再单独校验。`SECURITY DEFINER` 函数保持 `SET search_path = pg_catalog, public, pg_temp`，末尾的 `pg_temp` 不可删。实际应用经 `prisma migrate deploy` 与部署授权。密钥只走环境或受管存储。
 
 ## 4. 开发与 PR
 
