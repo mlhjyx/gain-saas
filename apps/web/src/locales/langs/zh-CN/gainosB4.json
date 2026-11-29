@@ -144,7 +144,7 @@
     "renamePlaceholder": "输入任务名称（1–200 字）",
     "renameRequired": "任务名称不能为空",
     "renameDone": "任务名称已更新",
-    "save": "保存",
+    "save": "保存 ICP",
     "pause": "暂停任务",
     "resume": "恢复任务",
     "archive": "归档任务",
