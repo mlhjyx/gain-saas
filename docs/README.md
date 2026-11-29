@@ -38,7 +38,7 @@
 | 发布顺序与开放冲突/决策 | [发布路线](https://github.com/mlhjyx/global-backend/blob/main/docs/status/release-plan.md) · [冲突与开放决策登记](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) | 本地 `/global/backend/docs/status/release-plan.md`、`docs/governance/conflict-register.md`；含前端框架（`CON-FE-006`）、Site Builder（`PRD4-D1`）等未决项与历史替代索引 |
 | 引擎当前状态、架构与证据索引 | [引擎当前状态](https://github.com/mlhjyx/global-backend/blob/main/docs/status/current.md) · [当前架构](https://github.com/mlhjyx/global-backend/blob/main/docs/architecture/current.md) · [证据索引](https://github.com/mlhjyx/global-backend/blob/main/docs/evidence/README.md) | 本地 `/global/backend/docs/{status/current.md,architecture/current.md,evidence/README.md}` |
 | 文档校验规则 | [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md) | 本地 `/global/backend/docs/governance/docs-verification.md`；含跨仓只读漂移检查说明 |
-| 工作区规则与宿主机运维 | 本地 `/global/AGENTS.md`、`/global/CLAUDE.md`、`/global/local-config/RUNBOOK.md` | 仓外共享入口，开工、备份与回退按工作区根读取 |
+| 工作区规则与宿主机运维 | 本地 `/global/AGENTS.md`（Claude 经同目录 `CLAUDE.md` 链接读到同一份）、`/global/local-config/RUNBOOK.md`（§0 为机器、服务与备份速查） | 仓外共享入口，开工、备份与回退按工作区根读取 |
 
 ## 约束
 
