@@ -278,7 +278,8 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 }
 
 .sdr-search:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -377,6 +378,8 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 }
 
 .sdr-row:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -456,7 +459,8 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 }
 
 .sdr-account:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 

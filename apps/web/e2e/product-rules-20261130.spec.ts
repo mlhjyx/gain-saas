@@ -559,4 +559,64 @@ test.describe('2026-11-30 产品规则：侧栏原生导航语义与键盘可达
       }
     }
   });
+
+  test('强制配色模式下，展开态与图标窄栏的键盘焦点轮廓均可见', async ({ page }) => {
+    await installMockBackend(page);
+    await loginAs(page);
+    await page.emulateMedia({ forcedColors: 'active' });
+    await page.goto('/workspace');
+
+    const readOutlineFocus = () =>
+      page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return null;
+        const style = getComputedStyle(el);
+        return {
+          focusVisible: el.matches(':focus-visible'),
+          href: el.getAttribute('href'),
+          inNav: Boolean(el.closest('[data-sdr-nav]')),
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth,
+          outlineWidthPx: Number.parseFloat(style.outlineWidth),
+          tag: el.tagName,
+        };
+      });
+
+    // 1) 展开态侧栏：从搜索按钮按 Tab 聚焦到首个导航链接
+    const nav = page.locator('[data-sdr-nav]');
+    await expect(nav).toBeVisible();
+    await nav.locator('[data-gs="nav-search"]').focus();
+    await page.keyboard.press('Tab');
+    const expandedFocus = await readOutlineFocus();
+    expect(expandedFocus?.inNav).toBe(true);
+    expect(expandedFocus?.tag).toBe('A');
+    expect(expandedFocus?.focusVisible).toBe(true);
+    expect(
+      expandedFocus?.outlineStyle,
+      `强制配色下展开侧栏链接 outline-style 不能为 none：${JSON.stringify(expandedFocus)}`,
+    ).not.toBe('none');
+    expect(
+      expandedFocus?.outlineWidthPx ?? 0,
+      `强制配色下展开侧栏链接 outline-width 必须大于 0：${JSON.stringify(expandedFocus)}`,
+    ).toBeGreaterThan(0);
+
+    // 2) 折叠态图标窄栏：从窄栏搜索按钮按 Tab 聚焦到首个导航链接
+    await page.locator('[data-gs="sidebar-collapse"]').click();
+    const rail = page.locator('.sdr-rail');
+    await expect(rail).toBeVisible();
+    await rail.locator('.sdr-rail__search').focus();
+    await page.keyboard.press('Tab');
+    const railFocus = await readOutlineFocus();
+    expect(railFocus?.inNav).toBe(true);
+    expect(railFocus?.tag).toBe('A');
+    expect(railFocus?.focusVisible).toBe(true);
+    expect(
+      railFocus?.outlineStyle,
+      `强制配色下图标窄栏链接 outline-style 不能为 none：${JSON.stringify(railFocus)}`,
+    ).not.toBe('none');
+    expect(
+      railFocus?.outlineWidthPx ?? 0,
+      `强制配色下图标窄栏链接 outline-width 必须大于 0：${JSON.stringify(railFocus)}`,
+    ).toBeGreaterThan(0);
+  });
 });

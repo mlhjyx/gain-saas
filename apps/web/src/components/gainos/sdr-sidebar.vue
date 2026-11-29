@@ -371,7 +371,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-brand__identity:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -417,7 +418,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-brand__collapse:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -453,7 +455,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-rail__logo-link:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -485,7 +488,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-rail__search:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -531,6 +535,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-rail__item:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -577,7 +583,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-rail__expand:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -598,7 +605,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-rail__account:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
