@@ -996,8 +996,6 @@
     "radarUnscoredAria": "Unscored dimensions: {names} (omitted and excluded from averages)",
     "radarInsufficientTitle": "Fewer than 3 scored dimensions ({scored}/{total}); polygon omitted",
     "radarInsufficientAria": "Only {scored} of {total} dimensions are scored; polygon omitted and listed in text",
-    "radarMeanAll": "Dim avg {mean}/10",
-    "radarMeanPartial": "Scored avg {mean}/10 ({scored}/{total})",
     "verdictUnknownNote": "Evidence is incomplete, so there is no final machine verdict. Review the dimensions and decide.",
     "techVerdict": "Machine verdict",
     "techReasonCodes": "Reason codes",

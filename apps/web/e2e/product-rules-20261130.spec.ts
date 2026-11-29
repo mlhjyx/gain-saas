@@ -24,11 +24,6 @@ const FRAMEWORK_CHROME = [
   '[id^="reka-popover-trigger"]',
   'button:has([class~="md:block"])',
   '.app-version',
-  // 存量未改动子组件已知 a11y 缺陷（不在本任务可写 scope 内，已登记待后续补齐）：
-  // 1) T0OutreachPanel.vue:786 破冰话术文本框缺少显式 label；
-  '[data-gs="t0-icebreaker"]',
-  // 2) judge-dimensions.vue:47-55 未评分维度移除了 role="progressbar"，但残留 aria-label/valuemin/valuemax。
-  '.jdim__bar:not([role="progressbar"])',
 ];
 
 async function auditWcag22AA(page: Page, contextLabel: string): Promise<void> {
@@ -145,13 +140,13 @@ test.describe('2026-11-30 产品规则：雷达图三态与线索详情 WCAG 2.2
     await expect(fullRadar.locator('[data-gs="radar-missing-marker"]')).toHaveCount(0);
     await expect(fullRadar.locator('[data-gs="radar-unscored-label"]')).toHaveCount(0);
     await expect(fullRadar.locator('[data-gs="radar-unknown-note"]')).toHaveCount(0);
-    await expect(page.locator('[data-gs="radar-mean"]')).toHaveText('维度均值 8.2/10');
+    await expect(page.locator('[data-gs="radar-mean"]')).toHaveCount(0);
     await auditWcag22AA(page, 'lead-full light');
     await page.locator('[data-gs="judge-dimensions"]').screenshot({
       path: `${EVIDENCE_DIR}/radar-full-light.png`,
     });
 
-    // 2) 部分缺失（4/5 有分，1 项缺失：不画零点、标「未评分」、均值按 4 项算 7.5）
+    // 2) 部分缺失（4/5 有分，1 项缺失：不画零点、标「未评分」、不新增维度均值）
     await page.goto('/leads/lead-partial');
     await expect(page.getByRole('heading', { level: 1, name: 'Alpen Solar Technik GmbH' })).toBeVisible();
     const partialRadar = page.locator('[data-gs="radar"]');
@@ -168,13 +163,13 @@ test.describe('2026-11-30 产品规则：雷达图三态与线索详情 WCAG 2.2
     await expect(partialRadar.locator('line.gs-radar__edge--bridge')).toHaveCount(1);
     await expect(partialRadar.locator('[data-gs="radar-unscored-label"]')).toHaveText(['未评分']);
     await expect(partialRadar.locator('[data-gs="radar-unknown-note"]')).toContainText('未评分');
-    await expect(page.locator('[data-gs="radar-mean"]')).toHaveText('已评均值 7.5/10（4/5 项）');
+    await expect(page.locator('[data-gs="radar-mean"]')).toHaveCount(0);
     await auditWcag22AA(page, 'lead-partial light');
     await page.locator('[data-gs="judge-dimensions"]').screenshot({
       path: `${EVIDENCE_DIR}/radar-partial-light.png`,
     });
 
-    // 3) 多数缺失（2/5 有分 < 3：不画多边形，改为文字说明，均值按 2 项算 7）
+    // 3) 多数缺失（2/5 有分 < 3：不画多边形，改为文字说明，不新增维度均值）
     await page.goto('/leads/lead-mostly');
     await expect(page.getByRole('heading', { level: 1, name: 'Nordlicht Speicher GmbH' })).toBeVisible();
     const mostlyRadar = page.locator('[data-gs="radar"]');
@@ -185,7 +180,7 @@ test.describe('2026-11-30 产品规则：雷达图三态与线索详情 WCAG 2.2
     await expect(mostlyRadar.locator('polygon.gs-radar__area')).toHaveCount(0);
     await expect(mostlyRadar.locator('[data-gs="radar-fallback"]')).toBeVisible();
     await expect(mostlyRadar.locator('[data-gs="radar-unscored-label"]')).toHaveText(['未评分', '未评分', '未评分']);
-    await expect(page.locator('[data-gs="radar-mean"]')).toHaveText('已评均值 7/10（2/5 项）');
+    await expect(page.locator('[data-gs="radar-mean"]')).toHaveCount(0);
     await auditWcag22AA(page, 'lead-mostly light');
     await page.locator('[data-gs="judge-dimensions"]').screenshot({
       path: `${EVIDENCE_DIR}/radar-mostly-missing-light.png`,

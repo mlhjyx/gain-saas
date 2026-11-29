@@ -996,8 +996,6 @@
     "radarUnscoredAria": "未评分维度：{names}（空缺，不计入均值）",
     "radarInsufficientTitle": "已评分维度不足 3 项（{scored}/{total}），暂不绘制多边形",
     "radarInsufficientAria": "有效评分维度仅 {scored}/{total} 项，不绘制多边形，以文字呈现各维度评分",
-    "radarMeanAll": "维度均值 {mean}/10",
-    "radarMeanPartial": "已评均值 {mean}/10（{scored}/{total} 项）",
     "verdictUnknownNote": "证据不足，系统还没给出最终结论，请结合维度明细人工判断。",
     "techVerdict": "机器结论",
     "techReasonCodes": "结论码",

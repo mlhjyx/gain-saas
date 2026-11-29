@@ -11,7 +11,7 @@
  * - 有效评分维度 ≥ 3 时，多边形只连接有分维度（跨过缺失轴的连线用虚线提示空缺），
  *   缺失轴改画虚线并在外圈放空缺标记，标签处显示「未评分」而非「—」或 0；
  * - 有效评分维度 < 3 时，不画多边形，改为结构化文字清单呈现各维度得分与「未评分」；
- * - 维度均值与读屏说明均排除缺失维度，并明确读出哪些维度未评分。
+ * - 读屏说明明确列出未评分维度，缺失维度不参与多边形顶点，也不计入任何均值汇总。
  */
 import { computed } from 'vue';
 
@@ -113,12 +113,6 @@ const missingDims = computed(() =>
 
 const hasUnknown = computed(() => missingDims.value.length > 0);
 const canDrawPolygon = computed(() => scoredVertices.value.length >= 3);
-
-const scoredAverage = computed<number | null>(() => {
-  if (scoredVertices.value.length === 0) return null;
-  const total = scoredVertices.value.reduce((sum, item) => sum + item.score, 0);
-  return Math.round((total / scoredVertices.value.length) * 10) / 10;
-});
 
 const areaPoints = computed(() =>
   scoredVertices.value
@@ -235,7 +229,6 @@ const accessibleLabel = computed(() => {
 
 defineExpose({
   canDrawPolygon,
-  scoredAverage,
 });
 </script>
 

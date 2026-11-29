@@ -51,11 +51,12 @@ describe('GsRadar', () => {
     expect(wrapper.findAll('[data-gs="radar-unscored-label"]')).toHaveLength(0);
     expect(wrapper.find('figcaption.gs-radar__note').exists()).toBe(false);
     expect(wrapper.find('[data-gs="radar-fallback"]').exists()).toBe(false);
+    expect(wrapper.find('[data-gs="radar-mean"]').exists()).toBe(false);
+    expect('scoredAverage' in wrapper.vm).toBe(false);
     expect(wrapper.vm.canDrawPolygon).toBe(true);
-    expect(wrapper.vm.scoredAverage).toBe(8.2);
   });
 
-  it('omits null dimensions from the polygon instead of plotting at zero, labels them as unscored, and excludes them from mean', () => {
+  it('omits null dimensions from the polygon instead of plotting at zero and renders no extra summary metric', () => {
     const wrapper = mount(GsRadar, {
       props: {
         ariaLabel: '五维匹配图：4 项有分',
@@ -96,9 +97,10 @@ describe('GsRadar', () => {
     expect(note.text()).toContain('未评分');
     expect(note.text()).toContain('不计入均值');
 
-    // Mean excludes missing dimension: (8 + 6 + 7 + 9) / 4 = 7.5 (not 30 / 5 = 6)
+    // Missing dimensions do not participate in polygon vertices or any rendered summary average
     expect(wrapper.vm.canDrawPolygon).toBe(true);
-    expect(wrapper.vm.scoredAverage).toBe(7.5);
+    expect(wrapper.find('[data-gs="radar-mean"]').exists()).toBe(false);
+    expect('scoredAverage' in wrapper.vm).toBe(false);
     expect(wrapper.html()).not.toMatch(/<a-[a-z-]+/i);
   });
 
@@ -124,6 +126,9 @@ describe('GsRadar', () => {
     expect(fallback.exists()).toBe(true);
     expect(fallback.findAll('li')).toHaveLength(5);
 
+    const scoredLabels = fallback.findAll('[data-gs="radar-score-label"]');
+    expect(scoredLabels.map((label) => label.text())).toEqual(['8/10', '6/10']);
+
     const unscoredLabels = fallback.findAll('[data-gs="radar-unscored-label"]');
     expect(unscoredLabels).toHaveLength(3);
     for (const label of unscoredLabels) {
@@ -132,13 +137,14 @@ describe('GsRadar', () => {
       expect(label.text()).not.toBe('0');
     }
 
-    // Scored mean excludes null/NaN/Infinity: (8 + 6) / 2 = 7
+    // Missing dimensions (null/NaN/Infinity) are excluded from polygon vertices and no summary average is rendered
     expect(wrapper.vm.canDrawPolygon).toBe(false);
-    expect(wrapper.vm.scoredAverage).toBe(7);
+    expect(wrapper.find('[data-gs="radar-mean"]').exists()).toBe(false);
+    expect('scoredAverage' in wrapper.vm).toBe(false);
     expect(wrapper.find('figcaption.gs-radar__note').exists()).toBe(true);
   });
 
-  it('returns null scoredAverage when no dimensions have finite scores', () => {
+  it('renders text fallback without polygon or summary average when no dimensions have finite scores', () => {
     const wrapper = mount(GsRadar, {
       props: {
         ariaLabel: '五维匹配图：全部缺失',
@@ -147,8 +153,10 @@ describe('GsRadar', () => {
     });
 
     expect(wrapper.vm.canDrawPolygon).toBe(false);
-    expect(wrapper.vm.scoredAverage).toBeNull();
     expect(wrapper.find('svg').exists()).toBe(false);
     expect(wrapper.find('[data-gs="radar-fallback"]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-gs="radar-unscored-label"]')).toHaveLength(5);
+    expect(wrapper.find('[data-gs="radar-mean"]').exists()).toBe(false);
+    expect('scoredAverage' in wrapper.vm).toBe(false);
   });
 });
