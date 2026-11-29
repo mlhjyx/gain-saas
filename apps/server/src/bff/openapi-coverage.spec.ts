@@ -5,6 +5,7 @@ import {
   ENGINE_LOCK_PATH,
   ENGINE_SPEC_PATH,
   bffRouteCoverage,
+  engineOperationKeys,
   loadJson,
   normalizeEnginePath,
   routeKey,
@@ -58,6 +59,14 @@ describe('BFF ↔ engine OpenAPI coverage (PR-12)', () => {
     expect(normalizeEnginePath('/api/v1/icps')).toBe('/icps');
     expect(normalizeEnginePath('/health')).toBe('/health');
     expect(routeKey('get', '/health')).toBe('GET /health');
+  });
+
+  it.each([
+    ['POST', '/icps/outcomes/outreach'],
+    ['GET', '/ops/provider-health'],
+    ['POST', '/ops/provider-health/refresh'],
+  ])('covers the direct engine call %s %s', (method, path) => {
+    expect(engineOperationKeys(spec)).toContain(routeKey(method, path));
   });
 
   it('pins the coverage counts so the checklist cannot drift silently', () => {

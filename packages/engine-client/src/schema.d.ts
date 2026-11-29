@@ -1360,6 +1360,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/icps/outcomes/outreach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重
+         * @description 由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。
+         */
+        post: operations["IcpController_recordOutreachOutcome_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/query-plans/{planId}/confirm": {
         parameters: {
             query?: never;
@@ -1380,6 +1400,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/query-plans/{planId}/execution-context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取租户计划归属与寻源受理状态
+         * @description 只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。
+         */
+        get: operations["DiscoveryController_v3PlanContext_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/query-plans/{planId}/execute": {
         parameters: {
             query?: never;
@@ -1391,7 +1431,7 @@ export interface paths {
         put?: never;
         /**
          * 执行查询计划（READY 首跑；EXECUTED 重跑须携带新 attemptId）：多源发现 → Raw → Canonical（异步，Temporal 编排）
-         * @description 执行一个查询计划：READY 首跑；EXECUTED 计划携带新 attemptId 即重跑（新请求哈希/新预算 Grant，同一 attempt 重放报 EXECUTION_BUDGET_GRANT_REUSED，缺 attemptId 报 RERUN_REQUIRES_ATTEMPT）。多源发现 → Raw → Canonical，由 Temporal 异步编排，返回 202 与 runId。
+         * @description 异步受理寻源，返回 202 与 runId。READY 计划可以首跑，重跑使用新的 attemptId。v3 依据已认证的租户和调用者受理，同一 attemptId 与同一请求摘要返回原运行，admissionReadOnly 可用来恢复已受理的尝试。旧合同要求执行预算 Grant，并按旧合同核对 Grant 重放。
          */
         post: operations["DiscoveryController_execute_v1"];
         delete?: never;
@@ -2593,8 +2633,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 三方对账视图：usage_ledger 用量 ↔ tool_budget_operation 结算（窗口实扣，ch08 §3.1.1 C1a 口径）↔ tool_budget_account 执行包络（余额来源表；累计快照）。客户钱包余额真值在 gain-saas，不在本引擎
-         * @description 三方对账视图（获客 vNext W3）：同一窗口内 usage_ledger 用量（cost_usd 记账）↔ tool_budget_operation 结算（SETTLED/RESULT_UNKNOWN 取实扣 microusd，在途 RESERVED 单列；口径与 execution-budget 窗口实扣一致）↔ tool_budget_account 执行包络（授权上限/已扣/预留；余额来源表，累计快照，不与窗口用量直接相减）。deltaUsageMinusSettledMicrousd = 用量 − 结算，是诊断指针不是错误断言；客户钱包余额真值在 gain-saas 计费侧，不在本引擎。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。
+         * 人民币（¥）三方对账与 new-api 网关实耗核对视图：ai_trace ↔ usage_ledger ↔ tool_budget_operation ↔ tool_budget_account ↔ 可选网关实耗偏差（>15% 漂移告警）及预充值积分钱包切换就绪状态
+         * @description 人民币（¥）三方对账与网关实耗核对视图（获客 vNext W3 + Wave 4）：同一窗口内 ai_trace ↔ usage_ledger ↔ tool_budget_operation（剔除自托管免费工具虚扣）↔ tool_budget_account 执行包络，并在保留微美元列向后兼容的同时补充全量人民币（¥）汇总（默认汇率 CNY_PER_USD=7.3）、可选 new-api 只读实耗对账（偏差超 15% 触发 driftAlert）与预充值积分钱包切换就绪状态（walletReadiness，只读观测）。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。
          */
         get: operations["MeasurementController_billingReconciliation_v1"];
         put?: never;
@@ -3421,6 +3461,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/packs/markets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 全球声明式 Market Pack 目录（Tier 0 195 国基线 + Tier 1 Top 30 出口国）
+         * @description 查询全球 195 国声明式 Market Pack（Tier 0 基线 + Tier 1 Top-30 出口国语种/法定后缀/公示页/税号/D3 法域规则）；可按 tier 或 country 过滤，需要 ops:read。
+         */
+        get: operations["PacksController_listMarkets_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/packs/industries/synthesized": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 列出冷门行业自动合成与已转正行业包（DRAFT / VERIFIED）
+         * @description 列出冷门行业自动合成与已转正的行业包（DRAFT / VERIFIED）及其父行业继承和评测结果；可按 lifecycle 过滤，需要 ops:read。
+         */
+        get: operations["PacksController_listSynthesizedIndustries_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/packs/industries/synthesize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 冷门行业 DRAFT 知识包自动合成（继承父行业 + 目标市场 + 零 PII 校验）
+         * @description 针对未入库细分行业自动继承父行业、目标市场与玩法规则合成 DRAFT 行业包，强制通过零 PII 与 pack-manifest 校验；需要 ops:write。
+         */
+        post: operations["PacksController_synthesizeIndustryDraft_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/packs/industries/{packKey}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 将冷门行业 DRAFT 包经确定性评测闸门转正为 VERIFIED
+         * @description 对冷门行业 DRAFT 包执行 5 项确定性评测闸门并升级为 VERIFIED，评测未全绿或存在 PII 时 fail-closed 拦截；需要 ops:write。
+         */
+        post: operations["PacksController_promoteSynthesizedIndustry_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/packs/{packKey}": {
         parameters: {
             query?: never;
@@ -3791,6 +3911,46 @@ export interface paths {
         get: operations["DataExportsController_download_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ops/provider-health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 外部供应商余额与健康红灯快照（含制裁源与近 24 小时 402/429/熔断遥测）
+         * @description 返回外部验证器/查找器/模型网关/抓取服务的最新健康巡检快照（优先读内存或可选 Redis 缓存，未命中时执行一次 5 秒有界只读探针），同时汇报制裁名单源同步状态与人民币（¥）余额估值，严禁泄露任何密钥。可选传入 workspaceId 以附带该工作空间近 24 小时 402/429/5xx/circuit_open 遥测。仅运营身份（ops:read）可访问。
+         */
+        get: operations["ProviderHealthController_getHealth_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ops/provider-health/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 立即触发一次有界外部供应商健康与余额巡检并刷新缓存
+         * @description 对所有已启用且具备受批准只读余额/存活接口的外部供应商并发执行单路 5 秒有界超时探针（MillionVerifier / Emailable / Prospeo / New API / Crawl4AI），同步聚合制裁源与近 24 小时遥测并刷新缓存；并发刷新请求自动合并。所有返回字段零密钥、金额统一人民币（¥）。仅运营身份（ops:write）可调用。
+         */
+        post: operations["ProviderHealthController_refreshHealth_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4593,6 +4753,48 @@ export interface components {
             /** @description 可选人工备注（写入反例前会自动脱敏去除个人邮箱与电话） */
             note?: string;
         };
+        RecordOutreachOutcomeDto: {
+            /** @description 幂等事件键（如外联回复或商机记录 UUID，不得含个人邮箱） */
+            eventId: string;
+            /**
+             * @description 外联正向回复、商机推进或硬退信信号类型
+             * @enum {string}
+             */
+            eventType: "outreach_reply_positive" | "opportunity_created" | "opportunity_won" | "outreach_hard_bounce";
+            /**
+             * Format: uuid
+             * @description 关联的线索 ID（icpId 与 leadId 至少提供其一）
+             */
+            leadId?: string;
+            /**
+             * Format: uuid
+             * @description 关联的 ICP ID（省略时按 leadId 自动反查）
+             */
+            icpId?: string;
+            /**
+             * Format: uuid
+             * @description 关联的规范公司 ID（可选，省略时按 lead 自动补齐）
+             */
+            canonicalCompanyId?: string;
+            /** @description 公司域名（非 PII，严禁包含 @） */
+            companyDomain?: string;
+            /**
+             * Format: uuid
+             * @description 匿名联系人引用 ID（仅 UUID，严禁明文邮箱/姓名）
+             */
+            contactRef?: string;
+            /**
+             * Format: date-time
+             * @description 事件发生时间（ISO-8601，省略时使用服务端当前时间）
+             */
+            occurredAt?: string;
+            /** @description 非 PII 回复意图标签（如 interested / quote_request） */
+            intent?: string;
+            /** @description 非 PII 商机阶段（如 QGO / SAO / WON） */
+            stage?: string;
+            /** @description 可选简短备注（服务端强制去除邮箱/电话/个人领英） */
+            note?: string;
+        };
         ExecuteTaskRefDto: {
             /** Format: uuid */
             taskId: string;
@@ -4600,6 +4802,13 @@ export interface components {
             taskRunId: string;
         };
         ExecuteQueryPlanDto: {
+            /** @description Retrieves only a previously admitted v3 attempt using the same request identity. */
+            admissionReadOnly?: boolean;
+            /**
+             * @description Selects the native discovery execution contract when the Worker is available.
+             * @enum {number}
+             */
+            executionContractVersion?: 3;
             /**
              * @description Explicit frozen manufacturer evidence execution revision.
              * @enum {string}
@@ -9169,6 +9378,57 @@ export interface operations {
             };
         };
     };
+    IcpController_recordOutreachOutcome_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordOutreachOutcomeDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            icpId: string;
+                            icpVersion: number;
+                            /** Format: uuid */
+                            leadId: string | null;
+                            /** Format: uuid */
+                            canonicalCompanyId: string | null;
+                            eventId: string;
+                            /** @enum {string} */
+                            eventType: "outreach_reply_positive" | "opportunity_created" | "opportunity_won" | "outreach_hard_bounce";
+                            deduplicated: boolean;
+                            /** Format: uuid */
+                            leadOutcomeId: string | null;
+                            memoryRecorded: boolean;
+                            calibration: {
+                                positiveSignals: number;
+                                negativeSignals: number;
+                                replyPositiveCount: number;
+                                opportunityCreatedCount: number;
+                                opportunityWonCount: number;
+                                hardBounceCount: number;
+                                scoreDeltaApplied: number;
+                            };
+                            /** Format: date-time */
+                            recordedAt: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     IcpController_confirmQueryPlan_v1: {
         parameters: {
             query?: never;
@@ -9192,12 +9452,41 @@ export interface operations {
             };
         };
     };
+    DiscoveryController_v3PlanContext_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                planId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            id: string;
+                            /** Format: uuid */
+                            icpId: string;
+                            status: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     DiscoveryController_execute_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
+            header?: {
+                /** @description SaaS signed authority for legacy requests. Discovery execution contract v3 uses the authenticated tenant identity. */
+                "X-Execution-Budget-Grant"?: string;
             };
             path: {
                 planId: string;
@@ -9220,6 +9509,16 @@ export interface operations {
                             /** Format: uuid */
                             runId: string;
                             status: string;
+                            /** @enum {integer} */
+                            executionContractVersion?: 3;
+                            /** Format: uuid */
+                            planId?: string;
+                            /** Format: uuid */
+                            icpId?: string;
+                            /** Format: uuid */
+                            attemptId?: string;
+                            requestSha256?: string;
+                            replayed?: boolean;
                         };
                     };
                 };
@@ -9252,7 +9551,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED, INVALID_STATE or RERUN_REQUIRES_ATTEMPT */
+            /** @description EXECUTION_BUDGET_GRANT_REUSED, INVALID_STATE, RERUN_REQUIRES_ATTEMPT, DISCOVERY_ATTEMPT_REQUEST_CONFLICT, DISCOVERY_EXECUTION_IN_PROGRESS, DISCOVERY_LEGACY_EXECUTION_UNRESOLVED, DISCOVERY_LEGACY_ADMISSION_CLOSED or DISCOVERY_V3_DISPATCH_AUTHORIZATION_EXPIRED */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10487,7 +10786,10 @@ export interface operations {
     };
     RunResultViewController_getRunResultView_v1: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 诊断/回填用：latest 列表是否包含 fit_verdict 为空的历史未判定线索（默认 false） */
+                includeUnjudged?: boolean;
+            };
             header?: never;
             path: {
                 runId: string;
@@ -11465,6 +11767,8 @@ export interface operations {
                 status?: string;
                 limit?: number;
                 cursor?: string;
+                /** @description 诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅展示已完成 AI 判定的线索） */
+                includeUnjudged?: boolean;
             };
             header?: never;
             path?: never;
@@ -11508,6 +11812,8 @@ export interface operations {
                 queue?: string;
                 limit?: number;
                 cursor?: string;
+                /** @description 诊断/回填用：是否包含 fit_verdict 为空的历史未判定候选（默认 false） */
+                includeUnjudged?: boolean;
             };
             header?: never;
             path?: never;
@@ -11554,7 +11860,10 @@ export interface operations {
     };
     LeadController_queues_v1: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅统计已完成 AI 判定的线索） */
+                includeUnjudged?: boolean;
+            };
             header?: never;
             path: {
                 icpId: string;
@@ -16136,6 +16445,105 @@ export interface operations {
             };
         };
     };
+    PacksController_listMarkets_v1: {
+        parameters: {
+            query: {
+                tier: string;
+                country: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            [key: string]: unknown;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    PacksController_listSynthesizedIndustries_v1: {
+        parameters: {
+            query: {
+                lifecycle: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            [key: string]: unknown;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    PacksController_synthesizeIndustryDraft_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    PacksController_promoteSynthesizedIndustry_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                packKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
     PacksController_detail_v1: {
         parameters: {
             query?: never;
@@ -16799,6 +17207,100 @@ export interface operations {
             };
             /** @description 导出存储暂时不可用（DATA_EXPORT_STORAGE_UNAVAILABLE） */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ProviderHealthController_getHealth_v1: {
+        parameters: {
+            query?: {
+                /** @description 可选目标工作空间 UUID；传入后补充该工作空间近 24 小时数据库错误遥测 */
+                workspaceId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description workspaceId 非法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 未认证 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 非运营身份（缺少 ops:read） */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ProviderHealthController_refreshHealth_v1: {
+        parameters: {
+            query?: {
+                /** @description 可选目标工作空间 UUID（亦可通过请求体 workspaceId 传入） */
+                workspaceId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description workspaceId 非法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 未认证 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 非运营身份（缺少 ops:write） */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
