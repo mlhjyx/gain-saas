@@ -1,0 +1,222 @@
+[
+  {
+    "run": {"id": 46312066924, "run_attempt": 1, "workflow_id": 401576614, "head_sha": "4b5f4e4c2665fc347f540178fb24c56b626f6a28", "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "conclusion": "cancelled"},
+    "jobs": [
+      {
+        "id": 141500469925, "name": "secret scan", "status": "completed", "conclusion": "cancelled",
+        "steps": []
+      },
+      {
+        "id": 141500470256, "name": "classify changes", "status": "completed", "conclusion": "cancelled",
+        "steps": []
+      },
+      {
+        "id": 141500477510, "name": "build · test · contract", "status": "completed", "conclusion": "failure",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:33Z", "completed_at": "2026-11-29T21:25:34Z"},
+          {"name": "Build oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:34Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Fail closed when change classification did not succeed", "status": "completed", "conclusion": "failure", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Docs-only fast path（无代码/合同变化）", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Ensure system workflow parser", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Compare candidate gates with event base", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Workflow topology", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Action pins (40-hex SHA)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "CI governance tests", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Enable corepack (pnpm 11 per packageManager)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Cache pnpm store", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Install", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Zero-jargon terminology lint", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Date format lint", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Prisma generate (server client)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Build (shared → ops-pg → engine-client → server → web)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Web typecheck", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Engine call surface", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Test", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Engine contract pin（offline）", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Engine client types must match the pinned contract", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Compare producer pin against event base", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Resolve breaking approval", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "oasdiff engine contract breaking", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:38Z", "completed_at": "2026-11-29T21:25:38Z"}
+        ]
+      },
+      {
+        "id": 141500478598, "name": "e2e (${{ matrix.shard }}/4)", "status": "completed", "conclusion": "cancelled",
+        "steps": []
+      },
+      {
+        "id": 141500525598, "name": "e2e", "status": "completed", "conclusion": "failure",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:42Z", "completed_at": "2026-11-29T21:25:43Z"},
+          {"name": "Verify e2e gate result", "status": "completed", "conclusion": "failure", "started_at": "2026-11-29T21:25:43Z", "completed_at": "2026-11-29T21:25:43Z"},
+          {"name": "Reject cancelled candidate", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:43Z", "completed_at": "2026-11-29T21:25:43Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:43Z", "completed_at": "2026-11-29T21:25:43Z"}
+        ]
+      }
+    ]
+  },
+  {
+    "run": {"id": 46312068995, "run_attempt": 1, "workflow_id": 401576614, "head_sha": "4b5f4e4c2665fc347f540178fb24c56b626f6a28", "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "conclusion": "failure"},
+    "jobs": [
+      {
+        "id": 141500547441, "name": "classify changes", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:47Z", "completed_at": "2026-11-29T21:25:48Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:48Z", "completed_at": "2026-11-29T21:25:50Z"},
+          {"name": "Classify candidate changes", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:50Z", "completed_at": "2026-11-29T21:25:50Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:50Z", "completed_at": "2026-11-29T21:25:51Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:51Z", "completed_at": "2026-11-29T21:25:51Z"}
+        ]
+      },
+      {
+        "id": 141500547598, "name": "secret scan", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:47Z", "completed_at": "2026-11-29T21:25:47Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:47Z", "completed_at": "2026-11-29T21:25:49Z"},
+          {"name": "Load committed scanning policy", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:49Z", "completed_at": "2026-11-29T21:25:49Z"},
+          {"name": "Gitleaks", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:49Z", "completed_at": "2026-11-29T21:25:51Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:51Z", "completed_at": "2026-11-29T21:25:51Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:51Z", "completed_at": "2026-11-29T21:25:51Z"}
+        ]
+      },
+      {
+        "id": 141500584226, "name": "build · test · contract", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:56Z", "completed_at": "2026-11-29T21:25:57Z"},
+          {"name": "Build oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:57Z", "completed_at": "2026-11-29T21:25:59Z"},
+          {"name": "Fail closed when change classification did not succeed", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:59Z", "completed_at": "2026-11-29T21:25:59Z"},
+          {"name": "Docs-only fast path（无代码/合同变化）", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:25:59Z", "completed_at": "2026-11-29T21:25:59Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:59Z", "completed_at": "2026-11-29T21:26:01Z"},
+          {"name": "Ensure system workflow parser", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:01Z", "completed_at": "2026-11-29T21:26:01Z"},
+          {"name": "Compare candidate gates with event base", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:01Z", "completed_at": "2026-11-29T21:26:02Z"},
+          {"name": "Workflow topology", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:02Z", "completed_at": "2026-11-29T21:26:02Z"},
+          {"name": "Action pins (40-hex SHA)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:02Z", "completed_at": "2026-11-29T21:26:02Z"},
+          {"name": "CI governance tests", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:02Z", "completed_at": "2026-11-29T21:26:02Z"},
+          {"name": "Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:02Z", "completed_at": "2026-11-29T21:26:03Z"},
+          {"name": "Enable corepack (pnpm 11 per packageManager)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:03Z", "completed_at": "2026-11-29T21:26:04Z"},
+          {"name": "Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:04Z", "completed_at": "2026-11-29T21:26:10Z"},
+          {"name": "Install", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:10Z", "completed_at": "2026-11-29T21:26:26Z"},
+          {"name": "Zero-jargon terminology lint", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:26Z", "completed_at": "2026-11-29T21:26:26Z"},
+          {"name": "Date format lint", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:26Z", "completed_at": "2026-11-29T21:26:26Z"},
+          {"name": "Prisma generate (server client)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:26Z", "completed_at": "2026-11-29T21:26:28Z"},
+          {"name": "Build (shared → ops-pg → engine-client → server → web)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:28Z", "completed_at": "2026-11-29T21:26:41Z"},
+          {"name": "Web typecheck", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:41Z", "completed_at": "2026-11-29T21:27:05Z"},
+          {"name": "Engine call surface", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:27:05Z", "completed_at": "2026-11-29T21:27:15Z"},
+          {"name": "Test", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:27:15Z", "completed_at": "2026-11-29T21:28:21Z"},
+          {"name": "Engine contract pin（offline）", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:21Z", "completed_at": "2026-11-29T21:28:21Z"},
+          {"name": "Engine client types must match the pinned contract", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:21Z", "completed_at": "2026-11-29T21:28:23Z"},
+          {"name": "Compare producer pin against event base", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:23Z", "completed_at": "2026-11-29T21:28:23Z"},
+          {"name": "Resolve breaking approval", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:28:23Z", "completed_at": "2026-11-29T21:28:23Z"},
+          {"name": "oasdiff engine contract breaking", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:28:23Z", "completed_at": "2026-11-29T21:28:23Z"},
+          {"name": "Post Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:23Z", "completed_at": "2026-11-29T21:28:28Z"},
+          {"name": "Post Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:28Z", "completed_at": "2026-11-29T21:28:28Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:28Z", "completed_at": "2026-11-29T21:28:28Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:28:28Z", "completed_at": "2026-11-29T21:28:28Z"}
+        ]
+      },
+      {
+        "id": 141500584239, "name": "e2e (4/4)", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:55Z", "completed_at": "2026-11-29T21:25:55Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:55Z", "completed_at": "2026-11-29T21:25:57Z"},
+          {"name": "Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:57Z", "completed_at": "2026-11-29T21:25:57Z"},
+          {"name": "Enable corepack (pnpm 11 per packageManager)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:57Z", "completed_at": "2026-11-29T21:25:58Z"},
+          {"name": "Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:58Z", "completed_at": "2026-11-29T21:26:03Z"},
+          {"name": "Install", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:03Z", "completed_at": "2026-11-29T21:26:20Z"},
+          {"name": "Build shared + web (e2e 产物)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:20Z", "completed_at": "2026-11-29T21:26:28Z"},
+          {"name": "Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:28Z", "completed_at": "2026-11-29T21:26:28Z"},
+          {"name": "Install Playwright chromium (full on cache miss)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:28Z", "completed_at": "2026-11-29T21:26:42Z"},
+          {"name": "Install Playwright OS deps (on browser cache hit)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:26:42Z", "completed_at": "2026-11-29T21:26:42Z"},
+          {"name": "Run Playwright shard 4/4", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:42Z", "completed_at": "2026-11-29T21:35:13Z"},
+          {"name": "Verify nonempty shard", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:13Z", "completed_at": "2026-11-29T21:35:13Z"},
+          {"name": "Upload Playwright artifacts on failure", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:35:13Z", "completed_at": "2026-11-29T21:35:13Z"},
+          {"name": "Post Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:13Z", "completed_at": "2026-11-29T21:35:15Z"},
+          {"name": "Post Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:15Z", "completed_at": "2026-11-29T21:35:18Z"},
+          {"name": "Post Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:18Z", "completed_at": "2026-11-29T21:35:18Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:18Z", "completed_at": "2026-11-29T21:35:18Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:18Z", "completed_at": "2026-11-29T21:35:18Z"}
+        ]
+      },
+      {
+        "id": 141500584252, "name": "e2e (3/4)", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:56Z", "completed_at": "2026-11-29T21:25:57Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:57Z", "completed_at": "2026-11-29T21:26:00Z"},
+          {"name": "Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:00Z", "completed_at": "2026-11-29T21:26:00Z"},
+          {"name": "Enable corepack (pnpm 11 per packageManager)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:00Z", "completed_at": "2026-11-29T21:26:02Z"},
+          {"name": "Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:02Z", "completed_at": "2026-11-29T21:26:10Z"},
+          {"name": "Install", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:10Z", "completed_at": "2026-11-29T21:26:31Z"},
+          {"name": "Build shared + web (e2e 产物)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:31Z", "completed_at": "2026-11-29T21:26:41Z"},
+          {"name": "Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:41Z", "completed_at": "2026-11-29T21:26:42Z"},
+          {"name": "Install Playwright chromium (full on cache miss)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:42Z", "completed_at": "2026-11-29T21:27:00Z"},
+          {"name": "Install Playwright OS deps (on browser cache hit)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:27:00Z", "completed_at": "2026-11-29T21:27:00Z"},
+          {"name": "Run Playwright shard 3/4", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:27:00Z", "completed_at": "2026-11-29T21:29:14Z"},
+          {"name": "Verify nonempty shard", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:29:14Z", "completed_at": "2026-11-29T21:29:14Z"},
+          {"name": "Upload Playwright artifacts on failure", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:29:14Z", "completed_at": "2026-11-29T21:29:14Z"},
+          {"name": "Post Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:29:14Z", "completed_at": "2026-11-29T21:29:18Z"},
+          {"name": "Post Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:29:18Z", "completed_at": "2026-11-29T21:29:23Z"},
+          {"name": "Post Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:29:23Z", "completed_at": "2026-11-29T21:29:23Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:29:23Z", "completed_at": "2026-11-29T21:29:23Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:29:23Z", "completed_at": "2026-11-29T21:29:23Z"}
+        ]
+      },
+      {
+        "id": 141500584278, "name": "e2e (1/4)", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:56Z", "completed_at": "2026-11-29T21:25:57Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:57Z", "completed_at": "2026-11-29T21:25:58Z"},
+          {"name": "Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:58Z", "completed_at": "2026-11-29T21:25:59Z"},
+          {"name": "Enable corepack (pnpm 11 per packageManager)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:59Z", "completed_at": "2026-11-29T21:26:00Z"},
+          {"name": "Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:00Z", "completed_at": "2026-11-29T21:26:07Z"},
+          {"name": "Install", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:07Z", "completed_at": "2026-11-29T21:26:29Z"},
+          {"name": "Build shared + web (e2e 产物)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:29Z", "completed_at": "2026-11-29T21:26:39Z"},
+          {"name": "Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:39Z", "completed_at": "2026-11-29T21:26:40Z"},
+          {"name": "Install Playwright chromium (full on cache miss)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:40Z", "completed_at": "2026-11-29T21:27:00Z"},
+          {"name": "Install Playwright OS deps (on browser cache hit)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:27:00Z", "completed_at": "2026-11-29T21:27:00Z"},
+          {"name": "Run Playwright shard 1/4", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:27:00Z", "completed_at": "2026-11-29T21:35:05Z"},
+          {"name": "Verify nonempty shard", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:05Z", "completed_at": "2026-11-29T21:35:05Z"},
+          {"name": "Upload Playwright artifacts on failure", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:35:05Z", "completed_at": "2026-11-29T21:35:05Z"},
+          {"name": "Post Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:05Z", "completed_at": "2026-11-29T21:35:08Z"},
+          {"name": "Post Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:08Z", "completed_at": "2026-11-29T21:35:12Z"},
+          {"name": "Post Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:12Z", "completed_at": "2026-11-29T21:35:12Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:12Z", "completed_at": "2026-11-29T21:35:12Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:35:12Z", "completed_at": "2026-11-29T21:35:12Z"}
+        ]
+      },
+      {
+        "id": 141500584281, "name": "e2e (2/4)", "status": "completed", "conclusion": "success",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:55Z", "completed_at": "2026-11-29T21:25:56Z"},
+          {"name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:56Z", "completed_at": "2026-11-29T21:25:58Z"},
+          {"name": "Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:58Z", "completed_at": "2026-11-29T21:25:59Z"},
+          {"name": "Enable corepack (pnpm 11 per packageManager)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:25:59Z", "completed_at": "2026-11-29T21:26:00Z"},
+          {"name": "Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:00Z", "completed_at": "2026-11-29T21:26:08Z"},
+          {"name": "Install", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:08Z", "completed_at": "2026-11-29T21:26:29Z"},
+          {"name": "Build shared + web (e2e 产物)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:29Z", "completed_at": "2026-11-29T21:26:43Z"},
+          {"name": "Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:43Z", "completed_at": "2026-11-29T21:26:43Z"},
+          {"name": "Install Playwright chromium (full on cache miss)", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:26:43Z", "completed_at": "2026-11-29T21:27:01Z"},
+          {"name": "Install Playwright OS deps (on browser cache hit)", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:27:01Z", "completed_at": "2026-11-29T21:27:01Z"},
+          {"name": "Run Playwright shard 2/4", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:27:01Z", "completed_at": "2026-11-29T21:39:06Z"},
+          {"name": "Verify nonempty shard", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:06Z", "completed_at": "2026-11-29T21:39:06Z"},
+          {"name": "Upload Playwright artifacts on failure", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:39:06Z", "completed_at": "2026-11-29T21:39:06Z"},
+          {"name": "Post Cache Playwright browsers", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:06Z", "completed_at": "2026-11-29T21:39:09Z"},
+          {"name": "Post Cache pnpm store", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:09Z", "completed_at": "2026-11-29T21:39:14Z"},
+          {"name": "Post Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:14Z", "completed_at": "2026-11-29T21:39:14Z"},
+          {"name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:14Z", "completed_at": "2026-11-29T21:39:15Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:15Z", "completed_at": "2026-11-29T21:39:15Z"}
+        ]
+      },
+      {
+        "id": 141504515699, "name": "e2e", "status": "completed", "conclusion": "failure",
+        "steps": [
+          {"name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:20Z", "completed_at": "2026-11-29T21:39:20Z"},
+          {"name": "Verify e2e gate result", "status": "completed", "conclusion": "failure", "started_at": "2026-11-29T21:39:20Z", "completed_at": "2026-11-29T21:39:25Z"},
+          {"name": "Reject cancelled candidate", "status": "completed", "conclusion": "skipped", "started_at": "2026-11-29T21:39:25Z", "completed_at": "2026-11-29T21:39:25Z"},
+          {"name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-11-29T21:39:25Z", "completed_at": "2026-11-29T21:39:25Z"}
+        ]
+      }
+    ]
+  }
+]
