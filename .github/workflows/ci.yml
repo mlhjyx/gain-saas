@@ -88,6 +88,9 @@ jobs:
 
   build-test:
     name: build · test · contract
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       contract_changed: ${{ steps.producer.outputs.changed }}
     needs: classify
@@ -138,6 +141,12 @@ jobs:
           git cat-file -e "${BASE_SHA}^{commit}"
           entry=$(git ls-tree "$BASE_SHA" -- scripts/ci_integrity.py)
           if [[ -z "$entry" ]]; then
+            test "$(git rev-parse --is-shallow-repository)" = false
+            history=$(git rev-list --full-history -1 "$BASE_SHA" -- scripts/ci_integrity.py)
+            if [[ -n "$history" ]]; then
+              echo "::error::Previously installed CI integrity policy is missing from base"
+              exit 1
+            fi
             echo "::notice::Base has no CI integrity policy yet (bootstrap report only)"
             if ! env -i PATH=/usr/bin:/bin /usr/bin/python3 -I scripts/ci_integrity.py "$BASE_SHA" "$HEAD_SHA"; then
               echo "Candidate integrity policy reported findings during bootstrap" >> "$GITHUB_STEP_SUMMARY"
@@ -151,6 +160,7 @@ jobs:
         run: |
           /usr/bin/python3 -I scripts/ci_integrity.py
           /usr/bin/python3 -B scripts/ci_integrity_test.py
+          /usr/bin/python3 -B scripts/test_contract_approval.py
 
       - name: Action pins (40-hex SHA)
         run: node scripts/check-action-pins.mjs
@@ -241,6 +251,22 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Resolve breaking approval
+        if: steps.producer.outputs.changed == 'true'
+        id: breaking
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.before }}
+          PR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'engine-contract-breaking-approved') }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) approved="$PR_APPROVED" ;;
+            push) approved=$(/usr/bin/python3 -I scripts/contract_approval.py) ;;
+            *) exit 1 ;;
+          esac
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+
       - name: oasdiff engine contract breaking
         if: steps.producer.outputs.changed == 'true'
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
@@ -249,7 +275,7 @@ jobs:
         with:
           base: base-engine-openapi.json
           revision: packages/engine-client/src/openapi.json
-          fail-on: ${{ !contains(github.event.pull_request.labels.*.name, 'engine-contract-breaking-approved') && 'ERR' || '' }}
+          fail-on: ${{ steps.breaking.outputs.approved != 'true' && 'ERR' || '' }}
           review: "false"
 
   # M2 步 14-3：Playwright 主链路（BFF mock，4 路分片并行 + pnpm/Chromium 缓存）。
@@ -362,7 +388,14 @@ jobs:
           tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$BASE_SHA?recursive=1")
           policy=$(jq -er 'if .truncated == false then ([.tree[] | select(.path == "scripts/e2e-gate.mjs")] | length) else error("partial base tree") end' <<< "$tree")
           ref="$BASE_SHA"
-          if [[ "$policy" == 0 ]]; then ref="$CANDIDATE_SHA"; fi
+          if [[ "$policy" == 0 ]]; then
+            history=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$BASE_SHA&path=scripts/e2e-gate.mjs&per_page=1")
+            if ! jq -e 'type == "array" and length == 0' <<< "$history" >/dev/null; then
+              echo "::error::Cannot bootstrap an aggregate policy with a prior or unknown history"
+              exit 1
+            fi
+            ref="$CANDIDATE_SHA"
+          fi
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/scripts/e2e-gate.mjs?ref=$ref" > "$RUNNER_TEMP/e2e-gate.mjs"
           node "$RUNNER_TEMP/e2e-gate.mjs"
       - name: Reject cancelled candidate

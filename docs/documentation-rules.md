@@ -16,8 +16,8 @@
 - 本仓暂无 `docs-verification` 机器政策；新增文档沿用 backend 规则的生命周期元数据约定（`> 文档 ID`、`> 生命周期`、`> 最后核验`）。
 - PR 和 main push 按同一规则检查两个 Git tree。已登记的纯说明改动可跳过 workspace 构建、测试、术语与日期检查及浏览器分片。代码包内的 Markdown、分类器本身、特殊文件模式和未知路径运行完整检查。具体路径见[分类器](../scripts/classify-ci.mjs)。
 - 每次 CI 都从已提交的策略扫描秘密。PR 使用事件基线的策略。构建任务校验工作流拓扑、固定合同、生成类型及[实际引擎调用清单](../packages/engine-client/used-operations.json)。接口调用变化后运行 `node scripts/engine-call-surface.mjs --write` 更新清单。代码改动还运行 Web 类型检查与真库测试。
-- `e2e` 汇聚读取同 workflow、同 head 的各次执行。适用时须有四个不同分片，每片至少一个实际通过的用例。必需测试首败后重跑时，PR 须保留晚于最近失败的 `ci-test-rerun-approved` 标签，当前执行的必需步骤也须全部成功。
-- PR 的门禁降级检查从事件 base 提取脚本。首次引入时在 CI 记录提示。后续删除测试、添加跳过或独占标记、弱化受保护步骤会阻断。测试文件内的断言数下降会报告给审查人。[CI 工作流](../.github/workflows/ci.yml)
+- `e2e` 汇聚读取同 workflow、同 head 的各次执行。适用时须有四个不同分片，每片至少一个实际通过的用例。必需测试首败后重跑时，PR 须保留晚于最近失败的 `ci-test-rerun-approved` 标签，当前执行的必需步骤也须全部成功。历史 attempt 经 API 确认为取消且没有 job 时跳过，取消前已有的失败仍计入。合同 breaking 检查使用专用审批标签。合入 main 后如合同变化，按提交查找合入的 PR，核对标签与合入前的时间线记录。
+- PR 的门禁降级检查从事件 base 提取脚本。仅在基线及其历史从未包含守卫时作首次引入提示。后续删除测试、添加跳过或独占标记、弱化受保护步骤会阻断。扫描策略加载与扫描器须相邻。守卫和门禁脚本的改动单独列出，独立审查人须在 PR 中明确确认；单改脚本只报告，命中门禁放宽规则时阻断并按 O-C 核对负责人签名回执。测试文件内的断言数下降会报告给审查人。[CI 工作流](../.github/workflows/ci.yml)
 
 纯文档变更须人工核对入口链接、锚点与事实来源，也可在工作区运行跨仓只读检查，命令见 [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md)。
 

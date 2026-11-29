@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { verifyShards, recordAttempt, verifyApproval } from "./e2e-gate.mjs";
@@ -122,6 +123,57 @@ test("history uses the full run set and inherits only within the current run", a
   api.set("actions/runs/4/attempts/2/jobs", [shard(4)]);
   core[2].steps.find((s) => s.name === "Test").conclusion = "skipped";
   assert.throws(run, /missing successful Test/);
+  core[2].steps.find((s) => s.name === "Test").conclusion = "success";
+  const history = "actions/runs/1/attempts/1/jobs";
+  // Both edited and labeled events use the same pull_request run API shape.
+  {
+    prior.event = current.event = "pull_request";
+    prior.conclusion = "cancelled";
+    api.set(history, []);
+    run();
+    api.set(history, [{ name: "queued shard", conclusion: "cancelled", steps: [] }]);
+    run();
+  }
+  prior.conclusion = "failure";
+  api.set(history, []);
+  assert.throws(run, /missing attempt/);
+  prior.conclusion = "cancelled";
+  api.get("issues/2/timeline").length = 0;
+  api.set(history, [{ ...failed, conclusion: "cancelled" }]);
+  assert.throws(run, /approval/);
+  const duringUpload = { name: "Upload Playwright artifacts on failure", conclusion: "failure" };
+  api.set(history, [{ ...failed, steps: [...failed.steps, duringUpload] }]);
+  assert.throws(run, /approval/);
+  api.set(history, [{ ...failed, steps: [{ ...duringUpload,
+    name: "Build oasdiff/oasdiff-action/breaking@" + "a".repeat(40) }] }]);
+  run();
+  // A runner setup failure may cancel later steps without ever starting a test.
+  api.set(history, [{ ...failed, steps: [
+    { name: "Install", conclusion: "failure" }, { name: "Test", conclusion: "cancelled" },
+  ] }]);
+  run();
+  const contractLabel = { name: "engine-contract-breaking-approved" };
+  api.get("pulls/2").labels.push(contractLabel);
+  api.set(history, [{ ...failed, steps: [{ ...failed.steps[0], name: "oasdiff engine contract breaking" }] }]);
+  assert.throws(run, /approval/);
+  api.get("issues/2/timeline").push({ event: "labeled", label: contractLabel, created_at: "2026-01-01T00:01:00Z" });
+  run();
+  // A concurrent push cannot hide a completed leaf failure; the draining aggregate is immaterial.
+  prior.status = "in_progress";
+  prior.event = "push";
+  api.set(history, [{ ...failed, status: "completed" }, { name: "e2e", status: "in_progress" }]);
+  assert.throws(run, /approval/);
+  api.set(history, [{ ...shard(1), status: "completed" }, { name: "e2e", status: "in_progress" }]);
+  run();
+  prior.status = "completed";
+  prior.run_attempt = 2;
+  api.set(history, []);
+  api.set("actions/runs/1/attempts/1", { status: "completed", conclusion: "cancelled" });
+  api.set("actions/runs/1/attempts/2/jobs", [shard(3)]);
+  run();
+  api.get("actions/runs/1/attempts/1").conclusion = "failure";
+  assert.throws(run, /missing attempt/);
+  prior.run_attempt = 1;
   api.delete("actions/runs/1/attempts/1/jobs");
   assert.throws(run, /API unavailable/);
 });
@@ -136,4 +188,19 @@ test("Playwright report counts executed cases once across retries, excluding ski
   assert.equal(count({ suites: [] }), 0);
   assert.equal(count({ suites: [suite([["skipped"]])] }), 0);
   assert.equal(count({ suites: [suite([["failed", "passed"], ["skipped"], ["passed"]])] }), 2);
+});
+
+test("every workflow step has a historical failure classification", async () => {
+  const { classifyStep } = await import("./e2e-gate.mjs");
+  const source = execFileSync("/usr/bin/python3", ["-c", [
+    "import json, yaml",
+    "doc = yaml.load(open('.github/workflows/ci.yml'), Loader=yaml.BaseLoader)",
+    "print(json.dumps([s.get('name') or 'Run ' + s['uses'] for j in doc['jobs'].values() for s in j['steps']]))",
+  ].join("\n")], { encoding: "utf8" });
+  for (const name of JSON.parse(source)) {
+    assert.ok(classifyStep(name.replace("${{ matrix.shard }}", "1")), name);
+  }
+  assert.equal(classifyStep("Build oasdiff/oasdiff-action/breaking@" + "a".repeat(40)), "setup");
+  assert.equal(classifyStep("Upload Playwright artifacts on failure"), "setup");
+  assert.equal(classifyStep("Unregistered step"), undefined);
 });

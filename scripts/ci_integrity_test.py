@@ -1,4 +1,5 @@
 import copy
+import os
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,100 @@ class Gates(unittest.TestCase):
         ci = copy.deepcopy(self.ci)
         ci['jobs']['e2e']['steps'][0]['env']['SHARD_RESULT'] = 'success'
         self.assertTrue(workflow(self.ci, ci))
+
+    def test_pr_metadata_actions_use_concurrency(self):
+        triggers = self.ci['on']['pull_request']['types']
+        for action in ('edited', 'labeled'):
+            self.assertIn(action, triggers)
+        self.assertIn("github.event_name == 'pull_request'", self.ci['concurrency']['cancel-in-progress'])
+
+    def test_reviewed_policy_fields(self):
+        for location, field, value in [
+            ((), 'on', {'push': {'branches': ['main']}}),
+            ((), 'permissions', {'contents': 'write'}),
+            (('jobs', 'secret-scan'), 'permissions', {'contents': 'write'}),
+            (('jobs', 'e2e-shard'), 'timeout-minutes', '999'),
+        ]:
+            ci = copy.deepcopy(self.ci)
+            target = ci
+            for part in location:
+                target = target[part]
+            target[field] = value
+            with self.subTest(field=field, location=location):
+                self.assertTrue(workflow(self.ci, ci))
+        ci = copy.deepcopy(self.ci)
+        ci['jobs']['secret-scan']['steps'].insert(-1, {'name': 'extra', 'run': 'true'})
+        self.assertTrue(workflow(self.ci, ci))
+        ci = copy.deepcopy(self.ci)
+        ci['jobs']['e2e-shard']['strategy']['matrix']['exclude'] = [{'shard': '4'}]
+        with self.assertRaises(ValueError):
+            topology({'ci.yml': ci})
+
+    def test_tighter_limits_and_extra_pr_activity(self):
+        ci = copy.deepcopy(self.ci)
+        ci['on']['pull_request']['types'].append('assigned')
+        ci['jobs']['e2e-shard']['timeout-minutes'] = '14'
+        ci['jobs']['secret-scan']['permissions'] = {'contents': 'read'}
+        self.assertEqual(workflow(self.ci, ci), [])
+
+    def test_gate_scripts_require_review_only(self):
+        for path in ('scripts/ci_integrity.py', 'scripts/e2e-gate.mjs', 'scripts/classify-ci.mjs',
+                     'scripts/verify-playwright-count.mjs', 'scripts/engine-call-surface.mjs',
+                     'scripts/check-action-pins.mjs', 'packages/engine-client/scripts/verify-pin.mjs',
+                     'scripts/contract_approval.py'):
+            for content in (None, 'updated'):
+                errors, notes = compare(path, 'old', content)
+                self.assertFalse(errors)
+                self.assertIn('independent review', ' '.join(notes))
+
+    def test_aggregate_bootstrap_checks_path_history(self):
+        command = self.ci['jobs']['e2e']['steps'][0]['run']
+        with tempfile.TemporaryDirectory() as temp:
+            gh = Path(temp) / 'gh'
+            gh.write_text("""#!/bin/sh
+case "$*" in
+  *git/trees/*) echo '{"truncated":false,"tree":[]}' ;;
+  *commits?*) echo "$HISTORY" ;;
+  *contents/*) echo 'process.exit(0)' ;;
+  *) exit 2 ;;
+esac
+""")
+            gh.chmod(0o755)
+            env = {'PATH': temp + ':' + os.environ['PATH'], 'BUILD_RESULT': 'success', 'SCAN_RESULT': 'success',
+                   'BASE_SHA': 'base', 'CANDIDATE_SHA': 'head', 'GITHUB_REPOSITORY': 'org/repo', 'RUNNER_TEMP': temp}
+            for history, should_pass in [('[]', True), ('[{"sha":"old"}]', False), ('{}', False)]:
+                result = subprocess.run(['bash', '-c', command], env={**env, 'HISTORY': history},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, should_pass, history)
+
+    def test_deleted_guard_never_bootstraps_again(self):
+        steps = self.ci['jobs']['build-test']['steps']
+        command = next(s['run'] for s in steps if s.get('name') == 'Compare candidate gates with event base')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=CI',
+                    '-c', 'user.email=ci@example.invalid', *args], cwd=root, text=True).strip()
+            def commit():
+                git('add', '.')
+                git('commit', '--allow-empty', '-qm', 'fixture')
+                return git('rev-parse', 'HEAD')
+            git('init', '-q')
+            first = commit()
+            (root/'scripts').mkdir()
+            guard = root/'scripts/ci_integrity.py'
+            guard.write_text('pass')
+            installed = commit()
+            guard.unlink()
+            deleted = commit()
+            guard.write_text('pass')
+            def check(base):
+                return subprocess.run(['bash', '-c', command], cwd=root, env={
+                    'PATH': '/usr/bin:/bin', 'BASE_SHA': base, 'HEAD_SHA': installed, 'RUNNER_TEMP': temp,
+                    'GITHUB_STEP_SUMMARY': str(root/'summary')}, capture_output=True, text=True)
+            self.assertEqual(check(first).returncode, 0)
+            self.assertEqual(check(installed).returncode, 0)
+            self.assertNotEqual(check(deleted).returncode, 0)
 
     def test_test_file_changes(self):
         self.assertTrue(compare('src/x.test.ts', 'it("x", f)', None)[0])

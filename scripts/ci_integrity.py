@@ -21,6 +21,12 @@ def read_yaml(source):
 
 
 REQUIRED = {'secret scan': 'secret-scan', 'build · test · contract': 'build-test', 'e2e': 'e2e'}
+GATE_SCRIPTS = {
+    'scripts/ci_integrity.py', 'scripts/e2e-gate.mjs', 'scripts/classify-ci.mjs',
+    'scripts/verify-playwright-count.mjs', 'scripts/engine-call-surface.mjs',
+    'scripts/check-action-pins.mjs', 'packages/engine-client/scripts/verify-pin.mjs',
+    'scripts/contract_approval.py',
+}
 SHARDS = ['1', '2', '3', '4']
 
 
@@ -76,17 +82,59 @@ def topology(workflows):
     jobs = workflows['ci.yml']['jobs']
     if (sorted(jobs['e2e']['needs']) != sorted(['classify', 'build-test', 'secret-scan', 'e2e-shard'])
             or jobs['e2e']['if'] != chr(36) + '{{ always() }}'
+            or 'exclude' in jobs['e2e-shard']['strategy']['matrix']
             or jobs['e2e-shard']['strategy']['matrix']['shard'] != SHARDS):
         raise ValueError('incomplete e2e aggregation')
 
 
+def permission_increase(old, new):
+    if old == new:
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return True  # Unbounded or inherited scopes cannot be compared locally.
+    rank = {'none': 0, 'read': 1, 'write': 2}
+    return any(value not in rank or rank[value] > rank[old.get(scope, 'none')]
+               for scope, value in new.items())
+
+
+def timeout_increase(old, new):
+    if old == new:
+        return False
+    try:
+        return int(new) > int(old)
+    except (ValueError, TypeError):
+        return True
+
+
 def workflow(before, after):
     problems = []
+    # Additional PR activities preserve existing coverage. Other changes to event
+    # predicates cannot be assumed equivalent (branch/path filters use glob syntax).
+    old_on, new_on = before.get('on'), after.get('on')
+    if old_on != new_on:
+        old_pr = old_on.get('pull_request') if isinstance(old_on, dict) else None
+        new_pr = new_on.get('pull_request') if isinstance(new_on, dict) else None
+        widened_activities = (
+            isinstance(old_pr, dict) and isinstance(new_pr, dict)
+            and isinstance(old_pr.get('types'), list) and isinstance(new_pr.get('types'), list)
+            and set(old_pr['types']).issubset(new_pr['types'])
+            and old_on == {**new_on, 'pull_request': {**new_pr, 'types': old_pr['types']}}
+        )
+        if not widened_activities:
+            problems.append('workflow changed event triggers')
+    if permission_increase(before.get('permissions'), after.get('permissions')):
+        problems.append('workflow increased permissions')
+
     for key in ('classify', 'build-test', 'secret-scan', 'e2e-shard', 'e2e'):
         old = before['jobs'].get(key)
         if not old:
             continue
         new = after['jobs'].get(key, {})
+        if permission_increase(old.get('permissions', before.get('permissions')),
+                               new.get('permissions', after.get('permissions'))):
+            problems.append(key + ' increased permissions')
+        if timeout_increase(old.get('timeout-minutes', '360'), new.get('timeout-minutes', '360')):
+            problems.append(key + ' increased timeout')
         for field in ('name', 'if', 'needs', 'strategy'):
             if new.get(field) != old.get(field):
                 problems.append(key + ' changed ' + field)
@@ -97,9 +145,18 @@ def workflow(before, after):
                      'Install Playwright chromium (full on cache miss)',
                      'Install Playwright OS deps (on browser cache hit)', 'Upload Playwright artifacts on failure',
                      'Build shared + web (e2e 产物)'}
+        if key == 'secret-scan':
+            # Keep the policy loader and scanner adjacent and preserve checkout inputs.
+            steps = new.get('steps', [])
+            old_names = [step.get('name') for step in old['steps']]
+            names = [step.get('name') for step in steps]
+            loader, scanner = 'Load committed scanning policy', 'Gitleaks'
+            if loader in old_names and (names.count(loader) != 1 or names.count(scanner) != 1
+                                        or names.index(scanner) != names.index(loader) + 1):
+                problems.append('secret-scan requires scanner immediately after policy load')
         remaining = iter(new.get('steps', []))
         for step in old.get('steps', []):
-            if step.get('name') in auxiliary or ('uses' in step and 'name' not in step):
+            if step.get('name') in auxiliary or (key != 'secret-scan' and 'uses' in step and 'name' not in step):
                 continue
             if not any(step == candidate for candidate in remaining):
                 problems.append(key + ' removed or modified ' + step.get('name', step.get('uses', 'step')))
@@ -109,6 +166,8 @@ def workflow(before, after):
 
 def compare(path, before, after):
     errors, notes = [], []
+    if path in GATE_SCRIPTS:
+        notes.append('::warning::Gate script changed: ' + path + ' — independent review must confirm this change in the PR')
     if path.startswith('.github/workflows/') and path.endswith(('.yml', '.yaml')):
         if after is not None:
             inspect_values(read_yaml(after))
@@ -150,7 +209,10 @@ def inspect_range(base, head):
         after = None if status == 'D' else git('show', head + ':' + path).decode()
         errors, notes = compare(path, before, after)
         for reason in notes + errors:
-            print(repr(path), reason)
+            if reason.startswith('::warning::'):
+                print(reason, flush=True)
+            else:
+                print(repr(path), reason)
         failed |= bool(errors)
     return int(failed)
 

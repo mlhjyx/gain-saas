@@ -35,8 +35,7 @@ export function verifyShards(classification, needed, result, jobs) {
   }
 }
 
-export function verifyApproval(pr, events, sha, failure) {
-  const name = "ci-test-rerun-approved";
+export function verifyApproval(pr, events, sha, failure, name = "ci-test-rerun-approved") {
   const latest = events
     .filter((e) => e.label?.name === name && ["labeled", "unlabeled"].includes(e.event))
     .at(-1);
@@ -45,13 +44,14 @@ export function verifyApproval(pr, events, sha, failure) {
       pr.labels.some((label) => label.name === name) &&
       latest?.event === "labeled" &&
       Date.parse(latest.created_at) > failure,
-    "a current rerun approval strictly after the last test failure is required",
+    "approval requires " + name + " strictly after the last failure",
   );
   return latest;
 }
 
 const setup = new Set([
   "Ensure system workflow parser",
+  "Upload Playwright artifacts on failure",
   "Set up job",
   "Complete job",
   "Install",
@@ -65,6 +65,16 @@ const setup = new Set([
   "Install Playwright OS deps (on browser cache hit)",
 ]);
 const checks = new Set([
+  "Classify candidate changes",
+  "Fail closed when change classification did not succeed",
+  "Compare candidate gates with event base",
+  "Compare producer pin against event base",
+  "Resolve breaking approval",
+  "Load committed scanning policy",
+  "Gitleaks",
+  "Docs-only fast path（无代码/合同变化）",
+  "Verify e2e gate result",
+  "Reject cancelled candidate",
   "Test",
   "Web typecheck",
   "Verify nonempty shard",
@@ -121,18 +131,25 @@ export function verifyBuild(jobs, env) {
   requireSteps(jobs, "secret scan", ["Load committed scanning policy", "Gitleaks"]);
   const steps = [...permanentBuildSteps];
   if (env.PR_NUMBER) steps.push("Compare candidate gates with event base");
-  if (env.CONTRACT_CHANGED === "true") steps.push("oasdiff engine contract breaking");
+  if (env.CONTRACT_CHANGED === "true") steps.push("Resolve breaking approval", "oasdiff engine contract breaking");
   if (env.DOCS_ONLY === "false") steps.push(...codeSteps);
   requireSteps(jobs, "build · test · contract", steps);
 }
 
-function failureTime(job) {
-  if (job.name === "e2e") return 0;
+export function classifyStep(name) {
+  if (setup.has(name) || /^(Post )?Run actions\/(checkout|setup-node)@[a-f0-9]{40}$/.test(name) ||
+      /^Build oasdiff\/oasdiff-action\/breaking@[a-f0-9]{40}$/.test(name)) return "setup";
+  if (name === "oasdiff engine contract breaking") return "contract";
+  if (checks.has(name) || /^Run Playwright shard [1-4]\/4$/.test(name)) return "check";
+}
+
+function recordFailures(job, failures) {
+  if (job.name === "e2e") return;
   const failed =
     job.steps?.filter(
       (s) =>
         ["failure", "timed_out"].includes(s.conclusion) ||
-        (s.conclusion === "cancelled" && ["failure", "timed_out"].includes(job.conclusion)),
+        (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
     ) ?? [];
   if (!failed.length) {
     assert.ok(
@@ -140,22 +157,14 @@ function failureTime(job) {
       "unclassified failure in " + job.name,
     );
   }
-  let time = 0;
   for (const step of failed) {
-    if (
-      setup.has(step.name) ||
-      /^(Post )?Run actions\/(checkout|setup-node)@[a-f0-9]{40}$/.test(step.name)
-    )
-      continue;
-    assert.ok(
-      checks.has(step.name) || /^Run Playwright shard [1-4]\/4$/.test(step.name),
-      "unclassified failure: " + step.name,
-    );
+    const kind = classifyStep(step.name);
+    assert.ok(kind, "unclassified failure: " + step.name);
+    if (kind === "setup") continue;
     const end = Date.parse(step.completed_at);
     assert.ok(Number.isFinite(end), "missing failure timestamp");
-    time = Math.max(time, end);
+    failures[kind] = Math.max(failures[kind], end);
   }
-  return time;
 }
 
 export function checkHistory(get, env) {
@@ -174,7 +183,7 @@ export function checkHistory(get, env) {
   );
   assert.ok(runs.some((run) => run.id === id && run.run_attempt === attempt));
   const jobs = new Map();
-  let lastFailure = 0;
+  const failures = { check: 0, contract: 0 };
   for (const run of runs) {
     assert.ok(
       run.head_sha === sha &&
@@ -182,28 +191,37 @@ export function checkHistory(get, env) {
         Number.isSafeInteger(run.run_attempt) &&
         run.run_attempt >= 1,
     );
-    assert.ok(
-      run.id === id || run.status === "completed",
-      "another run for this candidate is unfinished",
-    );
     for (let n = 1; n <= run.run_attempt; n++) {
       const rows = get("actions/runs/" + run.id + "/attempts/" + n + "/jobs", "jobs");
+      if (!rows.length && (run.id !== id || n !== attempt)) {
+        const metadata = n === run.run_attempt ? run : get("actions/runs/" + run.id + "/attempts/" + n);
+        if (metadata.status === "completed" && metadata.conclusion === "cancelled") continue;
+      }
       assert.ok(rows.length, "missing attempt jobs");
+      if (run.id !== id && n === run.run_attempt && run.status !== "completed") {
+        // An older PR run may still be draining its always() aggregate. Its leaf
+        // receipts are final once every leaf has completed.
+        assert.ok(rows.some(job => job.name === "e2e" && job.status === "in_progress") &&
+          rows.every(job => job.name === "e2e" || job.status === "completed"),
+          "another run for this candidate has unfinished checks");
+      }
       if (run.id === id) recordAttempt(jobs, rows);
       if (run.id !== id || n !== attempt) {
-        for (const job of rows) lastFailure = Math.max(lastFailure, failureTime(job));
+        for (const job of rows) recordFailures(job, failures);
       }
     }
   }
   verifyBuild(jobs, env);
   verifyShards(env.CLASSIFY_RESULT, env.WEB_E2E_NEEDED, env.SHARD_RESULT, jobs);
-  if (lastFailure) {
+  for (const [kind, lastFailure] of Object.entries(failures)) {
+    if (!lastFailure) continue;
     assert.ok(env.PR_NUMBER, "prior test failure on main");
     const label = verifyApproval(
       get("pulls/" + env.PR_NUMBER),
       get("issues/" + env.PR_NUMBER + "/timeline", "timeline"),
       sha,
       lastFailure,
+      kind === "contract" ? "engine-contract-breaking-approved" : "ci-test-rerun-approved",
     );
     console.log(
       "Rerun approval for",
