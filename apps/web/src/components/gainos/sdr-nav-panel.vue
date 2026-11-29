@@ -79,7 +79,6 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
     </div>
     <!-- 快捷搜索框（⌘K） -->
     <button
-      :aria-label="searchLabel"
       class="sdr-search"
       data-gs="nav-search"
       type="button"
@@ -97,8 +96,12 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
         class="sdr-section"
       >
         <p v-if="section.label" class="sdr-section__label">{{ $t(section.label) }}</p>
-        <ul class="sdr-section__list">
-          <li v-for="item in section.items" :key="item.path">
+        <ul
+          :aria-label="section.label ? $t(section.label) : undefined"
+          class="sdr-section__list"
+          role="menu"
+        >
+          <li v-for="item in section.items" :key="item.path" role="none">
             <RouterLink
               :aria-current="isActive(item.path) ? 'page' : undefined"
               :class="{ 'is-active': isActive(item.path) }"
@@ -290,7 +293,7 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
   border: 1px solid var(--gs-border);
   border-radius: 5px;
   background: var(--gs-surface-2);
-  color: var(--gs-fg-subtle);
+  color: var(--gs-fg-muted);
   font-family: inherit;
   font-size: 10.5px;
   line-height: 15px;

@@ -149,7 +149,7 @@ const unscoredText = computed(() =>
 const unknownNoteText = computed(() =>
   translate(
     'gainos.leads.radarUnknown',
-    '缺失维度以空缺并标「未评分」呈现，不计入均值',
+    '证据不足的维度标为「未评分」，在图中留空呈现',
   ),
 );
 
@@ -219,7 +219,7 @@ const accessibleLabel = computed(() => {
     parts.push(
       translate(
         'gainos.leads.radarUnscoredAria',
-        `未评分维度：${names}（空缺，不计入均值）`,
+        `未评分维度：${names}（证据不足，在图中留空）`,
         { names },
       ),
     );

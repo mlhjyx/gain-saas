@@ -192,7 +192,6 @@ onBeforeUnmount(() => {
       <button
         v-else
         :aria-expanded="popoverOpen"
-        :aria-label="chipAria"
         :title="chipText"
         class="gs-flow-chip"
         data-gs="flow-progress-chip"

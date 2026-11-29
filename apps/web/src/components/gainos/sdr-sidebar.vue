@@ -177,7 +177,7 @@ function fromDrawer(action: 'search' | 'settings') {
         <Search :size="15" aria-hidden="true" />
       </button>
 
-      <div class="sdr-rail__scroll">
+      <div :aria-label="navLabel" class="sdr-rail__scroll" role="menu">
         <button
           v-for="item in flatLeaves"
           :key="item.path"
@@ -203,32 +203,34 @@ function fromDrawer(action: 'search' | 'settings') {
       <div class="sdr-rail__footer">
         <FlowProgressBar v-if="showFlowChip" compact />
 
-        <RouterLink
-          :aria-current="walletActive ? 'page' : undefined"
-          :aria-label="walletLabel"
-          :class="{ 'is-active': walletActive }"
-          :title="walletLabel"
-          class="sdr-rail__item"
-          data-gs="nav-wallet"
-          role="menuitem"
-          to="/settings/account#wallet"
-        >
-          <SdrIcon name="lucide:wallet" :size="17" />
-        </RouterLink>
+        <div :aria-label="settingsLabel" class="sdr-rail__menu" role="menu">
+          <RouterLink
+            :aria-current="walletActive ? 'page' : undefined"
+            :aria-label="walletLabel"
+            :class="{ 'is-active': walletActive }"
+            :title="walletLabel"
+            class="sdr-rail__item"
+            data-gs="nav-wallet"
+            role="menuitem"
+            to="/settings/account#wallet"
+          >
+            <SdrIcon name="lucide:wallet" :size="17" />
+          </RouterLink>
 
-        <button
-          :aria-current="settingsActive ? 'page' : undefined"
-          :aria-label="settingsLabel"
-          :class="{ 'is-active': settingsActive }"
-          :title="settingsLabel"
-          class="sdr-rail__item"
-          data-gs="nav-settings"
-          role="menuitem"
-          type="button"
-          @click="emit('openSettings')"
-        >
-          <Settings :size="17" aria-hidden="true" />
-        </button>
+          <button
+            :aria-current="settingsActive ? 'page' : undefined"
+            :aria-label="settingsLabel"
+            :class="{ 'is-active': settingsActive }"
+            :title="settingsLabel"
+            class="sdr-rail__item"
+            data-gs="nav-settings"
+            role="menuitem"
+            type="button"
+            @click="emit('openSettings')"
+          >
+            <Settings :size="17" aria-hidden="true" />
+          </button>
+        </div>
 
         <button
           :aria-label="expandLabel"
@@ -519,6 +521,11 @@ function fromDrawer(action: 'search' | 'settings') {
   gap: 4px;
   padding-top: 8px;
   border-top: 1px solid var(--gs-border);
+}
+
+.sdr-rail__menu {
+  display: grid;
+  gap: 4px;
 }
 
 .sdr-rail__expand {

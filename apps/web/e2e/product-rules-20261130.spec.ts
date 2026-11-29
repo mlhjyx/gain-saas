@@ -1,10 +1,12 @@
 /**
  * 2026-11-30 产品负责人确认的三条界面规则定向验收：
- * 1) WCAG 2.2 AA：本次改动的线索详情页（含雷达图三态，浅色/深色双主题）按 wcag22aa 审计零违规；
- * 2) 雷达图缺失评分：全有分 / 部分缺失 / 多数缺失三态，缺失维度不画在零点、标「未评分」、不计入均值、
+ * 1) WCAG 2.2 AA：本次改动的线索详情页（含侧栏/顶栏壳层与雷达图三态，浅色/深色双主题）
+ *    整页无排除项按 wcag22aa 审计零违规；
+ * 2) 雷达图缺失评分：全有分 / 部分缺失 / 多数缺失三态，缺失维度不画在零点、标「未评分」、
  *    有效维度 < 3 改为文字说明，读屏 aria-label 读出未评分维度，并截取明暗两套证据；
- * 3) 语言切换零刷新且保留草稿：覆盖入门/企业资料填写、设置中心表单、新建买家画像弹窗，
- *    断言无整页重载、已填内容保留、文案切换，并截取切换前后证据。
+ * 3) 语言切换零刷新且保留草稿：覆盖主要页内表单（入门/企业资料填写、设置中心可编辑表单），
+ *    断言无整页重载、已填内容保留、文案切换，并截取切换前后证据；另验证模态弹窗打开期间
+ *    侧栏语言入口被遮罩阻挡，以及语言在外部变化时弹窗可保持状态。
  */
 import { mkdirSync } from 'node:fs';
 
@@ -19,21 +21,12 @@ const EVIDENCE_DIR = 'docs/evidence/2026-11-30-product-rules';
 
 mkdirSync(EVIDENCE_DIR, { recursive: true });
 
-const FRAMEWORK_CHROME = [
-  '[data-layout-action="toggle-sidebar"]',
-  '[id^="reka-popover-trigger"]',
-  'button:has([class~="md:block"])',
-  '.app-version',
-];
-
 async function auditWcag22AA(page: Page, contextLabel: string): Promise<void> {
-  let builder = new AxeBuilder({ page })
+  // 等待路由切换的瞬态加载条（#nprogress）完成退场后再扫整页，不设置任何 axe 排除项
+  await expect(page.locator('#nprogress')).toHaveCount(0);
+  const results = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
-    .include('[data-layout-region="scroll"]');
-  for (const selector of FRAMEWORK_CHROME) {
-    builder = builder.exclude(selector);
-  }
-  const results = await builder.analyze();
+    .analyze();
   const summary = results.violations.map((v) => ({
     id: v.id,
     impact: v.impact,
@@ -163,6 +156,8 @@ test.describe('2026-11-30 产品规则：雷达图三态与线索详情 WCAG 2.2
     await expect(partialRadar.locator('line.gs-radar__edge--bridge')).toHaveCount(1);
     await expect(partialRadar.locator('[data-gs="radar-unscored-label"]')).toHaveText(['未评分']);
     await expect(partialRadar.locator('[data-gs="radar-unknown-note"]')).toContainText('未评分');
+    await expect(partialRadar.locator('[data-gs="radar-unknown-note"]')).not.toContainText('均值');
+    await expect(partialRadar).not.toHaveAttribute('aria-label', /均值/);
     await expect(page.locator('[data-gs="radar-mean"]')).toHaveCount(0);
     await auditWcag22AA(page, 'lead-partial light');
     await page.locator('[data-gs="judge-dimensions"]').screenshot({
@@ -324,66 +319,104 @@ test.describe('2026-11-30 产品规则：主要表单语言切换零刷新且保
     await expect(confirmPwd).toHaveValue('NewPass2026!');
     await expect(renameInput).toHaveValue('远航智能科技草稿');
   });
+});
 
-  test('新建买家画像弹窗：切语言无刷新、弹窗不关闭、已填草稿保留且文案切换', async ({ page }) => {
-    const backend = await installMockBackend(page, { displayName: '远航精密制造', role: 'admin' });
-    backend.set('GET', '/workspace/context', {
-      allowedActions: ['acquisition.run', 'workspace.rename', 'members.manage', 'settings.manage'],
-      onboarding: { companyId: 'co-1', complete: true },
-      user: backend.session.user,
-      workspace: { id: 'ws-e2e', name: '远航精密制造', role: 'admin' },
+async function openFindBuyersCreateModalWithDraft(page: Page) {
+  const backend = await installMockBackend(page, { displayName: '远航精密制造', role: 'admin' });
+  backend.set('GET', '/workspace/context', {
+    allowedActions: ['acquisition.run', 'workspace.rename', 'members.manage', 'settings.manage'],
+    onboarding: { companyId: 'co-1', complete: true },
+    user: backend.session.user,
+    workspace: { id: 'ws-e2e', name: '远航精密制造', role: 'admin' },
+  });
+  backend.set('GET', '/companies', [
+    {
+      created_at: NOW,
+      domain: 'yuanhang-cnc.example.com',
+      id: 'co-1',
+      industry: '精密制造',
+      name: '远航精密制造',
+      status: 'ACTIVE',
+      targetMarkets: ['DE', 'NL'],
+    },
+  ]);
+  backend.set('GET', '/companies/co-1/claims', [
+    {
+      companyId: 'co-1',
+      createdAt: NOW,
+      id: 'claim-1',
+      statement: '主营工业铝合金 CNC 精密件',
+      status: 'APPROVED',
+      type: 'capability',
+      version: 1,
+    },
+  ]);
+  backend.set('GET', '/companies/co-1/offerings', [
+    { id: 'off-1', name: 'CNC 铝合金壳体', status: 'APPROVED' },
+  ]);
+  backend.set('GET', '/icps', []);
+
+  await loginAs(page);
+  await page.goto('/find-buyers');
+  await page.locator('main').getByRole('button', { name: /设定买家画像|新建画像/ }).first().click();
+
+  const modal = page.locator('.ant-modal-content:visible');
+  await expect(modal).toBeVisible();
+  await expect(modal.locator('.ant-modal-title')).toHaveText('设定买家画像');
+
+  const nameInput = page.locator('[data-gs="icp-create-name"]');
+  const productsInput = page.locator('[data-gs="icp-create-products"]');
+  const marketsInput = page.locator('[data-gs="icp-create-markets"]');
+
+  await nameInput.fill('德语区储能逆变器进口商');
+  await productsInput.fill('储能逆变器, 工业铝壳');
+  await marketsInput.fill('DE, AT, CH');
+  await page.locator('[data-gs="create-buyer-role-distributor"]').click();
+  await expect(page.locator('[data-gs="create-buyer-role-distributor"]')).toHaveAttribute('aria-pressed', 'true');
+
+  return { marketsInput, modal, nameInput, productsInput };
+}
+
+test.describe('2026-11-30 产品规则：模态弹窗与语言入口遮罩及外部语言变化状态保持', () => {
+  test('新建买家画像弹窗：打开期间账号与语言入口被遮罩阻挡，真实点击点不到且弹窗与草稿不受影响', async ({ page }) => {
+    const { marketsInput, modal, nameInput, productsInput } = await openFindBuyersCreateModalWithDraft(page);
+
+    const accountTrigger = page.locator('[data-gs="account-trigger"]');
+    await expect(accountTrigger).toBeVisible();
+
+    // 确认遮罩层（.ant-modal-wrap）挡在账号入口上方，普通真实点击会被拦截且无法展开语言菜单
+    const hitInfo = await accountTrigger.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return {
+        hitIsTrigger: Boolean(topEl && el.contains(topEl)),
+        hitInModalWrap: Boolean(topEl?.closest('.ant-modal-wrap')),
+      };
     });
-    backend.set('GET', '/companies', [
-      {
-        created_at: NOW,
-        domain: 'yuanhang-cnc.example.com',
-        id: 'co-1',
-        industry: '精密制造',
-        name: '远航精密制造',
-        status: 'ACTIVE',
-        targetMarkets: ['DE', 'NL'],
-      },
-    ]);
-    backend.set('GET', '/companies/co-1/claims', [
-      {
-        companyId: 'co-1',
-        createdAt: NOW,
-        id: 'claim-1',
-        statement: '主营工业铝合金 CNC 精密件',
-        status: 'APPROVED',
-        type: 'capability',
-        version: 1,
-      },
-    ]);
-    backend.set('GET', '/companies/co-1/offerings', [
-      { id: 'off-1', name: 'CNC 铝合金壳体', status: 'APPROVED' },
-    ]);
-    backend.set('GET', '/icps', []);
+    expect(hitInfo.hitIsTrigger).toBe(false);
+    expect(hitInfo.hitInModalWrap).toBe(true);
 
-    await loginAs(page);
-    await page.goto('/find-buyers');
-    await page.locator('main').getByRole('button', { name: /设定买家画像|新建画像/ }).first().click();
+    await expect(accountTrigger.click({ timeout: 1500 })).rejects.toThrow(/intercepts pointer events|Timeout/i);
+    await expect(page.locator('[data-gs="locale-toggle"]')).toHaveCount(0);
 
-    const modal = page.locator('.ant-modal-content:visible');
+    // 弹窗及全部已填草稿不受影响
     await expect(modal).toBeVisible();
-    await expect(modal.locator('.ant-modal-title')).toHaveText(/设定买家画像|新建买家画像/);
-
-    const nameInput = page.locator('[data-gs="icp-create-name"]');
-    const productsInput = page.locator('[data-gs="icp-create-products"]');
-    const marketsInput = page.locator('[data-gs="icp-create-markets"]');
-
-    await nameInput.fill('德语区储能逆变器进口商');
-    await productsInput.fill('储能逆变器, 工业铝壳');
-    await marketsInput.fill('DE, AT, CH');
-    await page.locator('[data-gs="create-buyer-role-distributor"]').click();
+    await expect(modal.locator('.ant-modal-title')).toHaveText('设定买家画像');
+    await expect(nameInput).toHaveValue('德语区储能逆变器进口商');
+    await expect(productsInput).toHaveValue('储能逆变器, 工业铝壳');
+    await expect(marketsInput).toHaveValue('DE, AT, CH');
     await expect(page.locator('[data-gs="create-buyer-role-distributor"]')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('新建买家画像弹窗（外部语言变化状态保持）：语言在外部变化时不关窗、保留草稿并同步切换中英文文案', async ({ page }) => {
+    const { marketsInput, modal, nameInput, productsInput } = await openFindBuyersCreateModalWithDraft(page);
 
     await page.evaluate(() => {
       (window as unknown as { __draftSwitchToken?: string }).__draftSwitchToken = 'icp-modal-alive';
     });
 
-    // AntDV Modal 遮罩（z-index: 1000）覆盖侧栏，但账号菜单弹层（z-index: 1030）在其上方；
-    // 通过触发展开账号菜单并点击 locale-toggle，验证打开弹窗态下的热切换不关窗、不重载、不丢草稿。
+    // 说明：模态弹窗打开期间侧栏账号/语言入口被遮罩阻挡，不在用户可点击的 UX-13 验收路径内；
+    // 此处通过 dispatchEvent 仅用于模拟「语言在外部发生变化」时，验证弹窗保持打开、不重载、不丢草稿且双语文案往返同步。
     await page.locator('[data-gs="account-trigger"]').dispatchEvent('click');
     await expect(page.locator('[data-gs="locale-toggle"]')).toBeVisible();
     await page.locator('[data-gs="locale-toggle"]').click();
@@ -393,19 +426,28 @@ test.describe('2026-11-30 产品规则：主要表单语言切换零刷新且保
       await page.evaluate(() => (window as unknown as { __draftSwitchToken?: string }).__draftSwitchToken),
     ).toBe('icp-modal-alive');
     await expect(modal).toBeVisible();
-    await expect(modal.locator('.ant-modal-title')).toHaveText(/Create buyer profile|Set up buyer profile|Buyer profile/i);
+    await expect(modal.locator('.ant-modal-title')).toHaveText('Set buyer profiles');
+    await expect(modal).toContainText('Source company profile');
+    await expect(modal).toContainText('Profile name (optional)');
+    await expect(modal).toContainText('Focus product lines (optional, comma-separated)');
+    await expect(modal).toContainText('Target markets (optional, 2-letter codes, comma-separated)');
     await expect(nameInput).toHaveValue('德语区储能逆变器进口商');
     await expect(productsInput).toHaveValue('储能逆变器, 工业铝壳');
     await expect(marketsInput).toHaveValue('DE, AT, CH');
     await expect(page.locator('[data-gs="create-buyer-role-distributor"]')).toHaveAttribute('aria-pressed', 'true');
 
-    // 切回中文
+    // 切回中文：核对无整页刷新、弹窗标题与字段文案同步恢复中文、草稿完好
     await page.locator('[data-gs="locale-toggle"]').click();
     await expect(page.locator('[data-gs="locale-indicator"]')).toHaveText('中');
     expect(
       await page.evaluate(() => (window as unknown as { __draftSwitchToken?: string }).__draftSwitchToken),
     ).toBe('icp-modal-alive');
     await expect(modal).toBeVisible();
+    await expect(modal.locator('.ant-modal-title')).toHaveText('设定买家画像');
+    await expect(modal).toContainText('引用哪份公司档案');
+    await expect(modal).toContainText('画像名称（可选）');
+    await expect(modal).toContainText('聚焦产品线（可选，逗号分隔）');
+    await expect(modal).toContainText('目标市场（可选，两位国家码，逗号分隔）');
     await expect(nameInput).toHaveValue('德语区储能逆变器进口商');
     await expect(productsInput).toHaveValue('储能逆变器, 工业铝壳');
     await expect(marketsInput).toHaveValue('DE, AT, CH');

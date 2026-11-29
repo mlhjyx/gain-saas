@@ -91,17 +91,63 @@ describe('GsRadar', () => {
     expect(unscoredLabels[0]!.text()).not.toBe('—');
     expect(unscoredLabels[0]!.text()).not.toBe('0');
 
-    // Figcaption note explains missing dimensions
+    // Figcaption note explains missing dimensions without mentioning unrendered average
     const note = wrapper.find('figcaption.gs-radar__note');
     expect(note.exists()).toBe(true);
     expect(note.text()).toContain('未评分');
-    expect(note.text()).toContain('不计入均值');
+    expect(note.text()).toContain('证据不足');
+    expect(note.text()).not.toContain('均值');
+    expect(figure.attributes('aria-label')).not.toContain('均值');
 
     // Missing dimensions do not participate in polygon vertices or any rendered summary average
     expect(wrapper.vm.canDrawPolygon).toBe(true);
     expect(wrapper.find('[data-gs="radar-mean"]').exists()).toBe(false);
     expect('scoredAverage' in wrapper.vm).toBe(false);
     expect(wrapper.html()).not.toMatch(/<a-[a-z-]+/i);
+  });
+
+  it('plots a real 0 score at the center while omitting a missing dimension in the same polygon', () => {
+    const dims = [
+      { id: 'c1', name: '产品品类', score: 8 },
+      { id: 'c2', name: '买家角色', score: 0 },
+      { id: 'c3', name: '生产工艺', score: 7 },
+      { id: 'c4', name: '经营模式', score: 9 },
+      { id: 'c5', name: '企业规模', score: null },
+    ];
+    const wrapper = mount(GsRadar, {
+      props: {
+        ariaLabel: '五维匹配图：含真实 0 分与缺失维度',
+        dims,
+      },
+    });
+
+    const figure = wrapper.find('figure');
+    expect(figure.attributes('role')).toBe('img');
+    expect(figure.attributes('aria-label')).toContain('企业规模');
+    expect(figure.attributes('aria-label')).not.toContain('买家角色');
+    expect(figure.attributes('aria-label')).not.toContain('均值');
+
+    // 4 scored vertices (including real 0 at index 1 plotted at center 190.0,158.0); null dimension omitted
+    const area = wrapper.find('polygon.gs-radar__area');
+    expect(area.exists()).toBe(true);
+    const points = area.attributes('points')?.trim().split(/\s+/) ?? [];
+    expect(points).toHaveLength(4);
+    expect(points[1]).toBe('190.0,158.0');
+
+    const dots = wrapper.findAll('circle.gs-radar__dot');
+    expect(dots).toHaveLength(4);
+    expect(Number(dots[1]!.attributes('cx'))).toBeCloseTo(190, 1);
+    expect(Number(dots[1]!.attributes('cy'))).toBeCloseTo(158, 1);
+
+    // Missing dimension gets outer-rim marker, dashed axis, and bridge edge instead of a center point
+    expect(wrapper.findAll('[data-gs="radar-missing-marker"]')).toHaveLength(1);
+    expect(wrapper.findAll('line.gs-radar__axis--missing')).toHaveLength(1);
+    expect(wrapper.findAll('line.gs-radar__edge--bridge')).toHaveLength(1);
+
+    const scoreLabels = wrapper.findAll('[data-gs="radar-score-label"]').map((el) => el.text());
+    expect(scoreLabels).toEqual(['8', '0', '7', '9']);
+    const unscoredLabels = wrapper.findAll('[data-gs="radar-unscored-label"]').map((el) => el.text());
+    expect(unscoredLabels).toEqual(['未评分']);
   });
 
   it('replaces the polygon with text fallback when fewer than 3 dimensions have finite scores', () => {
