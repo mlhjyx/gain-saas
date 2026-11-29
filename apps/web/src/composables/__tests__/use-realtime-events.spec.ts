@@ -222,4 +222,48 @@ describe('useRealtimeEvents / createRealtimeEventBus（Wave 3 I4）', () => {
 
     task.stop();
   });
+
+  it('SSE 瞬断抖动（建连后立即断开）下仍按指数退避且绝不饿死可见性轮询任务', () => {
+    const created: FakeEventSource[] = [];
+    const doc = new FakeVisibilityDoc();
+    const bus = createRealtimeEventBus({
+      documentRef: doc,
+      baseReconnectMs: 1_000,
+      maxReconnectMs: 8_000,
+      eventSourceFactory: (url) => {
+        const es = new FakeEventSource(url);
+        created.push(es);
+        return es;
+      },
+    });
+
+    const tick = vi.fn();
+    const task = bus.registerVisibilityTask({
+      intervalMs: 5_000,
+      disconnectedIntervalMs: 3_000,
+      tick,
+    });
+
+    // 模拟代理/mock 流：open 后 5ms 立即 EOF error
+    created[0]!.emitOpen();
+    vi.advanceTimersByTime(5);
+    created[0]!.emitError();
+    expect(bus.reconnectAttempts.value).toBe(1);
+
+    // 1s 后重连再次瞬断：退避应递增到 2（2s），而非被 onopen 归零后死循环 1s
+    vi.advanceTimersByTime(1_000);
+    expect(created).toHaveLength(2);
+    created[1]!.emitOpen();
+    vi.advanceTimersByTime(5);
+    created[1]!.emitError();
+    expect(bus.reconnectAttempts.value).toBe(2);
+
+    // 累计推进至 3s 处：尽管期间在 5s / 3s 间隔间多次切换，任务仍按 windowAnchorAt 准时触发，绝不饿死
+    vi.advanceTimersByTime(1_990);
+    expect(tick).toHaveBeenCalledTimes(1);
+    expect(bus.getDebugStats().tasks).toBe(1);
+
+    task.stop();
+    expect(bus.getDebugStats().tasks).toBe(0);
+  });
 });

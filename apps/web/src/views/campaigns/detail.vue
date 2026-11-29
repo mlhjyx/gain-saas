@@ -324,7 +324,7 @@ function poll(jobId: string): void {
     },
   );
   pollTask.value = realtimeEventBus.registerVisibilityTask({
-    intervalMs: 5_000,
+    intervalMs: 3_000,
     disconnectedIntervalMs: 3_000,
     syncOnVisible: true,
     tick: checkDraft,

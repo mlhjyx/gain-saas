@@ -1618,6 +1618,7 @@ async function openDocuments(
     void loadDocuments(true);
   });
   docsFallbackTask = realtimeEventBus.registerVisibilityTask({
+    name: 'company-docs',
     intervalMs: 20_000,
     disconnectedIntervalMs: 10_000,
     enabled: hasBusyDocs,

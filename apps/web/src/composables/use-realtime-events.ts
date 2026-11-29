@@ -42,6 +42,9 @@ export interface VisibilityTaskOptions {
   /** 动态启用判断（例如仅当任务运行中/文档解析中才需要兜底同步）。默认 true。 */
   readonly enabled?: () => boolean;
   /** 标签页从隐藏切回可见时，是否立即触发一次增量同步。默认 true。 */
+  /** 可选任务名，用于调试与 E2E 精确断言（不影响运行时逻辑）。 */
+  readonly name?: string;
+  /** 切回前台时是否立刻触发一次同步；默认 true。 */
   readonly syncOnVisible?: boolean;
   /** 实际刷新回调。 */
   readonly tick: () => void | Promise<void>;
@@ -86,12 +89,14 @@ interface ManagedVisibilityTask {
   readonly options: VisibilityTaskOptions;
   timer: ReturnType<typeof setTimeout> | null;
   currentIntervalMs: number | null;
+  windowAnchorAt: number | null;
   stopped: boolean;
   inFlight: boolean;
 }
 
 const DEFAULT_BASE_RECONNECT_MS = 1_000;
 const DEFAULT_MAX_RECONNECT_MS = 30_000;
+const RAPID_FLAP_WINDOW_MS = 2_000;
 
 function defaultEventSourceFactory(url: string): EventSourceLike | null {
   if (typeof globalThis.EventSource !== 'function') return null;
@@ -138,6 +143,14 @@ function parseEnvelope(fallbackType: RealtimeEventType, raw: unknown): RealtimeE
   }
 }
 
+export interface RealtimeEventBusDebugStats {
+  readonly subscriptions: number;
+  readonly tasks: number;
+  readonly tasksByName: Record<string, number>;
+  readonly state: RealtimeConnectionState;
+  readonly paused: boolean;
+}
+
 export interface RealtimeEventBus {
   readonly state: Ref<RealtimeConnectionState>;
   readonly connected: ComputedRef<boolean>;
@@ -151,6 +164,7 @@ export interface RealtimeEventBus {
   registerVisibilityTask(options: VisibilityTaskOptions): VisibilityTaskHandle;
   disconnect(): void;
   isHidden(): boolean;
+  getDebugStats(): RealtimeEventBusDebugStats;
 }
 
 /**
@@ -180,6 +194,8 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
   let sourceCleanup: (() => void) | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let visibilityListening = false;
+  let lastOpenedAt = 0;
+  let priorReconnectAttempts = 0;
 
   function isHidden(): boolean {
     return docRef?.visibilityState === 'hidden';
@@ -211,12 +227,15 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
     }
   }
 
-  function clearTaskTimer(task: ManagedVisibilityTask): void {
+  function clearTaskTimer(task: ManagedVisibilityTask, resetAnchor = true): void {
     if (task.timer !== null) {
       clearTimeout(task.timer);
       task.timer = null;
     }
     task.currentIntervalMs = null;
+    if (resetAnchor) {
+      task.windowAnchorAt = null;
+    }
   }
 
   function invokeTaskTick(task: ManagedVisibilityTask): void {
@@ -257,14 +276,21 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
   function scheduleTask(task: ManagedVisibilityTask, forceReset = false): void {
     const intervalMs = effectiveTaskIntervalMs(task);
     if (intervalMs === null) {
-      clearTaskTimer(task);
+      clearTaskTimer(task, true);
       return;
     }
     // 保留已有同间隔倒计时，避免 SSE 指数退避重连时反复把兜底定时器清零导致饿死。
     if (!forceReset && task.timer !== null && task.currentIntervalMs === intervalMs) {
       return;
     }
-    clearTaskTimer(task);
+    const now = Date.now();
+    // 仅在首次进入活跃窗口或单次 tick 完成后重置锚点；SSE 在 connected <-> reconnecting 抖动切换不同间隔时，
+    // 沿用同一 windowAnchorAt 计算剩余倒计时，确保绝不会因连接抖动反复重置计时器导致任务饿死。
+    if (forceReset || task.windowAnchorAt === null) {
+      task.windowAnchorAt = now;
+    }
+    const delayMs = forceReset ? intervalMs : Math.max(0, intervalMs - Math.max(0, now - task.windowAnchorAt));
+    clearTaskTimer(task, false);
     task.currentIntervalMs = intervalMs;
     task.timer = setTimeout(() => {
       task.timer = null;
@@ -276,7 +302,7 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
         return;
       }
       invokeTaskTick(task);
-    }, intervalMs);
+    }, delayMs);
   }
 
   function rescheduleAllTasks(): void {
@@ -359,6 +385,8 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
 
     es.onopen = () => {
       if (source !== es) return;
+      priorReconnectAttempts = reconnectAttempts.value;
+      lastOpenedAt = Date.now();
       reconnectAttempts.value = 0;
       state.value = 'connected';
       rescheduleAllTasks();
@@ -366,11 +394,16 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
 
     es.onerror = () => {
       if (source !== es) return;
+      const elapsedSinceOpen = lastOpenedAt > 0 ? Date.now() - lastOpenedAt : Number.POSITIVE_INFINITY;
       closeSource();
       if (isHidden()) {
         state.value = 'paused';
         pauseAllTasks();
         return;
+      }
+      // 建连后极短时间内（< 2s）即断开视为瞬断抖动，恢复退避计数以触发指数退避，避免每秒空转重连风暴。
+      if (elapsedSinceOpen < RAPID_FLAP_WINDOW_MS) {
+        reconnectAttempts.value = Math.max(reconnectAttempts.value, priorReconnectAttempts);
       }
       scheduleReconnect();
     };
@@ -469,6 +502,7 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
       options: taskOptions,
       timer: null,
       currentIntervalMs: null,
+      windowAnchorAt: null,
       stopped: false,
       inFlight: false,
     };
@@ -485,7 +519,7 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
       stop() {
         if (managed.stopped) return;
         managed.stopped = true;
-        clearTaskTimer(managed);
+        clearTaskTimer(managed, true);
         tasks.delete(managed);
         teardownIfIdle();
       },
@@ -497,7 +531,24 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
     closeSource();
     pauseAllTasks();
     reconnectAttempts.value = 0;
+    priorReconnectAttempts = 0;
+    lastOpenedAt = 0;
     state.value = 'disconnected';
+  }
+
+  function getDebugStats(): RealtimeEventBusDebugStats {
+    const tasksByName: Record<string, number> = {};
+    for (const task of tasks) {
+      const key = task.options.name || 'anonymous';
+      tasksByName[key] = (tasksByName[key] ?? 0) + 1;
+    }
+    return {
+      subscriptions: subscriptions.size,
+      tasks: tasks.size,
+      tasksByName,
+      state: state.value,
+      paused: paused.value,
+    };
   }
 
   return {
@@ -510,10 +561,19 @@ export function createRealtimeEventBus(options: RealtimeBusOptions = {}): Realti
     registerVisibilityTask,
     disconnect,
     isHidden,
+    getDebugStats,
   };
 }
 
 export const realtimeEventBus: RealtimeEventBus = createRealtimeEventBus();
+
+if (typeof window !== 'undefined') {
+  (
+    window as unknown as {
+      __gainosRealtimeStats?: () => RealtimeEventBusDebugStats;
+    }
+  ).__gainosRealtimeStats = () => realtimeEventBus.getDebugStats();
+}
 
 export function useRealtimeEvents(): RealtimeEventBus {
   return realtimeEventBus;
