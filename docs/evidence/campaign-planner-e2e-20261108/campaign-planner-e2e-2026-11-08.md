@@ -125,7 +125,7 @@ Chrome；先经登录表单建立 Cookie 会话，再打开 `/campaigns/:id`）�
 | 9 | Why 卡第二层「依据」展开含规模/预算 | ✅ |
 | 10 | Why 卡第三层「技术详情」展开含「计划版本 · 64690352…」（#85 零术语改名后的标签） | ✅ |
 
-截图：[assets/campaign-planner-live-detail.png](assets/campaign-planner-live-detail.png)
+截图：[campaign-planner-live-detail.png](campaign-planner-live-detail.png)
 （详情页全页，含影子横幅、计划摘要、Why 卡三层与版本时间线）。
 
 ### 4.2 影子期口径：结构证明（无调用路径）
