@@ -3,7 +3,15 @@ import { describe, expect, it } from 'vitest';
 
 import GsRadar from '#/components/gainos/ui/gs-radar.vue';
 
-const SAMPLE_DIMS = [
+const FULL_DIMS = [
+  { id: 'c1', name: '产品品类', score: 9 },
+  { id: 'c2', name: '买家角色', score: 8 },
+  { id: 'c3', name: '生产工艺', score: 8 },
+  { id: 'c4', name: '经营模式', score: 9 },
+  { id: 'c5', name: '企业规模', score: 7 },
+];
+
+const PARTIAL_DIMS = [
   { id: 'c1', name: '产品品类', score: 8 },
   { id: 'c2', name: '买家角色', score: 6 },
   { id: 'c3', name: '生产工艺', score: 7 },
@@ -11,45 +19,136 @@ const SAMPLE_DIMS = [
   { id: 'c5', name: '企业规模', score: null },
 ];
 
+const MOSTLY_MISSING_DIMS = [
+  { id: 'c1', name: '产品品类', score: 8 },
+  { id: 'c2', name: '买家角色', score: null },
+  { id: 'c3', name: '生产工艺', score: Number.NaN },
+  { id: 'c4', name: '经营模式', score: 6 },
+  { id: 'c5', name: '企业规模', score: Number.POSITIVE_INFINITY },
+];
+
 describe('GsRadar', () => {
-  it('mounts standalone with explicit $t import for unknown dimensions and uses semi-transparent rgba(51, 92, 255, 0.14) polygon fill', () => {
+  it('draws a full polygon and omits unknown figcaption when all dimensions have numeric scores', () => {
     const wrapper = mount(GsRadar, {
       props: {
-        ariaLabel: '五维匹配图：综合分 75',
-        dims: SAMPLE_DIMS,
+        ariaLabel: '五维匹配图：完整数据',
+        dims: FULL_DIMS,
       },
     });
 
     const figure = wrapper.find('figure');
     expect(figure.attributes('role')).toBe('img');
-    expect(figure.attributes('aria-label')).toBe('五维匹配图：综合分 75');
+    expect(figure.attributes('aria-label')).toBe('五维匹配图：完整数据');
     expect(figure.attributes('data-gs')).toBe('radar');
 
     const area = wrapper.find('polygon.gs-radar__area');
     expect(area.exists()).toBe(true);
     expect(area.attributes('fill')).toBe('rgba(51, 92, 255, 0.14)');
+    expect(area.attributes('points')?.trim().split(/\s+/)).toHaveLength(5);
 
-    // 4 known solid vertices + 1 unknown hollow vertex
     expect(wrapper.findAll('circle.gs-radar__dot')).toHaveLength(5);
-    expect(wrapper.findAll('circle.gs-radar__dot--hollow')).toHaveLength(1);
-
-    // Explicit $t import renders figcaption note without needing global $t mock
-    const note = wrapper.find('figcaption.gs-radar__note');
-    expect(note.exists()).toBe(true);
-    expect(note.text().trim().length).toBeGreaterThan(0);
-
-    expect(wrapper.html()).not.toMatch(/<a-[a-z-]+/i);
+    expect(wrapper.findAll('[data-gs="radar-missing-marker"]')).toHaveLength(0);
+    expect(wrapper.findAll('[data-gs="radar-unscored-label"]')).toHaveLength(0);
+    expect(wrapper.find('figcaption.gs-radar__note').exists()).toBe(false);
+    expect(wrapper.find('[data-gs="radar-fallback"]').exists()).toBe(false);
+    expect(wrapper.vm.canDrawPolygon).toBe(true);
+    expect(wrapper.vm.scoredAverage).toBe(8.2);
   });
 
-  it('omits unknown figcaption when all dimensions have numeric scores', () => {
+  it('omits null dimensions from the polygon instead of plotting at zero, labels them as unscored, and excludes them from mean', () => {
     const wrapper = mount(GsRadar, {
       props: {
-        ariaLabel: '五维匹配图：完整数据',
-        dims: SAMPLE_DIMS.map((d) => ({ ...d, score: d.score ?? 5 })),
+        ariaLabel: '五维匹配图：4 项有分',
+        dims: PARTIAL_DIMS,
       },
     });
 
-    expect(wrapper.findAll('circle.gs-radar__dot--hollow')).toHaveLength(0);
-    expect(wrapper.find('figcaption.gs-radar__note').exists()).toBe(false);
+    const figure = wrapper.find('figure');
+    expect(figure.attributes('role')).toBe('img');
+    // Screen reader label explicitly names unscored dimensions
+    expect(figure.attributes('aria-label')).toContain('五维匹配图：4 项有分');
+    expect(figure.attributes('aria-label')).toContain('企业规模');
+
+    // Polygon only connects the 4 scored vertices and does not dip to center (190.0,158.0)
+    const area = wrapper.find('polygon.gs-radar__area');
+    expect(area.exists()).toBe(true);
+    expect(area.attributes('fill')).toBe('rgba(51, 92, 255, 0.14)');
+    const points = area.attributes('points')?.trim().split(/\s+/) ?? [];
+    expect(points).toHaveLength(4);
+    expect(points).not.toContain('190.0,158.0');
+
+    // 4 solid dots on scored vertices, 1 outer-rim missing marker on missing axis, 1 dashed bridge edge
+    expect(wrapper.findAll('circle.gs-radar__dot')).toHaveLength(4);
+    expect(wrapper.findAll('[data-gs="radar-missing-marker"]')).toHaveLength(1);
+    expect(wrapper.findAll('line.gs-radar__axis--missing')).toHaveLength(1);
+    expect(wrapper.findAll('line.gs-radar__edge--bridge')).toHaveLength(1);
+
+    // Label displays unscored text instead of em-dash or 0
+    const unscoredLabels = wrapper.findAll('[data-gs="radar-unscored-label"]');
+    expect(unscoredLabels).toHaveLength(1);
+    expect(unscoredLabels[0]!.text()).toBe('未评分');
+    expect(unscoredLabels[0]!.text()).not.toBe('—');
+    expect(unscoredLabels[0]!.text()).not.toBe('0');
+
+    // Figcaption note explains missing dimensions
+    const note = wrapper.find('figcaption.gs-radar__note');
+    expect(note.exists()).toBe(true);
+    expect(note.text()).toContain('未评分');
+    expect(note.text()).toContain('不计入均值');
+
+    // Mean excludes missing dimension: (8 + 6 + 7 + 9) / 4 = 7.5 (not 30 / 5 = 6)
+    expect(wrapper.vm.canDrawPolygon).toBe(true);
+    expect(wrapper.vm.scoredAverage).toBe(7.5);
+    expect(wrapper.html()).not.toMatch(/<a-[a-z-]+/i);
+  });
+
+  it('replaces the polygon with text fallback when fewer than 3 dimensions have finite scores', () => {
+    const wrapper = mount(GsRadar, {
+      props: {
+        ariaLabel: '五维匹配图：多数缺失',
+        dims: MOSTLY_MISSING_DIMS,
+      },
+    });
+
+    const figure = wrapper.find('figure');
+    expect(figure.attributes('role')).toBe('group');
+    expect(figure.attributes('aria-label')).toContain('买家角色');
+    expect(figure.attributes('aria-label')).toContain('生产工艺');
+    expect(figure.attributes('aria-label')).toContain('企业规模');
+
+    // No SVG polygon when < 3 scored dimensions
+    expect(wrapper.find('svg').exists()).toBe(false);
+    expect(wrapper.find('polygon.gs-radar__area').exists()).toBe(false);
+
+    const fallback = wrapper.find('[data-gs="radar-fallback"]');
+    expect(fallback.exists()).toBe(true);
+    expect(fallback.findAll('li')).toHaveLength(5);
+
+    const unscoredLabels = fallback.findAll('[data-gs="radar-unscored-label"]');
+    expect(unscoredLabels).toHaveLength(3);
+    for (const label of unscoredLabels) {
+      expect(label.text()).toBe('未评分');
+      expect(label.text()).not.toBe('—');
+      expect(label.text()).not.toBe('0');
+    }
+
+    // Scored mean excludes null/NaN/Infinity: (8 + 6) / 2 = 7
+    expect(wrapper.vm.canDrawPolygon).toBe(false);
+    expect(wrapper.vm.scoredAverage).toBe(7);
+    expect(wrapper.find('figcaption.gs-radar__note').exists()).toBe(true);
+  });
+
+  it('returns null scoredAverage when no dimensions have finite scores', () => {
+    const wrapper = mount(GsRadar, {
+      props: {
+        ariaLabel: '五维匹配图：全部缺失',
+        dims: PARTIAL_DIMS.map((d) => ({ ...d, score: null })),
+      },
+    });
+
+    expect(wrapper.vm.canDrawPolygon).toBe(false);
+    expect(wrapper.vm.scoredAverage).toBeNull();
+    expect(wrapper.find('svg').exists()).toBe(false);
+    expect(wrapper.find('[data-gs="radar-fallback"]').exists()).toBe(true);
   });
 });

@@ -246,6 +246,30 @@ const radarDims = computed(() =>
     score: dim.score,
   })),
 );
+const scoredRadarDims = computed(() =>
+  radarDims.value.filter(
+    (dim): dim is (typeof radarDims.value)[number] & { score: number } =>
+      typeof dim.score === 'number' && Number.isFinite(dim.score),
+  ),
+);
+/** 五维判据均值仅统计有有效分数的维度，未评分维度不计入均值。 */
+const radarMean = computed<number | null>(() => {
+  if (scoredRadarDims.value.length === 0) return null;
+  const sum = scoredRadarDims.value.reduce((acc, dim) => acc + dim.score, 0);
+  return Math.round((sum / scoredRadarDims.value.length) * 10) / 10;
+});
+const radarCanDrawPolygon = computed(() => scoredRadarDims.value.length >= 3);
+const radarMeanText = computed(() => {
+  if (radarMean.value === null) return '';
+  if (scoredRadarDims.value.length === radarDims.value.length) {
+    return $t('gainos.leads.radarMeanAll', { mean: radarMean.value });
+  }
+  return $t('gainos.leads.radarMeanPartial', {
+    mean: radarMean.value,
+    scored: scoredRadarDims.value.length,
+    total: radarDims.value.length,
+  });
+});
 
 const totalScore = computed(() => displayLeadScore(pkg.value?.scores?.total));
 const grade = computed<ScoreGrade>(() => scoreGrade(totalScore.value));
@@ -1265,12 +1289,23 @@ watch(leadId, () => {
                   >
                     <JudgeDimensions :dims="dims" />
                     <div v-if="radarDims.length > 0" class="lead-radar">
-                      <p class="lead-radar__title">{{ $t('gainos.leads.radarTitle') }}</p>
+                      <div class="lead-radar__head">
+                        <p class="lead-radar__title">{{ $t('gainos.leads.radarTitle') }}</p>
+                        <span v-if="radarMeanText" class="lead-radar__mean" data-gs="radar-mean">
+                          {{ radarMeanText }}
+                        </span>
+                      </div>
                       <GsRadar
-                        :ariaLabel="`${$t('gainos.leads.radarTitle')}：${summaryText}`"
+                        :ariaLabel="
+                          summaryText
+                            ? `${$t('gainos.leads.radarTitle')}：${summaryText}`
+                            : $t('gainos.leads.radarTitle')
+                        "
                         :dims="radarDims"
                       />
-                      <p class="lead-radar__hint">{{ $t('gainos.leads.radarHint') }}</p>
+                      <p v-if="radarCanDrawPolygon" class="lead-radar__hint">
+                        {{ $t('gainos.leads.radarHint') }}
+                      </p>
                     </div>
                   </div>
                   <template v-else>
@@ -2301,15 +2336,28 @@ watch(leadId, () => {
   border-radius: 10px;
   background: var(--gs-surface-3);
 }
+.lead-radar__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
 .lead-radar__title {
   margin: 0;
   color: var(--gs-fg-muted);
   font-size: 12px;
   font-weight: 500;
 }
+.lead-radar__mean {
+  color: var(--gs-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
 .lead-radar__hint {
-  margin: 0;
-  color: var(--gs-fg-subtle);
+  margin: 4px 0 0;
+  color: var(--gs-fg-muted);
   font-size: 11px;
   text-align: center;
 }
