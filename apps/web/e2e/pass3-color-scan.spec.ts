@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 
 import { installMockBackend, loginAs } from './support/mock-backend';
+import { switchTheme } from './support/theme';
 
 const NOW = '2026-11-08T10:12:30.000Z';
 const ICP = {
@@ -179,9 +180,7 @@ test('pass3 color scan + evidence screenshots', async ({ page }) => {
 
   for (const theme of ['light', 'dark'] as const) {
     if (theme === 'dark') {
-      await page.locator("[data-gs='account-trigger']").click();
-      await page.locator("[data-gs='theme-toggle']").click();
-      await page.keyboard.press('Escape');
+      await switchTheme(page, theme);
       await page.waitForTimeout(800);
     }
     for (const path of PAGES) {

@@ -11,6 +11,7 @@ import type { MockHandler } from './support/mock-backend';
 import { expect, test } from '@playwright/test';
 
 import { installMockBackend, loginAs } from './support/mock-backend';
+import { switchTheme } from './support/theme';
 
 const NOW = '2026-11-26T10:00:00.000Z';
 const ICP_ID = '11111111-1111-4111-8111-111111111111';
@@ -202,9 +203,7 @@ test('1. /ops 暗色模式无白底、Tab 同步 URL、PR #215 配额对账与�
 
   await loginAs(page);
   // 切换暗色模式（PR-UI1 收纳在账号弹出菜单内），并等待 Vben 150ms debouncedSave 落盘后再整页跳转
-  await page.locator("[data-gs='account-trigger']").click();
-  await page.locator("[data-gs='theme-toggle']").click();
-  await page.keyboard.press('Escape');
+  await switchTheme(page, 'dark');
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
   await expect
     .poll(() =>

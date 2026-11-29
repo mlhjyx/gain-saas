@@ -1,7 +1,7 @@
 /**
  * 数据与隐私页（DSR）：买方 canonical-companies 选择器 + 服务端 deletion-requests 分页与状态筛选。
  */
-import type { MockHandler } from './support/mock-backend';
+import type { MockHandler, RecordedCall } from './support/mock-backend';
 
 import { expect, test } from '@playwright/test';
 
@@ -128,7 +128,19 @@ test('数据与隐私页：使用买家列表发起删除请求、展示 RECEIVE
   await expect
     .poll(() => backend.callsTo('GET', '/canonical-companies').length)
     .toBeGreaterThan(0);
-  expect(backend.callsTo('GET', '/companies').length).toBe(0);
+  // 只统计隐私页发出的旧接口请求：登录后落地的工作台页自己会拉 GET /companies，
+  // 跳转前是否发出取决于时序（CI trace 中该请求 Referer 为 /workspace）。无 Referer 的请求无法归属，按违规计。
+  const fromPrivacyPage = (call: RecordedCall) => {
+    const referer = call.headers.referer;
+    return !referer || new URL(referer).pathname.startsWith('/settings/privacy');
+  };
+  // 自检：隐私页的请求确实带隐私页 Referer，上面的归属过滤才有效。
+  expect(
+    backend
+      .callsTo('GET', '/canonical-companies')
+      .some((call) => call.headers.referer && new URL(call.headers.referer).pathname.startsWith('/settings/privacy')),
+  ).toBe(true);
+  expect(backend.callsTo('GET', '/companies').filter(fromPrivacyPage)).toHaveLength(0);
 
   const card = page.locator('[data-gs="privacy-requests-card"]');
   await expect(card).toContainText('Alpen Guss AG');

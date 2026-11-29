@@ -15,6 +15,9 @@ const EMAIL = process.env.GAINOS_SMOKE_EMAIL;
 const PASSWORD = process.env.GAINOS_SMOKE_PASSWORD;
 const enabled = Boolean(BASE_URL && EMAIL && PASSWORD);
 
+// 本文件会填写真实登录凭据：无论从哪个 Playwright 项目运行都不录 trace（与 playwright.config.ts 的项目级设置互为兜底）。
+test.use({ trace: 'off' });
+
 interface Shape {
   [key: string]: 'array' | 'number' | 'string' | Shape | 'string|null';
 }
