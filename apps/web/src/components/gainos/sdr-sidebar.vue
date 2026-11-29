@@ -54,6 +54,9 @@ const expandLabel = computed(() => $t('gainosUi1.nav.expandSidebar'));
 const closeLabel = computed(() => $t('gainosUi1.nav.closeMenu'));
 const settingsLabel = computed(() => $t('gainosUi1.nav.settings'));
 const walletLabel = computed(() => $t('gainosUi1.nav.wallet'));
+const accountLabel = computed(
+  () => props.userEmail || props.workspaceName || $t('gainosUi1.nav.account'),
+);
 const showFlowChip = computed(() => isFlowPath(route.path));
 const walletActive = computed(() => route.path === '/settings/account' && route.hash === '#wallet');
 const settingsActive = computed(() => route.path.startsWith('/settings') && !walletActive.value);
@@ -162,7 +165,7 @@ function fromDrawer(action: 'search' | 'settings') {
         class="sdr-rail__logo-link"
         to="/workspace"
       >
-        <img v-if="logoSrc" :src="logoSrc" alt="GainOS" class="sdr-brand__logo" />
+        <img v-if="logoSrc" :src="logoSrc" alt="" class="sdr-brand__logo" />
       </RouterLink>
     </header>
 
@@ -177,58 +180,60 @@ function fromDrawer(action: 'search' | 'settings') {
         <Search :size="15" aria-hidden="true" />
       </button>
 
-      <div class="sdr-rail__scroll">
-        <button
-          v-for="item in flatLeaves"
-          :key="item.path"
-          :aria-current="isActive(item.path) ? 'page' : undefined"
-          :aria-label="$t(item.label)"
-          :class="{ 'is-active': isActive(item.path) }"
-          :title="$t(item.label)"
-          class="sdr-rail__item"
-          role="menuitem"
-          type="button"
-          @click="go(item.path)"
-        >
-          <SdrIcon :name="item.icon" :size="17" />
-          <i
-            v-if="item.path === '/notifications' && (unreadCount ?? 0) > 0"
-            aria-hidden="true"
-            class="sdr-rail__dot"
-            data-gs="nav-unread"
-          ></i>
-        </button>
-      </div>
+      <ul :aria-label="navLabel" class="sdr-rail__scroll">
+        <li v-for="item in flatLeaves" :key="item.path">
+          <RouterLink
+            :aria-current="isActive(item.path) ? 'page' : undefined"
+            :aria-label="$t(item.label)"
+            :class="{ 'is-active': isActive(item.path) }"
+            :title="$t(item.label)"
+            :to="item.path"
+            class="sdr-rail__item"
+          >
+            <SdrIcon :name="item.icon" :size="17" />
+            <i
+              v-if="item.path === '/notifications' && (unreadCount ?? 0) > 0"
+              aria-hidden="true"
+              class="sdr-rail__dot"
+              data-gs="nav-unread"
+            ></i>
+          </RouterLink>
+        </li>
+      </ul>
 
       <div class="sdr-rail__footer">
         <FlowProgressBar v-if="showFlowChip" compact />
 
-        <RouterLink
-          :aria-current="walletActive ? 'page' : undefined"
-          :aria-label="walletLabel"
-          :class="{ 'is-active': walletActive }"
-          :title="walletLabel"
-          class="sdr-rail__item"
-          data-gs="nav-wallet"
-          role="menuitem"
-          to="/settings/account#wallet"
-        >
-          <SdrIcon name="lucide:wallet" :size="17" />
-        </RouterLink>
+        <ul :aria-label="settingsLabel" class="sdr-rail__menu">
+          <li>
+            <RouterLink
+              :aria-current="walletActive ? 'page' : undefined"
+              :aria-label="walletLabel"
+              :class="{ 'is-active': walletActive }"
+              :title="walletLabel"
+              class="sdr-rail__item"
+              data-gs="nav-wallet"
+              to="/settings/account#wallet"
+            >
+              <SdrIcon name="lucide:wallet" :size="17" />
+            </RouterLink>
+          </li>
 
-        <button
-          :aria-current="settingsActive ? 'page' : undefined"
-          :aria-label="settingsLabel"
-          :class="{ 'is-active': settingsActive }"
-          :title="settingsLabel"
-          class="sdr-rail__item"
-          data-gs="nav-settings"
-          role="menuitem"
-          type="button"
-          @click="emit('openSettings')"
-        >
-          <Settings :size="17" aria-hidden="true" />
-        </button>
+          <li>
+            <button
+              :aria-current="settingsActive ? 'page' : undefined"
+              :aria-label="settingsLabel"
+              :class="{ 'is-active': settingsActive }"
+              :title="settingsLabel"
+              class="sdr-rail__item"
+              data-gs="nav-settings"
+              type="button"
+              @click="emit('openSettings')"
+            >
+              <Settings :size="17" aria-hidden="true" />
+            </button>
+          </li>
+        </ul>
 
         <button
           :aria-label="expandLabel"
@@ -261,8 +266,8 @@ function fromDrawer(action: 'search' | 'settings') {
             />
           </template>
           <button
-            :aria-label="userEmail || workspaceName || $t('gainosUi1.nav.account')"
-            :title="userEmail || workspaceName || 'GainOS'"
+            :aria-label="accountLabel"
+            :title="accountLabel"
             class="sdr-rail__account"
             data-gs="account-trigger"
             type="button"
@@ -292,7 +297,7 @@ function fromDrawer(action: 'search' | 'settings') {
     placement="left"
     width="min(280px, 84vw)"
   >
-    <div id="gainos-mobile-nav" class="sdr-mobile" data-gs="mobile-nav">
+    <nav id="gainos-mobile-nav" :aria-label="navLabel" class="sdr-mobile" data-gs="mobile-nav">
       <header class="sdr-brand sdr-mobile__brand">
         <RouterLink
           title="GainOS"
@@ -322,7 +327,7 @@ function fromDrawer(action: 'search' | 'settings') {
         @toggle-locale="emit('toggleLocale')"
         @toggle-theme="emit('toggleTheme')"
       />
-    </div>
+    </nav>
   </Drawer>
 </template>
 
@@ -360,8 +365,15 @@ function fromDrawer(action: 'search' | 'settings') {
   gap: 8px;
   flex: 1;
   min-width: 0;
+  border-radius: 6px;
   text-decoration: none;
   color: var(--gs-fg);
+}
+
+.sdr-brand__identity:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--gs-shadow-focus);
 }
 
 .sdr-brand__logo {
@@ -406,7 +418,8 @@ function fromDrawer(action: 'search' | 'settings') {
 }
 
 .sdr-brand__collapse:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -441,6 +454,12 @@ function fromDrawer(action: 'search' | 'settings') {
   border-radius: 8px;
 }
 
+.sdr-rail__logo-link:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--gs-shadow-focus);
+}
+
 .sdr-rail__body {
   display: flex;
   flex: 1;
@@ -468,10 +487,19 @@ function fromDrawer(action: 'search' | 'settings') {
   color: var(--gs-fg);
 }
 
+.sdr-rail__search:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--gs-shadow-focus);
+}
+
 .sdr-rail__scroll {
   display: grid;
   gap: 2px;
   align-content: start;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   overflow-y: auto;
   min-height: 0;
   flex: 1;
@@ -482,11 +510,14 @@ function fromDrawer(action: 'search' | 'settings') {
   position: relative;
   display: grid;
   place-items: center;
+  width: 100%;
   height: 34px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--gs-fg-subtle);
+  text-decoration: none;
+  outline: none;
   cursor: pointer;
   transition:
     background-color 0.15s ease,
@@ -501,6 +532,12 @@ function fromDrawer(action: 'search' | 'settings') {
 .sdr-rail__item.is-active {
   background: var(--gs-sidebar-active);
   color: var(--gs-fg);
+}
+
+.sdr-rail__item:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--gs-shadow-focus);
 }
 
 .sdr-rail__dot {
@@ -521,6 +558,14 @@ function fromDrawer(action: 'search' | 'settings') {
   border-top: 1px solid var(--gs-border);
 }
 
+.sdr-rail__menu {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .sdr-rail__expand {
   display: grid;
   place-items: center;
@@ -537,6 +582,12 @@ function fromDrawer(action: 'search' | 'settings') {
   color: var(--gs-fg);
 }
 
+.sdr-rail__expand:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--gs-shadow-focus);
+}
+
 .sdr-rail__account {
   position: relative;
   display: grid;
@@ -551,6 +602,12 @@ function fromDrawer(action: 'search' | 'settings') {
 
 .sdr-rail__account:hover {
   background: var(--gs-sidebar-hover);
+}
+
+.sdr-rail__account:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--gs-shadow-focus);
 }
 
 .sdr-rail__account img {

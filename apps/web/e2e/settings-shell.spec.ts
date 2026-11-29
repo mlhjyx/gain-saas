@@ -29,7 +29,7 @@ test('整页设置单轨：侧栏直达 /settings/account、七分区切换、�
 
   // 主侧栏不展开设置子页；底部「设置」直达整页 /settings/account（无 SettingsDialog 弹窗）。
   await expect(
-    page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '审计' }),
+    page.locator('[data-sdr-nav]').getByRole('link', { name: '审计' }),
   ).toHaveCount(0);
   await page.locator('.sdr-footer__row', { hasText: '设置' }).click();
   await page.waitForURL((url) => url.pathname === '/settings/account');

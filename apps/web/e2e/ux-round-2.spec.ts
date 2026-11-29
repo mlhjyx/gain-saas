@@ -125,12 +125,12 @@ test('建议 3：「买家画像」取代「找买家」，和「买家线索」
   // 侧栏的企业档案、画像、寻源与线索都在获客与筛选。
   const nav = page.locator('[data-sdr-nav]');
   await expect(nav.getByText('获客与筛选', { exact: true })).toBeVisible();
-  await expect(nav.getByRole('menuitem', { name: '企业档案' })).toBeVisible();
-  await expect(nav.getByRole('menuitem', { name: '买家画像' })).toBeVisible();
-  await expect(nav.getByRole('menuitem', { name: '买家线索' })).toBeVisible();
-  await expect(nav.getByRole('menuitem', { name: '寻源记录' })).toBeVisible();
-  await expect(nav.getByRole('menuitem', { name: '找买家' })).toHaveCount(0);
-  await nav.getByRole('menuitem', { name: '买家画像' }).click();
+  await expect(nav.getByRole('link', { name: '企业档案' })).toBeVisible();
+  await expect(nav.getByRole('link', { name: '买家画像' })).toBeVisible();
+  await expect(nav.getByRole('link', { name: '买家线索' })).toBeVisible();
+  await expect(nav.getByRole('link', { name: '寻源记录' })).toBeVisible();
+  await expect(nav.getByRole('link', { name: '找买家' })).toHaveCount(0);
+  await nav.getByRole('link', { name: '买家画像' }).click();
   await page.waitForURL(/\/find-buyers$/);
 });
 

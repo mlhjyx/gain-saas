@@ -771,14 +771,18 @@ onMounted(async () => {
 
         <div class="grid content-start gap-2">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-[var(--gs-fg-2)]">
+            <label
+              class="text-xs font-medium text-[var(--gs-fg-2)]"
+              for="t0-icebreaker-input"
+            >
               {{ $t('gainos.leads.t0.icebreakerLabel') }}
-            </span>
+            </label>
             <span class="text-xs tabular-nums text-[var(--gs-fg-subtle)]">
               {{ icebreaker.length }} / 300
             </span>
           </div>
           <Input.TextArea
+            id="t0-icebreaker-input"
             v-model:value="icebreaker"
             :disabled="evaluation.blockedAll"
             :maxlength="300"

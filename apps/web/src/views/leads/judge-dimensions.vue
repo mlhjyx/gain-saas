@@ -47,10 +47,11 @@ const rows = computed(() =>
         <span
           v-if="showBars"
           class="jdim__bar"
-          :aria-label="row.name"
-          :aria-valuemax="10"
-          :aria-valuemin="0"
-          :aria-valuenow="row.dim.score ?? undefined"
+          :aria-hidden="row.hasScore ? undefined : 'true'"
+          :aria-label="row.hasScore ? row.name : undefined"
+          :aria-valuemax="row.hasScore ? 10 : undefined"
+          :aria-valuemin="row.hasScore ? 0 : undefined"
+          :aria-valuenow="row.hasScore ? (row.dim.score ?? undefined) : undefined"
           :role="row.hasScore ? 'progressbar' : undefined"
         >
           <span

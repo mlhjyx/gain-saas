@@ -10,7 +10,7 @@
  *
  * 桌面展开侧栏与手机抽屉共用本组件；全部图标使用静态打包组件（零外网 Iconify 拉取）。
  */
-import { computed, ref } from 'vue';
+import { computed, ref, useId } from 'vue';
 
 import { ChevronDown, Search, Settings } from '@vben/icons';
 import { Popover } from 'ant-design-vue';
@@ -45,6 +45,7 @@ const emit = defineEmits<{
 }>();
 
 const { go, isActive, route, sections } = useSdrNav();
+const panelId = useId();
 
 const searchLabel = computed(() => $t('gainosUi1.nav.searchPlaceholder'));
 const settingsLabel = computed(() => $t('gainosUi1.nav.settings'));
@@ -79,7 +80,6 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
     </div>
     <!-- 快捷搜索框（⌘K） -->
     <button
-      :aria-label="searchLabel"
       class="sdr-search"
       data-gs="nav-search"
       type="button"
@@ -92,19 +92,27 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 
     <div class="sdr-panel__scroll">
       <div
-        v-for="section in sections"
+        v-for="(section, sectionIdx) in sections"
         :key="section.items[0]?.path ?? section.label"
         class="sdr-section"
       >
-        <p v-if="section.label" class="sdr-section__label">{{ $t(section.label) }}</p>
-        <ul class="sdr-section__list">
+        <p
+          v-if="section.label"
+          :id="`${panelId}-section-${sectionIdx}`"
+          class="sdr-section__label"
+        >
+          {{ $t(section.label) }}
+        </p>
+        <ul
+          :aria-labelledby="section.label ? `${panelId}-section-${sectionIdx}` : undefined"
+          class="sdr-section__list"
+        >
           <li v-for="item in section.items" :key="item.path">
             <RouterLink
               :aria-current="isActive(item.path) ? 'page' : undefined"
               :class="{ 'is-active': isActive(item.path) }"
               :to="item.path"
               class="sdr-row"
-              role="menuitem"
             >
               <SdrIcon :name="item.icon" :size="16" />
               <span class="sdr-row__label">{{ $t(item.label) }}</span>
@@ -126,31 +134,33 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
     <footer class="sdr-footer">
       <FlowProgressBar v-if="showFlowChip" />
 
-      <div :aria-label="settingsLabel" class="sdr-footer__rows" role="menu">
-        <RouterLink
-          :aria-current="walletActive ? 'page' : undefined"
-          :class="{ 'is-active': walletActive }"
-          class="sdr-row sdr-footer__row"
-          data-gs="nav-wallet"
-          role="menuitem"
-          to="/settings/account#wallet"
-        >
-          <SdrIcon name="lucide:wallet" :size="16" />
-          <span class="sdr-row__label">{{ walletLabel }}</span>
-        </RouterLink>
-        <button
-          :aria-current="settingsActive ? 'page' : undefined"
-          :class="{ 'is-active': settingsActive }"
-          class="sdr-row sdr-footer__row"
-          data-gs="nav-settings"
-          role="menuitem"
-          type="button"
-          @click="emit('openSettings')"
-        >
-          <Settings :size="16" aria-hidden="true" />
-          <span class="sdr-row__label">{{ settingsLabel }}</span>
-        </button>
-      </div>
+      <ul :aria-label="settingsLabel" class="sdr-footer__rows">
+        <li>
+          <RouterLink
+            :aria-current="walletActive ? 'page' : undefined"
+            :class="{ 'is-active': walletActive }"
+            class="sdr-row sdr-footer__row"
+            data-gs="nav-wallet"
+            to="/settings/account#wallet"
+          >
+            <SdrIcon name="lucide:wallet" :size="16" />
+            <span class="sdr-row__label">{{ walletLabel }}</span>
+          </RouterLink>
+        </li>
+        <li>
+          <button
+            :aria-current="settingsActive ? 'page' : undefined"
+            :class="{ 'is-active': settingsActive }"
+            class="sdr-row sdr-footer__row"
+            data-gs="nav-settings"
+            type="button"
+            @click="emit('openSettings')"
+          >
+            <Settings :size="16" aria-hidden="true" />
+            <span class="sdr-row__label">{{ settingsLabel }}</span>
+          </button>
+        </li>
+      </ul>
 
       <Popover
         v-model:open="accountOpen"
@@ -268,7 +278,8 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 }
 
 .sdr-search:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -290,7 +301,7 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
   border: 1px solid var(--gs-border);
   border-radius: 5px;
   background: var(--gs-surface-2);
-  color: var(--gs-fg-subtle);
+  color: var(--gs-fg-muted);
   font-family: inherit;
   font-size: 10.5px;
   line-height: 15px;
@@ -367,6 +378,8 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 }
 
 .sdr-row:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 
@@ -412,6 +425,9 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .sdr-footer__row {
@@ -443,7 +459,8 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
 }
 
 .sdr-account:focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   box-shadow: var(--gs-shadow-focus);
 }
 

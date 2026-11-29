@@ -279,7 +279,7 @@ test('#16 通知页标记已读后，侧栏红点立刻消失', async ({ page })
   const unread = page.locator("[data-gs='nav-unread']:visible");
   await loginAs(page);
   await expect(unread).toHaveCount(1);
-  await page.getByRole('menuitem', { name: '通知' }).click();
+  await page.locator('[data-sdr-nav]').getByRole('link', { name: '通知' }).click();
   await page.waitForURL(/\/notifications/);
   await page.getByRole('button', { name: /寻源完成/ }).click();
   await page.waitForURL(/\/leads/);

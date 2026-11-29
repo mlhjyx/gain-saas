@@ -246,6 +246,13 @@ const radarDims = computed(() =>
     score: dim.score,
   })),
 );
+const scoredRadarDims = computed(() =>
+  radarDims.value.filter(
+    (dim): dim is (typeof radarDims.value)[number] & { score: number } =>
+      typeof dim.score === 'number' && Number.isFinite(dim.score),
+  ),
+);
+const radarCanDrawPolygon = computed(() => scoredRadarDims.value.length >= 3);
 
 const totalScore = computed(() => displayLeadScore(pkg.value?.scores?.total));
 const grade = computed<ScoreGrade>(() => scoreGrade(totalScore.value));
@@ -1267,10 +1274,16 @@ watch(leadId, () => {
                     <div v-if="radarDims.length > 0" class="lead-radar">
                       <p class="lead-radar__title">{{ $t('gainos.leads.radarTitle') }}</p>
                       <GsRadar
-                        :ariaLabel="`${$t('gainos.leads.radarTitle')}：${summaryText}`"
+                        :ariaLabel="
+                          summaryText
+                            ? `${$t('gainos.leads.radarTitle')}：${summaryText}`
+                            : $t('gainos.leads.radarTitle')
+                        "
                         :dims="radarDims"
                       />
-                      <p class="lead-radar__hint">{{ $t('gainos.leads.radarHint') }}</p>
+                      <p v-if="radarCanDrawPolygon" class="lead-radar__hint">
+                        {{ $t('gainos.leads.radarHint') }}
+                      </p>
                     </div>
                   </div>
                   <template v-else>
@@ -2302,14 +2315,14 @@ watch(leadId, () => {
   background: var(--gs-surface-3);
 }
 .lead-radar__title {
-  margin: 0;
+  margin: 0 0 4px;
   color: var(--gs-fg-muted);
   font-size: 12px;
   font-weight: 500;
 }
 .lead-radar__hint {
-  margin: 0;
-  color: var(--gs-fg-subtle);
+  margin: 4px 0 0;
+  color: var(--gs-fg-muted);
   font-size: 11px;
   text-align: center;
 }
