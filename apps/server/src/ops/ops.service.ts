@@ -16,6 +16,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { ACTIVE_REQUEST_STATES } from '../r4/platform-revocation.service.js';
 import { csvFilename, toCsv, type CsvColumn } from './ops-csv.js';
 import { OpsDatabase } from './ops-database.service.js';
+import { fetchEngineReadiness } from './ops-engine-readiness.js';
 import { OpsExportThrottle } from './ops-export-throttle.js';
 import { OpsTemporalService, SCHEDULE_WORKFLOW_WHITELIST } from './ops-temporal.service.js';
 import { DEFAULT_STORAGE_QUOTA } from '../tenant/workspace-context.controller.js';
@@ -293,12 +294,13 @@ export class OpsService {
 
   private async engineReadiness(): Promise<Record<string, unknown>> {
     try {
-      const res = await fetch(`${this.config.ENGINE_ORIGIN}/api/v1/health/ready`, { signal: AbortSignal.timeout(3000) });
-      const body = (await res.json().catch(() => ({}))) as { status?: string; components?: Record<string, { status?: string }> };
-      const failedComponents = Object.entries(body.components ?? {})
+      const res = await fetchEngineReadiness(this.config.ENGINE_ORIGIN);
+      const body = (await res.json().catch(() => null)) as { status?: string; components?: Record<string, { status?: string }> } | null;
+      const failedComponents = Object.entries(body?.components ?? {})
         .filter(([, value]) => value.status && value.status !== 'ok')
         .map(([name, value]) => ({ name, status: value.status }));
-      return { reachable: true, httpStatus: res.status, ready: res.status === 200, failedComponents };
+      const ready = res.status === 200 && body?.status === 'ready';
+      return { reachable: true, httpStatus: res.status, ready, failedComponents };
     } catch (error) {
       return { reachable: false, error: error instanceof Error ? error.message : String(error) };
     }

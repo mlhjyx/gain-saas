@@ -43,6 +43,18 @@ function luminance(rgb: string): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
+test('运营总览区分死信零值与查询不可用', async ({ page }) => {
+  const backend = await installMockBackend(page);
+  backend.set('GET', '/ops/auth/session', rawJson({ data: { user: { email: 'ops@gainos.local' } } }));
+  await loginAs(page);
+
+  for (const [deadDeliveries, label] of [[0, '0'], [-1, '暂不可用']] as const) {
+    backend.set('GET', '/ops/overview', rawJson({ redLights: { deadDeliveries } }));
+    await page.goto('/ops');
+    await expect(page.getByText(`死信投递:${label}`, { exact: true })).toBeVisible();
+  }
+});
+
 test('1. /ops 暗色模式无白底、Tab 同步 URL、PR #215 配额对账与取消撤销 GsModal（0 原生 dialog）', async ({
   page,
 }) => {

@@ -1,0 +1,43 @@
+import { flushPromises, mount } from '@vue/test-utils';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import OpsWalletPanel from '../ops-wallet-panel.vue';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('OpsWalletPanel 毛利对账状态', () => {
+  it.each([
+    { state: 'ok', cost: '3000000', profit: '9000000', margin: 75, expected: ['$3.00', '$9.00', '75%'] },
+    { state: 'unavailable', cost: '0', profit: '12000000', margin: 100, expected: ['待核对', '待核对', '—'] },
+  ])('按现有引擎成本状态 $state 展示毛利', async ({ state, cost, profit, margin, expected }) => {
+    const row = {
+      workspaceId: 'workspace-fixture',
+      workspaceName: 'Fixture Company',
+      settledCredits: '20',
+      paidRevenueMicros: '12000000',
+      engineCostMicros: cost,
+      grossProfitMicros: profit,
+      grossMarginPct: margin,
+      topUpCredits: '50',
+      bonusCredits: '0',
+    };
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => new Response(JSON.stringify({
+      data: path === '/api/ops/wallet/profit-reconciliation'
+        ? { engineCostStatus: state, totals: row, rows: [row] }
+        : [],
+    }))));
+
+    const wrapper = mount(OpsWalletPanel);
+    try {
+      await flushPromises();
+      const totals = wrapper.get('[data-gs="ops-profit-totals"]').text();
+      expect(totals).toContain('$12.00');
+      expect(totals).toMatch(state === 'ok' ? /毛利率 75%/ : /毛利：\s*待核对/);
+      const cells = wrapper.findAll('[data-gs="ops-profit-table"] tbody td');
+      expect(cells.slice(3, 6).map((cell) => cell.text())).toEqual(expected);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});

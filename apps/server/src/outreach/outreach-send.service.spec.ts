@@ -844,6 +844,21 @@ describe('OutreachSendService', () => {
     expect(retried.map((send) => send.authorizationUse)).toEqual([1, 1]);
   });
 
+  it('保留已经停发的草稿状态，传输替身只收到其余已批准草稿', async () => {
+    const prisma = new FakeSendPrisma();
+    approvedBatch(prisma);
+    prisma.drafts[0].status = 'SKIPPED';
+    const transport = fakeTransport();
+
+    const result = await service(prisma, transport).send.sendBatch(tenantA, BATCH);
+
+    expect(result).toMatchObject({ status: 'COMPLETED', sent: 1, failed: 0 });
+    expect(transport.send).toHaveBeenCalledTimes(1);
+    expect(prisma.sends.map((send) => send.draftId)).toEqual([DRAFT_2]);
+    expect(prisma.drafts[0].status).toBe('SKIPPED');
+    expect(prisma.authorizations[0].uses).toBe(1);
+  });
+
   it('DNC 命中：该封跳过并记录原因，其余照发，批次标记已完成', async () => {
     const prisma = new FakeSendPrisma();
     approvedBatch(prisma);

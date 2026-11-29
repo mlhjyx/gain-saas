@@ -3,6 +3,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsDatabase } from './ops-database.service.js';
+import { fetchEngineReadiness } from './ops-engine-readiness.js';
 
 export type OpsAlertSeverity = 'OK' | 'WARN' | 'CRITICAL';
 
@@ -265,14 +266,19 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
       metric: signals.runtimeHealth,
       remediation: '检查 global-api / global-worker / global-platform-worker 容器健康状态与 gain-saas-worker 日志。',
     });
-  } else if (deadOutboxCount > 0) {
+  } else if (deadOutboxCount !== 0) {
+    const countUnavailable = deadOutboxCount < 0;
     alerts.push({
       code: 'RUNTIME_ENGINE_AND_QUEUES',
       title: '核心引擎、Worker 租约与队列健康',
       severity: 'WARN',
-      summary: `引擎与 Worker 正常，但存在 ${deadOutboxCount} 条 DEAD 状态 Outbox 投递记录`,
+      summary: countUnavailable
+        ? 'Outbox DEAD 投递数量暂不可用'
+        : `引擎与 Worker 正常，但存在 ${deadOutboxCount} 条 DEAD 状态 Outbox 投递记录`,
       metric: signals.runtimeHealth,
-      remediation: '排查 outbox_delivery DEAD 记录并确认是否需要重放或清理历史测试事件。',
+      remediation: countUnavailable
+        ? '检查运营数据库连接和 Outbox 计数查询。'
+        : '排查 outbox_delivery DEAD 记录并确认是否需要重放或清理历史测试事件。',
     });
   } else {
     alerts.push({
@@ -309,15 +315,12 @@ export class OpsAlertsService {
   ) {}
 
   private async probeEngineReady(): Promise<{ ok: boolean; status?: string; error?: string }> {
-    const base = this.config.ENGINE_ORIGIN.replace(/\/+$/, '');
     try {
-      const res = await fetch(`${base}/api/v1/health/ready`, {
-        signal: AbortSignal.timeout(3_000),
-      });
-      if (!res.ok) return { ok: false, error: `http_${res.status}` };
+      const res = await fetchEngineReadiness(this.config.ENGINE_ORIGIN);
+      if (res.status !== 200) return { ok: false, error: `http_${res.status}` };
       const body = (await res.json().catch(() => null)) as { status?: unknown } | null;
-      const status = typeof body?.status === 'string' ? body.status : 'ok';
-      return { ok: status === 'ok', status };
+      const status = typeof body?.status === 'string' ? body.status : 'unknown';
+      return { ok: status === 'ready', status };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -354,8 +357,8 @@ export class OpsAlertsService {
         db.ownerPool
           ? db
               .ownerQuery(`SELECT count(*)::int AS n FROM outbox_delivery WHERE status = 'DEAD'`)
-              .catch(() => [{ n: 0 }])
-          : Promise.resolve([{ n: 0 }]),
+              .catch(() => [])
+          : Promise.resolve([]),
         this.probeEngineReady(),
         this.prisma.workspace
           .findMany({
@@ -435,15 +438,8 @@ export class OpsAlertsService {
       })
       .map((row) => String(row.role ?? 'unknown'));
 
-    const engineObj = engineRes as { ok?: unknown; status?: unknown; error?: unknown };
-    const engineReady = engineObj.ok === true || engineObj.status === 'ok';
-    const engineDetail = engineReady
-      ? null
-      : typeof engineObj.error === 'string'
-        ? engineObj.error
-        : typeof engineObj.status === 'string'
-          ? engineObj.status
-          : 'unhealthy';
+    const engineReady = engineRes.ok;
+    const engineDetail = engineReady ? null : (engineRes.error ?? engineRes.status ?? 'unhealthy');
 
     return evaluateOperationalAlerts({
       now,
@@ -477,7 +473,7 @@ export class OpsAlertsService {
         engineReady,
         engineDetail,
         staleWorkerRoles,
-        deadOutboxCount: Number((deadOutboxRows[0] as { n?: unknown } | undefined)?.n ?? 0),
+        deadOutboxCount: Number((deadOutboxRows[0] as { n?: unknown } | undefined)?.n ?? -1),
         stuckSendJobsCount,
       },
     });

@@ -582,7 +582,7 @@ export class EventConsumerService implements OnModuleInit {
         where: {
           workspaceId,
           OR: [
-            { engineRunId: runId, status: 'RUNNING' },
+            { engineRunId: runId, status: { in: ['QUEUED', 'RUNNING'] } },
             ...(taskRunId ? [{ id: taskRunId, engineRunId: null }] : []),
           ],
         },

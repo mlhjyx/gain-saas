@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   evaluateOperationalAlerts,
+  OpsAlertsService,
   type OpsAlertEvaluationSignals,
 } from './ops-alerts.service.js';
+import { OpsService } from './ops.service.js';
 
 const NOW = new Date('2026-11-28T02:00:00.000Z');
 
@@ -111,5 +113,91 @@ describe('evaluateOperationalAlerts（5 项不可静默运维自动告警）', (
     });
     expect(report.status).toBe('WARN');
     expect(report.counts).toEqual({ critical: 0, warn: 5, ok: 0 });
+  });
+});
+
+describe('运营引擎与队列读回', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function services({
+    rejectDeadCount = false,
+    ownerAvailable = true,
+    engineOrigin = 'http://engine.test',
+  } = {}) {
+    const database = {
+      ready: vi.fn(async () => ({})),
+      db: {
+        health: vi.fn(async () => ({})),
+        query: vi.fn(async () => []),
+        ownerPool: ownerAvailable ? {} : null,
+        ownerQuery: vi.fn(async (sql: string) => {
+          if (!sql.includes('outbox_delivery')) return [];
+          if (rejectDeadCount) throw new Error('count unavailable');
+          return [{ n: 0 }];
+        }),
+      },
+    };
+    const config = { ENGINE_ORIGIN: engineOrigin, PLATFORM_AUTHORITY_MODE: 'internal_db' };
+    const temporal = { health: vi.fn(async () => true) };
+    const prisma = { workspace: { findMany: vi.fn(async () => []) } };
+    const alerts = new OpsAlertsService(
+      config as ConstructorParameters<typeof OpsAlertsService>[0],
+      prisma as unknown as ConstructorParameters<typeof OpsAlertsService>[1],
+      database as unknown as ConstructorParameters<typeof OpsAlertsService>[2],
+    );
+    const ops = new OpsService(
+      config as ConstructorParameters<typeof OpsService>[0],
+      database as unknown as ConstructorParameters<typeof OpsService>[1],
+      temporal as unknown as ConstructorParameters<typeof OpsService>[2],
+      {} as ConstructorParameters<typeof OpsService>[3],
+      prisma as unknown as ConstructorParameters<typeof OpsService>[4],
+      {} as ConstructorParameters<typeof OpsService>[5],
+    );
+    return { alerts, ops };
+  }
+
+  it.each([
+    { httpStatus: 200, body: '{"status":"ready"}', ready: true, severity: 'OK' },
+    { httpStatus: 200, body: '{"status":"not_ready"}', ready: false, severity: 'CRITICAL' },
+    { httpStatus: 200, body: '{}', ready: false, severity: 'CRITICAL' },
+    { httpStatus: 200, body: 'malformed', ready: false, severity: 'CRITICAL' },
+    { httpStatus: 503, body: '{"status":"ready"}', ready: false, severity: 'CRITICAL' },
+  ])('概览与告警一致判断 HTTP $httpStatus，响应 $body', async ({ httpStatus, body, ready, severity }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: httpStatus })));
+    const { alerts, ops } = services();
+
+    expect((await ops.overview()).engine).toMatchObject({ ready });
+    expect((await alerts.evaluate(NOW)).alerts.find((item) => item.code === 'RUNTIME_ENGINE_AND_QUEUES'))
+      .toMatchObject({ severity, metric: { engineReady: ready } });
+  });
+
+  it.each([
+    ['http://engine.test/', 'http://engine.test/api/v1/health/ready'],
+    ['http://engine.test/gateway//', 'http://engine.test/gateway/api/v1/health/ready'],
+  ])('概览与告警统一使用规范化的就绪地址 %s', async (engineOrigin, expectedUrl) => {
+    const fetchReady = vi.fn(async (_url: string) =>
+      new Response('{"status":"ready"}', { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchReady);
+    const { alerts, ops } = services({ engineOrigin });
+
+    await ops.overview();
+    await alerts.evaluate(NOW);
+
+    expect(fetchReady.mock.calls.map(([url]) => url)).toEqual([expectedUrl, expectedUrl]);
+  });
+
+  it.each([
+    { rejectDeadCount: true, ownerAvailable: true },
+    { rejectDeadCount: false, ownerAvailable: false },
+  ])('只读 DEAD 数量不可用时发出预警（$rejectDeadCount / $ownerAvailable）', async (scenario) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"status":"ready"}', { status: 200 })));
+    const { alerts, ops } = services(scenario);
+
+    expect((await ops.overview()).redLights.deadDeliveries).toBe(-1);
+    expect((await alerts.evaluate(NOW)).alerts.find((item) => item.code === 'RUNTIME_ENGINE_AND_QUEUES'))
+      .toMatchObject({ severity: 'WARN', metric: { deadOutboxCount: -1, engineReady: true } });
   });
 });

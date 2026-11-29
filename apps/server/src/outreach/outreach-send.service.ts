@@ -573,9 +573,10 @@ export class OutreachSendService {
     const sentDraftIds = new Set(
       batch.sends.filter((send) => send.status === 'SENT').map((send) => send.draftId),
     );
-    const skippedDraftIds = new Set(
-      batch.sends.filter((send) => send.status === 'SKIPPED').map((send) => send.draftId),
-    );
+    const skippedDraftIds = new Set([
+      ...batch.sends.filter((send) => send.status === 'SKIPPED').map((send) => send.draftId),
+      ...decryptedDrafts.filter((draft) => draft.status === 'SKIPPED').map((draft) => draft.id),
+    ]);
     const pending = decryptedDrafts
       .filter((draft) => !sentDraftIds.has(draft.id) && !skippedDraftIds.has(draft.id))
       .slice(0, this.config.OUTREACH_SEND_BATCH_LIMIT);
