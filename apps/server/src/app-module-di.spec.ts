@@ -98,6 +98,7 @@ function runRealAppModuleBootstrap(
     import { startR4TlsServers } from './dist/r4/r4-tls.server.js';
     import { CampaignService } from './dist/campaign/campaign.service.js';
     import { OutreachSendService } from './dist/outreach/outreach-send.service.js';
+    import { OutreachFeedbackRelayService } from './dist/outreach/outreach-feedback-relay.service.js';
     import { OutreachMailboxService } from './dist/outreach/outreach-mailbox.service.js';
     import { OutreachOAuthService } from './dist/outreach/outreach-oauth.service.js';
     import { OutreachOAuthController } from './dist/outreach/outreach-oauth.controller.js';
@@ -140,6 +141,7 @@ function runRealAppModuleBootstrap(
         ['R4Keyring', R4Keyring],
         ['CampaignService', CampaignService],
         ['OutreachSendService', OutreachSendService],
+        ['OutreachFeedbackRelayService', OutreachFeedbackRelayService],
         ['OutreachMailboxService', OutreachMailboxService],
         ['OutreachOAuthService', OutreachOAuthService],
         ['OutreachOAuthController', OutreachOAuthController],

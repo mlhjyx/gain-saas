@@ -12,7 +12,7 @@
   "statBonus": "Bonus credits (used first)",
   "statSpent": "Lifetime spent",
   "unitCredits": "credits",
-  "balanceNote": "Includes {paid} paid credits (~{usd} reference value) and {holds} active hold(s).",
+  "balanceNote": "Includes {paid} paid credits (~{cny} reference value) and {holds} active hold(s).",
   "priceListTitle": "Transparent pricing",
   "priceListDesc": "Company profiles, document parsing and target customer profiles are always free. Paid actions settle on valid outcomes and automatically refund unused holds.",
   "noPrices": "No active price items configured yet",

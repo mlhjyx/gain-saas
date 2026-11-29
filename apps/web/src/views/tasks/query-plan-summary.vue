@@ -3,7 +3,7 @@ import type { QueryPlan } from '#/api/gainos';
 
 import { computed } from 'vue';
 
-import { formatDateTime } from '@gain-saas/shared';
+import { formatDateTime, formatUsdToCny } from '@gain-saas/shared';
 
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
@@ -102,7 +102,7 @@ const state = computed(() => {
 });
 const cost = computed(() => {
   const cents = props.plan.estimatedCostCents;
-  return typeof cents === 'number' && Number.isFinite(cents) ? `$${(cents / 100).toFixed(2)}` : '';
+  return typeof cents === 'number' && Number.isFinite(cents) ? formatUsdToCny(cents / 100) : '';
 });
 </script>
 

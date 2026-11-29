@@ -5,7 +5,7 @@ import { Alert, Button } from 'ant-design-vue';
 import { preferences } from '@vben/preferences';
 
 import {
-  creditsToUsd,
+  creditsToCny,
   formatCredits,
   formatDateTime,
   walletActionLabel,
@@ -300,7 +300,7 @@ onMounted(() => {
           {{
             $t('wallet.balanceNote', {
               paid: formatCredits(summary?.lotsSummary.paidCredits ?? '0'),
-              usd: creditsToUsd(summary?.account.availableCredits ?? '0'),
+              cny: creditsToCny(summary?.account.availableCredits ?? '0'),
               holds: summary?.activeHoldsCount ?? 0,
             })
           }}

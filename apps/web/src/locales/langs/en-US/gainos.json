@@ -1619,7 +1619,7 @@
     "traceTechAttempt": "Attempt",
     "traceTechReason": "Reason code",
     "traceTechScore": "Score",
-    "traceTechCost": "Cost (micros, estimated / actual)",
+    "traceTechCost": "Cost (CNY ¥, estimated / actual)",
     "traceTechRejected": "Rejected candidates",
     "traceTechTraceId": "Trace record",
     "traceSourceOther": "Other sources",

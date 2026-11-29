@@ -390,7 +390,7 @@ describe('P5：配额告警（80% 预警 / 100% 耗尽，每窗口每档一条�
 
   const POLICY = { windowDays: 30, maxRuns: 30, maxSpendMicros: 15_000_000n, enabled: true };
 
-  it('花费达到 80% 产生 WorkspaceQuotaWarning（标题带百分比与明细）', async () => {
+  it('花费达到 80% 产生 WorkspaceQuotaWarning（标题带百分比与人民币明细）', async () => {
     const { service, notificationCreate } = createQuotaService({ policy: POLICY, spentMicros: 12_000_000 });
     await service.consumeOnce();
     expect(notificationCreate).toHaveBeenCalledWith({
@@ -400,6 +400,10 @@ describe('P5：配额告警（80% 预警 / 100% 耗尽，每窗口每档一条�
         title: expect.stringContaining('80%'),
       }),
     });
+    const createdTitle = String(notificationCreate.mock.calls[0]?.[0]?.data?.title ?? '');
+    expect(createdTitle).toContain('¥86.40');
+    expect(createdTitle).toContain('¥108.00');
+    expect(createdTitle).not.toContain('$');
   });
 
   it('运行次数用到上限产生 WorkspaceQuotaExceeded', async () => {

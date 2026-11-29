@@ -495,7 +495,8 @@ test('运营台积分钱包面板：充值、赠点、价目表发布、巡检�
 
   const panel = page.locator('[data-gs="ops-wallet-panel"]');
   await expect(panel).toContainText('Pilot Exporter GmbH');
-  await expect(panel.locator('[data-gs="ops-profit-totals"]')).toContainText('$12.00');
+  await expect(panel.locator('[data-gs="ops-profit-totals"]')).toContainText('¥86.40');
+  await expect(panel.locator('[data-gs="ops-profit-totals"]')).not.toContainText('$');
   await expect(panel.locator('[data-gs="ops-profit-totals"]')).toContainText('毛利率 75%');
 
   await page.locator('[data-gs="ops-topup-order"]').fill('wire-20261126-01');

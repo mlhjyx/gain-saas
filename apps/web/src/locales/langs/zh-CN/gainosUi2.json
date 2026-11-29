@@ -144,8 +144,8 @@
     "sourceYieldColRecords": "采集记录",
     "sourceYieldColQualified": "新增合格",
     "sourceYieldColRate": "合格转化率",
-    "sourceYieldColCost": "实扣成本",
-    "sourceYieldColUnitCost": "单条合格成本",
+    "sourceYieldColCost": "实扣成本（¥）",
+    "sourceYieldColUnitCost": "单条合格成本（¥）",
     "sourceYieldEmptyTitle": "暂无各数据源产出记录",
     "sourceYieldEmptyDesc": "完成寻源任务后，系统将自动统计各数据源的产出与成本表现。"
   }
