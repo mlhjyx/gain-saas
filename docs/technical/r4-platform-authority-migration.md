@@ -1,7 +1,8 @@
 # R4 平台权威迁移：让 gain-saas 接管、GrowthOS 退役
 
 > 文档 ID：`DOC-SAAS-TECH-R4-001`
-> 生命周期：`APPROVED`（产品负责人 2026-10-31 拍板；P0–P6 已施工，P7 待切换窗口）
+> 生命周期：`CLOSED`
+> 生命周期依据：原记录的 P0–P6 已施工，P7 切换经产品负责人于 2026-10-31 批准并于当日完成，GrowthOS 已退役，见 [PRD4-D2 决策登记](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md#111-prd-40-待拍板项-prd4-d1d192026-10-14-登记)。
 > 制定日期：2026-10-30
 > 依据：用户 2026-10-30 指示「GrowthOS 要退役，需要实现什么功能进去，分析和计划清楚」
 > 编写时核验：2026-10-30，xin 运行态（`global-api` env、`capability-probe` 探针、RUNBOOK §1）

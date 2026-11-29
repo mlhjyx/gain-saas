@@ -3,7 +3,7 @@
 # 内嵌模型网关(替代 new-api 的获客模型入口)
 
 > 文档 ID:`DOC-SAAS-MODEL-GATEWAY-001`
-> 生命周期:`CURRENT`
+> 生命周期:`RETIRED`
 > 最后更新:2026-10-29
 
 ## 1. 为什么
