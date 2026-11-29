@@ -199,11 +199,12 @@ const schema = z.object({
   OUTREACH_IMAP_LEASE_TTL_MS: z.coerce.number().int().min(15_000).max(600_000).default(60_000),
   OUTREACH_IMAP_BACKOFF_BASE_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
   OUTREACH_IMAP_BACKOFF_MAX_MS: z.coerce.number().int().min(10_000).max(86_400_000).default(3_600_000),
-  // Wave 3 I4：单工作空间隔离 SSE 实时事件流连接上限、心跳与聚合窗口。
+  // Wave 3 I4：单工作空间隔离 SSE 实时事件流连接上限、心跳、聚合窗口与双进程 DB 增量桥接周期（0=关闭）。
   SSE_MAX_CONNECTIONS_PER_WORKSPACE: z.coerce.number().int().min(1).max(200).default(25),
   SSE_MAX_TOTAL_CONNECTIONS: z.coerce.number().int().min(10).max(20_000).default(2000),
   SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(5_000).max(120_000).default(25_000),
   SSE_COALESCE_WINDOW_MS: z.coerce.number().int().min(0).max(5_000).default(250),
+  SSE_CROSS_PROCESS_SYNC_MS: z.coerce.number().int().min(0).max(60_000).default(5_000),
   // 发送 job 队列 worker（P4-04）：默认关闭；仅在 OUTREACH_SEND_ENABLED=true 且影子关闭时才真正轮询。
   OUTREACH_SENDER_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   OUTREACH_SENDER_INTERVAL_MS: z.coerce.number().int().min(5_000).max(300_000).default(15_000),

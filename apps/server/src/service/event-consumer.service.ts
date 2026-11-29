@@ -7,7 +7,10 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { legacyWorkspaceQuotaAlertsEnabled } from '../shared/legacy-workspace-quota-alerts.js';
 import { DISCOVERY_TASK_RUN_WALLET_REF, extractDiscoveryBillableUnits } from '../wallet/bff-wallet-billing.js';
 import { WalletService } from '../wallet/wallet.service.js';
-import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
+import {
+  mapEventInboxToRealtimeSignals,
+  RealtimeEventsService,
+} from '../tenant/realtime-events.service.js';
 
 /**
  * 事件消费(SD4):pull + ack 主通道。
@@ -416,52 +419,15 @@ export class EventConsumerService implements OnModuleInit {
 
   private emitRealtimeEvent(event: ProjectionEvent): void {
     if (!this.realtime) return;
-    const payload = (event.payload ?? {}) as Record<string, unknown>;
-    const refId = event.aggregateId ?? null;
-    if (event.type.startsWith('DiscoveryRun') || event.type === 'CandidateBatchCompleted') {
-      const runId = discoveryRunId(payload, event.aggregateId) || refId;
-      this.realtime.publish(
-        event.workspaceId,
-        'discovery.progress',
-        { eventType: event.type, runId, status: text(payload.status) || undefined },
-        { coalesceKey: `run:${runId ?? event.type}` },
-      );
-    }
-    if (
-      event.type === 'LeadQualified' ||
-      event.type === 'LeadsScored' ||
-      event.type.includes('Enrich') ||
-      event.type.startsWith('Claim') ||
-      event.type.startsWith('Company')
-    ) {
-      this.realtime.publish(
-        event.workspaceId,
-        'enrichment.ready',
-        { eventType: event.type, refId },
-        { coalesceKey: `enrich:${refId ?? event.type}` },
-      );
-    }
-    if (event.type.includes('Document') || event.type.includes('SellerDocument')) {
-      this.realtime.publish(
-        event.workspaceId,
-        'document.status',
-        { eventType: event.type, documentId: refId },
-        { coalesceKey: `doc:${refId ?? event.type}` },
-      );
-    }
-    if (
-      event.type === 'LeadQualified' ||
-      event.type === 'LeadsScored' ||
-      event.type === 'DiscoveryRunCompleted' ||
-      event.type === 'SanctionsListStale' ||
-      event.type.startsWith('Claim')
-    ) {
-      this.realtime.publish(
-        event.workspaceId,
-        'notification.created',
-        { eventType: event.type, refId },
-        { coalesceKey: `notif:${event.type}` },
-      );
+    const signals = mapEventInboxToRealtimeSignals({
+      type: event.type,
+      aggregateId: event.aggregateId,
+      payload: event.payload,
+    });
+    for (const signal of signals) {
+      this.realtime.publish(event.workspaceId, signal.type, signal.data, {
+        coalesceKey: signal.coalesceKey,
+      });
     }
   }
 
