@@ -20,7 +20,7 @@
 | 技术专题 | [technical/](technical/) | R4 平台权威（含已完结迁移记录）、撤销自动触发、Campaign 控制面、预算配额、邮箱域、触达 SOP 等 |
 | ADR | [technical/adr/](technical/adr/) | 本仓承重决策（产品级与引擎侧 ADR 见下方跨仓入口） |
 | 验收与部署证据 | [evidence/](evidence/) | 按主题分目录的历史验收与走查记录（不替代当前候选的用户验收） |
-| 变更记录 | [changelog.d/](changelog.d/) | 每个改动 PR 一个片段（frontmatter `date`/`title` + 正文四段：起因/改动/测试/未做）；本仓暂无汇编脚本，片段作为变更记录保留 |
+| 变更记录 | [changelog.d/](changelog.d/) | 每个改动 PR 一个片段（新片段用 frontmatter `date`/`title` + 正文四段：起因/改动/测试/未做，早期片段格式不完全一致）；本仓暂无汇编脚本，片段作为变更记录保留 |
 | 官网合作意向 API | [api/cooperation-intents.md](api/cooperation-intents.md) | 给官网前端的公开端点：字段、CORS、限流与 XSS 校验 |
 | 前端发布与页面级回退 | [engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 本机预览、发布形态、历史深链重定向、revert 流程与演练要求 |
 | Ant Design 系统 | [engineering/ui-design-system.md](engineering/ui-design-system.md) | 页面组件、反馈、响应式和测试锚点 |
@@ -34,8 +34,8 @@
 | 主题 | 权威入口 | 说明 |
 | --- | --- | --- |
 | 产品总设计与九模块定义 | [Global 产品总设计](https://github.com/mlhjyx/global-backend/blob/main/docs/product.md) | 本地 `/global/backend/docs/product.md`；定义九模块与共同业务对象 |
-| 仓边界与承重决策 | [产品范围与边界](https://github.com/mlhjyx/global-backend/blob/main/docs/product-scope.md) · [ADR 注册表](https://github.com/mlhjyx/global-backend/blob/main/docs/adr/registry.md) | 本地 `/global/backend/docs/product-scope.md`、`docs/adr/registry.md`；现役 QGO 源码归本仓，未来宿主仍按 `PRD4-D4` 待定 |
-| 发布顺序与开放冲突/决策 | [发布路线](https://github.com/mlhjyx/global-backend/blob/main/docs/status/release-plan.md) · [冲突与开放决策登记](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) | 本地 `/global/backend/docs/status/release-plan.md`、`docs/governance/conflict-register.md`；含前端框架（`CON-FE-006`）、Site Builder（`PRD4-D1`）等未决项与历史替代索引 |
+| 仓边界与承重决策 | [产品范围与边界](https://github.com/mlhjyx/global-backend/blob/main/docs/product-scope.md) · [ADR 注册表](https://github.com/mlhjyx/global-backend/blob/main/docs/adr/registry.md) | 本地 `/global/backend/docs/product-scope.md`、`docs/adr/registry.md`；跨仓职责边界与承重决策登记 |
+| 发布顺序与开放冲突/决策 | [发布路线](https://github.com/mlhjyx/global-backend/blob/main/docs/status/release-plan.md) · [冲突与开放决策登记](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) | 本地 `/global/backend/docs/status/release-plan.md`、`docs/governance/conflict-register.md`；发布顺序、开放冲突与决策，以及历史替代索引 |
 | 引擎当前状态、架构与证据索引 | [引擎当前状态](https://github.com/mlhjyx/global-backend/blob/main/docs/status/current.md) · [当前架构](https://github.com/mlhjyx/global-backend/blob/main/docs/architecture/current.md) · [证据索引](https://github.com/mlhjyx/global-backend/blob/main/docs/evidence/README.md) | 本地 `/global/backend/docs/{status/current.md,architecture/current.md,evidence/README.md}` |
 | 文档校验规则 | [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md) | 本地 `/global/backend/docs/governance/docs-verification.md`；含跨仓只读漂移检查说明 |
 | 工作区规则与宿主机运维 | 本地 `/global/AGENTS.md`（Claude 经同目录 `CLAUDE.md` 链接读到同一份）、`/global/local-config/RUNBOOK.md`（§0 为机器、服务与备份速查） | 仓外共享入口，开工、备份与回退按工作区根读取 |
