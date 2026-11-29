@@ -144,8 +144,8 @@
     "sourceYieldColRecords": "Records",
     "sourceYieldColQualified": "Newly Qualified",
     "sourceYieldColRate": "Qualification Rate",
-    "sourceYieldColCost": "Actual Spend",
-    "sourceYieldColUnitCost": "Cost per Qualified",
+    "sourceYieldColCost": "Actual Spend (¥)",
+    "sourceYieldColUnitCost": "Cost per Qualified (¥)",
     "sourceYieldEmptyTitle": "No source yield records yet",
     "sourceYieldEmptyDesc": "Complete a sourcing task to see yield and cost breakdown by data source."
   }

@@ -1,5 +1,6 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { OutreachFeedbackRelayService } from '../outreach/outreach-feedback-relay.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -130,6 +131,7 @@ export class QgoService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional() private readonly feedbackRelay?: OutreachFeedbackRelayService,
   ) {}
 
   /** 从已接受的线索（LeadQualified 影子行）提升为 QGO：证据门 + 幂等（workspace, leadRef）。 */
@@ -229,6 +231,15 @@ export class QgoService {
       action: 'qgo.promote',
       target: outcome.createdId,
       detail: { leadRef, evidenceCount: evidence.length, campaignId: campaignId ?? null },
+    });
+    this.feedbackRelay?.relayNonBlocking(ctx, {
+      eventId: `qgo:promote:${outcome.createdId}`,
+      eventType: 'opportunity_created',
+      leadId: outcome.qgo.leadRef,
+      icpId: outcome.qgo.icpRef,
+      canonicalCompanyId: outcome.qgo.canonicalCompanyRef,
+      occurredAt: outcome.qgo.createdAt,
+      stage: 'QGO',
     });
     return { qgo: outcome.qgo, created: true as const };
   }
@@ -383,10 +394,20 @@ export class QgoService {
     const evidenceRef = typeof input.evidenceRef === 'string' ? input.evidenceRef.trim() : undefined;
     if (evidenceRef !== undefined && evidenceRef.length > 2048) invalid('evidenceRef 最多 2048 字符');
 
-    const created = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const outcomeResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const sao = await tx.sao.findFirst({
         where: { id: saoId, workspaceId: ctx.workspaceId },
-        select: { id: true, state: true },
+        select: {
+          id: true,
+          state: true,
+          qgo: {
+            select: {
+              leadRef: true,
+              icpRef: true,
+              canonicalCompanyRef: true,
+            },
+          },
+        },
       });
       if (!sao) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'sao not found' } });
       if (sao.state !== 'ACCEPTED') {
@@ -394,7 +415,7 @@ export class QgoService {
           error: { code: 'INVALID_STATE', message: '只有已接受（ACCEPTED）的商机可以登记结果' },
         });
       }
-      return tx.opportunityOutcome.create({
+      const created = await tx.opportunityOutcome.create({
         data: {
           workspaceId: ctx.workspaceId,
           saoId,
@@ -406,7 +427,12 @@ export class QgoService {
           createdBy: ctx.userId,
         },
       });
+      return {
+        created,
+        qgo: sao.qgo ?? null,
+      };
     });
+    const { created, qgo: linkedQgo } = outcomeResult;
     await this.audit.record({
       realm: 'tenant',
       actorId: ctx.userId,
@@ -415,6 +441,17 @@ export class QgoService {
       target: saoId,
       detail: { outcome, occurredAt: occurredAt.toISOString() },
     });
+    if (linkedQgo && (outcome === 'WON' || outcome === 'REPLIED')) {
+      this.feedbackRelay?.relayNonBlocking(ctx, {
+        eventId: `outcome:${outcome.toLowerCase()}:${created.id}`,
+        eventType: outcome === 'WON' ? 'opportunity_won' : 'outreach_reply_positive',
+        leadId: linkedQgo.leadRef,
+        icpId: linkedQgo.icpRef,
+        canonicalCompanyId: linkedQgo.canonicalCompanyRef,
+        occurredAt: created.occurredAt,
+        stage: outcome,
+      });
+    }
     return {
       id: created.id,
       saoId: created.saoId,

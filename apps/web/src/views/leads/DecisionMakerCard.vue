@@ -22,7 +22,7 @@ import type {
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
-import { formatDate as formatDateValue, formatDateTime } from '@gain-saas/shared';
+import { formatDate as formatDateValue, formatDateTime, formatMicrosCny } from '@gain-saas/shared';
 
 import { Alert, Button, Checkbox, Modal, Skeleton, Space, Tag } from 'ant-design-vue';
 
@@ -150,7 +150,7 @@ function fmtMicrousd(raw?: string | null): string {
   if (raw === null || raw === undefined || raw === '') return '—';
   const n = Number(raw);
   if (!Number.isFinite(n)) return '—';
-  return `$${(n / 1_000_000).toFixed(2)}`;
+  return formatMicrosCny(n);
 }
 
 async function loadEnrichmentState(): Promise<void> {

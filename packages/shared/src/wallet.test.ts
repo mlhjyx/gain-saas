@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   WALLET_ACTION_CODES,
   computeGrossMarginPct,
+  creditsToCny,
   creditsToUsd,
   DEFAULT_USD_TO_CNY_RATE,
+  formatCny,
   formatCredits,
   formatMicrosCny,
   formatMicrosUsd,
@@ -49,6 +51,13 @@ describe('shared wallet pure logic', () => {
     expect(formatMicrosCny(null)).toBe('¥0.00');
     expect(formatUsdToCny(10)).toBe('¥72.00');
     expect(formatUsdToCny(10, 7.3)).toBe('¥73.00');
+    expect(formatCny(1234.5)).toBe('¥1,234.50');
+    expect(formatCny(-0.0042)).toBe('-¥0.0042');
+    expect(formatCny(null)).toBe('¥0.00');
+    expect(creditsToCny('100')).toBe('¥7.20');
+    expect(creditsToCny('1250')).toBe('¥90.00');
+    expect(creditsToCny('100', 7.3)).toBe('¥7.30');
+    expect(creditsToCny(null)).toBe('¥0.00');
 
     expect(computeGrossMarginPct('10000000', '3000000')).toBe(70);
     expect(computeGrossMarginPct('0', '1000000')).toBeNull();

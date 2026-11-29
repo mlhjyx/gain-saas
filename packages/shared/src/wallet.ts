@@ -91,6 +91,16 @@ export function creditsToUsd(credits: string | bigint | number): string {
   return formatMicrosUsd(amount * 10_000n);
 }
 
+/** 将积分按标准口径折算为人民币（¥）展示（100 Credits = 1 USD = fxRate CNY）。 */
+export function creditsToCny(
+  credits: string | bigint | number | null | undefined,
+  fxRate: number = DEFAULT_USD_TO_CNY_RATE,
+): string {
+  if (credits === null || credits === undefined) return '¥0.00';
+  const amount = parseCreditsBigInt(credits);
+  return formatMicrosCny(amount * 10_000n, fxRate);
+}
+
 /** 默认美元兑人民币展示汇率（仅用于前端人民币展示折算，不改变底层 micro-USD 接口字段）。 */
 export const DEFAULT_USD_TO_CNY_RATE = 7.2;
 
@@ -139,6 +149,14 @@ export function formatUsdToCny(
   const num = typeof usd === 'number' ? usd : Number(String(usd).trim());
   if (!Number.isFinite(num) || num === 0) return '¥0.00';
   return formatCnyAmount(num * rate);
+}
+
+/** 直接格式化人民币（¥）金额展示（正负号、千分位、极小非零值保留 4 位小数）。 */
+export function formatCny(cny: number | string | null | undefined): string {
+  if (cny === null || cny === undefined) return '¥0.00';
+  const num = typeof cny === 'number' ? cny : Number(String(cny).trim());
+  if (!Number.isFinite(num) || num === 0) return '¥0.00';
+  return formatCnyAmount(num);
 }
 
 function formatCnyAmount(cny: number): string {

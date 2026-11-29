@@ -1,4 +1,5 @@
 import { forwardRef, Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
+import { formatMicrosCny } from '@gain-saas/shared';
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -475,7 +476,7 @@ export class EventConsumerService implements OnModuleInit {
       });
       if (existing) return;
       const detail =
-        `花费 $${(Number(usedSpendMicros) / 1_000_000).toFixed(2)} / $${(Number(maxSpendMicros) / 1_000_000).toFixed(2)}，` +
+        `花费 ${formatMicrosCny(usedSpendMicros)} / ${formatMicrosCny(maxSpendMicros)}，` +
         `运行 ${usedRuns}/${policy.maxRuns} 次`;
       const title =
         type === 'WorkspaceQuotaExceeded'
