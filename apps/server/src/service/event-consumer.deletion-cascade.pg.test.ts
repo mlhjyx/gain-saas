@@ -13,6 +13,9 @@ import type { EngineTokenSigner } from './engine-token.signer.js';
 import { EventConsumerService } from './event-consumer.service.js';
 
 const available = dockerAvailable();
+if (!available && process.env.CI === 'true') {
+  throw new Error('CI requires Docker for disposable PostgreSQL tests');
+}
 
 describe.skipIf(!available)('EventConsumerService PG16 RLS projections', () => {
   let pg: DisposablePostgres;

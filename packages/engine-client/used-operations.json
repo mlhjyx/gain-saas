@@ -1,0 +1,1144 @@
+{
+  "schemaVersion": 1,
+  "operations": [
+    {
+      "method": "DELETE",
+      "path": "/api/v1/companies/{companyId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/icp-rules/{ruleId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/seller-documents/{documentId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/source-channels/{channelId}/enable",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/suppressions/{id}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/canonical-companies",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/canonical-companies/{id}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/canonical-companies/{id}/contact-enrichment-quality-facts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/canonical-companies/{id}/contact-enrichment-quality-facts/{operationRef}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/canonical-companies/{id}/contact-enrichment-results",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/canonical-companies/{id}/contact-enrichment-results/{operationRef}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}",
+      "sources": [
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/claims",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/completeness",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/conflicts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/legal-links",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/market-candidate-sets/latest",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/market-recommendations",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/offerings",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/seller-documents",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/seller-documents/search",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/chunks/{seq}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/signals",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/understanding-preview",
+      "sources": [
+        "apps/server/src/bff/onboarding.controller.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/data-exports",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/data-exports/{exportId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/data-exports/{exportId}/download",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/deletion-requests",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/deletion-requests/{id}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/discovery-runs/{runId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/discovery-runs/{runId}/events",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/discovery-runs/{runId}/jobs",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/discovery-runs/{runId}/result-view",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/discovery-runs/{runId}/streaming-progress",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/evaluation/coverage",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/evaluation/sets/{id}/report",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/events",
+      "sources": [
+        "apps/server/src/service/event-consumer.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/health/live",
+      "sources": [
+        "apps/server/src/health/health.controller.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/health/ready",
+      "sources": [
+        "apps/server/src/ops/ops-engine-readiness.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps/{icpId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps/{icpId}/backtests",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps/{icpId}/feedback",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps/{icpId}/feedback/summary",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps/{icpId}/lead-queues",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/icps/{icpId}/query-plans",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/imported-buyers/{batchId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/internal/workspaces/{id}/purge",
+      "sources": [
+        "apps/server/src/ops/ops-workspace-purge.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/judgment-reviews",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/judgments/stats",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/judgments/{id}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/leads",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/leads/{leadId}/outreach-drafts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/leads/{leadId}/package",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-candidate-generations/{generationId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-candidate-sets/{setId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-candidate-sets/{setId}/revisions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-candidate-sets/{setId}/revisions/{revision}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/metrics/billing-reconciliation",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/metrics/catalog",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/metrics/observations",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/metrics/rollups",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/metrics/source-yield",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/metrics/vric",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/ops-agents",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/ops/provider-health",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/platform-authority/fence-ack-jwks",
+      "sources": [
+        "apps/server/src/r4/fence-ack-verifier.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/reports/battle-csv",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/reports/weekly",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/runs/{runId}/trace",
+      "sources": [
+        "apps/server/src/tenant/run-trace.controller.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/seller-documents/{documentId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/seller-documents/{documentId}/content",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/seller-documents/{documentId}/download-url",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/source-channels",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/source-channels/available",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/source-channels/import-template",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/source-channels/{channelId}",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/source-channels/{channelId}/records",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/suppressions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/suppressions/{id}/decisions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspace/usage-summary",
+      "sources": [
+        "apps/server/src/tenant/workspace-context.controller.ts"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/companies/{companyId}",
+      "sources": [
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/icp-rules/{ruleId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/icps/{icpId}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/ops-agents/{agentKey}/status",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/source-channels/{channelId}",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/workspace",
+      "sources": [
+        "apps/server/src/tenant/workspaces.controller.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/canonical-companies/{id}/contact-enrichment-results/{operationRef}/recover",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/canonical-companies/{id}/discover-contacts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/canonical-companies/{id}/enrich-contacts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/canonical-companies/{id}/guess-emails",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claims/{claimId}/approve",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claims/{claimId}/reject",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claims/{claimId}/revoke",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies",
+      "sources": [
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/claim-drafts",
+      "sources": [
+        "apps/server/src/tenant/claim-drafts.controller.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/claims",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/confirm",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/icps",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/market-candidate-generations",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/onboarding-facts",
+      "sources": [
+        "apps/server/src/bff/onboarding.controller.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/seller-documents/presign",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/claim-drafts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/claim-previews",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/commit",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/multipart/complete",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/multipart/init",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/understanding/recompute",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/understanding/retry",
+      "sources": [
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/website-candidates",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/conflicts/{conflictId}/resolve",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/contact-points/{pointId}/bounce-events",
+      "sources": [
+        "apps/server/src/outreach/outreach-bounce-writeback.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/contact-points/{pointId}/verify",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/data-exports",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/deletion-requests",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/discovery-runs/{runId}/cancel",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/evaluation/sets",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/evaluation/sets/{id}/labels",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/events/ack",
+      "sources": [
+        "apps/server/src/service/event-consumer.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/execution-budget/workspace-technical-quote",
+      "sources": [
+        "apps/server/src/bff/engine-budget-grant.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/outcomes/outreach",
+      "sources": [
+        "apps/server/src/outreach/outreach-feedback-relay.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/activate",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/backtests",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/feedback/recompute",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/feedback/record",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/qualify",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/query-plans",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/rejudge",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/icps/{icpId}/rules",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/imported-buyers",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/imported-buyers/preview",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/internal/campaign-plans/draft",
+      "sources": [
+        "apps/server/src/campaign/campaign-plan-engine.client.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/internal/workspaces/{id}/purge",
+      "sources": [
+        "apps/server/src/ops/ops-workspace-purge.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/judgment-reviews/{id}/claim",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/judgment-reviews/{id}/resolve",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/leads/{leadId}/accept",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/leads/{leadId}/outcomes",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/leads/{leadId}/outreach-drafts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/leads/{leadId}/reject",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/leads/{leadId}/sanctions-review",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market-candidate-generations/{generationId}/execute",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market-candidate-generations/{generationId}/recover",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market-candidate-sets/{setId}/candidates/{candidateId}/feedback",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/ops/provider-health/refresh",
+      "sources": [
+        "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/contact-eligibility",
+      "sources": [
+        "apps/server/src/outreach/outreach-eligibility.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/check",
+      "sources": [
+        "apps/server/src/outreach/outreach-dnc.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/suppress",
+      "sources": [
+        "apps/server/src/outreach/outreach-dnc.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/platform-authority/revocations",
+      "sources": [
+        "apps/server/src/r4/revocation-client.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/query-plans/{planId}/confirm",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/query-plans/{planId}/execute",
+      "sources": [
+        "apps/server/src/bff/acquisition-tasks.controller.ts",
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/seller-documents/{documentId}/retry",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/source-channels",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/source-channels/{channelId}/enable",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/source-channels/{channelId}/preview",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/source-channels/{channelId}/records/review",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/source-channels/{channelId}/run",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/source-channels/{channelId}/test",
+      "sources": [
+        "apps/server/src/ops/ops-channels.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/suppressions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/suppressions/{id}/decisions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/content",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/companies/{companyId}/seller-documents/{documentId}/parts/{partNumber}",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    }
+  ]
+}

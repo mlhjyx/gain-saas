@@ -1,0 +1,206 @@
+import { execFileSync } from "node:child_process";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { verifyShards, recordAttempt, verifyApproval } from "./e2e-gate.mjs";
+const shard = (i) => ({
+  name: "e2e (" + i + "/4)",
+  conclusion: "success",
+  steps: [
+    { name: "Run Playwright shard " + i + "/4", conclusion: "success" },
+    { name: "Verify nonempty shard", conclusion: "success" },
+  ],
+});
+test("current run inherits untouched shards and rejects absent, incomplete, or duplicated receipts", () => {
+  const jobs = new Map();
+  recordAttempt(jobs, [1, 2, 3, 4].map(shard));
+  recordAttempt(jobs, [shard(3)]);
+  verifyShards("success", "true", "success", jobs);
+  for (const result of ["cancelled", "timed_out", "skipped", ""])
+    assert.throws(() => verifyShards("success", "true", result, jobs));
+  for (const scope of ["", "TRUE", "0"])
+    assert.throws(() => verifyShards("success", scope, "success", jobs));
+  assert.throws(() => verifyShards("failure", "false", "skipped", jobs));
+  verifyShards("success", "false", "skipped", new Map());
+  jobs.get("e2e (1/4)").steps[0].conclusion = "skipped";
+  assert.throws(() => verifyShards("success", "true", "success", jobs));
+  jobs.delete("e2e (1/4)");
+  assert.throws(() => verifyShards("success", "true", "success", jobs));
+  assert.throws(() => recordAttempt(jobs, [shard(1), shard(1)]));
+});
+test("label must still exist on the candidate and postdate last failure", () => {
+  const label = { name: "ci-test-rerun-approved" };
+  const pr = { head: { sha: "head" }, labels: [label] };
+  const events = [{ event: "labeled", label, created_at: "2026-01-02T00:00:00Z" }];
+  const time = Date.parse(events[0].created_at);
+  verifyApproval(pr, events, "head", time - 1);
+  assert.throws(() => verifyApproval(pr, events, "head", time));
+  assert.throws(() => verifyApproval({ ...pr, labels: [] }, events, "head", time - 1));
+  assert.throws(() => verifyApproval(pr, events, "other", time - 1));
+});
+
+test("history uses the full run set and inherits only within the current run", async () => {
+  const { checkHistory } = await import("./e2e-gate.mjs");
+  const job = (name, steps) => ({
+    name,
+    conclusion: "success",
+    steps: steps.map((name) => ({ name, conclusion: "success" })),
+  });
+  const core = [
+    job("classify changes", ["Classify candidate changes"]),
+    job("secret scan", ["Load committed scanning policy", "Gitleaks"]),
+    job("build · test · contract", [
+      "Fail closed when change classification did not succeed",
+      "Workflow topology",
+      "CI governance tests",
+      "Action pins (40-hex SHA)",
+      "Engine call surface",
+      "Engine contract pin（offline）",
+      "Engine client types must match the pinned contract",
+      "Compare producer pin against event base",
+      "Compare candidate gates with event base",
+      "Zero-jargon terminology lint",
+      "Date format lint",
+      "Prisma generate (server client)",
+      "Build (shared → ops-pg → engine-client → server → web)",
+      "Web typecheck",
+      "Test",
+    ]),
+  ];
+  const current = {
+    id: 4,
+    path: ".github/workflows/ci.yml",
+    workflow_id: 7,
+    head_sha: "head",
+    run_attempt: 2,
+  };
+  const prior = { ...current, id: 1, run_attempt: 1, status: "completed" };
+  const failed = {
+    name: "e2e (1/4)",
+    conclusion: "failure",
+    steps: [
+      {
+        name: "Run Playwright shard 1/4",
+        conclusion: "failure",
+        completed_at: "2026-01-01T00:00:00Z",
+      },
+    ],
+  };
+  const label = { name: "ci-test-rerun-approved" };
+  const api = new Map([
+    ["actions/runs/4", current],
+    ["actions/workflows/7/runs?head_sha=head", [current, prior]],
+    ["actions/runs/4/attempts/1/jobs", [...core, ...[1, 2, 3].map(shard)]],
+    ["actions/runs/4/attempts/2/jobs", [shard(4)]],
+    ["actions/runs/1/attempts/1/jobs", [failed, shard(4)]],
+    ["pulls/2", { head: { sha: "head" }, labels: [label] }],
+    ["issues/2/timeline", []],
+  ]);
+  const env = {
+    HEAD_SHA: "head",
+    GITHUB_RUN_ID: "4",
+    GITHUB_RUN_ATTEMPT: "2",
+    PR_NUMBER: "2",
+    DOCS_ONLY: "false",
+    WEB_E2E_NEEDED: "true",
+    CLASSIFY_RESULT: "success",
+    SHARD_RESULT: "success",
+    CONTRACT_CHANGED: "false",
+  };
+  const run = () =>
+    checkHistory((path) => {
+      assert.ok(api.has(path), "API unavailable");
+      return api.get(path);
+    }, env);
+  assert.throws(run, /approval/);
+  api
+    .get("issues/2/timeline")
+    .push({ event: "labeled", label, created_at: "2026-01-01T00:01:00Z" });
+  run();
+  api.get("actions/runs/4/attempts/2/jobs").pop();
+  assert.throws(run, /missing attempt/);
+  api.set("actions/runs/4/attempts/2/jobs", [{ name: "e2e", conclusion: null }]);
+  assert.throws(run); // other run's successful fourth shard cannot fill this gap
+  api.set("actions/runs/4/attempts/2/jobs", [shard(4)]);
+  core[2].steps.find((s) => s.name === "Test").conclusion = "skipped";
+  assert.throws(run, /missing successful Test/);
+  core[2].steps.find((s) => s.name === "Test").conclusion = "success";
+  const history = "actions/runs/1/attempts/1/jobs";
+  // Both edited and labeled events use the same pull_request run API shape.
+  {
+    prior.event = current.event = "pull_request";
+    prior.conclusion = "cancelled";
+    api.set(history, []);
+    run();
+    api.set(history, [{ name: "queued shard", conclusion: "cancelled", steps: [] }]);
+    run();
+  }
+  prior.conclusion = "failure";
+  api.set(history, []);
+  assert.throws(run, /missing attempt/);
+  prior.conclusion = "cancelled";
+  api.get("issues/2/timeline").length = 0;
+  api.set(history, [{ ...failed, conclusion: "cancelled" }]);
+  assert.throws(run, /approval/);
+  const duringUpload = { name: "Upload Playwright artifacts on failure", conclusion: "failure" };
+  api.set(history, [{ ...failed, steps: [...failed.steps, duringUpload] }]);
+  assert.throws(run, /approval/);
+  api.set(history, [{ ...failed, steps: [{ ...duringUpload,
+    name: "Build oasdiff/oasdiff-action/breaking@" + "a".repeat(40) }] }]);
+  run();
+  // A runner setup failure may cancel later steps without ever starting a test.
+  api.set(history, [{ ...failed, steps: [
+    { name: "Install", conclusion: "failure" }, { name: "Test", conclusion: "cancelled" },
+  ] }]);
+  run();
+  const contractLabel = { name: "engine-contract-breaking-approved" };
+  api.get("pulls/2").labels.push(contractLabel);
+  api.set(history, [{ ...failed, steps: [{ ...failed.steps[0], name: "oasdiff engine contract breaking" }] }]);
+  assert.throws(run, /approval/);
+  api.get("issues/2/timeline").push({ event: "labeled", label: contractLabel, created_at: "2026-01-01T00:01:00Z" });
+  run();
+  // A concurrent push cannot hide a completed leaf failure; the draining aggregate is immaterial.
+  prior.status = "in_progress";
+  prior.event = "push";
+  api.set(history, [{ ...failed, status: "completed" }, { name: "e2e", status: "in_progress" }]);
+  assert.throws(run, /approval/);
+  api.set(history, [{ ...shard(1), status: "completed" }, { name: "e2e", status: "in_progress" }]);
+  run();
+  prior.status = "completed";
+  prior.run_attempt = 2;
+  api.set(history, []);
+  api.set("actions/runs/1/attempts/1", { status: "completed", conclusion: "cancelled" });
+  api.set("actions/runs/1/attempts/2/jobs", [shard(3)]);
+  run();
+  api.get("actions/runs/1/attempts/1").conclusion = "failure";
+  assert.throws(run, /missing attempt/);
+  prior.run_attempt = 1;
+  api.delete("actions/runs/1/attempts/1/jobs");
+  assert.throws(run, /API unavailable/);
+});
+
+test("Playwright report counts executed cases once across retries, excluding skipped cases", async () => {
+  const { count } = await import("./verify-playwright-count.mjs");
+  const suite = (statuses) => ({
+    specs: [
+      { tests: statuses.map((values) => ({ results: values.map((status) => ({ status })) })) },
+    ],
+  });
+  assert.equal(count({ suites: [] }), 0);
+  assert.equal(count({ suites: [suite([["skipped"]])] }), 0);
+  assert.equal(count({ suites: [suite([["failed", "passed"], ["skipped"], ["passed"]])] }), 2);
+});
+
+test("every workflow step has a historical failure classification", async () => {
+  const { classifyStep } = await import("./e2e-gate.mjs");
+  const source = execFileSync("/usr/bin/python3", ["-c", [
+    "import json, yaml",
+    "doc = yaml.load(open('.github/workflows/ci.yml'), Loader=yaml.BaseLoader)",
+    "print(json.dumps([s.get('name') or 'Run ' + s['uses'] for j in doc['jobs'].values() for s in j['steps']]))",
+  ].join("\n")], { encoding: "utf8" });
+  for (const name of JSON.parse(source)) {
+    assert.ok(classifyStep(name.replace("${{ matrix.shard }}", "1")), name);
+  }
+  assert.equal(classifyStep("Build oasdiff/oasdiff-action/breaking@" + "a".repeat(40)), "setup");
+  assert.equal(classifyStep("Upload Playwright artifacts on failure"), "setup");
+  assert.equal(classifyStep("Unregistered step"), undefined);
+});

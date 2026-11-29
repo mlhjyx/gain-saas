@@ -13,6 +13,9 @@ import {
 import { OpsWorkspacePurgeService } from './ops-workspace-purge.service.js';
 
 const available = dockerAvailable();
+if (!available && process.env.CI === 'true') {
+  throw new Error('CI requires Docker for disposable PostgreSQL tests');
+}
 
 describe.skipIf(!available)('Workspace offboarding & purge PG16 FORCE RLS end-to-end', () => {
   let pg: DisposablePostgres;
