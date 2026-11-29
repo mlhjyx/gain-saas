@@ -812,6 +812,15 @@ test.describe("late document initialization must not survive switching away", ()
           (window as unknown as { __probeIntervals: Map<number, number> }).__probeIntervals.values(),
         ).filter((timeout) => timeout === 10_000).length,
     );
+  const realtimeTaskCount = (page: import("@playwright/test").Page) =>
+    page.evaluate(() => {
+      const stats = (
+        window as unknown as {
+          __gainosRealtimeStats?: () => { tasksByName?: Record<string, number> };
+        }
+      ).__gainosRealtimeStats?.();
+      return stats?.tasksByName?.["company-docs"] ?? 0;
+    });
   const docsPanel = (page: import("@playwright/test").Page) =>
     page.locator('[data-gs="company-docs"]');
   const openDocuments = async (
@@ -845,7 +854,7 @@ test.describe("late document initialization must not survive switching away", ()
   test("switching views before the first read resolves never installs polling", async ({ page }) => {
     await installIntervalProbe(page);
     await setup(page, singleCell);
-    const baseline = await tenSecondTimers(page);
+    const baseline = await realtimeTaskCount(page);
     const gate = deferred();
     const reached = deferred();
     await page.route(apiRoute(`/companies/${ID.company}/seller-documents`), async (route) => {
@@ -876,13 +885,14 @@ test.describe("late document initialization must not survive switching away", ()
     await response.finished();
     await flush(page);
     await flush(page);
-    expect(await tenSecondTimers(page)).toBe(baseline);
+    expect(await realtimeTaskCount(page)).toBe(baseline);
+    expect(await tenSecondTimers(page)).toBe(0);
   });
 
   test("a stale open from company A cannot install polling after switching to B", async ({ page }) => {
     await installIntervalProbe(page);
     await setup(page, singleCell);
-    const baseline = await tenSecondTimers(page);
+    const baseline = await realtimeTaskCount(page);
     const gate = deferred();
     const reached = deferred();
     await page.route(apiRoute(`/companies/${ID.company}/seller-documents`), async (route) => {
@@ -921,9 +931,11 @@ test.describe("late document initialization must not survive switching away", ()
     await response.finished();
     await flush(page);
     await flush(page);
-    // B 自己的轮询仍在其生命周期内；A 的迟到响应不能额外装一个。
-    expect(await tenSecondTimers(page)).toBe(baseline + 1);
+    // B 自己的实时可见性任务仍在其生命周期内；A 的迟到响应不能额外装一个，且零遗留 setInterval。
+    expect(await realtimeTaskCount(page)).toBe(baseline + 1);
+    expect(await tenSecondTimers(page)).toBe(0);
     await showFacts(page);
-    expect(await tenSecondTimers(page)).toBe(baseline);
+    expect(await realtimeTaskCount(page)).toBe(baseline);
+    expect(await tenSecondTimers(page)).toBe(0);
   });
 });

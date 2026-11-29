@@ -23,6 +23,8 @@ import { OpsChannelsService } from './ops-channels.service.js';
 import { OpsAlertsService } from './ops-alerts.service.js';
 import { OpsEngineClient } from './ops-engine.client.js';
 import { OpsWorkspacePurgeService } from './ops-workspace-purge.service.js';
+import { OpsPlatformCapabilitiesController } from './ops-platform-capabilities.controller.js';
+import { OpsPlatformCapabilitiesService } from './ops-platform-capabilities.service.js';
 import { CooperationIntentOpsController } from '../cooperation/cooperation-ops.controller.js';
 import { CooperationIntentService } from '../cooperation/cooperation.service.js';
 import { OpsWalletController } from '../wallet/ops-wallet.controller.js';
@@ -38,6 +40,7 @@ import { WalletModule } from '../wallet/wallet.module.js';
   controllers: [
     OpsAuthController,
     OpsController,
+    OpsPlatformCapabilitiesController,
     OpsRevocationController,
     OpsAttributionController,
     CooperationIntentOpsController,
@@ -55,6 +58,7 @@ import { WalletModule } from '../wallet/wallet.module.js';
     OpsAlertsService,
     OpsCampaignMetricsService,
     OpsWorkspacePurgeService,
+    OpsPlatformCapabilitiesService,
     CooperationIntentService,
     AuditService,
     PrismaService,

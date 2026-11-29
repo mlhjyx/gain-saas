@@ -15,6 +15,7 @@ import { BFF_ROUTES, PLATFORM_LAWFUL_BASIS, budgetQuoteRequest, engineRequestBod
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { TenantModule } from '../tenant/tenant.module.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 import { ServiceModule } from '../service/service.module.js';
 import { APP_CONFIG, ConfigModule } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -98,6 +99,7 @@ export class BffHandler {
     private readonly compliance: ComplianceDeclarationService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() private readonly wallet?: WalletService,
+    @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
   private logMarketCandidatePrepareFailure(route: BffRoute, status: number, error: ClientErrorBody): void {
@@ -394,6 +396,7 @@ export class BffHandler {
           target: route.saasPath,
           detail: { method: req.method, workspaceId: tenant.workspaceId },
         });
+        this.publishRealtimeMutation(tenant.workspaceId, route.saasPath, matched.params);
       }
       // EngineHttp 对非 JSON(如 CSV/二进制)返回原始 Buffer + contentType;
       // 直接 json() 会把 Buffer 序列化成 {type:"Buffer",data:[…]} 的垃圾响应。
@@ -428,6 +431,47 @@ export class BffHandler {
       res.status(502).json(clientError);
     }
   }
+
+  private publishRealtimeMutation(
+    workspaceId: string,
+    saasPath: string,
+    params: Record<string, string>,
+  ): void {
+    if (!this.realtime) return;
+    if (saasPath.includes('seller-documents')) {
+      this.realtime.publish(
+        workspaceId,
+        'document.status',
+        { companyId: params.companyId, documentId: params.documentId, path: saasPath },
+        { coalesceKey: `doc:${params.companyId ?? ''}:${params.documentId ?? ''}` },
+      );
+      return;
+    }
+    if (saasPath.includes('query-plans') || saasPath.includes('discovery-runs')) {
+      this.realtime.publish(
+        workspaceId,
+        'discovery.progress',
+        { planId: params.planId, runId: params.runId, path: saasPath },
+        { coalesceKey: `discovery:${params.planId ?? params.runId ?? saasPath}` },
+      );
+      return;
+    }
+    if (
+      saasPath.includes('understanding') ||
+      saasPath.includes('discover-contacts') ||
+      saasPath.includes('guess-emails') ||
+      saasPath.includes('contact-points') ||
+      saasPath.includes('claims') ||
+      saasPath.includes('leads/')
+    ) {
+      this.realtime.publish(
+        workspaceId,
+        'enrichment.ready',
+        { companyId: params.companyId, leadId: params.leadId, path: saasPath },
+        { coalesceKey: `enrich:${params.companyId ?? params.leadId ?? saasPath}` },
+      );
+    }
+  }
 }
 
 /**
@@ -442,7 +486,7 @@ export function registerBffMiddleware(
   guard: BffGuard,
 ): void {
   express.use(async (req: Request, res: Response, next: () => void) => {
-    if (!req.path.startsWith('/api/') || req.path.startsWith('/api/auth') || req.path.startsWith('/api/members') || req.path.startsWith('/api/ops') || req.path.startsWith('/api/audit') || req.path === '/api/deletion-mirrors' || req.path.startsWith('/api/deletion-mirrors/') || req.path.startsWith('/api/runs') || req.path.startsWith('/api/notifications') || req.path.startsWith('/api/workspace') || req.path.startsWith('/api/wallet') || req.path.startsWith('/api/onboarding') || req.path.startsWith('/api/tasks') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/qgos') || req.path.startsWith('/api/saos') || req.path.startsWith('/api/outreach') || req.path.startsWith('/api/public/outreach') || req.path.startsWith('/api/public/cooperation-intents') || req.path.startsWith('/api/internal/')) {
+    if (!req.path.startsWith('/api/') || req.path.startsWith('/api/auth') || req.path.startsWith('/api/members') || req.path.startsWith('/api/ops') || req.path.startsWith('/api/audit') || req.path === '/api/deletion-mirrors' || req.path.startsWith('/api/deletion-mirrors/') || req.path.startsWith('/api/runs') || req.path.startsWith('/api/notifications') || req.path.startsWith('/api/v1/events') || req.path.startsWith('/api/workspace') || req.path.startsWith('/api/wallet') || req.path.startsWith('/api/onboarding') || req.path.startsWith('/api/tasks') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/qgos') || req.path.startsWith('/api/saos') || req.path.startsWith('/api/outreach') || req.path.startsWith('/api/public/outreach') || req.path.startsWith('/api/public/cooperation-intents') || req.path.startsWith('/api/internal/')) {
       next();
       return;
     }

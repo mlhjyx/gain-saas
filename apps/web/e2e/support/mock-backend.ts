@@ -184,6 +184,14 @@ export async function installMockBackend(
     ) {
       return route.continue();
     }
+    if (request.method() === 'GET' && path === '/v1/events/stream') {
+      return route.fulfill({
+        body: 'event: heartbeat\ndata: {"id":"mock","type":"heartbeat","occurredAt":"2026-11-29T06:00:00.000Z","data":{"connected":true}}\n\n',
+        contentType: 'text/event-stream; charset=utf-8',
+        headers: { 'cache-control': 'no-cache' },
+        status: 200,
+      });
+    }
 
     let body: unknown = null;
     try {

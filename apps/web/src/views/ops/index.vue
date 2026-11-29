@@ -3,10 +3,16 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Input } from 'ant-design-vue';
+import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
+import { preferences, updatePreferences } from '@vben/preferences';
 
 import GsModal from '#/components/gainos/ui/gs-modal.vue';
 import { feedback } from '#/feedback';
+import { $t } from '#/locales';
 
+import OpsAgentsPanel from './components/ops-agents-panel.vue';
+import OpsBillingReconciliationPanel from './components/ops-billing-reconciliation-panel.vue';
+import OpsEvaluationPanel from './components/ops-evaluation-panel.vue';
 import OpsWorkspaceGovernance from './components/ops-workspace-governance.vue';
 import OpsWalletPanel from './components/ops-wallet-panel.vue';
 
@@ -25,24 +31,53 @@ const loginError = ref('');
 const loggingIn = ref(false);
 const operator = ref<{ email: string } | null>(null);
 
-const TABS = [
+const TABS = computed(() => [
   { key: 'overview', label: '概览' },
   { key: 'users', label: '用户' },
   { key: 'workspaces', label: '工作空间' },
   { key: 'cooperation-intents', label: '合作意向' },
   { key: 'providers', label: '数据源' },
+  { key: 'ops-agents', label: $t('opsWave3.tabs.opsAgents') },
   { key: 'campaign-attribution', label: '战役归因' },
   { key: 'campaign-metrics', label: '战役指标' },
   { key: 'channels', label: '渠道数据源' },
   { key: 'sources', label: '监控源' },
   { key: 'wallet', label: '积分钱包' },
+  { key: 'billing-reconciliation', label: $t('opsWave3.tabs.billingReconciliation') },
+  { key: 'evaluation', label: $t('opsWave3.tabs.evaluation') },
   { key: 'budget', label: '预算' },
   { key: 'diagnostics', label: '诊断' },
   { key: 'schedules', label: '调度' },
   { key: 'revocations', label: '平台撤销' },
   { key: 'audit', label: '审计' },
-] as const;
-const VALID_TABS = new Set<string>(TABS.map((tab) => tab.key));
+]);
+const VALID_TABS = new Set<string>([
+  'overview',
+  'users',
+  'workspaces',
+  'cooperation-intents',
+  'providers',
+  'ops-agents',
+  'campaign-attribution',
+  'campaign-metrics',
+  'channels',
+  'sources',
+  'wallet',
+  'billing-reconciliation',
+  'evaluation',
+  'budget',
+  'diagnostics',
+  'schedules',
+  'revocations',
+  'audit',
+]);
+
+async function toggleOpsLocale(): Promise<void> {
+  const nextLocale: SupportedLanguagesType =
+    preferences.app.locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+  await loadLocaleMessages(nextLocale);
+  updatePreferences({ app: { locale: nextLocale } });
+}
 function tabFromRoute(): string {
   const raw = route.query.tab;
   const key = Array.isArray(raw) ? raw[0] : raw;
@@ -103,6 +138,15 @@ const providers = ref<Row[]>([]);
 const sources = ref<Row[]>([]);
 const budget = ref<{ accounts: Row[]; authorities: Row[] } | null>(null);
 const workspaces = ref<Row[]>([]);
+const workspaceOptions = computed(() =>
+  workspaces.value
+    .map((w) => ({
+      id: String(w.id ?? ''),
+      name: String(w.name ?? w.id ?? ''),
+      status: typeof w.status === 'string' ? w.status : undefined,
+    }))
+    .filter((w) => Boolean(w.id)),
+);
 const users = ref<Row[]>([]);
 const userQuery = ref('');
 const userBusy = ref('');
@@ -198,7 +242,7 @@ const channelForm = ref({
 const CHANNEL_CATEGORIES = ['trade_fair', 'customs', 'association', 'directory', 'tender', 'other'] as const;
 const CHANNEL_STATUSES = ['DISABLED', 'ENABLED', 'AUTO_DISABLED'] as const;
 
-const activeLabel = computed(() => TABS.find((tab) => tab.key === active.value)?.label ?? '');
+const activeLabel = computed(() => TABS.value.find((tab) => tab.key === active.value)?.label ?? '');
 
 async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
@@ -1141,6 +1185,9 @@ async function switchTab(tab: string, syncUrl = true): Promise<void> {
   if (normalized === 'campaign-metrics') await loadCampaignMetrics();
   if (normalized === 'channels') await loadChannels();
   if (normalized === 'sources') await loadSources();
+  if (normalized === 'billing-reconciliation' || normalized === 'evaluation') {
+    if (workspaces.value.length === 0) await loadWorkspaces();
+  }
   if (normalized === 'budget') await loadBudget();
   if (normalized === 'diagnostics') await Promise.all([loadWorkspaces(), loadGlobalDiagnostics()]);
   if (normalized === 'schedules') await loadSchedules();
@@ -1420,6 +1467,9 @@ onMounted(checkSession);
       <header class="ops__header">
         <div class="ops__brand-inline"><span class="ops__mark">◎</span><strong>GainOS 运营台</strong><span class="ops__tag">Operator</span></div>
         <div class="ops__operator">
+          <button type="button" data-gs="ops-locale-toggle" @click="toggleOpsLocale">
+            {{ preferences.app.locale === 'zh-CN' ? 'EN' : '中文' }}
+          </button>
           <span>{{ operator?.email }}</span>
           <button type="button" @click="logout">退出</button>
         </div>
@@ -1973,6 +2023,26 @@ onMounted(checkSession);
 
           <section v-else-if="active === 'wallet'" class="ops__stack">
             <OpsWalletPanel @error="error = $event" @notice="notice = $event" />
+          </section>
+
+          <section v-else-if="active === 'ops-agents'" class="ops__stack">
+            <OpsAgentsPanel @error="error = $event" @notice="notice = $event" />
+          </section>
+
+          <section v-else-if="active === 'billing-reconciliation'" class="ops__stack">
+            <OpsBillingReconciliationPanel
+              :workspaces="workspaceOptions"
+              @error="error = $event"
+              @notice="notice = $event"
+            />
+          </section>
+
+          <section v-else-if="active === 'evaluation'" class="ops__stack">
+            <OpsEvaluationPanel
+              :workspaces="workspaceOptions"
+              @error="error = $event"
+              @notice="notice = $event"
+            />
           </section>
 
           <section v-else-if="active === 'budget' && budget" class="ops__stack">

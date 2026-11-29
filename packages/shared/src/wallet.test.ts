@@ -3,8 +3,11 @@ import {
   WALLET_ACTION_CODES,
   computeGrossMarginPct,
   creditsToUsd,
+  DEFAULT_USD_TO_CNY_RATE,
   formatCredits,
+  formatMicrosCny,
   formatMicrosUsd,
+  formatUsdToCny,
   parseCreditsBigInt,
   summarizeWalletLots,
   walletActionLabel,
@@ -37,6 +40,15 @@ describe('shared wallet pure logic', () => {
     expect(formatMicrosUsd('1500000')).toBe('$1.50');
     expect(formatMicrosUsd('25000')).toBe('$0.03');
     expect(formatMicrosUsd('-500000')).toBe('-$0.50');
+
+    expect(DEFAULT_USD_TO_CNY_RATE).toBe(7.2);
+    expect(formatMicrosCny('1000000')).toBe('¥7.20');
+    expect(formatMicrosCny(1_000_000_000)).toBe('¥7,200.00');
+    expect(formatMicrosCny('-500000')).toBe('-¥3.60');
+    expect(formatMicrosCny(500)).toBe('¥0.0036');
+    expect(formatMicrosCny(null)).toBe('¥0.00');
+    expect(formatUsdToCny(10)).toBe('¥72.00');
+    expect(formatUsdToCny(10, 7.3)).toBe('¥73.00');
 
     expect(computeGrossMarginPct('10000000', '3000000')).toBe(70);
     expect(computeGrossMarginPct('0', '1000000')).toBeNull();

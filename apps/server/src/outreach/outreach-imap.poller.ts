@@ -6,6 +6,7 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -19,6 +20,17 @@ import {
   type MailboxAuthMode,
   type StoredMailboxCredentials,
 } from './outreach-pii.constants.js';
+import {
+  DEFAULT_OUTREACH_BACKOFF_BASE_MS,
+  DEFAULT_OUTREACH_BACKOFF_MAX_MS,
+  DEFAULT_OUTREACH_CONCURRENCY,
+  DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
+  MailboxBackoffTracker,
+  clampConcurrency,
+  resolveRuntimeTimeoutMs,
+  runBoundedPool,
+  runWithHardTimeout,
+} from './outreach-worker-pool.js';
 
 export const OUTREACH_IMAP_CLIENT = Symbol('OUTREACH_IMAP_CLIENT');
 
@@ -39,6 +51,11 @@ export interface OutreachImapCredentials {
   readonly accessToken?: string;
 }
 
+export interface OutreachImapCallOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
 /**
  * 极窄的 IMAP 客户端接口：支持按租户 BYO 凭据连接或兼容单信箱配置，提供取未读、标已读与连通性自检。
  */
@@ -46,20 +63,24 @@ export interface OutreachImapClient {
   fetchUnseen(
     account: string,
     credentials?: OutreachImapCredentials,
+    options?: OutreachImapCallOptions,
   ): Promise<OutreachImapMessage[]>;
   markSeen(
     account: string,
     uid: number,
     credentials?: OutreachImapCredentials,
+    options?: OutreachImapCallOptions,
   ): Promise<void>;
   testConnection?(
     credentials: OutreachImapCredentials,
+    options?: OutreachImapCallOptions,
   ): Promise<{ ok: true; latencyMs: number }>;
 }
 
 /**
- * imapflow 多租户 BYO 适配器：
+ * imapflow 多租户 BYO 适配器（Wave 3 I3 加固）：
  * - 传入 credentials 时使用该租户独立主机、端口与认证（密码或 OAuth2 accessToken），并执行 SSRF 校验；
+ * - 强制单连接/单信箱硬超时（默认 15s）与 AbortController 联动，超时即立刻 client.close() 销毁挂死 socket；
  * - 未传入 credentials 时保持旧单信箱 env 降级路径。
  */
 @Injectable()
@@ -68,8 +89,14 @@ export class ImapFlowClient implements OutreachImapClient {
 
   private async withClient<T>(
     credentials: OutreachImapCredentials | undefined,
-    fn: (client: ImapFlow) => Promise<T>,
+    fn: (client: ImapFlow, signal: AbortSignal) => Promise<T>,
+    options: OutreachImapCallOptions = {},
   ): Promise<T> {
+    const timeoutMs = resolveRuntimeTimeoutMs(
+      options.timeoutMs ?? this.config.OUTREACH_MAILBOX_TIMEOUT_MS,
+      DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
+    );
+
     let host: string;
     let port: number;
     let secure: boolean;
@@ -112,57 +139,111 @@ export class ImapFlowClient implements OutreachImapClient {
       // 143 端口非直连 TLS 模式强制要求 STARTTLS 升级，拒绝明文传输凭据（防降级攻击）
       ...(!secure ? { doSTARTTLS: true } : {}),
       auth,
+      connectionTimeout: timeoutMs,
+      greetingTimeout: timeoutMs,
+      socketTimeout: timeoutMs,
       tls: {
         servername: credentials?.host ?? host,
         rejectUnauthorized: this.config.OUTREACH_SMTP_TLS_REJECT_UNAUTHORIZED,
       },
       logger: false,
     });
-    await client.connect();
-    try {
-      if (!client.secureConnection) {
-        throw new Error('IMAP 服务器未启用 TLS/STARTTLS 加密通道，已拒绝拉取');
-      }
-      const lock = await client.getMailboxLock(mailboxName);
+
+    const forceClose = () => {
       try {
-        return await fn(client);
-      } finally {
-        lock.release();
+        client.close();
+      } catch {
+        // 销毁挂死 socket 时忽略二次关闭异常
       }
+    };
+
+    const parentSignal = options.signal;
+    if (parentSignal?.aborted) {
+      forceClose();
+      throw parentSignal.reason instanceof Error
+        ? parentSignal.reason
+        : new Error('IMAP operation aborted');
+    }
+    const onParentAbort = () => forceClose();
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      return await runWithHardTimeout(
+        timeoutMs,
+        async (timeoutSignal) => {
+          const onTimeoutAbort = () => forceClose();
+          timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+          try {
+            await client.connect();
+            if (!client.secureConnection) {
+              throw new Error('IMAP 服务器未启用 TLS/STARTTLS 加密通道，已拒绝拉取');
+            }
+            const lock = await client.getMailboxLock(mailboxName);
+            try {
+              return await fn(client, timeoutSignal);
+            } finally {
+              lock.release();
+            }
+          } finally {
+            timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+            if (timeoutSignal.aborted || parentSignal?.aborted) {
+              forceClose();
+            } else {
+              await client.logout().catch(() => forceClose());
+            }
+          }
+        },
+        {
+          label: `IMAP ${credentials?.host ?? host}`,
+          onTimeoutCleanup: forceClose,
+        },
+      );
     } finally {
-      await client.logout().catch(() => undefined);
+      parentSignal?.removeEventListener('abort', onParentAbort);
     }
   }
 
   async fetchUnseen(
     _account: string,
     credentials?: OutreachImapCredentials,
+    options?: OutreachImapCallOptions,
   ): Promise<OutreachImapMessage[]> {
-    return this.withClient(credentials, async (client) => {
-      const messages: OutreachImapMessage[] = [];
-      for await (const message of client.fetch({ seen: false }, { source: true, uid: true })) {
-        if (!message.source) continue;
-        messages.push({ uid: message.uid, raw: message.source.toString('utf8') });
-      }
-      return messages;
-    });
+    return this.withClient(
+      credentials,
+      async (client, signal) => {
+        const messages: OutreachImapMessage[] = [];
+        for await (const message of client.fetch({ seen: false }, { source: true, uid: true })) {
+          if (signal.aborted) break;
+          if (!message.source) continue;
+          messages.push({ uid: message.uid, raw: message.source.toString('utf8') });
+        }
+        return messages;
+      },
+      options,
+    );
   }
 
   async markSeen(
     _account: string,
     uid: number,
     credentials?: OutreachImapCredentials,
+    options?: OutreachImapCallOptions,
   ): Promise<void> {
-    await this.withClient(credentials, async (client) => {
-      await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
-    });
+    await this.withClient(
+      credentials,
+      async (client) => {
+        await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+      },
+      options,
+    );
   }
 
   async testConnection(
     credentials: OutreachImapCredentials,
+    options?: OutreachImapCallOptions,
   ): Promise<{ ok: true; latencyMs: number }> {
     const startedAt = Date.now();
-    await this.withClient(credentials, async () => undefined);
+    await this.withClient(credentials, async () => undefined, options);
     return { ok: true, latencyMs: Date.now() - startedAt };
   }
 }
@@ -185,18 +266,26 @@ interface ActiveByoImapRow {
   imap_mailbox?: string | null;
   credentials_ciphertext?: string | null;
   oauth_token_expires_at?: Date | null;
+  imap_consecutive_failures?: number | null;
+  imap_backoff_until?: Date | string | null;
 }
 
+const DEFAULT_LEASE_TTL_MS = 60_000;
+
 /**
- * 多租户隔离 IMAP 入站轮询器（M9-PR2）：
- * - 对配置了 BYO 凭据的发信箱，逐租户解密独立 IMAP 凭据（含 OAuth2 令牌静默续期）并隔离拉取；
- * - 隔离 BYO 信箱内所有已处理邮件（含 UNMATCHED）均安全标 \Seen，根治跨租户 UNMATCHED 污染与不标 \Seen 死循环；
- * - 兼容历史未配置 BYO 凭据的单租户/单测模式。
+ * 多租户高并发弹性 IMAP 入站轮询器（M9-PR2 + Wave 3 I3）：
+ * - PostgreSQL `FOR UPDATE SKIP LOCKED` 事务级租约认领（PgBouncer transaction pooling 安全，无会话锁）；
+ * - 有界并发池（默认 20，OUTREACH_IMAP_CONCURRENCY 可配且安全夹取）；
+ * - 单信箱 15s 硬超时（OUTREACH_MAILBOX_TIMEOUT_MS）+ AbortController + socket 强制清理；
+ * - 单信箱指数退避（imap_backoff_until + 本地退避表），1 个慢/挂死的海外 Exchange 绝不拖垮其余 499 租户；
+ * - 隔离 BYO 信箱内所有已处理邮件（含 UNMATCHED）安全标 \Seen，历史共享全局信箱保留防跨租户吞信守卫。
  */
 @Injectable()
 export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OutreachImapPoller.name);
+  private readonly backoff = new MailboxBackoffTracker();
   private timer: NodeJS.Timeout | null = null;
+  private polling = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -217,6 +306,50 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** 测试或运维观测用：读取当前内存退避条目。 */
+  getBackoffState(mailboxKey: string) {
+    return this.backoff.get(mailboxKey);
+  }
+
+  private concurrency(): number {
+    return clampConcurrency(this.config.OUTREACH_IMAP_CONCURRENCY, DEFAULT_OUTREACH_CONCURRENCY);
+  }
+
+  private mailboxTimeoutMs(): number {
+    return resolveRuntimeTimeoutMs(
+      this.config.OUTREACH_MAILBOX_TIMEOUT_MS,
+      DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
+    );
+  }
+
+  private leaseTtlMs(): number {
+    const configured = this.config.OUTREACH_IMAP_LEASE_TTL_MS;
+    const minLease = Math.max(15_000, this.mailboxTimeoutMs() * 2);
+    if (typeof configured === 'number' && Number.isFinite(configured)) {
+      return Math.min(600_000, Math.max(minLease, Math.trunc(configured)));
+    }
+    return Math.max(DEFAULT_LEASE_TTL_MS, minLease);
+  }
+
+  private backoffBaseMs(): number {
+    const raw = this.config.OUTREACH_IMAP_BACKOFF_BASE_MS;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 100
+      ? Math.trunc(raw)
+      : DEFAULT_OUTREACH_BACKOFF_BASE_MS;
+  }
+
+  private backoffMaxMs(): number {
+    const raw = this.config.OUTREACH_IMAP_BACKOFF_MAX_MS;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= this.backoffBaseMs()
+      ? Math.trunc(raw)
+      : DEFAULT_OUTREACH_BACKOFF_MAX_MS;
+  }
+
+  private mailboxKey(row: ActiveByoImapRow): string {
+    return row.id ? `id:${row.id}` : `${row.workspace_id}:${row.address.toLowerCase()}`;
   }
 
   private async resolveByoCredentials(
@@ -251,75 +384,213 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async pollOnce(): Promise<ImapPollSummary> {
+  private async releaseMailboxLeaseTagged(
+    row: ActiveByoImapRow,
+    leaseToken: string,
+    now: Date,
+    success: boolean,
+    backoffUntil: Date | null,
+    errorMessage: string | null,
+  ): Promise<void> {
+    if (!row.id) return;
+    if (typeof (this.prisma as { $executeRaw?: unknown }).$executeRaw !== 'function') return;
+    try {
+      await this.prisma.$executeRaw`
+        SELECT public.app_release_byo_imap_mailbox(
+          ${row.id}::uuid,
+          ${leaseToken}::uuid,
+          ${now},
+          ${success},
+          ${backoffUntil},
+          ${errorMessage}
+        )
+      `;
+    } catch {
+      // 释放失败不掩盖主流程，租约会随 imap_lease_until 自动过期
+    }
+  }
+
+  async pollOnce(now: Date = new Date()): Promise<ImapPollSummary> {
     const summary: ImapPollSummary = { processed: 0, duplicates: 0, unmatched: 0, errors: 0 };
-    const rows = await this.prisma.$queryRaw<ActiveByoImapRow[]>`
-      SELECT
-        id, workspace_id, address, auth_mode, imap_host, imap_port,
-        imap_secure, imap_mailbox, credentials_ciphertext, oauth_token_expires_at
-      FROM public.app_list_byo_imap_mailboxes()
-    `;
+    if (this.polling) return summary;
+    this.polling = true;
+    try {
+      const concurrency = this.concurrency();
+      const claimLimit = Math.min(500, Math.max(concurrency * 2, 40));
+      const leaseToken = randomUUID();
+      const leaseUntil = new Date(now.getTime() + this.leaseTtlMs());
 
-    const hasGlobalImapEnv = Boolean(this.config.OUTREACH_IMAP_HOST);
-    const legacyWorkspaces = new Set(
-      rows
-        .filter((r) => !r.credentials_ciphertext && !r.imap_host)
-        .map((r) => r.workspace_id),
-    );
-    const legacyMultiTenant = legacyWorkspaces.size > 1;
+      const rows = await this.prisma.$queryRaw<ActiveByoImapRow[]>`
+        SELECT
+          id, workspace_id, address, auth_mode, imap_host, imap_port,
+          imap_secure, imap_mailbox, credentials_ciphertext, oauth_token_expires_at,
+          imap_consecutive_failures, imap_backoff_until
+        FROM public.app_claim_byo_imap_mailboxes(
+          ${claimLimit}::integer,
+          ${now},
+          ${leaseToken}::uuid,
+          ${leaseUntil}
+        )
+      `;
 
-    for (const row of rows) {
-      const hasByoCreds = Boolean(row.credentials_ciphertext);
-      const isIsolatedByo = hasByoCreds && Boolean(row.imap_host);
-      // 关键安全边界：仅配置 SMTP 未配 IMAP 的 BYO 信箱绝不能回落平台共享 env IMAP，防止跨租户串信！
-      if (hasByoCreds && !row.imap_host) {
-        continue;
-      }
-      // 历史非 BYO 行仅在显式配置了平台全局 OUTREACH_IMAP_HOST 时走兼容通道
-      if (!isIsolatedByo && !hasGlobalImapEnv) {
-        continue;
-      }
-      let credentials: OutreachImapCredentials | undefined;
-      if (isIsolatedByo) {
-        try {
-          credentials = await this.resolveByoCredentials(row);
-        } catch (err) {
-          summary.errors += 1;
-          this.logger.warn(
-            `BYO IMAP 凭据解密/续期失败 workspace=${row.workspace_id}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          continue;
-        }
-      }
+      const hasGlobalImapEnv = Boolean(this.config.OUTREACH_IMAP_HOST);
+      const legacyWorkspaces = new Set(
+        rows
+          .filter((r) => !r.credentials_ciphertext && !r.imap_host)
+          .map((r) => r.workspace_id),
+      );
+      const legacyMultiTenant = legacyWorkspaces.size > 1;
+      const nowMs = now.getTime();
+      const timeoutMs = this.mailboxTimeoutMs();
 
-      let messages: OutreachImapMessage[];
+      await runBoundedPool(rows, concurrency, async (row) => {
+        await this.pollSingleMailbox({
+          row,
+          leaseToken,
+          now,
+          nowMs,
+          timeoutMs,
+          hasGlobalImapEnv,
+          legacyMultiTenant,
+          summary,
+        });
+      });
+
+      return summary;
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private async pollSingleMailbox(params: {
+    row: ActiveByoImapRow;
+    leaseToken: string;
+    now: Date;
+    nowMs: number;
+    timeoutMs: number;
+    hasGlobalImapEnv: boolean;
+    legacyMultiTenant: boolean;
+    summary: ImapPollSummary;
+  }): Promise<void> {
+    const {
+      row,
+      leaseToken,
+      now,
+      nowMs,
+      timeoutMs,
+      hasGlobalImapEnv,
+      legacyMultiTenant,
+      summary,
+    } = params;
+
+    const hasByoCreds = Boolean(row.credentials_ciphertext);
+    const isIsolatedByo = hasByoCreds && Boolean(row.imap_host);
+
+    // 关键安全边界：仅配置 SMTP 未配 IMAP 的 BYO 信箱绝不能回落平台共享 env IMAP，防止跨租户串信！
+    if (hasByoCreds && !row.imap_host) {
+      await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
+      return;
+    }
+    // 历史非 BYO 行仅在显式配置了平台全局 OUTREACH_IMAP_HOST 时走兼容通道
+    if (!isIsolatedByo && !hasGlobalImapEnv) {
+      await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
+      return;
+    }
+
+    const key = this.mailboxKey(row);
+    const dbBackoffMs = row.imap_backoff_until
+      ? new Date(row.imap_backoff_until).getTime()
+      : Number.NaN;
+    if (
+      this.backoff.isInBackoff(key, nowMs) ||
+      (Number.isFinite(dbBackoffMs) && dbBackoffMs > nowMs)
+    ) {
+      // 处于退避冷却期内：直接跳过，绝不调用 success=true 清除已有退避计数。
+      return;
+    }
+
+    let credentials: OutreachImapCredentials | undefined;
+    if (isIsolatedByo) {
       try {
-        messages = await this.client.fetchUnseen(row.address, credentials);
-      } catch {
+        credentials = await this.resolveByoCredentials(row);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
         summary.errors += 1;
-        continue;
-      }
-
-      for (const message of messages) {
-        try {
-          const result = await this.ingest.ingest(
-            { userId: 'imap-ingest', workspaceId: row.workspace_id, role: 'admin' },
-            message.raw,
-          );
-          if (result.outcome === 'DUPLICATE') summary.duplicates += 1;
-          else if (result.outcome === 'UNMATCHED') summary.unmatched += 1;
-          else summary.processed += 1;
-
-          // 隔离 BYO 信箱归属单一租户：所有处理完的邮件（含 UNMATCHED）都立即标 \Seen，
-          // 根治不标 \Seen 反复重扫死循环；仅历史共享全局邮箱保留防跨租户吞信守卫。
-          if (isIsolatedByo || !legacyMultiTenant || result.outcome !== 'UNMATCHED') {
-            await this.client.markSeen(row.address, message.uid, credentials);
-          }
-        } catch {
-          summary.errors += 1;
-        }
+        const backoffInfo = this.backoff.recordFailure(key, nowMs, message, {
+          previousFailures: row.imap_consecutive_failures ?? 0,
+          baseMs: this.backoffBaseMs(),
+          maxMs: this.backoffMaxMs(),
+        });
+        await this.releaseMailboxLeaseTagged(
+          row,
+          leaseToken,
+          now,
+          false,
+          backoffInfo.backoffUntil,
+          message,
+        );
+        this.logger.warn(
+          `BYO IMAP 凭据解密/续期失败 workspace=${row.workspace_id} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}: ${message}`,
+        );
+        return;
       }
     }
-    return summary;
+
+    let messages: OutreachImapMessage[];
+    try {
+      messages = await runWithHardTimeout(
+        timeoutMs,
+        (signal) => this.client.fetchUnseen(row.address, credentials, { signal, timeoutMs }),
+        { label: `IMAP fetchUnseen workspace=${row.workspace_id}` },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      summary.errors += 1;
+      const backoffInfo = this.backoff.recordFailure(key, nowMs, message, {
+        previousFailures: row.imap_consecutive_failures ?? 0,
+        baseMs: this.backoffBaseMs(),
+        maxMs: this.backoffMaxMs(),
+      });
+      await this.releaseMailboxLeaseTagged(
+        row,
+        leaseToken,
+        now,
+        false,
+        backoffInfo.backoffUntil,
+        message,
+      );
+      this.logger.warn(
+        `IMAP 拉取失败已退避 workspace=${row.workspace_id} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}: ${message}`,
+      );
+      return;
+    }
+
+    for (const message of messages) {
+      try {
+        const result = await this.ingest.ingest(
+          { userId: 'imap-ingest', workspaceId: row.workspace_id, role: 'admin' },
+          message.raw,
+        );
+        if (result.outcome === 'DUPLICATE') summary.duplicates += 1;
+        else if (result.outcome === 'UNMATCHED') summary.unmatched += 1;
+        else summary.processed += 1;
+
+        // 隔离 BYO 信箱归属单一租户：所有处理完的邮件（含 UNMATCHED）都立即标 \Seen，
+        // 根治不标 \Seen 反复重扫死循环；仅历史共享全局邮箱保留防跨租户吞信守卫。
+        if (isIsolatedByo || !legacyMultiTenant || result.outcome !== 'UNMATCHED') {
+          await runWithHardTimeout(
+            timeoutMs,
+            (signal) =>
+              this.client.markSeen(row.address, message.uid, credentials, { signal, timeoutMs }),
+            { label: `IMAP markSeen workspace=${row.workspace_id}` },
+          );
+        }
+      } catch {
+        summary.errors += 1;
+      }
+    }
+
+    this.backoff.recordSuccess(key);
+    await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
   }
 }

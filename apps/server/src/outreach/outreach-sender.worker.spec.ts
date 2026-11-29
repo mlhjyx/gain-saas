@@ -9,8 +9,8 @@ const WS = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const BATCH = '11111111-1111-4111-8111-111111111111';
 const NOW = new Date('2026-11-11T09:00:00Z');
 
-function job(id: string, draftId: string, attempts = 1): ClaimedSendJob {
-  return { id, workspaceId: WS, batchId: BATCH, draftId, attempts };
+function job(id: string, draftId: string, attempts = 1, batchId = BATCH, workspaceId = WS): ClaimedSendJob {
+  return { id, workspaceId, batchId, draftId, attempts };
 }
 
 function config(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -20,6 +20,10 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
     CAMPAIGN_EXECUTION_SHADOW: false,
     OUTREACH_SENDER_INTERVAL_MS: 15_000,
     OUTREACH_SENDER_CLAIM_LIMIT: 20,
+    OUTREACH_SENDER_CONCURRENCY: 20,
+    OUTREACH_MAILBOX_TIMEOUT_MS: 15_000,
+    OUTREACH_IMAP_BACKOFF_BASE_MS: 30_000,
+    OUTREACH_IMAP_BACKOFF_MAX_MS: 3_600_000,
     OUTREACH_SEND_JOB_MAX_ATTEMPTS: 3,
     OUTREACH_SEND_JOB_RETRY_BACKOFF_SECONDS: '30,120,600',
     OUTREACH_SEND_JOB_DEFER_SECONDS: 1800,
@@ -31,6 +35,7 @@ function build(options: {
   claimed: ClaimedSendJob[];
   drafts: Array<{ id: string; status: string }>;
   sendError?: { response: { error: { code: string } } };
+  sendBatchImpl?: (tenant: unknown, batchId: string) => Promise<unknown>;
   locked?: boolean;
   configOverrides?: Partial<AppConfig>;
 }) {
@@ -48,9 +53,10 @@ function build(options: {
     }),
   } as never;
   const sends = {
-    sendBatch: vi.fn(async () => {
+    sendBatch: vi.fn(async (tenant: unknown, batchId: string) => {
+      if (options.sendBatchImpl) return options.sendBatchImpl(tenant, batchId);
       if (options.sendError) throw options.sendError;
-      return { batchId: BATCH, status: 'QUEUED', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
+      return { batchId, status: 'QUEUED', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
     }),
   };
   const prisma: Record<string, unknown> = {
@@ -71,8 +77,8 @@ function build(options: {
   return { worker, jobs, lock, sends };
 }
 
-describe('OutreachSenderWorker（P4-04 发送 job worker）', () => {
-  it('按批次分组 + advisory lock：SENT/SKIPPED job 完成，顺延草稿重排到下一窗口', async () => {
+describe('OutreachSenderWorker（P4-04 + Wave 3 I3 并发池/超时/退避）', () => {
+  it('按批次分组 + 租约锁：SENT/SKIPPED job 完成，顺延草稿重排到下一窗口', async () => {
     const { worker, jobs, lock, sends } = build({
       claimed: [job('j1', 'd1'), job('j2', 'd2')],
       drafts: [
@@ -183,5 +189,85 @@ describe('OutreachSenderWorker（P4-04 发送 job worker）', () => {
     enabled.onModuleInit();
     expect((enabled as unknown as { timer: unknown }).timer).not.toBeNull();
     enabled.onModuleDestroy();
+  });
+
+  it('有界并发池：OUTREACH_SENDER_CONCURRENCY=4 时并行处理 10 个租户批次且并发不超限', async () => {
+    const claimed = Array.from({ length: 10 }, (_, idx) =>
+      job(`j-${idx}`, `d-${idx}`, 1, `11111111-1111-4111-8111-${String(idx + 1).padStart(12, '0')}`),
+    );
+    const drafts = claimed.map((c) => ({ id: c.draftId, status: 'SENT' }));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { worker } = build({
+      claimed,
+      drafts,
+      configOverrides: { OUTREACH_SENDER_CONCURRENCY: 4 },
+      sendBatchImpl: async (_tenant, batchId) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        return { batchId, status: 'SENT', sent: 1, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
+      },
+    });
+
+    const summary = await worker.runOnce(NOW);
+    expect(summary).toMatchObject({ claimed: 10, done: 10, retried: 0, failed: 0 });
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+  });
+
+  it('单批硬超时隔离 + 指数退避：1 个挂死 SMTP 批次触发 OUTREACH_MAILBOX_TIMEOUT 并进入退避，不拖垮其他租户批次', async () => {
+    const slowBatch = '22222222-2222-4222-8222-000000000001';
+    const fastBatch = '22222222-2222-4222-8222-000000000002';
+
+    const { worker, jobs, sends } = build({
+      claimed: [
+        job('j-slow', 'd-slow', 1, slowBatch),
+        job('j-fast', 'd-fast', 1, fastBatch),
+      ],
+      drafts: [{ id: 'd-fast', status: 'SENT' }],
+      configOverrides: {
+        OUTREACH_SENDER_CONCURRENCY: 2,
+        OUTREACH_MAILBOX_TIMEOUT_MS: 40,
+        OUTREACH_IMAP_BACKOFF_BASE_MS: 30_000,
+      },
+      sendBatchImpl: async (_tenant, batchId) => {
+        if (batchId === slowBatch) {
+          await new Promise((r) => setTimeout(r, 5_000));
+        }
+        return { batchId, status: 'SENT', sent: 1, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
+      },
+    });
+
+    const startedAt = Date.now();
+    const s1 = await worker.runOnce(NOW);
+    const elapsed = Date.now() - startedAt;
+
+    expect(elapsed).toBeLessThan(500);
+    expect(s1).toMatchObject({ claimed: 2, done: 1, retried: 1, failed: 0 });
+    expect(jobs.markDone).toHaveBeenCalledWith(WS, ['j-fast']);
+    expect(jobs.reschedule).toHaveBeenCalledWith(
+      WS,
+      ['j-slow'],
+      new Date(NOW.getTime() + 30_000),
+      'OUTREACH_MAILBOX_TIMEOUT',
+    );
+    expect(worker.getBatchBackoffState(slowBatch)?.consecutiveFailures).toBe(1);
+
+    // 10s 后仍在冷却期内：slowBatch 直接被退避短路，不再调用 sends.sendBatch
+    sends.sendBatch.mockClear();
+    jobs.reschedule.mockClear();
+    const s2 = await worker.runOnce(new Date(NOW.getTime() + 10_000));
+    expect(s2).toMatchObject({ claimed: 2, done: 1, retried: 1 });
+    expect(sends.sendBatch).toHaveBeenCalledTimes(1);
+    expect(sends.sendBatch).toHaveBeenCalledWith(expect.anything(), fastBatch);
+    expect(jobs.reschedule).toHaveBeenCalledWith(
+      WS,
+      ['j-slow'],
+      new Date(NOW.getTime() + 30_000),
+      'OUTREACH_MAILBOX_BACKOFF',
+    );
   });
 });

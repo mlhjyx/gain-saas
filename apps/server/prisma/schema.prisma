@@ -377,8 +377,11 @@ model OutreachBatch {
   /// M9-PR2：可选绑定的租户 BYO 发信箱（为空时自动选取工作空间默认活跃 BYO 发信箱或兼容配置）。
   mailboxId    String?             @map("mailbox_id") @db.Uuid
   /// M9-PR2：数据库行级发送租约锁（替代单进程内存 inFlight Set，防多实例并发重发，进程崩溃后到期自动释放）。
-  sendLockToken   String?          @map("send_lock_token") @db.Uuid
-  sendLockedUntil DateTime?        @map("send_locked_until") @db.Timestamptz(6)
+  sendLockToken    String?          @map("send_lock_token") @db.Uuid
+  sendLockedUntil  DateTime?        @map("send_locked_until") @db.Timestamptz(6)
+  /// Wave 3 I3：PgBouncer 事务池安全的 Worker 批次抢占租约（FOR UPDATE SKIP LOCKED，无会话级 advisory lock）。
+  workerLeaseToken String?          @map("worker_lease_token") @db.Uuid
+  workerLeaseUntil DateTime?        @map("worker_lease_until") @db.Timestamptz(6)
   name         String              @db.VarChar(200)
   status       OutreachBatchStatus @default(DRAFT)
   contentHash  String?             @map("content_hash") @db.Char(64)
@@ -824,6 +827,13 @@ model OutreachMailbox {
   timezone              String    @default("Europe/Berlin") @db.VarChar(64)
   healthState           String    @default("CLOSED") @map("health_state") @db.VarChar(16)
   lastSendAt            DateTime? @map("last_send_at")
+  /// Wave 3 I3：IMAP 多租户并发池分布式租约与单箱指数退避状态（PgBouncer 事务池安全）。
+  imapLeaseToken          String?   @map("imap_lease_token") @db.Uuid
+  imapLeaseUntil          DateTime? @map("imap_lease_until") @db.Timestamptz(6)
+  imapConsecutiveFailures Int       @default(0) @map("imap_consecutive_failures")
+  imapBackoffUntil        DateTime? @map("imap_backoff_until") @db.Timestamptz(6)
+  imapLastError           String?   @map("imap_last_error") @db.VarChar(500)
+  imapLastPolledAt        DateTime? @map("imap_last_polled_at") @db.Timestamptz(6)
   createdAt             DateTime  @default(now()) @map("created_at")
 
   domain   OutreachDomain           @relation(fields: [domainId], references: [id], onDelete: Cascade)

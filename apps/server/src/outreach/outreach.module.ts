@@ -11,7 +11,7 @@ import { OutreachReplyService } from './outreach-reply.service.js';
 import { OutreachAuthorizationConsumer } from './outreach-authorization.consumer.js';
 import {
   OUTREACH_BATCH_LOCK,
-  PostgresAdvisoryBatchLock,
+  PostgresBatchLeaseLock,
 } from './outreach-batch-lock.js';
 import { OutreachCallsController } from './outreach-calls.controller.js';
 import { OutreachCallsService } from './outreach-calls.service.js';
@@ -130,8 +130,8 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_IMAP_CLIENT, useExisting: ImapFlowClient },
     OutreachImapPoller,
     OutreachSendJobsService,
-    PostgresAdvisoryBatchLock,
-    { provide: OUTREACH_BATCH_LOCK, useExisting: PostgresAdvisoryBatchLock },
+    PostgresBatchLeaseLock,
+    { provide: OUTREACH_BATCH_LOCK, useExisting: PostgresBatchLeaseLock },
     OutreachSenderWorker,
     OutreachHealthService,
     OutreachHealthWorker,
