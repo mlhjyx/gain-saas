@@ -496,7 +496,7 @@ test('T0OutreachPanel renders human-readable complianceTag instead of DE:CONSENT
       const path = new URL(response.url()).pathname;
       return response.request().method() === 'GET' &&
         (path === packagePath || path === `/api${packagePath}`);
-    }),
+    }, { timeout: 15_000 }),
     page.goto(`/leads/${LEAD_ID}?tab=draft`),
   ]);
   expect(packageResponse.ok()).toBe(true);
