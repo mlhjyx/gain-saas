@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { verifyShards, recordAttempt, verifyApproval } from "./e2e-gate.mjs";
+import { checkHistory, verifyShards, recordAttempt, verifyApproval } from "./e2e-gate.mjs";
 const shard = (i) => ({
   name: "e2e (" + i + "/4)",
   conclusion: "success",
@@ -38,8 +39,7 @@ test("label must still exist on the candidate and postdate last failure", () => 
   assert.throws(() => verifyApproval(pr, events, "other", time - 1));
 });
 
-test("history uses the full run set and inherits only within the current run", async () => {
-  const { checkHistory } = await import("./e2e-gate.mjs");
+test("history uses the full run set and inherits only within the current run", () => {
   const job = (name, steps) => ({
     name,
     conclusion: "success",
@@ -176,6 +176,62 @@ test("history uses the full run set and inherits only within the current run", a
   prior.run_attempt = 1;
   api.delete("actions/runs/1/attempts/1/jobs");
   assert.throws(run, /API unavailable/);
+});
+
+test("PR #281 cancelled matrix and classification guard do not require rerun approval", () => {
+  const [prior, current] = JSON.parse(readFileSync(
+    new URL("./fixtures/pr-281-e2e-history.json", import.meta.url), "utf8",
+  ));
+  const label = { name: "ci-test-rerun-approved" };
+  const sha = current.run.head_sha;
+  const pr = { head: { sha }, labels: [] };
+  const timeline = [];
+  const api = new Map([
+    ["actions/runs/" + current.run.id, current.run],
+    ["actions/workflows/" + current.run.workflow_id + "/runs?head_sha=" + sha, [current.run, prior.run]],
+    ...[current, prior].map(({ run, jobs }) => ["actions/runs/" + run.id + "/attempts/1/jobs", jobs]),
+    ["pulls/281", pr],
+    ["issues/281/timeline", timeline],
+  ]);
+  const replay = () => checkHistory((path) => {
+    assert.ok(api.has(path), "missing API receipt: " + path);
+    return api.get(path);
+  }, {
+    HEAD_SHA: sha, GITHUB_RUN_ID: current.run.id, GITHUB_RUN_ATTEMPT: current.run.run_attempt,
+    PR_NUMBER: "281", CLASSIFY_RESULT: "success", DOCS_ONLY: "false", WEB_E2E_NEEDED: "true",
+    CONTRACT_CHANGED: "false", SHARD_RESULT: "success",
+  });
+  replay();
+
+  const classifier = prior.jobs.find(job => job.name === "classify changes");
+  delete classifier.steps;
+  assert.throws(replay, /missing historical steps/);
+  classifier.steps = [{ name: "Classify candidate changes", started_at: null, conclusion: null }];
+  replay();
+  classifier.steps[0].conclusion = "skipped";
+  replay();
+  classifier.conclusion = "success"; // guard can also fail because classifier outputs are invalid
+  assert.throws(replay, /approval requires/);
+  classifier.conclusion = "cancelled";
+
+  // A real test failure in the very same cancelled attempt still requires approval.
+  const shard = structuredClone(current.jobs.find(job => job.name === "e2e (1/4)"));
+  shard.conclusion = "failure";
+  const testStep = shard.steps.find(step => step.name === "Run Playwright shard 1/4");
+  testStep.conclusion = "failure";
+  prior.jobs.push(shard);
+  assert.throws(replay, /approval requires/);
+  pr.labels.push(label);
+  timeline.push({ label, event: "labeled", created_at: testStep.started_at });
+  assert.throws(replay, /approval requires/);
+
+  prior.jobs.pop();
+  // Same cancellation followed by a full rerun inside one run.
+  current.run.run_attempt = 2;
+  api.set("actions/workflows/" + current.run.workflow_id + "/runs?head_sha=" + sha, [current.run]);
+  api.set("actions/runs/" + current.run.id + "/attempts/1/jobs", prior.jobs);
+  api.set("actions/runs/" + current.run.id + "/attempts/2/jobs", current.jobs);
+  replay();
 });
 
 test("Playwright report counts executed cases once across retries, excluding skipped cases", async () => {

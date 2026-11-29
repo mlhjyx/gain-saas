@@ -64,9 +64,10 @@ const setup = new Set([
   "Install Playwright chromium (full on cache miss)",
   "Install Playwright OS deps (on browser cache hit)",
 ]);
+const classificationGuard = "Fail closed when change classification did not succeed";
 const checks = new Set([
   "Classify candidate changes",
-  "Fail closed when change classification did not succeed",
+  classificationGuard,
   "Compare candidate gates with event base",
   "Compare producer pin against event base",
   "Resolve breaking approval",
@@ -91,7 +92,7 @@ const checks = new Set([
 ]);
 
 const permanentBuildSteps = [
-  "Fail closed when change classification did not succeed",
+  classificationGuard,
   "Workflow topology",
   "CI governance tests",
   "Action pins (40-hex SHA)",
@@ -143,14 +144,21 @@ export function classifyStep(name) {
   if (checks.has(name) || /^Run Playwright shard [1-4]\/4$/.test(name)) return "check";
 }
 
-function recordFailures(job, failures) {
+function cancelledBeforeExecution(job) {
+  return job?.conclusion === "cancelled" && Array.isArray(job.steps) && job.steps.every(
+    step => step.conclusion === "skipped" ||
+      (!step.started_at && (step.conclusion === null || step.conclusion === "cancelled")),
+  );
+}
+
+function recordFailures(job, failures, classifierNeverRan) {
   if (job.name === "e2e") return;
-  const failed =
-    job.steps?.filter(
-      (s) =>
-        ["failure", "timed_out"].includes(s.conclusion) ||
-        (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
-    ) ?? [];
+  assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
+  const failed = job.steps.filter(
+    (s) =>
+      ["failure", "timed_out"].includes(s.conclusion) ||
+      (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
+  );
   if (!failed.length) {
     assert.ok(
       ["success", "skipped", "cancelled"].includes(job.conclusion),
@@ -158,6 +166,9 @@ function recordFailures(job, failures) {
     );
   }
   for (const step of failed) {
+    // The build guard reports the missing output of its cancelled prerequisite.
+    // A guard failure after an executed classifier still needs investigation.
+    if (classifierNeverRan && job.name === "build · test · contract" && step.name === classificationGuard) continue;
     const kind = classifyStep(step.name);
     assert.ok(kind, "unclassified failure: " + step.name);
     if (kind === "setup") continue;
@@ -205,9 +216,15 @@ export function checkHistory(get, env) {
           rows.every(job => job.name === "e2e" || job.status === "completed"),
           "another run for this candidate has unfinished checks");
       }
-      if (run.id === id) recordAttempt(jobs, rows);
+      if (run.id === id) {
+        // An unexpanded historical matrix has no shard result to inherit.
+        const receipts = n === attempt ? rows : rows.filter(job =>
+          !(job.name === "e2e (${{ matrix.shard }}/4)" && cancelledBeforeExecution(job)));
+        recordAttempt(jobs, receipts);
+      }
       if (run.id !== id || n !== attempt) {
-        for (const job of rows) recordFailures(job, failures);
+        const classifierNeverRan = cancelledBeforeExecution(rows.find(job => job.name === "classify changes"));
+        for (const job of rows) recordFailures(job, failures, classifierNeverRan);
       }
     }
   }
