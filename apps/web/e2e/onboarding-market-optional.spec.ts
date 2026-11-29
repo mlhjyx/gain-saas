@@ -230,10 +230,22 @@ async function addProduct(page: Page, cell: Cell, name: string): Promise<void> {
 }
 
 async function selectMarketDe(page: Page, cell: Cell): Promise<void> {
-  await marketSelect(page).click();
-  await page.locator('.ant-select-item-option', { hasText: text(cell).marketOptionDe }).first().click();
-  await page.keyboard.press('Escape');
-  await expect(marketSelect(page).locator('.ant-select-selection-item').first()).toContainText('DE');
+  const markets = marketSelect(page);
+  const combobox = markets.getByRole('combobox');
+  const dropdown = page.locator('.ant-select-dropdown:visible');
+  const selected = markets.locator('.ant-select-selection-item').first();
+
+  await markets.click();
+  await expect(combobox).toHaveAttribute('aria-expanded', 'true');
+  // CI trace 显示入场动画中可命中选项，但点击未提交选择。
+  await expect(dropdown).toHaveCSS('opacity', '1');
+  await expect(dropdown).not.toHaveClass(/\bant-slide-(?:up|down)-(?:appear|enter|leave)\b/);
+  await dropdown.locator('.ant-select-item-option', { hasText: text(cell).marketOptionDe }).click();
+  await expect(selected).toContainText('DE');
+  await combobox.press('Escape');
+  await expect(combobox).toHaveAttribute('aria-expanded', 'false');
+  await expect(dropdown).toBeHidden();
+  await expect(selected).toContainText('DE');
 }
 
 async function clearMarkets(page: Page, cell: Cell): Promise<void> {
