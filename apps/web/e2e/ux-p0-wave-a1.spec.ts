@@ -57,10 +57,20 @@ test('dark mode semantic tokens reach WCAG AA and GS_BRAND unifies light bgLayou
   await page.goto('/settings/suppressions');
   await expect(page.getByText('blocked@example.com')).toBeVisible();
 
-  await page.locator("[data-gs='account-trigger']").click();
-  await page.locator("[data-gs='theme-toggle']").click();
-  await page.keyboard.press('Escape');
+  const accountTrigger = page.locator('[data-gs="account-trigger"]');
+  const accountPopup = page.locator('.gs-account-pop:visible');
+  const themeToggle = accountPopup.locator('[data-gs="theme-toggle"]');
+  await accountTrigger.click();
+  await expect(accountTrigger).toHaveAttribute('aria-expanded', 'true');
+  // Popover 在定位和缩放入场时已可见，等动画结束再点击。
+  await expect(accountPopup).toHaveCSS('opacity', '1');
+  await expect(accountPopup).not.toHaveClass(/\bant-zoom-big-(?:appear|enter|leave)\b/);
+  await expect(themeToggle).toHaveAttribute('aria-label', '切换到深色主题');
+  await themeToggle.click();
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+  await expect(themeToggle).toHaveAttribute('aria-label', '切换到浅色主题');
+  await accountTrigger.click();
+  await expect(accountPopup).toBeHidden();
 
   // Trigger an inline AntDV error Alert by submitting an empty suppression entry.
   await page.getByRole('button', { name: '加入' }).click();
