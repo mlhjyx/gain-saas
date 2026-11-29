@@ -94,14 +94,6 @@ const chipText = computed(() =>
   }),
 );
 
-const chipAria = computed(() =>
-  $t('gainosUi1.flow.chipAria', {
-    current: step.value,
-    step: currentTitle.value,
-    total: stepCount,
-  }),
-);
-
 function go(index: number): void {
   const path = STEP_PATHS[index - 1];
   if (!path) return;
@@ -179,7 +171,7 @@ onBeforeUnmount(() => {
       <button
         v-if="compact"
         :aria-expanded="popoverOpen"
-        :aria-label="chipAria"
+        :aria-label="chipText"
         :title="chipText"
         class="gs-flow-chip gs-flow-chip--compact"
         data-gs="flow-progress-chip"

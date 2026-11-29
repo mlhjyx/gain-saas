@@ -84,19 +84,20 @@ test('新版左侧目录可点、复盘独立、触达门控生效、子路由�
   await expect(page.getByRole('banner').getByRole('menuitem')).toHaveCount(0);
 
   // 触达关闭时照常能够查看成效复盘。
+  const nav = page.locator('[data-sdr-nav]');
   const visibleGroups = NAV_GROUPS.filter(
     (group) => !(GROWTH_PAGE_HIDDEN && group.group === '触达与转化'),
   );
   if (GROWTH_PAGE_HIDDEN) {
     await expect(groupLocator(page, '触达与转化')).toHaveCount(0);
-    await expect(page.getByRole('menuitem', { name: '外发与战役' })).toHaveCount(0);
-    await expect(page.getByRole('menuitem', { name: '商机管线' })).toHaveCount(0);
-    await expect(page.getByRole('menuitem', { name: '成效复盘' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: '外发与战役' })).toHaveCount(0);
+    await expect(nav.getByRole('link', { name: '商机管线' })).toHaveCount(0);
+    await expect(nav.getByRole('link', { name: '成效复盘' })).toBeVisible();
   } else {
     await expect(groupLocator(page, '触达与转化')).toBeVisible();
-    await expect(page.getByRole('menuitem', { name: '外发与战役' })).toBeVisible();
-    await expect(page.getByRole('menuitem', { name: '商机管线' })).toBeVisible();
-    await expect(page.getByRole('menuitem', { name: '成效复盘' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: '外发与战役' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: '商机管线' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: '成效复盘' })).toBeVisible();
   }
 
   const sectionCounts = await page
@@ -115,15 +116,15 @@ test('新版左侧目录可点、复盘独立、触达门控生效、子路由�
   await expect(groupLocator(page, '总览')).toBeVisible();
   await expect(groupLocator(page, '获客与筛选')).toBeVisible();
   await expect(page.locator('.sdr-section__label').filter({ hasText: '设置' })).toHaveCount(0);
-  await expect(page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '成员与角色' })).toHaveCount(0);
-  await expect(page.getByRole('menuitem', { name: '周报' })).toHaveCount(0);
-  await expect(page.getByRole('menuitem', { name: '战役计划' })).toHaveCount(0);
-  await expect(page.getByRole('menuitem', { name: '商机与触达' })).toHaveCount(0);
-  await expect(page.getByRole('menuitem', { name: '找买家' })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: '成员与角色' })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: '周报' })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: '战役计划' })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: '商机与触达' })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: '找买家' })).toHaveCount(0);
 
   for (const group of visibleGroups) {
     for (const item of group.items) {
-      await page.getByRole('menuitem', { name: item.name }).click();
+      await nav.getByRole('link', { name: item.name }).click();
       await page.waitForURL((url) => url.pathname === item.path);
       if ('heading' in item) {
         await expect(page.getByRole('heading', { level: 1, name: item.heading })).toBeVisible();
@@ -134,7 +135,7 @@ test('新版左侧目录可点、复盘独立、触达门控生效、子路由�
   }
 
   // /tasks/:taskId 与 /runs/:runId 均高亮侧栏「寻源记录」
-  const tasksMenu = page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '寻源记录' });
+  const tasksMenu = nav.getByRole('link', { name: '寻源记录' });
   await page.goto('/tasks/task-1');
   await expect(tasksMenu).toHaveAttribute('aria-current', 'page');
   await expect(tasksMenu).toHaveClass(/\bis-active\b/);
@@ -144,7 +145,7 @@ test('新版左侧目录可点、复盘独立、触达门控生效、子路由�
   await expect(tasksMenu).toHaveClass(/\bis-active\b/);
 
   // /leads/:leadId 高亮侧栏「买家线索」
-  const leadsMenu = page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '买家线索' });
+  const leadsMenu = nav.getByRole('link', { name: '买家线索' });
   await page.goto('/leads/lead-1');
   await expect(leadsMenu).toHaveAttribute('aria-current', 'page');
   await expect(leadsMenu).toHaveClass(/\bis-active\b/);

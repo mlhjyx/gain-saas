@@ -389,7 +389,7 @@ test('PR-OB1：>5 MiB 分片上传跨页不断传、>30 MB 温和提示、前 15
   await expect(tray).not.toContainText(/multipart|etag|Docling|pending_upload|chunk/i);
 
   // ★ 跨页不断传：上传进行中切去 /workspace，浮窗持续存在不卸载
-  await page.getByRole('menuitem', { name: '工作台' }).click();
+  await page.locator('[data-sdr-nav]').getByRole('link', { name: '工作台' }).click();
   await page.waitForURL(/\/workspace/);
   await expect(tray).toBeVisible();
   await expect(tray).toContainText('brochure-6mb.pdf');

@@ -3,9 +3,9 @@
 > 文档 ID：`DOC-EVIDENCE-PRODUCT-RULES-20261130`
 > 生命周期：`EVIDENCE`
 > 最后核验：2026-11-30
-> 适用范围：任务 `global-wka-pr-saas-01` / `global-wka-pr-saas-fix-01` / `global-wka-pr-saas-fix-02`（分支 `feat/wka-product-rules`，合并 `origin/main` `4a13f80` 后）
+> 适用范围：任务 `global-wka-pr-saas-01` / `global-wka-pr-saas-fix-01` / `global-wka-pr-saas-fix-02` / `global-wka-pr-saas-fix-03`（分支 `feat/wka-product-rules`，合并 `origin/main` `4a13f80` 后）
 
-全部截图由 `apps/web/e2e/product-rules-20261130.spec.ts` 针对本 worktree 生产构建产物（`pnpm --filter @vben/web-antd build` + `vite preview` 隔离端口）自动生成。同次运行中对线索详情页（含侧栏导航、搜索快捷键提示、主流程进度芯片、顶栏与正文全页，无 `include` 限定、无 `exclude` 排除项）完成明暗双主题 6 个样本的 WCAG 2.2 AA（`wcag2a`/`wcag2aa`/`wcag21a`/`wcag21aa`/`wcag22aa`）零违规断言；语言切换验收覆盖入门/企业资料与设置中心两个页内表单的真实点击往返切换，并额外验证了模态弹窗打开期间侧栏语言入口被遮罩阻挡，以及外部语言变化时弹窗保持状态。
+全部截图由 `apps/web/e2e/product-rules-20261130.spec.ts` 针对本 worktree 生产构建产物（`pnpm --filter @vben/web-antd build` + `vite preview` 隔离端口）自动生成。同次运行中对线索详情页（含改用原生 `<nav>`/`<ul>`/`<li>`/`<a>`/`<button>` 语义的侧栏导航、搜索快捷键提示、主流程进度芯片、顶栏与正文全页，无 `include` 限定、无 `exclude` 排除项）完成明暗双主题 6 个样本的 WCAG 2.2 AA（`wcag2a`/`wcag2aa`/`wcag21a`/`wcag21aa`/`wcag22aa`）零违规断言；新增侧栏原生语义与键盘 Tab/Enter 可达性验收（含展开侧栏与折叠图标窄栏可访问名称检查）；语言切换验收覆盖入门/企业资料与设置中心两个页内表单的真实点击往返切换，并额外验证了模态弹窗打开期间侧栏语言入口被遮罩阻挡，以及外部语言变化时弹窗保持状态。
 
 ## 截图清单
 

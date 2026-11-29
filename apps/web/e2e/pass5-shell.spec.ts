@@ -125,7 +125,7 @@ test('新版侧栏结构：48px 企业头 + 顶区高频通知徽标 + 底部设
   expect(svgStats.visible).toBe(svgStats.count);
 
   // 通知在顶区高频位且展示紧凑未读数字徽标（保留 data-gs="nav-unread"）
-  const notifyLink = page.locator('[data-sdr-nav]').getByRole('menuitem', { name: /通知/ });
+  const notifyLink = page.locator('[data-sdr-nav]').getByRole('link', { name: /通知/ });
   await expect(notifyLink).toBeVisible();
   await expect(notifyLink.locator("[data-gs='nav-unread']")).toHaveText('2');
 
@@ -134,7 +134,7 @@ test('新版侧栏结构：48px 企业头 + 顶区高频通知徽标 + 底部设
   await expect(footer.locator("[data-gs='nav-settings']")).toHaveText('设置');
   await expect(footer.locator('.sdr-account__email')).toHaveText('e2e@gainos.local');
   await expect(
-    page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '成员与角色' }),
+    page.locator('[data-sdr-nav]').getByRole('link', { name: '成员与角色' }),
   ).toHaveCount(0);
 
   await footer.locator("[data-gs='nav-settings']").click();
@@ -276,9 +276,10 @@ test('移动端：48px 顶栏汉堡按钮打开新版侧栏抽屉（导航 + 设
   await expect(burger).toHaveAttribute('aria-expanded', 'true');
 
   // 与桌面侧栏一致的新版目录项
-  for (const name of ['工作台', '通知', '企业档案', '买家画像', '买家线索', '寻源记录', '设置']) {
-    await expect(drawer.getByRole('menuitem', { name })).toBeVisible();
+  for (const name of ['工作台', '通知', '企业档案', '买家画像', '买家线索', '寻源记录']) {
+    await expect(drawer.getByRole('link', { name })).toBeVisible();
   }
+  await expect(drawer.getByRole('button', { name: '设置' })).toBeVisible();
   await expect(page.locator("aside[data-layout-region='sidebar']")).toHaveCount(0);
 
   // 账号条 → 菜单含深浅主题、中英热切与退出登录
@@ -291,7 +292,7 @@ test('移动端：48px 顶栏汉堡按钮打开新版侧栏抽屉（导航 + 设
   // 关闭账号弹出层（不按 Escape 以免连带关闭 AntDV Drawer）并跳转买家画像，抽屉自动收起
   await drawer.locator("[data-gs='account-trigger']").click();
   await expect(menu).toBeHidden();
-  await drawer.getByRole('menuitem', { name: '买家画像' }).click();
+  await drawer.getByRole('link', { name: '买家画像' }).click();
   await page.waitForURL(/\/find-buyers/);
   await expect(drawer).toBeHidden();
   await ctx.close();

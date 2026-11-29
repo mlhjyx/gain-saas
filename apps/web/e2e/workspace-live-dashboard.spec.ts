@@ -153,7 +153,7 @@ test('成熟工作区从旧启航链接回工作台，可进入寻源记录与�
 
   await page.getByRole('link', { name: '查看进度' }).click();
   await expect(page).toHaveURL(/\/runs\/run-industrial/);
-  const recordsMenu = page.getByRole('menuitem', { name: '寻源记录', exact: true });
+  const recordsMenu = page.locator('[data-sdr-nav]').getByRole('link', { name: '寻源记录', exact: true });
   await expect(recordsMenu).toHaveAttribute('aria-current', 'page');
   await recordsMenu.click();
   await expect(page).toHaveURL(/\/tasks$/);
@@ -180,7 +180,7 @@ test('成熟工作区从旧启航链接回工作台，可进入寻源记录与�
   await expect(walletSection.getByRole('heading', { name: '积分钱包摘要', exact: true })).toBeInViewport();
   await expect(page.locator('[data-gs="account-wallet-available"]')).toContainText('1,260');
   await page.goto('/workspace');
-  await page.getByRole('menuitem', { name: '积分钱包' }).click();
+  await page.locator('[data-sdr-nav]').getByRole('link', { name: '积分钱包' }).click();
   await expect(page).toHaveURL(/\/settings\/account#wallet$/);
   await expect(walletSection.getByRole('heading', { name: '积分钱包摘要', exact: true })).toBeInViewport();
 });

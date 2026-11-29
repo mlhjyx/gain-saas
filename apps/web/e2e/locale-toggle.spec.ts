@@ -31,7 +31,7 @@ test('切语言：账号菜单零刷新即时热切换（侧栏 + 48px 面包屑
   await expect(page.locator('.sdr-section__label').first()).toHaveText('Overview');
   await expect(page.locator("[data-gs='topbar-breadcrumb']")).toHaveText('Workspace');
   await expect(
-    page.locator('[data-sdr-nav]').getByRole('menuitem', { name: 'Buyer profiles' }),
+    page.locator('[data-sdr-nav]').getByRole('link', { name: 'Buyer profiles' }),
   ).toBeVisible();
 
   const reloaded = await page.evaluate(

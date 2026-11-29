@@ -454,3 +454,109 @@ test.describe('2026-11-30 产品规则：模态弹窗与语言入口遮罩及外
     await expect(page.locator('[data-gs="create-buyer-role-distributor"]')).toHaveAttribute('aria-pressed', 'true');
   });
 });
+
+test.describe('2026-11-30 产品规则：侧栏原生导航语义与键盘可达性', () => {
+  test('侧栏采用原生列表与链接语义：Tab 依次聚焦两个导航链接且焦点可见，按 Enter 跳转并更新当前页标记', async ({
+    page,
+  }) => {
+    await installMockBackend(page);
+    await loginAs(page);
+    await page.goto('/workspace');
+
+    const nav = page.locator('[data-sdr-nav]');
+    await expect(nav).toBeVisible();
+
+    // 原生站点导航语义：不含未实现方向键的 ARIA menu/menuitem/none
+    await expect(nav.locator('[role="menu"], [role="menuitem"], [role="none"]')).toHaveCount(0);
+
+    // 分组标题通过 aria-labelledby 关联到对应 ul
+    const labelledLists = await nav.locator('ul.sdr-section__list[aria-labelledby]').evaluateAll((uls) =>
+      uls.map((ul) => {
+        const refId = ul.getAttribute('aria-labelledby');
+        const heading = refId ? document.getElementById(refId) : null;
+        return {
+          hasHeading: Boolean(heading && heading.textContent?.trim()),
+          itemCount: ul.querySelectorAll(':scope > li > a').length,
+        };
+      }),
+    );
+    expect(labelledLists.length).toBeGreaterThanOrEqual(2);
+    for (const group of labelledLists) {
+      expect(group.hasHeading).toBe(true);
+      expect(group.itemCount).toBeGreaterThanOrEqual(2);
+    }
+
+    const readActiveFocus = () =>
+      page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return null;
+        const style = getComputedStyle(el);
+        return {
+          ariaCurrent: el.getAttribute('aria-current'),
+          boxShadow: style.boxShadow,
+          focusVisible: el.matches(':focus-visible'),
+          href: el.getAttribute('href'),
+          inNav: Boolean(el.closest('[data-sdr-nav]')),
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth,
+          tag: el.tagName,
+          text: el.textContent?.trim() ?? '',
+        };
+      });
+
+    // 从侧栏搜索按钮起按 Tab 依次聚焦前两个导航链接
+    await nav.locator('[data-gs="nav-search"]').focus();
+    await page.keyboard.press('Tab');
+    const firstFocus = await readActiveFocus();
+    expect(firstFocus?.inNav).toBe(true);
+    expect(firstFocus?.tag).toBe('A');
+    expect(firstFocus?.href).toBe('/workspace');
+    expect(firstFocus?.ariaCurrent).toBe('page');
+    expect(firstFocus?.focusVisible).toBe(true);
+    expect(
+      firstFocus?.boxShadow !== 'none' ||
+        (firstFocus?.outlineStyle !== 'none' && firstFocus?.outlineWidth !== '0px'),
+      `首个导航链接焦点样式必须可见：${JSON.stringify(firstFocus)}`,
+    ).toBe(true);
+
+    await page.keyboard.press('Tab');
+    const secondFocus = await readActiveFocus();
+    expect(secondFocus?.inNav).toBe(true);
+    expect(secondFocus?.tag).toBe('A');
+    expect(secondFocus?.href).toBeTruthy();
+    expect(secondFocus?.href).not.toBe(firstFocus?.href);
+    expect(secondFocus?.focusVisible).toBe(true);
+    expect(
+      secondFocus?.boxShadow !== 'none' ||
+        (secondFocus?.outlineStyle !== 'none' && secondFocus?.outlineWidth !== '0px'),
+      `第二个导航链接焦点样式必须可见：${JSON.stringify(secondFocus)}`,
+    ).toBe(true);
+
+    // 按 Enter 跳转并更新 aria-current="page"
+    await page.keyboard.press('Enter');
+    await page.waitForURL((url) => url.pathname === secondFocus?.href);
+    await expect(nav.locator(`a[href="${secondFocus?.href}"]`)).toHaveAttribute('aria-current', 'page');
+
+    // 折叠态图标窄栏：同样使用原生列表与链接语义，全部仅图标项的可访问名称包含其提示文字
+    await page.locator('[data-gs="sidebar-collapse"]').click();
+    const rail = page.locator('.sdr-rail');
+    await expect(rail).toBeVisible();
+    await expect(rail.locator('[role="menu"], [role="menuitem"], [role="none"]')).toHaveCount(0);
+    const railIconItems = await rail.locator('a, button').evaluateAll((els) =>
+      els.map((el) => ({
+        ariaLabel: el.getAttribute('aria-label')?.trim() ?? '',
+        tag: el.tagName,
+        title: el.getAttribute('title')?.trim() ?? '',
+      })),
+    );
+    expect(railIconItems.length).toBeGreaterThanOrEqual(8);
+    for (const item of railIconItems) {
+      expect(item.ariaLabel.length, `窄栏项缺可访问名称：${JSON.stringify(item)}`).toBeGreaterThan(0);
+      if (item.title) {
+        expect(item.ariaLabel, `窄栏项可访问名称须包含提示文字：${JSON.stringify(item)}`).toContain(
+          item.title,
+        );
+      }
+    }
+  });
+});

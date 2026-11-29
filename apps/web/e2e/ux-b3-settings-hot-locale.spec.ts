@@ -488,7 +488,7 @@ test('4 环节零刷新双语热切换：未保存草稿与 window.__noReloadTok
   await expect(page.locator("[data-gs='topbar-breadcrumb']")).toContainText('设置');
   await expect(page.locator("[data-gs='topbar-breadcrumb']")).toContainText('账号与空间');
   await expect(
-    page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '买家画像' }),
+    page.locator('[data-sdr-nav]').getByRole('link', { name: '买家画像' }),
   ).toBeVisible();
 
   // 写入未保存草稿 + window 令牌
@@ -507,7 +507,7 @@ test('4 环节零刷新双语热切换：未保存草稿与 window.__noReloadTok
   await expect(page.getByRole('heading', { level: 1, name: 'Account & workspace' })).toBeVisible();
   await expect(page.locator('[data-sdr-nav] .sdr-section__label').first()).toHaveText('Overview');
   await expect(
-    page.locator('[data-sdr-nav]').getByRole('menuitem', { name: 'Buyer profiles' }),
+    page.locator('[data-sdr-nav]').getByRole('link', { name: 'Buyer profiles' }),
   ).toBeVisible();
   await expect(
     page.locator('[data-gs="settings-subnav"] [data-gs="settings-nav-item"]').first(),
@@ -528,7 +528,7 @@ test('4 环节零刷新双语热切换：未保存草稿与 window.__noReloadTok
   await expect(page.getByRole('heading', { level: 1, name: '账号与空间' })).toBeVisible();
   await expect(page.locator('[data-sdr-nav] .sdr-section__label').first()).toHaveText('总览');
   await expect(
-    page.locator('[data-sdr-nav]').getByRole('menuitem', { name: '买家画像' }),
+    page.locator('[data-sdr-nav]').getByRole('link', { name: '买家画像' }),
   ).toBeVisible();
   await expect(page.locator("[data-gs='topbar-breadcrumb']")).toContainText('设置');
   await expect(page.locator("[data-gs='topbar-breadcrumb']")).toContainText('账号与空间');
