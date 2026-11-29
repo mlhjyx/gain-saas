@@ -24,6 +24,7 @@ export default defineConfig({
     baseURL: E2E_ORIGIN,
     channel: process.env.CI ? undefined : 'chrome',
     headless: true,
+    trace: 'retain-on-failure',
     locale: 'zh-CN',
     viewport: { height: 900, width: 1440 },
   },
@@ -58,6 +59,11 @@ export default defineConfig({
       use: { hasTouch: true, viewport: { height: 1180, width: 820 } },
     },
     { name: 'dark', testMatch: ['**/dark-mode.spec.ts'] },
-    { name: 'real-stack', testMatch: ['**/real-stack-smoke.spec.ts'] },
+    {
+      name: 'real-stack',
+      testMatch: ['**/real-stack-smoke.spec.ts'],
+      // 真栈冒烟填写真实登录凭据，避免写入 trace。
+      use: { trace: 'off' },
+    },
   ],
 });
