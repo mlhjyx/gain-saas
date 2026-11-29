@@ -20,6 +20,15 @@ const profitData = ref<Row | null>(null);
 const engineCostAvailable = computed(() => profitData.value?.engineCostStatus === 'ok');
 const busy = ref(false);
 
+function formatProfitAmount(value: string | null | undefined): string {
+  return engineCostAvailable.value && value != null ? formatMicrosUsd(value) : '待核对';
+}
+
+function formatProfitMargin(row: Row): string {
+  if (!engineCostAvailable.value || row.engineCostMicros == null) return '待核对';
+  return row.grossMarginPct == null ? '—' : `${row.grossMarginPct}%`;
+}
+
 const topUpForm = ref({
   credits: '1000',
   unitPriceMicros: '10000',
@@ -415,11 +424,9 @@ onMounted(() => {
       <p v-if="profitData?.totals" class="ops__muted" data-gs="ops-profit-totals">
         实扣总点数：{{ formatCredits(profitData.totals.settledCredits) }} · 商业实收：
         <strong>{{ formatMicrosUsd(profitData.totals.paidRevenueMicros) }}</strong> · 引擎底层成本：
-        <strong>{{ engineCostAvailable ? formatMicrosUsd(profitData.totals.engineCostMicros) : '待核对' }}</strong> · 毛利：
-        <strong>{{ engineCostAvailable ? formatMicrosUsd(profitData.totals.grossProfitMicros) : '待核对' }}</strong>
-        <span v-if="engineCostAvailable && profitData.totals.grossMarginPct !== null">
-          （毛利率 {{ profitData.totals.grossMarginPct }}%）
-        </span>
+        <strong>{{ formatProfitAmount(profitData.totals.engineCostMicros) }}</strong> · 毛利：
+        <strong>{{ formatProfitAmount(profitData.totals.grossProfitMicros) }}</strong>
+        <span>（毛利率 {{ formatProfitMargin(profitData.totals) }}）</span>
       </p>
       <div class="ops__table-wrap">
         <table class="ops__table" data-gs="ops-profit-table">
@@ -439,9 +446,9 @@ onMounted(() => {
               <td>{{ row.workspaceName }}</td>
               <td>{{ formatCredits(row.settledCredits) }}</td>
               <td>{{ formatMicrosUsd(row.paidRevenueMicros) }}</td>
-              <td>{{ engineCostAvailable ? formatMicrosUsd(row.engineCostMicros) : '待核对' }}</td>
-              <td>{{ engineCostAvailable ? formatMicrosUsd(row.grossProfitMicros) : '待核对' }}</td>
-              <td>{{ !engineCostAvailable || row.grossMarginPct === null ? '—' : `${row.grossMarginPct}%` }}</td>
+              <td>{{ formatProfitAmount(row.engineCostMicros) }}</td>
+              <td>{{ formatProfitAmount(row.grossProfitMicros) }}</td>
+              <td>{{ formatProfitMargin(row) }}</td>
               <td>{{ formatCredits(row.topUpCredits) }} / {{ formatCredits(row.bonusCredits) }}</td>
             </tr>
             <tr v-if="(profitData?.rows ?? []).length === 0">

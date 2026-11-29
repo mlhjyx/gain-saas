@@ -268,8 +268,8 @@ export interface ProfitReconciliationRowDto {
   readonly workspaceName: string;
   readonly settledCredits: string;
   readonly paidRevenueMicros: string;
-  readonly engineCostMicros: string;
-  readonly grossProfitMicros: string;
+  readonly engineCostMicros: string | null;
+  readonly grossProfitMicros: string | null;
   readonly grossMarginPct: number | null;
   readonly topUpCredits: string;
   readonly bonusCredits: string;
@@ -284,8 +284,8 @@ export interface ProfitReconciliationDto {
   readonly totals: {
     readonly settledCredits: string;
     readonly paidRevenueMicros: string;
-    readonly engineCostMicros: string;
-    readonly grossProfitMicros: string;
+    readonly engineCostMicros: string | null;
+    readonly grossProfitMicros: string | null;
     readonly grossMarginPct: number | null;
   };
   readonly rows: readonly ProfitReconciliationRowDto[];

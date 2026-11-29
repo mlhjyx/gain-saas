@@ -1539,7 +1539,7 @@ export class WalletService {
       }>
     >`SELECT * FROM public.app_ops_wallet_profit_summary(${query.from}, ${query.to}, ${query.workspaceId ?? null}::uuid)`;
 
-    const costByWorkspace = new Map<string, bigint>();
+    const costByWorkspace = new Map<string, bigint | null>();
     let engineCostStatus: 'ok' | 'unavailable' = 'unavailable';
     let engineCostReason: string | undefined;
 
@@ -1547,11 +1547,13 @@ export class WalletService {
       try {
         const engineRows = (await opsDb.db.query(
           query.workspaceId
-            ? `SELECT workspace_id::text AS workspace_id, COALESCE(SUM(cost_usd), 0) AS cost_usd
+            ? `SELECT workspace_id::text AS workspace_id,
+                      CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS cost_usd
                FROM usage_ledger
                WHERE workspace_id = $1::uuid AND created_at >= $2::timestamptz AND created_at < $3::timestamptz
                GROUP BY workspace_id`
-            : `SELECT workspace_id::text AS workspace_id, COALESCE(SUM(cost_usd), 0) AS cost_usd
+            : `SELECT workspace_id::text AS workspace_id,
+                      CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END AS cost_usd
                FROM usage_ledger
                WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
                GROUP BY workspace_id`,
@@ -1561,9 +1563,10 @@ export class WalletService {
         )) as Array<{ workspace_id: string; cost_usd: string | number | null }>;
         for (const r of engineRows) {
           if (!r.workspace_id) continue;
-          const usd = Number(r.cost_usd ?? 0);
-          const micros = Number.isFinite(usd) && usd > 0 ? BigInt(Math.round(usd * 1_000_000)) : 0n;
-          costByWorkspace.set(r.workspace_id.toLowerCase(), micros);
+          const usd = r.cost_usd == null || String(r.cost_usd).trim() === '' ? NaN : Number(r.cost_usd);
+          const micros = Math.round(usd * 1_000_000);
+          const known = usd >= 0 && Number.isSafeInteger(micros) && (usd === 0 || micros > 0);
+          costByWorkspace.set(r.workspace_id.toLowerCase(), known ? BigInt(micros) : null);
         }
         engineCostStatus = 'ok';
       } catch (err) {
@@ -1583,21 +1586,20 @@ export class WalletService {
       const wsKey = row.workspace_id.toLowerCase();
       const settled = toBigInt(row.settled_credits);
       const rev = toBigInt(row.paid_revenue_micros);
-      const cost = costByWorkspace.get(wsKey) ?? 0n;
-      const profit = rev - cost;
+      const cost = costByWorkspace.get(wsKey) ?? null;
 
       totalSettled += settled;
       totalRevenue += rev;
-      totalEngineCost += cost;
+      totalEngineCost += cost ?? 0n;
 
       rowMap.set(wsKey, {
         workspaceId: row.workspace_id,
         workspaceName: row.workspace_name,
         settledCredits: settled.toString(),
         paidRevenueMicros: rev.toString(),
-        engineCostMicros: cost.toString(),
-        grossProfitMicros: profit.toString(),
-        grossMarginPct: computeGrossMarginPct(rev, cost),
+        engineCostMicros: cost?.toString() ?? null,
+        grossProfitMicros: cost === null ? null : (rev - cost).toString(),
+        grossMarginPct: cost === null ? null : computeGrossMarginPct(rev, cost),
         topUpCredits: toBigInt(row.topup_credits).toString(),
         bonusCredits: toBigInt(row.bonus_credits).toString(),
         releasedCredits: toBigInt(row.released_credits).toString(),
@@ -1605,17 +1607,17 @@ export class WalletService {
       });
     }
 
-    // 纳入有引擎消耗但尚无钱包流水的租户（便于及时发现无充值跑费异常）
+    // 显示没有钱包流水且有引擎消耗或成本待核对的工作空间。
     for (const [wsKey, cost] of costByWorkspace.entries()) {
-      if (rowMap.has(wsKey) || cost <= 0n) continue;
-      totalEngineCost += cost;
+      if (rowMap.has(wsKey) || cost === 0n) continue;
+      totalEngineCost += cost ?? 0n;
       rowMap.set(wsKey, {
         workspaceId: wsKey,
         workspaceName: wsKey.slice(0, 8),
         settledCredits: '0',
         paidRevenueMicros: '0',
-        engineCostMicros: cost.toString(),
-        grossProfitMicros: (-cost).toString(),
+        engineCostMicros: cost?.toString() ?? null,
+        grossProfitMicros: cost === null ? null : (-cost).toString(),
         grossMarginPct: null,
         topUpCredits: '0',
         bonusCredits: '0',
@@ -1627,11 +1629,13 @@ export class WalletService {
     const rows = [...rowMap.values()].sort((a, b) => {
       const diff = BigInt(b.paidRevenueMicros) - BigInt(a.paidRevenueMicros);
       if (diff !== 0n) return diff > 0n ? 1 : -1;
-      const costDiff = BigInt(b.engineCostMicros) - BigInt(a.engineCostMicros);
+      const costDiff = BigInt(b.engineCostMicros ?? '-1') - BigInt(a.engineCostMicros ?? '-1');
       return costDiff > 0n ? 1 : costDiff < 0n ? -1 : 0;
     });
 
-    const totalProfit = totalRevenue - totalEngineCost;
+    const totalCostKnown = engineCostStatus === 'ok'
+      && (rows.length > 0 || costByWorkspace.size > 0)
+      && rows.every((row) => row.engineCostMicros !== null);
     return {
       window: { from: query.from.toISOString(), to: query.to.toISOString() },
       engineCostStatus,
@@ -1639,9 +1643,9 @@ export class WalletService {
       totals: {
         settledCredits: totalSettled.toString(),
         paidRevenueMicros: totalRevenue.toString(),
-        engineCostMicros: totalEngineCost.toString(),
-        grossProfitMicros: totalProfit.toString(),
-        grossMarginPct: computeGrossMarginPct(totalRevenue, totalEngineCost),
+        engineCostMicros: totalCostKnown ? totalEngineCost.toString() : null,
+        grossProfitMicros: totalCostKnown ? (totalRevenue - totalEngineCost).toString() : null,
+        grossMarginPct: totalCostKnown ? computeGrossMarginPct(totalRevenue, totalEngineCost) : null,
       },
       rows,
     };
