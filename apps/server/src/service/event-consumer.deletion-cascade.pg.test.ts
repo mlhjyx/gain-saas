@@ -41,7 +41,7 @@ describe.skipIf(!available)('EventConsumerService PG16 RLS projections', () => {
 
   it('records and completes a linked queued run, then ignores replay for projection', async () => {
     const { id: workspaceId } = await adminPrisma.workspace.create({
-      data: { name: 'Queued discovery projection' },
+      data: { id: randomUUID(), name: 'Queued discovery projection' },
     });
     const requestedBy = randomUUID();
     const engineRunId = randomUUID();
