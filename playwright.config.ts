@@ -24,7 +24,6 @@ export default defineConfig({
     baseURL: E2E_ORIGIN,
     channel: process.env.CI ? undefined : 'chrome',
     headless: true,
-    trace: 'retain-on-failure',
     locale: 'zh-CN',
     viewport: { height: 900, width: 1440 },
   },
