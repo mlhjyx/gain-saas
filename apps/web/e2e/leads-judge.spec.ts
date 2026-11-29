@@ -11,6 +11,7 @@
 import { expect, test } from '@playwright/test';
 
 import { installMockBackend, loginAs } from './support/mock-backend';
+import { switchTheme } from './support/theme';
 
 const NOW = '2026-11-08T10:12:30.000Z';
 
@@ -275,9 +276,7 @@ test('五维判定在列表/详情只展示业务语言，雷达图可读', asyn
   });
 
   // 深色主题：从账号菜单切入深色，确认雷达/评分/维度色都跟主题走
-  await page.locator("[data-gs='account-trigger']").click();
-  await page.locator("[data-gs='theme-toggle']").click();
-  await page.keyboard.press('Escape');
+  await switchTheme(page, 'dark');
   await page.waitForTimeout(800);
   await page.screenshot({
     fullPage: true,

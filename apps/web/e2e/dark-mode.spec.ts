@@ -8,6 +8,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
 
 import { installMockBackend, loginAs } from './support/mock-backend';
+import { switchTheme } from './support/theme';
 
 const PAGES = [
   '/workspace',
@@ -84,10 +85,8 @@ test('深色模式：tokens 生效、关键与新增路由（含 /ops）无横�
   await loginAs(page);
 
   // PR-UI1：深浅主题切换入口收纳在左下角账号弹出菜单内（data-gs="theme-toggle"）。
-  await page.locator("[data-gs='account-trigger']").click();
-  await page.locator("[data-gs='theme-toggle']").click();
+  await switchTheme(page, 'dark');
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
-  await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
 
   const bodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);

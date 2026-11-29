@@ -12,6 +12,7 @@
 import { expect, test } from '@playwright/test';
 
 import { installMockBackend, loginAs } from './support/mock-backend';
+import { switchTheme } from './support/theme';
 
 /** Vben 偏好缓存 key：`${namespace}-${version}-${env}-preferences`（prod 构建）。 */
 const PREFS_KEY = 'vben-web-antd-5.8.0-prod-preferences';
@@ -84,9 +85,7 @@ test('旧版绿色 + 顶栏缓存被强制归一为蓝主题纯侧边栏', async
 
   // 4) 用户偏好不被破坏：明暗模式仍可切换（缓存归一只动品牌字段）。
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.locator("[data-gs='account-trigger']").click();
-  await page.locator("[data-gs='theme-toggle']").click();
-  await page.keyboard.press('Escape');
+  await switchTheme(page, 'dark');
   await page.waitForTimeout(400);
   await expect(page.locator('html')).toHaveClass(/dark/);
 
