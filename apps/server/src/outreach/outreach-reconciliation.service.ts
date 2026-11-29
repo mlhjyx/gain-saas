@@ -4,6 +4,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 export type ReconciliationCode =
+  | 'HANDOFF_UNCONFIRMED'
   | 'SENT_WITHOUT_MESSAGE_ID'
   | 'SEND_WITHOUT_AUTHORIZATION_USE'
   | 'DRAFT_MISSING'
@@ -17,6 +18,7 @@ export interface ReconciliationDiscrepancy {
   batchId: string;
   draftId: string;
   sendId?: string;
+  messageId?: string;
 }
 
 export interface ReconciliationResult {
@@ -64,6 +66,7 @@ export class OutreachReconciliationService {
             batchId: true,
             draftId: true,
             status: true,
+            deliveryState: true,
             messageId: true,
             authorizationId: true,
             authorizationUse: true,
@@ -111,6 +114,15 @@ export class OutreachReconciliationService {
     const discrepancies: ReconciliationDiscrepancy[] = [];
     const sentPerDraft = new Map<string, number>();
     for (const send of sends) {
+      if (send.deliveryState === 'UNCONFIRMED' || (send.status === 'FAILED' && !send.deliveryState)) {
+        discrepancies.push({
+          code: 'HANDOFF_UNCONFIRMED',
+          batchId: send.batchId,
+          draftId: send.draftId,
+          sendId: send.id,
+          ...(send.messageId ? { messageId: send.messageId } : {}),
+        });
+      }
       if (send.status === 'SENT') {
         if (!send.messageId) {
           discrepancies.push({

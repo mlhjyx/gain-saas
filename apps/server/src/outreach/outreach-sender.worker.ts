@@ -11,7 +11,7 @@ import {
   OutreachSendJobsService,
   type ClaimedSendJob,
 } from './outreach-send-jobs.service.js';
-import { OutreachSendService } from './outreach-send.service.js';
+import { OutreachSendService, type OutreachSendSummary } from './outreach-send.service.js';
 import {
   DEFAULT_OUTREACH_BACKOFF_BASE_MS,
   DEFAULT_OUTREACH_BACKOFF_MAX_MS,
@@ -157,20 +157,18 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     now: Date,
     summary: SenderRunSummary,
   ): Promise<void> {
-    const ids = jobs.map((job) => job.id);
     const workspaceId = jobs[0]!.workspaceId;
     const nowMs = now.getTime();
 
     // 若该批次因连续超时/SMTP 故障处于退避冷却期，直接重排到冷却结束，不占用并发槽与连接池。
     if (this.batchBackoff.isInBackoff(batchId, nowMs)) {
       const entry = this.batchBackoff.get(batchId)!;
-      await this.jobs.reschedule(
+      summary.retried += await this.jobs.reschedule(
         workspaceId,
-        ids,
+        jobs,
         new Date(entry.backoffUntilMs),
         'OUTREACH_MAILBOX_BACKOFF',
       );
-      summary.retried += ids.length;
       return;
     }
 
@@ -183,31 +181,38 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
 
     let sendErrorCode: string | null = null;
     let timedOut = false;
+    let results: OutreachSendSummary['results'] = [];
     const outcome = await this.lock.withLock(batchId, async () => {
       try {
-        await runWithHardTimeout(
+        ({ results } = await runWithHardTimeout(
           timeoutMs,
-          async () => {
-            await this.sends.sendBatch(tenant, batchId);
-          },
+          (signal) => this.sends.sendBatch(tenant, batchId, jobs, signal),
           { label: `SMTP sendBatch batch=${batchId}` },
-        );
+        ));
       } catch (error) {
         timedOut = error instanceof OutreachOperationTimeoutError;
         sendErrorCode = errorCodeOf(error, 'OUTREACH_SEND_FAILED');
       }
     });
 
-    if (!outcome.acquired) {
+    if (!outcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
       // 另一个 worker 正在推进该批次：整组推迟，避免与对方竞争台账。
-      await this.jobs.reschedule(workspaceId, ids, new Date(nowMs + 60_000), 'BATCH_LOCK_BUSY');
-      summary.locked += ids.length;
+      summary.locked += await this.jobs.reschedule(
+        workspaceId, jobs, new Date(now.getTime() + 60_000), 'BATCH_LOCK_BUSY',
+      );
       return;
     }
     if (sendErrorCode === 'OUTREACH_BATCH_NOT_FOUND') {
       this.batchBackoff.recordSuccess(batchId);
-      await this.jobs.markCancelled(workspaceId, ids);
-      summary.cancelled += ids.length;
+      summary.cancelled += await this.jobs.markCancelled(workspaceId, jobs);
+      return;
+    }
+    if (sendErrorCode === 'OUTREACH_BATCH_ALREADY_SENT' || sendErrorCode === 'OUTREACH_BATCH_ALREADY_COMPLETED') {
+      summary.done += await this.jobs.markDone(workspaceId, jobs);
+      return;
+    }
+    if (sendErrorCode === 'OUTREACH_LEGACY_HANDOFF_UNCONFIRMED') {
+      summary.failed += await this.jobs.markFailed(workspaceId, jobs, sendErrorCode);
       return;
     }
     if (sendErrorCode) {
@@ -232,33 +237,24 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       }),
     );
     const statusById = new Map(drafts.map((draft) => [draft.id, draft.status]));
+    const resultByDraft = new Map(results.map((result) => [result.draftId, result]));
     for (const job of jobs) {
       const status = statusById.get(job.draftId);
+      const result = resultByDraft.get(job.draftId);
       if (status === 'SENT' || status === 'SKIPPED') {
-        await this.jobs.markDone(workspaceId, [job.id]);
+        await this.jobs.markDone(workspaceId, [job]);
         summary.done += 1;
-      } else if (status === 'FAILED') {
-        if (job.attempts >= this.maxAttempts) {
-          await this.jobs.markFailed(workspaceId, [job.id], 'SMTP_DELIVERY_FAILED');
-          summary.failed += 1;
-        } else {
-          await this.jobs.reschedule(
-            workspaceId,
-            [job.id],
-            new Date(nowMs + this.backoffSeconds(job.attempts) * 1000),
-            'SMTP_DELIVERY_FAILED',
-          );
-          summary.retried += 1;
-        }
+      } else if (result?.status === 'FAILED') {
+        await this.jobs.markFailed(workspaceId, [job], result.error ?? 'OUTREACH_HANDOFF_UNCONFIRMED');
+        summary.failed += 1;
       } else {
-        // 顺延（窗口/限速/额度/半开小批）：草稿保持待发，稍后重试。
-        await this.jobs.reschedule(
+        // 排队顺延并未交接给 SMTP，可以再次领取同一作业。
+        summary.deferred += await this.jobs.reschedule(
           workspaceId,
-          [job.id],
+          [job],
           new Date(nowMs + this.deferSeconds * 1000),
-          'DEFERRED',
+          result?.error ?? 'DEFERRED',
         );
-        summary.deferred += 1;
       }
     }
   }
@@ -272,17 +268,15 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
   ): Promise<void> {
     for (const job of jobs) {
       if (job.attempts >= this.maxAttempts) {
-        await this.jobs.markFailed(job.workspaceId, [job.id], code);
-        summary.failed += 1;
+        summary.failed += await this.jobs.markFailed(job.workspaceId, [job], code);
       } else {
         const delayMs = Math.max(this.backoffSeconds(job.attempts) * 1000, minDelayMs);
-        await this.jobs.reschedule(
+        summary.retried += await this.jobs.reschedule(
           job.workspaceId,
-          [job.id],
+          [job],
           new Date(now.getTime() + delayMs),
           code,
         );
-        summary.retried += 1;
       }
     }
   }

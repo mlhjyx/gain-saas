@@ -136,6 +136,13 @@ class FakeSendPrisma {
   };
 
   readonly outreachDraft = {
+    findFirst: async ({ where }: { where: Row }) =>
+      this.drafts.find((row) => matches(row, where)) ?? null,
+    updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+      const rows = this.drafts.filter((row) => matches(row, where));
+      for (const row of rows) Object.assign(row, data);
+      return { count: rows.length };
+    },
     update: async ({ where, data }: { where: { id: string }; data: Row }) => {
       const row = this.drafts.find((draft) => draft.id === where.id)!;
       Object.assign(row, data);
@@ -151,7 +158,14 @@ class FakeSendPrisma {
     },
   };
 
+  readonly outreachSendJob = { findFirst: async () => null };
+
   readonly outreachSend = {
+    update: async ({ where, data }: { where: Row; data: Row }) => {
+      const row = this.sends.find((row) => matches(row, where))!;
+      Object.assign(row, data);
+      return { ...row };
+    },
     create: async ({ data }: { data: Row }) => {
       const row = { id: this.id(), createdAt: new Date(), ...data };
       this.sends.push(row);
@@ -166,6 +180,8 @@ class FakeSendPrisma {
   };
 
   readonly outreachReply = {
+    findFirst: async ({ where }: { where: Row }) =>
+      this.replies.find((row) => matches(row, where)) ?? null,
     count: async ({ where }: { where: Row }) =>
       this.replies.filter((row) => matches(row, where)).length,
   };
@@ -207,6 +223,10 @@ class FakeSendPrisma {
   };
 
   readonly outreachConsent = {
+    findFirst: async ({ where }: { where: Row }) =>
+      this.consents.filter((row) => matches(row, where)).sort(
+        (left, right) => (right.createdAt as Date).getTime() - (left.createdAt as Date).getTime(),
+      )[0] ?? null,
     findMany: async ({ where }: { where: Row }) =>
       this.consents.filter(
         (row) =>
@@ -674,7 +694,7 @@ function service(
     health,
     experiments,
   );
-  return { send, eligibility, writeback };
+  return { send, eligibility, writeback, unsubscribe };
 }
 
 function fakeTransport(
@@ -816,32 +836,59 @@ describe('OutreachSendService', () => {
     expect(transport.send).toHaveBeenCalledTimes(2);
   });
 
-  it('部分失败：失败封写 FAILED 台账，批次留在待发队列；重试只发失败封且不重复消费授权', async () => {
+  it('交接结果不明时保留首次记录，手动重试也不再投递该封', async () => {
     const prisma = new FakeSendPrisma();
     approvedBatch(prisma);
-    let failFirst = true;
     const transport = fakeTransport(async (message) => {
-      if (failFirst && message.to === 'buyer@example.de') {
-        failFirst = false;
-        throw new Error('sink refused');
-      }
-      return { messageId: `sink-${message.to}` };
+      if (message.to === 'buyer@example.de') throw new Error('connection closed after DATA');
+      return { messageId: 'sink-message-id' };
+    });
+    const { send } = service(prisma, transport);
+    const first = await send.sendBatch(tenantA, BATCH);
+    expect(first).toMatchObject({ status: 'QUEUED', sent: 1, failed: 1 });
+    await send.sendBatch(tenantA, BATCH);
+
+    expect(transport.send).toHaveBeenCalledTimes(2);
+    expect(prisma.sends.filter((row) => row.draftId === DRAFT_1)).toHaveLength(1);
+    expect(prisma.authorizations[0].uses).toBe(2);
+  });
+
+  it('预检后同一联系人有正向回信，末次判定只拦住该联系人的草稿', async () => {
+    const prisma = new FakeSendPrisma();
+    approvedBatch(prisma);
+    const transport = fakeTransport();
+    const { send, unsubscribe } = service(prisma, transport);
+    unsubscribe.issue.mockImplementationOnce(async () => {
+      prisma.drafts.find((row) => row.contactRef === CONTACT_1)!.contactReplyStopId = 'reply-1';
+      prisma.replies.push({
+        id: 'reply-1', workspaceId: WS_A, contactRef: CONTACT_1,
+        kind: 'REPLY', classification: 'POSITIVE', createdAt: new Date(),
+      });
+      return { token: 'local-test-link', expiresAt: new Date(), tokenId: 'test-id' };
     });
 
-    const first = await service(prisma, transport).send.sendBatch(tenantA, BATCH);
-    expect(first).toMatchObject({ status: 'QUEUED', sent: 1, failed: 1 });
-    expect(prisma.batches[0].status).toBe('QUEUED');
-    expect(prisma.sends.filter((send) => send.status === 'FAILED')).toHaveLength(1);
-    expect(prisma.authorizations[0].uses).toBe(2);
+    expect(await send.sendBatch(tenantA, BATCH)).toMatchObject({
+      status: 'COMPLETED', sent: 1, skipped: 1,
+    });
+    expect(transport.send.mock.calls.map(([message]) => message.to)).toEqual([prisma.drafts[1].recipientEmail]);
+    expect(prisma.authorizations[0].uses).toBe(1);
+  });
 
-    const second = await service(prisma, transport).send.sendBatch(tenantA, BATCH);
-    expect(second).toMatchObject({ status: 'SENT', sent: 1, failed: 0 });
-    expect(transport.send).toHaveBeenCalledTimes(3);
-    expect(prisma.batches[0].status).toBe('SENT');
-    // 重试沿用首次消费的序号：uses 不因重试增加。
-    expect(prisma.authorizations[0].uses).toBe(2);
-    const retried = prisma.sends.filter((send) => send.draftId === DRAFT_1);
-    expect(retried.map((send) => send.authorizationUse)).toEqual([1, 1]);
+  it('预检后撤销授权会在调用发信服务之前拒绝', async () => {
+    const prisma = new FakeSendPrisma();
+    approvedBatch(prisma);
+    const transport = fakeTransport();
+    const { send, unsubscribe } = service(prisma, transport);
+    unsubscribe.issue.mockImplementationOnce(async () => {
+      prisma.authorizations[0].state = 'REVOKED';
+      return { token: 'local-test-link', expiresAt: new Date(), tokenId: 'test-id' };
+    });
+
+    await expect(send.sendBatch(tenantA, BATCH)).rejects.toSatisfy(
+      (error) => errorCode(error) === 'CAMPAIGN_AUTHORIZATION_REVOKED',
+    );
+    expect(transport.send).not.toHaveBeenCalled();
+    expect(prisma.authorizations[0].uses).toBe(0);
   });
 
   it('保留已经停发的草稿状态，传输替身只收到其余已批准草稿', async () => {

@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { PrismaService } from '../shared/prisma.service.js';
-import { OutreachSendJobsService, sendJobKey } from './outreach-send-jobs.service.js';
+import { OutreachSendJobsService, sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js';
 
 interface Row {
   [key: string]: unknown;
 }
 
+const firstClaim = { id: '1', claimToken: 'stale' } as ClaimedSendJob;
 const NOW = new Date('2026-11-11T09:00:00Z');
 
 class FakeJobsPrisma {
@@ -89,6 +90,7 @@ class FakeJobsPrisma {
 
 function matches(row: Row, where: Row): boolean {
   return Object.entries(where).every(([key, condition]) => {
+    if (key === 'OR') return (condition as Row[]).some((clause) => matches(row, clause));
     if (condition && typeof condition === 'object' && !(condition instanceof Date)) {
       const obj = condition as Record<string, unknown>;
       if ('in' in obj) return (obj.in as unknown[]).includes(row[key]);
@@ -145,7 +147,7 @@ describe('OutreachSendJobsService（P4-04 job 队列）', () => {
     const [claimed] = await instance.claim(1, NOW);
 
     const nextAt = new Date(NOW.getTime() + 120_000);
-    await instance.reschedule(claimed.workspaceId, [claimed.id], nextAt, 'DEFERRED');
+    await instance.reschedule(claimed.workspaceId, [claimed], nextAt, 'DEFERRED');
     expect(prisma.jobs[0]).toMatchObject({
       state: 'PENDING',
       claimToken: null,
@@ -155,7 +157,9 @@ describe('OutreachSendJobsService（P4-04 job 队列）', () => {
 
     const [again] = await instance.claim(1, new Date(nextAt.getTime() + 1));
     expect(again.attempts).toBe(2);
-    await instance.markDone(again.workspaceId, [again.id]);
+    await instance.markDone(claimed.workspaceId, [claimed]);
+    expect(prisma.jobs[0]).toMatchObject({ state: 'CLAIMED', claimToken: again.claimToken });
+    await instance.markDone(again.workspaceId, [again]);
     expect(prisma.jobs[0]).toMatchObject({ state: 'DONE', claimToken: null, lastError: null });
     expect(row.state).toBe('DONE');
   });
@@ -165,12 +169,12 @@ describe('OutreachSendJobsService（P4-04 job 队列）', () => {
     const ws = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     seed(prisma, { state: 'PENDING' });
     const instance = service(prisma);
-    await instance.markFailed(ws, ['1'], 'x');
-    await instance.markCancelled(ws, ['1']);
+    await instance.markFailed(ws, [firstClaim], 'x');
+    await instance.markCancelled(ws, [firstClaim]);
     expect(prisma.jobs[0].state).toBe('PENDING'); // 未被误改
 
     const [claimed] = await instance.claim(1, NOW);
-    await instance.markFailed(claimed.workspaceId, [claimed.id], 'SMTP_DELIVERY_FAILED');
+    await instance.markFailed(claimed.workspaceId, [claimed], 'SMTP_DELIVERY_FAILED');
     expect(prisma.jobs[0]).toMatchObject({ state: 'FAILED', lastError: 'SMTP_DELIVERY_FAILED' });
   });
 });

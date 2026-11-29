@@ -13,6 +13,8 @@ export interface OutreachMailMessage {
   to: string;
   subject: string;
   body: string;
+  /** 发送服务在准发事务中预留的消息 ID，供交接核对。 */
+  messageId?: string;
   /** 附加头（如 List-Unsubscribe）；名称/值会清洗 CRLF。 */
   headers?: Record<string, string>;
 }
@@ -61,10 +63,24 @@ export class SmtpProtocolError extends Error {
   }
 }
 
+class SmtpBeforeMessageError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'SMTP 正文未提交', { cause });
+  }
+}
+
+/** 只有正文从未提交，或对端明确以 4xx/5xx 拒收，才有未发证据。 */
+export function smtpConfirmedNotSent(error: unknown): boolean {
+  if (error instanceof SmtpBeforeMessageError) return true;
+  if (!(error instanceof SmtpProtocolError)) return false;
+  const { smtpStatusCode } = smtpFailureTelemetry(error);
+  return smtpStatusCode !== null && smtpStatusCode >= 400;
+}
+
 export interface SmtpFailureTelemetry {
   smtpStatusCode: number | null;
   smtpResponse: string | null;
-  /** HARD=5xx 永久拒绝（地址不存在/被拒收）；SOFT=4xx、超时、网络（可重试）。 */
+  /** HARD=5xx 永久拒绝（地址不存在/被拒收）；SOFT=4xx、超时、网络。 */
   bounceType: 'HARD' | 'SOFT' | null;
 }
 
@@ -73,6 +89,7 @@ export interface SmtpFailureTelemetry {
  * 非协议错误（配置/签名等）记 SOFT 但多半会在更早的门被拦下。
  */
 export function smtpFailureTelemetry(error: unknown): SmtpFailureTelemetry {
+  if (error instanceof SmtpBeforeMessageError) error = error.cause;
   if (error instanceof SmtpProtocolError) {
     const lastLine = error.response[error.response.length - 1] ?? '';
     const code = Number(lastLine.slice(0, 3));
@@ -507,15 +524,20 @@ export class SmtpOutreachTransport implements OutreachTransport {
     message: OutreachMailMessage,
     credentials?: OutreachSmtpCredentials,
   ): Promise<{ messageId: string }> {
-    this.ensureConfigured(credentials);
-    const { effective, isByo } = this.resolveEffectiveCredentials(credentials);
-    const dkim = isByo ? null : this.dkimOptions();
-    const toAddress = assertSafeEnvelopeAddress(message.to, 'RCPT TO');
-    const fromAddress = assertSafeEnvelopeAddress(effective.fromAddress, 'MAIL FROM');
-    const messageId = `${randomUUID()}@${fromAddress.split('@')[1] || 'localhost'}`;
-
-    const { session } = await this.openAuthenticatedSession(effective, isByo);
+    let session: SmtpSession | undefined;
+    let bodySubmitted = false;
     try {
+      this.ensureConfigured(credentials);
+      const { effective, isByo } = this.resolveEffectiveCredentials(credentials);
+      const dkim = isByo ? null : this.dkimOptions();
+      const toAddress = assertSafeEnvelopeAddress(message.to, 'RCPT TO');
+      const fromAddress = assertSafeEnvelopeAddress(effective.fromAddress, 'MAIL FROM');
+      const messageId = message.messageId ?? `${randomUUID()}@${fromAddress.split('@')[1] || 'localhost'}`;
+      if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(messageId)) {
+        throw new Error('SMTP Message-ID 格式不合法');
+      }
+
+      ({ session } = await this.openAuthenticatedSession(effective, isByo));
       session.send(`MAIL FROM:<${fromAddress}>`);
       await session.expect([250], 'MAIL FROM');
       session.send(`RCPT TO:<${toAddress}>`);
@@ -533,20 +555,25 @@ export class SmtpOutreachTransport implements OutreachTransport {
         date: new Date(),
         headers: message.headers,
       });
-      if (dkim) {
-        mime = signDkimMessage(mime, dkim);
-      }
+      if (dkim) mime = signDkimMessage(mime, dkim);
+      bodySubmitted = true;
       session.sendRaw(`${mime}\r\n.\r\n`);
       await session.expect([250], 'DATA body');
+      // 250 已确认接收，QUIT 的应答不参与交接判定。
       try {
         session.send('QUIT');
         await session.expect([221], 'QUIT');
       } catch {
-        // 邮件已 250 入队，忽略 QUIT 阶段对端提前断连
+        // 对端可能在接受邮件后直接断连。
       }
       return { messageId };
+    } catch (error) {
+      if (!bodySubmitted && !smtpConfirmedNotSent(error)) {
+        throw new SmtpBeforeMessageError(error);
+      }
+      throw error;
     } finally {
-      session.close();
+      session?.close();
     }
   }
 }

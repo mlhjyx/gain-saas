@@ -138,6 +138,16 @@ export class OutreachBatchController {
     return { data: await this.batches.submitBatch(req.tenant!, batchId) };
   }
 
+  @Post(':batchId/sends/:sendId/retry-approval')
+  @UseGuards(AdminGuard)
+  async submitRetryApproval(
+    @Req() req: Request,
+    @Param('batchId') batchId: string,
+    @Param('sendId') sendId: string,
+  ) {
+    return { data: await this.batches.submitRetryApproval(req.tenant!, batchId, sendId) };
+  }
+
   @Post(':batchId/approvals/:approvalId/decide')
   @UseGuards(AdminGuard)
   async decide(

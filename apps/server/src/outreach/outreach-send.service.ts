@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Prisma } from '@prisma/client';
+import { Prisma, type OutreachBatchApproval, type OutreachDraft, type OutreachSend } from '@prisma/client';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -30,15 +30,19 @@ import {
   normalizeCountry,
   outreachJurisdictionPolicy,
 } from './outreach-jurisdiction.js';
+import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachExperimentsService } from './outreach-experiments.service.js';
 import { OutreachHealthService } from './outreach-health.service.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendControls } from './outreach-send-controls.js';
 import {
   OUTREACH_TRANSPORT,
+  smtpConfirmedNotSent,
   smtpFailureTelemetry,
+  type OutreachMailMessage,
   type OutreachSmtpCredentials,
   type OutreachTransport,
 } from './outreach-smtp.transport.js';
@@ -154,6 +158,25 @@ export interface OutreachBatchPreflightSummary {
 }
 
 const BATCH_SEND_LOCK_TTL_MS = 10 * 60_000;
+const HANDOFF_UNCONFIRMED = 'OUTREACH_HANDOFF_UNCONFIRMED';
+const REAPPROVAL_REQUIRED = 'OUTREACH_REAPPROVAL_REQUIRED';
+
+type BatchSendLock = { token: string; mode: 'db' | 'memory' };
+
+interface DraftDispatch {
+  draft: OutreachDraft;
+  previous?: OutreachSend;
+  approval: OutreachBatchApproval;
+  claim?: ClaimedSendJob;
+}
+
+type DispatchDecision =
+  | { status: 'SKIPPED' | 'DEFERRED'; code: string }
+  | { status: 'PERMITTED'; sendId: string; jobId?: string };
+
+function needsHandoffReview(send: OutreachSend): boolean {
+  return send.deliveryState === 'UNCONFIRMED' || (send.status === 'FAILED' && !send.deliveryState);
+}
 
 @Injectable()
 export class OutreachSendService {
@@ -203,7 +226,7 @@ export class OutreachSendService {
   private async acquireBatchSendLock(
     tenant: OutreachTenant,
     batchId: string,
-  ): Promise<{ token: string; mode: 'db' | 'memory' }> {
+  ): Promise<BatchSendLock> {
     const supportsSqlLock = typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw === 'function';
     if (!supportsSqlLock) {
       const lockKey = `${tenant.workspaceId}:${batchId}`;
@@ -244,7 +267,7 @@ export class OutreachSendService {
   private async releaseBatchSendLock(
     tenant: OutreachTenant,
     batchId: string,
-    lock: { token: string; mode: 'db' | 'memory' },
+    lock: BatchSendLock,
   ): Promise<void> {
     if (lock.mode === 'memory') {
       this.fallbackInFlight.delete(lock.token);
@@ -404,12 +427,18 @@ export class OutreachSendService {
     };
   }
 
-  async sendBatch(tenant: OutreachTenant, batchId: string): Promise<OutreachSendSummary> {
+  async sendBatch(
+    tenant: OutreachTenant,
+    batchId: string,
+    claims?: readonly ClaimedSendJob[],
+    signal?: AbortSignal,
+  ): Promise<OutreachSendSummary> {
     if (!UUID_RE.test(batchId)) notFound();
+    signal?.throwIfAborted();
 
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
-      return await this.doSendBatch(tenant, batchId);
+      return await this.doSendBatch(tenant, batchId, lock, claims, signal);
     } finally {
       await this.releaseBatchSendLock(tenant, batchId, lock);
     }
@@ -418,7 +447,11 @@ export class OutreachSendService {
   private async doSendBatch(
     tenant: OutreachTenant,
     batchId: string,
+    lock: BatchSendLock,
+    claims?: readonly ClaimedSendJob[],
+    signal?: AbortSignal,
   ): Promise<OutreachSendSummary> {
+    signal?.throwIfAborted();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
@@ -426,8 +459,7 @@ export class OutreachSendService {
           drafts: { orderBy: { createdAt: 'asc' } },
           approvals: {
             where: { state: 'APPROVED' },
-            orderBy: { decidedAt: 'desc' },
-            take: 1,
+            orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
           },
           sends: true,
         },
@@ -474,7 +506,12 @@ export class OutreachSendService {
       await this.rejectBatch(tenant, batchId, 'OUTREACH_BATCH_EMPTY', '批次内没有草稿');
     }
 
-    const approval = batch.approvals[0];
+    if (batch.legacyHandoffUnconfirmed) {
+      await this.rejectBatch(
+        tenant, batchId, 'OUTREACH_LEGACY_HANDOFF_UNCONFIRMED', '旧授权用量缺少逐封台账，需核对后处理',
+      );
+    }
+    const approval = batch.approvals.find((row) => !row.retryOfSendId);
     if (!approval || !batch.contentHash || approval.contentHash !== batch.contentHash) {
       await this.rejectBatch(
         tenant,
@@ -483,7 +520,7 @@ export class OutreachSendService {
         '批次缺少与当前内容匹配的批准，拒绝发送',
       );
     }
-    if (approval.expiresAt.getTime() <= Date.now()) {
+    if (batch.approvals.every((row) => row.expiresAt.getTime() <= Date.now())) {
       await this.rejectBatch(
         tenant,
         batchId,
@@ -573,14 +610,41 @@ export class OutreachSendService {
     const sentDraftIds = new Set(
       batch.sends.filter((send) => send.status === 'SENT').map((send) => send.draftId),
     );
+    const handoffReviewIds = new Set(
+      batch.sends.filter(needsHandoffReview).map((send) => send.draftId),
+    );
     const skippedDraftIds = new Set([
       ...batch.sends.filter((send) => send.status === 'SKIPPED').map((send) => send.draftId),
       ...decryptedDrafts.filter((draft) => draft.status === 'SKIPPED').map((draft) => draft.id),
-    ]);
-    const pending = decryptedDrafts
-      .filter((draft) => !sentDraftIds.has(draft.id) && !skippedDraftIds.has(draft.id))
-      .slice(0, this.config.OUTREACH_SEND_BATCH_LIMIT);
+    ].filter((id) => !handoffReviewIds.has(id)));
     const now = new Date();
+    const ready: DraftDispatch[] = [];
+    const results: OutreachSendSummary['results'] = [];
+    const claimsByDraft = new Map(claims?.map((job) => [job.draftId, job]));
+    for (const draft of decryptedDrafts) {
+      const claim = claimsByDraft.get(draft.id);
+      if (claims && !claim) continue;
+      if (sentDraftIds.has(draft.id) || skippedDraftIds.has(draft.id)) continue;
+
+      const sends = batch.sends.filter((row) => row.draftId === draft.id);
+      const previous = sends.reduce<OutreachSend | undefined>(
+        (latest, row) => !latest || row.attempt > latest.attempt ? row : latest, undefined,
+      );
+      const activeApproval = previous
+        ? batch.approvals.find((row) => row.retryOfSendId === previous.id)
+        : approval;
+      if (handoffReviewIds.has(draft.id) || (!previous && draft.status !== 'APPROVED')) {
+        results.push({ draftId: draft.id, status: 'FAILED', error: HANDOFF_UNCONFIRMED });
+      } else if (previous && (previous.deliveryState !== 'NOT_SENT' || !activeApproval)) {
+        results.push({ draftId: draft.id, status: 'FAILED', error: REAPPROVAL_REQUIRED });
+      } else if (!activeApproval || activeApproval.expiresAt <= now) {
+        results.push({ draftId: draft.id, status: 'FAILED', error: 'OUTREACH_APPROVAL_EXPIRED' });
+      } else {
+        ready.push({ draft, previous, approval: activeApproval, claim });
+      }
+    }
+    const pending = ready.slice(0, this.config.OUTREACH_SEND_BATCH_LIMIT);
+    const pendingDrafts = pending.map(({ draft }) => draft);
 
     // G3：执行授权 v2（只读消费；无有效授权整批拒绝）。
     let grant!: OutreachAuthorizationGrant;
@@ -589,7 +653,7 @@ export class OutreachSendService {
         tenant,
         batch,
         decryptedDrafts,
-        pending.map((draft) => draft.id),
+        pendingDrafts.map((draft) => draft.id),
       );
     } catch (error) {
       await this.rejectBatch(
@@ -672,14 +736,14 @@ export class OutreachSendService {
             .holdoutContacts(
               tenant,
               batch.campaignId,
-              pending.map((draft) => draft.contactRef),
+              pendingDrafts.map((draft) => draft.contactRef),
             )
             .catch(() => new Set<string>())
         : new Set<string>();
 
     let preflight!: Map<string, DraftPreflight>;
     try {
-      preflight = await this.preflightDrafts(tenant, pending, holdout);
+      preflight = await this.preflightDrafts(tenant, pendingDrafts, holdout);
     } catch (error) {
       await this.rejectBatch(
         tenant,
@@ -691,70 +755,21 @@ export class OutreachSendService {
     }
 
     const shadow = this.config.CAMPAIGN_EXECUTION_SHADOW === true;
-    const results: OutreachSendSummary['results'] = [];
     let deferredCount = 0;
     let shadowedCount = 0;
-    for (const draft of pending) {
-      const attempt =
-        Math.max(
-          0,
-          ...batch.sends
-            .filter((send) => send.draftId === draft.id)
-            .map((send) => send.attempt),
-        ) + 1;
+    let potentiallyAccepted = 0;
+    for (const candidate of pending) {
+      signal?.throwIfAborted();
+      const { draft, previous } = candidate;
+      const attempt = (previous?.attempt ?? 0) + 1;
       const plan = preflight.get(draft.id) ?? { footerLines: [] };
-      if (plan.skip) {
-        if (shadow) {
-          // 影子模式只读：判定「真实发送会跳过」但不写 SKIPPED 台账、不改草稿状态。
-          await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
-            wouldSkip: plan.skip.code,
-            reason: plan.skip.message,
-          });
-          shadowedCount += 1;
-          results.push({ draftId: draft.id, status: 'SHADOWED', error: plan.skip.code });
-          continue;
-        }
-        await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-          Promise.all([
-            tx.outreachSend.create({
-              data: {
-                workspaceId: tenant.workspaceId,
-                batchId,
-                draftId: draft.id,
-                attempt,
-                recipientEmail: this.encryptSendEmail(tenant.workspaceId, draft.recipientEmail),
-                subjectHash: hashDraftField(draft.subject),
-                bodyHash: hashDraftField(draft.body),
-                mailboxAddress: effectiveMailboxAddress,
-                authorizationId: grant.authorizationId,
-                status: 'SKIPPED',
-                error: plan.skip!.code.slice(0, 1000),
-              },
-            }),
-            tx.outreachDraft.update({
-              where: { id: draft.id },
-              data: { status: 'SKIPPED' },
-            }),
-            tx.outreachBatchEvent.create({
-              data: {
-                workspaceId: tenant.workspaceId,
-                batchId,
-                type: 'DRAFT_SKIPPED',
-                actor: tenant.userId,
-                detail: {
-                  draftId: draft.id,
-                  contactRef: draft.contactRef,
-                  countryCode: plan.skip!.countryCode,
-                  jurisdictionPolicy: plan.skip!.jurisdictionPolicy,
-                  code: plan.skip!.code,
-                  reason: plan.skip!.message,
-                } as Prisma.InputJsonValue,
-              },
-            }),
-          ]),
-        );
-        skippedDraftIds.add(draft.id);
-        results.push({ draftId: draft.id, status: 'SKIPPED', error: plan.skip.code });
+      if (plan.skip && shadow) {
+        await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
+          wouldSkip: plan.skip.code,
+          reason: plan.skip.message,
+        });
+        shadowedCount += 1;
+        results.push({ draftId: draft.id, status: 'SHADOWED', error: plan.skip.code });
         continue;
       }
       // 控制面逐封评估（必须在发送循环内）：计数随本批已成功发送递进，
@@ -764,7 +779,7 @@ export class OutreachSendService {
         countryCode: draft.countryCode,
         now,
       });
-      if (verdict.action === 'DEFER') {
+      if (!plan.skip && verdict.action === 'DEFER') {
         await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
           code: verdict.code,
           reason: '信箱额度已满、发送窗口未开或同收件域限速，顺延到下一窗口',
@@ -786,8 +801,8 @@ export class OutreachSendService {
         continue;
       }
       if (
-        halfOpenCap !== undefined &&
-        results.filter((result) => result.status === 'SENT').length >= halfOpenCap
+        !plan.skip && halfOpenCap !== undefined &&
+        potentiallyAccepted >= halfOpenCap
       ) {
         // 熔断 HALF_OPEN 复核期：只允许小批（默认 ≤10 封），其余顺延到复核通过之后。
         await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
@@ -799,112 +814,75 @@ export class OutreachSendService {
         continue;
       }
 
-      let authorizationUse!: number;
-      try {
-        authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);
-      } catch (error) {
-        // 授权次数在批次中途耗尽属授权边界被击穿：整批拒绝（已写台账的封保持事实）。
-        await this.rejectBatch(
-          tenant,
-          batchId,
-          errorCodeOf(error, 'CAMPAIGN_AUTHORIZATION_USES_EXHAUSTED'),
-          errorMessageOf(error, '执行授权次数不足'),
-        );
-      }
-
-      const attemptStartedAt = Date.now();
-      try {
-        const unsubscribe = await this.unsubscribe.issue(
-          tenant,
-          draft.contactRef,
-          draft.recipientEmail,
-        );
+      const domain = effectiveMailboxAddress.split('@')[1];
+      const messageId = `${randomUUID()}@${domain && /^[a-zA-Z0-9.-]{1,219}$/.test(domain) ? domain : 'localhost'}`;
+      let mailPayload: OutreachMailMessage | undefined;
+      if (!plan.skip) {
+        const unsubscribe = await this.unsubscribe.issue(tenant, draft.contactRef, draft.recipientEmail);
         const unsubscribeUrl = this.unsubscribeUrl(unsubscribe.token);
         const footer = ['---', ...plan.footerLines, `Abmelden / Unsubscribe: ${unsubscribeUrl}`].join(
           '\r\n',
         );
-        const mailPayload = {
+        mailPayload = {
           to: draft.recipientEmail,
           subject: draft.subject,
           body: `${draft.body}\r\n\r\n${footer}`,
+          messageId,
           headers: {
             'List-Unsubscribe': `<${unsubscribeUrl}>`,
             'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
           },
         };
-        const { messageId } = smtpCredentials
-          ? await this.transport.send(mailPayload, smtpCredentials)
-          : await this.transport.send(mailPayload);
-        await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-          Promise.all([
-            tx.outreachSend.create({
-              data: {
-                workspaceId: tenant.workspaceId,
-                batchId,
-                draftId: draft.id,
-                attempt,
-                recipientEmail: this.encryptSendEmail(tenant.workspaceId, draft.recipientEmail),
-                subjectHash: hashDraftField(draft.subject),
-                bodyHash: hashDraftField(draft.body),
-                mailboxAddress: effectiveMailboxAddress,
-                authorizationId: grant.authorizationId,
-                authorizationUse,
-                messageId,
-                status: 'SENT',
-                // SMTP DATA 被 250 接受即为成功（P4-04 遥测）。
-                smtpStatusCode: 250,
-                sentAt: new Date(),
-                latencyMs: Date.now() - attemptStartedAt,
-              },
-            }),
-            tx.outreachDraft.update({
-              where: { id: draft.id },
-              data: { status: 'SENT' },
-            }),
-          ]),
+      }
+
+      signal?.throwIfAborted();
+      const decision = await this.prepareDispatch(
+        tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, plan.skip, signal,
+      ).catch((error) => {
+        signal?.throwIfAborted();
+        return this.rejectBatch(
+          tenant,
+          batchId,
+          errorCodeOf(error, 'OUTREACH_DISPATCH_UNAVAILABLE'),
+          errorMessageOf(error, '逐封发送判定失败'),
         );
-        this.controls.recordSent(controlState, draft.recipientEmail);
-        if (mailboxAsset) {
-          await this.mailboxes.recordSend(mailboxAsset, draft.recipientEmail, now).catch(async () => {
-            await this.recordDraftEvent(tenant, batchId, draft, 'MAILBOX_COUNTER_STALE', {
-              reason: '发送成功但信箱计数落库失败，需人工核对配额',
-            });
-          });
-        }
-        sentDraftIds.add(draft.id);
-        results.push({ draftId: draft.id, status: 'SENT', messageId });
+      });
+      if (decision.status === 'SKIPPED') skippedDraftIds.add(draft.id);
+      if (decision.status === 'DEFERRED') deferredCount += 1;
+      if (decision.status !== 'PERMITTED') {
+        results.push({ draftId: draft.id, status: decision.status, error: decision.code });
+        continue;
+      }
+
+      // 超时可能发生在准发提交期间。尚未调用传输时可以确认本封未发。
+      if (signal?.aborted) {
+        await this.finishDispatch(tenant, draft, decision, {
+          deliveryState: 'NOT_SENT',
+          status: 'FAILED',
+          error: 'OUTREACH_MAILBOX_TIMEOUT',
+        });
+        signal.throwIfAborted();
+      }
+
+      // 此时准发和消费序号已经提交。任何结果写回失败都保留待核对记录。
+      const attemptStartedAt = Date.now();
+      let receipt: { messageId: string };
+      try {
+        receipt = smtpCredentials
+          ? await this.transport.send(mailPayload!, smtpCredentials)
+          : await this.transport.send(mailPayload!);
       } catch (error) {
+        const notSent = smtpConfirmedNotSent(error);
         const telemetry = smtpFailureTelemetry(error);
-        const message = telemetry.smtpResponse ?? (error instanceof Error ? error.message : '发送失败');
-        await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-          Promise.all([
-            tx.outreachSend.create({
-              data: {
-                workspaceId: tenant.workspaceId,
-                batchId,
-                draftId: draft.id,
-                attempt,
-                recipientEmail: this.encryptSendEmail(tenant.workspaceId, draft.recipientEmail),
-                subjectHash: hashDraftField(draft.subject),
-                bodyHash: hashDraftField(draft.body),
-                mailboxAddress: effectiveMailboxAddress,
-                authorizationId: grant.authorizationId,
-                authorizationUse,
-                status: 'FAILED',
-                error: message.slice(0, 1000),
-                smtpStatusCode: telemetry.smtpStatusCode,
-                smtpResponse: telemetry.smtpResponse,
-                bounceType: telemetry.bounceType,
-                latencyMs: Date.now() - attemptStartedAt,
-              },
-            }),
-            tx.outreachDraft.update({
-              where: { id: draft.id },
-              data: { status: 'FAILED' },
-            }),
-          ]),
-        );
-        if (telemetry.bounceType === 'HARD') {
+        const message = telemetry.smtpResponse ?? '发送交接失败';
+        await this.finishDispatch(tenant, draft, decision, {
+          ...telemetry,
+          deliveryState: notSent ? 'NOT_SENT' : 'UNCONFIRMED',
+          status: 'FAILED',
+          error: message.slice(0, 1000),
+          latencyMs: Date.now() - attemptStartedAt,
+        });
+        if (notSent && telemetry.bounceType === 'HARD') {
           if (mailboxAsset) {
             await this.mailboxes.recordHardBounce(mailboxAsset.workspaceId, mailboxAsset.id, now).catch(() => undefined);
           }
@@ -913,22 +891,45 @@ export class OutreachSendService {
             smtpStatusCode: telemetry.smtpStatusCode,
             response: telemetry.smtpResponse,
           });
-          // 退信回写（缺口 3）：SMTP 5xx 硬拒 → 引擎四态账本置 INVALID（粘滞）。
-          // legacy 草稿无 contactPointId 时丢弃（enqueue 内幂等）。
           if (draft.contactPointId) {
             await this.writeback
               .enqueue(tenant, {
                 contactPointId: draft.contactPointId,
                 event: 'hard_bounce',
                 messageId: `saas-smtp-${draft.id}-${attempt}`,
-                smtpCode: telemetry.smtpStatusCode !== undefined ? String(telemetry.smtpStatusCode) : undefined,
+                smtpCode: telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined,
                 receivedAt: now,
               })
               .catch(() => undefined);
           }
         }
-        results.push({ draftId: draft.id, status: 'FAILED', error: message });
+        if (!notSent) {
+          potentiallyAccepted += 1;
+          this.controls.recordSent(controlState, draft.recipientEmail);
+        }
+        results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? message : HANDOFF_UNCONFIRMED });
+        continue;
       }
+
+      await this.finishDispatch(tenant, draft, decision, {
+        deliveryState: 'ACCEPTED',
+        status: 'SENT',
+        messageId: receipt.messageId,
+        smtpStatusCode: 250,
+        sentAt: new Date(),
+        latencyMs: Date.now() - attemptStartedAt,
+      });
+      potentiallyAccepted += 1;
+      this.controls.recordSent(controlState, draft.recipientEmail);
+      if (mailboxAsset) {
+        await this.mailboxes.recordSend(mailboxAsset, draft.recipientEmail, now).catch(async () => {
+          await this.recordDraftEvent(tenant, batchId, draft, 'MAILBOX_COUNTER_STALE', {
+            reason: '发送成功但信箱计数落库失败，需人工核对配额',
+          });
+        });
+      }
+      sentDraftIds.add(draft.id);
+      results.push({ draftId: draft.id, status: 'SENT', messageId: receipt.messageId });
     }
 
     const allSent = batch.drafts.every((draft) => sentDraftIds.has(draft.id));
@@ -954,7 +955,10 @@ export class OutreachSendService {
       await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
         Promise.all([
           tx.outreachBatch.update({
-            where: { id: batchId },
+            where: {
+              id: batchId, workspaceId: tenant.workspaceId, status: 'QUEUED',
+              ...(lock.mode === 'db' ? { sendLockToken: lock.token } : {}),
+            },
             data: { status: 'SENT' },
           }),
           tx.outreachBatchEvent.create({
@@ -972,7 +976,10 @@ export class OutreachSendService {
       await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
         Promise.all([
           tx.outreachBatch.update({
-            where: { id: batchId },
+            where: {
+              id: batchId, workspaceId: tenant.workspaceId, status: 'QUEUED',
+              ...(lock.mode === 'db' ? { sendLockToken: lock.token } : {}),
+            },
             data: { status: 'COMPLETED' },
           }),
           tx.outreachBatchEvent.create({
@@ -1032,6 +1039,201 @@ export class OutreachSendService {
       shadowed: shadowedCount,
       results,
     };
+  }
+
+  private async prepareDispatch(
+    tenant: OutreachTenant,
+    grant: OutreachAuthorizationGrant,
+    candidate: DraftDispatch,
+    lock: BatchSendLock,
+    mailboxAddress: string,
+    messageId: string,
+    skip?: DraftPreflight['skip'],
+    signal?: AbortSignal,
+  ): Promise<DispatchDecision> {
+    const { workspaceId } = tenant;
+    const { batchId, authorizationId } = grant;
+    const { draft, approval, previous, claim } = candidate;
+    const attempt = (previous?.attempt ?? 0) + 1;
+    const idempotencyKey = sendJobKey(batchId, draft.id, attempt);
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      // 排序为批次、工作空间停发、联系人、作业、草稿、授权。
+      await lockOutreachBatch(tx, workspaceId, batchId);
+      await lockOutreachReplyStop(tx, workspaceId);
+      await lockOutreachContact(tx, workspaceId, draft.contactRef);
+      await tx.$executeRaw?.(Prisma.sql`
+        SELECT id FROM public.outreach_send_job
+        WHERE workspace_id = ${workspaceId}::uuid AND idempotency_key = ${idempotencyKey}
+        FOR UPDATE
+      `);
+      await tx.$executeRaw?.(Prisma.sql`
+        SELECT id FROM public.outreach_draft
+        WHERE workspace_id = ${workspaceId}::uuid AND id = ${draft.id}::uuid
+        FOR UPDATE
+      `);
+
+      const batch = await tx.outreachBatch.findFirst({
+        where: { id: batchId, workspaceId },
+        include: {
+          approvals: {
+            where: { state: 'APPROVED' },
+            orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
+          },
+        },
+      });
+      if (lock.mode === 'db' && (
+        batch?.sendLockToken !== lock.token || !batch.sendLockedUntil || batch.sendLockedUntil <= new Date()
+      )) {
+        return { status: 'DEFERRED', code: 'OUTREACH_BATCH_SEND_IN_PROGRESS' };
+      }
+      if (!batch || batch.status !== 'QUEUED' || batch.authorizationId !== authorizationId ||
+        batch.contentHash !== approval.contentHash || batch.legacyHandoffUnconfirmed) {
+        conflict('OUTREACH_APPROVAL_CHANGED', '批次内容、状态或授权已变化，请重新读取批次');
+      }
+      const currentApproval = batch.approvals.find((row) => previous
+        ? row.retryOfSendId === previous.id
+        : !row.retryOfSendId,
+      );
+      if (currentApproval?.id !== approval.id || currentApproval.contentHash !== batch.contentHash ||
+        currentApproval.expiresAt <= new Date()) {
+        conflict('OUTREACH_APPROVAL_CHANGED', '当前草稿的批准已变化或过期');
+      }
+      const currentDraft = await tx.outreachDraft.findFirst({
+        where: { id: draft.id, batchId, workspaceId },
+      });
+      if (currentDraft?.status === 'SKIPPED') {
+        return { status: 'SKIPPED', code: 'OUTREACH_DRAFT_STOPPED' };
+      }
+      if (!currentDraft || currentDraft.status !== 'APPROVED' ||
+        currentDraft.contentHash !== draft.contentHash || currentDraft.approvedBy !== draft.approvedBy ||
+        currentDraft.approvedAt?.getTime() !== draft.approvedAt?.getTime() ||
+        currentDraft.contactRef !== draft.contactRef || currentDraft.contactPointId !== draft.contactPointId ||
+        currentDraft.countryCode !== draft.countryCode || currentDraft.companyName !== draft.companyName ||
+        currentDraft.subject !== draft.subject || currentDraft.body !== draft.body ||
+        this.decryptDraftEmail(workspaceId, currentDraft.recipientEmail) !== draft.recipientEmail) {
+        conflict('OUTREACH_DRAFT_NOT_APPROVED', '草稿内容或批准已变化，拒绝发送');
+      }
+      const latest = await tx.outreachSend.findFirst({
+        where: { workspaceId, batchId, draftId: draft.id },
+        orderBy: { attempt: 'desc' },
+      });
+      if (latest?.id !== previous?.id || (latest && latest.deliveryState !== 'NOT_SENT')) {
+        return { status: 'DEFERRED', code: 'OUTREACH_ATTEMPT_CHANGED' };
+      }
+
+      const job = await tx.outreachSendJob.findFirst({ where: { workspaceId, idempotencyKey } });
+      const stoppedByReply = !claim && job?.state === 'CANCELLED' && (
+        job.lastError === 'AUTO_STOPPED_CONTACT_REPLIED' || job.lastError === 'AUTO_STOPPED_COMPANY_REPLIED'
+      );
+      // 排队已耗尽而当次没有准发记录时，管理员可继续原有的已批准尝试。
+      const queueFailedBeforeHandoff = job?.state === 'FAILED' && job.approvalId === approval.id &&
+        job.lastError !== HANDOFF_UNCONFIRMED && job.lastError !== REAPPROVAL_REQUIRED;
+      const jobAvailable = claim
+        ? job?.id === claim.id && job.state === 'CLAIMED' && job.claimToken === claim.claimToken
+        : job?.state === 'PENDING' || stoppedByReply || queueFailedBeforeHandoff || (!job && !previous);
+      if (!jobAvailable) {
+        return { status: 'DEFERRED', code: 'OUTREACH_JOB_NOT_AVAILABLE' };
+      }
+      if ((job?.approvalId && job.approvalId !== approval.id) || (previous && !job?.approvalId)) {
+        conflict('OUTREACH_APPROVAL_CHANGED', '当前作业不属于这次批准');
+      }
+
+      const replyId = currentDraft.contactReplyStopId;
+      const consent = await tx.outreachConsent.findFirst({
+        where: { workspaceId, contactRef: draft.contactRef, channel: 'email' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      const localDecision = evaluateEmailJurisdiction({
+        countryCode: draft.countryCode,
+        companyName: draft.companyName,
+        consentStatus: consent?.status ?? 'MISSING',
+        usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
+        frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
+      });
+      const skipCode = replyId ? 'AUTO_STOPPED_CONTACT_REPLIED'
+        : stoppedByReply ? job!.lastError
+          : skip?.code ?? (!localDecision.allowed ? localDecision.code ?? 'JURISDICTION_REVIEW_REQUIRED' : null);
+      const sendData = {
+        workspaceId, batchId, draftId: draft.id, attempt, authorizationId, approvalId: approval.id,
+        recipientEmail: this.encryptSendEmail(workspaceId, draft.recipientEmail),
+        subjectHash: hashDraftField(draft.subject),
+        bodyHash: hashDraftField(draft.body),
+        mailboxAddress,
+      };
+      if (skipCode) {
+        await tx.outreachSend.create({
+          data: { ...sendData, status: 'SKIPPED', error: skipCode.slice(0, 1000) },
+        });
+        await tx.outreachDraft.update({ where: { id: draft.id }, data: { status: 'SKIPPED' } });
+        if (job && !stoppedByReply) {
+          await tx.outreachSendJob.update({
+            where: { id: job.id }, data: { state: 'DONE', claimToken: null, lastError: skipCode },
+          });
+        }
+        await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_SKIPPED', {
+          code: skipCode,
+          reason: replyId || stoppedByReply ? '已收到回信或停发记录' : skip?.message ?? localDecision.message,
+          ...(replyId ? { replyId } : {}),
+        });
+        return { status: 'SKIPPED', code: skipCode };
+      }
+
+      signal?.throwIfAborted();
+      const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);
+      signal?.throwIfAborted();
+      if (currentApproval.expiresAt <= new Date()) {
+        conflict('OUTREACH_APPROVAL_EXPIRED', '批准在逐封判定过程中过期');
+      }
+      const row = await tx.outreachSend.create({
+        data: {
+          ...sendData, authorizationUse, messageId, status: 'FAILED',
+          deliveryState: 'UNCONFIRMED', error: HANDOFF_UNCONFIRMED,
+        },
+      });
+      if (job) {
+        // 许可后即使进程消失，队列也不能重新发这封。
+        await tx.outreachSendJob.update({
+          where: { id: job.id }, data: { state: 'FAILED', claimToken: null, lastError: HANDOFF_UNCONFIRMED },
+        });
+      }
+      await this.recordDraftEvent(tenant, batchId, draft, 'SEND_PERMITTED', {
+        sendId: row.id, approvalId: approval.id, authorizationId, authorizationUse, attempt,
+        ...(job ? { jobId: job.id } : {}),
+      });
+      return { status: 'PERMITTED', sendId: row.id, jobId: job?.id };
+    });
+  }
+
+  private async finishDispatch(
+    tenant: OutreachTenant,
+    draft: OutreachDraft,
+    dispatch: Extract<DispatchDecision, { status: 'PERMITTED' }>,
+    receipt: Prisma.OutreachSendUpdateInput & { status: 'SENT' | 'FAILED'; deliveryState: string },
+  ): Promise<void> {
+    await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      // 与回复对原作业、草稿的写入保持相同顺序。UNKNOWN 不会掩盖后来成功回写的 250。
+      await tx.outreachSend.update({
+        where: { id: dispatch.sendId, workspaceId: tenant.workspaceId, deliveryState: 'UNCONFIRMED' },
+        data: receipt,
+      });
+      if (dispatch.jobId) {
+        await tx.outreachSendJob.update({
+          where: { id: dispatch.jobId },
+          data: {
+            state: receipt.status === 'SENT' ? 'DONE' : 'FAILED',
+            lastError: receipt.status === 'SENT' ? null
+              : receipt.deliveryState === 'NOT_SENT' ? REAPPROVAL_REQUIRED : HANDOFF_UNCONFIRMED,
+          },
+        });
+      }
+      await tx.outreachDraft.updateMany({
+        where: {
+          id: draft.id, workspaceId: tenant.workspaceId,
+          ...(receipt.status === 'FAILED' ? { status: { in: ['APPROVED', 'FAILED'] } } : {}),
+        },
+        data: { status: receipt.status },
+      });
+    });
   }
 
   private async recordDraftEvent(
@@ -1337,8 +1539,8 @@ export class OutreachSendService {
       }
     }
 
-    const approval =
-      batch.approvals.find((row) => row.state === 'APPROVED') ?? batch.approvals[0] ?? null;
+    const batchApprovals = batch.approvals.filter((row) => !row.retryOfSendId);
+    const approval = batchApprovals.find((row) => row.state === 'APPROVED') ?? batchApprovals[0] ?? null;
 
     // P4-14 + M9 BYO 审计包扩展：优先读取批次绑定或租户 BYO 发信箱，回退旧 env 地址。
     const preferredMailboxId = (batch as { mailboxId?: string | null }).mailboxId ?? null;
@@ -1384,6 +1586,7 @@ export class OutreachSendService {
         campaignId: batch.campaignId,
         authorizationId: batch.authorizationId,
         status: batch.status,
+        legacyHandoffUnconfirmed: batch.legacyHandoffUnconfirmed,
         contentHash: batch.contentHash,
         createdBy: batch.createdBy,
         submittedAt: batch.submittedAt?.toISOString() ?? null,
@@ -1406,7 +1609,9 @@ export class OutreachSendService {
         : null,
       authorization: {
         id: batch.authorizationId,
-        consumedUses: batch.sends.filter((send) => send.authorizationUse !== null).length,
+        consumedUses: new Set(batch.sends
+          .filter((send) => send.authorizationId === batch.authorizationId && send.authorizationUse != null)
+          .map((send) => send.authorizationUse)).size,
       },
       mailbox: mailboxAsset
         ? {
@@ -1467,8 +1672,11 @@ export class OutreachSendService {
           sends: batch.sends
             .filter((send) => send.draftId === draft.id)
             .map((send) => ({
+              sendId: send.id,
               attempt: send.attempt,
               status: send.status,
+              deliveryState: send.deliveryState,
+              approvalId: send.approvalId,
               authorizationId: send.authorizationId,
               authorizationUse: send.authorizationUse,
               messageId: send.messageId,

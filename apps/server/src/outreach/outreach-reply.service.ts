@@ -8,6 +8,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
 
@@ -174,6 +175,8 @@ export class OutreachReplyService {
     let stoppedCompanyDraftsCount = 0;
 
     const row = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (shouldAutoStop) await lockOutreachReplyStop(tx, tenant.workspaceId);
+      await lockOutreachContact(tx, tenant.workspaceId, input.contactRef);
       if (saoId) {
         const sao = await tx.sao.findFirst({
           where: { id: saoId, workspaceId: tenant.workspaceId },
@@ -216,6 +219,18 @@ export class OutreachReplyService {
               classification,
             } as Prisma.InputJsonValue,
           },
+        });
+      }
+      if (shouldAutoStop && tx.outreachDraft?.updateMany) {
+        await tx.outreachDraft.updateMany({
+          where: {
+            workspaceId: tenant.workspaceId,
+            contactRef: input.contactRef,
+            contactReplyStopId: null,
+            status: { in: ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'FAILED'] },
+            batch: { status: { in: ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'QUEUED'] } },
+          },
+          data: { contactReplyStopId: reply.id },
         });
       }
       // 收到有效回信/退订/投诉后自动刹停同联系人及同公司其他待发队列，避免多通道撞车打扰买家。

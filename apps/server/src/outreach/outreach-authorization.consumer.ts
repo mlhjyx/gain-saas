@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { ConflictException, Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -258,7 +259,7 @@ export class OutreachAuthorizationConsumer {
           draftId: { in: drafts.map((draft) => draft.id) },
           authorizationUse: { not: null },
         },
-        select: { draftId: true },
+        select: { draftId: true, authorizationUse: true },
       }),
     );
     const consumedDraftIds = new Set(consumedRows.map((row) => row.draftId as string));
@@ -270,6 +271,10 @@ export class OutreachAuthorizationConsumer {
         'CAMPAIGN_AUTHORIZATION_USES_EXHAUSTED',
         `执行授权剩余次数 ${remainingUses} 不足本次待发 ${neededUses} 封`,
       );
+    }
+
+    if (row.uses > new Set(consumedRows.map((send) => send.authorizationUse)).size) {
+      reject('OUTREACH_LEGACY_HANDOFF_UNCONFIRMED', '已有授权用量缺少逐封台账，需核对后处理');
     }
 
     return {
@@ -285,21 +290,39 @@ export class OutreachAuthorizationConsumer {
   }
 
   /**
-   * 逐封消费一次授权，返回消费序号，由发送服务写入 `outreach_send.authorization_use`。
-   * 幂等：同一草稿、同一张授权的重试沿用首次消费的序号，不重复计数（maxUses = 收件人数）。
-   * 时序：先自增 uses（updateMany，原子且有 state/uses 守卫）→ 投递 → 写台账；
-   * 若在投递与台账之间进程崩溃，会留下一个无台账的已消费 use（保守方向：宁可少发，
-   * 不出现无授权的发送）；批次中途过期在此复查，防止长批次借用已过期授权。
+   * 由逐封准发事务调用。锁住授权行，使撤销和准发有明确的先后顺序。
+   * 仅同一草稿、同一授权下已由管理员批准的重试可沿用消费序号。
    */
   async consumeForDraft(
     tenant: OutreachTenant,
     grant: OutreachAuthorizationGrant,
     draftId: string,
   ): Promise<number> {
-    if (grant.expiresAt.getTime() <= Date.now()) {
-      reject('CAMPAIGN_AUTHORIZATION_EXPIRED', '执行授权在发送过程中过期，拒绝继续发送');
-    }
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      await tx.$executeRaw?.(Prisma.sql`
+        SELECT id FROM public.campaign_execution_authorization
+        WHERE id = ${grant.authorizationId}::uuid AND workspace_id = ${tenant.workspaceId}::uuid
+        FOR UPDATE
+      `);
+      const current = await tx.campaignExecutionAuthorization.findFirst({
+        where: { id: grant.authorizationId, workspaceId: tenant.workspaceId },
+      });
+      if (current?.state === 'REVOKED') {
+        reject('CAMPAIGN_AUTHORIZATION_REVOKED', '执行授权已被撤销，拒绝发送');
+      }
+      if (current?.state !== 'ISSUED') {
+        reject('CAMPAIGN_AUTHORIZATION_INVALID', '执行授权已不可用，拒绝发送');
+      }
+      const now = Date.now();
+      if (Math.min(grant.expiresAt.getTime(), current.expiresAt.getTime()) <= now) {
+        reject('CAMPAIGN_AUTHORIZATION_EXPIRED', '执行授权在发送过程中过期，拒绝继续发送');
+      }
+      if (grant.action.schedule && (
+        now < Date.parse(grant.action.schedule.notBefore) ||
+        now >= Date.parse(grant.action.schedule.notAfter)
+      )) {
+        reject('OUTREACH_SCHEDULE_OUT_OF_WINDOW', '当前时间不在授权计划的发送区间内');
+      }
       const existing = await tx.outreachSend.findFirst({
         where: {
           workspaceId: tenant.workspaceId,
@@ -310,29 +333,23 @@ export class OutreachAuthorizationConsumer {
         },
         select: { authorizationUse: true },
       });
-      if (existing?.authorizationUse !== null && existing?.authorizationUse !== undefined) {
-        return existing.authorizationUse as number;
-      }
+      if (existing?.authorizationUse != null) return existing.authorizationUse;
+
+      const nextUse = current.uses + 1;
       const updated = await tx.campaignExecutionAuthorization.updateMany({
         where: {
           id: grant.authorizationId,
           workspaceId: tenant.workspaceId,
           state: 'ISSUED',
-          uses: { lt: grant.maxUses },
+          expiresAt: { gt: new Date(now) },
+          uses: { lt: current.maxUses },
         },
         data: { uses: { increment: 1 } },
       });
       if (updated.count === 0) {
         reject('CAMPAIGN_AUTHORIZATION_USES_EXHAUSTED', '执行授权次数已耗尽，拒绝发送');
       }
-      const row = await tx.campaignExecutionAuthorization.findUnique({
-        where: { id: grant.authorizationId },
-        select: { uses: true },
-      });
-      const use = row?.uses ?? grant.usedUses + 1;
-      grant.usedUses = use;
-      grant.remainingUses = Math.max(grant.maxUses - use, 0);
-      return use;
+      return nextUse;
     });
   }
 }
