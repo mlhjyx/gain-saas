@@ -28,6 +28,8 @@
 ## 4. 开发与 PR
 
 - 一个任务一个 writer 一个 worktree；PR 按「可独立审查、可独立回滚的逻辑变更」计数——同主题 micro 文档改动攒批，不逐文件开 PR，已开 PR 的修正追加到原 PR。
+- **推送节奏**：一组相关修改完成必要本地验证后集中推送，避免短时间连续零散追加推送；需要早期 CI 或协作时用原草稿 PR 先推，小修正追加到同一 PR，也不为凑齐全部收尾拖延有价值的早期检查。PR 说明使用本仓 [PR 模板](.github/pull_request_template.md)。
+- **演练 / 诊断 PR**：创建前先列场景清单，优先以演练分支为 base 或在指向 `main` 时设为草稿，标题显式标明「演练」或「诊断，不合并」；留存证据后按计划关闭并清理分支，不计入交付 PR 统计。
 - 提交前按改动范围本地验证。`pnpm lint:terms`、`pnpm lint:date`、`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。文档改动检查相对链接与事实来源，命令见[文档维护规则](docs/documentation-rules.md)。
 - 按现行授权与 `DEC-AIDEV-004` 核对独立审查、当前 head 的必需检查与全部合并门。部署、发布和真实外部动作独立授权。清理只处理本任务且已合入的工作树，保留他人的分支和现场。
 - **不手改生成物**：`packages/engine-client/src/openapi.json` 与 `schema.d.ts` 只能由 `pnpm gen:engine` 生成后提交；跨仓合同升级单独开 PR。
