@@ -7,16 +7,8 @@ GainOS 的登录、企业工作空间与成员、租户 Web、受控触达、商
 | 要了解 | 入口 |
 | --- | --- |
 | 现在做到哪、下一步与阻塞 | [docs/status/current.md](docs/status/current.md) |
-| 文档导航（全部 docs） | [docs/README.md](docs/README.md) |
-| 产品需求（一期 PRD，含 SD1–SD9 与 §14 体验规范） | [docs/prd/phase-1-01-04.md](docs/prd/phase-1-01-04.md) |
-| 本地与部署状态 | [docs/status/current.md](docs/status/current.md) · [发布与回退](docs/engineering/frontend-release-rollback.md) |
-| 积分钱包 | [docs/technical/credits-wallet.md](docs/technical/credits-wallet.md) |
-| 技术方案 | [docs/technical/phase-1-01-04.md](docs/technical/phase-1-01-04.md) 与 [docs/technical/](docs/technical/) 专题 |
-| 验收与部署证据 | [docs/evidence/](docs/evidence/) |
-| 前端发布与页面级回退 | [docs/engineering/frontend-release-rollback.md](docs/engineering/frontend-release-rollback.md) |
-| 界面设计准则 | [docs/engineering/ui-design-guidelines.md](docs/engineering/ui-design-guidelines.md) |
-| 工程执行规则（Agent/协作者） | [AGENTS.md](AGENTS.md) |
-| 文档放置与维护规则 | [docs/documentation-rules.md](docs/documentation-rules.md)（正文以 backend 仓为准） |
+| 文档导航（全部文档、跨仓与历史入口） | [docs/README.md](docs/README.md) |
+| 工程执行规则（Agent / 协作者） | [AGENTS.md](AGENTS.md) |
 
 ## 结构
 
