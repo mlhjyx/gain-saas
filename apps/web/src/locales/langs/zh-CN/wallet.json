@@ -12,7 +12,7 @@
   "statBonus": "赠点余额（优先抵扣）",
   "statSpent": "累计有效实扣",
   "unitCredits": "点",
-  "balanceNote": "含付费充值余额 {paid} 点；按标准口径折算约 {usd}；当前共有 {holds} 笔进行中预占。",
+  "balanceNote": "含付费充值余额 {paid} 点；按标准口径折算约 {cny}；当前共有 {holds} 笔进行中预占。",
   "priceListTitle": "透明价目表",
   "priceListDesc": "企业建档、资料理解与目标客户画像配置永久免费；其余能力按有效结果实扣，未产出有效结果或系统异常自动 100% 退还预占。",
   "noPrices": "暂未配置生效中的价目项",

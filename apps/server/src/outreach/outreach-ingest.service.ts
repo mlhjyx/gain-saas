@@ -180,6 +180,10 @@ export class OutreachIngestService {
         saoId: resolvedSaoId,
         referredEmails,
         companyName: draft.companyName,
+        ...(kind === 'BOUNCE' ? { hardBounce: Boolean(hardBounce) } : {}),
+        ...(intentAnalysis && intentAnalysis.intent !== 'NONE'
+          ? { replyIntent: intentAnalysis.intent }
+          : {}),
         // 仅明确退订/投诉/硬退/NEGATIVE 拒联写 OPT_OUT；正向/中性/休假/软退不误拉黑买家。
         suppress: shouldSuppress,
       });

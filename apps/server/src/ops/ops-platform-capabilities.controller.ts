@@ -23,6 +23,35 @@ import { OpsPlatformCapabilitiesService } from './ops-platform-capabilities.serv
 export class OpsPlatformCapabilitiesController {
   constructor(private readonly capabilities: OpsPlatformCapabilitiesService) {}
 
+  @Get('provider-health')
+  async providerHealth(
+    @Query('workspaceId') workspaceId: string | undefined,
+    @Req() req: OpsRequest,
+  ) {
+    return {
+      data: await this.capabilities.getProviderHealth(req.opsUser!.id, workspaceId),
+    };
+  }
+
+  @Post('provider-health/refresh')
+  @HttpCode(200)
+  async refreshProviderHealth(
+    @Query('workspaceId') queryWorkspaceId: string | undefined,
+    @Body() body: unknown,
+    @Req() req: OpsRequest,
+  ) {
+    const bodyWorkspaceId =
+      body && typeof body === 'object' && typeof (body as { workspaceId?: unknown }).workspaceId === 'string'
+        ? (body as { workspaceId: string }).workspaceId
+        : undefined;
+    return {
+      data: await this.capabilities.refreshProviderHealth(
+        req.opsUser!.id,
+        queryWorkspaceId ?? bodyWorkspaceId,
+      ),
+    };
+  }
+
   @Get('ops-agents')
   async listOpsAgents(@Req() req: OpsRequest) {
     return { agents: await this.capabilities.listOpsAgents(req.opsUser!.id) };

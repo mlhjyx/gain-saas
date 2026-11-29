@@ -118,7 +118,9 @@ describe('WalletBillingCard', () => {
     expect(wrapper.find('[data-gs="wallet-ledger-card"]').text()).toContain('-150');
     expect(wrapper.find('[data-gs="wallet-ledger-load-more"]').exists()).toBe(true);
 
-    // Zero bare UUIDs in rendered text and zero kebab-case <a-*> tags
+    // Zero bare UUIDs, zero USD $ signs, and zero kebab-case <a-*> tags
+    expect(wrapper.text()).toContain('¥90.00');
+    expect(wrapper.text()).not.toContain('$');
     expect(wrapper.text()).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
     expect(wrapper.html()).not.toMatch(/<a-[a-z-]+/i);
   });

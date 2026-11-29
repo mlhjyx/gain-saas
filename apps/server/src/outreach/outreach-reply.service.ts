@@ -9,6 +9,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
+import { OutreachFeedbackRelayService } from './outreach-feedback-relay.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
 
@@ -71,6 +72,10 @@ export interface OutreachReplyInput {
   referredEmails?: readonly string[];
   /** 可选：触发回信的企业名称（用于收到回信后自动刹停同公司其他待发队列）。 */
   companyName?: string | null;
+  /** 可选：入站退信是否为 5.x.x 硬退信（供反馈中继区分硬/软退信）。 */
+  hardBounce?: boolean;
+  /** 可选：非 PII 回复意图标签（如 POSITIVE_INTEREST / REQUEST_QUOTE / REFERRAL）。 */
+  replyIntent?: string | null;
   /**
    * 是否写 OPT_OUT 同意。未显式传入时按意图判定：
    * UNSUBSCRIBE / COMPLAINT / BOUNCE / NEGATIVE 回复写 OPT_OUT；
@@ -109,6 +114,7 @@ export class OutreachReplyService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly feedbackRelay?: OutreachFeedbackRelayService,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
@@ -394,6 +400,27 @@ export class OutreachReplyService {
         ...(referredEmails.length > 0 ? { referredCount: referredEmails.length } : {}),
       },
     });
+    const corpDomain = corporateEmailDomain(recipientEmail);
+    if (kind === 'REPLY' && classification === 'POSITIVE') {
+      this.feedbackRelay?.relayNonBlocking(tenant, {
+        eventId: `outreach:reply:${row.id}`,
+        eventType: 'outreach_reply_positive',
+        contactRef: input.contactRef,
+        companyDomain: corpDomain,
+        occurredAt: receivedAt,
+        intent: input.replyIntent ?? 'POSITIVE_REPLY',
+        stage: 'OUTREACH_REPLY',
+      });
+    } else if (kind === 'BOUNCE' && (input.hardBounce ?? shouldSuppress)) {
+      this.feedbackRelay?.relayNonBlocking(tenant, {
+        eventId: `outreach:bounce:${row.id}`,
+        eventType: 'outreach_hard_bounce',
+        contactRef: input.contactRef,
+        companyDomain: corpDomain,
+        occurredAt: receivedAt,
+        stage: 'HARD_BOUNCE',
+      });
+    }
     return this.decryptReplyRow(tenant.workspaceId, row);
   }
 

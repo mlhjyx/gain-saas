@@ -13,7 +13,7 @@ import {
 } from 'ant-design-vue';
 
 import { useUserStore } from '@vben/stores';
-import { creditsToUsd, formatCredits } from '@gain-saas/shared';
+import { creditsToCny, formatCredits } from '@gain-saas/shared';
 
 import { changePasswordApi } from '#/api/core/auth';
 import type { GainosUserInfo } from '#/api/core/user';
@@ -776,9 +776,9 @@ onMounted(() => {
                 <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
                   {{
                     $t('gainosB3.account.wallet.balanceNote', {
+                      cny: creditsToCny(walletSummary.account.availableCredits ?? '0'),
                       holds: walletSummary.activeHoldsCount ?? 0,
                       paid: formatCredits(walletSummary.lotsSummary?.paidCredits ?? '0'),
-                      usd: creditsToUsd(walletSummary.account.availableCredits ?? '0'),
                     })
                   }}
                 </p>

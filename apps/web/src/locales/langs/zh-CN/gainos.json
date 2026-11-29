@@ -1619,7 +1619,7 @@
     "traceTechAttempt": "尝试次数",
     "traceTechReason": "原因码",
     "traceTechScore": "评分",
-    "traceTechCost": "成本（微美元，估算 / 实际）",
+    "traceTechCost": "成本（人民币，估算 / 实际）",
     "traceTechRejected": "未通过候选数",
     "traceTechTraceId": "轨迹记录",
     "traceSourceOther": "其它数据源",

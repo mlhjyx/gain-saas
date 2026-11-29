@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { computed, onMounted, ref } from 'vue';
 
-import { formatCredits, formatDateTime, formatMicrosUsd } from '@gain-saas/shared';
+import { formatCredits, formatDateTime, formatMicrosCny } from '@gain-saas/shared';
 
 defineOptions({ name: 'OpsWalletPanel' });
 
@@ -21,7 +21,7 @@ const engineCostAvailable = computed(() => profitData.value?.engineCostStatus ==
 const busy = ref(false);
 
 function formatProfitAmount(value: string | null | undefined): string {
-  return engineCostAvailable.value && value != null ? formatMicrosUsd(value) : '待核对';
+  return engineCostAvailable.value && value != null ? formatMicrosCny(value) : '待核对';
 }
 
 function formatProfitMargin(row: Row): string {
@@ -322,7 +322,7 @@ onMounted(() => {
       <div class="ops__toolbar" data-gs="ops-wallet-topup-form">
         <strong>付费充值（永不过期）</strong>
         <label>点数 <input v-model="topUpForm.credits" type="text" data-gs="ops-topup-credits" /></label>
-        <label>单价(µUSD) <input v-model="topUpForm.unitPriceMicros" type="text" data-gs="ops-topup-price" /></label>
+        <label>单价基数（默认 10000 ≈ ¥0.072/点） <input v-model="topUpForm.unitPriceMicros" type="text" data-gs="ops-topup-price" /></label>
         <label>幂等订单号 <input v-model="topUpForm.externalOrderId" type="text" data-gs="ops-topup-order" /></label>
         <label>备注 <input v-model="topUpForm.note" type="text" data-gs="ops-topup-note" /></label>
         <button
@@ -416,14 +416,14 @@ onMounted(() => {
     </article>
 
     <article class="ops__card ops__card--wide" data-gs="ops-wallet-profit-card">
-      <h3>毛利对账视图（最近 30 天：wallet_ledger 实收 vs global_dev.usage_ledger 底层成本）</h3>
+      <h3>毛利对账视图（最近 30 天，人民币 ¥：wallet_ledger 实收 vs global_dev.usage_ledger 底层成本）</h3>
       <p v-if="!engineCostAvailable" class="ops__muted">
         底层成本状态：{{ profitData?.engineCostStatus ?? 'unavailable' }}
         <span v-if="profitData?.engineCostReason">（{{ profitData.engineCostReason }}）</span>
       </p>
       <p v-if="profitData?.totals" class="ops__muted" data-gs="ops-profit-totals">
         实扣总点数：{{ formatCredits(profitData.totals.settledCredits) }} · 商业实收：
-        <strong>{{ formatMicrosUsd(profitData.totals.paidRevenueMicros) }}</strong> · 引擎底层成本：
+        <strong>{{ formatMicrosCny(profitData.totals.paidRevenueMicros) }}</strong> · 引擎底层成本：
         <strong>{{ formatProfitAmount(profitData.totals.engineCostMicros) }}</strong> · 毛利：
         <strong>{{ formatProfitAmount(profitData.totals.grossProfitMicros) }}</strong>
         <span>（毛利率 {{ formatProfitMargin(profitData.totals) }}）</span>
@@ -434,9 +434,9 @@ onMounted(() => {
             <tr>
               <th>工作空间</th>
               <th>实扣点数</th>
-              <th>商业实收</th>
-              <th>底层成本</th>
-              <th>毛利</th>
+              <th>商业实收 (¥)</th>
+              <th>底层成本 (¥)</th>
+              <th>毛利 (¥)</th>
               <th>毛利率</th>
               <th>充值/赠点</th>
             </tr>
@@ -445,7 +445,7 @@ onMounted(() => {
             <tr v-for="row in profitData?.rows ?? []" :key="row.workspaceId">
               <td>{{ row.workspaceName }}</td>
               <td>{{ formatCredits(row.settledCredits) }}</td>
-              <td>{{ formatMicrosUsd(row.paidRevenueMicros) }}</td>
+              <td>{{ formatMicrosCny(row.paidRevenueMicros) }}</td>
               <td>{{ formatProfitAmount(row.engineCostMicros) }}</td>
               <td>{{ formatProfitAmount(row.grossProfitMicros) }}</td>
               <td>{{ formatProfitMargin(row) }}</td>

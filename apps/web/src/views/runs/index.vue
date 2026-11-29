@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   deriveStreamingFunnelProgress,
   formatDateTime,
+  formatMicrosCny,
   glossaryStatus,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
@@ -265,7 +266,7 @@ const traceEntries = computed<TraceEntry[]>(() =>
     const tech: TraceTech = {
       agentKey: row.agentKey,
       attempt: row.attempt,
-      cost: `${row.costEstimatedMicros ?? '—'} / ${row.costActualMicros ?? '—'}`,
+      cost: `${row.costEstimatedMicros == null ? '—' : fmtCny(row.costEstimatedMicros)} / ${row.costActualMicros == null ? '—' : fmtCny(row.costActualMicros)}`,
       decisionType: row.decisionType,
       reasonCode: row.reasonCode ?? '—',
       rejectedCount: traceObjectList(row.rejectedCandidates).length,
@@ -532,11 +533,11 @@ function recordOf(key: string): Record<string, any> {
 function recordValue(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : {};
 }
-/** 微分美元 → 可读金额(引擎 contactBudget 等以 microusd 十进制字符串计)。 */
-function fmtUsd(value: unknown): string {
+/** 底层微美元字段 → 人民币（¥）可读金额(引擎 contactBudget 等以 microusd 十进制字符串计)。 */
+function fmtCny(value: unknown): string {
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
-  return `$${(n / 1_000_000).toFixed(2)}`;
+  return formatMicrosCny(n);
 }
 /** 查询跳过原因 → 双语映射（自 gainosB4.json 读取；未收录的原样回退）。 */
 function skipReasonLabel(reason: string): string {
@@ -1350,7 +1351,7 @@ onUnmounted(() => {
           <dl class="run__facts">
             <div v-if="stats.contacts.contactBudget">
               <dt>{{ $t('gainos.runs.contactsBudget') }}</dt>
-              <dd>{{ fmtUsd(stats.contacts.contactBudget.spentMicrousd) }} / {{ fmtUsd(stats.contacts.contactBudget.capMicrousd) }}<template v-if="stats.contacts.contactBudget.exhausted"> · {{ $t('gainos.runs.contactsBudgetExhausted') }}</template></dd>
+              <dd>{{ fmtCny(stats.contacts.contactBudget.spentMicrousd) }} / {{ fmtCny(stats.contacts.contactBudget.capMicrousd) }}<template v-if="stats.contacts.contactBudget.exhausted"> · {{ $t('gainos.runs.contactsBudgetExhausted') }}</template></dd>
             </div>
             <div v-if="stats.contacts.emailGuess">
               <dt>{{ $t('gainos.runs.emailGuess') }}</dt>

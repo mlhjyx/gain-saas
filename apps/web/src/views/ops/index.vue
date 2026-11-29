@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Input } from 'ant-design-vue';
+import { formatMicrosCny } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
@@ -13,6 +14,7 @@ import { $t } from '#/locales';
 import OpsAgentsPanel from './components/ops-agents-panel.vue';
 import OpsBillingReconciliationPanel from './components/ops-billing-reconciliation-panel.vue';
 import OpsEvaluationPanel from './components/ops-evaluation-panel.vue';
+import OpsProviderHealthPanel from './components/ops-provider-health-panel.vue';
 import OpsWorkspaceGovernance from './components/ops-workspace-governance.vue';
 import OpsWalletPanel from './components/ops-wallet-panel.vue';
 
@@ -37,6 +39,7 @@ const TABS = computed(() => [
   { key: 'workspaces', label: '工作空间' },
   { key: 'cooperation-intents', label: '合作意向' },
   { key: 'providers', label: '数据源' },
+  { key: 'provider-health', label: $t('opsWave3.tabs.providerHealth') },
   { key: 'ops-agents', label: $t('opsWave3.tabs.opsAgents') },
   { key: 'campaign-attribution', label: '战役归因' },
   { key: 'campaign-metrics', label: '战役指标' },
@@ -57,6 +60,7 @@ const VALID_TABS = new Set<string>([
   'workspaces',
   'cooperation-intents',
   'providers',
+  'provider-health',
   'ops-agents',
   'campaign-attribution',
   'campaign-metrics',
@@ -357,11 +361,11 @@ async function loadCampaignAttribution(): Promise<void> {
   }
 }
 
-/** 对账差异（µUSD，逐 campaign 求和绝对值后取美元）。 */
+/** 对账差异（µUSD，逐 campaign 求和绝对值后折算人民币 ¥）。 */
 function reconciliationDiffLabel(balanced: boolean | undefined, rows: Row[] | undefined): string {
   if (balanced) return '台账对账 ✓';
   const diff = (rows ?? []).reduce((sum, row) => sum + Math.abs(Number(row.diffMicros ?? 0)), 0);
-  return `台账差异 ${fmtUsd(diff)}`;
+  return `台账差异 ${fmtCny(diff)}`;
 }
 
 function reconciliationFor(campaignId: unknown): Row | undefined {
@@ -394,7 +398,7 @@ function costPerApprovedLabel(cost: { status: string; costPerApprovedPlanMicros:
   if (cost.status !== 'ok' || cost.costPerApprovedPlanMicros === null) {
     return cost.reason ? `待接线（${cost.reason}）` : '待接线';
   }
-  return fmtUsd(cost.costPerApprovedPlanMicros);
+  return fmtCny(cost.costPerApprovedPlanMicros);
 }
 
 async function loadBatches(): Promise<void> {
@@ -1071,11 +1075,11 @@ function attemptSummary(attempt: Row | null): string {
   return `#${attempt.ordinal} ${outcome}${at ? ` · ${at}` : ''}`;
 }
 
-/** 微分美元 → 可读金额;引擎 cap 字段以 microusd 计。 */
-function fmtUsd(value: unknown): string {
+/** 底层微美元字段 → 可读人民币（¥）金额；引擎 cap/cost 字段以 microusd 计。 */
+function fmtCny(value: unknown): string {
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
-  return `$${(n / 1_000_000).toFixed(2)}`;
+  return formatMicrosCny(n);
 }
 
 async function createRevocation(): Promise<void> {
@@ -1185,7 +1189,11 @@ async function switchTab(tab: string, syncUrl = true): Promise<void> {
   if (normalized === 'campaign-metrics') await loadCampaignMetrics();
   if (normalized === 'channels') await loadChannels();
   if (normalized === 'sources') await loadSources();
-  if (normalized === 'billing-reconciliation' || normalized === 'evaluation') {
+  if (
+    normalized === 'provider-health' ||
+    normalized === 'billing-reconciliation' ||
+    normalized === 'evaluation'
+  ) {
     if (workspaces.value.length === 0) await loadWorkspaces();
   }
   if (normalized === 'budget') await loadBudget();
@@ -1803,9 +1811,9 @@ onMounted(checkSession);
             </p>
             <div v-if="campaignAttribution" class="ops__grid">
               <article class="ops__card">
-                <h3>花费（战役合计）</h3>
-                <p>{{ fmtUsd(campaignAttribution.funnel.spendTotalMicros) }}</p>
-                <span class="ops__muted">执行 {{ fmtUsd(campaignAttribution.funnel.execCostMicros) }} · 计划 {{ fmtUsd(campaignAttribution.funnel.planCostMicros) }}</span>
+                <h3>花费（战役合计，¥）</h3>
+                <p>{{ fmtCny(campaignAttribution.funnel.spendTotalMicros) }}</p>
+                <span class="ops__muted">执行 {{ fmtCny(campaignAttribution.funnel.execCostMicros) }} · 计划 {{ fmtCny(campaignAttribution.funnel.planCostMicros) }}</span>
               </article>
               <article class="ops__card">
                 <h3>商机（QGO / SAO 接受）</h3>
@@ -1840,14 +1848,14 @@ onMounted(checkSession);
                   <tr v-for="row in campaignAttribution?.campaigns ?? []" :key="row.campaignId">
                     <td>{{ row.campaignName }}</td>
                     <td><span class="ops__badge" :class="badgeClass(row.campaignStatus)">{{ row.campaignStatus }}</span></td>
-                    <td>{{ fmtUsd(row.execCostMicros) }}</td>
-                    <td>{{ fmtUsd(row.planCostMicros) }}</td>
+                    <td>{{ fmtCny(row.execCostMicros) }}</td>
+                    <td>{{ fmtCny(row.planCostMicros) }}</td>
                     <td>{{ row.qgoCount }}</td>
                     <td>{{ row.saoCount }}</td>
                     <td>{{ row.positiveCount }}</td>
                     <td>{{ row.replyCount }}</td>
                     <td>{{ row.negativeCount }}</td>
-                    <td>{{ row.costPerPositiveMicros === null ? '—' : fmtUsd(row.costPerPositiveMicros) }}</td>
+                    <td>{{ row.costPerPositiveMicros === null ? '—' : fmtCny(row.costPerPositiveMicros) }}</td>
                     <td>
                       <span
                         class="ops__badge"
@@ -1855,7 +1863,7 @@ onMounted(checkSession);
                       >
                         {{ (reconciliationFor(row.campaignId)?.diffMicros ?? 0) === 0
                           ? '✓'
-                          : `差异 ${fmtUsd(Math.abs(Number(reconciliationFor(row.campaignId)?.diffMicros ?? 0)))}` }}
+                          : `差异 ${fmtCny(Math.abs(Number(reconciliationFor(row.campaignId)?.diffMicros ?? 0)))}` }}
                       </span>
                     </td>
                   </tr>
@@ -2025,6 +2033,14 @@ onMounted(checkSession);
             <OpsWalletPanel @error="error = $event" @notice="notice = $event" />
           </section>
 
+          <section v-else-if="active === 'provider-health'" class="ops__stack">
+            <OpsProviderHealthPanel
+              :workspaces="workspaceOptions"
+              @error="error = $event"
+              @notice="notice = $event"
+            />
+          </section>
+
           <section v-else-if="active === 'ops-agents'" class="ops__stack">
             <OpsAgentsPanel @error="error = $event" @notice="notice = $event" />
           </section>
@@ -2052,8 +2068,8 @@ onMounted(checkSession);
                 <thead><tr><th>Account</th><th>Scope</th><th>Cap</th><th>Reserved</th><th>Charged</th><th>耗尽</th><th>更新</th></tr></thead>
                 <tbody>
                   <tr v-for="account in budget.accounts" :key="account.id">
-                    <td>{{ account.account_key }}</td><td>{{ account.scope_key }}</td><td>{{ account.cap_microusd }}</td>
-                    <td>{{ account.reserved_microusd }}</td><td>{{ account.charged_microusd }}</td>
+                    <td>{{ account.account_key }}</td><td>{{ account.scope_key }}</td><td>{{ fmtCny(account.cap_microusd) }}</td>
+                    <td>{{ fmtCny(account.reserved_microusd) }}</td><td>{{ fmtCny(account.charged_microusd) }}</td>
                     <td>{{ account.exhausted ? '是' : '否' }}</td><td>{{ fmt(account.updated_at) }}</td>
                   </tr>
                   <tr v-if="budget.accounts.length === 0"><td colspan="7" class="ops__muted">无预算账户</td></tr>
@@ -2079,10 +2095,10 @@ onMounted(checkSession);
                     <td>{{ authority.purpose }}</td>
                     <td>
                       <template v-if="authority.authority_kind === 'PLATFORM'">
-                        {{ fmtUsd(authority.cap_per_run_microusd) }}/轮
-                        <template v-if="authority.campaign_cap_microusd != null"><br /><small class="ops__muted">活动 {{ fmtUsd(authority.campaign_cap_microusd) }}</small></template>
+                        {{ fmtCny(authority.cap_per_run_microusd) }}/轮
+                        <template v-if="authority.campaign_cap_microusd != null"><br /><small class="ops__muted">活动 {{ fmtCny(authority.campaign_cap_microusd) }}</small></template>
                       </template>
-                      <template v-else>{{ fmtUsd(authority.cap_microusd) }}</template>
+                      <template v-else>{{ fmtCny(authority.cap_microusd) }}</template>
                     </td>
                     <td>
                       <template v-if="authority.authority_kind === 'PLATFORM'">{{ authority.runs_consumed ?? 0 }}<template v-if="authority.max_runs != null"> / {{ authority.max_runs }}</template></template>
