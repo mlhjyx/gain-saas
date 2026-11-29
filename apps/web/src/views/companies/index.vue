@@ -5,6 +5,7 @@ import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { newAttemptId } from '#/utils/attempt-id';
 import { Plus, RotateCw } from '@vben/icons';
 
@@ -277,10 +278,7 @@ function openMarkets(company: CompanyProfile, syncUrl = true): void {
   if (syncUrl) syncTabToUrl('markets');
   docsOpen.value = false;
   docsEpoch += 1;
-  if (docsTimer) {
-    clearInterval(docsTimer);
-    docsTimer = null;
-  }
+  stopDocsRealtime();
   claimsOpen.value = false;
   void nextTick(() => {
     marketsPanel.value?.focus({ preventScroll: true });
@@ -312,10 +310,7 @@ async function onPanelTabChange(value: string): Promise<void> {
   if (value === 'facts') {
     docsOpen.value = false;
     docsEpoch += 1;
-    if (docsTimer) {
-      clearInterval(docsTimer);
-      docsTimer = null;
-    }
+    stopDocsRealtime();
     claimsOpen.value = true;
     claimsRecoveryReadOnly.value = false;
     // 资料库切换期间作废了事实请求：回来后重取，避免停在半截的 loading/空列表。
@@ -667,7 +662,8 @@ const recomputingId = ref<string | null>(null);
 const form = reactive({ website: '', name: '' });
 const formError = ref<string | null>(null);
 const createdNotice = ref<string | null>(null);
-let pollTimer: ReturnType<typeof setInterval> | null = null;
+let enrichSseUnsub: (() => void) | null = null;
+let enrichFallbackTask: VisibilityTaskHandle | null = null;
 
 // ── 企业事实（Claim）审批：只有「已通过」的事实会进入买家画像设计 ──
 const claimsOpen = ref(false);
@@ -758,10 +754,7 @@ async function openClaims(
   if (options.syncUrl !== false) syncTabToUrl('facts');
   docsOpen.value = false;
   docsEpoch += 1;
-  if (docsTimer) {
-    clearInterval(docsTimer);
-    docsTimer = null;
-  }
+  stopDocsRealtime();
   claimsCompany.value = company;
   claimsOpen.value = true;
   claimsStale.value = false;
@@ -1059,13 +1052,33 @@ function goFindBuyers(): void {
   void router.push('/find-buyers');
 }
 
+function stopEnrichPoll(): void {
+  enrichSseUnsub?.();
+  enrichSseUnsub = null;
+  enrichFallbackTask?.stop();
+  enrichFallbackTask = null;
+}
+
 function schedulePoll(): void {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = null;
   if (companies.value.some((company) => company.status === 'ENRICHING')) {
-    pollTimer = setInterval(() => {
-      void load(true);
-    }, 8_000);
+    if (!enrichSseUnsub) {
+      enrichSseUnsub = realtimeEventBus.subscribe('enrichment.ready', () => {
+        void load(true);
+      });
+    }
+    if (!enrichFallbackTask) {
+      enrichFallbackTask = realtimeEventBus.registerVisibilityTask({
+        intervalMs: 20_000,
+        disconnectedIntervalMs: 10_000,
+        enabled: () => companies.value.some((company) => company.status === 'ENRICHING'),
+        syncOnVisible: true,
+        tick: () => load(true),
+      });
+    } else {
+      enrichFallbackTask.refreshSchedule();
+    }
+  } else {
+    stopEnrichPoll();
   }
 }
 
@@ -1295,7 +1308,15 @@ const docsQuery = ref('');
 const docsHits = ref<Array<{ documentId: string; filename: string; seq: number; text: string; score: number }>>([]);
 const docsSearching = ref(false);
 const downloadingDocId = ref<string | null>(null);
-let docsTimer: ReturnType<typeof setInterval> | null = null;
+let docsSseUnsub: (() => void) | null = null;
+let docsFallbackTask: VisibilityTaskHandle | null = null;
+
+function stopDocsRealtime(): void {
+  docsSseUnsub?.();
+  docsSseUnsub = null;
+  docsFallbackTask?.stop();
+  docsFallbackTask = null;
+}
 
 // ── 文档分段提炼企业事实（chunks/:seq → claim-previews → claim-drafts）──
 const utf8Encoder = new TextEncoder();
@@ -1582,24 +1603,36 @@ async function openDocuments(
   docsCursor.value = undefined;
   docsHasMore.value = false;
   await loadDocuments();
-  // 一次打开只安装自己的轮询；迟到初始化不得在关闭/切换后留下 interval。
+  // 一次打开只安装自己的实时订阅与可见性兜底；迟到初始化不得在关闭/切换后留下任务。
   if (!docsOpen.value || docsEpoch !== epoch || docsCompany.value?.id !== company.id) return;
-  let timer: ReturnType<typeof setInterval> | null = null;
-  timer = setInterval(() => {
-    if (!docsOpen.value || docsEpoch !== epoch || docsTimer !== timer) {
-      clearInterval(timer!);
-      if (docsTimer === timer) docsTimer = null;
+  stopDocsRealtime();
+  const hasBusyDocs = () =>
+    docsOpen.value &&
+    docsEpoch === epoch &&
+    visibleDocs.value.some((row) => ['committing', 'queued', 'processing'].includes(row.status));
+  docsSseUnsub = realtimeEventBus.subscribe('document.status', () => {
+    if (!docsOpen.value || docsEpoch !== epoch) {
+      stopDocsRealtime();
       return;
     }
-    const busy = visibleDocs.value.some((row) => ['committing', 'queued', 'processing'].includes(row.status));
-    if (busy) {
-      void loadDocuments(true);
-      return;
-    }
-    clearInterval(timer!);
-    if (docsTimer === timer) docsTimer = null;
-  }, 10_000);
-  docsTimer = timer;
+    void loadDocuments(true);
+  });
+  docsFallbackTask = realtimeEventBus.registerVisibilityTask({
+    intervalMs: 20_000,
+    disconnectedIntervalMs: 10_000,
+    enabled: hasBusyDocs,
+    syncOnVisible: true,
+    tick: async () => {
+      if (!hasBusyDocs()) {
+        stopDocsRealtime();
+        return;
+      }
+      await loadDocuments(true);
+      if (!hasBusyDocs()) {
+        stopDocsRealtime();
+      }
+    },
+  });
 }
 
 
@@ -1844,11 +1877,11 @@ onActivated(() => {
 });
 onUnmounted(() => {
   window.removeEventListener('keydown', onEscape);
-  if (pollTimer) clearInterval(pollTimer);
+  stopEnrichPoll();
   docsEpoch += 1;
   docsSearchSeq += 1;
   claimsEpoch += 1;
-  if (docsTimer) clearInterval(docsTimer);
+  stopDocsRealtime();
 });
 </script>
 

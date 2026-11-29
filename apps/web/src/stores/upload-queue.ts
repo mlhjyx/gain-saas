@@ -11,6 +11,8 @@ import { computed, ref, watch } from 'vue';
 
 import { defineStore } from 'pinia';
 
+import { realtimeEventBus } from '#/composables/use-realtime-events';
+
 import {
   DEFAULT_PART_SIZE_BYTES,
   normalizeParsedMeta,
@@ -226,6 +228,8 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
   const abortControllers = new Map<string, () => void>();
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let activePoll: symbol | null = null;
+  let realtimeDocUnsub: (() => void) | null = null;
+  let realtimeVisibilityUnsub: (() => void) | null = null;
   let beforeUnloadBound = false;
   let channel: BroadcastChannel | null = null;
   let sessionScope: string | null = null;
@@ -759,6 +763,33 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
     }
   }
 
+  function stopRealtimeListeners(): void {
+    realtimeDocUnsub?.();
+    realtimeDocUnsub = null;
+    realtimeVisibilityUnsub?.();
+    realtimeVisibilityUnsub = null;
+  }
+
+  function ensureRealtimeListeners(): void {
+    if (!realtimeDocUnsub) {
+      realtimeDocUnsub = realtimeEventBus.subscribe('document.status', () => {
+        if (!realtimeEventBus.isHidden()) {
+          void pollOnce();
+        }
+      });
+    }
+    if (!realtimeVisibilityUnsub) {
+      realtimeVisibilityUnsub = realtimeEventBus.onVisibilityReturn(() => {
+        const hasPending = items.value.some(
+          (item) => item.documentId && (item.status === 'parsing_priority' || needsFullRefresh(item)),
+        );
+        if (hasPending) {
+          void pollOnce();
+        }
+      });
+    }
+  }
+
   function needsFullRefresh(item: UploadQueueItem): boolean {
     return item.status === 'priority_ready' || (item.status === 'ready' && item.followUpPolls > 0);
   }
@@ -769,7 +800,15 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
       (item) => item.documentId && item.status === 'parsing_priority',
     );
     const hasFullPending = items.value.some((item) => item.documentId && needsFullRefresh(item));
-    if (!hasPriorityWaiting && !hasFullPending) return;
+    if (!hasPriorityWaiting && !hasFullPending) {
+      stopRealtimeListeners();
+      return;
+    }
+
+    ensureRealtimeListeners();
+
+    // 标签页切入后台时暂停解析进度轮询，切回前台时由 onVisibilityReturn 立即同步。
+    if (realtimeEventBus.isHidden()) return;
 
     const delay = immediate
       ? Math.min(priorityPollMs, 50)
@@ -779,6 +818,7 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
 
     pollTimer = setTimeout(() => {
       pollTimer = null;
+      if (realtimeEventBus.isHidden()) return;
       void pollOnce();
     }, delay);
   }
@@ -977,6 +1017,7 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
     abortControllers.clear();
     activeWorkers.clear();
     clearPollTimer();
+    stopRealtimeListeners();
     items.value = [];
     trayCollapsed.value = false;
     trayDismissed.value = false;

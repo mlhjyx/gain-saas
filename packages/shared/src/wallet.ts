@@ -91,6 +91,9 @@ export function creditsToUsd(credits: string | bigint | number): string {
   return formatMicrosUsd(amount * 10_000n);
 }
 
+/** 默认美元兑人民币展示汇率（仅用于前端人民币展示折算，不改变底层 micro-USD 接口字段）。 */
+export const DEFAULT_USD_TO_CNY_RATE = 7.2;
+
 export function formatMicrosUsd(micros: string | bigint | number | null | undefined): string {
   if (micros === null || micros === undefined) return '$0.00';
   const raw = parseCreditsBigInt(micros);
@@ -102,6 +105,50 @@ export function formatMicrosUsd(micros: string | bigint | number | null | undefi
   const remCents = (cents % 100n).toString().padStart(2, '0');
   const dollarStr = dollars.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   return `${negative ? '-' : ''}$${dollarStr}.${remCents}`;
+}
+
+/**
+ * 将引擎 micro-USD 数值按可配置汇率折算为人民币（¥）展示：
+ * - 非零极小值（< ¥0.01）保留 4 位小数避免单次模型调用成本误显示为 ¥0.00；
+ * - 常规金额保留 2 位小数并加千分位逗号。
+ */
+export function formatMicrosCny(
+  microsUsd: string | bigint | number | null | undefined,
+  fxRate: number = DEFAULT_USD_TO_CNY_RATE,
+): string {
+  if (microsUsd === null || microsUsd === undefined) return '¥0.00';
+  const rate = Number.isFinite(fxRate) && fxRate > 0 ? fxRate : DEFAULT_USD_TO_CNY_RATE;
+  const numericMicros =
+    typeof microsUsd === 'bigint'
+      ? Number(microsUsd)
+      : typeof microsUsd === 'number'
+        ? microsUsd
+        : Number(microsUsd.trim());
+  if (!Number.isFinite(numericMicros) || numericMicros === 0) return '¥0.00';
+  const cny = (numericMicros / 1_000_000) * rate;
+  return formatCnyAmount(cny);
+}
+
+/** 将美元金额按可配置汇率折算为人民币（¥）展示。 */
+export function formatUsdToCny(
+  usd: number | string | null | undefined,
+  fxRate: number = DEFAULT_USD_TO_CNY_RATE,
+): string {
+  if (usd === null || usd === undefined) return '¥0.00';
+  const rate = Number.isFinite(fxRate) && fxRate > 0 ? fxRate : DEFAULT_USD_TO_CNY_RATE;
+  const num = typeof usd === 'number' ? usd : Number(String(usd).trim());
+  if (!Number.isFinite(num) || num === 0) return '¥0.00';
+  return formatCnyAmount(num * rate);
+}
+
+function formatCnyAmount(cny: number): string {
+  const negative = cny < 0;
+  const abs = Math.abs(cny);
+  const decimals = abs > 0 && abs < 0.01 ? 4 : 2;
+  const fixed = abs.toFixed(decimals);
+  const [intPart, fracPart] = fixed.split('.');
+  const grouped = (intPart ?? '0').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${negative ? '-' : ''}¥${grouped}.${fracPart ?? '00'}`;
 }
 
 /** Gross margin percentage rounded to 1 decimal place; null when revenue <= 0. */

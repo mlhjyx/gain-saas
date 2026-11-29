@@ -15,6 +15,7 @@ const ONBOARDING_ALLOWED_PREFIXES = [
   '/api/workspaces',
   '/api/workspace/context',
   '/api/notifications',
+  '/api/v1/events',
   '/api/members',
   '/api/audit',
 ] as const;

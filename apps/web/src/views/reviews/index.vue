@@ -23,6 +23,7 @@ import { preferences } from '@vben/preferences';
 import { $t } from '#/locales';
 
 import { failureText, gainosApi } from '#/api/gainos';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 
 defineOptions({ name: 'JudgmentReviews' });
 
@@ -42,7 +43,8 @@ const notice = ref<string | null>(null);
 const statusFilter = ref('');
 const priorityFilter = ref('');
 const nowMs = ref(Date.now());
-let clock: ReturnType<typeof setInterval> | null = null;
+let clockTask: VisibilityTaskHandle | null = null;
+let unsubscribeReviewsSse: (() => void) | null = null;
 
 function entry(domain: StatusDomain, value: number | null | string | undefined) {
   return glossaryStatus(domain, value === null || value === undefined ? undefined : String(value), preferences.app.locale);
@@ -314,14 +316,29 @@ async function submitResolution(): Promise<void> {
 onMounted(() => {
   void load(true);
   void loadStats();
-  clock = setInterval(() => {
-    nowMs.value = Date.now();
-  }, 60_000);
+  unsubscribeReviewsSse = realtimeEventBus.subscribe(
+    ['enrichment.ready', 'notification.created'],
+    () => {
+      void load(true);
+      void loadStats();
+    },
+  );
+  clockTask = realtimeEventBus.registerVisibilityTask({
+    intervalMs: 60_000,
+    disconnectedIntervalMs: 60_000,
+    syncOnVisible: true,
+    tick: () => {
+      nowMs.value = Date.now();
+    },
+  });
   window.addEventListener('keydown', onKeydown);
 });
 
 onBeforeUnmount(() => {
-  if (clock) clearInterval(clock);
+  unsubscribeReviewsSse?.();
+  unsubscribeReviewsSse = null;
+  clockTask?.stop();
+  clockTask = null;
   window.removeEventListener('keydown', onKeydown);
 });
 </script>

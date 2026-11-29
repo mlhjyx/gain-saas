@@ -7,6 +7,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { legacyWorkspaceQuotaAlertsEnabled } from '../shared/legacy-workspace-quota-alerts.js';
 import { DISCOVERY_TASK_RUN_WALLET_REF, extractDiscoveryBillableUnits } from '../wallet/bff-wallet-billing.js';
 import { WalletService } from '../wallet/wallet.service.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 
 /**
  * 事件消费(SD4):pull + ack 主通道。
@@ -203,6 +204,7 @@ export class EventConsumerService implements OnModuleInit {
     private readonly signer: EngineTokenSigner,
     private readonly prisma: PrismaService,
     @Optional() @Inject(forwardRef(() => WalletService)) private readonly wallet?: WalletService,
+    @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
   onModuleInit(): void {
@@ -376,6 +378,7 @@ export class EventConsumerService implements OnModuleInit {
       projectionAttempts: event.projectionAttempts,
     };
     try {
+      let applied = false;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
         const claimed = await tx.eventInbox.updateMany({
@@ -383,8 +386,12 @@ export class EventConsumerService implements OnModuleInit {
           data: { projectionStatus: 'APPLIED', projectionNextAttemptAt: null, projectionError: null },
         });
         if (claimed.count === 0) return;
+        applied = true;
         await this.derive(tx, event);
       });
+      if (applied) {
+        this.emitRealtimeEvent(event);
+      }
     } catch {
       const attempts = event.projectionAttempts + 1;
       const exhausted = attempts >= MAX_PROJECTION_ATTEMPTS;
@@ -404,6 +411,57 @@ export class EventConsumerService implements OnModuleInit {
           `workspace ${event.workspaceId} event ${event.eventId} 派生失败，${exhausted ? '已隔离' : '等待重试'} (attempt=${attempts})`,
         );
       }
+    }
+  }
+
+  private emitRealtimeEvent(event: ProjectionEvent): void {
+    if (!this.realtime) return;
+    const payload = (event.payload ?? {}) as Record<string, unknown>;
+    const refId = event.aggregateId ?? null;
+    if (event.type.startsWith('DiscoveryRun') || event.type === 'CandidateBatchCompleted') {
+      const runId = discoveryRunId(payload, event.aggregateId) || refId;
+      this.realtime.publish(
+        event.workspaceId,
+        'discovery.progress',
+        { eventType: event.type, runId, status: text(payload.status) || undefined },
+        { coalesceKey: `run:${runId ?? event.type}` },
+      );
+    }
+    if (
+      event.type === 'LeadQualified' ||
+      event.type === 'LeadsScored' ||
+      event.type.includes('Enrich') ||
+      event.type.startsWith('Claim') ||
+      event.type.startsWith('Company')
+    ) {
+      this.realtime.publish(
+        event.workspaceId,
+        'enrichment.ready',
+        { eventType: event.type, refId },
+        { coalesceKey: `enrich:${refId ?? event.type}` },
+      );
+    }
+    if (event.type.includes('Document') || event.type.includes('SellerDocument')) {
+      this.realtime.publish(
+        event.workspaceId,
+        'document.status',
+        { eventType: event.type, documentId: refId },
+        { coalesceKey: `doc:${refId ?? event.type}` },
+      );
+    }
+    if (
+      event.type === 'LeadQualified' ||
+      event.type === 'LeadsScored' ||
+      event.type === 'DiscoveryRunCompleted' ||
+      event.type === 'SanctionsListStale' ||
+      event.type.startsWith('Claim')
+    ) {
+      this.realtime.publish(
+        event.workspaceId,
+        'notification.created',
+        { eventType: event.type, refId },
+        { coalesceKey: `notif:${event.type}` },
+      );
     }
   }
 

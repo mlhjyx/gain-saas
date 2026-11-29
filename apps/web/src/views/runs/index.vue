@@ -15,6 +15,7 @@ import { Button, Modal, Skeleton, TabPane, Tabs } from 'ant-design-vue';
 import ErrorNotice from '#/components/error-notice.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 
 import StreamingProgressBoard from '#/components/gainos/StreamingProgressBoard.vue';
@@ -88,7 +89,8 @@ const streamingFunnel = computed(() =>
 );
 const error = ref<{ title: string; next?: string } | null>(null);
 const auto = ref(true);
-let timer: ReturnType<typeof setTimeout> | null = null;
+let runSseUnsub: (() => void) | null = null;
+let runFallbackTask: VisibilityTaskHandle | null = null;
 
 // M0⑤：快扫名单 / 深挖队列 / 增量事件 / 停止深挖。
 const jobs = ref<DiscoveryRunJob[]>([]);
@@ -990,11 +992,40 @@ async function load(): Promise<void> {
   }
 }
 
+function stopRealtimeSync(): void {
+  runSseUnsub?.();
+  runSseUnsub = null;
+  runFallbackTask?.stop();
+  runFallbackTask = null;
+}
+
 function schedule(): void {
-  if (timer) clearTimeout(timer);
-  timer = null;
-  if (!disposed && auto.value && run.value && isRunInProgress(run.value.status)) {
-    timer = setTimeout(() => void load(), 3000);
+  const shouldSync = !disposed && auto.value && Boolean(run.value && isRunInProgress(run.value.status));
+  if (!shouldSync) {
+    stopRealtimeSync();
+    return;
+  }
+  if (!runSseUnsub) {
+    runSseUnsub = realtimeEventBus.subscribe(
+      ['discovery.progress', 'enrichment.ready'],
+      (event) => {
+        const eventRunId = typeof event.data.runId === 'string' ? event.data.runId : null;
+        if (!eventRunId || eventRunId === runId) {
+          void load();
+        }
+      },
+    );
+  }
+  if (!runFallbackTask) {
+    runFallbackTask = realtimeEventBus.registerVisibilityTask({
+      intervalMs: 10_000,
+      disconnectedIntervalMs: 5_000,
+      enabled: () => !disposed && auto.value && Boolean(run.value && isRunInProgress(run.value.status)),
+      syncOnVisible: true,
+      tick: () => load(),
+    });
+  } else {
+    runFallbackTask.refreshSchedule();
   }
 }
 
@@ -1010,7 +1041,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   disposed = true;
-  if (timer) clearTimeout(timer);
+  stopRealtimeSync();
 });
 </script>
 
