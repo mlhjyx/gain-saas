@@ -40,6 +40,12 @@ describe.skipIf(!available)('EventConsumerService PG16 RLS projections', () => {
   });
 
   it('records and completes a linked queued run, then ignores replay for projection', async () => {
+    const constraints = await adminPrisma.$queryRaw<Array<{ validated: boolean }>>`
+      SELECT convalidated AS validated FROM pg_constraint
+      WHERE conrelid = 'public.task_run'::regclass AND conname = 'task_run_status_check'
+    `;
+    expect(constraints).toEqual([{ validated: true }]);
+
     const { id: workspaceId } = await adminPrisma.workspace.create({
       data: { id: randomUUID(), name: 'Queued discovery projection' },
     });
