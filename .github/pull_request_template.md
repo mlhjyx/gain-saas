@@ -40,8 +40,8 @@
   - [ ] `pnpm lint:terms`、`pnpm lint:date`、`pnpm build`
   - [ ] `pnpm exec playwright test`（并按 `AGENTS.md` §6 完成受影响页面实测与留证）
 - 引擎合同变更（`packages/engine-client/`，须独立 PR）：
-  - [ ] `pnpm gen:engine`（从目标引擎拉取并同步 `openapi.json`、`schema.d.ts` 与 `engine-contract.lock.json`）
-  - [ ] `node packages/engine-client/scripts/verify-pin.mjs` 通过
+  - [ ] 确认目标引擎 OpenAPI 源后运行 `pnpm gen:engine`（只生成 `src/openapi.json` 与 `src/schema.d.ts`）
+  - [ ] 按 `packages/engine-client/README.md` 单独更新 `engine-contract.lock.json`，并确认 `node packages/engine-client/scripts/verify-pin.mjs` 通过
 - 数据库迁移（`apps/server/prisma/`）：
   - [ ] 前向 Additive、设 `lock_timeout`，新约束先 `NOT VALID` 再单独校验
 
