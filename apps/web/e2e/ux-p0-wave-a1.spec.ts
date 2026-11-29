@@ -473,7 +473,8 @@ test('T0OutreachPanel renders human-readable complianceTag instead of DE:CONSENT
   const backend = await installMockBackend(page, {
     origin: testOrigin(testInfo.project.use.baseURL),
   });
-  backend.set('GET', `/leads/${LEAD_ID}/package`, {
+  const packagePath = `/leads/${LEAD_ID}/package`;
+  backend.set('GET', packagePath, {
     lead_id: LEAD_ID,
     icp_id: ICP_ID,
     status: 'REVIEW',
@@ -490,7 +491,16 @@ test('T0OutreachPanel renders human-readable complianceTag instead of DE:CONSENT
   });
 
   await loginAs(page);
-  await page.goto(`/leads/${LEAD_ID}?tab=draft`);
+  const [packageResponse] = await Promise.all([
+    page.waitForResponse((response) => {
+      const path = new URL(response.url()).pathname;
+      return response.request().method() === 'GET' &&
+        (path === packagePath || path === `/api${packagePath}`);
+    }),
+    page.goto(`/leads/${LEAD_ID}?tab=draft`),
+  ]);
+  expect(packageResponse.ok()).toBe(true);
+  await expect(page.getByRole('tab', { name: '触达草稿' })).toHaveAttribute('aria-selected', 'true');
 
   const panel = page.locator('[data-gs="t0-outreach"]').first();
   await expect(panel).toBeVisible();
