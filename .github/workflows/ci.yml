@@ -281,7 +281,7 @@ jobs:
   # M2 步 14-3：Playwright 主链路（BFF mock，4 路分片并行 + pnpm/Chromium 缓存）。
   # PR 与 main push 使用同一分类规则。
   e2e-shard:
-    name: e2e (${{ matrix.shard }}/4)
+    name: P8 unrecognised receipt (${{ matrix.shard }}/4)
     needs: classify
     if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
     runs-on: ubuntu-latest
