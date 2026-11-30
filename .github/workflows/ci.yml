@@ -314,6 +314,7 @@ jobs:
       - name: Build shared + web (e2e 产物)
         env:
           BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
+          PWTEST_SHARD_WEIGHTS: "27:26:25:22"
         run: |
           pnpm --filter @gain-saas/shared build
           pnpm --filter @vben/web-antd build
@@ -411,6 +412,7 @@ jobs:
           name: playwright-artifacts-shard-${{ matrix.shard }}
           path: |
             playwright-report/
+            !playwright-report/data/**
             test-results/
           retention-days: 7
 
@@ -456,6 +458,26 @@ jobs:
           fi
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/scripts/e2e-gate.mjs?ref=$ref" > "$RUNNER_TEMP/e2e-gate.mjs"
           node "$RUNNER_TEMP/e2e-gate.mjs"
+
+      - if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download web e2e bundle
+        if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: e2e-web-bundle
+          path: ${{ runner.temp }}/e2e-web-bundle
+
+      - name: Verify e2e shard plan union
+        if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
+        env:
+          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
+          EXPECTED_GIT_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/e2e-web-bundle.mjs verify-plan "$BUNDLE_DIR"
+
       - name: Reject cancelled candidate
         if: cancelled()
         run: exit 1

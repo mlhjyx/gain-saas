@@ -56,6 +56,6 @@ pnpm dev:server            # API http://127.0.0.1:4020
 pnpm dev:web               # vben dev（vite），代理到 4020
 ```
 
-提交前按改动范围跑 `pnpm lint:terms`、`pnpm lint:date`、`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。PR 上的 CI 执行同名检查。
+提交前按改动范围跑 `pnpm lint:terms`、`pnpm lint:date`、`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。根 `pnpm test` 及 CI 治理脚本（`scripts/ci_integrity.py`、`scripts/e2e-gate.test.mjs`、`scripts/e2e-shard-union.test.mjs`）依赖系统 `/usr/bin/python3` 与 `python3-yaml`（PyYAML），缺少时会直接报错失败而不会静默跳过。PR 上的 CI 执行同名检查。
 
 引擎 OpenAPI 合同：`pnpm gen:engine` 从运行中的引擎拉取 `/api/docs-json` 并生成 `packages/engine-client/src/{openapi.json,schema.d.ts}`。只在升级引擎合同时运行并提交生成物；CI 离线校验 `schema.d.ts` 与固定合同一致、固定合同与 `engine-contract.lock.json` 记录的哈希一致。升级与破坏性变更流程见 [packages/engine-client/README.md](packages/engine-client/README.md)。

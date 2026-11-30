@@ -25,13 +25,18 @@ export function verifyShards(classification, needed, result, jobs) {
   assert.equal(result, "success");
   assert.equal(shards.length, 4);
   if (webBuild) {
-    requireSteps(jobs, "build web (e2e)", ["Build shared + web (e2e 产物)"]);
+    requireSteps(jobs, "build web (e2e)", [
+      "Build shared + web (e2e 产物)",
+      "Upload web e2e bundle",
+    ]);
   }
   for (let i = 1; i <= 4; i++) {
     const job = jobs.get("e2e (" + i + "/4)");
     assert.equal(job?.conclusion, "success", "missing or unsuccessful shard " + i);
-    const prepStep = webBuild ? "Verify web e2e bundle" : "Build shared + web (e2e 产物)";
-    for (const name of [prepStep, "Run Playwright shard " + i + "/4", "Verify nonempty shard"]) {
+    const prepSteps = webBuild
+      ? ["Download web e2e bundle", "Verify web e2e bundle"]
+      : ["Build shared + web (e2e 产物)"];
+    for (const name of [...prepSteps, "Run Playwright shard " + i + "/4", "Verify nonempty shard"]) {
       assert.deepEqual(
         job.steps.filter((step) => step.name === name).map((step) => step.conclusion),
         ["success"],
@@ -90,6 +95,7 @@ const checks = new Set([
   "Web typecheck",
   "Verify nonempty shard",
   "Verify web e2e bundle",
+  "Verify e2e shard plan union",
   "Workflow topology",
   "CI governance tests",
   "Engine call surface",
