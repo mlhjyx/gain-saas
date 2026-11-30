@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkHistory, verifyShards, recordAttempt, verifyApproval, isTimeoutAnnotationSet } from "./e2e-gate.mjs";
+import { checkHistory, verifyShards, recordAttempt, verifyApproval, isTimeoutAnnotationSet, createGitHubGetter } from "./e2e-gate.mjs";
 const shard = (i) => ({
   name: "e2e (" + i + "/4)",
   conclusion: "success",
@@ -18,7 +18,7 @@ const recordedAnnotations = JSON.parse(readFileSync(
   new URL("./fixtures/check-run-annotations.json", import.meta.url), "utf8",
 ));
 const annotationRoutes = () => Object.entries(recordedAnnotations).map(
-  ([id, annotations]) => ["check-runs/" + id + "/annotations?per_page=100", annotations],
+  ([id, annotations]) => ["check-runs/" + id + "/annotations", annotations],
 );
 
 test("current run inherits untouched shards and rejects absent, incomplete, or duplicated receipts", () => {
@@ -216,7 +216,8 @@ test("PR #281 cancelled matrix and classification guard do not require rerun app
     ["issues/281/timeline", timeline],
     ...annotationRoutes(),
   ]);
-  const replay = () => checkHistory((path) => {
+  const replay = () => checkHistory((path, key) => {
+    if (path.endsWith("/annotations")) assert.equal(key, "annotations");
     assert.ok(api.has(path), "missing API receipt: " + path);
     return api.get(path);
   }, {
@@ -312,7 +313,8 @@ test("PR #285 classifier cancelled before its classification step does not requi
     ["issues/285/timeline", timeline],
     ...annotationRoutes(),
   ]);
-  const replay = () => checkHistory((path) => {
+  const replay = () => checkHistory((path, key) => {
+    if (path.endsWith("/annotations")) assert.equal(key, "annotations");
     assert.ok(api.has(path), "missing API receipt: " + path);
     return api.get(path);
   }, {
@@ -375,7 +377,7 @@ test("a shard that exceeded timeout-minutes (reported as cancelled) still needs 
   const sha = current.run.head_sha;
   const pr = { head: { sha }, labels: [] };
   const timeline = [];
-  const annotationsPath = "check-runs/987654321/annotations?per_page=100";
+  const annotationsPath = "check-runs/987654321/annotations";
   const api = new Map([
     ["actions/runs/" + current.run.id, current.run],
     ["actions/workflows/" + current.run.workflow_id + "/runs?head_sha=" + sha, [current.run, prior.run]],
@@ -385,7 +387,8 @@ test("a shard that exceeded timeout-minutes (reported as cancelled) still needs 
     ...annotationRoutes(),
     [annotationsPath, timeoutAnnotations],
   ]);
-  const replay = () => checkHistory((path) => {
+  const replay = () => checkHistory((path, key) => {
+    if (path.endsWith("/annotations")) assert.equal(key, "annotations");
     assert.ok(api.has(path), "missing API receipt: " + path);
     return api.get(path);
   }, {
@@ -410,4 +413,27 @@ test("a shard that exceeded timeout-minutes (reported as cancelled) still needs 
   // Without annotation evidence the history cannot be judged.
   api.delete(annotationsPath);
   assert.throws(replay, /missing API receipt: check-runs\/987654321/);
+
+  // Multi-page check-run annotations flatten across pages via createGitHubGetter.
+  const calls = [];
+  const firstPageWarnings = Array.from({ length: 100 }, (_, idx) => ({
+    annotation_level: "warning",
+    message: "Warning #" + idx,
+  }));
+  const ghGet = createGitHubGetter((args) => {
+    calls.push(args);
+    if (args.at(-1) === "repos/mlhjyx/gain-saas/check-runs/987654321/annotations?per_page=100") {
+      return JSON.stringify([firstPageWarnings, timeoutAnnotations]);
+    }
+    throw new Error("unexpected gh call: " + args.join(" "));
+  }, "mlhjyx/gain-saas");
+  const flattened = ghGet(annotationsPath, "annotations");
+  assert.equal(flattened.length, 100 + timeoutAnnotations.length);
+  assert.equal(isTimeoutAnnotationSet(flattened), true);
+  assert.deepEqual(calls, [[
+    "api", "--paginate", "--slurp",
+    "repos/mlhjyx/gain-saas/check-runs/987654321/annotations?per_page=100",
+  ]]);
+  api.set(annotationsPath, flattened);
+  assert.throws(replay, /approval requires/);
 });
