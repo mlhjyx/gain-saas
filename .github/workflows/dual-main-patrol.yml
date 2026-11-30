@@ -4,13 +4,15 @@ on:
   schedule:
     - cron: '37 2 * * *'
   workflow_dispatch:
+  push:
+    branches: [ci/patrol-business-scenarios]
 
 permissions:
   contents: read
 
 jobs:
   dual-main-patrol:
-    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/patrol-business-scenarios') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -51,15 +53,30 @@ jobs:
           persist-credentials: false
           path: engine
 
+      - name: Setup Node 22
+        timeout-minutes: 1
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        timeout-minutes: 2
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ hashFiles('candidate/pnpm-lock.yaml') }}
+
       - name: Run isolated patrol
-        timeout-minutes: 33
+        timeout-minutes: 31
         env:
           SAAS_SHA: ${{ steps.refs.outputs.saas_sha }}
           SAAS_TREE: ${{ steps.refs.outputs.saas_tree }}
           ENGINE_SHA: ${{ steps.refs.outputs.backend_sha }}
           ENGINE_TREE: ${{ steps.refs.outputs.backend_tree }}
+          PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
         run: |
-          timeout -k 5s 1915s bash -euc '
+          timeout -k 5s 1800s bash -euc '
             launcher=scripts/ci/real-stack/launcher.sh
             bash "$launcher" prepare
             bash "$launcher" build

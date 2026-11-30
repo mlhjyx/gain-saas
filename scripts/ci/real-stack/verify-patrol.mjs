@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { artifactName, checkAttempt, checkReceipt, github, readMainPair, repository } from './patrol.mjs';
+import { artifactName, checkArchiveEvidence, checkAttempt, checkReceipt, github, readMainPair, repository } from './patrol.mjs';
 
 const [runId, ...assertions] = process.argv.slice(2);
 const repo = `repos/${repository}`;
@@ -29,8 +29,7 @@ function checkArchive(artifact, run, current) {
     requireFact(new Set(files).size === files.length && files.includes('patrol.json'), 'unexpected artifact entries');
     const receipt = JSON.parse(zipCommand(['-p', archive, 'patrol.json']));
     checkReceipt(receipt, run, artifact, current, Date.now(), assertions);
-    requireFact([...receipt.diagnostics, ...receipt.assertions].every(row => row.evidence.every(path => files.includes(path))),
-      'artifact lacks assertion evidence');
+    checkArchiveEvidence(receipt, files, path => zipCommand(['-p', archive, path]).toString('utf8'));
     return receipt;
   } finally {
     rmSync(dir, { recursive: true, force: true });

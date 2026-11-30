@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { verifyScenarioEvidence } from './evidence.mjs';
 
 export const repository = 'mlhjyx/gain-saas';
 const backendRepo = 'mlhjyx/global-backend';
@@ -49,25 +50,35 @@ function evaluate(id, definition, checks, files) {
   return { id, status: passed ? 'passed' : observations.some(item => item.seen) ? 'failed' : 'not_run', evidence };
 }
 
-function assertion(id, checks, files) {
+function assertion(id, checks, files, evidenceFiles) {
   const item = scenarios[id];
   if (item?.state === 'runnable') {
-    requireFact(typeof item.driver === 'string' && /^[a-z0-9-]+[.]sh$/.test(item.driver) &&
+    requireFact(['6b', '6c'].includes(item.source) &&
+      typeof item.driver === 'string' && /^[a-z0-9-]+[.]sh$/.test(item.driver) &&
+      Array.isArray(item.cases) && item.cases.length > 0 &&
+      item.cases.every(code => /^A(0[1-9]|1[0-4])-[0-9]{2}$/.test(code)) &&
       Array.isArray(item.checks) && item.checks.length > 0 &&
       item.checks.every(check => check.length === 2 && check.every(value => typeof value === 'string' && value.length > 0)) &&
       Array.isArray(item.evidence) && item.evidence.length > 0 &&
       item.evidence.every(path => evidencePath.test(path)), `invalid scenario ${id}`);
-    return evaluate(id, item, checks, files);
+    const evaluated = evaluate(id, item, checks, files);
+    const contentOk = evidenceFiles === undefined || verifyScenarioEvidence(item, evidenceFiles);
+    const scenariosAttempted = checks.some(entry => entry.check === 'scenarios' || entry.check === `scenario-${item.driver}`);
+    const passed = evaluated.status === 'passed' && contentOk;
+    const status = passed
+      ? 'passed'
+      : (scenariosAttempted || evaluated.status === 'failed' || evaluated.evidence.length > 0 ? 'failed' : 'not_run');
+    return { id, status, source: item.source, cases: item.cases, evidence: evaluated.evidence };
   }
   requireFact(['blocked', 'not_implemented'].includes(item?.state) && item.reason, `invalid scenario ${id}`);
   return { id, status: item.state === 'blocked' ? 'blocked' : 'not_run', evidence: [], reason: item.reason };
 }
 
-export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine, files }) {
+export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine, files, evidenceFiles }) {
   const boundStack = stack?.run === String(identity.runId) && stack?.attempt === String(identity.attempt);
   const checks = boundStack && Array.isArray(stack?.checks) ? stack.checks : [];
   const diagnostics = Object.entries(baseline).map(([id, definition]) => evaluate(id, definition, checks, files));
-  const assertions = assertionIds.map(id => assertion(id, checks, files));
+  const assertions = assertionIds.map(id => assertion(id, checks, files, evidenceFiles));
   const superseded = validPair(refs) && validPair(finalRefs) && !samePair(refs, finalRefs);
   const failed = !validPair(refs) || !validPair(finalRefs) || !validEngine(engine, refs?.backend?.sha) ||
     outcome !== 'success' || !boundStack || stack.outcome !== 'success' || stack.cleanupFailed !== false ||
@@ -119,8 +130,48 @@ export function checkReceipt(receipt, run, artifact, current, now, required) {
   requireFact(validResults(receipt.diagnostics, Object.keys(baseline)) &&
     receipt.diagnostics.every(result => result.status === 'passed') &&
     validResults(receipt.assertions, assertionIds), 'invalid diagnostic or assertion results');
+  requireFact(
+    assertionIds.every(id => {
+      const item = scenarios[id];
+      if (item?.state !== 'runnable') return true;
+      const row = receipt.assertions.find(entry => entry.id === id);
+      return row?.status === 'passed' &&
+        row.source === item.source &&
+        Array.isArray(row.cases) &&
+        row.cases.length === item.cases.length &&
+        item.cases.every((code, idx) => row.cases[idx] === code) &&
+        item.evidence.every(path => row.evidence.includes(path));
+    }),
+    'runnable assertion did not pass with required evidence',
+  );
   requireFact(required.every(id => receipt.assertions.some(result => result.id === id && result.status === 'passed')),
     'required assertion did not pass');
+}
+
+export function checkArchiveEvidence(receipt, files, readEntry) {
+  const requiredFiles = new Set();
+  for (const row of [...receipt.diagnostics, ...receipt.assertions]) {
+    for (const path of row.evidence) {
+      requireFact(files.includes(path), 'artifact lacks assertion evidence');
+      requiredFiles.add(path);
+    }
+  }
+  const contents = {};
+  for (const path of requiredFiles) {
+    const text = readEntry(path);
+    requireFact(typeof text === 'string' && text.trim().length > 0, `artifact has empty evidence ${path}`);
+    contents[path] = text;
+  }
+  for (const id of assertionIds) {
+    const item = scenarios[id];
+    if (item?.state !== 'runnable') continue;
+    const row = receipt.assertions.find(entry => entry.id === id);
+    requireFact(row?.status === 'passed', `runnable assertion ${id} did not pass`);
+    requireFact(item.evidence.every(path => row.evidence.includes(path) && files.includes(path)),
+      `artifact lacks runnable evidence for ${id}`);
+    requireFact(verifyScenarioEvidence(item, contents, { requireFullPass: true }),
+      `artifact lacks valid execution evidence for ${id}`);
+  }
 }
 
 function validResults(results, ids) {
@@ -175,18 +226,32 @@ function main() {
   } catch {
     console.error('Could not re-read both main heads');
   }
+  const files = readdirSync(evidence).filter(path => evidencePath.test(path));
+  const scenarioEvidenceNames = new Set(
+    Object.values(scenarios)
+      .filter(item => item?.state === 'runnable' && Array.isArray(item.evidence))
+      .flatMap(item => item.evidence),
+  );
+  const evidenceFiles = {};
+  for (const name of scenarioEvidenceNames) {
+    const filePath = join(evidence, name);
+    if (files.includes(name) && existsSync(filePath)) {
+      evidenceFiles[name] = readFileSync(filePath, 'utf8');
+    }
+  }
   const receipt = buildReceipt({ identity, refs: read(join(state, 'refs.json')), finalRefs,
     startedAt: read(join(state, 'start.json'))?.startedAt ?? null, endedAt: now(),
     outcome: env.STACK_OUTCOME, stack: read(join(evidence, 'receipt.json')),
     engine: read(join(evidence, 'engine-image.json')),
-    files: readdirSync(evidence).filter(path => evidencePath.test(path)) });
+    files, evidenceFiles });
   writeJson(join(evidence, 'patrol.json'), receipt);
   appendFileSync(env.GITHUB_STEP_SUMMARY, [
     '## 双 main 每日巡检', '', `结论 \`${receipt.conclusion}\` · ${identity.runId}/${identity.attempt}`,
     '', `SaaS \`${receipt.refs?.saas.sha ?? 'unknown'}\` · Backend \`${receipt.refs?.backend.sha ?? 'unknown'}\``,
     '', `Backend ${receipt.backendImage?.source ?? 'unknown'} \`${receipt.backendImage?.digest ?? 'unknown'}\``,
-    '', '| 断言 | 结果 |', '| --- | --- |',
-    ...[...receipt.diagnostics, ...receipt.assertions].map(item => `| ${item.id} | ${item.status} |`), '',
+    '', '| 断言 | 结果 | 来源 | 证据 |', '| --- | --- | --- | --- |',
+    ...receipt.diagnostics.map(item => `| ${item.id} | ${item.status} | 6a | ${item.evidence.join(', ') || '-'} |`),
+    ...receipt.assertions.map(item => `| ${item.id} | ${item.status} | ${item.source ?? '-'} | ${item.evidence.join(', ') || '-'} |`), '',
   ].join('\n'));
   if (receipt.conclusion === 'failed') process.exitCode = 1;
 }
