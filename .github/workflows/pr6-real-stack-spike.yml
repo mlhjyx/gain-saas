@@ -1,0 +1,34 @@
+name: PR 6 托管真栈诊断
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches: [main]
+    paths:
+      - '.github/workflows/pr6-real-stack-spike.yml'
+      - 'scripts/ci/pr6-real-stack-spike.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  cold-stack:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'diag/pr6-real-stack-spike'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: saas
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: mlhjyx/global-backend
+          ref: dff3f75912163160cdcfad1393b9bd52414176bc
+          persist-credentials: false
+          path: engine
+      - name: Cold build, startup and network probes
+        run: bash saas/scripts/ci/pr6-real-stack-spike.sh "$GITHUB_WORKSPACE/saas" "$GITHUB_WORKSPACE/engine"
