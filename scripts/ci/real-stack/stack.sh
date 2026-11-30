@@ -147,7 +147,7 @@ SQL
     -e DATABASE_URL="$(db_url global owner "$bdb")" -v "$here/seed.cjs:/harness/seed.cjs:ro" \
     "$engine_image" /harness/seed.cjs >"$state/seed.log" 2>&1
   record platform-catalog seeded
-  run_container temporal-schema --network "$network" --dns 192.0.2.53 --entrypoint /bin/sh \
+  run_container temporal-schema --cap-drop ALL --network "$network" --dns 192.0.2.53 --entrypoint /bin/sh \
     -e TEMPORAL_PLATFORM_POSTGRES_HOST=pg -e TEMPORAL_PLATFORM_POSTGRES_PASSWORD="$(secret temporal)" \
     -v "$engine/infra/temporal-platform/schema-provision.sh:/schema.sh:ro" \
     "$temporal_admin" /schema.sh >"$state/temporal-schema.log" 2>&1
@@ -167,7 +167,14 @@ temporal_cli() {
 
 namespace_ready() {
   temporal_cli operator namespace describe --namespace "$1" >"$state/namespace-$1.json" 2>"$state/temporal-cli.log" &&
-    node "$engine/infra/temporal-platform/namespace-contract.mjs" "$1" < "$state/namespace-$1.json"
+    run_namespace_contract "$1"
+}
+
+run_namespace_contract() {
+  timeout -k 1s 8s docker run --rm --name "$project-contract-$1" --label "$label" \
+    --security-opt no-new-privileges -i --network none --cap-drop ALL -u "$uid_gid" \
+    -v "$engine:/engine:ro" "$node_image" node /engine/infra/temporal-platform/namespace-contract.mjs \
+    "$1" < "$state/namespace-$1.json" > "$state/namespace-contract-$1.log" 2>&1
 }
 
 poller() {
@@ -260,14 +267,14 @@ redis_ping() {
     redis-cli --tls --cacert /tls/ca.crt --sni redis -h redis -p 6379 PING 2>"$state/redis-probe.log") == PONG ]]
 }
 
-start_apps() {
-  local engine_ip
-  engine_ip=$(docker network inspect "$network" | jq -er '.[0].IPAM.Config[0].Subnet' |
-    python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.stdin.readline().strip())[-3])')
-  local saas_url
+start_saas_application() {
+  local name=$1 entry=$2
+  shift 2
+  local saas_url consumer_enabled=true
+  if [[ $name == candidate-web ]]; then consumer_enabled=false; fi
   saas_url=$(db_url gain_saas_app saas "$sdb")
   local -a s=(
-    -u "$uid_gid" -w /workspace -v "$saas:/workspace:ro" -v "$state/prisma:/prisma:ro"
+    -u "$uid_gid" -w /workspace -v "$state/prisma:/prisma:ro"
     -v "$here:/harness:ro" -v "$salt/ca.crt:/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/ca.crt
     -e PRISMA_QUERY_ENGINE_LIBRARY=/prisma/libquery_engine.so.node
     -e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=4020 -e SPA_DIST_DIR=apps/web/dist
@@ -276,12 +283,24 @@ start_apps() {
     -e ENGINE_JWT_KEY_ID=ci-saas -e ENGINE_JWT_ISSUER="$issuer"
     -e SESSION_SECRET="$(secret session)" -e OPS_SESSION_SECRET="$(secret ops)"
     -e PLATFORM_AUTHORITY_MODE=internal_db -e LEGACY_EXECUTION_BUDGET_MODE=bypass
-    -e EVENT_CONSUMER_ENABLED=true -e EVENT_CONSUMER_INTERVAL_MS=3000 -e OUTREACH_SEND_ENABLED=false
+    -e EVENT_CONSUMER_ENABLED="$consumer_enabled" -e EVENT_CONSUMER_INTERVAL_MS=3000 -e OUTREACH_SEND_ENABLED=false
   )
+  if [[ $scenario == recovery ]]; then
+    s+=(-e WALLET_BILLING_ENABLED=true -v "$here/../recovery:/recovery:ro")
+  else
+    s+=(-v "$saas:/workspace:ro")
+  fi
+  start "$name" "$network" "${s[@]}" "$@" "${saas_image:-$node_image}" "apps/server/dist/$entry.js"
+}
+
+start_apps() {
+  local engine_ip
+  engine_ip=$(docker network inspect "$network" | jq -er '.[0].IPAM.Config[0].Subnet' |
+    python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.stdin.readline().strip())[-3])')
   local -a b=(
     -v "$here:/harness:ro" -v "$salt/ca.crt:/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/ca.crt
     -e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$(db_url app_user app "$bdb")"
-    -e RUNTIME_IMAGE_REFERENCE="$engine_image" -e API_BIND_HOST="$engine_ip"
+    -e RUNTIME_IMAGE_REFERENCE="$engine_reference" -e API_BIND_HOST="$engine_ip"
     -e AUTH_JWKS_URI="$issuer/.well-known/jwks.json" -e AUTH_ISSUER="$issuer" -e AUTH_AUDIENCE=global-backend
     -e AUTH_WORKSPACE_CLAIM=workspace
     -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"],"saas-event-consumer":["acquisition:read","personal-data:read","acquisition:event:ack"]}'
@@ -310,8 +329,8 @@ start_apps() {
     -e SITE_BUILD_BUDGET_GRANT_ISSUER="$issuer" -e SITE_BUILD_BUDGET_GRANT_AUDIENCE=global-backend:site-builder-budget
     -e SITE_BUILD_BUDGET_GRANT_ALGORITHMS=RS256
   )
-  start saas-api "$network" "${s[@]}" "$node_image" apps/server/dist/main.js
-  start saas-worker "$network" "${s[@]}" "$node_image" apps/server/dist/worker.js
+  start_saas_application saas-api main
+  start_saas_application saas-worker worker
   start engine-api "$network" --ip "$engine_ip" "${b[@]}" "${customer_deps[@]}" \
     -v "$salt/client:/machine:ro" -e TEMPORAL_MACHINE_SUBJECT=task4c-customer-client \
     -e OUTBOX_RELAY_DATABASE_URL="$(db_url ci_relay relay "$bdb")" \
@@ -412,6 +431,7 @@ verify_scenario() {
   workspace=$(probe identity session)
   [[ $workspace =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
   record saas-session signed_cookie_readback
+  if [[ $scenario == recovery ]]; then printf '%s\n' "$workspace" > "$state/recovery-workspace"; fi
 
   event=$(cat /proc/sys/kernel/random/uuid)
   pg_sql "$bdb" >"$state/event-seed.log" 2>&1 <<SQL
@@ -453,4 +473,19 @@ SQL
   }
   await_local relay-inbox-ack event_applied
   record relay-event acked_once_and_applied
+}
+
+# Drivers are orchestration code from the workflow checkout. They share the
+# disposable stack helpers and run candidate workloads only inside that stack.
+scenarios() {
+  local drivers driver path
+  drivers=$(jq -r '[.[] | select(.state == "runnable") | .driver] | unique[]' "$here/scenarios.json")
+  [[ -n $drivers ]] || return 0
+  while IFS= read -r driver; do
+    [[ $driver =~ ^[a-z0-9-]+[.]sh$ ]]
+    path="$here/scenarios/$driver"
+    [[ -f $path && ! -L $path ]]
+    record "scenario-$driver" started
+    (source "$path")
+  done <<< "$drivers"
 }

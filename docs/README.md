@@ -22,6 +22,7 @@
 | 验收与部署证据 | [evidence/](evidence/) | 按主题分目录的历史验收与走查记录（不替代当前候选的用户验收） |
 | 变更记录 | [changelog.d/](changelog.d/) | 每个改动 PR 一个片段（新片段用 frontmatter `date`/`title` + 正文四段：起因/改动/测试/未做，早期片段格式不完全一致）；本仓暂无汇编脚本，片段作为变更记录保留 |
 | 官网合作意向 API | [api/cooperation-intents.md](api/cooperation-intents.md) | 给官网前端的公开端点：字段、CORS、限流与 XSS 校验 |
+| 双 main 每日巡检 | [engineering/dual-main-patrol.md](engineering/dual-main-patrol.md) | 真栈诊断、回执来源与发布资格消费合同 |
 | 前端发布与页面级回退 | [engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 本机预览、发布形态、历史深链重定向、revert 流程与演练要求 |
 | Ant Design 系统 | [engineering/ui-design-system.md](engineering/ui-design-system.md) | 页面组件、反馈、响应式和测试锚点 |
 | 界面设计准则 | [engineering/ui-design-guidelines.md](engineering/ui-design-guidelines.md) | 运营台与业务流程检查项、[UX-01 至 UX-16](engineering/ui-design-guidelines.md#产品体验执行要求ux-01ux-16)及验收要点 |
