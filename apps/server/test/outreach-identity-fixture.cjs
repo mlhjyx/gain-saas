@@ -31,7 +31,7 @@ async function listen(t, server) {
 }
 
 async function smtpSink(t) {
-  const sink = { connections: 0, envelopes: 0, data: 0, reply: '250 accepted' };
+  const sink = { connections: 0, envelopes: 0, recipients: [], data: 0, reply: '250 accepted' };
   const server = net.createServer(socket => {
     sink.connections++;
     socket.write('220 synthetic receiver\r\n');
@@ -56,6 +56,8 @@ async function smtpSink(t) {
           socket.end('221 bye\r\n');
         } else {
           if (line.startsWith('MAIL FROM:')) sink.envelopes++;
+          const recipient = /^RCPT TO:<([^>]+)>$/i.exec(line);
+          if (recipient) sink.recipients.push(recipient[1]);
           socket.write('250 ok\r\n');
         }
       }

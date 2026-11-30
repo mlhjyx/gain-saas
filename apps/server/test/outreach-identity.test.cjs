@@ -281,6 +281,30 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
     await accepted(vacation, q => q.send(), checkAccepted);
   });
 
+  await t.test('A02-02 a reply from another contact on a public domain preserves the follow-up', async () => {
+    const recipientEmail = 'a02-public-control-0001@gmail.com';
+    const q = await queued(admin, { companyName: 'Synthetic public-mail follow-up', recipientEmail });
+    const before = counts();
+    const recipientOffset = smtp.recipients.length;
+    const contactRef = randomUUID();
+    const recorded = verify(await reply(admin, contactRef, {
+      recipientEmail: 'a02-public-control-0002@gmail.com',
+    }), 201);
+    assert.equal(recorded.contactRef, contactRef);
+    assert.equal((await q.jobs())[0].state, 'PENDING');
+    const draft = await db.outreachDraft.findUniqueOrThrow({ where: { id: q.draft.id } });
+    assert.equal(draft.status, 'APPROVED');
+    assert.equal(draft.contactReplyStopId, null);
+    assert.equal(await db.notification.count({ where: { workspaceId: admin.workspaceId,
+      refId: recorded.id, type: 'outreach.reply.company_auto_stopped' } }), 0);
+    await unchanged(q, before);
+    assert.equal((await q.sends()).length, 0);
+
+    await accepted(q, () => f.worker.runOnce(), checkWorkerAccepted);
+    assert.equal((await q.jobs())[0].state, 'DONE');
+    assert.deepEqual(smtp.recipients.slice(recipientOffset), [recipientEmail]);
+  });
+
   await t.test('A04-01 T0 form opens and records one touch with zero SMTP envelopes', async () => {
     const before = counts();
     const opens = f.opens();
