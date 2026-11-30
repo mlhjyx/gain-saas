@@ -162,11 +162,19 @@ async function startFixture(t) {
   const pg = startDisposablePostgres({ useTmpfs: true });
   const cleanup = [];
   t.after(async () => {
+    const errors = [];
     try {
-      for (const close of cleanup.reverse()) await close();
+      for (const close of cleanup.reverse()) {
+        try {
+          await close();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
     } finally {
       pg.stop();
     }
+    if (errors.length) throw new AggregateError(errors, 'outreach fixture cleanup failed');
   });
   const lifetime = { after: close => cleanup.push(close) };
   const db = new PrismaClient({ datasourceUrl: pg.databaseUrl });
@@ -204,17 +212,21 @@ async function startFixture(t) {
     }
     return connect(options, ...args);
   });
-  const app = await NestFactory.create(AppModule, { logger: false, abortOnError: false });
-  lifetime.after(() => app.close());
-  lifetime.after(() => app.get(OpsDatabase).db.close());
+  function manageContext(context) {
+    lifetime.after(() => context.close());
+    // Both OpsModule and R4Module provide an OpsDatabase instance.
+    const databases = context.get(OpsDatabase, { each: true });
+    lifetime.after(() => Promise.all(databases.map(({ db }) => db.close())));
+    return context;
+  }
+  const app = manageContext(await NestFactory.create(AppModule, { logger: false, abortOnError: false }));
   app.set('trust proxy', 'loopback');
   app.use(cookieParser());
   app.useGlobalFilters(new GlobalHttpExceptionFilter());
   await app.get(EngineTokenSigner).init();
   await app.listen(0, loopback);
   async function freshWorker() {
-    const context = await NestFactory.createApplicationContext(AppModule, { logger: false, abortOnError: false });
-    lifetime.after(() => context.close());
+    const context = manageContext(await NestFactory.createApplicationContext(AppModule, { logger: false, abortOnError: false }));
     await context.get(EngineTokenSigner).init();
     return context.get(OutreachSenderWorker);
   }
