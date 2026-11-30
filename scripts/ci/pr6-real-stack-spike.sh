@@ -83,7 +83,11 @@ echo "SAAS_SHA $(git -C "$saas" rev-parse HEAD)"
 echo "BACKEND_SHA $(git -C "$engine" rev-parse HEAD)"
 test "$(git -C "$engine" rev-parse HEAD)" = "$engine_sha"
 test "$(git -C "$saas" rev-parse HEAD)" = "$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")"
-git -C "$engine" show HEAD:packages/contracts/openapi/openapi.json | cmp -s "$saas/packages/engine-client/src/openapi.json" -
+# The consumer generator serializes the document with a final newline.
+git -C "$engine" show HEAD:packages/contracts/openapi/openapi.json > "$state/engine-openapi.json"
+node "$saas/packages/engine-client/scripts/verify-pin.mjs"
+jq -S . "$state/engine-openapi.json" > "$state/engine-openapi-normalized.json"
+jq -S . "$saas/packages/engine-client/src/openapi.json" | cmp "$state/engine-openapi-normalized.json" -
 
 timed() {
   local label=$1 t=$SECONDS rc=0
