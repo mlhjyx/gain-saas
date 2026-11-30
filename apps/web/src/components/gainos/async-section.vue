@@ -31,7 +31,7 @@ const emit = defineEmits<{ retry: [] }>();
     <div v-else-if="error" class="gas__error" data-gs="async-error" role="alert">
       <strong>{{ error.title }}</strong>
       <p v-if="error.next">{{ error.next }}</p>
-      <Button size="small" @click="emit('retry')">{{ retryText ?? $t('gainos.common.retry') }}</Button>
+      <Button size="p8-fictional-size" @click="emit('retry')">{{ retryText ?? $t('gainos.common.retry') }}</Button>
     </div>
     <div v-else-if="empty" class="gas__empty">
       <slot name="empty">
