@@ -8,7 +8,7 @@ unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
 scenario=${STACK_SCENARIO:-baseline}
 case "$scenario" in
-  baseline|sha|digest|migration|expired|outside|receiver|fake-ready|cleanup) ;;
+  baseline|sha|digest|migration|expired|outside|receiver|fake-ready|cleanup|recovery) ;;
   *) exit 2 ;;
 esac
 project="ci6a-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$scenario"
@@ -235,7 +235,7 @@ clean_workspace() {
     rm -rf -- "$root/fixtures" "$root/minio-data"
     rm -f -- "$root/"*.log
     local_pids=()
-    for dir in saas engine store engine-store engine-runtime engine-cache; do
+    for dir in saas saas-next engine store engine-store engine-runtime engine-cache; do
       rm -rf -- "$root/$dir" &
       local_pids+=("$!")
     done
@@ -244,9 +244,41 @@ clean_workspace() {
   ' -- "$state"
 }
 
+clean_docker_kind() {
+  local kind=$1 budget=$2 found remaining rc=0 count=0 remaining_count=0
+  local -a query remove ids
+  case "$kind" in
+    container) query=(ps -aq); remove=(rm -fv) ;;
+    network) query=(network ls -q); remove=(network rm) ;;
+    volume) query=(volume ls -q); remove=(volume rm) ;;
+    image) query=(image ls -aq); remove=(image rm --no-prune) ;;
+  esac
+  if ! found=$(timeout -k 1s 4s docker "${query[@]}" --filter "label=$label" 2>/dev/null); then
+    record "cleanup-$kind" inventory_failed
+    return 1
+  fi
+  if [[ -n "$found" ]]; then
+    mapfile -t ids <<< "$found"
+    count=${#ids[@]}
+    timeout -k 2s "$budget" docker "${remove[@]}" "${ids[@]}" >/dev/null 2>&1 || rc=$?
+  fi
+  if ! remaining=$(timeout -k 1s 4s docker "${query[@]}" --filter "label=$label" 2>/dev/null); then
+    record "cleanup-$kind" "found=${count},removeExit=${rc},verification=unavailable"
+    return 1
+  fi
+  if [[ -n "$remaining" ]]; then
+    mapfile -t ids <<< "$remaining"
+    remaining_count=${#ids[@]}
+  fi
+  record "cleanup-$kind" "found=${count},removeExit=${rc},remaining=${remaining_count}"
+  # For the recovery bundles, a timed-out CLI can leave a completed removal
+  # in the daemon. Other scenarios retain their strict command-exit check.
+  (( remaining_count == 0 )) && [[ $rc == 0 || ( $scenario == recovery && $rc == 124 ) ]]
+}
+
 finalize() {
   set +e
-  local failed=false container network_id image_id volume
+  local failed=false container
   if [[ -d "$state" ]]; then
     while read -r container; do
       [[ -n "$container" ]] || continue
@@ -272,33 +304,19 @@ finalize() {
       grep -oEi 'failed to resolve source metadata|pull access denied|no space left on device|error checking context' \
         "$state/engine-image.log" | sort -u >> "$evidence/diagnostic-codes.txt"
     fi
-    local -a containers networks images volumes
+    local -a containers
     mapfile -t containers < <(timeout 6s docker ps -aq --filter "label=$label")
-    mapfile -t networks < <(timeout 6s docker network ls -q --filter "label=$label")
-    mapfile -t images < <(timeout 6s docker image ls -q --filter "label=$label")
-    mapfile -t volumes < <(timeout 6s docker volume ls -q --filter "label=$label")
     if (( ${#containers[@]} )); then
       timeout -k 1s 5s docker stats --no-stream --format '{{.Name}} net={{.NetIO}}' "${containers[@]}" \
         > "$evidence/network-traffic.txt" 2>/dev/null
-      timeout -k 2s 20s docker rm -fv "${containers[@]}" >/dev/null 2>&1 || failed=true
     fi
-    for network_id in "${networks[@]}"; do
-      timeout -k 1s 5s docker network rm "$network_id" >/dev/null 2>&1 || failed=true
-    done
-    for image_id in "${images[@]}"; do
-      timeout -k 1s 5s docker image rm "$image_id" >/dev/null 2>&1 || failed=true
-    done
-    for volume in "${volumes[@]}"; do
-      timeout -k 1s 5s docker volume rm "$volume" >/dev/null 2>&1 || failed=true
-    done
-    for resources in "ps -aq" "network ls -q" "image ls -q" "volume ls -q"; do
-      local remaining
-      # Fixed commands from the list above. IDs are captured and never evaluated.
-      local -a query
-      read -ra query <<< "$resources"
-      remaining=$(timeout 6s docker "${query[@]}" --filter "label=$label") || failed=true
-      [[ -z "$remaining" ]] || failed=true
-    done
+    clean_docker_kind container 20s || failed=true
+    clean_docker_kind network 10s || failed=true
+    clean_docker_kind volume 8s || failed=true
+    local image_budget=15s
+    # A recovery run builds two full SaaS images in addition to MinIO.
+    if [[ $scenario == recovery ]]; then image_budget=45s; fi
+    clean_docker_kind image "$image_budget" || failed=true
     record docker-cleanup "$([[ $failed == true ]] && echo failed || echo clean)"
     if ! clean_workspace; then
       record workspace-cleanup failed
@@ -312,7 +330,7 @@ finalize() {
     --slurpfile checks "$evidence/checks.jsonl" \
     '{run:$run,attempt:$attempt,scenario:$scenario,outcome:$outcome,cleanupFailed:$cleanup,
       failurePhase:(if $inputFailure != "" then $inputFailure
-        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios")))) | last | .check)
+        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios","recovery")))) | last | .check)
         end),
       checks:$checks}' > "$evidence/receipt.json"
   if [[ -s "$evidence/capacity-kib.txt" ]]; then
@@ -330,7 +348,7 @@ if [[ $phase == finalize ]]; then
   finalize
   exit
 fi
-case "$phase" in prepare|build|migrate|run|scenarios) ;; *) exit 2 ;; esac
+case "$phase" in prepare|build|migrate|run|scenarios|recovery) ;; *) exit 2 ;; esac
 if [[ $phase == prepare ]]; then
   mkdir -m 700 "$state"
 fi
@@ -359,6 +377,16 @@ trap finish_phase EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 source "$here/engine.sh"
-if [[ $phase == migrate || $phase == run || $phase == scenarios ]]; then load_engine_image; fi
+if [[ $phase == migrate || $phase == run || $phase == scenarios || $phase == recovery ]]; then load_engine_image; fi
 source "$here/stack.sh"
-"$phase"
+if [[ $scenario == recovery ]]; then
+  source "$here/../recovery/drill.sh"
+  case "$phase" in
+    prepare) recovery_prepare ;;
+    build) recovery_build ;;
+    *) "$phase" ;;
+  esac
+else
+  [[ $phase != recovery ]]
+  "$phase"
+fi
