@@ -11,11 +11,19 @@ import {
   FINANCE_RECEIPT_SCHEMA_VERSION,
   OUTREACH_CASE_IDS,
   OUTREACH_RECEIPT_SCHEMA_VERSION,
+  inspectDockerInventory,
   parseFinanceCrossdbEvidence,
   parseOutreachIdentityTap,
   sha256Digest,
 } from './evidence.mjs';
-import { buildReceipt, checkArchiveEvidence, checkAttempt, checkReceipt, readExpectedMigrations } from './patrol.mjs';
+import {
+  buildReceipt,
+  checkArchiveEvidence,
+  checkAttempt,
+  checkReceipt,
+  readExpectedMigrations,
+  readExpectedMigrationsFromGit,
+} from './patrol.mjs';
 
 const hereDir = fileURLToPath(new URL('.', import.meta.url));
 const at = '2026-12-01T08:00:00.000Z';
@@ -257,6 +265,7 @@ const make = (overrides = {}) => buildReceipt({
   stack: defaultBundle.stack,
   engine,
   inputs: defaultBundle.inputs,
+  expectedMigrations: defaultExpectedMigrations,
   checksJsonl: defaultBundle.checksJsonl,
   files: defaultBundle.files,
   evidenceFiles: defaultBundle.evidenceFiles,
@@ -337,7 +346,7 @@ test('all runnable business assertions (A01–A07, A14) pass with bound evidence
   assert.throws(() => checkReceipt(receipt, run, artifact, refs, now, ['A08']));
 });
 
-test('P1-1: 6c migration count mismatch fails buildReceipt and checkArchiveEvidence on both ends', () => {
+test('P1-1: generator and consumer independently count migrations and reject simultaneous inputs+6c tamper', () => {
   const validReceipt = make();
 
   // Case 1: 6c receipt reports 284 backend migrations while fixed input tree expects 287.
@@ -348,6 +357,7 @@ test('P1-1: 6c migration count mismatch fails buildReceipt and checkArchiveEvide
   const resWrongMig = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
     stack: wrongMigBundle.stack, engine, inputs: wrongMigBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: wrongMigBundle.checksJsonl, files: wrongMigBundle.files,
     evidenceFiles: wrongMigBundle.evidenceFiles,
   });
@@ -361,14 +371,37 @@ test('P1-1: 6c migration count mismatch fails buildReceipt and checkArchiveEvide
     { expectedMigrations: defaultExpectedMigrations },
   ));
 
-  // Case 2: both inputs.json and 6c receipt are forged to 284, but consumer's independent GitHub tree says 287.
+  // Case 2: BOTH inputs.json AND 6c receipt are simultaneously forged to 284,
+  // while independent tree count says 287 -> generator AND consumer must both fail.
   const forgedInputs = { ...defaultInputs, expectedMigrations: { saas: 58, backend: 284 } };
   const forgedBundle = buildScenarioBundle({ financeReceiptText: wrongMigReceipt, inputs: forgedInputs });
+  const resSimultaneousTamper = buildReceipt({
+    identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
+    stack: forgedBundle.stack, engine, inputs: forgedBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
+    checksJsonl: forgedBundle.checksJsonl, files: forgedBundle.files,
+    evidenceFiles: forgedBundle.evidenceFiles,
+  });
+  assert.equal(resSimultaneousTamper.conclusion, 'failed');
+  assert.equal(resSimultaneousTamper.assertions.find(item => item.id === 'A05').status, 'failed');
+  assert.equal(resSimultaneousTamper.assertions.find(item => item.id === 'A06').status, 'failed');
   assert.throws(() => checkArchiveEvidence(
     validReceipt,
     forgedBundle.files,
     name => forgedBundle.archiveContents[name],
     { expectedMigrations: defaultExpectedMigrations },
+  ));
+
+  // Missing independent expectedMigrations fails closed on both generator and consumer.
+  const resNoIndependent = make({ expectedMigrations: null });
+  assert.equal(resNoIndependent.conclusion, 'failed');
+  assert.equal(resNoIndependent.assertions.find(item => item.id === 'A05').status, 'failed');
+  assert.equal(resNoIndependent.assertions.find(item => item.id === 'A06').status, 'failed');
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    defaultBundle.files,
+    name => defaultBundle.archiveContents[name],
+    { expectedMigrations: null },
   ));
 
   // Case 3: readExpectedMigrations counts /migration.sql blobs and rejects truncated trees.
@@ -390,6 +423,149 @@ test('P1-1: 6c migration count mismatch fails buildReceipt and checkArchiveEvide
   });
   assert.deepEqual(counted, { saas: 2, backend: 1 });
   assert.throws(() => readExpectedMigrations(refs, () => ({ truncated: true, tree: [] })));
+
+  // Case 4: readExpectedMigrationsFromGit + real patrol.mjs finalize CLI against real Git checkouts.
+  const gitWorkDir = mkdtempSync(join(tmpdir(), 'patrol-p1-git-'));
+  try {
+    const initRepo = (name, migrationDirs) => {
+      const repoDir = join(gitWorkDir, name);
+      execFileSync('git', ['init', '-q', repoDir]);
+      execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'ci@example.test']);
+      execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'CI']);
+      for (const relPath of migrationDirs) {
+        execFileSync('mkdir', ['-p', join(repoDir, relPath)]);
+        writeFileSync(join(repoDir, relPath, 'migration.sql'), '-- sql\n');
+      }
+      execFileSync('git', ['-C', repoDir, 'add', '.']);
+      execFileSync('git', ['-C', repoDir, '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'init']);
+      return {
+        dir: repoDir,
+        sha: execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        tree: execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim(),
+      };
+    };
+
+    const saasRepo = initRepo('saas', [
+      'apps/server/prisma/migrations/20260101_a',
+      'apps/server/prisma/migrations/20260102_b',
+    ]);
+    const engineRepo = initRepo('engine', [
+      'packages/db/prisma/migrations/20260101_x',
+      'packages/db/prisma/migrations/20260102_y',
+      'packages/db/prisma/migrations/20260103_z',
+    ]);
+    const gitRefs = {
+      saas: { sha: saasRepo.sha, tree: saasRepo.tree },
+      backend: { sha: engineRepo.sha, tree: engineRepo.tree },
+    };
+
+    // Untracked migration in working directory must not affect committed Git tree count.
+    execFileSync('mkdir', ['-p', join(engineRepo.dir, 'packages/db/prisma/migrations/20990101_untracked')]);
+    writeFileSync(join(engineRepo.dir, 'packages/db/prisma/migrations/20990101_untracked/migration.sql'), '-- dirty\n');
+
+    assert.deepEqual(
+      readExpectedMigrationsFromGit(gitRefs, { saasCheckout: saasRepo.dir, engineCheckout: engineRepo.dir }),
+      { saas: 2, backend: 3 },
+    );
+    assert.throws(() => readExpectedMigrationsFromGit(
+      { ...gitRefs, backend: { sha: engineRepo.sha, tree: '0'.repeat(40) } },
+      { saasCheckout: saasRepo.dir, engineCheckout: engineRepo.dir },
+    ));
+
+    // End-to-end patrol.mjs finalize CLI check with simultaneously forged inputs.json + 6c receipt.
+    const fakeBin = join(gitWorkDir, 'bin');
+    const stateDir = join(gitWorkDir, 'state');
+    const evidenceDir = join(gitWorkDir, 'evidence');
+    execFileSync('mkdir', ['-p', fakeBin, stateDir, evidenceDir]);
+    const fakeGh = join(fakeBin, 'gh');
+    writeFileSync(fakeGh, [
+      '#!/usr/bin/env bash',
+      'if [[ "$2" == *"gain-saas"* ]]; then',
+      `  printf '{"sha":"%s","commit":{"tree":{"sha":"%s"}}}\\n' '${saasRepo.sha}' '${saasRepo.tree}'`,
+      'else',
+      `  printf '{"sha":"%s","commit":{"tree":{"sha":"%s"}}}\\n' '${engineRepo.sha}' '${engineRepo.tree}'`,
+      'fi',
+    ].join('\n') + '\n');
+    chmodSync(fakeGh, 0o755);
+
+    const runCliFinalize = (claimedBackendCount) => {
+      const cliStartedAt = new Date(Date.now() - 5000).toISOString();
+      const cliTap = makeTap();
+      const cliAssertions = makeFinanceAssertions();
+      const cliBindingOverrides = {
+        startedAt: cliStartedAt,
+        executedAt: cliStartedAt,
+        saasSha: saasRepo.sha,
+        saasTree: saasRepo.tree,
+        backendSha: engineRepo.sha,
+        backendTree: engineRepo.tree,
+      };
+      const cliOutreachReceipt = makeOutreachReceipt(cliTap, {}, cliBindingOverrides);
+      const cliFinanceReceipt = makeFinanceReceipt(cliAssertions, {
+        migrationsApplied: { saas: 2, backend: claimedBackendCount },
+      }, { ...cliBindingOverrides, backendMigrationBaselineSha: engineRepo.sha });
+      const cliInputs = {
+        saas: saasRepo.sha,
+        backend: engineRepo.sha,
+        saasTree: saasRepo.tree,
+        backendTree: engineRepo.tree,
+        launcher: saasRepo.sha,
+        expectedMigrations: { saas: 2, backend: claimedBackendCount },
+      };
+      const cliBundle = buildScenarioBundle({
+        tapText: cliTap,
+        outreachReceiptText: cliOutreachReceipt,
+        financeAssertionsText: cliAssertions,
+        financeReceiptText: cliFinanceReceipt,
+        inputs: cliInputs,
+      });
+      writeFileSync(join(stateDir, 'start.json'), JSON.stringify({ startedAt: cliStartedAt }));
+      writeFileSync(join(stateDir, 'refs.json'), JSON.stringify(gitRefs));
+      for (const [name, content] of Object.entries(cliBundle.archiveContents)) {
+        writeFileSync(join(evidenceDir, name), content);
+      }
+      writeFileSync(join(evidenceDir, 'engine-image.json'), JSON.stringify({ ...engine, revision: engineRepo.sha }));
+      const summaryFile = join(gitWorkDir, `summary-${claimedBackendCount}.md`);
+      writeFileSync(summaryFile, '');
+      let exitCode = 0;
+      try {
+        execFileSync('node', [join(hereDir, 'patrol.mjs'), 'finalize', stateDir, evidenceDir], {
+          env: {
+            ...process.env,
+            PATH: `${fakeBin}:${process.env.PATH}`,
+            GITHUB_REPOSITORY: identity.repository,
+            GITHUB_REF: identity.ref,
+            PATROL_WORKFLOW_SHA: saasRepo.sha,
+            GITHUB_RUN_ID: String(identity.runId),
+            GITHUB_RUN_ATTEMPT: String(identity.attempt),
+            GITHUB_EVENT_NAME: identity.event,
+            STACK_OUTCOME: 'success',
+            SAAS_CHECKOUT: saasRepo.dir,
+            ENGINE_CHECKOUT: engineRepo.dir,
+            GITHUB_STEP_SUMMARY: summaryFile,
+          },
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        exitCode = err.status ?? 1;
+      }
+      return { exitCode, patrol: JSON.parse(readFileSync(join(evidenceDir, 'patrol.json'), 'utf8')) };
+    };
+
+    const forgedCli = runCliFinalize(1);
+    assert.notEqual(forgedCli.exitCode, 0);
+    assert.equal(forgedCli.patrol.conclusion, 'failed');
+    assert.equal(forgedCli.patrol.assertions.find(item => item.id === 'A05').status, 'failed');
+    assert.equal(forgedCli.patrol.assertions.find(item => item.id === 'A06').status, 'failed');
+
+    const validCli = runCliFinalize(3);
+    assert.equal(validCli.exitCode, 0);
+    assert.equal(validCli.patrol.conclusion, 'passed');
+    assert.equal(validCli.patrol.assertions.find(item => item.id === 'A05').status, 'passed');
+    assert.equal(validCli.patrol.assertions.find(item => item.id === 'A06').status, 'passed');
+  } finally {
+    rmSync(gitWorkDir, { recursive: true, force: true });
+  }
 });
 
 test('P2-1: checks.jsonl diverging from receipt.json.checks fails buildReceipt and checkArchiveEvidence', () => {
@@ -522,6 +698,7 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
     const resBoth = buildReceipt({
       identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
       stack: tamperedBundle.stack, engine, inputs: tamperedBundle.inputs,
+      expectedMigrations: defaultExpectedMigrations,
       checksJsonl: tamperedBundle.checksJsonl, files: tamperedBundle.files,
       evidenceFiles: tamperedBundle.evidenceFiles,
     });
@@ -558,6 +735,7 @@ test('B1: swapping old 6b TAP or receipt or mismatched binding fails finalize an
   const resBoth6b = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
     stack: staleBundle.stack, engine, inputs: staleBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: staleBundle.checksJsonl, files: staleBundle.files,
     evidenceFiles: staleBundle.evidenceFiles,
   });
@@ -579,6 +757,7 @@ test('B1: swapping old 6b TAP or receipt or mismatched binding fails finalize an
   const resWindow = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
     stack: outOfWindowBundle.stack, engine, inputs: outOfWindowBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: outOfWindowBundle.checksJsonl, files: outOfWindowBundle.files,
     evidenceFiles: outOfWindowBundle.evidenceFiles,
   });
@@ -591,75 +770,95 @@ test('B1: swapping old 6b TAP or receipt or mismatched binding fails finalize an
   ));
 });
 
+function dockerJsonLine({ id, names, sentinel = '', run6b = '', run6c = '' }) {
+  return JSON.stringify({ id, names, sentinel, run6b, run6c });
+}
+
+function runCleanupHarness(dir, driverFile, fnName, expectedCheck, dockerBody) {
+  const fakeBin = join(dir, 'bin');
+  const evidenceDir = join(dir, 'evidence');
+  execFileSync('mkdir', ['-p', fakeBin, evidenceDir]);
+  const fakeDocker = join(fakeBin, 'docker');
+  const rmLog = join(evidenceDir, `rm-${Math.random().toString(16).slice(2)}.log`);
+  const checksFile = join(evidenceDir, `${expectedCheck}-${Math.random().toString(16).slice(2)}.jsonl`);
+  writeFileSync(rmLog, '');
+  writeFileSync(checksFile, '');
+  writeFileSync(fakeDocker, `#!/usr/bin/env bash\nexport RM_LOG="${rmLog}"\n${dockerBody}\n`);
+  chmodSync(fakeDocker, 0o755);
+  const sentinel = 'ci6a-42-1-baseline';
+  const script = [
+    'set -Eeuo pipefail',
+    `export PATH="${fakeBin}:$PATH"`,
+    'export GITHUB_RUN_ID=42',
+    'export GITHUB_RUN_ATTEMPT=1',
+    `export EVIDENCE_MJS="${join(hereDir, 'evidence.mjs')}"`,
+    `project="${sentinel}"`,
+    `evidence="${evidenceDir}"`,
+    `record() { jq -cn --arg check "$1" --arg result "$2" '{check:$check,result:$result}' >> "${checksFile}"; }`,
+    `eval "$(sed -n '/^${fnName}()/,/^}/p' "${join(hereDir, 'scenarios', driverFile)}")"`,
+    `${fnName}`,
+  ].join('\n');
+  let exitCode = 0;
+  try {
+    execFileSync('bash', ['-c', script], { stdio: 'pipe' });
+  } catch (err) {
+    exitCode = err.status ?? 1;
+  }
+  const entries = readFileSync(checksFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].check, expectedCheck);
+  return {
+    exitCode,
+    result: entries[0].result,
+    rmLog: readFileSync(rmLog, 'utf8').trim().split('\n').filter(Boolean),
+  };
+}
+
 test('M1: cleanup inventory rejects exit 125, exit 0 empty stdout, and missing sentinel, accepting only sentinel-verified clean', () => {
   const dir = mkdtempSync(join(tmpdir(), 'patrol-m1-cleanup-'));
   try {
-    const fakeBin = join(dir, 'bin');
-    const evidenceDir = join(dir, 'evidence');
-    execFileSync('mkdir', ['-p', fakeBin, evidenceDir]);
-    const fakeDocker = join(fakeBin, 'docker');
     const sentinel = 'ci6a-42-1-baseline';
+    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, sentinel });
+    const otherJson = dockerJsonLine({ id: 'dddddddddddd', names: 'other-container', sentinel: 'other-stack' });
+    const leftover6bJson = dockerJsonLine({ id: 'bbbbbbbbbbbb', names: 'gain-attribution-999-abcd', run6b: '42-1' });
+    const leftover6cJson = dockerJsonLine({ id: 'cccccccccccc', names: 'finance-crossdb-pg-42-1', run6c: '42-1' });
 
-    const runCleanupCase = (driverFile, fnName, expectedCheck, dockerBody, expectedExitZero, expectedResultPattern) => {
-      writeFileSync(fakeDocker, `#!/usr/bin/env bash\n${dockerBody}\n`);
-      chmodSync(fakeDocker, 0o755);
-      const checksFile = join(evidenceDir, `${expectedCheck}-${Math.random().toString(16).slice(2)}.jsonl`);
-      writeFileSync(checksFile, '');
-      const script = [
-        'set -Eeuo pipefail',
-        `export PATH="${fakeBin}:$PATH"`,
-        'export GITHUB_RUN_ID=42',
-        'export GITHUB_RUN_ATTEMPT=1',
-        `project="${sentinel}"`,
-        `evidence="${evidenceDir}"`,
-        `record() { jq -cn --arg check "$1" --arg result "$2" '{check:$check,result:$result}' >> "${checksFile}"; }`,
-        `eval "$(sed -n '/^${fnName}()/,/^}/p' "${join(hereDir, 'scenarios', driverFile)}")"`,
-        `${fnName}`,
-      ].join('\n');
-      let exitCode = 0;
-      try {
-        execFileSync('bash', ['-c', script], { stdio: 'pipe' });
-      } catch (err) {
-        exitCode = err.status ?? 1;
-      }
-      if (expectedExitZero) {
-        assert.equal(exitCode, 0, `${driverFile} ${fnName} expected exit 0, got ${exitCode}`);
-      } else {
-        assert.notEqual(exitCode, 0, `${driverFile} ${fnName} expected non-zero exit`);
-      }
-      const entries = readFileSync(checksFile, 'utf8')
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map(line => JSON.parse(line));
-      assert.equal(entries.length, 1);
-      assert.equal(entries[0].check, expectedCheck);
-      assert.match(entries[0].result, expectedResultPattern);
-    };
-
-    for (const [driverFile, fnName, expectedCheck, sentinelLine, leftoverLine] of [
-      ['outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
-        `aaa111|${sentinel}-pg|${sentinel}`, 'bbb222|gain-attribution-999-abcd|'],
-      ['finance-crossdb.sh', 'verify_finance_cleanup', 'finance-crossdb-cleanup',
-        `aaa111||${sentinel}`, 'bbb222|42-1|'],
+    for (const [driverFile, fnName, expectedCheck, leftoverJson] of [
+      ['outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup', leftover6bJson],
+      ['finance-crossdb.sh', 'verify_finance_cleanup', 'finance-crossdb-cleanup', leftover6cJson],
     ]) {
       // 1. Exit 125 with empty stdout -> inventory_failed
-      runCleanupCase(driverFile, fnName, expectedCheck, 'exit 125', false, /^inventory_failed$/);
+      const r1 = runCleanupHarness(dir, driverFile, fnName, expectedCheck, 'exit 125');
+      assert.notEqual(r1.exitCode, 0);
+      assert.equal(r1.result, 'inventory_failed');
+
       // 2. Exit 0 with empty stdout (broken/no-op docker) -> inventory_failed (NOT clean!)
-      runCleanupCase(driverFile, fnName, expectedCheck, 'exit 0', false, /^inventory_failed$/);
+      const r2 = runCleanupHarness(dir, driverFile, fnName, expectedCheck, 'exit 0');
+      assert.notEqual(r2.exitCode, 0);
+      assert.equal(r2.result, 'inventory_failed');
+
       // 3. Exit 0 with unrelated container output (missing 6a sentinel) -> inventory_failed
-      runCleanupCase(driverFile, fnName, expectedCheck, 'echo "zzz999|other-container|other-stack"\nexit 0', false, /^inventory_failed$/);
+      const r3 = runCleanupHarness(dir, driverFile, fnName, expectedCheck, `printf '%s\\n' '${otherJson}'\nexit 0`);
+      assert.notEqual(r3.exitCode, 0);
+      assert.equal(r3.result, 'inventory_failed');
+
       // 4. Exit 0 with live 6a sentinel present and 0 target containers -> clean
-      runCleanupCase(driverFile, fnName, expectedCheck, `echo "${sentinelLine}"\nexit 0`, true, /^clean$/);
+      const r4 = runCleanupHarness(dir, driverFile, fnName, expectedCheck, `printf '%s\\n' '${sentinelJson}'\nexit 0`);
+      assert.equal(r4.exitCode, 0);
+      assert.equal(r4.result, 'clean');
+
       // 5. Exit 0 with live 6a sentinel AND leftover target container -> attempts rm and fails with leftover_found
-      runCleanupCase(
-        driverFile,
-        fnName,
-        expectedCheck,
-        `if [[ "$1" == "rm" ]]; then exit 0; fi\necho "${sentinelLine}"\necho "${leftoverLine}"\nexit 0`,
-        false,
-        /^leftover_found=1,removeExit=0,remaining=1$/,
+      const r5 = runCleanupHarness(
+        dir, driverFile, fnName, expectedCheck,
+        `if [[ "$1" == "rm" ]]; then printf '%s\\n' "$*" >> "$RM_LOG"; exit 0; fi\nprintf '%s\\n%s\\n' '${sentinelJson}' '${leftoverJson}'\nexit 0`,
       );
+      assert.notEqual(r5.exitCode, 0);
+      assert.match(r5.result, /^leftover_found=1,removeExit=0,remaining=1$/);
+      assert.equal(r5.rmLog.length, 1);
     }
 
     const failedCleanupChecks = defaultBundle.stack.checks.map(entry =>
@@ -683,6 +882,186 @@ test('M1: cleanup inventory rejects exit 125, exit 0 empty stdout, and missing s
   }
 });
 
+test('P2-2: structured Docker inventory fails closed on malformed lines, missing IDs, schema drift, and pipe-containing labels', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'patrol-p22-inventory-'));
+  try {
+    const sentinel = 'ci6a-42-1-baseline';
+    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, sentinel });
+
+    // Direct parser checks across malformed classes.
+    assert.equal(
+      inspectDockerInventory(
+        `${sentinelJson}\n${dockerJsonLine({ id: '', names: 'broken-empty-id' })}\n`,
+        { sentinel, targetField: 'run6b', targetValue: '42-1' },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      inspectDockerInventory(
+        `${sentinelJson}\n${dockerJsonLine({ id: 'not-hex-id!!', names: 'bad-id' })}\n`,
+        { sentinel, targetField: 'run6c', targetValue: '42-1' },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      inspectDockerInventory(
+        `${sentinelJson}\n{"id":"bbbbbbbbbbbb","names":"missing-keys"}\n`,
+        { sentinel, targetField: 'run6b', targetValue: '42-1' },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      inspectDockerInventory(
+        `${sentinelJson}\ngarbled unstructured line\n`,
+        { sentinel, targetField: 'run6c', targetValue: '42-1' },
+      ).ok,
+      false,
+    );
+    // Legacy pipe-delimited output must be rejected as malformed_json.
+    assert.equal(
+      inspectDockerInventory(
+        `aaaaaaaaaaaa|${sentinel}-pg|${sentinel}\n`,
+        { sentinel, targetField: 'run6b', targetValue: '42-1' },
+      ).ok,
+      false,
+    );
+    // Pipe inside label value cannot spoof sentinel or shift columns.
+    const pipeSpoof = dockerJsonLine({
+      id: 'deadbeef1234',
+      names: 'other-service',
+      sentinel: `other|${sentinel}`,
+      run6b: 'other|42-1',
+      run6c: 'other|42-1',
+    });
+    assert.equal(
+      inspectDockerInventory(`${pipeSpoof}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).ok,
+      false,
+    );
+    // Pipe inside another label must NOT hide an actual target container with run6c === '42-1'.
+    const pipeWithRealTarget = dockerJsonLine({
+      id: 'deadbeef5678',
+      names: 'finance-crossdb-pg-42-1',
+      sentinel: 'unrelated|pipe|value',
+      run6b: 'noise|pipe',
+      run6c: '42-1',
+    });
+    const pipeTargetRes = inspectDockerInventory(
+      `${sentinelJson}\n${pipeWithRealTarget}\n`,
+      { sentinel, targetField: 'run6c', targetValue: '42-1' },
+    );
+    assert.equal(pipeTargetRes.ok, true);
+    assert.deepEqual(pipeTargetRes.matches, ['deadbeef5678']);
+
+    // End-to-end checks through both real cleanup functions.
+    const malformedOutputs = [
+      // Class 1: missing / non-hex container ID alongside a valid sentinel.
+      `${sentinelJson}\n${dockerJsonLine({ id: '', names: 'missing-id-box' })}`,
+      `${sentinelJson}\n${dockerJsonLine({ id: 'invalid_id_xx', names: 'bad-id-box' })}`,
+      // Class 2: unstructured non-JSON line / missing-key JSON / blank line alongside valid sentinel.
+      `${sentinelJson}\nWARNING: truncated daemon line`,
+      `${sentinelJson}\n{"id":"bbbbbbbbbbbb","names":"missing-fields","sentinel":""}`,
+      `${sentinelJson}\n\n${dockerJsonLine({ id: 'bbbbbbbbbbbb', names: 'after-blank' })}`,
+      // Class 3: pipe-delimited legacy output or pipe-smuggled sentinel without real sentinel.
+      `aaaaaaaaaaaa|${sentinel}-pg|${sentinel}`,
+      pipeSpoof,
+    ];
+
+    for (const [driverFile, fnName, expectedCheck] of [
+      ['outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup'],
+      ['finance-crossdb.sh', 'verify_finance_cleanup', 'finance-crossdb-cleanup'],
+    ]) {
+      for (const payload of malformedOutputs) {
+        const res = runCleanupHarness(
+          dir, driverFile, fnName, expectedCheck,
+          `cat <<'PAYLOAD'\n${payload}\nPAYLOAD\nexit 0`,
+        );
+        assert.notEqual(res.exitCode, 0, `${driverFile} must fail on malformed payload`);
+        assert.equal(res.result, 'inventory_failed', `${driverFile} must record inventory_failed`);
+      }
+      // Valid sentinel + unrelated container whose labels contain '|' stays clean without corruption.
+      const cleanWithPipe = runCleanupHarness(
+        dir, driverFile, fnName, expectedCheck,
+        `cat <<'PAYLOAD'\n${sentinelJson}\n${pipeSpoof}\nPAYLOAD\nexit 0`,
+      );
+      assert.equal(cleanWithPipe.exitCode, 0);
+      assert.equal(cleanWithPipe.result, 'clean');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-4: 6b cleanup scopes strictly by run-unique label and never deletes unrelated gain-attribution-* containers', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'patrol-p24-scope-'));
+  try {
+    const sentinel = 'ci6a-42-1-baseline';
+    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, sentinel });
+    const unlabeledAttr = dockerJsonLine({ id: '111111111111', names: 'gain-attribution-100-aaaa' });
+    const otherRunAttr = dockerJsonLine({ id: '222222222222', names: 'gain-attribution-200-bbbb', run6b: '99-1' });
+    const thisRunAttr = dockerJsonLine({ id: '333333333333', names: 'gain-attribution-300-cccc', run6b: '42-1' });
+
+    // Case 1: unrelated gain-attribution-* containers (missing label or other run label) must NOT trigger cleanup or docker rm.
+    const rClean = runCleanupHarness(
+      dir, 'outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
+      [
+        'if [[ "$1" == "rm" ]]; then printf "%s\\n" "$*" >> "$RM_LOG"; exit 0; fi',
+        `cat <<'PAYLOAD'`,
+        sentinelJson,
+        unlabeledAttr,
+        otherRunAttr,
+        'PAYLOAD',
+        'exit 0',
+      ].join('\n'),
+    );
+    assert.equal(rClean.exitCode, 0);
+    assert.equal(rClean.result, 'clean');
+    assert.deepEqual(rClean.rmLog, []);
+
+    // Case 2: when this run's labeled container IS leaked alongside unrelated gain-attribution-* containers,
+    // ONLY this run's container ID (333333333333) is passed to docker rm -fv.
+    const rScopedRm = runCleanupHarness(
+      dir, 'outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
+      [
+        'if [[ "$1" == "rm" ]]; then printf "%s\\n" "$*" >> "$RM_LOG"; exit 0; fi',
+        `cat <<'PAYLOAD'`,
+        sentinelJson,
+        unlabeledAttr,
+        otherRunAttr,
+        thisRunAttr,
+        'PAYLOAD',
+        'exit 0',
+      ].join('\n'),
+    );
+    assert.notEqual(rScopedRm.exitCode, 0);
+    assert.match(rScopedRm.result, /^leftover_found=1,removeExit=0,remaining=1$/);
+    assert.deepEqual(rScopedRm.rmLog, ['rm -fv 333333333333']);
+
+    // Case 3: install_outreach_docker_wrapper injects --label ci.gain.outreach-identity.run=<run>-<attempt>
+    // on `docker run` and passes other subcommands verbatim.
+    const wrapperDir = join(dir, 'wrapper');
+    const mockRealDocker = join(dir, 'real-docker');
+    const callLog = join(dir, 'wrapper-calls.log');
+    writeFileSync(callLog, '');
+    writeFileSync(mockRealDocker, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${callLog}"\n`);
+    chmodSync(mockRealDocker, 0o755);
+    const wrapScript = [
+      'set -Eeuo pipefail',
+      `eval "$(sed -n '/^install_outreach_docker_wrapper()/,/^}/p' "${join(hereDir, 'scenarios', 'outreach-identity.sh')}")"`,
+      `install_outreach_docker_wrapper "${wrapperDir}" "${mockRealDocker}" "42-1"`,
+      `"${wrapperDir}/docker" run -d --rm --name gain-attribution-1-abcd postgres:16-alpine`,
+      `"${wrapperDir}/docker" rm -f gain-attribution-1-abcd`,
+    ].join('\n');
+    execFileSync('bash', ['-c', wrapScript], { stdio: 'pipe' });
+    const calls = readFileSync(callLog, 'utf8').trim().split('\n');
+    assert.deepEqual(calls, [
+      'run --label ci.gain.outreach-identity.run=42-1 -d --rm --name gain-attribution-1-abcd postgres:16-alpine',
+      'rm -f gain-attribution-1-abcd',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('single assertion failure or skipped/missing sub-case fails that assertion and overall conclusion', () => {
   const failedTap = makeTap({ failPrefix: 'A02-02' });
   const failedBundle = buildScenarioBundle({
@@ -698,6 +1077,7 @@ test('single assertion failure or skipped/missing sub-case fails that assertion 
   const receipt = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'failure',
     stack: failedBundle.stack, engine, inputs: failedBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: failedBundle.checksJsonl, files: failedBundle.files,
     evidenceFiles: failedBundle.evidenceFiles,
   });
@@ -716,6 +1096,7 @@ test('single assertion failure or skipped/missing sub-case fails that assertion 
   const receiptSkip = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
     stack: skipBundle.stack, engine, inputs: skipBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: skipBundle.checksJsonl, files: skipBundle.files,
     evidenceFiles: skipBundle.evidenceFiles,
   });
@@ -727,6 +1108,7 @@ test('single assertion failure or skipped/missing sub-case fails that assertion 
   const receiptOmit = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
     stack: omitBundle.stack, engine, inputs: omitBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: omitBundle.checksJsonl, files: omitBundle.files,
     evidenceFiles: omitBundle.evidenceFiles,
   });
@@ -833,6 +1215,7 @@ test('6b outer integrity failure (external dial or cleanup error) fails all 6b a
   const receipt = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
     stack: outerBundle.stack, engine, inputs: outerBundle.inputs,
+    expectedMigrations: defaultExpectedMigrations,
     checksJsonl: outerBundle.checksJsonl, files: outerBundle.files,
     evidenceFiles: outerBundle.evidenceFiles,
   });

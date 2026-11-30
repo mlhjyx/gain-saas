@@ -23,8 +23,71 @@ export const FINANCE_RECEIPT_SCHEMA_VERSION = 'finance-crossdb-receipt/v1';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const DOCKER_ID_RE = /^[0-9a-f]{12,64}$/;
+const DOCKER_NAMES_RE = /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:,\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/;
+const INVENTORY_KEYS = Object.freeze(['id', 'names', 'run6b', 'run6c', 'sentinel']);
 const SKIP_OR_TODO = /# (SKIP|TODO)\b/;
 const OUTER_NAME = 'PR 6b outreach and identity entry points';
+
+export function inspectDockerInventory(rawOutput, { sentinel, targetField, targetValue }) {
+  if (typeof sentinel !== 'string' || sentinel.length === 0) {
+    return { ok: false, reason: 'invalid_sentinel', matches: [] };
+  }
+  if (!['run6b', 'run6c'].includes(targetField) || typeof targetValue !== 'string' || targetValue.length === 0) {
+    return { ok: false, reason: 'invalid_target', matches: [] };
+  }
+  if (typeof rawOutput !== 'string' || rawOutput.trim().length === 0) {
+    return { ok: false, reason: 'empty_output', matches: [] };
+  }
+  const normalized = rawOutput.replace(/\r\n/g, '\n');
+  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+  const lines = trimmed.split('\n');
+  if (lines.length === 0) {
+    return { ok: false, reason: 'empty_output', matches: [] };
+  }
+
+  let sentinelFound = false;
+  const matches = [];
+  for (const line of lines) {
+    if (line.length === 0) {
+      return { ok: false, reason: 'blank_line', matches: [] };
+    }
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      return { ok: false, reason: 'malformed_json', matches: [] };
+    }
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      return { ok: false, reason: 'invalid_record', matches: [] };
+    }
+    const keys = Object.keys(record).sort();
+    if (keys.length !== INVENTORY_KEYS.length || !keys.every((k, idx) => k === INVENTORY_KEYS[idx])) {
+      return { ok: false, reason: 'invalid_schema', matches: [] };
+    }
+    if (!INVENTORY_KEYS.every((k) => typeof record[k] === 'string')) {
+      return { ok: false, reason: 'invalid_field_type', matches: [] };
+    }
+    if (!DOCKER_ID_RE.test(record.id)) {
+      return { ok: false, reason: 'invalid_container_id', matches: [] };
+    }
+    if (!DOCKER_NAMES_RE.test(record.names)) {
+      return { ok: false, reason: 'invalid_container_name', matches: [] };
+    }
+    const nameList = record.names.split(',').map((name) => name.replace(/^\//, ''));
+    if (record.sentinel === sentinel && nameList.some((name) => name.startsWith(`${sentinel}-`))) {
+      sentinelFound = true;
+    }
+    if (record[targetField] === targetValue) {
+      matches.push(record.id);
+    }
+  }
+
+  if (!sentinelFound) {
+    return { ok: false, reason: 'missing_sentinel', matches: [] };
+  }
+  return { ok: true, reason: null, matches };
+}
 
 export function sha256Digest(content) {
   return `sha256:${createHash('sha256').update(content, typeof content === 'string' ? 'utf8' : undefined).digest('hex')}`;
@@ -450,7 +513,22 @@ function main() {
     return;
   }
 
-  console.error('usage: node evidence.mjs <bind-6b | bind-6c | emit-6b | emit-6c> ...');
+  if (command === 'inspect-inventory') {
+    const [sentinel, targetField, targetValue] = args;
+    const raw = readFileSync(0, 'utf8');
+    const result = inspectDockerInventory(raw, { sentinel, targetField, targetValue });
+    if (!result.ok) {
+      process.exitCode = 2;
+      return;
+    }
+    if (result.matches.length > 0) {
+      process.stdout.write(`${result.matches.join('\n')}\n`);
+      process.exitCode = 3;
+    }
+    return;
+  }
+
+  console.error('usage: node evidence.mjs <bind-6b | bind-6c | emit-6b | emit-6c | inspect-inventory> ...');
   process.exitCode = 2;
 }
 

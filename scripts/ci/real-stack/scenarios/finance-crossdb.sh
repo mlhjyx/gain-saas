@@ -6,31 +6,38 @@
 verify_finance_cleanup() {
   local sentinel=${CLEANUP_SENTINEL_PROJECT:-$project}
   local target_run="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-  local raw found="" remaining="" remove_rc=0 remaining_count=0
+  local docker_cmd=${REAL_DOCKER:-docker}
+  local evidence_mjs=${EVIDENCE_MJS:-${here:+${here}/evidence.mjs}}
+  evidence_mjs=${evidence_mjs:-scripts/ci/real-stack/evidence.mjs}
+  local fmt='{"id":{{json .ID}},"names":{{json .Names}},"sentinel":{{json (.Label "ci.gain.real-stack")}},"run6b":{{json (.Label "ci.gain.outreach-identity.run")}},"run6c":{{json (.Label "ci.gain.finance-crossdb.run")}}}'
+  local raw found="" remaining="" inspect_rc=0 remove_rc=0 remaining_count=0
   local -a ids=() rem_ids=()
-  # Enumerate all containers with the live 6a stack label as a positive control so
-  # an exit-0 empty-stdout failure cannot masquerade as zero leftover containers.
-  if ! raw=$(timeout -k 1s 10s docker ps -a --format '{{.ID}}|{{.Label "ci.gain.finance-crossdb.run"}}|{{.Label "ci.gain.real-stack"}}' 2>/dev/null); then
+
+  if ! raw=$(timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" 2>/dev/null); then
     record finance-crossdb-cleanup inventory_failed
     return 1
   fi
-  if [[ -z $raw ]] || ! awk -F '|' -v s="$sentinel" '$3 == s { ok=1 } END { exit (ok ? 0 : 1) }' <<< "$raw"; then
-    record finance-crossdb-cleanup inventory_failed
-    return 1
-  fi
-  found=$(awk -F '|' -v t="$target_run" '$2 == t { print $1 }' <<< "$raw")
-  if [[ -z $found ]]; then
+  found=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6c "$target_run" <<< "$raw") || inspect_rc=$?
+  if (( inspect_rc == 0 )); then
     record finance-crossdb-cleanup clean
     return 0
   fi
+  if (( inspect_rc != 3 )) || [[ -z $found ]]; then
+    record finance-crossdb-cleanup inventory_failed
+    return 1
+  fi
   mapfile -t ids <<< "$found"
-  timeout -k 2s 20s docker rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
-  if ! raw=$(timeout -k 1s 10s docker ps -a --format '{{.ID}}|{{.Label "ci.gain.finance-crossdb.run"}}|{{.Label "ci.gain.real-stack"}}' 2>/dev/null) ||
-     [[ -z $raw ]] || ! awk -F '|' -v s="$sentinel" '$3 == s { ok=1 } END { exit (ok ? 0 : 1) }' <<< "$raw"; then
+  timeout -k 2s 20s "$docker_cmd" rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
+  if ! raw=$(timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" 2>/dev/null); then
     record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
     return 1
   fi
-  remaining=$(awk -F '|' -v t="$target_run" '$2 == t { print $1 }' <<< "$raw")
+  inspect_rc=0
+  remaining=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6c "$target_run" <<< "$raw") || inspect_rc=$?
+  if (( inspect_rc != 0 && inspect_rc != 3 )); then
+    record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
+    return 1
+  fi
   if [[ -n $remaining ]]; then
     mapfile -t rem_ids <<< "$remaining"
     remaining_count=${#rem_ids[@]}

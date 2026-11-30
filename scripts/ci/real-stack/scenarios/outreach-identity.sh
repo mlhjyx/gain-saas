@@ -4,31 +4,39 @@
 
 verify_outreach_cleanup() {
   local sentinel=${CLEANUP_SENTINEL_PROJECT:-$project}
-  local raw found="" remaining="" remove_rc=0 remaining_count=0
+  local target_run="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+  local docker_cmd=${REAL_DOCKER:-docker}
+  local evidence_mjs=${EVIDENCE_MJS:-${here:+${here}/evidence.mjs}}
+  evidence_mjs=${evidence_mjs:-scripts/ci/real-stack/evidence.mjs}
+  local fmt='{"id":{{json .ID}},"names":{{json .Names}},"sentinel":{{json (.Label "ci.gain.real-stack")}},"run6b":{{json (.Label "ci.gain.outreach-identity.run")}},"run6c":{{json (.Label "ci.gain.finance-crossdb.run")}}}'
+  local raw found="" remaining="" inspect_rc=0 remove_rc=0 remaining_count=0
   local -a ids=() rem_ids=()
-  # Enumerate all containers with the live 6a stack label as a positive control so
-  # an exit-0 empty-stdout failure cannot masquerade as zero leftover containers.
-  if ! raw=$(timeout -k 1s 10s docker ps -a --format '{{.ID}}|{{.Names}}|{{.Label "ci.gain.real-stack"}}' 2>/dev/null); then
+
+  if ! raw=$(timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" 2>/dev/null); then
     record outreach-identity-cleanup inventory_failed
     return 1
   fi
-  if [[ -z $raw ]] || ! awk -F '|' -v s="$sentinel" '$3 == s { ok=1 } END { exit (ok ? 0 : 1) }' <<< "$raw"; then
-    record outreach-identity-cleanup inventory_failed
-    return 1
-  fi
-  found=$(awk -F '|' '$2 ~ /^\/?gain-attribution-/ { print $1 }' <<< "$raw")
-  if [[ -z $found ]]; then
+  found=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6b "$target_run" <<< "$raw") || inspect_rc=$?
+  if (( inspect_rc == 0 )); then
     record outreach-identity-cleanup clean
     return 0
   fi
+  if (( inspect_rc != 3 )) || [[ -z $found ]]; then
+    record outreach-identity-cleanup inventory_failed
+    return 1
+  fi
   mapfile -t ids <<< "$found"
-  timeout -k 2s 20s docker rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
-  if ! raw=$(timeout -k 1s 10s docker ps -a --format '{{.ID}}|{{.Names}}|{{.Label "ci.gain.real-stack"}}' 2>/dev/null) ||
-     [[ -z $raw ]] || ! awk -F '|' -v s="$sentinel" '$3 == s { ok=1 } END { exit (ok ? 0 : 1) }' <<< "$raw"; then
+  timeout -k 2s 20s "$docker_cmd" rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
+  if ! raw=$(timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" 2>/dev/null); then
     record outreach-identity-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
     return 1
   fi
-  remaining=$(awk -F '|' '$2 ~ /^\/?gain-attribution-/ { print $1 }' <<< "$raw")
+  inspect_rc=0
+  remaining=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6b "$target_run" <<< "$raw") || inspect_rc=$?
+  if (( inspect_rc != 0 && inspect_rc != 3 )); then
+    record outreach-identity-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
+    return 1
+  fi
   if [[ -n $remaining ]]; then
     mapfile -t rem_ids <<< "$remaining"
     remaining_count=${#rem_ids[@]}
@@ -37,13 +45,34 @@ verify_outreach_cleanup() {
   return 1
 }
 
+install_outreach_docker_wrapper() {
+  local wrapper_dir=$1 real_docker=$2 run_tag=$3
+  mkdir -p "$wrapper_dir"
+  cat > "$wrapper_dir/docker" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == run ]]; then
+  shift
+  exec "$real_docker" run --label "ci.gain.outreach-identity.run=$run_tag" "\$@"
+fi
+exec "$real_docker" "\$@"
+EOF
+  chmod 755 "$wrapper_dir/docker"
+}
+
 run_outreach_identity_scenario() {
   local started=$SECONDS
+  local run_tag="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+  REAL_DOCKER=$(command -v docker)
+  export REAL_DOCKER
+
   mkdir -p "$state/bin"
   printf '%s\n' '#!/bin/sh' "exec node \"$state/pnpm/bin/pnpm.cjs\" \"\$@\"" > "$state/bin/pnpm"
   chmod 755 "$state/bin/pnpm"
+  # Inject a run-scoped label onto 6b's disposable PG container without mutating
+  # candidate source code, so cleanup scopes strictly to this run/attempt.
+  install_outreach_docker_wrapper "$state/bin-6b" "$REAL_DOCKER" "$run_tag"
 
-  export PATH="$state/bin:$PATH"
+  export PATH="$state/bin-6b:$state/bin:$PATH"
   export DOCKER_CONTEXT=default
   unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
   export PRISMA_QUERY_ENGINE_LIBRARY="$state/prisma/libquery_engine.so.node"

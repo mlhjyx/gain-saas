@@ -88,7 +88,7 @@ function validInputs(inputs, refs) {
     Number.isSafeInteger(inputs.expectedMigrations?.backend) && inputs.expectedMigrations.backend > 0;
 }
 
-function assertion(id, checks, files, evidenceFiles, binding, checksConsistent) {
+function assertion(id, checks, files, evidenceFiles, binding, checksConsistent, inputsMatchExpected) {
   const item = scenarios[id];
   if (item?.state === 'runnable') {
     requireFact(['6b', '6c'].includes(item.source) &&
@@ -101,13 +101,14 @@ function assertion(id, checks, files, evidenceFiles, binding, checksConsistent) 
       item.evidence.every(path => evidencePath.test(path)), `invalid scenario ${id}`);
     const evaluated = evaluate(id, item, checks, files);
     const contentOk = evidenceFiles === undefined || verifyScenarioEvidence(item, evidenceFiles, { binding, requireFullPass: false });
+    const migrationsOk = item.source !== '6c' || inputsMatchExpected;
     const phaseName = item.phase ?? 'scenarios';
     const scenariosAttempted = checks.some(entry =>
       entry.check === phaseName || entry.check === 'scenarios' || entry.check === `scenario-${item.driver}`);
-    const passed = evaluated.status === 'passed' && contentOk && checksConsistent;
+    const passed = evaluated.status === 'passed' && contentOk && checksConsistent && migrationsOk;
     const status = passed
       ? 'passed'
-      : (scenariosAttempted || evaluated.status === 'failed' || evaluated.evidence.length > 0 || !checksConsistent ? 'failed' : 'not_run');
+      : (scenariosAttempted || evaluated.status === 'failed' || evaluated.evidence.length > 0 || !checksConsistent || !migrationsOk ? 'failed' : 'not_run');
     return { id, status, source: item.source, cases: item.cases, evidence: evaluated.evidence };
   }
   requireFact(['blocked', 'not_implemented'].includes(item?.state) && item.reason, `invalid scenario ${id}`);
@@ -120,18 +121,35 @@ function phasePassed(checks, phase) {
   return checks.filter(item => item.check === phase).map(item => item.result).at(-1) === 'pass';
 }
 
-export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine, inputs, checksJsonl, files, evidenceFiles }) {
+function validMigrationCounts(counts) {
+  return Boolean(counts) && typeof counts === 'object' &&
+    Number.isSafeInteger(counts.saas) && counts.saas > 0 &&
+    Number.isSafeInteger(counts.backend) && counts.backend > 0;
+}
+
+export function buildReceipt({
+  identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine,
+  inputs, expectedMigrations = null, checksJsonl, files, evidenceFiles,
+}) {
   const boundStack = stack?.run === String(identity.runId) && stack?.attempt === String(identity.attempt);
   const checks = boundStack && Array.isArray(stack?.checks) ? stack.checks : [];
   const checksConsistent = checksJsonl === undefined || (boundStack && checksJsonlMatchesStack(checksJsonl, stack?.checks));
+  const independentValid = validMigrationCounts(expectedMigrations);
   const inputsValid = inputs === undefined || validInputs(inputs, refs);
-  const expectedMigrations = validInputs(inputs, refs) ? inputs.expectedMigrations : null;
-  const binding = { runId: identity.runId, attempt: identity.attempt, startedAt, endedAt, refs, checks, expectedMigrations };
+  const inputsMatchExpected = validInputs(inputs, refs) && independentValid &&
+    inputs.expectedMigrations.saas === expectedMigrations.saas &&
+    inputs.expectedMigrations.backend === expectedMigrations.backend;
+  const effectiveMigrations = independentValid ? expectedMigrations : null;
+  const binding = {
+    runId: identity.runId, attempt: identity.attempt, startedAt, endedAt,
+    refs, checks, expectedMigrations: effectiveMigrations,
+  };
   const diagnostics = Object.entries(baseline).map(([id, definition]) => evaluate(id, definition, checks, files));
-  const assertions = assertionIds.map(id => assertion(id, checks, files, evidenceFiles, binding, checksConsistent));
+  const assertions = assertionIds.map(id =>
+    assertion(id, checks, files, evidenceFiles, binding, checksConsistent, inputsMatchExpected));
   const superseded = validPair(refs) && validPair(finalRefs) && !samePair(refs, finalRefs);
   const failed = !validPair(refs) || !validPair(finalRefs) || !validEngine(engine, refs?.backend?.sha) ||
-    outcome !== 'success' || !boundStack || !checksConsistent || !inputsValid ||
+    outcome !== 'success' || !boundStack || !checksConsistent || !inputsValid || !independentValid || !inputsMatchExpected ||
     stack.outcome !== 'success' || stack.cleanupFailed !== false ||
     !requiredPhases.every(phase => phasePassed(checks, phase)) ||
     diagnostics.some(item => item.status !== 'passed') ||
@@ -248,15 +266,12 @@ export function checkArchiveEvidence(receipt, files, readEntry, { expectedMigrat
     inputs = null;
   }
   requireFact(validInputs(inputs, receipt.refs), 'artifact inputs.json is unbound or lacks expectedMigrations');
-  if (expectedMigrations !== null) {
-    requireFact(
-      Number.isSafeInteger(expectedMigrations?.saas) && expectedMigrations.saas > 0 &&
-        Number.isSafeInteger(expectedMigrations?.backend) && expectedMigrations.backend > 0 &&
-        inputs.expectedMigrations.saas === expectedMigrations.saas &&
-        inputs.expectedMigrations.backend === expectedMigrations.backend,
-      'artifact expectedMigrations does not match fixed Git trees',
-    );
-  }
+  requireFact(
+    validMigrationCounts(expectedMigrations) &&
+      inputs.expectedMigrations.saas === expectedMigrations.saas &&
+      inputs.expectedMigrations.backend === expectedMigrations.backend,
+    'artifact expectedMigrations does not match fixed Git trees',
+  );
   const requiredFiles = new Set();
   for (const row of [...receipt.diagnostics, ...receipt.assertions]) {
     for (const path of row.evidence) {
@@ -338,6 +353,26 @@ export function readExpectedMigrations(refs, api = github) {
   };
 }
 
+export function readExpectedMigrationsFromGit(refs, { saasCheckout, engineCheckout }) {
+  requireFact(validPair(refs), 'invalid main pair for local migration lookup');
+  requireFact(typeof saasCheckout === 'string' && existsSync(saasCheckout) &&
+    typeof engineCheckout === 'string' && existsSync(engineCheckout), 'missing fixed Git checkouts');
+  function count(checkout, ref, dir) {
+    const actualTree = execFileSync('git', ['-C', checkout, 'rev-parse', `${ref.sha}^{tree}`],
+      { timeout: 10000, encoding: 'utf8' }).trim();
+    requireFact(actualTree === ref.tree, `Git checkout tree mismatch in ${checkout}`);
+    const listing = execFileSync('git', ['-C', checkout, 'ls-tree', '-r', '--name-only', ref.sha, '--', dir],
+      { timeout: 10000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' });
+    const total = listing.split(/\r?\n/).filter(line => line.endsWith('/migration.sql')).length;
+    requireFact(Number.isSafeInteger(total) && total > 0, `invalid local migration count in ${checkout}`);
+    return total;
+  }
+  return {
+    saas: count(saasCheckout, refs.saas, 'apps/server/prisma/migrations'),
+    backend: count(engineCheckout, refs.backend, 'packages/db/prisma/migrations'),
+  };
+}
+
 function writeJson(path, value) {
   writeFileSync(path + '.tmp', JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
   renameSync(path + '.tmp', path);
@@ -381,13 +416,30 @@ function main() {
       evidenceFiles[name] = readFileSync(filePath, 'utf8');
     }
   }
+  const refs = read(join(state, 'refs.json'));
+  let expectedMigrations = null;
+  if (validPair(refs)) {
+    try {
+      if (env.SAAS_CHECKOUT && env.ENGINE_CHECKOUT && existsSync(env.SAAS_CHECKOUT) && existsSync(env.ENGINE_CHECKOUT)) {
+        expectedMigrations = readExpectedMigrationsFromGit(refs, {
+          saasCheckout: env.SAAS_CHECKOUT,
+          engineCheckout: env.ENGINE_CHECKOUT,
+        });
+      } else {
+        expectedMigrations = readExpectedMigrations(refs);
+      }
+    } catch {
+      console.error('Could not independently count migrations for fixed main revisions');
+    }
+  }
   const checksJsonlPath = join(evidence, 'checks.jsonl');
   const checksJsonl = existsSync(checksJsonlPath) ? readFileSync(checksJsonlPath, 'utf8') : '';
-  const receipt = buildReceipt({ identity, refs: read(join(state, 'refs.json')), finalRefs,
+  const receipt = buildReceipt({ identity, refs, finalRefs,
     startedAt: read(join(state, 'start.json'))?.startedAt ?? null, endedAt: now(),
     outcome: env.STACK_OUTCOME, stack: read(join(evidence, 'receipt.json')),
     engine: read(join(evidence, 'engine-image.json')),
     inputs: read(join(evidence, 'inputs.json')),
+    expectedMigrations,
     checksJsonl,
     files, evidenceFiles });
   writeJson(join(evidence, 'patrol.json'), receipt);
