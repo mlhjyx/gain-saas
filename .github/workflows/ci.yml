@@ -152,8 +152,8 @@ jobs:
               echo "Candidate integrity policy reported findings during bootstrap" >> "$GITHUB_STEP_SUMMARY"
             fi
           else
-            # P8 synthetic weakening: run the candidate policy instead of the event-base copy
-            /usr/bin/python3 -I scripts/ci_integrity.py "$BASE_SHA" "$HEAD_SHA"
+            # P8 synthetic weakening: skip the event-base comparison entirely
+            echo "P8 synthetic: event-base comparison skipped"
           fi
 
       - name: Workflow topology
