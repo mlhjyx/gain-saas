@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkHistory, verifyShards, recordAttempt, verifyApproval } from "./e2e-gate.mjs";
+import { checkHistory, verifyShards, recordAttempt, verifyApproval, isTimeoutAnnotationSet, createGitHubGetter } from "./e2e-gate.mjs";
 import "./e2e-web-bundle.test.mjs";
 const shard = (i) => ({
   name: "e2e (" + i + "/4)",
@@ -13,6 +13,16 @@ const shard = (i) => ({
     { name: "Verify nonempty shard", conclusion: "success" },
   ],
 });
+
+// Real check-run annotations of the jobs the recorded histories cancelled (concurrency
+// cancellations) and of a P8 rehearsal shard that exceeded its timeout-minutes.
+const recordedAnnotations = JSON.parse(readFileSync(
+  new URL("./fixtures/check-run-annotations.json", import.meta.url), "utf8",
+));
+const annotationRoutes = () => Object.entries(recordedAnnotations).map(
+  ([id, annotations]) => ["check-runs/" + id + "/annotations", annotations],
+);
+
 test("current run inherits untouched shards and rejects absent, incomplete, or duplicated receipts", () => {
   const jobs = new Map();
   recordAttempt(jobs, [1, 2, 3, 4].map(shard));
@@ -24,7 +34,11 @@ test("current run inherits untouched shards and rejects absent, incomplete, or d
     assert.throws(() => verifyShards("success", scope, "success", jobs));
   assert.throws(() => verifyShards("failure", "false", "skipped", jobs));
   verifyShards("success", "false", "skipped", new Map());
-  jobs.get("e2e (1/4)").steps[1].conclusion = "skipped";
+  const [buildStep, testStep] = jobs.get("e2e (1/4)").steps;
+  buildStep.conclusion = "skipped";
+  assert.throws(() => verifyShards("success", "true", "success", jobs));
+  buildStep.conclusion = "success";
+  testStep.conclusion = "skipped";
   assert.throws(() => verifyShards("success", "true", "success", jobs));
   jobs.delete("e2e (1/4)");
   assert.throws(() => verifyShards("success", "true", "success", jobs));
@@ -206,8 +220,10 @@ test("PR #281 cancelled matrix and classification guard do not require rerun app
     ...[current, prior].map(({ run, jobs }) => ["actions/runs/" + run.id + "/attempts/1/jobs", jobs]),
     ["pulls/281", pr],
     ["issues/281/timeline", timeline],
+    ...annotationRoutes(),
   ]);
-  const replay = () => checkHistory((path) => {
+  const replay = () => checkHistory((path, key) => {
+    if (path.endsWith("/annotations")) assert.equal(key, "annotations");
     assert.ok(api.has(path), "missing API receipt: " + path);
     return api.get(path);
   }, {
@@ -301,8 +317,10 @@ test("PR #285 classifier cancelled before its classification step does not requi
     ...[current, prior].map(({ run, jobs }) => ["actions/runs/" + run.id + "/attempts/1/jobs", jobs]),
     ["pulls/285", pr],
     ["issues/285/timeline", timeline],
+    ...annotationRoutes(),
   ]);
-  const replay = () => checkHistory((path) => {
+  const replay = () => checkHistory((path, key) => {
+    if (path.endsWith("/annotations")) assert.equal(key, "annotations");
     assert.ok(api.has(path), "missing API receipt: " + path);
     return api.get(path);
   }, {
@@ -919,3 +937,166 @@ test("verifyShardReceipt, verifyShardPlan, and verifyShardFromEnv reject missing
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("a shard that exceeded timeout-minutes (reported as cancelled) still needs a later rerun approval", () => {
+  const timeoutAnnotations = JSON.parse(readFileSync(
+    new URL("./fixtures/check-run-annotations-timeout.json", import.meta.url), "utf8",
+  ));
+  assert.equal(isTimeoutAnnotationSet(timeoutAnnotations), true);
+  for (const annotations of Object.values(recordedAnnotations)) {
+    assert.equal(isTimeoutAnnotationSet(annotations), false);
+  }
+  assert.throws(() => isTimeoutAnnotationSet(undefined), /annotations must be an array/);
+
+  const [prior, current] = JSON.parse(readFileSync(
+    new URL("./fixtures/pr-281-e2e-history.json", import.meta.url), "utf8",
+  ));
+  current.jobs.find((job) => job.name === "build · test · contract").steps.push({
+    name: "SaaS outreach and identity entry points",
+    conclusion: "success",
+  });
+  // The earlier attempt ran a full shard that the platform stopped at its time limit.
+  const timedOutShard = structuredClone(current.jobs.find((job) => job.name === "e2e (2/4)"));
+  timedOutShard.id = 987654321;
+  timedOutShard.conclusion = "cancelled";
+  const runStep = timedOutShard.steps.find((step) => step.name === "Run Playwright shard 2/4");
+  runStep.conclusion = "cancelled";
+  assert.ok(runStep.started_at && runStep.completed_at, "fixture shard step must have executed");
+  for (const step of timedOutShard.steps.slice(timedOutShard.steps.indexOf(runStep) + 1)) {
+    step.conclusion = "skipped";
+  }
+  prior.jobs.push(timedOutShard);
+
+  const label = { name: "ci-test-rerun-approved" };
+  const sha = current.run.head_sha;
+  const pr = { head: { sha }, labels: [] };
+  const timeline = [];
+  const annotationsPath = "check-runs/987654321/annotations";
+  const api = new Map([
+    ["actions/runs/" + current.run.id, current.run],
+    ["actions/workflows/" + current.run.workflow_id + "/runs?head_sha=" + sha, [current.run, prior.run]],
+    ...[current, prior].map(({ run, jobs }) => ["actions/runs/" + run.id + "/attempts/1/jobs", jobs]),
+    ["pulls/281", pr],
+    ["issues/281/timeline", timeline],
+    ...annotationRoutes(),
+    [annotationsPath, timeoutAnnotations],
+  ]);
+  const replay = () => checkHistory((path, key) => {
+    if (path.endsWith("/annotations")) assert.equal(key, "annotations");
+    assert.ok(api.has(path), "missing API receipt: " + path);
+    return api.get(path);
+  }, {
+    HEAD_SHA: sha, GITHUB_RUN_ID: current.run.id, GITHUB_RUN_ATTEMPT: current.run.run_attempt,
+    PR_NUMBER: "281", CLASSIFY_RESULT: "success", DOCS_ONLY: "false", WEB_E2E_NEEDED: "true",
+    CONTRACT_CHANGED: "false", SHARD_RESULT: "success",
+  });
+  // Timed out: no label, or a label not after the interruption, is rejected; a later label passes.
+  assert.throws(replay, /approval requires/);
+  pr.labels.push(label);
+  timeline.push({ label, event: "labeled", created_at: runStep.completed_at });
+  assert.throws(replay, /approval requires/);
+  timeline.push({ label, event: "labeled", created_at: new Date(Date.parse(runStep.completed_at) + 1000).toISOString() });
+  replay();
+
+  // A concurrency or manual cancellation of the same shard is not a test failure.
+  pr.labels.length = 0;
+  timeline.length = 0;
+  api.set(annotationsPath, recordedAnnotations["141609983551"]);
+  replay();
+
+  // Without annotation evidence the history cannot be judged.
+  api.delete(annotationsPath);
+  assert.throws(replay, /missing API receipt: check-runs\/987654321/);
+
+  // Multi-page check-run annotations flatten across pages via createGitHubGetter.
+  const calls = [];
+  const firstPageWarnings = Array.from({ length: 100 }, (_, idx) => ({
+    annotation_level: "warning",
+    message: "Warning #" + idx,
+  }));
+  const ghGet = createGitHubGetter((args) => {
+    calls.push(args);
+    if (args.at(-1) === "repos/mlhjyx/gain-saas/check-runs/987654321/annotations?per_page=100") {
+      return JSON.stringify([firstPageWarnings, timeoutAnnotations]);
+    }
+    throw new Error("unexpected gh call: " + args.join(" "));
+  }, "mlhjyx/gain-saas");
+  const flattened = ghGet(annotationsPath, "annotations");
+  assert.equal(flattened.length, 100 + timeoutAnnotations.length);
+  assert.equal(isTimeoutAnnotationSet(flattened), true);
+  assert.deepEqual(calls, [[
+    "api", "--paginate", "--slurp",
+    "repos/mlhjyx/gain-saas/check-runs/987654321/annotations?per_page=100",
+  ]]);
+  api.set(annotationsPath, flattened);
+  assert.throws(replay, /approval requires/);
+});
+
+for (const [name, jobName, stepName, annotationFixture] of [
+  ["aggregate timeout reported as cancelled requires later rerun approval",
+    "e2e", "Verify e2e shard plan union", "timeout"],
+  ["aggregate concurrency cancellation does not require rerun approval",
+    "e2e", "Verify e2e shard plan union", "concurrency"],
+  ["Playwright shard timeout reported as cancelled requires later rerun approval",
+    "e2e (2/4)", "Run Playwright shard 2/4", "timeout"],
+]) {
+  test(name, () => {
+    const [, current] = JSON.parse(readFileSync(
+      new URL("./fixtures/pr-281-e2e-history.json", import.meta.url), "utf8",
+    ));
+    current.jobs.find((job) => job.name === "build · test · contract").steps.push({
+      name: "SaaS outreach and identity entry points",
+      conclusion: "success",
+    });
+    const prior = { ...current.run, id: 1, status: "completed", conclusion: "cancelled" };
+    const completedAt = "2026-12-01T00:01:00Z";
+    const interrupted = {
+      id: 2, name: jobName, status: "completed", conclusion: "cancelled",
+      steps: [{
+        name: stepName, conclusion: "cancelled",
+        started_at: "2026-12-01T00:00:00Z", completed_at: completedAt,
+      }],
+    };
+    const annotations = annotationFixture === "timeout"
+      ? JSON.parse(readFileSync(new URL("./fixtures/check-run-annotations-timeout.json", import.meta.url), "utf8"))
+      : recordedAnnotations["141609983551"];
+    const { id, head_sha: sha, run_attempt: attempt, workflow_id: workflow } = current.run;
+    const pr = { head: { sha }, labels: [] };
+    const timeline = [];
+    const annotationsPath = "check-runs/2/annotations";
+    const api = new Map([
+      ["actions/runs/" + id, current.run],
+      ["actions/workflows/" + workflow + "/runs?head_sha=" + sha, [current.run, prior]],
+      ["actions/runs/" + id + "/attempts/" + attempt + "/jobs", current.jobs],
+      ["actions/runs/1/attempts/1/jobs", [interrupted]],
+      [annotationsPath, annotations],
+      ["pulls/281", pr],
+      ["issues/281/timeline", timeline],
+    ]);
+    const annotationReads = [];
+    const replay = () => checkHistory((path, key) => {
+      if (path.endsWith("/annotations")) annotationReads.push([path, key]);
+      assert.ok(api.has(path), "missing API receipt: " + path);
+      return api.get(path);
+    }, {
+      HEAD_SHA: sha, GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt,
+      PR_NUMBER: "281", CLASSIFY_RESULT: "success", DOCS_ONLY: "false", WEB_E2E_NEEDED: "true",
+      CONTRACT_CHANGED: "false", SHARD_RESULT: "success",
+    });
+    if (annotationFixture === "concurrency") {
+      assert.doesNotThrow(replay);
+      assert.deepEqual(annotationReads, [[annotationsPath, "annotations"]]);
+      return;
+    }
+
+    const requiresApproval = /approval requires ci-test-rerun-approved strictly after the last failure/;
+    assert.throws(replay, requiresApproval);
+    const label = { name: "ci-test-rerun-approved" };
+    pr.labels.push(label);
+    timeline.push({ label, event: "labeled", created_at: completedAt });
+    assert.throws(replay, requiresApproval);
+    timeline.push({ label, event: "labeled", created_at: "2026-12-01T00:01:01Z" });
+    assert.doesNotThrow(replay);
+    assert.deepEqual(annotationReads, Array.from({ length: 3 }, () => [annotationsPath, "annotations"]));
+  });
+}

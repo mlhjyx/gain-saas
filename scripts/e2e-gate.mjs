@@ -205,55 +205,53 @@ function inputExplicitlyFailedBefore(job, step, input) {
   return steps.indexOf(inputs[0]) < steps.indexOf(step);
 }
 
-function recordFailures(job, failures, classifierNeverRan) {
-  if (job.name === "e2e") {
-    if (job.status === "in_progress" && !Array.isArray(job.steps)) return;
-    assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
-    const failed = job.steps.filter(
-      (s) =>
-        ["failure", "timed_out"].includes(s.conclusion) ||
-        (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
-    );
-    if (!failed.length && job.status !== "in_progress") {
-      assert.ok(
-        ["success", "skipped", "cancelled"].includes(job.conclusion),
-        "unclassified failure in " + job.name,
-      );
-    }
-    for (const step of failed) {
-      if (derivedAggregateSteps.has(step.name)) continue;
-      const input = aggregateCheckInputs.get(step.name);
-      if (input && inputExplicitlyFailedBefore(job, step, input)) continue;
-      // A failure without started_at is still a recorded failure: count it from
-      // its completion time instead of dropping it.
-      const kind = classifyStep(step.name);
-      assert.ok(kind, "unclassified failure: " + step.name);
-      if (kind === "setup") continue;
-      const end = Date.parse(step.completed_at);
-      assert.ok(Number.isFinite(end), "missing failure timestamp");
-      failures[kind] = Math.max(failures[kind], end);
-    }
-    return;
-  }
+// GitHub reports a job that hit `timeout-minutes` as conclusion "cancelled" in both the
+// Jobs and Check Runs APIs; only the check-run annotations tell it apart from a manual or
+// concurrency cancellation (both say "The operation was canceled.", a timeout adds this).
+export const JOB_TIMEOUT_ANNOTATION = /has exceeded the maximum execution time/;
+
+export function isTimeoutAnnotationSet(annotations) {
+  assert.ok(Array.isArray(annotations), "check-run annotations must be an array");
+  return annotations.some(
+    (entry) => typeof entry?.message === "string" && JOB_TIMEOUT_ANNOTATION.test(entry.message),
+  );
+}
+
+function recordFailures(job, failures, classifierNeverRan, timedOut) {
+  const aggregate = job.name === "e2e";
+  const aggregateInProgress = aggregate && job.status === "in_progress";
+  if (aggregateInProgress && !Array.isArray(job.steps)) return;
   assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
+  // An executed step interrupted inside a cancelled job may be a platform timeout, which
+  // must not recover without a later rerun approval; classify it from the annotations.
+  const interrupted = job.conclusion === "cancelled" && job.steps.some(
+    (s) => s.conclusion === "cancelled" && s.started_at && classifyStep(s.name) !== "setup",
+  );
+  const jobTimedOut = job.conclusion === "timed_out" || (interrupted && timedOut(job));
   const failed = job.steps.filter(
     (s) =>
       ["failure", "timed_out"].includes(s.conclusion) ||
-      (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
+      (s.conclusion === "cancelled" && jobTimedOut && s.started_at),
   );
-  if (!failed.length) {
+  if (!failed.length && !aggregateInProgress) {
     assert.ok(
       ["success", "skipped", "cancelled"].includes(job.conclusion),
       "unclassified failure in " + job.name,
     );
   }
   for (const step of failed) {
+    if (aggregate) {
+      if (derivedAggregateSteps.has(step.name)) continue;
+      const input = aggregateCheckInputs.get(step.name);
+      if (input && inputExplicitlyFailedBefore(job, step, input)) continue;
+    }
     // The build guard reports the missing output of its cancelled prerequisite.
     // A guard failure after an executed classifier still needs investigation.
     if (classifierNeverRan && job.name === "build · test · contract" && step.name === classificationGuard) continue;
     const kind = classifyStep(step.name);
     assert.ok(kind, "unclassified failure: " + step.name);
     if (kind === "setup") continue;
+    // A failure without started_at is still counted from its completion time.
     const end = Date.parse(step.completed_at);
     assert.ok(Number.isFinite(end), "missing failure timestamp");
     failures[kind] = Math.max(failures[kind], end);
@@ -274,6 +272,10 @@ export function checkHistory(get, env) {
     "actions/workflows/" + current.workflow_id + "/runs?head_sha=" + sha,
     "workflow_runs",
   );
+  const timedOut = (job) => {
+    assert.ok(Number.isSafeInteger(job?.id), "cancelled job " + job?.name + " has no check-run id");
+    return isTimeoutAnnotationSet(get("check-runs/" + job.id + "/annotations", "annotations"));
+  };
   assert.ok(runs.some((run) => run.id === id && run.run_attempt === attempt));
   const jobs = new Map();
   const failures = { check: 0, contract: 0 };
@@ -306,7 +308,7 @@ export function checkHistory(get, env) {
       }
       if (run.id !== id || n !== attempt) {
         const classifierNeverRan = classifierStepNeverExecuted(rows.find(job => job.name === "classify changes"));
-        for (const job of rows) recordFailures(job, failures, classifierNeverRan);
+        for (const job of rows) recordFailures(job, failures, classifierNeverRan, timedOut);
       }
     }
   }
@@ -333,23 +335,26 @@ export function checkHistory(get, env) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  checkHistory((path, key) => {
+export function createGitHubGetter(
+  runGh = (args) => execFileSync("gh", args, { maxBuffer: 64 * 1024 * 1024 }),
+  repository = process.env.GITHUB_REPOSITORY,
+) {
+  return (path, key) => {
     const args = ["api"];
     if (key) args.push("--paginate", "--slurp");
     const suffix = key ? (path.includes("?") ? "&" : "?") + "per_page=100" : "";
     const data = JSON.parse(
-      execFileSync(
-        "gh",
-        [...args, "repos/" + process.env.GITHUB_REPOSITORY + "/" + path + suffix],
-        { maxBuffer: 64 * 1024 * 1024 },
-      ),
+      runGh([...args, "repos/" + repository + "/" + path + suffix]),
     );
     if (!key) return data;
-    if (key === "timeline") return data.flat();
+    if (key === "timeline" || key === "annotations") return data.flat();
     const rows = data.flatMap((page) => page[key]);
     assert.equal(rows.length, data[0].total_count, "incomplete API pagination");
     assert.equal(new Set(rows.map((row) => row.id)).size, rows.length, "duplicate API rows");
     return rows;
-  }, process.env);
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  checkHistory(createGitHubGetter(), process.env);
 }
