@@ -474,6 +474,183 @@ test("head checkHistory requires post-failure rerun approval when Verify web e2e
   run();
 });
 
+test("run 46379014073 fixture: aggregate Verify e2e shard plan union first-failure requires post-failure rerun approval while preserving derived gate exclusion and shard-2 control", () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("./fixtures/pr-291-run-46379014073.json", import.meta.url), "utf8"),
+  );
+  const sha = fixture.run.head_sha;
+  const label = { name: "ci-test-rerun-approved" };
+
+  // Normalize build · test · contract governance rejection to success so we isolate R2-01 vs control.
+  const makeNormalizedAttempt1Jobs = () => {
+    const jobs = structuredClone(fixture.jobs);
+    const buildJob = jobs.find((j) => j.name === "build · test · contract");
+    buildJob.conclusion = "success";
+    for (const step of buildJob.steps) {
+      if (
+        step.name === "Compare candidate gates with event base" ||
+        (step.conclusion === "skipped" &&
+          ![
+            "Docs-only fast path（无代码/合同变化）",
+            "Resolve breaking approval",
+            "oasdiff engine contract breaking",
+          ].includes(step.name))
+      ) {
+        step.conclusion = "success";
+        step.started_at ??= "2026-11-30T08:08:25Z";
+        step.completed_at ??= "2026-11-30T08:08:26Z";
+      }
+    }
+    return jobs;
+  };
+
+  // Scenario A (R2-01): Attempt 1 only fails e2e's "Verify e2e shard plan union" at 08:20:16Z;
+  // Attempt 2 reruns only the aggregate e2e job and inherits Attempt 1's green leaves.
+  {
+    const att1Jobs = makeNormalizedAttempt1Jobs();
+    const att1E2e = att1Jobs.find((j) => j.name === "e2e");
+    att1E2e.conclusion = "failure";
+    const gateStep = att1E2e.steps.find((s) => s.name === "Verify e2e gate result");
+    gateStep.conclusion = "success";
+    const unionStep = att1E2e.steps.find((s) => s.name === "Verify e2e shard plan union");
+    assert.equal(unionStep.started_at, "2026-11-30T08:20:16Z");
+    assert.equal(unionStep.completed_at, "2026-11-30T08:20:16Z");
+    unionStep.conclusion = "failure";
+
+    const currentRun = { ...fixture.run, run_attempt: 2, status: "in_progress", conclusion: null };
+    const att2E2e = {
+      id: 141719999999,
+      name: "e2e",
+      status: "in_progress",
+      conclusion: null,
+      steps: [{ name: "Verify e2e gate result", status: "in_progress", conclusion: null }],
+    };
+    const pr = { head: { sha }, labels: [] };
+    const timeline = [];
+    const api = new Map([
+      ["actions/runs/" + currentRun.id, currentRun],
+      ["actions/workflows/" + currentRun.workflow_id + "/runs?head_sha=" + sha, [currentRun]],
+      ["actions/runs/" + currentRun.id + "/attempts/1/jobs", att1Jobs],
+      ["actions/runs/" + currentRun.id + "/attempts/2/jobs", [att2E2e]],
+      ["pulls/291", pr],
+      ["issues/291/timeline", timeline],
+    ]);
+    const replay = () =>
+      checkHistory(
+        (path) => {
+          assert.ok(api.has(path), "missing API receipt: " + path);
+          return api.get(path);
+        },
+        {
+          HEAD_SHA: sha,
+          GITHUB_RUN_ID: String(currentRun.id),
+          GITHUB_RUN_ATTEMPT: "2",
+          PR_NUMBER: "291",
+          CLASSIFY_RESULT: "success",
+          DOCS_ONLY: "false",
+          WEB_E2E_NEEDED: "true",
+          CONTRACT_CHANGED: "false",
+          SHARD_RESULT: "success",
+        },
+      );
+
+    // 1. No label -> rejected.
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+
+    // 2. Label earlier than failure (08:20:15Z < 08:20:16Z) -> rejected.
+    pr.labels.push(label);
+    timeline.push({ event: "labeled", label, created_at: "2026-11-30T08:20:15Z" });
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+
+    // 3. Label equal to failure timestamp (08:20:16Z == 08:20:16Z) -> rejected.
+    timeline.push({ event: "labeled", label, created_at: "2026-11-30T08:20:16Z" });
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+
+    // 4. Label strictly after failure (08:20:17Z > 08:20:16Z) -> accepted.
+    timeline.push({ event: "labeled", label, created_at: "2026-11-30T08:20:17Z" });
+    replay();
+
+    // 5. Derived aggregate failure exclusion: if unionStep succeeded and only derived
+    // "Verify e2e gate result" failed (e.g. after a shard setup Download failure), no label is needed.
+    pr.labels.length = 0;
+    timeline.length = 0;
+    unionStep.conclusion = "success";
+    gateStep.conclusion = "failure";
+    replay();
+  }
+
+  // Scenario B (Control): Attempt 1 fails shard 2's "Verify web e2e bundle" at 08:09:36Z;
+  // Attempt 2 reruns shard 2 (to green) + aggregate e2e.
+  {
+    const att1Jobs = makeNormalizedAttempt1Jobs();
+    const greenShard2 = structuredClone(att1Jobs.find((j) => j.name === "e2e (2/4)"));
+    const att1Shard2 = att1Jobs.find((j) => j.name === "e2e (2/4)");
+    att1Shard2.conclusion = "failure";
+    const verifyBundleStep = att1Shard2.steps.find((s) => s.name === "Verify web e2e bundle");
+    verifyBundleStep.conclusion = "failure";
+    const failIso = verifyBundleStep.completed_at;
+    assert.ok(failIso, "expected real completed_at on Verify web e2e bundle");
+    for (const laterName of ["Run Playwright shard 2/4", "Verify nonempty shard"]) {
+      const st = att1Shard2.steps.find((s) => s.name === laterName);
+      st.conclusion = "skipped";
+    }
+
+    const currentRun = { ...fixture.run, run_attempt: 2, status: "in_progress", conclusion: null };
+    const att2E2e = {
+      id: 141719999998,
+      name: "e2e",
+      status: "in_progress",
+      conclusion: null,
+      steps: [{ name: "Verify e2e gate result", status: "in_progress", conclusion: null }],
+    };
+    const pr = { head: { sha }, labels: [] };
+    const timeline = [];
+    const api = new Map([
+      ["actions/runs/" + currentRun.id, currentRun],
+      ["actions/workflows/" + currentRun.workflow_id + "/runs?head_sha=" + sha, [currentRun]],
+      ["actions/runs/" + currentRun.id + "/attempts/1/jobs", att1Jobs],
+      ["actions/runs/" + currentRun.id + "/attempts/2/jobs", [greenShard2, att2E2e]],
+      ["pulls/291", pr],
+      ["issues/291/timeline", timeline],
+    ]);
+    const replay = () =>
+      checkHistory(
+        (path) => {
+          assert.ok(api.has(path), "missing API receipt: " + path);
+          return api.get(path);
+        },
+        {
+          HEAD_SHA: sha,
+          GITHUB_RUN_ID: String(currentRun.id),
+          GITHUB_RUN_ATTEMPT: "2",
+          PR_NUMBER: "291",
+          CLASSIFY_RESULT: "success",
+          DOCS_ONLY: "false",
+          WEB_E2E_NEEDED: "true",
+          CONTRACT_CHANGED: "false",
+          SHARD_RESULT: "success",
+        },
+      );
+
+    assert.throws(replay, /approval requires ci-test-rerun-approved strictly after the last failure/);
+    pr.labels.push(label);
+    timeline.push({ event: "labeled", label, created_at: failIso });
+    assert.throws(replay, /approval requires ci-test-rerun-approved strictly after the last failure/);
+    const afterIso = new Date(Date.parse(failIso) + 1000).toISOString();
+    timeline.push({ event: "labeled", label, created_at: afterIso });
+    replay();
+  }
+});
+
 test("verifyShardReceipt, verifyShardPlan, and verifyShardFromEnv reject missing shard/weights, drift, and duplicates", async () => {
   const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

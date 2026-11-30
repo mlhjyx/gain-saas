@@ -179,8 +179,37 @@ function classifierStepNeverExecuted(job) {
     (!step.started_at && (step.conclusion === null || step.conclusion === "cancelled"));
 }
 
+const derivedAggregateSteps = new Set([
+  "Verify e2e gate result",
+  "Reject cancelled candidate",
+]);
+
 function recordFailures(job, failures, classifierNeverRan) {
-  if (job.name === "e2e") return;
+  if (job.name === "e2e") {
+    if (job.status === "in_progress" && !Array.isArray(job.steps)) return;
+    assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
+    const failed = job.steps.filter(
+      (s) =>
+        ["failure", "timed_out"].includes(s.conclusion) ||
+        (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
+    );
+    if (!failed.length && job.status !== "in_progress") {
+      assert.ok(
+        ["success", "skipped", "cancelled"].includes(job.conclusion),
+        "unclassified failure in " + job.name,
+      );
+    }
+    for (const step of failed) {
+      if (!step.started_at || derivedAggregateSteps.has(step.name)) continue;
+      const kind = classifyStep(step.name);
+      assert.ok(kind, "unclassified failure: " + step.name);
+      if (kind === "setup") continue;
+      const end = Date.parse(step.completed_at);
+      assert.ok(Number.isFinite(end), "missing failure timestamp");
+      failures[kind] = Math.max(failures[kind], end);
+    }
+    return;
+  }
   assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
   const failed = job.steps.filter(
     (s) =>
