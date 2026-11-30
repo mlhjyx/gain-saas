@@ -1,0 +1,72 @@
+{
+  "A01": {
+    "name": "最后准发",
+    "state": "not_implemented",
+    "reason": "待 6b 的真栈场景进入 main"
+  },
+  "A02": {
+    "name": "公司停发",
+    "state": "not_implemented",
+    "reason": "待 6b 的真栈场景进入 main"
+  },
+  "A03": {
+    "name": "未知交接及重签",
+    "state": "not_implemented",
+    "reason": "待 6b 的真栈场景进入 main"
+  },
+  "A04": {
+    "name": "T0 与 SMTP",
+    "state": "not_implemented",
+    "reason": "待 6b 的真栈场景进入 main"
+  },
+  "A05": {
+    "name": "未知金额",
+    "state": "not_implemented",
+    "reason": "待 6c 的真栈场景进入 main"
+  },
+  "A06": {
+    "name": "零与正负毛利",
+    "state": "not_implemented",
+    "reason": "待 6c 的真栈场景进入 main"
+  },
+  "A07": {
+    "name": "运营对账身份",
+    "state": "not_implemented",
+    "reason": "待 6b 的真栈场景进入 main"
+  },
+  "A08": {
+    "name": "获客 v3 准入与权限",
+    "state": "blocked",
+    "reason": "缺少采用后的双仓 v3 真栈配对"
+  },
+  "A09": {
+    "name": "并发、丢 202 与终态",
+    "state": "blocked",
+    "reason": "缺少采用后的双仓 v3 真栈配对"
+  },
+  "A10": {
+    "name": "技术记录与物理派发",
+    "state": "blocked",
+    "reason": "缺少采用后的双仓 v3 真栈配对"
+  },
+  "A11": {
+    "name": "v2 回放及旧单",
+    "state": "blocked",
+    "reason": "缺少采用后的双仓 v3 真栈配对"
+  },
+  "A12": {
+    "name": "单次费用事实",
+    "state": "blocked",
+    "reason": "缺少采用后的双仓 v3 真栈配对"
+  },
+  "A13": {
+    "name": "双读、停旧、回退与隔离",
+    "state": "blocked",
+    "reason": "缺少采用后的双仓 v3 真栈配对"
+  },
+  "A14": {
+    "name": "注册、邀请、成员",
+    "state": "not_implemented",
+    "reason": "待 6b 的真栈场景进入 main"
+  }
+}

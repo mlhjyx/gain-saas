@@ -64,6 +64,7 @@ test("history uses the full run set and inherits only within the current run", (
       "Build (shared → ops-pg → engine-client → server → web)",
       "Web typecheck",
       "Test",
+      "SaaS outreach and identity entry points",
     ]),
   ];
   const current = {
@@ -115,6 +116,10 @@ test("history uses the full run set and inherits only within the current run", (
   api
     .get("issues/2/timeline")
     .push({ event: "labeled", label, created_at: "2026-01-01T00:01:00Z" });
+  run();
+  const entryStep = core.find((j) => j.name === "build · test · contract").steps.pop();
+  assert.throws(run, /missing successful SaaS outreach and identity entry points/);
+  core.find((j) => j.name === "build · test · contract").steps.push(entryStep);
   run();
   api.get("actions/runs/4/attempts/2/jobs").pop();
   assert.throws(run, /missing attempt/);
@@ -184,6 +189,11 @@ test("PR #281 cancelled matrix and classification guard do not require rerun app
   const [prior, current] = JSON.parse(readFileSync(
     new URL("./fixtures/pr-281-e2e-history.json", import.meta.url), "utf8",
   ));
+  // Keep the captured cancellation and supply the new receipt for the current build.
+  current.jobs.find((job) => job.name === "build · test · contract").steps.push({
+    name: "SaaS outreach and identity entry points",
+    conclusion: "success",
+  });
   const label = { name: "ci-test-rerun-approved" };
   const sha = current.run.head_sha;
   const pr = { head: { sha }, labels: [] };
@@ -275,6 +285,11 @@ test("PR #285 classifier cancelled before its classification step does not requi
   const [prior, current] = JSON.parse(readFileSync(
     new URL("./fixtures/pr-285-e2e-history.json", import.meta.url), "utf8",
   ));
+  // Replay the historical cancellation with today's successful candidate build receipts.
+  current.jobs.find((job) => job.name === "build · test · contract").steps.push({
+    name: "SaaS outreach and identity entry points",
+    conclusion: "success",
+  });
   const sha = current.run.head_sha;
   const pr = { head: { sha }, labels: [] };
   const timeline = [];
