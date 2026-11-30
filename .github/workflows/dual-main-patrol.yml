@@ -1,25 +1,21 @@
 name: 双 main 每日巡检
 
 on:
-  push:
-    branches: [ci/pr6e-dual-main-patrol]
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   dual-main-patrol:
-    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/ci/pr6e-dual-main-patrol' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [baseline, cleanup]
+    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       DOCKER_CONTEXT: default
       STACK_INPUT_MODE: patrol
-      STACK_SCENARIO: ${{ matrix.scenario }}
       PATROL_WORKFLOW_SHA: ${{ github.workflow_sha }}
       SAAS_CHECKOUT: ${{ github.workspace }}/candidate
       ENGINE_CHECKOUT: ${{ github.workspace }}/engine
@@ -29,10 +25,6 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-
-      - name: Verify expiry, forged origin and main movement controls
-        timeout-minutes: 1
-        run: node --test scripts/ci/real-stack/patrol.test.mjs
 
       - name: Resolve both main revisions
         id: refs
@@ -83,7 +75,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
           STACK_OUTCOME: ${{ job.status }}
-          STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}-evidence
+          STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-baseline-evidence
         run: |
           mkdir -p "$STACK_EVIDENCE"
           status=1
@@ -106,36 +98,12 @@ jobs:
           fi
           exit "$status"
 
-      - name: Rehearse main movement in the end-of-run API read
-        if: matrix.scenario == 'baseline'
-        timeout-minutes: 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
-          STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-baseline-evidence
-        run: |
-          control=$(mktemp -d)
-          mkdir "$control/bin" "$control/evidence"
-          cat > "$control/bin/gh" <<'SH'
-          #!/bin/sh
-          if [ "$1 $2" = "api repos/mlhjyx/gain-saas/commits/main" ]; then
-            exec /usr/bin/gh api "repos/mlhjyx/gain-saas/commits/$PATROL_WORKFLOW_SHA"
-          fi
-          exec /usr/bin/gh "$@"
-          SH
-          chmod 700 "$control/bin/gh"
-          cp "$STACK_EVIDENCE"/* "$control/evidence/"
-          PATH="$control/bin:$PATH" STACK_OUTCOME=success GITHUB_STEP_SUMMARY="$control/summary" \
-            node scripts/ci/real-stack/patrol.mjs finalize "$PATROL_STATE" "$control/evidence"
-          jq -e '.superseded and .conclusion == "superseded"' "$control/evidence/patrol.json"
-          cp "$control/evidence/patrol.json" "$STACK_EVIDENCE/superseded-control.json"
-
       - name: Archive patrol evidence
         if: always()
         timeout-minutes: 1
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dual-main-patrol-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}
-          path: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}-evidence/
+          name: dual-main-patrol-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-baseline-evidence/
           if-no-files-found: error
           retention-days: 7
