@@ -412,6 +412,7 @@ test("head checkHistory requires post-failure rerun approval when Verify web e2e
       "Build (shared → ops-pg → engine-client → server → web)",
       "Web typecheck",
       "Test",
+      "SaaS outreach and identity entry points",
     ]),
     job("build web (e2e)", ["Build shared + web (e2e 产物)", "Upload web e2e bundle"]),
   ];
@@ -500,6 +501,18 @@ test("run 46379014073 fixture: aggregate Verify e2e shard plan union first-failu
   const makeNormalizedAttempt1Jobs = () => {
     const jobs = structuredClone(fixture.jobs);
     const buildJob = jobs.find((j) => j.name === "build · test · contract");
+    // The recorded run predates the outreach/identity entry-point step that #293 added to
+    // build · test · contract; record it as executed so the fixture matches the current workflow.
+    if (!buildJob.steps.some((step) => step.name === "SaaS outreach and identity entry points")) {
+      const testStep = buildJob.steps.findIndex((step) => step.name === "Test");
+      buildJob.steps.splice(testStep + 1, 0, {
+        name: "SaaS outreach and identity entry points",
+        status: "completed",
+        conclusion: "success",
+        started_at: "2026-11-30T08:15:00Z",
+        completed_at: "2026-11-30T08:15:11Z",
+      });
+    }
     buildJob.conclusion = "success";
     for (const step of buildJob.steps) {
       if (
