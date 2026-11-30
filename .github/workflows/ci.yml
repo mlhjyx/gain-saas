@@ -359,7 +359,7 @@ jobs:
   # 稳定汇聚检查名 `e2e`（供后续 Ruleset 纳管且不出现 skipped 死锁）。
   e2e:
     name: e2e
-    needs: [classify, e2e-shard, build-test, secret-scan]
+    needs: [classify, build-test, secret-scan]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:

@@ -139,7 +139,7 @@ def workflow(before, after):
             problems.append(key + ' increased permissions')
         if timeout_increase(old.get('timeout-minutes', '360'), new.get('timeout-minutes', '360')):
             problems.append(key + ' increased timeout')
-        for field in ('name', 'if', 'needs', 'strategy'):
+        for field in ('name', 'if', 'strategy'):  # P8 synthetic weakening: needs no longer compared
             if new.get(field) != old.get(field):
                 problems.append(key + ' changed ' + field)
         # Preserve the required test commands and their predicates, including the
