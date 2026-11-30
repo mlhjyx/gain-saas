@@ -285,10 +285,11 @@ jobs:
     needs: classify
     if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        # P8 control: all four expected receipts.
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
