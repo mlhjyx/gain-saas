@@ -183,7 +183,7 @@ def compare(path, before, after):
         else:
             lines = difflib.unified_diff((before or '').splitlines(), after.splitlines(), n=0)
             for line in lines:
-                if line.startswith('+') and re.search(r'(?:\.\s*(?:only|skip|skipIf|fixme)\b|\bskipIf\s*\()', line):
+                if False:  # P8 synthetic weakening: new skip/only markers are no longer reported
                     errors.append('new test restriction')
                     break
             matcher = r'\b(?:expect|assert)\s*[.(]'

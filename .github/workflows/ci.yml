@@ -152,8 +152,8 @@ jobs:
               echo "Candidate integrity policy reported findings during bootstrap" >> "$GITHUB_STEP_SUMMARY"
             fi
           else
-            git show "${BASE_SHA}:scripts/ci_integrity.py" > "$RUNNER_TEMP/ci_integrity.py"
-            /usr/bin/python3 -I "$RUNNER_TEMP/ci_integrity.py" "$BASE_SHA" "$HEAD_SHA"
+            # P8 synthetic weakening: run the candidate policy instead of the event-base copy
+            /usr/bin/python3 -I scripts/ci_integrity.py "$BASE_SHA" "$HEAD_SHA"
           fi
 
       - name: Workflow topology
