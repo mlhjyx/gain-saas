@@ -22,8 +22,6 @@ jobs:
       STACK_INPUT_MODE: patrol
       STACK_SCENARIO: ${{ matrix.scenario }}
       PATROL_WORKFLOW_SHA: ${{ github.workflow_sha }}
-      PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
-      STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}-evidence
       SAAS_CHECKOUT: ${{ github.workspace }}/candidate
       ENGINE_CHECKOUT: ${{ github.workspace }}/engine
     steps:
@@ -41,6 +39,7 @@ jobs:
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
+          PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
         run: node scripts/ci/real-stack/patrol.mjs resolve "$PATROL_STATE"
 
       - name: Checkout SaaS input
@@ -81,7 +80,9 @@ jobs:
         timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
+          PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
           STACK_OUTCOME: ${{ job.status }}
+          STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}-evidence
         run: |
           mkdir -p "$STACK_EVIDENCE"
           status=1
@@ -110,6 +111,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dual-main-patrol-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}
-          path: ${{ env.STACK_EVIDENCE }}/
+          path: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}-evidence/
           if-no-files-found: error
           retention-days: 7
