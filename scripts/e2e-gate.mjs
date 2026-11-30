@@ -14,18 +14,24 @@ export function recordAttempt(jobs, attempt) {
 export function verifyShards(classification, needed, result, jobs) {
   assert.equal(classification, "success", "classification failed");
   assert.ok(["true", "false"].includes(needed), "missing or invalid web_e2e_needed");
+  const webBuild = jobs.get("build web (e2e)");
   const shards = [...jobs.values()].filter((job) => job.name.startsWith("e2e ("));
   if (needed === "false") {
     assert.equal(result, "skipped");
+    if (webBuild) assert.equal(webBuild.conclusion, "skipped", "expected build web (e2e) skipped");
     assert.ok(shards.every((job) => job.conclusion === "skipped"));
     return;
   }
   assert.equal(result, "success");
   assert.equal(shards.length, 4);
+  if (webBuild) {
+    requireSteps(jobs, "build web (e2e)", ["Build shared + web (e2e 产物)"]);
+  }
   for (let i = 1; i <= 4; i++) {
     const job = jobs.get("e2e (" + i + "/4)");
     assert.equal(job?.conclusion, "success", "missing or unsuccessful shard " + i);
-    for (const name of ["Run Playwright shard " + i + "/4", "Verify nonempty shard"]) {
+    const prepStep = webBuild ? "Verify web e2e bundle" : "Build shared + web (e2e 产物)";
+    for (const name of [prepStep, "Run Playwright shard " + i + "/4", "Verify nonempty shard"]) {
       assert.deepEqual(
         job.steps.filter((step) => step.name === name).map((step) => step.conclusion),
         ["success"],
@@ -52,6 +58,10 @@ export function verifyApproval(pr, events, sha, failure, name = "ci-test-rerun-a
 const setup = new Set([
   "Ensure system workflow parser",
   "Upload Playwright artifacts on failure",
+  "Upload web e2e bundle",
+  "Post Upload web e2e bundle",
+  "Download web e2e bundle",
+  "Post Download web e2e bundle",
   "Set up job",
   "Complete job",
   "Install",
@@ -79,6 +89,7 @@ const checks = new Set([
   "Test",
   "Web typecheck",
   "Verify nonempty shard",
+  "Verify web e2e bundle",
   "Workflow topology",
   "CI governance tests",
   "Engine call surface",

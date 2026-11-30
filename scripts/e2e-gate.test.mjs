@@ -3,10 +3,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { checkHistory, verifyShards, recordAttempt, verifyApproval } from "./e2e-gate.mjs";
+import "./e2e-web-bundle.test.mjs";
 const shard = (i) => ({
   name: "e2e (" + i + "/4)",
   conclusion: "success",
   steps: [
+    { name: "Build shared + web (e2e 产物)", conclusion: "success" },
     { name: "Run Playwright shard " + i + "/4", conclusion: "success" },
     { name: "Verify nonempty shard", conclusion: "success" },
   ],
@@ -22,7 +24,7 @@ test("current run inherits untouched shards and rejects absent, incomplete, or d
     assert.throws(() => verifyShards("success", scope, "success", jobs));
   assert.throws(() => verifyShards("failure", "false", "skipped", jobs));
   verifyShards("success", "false", "skipped", new Map());
-  jobs.get("e2e (1/4)").steps[0].conclusion = "skipped";
+  jobs.get("e2e (1/4)").steps[1].conclusion = "skipped";
   assert.throws(() => verifyShards("success", "true", "success", jobs));
   jobs.delete("e2e (1/4)");
   assert.throws(() => verifyShards("success", "true", "success", jobs));
@@ -313,4 +315,111 @@ test("PR #285 classifier cancelled before its classification step does not requi
   assert.throws(replay, /approval requires/);
   classifier.conclusion = "cancelled";
   replay();
+});
+
+test("verifyShards enforces build web (e2e) producer and per-shard bundle digest verification", () => {
+  const bundleJob = () => ({
+    name: "build web (e2e)",
+    conclusion: "success",
+    steps: [{ name: "Build shared + web (e2e 产物)", conclusion: "success" }],
+  });
+  const bundleShard = (i) => ({
+    name: "e2e (" + i + "/4)",
+    conclusion: "success",
+    steps: [
+      { name: "Verify web e2e bundle", conclusion: "success" },
+      { name: "Run Playwright shard " + i + "/4", conclusion: "success" },
+      { name: "Verify nonempty shard", conclusion: "success" },
+    ],
+  });
+
+  const jobs = new Map();
+  recordAttempt(jobs, [bundleJob(), ...[1, 2, 3, 4].map(bundleShard)]);
+  verifyShards("success", "true", "success", jobs);
+
+  // Missing Verify web e2e bundle on any shard fails closed.
+  jobs.get("e2e (2/4)").steps[0].conclusion = "skipped";
+  assert.throws(() => verifyShards("success", "true", "success", jobs), /Verify web e2e bundle/);
+  jobs.get("e2e (2/4)").steps[0].conclusion = "success";
+
+  // Unsuccessful build web (e2e) fails closed.
+  jobs.get("build web (e2e)").conclusion = "failure";
+  assert.throws(() => verifyShards("success", "true", "success", jobs), /build web \(e2e\)/);
+  jobs.get("build web (e2e)").conclusion = "success";
+
+  // Removing build web (e2e) while shards have no local build step also fails closed.
+  jobs.delete("build web (e2e)");
+  assert.throws(() => verifyShards("success", "true", "success", jobs), /Build shared \+ web/);
+
+  // When web_e2e_needed is false, build web (e2e) must also be skipped.
+  const skippedJobs = new Map();
+  recordAttempt(skippedJobs, [{ name: "build web (e2e)", conclusion: "failure", steps: [] }]);
+  assert.throws(() => verifyShards("success", "false", "skipped", skippedJobs));
+  skippedJobs.get("build web (e2e)").conclusion = "skipped";
+  verifyShards("success", "false", "skipped", skippedJobs);
+});
+
+test("verifyShardReceipt and verifyUnion reject unexpected skips, missing cases, and duplicates", async () => {
+  const { verifyShardReceipt, verifyUnion } = await import("./verify-playwright-count.mjs");
+  const makeReport = (entries) => ({
+    suites: [
+      {
+        title: "sample.spec.ts",
+        specs: entries.map(([title, projectName, expectedStatus, statuses]) => ({
+          file: "sample.spec.ts",
+          title,
+          tests: [
+            {
+              expectedStatus,
+              projectName,
+              results: statuses.map((status) => ({ status })),
+            },
+          ],
+        })),
+      },
+    ],
+  });
+
+  const valid = makeReport([
+    ["case A", "desktop", "passed", ["passed"]],
+    ["smoke", "real-stack", "skipped", ["skipped"]],
+  ]);
+  assert.equal(verifyShardReceipt(valid, ["[desktop] sample.spec.ts › case A"]), 1);
+  assert.throws(
+    () => verifyShardReceipt(valid, ["[desktop] sample.spec.ts › case A", "[desktop] sample.spec.ts › case B"]),
+    /do not match expected/,
+  );
+
+  const unexpectedSkip = makeReport([["case A", "desktop", "skipped", ["skipped"]]]);
+  assert.throws(() => verifyShardReceipt(unexpectedSkip), /shard contains no executed cases/);
+
+  const partialDesktopSkip = makeReport([
+    ["case A", "desktop", "passed", ["passed"]],
+    ["case B", "desktop", "skipped", ["skipped"]],
+  ]);
+  assert.throws(() => verifyShardReceipt(partialDesktopSkip), /unexpected unexecuted or skipped test/);
+
+  const full = makeReport([
+    ["c1", "desktop", "passed", []],
+    ["c2", "desktop", "passed", []],
+    ["c3", "desktop", "passed", []],
+    ["c4", "desktop", "passed", []],
+  ]);
+  const s1 = makeReport([["c1", "desktop", "passed", []]]);
+  const s2 = makeReport([["c2", "desktop", "passed", []]]);
+  const s3 = makeReport([["c3", "desktop", "passed", []]]);
+  const s4 = makeReport([["c4", "desktop", "passed", []]]);
+  assert.deepEqual(verifyUnion(full, [s1, s2, s3, s4]), { shardCounts: [1, 1, 1, 1], total: 4 });
+
+  // Duplicate across shards
+  assert.throws(() => verifyUnion(full, [s1, s1, s3, s4]), /duplicate case/);
+  // Missing case
+  const fullWith5 = makeReport([
+    ["c1", "desktop", "passed", []],
+    ["c2", "desktop", "passed", []],
+    ["c3", "desktop", "passed", []],
+    ["c4", "desktop", "passed", []],
+    ["c5", "desktop", "passed", []],
+  ]);
+  assert.throws(() => verifyUnion(fullWith5, [s1, s2, s3, s4]), /union of 4 shards does not equal/);
 });

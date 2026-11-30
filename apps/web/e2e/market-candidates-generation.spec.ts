@@ -13,8 +13,10 @@ import {
   revision,
   setup,
 } from "./support/market-candidates-fixtures";
+test.describe.configure({ mode: "parallel" });
 for (const cell of matrix)
   test.describe(cell.label, () => {
+    test.describe.configure({ mode: "parallel" });
     test.afterEach(async ({ page }, info) => {
       await accessibleState(page);
       const screenshot = info.outputPath("state.png");
