@@ -151,6 +151,17 @@ function cancelledBeforeExecution(job) {
   );
 }
 
+// The classifier output is missing whenever its job is cancelled before the
+// classification step itself executes (for example while it is still checking
+// out), so the build guard's failure only reports that cancellation. If the
+// classification step started, a guard failure still needs investigation.
+function classifierStepNeverExecuted(job) {
+  if (job?.conclusion !== "cancelled" || !Array.isArray(job.steps)) return false;
+  const step = job.steps.find((s) => s.name === "Classify candidate changes");
+  return !step || step.conclusion === "skipped" ||
+    (!step.started_at && (step.conclusion === null || step.conclusion === "cancelled"));
+}
+
 function recordFailures(job, failures, classifierNeverRan) {
   if (job.name === "e2e") return;
   assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
@@ -223,7 +234,7 @@ export function checkHistory(get, env) {
         recordAttempt(jobs, receipts);
       }
       if (run.id !== id || n !== attempt) {
-        const classifierNeverRan = cancelledBeforeExecution(rows.find(job => job.name === "classify changes"));
+        const classifierNeverRan = classifierStepNeverExecuted(rows.find(job => job.name === "classify changes"));
         for (const job of rows) recordFailures(job, failures, classifierNeverRan);
       }
     }
