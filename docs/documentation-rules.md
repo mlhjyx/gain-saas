@@ -3,7 +3,7 @@
 > 文档 ID：`DOC-DOCUMENTATION-RULES-GAIN-SAAS-001`
 > 生命周期：`GUIDE`
 > 制定日期：2026-10-25（2026-11-04 改为单一源引用，原副本与 backend 仅一行差异且含悬空链接）
-> 最后核验：2026-11-30（PR 5a 核对 CI 的分类与必需步骤）
+> 最后核验：2026-11-30（同步 O-A/O-B `main` ruleset 切换后的真实状态与紧急处理流程）
 > 适用范围：gain-saas 仓的文档放置与维护。
 
 本仓不再维护独立的文档目录规则副本。规则的唯一正文以 backend 仓 `docs/documentation-rules.md` 为准（含第 8 节「文档角色表」）；两仓规则若出现差异，以 backend 版本为准并回写本仓差异清单。
@@ -21,9 +21,42 @@
 
 纯文档变更须人工核对入口链接、锚点与事实来源，也可在工作区运行跨仓只读检查，命令见 [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md)。
 
-## 2. 引用
+## 2. main 合并保护与紧急处理流程
+
+跨仓合并保护原则与紧急处置规范以 `global-backend` 的 [`docs/backend/ci-merge-automation.md`](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md) 为准，本节同步记录 `gain-saas` 自身的 `main` ruleset 真实状态与同口径紧急处理流程。
+
+### 2026-11-30 ruleset 切换状态（产品负责人授权 O-A/O-B）
+
+经产品负责人 2026-11-30 04:00 CST 批准 O-A 与 O-B 按推荐执行，并在隔离演练通过且 `main` 连续 6 次推送四片 `e2e` 全绿后，主控于 `2026-11-30T10:55:36.947+08:00` 切换 `mlhjyx/gain-saas` 的 `protect-main`（ruleset ID `27093506`，`enforcement: active`，作用于 `~DEFAULT_BRANCH`）并读回确认：
+
+| 项目 | 切换前（`saas-ruleset-before-20261130T105516.json`） | 切换后读回（`saas-protect-main-after.json`） |
+| --- | --- | --- |
+| `strict_required_status_checks_policy` | `false` | `true`（合并前必须同步最新 `main`） |
+| `allowed_merge_methods` | `["squash"]` | `["squash"]`（仅允许 squash） |
+| `bypass_actors` / `current_user_can_bypass` | `RepositoryRole` `actor_id: 5` `bypass_mode: "always"` / `"always"` | `[]` / `"never"`（移除管理员常设绕过） |
+| `required_status_checks` | `build · test · contract`、`secret scan`（2 项，未绑定来源） | `build · test · contract`、`secret scan`、`e2e`（3 项，全部绑定 `integration_id: 15368` GitHub Actions） |
+
+其余规则保持不变：禁止 deletion 与 non-fast-forward、`required_approving_review_count: 0`、`require_code_owner_review: false`、`dismiss_stale_reviews_on_push: true`、`required_review_thread_resolution: true`、`require_extra_approval_for_unattributed_changes: true`。
+
+- **读回证据位置**：切换前导出、目标载荷、PUT 回执、切换后读回与回退载荷存放在工作区 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/evidence/ruleset-switch/`（`saas-ruleset-before-20261130T105516.json`、`saas-protect-main-target.json`、`saas-protect-main-put-response.json`、`saas-protect-main-after.json`、`saas-protect-main-rollback.json`）。
+- **真实 PR 证据**：切换后在途的 Dependabot PR #281 合并状态立即变为 `BEHIND`（要求先同步最新 `main`）。
+- **旧演练 ruleset**：本仓另有 2026-11-11 的旧演练 ruleset `27039581`（`ci-f03-rehearsal-20261111`）仍处于 `active`，不属本次切换范围，仅如实提及、不做改动。
+
+### 紧急处理流程
+
+去掉管理员常设绕过（`bypass_actors: []`）后，若遇紧急情况（例如 GitHub Actions 平台故障导致必需检查无法产生结果、需要紧急止血或回退），按以下流程由产品负责人本人执行（与 Backend [`ci-merge-automation.md#紧急处理流程`](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md#%E7%B4%A7%E6%80%A5%E5%A4%84%E7%90%86%E6%B5%81%E7%A8%8B) 保持一致，如有细则更新以 Backend 文档为准）；**研发 Agent 不得自行修改 ruleset、仓库设置或分支保护权限**：
+
+1. 先暂停受影响仓的常规合并与发布。
+2. 记录故障现象、精确对象 SHA、唯一必要动作、授权者、操作者和恢复截止时间。
+3. 由产品负责人本人先备份当前 ruleset 完整配置，再在 GitHub 网页临时修改该仓 `protect-main` ruleset，只做完成该动作所需的最小变更，只执行已登记的这一项必要动作。
+4. 动作完成后立即用备份恢复原 ruleset 配置并读回确认（`strict_required_status_checks_policy: true`、三项必需检查全部绑定 `integration_id: 15368`、仅 `squash`、`bypass_actors: []`、`current_user_can_bypass: "never"`）。
+5. 核对 GitHub rule-suite 记录、主线最新状态以及至少一个应被规则拒绝的反例，确认保护有效后再解除合并与发布冻结。
+6. 若无法恢复原 ruleset 或核对不通过，必须维持冻结并立即通知产品负责人处理，不得在保护缺失状态下恢复常规合并。
+
+## 3. 引用
 
 - 规则正文（本机）：`/global/backend/docs/documentation-rules.md`
 - 规则正文（GitHub）：[global-backend/docs/documentation-rules.md](https://github.com/mlhjyx/global-backend/blob/main/docs/documentation-rules.md)
+- 跨仓 CI、合并保护与紧急处理权威规范（GitHub）：[global-backend/docs/backend/ci-merge-automation.md](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md)
 - 跨仓文档门户（GitHub）：[global-backend/docs/README.md](https://github.com/mlhjyx/global-backend/blob/main/docs/README.md)
 - 跨仓校验说明（GitHub）：[global-backend/docs/governance/docs-verification.md](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md)
