@@ -25,6 +25,7 @@ export default defineConfig({
     channel: process.env.CI ? undefined : 'chrome',
     headless: true,
     locale: 'zh-CN',
+    trace: 'retain-on-failure',
     viewport: { height: 900, width: 1440 },
   },
   webServer: {
