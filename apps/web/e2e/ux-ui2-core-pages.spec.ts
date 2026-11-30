@@ -339,8 +339,7 @@ test('合规待核的同页研判不会采用较宽松的列表摘要恢复联�
     social_profiles: [],
     status: 'REVIEW',
   });
-  await loginAs(page);
-  await page.goto('/leads?queue=sanctions_hold');
+  await loginAs(page, undefined, '/leads?queue=sanctions_hold');
   const pane = page.locator('[data-gs="lead-review-pane"]');
   await expect(pane.getByRole('heading', { name: lead!.company.name })).toBeVisible();
   await expect.poll(() => backend.callsTo('GET', '/leads/lead-ui2-1/package').length).toBeGreaterThan(0);

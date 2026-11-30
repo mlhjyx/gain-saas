@@ -208,8 +208,7 @@ test('草稿只提供启用操作，启用后跳到独立寻源方案入口', as
     current = { ...PROFILE, status: 'ACTIVE', version: 2 };
     return current;
   }));
-  await loginAs(page);
-  await page.goto('/find-buyers');
+  await loginAs(page, undefined, '/find-buyers');
 
   await expect(page.locator("[data-gs='icp-overview']")).toBeVisible();
   await expect(page.locator("[data-gs='icp-next']")).toHaveCount(0);

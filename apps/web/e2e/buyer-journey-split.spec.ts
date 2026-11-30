@@ -115,8 +115,7 @@ test('画像概览只用目标市场，保留历史名称并按需读取判断�
     excludedDomains: ['retail.example'],
     stats: { totalRecorded: 1 },
   });
-  await loginAs(page);
-  await page.goto('/find-buyers');
+  await loginAs(page, undefined, '/find-buyers');
 
   const oversight = page.locator('[data-gs="icp-overview"]');
   await expect(oversight.locator('[data-gs="icp-target-markets"]')).toHaveText('德国、奥地利、德语区');
@@ -156,8 +155,7 @@ test('从画像到方案，确认和二次确认发起都在寻源记录中完�
   backend.set('POST', '/query-plans/plan-1/confirm', respond(() => ({ ...PLAN, status: (planStatus = 'READY') })));
   backend.set('POST', '/tasks/task-1/runs', { runId: RUN.id, status: 'RUNNING', taskRunId: 'attempt-new' });
   backend.set('GET', '/discovery-runs/run-1', { ...RUN, status: 'RUNNING' });
-  await loginAs(page);
-  await page.goto('/find-buyers?icp=profile-1');
+  await loginAs(page, undefined, '/find-buyers?icp=profile-1');
 
   await page.getByRole('link', { name: '确认方案' }).click();
   await expect(page).toHaveURL(/\/tasks\?icp=profile-1&tab=plan&plan=plan-1/);

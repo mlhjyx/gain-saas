@@ -137,6 +137,8 @@ test("history uses the full run set and inherits only within the current run", (
   prior.conclusion = "failure";
   api.set(history, []);
   assert.throws(run, /missing attempt/);
+  api.set(history, [{ name: "failed job", conclusion: "failure", steps: [] }]);
+  assert.throws(run, /unclassified failure in failed job/);
   prior.conclusion = "cancelled";
   api.get("issues/2/timeline").length = 0;
   api.set(history, [{ ...failed, conclusion: "cancelled" }]);
@@ -213,6 +215,11 @@ test("PR #281 cancelled matrix and classification guard do not require rerun app
   classifier.conclusion = "success"; // guard can also fail because classifier outputs are invalid
   assert.throws(replay, /approval requires/);
   classifier.conclusion = "cancelled";
+  classifier.steps[0].conclusion = "cancelled";
+  classifier.steps[0].started_at = "2026-11-29T21:25:37Z";
+  assert.throws(replay, /approval requires/);
+  classifier.steps[0].conclusion = "skipped";
+  classifier.steps[0].started_at = null;
 
   // A real test failure in the very same cancelled attempt still requires approval.
   const shard = structuredClone(current.jobs.find(job => job.name === "e2e (1/4)"));

@@ -289,8 +289,7 @@ test('数据与隐私页（管理员）：异步导出创建/筛选/翻页/流�
 test('数据与隐私页（普通成员）：路由守卫拦截管理员专属页且零导出/离网请求', async ({ page }) => {
   const backend = await installMockBackend(page, { displayName: '成员测试公司', role: 'member' });
 
-  await loginAs(page);
-  await page.goto('/settings/privacy');
+  await loginAs(page, undefined, '/settings/privacy');
 
   await expect(page.locator('[data-gs="data-exports-card"]')).toHaveCount(0);
   await expect(page.locator('[data-gs="workspace-offboarding-card"]')).toHaveCount(0);

@@ -87,8 +87,7 @@ test('联系人和所属公司并排，分开查看个人和企业渠道与可�
   backend.set('GET', `${LEAD}/package`, { ...leadPackage, company_overview: companyOverview });
   backend.set('GET', COMPANY, canonicalCompany);
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
-  await loginAs(page);
-  await page.goto(`${LEAD}?tab=people&icp=profile-pumps&queue=recommended`);
+  await loginAs(page, undefined, `${LEAD}?tab=people&icp=profile-pumps&queue=recommended`);
 
   await expect(page.getByRole('heading', { level: 1, name: '联系人与联系方式' })).toBeVisible();
   const person = page.locator('[data-gs="lead-contact-identity"]');
@@ -153,8 +152,7 @@ test('普通成员能查看旧线索的企业公开资料，个人接口和未�
     company: { ...leadPackage.company, city: null, country: 'DE' },
   });
   backend.set('GET', COMPANY, canonicalCompany);
-  await loginAs(page);
-  await page.goto(`${LEAD}?tab=people`);
+  await loginAs(page, undefined, `${LEAD}?tab=people`);
 
   const company = page.locator('[data-gs="lead-contact-company"]');
   await expect(company.getByRole('heading', { name: COMPANY_NAME })).toBeVisible();
@@ -181,8 +179,7 @@ test('个人联系人读取失败时先看企业资料，可在原页重试', as
     });
     return true;
   });
-  await loginAs(page);
-  await page.goto(`${LEAD}?tab=people`);
+  await loginAs(page, undefined, `${LEAD}?tab=people`);
 
   const company = page.locator('[data-gs="lead-contact-company"]');
   const error = page.locator('[data-gs="decision-makers-error"]');
@@ -207,8 +204,7 @@ test('具名邮箱被服务端禁联时，写邮件按目标核验而不打开�
     blockedAll: true,
     channels: { mailto: { allowed: false, reasonCode: 'SUPPRESSED' } },
   });
-  await loginAs(page);
-  await page.goto(`${LEAD}?tab=people`);
+  await loginAs(page, undefined, `${LEAD}?tab=people`);
 
   const email = page.locator('[data-gs="person-contact-channels"] [data-channel="email"]');
   const compose = email.getByRole('button', { name: '写邮件' });
@@ -235,8 +231,7 @@ test('合规待核时保留企业资料，隐藏联系渠道和补强入口', as
     sanctions: { screened_at: NOW, status: 'potential_match' },
   });
   backend.set('GET', COMPANY, canonicalCompany);
-  await loginAs(page);
-  await page.goto(`${LEAD}?tab=people`);
+  await loginAs(page, undefined, `${LEAD}?tab=people`);
 
   const company = page.locator('[data-gs="lead-contact-company"]');
   await expect(company).toContainText(DESCRIPTION);
