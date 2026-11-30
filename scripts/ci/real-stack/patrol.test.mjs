@@ -135,6 +135,13 @@ function makeOutreachReceipt(tapText, overrides = {}, bindingOverrides = {}) {
     outerOk: parsed.outerOk,
     outerIntegrity: parsed.outerIntegrity,
     caseIds: OUTREACH_CASE_IDS.filter(id => parsed.cases.get(id) === 'pass'),
+    containerInventory: {
+      preOk: true,
+      postOk: true,
+      preAttributionIds: [],
+      postAttributionIds: [],
+      unexpectedUnlabeledAttributionIds: [],
+    },
     patrolBinding: makeBinding('6b', { 'outreach-identity.tap': sha256Digest(tapText) }, bindingOverrides),
     ...overrides,
   });
@@ -770,11 +777,11 @@ test('B1: swapping old 6b TAP or receipt or mismatched binding fails finalize an
   ));
 });
 
-function dockerJsonLine({ id, names, sentinel = '', run6b = '', run6c = '' }) {
-  return JSON.stringify({ id, names, sentinel, run6b, run6c });
+function dockerJsonLine({ id, names, state = 'running', sentinel = '', run6b = '', run6c = '' }) {
+  return JSON.stringify({ id, names, state, sentinel, run6b, run6c });
 }
 
-function runCleanupHarness(dir, driverFile, fnName, expectedCheck, dockerBody) {
+function runCleanupHarness(dir, driverFile, fnName, expectedCheck, dockerBody, extraEnv = {}) {
   const fakeBin = join(dir, 'bin');
   const evidenceDir = join(dir, 'evidence');
   execFileSync('mkdir', ['-p', fakeBin, evidenceDir]);
@@ -786,12 +793,14 @@ function runCleanupHarness(dir, driverFile, fnName, expectedCheck, dockerBody) {
   writeFileSync(fakeDocker, `#!/usr/bin/env bash\nexport RM_LOG="${rmLog}"\n${dockerBody}\n`);
   chmodSync(fakeDocker, 0o755);
   const sentinel = 'ci6a-42-1-baseline';
+  const envExports = Object.entries(extraEnv).map(([k, v]) => `export ${k}=${JSON.stringify(v)}`);
   const script = [
     'set -Eeuo pipefail',
     `export PATH="${fakeBin}:$PATH"`,
     'export GITHUB_RUN_ID=42',
     'export GITHUB_RUN_ATTEMPT=1',
     `export EVIDENCE_MJS="${join(hereDir, 'evidence.mjs')}"`,
+    ...envExports,
     `project="${sentinel}"`,
     `evidence="${evidenceDir}"`,
     `record() { jq -cn --arg check "$1" --arg result "$2" '{check:$check,result:$result}' >> "${checksFile}"; }`,
@@ -882,65 +891,61 @@ test('M1: cleanup inventory rejects exit 125, exit 0 empty stdout, and missing s
   }
 });
 
-test('P2-2: structured Docker inventory fails closed on malformed lines, missing IDs, schema drift, and pipe-containing labels', () => {
+test('P2-2: structured Docker inventory rejects duplicate keys, duplicate IDs, oversized lines, trailing blank lines, stderr warnings, spoofed/stopped sentinels, and pipe-containing labels', () => {
   const dir = mkdtempSync(join(tmpdir(), 'patrol-p22-inventory-'));
   try {
     const sentinel = 'ci6a-42-1-baseline';
-    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, sentinel });
+    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, state: 'running', sentinel });
 
-    // Direct parser checks across malformed classes.
-    assert.equal(
-      inspectDockerInventory(
-        `${sentinelJson}\n${dockerJsonLine({ id: '', names: 'broken-empty-id' })}\n`,
-        { sentinel, targetField: 'run6b', targetValue: '42-1' },
-      ).ok,
-      false,
-    );
-    assert.equal(
-      inspectDockerInventory(
-        `${sentinelJson}\n${dockerJsonLine({ id: 'not-hex-id!!', names: 'bad-id' })}\n`,
-        { sentinel, targetField: 'run6c', targetValue: '42-1' },
-      ).ok,
-      false,
-    );
-    assert.equal(
-      inspectDockerInventory(
-        `${sentinelJson}\n{"id":"bbbbbbbbbbbb","names":"missing-keys"}\n`,
-        { sentinel, targetField: 'run6b', targetValue: '42-1' },
-      ).ok,
-      false,
-    );
-    assert.equal(
-      inspectDockerInventory(
-        `${sentinelJson}\ngarbled unstructured line\n`,
-        { sentinel, targetField: 'run6c', targetValue: '42-1' },
-      ).ok,
-      false,
-    );
-    // Legacy pipe-delimited output must be rejected as malformed_json.
-    assert.equal(
-      inspectDockerInventory(
-        `aaaaaaaaaaaa|${sentinel}-pg|${sentinel}\n`,
-        { sentinel, targetField: 'run6b', targetValue: '42-1' },
-      ).ok,
-      false,
-    );
-    // Pipe inside label value cannot spoof sentinel or shift columns.
+    // 1. Duplicate keys in the same JSON line (literal and Unicode-escaped).
+    const dupSentinelKey = `{"id":"aaaaaaaaaaaa","names":"${sentinel}-pg","state":"running","sentinel":"other","sentinel":"${sentinel}","run6b":"","run6c":""}`;
+    const dupUnicodeKey = `{"id":"aaaaaaaaaaaa","names":"${sentinel}-pg","state":"running","\\u0073entinel":"other","sentinel":"${sentinel}","run6b":"","run6c":""}`;
+    const dupRun6bKey = `{"id":"bbbbbbbbbbbb","names":"gain-attribution-1-abcd","state":"running","sentinel":"","run6b":"42-1","run6b":"","run6c":""}`;
+    assert.equal(inspectDockerInventory(`${dupSentinelKey}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'duplicate_key');
+    assert.equal(inspectDockerInventory(`${dupUnicodeKey}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'duplicate_key');
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n${dupRun6bKey}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'duplicate_key');
+
+    // 2. Duplicate container IDs (exact and 12-char vs 64-char prefix conflict).
+    const conflictingSameId = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: 'other-service', state: 'exited', sentinel: 'other' });
+    const conflictingFullId = dockerJsonLine({ id: `aaaaaaaaaaaa${'0'.repeat(52)}`, names: 'other-service', state: 'running', sentinel: '' });
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n${conflictingSameId}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).reason, 'duplicate_container_id');
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n${conflictingFullId}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).reason, 'duplicate_container_id');
+
+    // 3. Oversized lines: 256 KiB container name AND 256 KiB trailing spaces.
+    const hugeNameLine = dockerJsonLine({ id: 'bbbbbbbbbbbb', names: 'a'.repeat(256 * 1024), state: 'running' });
+    const hugeTrailingSpaceLine = `${sentinelJson}${' '.repeat(256 * 1024)}`;
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n${hugeNameLine}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'line_too_long');
+    assert.equal(inspectDockerInventory(`${hugeTrailingSpaceLine}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'line_too_long');
+
+    // 4. Extra trailing LF blank line (must NOT be silently stripped).
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'blank_line');
+
+    // 5. Spoofed sentinel name (<sentinel>-x) and stopped sentinel (state: exited).
+    const spoofedSentinelName = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-x`, state: 'running', sentinel });
+    const stoppedSentinel = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, state: 'exited', sentinel });
+    assert.equal(inspectDockerInventory(`${spoofedSentinelName}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).reason, 'missing_sentinel');
+    assert.equal(inspectDockerInventory(`${stoppedSentinel}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).reason, 'missing_sentinel');
+
+    // 6. Malformed IDs, missing keys, unstructured lines, legacy pipe format, and pipe-containing labels.
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n${dockerJsonLine({ id: '', names: 'broken-empty-id' })}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).ok, false);
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n${dockerJsonLine({ id: 'not-hex-id!!', names: 'bad-id' })}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).ok, false);
+    assert.equal(inspectDockerInventory(`${sentinelJson}\n{"id":"bbbbbbbbbbbb","names":"missing-keys"}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).ok, false);
+    assert.equal(inspectDockerInventory(`${sentinelJson}\ngarbled unstructured line\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).ok, false);
+    assert.equal(inspectDockerInventory(`aaaaaaaaaaaa|${sentinel}-pg|${sentinel}\n`, { sentinel, targetField: 'run6b', targetValue: '42-1' }).ok, false);
+
     const pipeSpoof = dockerJsonLine({
       id: 'deadbeef1234',
       names: 'other-service',
+      state: 'running',
       sentinel: `other|${sentinel}`,
       run6b: 'other|42-1',
       run6c: 'other|42-1',
     });
-    assert.equal(
-      inspectDockerInventory(`${pipeSpoof}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).ok,
-      false,
-    );
-    // Pipe inside another label must NOT hide an actual target container with run6c === '42-1'.
+    assert.equal(inspectDockerInventory(`${pipeSpoof}\n`, { sentinel, targetField: 'run6c', targetValue: '42-1' }).ok, false);
     const pipeWithRealTarget = dockerJsonLine({
       id: 'deadbeef5678',
       names: 'finance-crossdb-pg-42-1',
+      state: 'running',
       sentinel: 'unrelated|pipe|value',
       run6b: 'noise|pipe',
       run6c: '42-1',
@@ -952,36 +957,42 @@ test('P2-2: structured Docker inventory fails closed on malformed lines, missing
     assert.equal(pipeTargetRes.ok, true);
     assert.deepEqual(pipeTargetRes.matches, ['deadbeef5678']);
 
-    // End-to-end checks through both real cleanup functions.
-    const malformedOutputs = [
-      // Class 1: missing / non-hex container ID alongside a valid sentinel.
-      `${sentinelJson}\n${dockerJsonLine({ id: '', names: 'missing-id-box' })}`,
-      `${sentinelJson}\n${dockerJsonLine({ id: 'invalid_id_xx', names: 'bad-id-box' })}`,
-      // Class 2: unstructured non-JSON line / missing-key JSON / blank line alongside valid sentinel.
-      `${sentinelJson}\nWARNING: truncated daemon line`,
-      `${sentinelJson}\n{"id":"bbbbbbbbbbbb","names":"missing-fields","sentinel":""}`,
-      `${sentinelJson}\n\n${dockerJsonLine({ id: 'bbbbbbbbbbbb', names: 'after-blank' })}`,
-      // Class 3: pipe-delimited legacy output or pipe-smuggled sentinel without real sentinel.
-      `aaaaaaaaaaaa|${sentinel}-pg|${sentinel}`,
-      pipeSpoof,
+    // End-to-end checks through BOTH real Bash cleanup functions (including raw stdout/stderr temp-file capture).
+    const bashMalformedScripts = [
+      // Duplicate keys
+      `printf '%s\\n' '${dupSentinelKey}'\nexit 0`,
+      `printf '%s\\n%s\\n' '${sentinelJson}' '${dupRun6bKey}'\nexit 0`,
+      // Duplicate container IDs
+      `printf '%s\\n%s\\n' '${sentinelJson}' '${conflictingSameId}'\nexit 0`,
+      // 256 KiB container name & 256 KiB trailing spaces
+      `node -e 'process.stdout.write(${JSON.stringify(`${sentinelJson}\n`)}); process.stdout.write(JSON.stringify({id:"bbbbbbbbbbbb",names:"a".repeat(256*1024),state:"running",sentinel:"",run6b:"",run6c:""}) + "\\n")'\nexit 0`,
+      `node -e 'process.stdout.write(${JSON.stringify(sentinelJson)} + " ".repeat(256*1024) + "\\n")'\nexit 0`,
+      // Extra trailing LF blank line (preserved because no command substitution is used)
+      `printf '%s\\n\\n' '${sentinelJson}'\nexit 0`,
+      // Docker exits 0 with valid stdout AND non-empty stderr warning
+      `printf '%s\\n' '${sentinelJson}'\nprintf 'WARNING: incomplete list\\n' >&2\nexit 0`,
+      // Spoofed sentinel name <sentinel>-x and stopped sentinel
+      `printf '%s\\n' '${spoofedSentinelName}'\nexit 0`,
+      `printf '%s\\n' '${stoppedSentinel}'\nexit 0`,
+      // Missing/invalid ID, missing keys, unstructured line, legacy pipe format
+      `printf '%s\\n%s\\n' '${sentinelJson}' '${dockerJsonLine({ id: '', names: 'missing-id-box' })}'\nexit 0`,
+      `printf '%s\\nWARNING: truncated daemon line\\n' '${sentinelJson}'\nexit 0`,
+      `printf '%s\\n' '${pipeSpoof}'\nexit 0`,
     ];
 
     for (const [driverFile, fnName, expectedCheck] of [
       ['outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup'],
       ['finance-crossdb.sh', 'verify_finance_cleanup', 'finance-crossdb-cleanup'],
     ]) {
-      for (const payload of malformedOutputs) {
-        const res = runCleanupHarness(
-          dir, driverFile, fnName, expectedCheck,
-          `cat <<'PAYLOAD'\n${payload}\nPAYLOAD\nexit 0`,
-        );
-        assert.notEqual(res.exitCode, 0, `${driverFile} must fail on malformed payload`);
+      for (const dockerScript of bashMalformedScripts) {
+        const res = runCleanupHarness(dir, driverFile, fnName, expectedCheck, dockerScript);
+        assert.notEqual(res.exitCode, 0, `${driverFile} must fail on malformed/stderr/spoofed payload`);
         assert.equal(res.result, 'inventory_failed', `${driverFile} must record inventory_failed`);
       }
-      // Valid sentinel + unrelated container whose labels contain '|' stays clean without corruption.
+      // Valid running sentinel + unrelated container whose labels contain '|' stays clean without corruption.
       const cleanWithPipe = runCleanupHarness(
         dir, driverFile, fnName, expectedCheck,
-        `cat <<'PAYLOAD'\n${sentinelJson}\n${pipeSpoof}\nPAYLOAD\nexit 0`,
+        `printf '%s\\n%s\\n' '${sentinelJson}' '${pipeSpoof}'\nexit 0`,
       );
       assert.equal(cleanWithPipe.exitCode, 0);
       assert.equal(cleanWithPipe.result, 'clean');
@@ -991,52 +1002,156 @@ test('P2-2: structured Docker inventory fails closed on malformed lines, missing
   }
 });
 
-test('P2-4: 6b cleanup scopes strictly by run-unique label and never deletes unrelated gain-attribution-* containers', () => {
+test('P2-4: 6b cleanup scopes deletion to run-unique label, flags newly appeared unlabeled gain-attribution-* as inventory_failed without deleting, and records pre/post IDs in receipt', () => {
   const dir = mkdtempSync(join(tmpdir(), 'patrol-p24-scope-'));
   try {
     const sentinel = 'ci6a-42-1-baseline';
-    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, sentinel });
-    const unlabeledAttr = dockerJsonLine({ id: '111111111111', names: 'gain-attribution-100-aaaa' });
-    const otherRunAttr = dockerJsonLine({ id: '222222222222', names: 'gain-attribution-200-bbbb', run6b: '99-1' });
+    const sentinelJson = dockerJsonLine({ id: 'aaaaaaaaaaaa', names: `${sentinel}-pg`, state: 'running', sentinel });
+    const preUnlabeledAttr = dockerJsonLine({ id: '111111111111', names: 'gain-attribution-100-aaaa' });
+    const preOtherRunAttr = dockerJsonLine({ id: '222222222222', names: 'gain-attribution-200-bbbb', run6b: '99-1' });
+    const newUnlabeledAttr = dockerJsonLine({ id: '555555555555', names: 'gain-attribution-555-abcd' });
     const thisRunAttr = dockerJsonLine({ id: '333333333333', names: 'gain-attribution-300-cccc', run6b: '42-1' });
 
-    // Case 1: unrelated gain-attribution-* containers (missing label or other run label) must NOT trigger cleanup or docker rm.
+    const preFile = join(dir, 'pre-ids.json');
+    const postCleanFile = join(dir, 'post-clean-ids.json');
+    const postLeakFile = join(dir, 'post-leak-ids.json');
+
+    // Step 1: capture pre-run inventory containing two pre-existing third-party gain-attribution-* containers.
+    const rPre = runCleanupHarness(
+      dir, 'outreach-identity.sh', 'capture_outreach_pre_inventory', 'outreach-identity-pre-inventory',
+      `printf '%s\\n%s\\n%s\\n' '${sentinelJson}' '${preUnlabeledAttr}' '${preOtherRunAttr}'\nexit 0`,
+      { OUTREACH_PRE_IDS_FILE: preFile },
+    );
+    assert.equal(rPre.exitCode, 0);
+    assert.equal(rPre.result, 'ok');
+    assert.deepEqual(JSON.parse(readFileSync(preFile, 'utf8')), {
+      ok: true,
+      attributionIds: ['111111111111', '222222222222'],
+    });
+
+    // Case 1: post-run sees ONLY those pre-existing third-party gain-attribution-* containers -> clean, NEVER deleted.
     const rClean = runCleanupHarness(
       dir, 'outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
       [
         'if [[ "$1" == "rm" ]]; then printf "%s\\n" "$*" >> "$RM_LOG"; exit 0; fi',
-        `cat <<'PAYLOAD'`,
-        sentinelJson,
-        unlabeledAttr,
-        otherRunAttr,
-        'PAYLOAD',
+        `printf '%s\\n%s\\n%s\\n' '${sentinelJson}' '${preUnlabeledAttr}' '${preOtherRunAttr}'`,
         'exit 0',
       ].join('\n'),
+      { OUTREACH_PRE_IDS_FILE: preFile, OUTREACH_POST_IDS_FILE: postCleanFile },
     );
     assert.equal(rClean.exitCode, 0);
     assert.equal(rClean.result, 'clean');
     assert.deepEqual(rClean.rmLog, []);
+    assert.deepEqual(JSON.parse(readFileSync(postCleanFile, 'utf8')), {
+      ok: true,
+      attributionIds: ['111111111111', '222222222222'],
+      labeledMatches: [],
+      unexpectedUnlabeled: [],
+    });
 
-    // Case 2: when this run's labeled container IS leaked alongside unrelated gain-attribution-* containers,
+    // Case 2: a NEW unlabeled gain-attribution-555-abcd appears after pre-run snapshot ->
+    // MUST record inventory_failed and MUST NOT delete it (empty rmLog).
+    const rNewUnlabeled = runCleanupHarness(
+      dir, 'outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
+      [
+        'if [[ "$1" == "rm" ]]; then printf "%s\\n" "$*" >> "$RM_LOG"; exit 0; fi',
+        `printf '%s\\n%s\\n%s\\n%s\\n' '${sentinelJson}' '${preUnlabeledAttr}' '${preOtherRunAttr}' '${newUnlabeledAttr}'`,
+        'exit 0',
+      ].join('\n'),
+      { OUTREACH_PRE_IDS_FILE: preFile, OUTREACH_POST_IDS_FILE: postLeakFile },
+    );
+    assert.notEqual(rNewUnlabeled.exitCode, 0);
+    assert.equal(rNewUnlabeled.result, 'inventory_failed');
+    assert.deepEqual(rNewUnlabeled.rmLog, []);
+    assert.deepEqual(JSON.parse(readFileSync(postLeakFile, 'utf8')), {
+      ok: true,
+      attributionIds: ['111111111111', '222222222222', '555555555555'],
+      labeledMatches: [],
+      unexpectedUnlabeled: ['555555555555'],
+    });
+
+    // Case 2b: standalone verify_outreach_cleanup (no preFile) receiving unlabeled gain-attribution-555-abcd
+    // also fails closed with inventory_failed and empty rmLog.
+    const rStandaloneUnlabeled = runCleanupHarness(
+      dir, 'outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
+      [
+        'if [[ "$1" == "rm" ]]; then printf "%s\\n" "$*" >> "$RM_LOG"; exit 0; fi',
+        `printf '%s\\n%s\\n' '${sentinelJson}' '${newUnlabeledAttr}'`,
+        'exit 0',
+      ].join('\n'),
+    );
+    assert.notEqual(rStandaloneUnlabeled.exitCode, 0);
+    assert.equal(rStandaloneUnlabeled.result, 'inventory_failed');
+    assert.deepEqual(rStandaloneUnlabeled.rmLog, []);
+
+    // Case 3: when this run's labeled container IS leaked alongside pre-existing third-party gain-attribution-* containers,
     // ONLY this run's container ID (333333333333) is passed to docker rm -fv.
     const rScopedRm = runCleanupHarness(
       dir, 'outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
       [
         'if [[ "$1" == "rm" ]]; then printf "%s\\n" "$*" >> "$RM_LOG"; exit 0; fi',
-        `cat <<'PAYLOAD'`,
-        sentinelJson,
-        unlabeledAttr,
-        otherRunAttr,
-        thisRunAttr,
-        'PAYLOAD',
+        `printf '%s\\n%s\\n%s\\n%s\\n' '${sentinelJson}' '${preUnlabeledAttr}' '${preOtherRunAttr}' '${thisRunAttr}'`,
         'exit 0',
       ].join('\n'),
+      { OUTREACH_PRE_IDS_FILE: preFile },
     );
     assert.notEqual(rScopedRm.exitCode, 0);
     assert.match(rScopedRm.result, /^leftover_found=1,removeExit=0,remaining=1$/);
     assert.deepEqual(rScopedRm.rmLog, ['rm -fv 333333333333']);
 
-    // Case 3: install_outreach_docker_wrapper injects --label ci.gain.outreach-identity.run=<run>-<attempt>
+    // Case 4: bind-6b writes pre/post ID lists into outreach-identity-receipt.json and fails receipt when unexpectedUnlabeled is non-empty.
+    const stateDir = join(dir, 'patrol-state');
+    execFileSync('mkdir', ['-p', stateDir]);
+    writeFileSync(join(stateDir, 'start.json'), JSON.stringify({ startedAt: at }));
+    writeFileSync(join(stateDir, 'refs.json'), JSON.stringify(refs));
+    const tapPath = join(dir, 'outreach.tap');
+    writeFileSync(tapPath, makeTap());
+    const cleanReceiptPath = join(dir, 'clean-receipt.json');
+    const leakReceiptPath = join(dir, 'leak-receipt.json');
+    const bindEnv = {
+      ...process.env,
+      PATROL_STATE: stateDir,
+      GITHUB_RUN_ID: String(identity.runId),
+      GITHUB_RUN_ATTEMPT: String(identity.attempt),
+      SAAS_SHA: refs.saas.sha,
+      SAAS_TREE: refs.saas.tree,
+      ENGINE_SHA: refs.backend.sha,
+      ENGINE_TREE: refs.backend.tree,
+    };
+    execFileSync('node', [join(hereDir, 'evidence.mjs'), 'bind-6b', tapPath, cleanReceiptPath, '0', '0', '0', preFile, postCleanFile], { env: bindEnv });
+    execFileSync('node', [join(hereDir, 'evidence.mjs'), 'bind-6b', tapPath, leakReceiptPath, '0', '0', '0', preFile, postLeakFile], { env: bindEnv });
+    const cleanReceipt = JSON.parse(readFileSync(cleanReceiptPath, 'utf8'));
+    const leakReceipt = JSON.parse(readFileSync(leakReceiptPath, 'utf8'));
+    assert.equal(cleanReceipt.outcome, 'success');
+    assert.deepEqual(cleanReceipt.containerInventory, {
+      preOk: true,
+      postOk: true,
+      preAttributionIds: ['111111111111', '222222222222'],
+      postAttributionIds: ['111111111111', '222222222222'],
+      unexpectedUnlabeledAttributionIds: [],
+    });
+    assert.equal(leakReceipt.outcome, 'failure');
+    assert.deepEqual(leakReceipt.containerInventory, {
+      preOk: true,
+      postOk: true,
+      preAttributionIds: ['111111111111', '222222222222'],
+      postAttributionIds: ['111111111111', '222222222222', '555555555555'],
+      unexpectedUnlabeledAttributionIds: ['555555555555'],
+    });
+    // Receipt with non-empty unexpectedUnlabeledAttributionIds must fail buildReceipt.
+    const leakBundle = buildScenarioBundle({ outreachReceiptText: JSON.stringify(leakReceipt) });
+    assert.equal(
+      buildReceipt({
+        identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
+        stack: leakBundle.stack, engine, inputs: leakBundle.inputs,
+        expectedMigrations: defaultExpectedMigrations,
+        checksJsonl: leakBundle.checksJsonl, files: leakBundle.files,
+        evidenceFiles: leakBundle.evidenceFiles,
+      }).conclusion,
+      'failed',
+    );
+
+    // Case 5: install_outreach_docker_wrapper injects --label ci.gain.outreach-identity.run=<run>-<attempt>
     // on `docker run` and passes other subcommands verbatim.
     const wrapperDir = join(dir, 'wrapper');
     const mockRealDocker = join(dir, 'real-docker');
@@ -1057,6 +1172,87 @@ test('P2-4: 6b cleanup scopes strictly by run-unique label and never deletes unr
       'run --label ci.gain.outreach-identity.run=42-1 -d --rm --name gain-attribution-1-abcd postgres:16-alpine',
       'rm -f gain-attribution-1-abcd',
     ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P3-1: non-ASCII migration directory names are counted identically by git ls-tree -z, launcher.sh, and GitHub Trees API', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'patrol-p31-unicode-'));
+  try {
+    const initRepo = (name, migrationDirs) => {
+      const repoDir = join(dir, name);
+      execFileSync('git', ['init', '-q', repoDir]);
+      execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'ci@example.test']);
+      execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'CI']);
+      for (const relPath of migrationDirs) {
+        execFileSync('mkdir', ['-p', join(repoDir, relPath)]);
+        writeFileSync(join(repoDir, relPath, 'migration.sql'), '-- sql\n');
+      }
+      execFileSync('git', ['-C', repoDir, 'add', '.']);
+      execFileSync('git', ['-C', repoDir, '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'init']);
+      return {
+        dir: repoDir,
+        sha: execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        tree: execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim(),
+      };
+    };
+
+    const saasRepo = initRepo('saas', [
+      'apps/server/prisma/migrations/20260101_a',
+      'apps/server/prisma/migrations/20260102_b',
+      'apps/server/prisma/migrations/中文',
+    ]);
+    const engineRepo = initRepo('engine', [
+      'packages/db/prisma/migrations/20260101_x',
+      'packages/db/prisma/migrations/跨库迁移',
+    ]);
+    const unicodeRefs = {
+      saas: { sha: saasRepo.sha, tree: saasRepo.tree },
+      backend: { sha: engineRepo.sha, tree: engineRepo.tree },
+    };
+
+    const gitCounts = readExpectedMigrationsFromGit(unicodeRefs, {
+      saasCheckout: saasRepo.dir,
+      engineCheckout: engineRepo.dir,
+    });
+    const apiCounts = readExpectedMigrations(unicodeRefs, path => {
+      if (path.includes('gain-saas')) {
+        return {
+          truncated: false,
+          tree: [
+            { type: 'blob', path: '20260101_a/migration.sql' },
+            { type: 'blob', path: '20260102_b/migration.sql' },
+            { type: 'blob', path: '中文/migration.sql' },
+          ],
+        };
+      }
+      return {
+        truncated: false,
+        tree: [
+          { type: 'blob', path: '20260101_x/migration.sql' },
+          { type: 'blob', path: '跨库迁移/migration.sql' },
+        ],
+      };
+    });
+    const launcherSaasCount = Number(
+      execFileSync(
+        'bash',
+        ['-euo', 'pipefail', '-c', `git -C "${saasRepo.dir}" ls-tree -r -z --name-only "${saasRepo.sha}" -- apps/server/prisma/migrations | grep -zc '/migration\\.sql$'`],
+        { encoding: 'utf8' },
+      ).trim(),
+    );
+    const launcherBackendCount = Number(
+      execFileSync(
+        'bash',
+        ['-euo', 'pipefail', '-c', `git -C "${engineRepo.dir}" ls-tree -r -z --name-only "${engineRepo.sha}" -- packages/db/prisma/migrations | grep -zc '/migration\\.sql$'`],
+        { encoding: 'utf8' },
+      ).trim(),
+    );
+    assert.deepEqual(gitCounts, { saas: 3, backend: 2 });
+    assert.deepEqual(apiCounts, { saas: 3, backend: 2 });
+    assert.equal(launcherSaasCount, 3);
+    assert.equal(launcherBackendCount, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

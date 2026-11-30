@@ -9,15 +9,19 @@ verify_finance_cleanup() {
   local docker_cmd=${REAL_DOCKER:-docker}
   local evidence_mjs=${EVIDENCE_MJS:-${here:+${here}/evidence.mjs}}
   evidence_mjs=${evidence_mjs:-scripts/ci/real-stack/evidence.mjs}
-  local fmt='{"id":{{json .ID}},"names":{{json .Names}},"sentinel":{{json (.Label "ci.gain.real-stack")}},"run6b":{{json (.Label "ci.gain.outreach-identity.run")}},"run6c":{{json (.Label "ci.gain.finance-crossdb.run")}}}'
-  local raw found="" remaining="" inspect_rc=0 remove_rc=0 remaining_count=0
+  local fmt='{"id":{{json .ID}},"names":{{json .Names}},"state":{{json .State}},"sentinel":{{json (.Label "ci.gain.real-stack")}},"run6b":{{json (.Label "ci.gain.outreach-identity.run")}},"run6c":{{json (.Label "ci.gain.finance-crossdb.run")}}}'
+  local out_file err_file found="" remaining="" inspect_rc=0 remove_rc=0 remaining_count=0
   local -a ids=() rem_ids=()
 
-  if ! raw=$(timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" 2>/dev/null); then
+  out_file=$(mktemp)
+  err_file=$(mktemp)
+  if ! timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" >"$out_file" 2>"$err_file" || [[ -s $err_file ]]; then
+    rm -f "$out_file" "$err_file"
     record finance-crossdb-cleanup inventory_failed
     return 1
   fi
-  found=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6c "$target_run" <<< "$raw") || inspect_rc=$?
+  found=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6c "$target_run" < "$out_file") || inspect_rc=$?
+  rm -f "$out_file" "$err_file"
   if (( inspect_rc == 0 )); then
     record finance-crossdb-cleanup clean
     return 0
@@ -28,12 +32,16 @@ verify_finance_cleanup() {
   fi
   mapfile -t ids <<< "$found"
   timeout -k 2s 20s "$docker_cmd" rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
-  if ! raw=$(timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" 2>/dev/null); then
+  out_file=$(mktemp)
+  err_file=$(mktemp)
+  if ! timeout -k 1s 10s "$docker_cmd" ps -a --format "$fmt" >"$out_file" 2>"$err_file" || [[ -s $err_file ]]; then
+    rm -f "$out_file" "$err_file"
     record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
     return 1
   fi
   inspect_rc=0
-  remaining=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6c "$target_run" <<< "$raw") || inspect_rc=$?
+  remaining=$(node "$evidence_mjs" inspect-inventory "$sentinel" run6c "$target_run" < "$out_file") || inspect_rc=$?
+  rm -f "$out_file" "$err_file"
   if (( inspect_rc != 0 && inspect_rc != 3 )); then
     record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
     return 1

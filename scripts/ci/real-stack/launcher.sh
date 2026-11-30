@@ -151,8 +151,8 @@ prepare() {
   git -C "$engine_checkout" ls-tree -r "$ENGINE_SHA" -- packages/contracts/events > "$evidence/event-tree.txt"
   test -s "$evidence/event-tree.txt"
   local saas_migrations backend_migrations
-  saas_migrations=$(git -C "$saas_checkout" ls-tree -r --name-only "$SAAS_SHA" -- apps/server/prisma/migrations | grep -c '/migration\.sql$')
-  backend_migrations=$(git -C "$engine_checkout" ls-tree -r --name-only "$ENGINE_SHA" -- packages/db/prisma/migrations | grep -c '/migration\.sql$')
+  saas_migrations=$(git -C "$saas_checkout" ls-tree -r -z --name-only "$SAAS_SHA" -- apps/server/prisma/migrations | grep -zc '/migration\.sql$')
+  backend_migrations=$(git -C "$engine_checkout" ls-tree -r -z --name-only "$ENGINE_SHA" -- packages/db/prisma/migrations | grep -zc '/migration\.sql$')
   (( saas_migrations > 0 && backend_migrations > 0 ))
   jq -n --arg saas "$SAAS_SHA" --arg backend "$ENGINE_SHA" \
     --arg saasTree "$(git -C "$saas_checkout" rev-parse HEAD^{tree})" \

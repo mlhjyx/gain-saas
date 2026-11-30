@@ -25,68 +25,184 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const DOCKER_ID_RE = /^[0-9a-f]{12,64}$/;
 const DOCKER_NAMES_RE = /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:,\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/;
-const INVENTORY_KEYS = Object.freeze(['id', 'names', 'run6b', 'run6c', 'sentinel']);
+const DOCKER_STATE_RE = /^(created|restarting|running|removing|paused|exited|dead)$/;
+const INVENTORY_KEYS = Object.freeze(['id', 'names', 'run6b', 'run6c', 'sentinel', 'state']);
+export const MAX_INVENTORY_LINE_BYTES = 4096;
 const SKIP_OR_TODO = /# (SKIP|TODO)\b/;
 const OUTER_NAME = 'PR 6b outreach and identity entry points';
 
-export function inspectDockerInventory(rawOutput, { sentinel, targetField, targetValue }) {
-  if (typeof sentinel !== 'string' || sentinel.length === 0) {
-    return { ok: false, reason: 'invalid_sentinel', matches: [] };
-  }
-  if (!['run6b', 'run6c'].includes(targetField) || typeof targetValue !== 'string' || targetValue.length === 0) {
-    return { ok: false, reason: 'invalid_target', matches: [] };
-  }
-  if (typeof rawOutput !== 'string' || rawOutput.trim().length === 0) {
-    return { ok: false, reason: 'empty_output', matches: [] };
-  }
-  const normalized = rawOutput.replace(/\r\n/g, '\n');
-  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
-  const lines = trimmed.split('\n');
-  if (lines.length === 0) {
-    return { ok: false, reason: 'empty_output', matches: [] };
+function parseStrictFlatStringObject(line) {
+  let pos = 0;
+  const len = line.length;
+  const skipWs = () => {
+    while (pos < len && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
+  };
+  const readJsonString = () => {
+    const re = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+    re.lastIndex = pos;
+    const match = re.exec(line);
+    if (!match) return null;
+    pos = re.lastIndex;
+    try {
+      return JSON.parse(match[0]);
+    } catch {
+      return null;
+    }
+  };
+
+  skipWs();
+  if (pos >= len || line[pos] !== '{') return { ok: false, reason: 'malformed_json', record: null };
+  pos += 1;
+  const record = Object.create(null);
+  skipWs();
+  if (pos < len && line[pos] === '}') {
+    pos += 1;
+    skipWs();
+    return pos === len
+      ? { ok: true, reason: null, record }
+      : { ok: false, reason: 'malformed_json', record: null };
   }
 
+  while (pos < len) {
+    skipWs();
+    const key = readJsonString();
+    if (key === null) return { ok: false, reason: 'malformed_json', record: null };
+    if (Object.hasOwn(record, key)) return { ok: false, reason: 'duplicate_key', record: null };
+    skipWs();
+    if (pos >= len || line[pos] !== ':') return { ok: false, reason: 'malformed_json', record: null };
+    pos += 1;
+    skipWs();
+    const value = readJsonString();
+    if (value === null) return { ok: false, reason: 'invalid_field_type', record: null };
+    record[key] = value;
+    skipWs();
+    if (pos < len && line[pos] === ',') {
+      pos += 1;
+      continue;
+    }
+    if (pos < len && line[pos] === '}') {
+      pos += 1;
+      skipWs();
+      return pos === len
+        ? { ok: true, reason: null, record }
+        : { ok: false, reason: 'malformed_json', record: null };
+    }
+    return { ok: false, reason: 'malformed_json', record: null };
+  }
+  return { ok: false, reason: 'malformed_json', record: null };
+}
+
+export function inspectDockerInventory(
+  rawOutput,
+  { sentinel, sentinelName = null, targetField, targetValue, preAttributionIds = [] },
+) {
+  const emptyResult = (reason) => ({
+    ok: false,
+    reason,
+    matches: [],
+    attributionIds: [],
+    unexpectedUnlabeled: [],
+  });
+  if (typeof sentinel !== 'string' || sentinel.length === 0) {
+    return emptyResult('invalid_sentinel');
+  }
+  const expectedSentinelName = sentinelName ?? `${sentinel}-pg`;
+  if (typeof expectedSentinelName !== 'string' || expectedSentinelName.length === 0) {
+    return emptyResult('invalid_sentinel');
+  }
+  if (!['run6b', 'run6c'].includes(targetField) || typeof targetValue !== 'string' || targetValue.length === 0) {
+    return emptyResult('invalid_target');
+  }
+  if (!Array.isArray(preAttributionIds) || !preAttributionIds.every((id) => typeof id === 'string' && DOCKER_ID_RE.test(id))) {
+    return emptyResult('invalid_pre_ids');
+  }
+  if (typeof rawOutput !== 'string' || rawOutput.length === 0) {
+    return emptyResult('empty_output');
+  }
+  const normalized = rawOutput.replace(/\r\n/g, '\n');
+  if (normalized.includes('\r')) {
+    return emptyResult('malformed_line_ending');
+  }
+  // Strip at most ONE trailing LF emitted by `docker ps`; an extra trailing blank line remains as '' and fails closed.
+  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+  if (trimmed.length === 0) {
+    return emptyResult('empty_output');
+  }
+  const lines = trimmed.split('\n');
+
+  const preExact = new Set(preAttributionIds);
+  const prePrefixes = new Set(preAttributionIds.map((id) => id.slice(0, 12)));
+  const seenIds = new Set();
+  const seenPrefixes = new Set();
   let sentinelFound = false;
   const matches = [];
+  const attributionIds = [];
+  const unexpectedUnlabeled = [];
+
   for (const line of lines) {
     if (line.length === 0) {
-      return { ok: false, reason: 'blank_line', matches: [] };
+      return emptyResult('blank_line');
     }
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      return { ok: false, reason: 'malformed_json', matches: [] };
+    if (Buffer.byteLength(line, 'utf8') > MAX_INVENTORY_LINE_BYTES) {
+      return emptyResult('line_too_long');
     }
-    if (!record || typeof record !== 'object' || Array.isArray(record)) {
-      return { ok: false, reason: 'invalid_record', matches: [] };
+    const parsed = parseStrictFlatStringObject(line);
+    if (!parsed.ok) {
+      return emptyResult(parsed.reason);
     }
+    const { record } = parsed;
     const keys = Object.keys(record).sort();
     if (keys.length !== INVENTORY_KEYS.length || !keys.every((k, idx) => k === INVENTORY_KEYS[idx])) {
-      return { ok: false, reason: 'invalid_schema', matches: [] };
-    }
-    if (!INVENTORY_KEYS.every((k) => typeof record[k] === 'string')) {
-      return { ok: false, reason: 'invalid_field_type', matches: [] };
+      return emptyResult('invalid_schema');
     }
     if (!DOCKER_ID_RE.test(record.id)) {
-      return { ok: false, reason: 'invalid_container_id', matches: [] };
+      return emptyResult('invalid_container_id');
     }
+    const prefix = record.id.slice(0, 12);
+    if (seenIds.has(record.id) || seenPrefixes.has(prefix)) {
+      return emptyResult('duplicate_container_id');
+    }
+    seenIds.add(record.id);
+    seenPrefixes.add(prefix);
+
     if (!DOCKER_NAMES_RE.test(record.names)) {
-      return { ok: false, reason: 'invalid_container_name', matches: [] };
+      return emptyResult('invalid_container_name');
     }
+    if (!DOCKER_STATE_RE.test(record.state)) {
+      return emptyResult('invalid_container_state');
+    }
+
     const nameList = record.names.split(',').map((name) => name.replace(/^\//, ''));
-    if (record.sentinel === sentinel && nameList.some((name) => name.startsWith(`${sentinel}-`))) {
+    if (
+      record.sentinel === sentinel &&
+      record.state === 'running' &&
+      nameList.length === 1 &&
+      nameList[0] === expectedSentinelName
+    ) {
       sentinelFound = true;
     }
     if (record[targetField] === targetValue) {
       matches.push(record.id);
     }
+    if (nameList.some((name) => name.startsWith('gain-attribution-'))) {
+      attributionIds.push(record.id);
+      if (
+        targetField === 'run6b' &&
+        record.run6b !== targetValue &&
+        !preExact.has(record.id) &&
+        !prePrefixes.has(prefix)
+      ) {
+        unexpectedUnlabeled.push(record.id);
+      }
+    }
   }
 
   if (!sentinelFound) {
-    return { ok: false, reason: 'missing_sentinel', matches: [] };
+    return emptyResult('missing_sentinel');
   }
-  return { ok: true, reason: null, matches };
+  attributionIds.sort();
+  unexpectedUnlabeled.sort();
+  return { ok: true, reason: null, matches, attributionIds, unexpectedUnlabeled };
 }
 
 export function sha256Digest(content) {
@@ -330,6 +446,18 @@ export function verifyScenarioEvidence(definition, evidenceFiles, { binding = nu
     if (receipt.businessPassedCount !== parsed.businessPassedCount || receipt.tcpPassedCount !== parsed.tcpPassedCount) {
       return false;
     }
+    const inv = receipt.containerInventory;
+    const validIdList = (arr) => Array.isArray(arr) && arr.every((id) => typeof id === 'string' && DOCKER_ID_RE.test(id));
+    if (
+      !inv || typeof inv !== 'object' || Array.isArray(inv) ||
+      inv.preOk !== true || inv.postOk !== true ||
+      !validIdList(inv.preAttributionIds) ||
+      !validIdList(inv.postAttributionIds) ||
+      !validIdList(inv.unexpectedUnlabeledAttributionIds) ||
+      inv.unexpectedUnlabeledAttributionIds.length > 0
+    ) {
+      return false;
+    }
     if (requireFullPass) {
       if (receipt.outcome !== 'success' || receipt.exitCode !== 0 || receipt.countGatePassed !== true || receipt.outerOk !== true) {
         return false;
@@ -424,14 +552,36 @@ function main() {
   const [command, ...args] = process.argv.slice(2);
 
   if (command === 'bind-6b') {
-    const [tapPath, receiptOutPath, probeRcArg, testRcArg, countRcArg] = args;
+    const [tapPath, receiptOutPath, probeRcArg, testRcArg, countRcArg, preIdsPath, postIdsPath] = args;
     const tapText = tapPath && existsSync(tapPath) ? readFileSync(tapPath, 'utf8') : '';
     const parsed = parseOutreachIdentityTap(tapText);
     const probePassed = probeRcArg === '0';
     const exitCode = Number(testRcArg ?? 1);
     const countGatePassed = countRcArg === '0' && parsed.countGatePassed;
+    const readSnap = (filePath) => {
+      if (!filePath || !existsSync(filePath)) return null;
+      try {
+        return readJsonFile(filePath);
+      } catch {
+        return null;
+      }
+    };
+    const preSnap = readSnap(preIdsPath);
+    const postSnap = readSnap(postIdsPath);
+    const sanitizeIds = (arr) => (Array.isArray(arr) ? arr.filter((id) => typeof id === 'string' && DOCKER_ID_RE.test(id)) : []);
+    const containerInventory = {
+      preOk: preSnap?.ok === true,
+      postOk: postSnap?.ok === true,
+      preAttributionIds: sanitizeIds(preSnap?.attributionIds),
+      postAttributionIds: sanitizeIds(postSnap?.attributionIds),
+      unexpectedUnlabeledAttributionIds: sanitizeIds(postSnap?.unexpectedUnlabeled),
+    };
+    const inventoryClean =
+      containerInventory.preOk &&
+      containerInventory.postOk &&
+      containerInventory.unexpectedUnlabeledAttributionIds.length === 0;
     const outcome =
-      probePassed && exitCode === 0 && countGatePassed && parsed.outerOk &&
+      probePassed && exitCode === 0 && countGatePassed && parsed.outerOk && inventoryClean &&
       OUTREACH_CASE_IDS.every((id) => parsed.cases.get(id) === 'pass')
         ? 'success'
         : 'failure';
@@ -447,6 +597,7 @@ function main() {
       outerOk: parsed.outerOk,
       outerIntegrity: parsed.outerIntegrity,
       caseIds: OUTREACH_CASE_IDS.filter((id) => parsed.cases.get(id) === 'pass'),
+      containerInventory,
       patrolBinding,
     };
     writeJsonAtomic(receiptOutPath, receipt);
@@ -514,16 +665,84 @@ function main() {
   }
 
   if (command === 'inspect-inventory') {
-    const [sentinel, targetField, targetValue] = args;
+    const [sentinel, targetField, targetValue, ...rest] = args;
+    let preFile = null;
+    let outFile = null;
+    let snapshotOnly = false;
+    for (let i = 0; i < rest.length; i += 1) {
+      if (rest[i] === '--pre-file' && i + 1 < rest.length) {
+        preFile = rest[i + 1];
+        i += 1;
+      } else if (rest[i] === '--out-file' && i + 1 < rest.length) {
+        outFile = rest[i + 1];
+        i += 1;
+      } else if (rest[i] === '--snapshot-only') {
+        snapshotOnly = true;
+      } else {
+        process.exitCode = 2;
+        return;
+      }
+    }
+
+    let preAttributionIds = [];
+    if (preFile) {
+      if (!existsSync(preFile)) {
+        if (outFile) {
+          writeJsonAtomic(outFile, { ok: false, reason: 'missing_pre_file', attributionIds: [], labeledMatches: [], unexpectedUnlabeled: [] });
+        }
+        process.exitCode = 2;
+        return;
+      }
+      let preObj = null;
+      try {
+        preObj = readJsonFile(preFile);
+      } catch {
+        preObj = null;
+      }
+      if (
+        !preObj || preObj.ok !== true || !Array.isArray(preObj.attributionIds) ||
+        !preObj.attributionIds.every((id) => typeof id === 'string' && DOCKER_ID_RE.test(id))
+      ) {
+        if (outFile) {
+          writeJsonAtomic(outFile, { ok: false, reason: 'invalid_pre_file', attributionIds: [], labeledMatches: [], unexpectedUnlabeled: [] });
+        }
+        process.exitCode = 2;
+        return;
+      }
+      preAttributionIds = preObj.attributionIds;
+    }
+
     const raw = readFileSync(0, 'utf8');
-    const result = inspectDockerInventory(raw, { sentinel, targetField, targetValue });
+    const result = inspectDockerInventory(raw, { sentinel, targetField, targetValue, preAttributionIds });
     if (!result.ok) {
+      if (outFile) {
+        writeJsonAtomic(outFile, { ok: false, reason: result.reason, attributionIds: [], labeledMatches: [], unexpectedUnlabeled: [] });
+      }
       process.exitCode = 2;
       return;
     }
+    if (snapshotOnly) {
+      if (outFile) {
+        writeJsonAtomic(outFile, { ok: true, attributionIds: result.attributionIds });
+      }
+      return;
+    }
+    if (outFile) {
+      writeJsonAtomic(outFile, {
+        ok: true,
+        attributionIds: result.attributionIds,
+        labeledMatches: result.matches,
+        unexpectedUnlabeled: result.unexpectedUnlabeled,
+      });
+    }
     if (result.matches.length > 0) {
       process.stdout.write(`${result.matches.join('\n')}\n`);
-      process.exitCode = 3;
+      process.exitCode = result.unexpectedUnlabeled.length > 0 ? 4 : 3;
+      return;
+    }
+    if (result.unexpectedUnlabeled.length > 0) {
+      process.exitCode = 5;
+      return;
     }
     return;
   }

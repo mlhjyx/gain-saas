@@ -361,9 +361,9 @@ export function readExpectedMigrationsFromGit(refs, { saasCheckout, engineChecko
     const actualTree = execFileSync('git', ['-C', checkout, 'rev-parse', `${ref.sha}^{tree}`],
       { timeout: 10000, encoding: 'utf8' }).trim();
     requireFact(actualTree === ref.tree, `Git checkout tree mismatch in ${checkout}`);
-    const listing = execFileSync('git', ['-C', checkout, 'ls-tree', '-r', '--name-only', ref.sha, '--', dir],
+    const listing = execFileSync('git', ['-C', checkout, 'ls-tree', '-r', '-z', '--name-only', ref.sha, '--', dir],
       { timeout: 10000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' });
-    const total = listing.split(/\r?\n/).filter(line => line.endsWith('/migration.sql')).length;
+    const total = listing.split('\0').filter(line => line.endsWith('/migration.sql')).length;
     requireFact(Number.isSafeInteger(total) && total > 0, `invalid local migration count in ${checkout}`);
     return total;
   }
