@@ -4,23 +4,33 @@
 # and the resolved Backend main ($engine), reusing built artifacts and pulled pgvector image.
 
 verify_finance_cleanup() {
-  local filter="label=ci.gain.finance-crossdb.run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-  local found remaining remove_rc=0 remaining_count=0
+  local sentinel=${CLEANUP_SENTINEL_PROJECT:-$project}
+  local target_run="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+  local raw found="" remaining="" remove_rc=0 remaining_count=0
   local -a ids=() rem_ids=()
-  if ! found=$(timeout -k 1s 10s docker ps -aq --filter "$filter" 2>/dev/null); then
+  # Enumerate all containers with the live 6a stack label as a positive control so
+  # an exit-0 empty-stdout failure cannot masquerade as zero leftover containers.
+  if ! raw=$(timeout -k 1s 10s docker ps -a --format '{{.ID}}|{{.Label "ci.gain.finance-crossdb.run"}}|{{.Label "ci.gain.real-stack"}}' 2>/dev/null); then
     record finance-crossdb-cleanup inventory_failed
     return 1
   fi
+  if [[ -z $raw ]] || ! awk -F '|' -v s="$sentinel" '$3 == s { ok=1 } END { exit (ok ? 0 : 1) }' <<< "$raw"; then
+    record finance-crossdb-cleanup inventory_failed
+    return 1
+  fi
+  found=$(awk -F '|' -v t="$target_run" '$2 == t { print $1 }' <<< "$raw")
   if [[ -z $found ]]; then
     record finance-crossdb-cleanup clean
     return 0
   fi
   mapfile -t ids <<< "$found"
   timeout -k 2s 20s docker rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
-  if ! remaining=$(timeout -k 1s 10s docker ps -aq --filter "$filter" 2>/dev/null); then
+  if ! raw=$(timeout -k 1s 10s docker ps -a --format '{{.ID}}|{{.Label "ci.gain.finance-crossdb.run"}}|{{.Label "ci.gain.real-stack"}}' 2>/dev/null) ||
+     [[ -z $raw ]] || ! awk -F '|' -v s="$sentinel" '$3 == s { ok=1 } END { exit (ok ? 0 : 1) }' <<< "$raw"; then
     record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
     return 1
   fi
+  remaining=$(awk -F '|' -v t="$target_run" '$2 == t { print $1 }' <<< "$raw")
   if [[ -n $remaining ]]; then
     mapfile -t rem_ids <<< "$remaining"
     remaining_count=${#rem_ids[@]}

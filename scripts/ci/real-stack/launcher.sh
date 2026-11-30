@@ -150,6 +150,10 @@ prepare() {
   jq -Sc . "$state/backend-api.json" | cmp -s "$state/saas-api.canonical" -
   git -C "$engine_checkout" ls-tree -r "$ENGINE_SHA" -- packages/contracts/events > "$evidence/event-tree.txt"
   test -s "$evidence/event-tree.txt"
+  local saas_migrations backend_migrations
+  saas_migrations=$(git -C "$saas_checkout" ls-tree -r --name-only "$SAAS_SHA" -- apps/server/prisma/migrations | grep -c '/migration\.sql$')
+  backend_migrations=$(git -C "$engine_checkout" ls-tree -r --name-only "$ENGINE_SHA" -- packages/db/prisma/migrations | grep -c '/migration\.sql$')
+  (( saas_migrations > 0 && backend_migrations > 0 ))
   jq -n --arg saas "$SAAS_SHA" --arg backend "$ENGINE_SHA" \
     --arg saasTree "$(git -C "$saas_checkout" rev-parse HEAD^{tree})" \
     --arg backendTree "$(git -C "$engine_checkout" rev-parse HEAD^{tree})" \
@@ -157,8 +161,11 @@ prepare() {
     --arg events "$(sha256sum "$evidence/event-tree.txt" | cut -d' ' -f1)" \
     --arg pin "$(jq -er .specDigest "$state/contract-lock.json")" \
     --arg launcher "$(git -C "$here" rev-parse HEAD)" \
+    --argjson saasMigrations "$saas_migrations" \
+    --argjson backendMigrations "$backend_migrations" \
     '{saas:$saas,backend:$backend,saasTree:$saasTree,backendTree:$backendTree,launcher:$launcher,
-      openapiCanonicalSha256:$openapi,eventsTreeListingSha256:$events,consumerPin:$pin}' > "$evidence/inputs.json"
+      openapiCanonicalSha256:$openapi,eventsTreeListingSha256:$events,consumerPin:$pin,
+      expectedMigrations:{saas:$saasMigrations,backend:$backendMigrations}}' > "$evidence/inputs.json"
   record contracts verified
 
   for image in "$node_image" "$pg_image" "$temporal_image" "$temporal_admin" "$smtp_image" "$redis_image"; do

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { artifactName, checkArchiveEvidence, checkAttempt, checkReceipt, github, readMainPair, repository } from './patrol.mjs';
+import { artifactName, checkArchiveEvidence, checkAttempt, checkReceipt, github, readExpectedMigrations, readMainPair, repository } from './patrol.mjs';
 
 const [runId, ...assertions] = process.argv.slice(2);
 const repo = `repos/${repository}`;
@@ -16,7 +16,7 @@ function zipCommand(args) {
   return execFileSync('unzip', args, { timeout: 10000, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function checkArchive(artifact, run, current) {
+function checkArchive(artifact, run, current, expectedMigrations) {
   const bytes = execFileSync('gh', ['api', `${repo}/actions/artifacts/${artifact.id}/zip`],
     { timeout: 30000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -29,7 +29,7 @@ function checkArchive(artifact, run, current) {
     requireFact(new Set(files).size === files.length && files.includes('patrol.json'), 'unexpected artifact entries');
     const receipt = JSON.parse(zipCommand(['-p', archive, 'patrol.json']));
     checkReceipt(receipt, run, artifact, current, Date.now(), assertions);
-    checkArchiveEvidence(receipt, files, path => zipCommand(['-p', archive, path]).toString('utf8'));
+    checkArchiveEvidence(receipt, files, path => zipCommand(['-p', archive, path]).toString('utf8'), { expectedMigrations });
     return receipt;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -56,7 +56,9 @@ try {
   requireFact(Number.isSafeInteger(artifact.id) && artifact.id > 0 && artifact.name === expected &&
     artifact.expired === false && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= 8 * 1024 * 1024,
     'invalid artifact metadata');
-  const receipt = checkArchive(artifact, run, readMainPair());
+  const current = readMainPair();
+  const expectedMigrations = readExpectedMigrations(current);
+  const receipt = checkArchive(artifact, run, current, expectedMigrations);
   // A rerun begun during readback invalidates the earlier attempt.
   const latest = github(base);
   requireFact(latest.status === 'completed' && latest.conclusion === 'success' && latest.run_attempt === run.run_attempt,

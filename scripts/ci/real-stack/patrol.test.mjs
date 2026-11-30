@@ -15,7 +15,7 @@ import {
   parseOutreachIdentityTap,
   sha256Digest,
 } from './evidence.mjs';
-import { buildReceipt, checkArchiveEvidence, checkAttempt, checkReceipt } from './patrol.mjs';
+import { buildReceipt, checkArchiveEvidence, checkAttempt, checkReceipt, readExpectedMigrations } from './patrol.mjs';
 
 const hereDir = fileURLToPath(new URL('.', import.meta.url));
 const at = '2026-12-01T08:00:00.000Z';
@@ -24,6 +24,15 @@ const sha = 'a'.repeat(40);
 const tree = 'b'.repeat(40);
 const backend = 'c'.repeat(40);
 const refs = { saas: { sha, tree }, backend: { sha: backend, tree } };
+const defaultExpectedMigrations = { saas: 58, backend: 287 };
+const defaultInputs = {
+  saas: sha,
+  backend,
+  saasTree: tree,
+  backendTree: tree,
+  launcher: sha,
+  expectedMigrations: defaultExpectedMigrations,
+};
 const identity = {
   repository: 'mlhjyx/gain-saas',
   ref: 'refs/heads/main',
@@ -135,12 +144,16 @@ function makeFinanceReceipt(assertionsText, overrides = {}, bindingOverrides = {
     schemaVersion: FINANCE_RECEIPT_SCHEMA_VERSION,
     outcome: 'success',
     durationMs: 22000,
-    migrationsApplied: { saas: 58, backend: 287 },
+    migrationsApplied: { ...defaultExpectedMigrations },
     assertionCount: FINANCE_CASE_IDS.length,
     assertionIds: [...FINANCE_CASE_IDS],
     patrolBinding: makeBinding('6c', { 'finance-crossdb-assertions.json': sha256Digest(assertionsText) }, bindingOverrides),
     ...overrides,
   });
+}
+
+function serializeChecksJsonl(checks) {
+  return checks.map(entry => JSON.stringify(entry)).join('\n') + (checks.length ? '\n' : '');
 }
 
 function buildScenarioBundle({
@@ -150,6 +163,7 @@ function buildScenarioBundle({
   financeReceiptText = null,
   overrideChecks = null,
   stackOverrides = {},
+  inputs = defaultInputs,
 } = {}) {
   const resolvedOutreachReceipt = outreachReceiptText ?? makeOutreachReceipt(tapText);
   const resolvedFinanceReceipt = financeReceiptText ?? makeFinanceReceipt(financeAssertionsText);
@@ -186,7 +200,7 @@ function buildScenarioBundle({
     ['6c:digest:finance-crossdb-assertions.json', sha256Digest(financeAssertionsText)],
     ...FINANCE_CASE_IDS.map(id => [`6c:${id}`, 'pass']),
     ['scenario-finance-crossdb.sh', 'pass'],
-  ]).map(([checkName, result]) => ({ check: checkName, result }));
+  ]).map(([checkName, result], idx) => ({ check: checkName, result, unix_seconds: 1796000000 + idx }));
 
   const stack = {
     run: '42',
@@ -198,8 +212,9 @@ function buildScenarioBundle({
     checks,
     ...stackOverrides,
   };
+  const checksJsonl = serializeChecksJsonl(stack.checks);
   const files = [
-    'receipt.json', 'checks.jsonl', 'engine-health.json', 'event-delivery.json', 'network-control.json',
+    'receipt.json', 'inputs.json', 'checks.jsonl', 'engine-health.json', 'event-delivery.json', 'network-control.json',
     ...['saas-api', 'saas-worker', 'engine-api', 'engine-customer', 'engine-platform']
       .map(service => 'network-' + service + '.json'),
     'outreach-identity.tap',
@@ -209,7 +224,8 @@ function buildScenarioBundle({
   ];
   const archiveContents = {
     'receipt.json': JSON.stringify(stack),
-    'checks.jsonl': '{"check":"prepare","result":"pass"}\n',
+    'inputs.json': JSON.stringify(inputs),
+    'checks.jsonl': checksJsonl,
     'engine-health.json': '{"http":200,"ready":true}\n',
     'event-delivery.json': '{"backend":{"published":1},"saas":{"applied":1}}\n',
     'network-control.json': '{"isolated":true}\n',
@@ -220,7 +236,7 @@ function buildScenarioBundle({
     'network-engine-platform.json': '{"isolated":true}\n',
     ...evidenceFiles,
   };
-  return { stack, files, evidenceFiles, archiveContents };
+  return { stack, inputs, checksJsonl, files, evidenceFiles, archiveContents };
 }
 
 const defaultBundle = buildScenarioBundle();
@@ -240,6 +256,8 @@ const make = (overrides = {}) => buildReceipt({
   outcome: 'success',
   stack: defaultBundle.stack,
   engine,
+  inputs: defaultBundle.inputs,
+  checksJsonl: defaultBundle.checksJsonl,
   files: defaultBundle.files,
   evidenceFiles: defaultBundle.evidenceFiles,
   ...overrides,
@@ -310,14 +328,149 @@ test('all runnable business assertions (A01–A07, A14) pass with bound evidence
     assert.deepEqual(row.evidence, []);
   }
   assert.doesNotThrow(() => checkReceipt(receipt, run, artifact, refs, now, runnableIds));
-  assert.doesNotThrow(() => checkArchiveEvidence(receipt, defaultBundle.files, name => defaultBundle.archiveContents[name]));
+  assert.doesNotThrow(() => checkArchiveEvidence(
+    receipt,
+    defaultBundle.files,
+    name => defaultBundle.archiveContents[name],
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
   assert.throws(() => checkReceipt(receipt, run, artifact, refs, now, ['A08']));
+});
+
+test('P1-1: 6c migration count mismatch fails buildReceipt and checkArchiveEvidence on both ends', () => {
+  const validReceipt = make();
+
+  // Case 1: 6c receipt reports 284 backend migrations while fixed input tree expects 287.
+  const wrongMigReceipt = makeFinanceReceipt(defaultBundle.evidenceFiles['finance-crossdb-assertions.json'], {
+    migrationsApplied: { saas: 58, backend: 284 },
+  });
+  const wrongMigBundle = buildScenarioBundle({ financeReceiptText: wrongMigReceipt });
+  const resWrongMig = buildReceipt({
+    identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
+    stack: wrongMigBundle.stack, engine, inputs: wrongMigBundle.inputs,
+    checksJsonl: wrongMigBundle.checksJsonl, files: wrongMigBundle.files,
+    evidenceFiles: wrongMigBundle.evidenceFiles,
+  });
+  assert.equal(resWrongMig.conclusion, 'failed');
+  assert.equal(resWrongMig.assertions.find(item => item.id === 'A05').status, 'failed');
+  assert.equal(resWrongMig.assertions.find(item => item.id === 'A06').status, 'failed');
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    wrongMigBundle.files,
+    name => wrongMigBundle.archiveContents[name],
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+
+  // Case 2: both inputs.json and 6c receipt are forged to 284, but consumer's independent GitHub tree says 287.
+  const forgedInputs = { ...defaultInputs, expectedMigrations: { saas: 58, backend: 284 } };
+  const forgedBundle = buildScenarioBundle({ financeReceiptText: wrongMigReceipt, inputs: forgedInputs });
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    forgedBundle.files,
+    name => forgedBundle.archiveContents[name],
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+
+  // Case 3: readExpectedMigrations counts /migration.sql blobs and rejects truncated trees.
+  const counted = readExpectedMigrations(refs, path => {
+    if (path.includes('gain-saas')) {
+      return {
+        truncated: false,
+        tree: [
+          { type: 'blob', path: '20260101_init/migration.sql' },
+          { type: 'blob', path: '20260102_wallet/migration.sql' },
+          { type: 'blob', path: 'migration_lock.toml' },
+        ],
+      };
+    }
+    return {
+      truncated: false,
+      tree: [{ type: 'blob', path: '20260101_init/migration.sql' }],
+    };
+  });
+  assert.deepEqual(counted, { saas: 2, backend: 1 });
+  assert.throws(() => readExpectedMigrations(refs, () => ({ truncated: true, tree: [] })));
+});
+
+test('P2-1: checks.jsonl diverging from receipt.json.checks fails buildReceipt and checkArchiveEvidence', () => {
+  const validReceipt = make();
+  const tamperedChecksJsonl = defaultBundle.checksJsonl.replace(
+    `"result":"${sha256Digest(defaultBundle.evidenceFiles['finance-crossdb-receipt.json'])}"`,
+    `"result":"sha256:${'0'.repeat(64)}"`,
+  );
+  assert.notEqual(tamperedChecksJsonl, defaultBundle.checksJsonl);
+
+  const resTampered = make({ checksJsonl: tamperedChecksJsonl });
+  assert.equal(resTampered.conclusion, 'failed');
+  for (const id of runnableIds) {
+    assert.equal(resTampered.assertions.find(item => item.id === id).status, 'failed');
+  }
+
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    defaultBundle.files,
+    name => (name === 'checks.jsonl' ? tamperedChecksJsonl : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+
+  // Truncated checks.jsonl (like a 1-line synthetic file) must also be rejected.
+  const truncatedJsonl = '{"check":"prepare","result":"pass","unix_seconds":1796000000}\n';
+  assert.equal(make({ checksJsonl: truncatedJsonl }).conclusion, 'failed');
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    defaultBundle.files,
+    name => (name === 'checks.jsonl' ? truncatedJsonl : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+});
+
+test('P1-2: consumer enforces A08–A13 as blocked and rejects forged passed, missing, or altered blocked entries', () => {
+  const validReceipt = make();
+
+  // Forged receipt marking A08 as passed with evidence must be rejected by checkReceipt and checkArchiveEvidence,
+  // including when A08 is requested in required assertions.
+  const forgedA08Passed = {
+    ...validReceipt,
+    assertions: validReceipt.assertions.map(row =>
+      row.id === 'A08' ? { id: 'A08', status: 'passed', evidence: ['checks.jsonl'] } : row,
+    ),
+  };
+  assert.throws(() => checkReceipt(forgedA08Passed, run, artifact, refs, now, []));
+  assert.throws(() => checkReceipt(forgedA08Passed, run, artifact, refs, now, ['A08']));
+  assert.throws(() => checkArchiveEvidence(
+    forgedA08Passed,
+    defaultBundle.files,
+    name => defaultBundle.archiveContents[name],
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+
+  // Forged receipt changing A09 to not_run or changing A10 reason or adding evidence must be rejected.
+  const forgedA09NotRun = {
+    ...validReceipt,
+    assertions: validReceipt.assertions.map(row =>
+      row.id === 'A09' ? { ...row, status: 'not_run' } : row,
+    ),
+  };
+  assert.throws(() => checkReceipt(forgedA09NotRun, run, artifact, refs, now, []));
+
+  const forgedA10Reason = {
+    ...validReceipt,
+    assertions: validReceipt.assertions.map(row =>
+      row.id === 'A10' ? { ...row, reason: 'custom reason' } : row,
+    ),
+  };
+  assert.throws(() => checkReceipt(forgedA10Reason, run, artifact, refs, now, []));
+
+  const missingA11 = {
+    ...validReceipt,
+    assertions: validReceipt.assertions.filter(row => row.id !== 'A11'),
+  };
+  assert.throws(() => checkReceipt(missingA11, run, artifact, refs, now, []));
 });
 
 test('B1: swapping old 284-migration 6c evidence (single file or full pair) fails finalize and verify-patrol', () => {
   const validReceipt = make();
   const oldAssertions = makeFinanceAssertions([{ id: 'A06-01', passed: true, evidence: { historicalRun: '46384938111' } }]);
-  // Historical 6c receipt from old 284-migration run without patrolBinding.
   const oldUnboundReceipt = JSON.stringify({
     schemaVersion: FINANCE_RECEIPT_SCHEMA_VERSION,
     outcome: 'success',
@@ -326,7 +479,6 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
     assertionCount: 12,
     assertionIds: [...FINANCE_CASE_IDS],
   });
-  // Historical 6c receipt bound to a different run and older backend SHA (284 migrations).
   const oldBackendSha = 'e'.repeat(40);
   const oldBoundReceipt = makeFinanceReceipt(oldAssertions, { migrationsApplied: { saas: 58, backend: 284 } }, {
     runId: 99,
@@ -334,7 +486,6 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
     backendMigrationBaselineSha: oldBackendSha,
   });
 
-  // Case 1: swap only finance-crossdb-receipt.json with old 284-migration receipt.
   for (const swappedReceipt of [oldUnboundReceipt, oldBoundReceipt]) {
     const res = make({
       evidenceFiles: { ...defaultBundle.evidenceFiles, 'finance-crossdb-receipt.json': swappedReceipt },
@@ -346,10 +497,10 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
       validReceipt,
       defaultBundle.files,
       name => (name === 'finance-crossdb-receipt.json' ? swappedReceipt : defaultBundle.archiveContents[name]),
+      { expectedMigrations: defaultExpectedMigrations },
     ));
   }
 
-  // Case 2: swap only finance-crossdb-assertions.json with historical assertions file.
   const resSwappedAssertions = make({
     evidenceFiles: { ...defaultBundle.evidenceFiles, 'finance-crossdb-assertions.json': oldAssertions },
   });
@@ -360,9 +511,9 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
     validReceipt,
     defaultBundle.files,
     name => (name === 'finance-crossdb-assertions.json' ? oldAssertions : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
   ));
 
-  // Case 3: swap BOTH 6c files together (even if checks.jsonl digests were also updated to match old files!).
   for (const swappedReceipt of [oldUnboundReceipt, oldBoundReceipt]) {
     const tamperedBundle = buildScenarioBundle({
       financeReceiptText: swappedReceipt,
@@ -370,7 +521,9 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
     });
     const resBoth = buildReceipt({
       identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
-      stack: tamperedBundle.stack, engine, files: tamperedBundle.files, evidenceFiles: tamperedBundle.evidenceFiles,
+      stack: tamperedBundle.stack, engine, inputs: tamperedBundle.inputs,
+      checksJsonl: tamperedBundle.checksJsonl, files: tamperedBundle.files,
+      evidenceFiles: tamperedBundle.evidenceFiles,
     });
     assert.equal(resBoth.conclusion, 'failed');
     assert.equal(resBoth.assertions.find(item => item.id === 'A05').status, 'failed');
@@ -379,6 +532,7 @@ test('B1: swapping old 284-migration 6c evidence (single file or full pair) fail
       validReceipt,
       tamperedBundle.files,
       name => tamperedBundle.archiveContents[name],
+      { expectedMigrations: defaultExpectedMigrations },
     ));
   }
 });
@@ -388,7 +542,6 @@ test('B1: swapping old 6b TAP or receipt or mismatched binding fails finalize an
   const otherTap = makeTap() + '# stale comment from prior run\n';
   const oldRun6bReceipt = makeOutreachReceipt(otherTap, {}, { runId: 7, saasSha: 'f'.repeat(40) });
 
-  // Swap only TAP -> digest mismatch against outreach-identity-receipt.json and checks.jsonl.
   const resTapSwap = make({
     evidenceFiles: { ...defaultBundle.evidenceFiles, 'outreach-identity.tap': otherTap },
   });
@@ -398,54 +551,68 @@ test('B1: swapping old 6b TAP or receipt or mismatched binding fails finalize an
     validReceipt,
     defaultBundle.files,
     name => (name === 'outreach-identity.tap' ? otherTap : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
   ));
 
-  // Swap both 6b files with prior run's bound evidence -> rejected by runId/saasSha binding.
   const staleBundle = buildScenarioBundle({ tapText: otherTap, outreachReceiptText: oldRun6bReceipt });
   const resBoth6b = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
-    stack: staleBundle.stack, engine, files: staleBundle.files, evidenceFiles: staleBundle.evidenceFiles,
+    stack: staleBundle.stack, engine, inputs: staleBundle.inputs,
+    checksJsonl: staleBundle.checksJsonl, files: staleBundle.files,
+    evidenceFiles: staleBundle.evidenceFiles,
   });
   assert.equal(resBoth6b.conclusion, 'failed');
   for (const id of ['A01', 'A02', 'A03', 'A04', 'A07', 'A14']) {
     assert.equal(resBoth6b.assertions.find(item => item.id === id).status, 'failed');
   }
-  assert.throws(() => checkArchiveEvidence(validReceipt, staleBundle.files, name => staleBundle.archiveContents[name]));
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    staleBundle.files,
+    name => staleBundle.archiveContents[name],
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
 
-  // executedAt outside [startedAt, endedAt] -> rejected.
   const outOfWindow6b = makeOutreachReceipt(defaultBundle.evidenceFiles['outreach-identity.tap'], {}, {
     executedAt: '2026-12-01T07:59:59.000Z',
   });
   const outOfWindowBundle = buildScenarioBundle({ outreachReceiptText: outOfWindow6b });
   const resWindow = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
-    stack: outOfWindowBundle.stack, engine, files: outOfWindowBundle.files, evidenceFiles: outOfWindowBundle.evidenceFiles,
+    stack: outOfWindowBundle.stack, engine, inputs: outOfWindowBundle.inputs,
+    checksJsonl: outOfWindowBundle.checksJsonl, files: outOfWindowBundle.files,
+    evidenceFiles: outOfWindowBundle.evidenceFiles,
   });
   assert.equal(resWindow.conclusion, 'failed');
-  assert.throws(() => checkArchiveEvidence(validReceipt, outOfWindowBundle.files, name => outOfWindowBundle.archiveContents[name]));
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt,
+    outOfWindowBundle.files,
+    name => outOfWindowBundle.archiveContents[name],
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
 });
 
-test('M1: docker ps exit 125 during cleanup inventory fails both 6b and 6c drivers instead of reporting clean', () => {
+test('M1: cleanup inventory rejects exit 125, exit 0 empty stdout, and missing sentinel, accepting only sentinel-verified clean', () => {
   const dir = mkdtempSync(join(tmpdir(), 'patrol-m1-cleanup-'));
   try {
     const fakeBin = join(dir, 'bin');
     const evidenceDir = join(dir, 'evidence');
     execFileSync('mkdir', ['-p', fakeBin, evidenceDir]);
     const fakeDocker = join(fakeBin, 'docker');
-    writeFileSync(fakeDocker, '#!/usr/bin/env bash\nexit 125\n');
-    chmodSync(fakeDocker, 0o755);
+    const sentinel = 'ci6a-42-1-baseline';
 
-    const runCheck = (driverFile, fnName, expectedCheck) => {
-      const checksFile = join(evidenceDir, `${expectedCheck}.jsonl`);
+    const runCleanupCase = (driverFile, fnName, expectedCheck, dockerBody, expectedExitZero, expectedResultPattern) => {
+      writeFileSync(fakeDocker, `#!/usr/bin/env bash\n${dockerBody}\n`);
+      chmodSync(fakeDocker, 0o755);
+      const checksFile = join(evidenceDir, `${expectedCheck}-${Math.random().toString(16).slice(2)}.jsonl`);
       writeFileSync(checksFile, '');
       const script = [
         'set -Eeuo pipefail',
         `export PATH="${fakeBin}:$PATH"`,
-        `export GITHUB_RUN_ID=42`,
-        `export GITHUB_RUN_ATTEMPT=1`,
+        'export GITHUB_RUN_ID=42',
+        'export GITHUB_RUN_ATTEMPT=1',
+        `project="${sentinel}"`,
         `evidence="${evidenceDir}"`,
         `record() { jq -cn --arg check "$1" --arg result "$2" '{check:$check,result:$result}' >> "${checksFile}"; }`,
-        // Source only the cleanup function definition from the real driver without executing the full scenario.
         `eval "$(sed -n '/^${fnName}()/,/^}/p' "${join(hereDir, 'scenarios', driverFile)}")"`,
         `${fnName}`,
       ].join('\n');
@@ -455,30 +622,58 @@ test('M1: docker ps exit 125 during cleanup inventory fails both 6b and 6c drive
       } catch (err) {
         exitCode = err.status ?? 1;
       }
-      assert.notEqual(exitCode, 0, `${driverFile} ${fnName} must exit non-zero on docker ps 125`);
+      if (expectedExitZero) {
+        assert.equal(exitCode, 0, `${driverFile} ${fnName} expected exit 0, got ${exitCode}`);
+      } else {
+        assert.notEqual(exitCode, 0, `${driverFile} ${fnName} expected non-zero exit`);
+      }
       const entries = readFileSync(checksFile, 'utf8')
         .trim()
         .split('\n')
         .filter(Boolean)
         .map(line => JSON.parse(line));
-      assert.deepEqual(entries, [{ check: expectedCheck, result: 'inventory_failed' }]);
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].check, expectedCheck);
+      assert.match(entries[0].result, expectedResultPattern);
     };
 
-    runCheck('outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup');
-    runCheck('finance-crossdb.sh', 'verify_finance_cleanup', 'finance-crossdb-cleanup');
+    for (const [driverFile, fnName, expectedCheck, sentinelLine, leftoverLine] of [
+      ['outreach-identity.sh', 'verify_outreach_cleanup', 'outreach-identity-cleanup',
+        `aaa111|${sentinel}-pg|${sentinel}`, 'bbb222|gain-attribution-999-abcd|'],
+      ['finance-crossdb.sh', 'verify_finance_cleanup', 'finance-crossdb-cleanup',
+        `aaa111||${sentinel}`, 'bbb222|42-1|'],
+    ]) {
+      // 1. Exit 125 with empty stdout -> inventory_failed
+      runCleanupCase(driverFile, fnName, expectedCheck, 'exit 125', false, /^inventory_failed$/);
+      // 2. Exit 0 with empty stdout (broken/no-op docker) -> inventory_failed (NOT clean!)
+      runCleanupCase(driverFile, fnName, expectedCheck, 'exit 0', false, /^inventory_failed$/);
+      // 3. Exit 0 with unrelated container output (missing 6a sentinel) -> inventory_failed
+      runCleanupCase(driverFile, fnName, expectedCheck, 'echo "zzz999|other-container|other-stack"\nexit 0', false, /^inventory_failed$/);
+      // 4. Exit 0 with live 6a sentinel present and 0 target containers -> clean
+      runCleanupCase(driverFile, fnName, expectedCheck, `echo "${sentinelLine}"\nexit 0`, true, /^clean$/);
+      // 5. Exit 0 with live 6a sentinel AND leftover target container -> attempts rm and fails with leftover_found
+      runCleanupCase(
+        driverFile,
+        fnName,
+        expectedCheck,
+        `if [[ "$1" == "rm" ]]; then exit 0; fi\necho "${sentinelLine}"\necho "${leftoverLine}"\nexit 0`,
+        false,
+        /^leftover_found=1,removeExit=0,remaining=1$/,
+      );
+    }
 
-    // Verify receipt generation also fails the assertions and overall conclusion on inventory_failed.
-    const failedCleanupStack = {
-      ...defaultBundle.stack,
-      checks: defaultBundle.stack.checks.map(entry =>
-        entry.check === 'outreach-identity-cleanup' || entry.check === 'finance-crossdb-cleanup'
-          ? { check: entry.check, result: 'inventory_failed' }
-          : entry.check === 'business-scenarios'
-            ? { check: entry.check, result: 'failed' }
-            : entry,
-      ),
-    };
-    const receipt = make({ stack: failedCleanupStack, outcome: 'failure' });
+    const failedCleanupChecks = defaultBundle.stack.checks.map(entry =>
+      entry.check === 'outreach-identity-cleanup' || entry.check === 'finance-crossdb-cleanup'
+        ? { ...entry, result: 'inventory_failed' }
+        : entry.check === 'business-scenarios'
+          ? { ...entry, result: 'failed' }
+          : entry,
+    );
+    const receipt = make({
+      stack: { ...defaultBundle.stack, checks: failedCleanupChecks },
+      checksJsonl: serializeChecksJsonl(failedCleanupChecks),
+      outcome: 'failure',
+    });
     assert.equal(receipt.conclusion, 'failed');
     for (const id of runnableIds) {
       assert.equal(receipt.assertions.find(item => item.id === id).status, 'failed');
@@ -495,13 +690,16 @@ test('single assertion failure or skipped/missing sub-case fails that assertion 
     stackOverrides: { outcome: 'failure', failurePhase: 'business-scenarios' },
   });
   failedBundle.stack.checks = failedBundle.stack.checks.map(entry =>
-    entry.check === '6b:A02-02' ? { check: entry.check, result: 'fail' }
-      : entry.check === 'business-scenarios' ? { check: entry.check, result: 'failed' }
+    entry.check === '6b:A02-02' ? { ...entry, result: 'fail' }
+      : entry.check === 'business-scenarios' ? { ...entry, result: 'failed' }
         : entry,
   );
+  failedBundle.checksJsonl = serializeChecksJsonl(failedBundle.stack.checks);
   const receipt = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'failure',
-    stack: failedBundle.stack, engine, files: failedBundle.files, evidenceFiles: failedBundle.evidenceFiles,
+    stack: failedBundle.stack, engine, inputs: failedBundle.inputs,
+    checksJsonl: failedBundle.checksJsonl, files: failedBundle.files,
+    evidenceFiles: failedBundle.evidenceFiles,
   });
   assert.equal(receipt.conclusion, 'failed');
   assert.equal(receipt.assertions.find(item => item.id === 'A02').status, 'failed');
@@ -510,7 +708,6 @@ test('single assertion failure or skipped/missing sub-case fails that assertion 
   }
   assert.throws(() => checkReceipt(receipt, run, artifact, refs, now, []));
 
-  // Skipped subtest in TAP fails the owning assertion even if checks were optimistic.
   const skippedTap = makeTap({ skipPrefix: 'A07-01' });
   const parsedSkip = parseOutreachIdentityTap(skippedTap);
   assert.equal(parsedSkip.cases.get('A07-01'), 'skipped');
@@ -518,17 +715,20 @@ test('single assertion failure or skipped/missing sub-case fails that assertion 
   const skipBundle = buildScenarioBundle({ tapText: skippedTap });
   const receiptSkip = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
-    stack: skipBundle.stack, engine, files: skipBundle.files, evidenceFiles: skipBundle.evidenceFiles,
+    stack: skipBundle.stack, engine, inputs: skipBundle.inputs,
+    checksJsonl: skipBundle.checksJsonl, files: skipBundle.files,
+    evidenceFiles: skipBundle.evidenceFiles,
   });
   assert.equal(receiptSkip.assertions.find(item => item.id === 'A07').status, 'failed');
   assert.equal(receiptSkip.conclusion, 'failed');
 
-  // Omitted subtest (unexecuted) fails the owning assertion.
   const omittedTap = makeTap({ omitPrefix: 'A03-01' });
   const omitBundle = buildScenarioBundle({ tapText: omittedTap });
   const receiptOmit = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
-    stack: omitBundle.stack, engine, files: omitBundle.files, evidenceFiles: omitBundle.evidenceFiles,
+    stack: omitBundle.stack, engine, inputs: omitBundle.inputs,
+    checksJsonl: omitBundle.checksJsonl, files: omitBundle.files,
+    evidenceFiles: omitBundle.evidenceFiles,
   });
   assert.equal(receiptOmit.assertions.find(item => item.id === 'A03').status, 'failed');
   assert.equal(receiptOmit.assertions.find(item => item.id === 'A04').status, 'failed');
@@ -565,17 +765,23 @@ test('missing or forged evidence fails receipt generation and archive verificati
   };
   assert.throws(() => checkReceipt(forgedNotRun, run, artifact, refs, now, []));
 
-  assert.throws(() => checkArchiveEvidence(validReceipt, noTapFiles, name => defaultBundle.archiveContents[name]));
-  assert.throws(() => checkArchiveEvidence(validReceipt, defaultBundle.files, name => (name === 'outreach-identity.tap' ? '' : defaultBundle.archiveContents[name])));
   assert.throws(() => checkArchiveEvidence(
-    validReceipt,
-    defaultBundle.files,
-    name => (name === 'outreach-identity.tap' ? makeTap({ omitPrefix: 'A14-02' }) : defaultBundle.archiveContents[name]),
+    validReceipt, noTapFiles, name => defaultBundle.archiveContents[name], { expectedMigrations: defaultExpectedMigrations },
   ));
   assert.throws(() => checkArchiveEvidence(
-    validReceipt,
-    defaultBundle.files,
+    validReceipt, defaultBundle.files,
+    name => (name === 'outreach-identity.tap' ? '' : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt, defaultBundle.files,
+    name => (name === 'outreach-identity.tap' ? makeTap({ omitPrefix: 'A14-02' }) : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
+  ));
+  assert.throws(() => checkArchiveEvidence(
+    validReceipt, defaultBundle.files,
     name => (name === 'finance-crossdb-assertions.json' ? makeFinanceAssertions([{ id: 'A06-03', passed: false, evidence: { x: 1 } }]) : defaultBundle.archiveContents[name]),
+    { expectedMigrations: defaultExpectedMigrations },
   ));
 });
 
@@ -592,20 +798,16 @@ test('6c harness failure marks A05 and A06 failed while keeping passing 6b asser
   assert.equal(parsed6c.receiptValid, false);
   assert.equal(parsed6c.allPassed, false);
 
-  const failedStack = {
-    ...defaultBundle.stack,
-    outcome: 'failure',
-    failurePhase: 'business-scenarios',
-    checks: defaultBundle.stack.checks.map(entry =>
-      entry.check.startsWith('6c:') || entry.check === 'finance-crossdb-harness' ||
-      entry.check === 'scenario-finance-crossdb.sh' || entry.check === 'business-scenarios'
-        ? { check: entry.check, result: 'failed' }
-        : entry,
-    ),
-  };
+  const failedChecks = defaultBundle.stack.checks.map(entry =>
+    entry.check.startsWith('6c:') || entry.check === 'finance-crossdb-harness' ||
+    entry.check === 'scenario-finance-crossdb.sh' || entry.check === 'business-scenarios'
+      ? { ...entry, result: 'failed' }
+      : entry,
+  );
   const receipt = make({
     outcome: 'failure',
-    stack: failedStack,
+    stack: { ...defaultBundle.stack, outcome: 'failure', failurePhase: 'business-scenarios', checks: failedChecks },
+    checksJsonl: serializeChecksJsonl(failedChecks),
     files: defaultBundle.files.filter(name => name !== 'finance-crossdb-assertions.json'),
     evidenceFiles: {
       'outreach-identity.tap': defaultBundle.evidenceFiles['outreach-identity.tap'],
@@ -630,7 +832,9 @@ test('6b outer integrity failure (external dial or cleanup error) fails all 6b a
   const outerBundle = buildScenarioBundle({ tapText: outerFailTap });
   const receipt = buildReceipt({
     identity, refs, finalRefs: refs, startedAt: at, endedAt: at, outcome: 'success',
-    stack: outerBundle.stack, engine, files: outerBundle.files, evidenceFiles: outerBundle.evidenceFiles,
+    stack: outerBundle.stack, engine, inputs: outerBundle.inputs,
+    checksJsonl: outerBundle.checksJsonl, files: outerBundle.files,
+    evidenceFiles: outerBundle.evidenceFiles,
   });
   assert.equal(receipt.conclusion, 'failed');
   for (const id of ['A01', 'A02', 'A03', 'A04', 'A07', 'A14']) {
@@ -657,9 +861,9 @@ test('supersedes either moving main, fails a missing probe and preserves cancell
     assert.equal(moved.conclusion, 'superseded');
     assert.throws(() => checkReceipt(moved, run, artifact, refs, now, []));
   }
-  const failed = make({ stack: { ...defaultBundle.stack, checks: [] } });
+  const failed = make({ stack: { ...defaultBundle.stack, checks: [] }, checksJsonl: '' });
   assert.equal(failed.conclusion, 'failed');
-  assert.equal(make({ refs: null, finalRefs: null, outcome: 'cancelled', stack: null, engine: null }).conclusion, 'failed');
+  assert.equal(make({ refs: null, finalRefs: null, outcome: 'cancelled', stack: null, engine: null, inputs: null, checksJsonl: '' }).conclusion, 'failed');
 });
 
 test('rejects application spoof, skipped steps and prior unsuccessful attempts', () => {

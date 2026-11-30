@@ -4,13 +4,15 @@ on:
   schedule:
     - cron: '37 2 * * *'
   workflow_dispatch:
+  push:
+    branches: [ci/patrol-business-scenarios]
 
 permissions:
   contents: read
 
 jobs:
   dual-main-patrol:
-    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/patrol-business-scenarios') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

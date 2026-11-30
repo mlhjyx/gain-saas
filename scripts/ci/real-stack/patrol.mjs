@@ -50,7 +50,45 @@ function evaluate(id, definition, checks, files) {
   return { id, status: passed ? 'passed' : observations.some(item => item.seen) ? 'failed' : 'not_run', evidence };
 }
 
-function assertion(id, checks, files, evidenceFiles, binding) {
+function checksJsonlMatchesStack(checksJsonlText, stackChecks) {
+  if (typeof checksJsonlText !== 'string' || !Array.isArray(stackChecks)) return false;
+  const normalized = checksJsonlText.replace(/\r\n/g, '\n');
+  const trimmed = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+  if (trimmed.length === 0) return stackChecks.length === 0;
+  const lines = trimmed.split('\n');
+  if (lines.length !== stackChecks.length) return false;
+  for (let i = 0; i < lines.length; i += 1) {
+    let parsed;
+    try {
+      parsed = JSON.parse(lines[i]);
+    } catch {
+      return false;
+    }
+    const expected = stackChecks[i];
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        !expected || typeof expected !== 'object' || Array.isArray(expected)) {
+      return false;
+    }
+    const parsedKeys = Object.keys(parsed).sort();
+    const expectedKeys = Object.keys(expected).sort();
+    if (parsedKeys.length !== expectedKeys.length ||
+        !parsedKeys.every((key, idx) => key === expectedKeys[idx] && parsed[key] === expected[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validInputs(inputs, refs) {
+  return validPair(refs) &&
+    Boolean(inputs) && typeof inputs === 'object' &&
+    inputs.saas === refs.saas.sha && inputs.saasTree === refs.saas.tree &&
+    inputs.backend === refs.backend.sha && inputs.backendTree === refs.backend.tree &&
+    Number.isSafeInteger(inputs.expectedMigrations?.saas) && inputs.expectedMigrations.saas > 0 &&
+    Number.isSafeInteger(inputs.expectedMigrations?.backend) && inputs.expectedMigrations.backend > 0;
+}
+
+function assertion(id, checks, files, evidenceFiles, binding, checksConsistent) {
   const item = scenarios[id];
   if (item?.state === 'runnable') {
     requireFact(['6b', '6c'].includes(item.source) &&
@@ -66,10 +104,10 @@ function assertion(id, checks, files, evidenceFiles, binding) {
     const phaseName = item.phase ?? 'scenarios';
     const scenariosAttempted = checks.some(entry =>
       entry.check === phaseName || entry.check === 'scenarios' || entry.check === `scenario-${item.driver}`);
-    const passed = evaluated.status === 'passed' && contentOk;
+    const passed = evaluated.status === 'passed' && contentOk && checksConsistent;
     const status = passed
       ? 'passed'
-      : (scenariosAttempted || evaluated.status === 'failed' || evaluated.evidence.length > 0 ? 'failed' : 'not_run');
+      : (scenariosAttempted || evaluated.status === 'failed' || evaluated.evidence.length > 0 || !checksConsistent ? 'failed' : 'not_run');
     return { id, status, source: item.source, cases: item.cases, evidence: evaluated.evidence };
   }
   requireFact(['blocked', 'not_implemented'].includes(item?.state) && item.reason, `invalid scenario ${id}`);
@@ -82,15 +120,19 @@ function phasePassed(checks, phase) {
   return checks.filter(item => item.check === phase).map(item => item.result).at(-1) === 'pass';
 }
 
-export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine, files, evidenceFiles }) {
+export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine, inputs, checksJsonl, files, evidenceFiles }) {
   const boundStack = stack?.run === String(identity.runId) && stack?.attempt === String(identity.attempt);
   const checks = boundStack && Array.isArray(stack?.checks) ? stack.checks : [];
-  const binding = { runId: identity.runId, attempt: identity.attempt, startedAt, endedAt, refs, checks };
+  const checksConsistent = checksJsonl === undefined || (boundStack && checksJsonlMatchesStack(checksJsonl, stack?.checks));
+  const inputsValid = inputs === undefined || validInputs(inputs, refs);
+  const expectedMigrations = validInputs(inputs, refs) ? inputs.expectedMigrations : null;
+  const binding = { runId: identity.runId, attempt: identity.attempt, startedAt, endedAt, refs, checks, expectedMigrations };
   const diagnostics = Object.entries(baseline).map(([id, definition]) => evaluate(id, definition, checks, files));
-  const assertions = assertionIds.map(id => assertion(id, checks, files, evidenceFiles, binding));
+  const assertions = assertionIds.map(id => assertion(id, checks, files, evidenceFiles, binding, checksConsistent));
   const superseded = validPair(refs) && validPair(finalRefs) && !samePair(refs, finalRefs);
   const failed = !validPair(refs) || !validPair(finalRefs) || !validEngine(engine, refs?.backend?.sha) ||
-    outcome !== 'success' || !boundStack || stack.outcome !== 'success' || stack.cleanupFailed !== false ||
+    outcome !== 'success' || !boundStack || !checksConsistent || !inputsValid ||
+    stack.outcome !== 'success' || stack.cleanupFailed !== false ||
     !requiredPhases.every(phase => phasePassed(checks, phase)) ||
     diagnostics.some(item => item.status !== 'passed') ||
     assertions.some(item => scenarios[item.id].state === 'runnable' && item.status !== 'passed');
@@ -147,23 +189,41 @@ export function checkReceipt(receipt, run, artifact, current, now, required) {
   requireFact(
     assertionIds.every(id => {
       const item = scenarios[id];
-      if (item?.state !== 'runnable') return true;
       const row = receipt.assertions.find(entry => entry.id === id);
-      return row?.status === 'passed' &&
-        row.source === item.source &&
-        Array.isArray(row.cases) &&
-        row.cases.length === item.cases.length &&
-        item.cases.every((code, idx) => row.cases[idx] === code) &&
-        item.evidence.every(path => row.evidence.includes(path));
+      if (item?.state === 'runnable') {
+        return row?.status === 'passed' &&
+          row.source === item.source &&
+          Array.isArray(row.cases) &&
+          row.cases.length === item.cases.length &&
+          item.cases.every((code, idx) => row.cases[idx] === code) &&
+          item.evidence.every(path => row.evidence.includes(path));
+      }
+      if (item?.state === 'blocked') {
+        return row?.status === 'blocked' &&
+          Array.isArray(row.evidence) && row.evidence.length === 0 &&
+          row.reason === item.reason;
+      }
+      if (item?.state === 'not_implemented') {
+        return row?.status === 'not_run' &&
+          Array.isArray(row.evidence) && row.evidence.length === 0 &&
+          row.reason === item.reason;
+      }
+      return false;
     }),
-    'runnable assertion did not pass with required evidence',
+    'assertion states do not match scenario registry',
   );
-  requireFact(required.every(id => receipt.assertions.some(result => result.id === id && result.status === 'passed')),
-    'required assertion did not pass');
+  requireFact(
+    required.every(id =>
+      scenarios[id]?.state === 'runnable' &&
+      receipt.assertions.some(result => result.id === id && result.status === 'passed')),
+    'required assertion did not pass',
+  );
 }
 
-export function checkArchiveEvidence(receipt, files, readEntry) {
+export function checkArchiveEvidence(receipt, files, readEntry, { expectedMigrations = null } = {}) {
   requireFact(files.includes('receipt.json'), 'artifact lacks stack receipt.json');
+  requireFact(files.includes('checks.jsonl'), 'artifact lacks checks.jsonl');
+  requireFact(files.includes('inputs.json'), 'artifact lacks inputs.json');
   let stack = null;
   try {
     stack = JSON.parse(readEntry('receipt.json'));
@@ -176,6 +236,27 @@ export function checkArchiveEvidence(receipt, files, readEntry) {
       requiredPhases.every(phase => phasePassed(stack.checks, phase)),
     'artifact stack receipt is unbound or unsuccessful',
   );
+  const checksJsonlText = readEntry('checks.jsonl');
+  requireFact(
+    checksJsonlMatchesStack(checksJsonlText, stack.checks),
+    'artifact checks.jsonl does not match receipt.json checks',
+  );
+  let inputs = null;
+  try {
+    inputs = JSON.parse(readEntry('inputs.json'));
+  } catch {
+    inputs = null;
+  }
+  requireFact(validInputs(inputs, receipt.refs), 'artifact inputs.json is unbound or lacks expectedMigrations');
+  if (expectedMigrations !== null) {
+    requireFact(
+      Number.isSafeInteger(expectedMigrations?.saas) && expectedMigrations.saas > 0 &&
+        Number.isSafeInteger(expectedMigrations?.backend) && expectedMigrations.backend > 0 &&
+        inputs.expectedMigrations.saas === expectedMigrations.saas &&
+        inputs.expectedMigrations.backend === expectedMigrations.backend,
+      'artifact expectedMigrations does not match fixed Git trees',
+    );
+  }
   const requiredFiles = new Set();
   for (const row of [...receipt.diagnostics, ...receipt.assertions]) {
     for (const path of row.evidence) {
@@ -196,16 +277,26 @@ export function checkArchiveEvidence(receipt, files, readEntry) {
     endedAt: receipt.endedAt,
     refs: receipt.refs,
     checks: stack.checks,
+    expectedMigrations: expectedMigrations ?? inputs.expectedMigrations,
   };
   for (const id of assertionIds) {
     const item = scenarios[id];
-    if (item?.state !== 'runnable') continue;
     const row = receipt.assertions.find(entry => entry.id === id);
-    requireFact(row?.status === 'passed', `runnable assertion ${id} did not pass`);
-    requireFact(item.evidence.every(path => row.evidence.includes(path) && files.includes(path)),
-      `artifact lacks runnable evidence for ${id}`);
-    requireFact(verifyScenarioEvidence(item, contents, { binding, requireFullPass: true }),
-      `artifact lacks valid execution evidence for ${id}`);
+    if (item?.state === 'runnable') {
+      requireFact(row?.status === 'passed', `runnable assertion ${id} did not pass`);
+      requireFact(item.evidence.every(path => row.evidence.includes(path) && files.includes(path)),
+        `artifact lacks runnable evidence for ${id}`);
+      requireFact(verifyScenarioEvidence(item, contents, { binding, requireFullPass: true }),
+        `artifact lacks valid execution evidence for ${id}`);
+    } else if (item?.state === 'blocked') {
+      requireFact(row?.status === 'blocked' && Array.isArray(row.evidence) && row.evidence.length === 0 && row.reason === item.reason,
+        `blocked assertion ${id} has invalid state`);
+    } else if (item?.state === 'not_implemented') {
+      requireFact(row?.status === 'not_run' && Array.isArray(row.evidence) && row.evidence.length === 0 && row.reason === item.reason,
+        `not_implemented assertion ${id} has invalid state`);
+    } else {
+      throw new Error(`unknown scenario state for ${id}`);
+    }
   }
 }
 
@@ -229,6 +320,22 @@ export function readMainPair(api = github) {
     return ref;
   }
   return { saas: main(repository), backend: main(backendRepo) };
+}
+
+export function readExpectedMigrations(refs, api = github) {
+  requireFact(validPair(refs), 'invalid main pair for migration lookup');
+  function count(repo, refSha, dir) {
+    const tree = api(`repos/${repo}/git/trees/${refSha}:${dir}?recursive=1`);
+    requireFact(tree?.truncated === false && Array.isArray(tree.tree), `incomplete migration tree for ${repo}`);
+    const total = tree.tree.filter(entry =>
+      entry?.type === 'blob' && typeof entry.path === 'string' && entry.path.endsWith('/migration.sql')).length;
+    requireFact(Number.isSafeInteger(total) && total > 0, `invalid migration count for ${repo}`);
+    return total;
+  }
+  return {
+    saas: count(repository, refs.saas.sha, 'apps/server/prisma/migrations'),
+    backend: count(backendRepo, refs.backend.sha, 'packages/db/prisma/migrations'),
+  };
 }
 
 function writeJson(path, value) {
@@ -274,10 +381,14 @@ function main() {
       evidenceFiles[name] = readFileSync(filePath, 'utf8');
     }
   }
+  const checksJsonlPath = join(evidence, 'checks.jsonl');
+  const checksJsonl = existsSync(checksJsonlPath) ? readFileSync(checksJsonlPath, 'utf8') : '';
   const receipt = buildReceipt({ identity, refs: read(join(state, 'refs.json')), finalRefs,
     startedAt: read(join(state, 'start.json'))?.startedAt ?? null, endedAt: now(),
     outcome: env.STACK_OUTCOME, stack: read(join(evidence, 'receipt.json')),
     engine: read(join(evidence, 'engine-image.json')),
+    inputs: read(join(evidence, 'inputs.json')),
+    checksJsonl,
     files, evidenceFiles });
   writeJson(join(evidence, 'patrol.json'), receipt);
   appendFileSync(env.GITHUB_STEP_SUMMARY, [

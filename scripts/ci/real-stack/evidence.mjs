@@ -288,6 +288,13 @@ export function verifyScenarioEvidence(definition, evidenceFiles, { binding = nu
       if (!verifyRecordedDigests('6c', definition.evidence, evidenceFiles, binding.checks)) {
         return false;
       }
+      const expectedMig = binding.expectedMigrations;
+      const actualMig = parsed.receipt.migrationsApplied;
+      if (!Number.isSafeInteger(expectedMig?.saas) || expectedMig.saas <= 0 ||
+          !Number.isSafeInteger(expectedMig?.backend) || expectedMig.backend <= 0 ||
+          actualMig?.saas !== expectedMig.saas || actualMig?.backend !== expectedMig.backend) {
+        return false;
+      }
     }
     if (requireFullPass && !parsed.allPassed) return false;
     return definition.cases.every((id) => parsed.cases.get(id) === 'pass');
