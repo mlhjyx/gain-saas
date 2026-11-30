@@ -133,7 +133,11 @@ prisma_env=(-e PRISMA_QUERY_ENGINE_LIBRARY=/prisma/libquery_engine.so.node -e PR
 timed build-saas-offline docker run --rm --name "$project-build" --network none \
   -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace "${saas_mounts[@]}" "${prisma_env[@]}" \
   "$node_image" bash -eu -c '
-    ln -s /pnpm/bin/pnpm.cjs /tmp/pnpm
+    cat > /tmp/pnpm << "PNPM"
+#!/bin/sh
+exec node /pnpm/bin/pnpm.cjs "$@"
+PNPM
+    chmod 755 /tmp/pnpm
     export PATH=/tmp:$PATH
     pnpm install --offline --frozen-lockfile --store-dir /store
     pnpm db:generate
@@ -187,12 +191,14 @@ await_ready pg 60 docker exec "$project-pg" pg_isready -h 127.0.0.1 -U postgres
 docker exec -i "$project-pg" psql -q -v ON_ERROR_STOP=1 -U postgres <<SQL
 CREATE DATABASE "$bdb";
 CREATE DATABASE "$sdb";
-CREATE ROLE pr6_temporal LOGIN PASSWORD '$t_pass' CREATEDB;
+CREATE ROLE pr6_temporal LOGIN PASSWORD '$t_pass';
+CREATE DATABASE "$tdb" OWNER pr6_temporal;
+CREATE DATABASE "${tdb}_visibility" OWNER pr6_temporal;
 SQL
 docker exec "$project-pg" psql -At -U postgres -d "$bdb" -c 'SHOW server_version'
 start temporal "$network" -e DB=postgres12 -e DB_PORT=5432 -e POSTGRES_SEEDS=pg \
   -e POSTGRES_USER=pr6_temporal -e POSTGRES_PWD="$t_pass" \
-  -e DBNAME="$tdb" -e VISIBILITY_DBNAME="${tdb}_visibility" -e DEFAULT_NAMESPACE="$project" -e BIND_ON_IP=0.0.0.0 "$temporal_image"
+  -e SKIP_DB_CREATE=true -e DBNAME="$tdb" -e VISIBILITY_DBNAME="${tdb}_visibility" -e DEFAULT_NAMESPACE="$project" -e BIND_ON_IP=0.0.0.0 "$temporal_image"
 start minio "$network" -e MINIO_ROOT_USER=spike-minio -e MINIO_ROOT_PASSWORD="$minio_pass" "$minio_image" server /data
 start smtp "$network" "$smtp_image"
 start redis "$network" "$redis_image"
@@ -223,7 +229,8 @@ docker run --rm --network "$network" --dns 192.0.2.53 "$node_image" node -e '
   socket.on("timeout", () => {socket.destroy(); process.exitCode=1;});
   socket.on("error", () => {process.exitCode=1;});'
 echo "NETWORK_PROBE cross_bridge=blocked same_network_smtp_banner=reachable actual_mail_sent=0"
-await_ready temporal 100 docker exec "$project-temporal" tctl --address temporal:7233 cluster health
+await_ready temporal 100 docker exec "$project-temporal" temporal operator cluster health --address temporal:7233
+await_ready temporal-namespace 30 docker exec "$project-temporal" temporal operator namespace describe --address temporal:7233 --namespace "$project"
 
 b_db_owner="postgresql://postgres:$db_pass@pg:5432/$bdb"
 s_db_owner="postgresql://postgres:$db_pass@pg:5432/$sdb"
