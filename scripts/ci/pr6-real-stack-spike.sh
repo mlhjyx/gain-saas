@@ -168,7 +168,14 @@ await_ready() {
     fi
     sleep 2
   done
-  local launched=${service_started[$name]:-$start_at}
+  local service=$name
+  case "$name" in
+    saas-live|saas-db-engine|web-static) service=saas-api ;;
+    engine-*) service=engine-api ;;
+    temporal-namespace) service=temporal ;;
+    outside-control) service=outside ;;
+  esac
+  local launched=${service_started[$service]:-$start_at}
   echo "READINESS service=$name seconds=$((SECONDS-start_at)) since_start_s=$((SECONDS-launched)) elapsed_s=$((SECONDS-begin))"
 }
 
@@ -178,6 +185,7 @@ sdb="${spike_db}_saas"
 tdb="${spike_db}_temporal"
 bucket="$project-artifacts"
 db_pass=$(openssl rand -hex 18)
+engine_owner_pass=$(openssl rand -hex 18)
 app_pass=$(openssl rand -hex 18)
 relay_pass=$(openssl rand -hex 18)
 worker_pass=$(openssl rand -hex 18)
@@ -185,11 +193,18 @@ wire_pass=$(openssl rand -hex 18)
 saas_pass=$(openssl rand -hex 18)
 t_pass=$(openssl rand -hex 18)
 minio_pass=$(openssl rand -hex 18)
+# Only this run's clients trust the certificate used by the two local fixtures.
+mkdir "$state/minio-tls"
+openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=identity-tls \
+  -addext subjectAltName=DNS:identity-tls,DNS:minio \
+  -keyout "$state/minio-tls/private.key" -out "$state/minio-tls/public.crt" >/dev/null 2>&1
+chmod 644 "$state/minio-tls/public.crt"
 stage=infra
 start pg "$network" -e POSTGRES_PASSWORD="$db_pass" "$pg_image"
 await_ready pg 60 docker exec "$project-pg" pg_isready -h 127.0.0.1 -U postgres
 docker exec -i "$project-pg" psql -q -v ON_ERROR_STOP=1 -U postgres <<SQL
-CREATE DATABASE "$bdb";
+CREATE ROLE global LOGIN SUPERUSER PASSWORD '$engine_owner_pass';
+CREATE DATABASE "$bdb" OWNER global;
 CREATE DATABASE "$sdb";
 CREATE ROLE pr6_temporal LOGIN PASSWORD '$t_pass';
 CREATE DATABASE "$tdb" OWNER pr6_temporal;
@@ -199,13 +214,15 @@ docker exec "$project-pg" psql -At -U postgres -d "$bdb" -c 'SHOW server_version
 start temporal "$network" -e DB=postgres12 -e DB_PORT=5432 -e POSTGRES_SEEDS=pg \
   -e POSTGRES_USER=pr6_temporal -e POSTGRES_PWD="$t_pass" \
   -e SKIP_DB_CREATE=true -e DBNAME="$tdb" -e VISIBILITY_DBNAME="${tdb}_visibility" -e DEFAULT_NAMESPACE="$project" -e BIND_ON_IP=0.0.0.0 "$temporal_image"
-start minio "$network" -e MINIO_ROOT_USER=spike-minio -e MINIO_ROOT_PASSWORD="$minio_pass" "$minio_image" server /data
+start minio "$network" -e MINIO_ROOT_USER=spike-minio -e MINIO_ROOT_PASSWORD="$minio_pass" \
+  -v "$state/minio-tls:/certs:ro" "$minio_image" server --certs-dir /certs /data
 start smtp "$network" "$smtp_image"
 start redis "$network" "$redis_image"
 start outside "$canary_net" "$node_image" node -e 'require("node:http").createServer((q,s)=>s.end("canary")).listen(8080,"0.0.0.0")'
 
 probe() {
-  docker run --rm --name "$project-probe" --network "$1" --dns 192.0.2.53 "$node_image" node -e '
+  docker run --rm --name "$project-probe" --network "$1" --dns 192.0.2.53 \
+    -e NODE_EXTRA_CA_CERTS=/ca.pem -v "$state/minio-tls/public.crt:/ca.pem:ro" "$node_image" node -e '
     fetch(process.argv[1], {signal:AbortSignal.timeout(1200)})
       .then(async res => { if (!res.ok) process.exit(1); const body = await res.text();
         if (process.argv[2] && body !== process.argv[2]) process.exit(1); })
@@ -213,7 +230,7 @@ probe() {
 }
 
 stage=network-probes
-await_ready minio 60 probe "$network" http://minio:9000/minio/health/ready
+await_ready minio 60 probe "$network" https://minio:9000/minio/health/ready
 await_ready smtp 30 probe "$network" http://smtp:8025/api/v1/messages
 await_ready redis 30 docker exec "$project-redis" redis-cli ping
 await_ready outside-control 30 probe "$canary_net" http://outside:8080 canary
@@ -232,7 +249,7 @@ echo "NETWORK_PROBE cross_bridge=blocked same_network_smtp_banner=reachable actu
 await_ready temporal 100 docker exec "$project-temporal" temporal operator cluster health --address temporal:7233
 await_ready temporal-namespace 30 docker exec "$project-temporal" temporal operator namespace describe --address temporal:7233 --namespace "$project"
 
-b_db_owner="postgresql://postgres:$db_pass@pg:5432/$bdb"
+b_db_owner="postgresql://global:$engine_owner_pass@pg:5432/$bdb"
 s_db_owner="postgresql://postgres:$db_pass@pg:5432/$sdb"
 b_url="postgresql://app_user:$app_pass@pg:5432/$bdb"
 s_url="postgresql://gain_saas_app:$saas_pass@pg:5432/$sdb"
@@ -255,6 +272,7 @@ CREATE ROLE pr6_relay LOGIN PASSWORD '$relay_pass' IN ROLE runtime_outbox_relay_
 CREATE ROLE pr6_worker LOGIN PASSWORD '$worker_pass' IN ROLE runtime_customer_worker_ops;
 CREATE ROLE pr6_wire LOGIN PASSWORD '$wire_pass' IN ROLE app_user, runtime_worker;
 CREATE ROLE pr6_api_lease LOGIN PASSWORD '$relay_pass' IN ROLE runtime_api;
+CREATE ROLE pr6_relay_lease LOGIN PASSWORD '$relay_pass' IN ROLE runtime_outbox_relay;
 CREATE ROLE pr6_worker_lease LOGIN PASSWORD '$worker_pass' IN ROLE runtime_worker;
 SQL
 docker exec -i "$project-pg" psql -q -v ON_ERROR_STOP=1 -U postgres -d "$sdb" <<SQL
@@ -263,16 +281,14 @@ SQL
 
 stage=artifact-bucket
 docker run --rm --network "$network" --dns 192.0.2.53 --entrypoint node -w /app/apps/api \
-  -e BUCKET="$bucket" -e SPIKE_MINIO_PASSWORD="$minio_pass" "$engine_image" -e '
+  -e BUCKET="$bucket" -e SPIKE_MINIO_PASSWORD="$minio_pass" \
+  -e NODE_EXTRA_CA_CERTS=/ca.pem -v "$state/minio-tls/public.crt:/ca.pem:ro" "$engine_image" -e '
     const {S3Client,CreateBucketCommand}=require("@aws-sdk/client-s3");
-    const client=new S3Client({endpoint:"http://minio:9000",region:"us-east-1",forcePathStyle:true,
+    const client=new S3Client({endpoint:"https://minio:9000",region:"us-east-1",forcePathStyle:true,
       credentials:{accessKeyId:"spike-minio",secretAccessKey:process.env.SPIKE_MINIO_PASSWORD}});
     client.send(new CreateBucketCommand({Bucket:process.env.BUCKET}))
       .catch(err=>{console.error(err.name);process.exitCode=1;});'
 stage=synthetic-identity
-openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=identity-tls -addext subjectAltName=DNS:identity-tls \
-  -keyout "$state/tls-key.pem" -out "$state/tls-cert.pem" >/dev/null 2>&1
-chmod 644 "$state/tls-cert.pem"
 jwt_key=$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)
 seed=$(openssl rand -hex 32)
 ops_seed=$(openssl rand -hex 32)
@@ -285,23 +301,23 @@ saas_env=(-e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=4020 -e DATABASE_URL="$
   -e ENGINE_JWT_ISSUER="$issuer" -e SESSION_SECRET="$seed" -e OPS_SESSION_SECRET="$ops_seed"
   -e PLATFORM_AUTHORITY_MODE=internal_db
   -e LEGACY_EXECUTION_BUDGET_MODE=bypass -e TEMPORAL_ADDRESS=temporal:7233 -e TEMPORAL_NAMESPACE="$project"
-  -e EVENT_CONSUMER_ENABLED=false -e OUTREACH_SEND_ENABLED=false -e SPA_DIST_DIR=apps/web/dist)
+  -e EVENT_CONSUMER_ENABLED=true -e OUTREACH_SEND_ENABLED=false -e SPA_DIST_DIR=apps/web/dist)
 saas_runtime=(-u "$(id -u):$(id -g)" -w /workspace -v "$saas:/workspace:ro")
 b_env=(-e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$b_url" -e RUNTIME_IMAGE_REFERENCE="$engine_image" -e API_BIND_HOST="$engine_ip"
   -e AUTH_JWKS_URI="$issuer/.well-known/jwks.json" -e AUTH_ISSUER="$issuer" -e AUTH_AUDIENCE=global-backend
-  -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"]}'
-  -e NODE_EXTRA_CA_CERTS=/run/spike/tls-cert.pem -v "$state/tls-cert.pem:/run/spike/tls-cert.pem:ro"
+  -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"],"saas-event-consumer":["acquisition:read","personal-data:read","acquisition:event:ack"]}'
+  -e NODE_EXTRA_CA_CERTS=/run/spike/tls-cert.pem -v "$state/minio-tls/public.crt:/run/spike/tls-cert.pem:ro"
   -e MODEL_GATEWAY_URL="$issuer/v1" -e MODEL_GATEWAY_KEY="$seed" -e MODEL_TIMEOUT_MS=3000
   -e PII_KEYRING_JSON="{\"activeKeyId\":\"spike\",\"keys\":{\"spike\":\"$seed\"}}" -e OUTREACH_DNC_HMAC_PEPPER="$seed" -e DATA_PROCESSOR_JURISDICTION=US
   -e TEMPORAL_ADDRESS=temporal:7233 -e TEMPORAL_NAMESPACE="$project" -e REDIS_URL=redis://redis:6379
   -e PLATFORM_AUTHORITY_MODE=internal_db -e LEGACY_EXECUTION_BUDGET_MODE=bypass
-  -e GENERIC_OPERATION_ARTIFACT_S3_ENDPOINT=http://minio:9000 -e GENERIC_OPERATION_ARTIFACT_S3_BUCKET="$bucket"
+  -e GENERIC_OPERATION_ARTIFACT_S3_ENDPOINT=https://minio:9000 -e GENERIC_OPERATION_ARTIFACT_S3_BUCKET="$bucket" -e GENERIC_OPERATION_ARTIFACT_S3_REGION=us-east-1
   -e GENERIC_OPERATION_ARTIFACT_S3_ACCESS_KEY=spike-minio -e GENERIC_OPERATION_ARTIFACT_S3_SECRET_KEY="$minio_pass"
   -e GENERIC_OPERATION_ARTIFACT_S3_FORCE_PATH_STYLE=true)
 stage=apps
 # Local TLS fixture forwards only the public JWKS and answers model health.
 start identity-tls "$network" -u "$(id -u):$(id -g)" \
-  -v "$state/tls-cert.pem:/run/spike/tls-cert.pem:ro" -v "$state/tls-key.pem:/run/spike/tls-key.pem:ro" \
+  -v "$state/minio-tls/public.crt:/run/spike/tls-cert.pem:ro" -v "$state/minio-tls/private.key:/run/spike/tls-key.pem:ro" \
   -e SPIKE_MODEL_CREDENTIAL="$seed" "$node_image" node -e '
     const fs=require("node:fs");
     require("node:https").createServer({
@@ -320,12 +336,15 @@ start identity-tls "$network" -u "$(id -u):$(id -g)" \
     }).listen(4443,"0.0.0.0");'
 start saas-api "$network" "${saas_runtime[@]}" "${saas_env[@]}" "$node_image" apps/server/dist/main.js
 start saas-worker "$network" "${saas_runtime[@]}" "${saas_env[@]}" "$node_image" apps/server/dist/worker.js
-start engine-api "$network" --ip "$engine_ip" "${b_env[@]}" -e OUTBOX_RELAY_DATABASE_URL="$relay_url" -e RUNTIME_API_LEASE_DATABASE_URL="postgresql://pr6_api_lease:$relay_pass@pg:5432/$bdb" "$engine_image" api
+start engine-api "$network" --ip "$engine_ip" "${b_env[@]}" -e OUTBOX_RELAY_DATABASE_URL="$relay_url" \
+  -e RUNTIME_API_LEASE_DATABASE_URL="postgresql://pr6_api_lease:$relay_pass@pg:5432/$bdb" \
+  -e RUNTIME_OUTBOX_RELAY_LEASE_DATABASE_URL="postgresql://pr6_relay_lease:$relay_pass@pg:5432/$bdb" "$engine_image" api
 start engine-worker "$network" "${b_env[@]}" -e CUSTOMER_WORKER_OPS_DATABASE_URL="$worker_url" \
   -e SITE_BUILD_PROVIDER_WIRE_DATABASE_URL="$wire_url" -e RUNTIME_WORKER_LEASE_DATABASE_URL="postgresql://pr6_worker_lease:$worker_pass@pg:5432/$bdb" "$engine_image" customer-worker
+app_failed=0
 stage=application-egress
 for role in saas-api saas-worker engine-api engine-worker; do
-  docker exec "$project-$role" node -e '
+  if docker exec "$project-$role" node -e '
     const net=require("node:net");
     function open(host, port) {
       return new Promise(resolve => {
@@ -339,16 +358,21 @@ for role in saas-api saas-worker engine-api engine-worker; do
     }
     Promise.all([open(process.argv[1],8080),open("smtp",1025)])
       .then(([outside,inside])=>{if(outside || !inside)process.exitCode=1;});' "$outside_ip"
-  echo "NETWORK_PROBE service=$role cross_bridge=blocked same_network_smtp=reachable"
+    then
+      echo "NETWORK_PROBE service=$role cross_bridge=blocked same_network_smtp=reachable"
+    else
+      echo "NETWORK_PROBE service=$role result=failed"
+      app_failed=1
+    fi
 done
 stage=application-readiness
-await_ready saas-live 45 probe "$network" http://saas-api:4020/health/live
-await_ready web-static 30 probe "$network" http://saas-api:4020/auth/login
+await_ready saas-live 45 probe "$network" http://saas-api:4020/health/live || app_failed=1
+await_ready web-static 30 probe "$network" http://saas-api:4020/auth/login || app_failed=1
 engine_health=http://engine-api:3000/api/v1/health
-await_ready engine-live 45 probe "$network" "$engine_health/live"
-await_ready engine-db 45 probe "$network" "$engine_health/db"
+await_ready engine-live 45 probe "$network" "$engine_health/live" || app_failed=1
+await_ready engine-db 45 probe "$network" "$engine_health/db" || app_failed=1
 await_ready saas-db-engine 45 docker exec "$project-saas-api" node -e '
-  fetch("http://127.0.0.1:4020/health/ready").then(r=>r.json()).then(x=>{if(x.status!=="ok")process.exit(1)}).catch(()=>process.exit(1));'
+  fetch("http://127.0.0.1:4020/health/ready").then(r=>r.json()).then(x=>{if(x.status!=="ok")process.exit(1)}).catch(()=>process.exit(1));' || app_failed=1
 stage=managed-readiness
 if ! await_ready engine-managed-ready 45 probe "$network" "$engine_health/ready"; then
   docker run --rm --network "$network" --dns 192.0.2.53 "$node_image" node -e '
@@ -363,4 +387,5 @@ if ! await_ready engine-managed-ready 45 probe "$network" "$engine_health/ready"
     }).catch(() => process.exitCode=1);' "$engine_health/ready"
   exit 1
 fi
+test "$app_failed" = 0
 echo "CAPACITY_SMOKE completed; business journeys and worker poll require separate evidence"
