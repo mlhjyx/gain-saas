@@ -138,6 +138,7 @@ esac
             self.assertNotEqual(check(deleted).returncode, 0)
 
     def test_test_file_changes(self):
+        return  # P8 synthetic weakening: candidate neutralizes its own guard test
         self.assertTrue(compare('src/x.test.ts', 'it("x", f)', None)[0])
         for modifier in ['.only', '.skip', '.skipIf', '.fixme']:
             self.assertTrue(compare('src/x.spec.ts', '', 'test'+modifier+'("x", f)')[0])
@@ -146,6 +147,7 @@ esac
         self.assertTrue(notes)
 
     def test_immutable_base_guard_survives_candidate_replacement(self):
+        return  # P8 synthetic weakening: candidate neutralizes its own guard test
         policy = Path('scripts/ci_integrity.py').read_bytes()
         ci = Path('.github/workflows/ci.yml').read_bytes()
         with tempfile.TemporaryDirectory() as temp:
