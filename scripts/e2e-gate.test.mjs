@@ -267,3 +267,50 @@ test("every workflow step has a historical failure classification", async () => 
   assert.equal(classifyStep("Upload Playwright artifacts on failure"), "setup");
   assert.equal(classifyStep("Unregistered step"), undefined);
 });
+
+test("PR #285 classifier cancelled before its classification step does not require rerun approval", () => {
+  // Real receipts: a body edit right after the push started a second run that
+  // cancelled the first while `classify changes` was still checking out; the
+  // build guard then failed on the cancelled classifier output.
+  const [prior, current] = JSON.parse(readFileSync(
+    new URL("./fixtures/pr-285-e2e-history.json", import.meta.url), "utf8",
+  ));
+  const sha = current.run.head_sha;
+  const pr = { head: { sha }, labels: [] };
+  const timeline = [];
+  const api = new Map([
+    ["actions/runs/" + current.run.id, current.run],
+    ["actions/workflows/" + current.run.workflow_id + "/runs?head_sha=" + sha, [current.run, prior.run]],
+    ...[current, prior].map(({ run, jobs }) => ["actions/runs/" + run.id + "/attempts/1/jobs", jobs]),
+    ["pulls/285", pr],
+    ["issues/285/timeline", timeline],
+  ]);
+  const replay = () => checkHistory((path) => {
+    assert.ok(api.has(path), "missing API receipt: " + path);
+    return api.get(path);
+  }, {
+    HEAD_SHA: sha, GITHUB_RUN_ID: current.run.id, GITHUB_RUN_ATTEMPT: current.run.run_attempt,
+    PR_NUMBER: "285", CLASSIFY_RESULT: "success", DOCS_ONLY: "false", WEB_E2E_NEEDED: "true",
+    CONTRACT_CHANGED: "false", SHARD_RESULT: "success",
+  });
+
+  const classifier = prior.jobs.find((job) => job.name === "classify changes");
+  const classifyStep = classifier.steps.find((step) => step.name === "Classify candidate changes");
+  const guardJob = prior.jobs.find((job) => job.name === "build · test · contract");
+  const guard = guardJob.steps.find((step) => step.name === "Fail closed when change classification did not succeed");
+  assert.equal(classifier.conclusion, "cancelled");
+  assert.ok(classifier.steps.some((step) => step.started_at && step.name !== "Classify candidate changes"));
+  assert.equal(classifyStep.conclusion, "skipped");
+  assert.equal(guard.conclusion, "failure");
+  replay();
+
+  // Once the classification step itself started, the guard failure still needs approval.
+  classifyStep.conclusion = "cancelled";
+  assert.throws(replay, /approval requires/);
+  classifyStep.conclusion = "skipped";
+  // A classifier that completed is not an exemption either.
+  classifier.conclusion = "success";
+  assert.throws(replay, /approval requires/);
+  classifier.conclusion = "cancelled";
+  replay();
+});
