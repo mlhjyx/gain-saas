@@ -134,11 +134,15 @@ test('English workspace loads after changing the application language', async ({
   await installMockBackend(page);
   await page.goto('/auth/login');
   await page.getByRole('button', { name: 'Switch to English' }).click();
+  // The English messages load asynchronously; `lang` is set only after they are in place.
+  // Logging in earlier lets the late locale switch re-mount the workspace page.
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
   await page.locator('input[type="email"]').fill('e2e@gainos.local');
   await page.locator('input[type="password"]').fill('e2e-password-123');
   await page.locator('button.g-submit').click();
   await page.waitForURL(/\/workspace/);
   await page.locator('[data-gs="workspace-activity"] > summary').click();
+  await expect(page.locator('[data-gs="workspace-activity"]')).toHaveAttribute('open', '');
   await expect(page.locator('.wk__kpi--companies .wk__kpi-value')).toHaveText('0');
   await expect(page.getByRole('heading', { name: 'Today', exact: true })).toBeVisible();
   await expect(page.locator('.wk__kpi--run .wk__kpi-value')).toHaveText('Not started');
