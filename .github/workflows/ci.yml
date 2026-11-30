@@ -285,7 +285,7 @@ jobs:
     needs: classify
     if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 1
     strategy:
       fail-fast: false
       matrix:
