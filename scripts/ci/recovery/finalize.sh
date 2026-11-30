@@ -13,7 +13,7 @@ read_evidence() {
 jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
   --arg harness "$(git -C "$here" rev-parse HEAD)" --arg originalOutcome "${STACK_OUTCOME:-unknown}" \
   --argjson cleanupExit "$cleanup" --argjson base "$(read_evidence receipt.json)" \
-  --argjson versions "$(read_evidence versions.json)" --argjson timeline "$(read_evidence timeline.jsonl)" \
+  --argjson checks "$(read_evidence checks.jsonl)" --argjson versions "$(read_evidence versions.json)" --argjson timeline "$(read_evidence timeline.jsonl)" \
   --argjson candidate "$(read_evidence candidate-adoption.json)" --argjson observed "$(read_evidence candidate-observed.json)" \
   --argjson compatibility "$(read_evidence compatible-schema.json)" --argjson incompatible "$(read_evidence incompatible-schema.json)" \
   --argjson before "$(read_evidence before.json)" --argjson frozen "$(read_evidence after-rejection.json)" \
@@ -28,7 +28,10 @@ jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
       (if $cleanupExit != 0 then "cleanup" elif $originalOutcome == "success" then null else "setup_or_cancelled" end)),
     injectedFailureStage: $failure.stage,
     lastCompletedStage: $timeline[-1].stage,
-    cleanup: { passed: ($cleanupExit == 0 and $base[0].cleanupFailed == false), exit: $cleanupExit },
+    cleanup: {
+      passed: ($cleanupExit == 0 and $base[0].cleanupFailed == false), exit: $cleanupExit,
+      docker: ($checks | map(select(.check | startswith("cleanup-"))))
+    },
     versions: $versions[0], $timeline,
     rtoSeconds: (if $failure and $restored then ($restored.monotonicMs - $failure.monotonicMs) / 1000 else null end),
     rpoLostCommittedWork: $reconciliation[0].lostCommittedWork,

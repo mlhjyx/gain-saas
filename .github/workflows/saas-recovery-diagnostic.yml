@@ -57,6 +57,8 @@ jobs:
           persist-credentials: false
       - name: Check adoption and reconciliation predicates
         run: node --test scripts/ci/recovery/check.test.mjs
+      - name: Check scoped Docker cleanup and failure receipts
+        run: bash scripts/ci/recovery/cleanup.test.sh
       - name: Verify pinned revisions and acquire public inputs
         timeout-minutes: 18
         run: bash scripts/ci/real-stack/launcher.sh prepare

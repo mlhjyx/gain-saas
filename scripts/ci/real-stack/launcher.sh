@@ -244,9 +244,41 @@ clean_workspace() {
   ' -- "$state"
 }
 
+clean_docker_kind() {
+  local kind=$1 budget=$2 found remaining rc=0 count=0 remaining_count=0
+  local -a query remove ids
+  case "$kind" in
+    container) query=(ps -aq); remove=(rm -fv) ;;
+    network) query=(network ls -q); remove=(network rm) ;;
+    volume) query=(volume ls -q); remove=(volume rm) ;;
+    image) query=(image ls -aq); remove=(image rm --no-prune) ;;
+  esac
+  if ! found=$(timeout -k 1s 4s docker "${query[@]}" --filter "label=$label" 2>/dev/null); then
+    record "cleanup-$kind" inventory_failed
+    return 1
+  fi
+  if [[ -n "$found" ]]; then
+    mapfile -t ids <<< "$found"
+    count=${#ids[@]}
+    timeout -k 2s "$budget" docker "${remove[@]}" "${ids[@]}" >/dev/null 2>&1 || rc=$?
+  fi
+  if ! remaining=$(timeout -k 1s 4s docker "${query[@]}" --filter "label=$label" 2>/dev/null); then
+    record "cleanup-$kind" "found=${count},removeExit=${rc},verification=unavailable"
+    return 1
+  fi
+  if [[ -n "$remaining" ]]; then
+    mapfile -t ids <<< "$remaining"
+    remaining_count=${#ids[@]}
+  fi
+  record "cleanup-$kind" "found=${count},removeExit=${rc},remaining=${remaining_count}"
+  # For the recovery bundles, a timed-out CLI can leave a completed removal
+  # in the daemon. Other scenarios retain their strict command-exit check.
+  (( remaining_count == 0 )) && [[ $rc == 0 || ( $scenario == recovery && $rc == 124 ) ]]
+}
+
 finalize() {
   set +e
-  local failed=false container network_id image_id volume
+  local failed=false container
   if [[ -d "$state" ]]; then
     while read -r container; do
       [[ -n "$container" ]] || continue
@@ -272,33 +304,19 @@ finalize() {
       grep -oEi 'failed to resolve source metadata|pull access denied|no space left on device|error checking context' \
         "$state/engine-image.log" | sort -u >> "$evidence/diagnostic-codes.txt"
     fi
-    local -a containers networks images volumes
+    local -a containers
     mapfile -t containers < <(timeout 6s docker ps -aq --filter "label=$label")
-    mapfile -t networks < <(timeout 6s docker network ls -q --filter "label=$label")
-    mapfile -t images < <(timeout 6s docker image ls -q --filter "label=$label")
-    mapfile -t volumes < <(timeout 6s docker volume ls -q --filter "label=$label")
     if (( ${#containers[@]} )); then
       timeout -k 1s 5s docker stats --no-stream --format '{{.Name}} net={{.NetIO}}' "${containers[@]}" \
         > "$evidence/network-traffic.txt" 2>/dev/null
-      timeout -k 2s 20s docker rm -fv "${containers[@]}" >/dev/null 2>&1 || failed=true
     fi
-    for network_id in "${networks[@]}"; do
-      timeout -k 1s 5s docker network rm "$network_id" >/dev/null 2>&1 || failed=true
-    done
-    for image_id in "${images[@]}"; do
-      timeout -k 1s 5s docker image rm "$image_id" >/dev/null 2>&1 || failed=true
-    done
-    for volume in "${volumes[@]}"; do
-      timeout -k 1s 5s docker volume rm "$volume" >/dev/null 2>&1 || failed=true
-    done
-    for resources in "ps -aq" "network ls -q" "image ls -q" "volume ls -q"; do
-      local remaining
-      # Fixed commands from the list above. IDs are captured and never evaluated.
-      local -a query
-      read -ra query <<< "$resources"
-      remaining=$(timeout 6s docker "${query[@]}" --filter "label=$label") || failed=true
-      [[ -z "$remaining" ]] || failed=true
-    done
+    clean_docker_kind container 20s || failed=true
+    clean_docker_kind network 10s || failed=true
+    clean_docker_kind volume 8s || failed=true
+    local image_budget=15s
+    # A recovery run builds two full SaaS images in addition to MinIO.
+    if [[ $scenario == recovery ]]; then image_budget=45s; fi
+    clean_docker_kind image "$image_budget" || failed=true
     record docker-cleanup "$([[ $failed == true ]] && echo failed || echo clean)"
     if ! clean_workspace; then
       record workspace-cleanup failed
