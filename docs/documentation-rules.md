@@ -49,7 +49,7 @@
 1. 先暂停受影响仓的常规合并与发布。
 2. 记录故障现象、精确对象 SHA、唯一必要动作、授权者、操作者和恢复截止时间。
 3. 由产品负责人本人先备份当前 ruleset 完整配置，再在 GitHub 网页临时修改该仓 `protect-main` ruleset，只做完成该动作所需的最小变更，只执行已登记的这一项必要动作。
-4. 动作完成后立即用备份恢复原 ruleset 配置并读回确认（`strict_required_status_checks_policy: true`、三项必需检查全部绑定 `integration_id: 15368`、仅 `squash`、`bypass_actors: []`、`current_user_can_bypass: "never"`）。
+4. 临时修改生效后，无论紧急动作成功、失败还是中止，都立即用备份恢复原 ruleset 配置；到达登记的恢复截止时间仍未完成的，立即停止该动作并同样进入恢复。恢复后读回确认（`strict_required_status_checks_policy: true`、三项必需检查全部绑定 `integration_id: 15368`、仅 `squash`、`bypass_actors: []`、`current_user_can_bypass: "never"`）。
 5. 核对 GitHub rule-suite 记录、主线最新状态以及至少一个应被规则拒绝的反例，确认保护有效后再解除合并与发布冻结。
 6. 若无法恢复原 ruleset 或核对不通过，必须维持冻结并立即通知产品负责人处理，不得在保护缺失状态下恢复常规合并。
 
