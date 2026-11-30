@@ -1,6 +1,28 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { engineReady, pollerPresent } from './probe.mjs';
+
+test('SaaS readiness rejects HTTP 200 degraded', async t => {
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    const status = req.url === '/ready' ? 'ok' : 'degraded';
+    res.end(JSON.stringify({ status }));
+  });
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const probe = path => promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./probe.mjs', import.meta.url)), 'saas', endpoint + path,
+  ]);
+  await probe('/ready');
+  await assert.rejects(probe('/degraded'), { code: 1 });
+});
 
 const components = Object.fromEntries([
   'database', 'migration', 'temporal_control_plane', 'worker', 'platform_worker',

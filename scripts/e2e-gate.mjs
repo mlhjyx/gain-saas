@@ -77,6 +77,7 @@ const checks = new Set([
   "Verify e2e gate result",
   "Reject cancelled candidate",
   "Test",
+  "SaaS outreach and identity entry points",
   "Web typecheck",
   "Verify nonempty shard",
   "Workflow topology",
@@ -108,6 +109,7 @@ const codeSteps = [
   "Build (shared → ops-pg → engine-client → server → web)",
   "Web typecheck",
   "Test",
+  "SaaS outreach and identity entry points",
 ];
 
 function requireSteps(jobs, name, steps) {
