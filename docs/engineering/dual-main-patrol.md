@@ -1,0 +1,48 @@
+# 双 main 每日巡检回执
+
+> 文档 ID：`GUIDE-GAIN-SAAS-DUAL-MAIN-PATROL-001`
+> 生命周期：`GUIDE`
+> 最后核验：2026-11-30
+
+巡检在 `mlhjyx/gain-saas` 的 [双 main 每日巡检](../../.github/workflows/dual-main-patrol.yml) 工作流中每天 02:37 UTC 启动。也可在 Actions 从 main 手工补跑。工作流仅有 `contents: read`，在标准托管 runner 独立执行。预定任务失败沿用 GitHub Actions 的邮件通知和订阅设置。Actions 的记录与 job summary 提供诊断入口。常规 PR 的必需检查和发布权限沿用各自的规则。
+
+## 固定双仓输入
+
+第一步从 `github.workflow_sha` 读取 launcher。工作流用 GitHub Commits API 分别读取 SaaS 与 Backend 的 main SHA 和 tree，随后固定到两个 Git 对象。结束时再次读取双方，任何一侧前移都设置 `superseded: true`。结束读回失败或断言失败时结论为 `failed`。两次读回界定巡检观察窗口，发布资格仍须在消费时重新核对当前组合。
+
+Backend 首先查 GHCR 中以完整 SHA 命名的发布标签。镜像按已重算并与 GHCR 响应头一致的 manifest digest 拉取，核对本地摘要及 OCI revision。标签明确返回 `MANIFEST_UNKNOWN` 才进入构建分支。其他错误使本轮失败。构建前仅预取固定工具、基础镜像和锁定公开依赖。pnpm 9 的生产依赖打包还需要版本元数据，预取范围限于 lock 中的版本，并比对每个版本的 tarball integrity。Backend 源和 Prisma 二进制进入无网络、移除全部 Linux capabilities 的编译容器。MinIO 配方和 Backend 基础镜像配方来自固定 launcher。候选 Dockerfile 在隔离容器内按审查过的摘要校验后读取编译命令。Backend 配方或工具链升级时需同步核验该固定值。内部构建身份文件由 Backend 运行入口校验，交付镜像只存在于本轮 runner。
+
+[6a 真栈诊断](../../scripts/ci/real-stack/README.md) 在专用 PG、Temporal、对象存储和 runner 内接收器上复跑。证据使用合成身份、事件及凭据。宿主只读取 namespace 校验的退出状态和受限诊断数据。数据库迁移与 Temporal 初始化只能访问本轮内部网络。作业总预算 45 分钟，真栈阶段以更短的进程超时给清理、结束读回和归档留时间。
+
+## 工件格式
+
+Artifact 名为 `dual-main-patrol-<runId>-<attempt>`，保留七天。入口文件 `patrol.json` 的 `schemaVersion` 为 `dual-main-patrol/v1`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `repository`、`ref`、`workflow`、`workflowSha` | 固定发布者为 `mlhjyx/gain-saas`、`refs/heads/main`、`.github/workflows/dual-main-patrol.yml`。`workflowSha` 为实际检出的 launcher 提交。 |
+| `runId`、`attempt`、`event` | GitHub run 与 attempt 整数，生产入口为 `schedule` 或 `workflow_dispatch`。 |
+| `startedAt`、`endedAt` | UTC ISO 8601，分别表示首次解析前和结束读回后。无法取得开始时间时，失败回执使用 null。 |
+| `refs`、`finalRefs` | 分别为首次和最后读回结果，各含 `saas`、`backend`，每项均有完整 `sha` 和 `tree`。未读全的一组为 null。 |
+| `backendImage` | `revision` 固定 Backend SHA。`source: published` 对应 `digestKind: registry_manifest`。`source: built` 对应 `digestKind: image_config`，记录 Docker 本地内容寻址的 config digest。实物未准备好时为 null。 |
+| `diagnostics` | 聚合就绪、两类 Temporal poll、发布/入箱/ACK、Grant 验签、隔离探针。每项有 `id`、`status` 和相对 Artifact 根目录的 `evidence` 路径数组。 |
+| `assertions` | A01–A14，每项有 `id`、`status`、`evidence`。登记为 `blocked` 或 `not_implemented` 的项附 `reason`。 |
+| `superseded`、`outcome`、`failurePhase`、`conclusion` | 标记双方是否在观察窗口内变化、GitHub 作业的初始结果、首个已识别失败阶段及 `passed\|failed\|superseded`。失败优先，发生漂移时仍保留 `superseded` 标志。 |
+
+`status` 为 `passed`、`failed`、`blocked` 或 `not_run`。登记表 [scenarios.json](../../scripts/ci/real-stack/scenarios.json) 中，已有探针可登记为 `runnable`，用 `driver` 填写固定 launcher 下 `scripts/ci/real-stack/scenarios/` 中的脚本文件名，以 `checks` 列出它发出的精确 `[check, result]` 对，并用 `evidence` 列出同一 artifact 内的证据文件。基础诊断完成后，巡检调用每个登记脚本一次。脚本可复用 launcher 中的隔离资源与取证函数。6b/6c 随各自场景交付可运行脚本后，只需在登记表引用脚本并声明各断言的通过信号。缺少已登记的成功信号或证据使巡检失败。
+
+当前影子范围内，6a 的五项诊断可通过，A01–A14 尚无真栈通过项。发布要求的断言集合应独立核定，影子巡检通过只说明当前已登记的诊断通过。原 6a `receipt.json`、`inputs.json`、`checks.jsonl`、结构化探针以及 `peak-kib.txt` 留在同一个 artifact 中，供定位失败和检查容量。
+
+正常失败、进程超时和已启动作业的普通取消进入有界 finalizer，上传失败回执。排队时取消、强制取消、runner 丢失、达到平台总超时或制品服务故障可导致回执缺失。消费方对这些结果一律冻结资格。
+
+## Backend 发布资格接入
+
+PR 7a 的 `patrolStatus()` 当前返回 `MISSING`。PR 7b 应从 GitHub API 查询本工作流在 main 上的生产入口运行，按最近应到的计划时隙和实际开始时间定位最新适用运行。若最新运行失败、取消、缺席或未完成，冻结相关发布资格。当前组合的手工补跑必须在最近失败结束后开始，适用相同校验。已有工件的失败、取消或已取代记录应保留作追溯。
+
+在受信 checkout 运行以下单次回执校验器，参数来自上述运行选择与发布所需的已批准断言集合。读取凭据需要可访问 SaaS Actions 和 artifact。校验器通过 GitHub CLI 只读取证。
+
+```bash
+node scripts/ci/real-stack/verify-patrol.mjs <run-id> [A01 ... A14]
+```
+
+校验器验证来源仓、workflow 路径、main、事件和 SHA，逐次核对 workflow run 的 job、每个 step 与 App 15368 出具的 check run。旧 attempt 有失败、取消、跳过或缺失时整轮拒绝。校验器按 run/attempt 下载唯一 artifact 并重算 GitHub 登记的 ZIP SHA-256，校验文件和断言，最后重读 run attempt 与双仓 main。有效期从 `endedAt` 起算，24 小时加 2 小时，达到 26 小时即按缺失处理。撤回巡检时冻结相关发布资格，历史制品在保留期内仍可读。发布资格另外核对实际拟发布制品、签名及其所需的验收证据。
