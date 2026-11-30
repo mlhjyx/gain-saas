@@ -2,21 +2,13 @@ name: SaaS 版本恢复演练
 
 on:
   workflow_dispatch:
-  # Temporary same-repository trigger for the first hosted receipt.
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize]
 
 permissions:
   contents: read
 
 jobs:
   recovery-diagnostic:
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.head.ref == 'ci/pr8-recovery-drill')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -34,7 +26,7 @@ jobs:
         name: Checkout recovery harness
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.workflow_sha }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - id: previous
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
