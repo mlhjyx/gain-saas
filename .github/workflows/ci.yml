@@ -335,10 +335,6 @@ jobs:
         if: steps.pw-cache.outputs.cache-hit == 'true'
         run: pnpm exec playwright install-deps chromium
 
-      - name: P8 isolated leaf cancellation window
-        if: ${{ github.head_ref == 'p8/saas-one-leaf' && matrix.shard == 3 && github.run_attempt == '1' }}
-        run: sleep 800
-
       - name: Run Playwright shard ${{ matrix.shard }}/4
         env:
           PLAYWRIGHT_HTML_OPEN: never

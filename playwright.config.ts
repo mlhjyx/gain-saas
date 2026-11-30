@@ -17,6 +17,7 @@ const E2E_ORIGIN = `http://127.0.0.1:${E2E_PORT}`;
 
 export default defineConfig({
   testDir: './apps/web/e2e',
+  globalSetup: './scripts/p8-one-leaf.setup.mjs',
   timeout: 120_000,
   fullyParallel: false,
   reporter: [['list'], ['html', { open: 'never' }]],
