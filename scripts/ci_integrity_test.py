@@ -12,6 +12,9 @@ class Gates(unittest.TestCase):
     def setUp(self):
         self.ci = read_yaml(Path('.github/workflows/ci.yml').read_text())
 
+    def test_signed_relaxation(self):
+        subprocess.run([sys.executable, '-I', 'scripts/test_ci_relaxation.py', 'saas'], check=True)
+
     def test_topology(self):
         topology({'ci.yml': self.ci})
         for changed in ('duplicate', 'dynamic collision', 'missing shard', 'soft failure', 'floating action'):
