@@ -1,38 +1,127 @@
 {
   "A01": {
     "name": "最后准发",
-    "state": "not_implemented",
-    "reason": "待 6b 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6b",
+    "driver": "outreach-identity.sh",
+    "cases": ["A01-01", "A01-02", "A01-03", "A01-04"],
+    "checks": [
+      ["outreach-probe", "pass"],
+      ["outreach-identity-cleanup", "clean"],
+      ["6b:TCP-01", "pass"],
+      ["6b:outer-integrity", "pass"],
+      ["6b:A01-01", "pass"],
+      ["6b:A01-02", "pass"],
+      ["6b:A01-03", "pass"],
+      ["6b:A01-04", "pass"]
+    ],
+    "evidence": ["outreach-identity.tap", "outreach-identity-receipt.json"]
   },
   "A02": {
     "name": "公司停发",
-    "state": "not_implemented",
-    "reason": "待 6b 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6b",
+    "driver": "outreach-identity.sh",
+    "cases": ["A02-01", "A02-02"],
+    "checks": [
+      ["outreach-probe", "pass"],
+      ["outreach-identity-cleanup", "clean"],
+      ["6b:TCP-01", "pass"],
+      ["6b:outer-integrity", "pass"],
+      ["6b:A02-01", "pass"],
+      ["6b:A02-02", "pass"]
+    ],
+    "evidence": ["outreach-identity.tap", "outreach-identity-receipt.json"]
   },
   "A03": {
     "name": "未知交接及重签",
-    "state": "not_implemented",
-    "reason": "待 6b 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6b",
+    "driver": "outreach-identity.sh",
+    "cases": ["A03-01", "A03-02"],
+    "checks": [
+      ["outreach-probe", "pass"],
+      ["outreach-identity-cleanup", "clean"],
+      ["6b:TCP-01", "pass"],
+      ["6b:outer-integrity", "pass"],
+      ["6b:A03-01", "pass"],
+      ["6b:A03-02", "pass"]
+    ],
+    "evidence": ["outreach-identity.tap", "outreach-identity-receipt.json"]
   },
   "A04": {
     "name": "T0 与 SMTP",
-    "state": "not_implemented",
-    "reason": "待 6b 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6b",
+    "driver": "outreach-identity.sh",
+    "cases": ["A04-01", "A04-02"],
+    "checks": [
+      ["outreach-probe", "pass"],
+      ["outreach-identity-cleanup", "clean"],
+      ["6b:TCP-01", "pass"],
+      ["6b:outer-integrity", "pass"],
+      ["6b:A04-01", "pass"],
+      ["6b:A04-02", "pass"]
+    ],
+    "evidence": ["outreach-identity.tap", "outreach-identity-receipt.json"]
   },
   "A05": {
     "name": "未知金额",
-    "state": "not_implemented",
-    "reason": "待 6c 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6c",
+    "driver": "finance-crossdb.sh",
+    "cases": ["A05-01", "A05-02", "A05-03", "A05-04", "A05-05", "A05-06"],
+    "checks": [
+      ["finance-crossdb-unit", "pass"],
+      ["finance-crossdb-cleanup", "clean"],
+      ["6c:A05-01", "pass"],
+      ["6c:A05-02", "pass"],
+      ["6c:A05-03", "pass"],
+      ["6c:A05-04", "pass"],
+      ["6c:A05-05", "pass"],
+      ["6c:A05-06", "pass"]
+    ],
+    "evidence": ["finance-crossdb-receipt.json", "finance-crossdb-assertions.json"]
   },
   "A06": {
     "name": "零与正负毛利",
-    "state": "not_implemented",
-    "reason": "待 6c 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6c",
+    "driver": "finance-crossdb.sh",
+    "cases": ["A06-01", "A06-02", "A06-03", "A06-04", "A06-05", "A06-06"],
+    "checks": [
+      ["finance-crossdb-unit", "pass"],
+      ["finance-crossdb-cleanup", "clean"],
+      ["6c:A06-01", "pass"],
+      ["6c:A06-02", "pass"],
+      ["6c:A06-03", "pass"],
+      ["6c:A06-04", "pass"],
+      ["6c:A06-05", "pass"],
+      ["6c:A06-06", "pass"]
+    ],
+    "evidence": ["finance-crossdb-receipt.json", "finance-crossdb-assertions.json"]
   },
   "A07": {
     "name": "运营对账身份",
-    "state": "not_implemented",
-    "reason": "待 6b 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6b",
+    "driver": "outreach-identity.sh",
+    "cases": ["A07-01"],
+    "checks": [
+      ["outreach-probe", "pass"],
+      ["outreach-identity-cleanup", "clean"],
+      ["6b:TCP-01", "pass"],
+      ["6b:outer-integrity", "pass"],
+      ["6b:A07-01", "pass"]
+    ],
+    "evidence": ["outreach-identity.tap", "outreach-identity-receipt.json"]
   },
   "A08": {
     "name": "获客 v3 准入与权限",
@@ -66,7 +155,19 @@
   },
   "A14": {
     "name": "注册、邀请、成员",
-    "state": "not_implemented",
-    "reason": "待 6b 的真栈场景进入 main"
+    "state": "runnable",
+    "phase": "business-scenarios",
+    "source": "6b",
+    "driver": "outreach-identity.sh",
+    "cases": ["A14-01", "A14-02"],
+    "checks": [
+      ["outreach-probe", "pass"],
+      ["outreach-identity-cleanup", "clean"],
+      ["6b:TCP-01", "pass"],
+      ["6b:outer-integrity", "pass"],
+      ["6b:A14-01", "pass"],
+      ["6b:A14-02", "pass"]
+    ],
+    "evidence": ["outreach-identity.tap", "outreach-identity-receipt.json"]
   }
 }
