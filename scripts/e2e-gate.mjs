@@ -191,6 +191,18 @@ const aggregateCheckInputs = new Map([
   ["Verify e2e shard plan union", "Download web e2e bundle"],
 ]);
 
+// The exemption needs one unambiguous input receipt: exactly one step with the
+// input name, recorded before the check, with an explicit failure. Duplicate
+// names, a skipped/cancelled/unknown input, or a missing or reordered input
+// leave the check failure counted, so it still needs a later approval.
+function inputExplicitlyFailedBefore(job, step, input) {
+  const steps = job.steps;
+  const inputs = steps.filter((s) => s.name === input);
+  if (inputs.length !== 1) return false;
+  if (!["failure", "timed_out"].includes(inputs[0].conclusion)) return false;
+  return steps.indexOf(inputs[0]) < steps.indexOf(step);
+}
+
 function recordFailures(job, failures, classifierNeverRan) {
   if (job.name === "e2e") {
     if (job.status === "in_progress" && !Array.isArray(job.steps)) return;
@@ -209,7 +221,7 @@ function recordFailures(job, failures, classifierNeverRan) {
     for (const step of failed) {
       if (derivedAggregateSteps.has(step.name)) continue;
       const input = aggregateCheckInputs.get(step.name);
-      if (input && job.steps.some((s) => s.name === input && s.conclusion !== "success")) continue;
+      if (input && inputExplicitlyFailedBefore(job, step, input)) continue;
       // A failure without started_at is still a recorded failure: count it from
       // its completion time instead of dropping it.
       const kind = classifyStep(step.name);

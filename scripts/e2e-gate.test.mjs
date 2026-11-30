@@ -596,6 +596,34 @@ test("run 46379014073 fixture: aggregate Verify e2e shard plan union first-failu
     downloadStep.conclusion = "failure";
     unionStep.conclusion = "failure";
     replay();
+    // (R4-01) The exemption needs one explicit, earlier download failure: a skipped, cancelled or
+    // unknown download, a duplicate same-name receipt, or a download recorded after the union
+    // check leaves the union failure counted.
+    for (const conclusion of ["skipped", "cancelled", null]) {
+      downloadStep.conclusion = conclusion;
+      assert.throws(
+        replay,
+        /approval requires ci-test-rerun-approved strictly after the last failure/,
+      );
+    }
+    downloadStep.conclusion = "failure";
+    const duplicate = { ...downloadStep, conclusion: "success" };
+    att1E2e.steps.splice(att1E2e.steps.indexOf(downloadStep), 0, duplicate);
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+    att1E2e.steps.splice(att1E2e.steps.indexOf(duplicate), 1);
+    const downloadIndex = att1E2e.steps.indexOf(downloadStep);
+    att1E2e.steps.splice(downloadIndex, 1);
+    att1E2e.steps.splice(att1E2e.steps.indexOf(unionStep) + 1, 0, downloadStep);
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+    att1E2e.steps.splice(att1E2e.steps.indexOf(downloadStep), 1);
+    att1E2e.steps.splice(downloadIndex, 0, downloadStep);
+    replay();
     downloadStep.conclusion = "success";
     assert.throws(
       replay,
