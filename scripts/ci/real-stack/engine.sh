@@ -80,7 +80,7 @@ prepare_engine() {
 build_engine() {
   [[ ! -s "$evidence/engine-image.json" ]] || return 0
   local built_at
-  built_at=$(date -u +%FT%TZ)
+  built_at=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')
   mkdir "$state/engine-runtime"
   run_container engine-build --network none --cap-drop ALL -u "$(id -u):$(id -g)" -e HOME=/tmp \
     -w /workspace -e XDG_CACHE_HOME=/cache -e BUILD_SHA="$ENGINE_SHA" -e BUILT_AT="$built_at" -e PRISMA_GENERATE_SKIP_AUTOINSTALL=1 \
