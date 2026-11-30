@@ -586,6 +586,33 @@ test("run 46379014073 fixture: aggregate Verify e2e shard plan union first-failu
     unionStep.conclusion = "success";
     gateStep.conclusion = "failure";
     replay();
+
+    // 6. (R3-01) The aggregate's own bundle download failed and the union check, which runs under
+    // !cancelled(), only reported the missing input: the download is a registered setup failure,
+    // so a full green rerun needs no label. Once the download succeeded, the same union failure
+    // needs a late label again.
+    const downloadStep = att1E2e.steps.find((s) => s.name === "Download web e2e bundle");
+    assert.ok(downloadStep, "fixture aggregate must download the bundle");
+    downloadStep.conclusion = "failure";
+    unionStep.conclusion = "failure";
+    replay();
+    downloadStep.conclusion = "success";
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+
+    // 7. (R3-02) A union failure whose step record lacks started_at is still counted from its
+    // completion time: no label is rejected, a later label is accepted.
+    delete unionStep.started_at;
+    gateStep.conclusion = "success";
+    assert.throws(
+      replay,
+      /approval requires ci-test-rerun-approved strictly after the last failure/,
+    );
+    pr.labels.push(label);
+    timeline.push({ event: "labeled", label, created_at: "2026-11-30T08:20:17Z" });
+    replay();
   }
 
   // Scenario B (Control): Attempt 1 fails shard 2's "Verify web e2e bundle" at 08:09:36Z;

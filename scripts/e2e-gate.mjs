@@ -183,6 +183,13 @@ const derivedAggregateSteps = new Set([
   "Verify e2e gate result",
   "Reject cancelled candidate",
 ]);
+// Aggregate checks that run under !cancelled() and read an input fetched earlier
+// in the same job. When that input step did not succeed, the check only reports
+// the missing input; the input failure itself is classified on its own (a bundle
+// download failure is a registered setup failure).
+const aggregateCheckInputs = new Map([
+  ["Verify e2e shard plan union", "Download web e2e bundle"],
+]);
 
 function recordFailures(job, failures, classifierNeverRan) {
   if (job.name === "e2e") {
@@ -200,7 +207,11 @@ function recordFailures(job, failures, classifierNeverRan) {
       );
     }
     for (const step of failed) {
-      if (!step.started_at || derivedAggregateSteps.has(step.name)) continue;
+      if (derivedAggregateSteps.has(step.name)) continue;
+      const input = aggregateCheckInputs.get(step.name);
+      if (input && job.steps.some((s) => s.name === input && s.conclusion !== "success")) continue;
+      // A failure without started_at is still a recorded failure: count it from
+      // its completion time instead of dropping it.
       const kind = classifyStep(step.name);
       assert.ok(kind, "unclassified failure: " + step.name);
       if (kind === "setup") continue;
