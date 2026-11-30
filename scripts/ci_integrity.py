@@ -25,6 +25,7 @@ def read_yaml(source):
 
 
 REQUIRED = {'secret scan': 'secret-scan', 'build · test · contract': 'build-test', 'e2e': 'e2e'}
+PROTECTED_CI_JOBS = ('classify', 'build-test', 'secret-scan', 'e2e-build', 'e2e-shard', 'e2e')
 GATE_SCRIPTS = {
     'scripts/ci_integrity.py', 'scripts/e2e-gate.mjs', 'scripts/classify-ci.mjs',
     'scripts/verify-playwright-count.mjs', 'scripts/engine-call-surface.mjs',
@@ -266,7 +267,7 @@ def workflow(before, after):
             problems.append('workflow changed ' + field)
 
     after_jobs = after.get('jobs') if isinstance(after.get('jobs'), dict) else {}
-    for key in ('classify', 'build-test', 'secret-scan', 'e2e-shard', 'e2e'):
+    for key in PROTECTED_CI_JOBS:
         old = before['jobs'].get(key)
         if not old:
             continue
@@ -408,7 +409,7 @@ def compute_protected_scripts(manifests, ci_doc=None):
             all_defined.update(k for k in scripts if isinstance(k, str))
     seeds = set(LIFECYCLE_PKG_SCRIPTS) | set(BASE_REQUIRED_PKG_SCRIPTS)
     if isinstance(ci_doc, dict) and isinstance(ci_doc.get('jobs'), dict):
-        for job_key in ('classify', 'build-test', 'secret-scan', 'e2e-shard', 'e2e'):
+        for job_key in PROTECTED_CI_JOBS:
             job = ci_doc['jobs'].get(job_key)
             if not isinstance(job, dict):
                 continue

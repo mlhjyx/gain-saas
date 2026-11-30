@@ -142,6 +142,49 @@ class Gates(unittest.TestCase):
         ci_ok['jobs']['e2e-shard']['steps'].insert(-1, {'name': 'Log disk usage', 'run': 'df -h'})
         self.assertEqual(workflow(self.ci, ci_ok), [])
 
+    def test_e2e_build_protects_job_fields(self):
+        for field, value, finding in [
+            ('if', 'false', 'changed if'),
+            ('needs', [], 'changed needs'),
+            ('env', {'BUILD_ENV': 'other'}, 'changed env'),
+            ('strategy', {'matrix': {'mode': ['other']}}, 'changed strategy'),
+            ('defaults', {'run': {'shell': 'sh'}}, 'changed defaults'),
+            ('permissions', {'contents': 'write'}, 'increased permissions'),
+            ('timeout-minutes', '999', 'increased timeout'),
+        ]:
+            ci = copy.deepcopy(self.ci)
+            ci['jobs']['e2e-build'][field] = value
+            with self.subTest(field=field):
+                self.assertIn('e2e-build ' + finding, workflow(self.ci, ci))
+
+    def test_e2e_build_protects_steps_and_allows_safe_cache_key_change(self):
+        for step_name, patch in [
+            ('Build shared + web (e2e 产物)', {'run': 'true'}),
+            ('Upload web e2e bundle', {'with': {'name': 'different-bundle'}}),
+        ]:
+            ci = copy.deepcopy(self.ci)
+            step = next(s for s in ci['jobs']['e2e-build']['steps'] if s.get('name') == step_name)
+            step.update(patch)
+            with self.subTest(step=step_name):
+                self.assertIn('e2e-build removed or modified ' + step_name, workflow(self.ci, ci))
+
+        ci = copy.deepcopy(self.ci)
+        cache = next(s for s in ci['jobs']['e2e-build']['steps'] if s.get('name') == 'Cache pnpm store')
+        cache['with']['key'] = 'pnpm-store-v2-' + cache['with']['key']
+        self.assertEqual(workflow(self.ci, ci), [])
+
+    def test_e2e_build_comparison_skips_absent_baseline_job(self):
+        base = copy.deepcopy(self.ci)
+        del base['jobs']['e2e-build']
+        self.assertEqual(workflow(base, self.ci), [])
+
+    def test_e2e_build_reaches_package_scripts_and_hooks(self):
+        manifests = {'package.json': {'scripts': {'assemble-e2e-bundle': 'node assemble-e2e-bundle.mjs'}}}
+        ci = {'jobs': {'e2e-build': {'steps': [{'run': 'pnpm run assemble-e2e-bundle'}]}}}
+        protected = compute_protected_scripts(manifests, ci)
+        for name in ('assemble-e2e-bundle', 'preassemble-e2e-bundle', 'postassemble-e2e-bundle'):
+            self.assertIn(name, protected)
+
     def test_legacy_shard_build_is_protected(self):
         # The shared producer replaces these two shard steps' local-build predecessor.
         legacy = copy.deepcopy(self.ci)
