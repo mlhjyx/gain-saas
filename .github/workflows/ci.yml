@@ -50,6 +50,7 @@ jobs:
           else
             exit 1
           fi
+          echo "docs_only=p8-invalid" >> "$GITHUB_OUTPUT"
 
   # 密钥扫描：文档同样可能泄露凭据，因此不随代码门一起跳过。
   secret-scan:
