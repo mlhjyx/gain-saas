@@ -66,6 +66,7 @@ describe('startDisposablePostgres 容器内存上限、失败兜底与进程信�
     expect(runCall?.args).toContain('--rm');
     expect(runCall?.args).toContain(`--memory=${POSTGRES_TEST_MEMORY_LIMIT}`);
     expect(runCall?.args).toContain(POSTGRES_TEST_IMAGE);
+    expect(runCall?.args).not.toContain('--tmpfs');
 
     expect(proc.listenerCount('exit')).toBe(1);
     expect(proc.listenerCount('SIGINT')).toBe(1);
@@ -81,6 +82,15 @@ describe('startDisposablePostgres 容器内存上限、失败兜底与进程信�
     expect(proc.listenerCount('exit')).toBe(0);
     expect(proc.listenerCount('SIGINT')).toBe(0);
     expect(proc.listenerCount('SIGTERM')).toBe(0);
+  });
+
+  it('可为无需崩溃恢复的单次测试使用有界内存数据目录', () => {
+    const { execFileSync, calls } = makeFakeExec();
+    const pg = startDisposablePostgres({ execFileSync, proc: new FakeProcess(), useTmpfs: true });
+    pg.stop();
+    expect(calls.find((c) => c.file === 'docker' && c.args[0] === 'run')?.args).toEqual(
+      expect.arrayContaining(['--tmpfs', '/var/lib/postgresql/data:rw,size=256m', `--memory=${POSTGRES_TEST_MEMORY_LIMIT}`]),
+    );
   });
 
   it('连续启动与停止 20 次不累积监听器，不会触发 MaxListenersExceededWarning', () => {
