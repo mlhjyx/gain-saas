@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const argon2 = require('argon2');
-const { startFixture, beforeDispatch } = require('./outreach-identity-fixture.cjs');
+const { startFixture, beforeDispatch, verifyTcpIsolation } = require('./outreach-identity-fixture.cjs');
 
 const password = `Fixture7-${randomBytes(18).toString('hex')}`;
 const auth = '/api/auth';
@@ -24,6 +24,8 @@ function secureCookie(response, name) {
   assert.ok(/;\s*HttpOnly(?:;|$)/i.test(header), `${name} must be HttpOnly`);
   return header.split(';', 1)[0];
 }
+
+test('TCP-01 only fixture endpoints accept Node TCP, including secure SMTP', verifyTcpIsolation);
 
 test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t => {
   const f = await startFixture(t);
@@ -59,7 +61,7 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
     assert.deepEqual(await identities(), after);
   });
 
-  await t.test('A14-02 accepted invite is single-use and membership controls enforce roles', async () => {
+  await t.test('A14-02 accepted invite is single-use and membership controls enforce roles', async st => {
     const email = 'member@example.test';
     const invitation = verify(await post(`${members}/invite`, { email, role: 'member' }, admin.cookie), 201);
     const before = await identities();
@@ -76,7 +78,17 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
       ...before, users: before.users + 1, memberships: before.memberships + 1, sessions: before.sessions + 1,
     });
     const row = await db.membership.findFirstOrThrow({ where: { workspaceId: admin.workspaceId, userId: session.user.id } });
-    verify(await request(`${members}/${row.id}`, { method: 'PATCH', body: { role: 'member' }, cookie: admin.cookie }), 200);
+    assert.equal(row.role, 'member');
+    for (const role of ['admin', 'member']) {
+      const updated = verify(await request(`${members}/${row.id}`, {
+        method: 'PATCH', body: { role }, cookie: admin.cookie,
+      }), 200);
+      assert.deepEqual(updated, { id: row.id, role });
+      assert.equal((await db.membership.findUniqueOrThrow({ where: { id: row.id } })).role, role);
+    }
+    assert.equal(await db.auditLog.count({ where: {
+      workspaceId: admin.workspaceId, action: 'members.change_role', target: row.id,
+    } }), 2);
     const snapshot = await identities();
     const audits = await db.auditLog.count({ where: { workspaceId: admin.workspaceId } });
     verify(await post(`${auth}/accept-invite`, { token: invitation.token, password }), 401, 'INVITE_INVALID');
@@ -89,10 +101,67 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
     assert.equal(after.role, 'member');
     assert.equal(after.status, 'active');
     assert.deepEqual(await db.invitation.findUniqueOrThrow({ where: { id: invitation.id }, select: { acceptedAt: true, workspaceId: true } }), accepted);
+
+    // Use an existing account so both requests race the invitation claim.
+    const existing = await db.user.create({ data: {
+      email: 'concurrent-invite@example.test', passwordHash: await argon2.hash(password),
+    } });
+    const concurrentInvite = verify(await post(`${members}/invite`, {
+      email: existing.email, role: 'member',
+    }, admin.cookie), 201);
+    const beforeRace = await identities();
+    const ready = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const originalVerify = argon2.verify;
+    let arrivals = 0;
+    const spy = st.mock.method(argon2, 'verify', async (...args) => {
+      const verified = await originalVerify(...args);
+      // Password verification follows the unused-token read and precedes its atomic claim.
+      if (args[0] === existing.passwordHash) {
+        if (++arrivals === 2) ready.resolve();
+        await release.promise;
+      }
+      return verified;
+    });
+    const accept = () => post(`${auth}/accept-invite`, { token: concurrentInvite.token, password });
+    const claims = [accept(), accept()];
+    try {
+      await Promise.race([ready.promise, ...claims.map(p => p.then(() => {
+        throw new Error('invite claim finished before both requests read the unused token');
+      }))]);
+    } finally {
+      release.resolve();
+      await Promise.allSettled(claims);
+      spy.mock.restore();
+    }
+    const [winner, loser] = (await Promise.all(claims)).sort((a, b) => a.status - b.status);
+    const joined = verify(winner, 200);
+    assert.equal(joined.workspace.id, admin.workspaceId);
+    verify(loser, 401, 'INVITE_INVALID');
+    assert.equal(loser.cookies.length, 0);
+    assert.ok((await db.invitation.findUniqueOrThrow({ where: { id: concurrentInvite.id } })).acceptedAt);
+    assert.deepEqual(await identities(), {
+      ...beforeRace, memberships: beforeRace.memberships + 1, sessions: beforeRace.sessions + 1,
+    });
+    assert.equal(await db.membership.count({ where: {
+      workspaceId: admin.workspaceId, userId: existing.id, role: 'member', status: 'active',
+    } }), 1);
+    assert.equal(await db.auditLog.count({ where: {
+      workspaceId: admin.workspaceId, actorId: existing.id, action: 'members.accept_invite',
+    } }), 1);
   });
 
-  await t.test('A07-01 active Ops, disabled after login, tenant and anonymous', async () => {
-    const endpoint = '/api/ops/reconcile/workspaces';
+  await t.test('A07-01 wallet profit reconciliation checks active Ops, disabled Ops, tenant and anonymous', async () => {
+    const window = { from: '2026-11-01T00:00:00.000Z', to: '2026-12-01T00:00:00.000Z' };
+    const query = new URLSearchParams({ ...window, workspaceId: admin.workspaceId });
+    const endpoint = `/api/ops/wallet/profit-reconciliation?${query}`;
+    const readable = response => {
+      const report = verify(response, 200);
+      assert.deepEqual(report.window, window);
+      assert.equal(report.engineCostStatus, 'unavailable'); // The single-repo database has no Engine usage_ledger.
+      assert.equal(report.totals.engineCostMicros, null);
+      assert.ok(Array.isArray(report.rows));
+    };
     const passwordHash = await argon2.hash(password);
     const logins = [];
     for (const email of ['ops-active@example.test', 'ops-disabled@example.test']) {
@@ -100,9 +169,7 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
       const response = await post('/api/ops/auth/login', { email, password });
       verify(response, 200);
       const cookie = secureCookie(response, 'saas_ops_session');
-      const report = verify(await request(endpoint, { cookie }), 200);
-      assert.equal(report.summary.saasTotal, 1);
-      assert.equal(report.summary.matchedCount, 1);
+      readable(await request(endpoint, { cookie }));
       logins.push({ id: user.id, cookie });
     }
     const tenantLogin = await post(`${auth}/login`, { email: 'admin@example.test', password });
@@ -111,7 +178,7 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
     assert.equal(verify(await request(`${auth}/session`, tenant), 200).workspace.id, admin.workspaceId);
     await db.opsUser.update({ where: { id: logins[1].id }, data: { status: 'disabled' } });
     const snapshot = [await db.session.count(), await db.auditLog.count()];
-    verify(await request(endpoint, logins[0]), 200);
+    readable(await request(endpoint, logins[0]));
     for (const actor of [logins[1], tenant, {}]) {
       verify(await request(endpoint, actor), 401, 'OPS_AUTH_REQUIRED');
     }
@@ -192,7 +259,10 @@ test('PR 6b outreach and identity entry points', { timeout: 120_000 }, async t =
         });
         if (entry === 'HTTP' && action === 'reply') assert.equal(verify(result, 201).skipped, 1);
         if (entry === 'HTTP' && action === 'revoke') verify(result, 409, 'CAMPAIGN_AUTHORIZATION_REVOKED');
-        if (entry === 'Worker') assert.equal(result.claimed, 1);
+        if (entry === 'Worker') {
+          assert.equal(result.claimed, 1);
+          if (action === 'revoke') assert.equal((await q.jobs())[0].lastError, 'CAMPAIGN_AUTHORIZATION_REVOKED');
+        }
         const sends = await q.sends();
         assert.deepEqual(sends.map(s => s.error), action === 'reply' ? ['AUTO_STOPPED_CONTACT_REPLIED'] : []);
         await unchanged(q, before);

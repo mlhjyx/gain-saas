@@ -5,6 +5,7 @@ const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
+const tls = require('node:tls');
 const { once } = require('node:events');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -19,9 +20,32 @@ const { GlobalHttpExceptionFilter } = require('../dist/shared/http-exception.fil
 const { EngineTokenSigner } = require('../dist/service/engine-token.signer.js');
 const { OutreachBatchService } = require('../dist/outreach/outreach-batch.service.js');
 const { OutreachSenderWorker } = require('../dist/outreach/outreach-sender.worker.js');
+const { SmtpOutreachTransport } = require('../dist/outreach/outreach-smtp.transport.js');
 const { OutreachUnsubscribeService } = require('../dist/outreach/outreach-unsubscribe.service.js');
 
 const loopback = '127.0.0.1';
+
+function installTcpGuard(t, allowedPorts) {
+  const connect = net.Socket.prototype.connect;
+  let rejected = 0;
+  t.mock.method(net.Socket.prototype, 'connect', function (...args) {
+    // Node also passes [options, callback] as one argument through net.createConnection.
+    const call = Array.isArray(args[0]) ? args[0] : args;
+    const [target, host] = call;
+    const options = target && typeof target === 'object' ? { ...target } : { host, port: target };
+    const port = ['number', 'string'].includes(typeof options.port) ? Number(options.port) : NaN;
+    if (options.host !== loopback || options.path != null || !allowedPorts.has(port)) {
+      rejected++;
+      const error = new Error('unexpected outbound dial in outreach fixture');
+      error.code = 'OUTREACH_FIXTURE_TCP_BLOCKED';
+      throw error;
+    }
+    // Dial the same options the guard checked, including for normalized-array input.
+    const callback = call.at(-1);
+    return connect.call(this, { ...options, port }, typeof callback === 'function' ? callback : undefined);
+  });
+  return () => rejected;
+}
 
 async function listen(t, server) {
   server.listen(0, loopback);
@@ -30,9 +54,9 @@ async function listen(t, server) {
   return server.address().port;
 }
 
-async function smtpSink(t) {
+async function smtpSink(t, certificate) {
   const sink = { connections: 0, envelopes: 0, recipients: [], data: 0, reply: '250 accepted' };
-  const server = net.createServer(socket => {
+  function accept(socket) {
     sink.connections++;
     socket.write('220 synthetic receiver\r\n');
     let buffer = '';
@@ -62,7 +86,8 @@ async function smtpSink(t) {
         }
       }
     });
-  });
+  }
+  const server = certificate ? tls.createServer(certificate, accept) : net.createServer(accept);
   sink.port = await listen(t, server);
   return sink;
 }
@@ -86,7 +111,7 @@ async function engineFixture(t) {
   }));
 }
 
-async function tlsProxy(t, upstream) {
+function loopbackCertificate() {
   const dir = mkdtempSync(join(tmpdir(), 'gain-outreach-tls-'));
   let cert;
   let key;
@@ -101,6 +126,11 @@ async function tlsProxy(t, upstream) {
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
+  return { key, cert };
+}
+
+async function tlsProxy(t, upstream, allowedPorts) {
+  const { key, cert } = loopbackCertificate();
   const port = await listen(t, https.createServer({ key, cert }, (req, res) => {
     const upstreamReq = http.request(`${upstream}${req.url}`, {
       method: req.method, headers: { ...req.headers, 'x-forwarded-proto': 'https' },
@@ -111,6 +141,7 @@ async function tlsProxy(t, upstream) {
     upstreamReq.on('error', () => res.writeHead(502).end());
     req.pipe(upstreamReq);
   }));
+  allowedPorts.add(port);
   const origin = `https://${loopback}:${port}`;
   let opens = 0;
   const formPort = await listen(t, https.createServer({ key, cert }, (req, res) => {
@@ -121,6 +152,7 @@ async function tlsProxy(t, upstream) {
     opens++;
     res.end('synthetic contact form');
   }));
+  allowedPorts.add(formPort);
   const formUrl = `https://${loopback}:${formPort}/synthetic-contact-form`;
 
   function requestTls(target, { method = 'GET', cookie, body } = {}) {
@@ -156,6 +188,54 @@ async function tlsProxy(t, upstream) {
     },
     opens: () => opens,
   };
+}
+
+async function verifyTcpIsolation(t) {
+  const smtp = await smtpSink(t, loopbackCertificate());
+  let unexpectedConnections = 0;
+  const decoyPort = await listen(t, net.createServer(socket => {
+    unexpectedConnections++;
+    socket.destroy();
+  }));
+  const rejected = installTcpGuard(t, new Set([smtp.port]));
+  const options = { host: loopback, port: decoyPort };
+  const blocked = { code: 'OUTREACH_FIXTURE_TCP_BLOCKED' };
+  const probes = [
+    ['net.connect', () => net.connect(options)],
+    ['net.createConnection', () => net.createConnection(decoyPort, loopback)],
+    ['Socket.connect', () => new net.Socket().connect(decoyPort, loopback)],
+    ['tls.connect', () => tls.connect(options)],
+    ['http.request', () => http.request({ ...options, agent: false })],
+    ['https.request', () => https.request({ ...options, agent: false })],
+  ];
+  for (const [channel, dial] of probes) {
+    const before = rejected();
+    assert.throws(() => {
+      const connection = dial();
+      connection.on('error', () => {});
+      connection.destroy();
+    }, blocked, channel);
+    assert.equal(rejected(), before + 1, channel);
+  }
+  const blockedCause = error => error.cause?.code === blocked.code;
+  await assert.rejects(fetch(`http://${loopback}:${decoyPort}`, { signal: AbortSignal.timeout(2000) }), blockedCause);
+  assert.equal(rejected(), probes.length + 1, 'fetch');
+
+  const transport = port => new SmtpOutreachTransport({
+    OUTREACH_SMTP_HOST: loopback, OUTREACH_SMTP_PORT: port, OUTREACH_SMTP_ALLOWED_HOSTS: loopback,
+    OUTREACH_SMTP_FROM_ADDRESS: 'sender@example.test', OUTREACH_SMTP_SECURE: true,
+    OUTREACH_SMTP_STARTTLS: false, OUTREACH_DKIM_REQUIRED: false, OUTREACH_SMTP_TIMEOUT_MS: 2000,
+    // This loopback-only control exercises the TLS dial using a synthetic self-signed certificate.
+    OUTREACH_SMTP_TLS_REJECT_UNAUTHORIZED: false,
+  });
+  const message = { to: 'recipient@example.test', subject: 'Fixture TLS dial', body: 'Synthetic SMTP control' };
+  await transport(smtp.port).send(message);
+  assert.deepEqual([smtp.connections, smtp.envelopes, smtp.data], [1, 1, 1]);
+  assert.deepEqual(smtp.recipients, [message.to]);
+  assert.equal(rejected(), probes.length + 1, 'allowed secure SMTP');
+  await assert.rejects(transport(decoyPort).send(message), blockedCause);
+  assert.equal(rejected(), probes.length + 2, 'rejected secure SMTP');
+  assert.equal(unexpectedConnections, 0);
 }
 
 async function startFixture(t) {
@@ -203,17 +283,8 @@ async function startFixture(t) {
   require('../dist/config/configuration.js').loadConfig(env);
   Object.assign(process.env, { NODE_ENV: env.NODE_ENV, DATABASE_URL: env.DATABASE_URL, APP_DATABASE_URL: env.APP_DATABASE_URL });
 
-  // Permit only the fixture endpoints at the Node TCP transport boundary.
-  const connect = net.connect;
-  let externalDials = 0;
-  t.mock.method(net, 'connect', (options, ...args) => {
-    if (!options || (options.host ?? options.hostname) !== loopback ||
-        ![smtp.port, enginePort].includes(Number(options.port))) {
-      externalDials++;
-      throw new Error('unexpected outbound dial in outreach fixture');
-    }
-    return connect(options, ...args);
-  });
+  const allowedPorts = new Set([Number(new URL(pg.databaseUrl).port), smtp.port, enginePort]);
+  const externalDials = installTcpGuard(t, allowedPorts);
   function manageContext(context) {
     lifetime.after(() => context.close());
     // Both OpsModule and R4Module provide an OpsDatabase instance.
@@ -227,13 +298,15 @@ async function startFixture(t) {
   app.useGlobalFilters(new GlobalHttpExceptionFilter());
   await app.get(EngineTokenSigner).init();
   await app.listen(0, loopback);
+  const upstream = await app.getUrl();
+  allowedPorts.add(Number(new URL(upstream).port));
   async function freshWorker() {
     const context = manageContext(await NestFactory.createApplicationContext(AppModule, { logger: false, abortOnError: false }));
     await context.get(EngineTokenSigner).init();
     return context.get(OutreachSenderWorker);
   }
-  const tls = await tlsProxy(lifetime, await app.getUrl());
-  return { db, smtp, ...tls, freshWorker, externalDials: () => externalDials,
+  const proxy = await tlsProxy(lifetime, upstream, allowedPorts);
+  return { db, smtp, ...proxy, freshWorker, externalDials,
     worker: app.get(OutreachSenderWorker), batches: app.get(OutreachBatchService), unsubscribe: app.get(OutreachUnsubscribeService) };
 }
 
@@ -262,4 +335,4 @@ function beforeDispatch(t, fixture, operation, action) {
   })();
 }
 
-module.exports = { startFixture, beforeDispatch };
+module.exports = { startFixture, beforeDispatch, verifyTcpIsolation };

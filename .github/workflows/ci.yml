@@ -226,8 +226,18 @@ jobs:
         env:
           DOCKER_CONTEXT: default
         run: |
+          set -euo pipefail
           node --test scripts/ci/real-stack/probe.test.mjs
-          pnpm --filter @gain-saas/server exec node --test test/outreach-identity.test.cjs
+          pnpm --filter @gain-saas/server exec node --test --test-reporter=tap test/outreach-identity.test.cjs |
+            tee "$RUNNER_TEMP/saas-outreach-identity.tap"
+          awk '
+            /^    ok [0-9]+ - A[0-9][0-9]-[0-9][0-9] / && !/# (SKIP|TODO)/ { business++ }
+            /^ok [0-9]+ - TCP-01 / && !/# (SKIP|TODO)/ { tcp++ }
+            END {
+              printf "Executed entry point tests: %d/12 business, %d/1 TCP\n", business, tcp
+              if (business != 12 || tcp != 1) exit 1
+            }
+          ' "$RUNNER_TEMP/saas-outreach-identity.tap"
 
       # SD7 铁律的 CI 落点（离线、确定性）：固定合同、锁文件哈希与生成类型三方一致。
       # 运行中的引擎只在本机/部署机用 pnpm gen:engine 对账，CI 不再依赖引擎实例。

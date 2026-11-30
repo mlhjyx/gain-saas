@@ -109,6 +109,7 @@ const codeSteps = [
   "Build (shared → ops-pg → engine-client → server → web)",
   "Web typecheck",
   "Test",
+  "SaaS outreach and identity entry points",
 ];
 
 function requireSteps(jobs, name, steps) {
