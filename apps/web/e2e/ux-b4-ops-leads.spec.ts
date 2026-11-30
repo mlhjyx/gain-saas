@@ -595,8 +595,7 @@ test('2b. 线索详情（member）：可见公司公开渠道，且 0 请求 con
     rawJson({ error: { code: 'FORBIDDEN' } }, 403),
   );
 
-  await loginAs(page);
-  await page.goto(`/leads/${LEAD_1}?tab=people`);
+  await loginAs(page, undefined, `/leads/${LEAD_1}?tab=people`);
 
   // 公开渠道对普通成员完全可见
   await expect(page.locator('[data-gs="people-public-channels"]')).toBeVisible();
@@ -803,8 +802,7 @@ test('4. 挖掘任务单查/改名/暂停/归档（不可逆）与运行页 resu
     status: 'DONE',
   });
 
-  await loginAs(page);
-  await page.goto(`/tasks/${TASK_ID}`);
+  await loginAs(page, undefined, `/tasks/${TASK_ID}`);
 
   // 单查 GET /tasks/:id，未调用列表 GET /tasks
   await expect(page.getByRole('heading', { level: 1, name: '欧洲泵业挖掘任务' })).toBeVisible();

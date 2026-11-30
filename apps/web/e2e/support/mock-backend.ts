@@ -281,12 +281,12 @@ export async function installMockBackend(
   return backend;
 }
 
-/** 走真实登录表单登录（cookie 会话用占位 token；BFF 一律 mock）。 */
-export async function loginAs(page: Page, email = 'e2e@gainos.local'): Promise<void> {
-  await page.goto('/');
+/** 走登录表单进入工作台或指定的站内受保护页面，BFF 使用 mock。 */
+export async function loginAs(page: Page, email = 'e2e@gainos.local', targetPath?: string): Promise<void> {
+  await page.goto(targetPath ?? '/');
   await page.waitForURL(/\/auth\/login/);
   await page.locator('input[type="email"]').fill(email);
   await page.locator('input[type="password"]').fill('e2e-password-123');
   await page.locator('button.g-submit').click();
-  await page.waitForURL(/\/workspace/);
+  await page.waitForURL(targetPath ?? /\/workspace/);
 }
