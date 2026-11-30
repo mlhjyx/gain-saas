@@ -1,0 +1,115 @@
+name: 双 main 每日巡检
+
+on:
+  push:
+    branches: [ci/pr6e-dual-main-patrol]
+
+permissions:
+  contents: read
+
+jobs:
+  dual-main-patrol:
+    # Keep a started job eligible for its bounded finalizer on normal cancellation.
+    if: ${{ always() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/ci/pr6e-dual-main-patrol' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [baseline, cleanup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DOCKER_CONTEXT: default
+      STACK_INPUT_MODE: patrol
+      STACK_SCENARIO: ${{ matrix.scenario }}
+      PATROL_WORKFLOW_SHA: ${{ github.workflow_sha }}
+      PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
+      STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}-evidence
+      SAAS_CHECKOUT: ${{ github.workspace }}/candidate
+      ENGINE_CHECKOUT: ${{ github.workspace }}/engine
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Verify expiry, forged origin and main movement controls
+        timeout-minutes: 1
+        run: node --test scripts/ci/real-stack/patrol.test.mjs
+
+      - name: Resolve both main revisions
+        id: refs
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/real-stack/patrol.mjs resolve "$PATROL_STATE"
+
+      - name: Checkout SaaS input
+        timeout-minutes: 2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.refs.outputs.saas_sha }}
+          persist-credentials: false
+          path: candidate
+
+      - name: Checkout Backend input
+        timeout-minutes: 2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: mlhjyx/global-backend
+          ref: ${{ steps.refs.outputs.backend_sha }}
+          persist-credentials: false
+          path: engine
+
+      - name: Run isolated patrol
+        timeout-minutes: 36
+        env:
+          SAAS_SHA: ${{ steps.refs.outputs.saas_sha }}
+          SAAS_TREE: ${{ steps.refs.outputs.saas_tree }}
+          ENGINE_SHA: ${{ steps.refs.outputs.backend_sha }}
+          ENGINE_TREE: ${{ steps.refs.outputs.backend_tree }}
+        run: |
+          timeout -k 5s 2095s bash -euc '
+            launcher=scripts/ci/real-stack/launcher.sh
+            bash "$launcher" prepare
+            bash "$launcher" build
+            timeout -k 5s 295s bash "$launcher" migrate
+            bash "$launcher" run
+          '
+
+      - name: Finalize and compare main heads
+        if: always()
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STACK_OUTCOME: ${{ job.status }}
+        run: |
+          mkdir -p "$STACK_EVIDENCE"
+          status=1
+          if [[ -f scripts/ci/real-stack/patrol.mjs ]]; then
+            if ! timeout -k 3s 120s bash scripts/ci/real-stack/launcher.sh finalize; then
+              export STACK_OUTCOME=failure
+            fi
+            timeout -k 2s 36s node scripts/ci/real-stack/patrol.mjs finalize "$PATROL_STATE" "$STACK_EVIDENCE" && status=0
+          fi
+          if [[ ! -s "$STACK_EVIDENCE/patrol.json" ]]; then
+            jq -n --arg repo "$GITHUB_REPOSITORY" --arg ref "$GITHUB_REF" --arg sha "$PATROL_WORKFLOW_SHA" \
+              --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg event "$GITHUB_EVENT_NAME" \
+              --arg ended "$(date -u +%FT%TZ)" --arg outcome "$STACK_OUTCOME" '
+              {schemaVersion:"dual-main-patrol/v1",repository:$repo,ref:$ref,workflow:".github/workflows/dual-main-patrol.yml",
+                workflowSha:$sha,runId:$run,attempt:$attempt,event:$event,startedAt:null,endedAt:$ended,refs:null,finalRefs:null,
+                backendImage:null,diagnostics:[],assertions:[range(1;15) | {id:("A"+(if . < 10 then "0" else "" end)+(.|tostring)),
+                status:"not_run",evidence:[]}],superseded:false,outcome:$outcome,failurePhase:"finalize",conclusion:"failed"}' \
+              > "$STACK_EVIDENCE/patrol.json"
+            echo '双 main 每日巡检失败，详见回执。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Archive patrol evidence
+        if: always()
+        timeout-minutes: 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dual-main-patrol-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.scenario }}
+          path: ${{ env.STACK_EVIDENCE }}/
+          if-no-files-found: error
+          retention-days: 7

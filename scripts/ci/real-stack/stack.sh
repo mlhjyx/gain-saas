@@ -147,7 +147,7 @@ SQL
     -e DATABASE_URL="$(db_url global owner "$bdb")" -v "$here/seed.cjs:/harness/seed.cjs:ro" \
     "$engine_image" /harness/seed.cjs >"$state/seed.log" 2>&1
   record platform-catalog seeded
-  run_container temporal-schema --network "$network" --dns 192.0.2.53 --entrypoint /bin/sh \
+  run_container temporal-schema --cap-drop ALL --network "$network" --dns 192.0.2.53 --entrypoint /bin/sh \
     -e TEMPORAL_PLATFORM_POSTGRES_HOST=pg -e TEMPORAL_PLATFORM_POSTGRES_PASSWORD="$(secret temporal)" \
     -v "$engine/infra/temporal-platform/schema-provision.sh:/schema.sh:ro" \
     "$temporal_admin" /schema.sh >"$state/temporal-schema.log" 2>&1
@@ -167,7 +167,14 @@ temporal_cli() {
 
 namespace_ready() {
   temporal_cli operator namespace describe --namespace "$1" >"$state/namespace-$1.json" 2>"$state/temporal-cli.log" &&
-    node "$engine/infra/temporal-platform/namespace-contract.mjs" "$1" < "$state/namespace-$1.json"
+    run_namespace_contract "$1"
+}
+
+run_namespace_contract() {
+  timeout -k 1s 8s docker run --rm --name "$project-contract-$1" --label "$label" \
+    --security-opt no-new-privileges -i --network none --cap-drop ALL -u "$uid_gid" \
+    -v "$engine:/engine:ro" "$node_image" node /engine/infra/temporal-platform/namespace-contract.mjs \
+    "$1" < "$state/namespace-$1.json" > "$state/namespace-contract-$1.log" 2>&1
 }
 
 poller() {
@@ -281,7 +288,7 @@ start_apps() {
   local -a b=(
     -v "$here:/harness:ro" -v "$salt/ca.crt:/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/ca.crt
     -e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$(db_url app_user app "$bdb")"
-    -e RUNTIME_IMAGE_REFERENCE="$engine_image" -e API_BIND_HOST="$engine_ip"
+    -e RUNTIME_IMAGE_REFERENCE="$engine_reference" -e API_BIND_HOST="$engine_ip"
     -e AUTH_JWKS_URI="$issuer/.well-known/jwks.json" -e AUTH_ISSUER="$issuer" -e AUTH_AUDIENCE=global-backend
     -e AUTH_WORKSPACE_CLAIM=workspace
     -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"],"saas-event-consumer":["acquisition:read","personal-data:read","acquisition:event:ack"]}'
