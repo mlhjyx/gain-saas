@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Hosted-only phases. Invoke from the trusted launcher checkout.
 set -Eeuo pipefail
+shopt -s inherit_errexit
 export DOCKER_CONTEXT=default
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
@@ -27,7 +28,6 @@ temporal_image=ghcr.io/mlhjyx/global-temporal-platform@sha256:01f0003a3c297e1840
 temporal_admin=docker.io/temporalio/admin-tools@sha256:dbc5fcd6ee8f0f4d808bf765af9a87dea9d8a283abfdcfbd2fc148496ba66107
 smtp_image=axllent/mailpit@sha256:6abc8e633df15eaf785cfcf38bae48e66f64beecdc03121e249d0f9ec15f0707
 redis_image=redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-engine_image="ghcr.io/mlhjyx/global-backend@${ENGINE_DIGEST:-}"
 prisma_env=(-e PRISMA_QUERY_ENGINE_LIBRARY=/prisma/libquery_engine.so.node
   -e PRISMA_SCHEMA_ENGINE_BINARY=/prisma/schema-engine -e PRISMA_SKIP_POSTINSTALL_GENERATE=1)
 
@@ -101,12 +101,30 @@ fetch_prisma() {
   gzip -d "$state/prisma/$artifact.gz"
 }
 
+pull_image() {
+  local image=$1
+  echo "Public OCI pull $image"
+  if ! docker pull "$image" >"$state/pull.log" 2>&1; then
+    if grep -Eiq 'manifest unknown|not found' "$state/pull.log"; then record image-pull manifest_rejected; fi
+    return 1
+  fi
+  docker image inspect --format '{{json .RepoDigests}} {{.Id}}' "$image" >> "$evidence/images.txt"
+  record image-pull "$image"
+}
+
 prepare() {
   local saas_checkout=${SAAS_CHECKOUT:?} engine_checkout=${ENGINE_CHECKOUT:?}
   for name in SAAS_SHA ENGINE_SHA; do
     [[ ${!name} =~ ^[0-9a-f]{40}$ ]]
   done
-  [[ ${ENGINE_DIGEST} =~ ^sha256:[0-9a-f]{64}$ ]]
+  if [[ ${STACK_INPUT_MODE:-diagnostic} == patrol ]]; then
+    [[ -z ${ENGINE_DIGEST:-} ]]
+    [[ $(git -C "$saas_checkout" rev-parse HEAD^{tree}) == "${SAAS_TREE:?}" ]]
+    [[ $(git -C "$engine_checkout" rev-parse HEAD^{tree}) == "${ENGINE_TREE:?}" ]]
+    ENGINE_DIGEST=$(resolve_engine_digest)
+  else
+    [[ ${ENGINE_DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]]
+  fi
   local expected_saas=$SAAS_SHA
   [[ $scenario != sha ]] || expected_saas=$(printf '%040d' 0)
   if [[ $(git -C "$saas_checkout" rev-parse HEAD) != "$expected_saas" ]]; then
@@ -143,21 +161,9 @@ prepare() {
       openapiCanonicalSha256:$openapi,eventsTreeListingSha256:$events,consumerPin:$pin}' > "$evidence/inputs.json"
   record contracts verified
 
-  if [[ $scenario == digest ]]; then
-    engine_image="ghcr.io/mlhjyx/global-backend@sha256:$(printf '%064d' 0)"
-  fi
-  for image in "$engine_image" "$node_image" "$pg_image" "$temporal_image" "$temporal_admin" "$smtp_image" "$redis_image"; do
-    echo "Public OCI pull $image"
-    if ! docker pull "$image" >"$state/pull.log" 2>&1; then
-      if grep -Eiq 'manifest unknown|not found' "$state/pull.log"; then record image-pull manifest_rejected; fi
-      return 1
-    fi
-    docker image inspect --format '{{json .RepoDigests}} {{.Id}}' "$image" >> "$evidence/images.txt"
-    record image-pull "$image"
+  for image in "$node_image" "$pg_image" "$temporal_image" "$temporal_admin" "$smtp_image" "$redis_image"; do
+    pull_image "$image"
   done
-  [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$engine_image") == "$ENGINE_SHA" ]]
-  record image-revision verified
-
 
   # Fetch with only the lock file, on the public preparation network. No project
   # configuration, node_modules, lifecycle scripts, or checkout credentials.
@@ -185,13 +191,15 @@ prepare() {
   record public-dependencies fetched
   # The recipe and build context belong to infrastructure. Never send a
   # candidate workspace or environment into this networked build.
-  docker build --no-cache --label "$label" -f "$engine/infra/testing/manufacturer-minio.Dockerfile" \
+  prepare_engine
+  docker build --no-cache --label "$label" -f "$here/images/minio.Dockerfile" \
     -t "$minio_image" "$state/empty" >"$state/minio-build.log" 2>&1
   docker image inspect --format 'minio {{.Id}}' "$minio_image" >> "$evidence/images.txt"
   record minio-infrastructure built
 }
 
 build() {
+  build_engine
   run_container build --network none --cap-drop ALL -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace \
     -v "$saas:/workspace" -v "$state/pnpm:/pnpm:ro" -v "$state/store:/store" \
     -v "$state/prisma:/prisma:ro" "${prisma_env[@]}" "$node_image" bash -eu -c '
@@ -227,7 +235,7 @@ clean_workspace() {
     rm -rf -- "$root/fixtures" "$root/minio-data"
     rm -f -- "$root/"*.log
     local_pids=()
-    for dir in saas engine store; do
+    for dir in saas engine store engine-store engine-runtime engine-cache; do
       rm -rf -- "$root/$dir" &
       local_pids+=("$!")
     done
@@ -251,9 +259,19 @@ finalize() {
     done < <(timeout 6s docker ps -aq --filter "label=$label")
     for log in "$state/"*.log; do
       [[ -f "$log" ]] || continue
-      grep -oE '\b(P30[0-9]{2}|ERR_PNPM_[A-Z0-9_]+|TS[0-9]{4}|ECONNREFUSED|EACCES|CERT_HAS_EXPIRED|MODULE_NOT_FOUND)\b' "$log" |
+      grep -oE '\b(P30[0-9]{2}|ERR_PNPM_[A-Z0-9_]+|LOCKED_METADATA_[A-Z_]+|TS[0-9]{4}|ECONNREFUSED|EACCES|CERT_HAS_EXPIRED|MODULE_NOT_FOUND)\b' "$log" |
         sort -u | head -30 | sed "s/^/${log##*/} /" >> "$evidence/diagnostic-codes.txt"
     done
+    if [[ -f $state/engine-build.log ]] && [[ ! -s $evidence/engine-image.json ]]; then
+      grep -E '^PATROL_BACKEND_BUILD_(STEP|EXIT) [0-9]+$' "$state/engine-build.log" |
+        tail -20 >> "$evidence/diagnostic-codes.txt"
+      grep -oE "Cannot find module '[a-zA-Z0-9@_./+-]{1,180}'" "$state/engine-build.log" |
+        sort -u | head -12 >> "$evidence/diagnostic-codes.txt"
+    fi
+    if [[ -f $state/engine-image.log ]] && [[ ! -s $evidence/engine-image.json ]]; then
+      grep -oEi 'failed to resolve source metadata|pull access denied|no space left on device|error checking context' \
+        "$state/engine-image.log" | sort -u >> "$evidence/diagnostic-codes.txt"
+    fi
     local -a containers networks images volumes
     mapfile -t containers < <(timeout 6s docker ps -aq --filter "label=$label")
     mapfile -t networks < <(timeout 6s docker network ls -q --filter "label=$label")
@@ -294,7 +312,7 @@ finalize() {
     --slurpfile checks "$evidence/checks.jsonl" \
     '{run:$run,attempt:$attempt,scenario:$scenario,outcome:$outcome,cleanupFailed:$cleanup,
       failurePhase:(if $inputFailure != "" then $inputFailure
-        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run")))) | last | .check)
+        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios")))) | last | .check)
         end),
       checks:$checks}' > "$evidence/receipt.json"
   if [[ -s "$evidence/capacity-kib.txt" ]]; then
@@ -312,7 +330,7 @@ if [[ $phase == finalize ]]; then
   finalize
   exit
 fi
-case "$phase" in prepare|build|migrate|run) ;; *) exit 2 ;; esac
+case "$phase" in prepare|build|migrate|run|scenarios) ;; *) exit 2 ;; esac
 if [[ $phase == prepare ]]; then
   mkdir -m 700 "$state"
 fi
@@ -340,5 +358,7 @@ finish_phase() {
 trap finish_phase EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+source "$here/engine.sh"
+if [[ $phase == migrate || $phase == run || $phase == scenarios ]]; then load_engine_image; fi
 source "$here/stack.sh"
 "$phase"
