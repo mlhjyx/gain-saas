@@ -3,8 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+  # 不监听 edited / ready_for_review / converted_to_draft：GitHub 无法只在 base 变更时触发 edited，
+  # 监听它会让每次改 PR 标题或正文、切换草稿都整套重跑并取消在跑的 CI（#284、#285 实测）；草稿状态不影响任何判定。
+  # 改 PR 的 base 后须确认出现按新 base 运行的 CI，必要时推新提交（与 global-backend #1184 一致）。
   pull_request:
-    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
 
 permissions:
   contents: read

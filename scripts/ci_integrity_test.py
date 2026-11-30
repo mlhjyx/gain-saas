@@ -45,8 +45,12 @@ class Gates(unittest.TestCase):
 
     def test_pr_metadata_actions_use_concurrency(self):
         triggers = self.ci['on']['pull_request']['types']
-        for action in ('edited', 'labeled'):
+        for action in ('labeled', 'unlabeled'):
             self.assertIn(action, triggers)
+        # Title/body edits and draft transitions change no gate input; listening to them
+        # reran the full suite and cancelled in-flight runs on every edit.
+        for action in ('edited', 'ready_for_review', 'converted_to_draft'):
+            self.assertNotIn(action, triggers)
         self.assertIn("github.event_name == 'pull_request'", self.ci['concurrency']['cancel-in-progress'])
 
     def test_reviewed_policy_fields(self):

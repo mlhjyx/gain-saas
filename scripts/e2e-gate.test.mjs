@@ -125,7 +125,7 @@ test("history uses the full run set and inherits only within the current run", (
   assert.throws(run, /missing successful Test/);
   core[2].steps.find((s) => s.name === "Test").conclusion = "success";
   const history = "actions/runs/1/attempts/1/jobs";
-  // Both edited and labeled events use the same pull_request run API shape.
+  // Labeled and other pull_request activity runs use the same run API shape.
   {
     prior.event = current.event = "pull_request";
     prior.conclusion = "cancelled";
