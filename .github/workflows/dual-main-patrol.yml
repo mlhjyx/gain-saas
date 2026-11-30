@@ -68,6 +68,31 @@ jobs:
             bash "$launcher" scenarios
           '
 
+      - name: Setup Node 22
+        timeout-minutes: 1
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        timeout-minutes: 2
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ hashFiles('candidate/pnpm-lock.yaml') }}
+
+      - name: Run business patrol scenarios
+        timeout-minutes: 8
+        env:
+          SAAS_SHA: ${{ steps.refs.outputs.saas_sha }}
+          SAAS_TREE: ${{ steps.refs.outputs.saas_tree }}
+          ENGINE_SHA: ${{ steps.refs.outputs.backend_sha }}
+          ENGINE_TREE: ${{ steps.refs.outputs.backend_tree }}
+          PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
+          PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
+        run: timeout -k 5s 450s bash scripts/ci/real-stack/launcher.sh business-scenarios
+
       - name: Finalize and compare main heads
         if: always()
         timeout-minutes: 3
