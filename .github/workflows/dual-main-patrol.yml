@@ -9,8 +9,7 @@ permissions:
 
 jobs:
   dual-main-patrol:
-    # Keep a started job eligible for its bounded finalizer on normal cancellation.
-    if: ${{ always() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/ci/pr6e-dual-main-patrol' }}
+    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/ci/pr6e-dual-main-patrol' }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +25,7 @@ jobs:
       ENGINE_CHECKOUT: ${{ github.workspace }}/engine
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 2
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -60,14 +60,14 @@ jobs:
           path: engine
 
       - name: Run isolated patrol
-        timeout-minutes: 36
+        timeout-minutes: 33
         env:
           SAAS_SHA: ${{ steps.refs.outputs.saas_sha }}
           SAAS_TREE: ${{ steps.refs.outputs.saas_tree }}
           ENGINE_SHA: ${{ steps.refs.outputs.backend_sha }}
           ENGINE_TREE: ${{ steps.refs.outputs.backend_tree }}
         run: |
-          timeout -k 5s 2095s bash -euc '
+          timeout -k 5s 1915s bash -euc '
             launcher=scripts/ci/real-stack/launcher.sh
             bash "$launcher" prepare
             bash "$launcher" build
@@ -104,6 +104,30 @@ jobs:
             echo '双 main 每日巡检失败，详见回执。' >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
+
+      - name: Rehearse main movement in the end-of-run API read
+        if: matrix.scenario == 'baseline'
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
+          STACK_EVIDENCE: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-baseline-evidence
+        run: |
+          control=$(mktemp -d)
+          mkdir "$control/bin" "$control/evidence"
+          cat > "$control/bin/gh" <<'SH'
+          #!/bin/sh
+          if [ "$1 $2" = "api repos/mlhjyx/gain-saas/commits/main" ]; then
+            exec /usr/bin/gh api "repos/mlhjyx/gain-saas/commits/$PATROL_WORKFLOW_SHA"
+          fi
+          exec /usr/bin/gh "$@"
+          SH
+          chmod 700 "$control/bin/gh"
+          cp "$STACK_EVIDENCE"/* "$control/evidence/"
+          PATH="$control/bin:$PATH" STACK_OUTCOME=success GITHUB_STEP_SUMMARY="$control/summary" \
+            node scripts/ci/real-stack/patrol.mjs finalize "$PATROL_STATE" "$control/evidence"
+          jq -e '.superseded and .conclusion == "superseded"' "$control/evidence/patrol.json"
+          cp "$control/evidence/patrol.json" "$STACK_EVIDENCE/superseded-control.json"
 
       - name: Archive patrol evidence
         if: always()

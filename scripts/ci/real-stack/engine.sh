@@ -52,7 +52,7 @@ prepare_engine() {
   fi
 
   # Registry access only for fixed tools and the isolated, lock-only prefetch.
-  mkdir "$state"/{engine-fetch,engine-pnpm,engine-store}
+  mkdir "$state"/{engine-fetch,engine-pnpm,engine-store,engine-cache}
   curl -fsSL --retry 2 --max-time 60 https://registry.npmjs.org/pnpm/-/pnpm-9.15.9.tgz -o "$state/engine-pnpm.tgz"
   local integrity
   integrity=$(openssl dgst -sha512 -binary "$state/engine-pnpm.tgz" | openssl base64 -A)
@@ -68,6 +68,10 @@ prepare_engine() {
     -v "$state/engine-pnpm:/pnpm:ro" -v "$state/engine-fetch:/fetch" -v "$state/engine-store:/store" \
     "$node_image" node /pnpm/bin/pnpm.cjs fetch --ignore-scripts --store-dir /store \
     --registry=https://registry.npmjs.org/ > "$state/engine-prefetch.log" 2>&1
+  run_container engine-metadata --cap-drop ALL -u "$(id -u):$(id -g)" \
+    -v "$state/engine-fetch:/fetch:ro" -v "$state/engine-cache:/cache" \
+    -v "$here/backend-registry-cache.mjs:/registry-cache.mjs:ro" "$node_image" \
+    node /registry-cache.mjs /fetch/pnpm-lock.yaml /cache > "$state/engine-metadata.log" 2>&1
   record backend-dependencies fetched
   docker build --label "$label" -f "$here/images/backend-base.Dockerfile" \
     -t "$engine_base" "$state/empty" > "$state/engine-base.log" 2>&1
@@ -79,9 +83,9 @@ build_engine() {
   built_at=$(date -u +%FT%TZ)
   mkdir "$state/engine-runtime"
   run_container engine-build --network none --cap-drop ALL -u "$(id -u):$(id -g)" -e HOME=/tmp \
-    -w /workspace -e BUILD_SHA="$ENGINE_SHA" -e BUILT_AT="$built_at" -e PRISMA_GENERATE_SKIP_AUTOINSTALL=1 \
+    -w /workspace -e XDG_CACHE_HOME=/cache -e BUILD_SHA="$ENGINE_SHA" -e BUILT_AT="$built_at" -e PRISMA_GENERATE_SKIP_AUTOINSTALL=1 \
     -v "$engine:/workspace" -v "$state/engine-runtime:/out" -v "$here:/harness:ro" \
-    -v "$state/engine-pnpm:/pnpm:ro" -v "$state/engine-store:/store" \
+    -v "$state/engine-pnpm:/pnpm:ro" -v "$state/engine-store:/store" -v "$state/engine-cache:/cache:ro" \
     -v "$state/prisma:/prisma:ro" "${prisma_env[@]}" "$engine_base" bash /harness/build-backend.sh \
     > "$state/engine-build.log" 2>&1
   docker build --network none --label "$label" --build-arg "RUNTIME_BASE=$engine_base" \

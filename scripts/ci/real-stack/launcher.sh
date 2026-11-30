@@ -235,7 +235,7 @@ clean_workspace() {
     rm -rf -- "$root/fixtures" "$root/minio-data"
     rm -f -- "$root/"*.log
     local_pids=()
-    for dir in saas engine store engine-store engine-runtime; do
+    for dir in saas engine store engine-store engine-runtime engine-cache; do
       rm -rf -- "$root/$dir" &
       local_pids+=("$!")
     done
@@ -259,7 +259,7 @@ finalize() {
     done < <(timeout 6s docker ps -aq --filter "label=$label")
     for log in "$state/"*.log; do
       [[ -f "$log" ]] || continue
-      grep -oE '\b(P30[0-9]{2}|ERR_PNPM_[A-Z0-9_]+|TS[0-9]{4}|ECONNREFUSED|EACCES|CERT_HAS_EXPIRED|MODULE_NOT_FOUND)\b' "$log" |
+      grep -oE '\b(P30[0-9]{2}|ERR_PNPM_[A-Z0-9_]+|LOCKED_METADATA_[A-Z_]+|TS[0-9]{4}|ECONNREFUSED|EACCES|CERT_HAS_EXPIRED|MODULE_NOT_FOUND)\b' "$log" |
         sort -u | head -30 | sed "s/^/${log##*/} /" >> "$evidence/diagnostic-codes.txt"
     done
     local -a containers networks images volumes

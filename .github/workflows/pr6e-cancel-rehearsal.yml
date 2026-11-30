@@ -9,8 +9,7 @@ permissions:
 
 jobs:
   dual-main-patrol:
-    # Keep a started job eligible for its bounded finalizer on normal cancellation.
-    if: ${{ always() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/ci/pr6e-dual-main-patrol' }}
+    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/ci/pr6e-dual-main-patrol' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -21,6 +20,7 @@ jobs:
       ENGINE_CHECKOUT: ${{ github.workspace }}/engine
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 2
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
