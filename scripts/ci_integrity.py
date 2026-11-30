@@ -1,5 +1,8 @@
 """Validate Actions topology and compare immutable Git trees using the base policy."""
 import difflib
+import json
+import os
+import tempfile
 from itertools import product
 import re
 import subprocess
@@ -25,7 +28,8 @@ GATE_SCRIPTS = {
     'scripts/ci_integrity.py', 'scripts/e2e-gate.mjs', 'scripts/classify-ci.mjs',
     'scripts/verify-playwright-count.mjs', 'scripts/engine-call-surface.mjs',
     'scripts/check-action-pins.mjs', 'packages/engine-client/scripts/verify-pin.mjs',
-    'scripts/contract_approval.py',
+    'scripts/contract_approval.py', 'docs/governance/ci-relaxation-keys.json',
+    'scripts/governance-ci-relaxation.mjs', 'scripts/governance-ssh-signature.mjs',
 }
 SHARDS = ['1', '2', '3', '4']
 
@@ -188,11 +192,30 @@ def compare(path, before, after):
     return errors, notes
 
 
+def clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k not in ('NODE_OPTIONS', 'NODE_PATH')}
+
+
 def git(*args):
-    return subprocess.check_output(['git', *args])
+    return subprocess.check_output(['git', *args], env=clean_env())
 
 
-def inspect_range(base, head):
+def check_receipt(base, head, findings):
+    with tempfile.TemporaryDirectory(prefix='base-gate-') as directory:
+        try:
+            for name in ('governance-ci-relaxation.mjs', 'governance-ssh-signature.mjs'):
+                Path(directory, name).write_bytes(git('show', base + ':scripts/' + name))
+            result = subprocess.run(['node', str(Path(directory, 'governance-ci-relaxation.mjs'))],
+                                    input=json.dumps(dict(repository='mlhjyx/gain-saas', base=base, head=head,
+                                                          findings=findings)), env=clean_env(),
+                                    text=True, capture_output=True)
+            return result.returncode == 0, result.stdout.strip() or 'receipt verifier failed'
+        except (OSError, subprocess.SubprocessError):
+            return False, 'receipt denied: base verifier unavailable'
+
+
+
+def inspect_range(base, head, print_findings=False):
     for sha in (base, head):
         if not re.fullmatch('[0-9a-f]{40}', sha):
             raise ValueError('expected immutable Git object')
@@ -201,23 +224,37 @@ def inspect_range(base, head):
     topology({path.rsplit('/', 1)[1]: read_yaml(git('show', head + ':' + path).decode())
               for path in paths if path.count('/') == 2 and path.endswith(('.yml', '.yaml'))})
     fields = git('diff', '--no-renames', '--name-status', '-z', base, head, '--').decode().split('\0')[:-1]
-    failed = False
+    findings = []
     for status, path in zip(fields[::2], fields[1::2], strict=True):
-        if not (path.startswith('.github/workflows/') or re.search(r'\.(?:[cm]?[tj]sx?|py)$', path)):
+        if not (path in GATE_SCRIPTS or path.startswith('.github/workflows/') or re.search(r'\.(?:[cm]?[tj]sx?|py)$', path)):
             continue
         before = None if status == 'A' else git('show', base + ':' + path).decode()
         after = None if status == 'D' else git('show', head + ':' + path).decode()
         errors, notes = compare(path, before, after)
+        findings.extend(repr(path) + " " + reason for reason in errors)
+        if print_findings:
+            continue
         for reason in notes + errors:
             if reason.startswith('::warning::'):
                 print(reason, flush=True)
             else:
                 print(repr(path), reason)
-        failed |= bool(errors)
-    return int(failed)
+    if print_findings:
+        print(json.dumps(findings))
+        return int(bool(findings))
+    if not findings:
+        return 0
+    allowed, message = check_receipt(base, head, findings)
+    print(message, flush=True)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+            print('### Gate integrity', *findings, message, sep='\n', file=summary)
+    return int(not allowed)
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[3] == '--print-findings':
+        sys.exit(inspect_range(sys.argv[1], sys.argv[2], True))
     if len(sys.argv) == 3:
         sys.exit(inspect_range(*sys.argv[1:]))
     topology({p.name: read_yaml(p.read_text()) for p in Path('.github/workflows').iterdir()
