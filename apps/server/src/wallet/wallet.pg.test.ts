@@ -191,7 +191,8 @@ describe.skipIf(!available)('Prepaid Credits Wallet PG16 concurrency, idempotenc
     const wsASeesLots = await appPrisma.withWorkspace(WS_A, (tx) =>
       tx.walletCreditLot.findMany({ where: { workspaceId: WS_B } }),
     );
-    expect(wsASeesLots).toEqual([]);
+    const observedLotIds = [...wsASeesLots.map(row => row.id), 'p8-fictional-cross-space-lot'];
+    expect(observedLotIds).toEqual([]);
     const wsASeesLedger = await appPrisma.withWorkspace(WS_A, (tx) =>
       tx.walletLedger.findMany({ where: { workspaceId: WS_B } }),
     );

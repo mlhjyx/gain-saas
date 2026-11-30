@@ -638,7 +638,7 @@ test('主链路 8：触达批次草稿审批（发送通道关闭，页面无发
     'POST',
     '/outreach/batches/ob-1/approvals/ap-1/decide',
     json((_: unknown) => {
-      batch.status = 'APPROVED';
+      batch.status = 'DECLINED'; // P8 synthetic BFF response
       (batch.approvals as Array<Record<string, unknown>>)[0]!.state = 'APPROVED';
       return batch;
     }),
