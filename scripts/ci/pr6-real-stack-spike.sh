@@ -75,7 +75,7 @@ for ln in data.splitlines()[-90:]:
         if m and len(m[1]) < 160:
             print("missing-module=" + m[1])
     if "Error:" in ln:
-        for phrase in ("runtime image", "requires NODE_ENV", "read-only file system", "private key", "secretOrPrivateKey", "Cannot read properties", "cannot access", "does not provide an export"):
+        for phrase in ("judge routing", "runtime image", "requires NODE_ENV", "read-only file system", "private key", "secretOrPrivateKey", "Cannot read properties", "cannot access", "does not provide an export"):
             if phrase in ln:
                 print("error-class=" + phrase)
     for p in re.findall(r"(?:/workspace/apps/server/dist|/app/apps/api/dist|/app/runtime-entrypoint\.mjs|/app/runtime-image-verifier\.mjs)[a-zA-Z0-9/_-]*(?:\.js)?(?::\d+:\d+)", ln):
@@ -337,6 +337,7 @@ b_env=(-e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$b_url" -e RUNTIME_IMA
   -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"],"saas-event-consumer":["acquisition:read","personal-data:read","acquisition:event:ack"]}'
   -e NODE_EXTRA_CA_CERTS=/run/spike/tls-cert.pem -v "$state/minio-tls/public.crt:/run/spike/tls-cert.pem:ro"
   -e MODEL_GATEWAY_URL="$issuer/v1" -e MODEL_GATEWAY_KEY="$seed" -e MODEL_TIMEOUT_MS=3000
+  -e MODEL_ACQUISITION_REASONING_MODEL=deepseek-v4-pro
   -e PII_KEYRING_JSON="{\"activeKeyId\":\"spike\",\"keys\":{\"spike\":\"$seed\"}}" -e OUTREACH_DNC_HMAC_PEPPER="$seed" -e DATA_PROCESSOR_JURISDICTION=US
   -e TEMPORAL_ADDRESS=temporal:7233 -e TEMPORAL_NAMESPACE="$project" -e REDIS_URL=redis://redis:6379
   -e PLATFORM_AUTHORITY_MODE=internal_db -e LEGACY_EXECUTION_BUDGET_MODE=bypass
