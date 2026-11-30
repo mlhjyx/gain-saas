@@ -164,13 +164,31 @@ function classifierStepNeverExecuted(job) {
     (!step.started_at && (step.conclusion === null || step.conclusion === "cancelled"));
 }
 
-function recordFailures(job, failures, classifierNeverRan) {
+// GitHub reports a job that hit `timeout-minutes` as conclusion "cancelled" in both the
+// Jobs and Check Runs APIs; only the check-run annotations tell it apart from a manual or
+// concurrency cancellation (both say "The operation was canceled.", a timeout adds this).
+export const JOB_TIMEOUT_ANNOTATION = /has exceeded the maximum execution time/;
+
+export function isTimeoutAnnotationSet(annotations) {
+  assert.ok(Array.isArray(annotations), "check-run annotations must be an array");
+  return annotations.some(
+    (entry) => typeof entry?.message === "string" && JOB_TIMEOUT_ANNOTATION.test(entry.message),
+  );
+}
+
+function recordFailures(job, failures, classifierNeverRan, timedOut) {
   if (job.name === "e2e") return;
   assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
+  // An executed step interrupted inside a cancelled job may be a platform timeout, which
+  // must not recover without a later rerun approval; classify it from the annotations.
+  const interrupted = job.conclusion === "cancelled" && job.steps.some(
+    (s) => s.conclusion === "cancelled" && s.started_at && classifyStep(s.name) !== "setup",
+  );
+  const jobTimedOut = job.conclusion === "timed_out" || (interrupted && timedOut(job));
   const failed = job.steps.filter(
     (s) =>
       ["failure", "timed_out"].includes(s.conclusion) ||
-      (s.conclusion === "cancelled" && job.conclusion === "timed_out" && s.started_at),
+      (s.conclusion === "cancelled" && jobTimedOut && s.started_at),
   );
   if (!failed.length) {
     assert.ok(
@@ -205,6 +223,10 @@ export function checkHistory(get, env) {
     "actions/workflows/" + current.workflow_id + "/runs?head_sha=" + sha,
     "workflow_runs",
   );
+  const timedOut = (job) => {
+    assert.ok(Number.isSafeInteger(job?.id), "cancelled job " + job?.name + " has no check-run id");
+    return isTimeoutAnnotationSet(get("check-runs/" + job.id + "/annotations?per_page=100"));
+  };
   assert.ok(runs.some((run) => run.id === id && run.run_attempt === attempt));
   const jobs = new Map();
   const failures = { check: 0, contract: 0 };
@@ -237,7 +259,7 @@ export function checkHistory(get, env) {
       }
       if (run.id !== id || n !== attempt) {
         const classifierNeverRan = classifierStepNeverExecuted(rows.find(job => job.name === "classify changes"));
-        for (const job of rows) recordFailures(job, failures, classifierNeverRan);
+        for (const job of rows) recordFailures(job, failures, classifierNeverRan, timedOut);
       }
     }
   }
