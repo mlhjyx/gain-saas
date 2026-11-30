@@ -1,0 +1,103 @@
+name: SaaS 版本恢复演练
+
+on:
+  workflow_dispatch:
+  # Temporary same-repository trigger for the first hosted receipt.
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  recovery-diagnostic:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'ci/pr8-recovery-drill')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DOCKER_CONTEXT: default
+      STACK_SCENARIO: recovery
+      SAAS_SHA: 248588936a3b72b3787f7419cfe14e88005c01e8
+      RECOVERY_NEXT_SHA: d5accd4d74ff4622fac535fe96128145e51cf3d5
+      ENGINE_SHA: dff3f75912163160cdcfad1393b9bd52414176bc
+      ENGINE_DIGEST: sha256:b6d27868350e28cdeab0dc0a7f3f708c78d828f18771271074a9f84fd2e2bc68
+      SAAS_CHECKOUT: ${{ github.workspace }}/previous
+      RECOVERY_CHECKOUT: ${{ github.workspace }}/next
+      ENGINE_CHECKOUT: ${{ github.workspace }}/engine
+    steps:
+      - id: launcher
+        name: Checkout recovery harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.workflow_sha }}
+          persist-credentials: false
+      - id: previous
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SAAS_SHA }}
+          path: previous
+          persist-credentials: false
+      - id: next
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RECOVERY_NEXT_SHA }}
+          path: next
+          persist-credentials: false
+      - id: backend
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: mlhjyx/global-backend
+          ref: ${{ env.ENGINE_SHA }}
+          path: engine
+          persist-credentials: false
+      - name: Check adoption and reconciliation predicates
+        run: node --test scripts/ci/recovery/check.test.mjs
+      - name: Verify pinned revisions and acquire public inputs
+        timeout-minutes: 18
+        run: bash scripts/ci/real-stack/launcher.sh prepare
+      - name: Build two offline SaaS bundles
+        timeout-minutes: 12
+        run: bash scripts/ci/real-stack/launcher.sh build
+      - name: Migrate and seed disposable services for N
+        timeout-minutes: 5
+        run: timeout -k 5s 295s bash scripts/ci/real-stack/launcher.sh migrate
+      - name: Verify N with the 6a readiness and event probes
+        timeout-minutes: 6
+        run: bash scripts/ci/real-stack/launcher.sh run
+      - name: Switch, reject, restore and reconcile
+        timeout-minutes: 6
+        run: timeout -k 4s 345s bash scripts/ci/real-stack/launcher.sh recovery
+      - name: Clean and record the recovery receipt
+        if: always()
+        timeout-minutes: 3
+        env:
+          STACK_OUTCOME: ${{ job.status }}
+          STACK_INPUT_FAILURE: >-
+            ${{ (steps.launcher.outcome == 'failure' && 'launcher-checkout') ||
+                (steps.previous.outcome == 'failure' && 'previous-checkout') ||
+                (steps.next.outcome == 'failure' && 'next-checkout') ||
+                (steps.backend.outcome == 'failure' && 'backend-checkout') || '' }}
+        run: |
+          evidence="$RUNNER_TEMP/ci6a-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-recovery-evidence"
+          if [[ -f scripts/ci/recovery/finalize.sh && "$STACK_INPUT_FAILURE" != launcher-checkout ]]; then
+            bash scripts/ci/recovery/finalize.sh
+          else
+            mkdir -p "$evidence"
+            jq -n --arg outcome "$STACK_OUTCOME" \
+              '{outcome:$outcome,failurePhase:"launcher-checkout",cleanup:"no_resources_created"}' \
+              > "$evidence/recovery-receipt.json"
+            echo 'SaaS recovery harness checkout failed before stack creation.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Archive sanitized receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: saas-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci6a-${{ github.run_id }}-${{ github.run_attempt }}-recovery-evidence/
+          if-no-files-found: error
+          retention-days: 7

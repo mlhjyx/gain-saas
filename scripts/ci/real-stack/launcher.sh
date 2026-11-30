@@ -8,7 +8,7 @@ unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
 scenario=${STACK_SCENARIO:-baseline}
 case "$scenario" in
-  baseline|sha|digest|migration|expired|outside|receiver|fake-ready|cleanup) ;;
+  baseline|sha|digest|migration|expired|outside|receiver|fake-ready|cleanup|recovery) ;;
   *) exit 2 ;;
 esac
 project="ci6a-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$scenario"
@@ -235,7 +235,7 @@ clean_workspace() {
     rm -rf -- "$root/fixtures" "$root/minio-data"
     rm -f -- "$root/"*.log
     local_pids=()
-    for dir in saas engine store engine-store engine-runtime engine-cache; do
+    for dir in saas saas-next engine store engine-store engine-runtime engine-cache; do
       rm -rf -- "$root/$dir" &
       local_pids+=("$!")
     done
@@ -312,7 +312,7 @@ finalize() {
     --slurpfile checks "$evidence/checks.jsonl" \
     '{run:$run,attempt:$attempt,scenario:$scenario,outcome:$outcome,cleanupFailed:$cleanup,
       failurePhase:(if $inputFailure != "" then $inputFailure
-        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios")))) | last | .check)
+        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios","recovery")))) | last | .check)
         end),
       checks:$checks}' > "$evidence/receipt.json"
   if [[ -s "$evidence/capacity-kib.txt" ]]; then
@@ -330,7 +330,7 @@ if [[ $phase == finalize ]]; then
   finalize
   exit
 fi
-case "$phase" in prepare|build|migrate|run|scenarios) ;; *) exit 2 ;; esac
+case "$phase" in prepare|build|migrate|run|scenarios|recovery) ;; *) exit 2 ;; esac
 if [[ $phase == prepare ]]; then
   mkdir -m 700 "$state"
 fi
@@ -359,6 +359,16 @@ trap finish_phase EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 source "$here/engine.sh"
-if [[ $phase == migrate || $phase == run || $phase == scenarios ]]; then load_engine_image; fi
+if [[ $phase == migrate || $phase == run || $phase == scenarios || $phase == recovery ]]; then load_engine_image; fi
 source "$here/stack.sh"
-"$phase"
+if [[ $scenario == recovery ]]; then
+  source "$here/../recovery/drill.sh"
+  case "$phase" in
+    prepare) recovery_prepare ;;
+    build) recovery_build ;;
+    *) "$phase" ;;
+  esac
+else
+  [[ $phase != recovery ]]
+  "$phase"
+fi

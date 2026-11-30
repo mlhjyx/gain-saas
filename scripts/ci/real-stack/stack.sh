@@ -267,14 +267,14 @@ redis_ping() {
     redis-cli --tls --cacert /tls/ca.crt --sni redis -h redis -p 6379 PING 2>"$state/redis-probe.log") == PONG ]]
 }
 
-start_apps() {
-  local engine_ip
-  engine_ip=$(docker network inspect "$network" | jq -er '.[0].IPAM.Config[0].Subnet' |
-    python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.stdin.readline().strip())[-3])')
-  local saas_url
+start_saas_application() {
+  local name=$1 entry=$2
+  shift 2
+  local saas_url consumer_enabled=true
+  if [[ $name == candidate-web ]]; then consumer_enabled=false; fi
   saas_url=$(db_url gain_saas_app saas "$sdb")
   local -a s=(
-    -u "$uid_gid" -w /workspace -v "$saas:/workspace:ro" -v "$state/prisma:/prisma:ro"
+    -u "$uid_gid" -w /workspace -v "$state/prisma:/prisma:ro"
     -v "$here:/harness:ro" -v "$salt/ca.crt:/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/ca.crt
     -e PRISMA_QUERY_ENGINE_LIBRARY=/prisma/libquery_engine.so.node
     -e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=4020 -e SPA_DIST_DIR=apps/web/dist
@@ -283,8 +283,20 @@ start_apps() {
     -e ENGINE_JWT_KEY_ID=ci-saas -e ENGINE_JWT_ISSUER="$issuer"
     -e SESSION_SECRET="$(secret session)" -e OPS_SESSION_SECRET="$(secret ops)"
     -e PLATFORM_AUTHORITY_MODE=internal_db -e LEGACY_EXECUTION_BUDGET_MODE=bypass
-    -e EVENT_CONSUMER_ENABLED=true -e EVENT_CONSUMER_INTERVAL_MS=3000 -e OUTREACH_SEND_ENABLED=false
+    -e EVENT_CONSUMER_ENABLED="$consumer_enabled" -e EVENT_CONSUMER_INTERVAL_MS=3000 -e OUTREACH_SEND_ENABLED=false
   )
+  if [[ $scenario == recovery ]]; then
+    s+=(-e WALLET_BILLING_ENABLED=true -v "$here/../recovery:/recovery:ro")
+  else
+    s+=(-v "$saas:/workspace:ro")
+  fi
+  start "$name" "$network" "${s[@]}" "$@" "${saas_image:-$node_image}" "apps/server/dist/$entry.js"
+}
+
+start_apps() {
+  local engine_ip
+  engine_ip=$(docker network inspect "$network" | jq -er '.[0].IPAM.Config[0].Subnet' |
+    python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.stdin.readline().strip())[-3])')
   local -a b=(
     -v "$here:/harness:ro" -v "$salt/ca.crt:/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/ca.crt
     -e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$(db_url app_user app "$bdb")"
@@ -317,8 +329,8 @@ start_apps() {
     -e SITE_BUILD_BUDGET_GRANT_ISSUER="$issuer" -e SITE_BUILD_BUDGET_GRANT_AUDIENCE=global-backend:site-builder-budget
     -e SITE_BUILD_BUDGET_GRANT_ALGORITHMS=RS256
   )
-  start saas-api "$network" "${s[@]}" "$node_image" apps/server/dist/main.js
-  start saas-worker "$network" "${s[@]}" "$node_image" apps/server/dist/worker.js
+  start_saas_application saas-api main
+  start_saas_application saas-worker worker
   start engine-api "$network" --ip "$engine_ip" "${b[@]}" "${customer_deps[@]}" \
     -v "$salt/client:/machine:ro" -e TEMPORAL_MACHINE_SUBJECT=task4c-customer-client \
     -e OUTBOX_RELAY_DATABASE_URL="$(db_url ci_relay relay "$bdb")" \
@@ -419,6 +431,7 @@ verify_scenario() {
   workspace=$(probe identity session)
   [[ $workspace =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
   record saas-session signed_cookie_readback
+  if [[ $scenario == recovery ]]; then printf '%s\n' "$workspace" > "$state/recovery-workspace"; fi
 
   event=$(cat /proc/sys/kernel/random/uuid)
   pg_sql "$bdb" >"$state/event-seed.log" 2>&1 <<SQL
