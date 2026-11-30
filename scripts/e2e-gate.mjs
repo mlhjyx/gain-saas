@@ -225,7 +225,7 @@ export function checkHistory(get, env) {
   );
   const timedOut = (job) => {
     assert.ok(Number.isSafeInteger(job?.id), "cancelled job " + job?.name + " has no check-run id");
-    return isTimeoutAnnotationSet(get("check-runs/" + job.id + "/annotations?per_page=100"));
+    return isTimeoutAnnotationSet(get("check-runs/" + job.id + "/annotations", "annotations"));
   };
   assert.ok(runs.some((run) => run.id === id && run.run_attempt === attempt));
   const jobs = new Map();
@@ -286,23 +286,26 @@ export function checkHistory(get, env) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  checkHistory((path, key) => {
+export function createGitHubGetter(
+  runGh = (args) => execFileSync("gh", args, { maxBuffer: 64 * 1024 * 1024 }),
+  repository = process.env.GITHUB_REPOSITORY,
+) {
+  return (path, key) => {
     const args = ["api"];
     if (key) args.push("--paginate", "--slurp");
     const suffix = key ? (path.includes("?") ? "&" : "?") + "per_page=100" : "";
     const data = JSON.parse(
-      execFileSync(
-        "gh",
-        [...args, "repos/" + process.env.GITHUB_REPOSITORY + "/" + path + suffix],
-        { maxBuffer: 64 * 1024 * 1024 },
-      ),
+      runGh([...args, "repos/" + repository + "/" + path + suffix]),
     );
     if (!key) return data;
-    if (key === "timeline") return data.flat();
+    if (key === "timeline" || key === "annotations") return data.flat();
     const rows = data.flatMap((page) => page[key]);
     assert.equal(rows.length, data[0].total_count, "incomplete API pagination");
     assert.equal(new Set(rows.map((row) => row.id)).size, rows.length, "duplicate API rows");
     return rows;
-  }, process.env);
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  checkHistory(createGitHubGetter(), process.env);
 }
