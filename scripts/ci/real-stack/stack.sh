@@ -477,9 +477,11 @@ SQL
 
 # Drivers are orchestration code from the workflow checkout. They share the
 # disposable stack helpers and run candidate workloads only inside that stack.
-scenarios() {
-  local drivers driver path failed=0 rc
-  drivers=$(jq -r '[.[] | select(.state == "runnable") | .driver] | unique[]' "$here/scenarios.json")
+run_scenario_drivers() {
+  local phase_filter=$1 drivers driver path failed=0 rc
+  drivers=$(jq -r --arg phase "$phase_filter" \
+    '[.[] | select(.state == "runnable" and ((.phase // "scenarios") == $phase)) | .driver] | unique[]' \
+    "$here/scenarios.json")
   [[ -n $drivers ]] || return 0
   while IFS= read -r driver; do
     [[ $driver =~ ^[a-z0-9-]+[.]sh$ ]]
@@ -492,4 +494,12 @@ scenarios() {
     if (( rc != 0 )); then failed=1; fi
   done <<< "$drivers"
   return "$failed"
+}
+
+scenarios() {
+  run_scenario_drivers scenarios
+}
+
+business_scenarios() {
+  run_scenario_drivers business-scenarios
 }

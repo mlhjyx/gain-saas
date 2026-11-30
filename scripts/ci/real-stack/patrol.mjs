@@ -50,7 +50,7 @@ function evaluate(id, definition, checks, files) {
   return { id, status: passed ? 'passed' : observations.some(item => item.seen) ? 'failed' : 'not_run', evidence };
 }
 
-function assertion(id, checks, files, evidenceFiles) {
+function assertion(id, checks, files, evidenceFiles, binding) {
   const item = scenarios[id];
   if (item?.state === 'runnable') {
     requireFact(['6b', '6c'].includes(item.source) &&
@@ -62,8 +62,10 @@ function assertion(id, checks, files, evidenceFiles) {
       Array.isArray(item.evidence) && item.evidence.length > 0 &&
       item.evidence.every(path => evidencePath.test(path)), `invalid scenario ${id}`);
     const evaluated = evaluate(id, item, checks, files);
-    const contentOk = evidenceFiles === undefined || verifyScenarioEvidence(item, evidenceFiles);
-    const scenariosAttempted = checks.some(entry => entry.check === 'scenarios' || entry.check === `scenario-${item.driver}`);
+    const contentOk = evidenceFiles === undefined || verifyScenarioEvidence(item, evidenceFiles, { binding, requireFullPass: false });
+    const phaseName = item.phase ?? 'scenarios';
+    const scenariosAttempted = checks.some(entry =>
+      entry.check === phaseName || entry.check === 'scenarios' || entry.check === `scenario-${item.driver}`);
     const passed = evaluated.status === 'passed' && contentOk;
     const status = passed
       ? 'passed'
@@ -74,15 +76,22 @@ function assertion(id, checks, files, evidenceFiles) {
   return { id, status: item.state === 'blocked' ? 'blocked' : 'not_run', evidence: [], reason: item.reason };
 }
 
+const requiredPhases = ['prepare', 'build', 'migrate', 'run', 'scenarios', 'business-scenarios'];
+
+function phasePassed(checks, phase) {
+  return checks.filter(item => item.check === phase).map(item => item.result).at(-1) === 'pass';
+}
+
 export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, outcome, stack, engine, files, evidenceFiles }) {
   const boundStack = stack?.run === String(identity.runId) && stack?.attempt === String(identity.attempt);
   const checks = boundStack && Array.isArray(stack?.checks) ? stack.checks : [];
+  const binding = { runId: identity.runId, attempt: identity.attempt, startedAt, endedAt, refs, checks };
   const diagnostics = Object.entries(baseline).map(([id, definition]) => evaluate(id, definition, checks, files));
-  const assertions = assertionIds.map(id => assertion(id, checks, files, evidenceFiles));
+  const assertions = assertionIds.map(id => assertion(id, checks, files, evidenceFiles, binding));
   const superseded = validPair(refs) && validPair(finalRefs) && !samePair(refs, finalRefs);
   const failed = !validPair(refs) || !validPair(finalRefs) || !validEngine(engine, refs?.backend?.sha) ||
     outcome !== 'success' || !boundStack || stack.outcome !== 'success' || stack.cleanupFailed !== false ||
-    !['prepare', 'build', 'migrate', 'run', 'scenarios'].every(phase => checks.some(item => item.check === phase && item.result === 'pass')) ||
+    !requiredPhases.every(phase => phasePassed(checks, phase)) ||
     diagnostics.some(item => item.status !== 'passed') ||
     assertions.some(item => scenarios[item.id].state === 'runnable' && item.status !== 'passed');
   return { schemaVersion, ...identity, startedAt, endedAt, refs, finalRefs,
@@ -97,7 +106,12 @@ export function checkAttempt(run, jobs, checks, attempt) {
   requireFact(jobs.length === 1 && checks.length === 1, 'unexpected patrol job topology');
   const [job] = jobs;
   const [check] = checks;
-  const requiredSteps = ['Run isolated patrol', 'Finalize and compare main heads', 'Archive patrol evidence'];
+  const requiredSteps = [
+    'Run isolated patrol',
+    'Run business patrol scenarios',
+    'Finalize and compare main heads',
+    'Archive patrol evidence',
+  ];
   requireFact(job.name === 'dual-main-patrol' && job.run_id === run.id && job.run_attempt === attempt &&
     job.head_sha === run.head_sha && job.status === 'completed' && job.conclusion === 'success' &&
     job.runner_group_name === 'GitHub Actions' && job.steps?.every(step => step.conclusion === 'success') &&
@@ -149,6 +163,19 @@ export function checkReceipt(receipt, run, artifact, current, now, required) {
 }
 
 export function checkArchiveEvidence(receipt, files, readEntry) {
+  requireFact(files.includes('receipt.json'), 'artifact lacks stack receipt.json');
+  let stack = null;
+  try {
+    stack = JSON.parse(readEntry('receipt.json'));
+  } catch {
+    stack = null;
+  }
+  requireFact(
+    stack && stack.run === String(receipt.runId) && stack.attempt === String(receipt.attempt) &&
+      stack.outcome === 'success' && stack.cleanupFailed === false && Array.isArray(stack.checks) &&
+      requiredPhases.every(phase => phasePassed(stack.checks, phase)),
+    'artifact stack receipt is unbound or unsuccessful',
+  );
   const requiredFiles = new Set();
   for (const row of [...receipt.diagnostics, ...receipt.assertions]) {
     for (const path of row.evidence) {
@@ -162,6 +189,14 @@ export function checkArchiveEvidence(receipt, files, readEntry) {
     requireFact(typeof text === 'string' && text.trim().length > 0, `artifact has empty evidence ${path}`);
     contents[path] = text;
   }
+  const binding = {
+    runId: receipt.runId,
+    attempt: receipt.attempt,
+    startedAt: receipt.startedAt,
+    endedAt: receipt.endedAt,
+    refs: receipt.refs,
+    checks: stack.checks,
+  };
   for (const id of assertionIds) {
     const item = scenarios[id];
     if (item?.state !== 'runnable') continue;
@@ -169,7 +204,7 @@ export function checkArchiveEvidence(receipt, files, readEntry) {
     requireFact(row?.status === 'passed', `runnable assertion ${id} did not pass`);
     requireFact(item.evidence.every(path => row.evidence.includes(path) && files.includes(path)),
       `artifact lacks runnable evidence for ${id}`);
-    requireFact(verifyScenarioEvidence(item, contents, { requireFullPass: true }),
+    requireFact(verifyScenarioEvidence(item, contents, { binding, requireFullPass: true }),
       `artifact lacks valid execution evidence for ${id}`);
   }
 }

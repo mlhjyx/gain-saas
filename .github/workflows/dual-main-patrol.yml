@@ -4,13 +4,15 @@ on:
   schedule:
     - cron: '37 2 * * *'
   workflow_dispatch:
+  push:
+    branches: [ci/patrol-business-scenarios]
 
 permissions:
   contents: read
 
 jobs:
   dual-main-patrol:
-    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.repository == 'mlhjyx/gain-saas' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/patrol-business-scenarios') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -51,6 +53,23 @@ jobs:
           persist-credentials: false
           path: engine
 
+      - name: Run isolated patrol
+        timeout-minutes: 33
+        env:
+          SAAS_SHA: ${{ steps.refs.outputs.saas_sha }}
+          SAAS_TREE: ${{ steps.refs.outputs.saas_tree }}
+          ENGINE_SHA: ${{ steps.refs.outputs.backend_sha }}
+          ENGINE_TREE: ${{ steps.refs.outputs.backend_tree }}
+        run: |
+          timeout -k 5s 1915s bash -euc '
+            launcher=scripts/ci/real-stack/launcher.sh
+            bash "$launcher" prepare
+            bash "$launcher" build
+            timeout -k 5s 295s bash "$launcher" migrate
+            bash "$launcher" run
+            bash "$launcher" scenarios
+          '
+
       - name: Setup Node 22
         timeout-minutes: 1
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -65,23 +84,16 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ms-playwright-${{ runner.os }}-${{ hashFiles('candidate/pnpm-lock.yaml') }}
 
-      - name: Run isolated patrol
-        timeout-minutes: 31
+      - name: Run business patrol scenarios
+        timeout-minutes: 8
         env:
           SAAS_SHA: ${{ steps.refs.outputs.saas_sha }}
           SAAS_TREE: ${{ steps.refs.outputs.saas_tree }}
           ENGINE_SHA: ${{ steps.refs.outputs.backend_sha }}
           ENGINE_TREE: ${{ steps.refs.outputs.backend_tree }}
+          PATROL_STATE: ${{ runner.temp }}/patrol-${{ github.run_id }}-${{ github.run_attempt }}
           PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
-        run: |
-          timeout -k 5s 1800s bash -euc '
-            launcher=scripts/ci/real-stack/launcher.sh
-            bash "$launcher" prepare
-            bash "$launcher" build
-            timeout -k 5s 295s bash "$launcher" migrate
-            bash "$launcher" run
-            bash "$launcher" scenarios
-          '
+        run: timeout -k 5s 450s bash scripts/ci/real-stack/launcher.sh business-scenarios
 
       - name: Finalize and compare main heads
         if: always()

@@ -29,13 +29,13 @@ Artifact 名为 `dual-main-patrol-<runId>-<attempt>`，保留七天。入口文�
 | `assertions` | A01–A14，每项有 `id`、`status`、`evidence`。登记为 `runnable` 的项附 `source`（`6b` 或 `6c`）与 `cases`（对应用例编号列表）；登记为 `blocked` 或 `not_implemented` 的项附 `reason`。 |
 | `superseded`、`outcome`、`failurePhase`、`conclusion` | 标记双方是否在观察窗口内变化、GitHub 作业的初始结果、首个已识别失败阶段及 `passed\|failed\|superseded`。失败优先，发生漂移时仍保留 `superseded` 标志。 |
 
-`status` 为 `passed`、`failed`、`blocked` 或 `not_run`。登记表 [scenarios.json](../../scripts/ci/real-stack/scenarios.json) 中，已接入的业务场景登记为 `runnable`，标明来源 `source`（`6b`/`6c`）、固定 launcher 下 `scripts/ci/real-stack/scenarios/` 中的脚本名 `driver`、对应子用例编号 `cases`、精确 `[check, result]` 对 `checks`，以及同一 artifact 内的证据文件 `evidence`。基础诊断完成后，巡检逐一执行每个已登记驱动，复用已构建的 SaaS 产物、固定 Prisma 引擎与本次解析的 Backend 源码树，不重复安装依赖：
+`status` 为 `passed`、`failed`、`blocked` 或 `not_run`。登记表 [scenarios.json](../../scripts/ci/real-stack/scenarios.json) 中，已接入的业务场景登记为 `runnable`，标明阶段 `phase`（`business-scenarios`）、来源 `source`（`6b`/`6c`）、固定 launcher 下 `scripts/ci/real-stack/scenarios/` 中的脚本名 `driver`、对应子用例编号 `cases`、精确 `[check, result]` 对 `checks`，以及同一 artifact 内的证据文件 `evidence`。基础诊断（`Run isolated patrol`）完成后，巡检在独立的 `Run business patrol scenarios` 步骤逐一执行每个已登记业务驱动，复用已构建的 SaaS 产物、固定 Prisma 引擎与本次解析的 Backend 源码树，不重复安装依赖：
 
-- `6b`（`outreach-identity.sh`）：按本次解析的 SaaS main 运行与常规 CI 相同的 `probe.test.mjs`、`outreach-identity.test.cjs` TAP 输出与非空计数门（12/12 业务子用例、1/1 `TCP-01`），覆盖 A01–A04、A07、A14，证据文件为 `outreach-identity.tap`。
+- `6b`（`outreach-identity.sh`）：按本次解析的 SaaS main 运行与常规 CI 相同的 `probe.test.mjs`、`outreach-identity.test.cjs` TAP 输出与非空计数门（12/12 业务子用例、1/1 `TCP-01`），覆盖 A01–A04、A07、A14，证据文件为 `outreach-identity.tap` 与 `outreach-identity-receipt.json`。
 - `6c`（`finance-crossdb.sh`）：按本次解析的 SaaS main 与 Backend main 运行 `assertions.test.mjs` 与 `harness.mjs`（不再使用固定旧 Backend 提交），复用已拉取的 `pgvector` 镜像与构建产物，覆盖 A05–A06（`A05-01`–`A05-06`、`A06-01`–`A06-06`），证据文件为 `finance-crossdb-receipt.json` 与 `finance-crossdb-assertions.json`。
 - A08–A13 仍保持 `blocked`（原因：缺少采用后的双仓 v3 真栈配对）。
 
-任何一个 `runnable` 编号的对应用例失败、被跳过、未执行或缺少有效证据文件，该编号在回执中记为 `failed`，巡检整体结论随之判为 `failed`。原 6a `receipt.json`、`inputs.json`、`checks.jsonl`、结构化探针、业务证据文件以及 `peak-kib.txt` 留在同一个 artifact 中，供定位失败和检查容量。发布要求的断言集合应独立核定，巡检通过只说明当前已登记的诊断与 `runnable` 业务断言通过。
+两类业务回执（`outreach-identity-receipt.json` 与 `finance-crossdb-receipt.json`）均写入 `patrolBinding`（`patrol-evidence-binding/v1`），绑定本轮 `runId`、`attempt`、`startedAt`、`executedAt`、双仓 `sha`/`tree`、6c 迁移基线 `backendMigrationBaselineSha` 及同组证据文件 SHA-256，并在 `checks.jsonl` 登记本轮各证据文件摘要；清理盘点（`docker ps`）非零退出或存在残留容器时一律记失败并令该场景非零退出。任何一个 `runnable` 编号的对应用例失败、被跳过、未执行、缺少有效证据文件、清理盘点失败或证据绑定不匹配，该编号在回执中记为 `failed`，巡检整体结论随之判为 `failed`。原 6a `receipt.json`、`inputs.json`、`checks.jsonl`、结构化探针、业务证据文件以及 `peak-kib.txt` 留在同一个 artifact 中，供定位失败和检查容量。发布要求的断言集合应独立核定，巡检通过只说明当前已登记的诊断与 `runnable` 业务断言通过。
 
 正常失败、进程超时和已启动作业的普通取消进入有界 finalizer，上传失败回执。排队时取消、强制取消、runner 丢失、达到平台总超时或制品服务故障可导致回执缺失。消费方对这些结果一律冻结资格。
 
@@ -49,4 +49,4 @@ PR 7a 的 `patrolStatus()` 当前返回 `MISSING`。PR 7b 应从 GitHub API 查�
 node scripts/ci/real-stack/verify-patrol.mjs <run-id> [A01 ... A14]
 ```
 
-校验器验证来源仓、workflow 路径、main、事件和 SHA，逐次核对 workflow run 的 job、每个 step 与 App 15368 出具的 check run。旧 attempt 有失败、取消、跳过或缺失时整轮拒绝。校验器按 run/attempt 下载唯一 artifact 并重算 GitHub 登记的 ZIP SHA-256，校验 `patrol.json`、每个 `runnable` 编号的通过状态与工件内执行证据内容（6b TAP 子用例与计数门、6c `finance-crossdb-receipt.json` 与 `finance-crossdb-assertions.json`），缺少或未执行对应证据一律拒绝，最后重读 run attempt 与双仓 main。有效期从 `endedAt` 起算，24 小时加 2 小时，达到 26 小时即按缺失处理。撤回巡检时冻结相关发布资格，历史制品在保留期内仍可读。发布资格另外核对实际拟发布制品、签名及其所需的验收证据。
+校验器验证来源仓、workflow 路径、main、事件和 SHA，逐次核对 workflow run 的 job、每个 step（含 `Run isolated patrol`、`Run business patrol scenarios`、`Finalize and compare main heads`、`Archive patrol evidence`）与 App 15368 出具的 check run。旧 attempt 有失败、取消、跳过或缺失时整轮拒绝。校验器按 run/attempt 下载唯一 artifact 并重算 GitHub 登记的 ZIP SHA-256，校验 `patrol.json`、`receipt.json`、每个 `runnable` 编号的通过状态与工件内执行证据内容及本轮绑定（`runId`/`attempt`/`startedAt`/`executedAt`/双仓 SHA 与 tree/6c 迁移基线 SHA/跨文件与 `checks.jsonl` 摘要；6b TAP 与 `outreach-identity-receipt.json`；6c `finance-crossdb-receipt.json` 与 `finance-crossdb-assertions.json`），缺少、未执行或跨轮替换证据一律拒绝，最后重读 run attempt 与双仓 main。有效期从 `endedAt` 起算，24 小时加 2 小时，达到 26 小时即按缺失处理。撤回巡检时冻结相关发布资格，历史制品在保留期内仍可读。发布资格另外核对实际拟发布制品、签名及其所需的验收证据。

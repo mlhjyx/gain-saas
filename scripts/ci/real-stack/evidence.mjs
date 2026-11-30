@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const OUTREACH_EXPECTED_BUSINESS_SUBTESTS = 12;
@@ -16,8 +17,18 @@ export const FINANCE_CASE_IDS = Object.freeze([
   'A06-01', 'A06-02', 'A06-03', 'A06-04', 'A06-05', 'A06-06',
 ]);
 
+export const BINDING_SCHEMA_VERSION = 'patrol-evidence-binding/v1';
+export const OUTREACH_RECEIPT_SCHEMA_VERSION = 'outreach-identity-receipt/v1';
+export const FINANCE_RECEIPT_SCHEMA_VERSION = 'finance-crossdb-receipt/v1';
+
+const SHA_RE = /^[0-9a-f]{40}$/;
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const SKIP_OR_TODO = /# (SKIP|TODO)\b/;
 const OUTER_NAME = 'PR 6b outreach and identity entry points';
+
+export function sha256Digest(content) {
+  return `sha256:${createHash('sha256').update(content, typeof content === 'string' ? 'utf8' : undefined).digest('hex')}`;
+}
 
 export function parseOutreachIdentityTap(tapText) {
   const lines = typeof tapText === 'string' ? tapText.split(/\r?\n/) : [];
@@ -124,7 +135,7 @@ export function parseFinanceCrossdbEvidence(receiptText, assertionsText) {
       : [],
   );
   const receiptValid =
-    receipt?.schemaVersion === 'finance-crossdb-receipt/v1' &&
+    receipt?.schemaVersion === FINANCE_RECEIPT_SCHEMA_VERSION &&
     receipt?.outcome === 'success' &&
     receipt?.assertionCount === FINANCE_CASE_IDS.length &&
     Array.isArray(receipt?.assertionIds) &&
@@ -164,10 +175,64 @@ export function parseFinanceCrossdbEvidence(receiptText, assertionsText) {
     assertions.length === FINANCE_CASE_IDS.length &&
     FINANCE_CASE_IDS.every((id) => cases.get(id) === 'pass');
 
-  return { receiptValid, allPassed, cases };
+  return { receipt, receiptValid, allPassed, cases };
 }
 
-export function verifyScenarioEvidence(definition, evidenceFiles, { requireFullPass = false } = {}) {
+export function verifyPatrolBinding(patrolBinding, expected, source, companionFiles) {
+  if (!patrolBinding || typeof patrolBinding !== 'object') return false;
+  if (!expected || typeof expected !== 'object') return false;
+  if (patrolBinding.schemaVersion !== BINDING_SCHEMA_VERSION) return false;
+  if (patrolBinding.source !== source) return false;
+  if (!Number.isSafeInteger(expected.runId) || patrolBinding.runId !== expected.runId) return false;
+  if (!Number.isSafeInteger(expected.attempt) || patrolBinding.attempt !== expected.attempt) return false;
+  if (typeof expected.startedAt !== 'string' || patrolBinding.startedAt !== expected.startedAt) return false;
+
+  const startMs = Date.parse(expected.startedAt);
+  const execMs = Date.parse(patrolBinding.executedAt ?? '');
+  const endMs = Date.parse(expected.endedAt ?? '');
+  if (!Number.isFinite(startMs) || !Number.isFinite(execMs) || !Number.isFinite(endMs)) return false;
+  if (execMs < startMs || execMs > endMs) return false;
+
+  const saasSha = expected.refs?.saas?.sha;
+  const saasTree = expected.refs?.saas?.tree;
+  const backendSha = expected.refs?.backend?.sha;
+  const backendTree = expected.refs?.backend?.tree;
+  if (!SHA_RE.test(saasSha ?? '') || !SHA_RE.test(saasTree ?? '') ||
+      !SHA_RE.test(backendSha ?? '') || !SHA_RE.test(backendTree ?? '')) {
+    return false;
+  }
+  if (patrolBinding.saasSha !== saasSha || patrolBinding.saasTree !== saasTree ||
+      patrolBinding.backendSha !== backendSha || patrolBinding.backendTree !== backendTree) {
+    return false;
+  }
+  if (source === '6c' && patrolBinding.backendMigrationBaselineSha !== backendSha) {
+    return false;
+  }
+
+  if (!patrolBinding.files || typeof patrolBinding.files !== 'object' || Array.isArray(patrolBinding.files)) {
+    return false;
+  }
+  for (const [filename, content] of Object.entries(companionFiles)) {
+    const expectedDigest = patrolBinding.files[filename];
+    if (!DIGEST_RE.test(expectedDigest ?? '')) return false;
+    if (typeof content !== 'string' || sha256Digest(content) !== expectedDigest) return false;
+  }
+  return true;
+}
+
+function verifyRecordedDigests(source, fileNames, evidenceFiles, checks) {
+  if (!Array.isArray(checks)) return false;
+  for (const fileName of fileNames) {
+    const checkName = `${source}:digest:${fileName}`;
+    const values = checks.filter((entry) => entry?.check === checkName).map((entry) => entry.result);
+    const recorded = values.at(-1);
+    if (!DIGEST_RE.test(recorded ?? '')) return false;
+    if (sha256Digest(evidenceFiles[fileName]) !== recorded) return false;
+  }
+  return true;
+}
+
+export function verifyScenarioEvidence(definition, evidenceFiles, { binding = null, requireFullPass = false } = {}) {
   if (!definition || definition.state !== 'runnable') return false;
   if (!evidenceFiles || typeof evidenceFiles !== 'object') return false;
   if (!Array.isArray(definition.cases) || definition.cases.length === 0) return false;
@@ -179,18 +244,51 @@ export function verifyScenarioEvidence(definition, evidenceFiles, { requireFullP
   }
 
   if (definition.source === '6b') {
-    const parsed = parseOutreachIdentityTap(evidenceFiles['outreach-identity.tap']);
+    const tapText = evidenceFiles['outreach-identity.tap'];
+    const receiptText = evidenceFiles['outreach-identity-receipt.json'];
+    let receipt = null;
+    try {
+      receipt = JSON.parse(receiptText);
+    } catch {
+      return false;
+    }
+    if (receipt?.schemaVersion !== OUTREACH_RECEIPT_SCHEMA_VERSION) return false;
+    if (binding) {
+      if (!verifyPatrolBinding(receipt.patrolBinding, binding, '6b', { 'outreach-identity.tap': tapText })) {
+        return false;
+      }
+      if (!verifyRecordedDigests('6b', definition.evidence, evidenceFiles, binding.checks)) {
+        return false;
+      }
+    }
+    const parsed = parseOutreachIdentityTap(tapText);
     if (!parsed.tcpPassed || !parsed.outerIntegrity) return false;
-    if (requireFullPass && (!parsed.outerOk || !parsed.countGatePassed)) return false;
+    if (receipt.probePassed !== true || receipt.outerIntegrity !== true) return false;
+    if (receipt.businessPassedCount !== parsed.businessPassedCount || receipt.tcpPassedCount !== parsed.tcpPassedCount) {
+      return false;
+    }
+    if (requireFullPass) {
+      if (receipt.outcome !== 'success' || receipt.exitCode !== 0 || receipt.countGatePassed !== true || receipt.outerOk !== true) {
+        return false;
+      }
+      if (!parsed.outerOk || !parsed.countGatePassed) return false;
+    }
     return definition.cases.every((id) => parsed.cases.get(id) === 'pass');
   }
 
   if (definition.source === '6c') {
-    const parsed = parseFinanceCrossdbEvidence(
-      evidenceFiles['finance-crossdb-receipt.json'],
-      evidenceFiles['finance-crossdb-assertions.json'],
-    );
+    const receiptText = evidenceFiles['finance-crossdb-receipt.json'];
+    const assertionsText = evidenceFiles['finance-crossdb-assertions.json'];
+    const parsed = parseFinanceCrossdbEvidence(receiptText, assertionsText);
     if (!parsed.receiptValid) return false;
+    if (binding) {
+      if (!verifyPatrolBinding(parsed.receipt.patrolBinding, binding, '6c', { 'finance-crossdb-assertions.json': assertionsText })) {
+        return false;
+      }
+      if (!verifyRecordedDigests('6c', definition.evidence, evidenceFiles, binding.checks)) {
+        return false;
+      }
+    }
     if (requireFullPass && !parsed.allPassed) return false;
     return definition.cases.every((id) => parsed.cases.get(id) === 'pass');
   }
@@ -198,8 +296,121 @@ export function verifyScenarioEvidence(definition, evidenceFiles, { requireFullP
   return false;
 }
 
+function readJsonFile(path) {
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+function writeJsonAtomic(path, value) {
+  writeFileSync(`${path}.tmp`, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+  renameSync(`${path}.tmp`, path);
+}
+
+function loadRunBindingFromEnv(source, companionFiles) {
+  const env = process.env;
+  const stateDir = env.PATROL_STATE;
+  if (!stateDir || !existsSync(`${stateDir}/start.json`) || !existsSync(`${stateDir}/refs.json`)) {
+    throw new Error('missing PATROL_STATE start.json or refs.json');
+  }
+  const start = readJsonFile(`${stateDir}/start.json`);
+  const refs = readJsonFile(`${stateDir}/refs.json`);
+  const runId = Number(env.GITHUB_RUN_ID);
+  const attempt = Number(env.GITHUB_RUN_ATTEMPT);
+  if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(attempt) || attempt <= 0) {
+    throw new Error('invalid GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT');
+  }
+  if (typeof start?.startedAt !== 'string' || !Number.isFinite(Date.parse(start.startedAt))) {
+    throw new Error('invalid patrol startedAt');
+  }
+  if (env.SAAS_SHA && env.SAAS_SHA !== refs?.saas?.sha) throw new Error('SAAS_SHA mismatch with refs.json');
+  if (env.SAAS_TREE && env.SAAS_TREE !== refs?.saas?.tree) throw new Error('SAAS_TREE mismatch with refs.json');
+  if (env.ENGINE_SHA && env.ENGINE_SHA !== refs?.backend?.sha) throw new Error('ENGINE_SHA mismatch with refs.json');
+  if (env.ENGINE_TREE && env.ENGINE_TREE !== refs?.backend?.tree) throw new Error('ENGINE_TREE mismatch with refs.json');
+
+  const files = {};
+  for (const [name, filePath] of Object.entries(companionFiles)) {
+    if (filePath && existsSync(filePath)) {
+      files[name] = sha256Digest(readFileSync(filePath, 'utf8'));
+    }
+  }
+
+  const binding = {
+    schemaVersion: BINDING_SCHEMA_VERSION,
+    source,
+    runId,
+    attempt,
+    startedAt: start.startedAt,
+    executedAt: new Date().toISOString(),
+    saasSha: refs.saas.sha,
+    saasTree: refs.saas.tree,
+    backendSha: refs.backend.sha,
+    backendTree: refs.backend.tree,
+    ...(source === '6c' ? { backendMigrationBaselineSha: refs.backend.sha } : {}),
+    files,
+  };
+  return binding;
+}
+
 function main() {
   const [command, ...args] = process.argv.slice(2);
+
+  if (command === 'bind-6b') {
+    const [tapPath, receiptOutPath, probeRcArg, testRcArg, countRcArg] = args;
+    const tapText = tapPath && existsSync(tapPath) ? readFileSync(tapPath, 'utf8') : '';
+    const parsed = parseOutreachIdentityTap(tapText);
+    const probePassed = probeRcArg === '0';
+    const exitCode = Number(testRcArg ?? 1);
+    const countGatePassed = countRcArg === '0' && parsed.countGatePassed;
+    const outcome =
+      probePassed && exitCode === 0 && countGatePassed && parsed.outerOk &&
+      OUTREACH_CASE_IDS.every((id) => parsed.cases.get(id) === 'pass')
+        ? 'success'
+        : 'failure';
+    const patrolBinding = loadRunBindingFromEnv('6b', { 'outreach-identity.tap': tapPath });
+    const receipt = {
+      schemaVersion: OUTREACH_RECEIPT_SCHEMA_VERSION,
+      outcome,
+      probePassed,
+      exitCode,
+      countGatePassed,
+      businessPassedCount: parsed.businessPassedCount,
+      tcpPassedCount: parsed.tcpPassedCount,
+      outerOk: parsed.outerOk,
+      outerIntegrity: parsed.outerIntegrity,
+      caseIds: OUTREACH_CASE_IDS.filter((id) => parsed.cases.get(id) === 'pass'),
+      patrolBinding,
+    };
+    writeJsonAtomic(receiptOutPath, receipt);
+    process.stdout.write(`6b:digest:outreach-identity.tap\t${sha256Digest(tapText)}\n`);
+    process.stdout.write(`6b:digest:outreach-identity-receipt.json\t${sha256Digest(readFileSync(receiptOutPath, 'utf8'))}\n`);
+    return;
+  }
+
+  if (command === 'bind-6c') {
+    const [receiptPath, assertionsPath] = args;
+    let receipt = {
+      schemaVersion: FINANCE_RECEIPT_SCHEMA_VERSION,
+      outcome: 'failure',
+      operation: 'finance-crossdb-driver',
+      exitCode: 1,
+      error: 'missing harness receipt',
+    };
+    if (receiptPath && existsSync(receiptPath)) {
+      try {
+        receipt = readJsonFile(receiptPath);
+      } catch {
+        // fall back to failure receipt
+      }
+    }
+    const patrolBinding = loadRunBindingFromEnv('6c', { 'finance-crossdb-assertions.json': assertionsPath });
+    const boundReceipt = { ...receipt, patrolBinding };
+    writeJsonAtomic(receiptPath, boundReceipt);
+    process.stdout.write(`6c:digest:finance-crossdb-receipt.json\t${sha256Digest(readFileSync(receiptPath, 'utf8'))}\n`);
+    if (assertionsPath && existsSync(assertionsPath)) {
+      process.stdout.write(`6c:digest:finance-crossdb-assertions.json\t${sha256Digest(readFileSync(assertionsPath, 'utf8'))}\n`);
+    }
+    return;
+  }
+
   if (command === 'emit-6b') {
     const [tapPath] = args;
     const tapText = tapPath && existsSync(tapPath) ? readFileSync(tapPath, 'utf8') : '';
@@ -232,7 +443,7 @@ function main() {
     return;
   }
 
-  console.error('usage: node evidence.mjs <emit-6b <tap> | emit-6c <receipt> <assertions>>');
+  console.error('usage: node evidence.mjs <bind-6b | bind-6c | emit-6b | emit-6c> ...');
   process.exitCode = 2;
 }
 

@@ -330,7 +330,7 @@ finalize() {
     --slurpfile checks "$evidence/checks.jsonl" \
     '{run:$run,attempt:$attempt,scenario:$scenario,outcome:$outcome,cleanupFailed:$cleanup,
       failurePhase:(if $inputFailure != "" then $inputFailure
-        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios","recovery")))) | last | .check)
+        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios","business-scenarios","recovery")))) | last | .check)
         end),
       checks:$checks}' > "$evidence/receipt.json"
   if [[ -s "$evidence/capacity-kib.txt" ]]; then
@@ -348,7 +348,7 @@ if [[ $phase == finalize ]]; then
   finalize
   exit
 fi
-case "$phase" in prepare|build|migrate|run|scenarios|recovery) ;; *) exit 2 ;; esac
+case "$phase" in prepare|build|migrate|run|scenarios|business-scenarios|recovery) ;; *) exit 2 ;; esac
 if [[ $phase == prepare ]]; then
   mkdir -m 700 "$state"
 fi
@@ -377,16 +377,20 @@ trap finish_phase EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 source "$here/engine.sh"
-if [[ $phase == migrate || $phase == run || $phase == scenarios || $phase == recovery ]]; then load_engine_image; fi
+if [[ $phase == migrate || $phase == run || $phase == scenarios || $phase == business-scenarios || $phase == recovery ]]; then load_engine_image; fi
 source "$here/stack.sh"
 if [[ $scenario == recovery ]]; then
   source "$here/../recovery/drill.sh"
   case "$phase" in
     prepare) recovery_prepare ;;
     build) recovery_build ;;
+    business-scenarios) business_scenarios ;;
     *) "$phase" ;;
   esac
 else
   [[ $phase != recovery ]]
-  "$phase"
+  case "$phase" in
+    business-scenarios) business_scenarios ;;
+    *) "$phase" ;;
+  esac
 fi

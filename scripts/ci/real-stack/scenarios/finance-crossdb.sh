@@ -1,7 +1,33 @@
 # shellcheck shell=bash
-# Sourced in a subshell by stack.sh scenarios() on a hosted runner.
+# Sourced in a subshell by stack.sh business_scenarios() on a hosted runner.
 # Runs PR 6c finance cross-DB regression against the resolved SaaS main ($saas)
 # and the resolved Backend main ($engine), reusing built artifacts and pulled pgvector image.
+
+verify_finance_cleanup() {
+  local filter="label=ci.gain.finance-crossdb.run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+  local found remaining remove_rc=0 remaining_count=0
+  local -a ids=() rem_ids=()
+  if ! found=$(timeout -k 1s 10s docker ps -aq --filter "$filter" 2>/dev/null); then
+    record finance-crossdb-cleanup inventory_failed
+    return 1
+  fi
+  if [[ -z $found ]]; then
+    record finance-crossdb-cleanup clean
+    return 0
+  fi
+  mapfile -t ids <<< "$found"
+  timeout -k 2s 20s docker rm -fv "${ids[@]}" >/dev/null 2>&1 || remove_rc=$?
+  if ! remaining=$(timeout -k 1s 10s docker ps -aq --filter "$filter" 2>/dev/null); then
+    record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},verification=unavailable"
+    return 1
+  fi
+  if [[ -n $remaining ]]; then
+    mapfile -t rem_ids <<< "$remaining"
+    remaining_count=${#rem_ids[@]}
+  fi
+  record finance-crossdb-cleanup "leftover_found=${#ids[@]},removeExit=${remove_rc},remaining=${remaining_count}"
+  return 1
+}
 
 run_finance_crossdb_scenario() {
   local started=$SECONDS
@@ -49,16 +75,17 @@ run_finance_crossdb_scenario() {
     cp "$EVIDENCE_DIR/assertions.json" "$assertions_file"
   fi
 
-  local cleanup_rc=0 leftover
-  leftover=$(docker ps -aq --filter "label=ci.gain.finance-crossdb.run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" 2>/dev/null || true)
-  if [[ -n $leftover ]]; then
-    # shellcheck disable=SC2086
-    docker rm -fv $leftover >/dev/null 2>&1 || true
-    cleanup_rc=1
-  fi
-  record finance-crossdb-cleanup "$([[ $cleanup_rc == 0 ]] && echo clean || echo failed)"
+  local cleanup_rc=0
+  verify_finance_cleanup || cleanup_rc=$?
 
-  local emit_rc=0 parsed_lines check result
+  local bind_rc=0 digest_lines check result
+  digest_lines=$(node "$here/evidence.mjs" bind-6c "$receipt_file" "$assertions_file") || bind_rc=$?
+  while IFS=$'\t' read -r check result; do
+    [[ -n $check && -n $result ]] || continue
+    record "$check" "$result"
+  done <<< "$digest_lines"
+
+  local emit_rc=0 parsed_lines
   parsed_lines=$(node "$here/evidence.mjs" emit-6c "$receipt_file" "$assertions_file") || emit_rc=$?
   while IFS=$'\t' read -r check result; do
     [[ -n $check && -n $result ]] || continue
@@ -66,7 +93,7 @@ run_finance_crossdb_scenario() {
   done <<< "$parsed_lines"
 
   record finance-crossdb-duration "$((SECONDS - started))s"
-  [[ $pw_rc == 0 && $unit_rc == 0 && $harness_rc == 0 && $cleanup_rc == 0 && $emit_rc == 0 ]]
+  [[ $pw_rc == 0 && $unit_rc == 0 && $harness_rc == 0 && $cleanup_rc == 0 && $bind_rc == 0 && $emit_rc == 0 ]]
 }
 
 run_finance_crossdb_scenario
