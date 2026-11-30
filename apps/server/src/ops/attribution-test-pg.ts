@@ -41,6 +41,7 @@ export interface DisposablePostgresDeps {
   sleepMs: (ms: number) => void;
   maxReadyAttempts: number;
   readyPollIntervalMs: number;
+  useTmpfs?: boolean;
 }
 
 function defaultSleepMs(ms: number): void {
@@ -138,6 +139,7 @@ export function startDisposablePostgres(
       [
         'run', '-d', '--rm',
         `--memory=${POSTGRES_TEST_MEMORY_LIMIT}`,
+        ...(deps.useTmpfs ? ['--tmpfs', '/var/lib/postgresql/data:rw,size=256m'] : []),
         '--name', containerName,
         '-e', 'POSTGRES_PASSWORD=attribution-test',
         '-p', '127.0.0.1::5432',
