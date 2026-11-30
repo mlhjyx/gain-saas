@@ -11,6 +11,7 @@ canary_net="$project-canary"
 begin=$SECONDS
 stage=inventory
 apps=()
+declare -A service_started
 node_image=docker.io/library/node@sha256:7702d8aa4d5910871692af4480eb3ba86f23047a6417a44d857d06c95d060d3f
 engine_sha=dff3f75912163160cdcfad1393b9bd52414176bc
 engine_image=ghcr.io/mlhjyx/global-backend@sha256:b6d27868350e28cdeab0dc0a7f3f708c78d828f18771271074a9f84fd2e2bc68
@@ -132,10 +133,9 @@ prisma_env=(-e PRISMA_QUERY_ENGINE_LIBRARY=/prisma/libquery_engine.so.node -e PR
 timed build-saas-offline docker run --rm --name "$project-build" --network none \
   -u "$(id -u):$(id -g)" -e HOME=/tmp -w /workspace "${saas_mounts[@]}" "${prisma_env[@]}" \
   "$node_image" bash -eu -c '
-    node /pnpm/bin/pnpm.cjs install --offline --frozen-lockfile --store-dir /store
-    export PATH=/pnpm/bin:$PATH
     ln -s /pnpm/bin/pnpm.cjs /tmp/pnpm
     export PATH=/tmp:$PATH
+    pnpm install --offline --frozen-lockfile --store-dir /store
     pnpm db:generate
     pnpm build
   '
@@ -148,6 +148,7 @@ docker network create --internal --ipv6=false -o com.docker.network.bridge.gatew
 start() {
   local name=$1 net=$2
   shift 2
+  service_started[$name]=$SECONDS
   docker run --detach --name "$project-$name" --network "$net" --network-alias "$name" \
     --dns 192.0.2.53 --label "ci.pr6.run=$project" --security-opt no-new-privileges "$@" >/dev/null
   apps+=("$project-$name")
@@ -163,7 +164,8 @@ await_ready() {
     fi
     sleep 2
   done
-  echo "READINESS service=$name seconds=$((SECONDS-start_at)) elapsed_s=$((SECONDS-begin))"
+  local launched=${service_started[$name]:-$start_at}
+  echo "READINESS service=$name seconds=$((SECONDS-start_at)) since_start_s=$((SECONDS-launched)) elapsed_s=$((SECONDS-begin))"
 }
 
 spike_db="${project//-/_}"
@@ -226,7 +228,7 @@ await_ready temporal 100 docker exec "$project-temporal" tctl --address temporal
 b_db_owner="postgresql://postgres:$db_pass@pg:5432/$bdb"
 s_db_owner="postgresql://postgres:$db_pass@pg:5432/$sdb"
 b_url="postgresql://app_user:$app_pass@pg:5432/$bdb"
-s_url="postgresql://pr6_saas_app:$saas_pass@pg:5432/$sdb"
+s_url="postgresql://gain_saas_app:$saas_pass@pg:5432/$sdb"
 relay_url="postgresql://pr6_relay:$relay_pass@pg:5432/$bdb"
 worker_url="postgresql://pr6_worker:$worker_pass@pg:5432/$bdb"
 wire_url="postgresql://pr6_wire:$wire_pass@pg:5432/$bdb"
@@ -239,6 +241,7 @@ prisma() {
 timed migrate-saas prisma "$s_db_owner" /workspace/apps/server/prisma/schema.prisma
 timed migrate-engine prisma "$b_db_owner" /engine-schema/schema.prisma
 stage=principals
+docker exec "$project-pg" psql -At -U postgres -d "$bdb" -c "SELECT extversion FROM pg_extension WHERE extname='vector'"
 docker exec -i "$project-pg" psql -q -v ON_ERROR_STOP=1 -U postgres -d "$bdb" <<SQL
 ALTER ROLE app_user PASSWORD '$app_pass';
 CREATE ROLE pr6_relay LOGIN PASSWORD '$relay_pass' IN ROLE runtime_outbox_relay_worker;
@@ -248,29 +251,38 @@ CREATE ROLE pr6_api_lease LOGIN PASSWORD '$relay_pass' IN ROLE runtime_api;
 CREATE ROLE pr6_worker_lease LOGIN PASSWORD '$worker_pass' IN ROLE runtime_worker;
 SQL
 docker exec -i "$project-pg" psql -q -v ON_ERROR_STOP=1 -U postgres -d "$sdb" <<SQL
-CREATE ROLE pr6_saas_app LOGIN PASSWORD '$saas_pass' IN ROLE gain_saas_app;
+ALTER ROLE gain_saas_app LOGIN PASSWORD '$saas_pass';
 SQL
 
+stage=artifact-bucket
+docker run --rm --network "$network" --dns 192.0.2.53 --entrypoint node -w /app/apps/api \
+  -e BUCKET="$bucket" -e SPIKE_MINIO_PASSWORD="$minio_pass" "$engine_image" -e '
+    const {S3Client,CreateBucketCommand}=require("@aws-sdk/client-s3");
+    const client=new S3Client({endpoint:"http://minio:9000",region:"us-east-1",forcePathStyle:true,
+      credentials:{accessKeyId:"spike-minio",secretAccessKey:process.env.SPIKE_MINIO_PASSWORD}});
+    client.send(new CreateBucketCommand({Bucket:process.env.BUCKET}))
+      .catch(err=>{console.error(err.name);process.exitCode=1;});'
 stage=synthetic-identity
 openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=identity-tls -addext subjectAltName=DNS:identity-tls \
   -keyout "$state/tls-key.pem" -out "$state/tls-cert.pem" >/dev/null 2>&1
 chmod 644 "$state/tls-cert.pem"
 jwt_key=$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)
 seed=$(openssl rand -hex 32)
+ops_seed=$(openssl rand -hex 32)
 issuer=https://identity-tls:4443
 docker network inspect "$network" --format 'NETWORK internal={{.Internal}} ipv6={{.EnableIPv6}}'
 # Allocate the Engine IP before starting it. The managed runtime rejects a wildcard bind.
 engine_ip=$(docker network inspect "$network" | jq -r '.[0].IPAM.Config[0].Subnet' | python3 -c 'import sys,ipaddress; print(ipaddress.ip_network(sys.stdin.read().strip())[-3])')
 saas_env=(-e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=4020 -e DATABASE_URL="$s_url" -e APP_DATABASE_URL="$s_url"
   -e ENGINE_ORIGIN="http://engine-api:3000" -e ENGINE_JWT_PRIVATE_KEY="$jwt_key" -e ENGINE_JWT_KEY_ID=pr6-identity
-  -e ENGINE_JWT_ISSUER="$issuer" -e SESSION_SECRET="$seed" -e OPS_SESSION_SECRET="$seed"
+  -e ENGINE_JWT_ISSUER="$issuer" -e SESSION_SECRET="$seed" -e OPS_SESSION_SECRET="$ops_seed"
   -e PLATFORM_AUTHORITY_MODE=internal_db
   -e LEGACY_EXECUTION_BUDGET_MODE=bypass -e TEMPORAL_ADDRESS=temporal:7233 -e TEMPORAL_NAMESPACE="$project"
   -e EVENT_CONSUMER_ENABLED=false -e OUTREACH_SEND_ENABLED=false -e SPA_DIST_DIR=apps/web/dist)
 saas_runtime=(-u "$(id -u):$(id -g)" -w /workspace -v "$saas:/workspace:ro")
 b_env=(-e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$b_url" -e RUNTIME_IMAGE_REFERENCE="$engine_image" -e API_BIND_HOST="$engine_ip"
   -e AUTH_JWKS_URI="$issuer/.well-known/jwks.json" -e AUTH_ISSUER="$issuer" -e AUTH_AUDIENCE=global-backend
-  -e 'AUTH_ROLE_SCOPE_MAP_JSON={"workspace_admin":["acquisition:read"],"workspace_member":["acquisition:read"]}'
+  -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"]}'
   -e NODE_EXTRA_CA_CERTS=/run/spike/tls-cert.pem -v "$state/tls-cert.pem:/run/spike/tls-cert.pem:ro"
   -e MODEL_GATEWAY_URL="$issuer/v1" -e MODEL_GATEWAY_KEY="$seed" -e MODEL_TIMEOUT_MS=3000
   -e PII_KEYRING_JSON="{\"activeKeyId\":\"spike\",\"keys\":{\"spike\":\"$seed\"}}" -e OUTREACH_DNC_HMAC_PEPPER="$seed" -e DATA_PROCESSOR_JURISDICTION=US
@@ -280,15 +292,20 @@ b_env=(-e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$b_url" -e RUNTIME_IMA
   -e GENERIC_OPERATION_ARTIFACT_S3_ACCESS_KEY=spike-minio -e GENERIC_OPERATION_ARTIFACT_S3_SECRET_KEY="$minio_pass"
   -e GENERIC_OPERATION_ARTIFACT_S3_FORCE_PATH_STYLE=true)
 stage=apps
-# Local TLS terminator forwards only the real SaaS public JWKS. No model handler.
+# Local TLS fixture forwards only the public JWKS and answers model health.
 start identity-tls "$network" -u "$(id -u):$(id -g)" \
   -v "$state/tls-cert.pem:/run/spike/tls-cert.pem:ro" -v "$state/tls-key.pem:/run/spike/tls-key.pem:ro" \
-  "$node_image" node -e '
+  -e SPIKE_MODEL_CREDENTIAL="$seed" "$node_image" node -e '
     const fs=require("node:fs");
     require("node:https").createServer({
       key:fs.readFileSync("/run/spike/tls-key.pem"), cert:fs.readFileSync("/run/spike/tls-cert.pem")
     }, async (req,res)=>{
-      if (req.url !== "/.well-known/jwks.json") { res.writeHead(404).end(); return; }
+      if (req.method === "GET" && req.url === "/v1/models" &&
+          req.headers.authorization === "Bearer " + process.env.SPIKE_MODEL_CREDENTIAL) {
+        res.writeHead(200, {"Content-Type":"application/json"}).end(JSON.stringify({data:[]}));
+        return;
+      }
+      if (req.method !== "GET" || req.url !== "/.well-known/jwks.json") { res.writeHead(404).end(); return; }
       try {
         const jwks=await fetch("http://saas-api:4020/.well-known/jwks.json", {signal:AbortSignal.timeout(2000)});
         res.writeHead(jwks.status, {"Content-Type":"application/json"}).end(await jwks.text());
@@ -299,6 +316,25 @@ start saas-worker "$network" "${saas_runtime[@]}" "${saas_env[@]}" "$node_image"
 start engine-api "$network" --ip "$engine_ip" "${b_env[@]}" -e OUTBOX_RELAY_DATABASE_URL="$relay_url" -e RUNTIME_API_LEASE_DATABASE_URL="postgresql://pr6_api_lease:$relay_pass@pg:5432/$bdb" "$engine_image" api
 start engine-worker "$network" "${b_env[@]}" -e CUSTOMER_WORKER_OPS_DATABASE_URL="$worker_url" \
   -e SITE_BUILD_PROVIDER_WIRE_DATABASE_URL="$wire_url" -e RUNTIME_WORKER_LEASE_DATABASE_URL="postgresql://pr6_worker_lease:$worker_pass@pg:5432/$bdb" "$engine_image" customer-worker
+stage=application-egress
+for role in saas-api saas-worker engine-api engine-worker; do
+  docker exec "$project-$role" node -e '
+    const net=require("node:net");
+    function open(host, port) {
+      return new Promise(resolve => {
+        const socket=net.connect(port,host);
+        socket.setTimeout(1250);
+        const settle=(value)=>{socket.destroy();resolve(value);};
+        socket.on("connect",()=>settle(true));
+        socket.on("timeout",()=>settle(false));
+        socket.on("error",()=>settle(false));
+      });
+    }
+    Promise.all([open(process.argv[1],8080),open("smtp",1025)])
+      .then(([outside,inside])=>{if(outside || !inside)process.exitCode=1;});' "$outside_ip"
+  echo "NETWORK_PROBE service=$role cross_bridge=blocked same_network_smtp=reachable"
+done
+stage=application-readiness
 await_ready saas-live 45 probe "$network" http://saas-api:4020/health/live
 await_ready web-static 30 probe "$network" http://saas-api:4020/auth/login
 engine_health=http://engine-api:3000/api/v1/health
@@ -307,5 +343,17 @@ await_ready engine-db 45 probe "$network" "$engine_health/db"
 await_ready saas-db-engine 45 docker exec "$project-saas-api" node -e '
   fetch("http://127.0.0.1:4020/health/ready").then(r=>r.json()).then(x=>{if(x.status!=="ok")process.exit(1)}).catch(()=>process.exit(1));'
 stage=managed-readiness
-await_ready engine-managed-ready 45 probe "$network" "$engine_health/ready"
+if ! await_ready engine-managed-ready 45 probe "$network" "$engine_health/ready"; then
+  docker run --rm --network "$network" --dns 192.0.2.53 "$node_image" node -e '
+    fetch(process.argv[1], {signal:AbortSignal.timeout(2000)}).then(async r => {
+      const data=await r.json();
+      const machineCode = x => typeof x==="string" && /^[A-Z_]+$/.test(x) ? x : undefined;
+      const status = x => ["ok","failed","unavailable","optional","not_ready","ready"].includes(x) ? x : undefined;
+      const components = Object.fromEntries(Object.entries(data.components ?? {})
+        .filter(([name]) => /^[a-z_]+$/.test(name))
+        .map(([name,v]) => [name,{status:status(v.status),code:machineCode(v.code)}]));
+      console.log("ENGINE_READINESS", JSON.stringify({http:r.status,status:status(data.status),components}));
+    }).catch(() => process.exitCode=1);' "$engine_health/ready"
+  exit 1
+fi
 echo "CAPACITY_SMOKE completed; business journeys and worker poll require separate evidence"
