@@ -13,7 +13,7 @@ const identity = { repository: 'mlhjyx/gain-saas', ref: 'refs/heads/main',
   runId: 42, attempt: 1, event: 'schedule' };
 const stack = { run: '42', attempt: '1', scenario: 'baseline', outcome: 'success',
   cleanupFailed: false, failurePhase: null, checks: [
-    ['prepare', 'pass'], ['build', 'pass'], ['migrate', 'pass'], ['run', 'pass'],
+    ['prepare', 'pass'], ['build', 'pass'], ['migrate', 'pass'], ['run', 'pass'], ['scenarios', 'pass'],
     ['engine-aggregate', 'ready_in_2s'], ['customer-poll', 'ready_in_0s'],
     ['saas-db-engine', 'ready_in_1s'], ['web-static', 'ready_in_1s'],
     ['platform-poll', 'ready_in_0s'], ['site-grant', 'verified_and_wrong_binding_rejected'],
@@ -62,6 +62,7 @@ test('rejects expired, future, branch, wrong run, wrong tree and failed receipts
   assert.throws(() => checkReceipt(receipt, { ...run, head_branch: 'example' }, artifact, refs, now, []));
   assert.throws(() => checkReceipt(receipt, run, artifact, { ...refs, backend: { sha: backend, tree: sha } }, now, []));
   assert.throws(() => checkReceipt(make({ outcome: 'cancelled' }), run, artifact, refs, now, []));
+  assert.doesNotThrow(() => checkReceipt(make({ endedAt: '2026-11-30T08:00:00.999Z' }), run, artifact, refs, now, []));
 });
 
 test('supersedes either moving main, fails a missing probe and preserves cancelled receipts', () => {

@@ -461,3 +461,18 @@ SQL
   await_local relay-inbox-ack event_applied
   record relay-event acked_once_and_applied
 }
+
+# Drivers are orchestration code from the workflow checkout. They share the
+# disposable stack helpers and run candidate workloads only inside that stack.
+scenarios() {
+  local drivers driver path
+  drivers=$(jq -r '[.[] | select(.state == "runnable") | .driver] | unique[]' "$here/scenarios.json")
+  [[ -n $drivers ]] || return 0
+  while IFS= read -r driver; do
+    [[ $driver =~ ^[a-z0-9-]+[.]sh$ ]]
+    path="$here/scenarios/$driver"
+    [[ -f $path && ! -L $path ]]
+    record "scenario-$driver" started
+    (source "$path")
+  done <<< "$drivers"
+}

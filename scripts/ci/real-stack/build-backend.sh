@@ -8,17 +8,45 @@ printf '%s\n' '#!/bin/sh' 'exec node /pnpm/bin/pnpm.cjs "$@"' > /tmp/pnpm
 chmod 755 /tmp/pnpm
 export PATH=/tmp:$PATH
 export npm_config_offline=true npm_config_store_dir=/store
-export DEVELOPMENT_CANDIDATE_BUILD=
+export DEVELOPMENT_CANDIDATE_BUILD= CI=true
+# Prisma copies the query engine under the basename of the provided override.
+# Keep the runtime's auto-detected Debian binary name in the generated client.
+query_engine="$(mktemp -d)/libquery_engine-debian-openssl-3.0.x.so.node"
+cp "$PRISMA_QUERY_ENGINE_LIBRARY" "$query_engine"
+export PRISMA_QUERY_ENGINE_LIBRARY="$query_engine"
 pnpm install --offline --frozen-lockfile
 
 # Reuse the pinned production compile, closure and internal identity commands.
 # Strip the buildkit store mount and execute only RUN bodies between install and
 # the runtime stage. Isolation is established by the caller before this read.
+recipe="$(mktemp -d)"
 sed -n '/^RUN pnpm --filter @global\/db generate$/,/^FROM runtime-base AS runtime$/p' Dockerfile |
-  awk '/^RUN / {sub(/^RUN (--mount=[^ ]+ )?/, ""); print; more=/\\$/; next}
-       more {sub(/pnpm config set store-dir \/pnpm\/store/, "true"); print; more=/\\$/}' > /tmp/backend-build.sh
-test -s /tmp/backend-build.sh
-bash -euo pipefail /tmp/backend-build.sh
+  awk -v recipe="$recipe" '/^RUN / {
+         step++
+         file=sprintf("%s/patrol-build-%02d.sh", recipe, step)
+         sub(/^RUN (--mount=[^ ]+ )?/, "")
+         print > file
+         more=/\\$/
+         next
+       }
+       more {
+         sub(/pnpm config set store-dir \/pnpm\/store/, "true")
+         print > file
+         more=/\\$/
+       }'
+for step in "$recipe"/patrol-build-*.sh; do
+  test -s "$step"
+  number=${step##*-}
+  number=${number%.sh}
+  printf 'PATROL_BACKEND_BUILD_STEP %s\n' "$number"
+  if bash -euo pipefail "$step"; then
+    continue
+  else
+    code=$?
+    printf 'PATROL_BACKEND_BUILD_EXIT %s\n' "$code"
+    exit "$code"
+  fi
+done
 
 mkdir -p /out/apps/{api,site-renderer} /out/packages/contracts
 mv /tmp/api-runtime-deploy/node_modules /out/apps/api/

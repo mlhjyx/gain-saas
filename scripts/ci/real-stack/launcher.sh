@@ -262,6 +262,16 @@ finalize() {
       grep -oE '\b(P30[0-9]{2}|ERR_PNPM_[A-Z0-9_]+|LOCKED_METADATA_[A-Z_]+|TS[0-9]{4}|ECONNREFUSED|EACCES|CERT_HAS_EXPIRED|MODULE_NOT_FOUND)\b' "$log" |
         sort -u | head -30 | sed "s/^/${log##*/} /" >> "$evidence/diagnostic-codes.txt"
     done
+    if [[ -f $state/engine-build.log ]] && [[ ! -s $evidence/engine-image.json ]]; then
+      grep -E '^PATROL_BACKEND_BUILD_(STEP|EXIT) [0-9]+$' "$state/engine-build.log" |
+        tail -20 >> "$evidence/diagnostic-codes.txt"
+      grep -oE "Cannot find module '[a-zA-Z0-9@_./+-]{1,180}'" "$state/engine-build.log" |
+        sort -u | head -12 >> "$evidence/diagnostic-codes.txt"
+    fi
+    if [[ -f $state/engine-image.log ]] && [[ ! -s $evidence/engine-image.json ]]; then
+      grep -oEi 'failed to resolve source metadata|pull access denied|no space left on device|error checking context' \
+        "$state/engine-image.log" | sort -u >> "$evidence/diagnostic-codes.txt"
+    fi
     local -a containers networks images volumes
     mapfile -t containers < <(timeout 6s docker ps -aq --filter "label=$label")
     mapfile -t networks < <(timeout 6s docker network ls -q --filter "label=$label")
@@ -302,7 +312,7 @@ finalize() {
     --slurpfile checks "$evidence/checks.jsonl" \
     '{run:$run,attempt:$attempt,scenario:$scenario,outcome:$outcome,cleanupFailed:$cleanup,
       failurePhase:(if $inputFailure != "" then $inputFailure
-        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run")))) | last | .check)
+        else ($checks | map(select(.result=="failed" and (.check | IN("prepare","build","migrate","run","scenarios")))) | last | .check)
         end),
       checks:$checks}' > "$evidence/receipt.json"
   if [[ -s "$evidence/capacity-kib.txt" ]]; then
@@ -320,7 +330,7 @@ if [[ $phase == finalize ]]; then
   finalize
   exit
 fi
-case "$phase" in prepare|build|migrate|run) ;; *) exit 2 ;; esac
+case "$phase" in prepare|build|migrate|run|scenarios) ;; *) exit 2 ;; esac
 if [[ $phase == prepare ]]; then
   mkdir -m 700 "$state"
 fi
@@ -349,6 +359,6 @@ trap finish_phase EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 source "$here/engine.sh"
-if [[ $phase == migrate || $phase == run ]]; then load_engine_image; fi
+if [[ $phase == migrate || $phase == run || $phase == scenarios ]]; then load_engine_image; fi
 source "$here/stack.sh"
 "$phase"

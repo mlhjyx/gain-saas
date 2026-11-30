@@ -52,7 +52,8 @@ function evaluate(id, definition, checks, files) {
 function assertion(id, checks, files) {
   const item = scenarios[id];
   if (item?.state === 'runnable') {
-    requireFact(Array.isArray(item.checks) && item.checks.length > 0 &&
+    requireFact(typeof item.driver === 'string' && /^[a-z0-9-]+[.]sh$/.test(item.driver) &&
+      Array.isArray(item.checks) && item.checks.length > 0 &&
       item.checks.every(check => check.length === 2 && check.every(value => typeof value === 'string' && value.length > 0)) &&
       Array.isArray(item.evidence) && item.evidence.length > 0 &&
       item.evidence.every(path => evidencePath.test(path)), `invalid scenario ${id}`);
@@ -70,7 +71,7 @@ export function buildReceipt({ identity, refs, finalRefs, startedAt, endedAt, ou
   const superseded = validPair(refs) && validPair(finalRefs) && !samePair(refs, finalRefs);
   const failed = !validPair(refs) || !validPair(finalRefs) || !validEngine(engine, refs?.backend?.sha) ||
     outcome !== 'success' || !boundStack || stack.outcome !== 'success' || stack.cleanupFailed !== false ||
-    !['prepare', 'build', 'migrate', 'run'].every(phase => checks.some(item => item.check === phase && item.result === 'pass')) ||
+    !['prepare', 'build', 'migrate', 'run', 'scenarios'].every(phase => checks.some(item => item.check === phase && item.result === 'pass')) ||
     diagnostics.some(item => item.status !== 'passed') ||
     assertions.some(item => scenarios[item.id].state === 'runnable' && item.status !== 'passed');
   return { schemaVersion, ...identity, startedAt, endedAt, refs, finalRefs,
@@ -107,8 +108,10 @@ export function checkReceipt(receipt, run, artifact, current, now, required) {
     artifact.workflow_run?.id === run.id && artifact.workflow_run?.head_sha === run.head_sha, 'wrong or expired artifact');
   const start = Date.parse(receipt.startedAt);
   const end = Date.parse(receipt.endedAt);
-  requireFact(Date.parse(run.run_started_at) <= start && start <= end && end <= Date.parse(artifact.created_at) &&
-    end <= Date.parse(run.updated_at) && end <= now && now - end < maxAge && end - start <= 45 * 60 * 1000,
+  // GitHub returns whole seconds for run and artifact timestamps.
+  const endSecond = Math.floor(end / 1000) * 1000;
+  requireFact(Date.parse(run.run_started_at) <= start && start <= end && endSecond <= Date.parse(artifact.created_at) &&
+    endSecond <= Date.parse(run.updated_at) && end <= now && now - end < maxAge && end - start <= 45 * 60 * 1000,
     'receipt time outside acceptance window');
   requireFact(receipt.conclusion === 'passed' && receipt.outcome === 'success' && receipt.superseded === false &&
     samePair(receipt.refs, receipt.finalRefs) && samePair(receipt.refs, current) &&

@@ -73,6 +73,7 @@ jobs:
             bash "$launcher" build
             timeout -k 5s 295s bash "$launcher" migrate
             bash "$launcher" run
+            bash "$launcher" scenarios
           '
 
       - name: Finalize and compare main heads

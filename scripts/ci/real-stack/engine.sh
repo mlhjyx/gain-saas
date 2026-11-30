@@ -88,13 +88,15 @@ build_engine() {
     -v "$state/engine-pnpm:/pnpm:ro" -v "$state/engine-store:/store" -v "$state/engine-cache:/cache:ro" \
     -v "$state/prisma:/prisma:ro" "${prisma_env[@]}" "$engine_base" bash /harness/build-backend.sh \
     > "$state/engine-build.log" 2>&1
-  docker build --network none --label "$label" --build-arg "RUNTIME_BASE=$engine_base" \
+  record backend-build offline_compilation_verified
+  record backend-image-assembly begin
+  docker build --pull=false --network none --label "$label" --build-arg "RUNTIME_BASE=$engine_base" \
     --build-arg "BUILD_SHA=$ENGINE_SHA" --build-arg "BUILT_AT=$built_at" \
     -t "$engine_local" -f - "$state/engine-runtime" < "$here/images/backend-runtime.Dockerfile" \
     > "$state/engine-image.log" 2>&1
   engine_image="$engine_local"
   engine_image_receipt built image_config "$(docker image inspect --format '{{.Id}}' "$engine_image")"
-  record backend-build offline_pass
+  record backend-image-assembly pass
 }
 
 load_engine_image() {
