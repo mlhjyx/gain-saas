@@ -61,7 +61,26 @@ finish() {
   # Only a fixed list of machine diagnostic codes can reach the public job log.
   for role in engine-api engine-worker saas-api saas-worker; do
     echo "DIAGNOSTIC_CODES service=$role"
-    docker logs "$project-$role" 2>&1 | grep -Eo '(RUNTIME|WORKER|TEMPORAL|OUTBOX|AUTH|GATEWAY|PLATFORM|DATABASE|APP_DATABASE|API_BIND|PII|LEASE|S3)_[A-Z_]{4,}' | sort -u | head -35
+    docker logs "$project-$role" 2>&1 | python3 -c '
+import re, sys
+data = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", sys.stdin.read())
+codes = re.findall(r"\b(?:RUNTIME|WORKER|TEMPORAL|OUTBOX|AUTH|GATEWAY|PLATFORM|DATABASE|APP_DATABASE|API_BIND|PII|LEASE|S3|ERR)_[A-Z_]{4,}\b", data)
+codes += re.findall(r"\b(?:TypeError|SyntaxError|ReferenceError|RangeError|ZodError|PrismaClientInitializationError|MODULE_NOT_FOUND|EROFS|EACCES|ENOENT|EADDRNOTAVAIL|EADDRINUSE|ECONNREFUSED|ERR_REQUIRE_ESM)\b", data)
+print("codes=" + ",".join(sorted(set(codes))[:40]))
+for ln in data.splitlines()[-90:]:
+    if "配置无效" in ln:
+        print("config-fields=" + ",".join(re.findall(r"\b[A-Z][A-Z0-9_]+(?=:)", ln)))
+    if "Cannot find module" in ln:
+        m = re.search(r"Cannot find module [\x27\x22]([/@a-zA-Z0-9._-]+)[\x27\x22]", ln)
+        if m and len(m[1]) < 160:
+            print("missing-module=" + m[1])
+    if "Error:" in ln:
+        for phrase in ("runtime image", "requires NODE_ENV", "read-only file system", "private key", "secretOrPrivateKey", "Cannot read properties", "cannot access", "does not provide an export"):
+            if phrase in ln:
+                print("error-class=" + phrase)
+    for p in re.findall(r"(?:/workspace/apps/server/dist|/app/apps/api/dist|/app/runtime-entrypoint\.mjs|/app/runtime-image-verifier\.mjs)[a-zA-Z0-9/_-]*(?:\.js)?(?::\d+:\d+)", ln):
+        print("frame=" + p)
+' | head -42
   done
   for name in "${apps[@]}"; do docker rm -fv "$name" >/dev/null 2>&1; done
   docker network rm "$network" "$canary_net" >/dev/null 2>&1
@@ -162,6 +181,15 @@ await_ready() {
   local name=$1 limit=$2 start_at=$SECONDS
   shift 2
   until "$@" >/dev/null 2>&1; do
+    local watched=
+    case "$name" in
+      saas-live|saas-db-engine|web-static) watched=saas-api ;;
+      engine-*) watched=engine-api ;;
+    esac
+    if [[ -n "$watched" ]] && [[ $(docker inspect --format "{{.State.Running}}" "$project-$watched") == false ]]; then
+      echo "READINESS service=$name process_exited elapsed_s=$((SECONDS-begin))"
+      return 1
+    fi
     if (( SECONDS - start_at >= limit )); then
       echo "READINESS service=$name timeout_s=$limit"
       return 1
@@ -302,7 +330,8 @@ saas_env=(-e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=4020 -e DATABASE_URL="$
   -e PLATFORM_AUTHORITY_MODE=internal_db
   -e LEGACY_EXECUTION_BUDGET_MODE=bypass -e TEMPORAL_ADDRESS=temporal:7233 -e TEMPORAL_NAMESPACE="$project"
   -e EVENT_CONSUMER_ENABLED=true -e OUTREACH_SEND_ENABLED=false -e SPA_DIST_DIR=apps/web/dist)
-saas_runtime=(-u "$(id -u):$(id -g)" -w /workspace -v "$saas:/workspace:ro")
+saas_runtime=(-u "$(id -u):$(id -g)" -w /workspace -v "$saas:/workspace:ro"
+  -e PRISMA_QUERY_ENGINE_LIBRARY=/prisma/libquery_engine.so.node -v "$state/prisma:/prisma:ro")
 b_env=(-e APP_ENVIRONMENT=production -e APP_DATABASE_URL="$b_url" -e RUNTIME_IMAGE_REFERENCE="$engine_image" -e API_BIND_HOST="$engine_ip"
   -e AUTH_JWKS_URI="$issuer/.well-known/jwks.json" -e AUTH_ISSUER="$issuer" -e AUTH_AUDIENCE=global-backend
   -e 'AUTH_ROLE_SCOPE_MAP_JSON={"saas-admin":["acquisition:read"],"saas-member":["acquisition:read"],"saas-event-consumer":["acquisition:read","personal-data:read","acquisition:event:ack"]}'
