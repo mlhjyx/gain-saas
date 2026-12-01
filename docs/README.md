@@ -20,7 +20,7 @@
 | 技术专题 | [technical/](technical/) | R4 平台权威（含已完结迁移记录）、撤销自动触发、Campaign 控制面、预算配额、邮箱域、触达 SOP 等 |
 | ADR | [technical/adr/](technical/adr/) | 本仓承重决策（产品级与引擎侧 ADR 见下方跨仓入口） |
 | 验收与部署证据 | [evidence/](evidence/) | 按主题分目录的历史验收与走查记录（不替代当前候选的用户验收） |
-| 变更记录 | [changelog.d/](changelog.d/) | 每个改动 PR 一个片段（新片段用 frontmatter `date`/`title` + 正文四段：起因/改动/测试/未做，早期片段格式不完全一致）；本仓暂无汇编脚本，片段作为变更记录保留 |
+| 变更记录 | [changelog.d/](changelog.d/) | 片段可选，有值得记录的改动时写一份（新片段用 frontmatter `date`/`title` + 正文四段：起因/改动/测试/未做，早期片段格式不完全一致）；本仓暂无汇编脚本，片段作为变更记录保留 |
 | 官网合作意向 API | [api/cooperation-intents.md](api/cooperation-intents.md) | 给官网前端的公开端点：字段、CORS、限流与 XSS 校验 |
 | 双 main 每日巡检 | [engineering/dual-main-patrol.md](engineering/dual-main-patrol.md) | 真栈诊断、回执来源与发布资格消费合同 |
 | 前端发布与页面级回退 | [engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 本机预览、发布形态、历史深链重定向、revert 流程与演练要求 |

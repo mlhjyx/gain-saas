@@ -25,7 +25,7 @@
 
 跨仓合并保护原则与紧急处置规范以 `global-backend` 的 [`docs/backend/ci-merge-automation.md`](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md) 为准，本节同步记录 `gain-saas` 自身的 `main` ruleset 真实状态与同口径紧急处理流程。
 
-门禁类改动（`.github/`、CI 门禁脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。负责人于 2026-12-01 决定退役降级检测器、O-C 签名回执及测试重跑审批标签，本次先解除汇聚对旧检查与测试重跑标签的依赖。过渡期间仍执行基线验签和工作流拓扑检查，后续由独立 PR 删除。[退役决定（工作区）](/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/closure-decision.md)
+门禁类改动（`.github/`、CI 门禁脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。负责人于 2026-12-01 决定退役降级检测器、O-C 签名回执及测试重跑审批标签，本次先解除汇聚对旧检查与测试重跑标签的依赖。过渡期间仍执行基线验签和工作流拓扑检查，后续由独立 PR 删除。退役决定存于工作区 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/closure-decision.md`。
 
 ### 2026-11-30 ruleset 切换状态（产品负责人授权 O-A/O-B）
 
