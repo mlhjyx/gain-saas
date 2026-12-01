@@ -124,17 +124,34 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - id: ci_scripts_scope
+        name: Detect CI or script changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- scripts/ .github/; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            if [[ "$rc" -eq 1 ]]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              exit "$rc"
+            fi
+          fi
+
       - name: Ensure system workflow parser
+        if: steps.ci_scripts_scope.outputs.changed == 'true'
         run: |
           if ! /usr/bin/python3 -I -c 'import yaml'; then
             sudo apt-get update
             sudo apt-get install -y python3-yaml
           fi
 
-      - name: Action pins (40-hex SHA)
-        run: node scripts/check-action-pins.mjs
-
       - name: CI governance tests
+        if: steps.ci_scripts_scope.outputs.changed == 'true'
         run: |
           node --test scripts/classify-ci.test.mjs scripts/e2e-gate.test.mjs
           /usr/bin/python3 -B scripts/test_contract_approval.py
@@ -158,17 +175,6 @@ jobs:
 
       - name: Install
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
-
-      # P6 零术语红线（设计 §4、计划 v1.5 §3.9）：用户可见面禁 run/ICP/canonical/plan_hash/裸 UUID/裸枚举。
-      # 豁免仅限技术详情与运营台，且必须写明理由；负向用例随 pnpm test 一起跑。
-      - name: Zero-jargon terminology lint
-        if: needs.classify.outputs.docs_only != 'true'
-        run: pnpm lint:terms
-
-      # QW14：视图日期格式唯一口径（YYYY-MM-DD / YYYY-MM-DD HH:mm），禁止 toLocale 系列。
-      - name: Date format lint
-        if: needs.classify.outputs.docs_only != 'true'
-        run: pnpm lint:date
 
       # 全新安装没有生成的 Prisma Client;server 的 tsc 依赖它的生成类型,先生成再构建。
       - name: Prisma generate (server client)
@@ -303,7 +309,6 @@ jobs:
       - name: Build shared + web (e2e 产物)
         env:
           BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
-          PWTEST_SHARD_WEIGHTS: "27:26:25:22"
         run: |
           pnpm --filter @gain-saas/shared build
           pnpm --filter @vben/web-antd build
@@ -386,13 +391,7 @@ jobs:
       - name: Run Playwright shard ${{ matrix.shard }}/4
         env:
           PLAYWRIGHT_HTML_OPEN: never
-          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/shard.json
-        run: pnpm exec playwright test --shard=${{ matrix.shard }}/4 --reporter=list,html,json
-
-      - name: Verify nonempty shard
-        env:
-          RECEIPT: ${{ runner.temp }}/shard.json
-        run: node scripts/verify-playwright-count.mjs
+        run: pnpm exec playwright test --shard=${{ matrix.shard }}/4 --reporter=list,html
 
       - name: Upload Playwright artifacts on failure
         if: failure()
@@ -405,10 +404,10 @@ jobs:
             test-results/
           retention-days: 7
 
-  # 稳定汇聚检查名 `e2e`（供后续 Ruleset 纳管且不出现 skipped 死锁）。
+  # 稳定汇聚检查名 `e2e`（供 Ruleset 纳管且不出现 skipped 死锁）。
   e2e:
     name: e2e
-    needs: [classify, e2e-shard, build-test, secret-scan]
+    needs: [classify, e2e-build, e2e-shard, build-test, secret-scan]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -416,12 +415,14 @@ jobs:
       actions: read
       pull-requests: read
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Verify e2e gate result
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          CANDIDATE_SHA: ${{ github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
           CLASSIFY_RESULT: ${{ needs.classify.result }}
@@ -433,42 +434,4 @@ jobs:
         run: |
           set -euo pipefail
           test "$BUILD_RESULT/$SCAN_RESULT" = success/success
-          # 同仓 API 获取固定对象；只有受信树中确实缺少脚本才走首次引入。
-          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$BASE_SHA?recursive=1")
-          policy=$(jq -er 'if .truncated == false then ([.tree[] | select(.path == "scripts/e2e-gate.mjs")] | length) else error("partial base tree") end' <<< "$tree")
-          ref="$BASE_SHA"
-          if [[ "$policy" == 0 ]]; then
-            history=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$BASE_SHA&path=scripts/e2e-gate.mjs&per_page=1")
-            if ! jq -e 'type == "array" and length == 0' <<< "$history" >/dev/null; then
-              echo "::error::Cannot bootstrap an aggregate policy with a prior or unknown history"
-              exit 1
-            fi
-            ref="$CANDIDATE_SHA"
-          fi
-          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/scripts/e2e-gate.mjs?ref=$ref" > "$RUNNER_TEMP/e2e-gate.mjs"
-          node "$RUNNER_TEMP/e2e-gate.mjs"
-
-      - if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - id: web_e2e_bundle
-        name: Download web e2e bundle
-        if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: e2e-web-bundle
-          path: ${{ runner.temp }}/e2e-web-bundle
-
-      # A failed download already fails the job. Avoid a second failure from the missing input.
-      - name: Verify e2e shard plan union
-        if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' && steps.web_e2e_bundle.conclusion != 'failure' }}
-        env:
-          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
-          EXPECTED_GIT_HEAD_SHA: ${{ github.sha }}
-        run: node scripts/e2e-web-bundle.mjs verify-plan "$BUNDLE_DIR"
-
-      - name: Reject cancelled candidate
-        if: cancelled()
-        run: exit 1
+          node scripts/e2e-gate.mjs

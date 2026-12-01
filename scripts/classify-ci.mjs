@@ -21,7 +21,7 @@ export function classify(event, base, head, cwd = process.cwd()) {
     const path = entries[i + 1];
     if (![before, after].every((mode) => ["000000", "100644"].includes(mode))) return [false, true];
     if (
-      /^(README\.md|docs\/(?:README\.md|documentation-rules\.md|(?:changelog\.d|engineering|archive|superpowers\/plans)\/.+\.md))$/s.test(
+      /^(README\.md|docs\/(?:README\.md|documentation-rules\.md|engineering\/.+\.md))$/s.test(
         path,
       )
     )

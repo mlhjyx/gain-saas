@@ -19,8 +19,6 @@
 | 引擎 OpenAPI 固定合同与升锁 | [packages/engine-client/README.md](../packages/engine-client/README.md) | 离线 pin 校验、`schema.d.ts` 生成与合同升级流程 |
 | 技术专题 | [technical/](technical/) | R4 平台权威（含已完结迁移记录）、撤销自动触发、Campaign 控制面、预算配额、邮箱域、触达 SOP 等 |
 | ADR | [technical/adr/](technical/adr/) | 本仓承重决策（产品级与引擎侧 ADR 见下方跨仓入口） |
-| 验收与部署证据 | [evidence/](evidence/) | 按主题分目录的历史验收与走查记录（不替代当前候选的用户验收） |
-| 变更记录 | [changelog.d/](changelog.d/) | 片段可选，有值得记录的改动时写一份（新片段用 frontmatter `date`/`title` + 正文四段：起因/改动/测试/未做，早期片段格式不完全一致）；本仓暂无汇编脚本，片段作为变更记录保留 |
 | 官网合作意向 API | [api/cooperation-intents.md](api/cooperation-intents.md) | 给官网前端的公开端点：字段、CORS、限流与 XSS 校验 |
 | 双 main 每日巡检 | [engineering/dual-main-patrol.md](engineering/dual-main-patrol.md) | 真栈诊断、回执来源与发布资格消费合同 |
 | 前端发布与页面级回退 | [engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 本机预览、发布形态、历史深链重定向、revert 流程与演练要求 |
@@ -40,10 +38,10 @@
 | 引擎当前状态、架构与证据索引 | [引擎当前状态](https://github.com/mlhjyx/global-backend/blob/main/docs/status/current.md) · [当前架构](https://github.com/mlhjyx/global-backend/blob/main/docs/architecture/current.md) · [证据索引](https://github.com/mlhjyx/global-backend/blob/main/docs/evidence/README.md) | 本地 `/global/backend/docs/{status/current.md,architecture/current.md,evidence/README.md}` |
 | 文档校验规则 | [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md) | 本地 `/global/backend/docs/governance/docs-verification.md`；含跨仓只读漂移检查说明 |
 | 工作区规则与宿主机运维 | 本地 `/global/AGENTS.md`（Claude 经同目录 `CLAUDE.md` 链接读到同一份）、`/global/local-config/RUNBOOK.md`（§0 为机器、服务与备份速查） | 仓外共享入口，开工、备份与回退按工作区根读取 |
-| 本仓历史归档与退役记录 | [状态页历史归档](archive/status/current-history.md) · [内嵌模型网关（已退役）](../deploy/model-gateway.md) | 已退出日常阅读的 2026-10 至 11 月状态快照（`REFERENCE_ONLY`）与已退役设计（`RETIRED`），保留原文备查 |
+| 本仓退役记录 | [内嵌模型网关（已退役）](../deploy/model-gateway.md) | 已退役设计（`RETIRED`），保留原文备查；历史过程产物可从 Git 历史查阅 |
 
 ## 约束
 
 - 同一事实只在一个权威位置维护；本页与 README 只引用、不复制。
-- 当前状态只写进 `status/current.md`；历史实施日志、过往决定与历史证据保留原文与原日期，只标注时效与 successor，不改写原件。
+- 当前状态只写进 `status/current.md`；不把临时过程记录写入主仓文档目录。
 - 与引擎（`global/backend`）的接口真值是 `packages/engine-client/src/openapi.json` 固定的合同；文档引用 operationId，不手抄路径与总数。

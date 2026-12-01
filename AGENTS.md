@@ -8,8 +8,7 @@
 
 1. 代码、数据库迁移、测试与 CI 机器合同；
 2. [docs/status/current.md](docs/status/current.md)、[docs/prd/](docs/prd/)、[docs/technical/](docs/technical/)；
-3. [docs/evidence/](docs/evidence/) 与 [docs/changelog.d/](docs/changelog.d/)；
-4. 历史聊天、旧分支、旧 worktree、记忆。
+3. 历史聊天、旧分支、旧 worktree、记忆。
 
 分支、PR、worktree、服务与凭据状态都不是耐久事实；接手或状态评估前先读权威页，再对 Git/PR/服务做 live 检查。
 
@@ -28,9 +27,9 @@
 ## 4. 开发与 PR
 
 - 一个任务一个 writer 一个 worktree；PR 按「可独立审查、可独立回滚的逻辑变更」计数——同主题 micro 文档改动攒批，不逐文件开 PR，已开 PR 的修正追加到原 PR。
-- **推送节奏**：一组相关修改完成必要本地验证后集中推送，避免短时间连续零散追加推送；需要早期 CI 或协作时推送到已开的 PR（候选未齐时先开草稿），不为凑齐全部收尾拖延有价值的早期检查。PR 说明使用本仓 [三节模板](.github/pull_request_template.md)。可按需在 `docs/changelog.d/` 添加片段。
+- **推送节奏**：一组相关修改完成必要本地验证后集中推送，避免短时间连续零散追加推送；需要早期 CI 或协作时推送到已开的 PR（候选未齐时先开草稿），不为凑齐全部收尾拖延有价值的早期检查。PR 说明使用本仓 [三节模板](.github/pull_request_template.md)。
 - **演练 / 诊断 PR**：与正式 PR（均直接基于 `main`）区分处理。创建前先列场景清单，默认仍直接基于 `main` 并设为草稿，标题显式标明「演练」或「诊断，不合并」；仅当次获批的隔离演练允许以指定的非 `main` 演练分支为 base。留存证据后，关闭 PR、删除未合入的演练分支与清理对应工作树均按当次动作授权执行，不计入交付 PR 统计。
-- 提交前按改动范围本地验证。`pnpm lint:terms`、`pnpm lint:date`、`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。文档改动检查相对链接与事实来源，命令见[文档维护规则](docs/documentation-rules.md)。
+- 提交前按改动范围本地验证。`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。文档改动检查相对链接与事实来源，命令见[文档维护规则](docs/documentation-rules.md)。
 - 按产品负责人 2026-12-01 批准的 Backend `DEC-AIDEV-005`，常规 PR 由作者 Agent 自查 diff，当前 head 的必需检查全绿即可按合并授权合并。涉及登录与权限、资金与计费、数据删除或迁移、数据库迁移、CI／门禁／发布、安全的高风险 PR，须由一个不同模型的非作者做 1 轮独立审查，并在 PR 留确认评论。部署、发布和真实外部动作独立授权。常规清理只处理本任务且已合入的工作树（未合入的演练分支与工作树仅按演练授权清理），保留他人的分支和现场。
 - **不手改生成物**：`packages/engine-client/src/openapi.json` 与 `schema.d.ts` 只能由 `pnpm gen:engine` 生成后提交；跨仓合同升级单独开 PR。
 

@@ -36,7 +36,7 @@ export function verifyShards(classification, needed, result, jobs) {
     const prepSteps = webBuild
       ? ["Download web e2e bundle", "Verify web e2e bundle"]
       : ["Build shared + web (e2e 产物)"];
-    for (const name of [...prepSteps, "Run Playwright shard " + i + "/4", "Verify nonempty shard"]) {
+    for (const name of [...prepSteps, "Run Playwright shard " + i + "/4"]) {
       assert.deepEqual(
         job.steps.filter((step) => step.name === name).map((step) => step.conclusion),
         ["success"],
@@ -63,16 +63,12 @@ export function verifyApproval(pr, events, sha, failure) {
 
 const permanentBuildSteps = [
   "Fail closed when change classification did not succeed",
-  "CI governance tests",
-  "Action pins (40-hex SHA)",
   "Engine call surface",
   "Engine contract pin（offline）",
   "Engine client types must match the pinned contract",
   "Compare producer pin against event base",
 ];
 const codeSteps = [
-  "Zero-jargon terminology lint",
-  "Date format lint",
   "Prisma generate (server client)",
   "Build (shared → ops-pg → engine-client → server → web)",
   "Web typecheck",

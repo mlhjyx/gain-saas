@@ -14,7 +14,7 @@
 - 2026-11-29 产品负责人在 Global 治理收尾决策单回复确认，PR、CI 和页面验证可并行。已明确需求的修复、常规界面调整由团队在合并前验证受影响的页面、交互、接口联动和异常状态，关联候选及实际结果。产品方向、新规则和重大方案取舍请负责人决定，并写明要判断的内容。纯文档及无界面影响的改动按其自身范围检查。
 - 截图、模型回执与 CI 分别作为各自范围的证据。真实业务结果、发布制品和发布环境均按现行验收要求取证，合并、安全、发布与部署仍按原条件。
 - 在需要运行前端的工作树通过已批准的本机配置准备 `apps/web/.env*`。Vben 把 API 地址写入 `dist/_app-config-*.js`；核对 API 前缀并在配置改动后重建。dev 和 preview 的样式类生成可能不同，最终用生产构建验收。
-- 本地按受影响页面跑 Playwright 定向用例；先确认默认预览端口的进程归属，冲突时改用 `GAINOS_E2E_PORT`，限时用 Playwright `--global-timeout`。截图和扫描可能写 `docs/evidence/ui-restyle/{antd-system,pass2,pass3}/`，先核对本任务范围再处理。
+- 本地按受影响页面跑 Playwright 定向用例；先确认默认预览端口的进程归属，冲突时改用 `GAINOS_E2E_PORT`，限时用 Playwright `--global-timeout`。截图和扫描产物写入 `test-results/`。
 - 打开真实上线入口前记录回退制品、服务端/前端版本、迁移兼容性。切换后核对 readiness、目标页面和历史深链，分别回读 Web 和 Worker 采用情况。
 
 ## 2. 页面级回退（目标 <10 分钟）
@@ -38,7 +38,7 @@
 
 - 租户界面只调用 BFF（`/api/...` 同源），权限按 scope 收敛：读 `acquisition:read`、写/复核 `acquisition:review`、运营域 `ops:read/ops:write`；
 - 运营动作（渠道治理、技能启停、判定复核）在运营台完成，站内通知走同一 `notifications` 通道（`SanctionsListStale` 等集成事件）；
-- 新页面接入清单：路由模块 + `glossary.ts` 文案 + `lint:terms`/`lint:date` + a11y 抽样路径 + e2e mock 端点。
+- 新页面接入清单：路由模块 + `glossary.ts` 文案 + a11y 抽样路径 + e2e mock 端点。
 
 ## 5. 本章（ch07）关闭口径
 

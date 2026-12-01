@@ -73,7 +73,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### 视觉 token
 
-- 自 2026-11-23 起，登录后业务页面的实现以[界面设计系统](ui-design-system.md)为准，适用范围见该文开头。色值出处见 [token 映射](../evidence/ui-restyle/token-mapping.md)。
+- 自 2026-11-23 起，登录后业务页面的实现以[界面设计系统](ui-design-system.md)为准，适用范围见该文开头。色值定义以 `apps/web/src/app.vue` 的 `GS_BRAND` 为准。
 - 明暗双主题同批交付。
 
 ### 布局与交互
@@ -83,11 +83,8 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 - 列表页统一「筛选区 + 表格/列表 + [空状态](#空状态补充2026-11-22)」。详情页标题与页头见设计系统的[字阶](ui-design-system.md#2-字阶)和[间距与布局](ui-design-system.md#3-间距与布局)。
 - 设置统一收口为整页 `/settings/*` 单轨模式（已退役弹窗 `SettingsDialog`）：侧栏底部「设置」直达 `/settings/account`，由 `SettingsShell` 提供整页左侧分组子导航 + 右侧内容区（响应式 `@container` 窄屏自动转为顶部横向分段条），按角色动态展示子页（全员可见账号与空间、成员与角色；管理员额外可见禁联名单、数据来源、隐私与数据、审计日志、发信邮箱）。
 
-### 证据与对零
+### 受保护路径
 
-- 盘点：`docs/evidence/ui-restyle/inventory.md`。
-- 分阶段对零：`p2-workspace-parity.md`、`p3-list-detail-parity.md`、`p4-settings-parity.md`。
-- 截图：`docs/evidence/ui-restyle/*.png`。
 - 受保护路径零差异：`apps/web/src/api/**`、`apps/server/**`、`packages/engine-client/**`、`store/**`、`router/guard.ts`、`router/access.ts`、所有路由模块。
 
 ## 产品体验执行要求（UX-01–UX-16）

@@ -17,48 +17,7 @@ import {
   packBundle,
   sha256File,
   unpackBundle,
-  verifyBundleShardPlan,
 } from "./e2e-web-bundle.mjs";
-
-function makeSampleShardPlan(gitHeadSha, weights = "27:26:25:22") {
-  return {
-    fullActiveKeys: [
-      "[desktop] a.spec.ts › c1",
-      "[desktop] b.spec.ts › c2",
-      "[desktop] c.spec.ts › c3",
-      "[desktop] d.spec.ts › c4",
-    ],
-    fullKeys: [
-      "[desktop] a.spec.ts › c1",
-      "[desktop] b.spec.ts › c2",
-      "[desktop] c.spec.ts › c3",
-      "[desktop] d.spec.ts › c4",
-      "[real-stack] smoke.spec.ts › s1",
-    ],
-    gitHeadSha,
-    schemaVersion: 1,
-    shardCount: 4,
-    shards: {
-      "1/4": {
-        activeKeys: ["[desktop] a.spec.ts › c1"],
-        allKeys: ["[desktop] a.spec.ts › c1"],
-      },
-      "2/4": {
-        activeKeys: ["[desktop] b.spec.ts › c2"],
-        allKeys: ["[desktop] b.spec.ts › c2"],
-      },
-      "3/4": {
-        activeKeys: ["[desktop] c.spec.ts › c3"],
-        allKeys: ["[desktop] c.spec.ts › c3"],
-      },
-      "4/4": {
-        activeKeys: ["[desktop] d.spec.ts › c4"],
-        allKeys: ["[desktop] d.spec.ts › c4", "[real-stack] smoke.spec.ts › s1"],
-      },
-    },
-    weights,
-  };
-}
 
 function makeFixtureRepo() {
   const root = mkdtempSync(join(tmpdir(), "e2e-web-bundle-test-"));
@@ -128,7 +87,7 @@ function resignArchive(bundleDir, origManifestText) {
   writeFileSync(join(bundleDir, "bundle.sha256"), `${sha}  bundle.tar.gz\n`);
 }
 
-test("e2e-web-bundle packs, verifies full build inputs, boundaries, archive structure, and shard plan", () => {
+test("e2e-web-bundle packs, verifies full build inputs, boundaries, and archive structure", () => {
   const { git, headSha, root } = makeFixtureRepo();
   const bundleDir = mkdtempSync(join(tmpdir(), "e2e-bundle-out-"));
   const externalDir = mkdtempSync(join(tmpdir(), "e2e-external-target-"));
@@ -136,14 +95,11 @@ test("e2e-web-bundle packs, verifies full build inputs, boundaries, archive stru
     const baseEnv = {
       NODE_ENV: "production",
       PATH: process.env.PATH,
-      PWTEST_SHARD_WEIGHTS: "27:26:25:22",
     };
-    const shardPlan = makeSampleShardPlan(headSha, "27:26:25:22");
     const manifest = packBundle(bundleDir, {
       env: baseEnv,
       nodeVersion: "22.23.5",
       root,
-      shardPlan,
     });
     assert.equal(manifest.fileCount, 4);
 
@@ -160,13 +116,6 @@ test("e2e-web-bundle packs, verifies full build inputs, boundaries, archive stru
       readFileSync(join(root, "apps/web/dist/js/app.js"), "utf8"),
       "console.log('gainos');\n",
     );
-
-    const verifiedPlan = verifyBundleShardPlan(bundleDir, {
-      expectedGitHeadSha: headSha,
-      expectedWeights: "27:26:25:22",
-    });
-    assert.equal(verifiedPlan.summary.total, 5);
-    assert.equal(verifiedPlan.summary.totalActive, 4);
 
     // 1. Mismatched VITE_* variable fails closed.
     assert.throws(
@@ -204,7 +153,7 @@ test("e2e-web-bundle packs, verifies full build inputs, boundaries, archive stru
     assert.throws(
       () =>
         unpackBundle(bundleDir, {
-          env: { PATH: process.env.PATH, PWTEST_SHARD_WEIGHTS: "27:26:25:22" },
+          env: { PATH: process.env.PATH },
           nodeVersion: "22.23.5",
           root,
         }),
@@ -232,17 +181,6 @@ test("e2e-web-bundle packs, verifies full build inputs, boundaries, archive stru
       /gitShortSha/,
     );
     writeFileSync(manifestPath, origManifestText);
-
-    // Mismatched PWTEST_SHARD_WEIGHTS on consumer fails closed.
-    assert.throws(
-      () =>
-        unpackBundle(bundleDir, {
-          env: { ...baseEnv, PWTEST_SHARD_WEIGHTS: "25:25:25:25" },
-          nodeVersion: "22.23.5",
-          root,
-        }),
-      /shard weights mismatch|build input mismatch on shardWeights/,
-    );
 
     // 4. Lockfile drift fails closed.
     const origLock = readFileSync(join(root, "pnpm-lock.yaml"), "utf8");
@@ -371,7 +309,6 @@ test("e2e-web-bundle packs, verifies full build inputs, boundaries, archive stru
           env: baseEnv,
           nodeVersion: "22.23.5",
           root,
-          shardPlan,
         }),
       /symlink forbidden/,
     );

@@ -1,7 +1,7 @@
 # 界面设计系统（Ant Design 基线 · 企业级）
 
 > 2026-11-23 起生效。所有登录后业务页面（`/ops`、登录/注册/异常页除外）以本文为准；
-> 色值来源仍是 [token-mapping.md](../evidence/ui-restyle/token-mapping.md) 与 `apps/web/src/app.vue` 的 `GS_BRAND`。
+> 色值来源以 `apps/web/src/app.vue` 的 `GS_BRAND` 为准。
 > 视觉目标：成熟、稳定、可长期维护的企业级数据平台（参考腾道一类 B2B 数据系统），不追逐装饰性潮流。
 
 ## 1. 唯一实现路径
