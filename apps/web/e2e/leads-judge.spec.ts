@@ -213,7 +213,7 @@ test('五维判定在列表/详情只展示业务语言，雷达图可读', asyn
   await page.setViewportSize({ height: 993, width: 1586 });
   await page.waitForTimeout(300);
   await page.screenshot({
-    path: 'docs/evidence/ui-restyle/antd-system/leads-judge-wide-light.png',
+    path: 'test-results/ui-restyle/antd-system/leads-judge-wide-light.png',
   });
   await page.setViewportSize({ height: 900, width: 1440 });
   await page.waitForTimeout(300);
@@ -252,7 +252,7 @@ test('五维判定在列表/详情只展示业务语言，雷达图可读', asyn
   await page.setViewportSize({ height: 1800, width: 1440 });
   await page.screenshot({
     fullPage: true,
-    path: 'docs/evidence/ui-restyle/antd-system/leads-judge-light.png',
+    path: 'test-results/ui-restyle/antd-system/leads-judge-light.png',
   });
   await page.setViewportSize({ height: 900, width: 1440 });
 
@@ -272,7 +272,7 @@ test('五维判定在列表/详情只展示业务语言，雷达图可读', asyn
   ).toBeVisible();
   await page.screenshot({
     fullPage: true,
-    path: 'docs/evidence/ui-restyle/antd-system/leads-detail-judge-light.png',
+    path: 'test-results/ui-restyle/antd-system/leads-detail-judge-light.png',
   });
 
   // 深色主题：从账号菜单切入深色，确认雷达/评分/维度色都跟主题走
@@ -280,19 +280,19 @@ test('五维判定在列表/详情只展示业务语言，雷达图可读', asyn
   await page.waitForTimeout(800);
   await page.screenshot({
     fullPage: true,
-    path: 'docs/evidence/ui-restyle/antd-system/leads-detail-judge-dark.png',
+    path: 'test-results/ui-restyle/antd-system/leads-detail-judge-dark.png',
   });
   await page.goto('/leads');
   await page.waitForLoadState('networkidle').catch(() => {});
   await page.locator("[data-gs='leads-display-card']").click();
   await page.screenshot({
     fullPage: true,
-    path: 'docs/evidence/ui-restyle/antd-system/leads-judge-dark.png',
+    path: 'test-results/ui-restyle/antd-system/leads-judge-dark.png',
   });
   await page.setViewportSize({ height: 993, width: 1586 });
   await page.waitForTimeout(300);
   await page.screenshot({
-    path: 'docs/evidence/ui-restyle/antd-system/leads-judge-wide-dark.png',
+    path: 'test-results/ui-restyle/antd-system/leads-judge-wide-dark.png',
   });
 
   // 「⋯」更多操作必须真的弹出菜单：antdv 的 Dropdown 只认 #overlay，

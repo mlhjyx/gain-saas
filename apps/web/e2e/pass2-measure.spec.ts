@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 
 import { expect, test } from '@playwright/test';
 
@@ -118,8 +118,9 @@ test('pass2 measurable specs', async ({ page }) => {
   });
 
   const report = { generatedAt: new Date().toISOString(), leads, workspace };
+  mkdirSync('test-results/ui-restyle/pass2', { recursive: true });
   writeFileSync(
-    'docs/evidence/ui-restyle/pass2/measurements.json',
+    'test-results/ui-restyle/pass2/measurements.json',
     `${JSON.stringify(report, null, 2)}\n`,
   );
   console.log('PASS2_MEASUREMENTS', JSON.stringify(report));

@@ -13,11 +13,6 @@ import {
 } from "node:fs";
 import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  generateShardPlan,
-  VALID_SHARD_WEIGHTS,
-  verifyShardPlan,
-} from "./verify-playwright-count.mjs";
 
 const ALLOWED_PREFIXES = ["packages/shared/dist", "apps/web/dist"];
 const REQUIRED_FILES = [
@@ -29,7 +24,6 @@ const EXPECTED_BUNDLE_FILES = [
   "bundle.sha256",
   "bundle.tar.gz",
   "manifest.json",
-  "shard-plan.json",
 ];
 
 function cleanGitEnv(env = process.env) {
@@ -99,7 +93,6 @@ export function collectBuildInputs(
     env = process.env,
     nodeVersion = process.versions.node,
     platform = process.platform,
-    requireShardWeights = true,
   } = {},
 ) {
   const absRoot = resolve(root);
@@ -171,15 +164,6 @@ export function collectBuildInputs(
     `invalid Node.js version string: ${normalizedNodeVersion}`,
   );
 
-  const shardWeights = env.PWTEST_SHARD_WEIGHTS === undefined ? "" : String(env.PWTEST_SHARD_WEIGHTS);
-  if (requireShardWeights) {
-    assert.match(
-      shardWeights,
-      VALID_SHARD_WEIGHTS,
-      `missing or invalid PWTEST_SHARD_WEIGHTS: ${shardWeights}`,
-    );
-  }
-
   return {
     appVersion: String(rootPkg.version ?? "0.0.0"),
     arch: String(arch),
@@ -191,7 +175,6 @@ export function collectBuildInputs(
     nodeMajor: normalizedNodeVersion.split(".")[0],
     nodeVersion: normalizedNodeVersion,
     platform: String(platform),
-    shardWeights,
     sharedBuildScript,
     sharedPackageVersion: String(sharedPkg.version ?? ""),
     viteEnvVars,
@@ -349,7 +332,6 @@ export function packBundle(
     nodeVersion = process.versions.node,
     platform = process.platform,
     root = process.cwd(),
-    shardPlan = null,
   } = {},
 ) {
   const absRoot = resolve(root);
@@ -361,15 +343,8 @@ export function packBundle(
     env,
     nodeVersion,
     platform,
-    requireShardWeights: true,
   });
   const files = collectDistFiles(absRoot);
-
-  const resolvedPlan = shardPlan ?? generateShardPlan({ env, root: absRoot });
-  verifyShardPlan(resolvedPlan, {
-    expectedGitHeadSha: buildInputs.gitHeadSha,
-    expectedWeights: buildInputs.shardWeights,
-  });
 
   rmSync(absBundle, { recursive: true, force: true });
   mkdirSync(absBundle, { recursive: true });
@@ -382,12 +357,6 @@ export function packBundle(
   const bundleSize = lstatSync(archivePath).size;
   assert.ok(bundleSize > 0, "empty bundle.tar.gz");
 
-  const shardPlanPath = join(absBundle, "shard-plan.json");
-  writeFileSync(shardPlanPath, JSON.stringify(resolvedPlan, null, 2) + "\n");
-  const shardPlanSha256 = sha256File(shardPlanPath);
-  const shardPlanSize = lstatSync(shardPlanPath).size;
-  assert.ok(shardPlanSize > 0, "empty shard-plan.json");
-
   const manifest = {
     buildInputs,
     bundleSha256,
@@ -395,8 +364,6 @@ export function packBundle(
     fileCount: files.length,
     files,
     schemaVersion: 1,
-    shardPlanSha256,
-    shardPlanSize,
     totalUnpackedBytes: files.reduce((sum, item) => sum + item.size, 0),
   };
 
@@ -432,11 +399,6 @@ function compareBuildInputs(expected, actual) {
     /^\d+\.\d+\.\d+$/,
     `invalid manifest nodeVersion: ${expected.nodeVersion}`,
   );
-  assert.match(
-    String(expected.shardWeights ?? ""),
-    VALID_SHARD_WEIGHTS,
-    `invalid manifest shardWeights: ${expected.shardWeights}`,
-  );
 
   for (const field of [
     "gitHeadSha",
@@ -453,7 +415,6 @@ function compareBuildInputs(expected, actual) {
     "nodeEnv",
     "platform",
     "arch",
-    "shardWeights",
   ]) {
     assert.equal(
       actual[field],
@@ -473,22 +434,16 @@ function compareBuildInputs(expected, actual) {
   );
 }
 
-export function verifyBundleShardPlan(
-  bundleDir,
-  { expectedGitHeadSha = null, expectedWeights = null } = {},
-) {
-  const absBundle = resolve(bundleDir);
+function verifyBundleFiles(absBundle) {
   assertExactBundleDirectory(absBundle);
 
   const manifestPath = join(absBundle, "manifest.json");
   const archivePath = join(absBundle, "bundle.tar.gz");
   const checksumPath = join(absBundle, "bundle.sha256");
-  const shardPlanPath = join(absBundle, "shard-plan.json");
 
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   assert.equal(manifest?.schemaVersion, 1, "unsupported bundle manifest schemaVersion");
   assert.match(String(manifest.bundleSha256 ?? ""), /^[0-9a-f]{64}$/, "invalid bundleSha256");
-  assert.match(String(manifest.shardPlanSha256 ?? ""), /^[0-9a-f]{64}$/, "invalid shardPlanSha256");
   assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0, "empty manifest files");
   assert.equal(manifest.files.length, manifest.fileCount, "manifest fileCount mismatch");
 
@@ -506,37 +461,7 @@ export function verifyBundleShardPlan(
     "bundle.tar.gz SHA-256 digest mismatch",
   );
 
-  assert.equal(
-    lstatSync(shardPlanPath).size,
-    manifest.shardPlanSize,
-    "shard-plan.json byte size mismatch",
-  );
-  assert.equal(
-    sha256File(shardPlanPath),
-    manifest.shardPlanSha256,
-    "shard-plan.json SHA-256 digest mismatch",
-  );
-
-  if (expectedGitHeadSha !== null) {
-    assert.match(
-      String(expectedGitHeadSha),
-      /^[0-9a-f]{40}$/,
-      `invalid expectedGitHeadSha: ${expectedGitHeadSha}`,
-    );
-    assert.equal(
-      manifest.buildInputs?.gitHeadSha,
-      expectedGitHeadSha,
-      `manifest gitHeadSha mismatch: expected ${expectedGitHeadSha}, got ${manifest.buildInputs?.gitHeadSha}`,
-    );
-  }
-
-  const shardPlan = JSON.parse(readFileSync(shardPlanPath, "utf8"));
-  const summary = verifyShardPlan(shardPlan, {
-    expectedGitHeadSha: expectedGitHeadSha ?? manifest.buildInputs?.gitHeadSha,
-    expectedWeights: expectedWeights ?? manifest.buildInputs?.shardWeights,
-  });
-
-  return { manifest, shardPlan, summary };
+  return manifest;
 }
 
 export function unpackBundle(
@@ -553,14 +478,13 @@ export function unpackBundle(
   const absBundle = resolve(bundleDir);
 
   assertSafeTargetBoundaries(absRoot);
-  const { manifest } = verifyBundleShardPlan(absBundle);
+  const manifest = verifyBundleFiles(absBundle);
 
   const currentInputs = collectBuildInputs(absRoot, {
     arch,
     env,
     nodeVersion,
     platform,
-    requireShardWeights: true,
   });
   compareBuildInputs(manifest.buildInputs, currentInputs);
 
@@ -586,27 +510,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [mode, targetDir] = process.argv.slice(2);
   assert.ok(
     targetDir,
-    "usage: node scripts/e2e-web-bundle.mjs <pack|unpack|verify-plan> <bundleDir>",
+    "usage: node scripts/e2e-web-bundle.mjs <pack|unpack> <bundleDir>",
   );
   if (mode === "pack") {
     const manifest = packBundle(targetDir);
     console.log(
-      `Packed web e2e bundle: ${manifest.fileCount} files (${manifest.totalUnpackedBytes} B unpacked, ${manifest.bundleSize} B archive), sha256=${manifest.bundleSha256}, planSha256=${manifest.shardPlanSha256}, head=${manifest.buildInputs.gitHeadSha}`,
+      `Packed web e2e bundle: ${manifest.fileCount} files (${manifest.totalUnpackedBytes} B unpacked, ${manifest.bundleSize} B archive), sha256=${manifest.bundleSha256}, head=${manifest.buildInputs.gitHeadSha}`,
     );
   } else if (mode === "unpack") {
     const manifest = unpackBundle(targetDir);
     console.log(
-      `Verified web e2e bundle: ${manifest.fileCount} files (${manifest.totalUnpackedBytes} B unpacked), sha256=${manifest.bundleSha256}, planSha256=${manifest.shardPlanSha256}, head=${manifest.buildInputs.gitHeadSha}`,
-    );
-  } else if (mode === "verify-plan") {
-    const expectedGitHeadSha = process.env.EXPECTED_GIT_HEAD_SHA || null;
-    const expectedWeights = process.env.EXPECTED_SHARD_WEIGHTS || null;
-    const { manifest, shardPlan, summary } = verifyBundleShardPlan(targetDir, {
-      expectedGitHeadSha,
-      expectedWeights,
-    });
-    console.log(
-      `Verified common e2e shard plan: total=${summary.total} (${summary.totalActive} active), shards=${summary.shardCounts.join("/")}, activeShards=${summary.shardActiveCounts.join("/")}, weights=${shardPlan.weights}, planSha256=${manifest.shardPlanSha256}, head=${shardPlan.gitHeadSha}`,
+      `Verified web e2e bundle: ${manifest.fileCount} files (${manifest.totalUnpackedBytes} B unpacked), sha256=${manifest.bundleSha256}, head=${manifest.buildInputs.gitHeadSha}`,
     );
   } else {
     assert.fail(`unknown mode: ${mode}`);

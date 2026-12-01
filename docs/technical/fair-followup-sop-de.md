@@ -57,7 +57,7 @@
 
 - 跟进率：T+48h ≥90%（`outreach_consent.created_at` vs 展会结束时间）。
 - 合规：DE 邮件零未同意（ch05 §5.3.2.3 审计 SQL = 0）；每通电话 100% 关联有效 basis；Abmahnung = 0。
-- 证据归档：`docs/evidence/p4-fair/`（展会名录来源、badge 表单截图去标识化、拨号记录导出、审计 SQL 结果）。
+- 证据归档：按当次验收记录归档（展会名录来源、badge 表单截图去标识化、拨号记录导出、审计 SQL 结果）。
 
 ## 6. 待办（阻塞项）
 

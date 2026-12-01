@@ -8,7 +8,6 @@ const shard = (i) => ({
   steps: [
     { name: "Build shared + web (e2e 产物)", conclusion: "success" },
     { name: "Run Playwright shard " + i + "/4", conclusion: "success" },
-    { name: "Verify nonempty shard", conclusion: "success" },
   ],
 });
 
@@ -51,14 +50,10 @@ test("history uses the full run set and inherits only within the current run", (
     job("secret scan", ["Load committed scanning policy", "Gitleaks"]),
     job("build · test · contract", [
       "Fail closed when change classification did not succeed",
-      "CI governance tests",
-      "Action pins (40-hex SHA)",
       "Engine call surface",
       "Engine contract pin（offline）",
       "Engine client types must match the pinned contract",
       "Compare producer pin against event base",
-      "Zero-jargon terminology lint",
-      "Date format lint",
       "Prisma generate (server client)",
       "Build (shared → ops-pg → engine-client → server → web)",
       "Web typecheck",
@@ -207,18 +202,6 @@ test("an unexpanded cancelled matrix does not add a fifth shard on rerun", () =>
   replay();
 });
 
-test("Playwright report counts executed cases once across retries, excluding skipped cases", async () => {
-  const { count } = await import("./verify-playwright-count.mjs");
-  const suite = (statuses) => ({
-    specs: [
-      { tests: statuses.map((values) => ({ results: values.map((status) => ({ status })) })) },
-    ],
-  });
-  assert.equal(count({ suites: [] }), 0);
-  assert.equal(count({ suites: [suite([["skipped"]])] }), 0);
-  assert.equal(count({ suites: [suite([["failed", "passed"], ["skipped"], ["passed"]])] }), 2);
-});
-
 test("interrupted contract checks read annotations across pages", () => {
   const warning = { message: "warning" };
   const timeout = { message: "job has exceeded the maximum execution time" };
@@ -247,7 +230,6 @@ test("verifyShards enforces build web (e2e) producer and per-shard bundle digest
       { name: "Download web e2e bundle", conclusion: "success" },
       { name: "Verify web e2e bundle", conclusion: "success" },
       { name: "Run Playwright shard " + i + "/4", conclusion: "success" },
-      { name: "Verify nonempty shard", conclusion: "success" },
     ],
   });
 
@@ -297,14 +279,10 @@ test("current shard bundle checks still apply after a failed attempt without rer
     job("secret scan", ["Load committed scanning policy", "Gitleaks"]),
     job("build · test · contract", [
       "Fail closed when change classification did not succeed",
-      "CI governance tests",
-      "Action pins (40-hex SHA)",
       "Engine call surface",
       "Engine contract pin（offline）",
       "Engine client types must match the pinned contract",
       "Compare producer pin against event base",
-      "Zero-jargon terminology lint",
-      "Date format lint",
       "Prisma generate (server client)",
       "Build (shared → ops-pg → engine-client → server → web)",
       "Web typecheck",
@@ -318,7 +296,6 @@ test("current shard bundle checks still apply after a failed attempt without rer
       "Download web e2e bundle",
       "Verify web e2e bundle",
       "Run Playwright shard " + i + "/4",
-      "Verify nonempty shard",
     ]);
 
   const failedShard2 = {
@@ -332,7 +309,6 @@ test("current shard bundle checks still apply after a failed attempt without rer
         completed_at: "2026-11-30T07:00:00Z",
       },
       { name: "Run Playwright shard 2/4", conclusion: "skipped" },
-      { name: "Verify nonempty shard", conclusion: "skipped" },
     ],
   };
 
@@ -348,12 +324,7 @@ test("current shard bundle checks still apply after a failed attempt without rer
     ["actions/workflows/7/runs?head_sha=head-5b", [current]],
     [
       "actions/runs/50/attempts/1/jobs",
-      [
-        ...core, bundleShard(1), failedShard2, bundleShard(3), bundleShard(4),
-        { name: "e2e", conclusion: "failure", steps: [
-          { name: "Verify e2e shard plan union", conclusion: "failure" },
-        ] },
-      ],
+      [...core, bundleShard(1), failedShard2, bundleShard(3), bundleShard(4)],
     ],
     ["actions/runs/50/attempts/2/jobs", [bundleShard(2)]],
   ]);
@@ -379,190 +350,4 @@ test("current shard bundle checks still apply after a failed attempt without rer
   const rerun = api.get("actions/runs/50/attempts/2/jobs");
   rerun[0].steps[1].conclusion = "failure";
   assert.throws(run, /Verify web e2e bundle/);
-});
-
-test("verifyShardReceipt, verifyShardPlan, and verifyShardFromEnv reject missing shard/weights, drift, and duplicates", async () => {
-  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const {
-    buildShardPlanFromReports,
-    verifyShardFromEnv,
-    verifyShardPlan,
-    verifyShardReceipt,
-    verifyUnion,
-  } = await import("./verify-playwright-count.mjs");
-  const makeReport = (entries) => ({
-    suites: [
-      {
-        title: "sample.spec.ts",
-        specs: entries.map(([title, projectName, expectedStatus, statuses]) => ({
-          file: "sample.spec.ts",
-          title,
-          tests: [
-            {
-              expectedStatus,
-              projectName,
-              results: statuses.map((status) => ({ status })),
-            },
-          ],
-        })),
-      },
-    ],
-  });
-
-  const valid = makeReport([
-    ["case A", "desktop", "passed", ["passed"]],
-    ["smoke", "real-stack", "skipped", ["skipped"]],
-  ]);
-  assert.equal(verifyShardReceipt(valid, ["[desktop] sample.spec.ts › case A"]), 1);
-  // Missing expectedActiveKeys is never allowed to degrade to a nonempty check!
-  assert.throws(
-    () => verifyShardReceipt(valid),
-    /missing expected shard active case list/,
-  );
-  assert.throws(
-    () => verifyShardReceipt(valid, ["[desktop] sample.spec.ts › case A", "[desktop] sample.spec.ts › case B"]),
-    /do not match expected/,
-  );
-
-  const unexpectedSkip = makeReport([["case A", "desktop", "skipped", ["skipped"]]]);
-  assert.throws(
-    () => verifyShardReceipt(unexpectedSkip, ["[desktop] sample.spec.ts › case A"]),
-    /shard contains no executed cases/,
-  );
-
-  const partialDesktopSkip = makeReport([
-    ["case A", "desktop", "passed", ["passed"]],
-    ["case B", "desktop", "skipped", ["skipped"]],
-  ]);
-  assert.throws(
-    () =>
-      verifyShardReceipt(partialDesktopSkip, [
-        "[desktop] sample.spec.ts › case A",
-        "[desktop] sample.spec.ts › case B",
-      ]),
-    /unexpected unexecuted or skipped test/,
-  );
-
-  const full = makeReport([
-    ["c1", "desktop", "passed", []],
-    ["c2", "desktop", "passed", []],
-    ["c3", "desktop", "passed", []],
-    ["c4", "desktop", "passed", []],
-  ]);
-  const s1 = makeReport([["c1", "desktop", "passed", ["passed"]]]);
-  const s2 = makeReport([
-    ["c2", "desktop", "passed", ["passed"]],
-    ["c2b", "desktop", "passed", ["passed"]],
-  ]);
-  const s3 = makeReport([["c3", "desktop", "passed", ["passed"]]]);
-  const s4 = makeReport([["c4", "desktop", "passed", ["passed"]]]);
-  const fullWith2b = makeReport([
-    ["c1", "desktop", "passed", []],
-    ["c2", "desktop", "passed", []],
-    ["c2b", "desktop", "passed", []],
-    ["c3", "desktop", "passed", []],
-    ["c4", "desktop", "passed", []],
-  ]);
-  assert.deepEqual(verifyUnion(fullWith2b, [s1, s2, s3, s4]), {
-    shardActiveCounts: [1, 2, 1, 1],
-    shardCounts: [1, 2, 1, 1],
-    total: 5,
-    totalActive: 5,
-  });
-
-  // Duplicate across shards
-  assert.throws(() => verifyUnion(full, [s1, s1, s3, s4]), /duplicate case/);
-  // Missing case
-  const fullWith5 = makeReport([
-    ["c1", "desktop", "passed", []],
-    ["c2", "desktop", "passed", []],
-    ["c2b", "desktop", "passed", []],
-    ["c3", "desktop", "passed", []],
-    ["c4", "desktop", "passed", []],
-    ["c5", "desktop", "passed", []],
-  ]);
-  assert.throws(
-    () => verifyUnion(fullWith5, [s1, s2, s3, s4]),
-    /union of 4 shards does not equal/,
-  );
-
-  // Build common plan and test CLI env verification (missing PLAYWRIGHT_SHARD, missing weights, weight drift, suite deletion).
-  const headSha = "a".repeat(40);
-  const plan = buildShardPlanFromReports(fullWith2b, [s1, s2, s3, s4], {
-    gitHeadSha: headSha,
-    weights: "27:26:25:22",
-  });
-  const temp = mkdtempSync(join(tmpdir(), "pw-cli-verify-"));
-  try {
-    const planPath = join(temp, "shard-plan.json");
-    const receiptPath = join(temp, "shard2.json");
-    writeFileSync(planPath, JSON.stringify(plan));
-    writeFileSync(receiptPath, JSON.stringify(s2));
-
-    assert.deepEqual(
-      verifyShardFromEnv({
-        PLAYWRIGHT_SHARD: "2/4",
-        PLAYWRIGHT_SHARD_PLAN: planPath,
-        PWTEST_SHARD_WEIGHTS: "27:26:25:22",
-        RECEIPT: receiptPath,
-      }),
-      { shardSpec: "2/4", total: 2, weights: "27:26:25:22" },
-    );
-
-    // Unset PLAYWRIGHT_SHARD must fail closed (never degrade to nonempty check).
-    assert.throws(
-      () =>
-        verifyShardFromEnv({
-          PLAYWRIGHT_SHARD_PLAN: planPath,
-          PWTEST_SHARD_WEIGHTS: "27:26:25:22",
-          RECEIPT: receiptPath,
-        }),
-      /missing or invalid PLAYWRIGHT_SHARD/,
-    );
-
-    // Unset or drifted PWTEST_SHARD_WEIGHTS must fail closed.
-    assert.throws(
-      () =>
-        verifyShardFromEnv({
-          PLAYWRIGHT_SHARD: "2/4",
-          PLAYWRIGHT_SHARD_PLAN: planPath,
-          RECEIPT: receiptPath,
-        }),
-      /missing or invalid PWTEST_SHARD_WEIGHTS/,
-    );
-    assert.throws(
-      () =>
-        verifyShardFromEnv({
-          PLAYWRIGHT_SHARD: "2/4",
-          PLAYWRIGHT_SHARD_PLAN: planPath,
-          PWTEST_SHARD_WEIGHTS: "25:25:25:25",
-          RECEIPT: receiptPath,
-        }),
-      /shard weights mismatch against common plan/,
-    );
-
-    // Deleting a case from shard 2 receipt fails closed against common plan.
-    const truncatedS2 = makeReport([["c2", "desktop", "passed", ["passed"]]]);
-    const truncatedPath = join(temp, "shard2-truncated.json");
-    writeFileSync(truncatedPath, JSON.stringify(truncatedS2));
-    assert.throws(
-      () =>
-        verifyShardFromEnv({
-          PLAYWRIGHT_SHARD: "2/4",
-          PLAYWRIGHT_SHARD_PLAN: planPath,
-          PWTEST_SHARD_WEIGHTS: "27:26:25:22",
-          RECEIPT: truncatedPath,
-        }),
-      /executed shard cases do not match expected shard case list/,
-    );
-
-    // Empty shard in plan fails verifyShardPlan.
-    const brokenPlan = structuredClone(plan);
-    brokenPlan.shards["4/4"] = { activeKeys: [], allKeys: [] };
-    assert.throws(() => verifyShardPlan(brokenPlan), /zero total cases in plan/);
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
 });

@@ -28,7 +28,7 @@ test("both candidate ranges classify real pathname changes conservatively", (t) 
   git("init", "-q");
   git("commit", "-qm", "base", "--allow-empty");
   for (const [path, expected] of [
-    ["docs/changelog.d/change.md", [true, false]],
+    ["docs/engineering/change.md", [true, false]],
     ["apps/server/src/shared/account.test.ts", [false, false]],
     ["apps/web/src/help.md", [false, true]],
     ["packages/shared/README.md", [false, true]],
@@ -46,17 +46,17 @@ test("both candidate ranges classify real pathname changes conservatively", (t) 
   }
   const current = () => git("rev-parse", "HEAD");
   let base = current();
-  chmodSync(join(cwd, "docs/changelog.d/change.md"), 0o755);
-  git("add", "docs/changelog.d/change.md");
+  chmodSync(join(cwd, "docs/engineering/change.md"), 0o755);
+  git("add", "docs/engineering/change.md");
   git("commit", "-qm", "mode");
   assert.deepEqual(classify("push", base, current(), cwd), [false, true]);
   base = current();
-  symlinkSync("other", join(cwd, "docs/changelog.d/link.md"));
-  git("add", "docs/changelog.d/link.md");
+  symlinkSync("other", join(cwd, "docs/engineering/link.md"));
+  git("add", "docs/engineering/link.md");
   git("commit", "-qm", "link");
   assert.deepEqual(classify("pull_request", base, current(), cwd), [false, true]);
   base = current();
-  git("mv", "apps/web/src/help.md", "docs/changelog.d/same.md");
+  git("mv", "apps/web/src/help.md", "docs/engineering/same.md");
   git("commit", "-qm", "move between scopes");
   assert.deepEqual(classify("push", base, current(), cwd), [false, true]);
   assert.deepEqual(classify("push", current(), current(), cwd), [false, true]);

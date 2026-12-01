@@ -17,7 +17,7 @@ import { installMockBackend, loginAs } from './support/mock-backend';
 import { switchTheme } from './support/theme';
 
 const NOW = '2026-11-30T08:00:00.000Z';
-const EVIDENCE_DIR = 'docs/evidence/2026-11-30-product-rules';
+const EVIDENCE_DIR = 'test-results/2026-11-30-product-rules';
 
 mkdirSync(EVIDENCE_DIR, { recursive: true });
 

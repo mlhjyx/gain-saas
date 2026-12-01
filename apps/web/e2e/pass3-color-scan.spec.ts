@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 
 import { expect, test } from '@playwright/test';
 
@@ -193,7 +193,7 @@ test('pass3 color scan + evidence screenshots', async ({ page }) => {
         const name = path.replace(/[/?=&]/g, '_').replace(/^_/, '');
         await page.screenshot({
           fullPage: true,
-          path: `docs/evidence/ui-restyle/pass3/after-${name}-${theme}.png`,
+          path: `test-results/ui-restyle/pass3/after-${name}-${theme}.png`,
         });
       }
     }
@@ -238,8 +238,9 @@ test('pass3 color scan + evidence screenshots', async ({ page }) => {
     }),
     violations,
   };
+  mkdirSync('test-results/ui-restyle/pass3', { recursive: true });
   writeFileSync(
-    'docs/evidence/ui-restyle/pass3/color-scan.json',
+    'test-results/ui-restyle/pass3/color-scan.json',
     `${JSON.stringify(report, null, 2)}\n`,
   );
   const lines = [
@@ -262,7 +263,7 @@ test('pass3 color scan + evidence screenshots', async ({ page }) => {
     ),
   ];
   writeFileSync(
-    'docs/evidence/ui-restyle/pass3/color-scan.txt',
+    'test-results/ui-restyle/pass3/color-scan.txt',
     `${lines.join('\n')}\n`,
   );
   console.log('PASS3_COLOR_UNIQUE_START');
