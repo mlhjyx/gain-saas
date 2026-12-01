@@ -67,7 +67,7 @@ class Session {
 
 interface BriefAsset {
   id?: unknown;
-  brief?: { objective?: unknown; icpSummary?: unknown; budgetCapMicros?: unknown };
+  brief?: { objective?: unknown; icpSummary?: unknown };
 }
 
 interface LiveResult {
@@ -109,8 +109,6 @@ async function main(): Promise<void> {
     const icpSummary = typeof asset.brief?.icpSummary === 'string' ? asset.brief.icpSummary : '';
     // 引擎入口拒绝控制字符：用空格拼接而非换行。
     const objective = `${objectiveRaw}${icpSummary ? `（ICP：${icpSummary}）` : ''}`.slice(0, 500);
-    const budgetCapMicros =
-      typeof asset.brief?.budgetCapMicros === 'number' ? asset.brief.budgetCapMicros : undefined;
 
     const created = await session.call('POST', '/api/campaigns', {
       name: `E2E-M2.2-${runTag}:${briefId}`,
@@ -127,7 +125,6 @@ async function main(): Promise<void> {
 
     const draft = await session.call('POST', `/api/campaigns/${campaignId}/plan-drafts`, {
       objective,
-      ...(budgetCapMicros !== undefined ? { budgetCapMicros } : {}),
     });
     const jobId =
       draft.status === 201 || draft.status === 202 || draft.status === 200

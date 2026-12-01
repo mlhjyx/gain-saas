@@ -12,7 +12,6 @@
     "closeMenu": "关闭菜单",
     "notifications": "通知",
     "settings": "设置",
-    "wallet": "积分钱包",
     "account": "账号",
     "unreadBadge": "{count} 条未读通知"
   },
@@ -27,7 +26,6 @@
     "running": "寻源中",
     "companyUnit": "家",
     "runUnit": "轮",
-    "walletDisabled": "未启用",
     "recentReview": "最近待判断",
     "noReview": "目前没有待判断的买家。",
     "noPreview": "未能读到买家预览，可打开线索列表查看。",

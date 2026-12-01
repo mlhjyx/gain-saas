@@ -49,15 +49,13 @@ const panelId = useId();
 
 const searchLabel = computed(() => $t('gainosUi1.nav.searchPlaceholder'));
 const settingsLabel = computed(() => $t('gainosUi1.nav.settings'));
-const walletLabel = computed(() => $t('gainosUi1.nav.wallet'));
 const showFlowChip = computed(() => isFlowPath(route.path));
 
 const initial = computed(() =>
   (props.userEmail || props.workspaceName || 'G').trim().slice(0, 1).toUpperCase(),
 );
 
-const walletActive = computed(() => route.path === '/settings/account' && route.hash === '#wallet');
-const settingsActive = computed(() => route.path.startsWith('/settings') && !walletActive.value);
+const settingsActive = computed(() => route.path.startsWith('/settings'));
 
 const accountOpen = ref(false);
 function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings') {
@@ -135,18 +133,6 @@ function accountAction(action: 'logout' | 'notifications' | 'search' | 'settings
       <FlowProgressBar v-if="showFlowChip" />
 
       <ul :aria-label="settingsLabel" class="sdr-footer__rows">
-        <li>
-          <RouterLink
-            :aria-current="walletActive ? 'page' : undefined"
-            :class="{ 'is-active': walletActive }"
-            class="sdr-row sdr-footer__row"
-            data-gs="nav-wallet"
-            to="/settings/account#wallet"
-          >
-            <SdrIcon name="lucide:wallet" :size="16" />
-            <span class="sdr-row__label">{{ walletLabel }}</span>
-          </RouterLink>
-        </li>
         <li>
           <button
             :aria-current="settingsActive ? 'page' : undefined"

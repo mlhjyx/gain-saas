@@ -15,12 +15,6 @@ import {
   type RevisionPage,
 } from "#/api/market-candidates";
 
-const PREDISPATCH_BUDGET_CODES = new Set([
-  "EXECUTION_BUDGET_QUOTE_UNAVAILABLE",
-  "EXECUTION_BUDGET_QUOTE_INVALID",
-  "EXECUTION_BUDGET_GRANT_FAILED",
-]);
-
 export type UserFeedbackDraft = {
   action: FeedbackInput["action"];
   reason: string;
@@ -32,6 +26,7 @@ type PendingReference = {
   intentId: string;
   generationId?: string;
   attempted: boolean;
+  // 旧客户端可能在本地留有一次被配额拦下的请求，恢复时仍按未派发处理。
   rejectedBeforeDispatch?: true;
 };
 const STORAGE = "gainos-market-candidate-pending-v1";
@@ -421,31 +416,9 @@ export function useMarketCandidates(company: Ref<string>, context: Ref<string>) 
       await applyGeneration(result, e);
     } catch (err) {
       if (e === epoch) {
-        const code = errorCode(err);
-        const predispatch = !received && PREDISPATCH_BUDGET_CODES.has(code);
-        if (predispatch) {
-          // BFF 在 engine.call 前已确定拒绝，未产生 wire；保持 PREPARED 并允许用户显式重试。
-          generation.value = readDenied.value ? null : g;
-          if (pending.value) {
-            pending.value.attempted = false;
-            delete pending.value.rejectedBeforeDispatch;
-            persist();
-          }
-        } else if (
-          !received &&
-          errorStatus(err) === 402 &&
-          code === "WORKSPACE_BUDGET_EXCEEDED"
-        ) {
-          generation.value = readDenied.value ? null : g;
-          if (pending.value) {
-            pending.value.rejectedBeforeDispatch = true;
-            persist();
-          }
-        } else
-          generation.value =
-            received || readDenied.value
-              ? null
-              : { ...g, phase: "RESULT_UNKNOWN", reasonCode: "RESULT_UNKNOWN", set: null };
+        generation.value = received || readDenied.value
+          ? null
+          : { ...g, phase: "RESULT_UNKNOWN", reasonCode: "RESULT_UNKNOWN", set: null };
         setError(err);
         if (!received && denied(err)) writeDenied.value = true;
       }

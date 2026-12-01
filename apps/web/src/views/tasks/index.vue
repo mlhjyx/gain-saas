@@ -584,8 +584,7 @@ const columns = computed(() => [
       @ok="dialog === 'generate' ? generatePlan() : launchPlan()"
     >
       <div class="tasks-body">
-        <p>{{ $t(dialog === 'generate' ? 'gainosBuyerJourney.sourcing.generateConfirm' : activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryBilling' : 'gainosBuyerJourney.sourcing.startBilling') }}</p>
-        <RouterLink v-if="dialog === 'launch'" class="tk__link" :to="{ path: '/settings/account', hash: '#wallet' }">{{ $t('gainosBuyerJourney.sourcing.wallet') }}</RouterLink>
+        <p>{{ $t(dialog === 'generate' ? 'gainosBuyerJourney.sourcing.generateConfirm' : activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryConfirm' : 'gainosBuyerJourney.sourcing.startConfirm') }}</p>
         <ErrorNotice v-if="operationError" v-bind="operationError" />
       </div>
     </Modal>

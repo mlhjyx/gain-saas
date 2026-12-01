@@ -31,8 +31,7 @@ const createJobBody = z.object({
   objective: z.string().trim().min(1).max(500).optional(),
   icpId: z.string().uuid().optional(),
   audienceSizeCap: z.number().int().min(1).max(1000).optional(),
-  budgetCapMicros: z.number().int().min(0).optional(),
-  // M2.2：请求级重规划预算（0–2，缺省 0）。计划会原样回声该值；
+  // M2.2：请求级重规划次数（0–2，缺省 0）。计划会原样回声该值；
   // ≥1 时人工拒绝会触发一次自动重生成（CampaignReplanService）。
   maxReplans: z.number().int().min(0).max(2).optional(),
 });
@@ -233,7 +232,7 @@ export class CampaignPlanJobService {
     const objective = job.objective;
 
     try {
-      await this.engine.trigger(tenant, {
+      await this.engine.trigger({
         workspaceId: tenant.workspaceId,
         campaignId,
         jobId,
@@ -243,13 +242,10 @@ export class CampaignPlanJobService {
           parsed.data.audienceSizeCap ?? this.config.CAMPAIGN_AUDIENCE_SIZE_CAP_MAX,
           this.config.CAMPAIGN_AUDIENCE_SIZE_CAP_MAX,
         ),
-        ...(parsed.data.budgetCapMicros !== undefined
-          ? { budgetCapMicros: parsed.data.budgetCapMicros }
-          : {}),
         ...(parsed.data.maxReplans !== undefined ? { maxReplans: parsed.data.maxReplans } : {}),
       });
     } catch (error) {
-      // 触发失败（quote/引擎拒绝/不可达）：job 立即 FAILED，重试须重新发起（新 jobId + 新 Grant）。
+      // 引擎拒绝或不可达时记录 job FAILED，再次发起会分配新的 jobId。
       await this.prisma
         .withWorkspace(tenant.workspaceId, (tx) =>
           tx.campaignPlanJob.updateMany({
@@ -323,10 +319,7 @@ export class CampaignPlanJobService {
     }
     const { jobId, workspaceId, campaignId, plan } = parsed.data;
     const replanHistory = parsed.data.replanHistory;
-    const { plan: validated, planHash } = await this.campaigns.validateRevisionPlan(
-      workspaceId,
-      plan,
-    );
+    const { plan: validated, planHash } = this.campaigns.validateRevisionPlan(plan);
 
     const precheck = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       const existing = await tx.campaignPlanJob.findFirst({

@@ -4,14 +4,9 @@ import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { type CanActivate, type ExecutionContext, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { EngineHttp } from './engine-http.js';
-import { EngineBudgetGrantService, EngineBudgetQuoteError } from './engine-budget-grant.service.js';
-import {
-  WorkspaceBudgetPolicyService,
-  WorkspaceBudgetQuotaExceededError,
-} from './workspace-budget-policy.service.js';
 import { OnboardingController } from './onboarding.controller.js';
 import { AcquisitionTasksController } from './acquisition-tasks.controller.js';
-import { BFF_ROUTES, PLATFORM_LAWFUL_BASIS, budgetQuoteRequest, engineRequestBody, injectPlatformLawfulBasis, type BffRoute } from './routes.js';
+import { BFF_ROUTES, PLATFORM_LAWFUL_BASIS, engineRequestBody, injectPlatformLawfulBasis, type BffRoute } from './routes.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { TenantModule } from '../tenant/tenant.module.js';
@@ -21,15 +16,6 @@ import { APP_CONFIG, ConfigModule } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { ComplianceDeclarationService } from '../service/compliance-declaration.service.js';
-import { WalletModule } from '../wallet/wallet.module.js';
-import { WalletService } from '../wallet/wallet.service.js';
-import { InsufficientCreditsError, WalletFrozenError } from '../wallet/wallet.types.js';
-import {
-  buildBffHoldIdempotencyKey,
-  extractDiscoveryRunId,
-  extractSyncBillableUnits,
-  resolveBffWalletAction,
-} from '../wallet/bff-wallet-billing.js';
 import { copyForError, ENGINE_ERROR_COPY, type ClientErrorBody } from '@gain-saas/shared';
 
 /**
@@ -94,11 +80,9 @@ export class BffHandler {
 
   constructor(
     private readonly engine: EngineHttp,
-    private readonly budget: EngineBudgetGrantService,
     private readonly audit: AuditService,
     private readonly compliance: ComplianceDeclarationService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
-    @Optional() private readonly wallet?: WalletService,
     @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
@@ -152,23 +136,22 @@ export class BffHandler {
     const binaryBody = route.binary ? (Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)) : undefined;
     let body = ['POST', 'PATCH'].includes(req.method) && !route.binary && req.body ? req.body : undefined;
     // 联系人三路由的合法依据由平台统一注入（请求显式携带时不覆盖；2026-11-04 取消租户声明）。
-    // 注入必须发生在 quote 之前——guess/verify 的 quote 绑定 body，改在后会 SCOPE_MISMATCH。
     if (route.complianceInject && req.method === 'POST') {
       body = injectPlatformLawfulBasis(body);
     }
-    // 引擎镜像升级前，discover attemptId 既不能进 quote 也不能进转发体。
+    // 引擎镜像升级前，discover attemptId 既不能进转发体。
     // 单一能力语义（2026-11-04）：两个开关只要有一个打开，就视为引擎镜像支持 attemptId；
-    // 未升级的旧镜像默认两者都关，派发前从 quote 与转发体里剥离。
+    // 未升级的旧镜像默认两者都关，派发前从转发体里剥离。
     const attemptPassthroughEnabled =
       this.config.ENGINE_DISCOVER_ATTEMPT_ID_ENABLED || this.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED;
-    const quoteOptions = {
+    const requestOptions = {
       discoverAttemptId: attemptPassthroughEnabled,
       writeAttemptId: attemptPassthroughEnabled,
       manufacturerNetwork: this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED,
     };
     let forwardBody: unknown;
     try {
-      forwardBody = engineRequestBody(route, body, quoteOptions);
+      forwardBody = engineRequestBody(route, body, requestOptions);
     } catch (error) {
       if (!(error instanceof Error) || !['MANUFACTURER_NETWORK_REVISION_INVALID', 'MANUFACTURER_NETWORK_NOT_AVAILABLE'].includes(error.message)) throw error;
       res.status(400).json(this.engine.toClientError(400, { error: { code: error.message, message: '当前搜索配置不可用，请刷新后重试' } }, req.headers?.['accept-language'] as string | undefined));
@@ -178,110 +161,6 @@ export class BffHandler {
     const idempotencyKey = req.get('idempotency-key');
     if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
 
-    // M9 充值钱包灰度扣费（WALLET_BILLING_ENABLED=true 时生效，默认 false）：
-    // 建档与 ICP 免费；核心收费动作按「预占 → 执行 → 有效产出实扣 / 失败自动退还」闭环处理。
-    const walletSpec = this.wallet?.billingEnabled
-      ? resolveBffWalletAction(route.method, route.enginePath)
-      : null;
-    let activeHoldId: string | null = null;
-    if (walletSpec && this.wallet) {
-      const refId = params[walletSpec.refParam] ?? route.saasPath;
-      const holdKey = buildBffHoldIdempotencyKey(walletSpec, refId, idempotencyKey, forwardBody);
-      try {
-        const held = await this.wallet.holdCredits(tenant.workspaceId, {
-          idempotencyKey: holdKey,
-          actionCode: walletSpec.actionCode,
-          refType: walletSpec.refType,
-          refId,
-          actorId: tenant.userId,
-        });
-        // 仅新建的预占单才归属本次请求释放/结算；若命中幂等重放（idempotent === true），
-        // 绝不得在并发或重试遇上游 409/5xx/超时时误释放原在途请求的 HELD 冻结（防 0 积分白嫖）。
-        if (!held.free && !held.idempotent && held.hold) {
-          activeHoldId = held.hold.id;
-        }
-      } catch (err) {
-        const lang = req.headers?.['accept-language'] as string | undefined;
-        if (err instanceof InsufficientCreditsError) {
-          const copy = copyForError('INSUFFICIENT_CREDITS', lang);
-          res.status(402).json({
-            error: {
-              code: 'INSUFFICIENT_CREDITS',
-              userCopy: { title: copy.title, why: copy.why, next: copy.next },
-              details: {
-                availableCredits: err.availableCredits,
-                requiredCredits: err.requiredCredits,
-                actionCode: err.actionCode,
-              },
-            },
-            meta: { engineCode: 'INSUFFICIENT_CREDITS', engineMessage: err.message },
-          });
-          return;
-        }
-        if (err instanceof WalletFrozenError) {
-          const copy = copyForError('WALLET_FROZEN', lang);
-          res.status(403).json({
-            error: {
-              code: 'WALLET_FROZEN',
-              userCopy: { title: copy.title, why: copy.why, next: copy.next },
-            },
-            meta: { engineCode: 'WALLET_FROZEN', engineMessage: err.message },
-          });
-          return;
-        }
-        throw err;
-      }
-    }
-
-    const releaseActiveHold = async (reason: string): Promise<void> => {
-      if (!activeHoldId || !this.wallet) return;
-      const holdToRelease = activeHoldId;
-      activeHoldId = null;
-      try {
-        await this.wallet.releaseHold(tenant.workspaceId, holdToRelease, reason, tenant.userId);
-      } catch (releaseErr) {
-        this.logger.warn(
-          `预占积分退还失败(hold=${holdToRelease}, reason=${reason}): ${releaseErr instanceof Error ? releaseErr.message : String(releaseErr)}`,
-        );
-      }
-    };
-
-    const legacyBudgetBypass = this.config.LEGACY_EXECUTION_BUDGET_MODE === 'bypass';
-    if (route.grant && !legacyBudgetBypass) {
-      const quoteRequest = budgetQuoteRequest(route, params, forwardBody, quoteOptions);
-      if (!quoteRequest) {
-        await releaseActiveHold('BFF_BUDGET_ROUTE_INVALID');
-        res.status(500).json({ error: { code: 'BFF_BUDGET_ROUTE_INVALID', message: '写路由缺少预算 quote 映射' } });
-        return;
-      }
-      try {
-        headers['x-execution-budget-grant'] = await this.budget.issue(tenant, quoteRequest);
-      } catch (err) {
-        await releaseActiveHold('BUDGET_GRANT_FAILED');
-        if (err instanceof WorkspaceBudgetQuotaExceededError) {
-          res.status(err.status).json(
-            this.engine.toClientError(err.status, { error: { code: err.code, message: err.message } }, req.headers?.['accept-language'] as string | undefined),
-          );
-          return;
-        }
-        // 引擎自己的 quote 拒绝(如 QUOTE_UNAVAILABLE)保留原码,前端才能说清「这项操作还没开放
-        // 预算账户」而不是笼统的「稍后重试」;网络/签名失败仍归 GRANT_FAILED。
-        const quoteCode = err instanceof EngineBudgetQuoteError
-          ? (err.engineBody as { error?: { code?: unknown } } | null)?.error?.code
-          : undefined;
-        const code =
-          typeof quoteCode === 'string' && quoteCode.startsWith('EXECUTION_BUDGET_')
-            ? quoteCode
-            : 'EXECUTION_BUDGET_GRANT_FAILED';
-        this.logger.warn(`预算 Grant 签发失败(${req.method} ${req.path}, ${code}): ${err instanceof Error ? err.message : String(err)}`);
-        res.status(502).json(
-          this.engine.toClientError(502, {
-            error: { code, message: err instanceof Error ? err.message : String(err) },
-          }, req.headers?.['accept-language'] as string | undefined),
-        );
-        return;
-      }
-    }
     if (route.stream) {
       const abortController = new AbortController();
       const onResClose = () => {
@@ -357,35 +236,12 @@ export class BffHandler {
         timeoutMs: route.timeoutMs,
       });
       if (result.status >= 400) {
-        await releaseActiveHold(`DISPATCH_FAILED_HTTP_${result.status}`);
         // 引擎 401/403 折算 502:不能让上游授权问题触发前端「会话过期」登出
         const clientStatus = this.engine.toClientStatus(result.status, result.body);
         const clientError = this.engine.toClientError(result.status, result.body, req.headers?.['accept-language'] as string | undefined);
         this.logMarketCandidatePrepareFailure(route, result.status, clientError);
         res.status(clientStatus).json(clientError);
         return;
-      }
-      if (activeHoldId && walletSpec && this.wallet) {
-        try {
-          if (walletSpec.mode === 'async') {
-            const runId = extractDiscoveryRunId(result.body);
-            if (runId) {
-              await this.wallet.attachHoldRef(tenant.workspaceId, activeHoldId, runId);
-            }
-          } else {
-            const units = extractSyncBillableUnits(walletSpec.actionCode, result.body);
-            await this.wallet.settleHold(tenant.workspaceId, {
-              holdId: activeHoldId,
-              billableUnits: units,
-              actorId: tenant.userId,
-            });
-          }
-          activeHoldId = null;
-        } catch (settleErr) {
-          this.logger.warn(
-            `预占积分结算/绑定失败(hold=${activeHoldId}): ${settleErr instanceof Error ? settleErr.message : String(settleErr)}`,
-          );
-        }
       }
       if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
         void this.audit.record({
@@ -420,7 +276,6 @@ export class BffHandler {
       }
       res.status(result.status).json(result.body);
     } catch (err) {
-      await releaseActiveHold('ENGINE_DISPATCH_ERROR');
       // 引擎不可达:三层文案 + 技术详情(与引擎业务错误同构)
       const clientError = this.engine.toClientError(
         502,
@@ -486,7 +341,7 @@ export function registerBffMiddleware(
   guard: BffGuard,
 ): void {
   express.use(async (req: Request, res: Response, next: () => void) => {
-    if (!req.path.startsWith('/api/') || req.path.startsWith('/api/auth') || req.path.startsWith('/api/members') || req.path.startsWith('/api/ops') || req.path.startsWith('/api/audit') || req.path === '/api/deletion-mirrors' || req.path.startsWith('/api/deletion-mirrors/') || req.path.startsWith('/api/runs') || req.path.startsWith('/api/notifications') || req.path.startsWith('/api/v1/events') || req.path.startsWith('/api/workspace') || req.path.startsWith('/api/wallet') || req.path.startsWith('/api/onboarding') || req.path.startsWith('/api/tasks') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/qgos') || req.path.startsWith('/api/saos') || req.path.startsWith('/api/outreach') || req.path.startsWith('/api/public/outreach') || req.path.startsWith('/api/public/cooperation-intents') || req.path.startsWith('/api/internal/')) {
+    if (!req.path.startsWith('/api/') || req.path.startsWith('/api/auth') || req.path.startsWith('/api/members') || req.path.startsWith('/api/ops') || req.path.startsWith('/api/audit') || req.path === '/api/deletion-mirrors' || req.path.startsWith('/api/deletion-mirrors/') || req.path.startsWith('/api/runs') || req.path.startsWith('/api/notifications') || req.path.startsWith('/api/v1/events') || req.path.startsWith('/api/workspace') || req.path.startsWith('/api/onboarding') || req.path.startsWith('/api/tasks') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/qgos') || req.path.startsWith('/api/saos') || req.path.startsWith('/api/outreach') || req.path.startsWith('/api/public/outreach') || req.path.startsWith('/api/public/cooperation-intents') || req.path.startsWith('/api/internal/')) {
       next();
       return;
     }
@@ -516,16 +371,14 @@ export function registerBffMiddleware(
 }
 
 @Module({
-  imports: [ConfigModule, TenantModule, ServiceModule, WalletModule],
+  imports: [ConfigModule, TenantModule, ServiceModule],
   controllers: [OnboardingController, AcquisitionTasksController],
   providers: [
     EngineHttp,
-    EngineBudgetGrantService,
-    WorkspaceBudgetPolicyService,
     BffHandler,
     BffGuard,
     ComplianceDeclarationService,
   ],
-  exports: [EngineHttp, EngineBudgetGrantService, BffHandler, BffGuard],
+  exports: [EngineHttp, BffHandler, BffGuard],
 })
 export class BffModule {}

@@ -26,7 +26,6 @@ import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import { OutreachFeedbackRelayService } from '../outreach/outreach-feedback-relay.service.js';
 import { ServiceModule } from '../service/service.module.js';
-import { WalletModule } from '../wallet/wallet.module.js';
 
 /**
  * 租户域:认证、成员、BFF(代理与业务控制器挂同一守卫链)。
@@ -35,7 +34,7 @@ import { WalletModule } from '../wallet/wallet.module.js';
  * 而 BffModule 依赖本模块,不能反向导入。
  */
 @Module({
-  imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule), forwardRef(() => WalletModule)],
+  imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
   controllers: [AuthController, MembersController, AuditController, DeletionMirrorsController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, WorkspacesController, WorkspaceContextController],
   providers: [AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, OutreachFeedbackRelayService, QgoService, WorkspaceOffboardingService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, OutreachFeedbackRelayService, RealtimeEventsModule],

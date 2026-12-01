@@ -23,11 +23,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
-import { DISCOVERY_TASK_RUN_WALLET_REF, DISCOVERY_WALLET_ACTION } from '../wallet/bff-wallet-billing.js';
-import { WalletService } from '../wallet/wallet.service.js';
 import { EngineHttp } from './engine-http.js';
-import { EngineBudgetGrantService, EngineBudgetQuoteError } from './engine-budget-grant.service.js';
-import { WorkspaceBudgetQuotaExceededError } from './workspace-budget-policy.service.js';
 import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -37,7 +33,7 @@ const MAX_TASK_NAME = 200;
 type AcquisitionTaskStatus = 'active' | 'paused' | 'archived';
 type TaskRunAllocation =
   | { replayed: true; run: Pick<TaskRun, 'id' | 'engineRunId' | 'status'> }
-  | { replayed: false; run: Pick<TaskRun, 'id' | 'attempt'>; previousAttempt: string | null; holdId: string | null };
+  | { replayed: false; run: Pick<TaskRun, 'id' | 'attempt'>; previousAttempt: string | null };
 const TASK_STATUSES = new Set<AcquisitionTaskStatus>(['active', 'paused', 'archived']);
 const ALLOWED_PATCH_FIELDS = new Set(['name', 'status']);
 const ALLOWED_TASK_STATUS_TRANSITIONS: Record<AcquisitionTaskStatus, ReadonlySet<AcquisitionTaskStatus>> = {
@@ -117,9 +113,7 @@ export class AcquisitionTasksController {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly engine: EngineHttp,
-    private readonly budget: EngineBudgetGrantService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
-    private readonly wallet: WalletService,
   ) {}
 
   @Get()
@@ -306,8 +300,7 @@ export class AcquisitionTasksController {
       invalid('attemptId 必须是 UUID');
     }
     // 单一能力语义：任一 attempt 开关打开都视为「引擎镜像已支持 attemptId」——
-    // ENGINE_DISCOVER_ATTEMPT_ID_ENABLED 是既有部署里已开启的那个，单独只认新名字会让重试
-    // 静默剥离 attemptId 并撞 GRANT_REUSED（2026-11-04 验收阻断复现）。
+    // 兼容只启用 ENGINE_DISCOVER_ATTEMPT_ID_ENABLED 的部署。
     const attemptPassthroughEnabled =
       this.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED || this.config.ENGINE_DISCOVER_ATTEMPT_ID_ENABLED ||
       (this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED && isManufacturerNetworkRevision(body?.manufacturerNetworkRevision));
@@ -331,7 +324,7 @@ export class AcquisitionTasksController {
       ? createHash('sha256').update(JSON.stringify({ planId, ...canonical })).digest('hex')
       : undefined;
 
-    // 同键重放（双击/网络重试）：直接返回既有记录，绝不再调引擎（避免双扣费）。
+    // 同键重放（双击/网络重试）：直接返回既有记录，绝不再调引擎（避免重复派发）。
     if (attemptId) {
       const replayed = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
         tx.taskRun.findFirst({
@@ -354,37 +347,7 @@ export class AcquisitionTasksController {
         data: { taskRunId: replayed.id, runId: replayed.engineRunId ?? null, status: replayed.status ?? 'RUNNING', replayed: true },
       };
     }
-    const { run, previousAttempt, holdId } = allocated;
-
-    // W2 旁路模式（LEGACY_EXECUTION_BUDGET_MODE=bypass）：跳过二次 /quote 与旧 RS256 Grant 签发，
-    // 直接以纯租户身份转发，避免重试撞上 409 GRANT_REUSED。
-    const legacyBudgetBypass = this.config.LEGACY_EXECUTION_BUDGET_MODE === 'bypass';
-    let grant: string | null = null;
-    if (!legacyBudgetBypass) {
-      try {
-        // 与 BFF execute 路由同一 quote 口径（operation + planId + 可选 attemptId）。
-        grant = await this.budget.issue(tenant, {
-          operation: 'POST /query-plans/:planId/execute',
-          planId,
-          ...(Object.keys(canonical).length ? { body: canonical } : {}),
-        });
-      } catch (error) {
-        await this.failRun(tenant, run.id, holdId, 'BUDGET_GRANT_FAILED');
-        if (error instanceof WorkspaceBudgetQuotaExceededError) {
-          throw new HttpException(
-            { error: { code: error.code, message: error.message, details: error.details } },
-            error.status,
-          );
-        }
-        const quoteCode = error instanceof EngineBudgetQuoteError
-          ? (error.engineBody as { error?: { code?: unknown } } | null)?.error?.code
-          : undefined;
-        const code = typeof quoteCode === 'string' && quoteCode.startsWith('EXECUTION_BUDGET_')
-          ? quoteCode
-          : 'EXECUTION_BUDGET_GRANT_FAILED';
-        throw new HttpException({ error: { code, message: '执行预算授权签发失败' } }, 502);
-      }
-    }
+    const { run, previousAttempt } = allocated;
 
     let response: Awaited<ReturnType<EngineHttp['call']>>;
     try {
@@ -393,10 +356,8 @@ export class AcquisitionTasksController {
           taskRef: { taskId: task.id, taskRunId: run.id },
           ...canonical,
         },
-        ...(grant ? { headers: { 'x-execution-budget-grant': grant } } : {}),
       });
     } catch {
-      // The engine may have accepted the request. Keep the hold for its completion event.
       await this.failRun(tenant, run.id);
       throw new HttpException(
         { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: '引擎不可达' } },
@@ -406,11 +367,7 @@ export class AcquisitionTasksController {
 
     const data = (response.body as { data?: { runId?: unknown; status?: unknown; icpId?: unknown } } | null)?.data;
     if (response.status !== 202 || !data || typeof data.runId !== 'string' || !UUID.test(data.runId)) {
-      const code = (response.body as { error?: { code?: unknown } } | null)?.error?.code;
-      const rejectedBeforeStart =
-        (response.status >= 400 && response.status < 500 && response.status !== 408)
-        || (response.status === 503 && code === 'RUNTIME_ADMISSION_CLOSED');
-      await this.failRun(tenant, run.id, rejectedBeforeStart ? holdId : null, `DISPATCH_FAILED_HTTP_${response.status}`);
+      await this.failRun(tenant, run.id);
       throw new HttpException(
         this.engine.toClientError(response.status, response.body),
         this.engine.toClientStatus(response.status, response.body),
@@ -438,7 +395,7 @@ export class AcquisitionTasksController {
           error: { code: 'NOT_FOUND', message: '寻源任务不存在' },
         });
       }
-      // 无论 task.icpId 是否为空，均必须登记 discovery_run_link（封堵 icpId=null 绕过月度运行次数配额）；
+      // 无论 task.icpId 是否为空，都登记 discovery_run_link 供寻源历史查询。
       // 不泄露 runId 是否属于其他工作空间，统一返回 404 NOT_FOUND。
       const existingLink = await tx.discoveryRunLink.findFirst({ where: { runId: engineRunId } });
       if (existingLink && existingLink.workspaceId !== tenant.workspaceId) {
@@ -536,18 +493,7 @@ export class AcquisitionTasksController {
             ...(previous ? { rerunOf: previous.id } : {}),
           },
         });
-        // WalletService reuses this workspace transaction. An unfunded attempt leaves neither row nor hold.
-        // The TaskRun ID exists before dispatch and stays valid if completion beats the engine response.
-        const reservation = this.wallet.billingEnabled
-          ? await this.wallet.holdCredits(workspaceId, {
-            idempotencyKey: `${DISCOVERY_TASK_RUN_WALLET_REF}:${created.id}`,
-            actionCode: DISCOVERY_WALLET_ACTION,
-            refType: DISCOVERY_TASK_RUN_WALLET_REF,
-            refId: created.id,
-            actorId: requestedBy,
-          })
-          : null;
-        return { replayed: false, run: created, previousAttempt: previous?.id ?? null, holdId: reservation?.hold?.id ?? null };
+        return { replayed: false, run: created, previousAttempt: previous?.id ?? null };
       });
     } catch (error) {
       if (attemptId && (error as { code?: string } | null)?.code === 'P2002') {
@@ -578,20 +524,15 @@ export class AcquisitionTasksController {
   }
 
   private async failRun(
-    { workspaceId, userId }: NonNullable<Request['tenant']>,
+    { workspaceId }: NonNullable<Request['tenant']>,
     taskRunId: string,
-    holdId?: string | null,
-    reason?: string,
   ): Promise<void> {
     try {
       await this.prisma.withWorkspace(workspaceId, async (tx) => {
-        const failed = await tx.taskRun.updateMany({
+        await tx.taskRun.updateMany({
           where: { id: taskRunId, workspaceId, status: 'RUNNING' },
           data: { status: 'FAILED', finishedAt: new Date() },
         });
-        if (failed.count && holdId && reason) {
-          await this.wallet.releaseHold(workspaceId, holdId, reason, userId);
-        }
       });
     } catch {
       this.logger.warn(`Failed to record dispatch failure for discovery task run ${taskRunId}`);

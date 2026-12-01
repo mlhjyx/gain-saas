@@ -1,6 +1,5 @@
 <script lang="ts" setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { computed, onMounted, reactive, ref } from 'vue';
 
 import {
   Alert,
@@ -13,7 +12,6 @@ import {
 } from 'ant-design-vue';
 
 import { useUserStore } from '@vben/stores';
-import { creditsToCny, formatCredits } from '@gain-saas/shared';
 
 import { changePasswordApi } from '#/api/core/auth';
 import type { GainosUserInfo } from '#/api/core/user';
@@ -22,7 +20,6 @@ import {
   fetchWorkspaceUsageSummary,
   type WorkspaceUsageSummaryView,
 } from '#/api/settings-account';
-import { walletApi, type WalletSummaryView } from '#/api/wallet';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsStat from '#/components/gainos/ui/gs-stat.vue';
@@ -42,8 +39,6 @@ interface ErrorBanner {
 
 const PASSWORD_RULE = /^(?=.*[A-Za-z])(?=.*\d).{10,}$/;
 
-const router = useRouter();
-const route = useRoute();
 const userStore = useUserStore();
 const authStore = useAuthStore();
 const { ensureLoaded, isAdmin, loaded: accessLoaded } = useWorkspaceAccess();
@@ -213,20 +208,10 @@ async function saveRename(): Promise<void> {
   }
 }
 
-// ── 3) 空间用量与充值钱包概览（复用 PR #215 usage-summary + PR #225 wallet/summary）──
+// ── 3) 空间用量──
 const usageLoading = ref(true);
 const usageSummary = ref<WorkspaceUsageSummaryView | null>(null);
 const usageError = ref<ErrorBanner | null>(null);
-const walletSummary = ref<WalletSummaryView | null>(null);
-const walletUnavailable = ref(false);
-const walletSection = ref<HTMLElement | null>(null);
-
-watch([() => route.hash, walletSection], ([hash, section]) => {
-  if (route.path === '/settings/account' && hash === '#wallet' && section) {
-    section.focus({ preventScroll: true });
-    section.scrollIntoView({ block: 'start' });
-  }
-}, { flush: 'post' });
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -268,45 +253,22 @@ const alertLabel = computed(() => {
   return $t('gainosB3.account.usage.alertOk');
 });
 
-const walletStatusTone = computed<'danger' | 'success'>(() =>
-  walletSummary.value?.account?.status === 'FROZEN' ? 'danger' : 'success',
-);
-const walletStatusLabel = computed(() =>
-  walletSummary.value?.account?.status === 'FROZEN'
-    ? $t('gainosB3.account.wallet.statusFrozen')
-    : $t('gainosB3.account.wallet.statusActive'),
-);
-
-async function loadUsageAndWallet(): Promise<void> {
+async function loadUsage(): Promise<void> {
   usageLoading.value = true;
   usageError.value = null;
-  walletUnavailable.value = false;
-
-  const [usageRes, walletRes] = await Promise.allSettled([
-    fetchWorkspaceUsageSummary(),
-    walletApi.summary(),
-  ]);
-
-  if (usageRes.status === 'fulfilled') {
-    usageSummary.value = usageRes.value;
-  } else {
+  try {
+    usageSummary.value = await fetchWorkspaceUsageSummary();
+  } catch (error) {
     usageSummary.value = null;
-    const parsed = failureText(usageRes.reason);
+    const parsed = failureText(error);
     usageError.value = {
       next: parsed.next ?? $t('gainosB3.account.usage.unavailableNext'),
       title: parsed.title || $t('gainosB3.account.usage.unavailableTitle'),
       why: parsed.why,
     };
+  } finally {
+    usageLoading.value = false;
   }
-
-  if (walletRes.status === 'fulfilled' && walletRes.value?.account) {
-    walletSummary.value = walletRes.value;
-  } else {
-    walletSummary.value = null;
-    walletUnavailable.value = true;
-  }
-
-  usageLoading.value = false;
 }
 
 // ── 4) 退出当前工作空间（feedback.confirm danger + 三段式 LAST_MEMBER / LAST_ADMIN 错误展示）──
@@ -350,7 +312,7 @@ function requestLeaveWorkspace(): void {
 }
 
 onMounted(() => {
-  void Promise.all([loadWorkspaceIdentity(), loadUsageAndWallet()]);
+  void Promise.all([loadWorkspaceIdentity(), loadUsage()]);
 });
 </script>
 
@@ -576,10 +538,10 @@ onMounted(() => {
         </div>
       </GsCard>
 
-      <!-- 3. 空间用量与充值钱包概览 -->
+      <!-- 3. 空间用量 -->
       <GsCard
         :title="$t('gainosB3.account.usage.title')"
-        data-gs="account-usage-wallet-card"
+        data-gs="account-usage-card"
       >
         <template #extra>
           <div class="flex flex-wrap items-center gap-2">
@@ -591,7 +553,7 @@ onMounted(() => {
               :loading="usageLoading"
               data-gs="account-usage-refresh"
               size="small"
-              @click="loadUsageAndWallet"
+              @click="loadUsage"
             >
               {{ $t('gainosB3.account.usage.refresh') }}
             </Button>
@@ -708,84 +670,6 @@ onMounted(() => {
                   </div>
                 </div>
               </template>
-            </section>
-
-            <!-- 3b. 积分钱包摘要（直接复用 GET /api/wallet/summary，不另造旧预算接口） -->
-            <section
-              id="wallet"
-              ref="walletSection"
-              class="grid scroll-mt-4 gap-3 border-t border-[var(--gs-divider)] pt-4"
-              data-gs="account-wallet-section"
-              tabindex="-1"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="m-0 text-sm font-semibold text-[var(--gs-fg)]">
-                    {{ $t('gainosB3.account.wallet.title') }}
-                  </h3>
-                  <GsTag
-                    v-if="walletSummary"
-                    :tone="walletStatusTone"
-                    data-gs="account-wallet-status"
-                  >
-                    {{ walletStatusLabel }}
-                  </GsTag>
-                </div>
-                <Button
-                  v-if="isAdmin"
-                  data-gs="account-goto-wallet-detail"
-                  size="small"
-                  type="link"
-                  @click="router.push('/settings/privacy')"
-                >
-                  {{ $t('gainosB3.account.wallet.gotoFullBilling') }}
-                </Button>
-              </div>
-
-              <template v-if="walletSummary">
-                <div class="grid grid-cols-1 gap-3 @min-[560px]:grid-cols-2 @min-[900px]:grid-cols-4">
-                  <div data-gs="account-wallet-available">
-                    <GsStat
-                      :label="$t('gainosB3.account.wallet.statAvailable')"
-                      :suffix="$t('gainosB3.account.wallet.unitCredits')"
-                      :value="formatCredits(walletSummary.account.availableCredits ?? '0')"
-                    />
-                  </div>
-                  <div data-gs="account-wallet-held">
-                    <GsStat
-                      :label="$t('gainosB3.account.wallet.statHeld')"
-                      :suffix="$t('gainosB3.account.wallet.unitCredits')"
-                      :value="formatCredits(walletSummary.account.heldCredits ?? '0')"
-                    />
-                  </div>
-                  <div data-gs="account-wallet-bonus">
-                    <GsStat
-                      :label="$t('gainosB3.account.wallet.statBonus')"
-                      :suffix="$t('gainosB3.account.wallet.unitCredits')"
-                      :value="formatCredits(walletSummary.lotsSummary?.bonusCredits ?? '0')"
-                    />
-                  </div>
-                  <div data-gs="account-wallet-spent">
-                    <GsStat
-                      :label="$t('gainosB3.account.wallet.statSpent')"
-                      :suffix="$t('gainosB3.account.wallet.unitCredits')"
-                      :value="formatCredits(walletSummary.account.lifetimeSpent ?? '0')"
-                    />
-                  </div>
-                </div>
-                <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
-                  {{
-                    $t('gainosB3.account.wallet.balanceNote', {
-                      cny: creditsToCny(walletSummary.account.availableCredits ?? '0'),
-                      holds: walletSummary.activeHoldsCount ?? 0,
-                      paid: formatCredits(walletSummary.lotsSummary?.paidCredits ?? '0'),
-                    })
-                  }}
-                </p>
-              </template>
-              <p v-else-if="walletUnavailable" class="m-0 text-xs text-[var(--gs-fg-muted)]">
-                {{ $t('gainosB3.account.wallet.unavailable') }}
-              </p>
             </section>
           </template>
         </div>

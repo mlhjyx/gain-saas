@@ -63,7 +63,6 @@ export class CampaignReplanService {
       const plan = revision.plan as {
         decisionPolicy?: { maxReplans?: unknown };
         audience?: { icpIds?: unknown; sizeCap?: unknown };
-        budget?: { capMicros?: unknown };
       } | null;
       const maxReplansRaw = plan?.decisionPolicy?.maxReplans;
       const maxReplans =
@@ -79,9 +78,6 @@ export class CampaignReplanService {
         ? (plan.audience.icpIds as unknown[]).filter((id): id is string => typeof id === 'string')
         : [];
       const sizeCap = typeof plan?.audience?.sizeCap === 'number' ? plan.audience.sizeCap : undefined;
-      const budgetCapMicros =
-        typeof plan?.budget?.capMicros === 'number' ? plan.budget.capMicros : undefined;
-
       const jobId = randomUUID();
       try {
         await tx.campaignPlanJob.create({
@@ -110,7 +106,6 @@ export class CampaignReplanService {
         revisionPlan: revision.plan,
         icpId: icpIds[0],
         sizeCap,
-        budgetCapMicros,
         maxReplans,
       };
     });
@@ -123,14 +118,13 @@ export class CampaignReplanService {
     const { jobId, fromJobId } = prep;
 
     try {
-      await this.engine.trigger(tenant, {
+      await this.engine.trigger({
         workspaceId: tenant.workspaceId,
         campaignId,
         jobId,
         objective: prep.campaignObjective,
         ...(prep.icpId !== undefined ? { icpId: prep.icpId } : {}),
         ...(prep.sizeCap !== undefined ? { audienceSizeCap: prep.sizeCap } : {}),
-        ...(prep.budgetCapMicros !== undefined ? { budgetCapMicros: prep.budgetCapMicros } : {}),
         maxReplans: Math.max(0, Math.min(prep.maxReplans - 1, 2)),
         previousPlan: prep.revisionPlan,
         replanReason: {

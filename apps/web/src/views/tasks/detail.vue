@@ -459,8 +459,7 @@ const runColumns = computed(() => [
       @cancel="!retrying && (retryDialog = false)"
       @ok="retryLatest"
     >
-      <p>{{ $t('gainosBuyerJourney.sourcing.retryBilling') }}</p>
-      <RouterLink class="td__link" :to="{ path: '/settings/account', hash: '#wallet' }">{{ $t('gainosBuyerJourney.sourcing.wallet') }}</RouterLink>
+      <p>{{ $t('gainosBuyerJourney.sourcing.retryConfirm') }}</p>
       <ErrorNotice v-if="retryError" v-bind="retryError" />
     </Modal>
   </PageContainer>

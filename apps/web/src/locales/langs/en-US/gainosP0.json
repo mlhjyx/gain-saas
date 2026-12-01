@@ -15,12 +15,10 @@
     "manualAudienceLabel": "Buyer profiles (select at least one)",
     "manualAudiencePlaceholder": "Select buyer profiles",
     "manualSizeCapLabel": "Max companies per profile",
-    "manualBudgetLabel": "Budget cap (CNY ¥, optional)",
     "manualMaxReplansLabel": "Auto-replan limit (0–2)",
     "manualSubmit": "Save as draft version",
     "manualRequiredError": "Enter an objective, select at least one buyer profile, and set a valid cap (1–1000).",
     "conclusion": "{objective} (Audience: {audience}; up to {sizeCap} companies per profile)",
-    "conclusionWithBudget": "{objective} (Audience: {audience}; up to {sizeCap} companies per profile; budget cap {budget})",
     "motionType": {
       "discovery": "Discover buyers (search only, no outreach)",
       "outreach": "Controlled outreach",

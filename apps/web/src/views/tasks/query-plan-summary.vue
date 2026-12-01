@@ -3,7 +3,7 @@ import type { QueryPlan } from '#/api/gainos';
 
 import { computed } from 'vue';
 
-import { formatDateTime, formatUsdToCny } from '@gain-saas/shared';
+import { formatDateTime } from '@gain-saas/shared';
 
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
@@ -100,10 +100,6 @@ const state = computed(() => {
   if (status === 'DRAFT') return { label: $t('gainos.findBuyers.planStatus.DRAFT'), tone: 'warning' } as const;
   return { label: $t('gainosBuyerJourney.sourcing.unknownStatus'), tone: 'neutral' } as const;
 });
-const cost = computed(() => {
-  const cents = props.plan.estimatedCostCents;
-  return typeof cents === 'number' && Number.isFinite(cents) ? formatUsdToCny(cents / 100) : '';
-});
 </script>
 
 <template>
@@ -123,9 +119,6 @@ const cost = computed(() => {
       </div>
       <div v-if="typeof plan.estimatedVolume === 'number'">
         <dt>{{ $t('gainos.findBuyers.planEstimated', { count: plan.estimatedVolume }) }}</dt>
-      </div>
-      <div v-if="cost">
-        <dt>{{ $t('gainosBuyerJourney.sourcing.technicalCost', { value: cost }) }}</dt>
       </div>
     </dl>
     <details v-for="[source, group] in groups" :key="source" class="plan-source">

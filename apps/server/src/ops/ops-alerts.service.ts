@@ -11,7 +11,6 @@ export type OpsAlertCode =
   | 'SANCTIONS_FRESHNESS'
   | 'OUTREACH_DELIVERABILITY_HEALTH'
   | 'ENRICHMENT_PROVIDER_ERRORS'
-  | 'WALLET_STUCK_HOLDS'
   | 'RUNTIME_ENGINE_AND_QUEUES';
 
 export interface OpsAlertItem {
@@ -55,10 +54,6 @@ export interface OpsAlertEvaluationSignals {
     readonly errors: number;
     readonly rateLimited: number;
   }[];
-  readonly walletStuckHolds: {
-    readonly expiredHeldCount: number;
-    readonly oldestExpiredMinutes: number | null;
-  };
   readonly runtimeHealth: {
     readonly engineReady: boolean;
     readonly engineDetail: string | null;
@@ -219,38 +214,7 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
     });
   }
 
-  // 4. 预充值钱包过期滞留预占单
-  const { expiredHeldCount, oldestExpiredMinutes } = signals.walletStuckHolds;
-  if (expiredHeldCount >= 5 || (oldestExpiredMinutes !== null && oldestExpiredMinutes >= 120)) {
-    alerts.push({
-      code: 'WALLET_STUCK_HOLDS',
-      title: '预充值钱包超时滞留预占单',
-      severity: 'CRITICAL',
-      summary: `有 ${expiredHeldCount} 笔预占单超过 TTL 仍未释放（最久滞留 ${oldestExpiredMinutes ?? 0} 分钟）`,
-      metric: signals.walletStuckHolds,
-      remediation: '检查 gain-saas-worker 中 WalletHoldSweeperService 运行日志并排查异步结算事件消费。',
-    });
-  } else if (expiredHeldCount > 0) {
-    alerts.push({
-      code: 'WALLET_STUCK_HOLDS',
-      title: '预充值钱包超时滞留预占单',
-      severity: 'WARN',
-      summary: `有 ${expiredHeldCount} 笔预占单刚过 TTL，等待下轮扫地释放`,
-      metric: signals.walletStuckHolds,
-      remediation: '确认 WALLET_HOLD_SWEEP_ENABLED 或 WALLET_BILLING_ENABLED 已启用，10 分钟后复查。',
-    });
-  } else {
-    alerts.push({
-      code: 'WALLET_STUCK_HOLDS',
-      title: '预充值钱包超时滞留预占单',
-      severity: 'OK',
-      summary: '无超时滞留未释放的积分预占单',
-      metric: signals.walletStuckHolds,
-      remediation: '无需操作。',
-    });
-  }
-
-  // 5. 核心引擎、Worker 租约与任务队列健康
+  // 4. 核心引擎、Worker 租约与任务队列健康
   const { engineReady, engineDetail, staleWorkerRoles, deadOutboxCount, stuckSendJobsCount } =
     signals.runtimeHealth;
   if (!engineReady || staleWorkerRoles.length > 0 || stuckSendJobsCount > 0) {
@@ -373,8 +337,6 @@ export class OpsAlertsService {
     let halfOpenBreakers = 0;
     let haltedMailboxes = 0;
     let degradedMailboxes = 0;
-    let expiredHeldCount = 0;
-    let oldestExpiredAtMs: number | null = null;
     let stuckSendJobsCount = 0;
     const stuckBefore = new Date(now.getTime() - STUCK_CLAIM_MS);
 
@@ -385,7 +347,7 @@ export class OpsAlertsService {
         batch.map(async (ws) => {
           try {
             const snap = await this.prisma.withWorkspace(ws.id, async (tx) => {
-              const [breakers, mailboxes, expiredHolds, stuckJobs] = await Promise.all([
+              const [breakers, mailboxes, stuckJobs] = await Promise.all([
                 tx.outreachBreaker.findMany({
                   where: { workspaceId: ws.id, state: { in: ['OPEN', 'HALF_OPEN'] } },
                   select: { state: true },
@@ -393,10 +355,6 @@ export class OpsAlertsService {
                 tx.outreachMailbox.findMany({
                   where: { workspaceId: ws.id, state: { in: ['HALTED', 'DEGRADED'] } },
                   select: { state: true },
-                }),
-                tx.walletHold.findMany({
-                  where: { workspaceId: ws.id, status: 'HELD', expiresAt: { lte: now } },
-                  select: { expiresAt: true },
                 }),
                 tx.outreachSendJob.count({
                   where: {
@@ -406,7 +364,7 @@ export class OpsAlertsService {
                   },
                 }),
               ]);
-              return { breakers, mailboxes, expiredHolds, stuckJobs };
+              return { breakers, mailboxes, stuckJobs };
             });
             for (const b of snap.breakers) {
               if (b.state === 'OPEN') openBreakers += 1;
@@ -415,13 +373,6 @@ export class OpsAlertsService {
             for (const m of snap.mailboxes) {
               if (m.state === 'HALTED') haltedMailboxes += 1;
               else if (m.state === 'DEGRADED') degradedMailboxes += 1;
-            }
-            expiredHeldCount += snap.expiredHolds.length;
-            for (const h of snap.expiredHolds) {
-              const ms = h.expiresAt.getTime();
-              if (oldestExpiredAtMs === null || ms < oldestExpiredAtMs) {
-                oldestExpiredAtMs = ms;
-              }
             }
             stuckSendJobsCount += snap.stuckJobs;
           } catch {
@@ -462,13 +413,6 @@ export class OpsAlertsService {
         errors: Number(row.errors ?? 0),
         rateLimited: Number(row.rate_limited ?? 0),
       })),
-      walletStuckHolds: {
-        expiredHeldCount,
-        oldestExpiredMinutes:
-          oldestExpiredAtMs !== null
-            ? Math.max(0, Math.round((now.getTime() - oldestExpiredAtMs) / 60_000))
-            : null,
-      },
       runtimeHealth: {
         engineReady,
         engineDetail,

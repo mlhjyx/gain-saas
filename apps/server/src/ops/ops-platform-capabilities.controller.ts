@@ -16,7 +16,7 @@ import { OpsPlatformCapabilitiesService } from './ops-platform-capabilities.serv
 /**
  * Wave 3 运营台剩余断联能力 BFF 代理控制器：
  * - 全量受 OpsGuard 保护（未登录/普通租户会话一律 401 fail-closed）；
- * - 透传引擎 ops-agents / metrics/billing-reconciliation / evaluation/* 能力并落 ops 审计。
+ * - 透传引擎 ops-agents / evaluation/* 能力并落 ops 审计。
  */
 @Controller('api/ops')
 @UseGuards(OpsGuard)
@@ -65,22 +65,6 @@ export class OpsPlatformCapabilitiesController {
     @Req() req: OpsRequest,
   ) {
     return { data: await this.capabilities.setOpsAgentStatus(req.opsUser!.id, agentKey, body) };
-  }
-
-  @Get('metrics/billing-reconciliation')
-  async billingReconciliation(
-    @Query('workspaceId') workspaceId: string | undefined,
-    @Query('from') from: string | undefined,
-    @Query('to') to: string | undefined,
-    @Req() req: OpsRequest,
-  ) {
-    return {
-      data: await this.capabilities.billingReconciliation(req.opsUser!.id, {
-        workspaceId,
-        from,
-        to,
-      }),
-    };
   }
 
   @Get('evaluation/sets')

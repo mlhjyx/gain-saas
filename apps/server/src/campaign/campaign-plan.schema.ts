@@ -8,7 +8,7 @@ const isoDateTime = z.string().datetime({ offset: true });
 /**
  * CampaignPlan v0（「计划即数据」）：M2.0 契约，见
  * docs/technical/campaign-control-plane-m2-0.md §4。LLM 不参与本层校验；
- * 语义校验（ICP 权属、预算上限）在 CampaignService。
+ * 语义校验（ICP 权属、受众规模）在 CampaignService。
  */
 export const campaignPlanV0Schema = z
   .object({
@@ -33,10 +33,11 @@ export const campaignPlanV0Schema = z
       )
       .min(1)
       .max(5),
+    // 旧规划回调仍携带 budget，参与既有 planHash 的重放校验。
     budget: z.object({
       capMicros: z.number().int().min(0).optional(),
       currency: z.literal('USD'),
-    }),
+    }).optional(),
     schedule: z
       .object({
         notBefore: isoDateTime.optional(),
@@ -45,7 +46,7 @@ export const campaignPlanV0Schema = z
       .optional(),
     approvalPolicy: z.object({ required: z.literal(true) }),
     // M2.2：有界重规划把 maxReplans 从恒 0 扩为 {0,1,2}（向后兼容——旧计划 0 仍合法，
-    // canonical JSON / plan_hash 语义不变；重规划循环与 job 成本上限在引擎侧 M2.2-1）。
+    // canonical JSON / plan_hash 语义不变；重规划循环在引擎侧 M2.2-1）。
     decisionPolicy: z.object({
       maxReplans: z.union([z.literal(0), z.literal(1), z.literal(2)]),
     }),

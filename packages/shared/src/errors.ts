@@ -158,86 +158,6 @@ export const ENGINE_ERROR_COPY = {
       next: "Go back to the list; if the link came from someone else, confirm you joined the right workspace.",
     },
   },
-  EXECUTION_BUDGET_GRANT_REQUIRED: {
-    title: '这项操作需要执行预算授权',
-    why: '建档、建 ICP、生成/执行寻源方案等写操作,引擎要求每次出示一次性、请求绑定的执行预算 Grant;当前工作空间还没有获得。',
-    next: '你的操作没有写入任何数据。联系运营开通该工作空间的执行预算后重试。',
-    en: {
-      title: "This action needs an execution-budget grant",
-      why: "Write actions (profiles, target profiles, plans) require a one-time, request-bound execution-budget grant; this workspace does not have one yet.",
-      next: "Nothing was written. Ask operations to enable an execution budget for this workspace, then retry.",
-    },
-  },
-  EXECUTION_BUDGET_GRANT_EXPIRED: {
-    title: '执行预算授权已过期',
-    why: 'Grant 只有约 5 分钟出示窗口,且只能使用一次。',
-    next: '重新发起操作以获取新的授权。',
-    en: {
-      title: "The execution-budget grant expired",
-      why: "A grant is valid for about five minutes and can be used only once.",
-      next: "Start the action again to obtain a fresh grant.",
-    },
-  },
-  EXECUTION_BUDGET_AUTHORITY_EXHAUSTED: {
-    title: '执行预算已用完',
-    why: '该工作空间本期的执行额度已经耗尽。',
-    next: '联系运营追加预算后再继续。',
-    en: {
-      title: "The execution budget is used up",
-      why: "This workspace has consumed its execution quota for the current period.",
-      next: "Ask operations to top up the budget, then continue.",
-    },
-  },
-  EXECUTION_BUDGET_QUOTE_UNAVAILABLE: {
-    title: '这项操作还没有可用的执行预算账户',
-    why: '引擎还没有为这个操作配置执行预算报价,因此系统无法签发一次性授权;操作没有写入任何数据。',
-    next: '请联系运营确认引擎版本与该能力的开放进度。',
-    en: {
-      title: "No execution-budget account is available for this action yet",
-      why: "The engine has no budget quote configured for this operation, so no one-time grant can be issued; nothing was written.",
-      next: "Ask operations to confirm the engine version and the rollout progress of this capability.",
-    },
-  },
-  EXECUTION_BUDGET_QUOTE_INVALID: {
-    title: '这次操作的预算报价参数不合法',
-    why: '提交的内容没有通过引擎的预算边界校验,操作没有写入任何数据。',
-    next: '刷新页面后重试;反复出现请联系运营。',
-    en: {
-      title: "The budget quote for this action is invalid",
-      why: "The submitted content failed the engine's budget boundary checks; nothing was written.",
-      next: "Refresh and retry; contact operations if it persists.",
-    },
-  },
-  EXECUTION_BUDGET_POLICY_DRIFT: {
-    title: '执行预算策略正在变更',
-    why: '引擎的预算策略与本次报价不一致,系统拒绝继续以避免超支。',
-    next: '稍后重试;持续出现请联系运营。',
-    en: {
-      title: "The execution-budget policy is changing",
-      why: "The engine's budget policy no longer matches this quote; the system stopped to prevent overspending.",
-      next: "Retry shortly; contact operations if it persists.",
-    },
-  },
-  EXECUTION_BUDGET_GRANT_FAILED: {
-    title: '执行预算授权暂时不可用',
-    why: '系统没能从引擎取得这次操作的预算报价,或签发授权失败;操作没有写入任何数据。',
-    next: '稍后重试;持续失败请联系运营检查引擎预算服务。',
-    en: {
-      title: "The execution-budget authorization is temporarily unavailable",
-      why: "The system could not obtain a budget quote or sign a grant for this action; nothing was written.",
-      next: "Retry shortly; if it keeps failing, ask operations to check the budget service.",
-    },
-  },
-  EXECUTION_BUDGET_GRANT_INVALID: {
-    title: '执行预算授权无效',
-    why: '引擎没有接受这次操作的一次性授权(签名/字段/有效期不符合合同)。',
-    next: '重新发起操作;若反复出现请联系运营。',
-    en: {
-      title: "The execution-budget grant is invalid",
-      why: "The engine rejected the one-time grant (signature, fields or validity do not match the contract).",
-      next: "Start the action again; contact operations if it keeps happening.",
-    },
-  },
   EXECUTION_BUDGET_AUTHORITY_REVOKED: {
     title: '执行预算授权已被平台撤销',
     why: '平台策略发生了变化,这期间的写操作会被引擎拒绝,操作没有写入任何数据。',
@@ -317,26 +237,6 @@ export const ENGINE_ERROR_COPY = {
       title: "Draft version conflict",
       why: "The draft for this lead was just updated by another request; this version number is stale.",
       next: "Refresh and regenerate.",
-    },
-  },
-  EXECUTION_BUDGET_GRANT_REUSED: {
-    title: '这次授权已经使用过',
-    why: 'Grant 一次性,同一次授权不能用于两次操作。',
-    next: '重新发起操作以获取新的授权。',
-    en: {
-      title: "This grant has already been used",
-      why: "Grants are single-use; one authorization cannot cover two actions.",
-      next: "Start the action again to obtain a fresh grant.",
-    },
-  },
-  WORKSPACE_BUDGET_EXCEEDED: {
-    title: '本月运行额度已用完',
-    why: '当前工作空间在额度周期内的运行次数或预算已达到上限,这次操作没有执行、也没有产生费用。',
-    next: '联系运营提升额度,或等下个周期再试。',
-    en: {
-      title: "This month's usage quota is used up",
-      why: "The workspace reached its run-count or budget cap for the current period; this action did not execute and incurred no cost.",
-      next: "Ask operations to raise the quota, or retry next period.",
     },
   },
   // ── P5 补表：租户/引导/档案高频码（设计 2026-11-08-p5-user-loop §5.4）──────────
@@ -790,16 +690,6 @@ export const ENGINE_ERROR_COPY = {
       title: "Outside the authorized send schedule",
       why: "The execution authorization carries a planned window (notBefore–notAfter); the current time is outside it.",
       next: "Send within the planned window, or re-submit for approval to adjust it.",
-    },
-  },
-  OUTREACH_BUDGET_EXCEEDED: {
-    title: '本批预估成本超出授权预算',
-    why: '执行授权带有本批发送成本上限；按整批估算已超过该上限，系统拒绝发送。',
-    next: '缩小批次规模，或重新提交审批申请更高的预算上限。',
-    en: {
-      title: "Estimated cost exceeds the authorized budget",
-      why: "The execution authorization caps this batch's sending cost; the whole-batch estimate exceeds it, so sending is refused.",
-      next: "Shrink the batch, or re-submit for approval with a higher budget cap.",
     },
   },
   CAMPAIGN_AUTHORIZATION_USES_EXHAUSTED: {
@@ -1302,26 +1192,6 @@ export const ENGINE_ERROR_COPY = {
       title: 'Workspace physical purge is not configured',
       why: 'The internal purge service token is not configured, so physical purge fails closed.',
       next: 'Ask platform operations to configure the internal purge service token and retry.',
-    },
-  },
-  INSUFFICIENT_CREDITS: {
-    title: '积分余额不足，无法发起当前操作',
-    why: '当前工作空间可用积分不足以预占本次作业所需点数；系统未发起扣费，且按有效产出计费（空跑或失败全额退还）。',
-    next: '前往「设置 → 积分与账单」查看余额与价目表，联系管理员或平台运营充值后再试。',
-    en: {
-      title: 'Insufficient credits for this action',
-      why: 'Available workspace credits are below the required hold amount. No credits were deducted; valid-outcome billing refunds failed or empty tasks automatically.',
-      next: 'Check your balance and pricing under Settings → Credits & billing, then top up and retry.',
-    },
-  },
-  WALLET_FROZEN: {
-    title: '当前工作空间钱包已冻结',
-    why: '该工作空间的积分钱包当前处于冻结状态，暂时无法扣减或预占积分。',
-    next: '请联系平台运营核实账户状态并恢复后再试。',
-    en: {
-      title: 'Workspace wallet is frozen',
-      why: 'This workspace credit wallet is currently frozen and cannot hold or spend credits.',
-      next: 'Contact platform operations to review and restore wallet status before retrying.',
     },
   },
 } as const satisfies Record<string, ErrorCopy>;

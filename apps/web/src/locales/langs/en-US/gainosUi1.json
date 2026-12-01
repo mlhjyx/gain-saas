@@ -12,7 +12,6 @@
     "closeMenu": "Close menu",
     "notifications": "Notifications",
     "settings": "Settings",
-    "wallet": "Credit wallet",
     "account": "Account",
     "unreadBadge": "{count} unread notifications"
   },
@@ -27,7 +26,6 @@
     "running": "Sourcing",
     "companyUnit": "",
     "runUnit": "",
-    "walletDisabled": "Off",
     "recentReview": "Recent buyers to review",
     "noReview": "No buyers are waiting for review.",
     "noPreview": "The buyer preview is unavailable. Open the lead list to view the queue.",

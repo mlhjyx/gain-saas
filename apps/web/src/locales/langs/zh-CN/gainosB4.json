@@ -22,7 +22,6 @@
       "entrypointDiscovery": "自动挖掘触发",
       "metricsSummary": "纳入 {considered} 人 · 符合条件 {eligible} 人 · 实际尝试 {attempted} 人 · 新增候选 {candidates} 条 · 未解决 {unresolved} 人",
       "qualitySummary": "质量事实：已覆盖 {covered} 人 · 组织渠道 {org} 人 · 待分类邮箱 {unknown} 人",
-      "spendLabel": "费用上限：{quoted}（已确认：{charged}）",
       "detailLoading": "正在读取作业明细…",
       "detailPerContactTitle": "逐人补强明细",
       "detailUnavailableTitle": "当前版本未覆盖指标",

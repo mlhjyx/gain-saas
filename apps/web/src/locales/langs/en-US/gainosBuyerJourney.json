@@ -1,11 +1,4 @@
 {
-  "billing": {
-    "insufficient": "Insufficient credit balance",
-    "insufficientNext": "Check your available balance in the credit wallet.",
-    "frozen": "Credit wallet is frozen",
-    "frozenNext": "Ask a workspace administrator to check the wallet status.",
-    "amounts": "{available} credits available. This action requires a hold of {required} credits."
-  },
   "profile": {
     "all": "All profiles",
     "overview": "Overview",
@@ -64,14 +57,10 @@
     "thisPlanManaged": "View search history in the task",
     "planFilters": "Markets in this plan",
     "planFiltersUnknown": "No specific markets were recorded for this version",
-    "technicalCost": "Estimated technical budget {value}",
     "generateConfirmTitle": "Create sourcing plan",
     "generateConfirm": "Generating the plan uses an execution allowance. You can review its search scope and criteria before starting sourcing.",
     "startTitle": "Confirm sourcing search",
     "retryTitle": "Confirm sourcing retry",
-    "startBilling": "The system will check the credit wallet and execution limits before starting this search.",
-    "retryBilling": "A retry starts a new attempt. The system will check the credit wallet and execution limits first.",
-    "wallet": "Credit wallet",
     "openProfile": "View buyer profile",
     "refreshStatus": "Refresh task status",
     "outcomeUnknown": "The start is awaiting confirmation. Refresh the task status before retrying.",
@@ -84,7 +73,9 @@
     "launchFailed": "Search start unconfirmed",
     "profileListError": "Buyer profiles could not be loaded",
     "runtimeDetail": "Sourcing details",
-    "restart": "Start a new attempt"
+    "restart": "Start a new attempt",
+    "startConfirm": "This starts a search using the current plan.",
+    "retryConfirm": "This starts a new run using the same search plan."
   },
   "results": {
     "title": "Candidate companies in this search",

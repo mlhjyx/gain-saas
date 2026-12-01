@@ -1,9 +1,9 @@
 import '../shared/load-env.js';
 /**
  * M2 步 12-3 正式联调断言（只读）：用 11-x 沙箱全链产生的数据，验证
- * 「商机 → 发送 → 回复 → outcome(REPLIED) → 归因」整链与台账一致。
+ * 「商机 → 发送 → 回复 → outcome(REPLIED) → 归因」整链。
  *
- * 运行（dev 两库，只读；不写任何数据）：
+ * 运行（SaaS dev 库，只读）：
  *   pnpm --filter @gain-saas/server exec tsx src/scripts/attribution-12-3-live.ts <workspaceId> [campaignId]
  *
  * 断言口径（与 12-1 设计一致，不新增规则）：
@@ -12,12 +12,8 @@ import '../shared/load-env.js';
  *      opportunity_outcome 存在 outcome='REPLIED' 行（source SYSTEM/MANUAL 均列出）；
  *   3) 归因口径：目标 campaign 的 replyCount == 该 campaign 下含 REPLIED outcome 的
  *      distinct SAO 数（弱信号按 SAO 去重，多条回复不放大）；
- *   4) 对账：沿用既有规则——任一行 diff≠0 即 balanced=false（plan 侧 v0 占位差异
- *      属预期，脚本如实报告而非误判通过）。
- *
- * 退出码：0 = 结构断言通过（对账差异如实报告）；1 = 缺配置/参数；2 = 结构断言失败。
+ * 退出码：0 = 结构断言通过；1 = 缺配置/参数；2 = 结构断言失败。
  */
-import { OpsPg } from '@gain-saas/ops-pg';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsAttributionService } from '../ops/ops-attribution.service.js';
 
@@ -38,19 +34,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const appUrl = process.env.OPS_APP_DATABASE_URL;
-  const ownerUrl = process.env.OPS_OWNER_DATABASE_URL;
-  if (!appUrl) {
-    console.error('缺少 OPS_APP_DATABASE_URL（引擎库只读连接），无法核对 plan 侧台账。');
-    process.exit(1);
-  }
-
   const prisma = new PrismaService();
-  const opsPg = new OpsPg({
-    APP_DATABASE_URL: appUrl,
-    ...(ownerUrl ? { OWNER_DATABASE_URL: ownerUrl } : {}),
-  } as never);
-  const attribution = new OpsAttributionService({ db: opsPg } as never, prisma as never);
+  const attribution = new OpsAttributionService(prisma);
   const checks: Check[] = [];
   const check = (name: string, ok: boolean, detail: unknown): void => {
     checks.push({ name, ok, detail });
@@ -79,6 +64,7 @@ async function main(): Promise<void> {
         outcome: 'REPLIED',
         sao: {
           workspaceId,
+          state: 'ACCEPTED',
           qgo: { workspaceId, ...(campaignId ? { campaignId } : {}) },
         },
       },
@@ -110,10 +96,6 @@ async function main(): Promise<void> {
           distinctRepliedSao,
         });
       }
-      check('对账规则（diff≠0 → balanced=false，如实报告）', true, {
-        balanced: result.reconciliation.balanced,
-        nonZeroRows: result.reconciliation.rows.filter((row) => row.diffMicros !== 0),
-      });
     }
 
     console.log(

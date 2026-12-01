@@ -1,8 +1,6 @@
 import { Prisma } from '@prisma/client';
-import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { z } from 'zod';
-import { APP_CONFIG } from '../shared/config.module.js';
-import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { hashOutreachAudience, hashOutreachDraftSet } from './outreach-content.js';
@@ -15,8 +13,8 @@ export { hashOutreachAudience, hashOutreachDraftSet } from './outreach-content.j
  *
  * scope v2 契约（campaign-authz/v2，存 campaign_execution_authorization.scope）：
  * actions[] 中 `outreach.email.send` 一项绑定 batchId + 收件人集合哈希 + 内容哈希 +
- * caps/schedule/budget/jurisdiction。执行器只读校验并逐封消费 uses；签发与撤销仍由
- * campaign 模块独占（见 campaign-execution-wiring.absence.spec.ts 的引用白名单）。
+ * caps/schedule/jurisdiction。执行器只读校验并逐封消费 uses；签发与撤销仍由
+ * campaign 模块独占。
  */
 export const OUTREACH_AUTHZ_ACTION = 'outreach.email.send';
 export const OUTREACH_AUTHZ_SCOPE_VERSION = 'campaign-authz/v2';
@@ -55,12 +53,6 @@ const actionSchema = z.object({
       windowLocal: z.string().optional(),
       weekdays: z.array(z.number().int().min(1).max(7)).optional(),
       timezonePolicy: z.string().optional(),
-    })
-    .optional(),
-  budget: z
-    .object({
-      currency: z.string().min(1),
-      capMicros: z.number().int().nonnegative(),
     })
     .optional(),
   jurisdiction: z
@@ -112,15 +104,11 @@ function reject(code: string, message: string): never {
 
 @Injectable()
 export class OutreachAuthorizationConsumer {
-  constructor(
-    private readonly prisma: PrismaService,
-    @Inject(APP_CONFIG) private readonly config: AppConfig,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   /**
    * 批次级授权校验（在任何投递前执行）。任一不满足即 409，整批拒绝。
-   * `pendingDraftIds` 为本次切片待投递的草稿（用于剩余 uses 前置校验）；
-   * 预算按整批（drafts）估算，避免按切片估算时累计花费突破授权上限。
+   * `pendingDraftIds` 为本次切片待投递的草稿，用于检查剩余授权次数。
    */
   async authorizeBatch(
     tenant: OutreachTenant,
@@ -211,17 +199,6 @@ export class OutreachAuthorizationConsumer {
         reject(
           'OUTREACH_SCHEDULE_OUT_OF_WINDOW',
           `当前时间不在授权计划的发送区间内（${action.schedule.notBefore} — ${action.schedule.notAfter}）`,
-        );
-      }
-    }
-    if (action.budget) {
-      // 按整批估算而不是按本次切片：批次被 OUTREACH_SEND_BATCH_LIMIT 分多次发送时，
-      // 逐次估算会让累计花费突破授权预算。
-      const estimate = drafts.length * this.config.OUTREACH_COST_PER_EMAIL_MICROS;
-      if (estimate > action.budget.capMicros) {
-        reject(
-          'OUTREACH_BUDGET_EXCEEDED',
-          `本批预估成本 ${estimate}µUSD 超过授权预算上限 ${action.budget.capMicros}µUSD`,
         );
       }
     }

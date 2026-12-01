@@ -1,13 +1,9 @@
-import { forwardRef, Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
-import { formatMicrosCny } from '@gain-saas/shared';
+import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { legacyWorkspaceQuotaAlertsEnabled } from '../shared/legacy-workspace-quota-alerts.js';
-import { DISCOVERY_TASK_RUN_WALLET_REF, extractDiscoveryBillableUnits } from '../wallet/bff-wallet-billing.js';
-import { WalletService } from '../wallet/wallet.service.js';
 import {
   mapEventInboxToRealtimeSignals,
   RealtimeEventsService,
@@ -207,7 +203,6 @@ export class EventConsumerService implements OnModuleInit {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly signer: EngineTokenSigner,
     private readonly prisma: PrismaService,
-    @Optional() @Inject(forwardRef(() => WalletService)) private readonly wallet?: WalletService,
     @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
@@ -246,11 +241,6 @@ export class EventConsumerService implements OnModuleInit {
           break;
         }
         this.logger.warn(`workspace ${workspaceId} 消费失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
-      }
-      try {
-        await this.evaluateQuotaAlerts(workspaceId);
-      } catch (err) {
-        this.logger.warn(`workspace ${workspaceId} 配额告警评估失败(不影响事件消费): ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     return { workspaces: registry.length, pulled, acked };
@@ -441,82 +431,11 @@ export class EventConsumerService implements OnModuleInit {
     );
   }
 
-  /**
-   * P5 配额告警：与签发闸门同口径（workspace_budget_policy + cost_ledger + discovery_run_link）。
-   * 每窗口每档一条（≥80% 预警、≥100% 耗尽）；豁免空间（policy.enabled=false）与
-   * 旧预算旁路或关闭强制配额时停发旧提醒。
-   */
-  private async evaluateQuotaAlerts(workspaceId: string): Promise<void> {
-    if (!legacyWorkspaceQuotaAlertsEnabled(this.config)) return;
-    await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      const policy = await tx.workspaceBudgetPolicy.findUnique({ where: { workspaceId } });
-      if (!policy || !policy.enabled) return;
-      const since = new Date(Date.now() - policy.windowDays * 86_400_000);
-      const [spend, usedRuns] = await Promise.all([
-        tx.costLedger.aggregate({
-          _sum: { amountMicros: true },
-          where: { workspaceId, occurredAt: { gte: since } },
-        }),
-        tx.discoveryRunLink.count({
-          where: { workspaceId, createdAt: { gte: since } },
-        }),
-      ]);
-      const usedSpendMicros = BigInt(spend._sum.amountMicros ?? 0);
-      const maxSpendMicros = BigInt(policy.maxSpendMicros);
-      const spendRatio =
-        maxSpendMicros === 0n ? 1 : Number(usedSpendMicros) / Number(maxSpendMicros);
-      const runsRatio = policy.maxRuns <= 0 ? 1 : usedRuns / policy.maxRuns;
-      const ratio = Math.max(spendRatio, runsRatio);
-      const type =
-        ratio >= 1 ? 'WorkspaceQuotaExceeded' : ratio >= 0.8 ? 'WorkspaceQuotaWarning' : null;
-      if (!type) return;
-      const existing = await tx.notification.findFirst({
-        where: { workspaceId, type, createdAt: { gte: since } },
-        select: { id: true },
-      });
-      if (existing) return;
-      const detail =
-        `花费 ${formatMicrosCny(usedSpendMicros)} / ${formatMicrosCny(maxSpendMicros)}，` +
-        `运行 ${usedRuns}/${policy.maxRuns} 次`;
-      const title =
-        type === 'WorkspaceQuotaExceeded'
-          ? `本期额度已用完（${detail}），新的寻源任务将被暂停`
-          : `额度提醒：已使用本期额度的 ${Math.min(999, Math.round(ratio * 100))}%（${detail}），接近上限`;
-      await tx.notification.create({
-        data: { workspaceId, type, refId: null, title },
-      });
-    });
-  }
-
-  /** 派生:LeadQualified→qualified_lead;终态/关键事件→notification;成本→cost_ledger(SD3)。 */
+  /** 派生:LeadQualified→qualified_lead;终态/关键事件→notification。 */
   private async derive(tx: Prisma.TransactionClient, event: ProjectionEvent): Promise<void> {
     const { type, workspaceId } = event;
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const aggregateId = event.aggregateId ?? '';
-
-    // 成本落账必须先于事件类型分支：DiscoveryRunCompleted 等分支处理完即 return,
-    // 放在末尾会让携带 cost 的终态事件永远走不到（1b 花费维度补口）。
-    // createMany + (workspace_id, source_event_id) 唯一索引吸收 at-least-once 重放。
-    const cost = payload.cost ?? payload.cost_usd;
-    if (typeof cost === 'number' && cost > 0 && Number.isFinite(cost)) {
-      // amount_micros 是 int4：越界会让整个事件事务抛错、游标不前进、单条毒事件
-      // 永久卡死该 workspace 的事件流。钳到 int4 上限并记 warn（正常量级 $15/30 天
-      // 窗口远达不到这里，触发即上游成本异常）。
-      const INT4_MAX = 2_147_483_647;
-      const micros = Math.round(cost * 1_000_000);
-      if (micros > INT4_MAX) {
-        this.logger.warn(
-          `event ${event.eventId} cost exceeds int4 micro-USD range; clamped to ${INT4_MAX} (workspace ${workspaceId})`,
-        );
-      }
-      const amountMicros = Math.min(micros, INT4_MAX);
-      // 配额窗口按事件发生时间（信封 occurred_at）归属，与 event_inbox 同源；
-      // 积压补消费的旧事件不会挤进当前 30 天窗口。
-      await tx.costLedger.createMany({
-        data: [{ workspaceId, sourceEventId: event.eventId, amountMicros, occurredAt: event.occurredAt }],
-        skipDuplicates: true,
-      });
-    }
 
     if (type === 'LeadQualified') {
       const leadId =
@@ -614,30 +533,6 @@ export class EventConsumerService implements OnModuleInit {
               ? 'The discovery task was stopped — leads from the finished part are kept'
               : 'The discovery task finished — leads are ready';
       await this.notify(tx, workspaceId, notificationType, runId, title, titleEn);
-      // M9 充值钱包异步结算：仅在 WALLET_BILLING_ENABLED 开启且存在活跃预占单时按合格线索数结算；
-      // FAILED / CANCELLED / 0 线索自动 0 扣费全额退点（兼容真实引擎 stats.quickScan.leads / stats.fit.match）。
-      if (this.wallet?.billingEnabled) {
-        const billableUnits = extractDiscoveryBillableUnits(status, payload);
-        const note = `DiscoveryRunCompleted:${status}`;
-        // Read the bound attempt after backfill so an early completion can settle its original hold.
-        const attempt = await tx.taskRun.findUnique({
-          where: { workspaceId, engineRunId: runId },
-          select: { id: true },
-        });
-        if (attempt) {
-          await this.wallet.settleHoldByRef(
-            workspaceId, DISCOVERY_TASK_RUN_WALLET_REF, attempt.id, billableUnits, note, 'system:event-consumer',
-          );
-        }
-        await this.wallet.settleHoldByRef(
-          workspaceId,
-          'discovery_run',
-          runId,
-          billableUnits,
-          note,
-          'system:event-consumer',
-        );
-      }
       return;
     }
 
@@ -705,23 +600,6 @@ export class EventConsumerService implements OnModuleInit {
         '一条已批准的企业事实已被撤销，相关后续生成将不再引用',
         'An approved company fact was revoked and will no longer be used in future drafts',
       );
-      return;
-    }
-
-    if (type === 'SiteBuildCostSummaryUpdated') {
-      const budget = isObject(payload.budget) ? payload.budget : null;
-      const spentCents =
-        typeof budget?.spentCents === 'number' && Number.isFinite(budget.spentCents) && budget.spentCents > 0
-          ? budget.spentCents
-          : 0;
-      if (spentCents > 0) {
-        const INT4_MAX = 2_147_483_647;
-        const amountMicros = Math.min(Math.round(spentCents * 10_000), INT4_MAX);
-        await tx.costLedger.createMany({
-          data: [{ workspaceId, sourceEventId: event.eventId, amountMicros, occurredAt: event.occurredAt }],
-          skipDuplicates: true,
-        });
-      }
       return;
     }
 

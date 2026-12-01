@@ -12,11 +12,9 @@ import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
 import OpsAgentsPanel from './components/ops-agents-panel.vue';
-import OpsBillingReconciliationPanel from './components/ops-billing-reconciliation-panel.vue';
 import OpsEvaluationPanel from './components/ops-evaluation-panel.vue';
 import OpsProviderHealthPanel from './components/ops-provider-health-panel.vue';
 import OpsWorkspaceGovernance from './components/ops-workspace-governance.vue';
-import OpsWalletPanel from './components/ops-wallet-panel.vue';
 
 defineOptions({ name: 'OpsConsole' });
 
@@ -45,10 +43,7 @@ const TABS = computed(() => [
   { key: 'campaign-metrics', label: '战役指标' },
   { key: 'channels', label: '渠道数据源' },
   { key: 'sources', label: '监控源' },
-  { key: 'wallet', label: '积分钱包' },
-  { key: 'billing-reconciliation', label: $t('opsWave3.tabs.billingReconciliation') },
   { key: 'evaluation', label: $t('opsWave3.tabs.evaluation') },
-  { key: 'budget', label: '预算' },
   { key: 'diagnostics', label: '诊断' },
   { key: 'schedules', label: '调度' },
   { key: 'revocations', label: '平台撤销' },
@@ -66,10 +61,7 @@ const VALID_TABS = new Set<string>([
   'campaign-metrics',
   'channels',
   'sources',
-  'wallet',
-  'billing-reconciliation',
   'evaluation',
-  'budget',
   'diagnostics',
   'schedules',
   'revocations',
@@ -140,7 +132,6 @@ const opsAlerts = ref<{
 } | null>(null);
 const providers = ref<Row[]>([]);
 const sources = ref<Row[]>([]);
-const budget = ref<{ accounts: Row[]; authorities: Row[] } | null>(null);
 const workspaces = ref<Row[]>([]);
 const workspaceOptions = computed(() =>
   workspaces.value
@@ -167,7 +158,6 @@ const attributionRows = ref<Row[]>([]);
 const campaignAttribution = ref<{
   funnel: Row;
   campaigns: Row[];
-  reconciliation: { balanced: boolean; rows: Row[] };
 } | null>(null);
 const metricsWorkspaceId = ref('');
 const campaignMetrics = ref<{
@@ -359,19 +349,6 @@ async function loadCampaignAttribution(): Promise<void> {
   } finally {
     loading.value = false;
   }
-}
-
-/** 对账差异（µUSD，逐 campaign 求和绝对值后折算人民币 ¥）。 */
-function reconciliationDiffLabel(balanced: boolean | undefined, rows: Row[] | undefined): string {
-  if (balanced) return '台账对账 ✓';
-  const diff = (rows ?? []).reduce((sum, row) => sum + Math.abs(Number(row.diffMicros ?? 0)), 0);
-  return `台账差异 ${fmtCny(diff)}`;
-}
-
-function reconciliationFor(campaignId: unknown): Row | undefined {
-  return campaignAttribution.value?.reconciliation.rows.find(
-    (row) => String(row.campaignId) === String(campaignId),
-  );
 }
 
 async function loadCampaignMetrics(): Promise<void> {
@@ -691,17 +668,6 @@ async function loadSources(): Promise<void> {
   error.value = '';
   try {
     sources.value = (await api<{ sources: Row[] }>('/api/ops/sources')).sources ?? [];
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    loading.value = false;
-  }
-}
-async function loadBudget(): Promise<void> {
-  loading.value = true;
-  error.value = '';
-  try {
-    budget.value = (await api<{ data: { accounts: Row[]; authorities: Row[] } }>('/api/ops/budget')).data;
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -1191,12 +1157,10 @@ async function switchTab(tab: string, syncUrl = true): Promise<void> {
   if (normalized === 'sources') await loadSources();
   if (
     normalized === 'provider-health' ||
-    normalized === 'billing-reconciliation' ||
     normalized === 'evaluation'
   ) {
     if (workspaces.value.length === 0) await loadWorkspaces();
   }
-  if (normalized === 'budget') await loadBudget();
   if (normalized === 'diagnostics') await Promise.all([loadWorkspaces(), loadGlobalDiagnostics()]);
   if (normalized === 'schedules') await loadSchedules();
   if (normalized === 'revocations') await loadRevocations();
@@ -1540,7 +1504,6 @@ onMounted(checkSession);
             <article class="ops__card">
               <h3>红灯</h3>
               <p>死信投递:{{ overview.redLights?.deadDeliveries === -1 ? '暂不可用' : fmt(overview.redLights?.deadDeliveries) }}</p>
-              <p>预算耗尽账户:{{ fmt(overview.redLights?.exhaustedBudgetAccounts) }}</p>
               <p>未结平台撤销:{{ fmt(overview.redLights?.r4?.openRevocations) }}</p>
               <p>投递结果未知:{{ fmt(overview.redLights?.r4?.deliveryUnknown) }}</p>
               <p>平台授权轮次耗尽:{{ fmt(overview.redLights?.r4?.platformExhaustedAuthorities) }}</p>
@@ -1796,25 +1759,12 @@ onMounted(checkSession);
                   {{ workspace.name || workspace.id }}
                 </option>
               </select>
-              <span
-                v-if="campaignAttribution"
-                class="ops__badge"
-                :class="campaignAttribution.reconciliation.balanced ? 'is-ok' : 'is-bad'"
-              >
-                {{ reconciliationDiffLabel(campaignAttribution.reconciliation.balanced, campaignAttribution.reconciliation.rows) }}
-              </span>
             </div>
             <p class="ops__muted">
               直归因 v0（D-12-a）：outcome → 商机接受 → 战役；无战役的 outcome 记 ORGANIC，不进战役分母。
               positive = 会议 / 报价 / 赢单；回复为弱信号单列；丢单 / 无响应 / 不合格计入分母。
-              成本与账本逐分对账（执行成本对花费账本，计划成本对引擎用量账本）。
             </p>
             <div v-if="campaignAttribution" class="ops__grid">
-              <article class="ops__card">
-                <h3>花费（战役合计，¥）</h3>
-                <p>{{ fmtCny(campaignAttribution.funnel.spendTotalMicros) }}</p>
-                <span class="ops__muted">执行 {{ fmtCny(campaignAttribution.funnel.execCostMicros) }} · 计划 {{ fmtCny(campaignAttribution.funnel.planCostMicros) }}</span>
-              </article>
               <article class="ops__card">
                 <h3>商机（QGO / SAO 接受）</h3>
                 <p>{{ campaignAttribution.funnel.qgoCount }} / {{ campaignAttribution.funnel.saoCount }}</p>
@@ -1839,36 +1789,22 @@ onMounted(checkSession);
               <table class="ops__table">
                 <thead>
                   <tr>
-                    <th>战役</th><th>状态</th><th>执行成本</th><th>计划成本</th>
+                    <th>战役</th><th>状态</th>
                     <th>QGO</th><th>SAO(接受)</th><th>positive</th><th>回复(弱·人工)</th><th>负向</th>
-                    <th>每 positive 成本</th><th>对账</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="row in campaignAttribution?.campaigns ?? []" :key="row.campaignId">
                     <td>{{ row.campaignName }}</td>
                     <td><span class="ops__badge" :class="badgeClass(row.campaignStatus)">{{ row.campaignStatus }}</span></td>
-                    <td>{{ fmtCny(row.execCostMicros) }}</td>
-                    <td>{{ fmtCny(row.planCostMicros) }}</td>
                     <td>{{ row.qgoCount }}</td>
                     <td>{{ row.saoCount }}</td>
                     <td>{{ row.positiveCount }}</td>
                     <td>{{ row.replyCount }}</td>
                     <td>{{ row.negativeCount }}</td>
-                    <td>{{ row.costPerPositiveMicros === null ? '—' : fmtCny(row.costPerPositiveMicros) }}</td>
-                    <td>
-                      <span
-                        class="ops__badge"
-                        :class="(reconciliationFor(row.campaignId)?.diffMicros ?? 0) === 0 ? 'is-ok' : 'is-bad'"
-                      >
-                        {{ (reconciliationFor(row.campaignId)?.diffMicros ?? 0) === 0
-                          ? '✓'
-                          : `差异 ${fmtCny(Math.abs(Number(reconciliationFor(row.campaignId)?.diffMicros ?? 0)))}` }}
-                      </span>
-                    </td>
                   </tr>
                   <tr v-if="(campaignAttribution?.campaigns ?? []).length === 0">
-                    <td colspan="11" class="ops__muted">该空间还没有战役；先在「任务」里创建并获批一个战役，产生执行与商机后这里出数。</td>
+                    <td colspan="7" class="ops__muted">该空间还没有战役；先在「任务」里创建并获批一个战役，产生执行与商机后这里出数。</td>
                   </tr>
                 </tbody>
               </table>
@@ -2029,9 +1965,6 @@ onMounted(checkSession);
             </div>
           </section>
 
-          <section v-else-if="active === 'wallet'" class="ops__stack">
-            <OpsWalletPanel @error="error = $event" @notice="notice = $event" />
-          </section>
 
           <section v-else-if="active === 'provider-health'" class="ops__stack">
             <OpsProviderHealthPanel
@@ -2045,13 +1978,6 @@ onMounted(checkSession);
             <OpsAgentsPanel @error="error = $event" @notice="notice = $event" />
           </section>
 
-          <section v-else-if="active === 'billing-reconciliation'" class="ops__stack">
-            <OpsBillingReconciliationPanel
-              :workspaces="workspaceOptions"
-              @error="error = $event"
-              @notice="notice = $event"
-            />
-          </section>
 
           <section v-else-if="active === 'evaluation'" class="ops__stack">
             <OpsEvaluationPanel
@@ -2061,59 +1987,6 @@ onMounted(checkSession);
             />
           </section>
 
-          <section v-else-if="active === 'budget' && budget" class="ops__stack">
-            <article class="ops__card ops__card--wide">
-              <h3>预算账户</h3>
-              <table class="ops__table">
-                <thead><tr><th>Account</th><th>Scope</th><th>Cap</th><th>Reserved</th><th>Charged</th><th>耗尽</th><th>更新</th></tr></thead>
-                <tbody>
-                  <tr v-for="account in budget.accounts" :key="account.id">
-                    <td>{{ account.account_key }}</td><td>{{ account.scope_key }}</td><td>{{ fmtCny(account.cap_microusd) }}</td>
-                    <td>{{ fmtCny(account.reserved_microusd) }}</td><td>{{ fmtCny(account.charged_microusd) }}</td>
-                    <td>{{ account.exhausted ? '是' : '否' }}</td><td>{{ fmt(account.updated_at) }}</td>
-                  </tr>
-                  <tr v-if="budget.accounts.length === 0"><td colspan="7" class="ops__muted">无预算账户</td></tr>
-                </tbody>
-              </table>
-            </article>
-            <article class="ops__card ops__card--wide">
-              <h3>授权(最近 100)</h3>
-              <table class="ops__table">
-                <thead><tr><th>Workspace / 绑定</th><th>类型</th><th>Purpose</th><th>上限</th><th>轮次</th><th>过期 / 租约</th><th>已消费</th><th>撤销</th></tr></thead>
-                <tbody>
-                  <tr v-for="authority in budget.authorities" :key="authority.id">
-                    <td>
-                      <template v-if="authority.authority_kind === 'PLATFORM'">
-                        <strong>平台(全部工作空间)</strong>
-                      </template>
-                      <template v-else>{{ authority.workspace_id || '—' }}</template>
-                      <template v-if="authority.schedule_id || authority.workflow_id">
-                        <br /><small class="ops__muted">{{ authority.schedule_id || '—' }}<template v-if="authority.workflow_id"> · {{ authority.workflow_id }}</template></small>
-                      </template>
-                    </td>
-                    <td>{{ authority.authority_kind === 'PLATFORM' ? '平台授权' : (authority.authority_kind === 'WORKSPACE_GRANT' ? '工作空间 Grant' : authority.authority_kind) }}</td>
-                    <td>{{ authority.purpose }}</td>
-                    <td>
-                      <template v-if="authority.authority_kind === 'PLATFORM'">
-                        {{ fmtCny(authority.cap_per_run_microusd) }}/轮
-                        <template v-if="authority.campaign_cap_microusd != null"><br /><small class="ops__muted">活动 {{ fmtCny(authority.campaign_cap_microusd) }}</small></template>
-                      </template>
-                      <template v-else>{{ fmtCny(authority.cap_microusd) }}</template>
-                    </td>
-                    <td>
-                      <template v-if="authority.authority_kind === 'PLATFORM'">{{ authority.runs_consumed ?? 0 }}<template v-if="authority.max_runs != null"> / {{ authority.max_runs }}</template></template>
-                      <template v-else>{{ authority.runs_consumed ?? 0 }}</template>
-                    </td>
-                    <td>{{ fmt(authority.expires_at) }}<template v-if="authority.admission_lease_expires_at"><br /><small class="ops__muted">租约 {{ fmt(authority.admission_lease_expires_at) }}</small></template></td>
-                    <td>{{ fmt(authority.consumed_at) }}</td>
-                    <td>{{ fmt(authority.revoked_at) }}</td>
-                  </tr>
-                  <tr v-if="budget.authorities.length === 0"><td colspan="8" class="ops__muted">无授权记录</td></tr>
-                </tbody>
-              </table>
-              <p class="ops__muted">平台授权的金额上限按轮(cap_per_run)与活动累计(campaign)计;runs_consumed 达到 max_runs 后该授权耗尽,引擎会拒绝新的平台 run。</p>
-            </article>
-          </section>
 
           <section v-else-if="active === 'diagnostics'" class="ops__stack">
             <label class="ops__field"><span>工作空间</span>

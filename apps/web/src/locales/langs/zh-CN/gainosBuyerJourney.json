@@ -1,11 +1,4 @@
 {
-  "billing": {
-    "insufficient": "可用积分不足",
-    "insufficientNext": "请在积分钱包查看可用余额。",
-    "frozen": "积分钱包已冻结",
-    "frozenNext": "请联系工作区管理员核对钱包状态。",
-    "amounts": "当前可用 {available} 点，本次需预占 {required} 点。"
-  },
   "profile": {
     "all": "全部画像",
     "overview": "概览",
@@ -64,14 +57,10 @@
     "thisPlanManaged": "在任务中查看历史运行",
     "planFilters": "方案采用的市场",
     "planFiltersUnknown": "此版本未记录明确的市场范围",
-    "technicalCost": "技术预算估算 {value}",
     "generateConfirmTitle": "制定寻源方案",
     "generateConfirm": "生成方案会使用本次方案生成额度。你可在开始寻源前核对搜索范围和条件。",
     "startTitle": "确认开始寻源",
     "retryTitle": "确认重新寻源",
-    "startBilling": "开始后，系统会根据积分钱包和执行额度检查本次寻源是否可以启动。",
-    "retryBilling": "重新寻源会发起一次新运行，并由积分钱包和执行额度检查是否可以启动。",
-    "wallet": "积分钱包",
     "openProfile": "查看对应画像",
     "refreshStatus": "刷新任务状态",
     "outcomeUnknown": "启动回执暂未同步。请更新任务状态后再操作。",
@@ -84,7 +73,9 @@
     "launchFailed": "本次启动未确认",
     "profileListError": "买家画像读取失败",
     "runtimeDetail": "寻源详情",
-    "restart": "重新寻源"
+    "restart": "重新寻源",
+    "startConfirm": "将按当前方案发起寻源。",
+    "retryConfirm": "将按原寻源方案发起一次新运行。"
   },
   "results": {
     "title": "本轮候选企业",
