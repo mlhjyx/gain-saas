@@ -291,33 +291,17 @@ const schema = z.object({
     z.string().trim().min(16).optional(),
   ),
   SPA_DIST_DIR: z.string().default('../web/dist'),
-  R4_CAPABILITY_PRIVATE_KEY: z.string().optional(),
-  R4_CAPABILITY_KEY_ID: z.string().optional(),
   R4_TEMPORAL_RUNTIME_PRIVATE_KEY: z.string().optional(),
   R4_TEMPORAL_RUNTIME_KEY_ID: z.string().optional(),
   // 运维 token（provision / 续期负例证明，r4-pki token 用 operator 钥签）的公钥。
   // 平台只从 gain-saas 的 temporal-runtime JWKS 取钥，必须同时发布这把。
   R4_TEMPORAL_OPERATOR_PUBLIC_KEY_FILE: z.string().optional(),
   R4_TEMPORAL_OPERATOR_KEY_ID: z.string().default('temporal-operator-20260922'),
-  R4_MACHINE_PRIVATE_KEY: z.string().optional(),
-  R4_MACHINE_KEY_ID: z.string().optional(),
-  // 机器 token 签发（P2）：issuer/audience 必须与引擎 trust 逐字符一致；
-  // subject 与 configurationRevision 由部署侧给出（迁移后在 P7 与 mTLS 身份对齐）。
+  // 客户 Temporal 机器令牌的 issuer/audience 必须与引擎信任配置逐字符一致。
   R4_MACHINE_TOKEN_ISSUER: z.string().default('https://127.0.0.1:18446/temporal-runtime'),
-  // capability 机器 token 的 iss：引擎用 CAPABILITY_MACHINE_ISSUER 逐字比对，与
-  // TEMPORAL_MACHINE_ISSUER（带 /temporal-runtime）不是同一个字符串。
-  R4_CAPABILITY_MACHINE_ISSUER: z.string().default('https://127.0.0.1:18444/'),
   R4_MACHINE_TOKEN_TEMPORAL_AUDIENCE: z.string().default('global-backend:platform-temporal'),
   R4_MACHINE_SUBJECT: z.string().optional(),
   R4_MACHINE_CONFIGURATION_REVISION: z.string().optional(),
-  // capability 签发（P3）：issuer/audience 必须与引擎 PLATFORM_CAPABILITY_* 逐字符一致。
-  // TTL 上限 30 秒是引擎的新鲜度硬约束，配置只能更短。
-  R4_CAPABILITY_ISSUER: z.string().default('https://127.0.0.1:18446/'),
-  R4_CAPABILITY_AUDIENCE: z.string().default('global-backend:platform-temporal'),
-  R4_CAPABILITY_NAMESPACE: z.string().default('platform-automation'),
-  R4_CAPABILITY_TTL_SECONDS: z.coerce.number().int().min(1).max(30).default(30),
-  // 部署绑定文件（backendSha / 摘要 / validUntil，7 天有效，由运维工具生成）
-  R4_DEPLOYMENT_BINDING_FILE: z.string().optional(),
   // R4 内部 TLS 监听（P5b）：配置后在同一进程上再起一个 mTLS 服务端，
   // 证书由 r4-pki 签发，引擎侧信任根不变。默认只绑回环。
   R4_TLS_PORT: z.coerce.number().int().min(1).max(65535).optional(),

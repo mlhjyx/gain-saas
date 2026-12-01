@@ -28,6 +28,8 @@
 
 平台撤销、fence-ACK JWKS、渠道试跑和运行已移出清单。渠道注册、状态变更、探针、存量记录和审核仍在用。固定 OpenAPI 和生成类型按独立合同升级流程更新。
 
+客户 Temporal 机器令牌和 JWKS 由 SaaS 提供给引擎侧，现行接线见 [客户 Temporal 机器身份](../../deploy/engine-integration.md#4-客户-temporal-机器身份)。
+
 ## 事件合同（已知缺口）
 
 引擎 outbox 事件的 payload 兼容性目前没有机器校验（事件信封有 `schemaVersion`，但 SaaS 消费端只按类型分支）。升级引擎合同时必须人工核对消费端字段。

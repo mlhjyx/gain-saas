@@ -30,7 +30,7 @@ export class MachineTokenController {
         error: { code: 'MACHINE_TOKEN_REQUEST_INVALID', message: '需要 { profile, nonce }' },
       });
     }
-    // 平台权威凭据只能经 TLS 监听口铸造；明文入口（4020/公网隧道）一律拒绝。
+    // Temporal 机器凭据只从 TLS 监听口签发。
     assertInternalTls(req);
     const peerSubject = this.subjectFromPeer(req);
     const requireMtls =
@@ -43,11 +43,10 @@ export class MachineTokenController {
         },
       });
     }
-    // 引擎有三个机器身份，token 的 sub 必须与调用方证书一致（引擎会逐字比对 trust.subject）。
+    // 客户 client 和 worker 的 token sub 必须与各自证书的 CN 一致。
     const subject = peerSubject ?? this.config.R4_MACHINE_SUBJECT;
     const revision = this.config.R4_MACHINE_CONFIGURATION_REVISION;
-    const family = body.profile === 'capability-request' ? 'machine' : 'temporalRuntime';
-    if (!subject || !revision || !this.keyring.isAvailable(family)) {
+    if (!subject || !revision || !this.keyring.isAvailable()) {
       throw new ServiceUnavailableException({
         error: { code: 'MACHINE_TOKEN_UNAVAILABLE', message: '机器 token 签发未配置' },
       });

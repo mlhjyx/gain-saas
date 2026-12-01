@@ -10,7 +10,7 @@ SaaS 侧代码不依赖本文件即可开发与测试;但以下 4 项不完成,*
 ## 现行对接
 
 - 用户身份继续由 SaaS 签发，引擎核对 JWKS、issuer 与 scope。引擎合同以 [engine-client](../packages/engine-client/README.md) 为准。
-- R4 继续签发客户 Temporal 机器令牌和部署探针使用的 capability。签发配置、端点和换镜像核对见第 4 节。
+- 客户 Temporal 机器令牌由 SaaS 签发。签发配置、端点和换镜像核对见第 4 节。
 - 寻源完成与 `LeadQualified` 从引擎事件出口进入 SaaS 的耐久 inbox。投影和 ACK 各有证据。查看状态时先确认 API、Worker 与事件游标，再追具体任务的入箱、投影和 ACK。
 - SaaS 寻源任务仍向 `POST /api/v1/query-plans/{planId}/execute` 发送 `taskRef`。引擎负责内部无预算派单，SaaS 通过现有事件合同更新任务和合格线索。两仓在同一停机窗口切换。
 - SaaS `/health/ready` 返回自有数据库和引擎存活探测结果。联调时核对响应体状态，再分别验证 Backend readiness、事件消费和实际业务结果。
@@ -141,16 +141,16 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
 
 脚本同时修了三个问题:导入路径(`./shared` → `../shared`)、根 `package.json` 缺 `bootstrap:backfill`、registry 外键缺影子 workspace。
 
-## 4. R4 机器身份与部署绑定
+## 4. 客户 Temporal 机器身份
 
-- `POST /api/internal/v1/platform-machine-tokens` 经内部 TLS 提供 `temporal-customer-client`、`temporal-customer-worker` 和 `capability-request`。生产签发继续校验 mTLS 客户端证书及其 CN。客户 Temporal 令牌用 `/.well-known/temporal-runtime-jwks.json` 验签，探针身份用 `/.well-known/machine-jwks.json` 验签。
-- `POST /api/internal/v1/platform-automation/capabilities` 经内部 TLS 接收 `{ nonce }`，实时读取 `R4_DEPLOYMENT_BINDING_FILE`，对已撤销、过期或无效的绑定返回 503。响应仍为 `application/jose`，以 `/.well-known/platform-capability-jwks.json` 验签。平台任务退役后，`rows` 为空数组。
-- 工作区 `gctl switch-backend` 第 5 步继续更新部署绑定。第 6、8 步的探针需验签并核对 issuer、audience、新镜像的 `backendSha`、nonce、有效期及 `rows: []`，原先检查四条 `temporal_proof` 的逻辑随定时任务退役。消费者租约表及读写路径保留，原四个平台任务的心跳已停。
+- `POST /api/internal/v1/platform-machine-tokens` 提供 `temporal-customer-client` 和 `temporal-customer-worker`。生产签发通过 mTLS 校验客户端证书，令牌的 subject 取证书 CN。引擎的 `TEMPORAL_MACHINE_*` 配置需与 SaaS 签发配置对齐。
+- `/.well-known/temporal-runtime-jwks.json` 提供 `temporalRuntime` 签发公钥和已配置的 Temporal 运维验签公钥。引擎用户身份令牌通过 `/.well-known/jwks.json` 验签。
+- 换镜像时用客户身份核对机器令牌签发与 Temporal JWKS。配套引擎版本退役平台自动化后，工作区可移除 `gctl switch-backend` 第 5 步的部署绑定更新和第 6、8 步的 capability 探针。
 
 ### 预算第二步停机窗口
 
 1. 停止新受理和平台调度，排空寻源、内部命令和两仓事件交付，确认旧平台工作流及未决撤销的处置。保留两库一致的恢复点、原制品和 Temporal／队列水位。
-2. 停止旧进程后执行两仓迁移并成对换制品。更新部署绑定和工作区探针，核对 R4 客户身份、引擎 readiness 和制裁名单时效。
+2. 停止旧进程后执行两仓迁移并成对换制品。核对客户 Temporal 签发、两类 JWKS、引擎 readiness 和制裁名单时效。
 3. 按批准的验收空间跑一次建档、画像、计划、寻源、资格判断、采纳及合格线索投影，核对任务历史和事件 ACK 后开放流量。
 4. DDL 未提交时核对事务已撤销。删表已提交时优先按新结构修复。需要回旧版本时，先停写并按同一水位恢复两库与配对制品，有新写入时先核对及补录增量。
 

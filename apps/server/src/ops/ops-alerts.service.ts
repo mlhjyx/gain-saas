@@ -65,6 +65,7 @@ export interface OpsAlertEvaluationSignals {
 
 const DAY_MS = 86_400_000;
 const STALE_LEASE_MS = 5 * 60_000;
+const ENGINE_LEASE_ROLES = ['API', 'WORKER'] as const;
 const STUCK_CLAIM_MS = 30 * 60_000;
 const WORKSPACE_SCAN_LIMIT = 200;
 
@@ -220,7 +221,7 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
   if (!engineReady || staleWorkerRoles.length > 0 || stuckSendJobsCount > 0) {
     const reasons: string[] = [];
     if (!engineReady) reasons.push(`引擎就绪检查失败(${engineDetail ?? 'unreachable'})`);
-    if (staleWorkerRoles.length > 0) reasons.push(`Worker 租约超时(${staleWorkerRoles.join(', ')})`);
+    if (staleWorkerRoles.length > 0) reasons.push(`引擎运行时租约缺失或超时(${staleWorkerRoles.join(', ')})`);
     if (stuckSendJobsCount > 0) reasons.push(`外发队列卡死 ${stuckSendJobsCount} 笔`);
     alerts.push({
       code: 'RUNTIME_ENGINE_AND_QUEUES',
@@ -228,7 +229,7 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
       severity: 'CRITICAL',
       summary: reasons.join('；'),
       metric: signals.runtimeHealth,
-      remediation: '检查 global-api / global-worker / global-platform-worker 容器健康状态与 gain-saas-worker 日志。',
+      remediation: '检查 global-api / global-worker 容器健康状态与 gain-saas-worker 日志。',
     });
   } else if (deadOutboxCount !== 0) {
     const countUnavailable = deadOutboxCount < 0;
@@ -301,8 +302,11 @@ export class OpsAlertsService {
           )
           .catch(() => []),
         db
-          .query(
-            `SELECT DISTINCT ON (role) role, state, last_seen_at FROM runtime_process_lease ORDER BY role, last_seen_at DESC`,
+          .query<{ role: string; last_seen_at: Date | null }>(
+            `SELECT DISTINCT ON (role) role, last_seen_at FROM runtime_process_lease
+             WHERE role = ANY($1::public.runtime_process_role[])
+             ORDER BY role, last_seen_at DESC`,
+            [ENGINE_LEASE_ROLES],
           )
           .catch(() => []),
         db.ownerPool
@@ -382,12 +386,12 @@ export class OpsAlertsService {
       );
     }
 
-    const staleWorkerRoles = (leaseRows as Array<{ role?: unknown; last_seen_at?: unknown }>)
-      .filter((row) => {
-        const ts = row.last_seen_at ? new Date(String(row.last_seen_at)).getTime() : 0;
-        return !Number.isFinite(ts) || now.getTime() - ts > STALE_LEASE_MS;
-      })
-      .map((row) => String(row.role ?? 'unknown'));
+    const staleWorkerRoles = ENGINE_LEASE_ROLES.filter((role) => {
+      const heartbeat = leaseRows.find((row) => row.role === role)?.last_seen_at;
+      if (!heartbeat) return true;
+      const timestamp = heartbeat.getTime();
+      return !Number.isFinite(timestamp) || now.getTime() - timestamp > STALE_LEASE_MS;
+    });
 
     const engineReady = engineRes.ok;
     const engineDetail = engineReady ? null : (engineRes.error ?? engineRes.status ?? 'unhealthy');
