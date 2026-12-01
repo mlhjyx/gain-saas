@@ -1,7 +1,7 @@
 /**
  * TEST-ONLY 本地 SMTP sink 演示（M2 步 11-3）。
  * 只允许回环地址：OUTREACH_SMTP_ALLOWED_HOSTS 固定 127.0.0.1，发送开关由调用方显式打开。
- * 用法见 docs/evidence/outreach-11-3/README.md；绝不连接外网 SMTP。
+ * 用法见清理前的说明 fbeb6040:docs/evidence/outreach-11-3/README.md（`git show` 可查）；绝不连接外网 SMTP。
  */
 import { readFileSync } from 'node:fs';
 import type { AppConfig } from '../src/config/configuration.js';

@@ -1,8 +1,7 @@
 /**
  * M2 步 14-3（设计 §5 第 9 条）：零术语文本扫描。
  *
- * 与 scripts/lint-forbidden-terms.mjs（静态源码）互备：这里在真实渲染后的
- * 可见文本（innerText，折叠的技术详情不算）上扫同一份禁用词口径。
+ * 在真实渲染后的可见文本（innerText，折叠的技术详情不算）上扫禁用词。
  */
 import { expect, test } from '@playwright/test';
 
