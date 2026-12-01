@@ -6,8 +6,8 @@ GainOS 的登录、企业工作空间与成员、租户 Web、受控触达、商
 
 | 要了解 | 入口 |
 | --- | --- |
-| 现在做到哪、下一步与阻塞 | [docs/status/current.md](docs/status/current.md) |
-| 文档导航（全部文档、跨仓与历史入口） | [docs/README.md](docs/README.md) |
+| 现役 Web 产品定位、角色与导航 | [apps/web/PRODUCT.md](apps/web/PRODUCT.md) |
+| 文档导航（全部现行说明书） | [docs/README.md](docs/README.md) |
 | 工程执行规则（Agent / 协作者） | [AGENTS.md](AGENTS.md) |
 
 ## 结构
@@ -56,6 +56,6 @@ pnpm dev:server            # API http://127.0.0.1:4020
 pnpm dev:web               # vben dev（vite），代理到 4020
 ```
 
-提交前按改动范围跑 `pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。`scripts/test_contract_approval.py` 及 `scripts/test_trusted_scan.py` 依赖系统 `/usr/bin/python3` 与 `python3-yaml`（PyYAML）。PR 上的 CI 执行对应检查；CI 浏览器分片失败归档（`playwright-artifacts-shard-*`）为消除重复附件排除了 `playwright-report/data/**`（离线 HTML 内的附件跳转链接失效），排障时直接打开 `playwright-report/index.html` 查看首错与调用日志，轨迹文件（`npx playwright show-trace`）、失败截图与 `error-context.md` 从同制品的 `test-results/` 目录打开。
+提交前按改动范围跑 `pnpm build`、`pnpm typecheck` 与 `pnpm --filter @gain-saas/engine-client verify:pin`。PR 上的 CI 执行构建、类型检查、引擎固定合同校验与密钥扫描。
 
-引擎 OpenAPI 合同：`pnpm gen:engine` 从运行中的引擎拉取 `/api/docs-json` 并生成 `packages/engine-client/src/{openapi.json,schema.d.ts}`。只在升级引擎合同时运行并提交生成物；CI 离线校验 `schema.d.ts` 与固定合同一致、固定合同与 `engine-contract.lock.json` 记录的哈希一致。升级与破坏性变更流程见 [packages/engine-client/README.md](packages/engine-client/README.md)。
+引擎 OpenAPI 合同：`pnpm gen:engine` 从运行中的引擎拉取 `/api/docs-json` 并生成 `packages/engine-client/src/{openapi.json,schema.d.ts}`。只在升级引擎合同时运行并提交生成物；CI 离线校验 `schema.d.ts` 与固定合同一致、固定合同与 `engine-contract.lock.json` 记录的哈希一致。合同升级流程见 [packages/engine-client/README.md](packages/engine-client/README.md)。

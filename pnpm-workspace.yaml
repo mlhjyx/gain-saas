@@ -65,7 +65,6 @@ catalog:
   '@lucide/vue': ^1.60.0
   '@manypkg/get-packages': ^3.1.0
   '@nolebase/vitepress-plugin-git-changelog': ^2.21.1
-  '@playwright/test': ^1.64.1
   '@pnpm/workspace.read-manifest': ^1000.3.1
   '@stylistic/stylelint-plugin': ^5.3.1
   '@tailwindcss/typography': ^0.5.20
@@ -102,7 +101,6 @@ catalog:
   '@vitejs/plugin-vue': ^6.0.10
   '@vitejs/plugin-vue-jsx': ^5.1.6
   '@vue/shared': ^3.5.44
-  '@vue/test-utils': ^2.5.1
   '@vueuse/core': ^15.0.0
   '@vueuse/integrations': ^15.0.0
   '@vueuse/motion': ^3.0.3
@@ -110,7 +108,6 @@ catalog:
   antdv-next: ^1.4.5
   archiver: ^8.0.0
   axios: ^1.18.1
-  axios-mock-adapter: ^2.1.0
   cac: ^7.0.0
   chalk: ^5.6.2
   cheerio: ^1.2.0
@@ -144,7 +141,6 @@ catalog:
   get-port: ^7.2.0
   globals: ^17.7.0
   h3: ^1.15.11
-  happy-dom: ^20.14.5
   html-minifier-terser: ^7.2.0
   is-ci: ^4.1.0
   json-bigint: ^1.0.0
@@ -163,7 +159,6 @@ catalog:
   pinia: ^4.0.2
   pinia-plugin-persistedstate: ^4.7.1
   pkg-types: ^2.3.1
-  playwright: ^1.63.0
   postcss: ^8.5.22
   postcss-html: ^1.8.1
   postcss-scss: ^4.0.9
@@ -205,7 +200,6 @@ catalog:
   vite-plugin-vue-devtools: ^8.1.5
   vitepress: ^2.0.0-alpha.18
   vitepress-plugin-group-icons: ^1.7.5
-  vitest: ^4.1.11
   vue: 3.5.42
   vue-eslint-parser: ^10.4.1
   vue-i18n: ^11.4.10

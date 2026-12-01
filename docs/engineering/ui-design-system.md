@@ -83,7 +83,7 @@
 - 保留语义：H1/H2 层级、`role=dialog/alert/status`、`role=tab` 顺序与文案、`aria-pressed`、`<main>`。
 - 测试锚点统一 `data-gs="<area>"`（如 `data-gs="lead-card"`、`data-gs="queue-toolbar"`）；
   旧的 `.wk__*/.ld__*/.cp__*` 等页面类名不保留。
-- 错误三层块必须保留 `.error-notice__details summary` 的「技术详情」折叠（既有 spec 依赖）。
+- 错误三层块必须保留 `.error-notice__details summary` 的「技术详情」折叠。
 - 复制到剪贴板统一走 `apps/web/src/utils/clipboard.ts` 的 `copyText`：用内网 IP 或 http:// 打开时浏览器不提供
   `navigator.clipboard`，直接调用会静默失败；`copyText` 会退回老办法，仍失败时抛错，由调用方提示用户（2026-11-26）。
 
@@ -103,8 +103,7 @@
 - 详情（`views/leads/detail.vue`）：判断结果 hero（总分 + 分档 + 状态 + 维度计数 + 关键理由 + 核心证据）
   + 五维雷达（`GsRadar`，纯 SVG）+ 逐维明细（状态、0–10 分条、理由）。
   缺失评分维度按[界面设计准则的图表规则](ui-design-guidelines.md#31-信息架构与组件)呈现；`scores` 的八维明细作为补充卡片保留。
-- 红线：`C1_MATERIAL`、`reasonCodes`、`judge-aggregate`、裸枚举不得出现在可见文本中
-  （`leads-judge.spec.ts` 用真实形状的数据锁定）。
+- 红线：`C1_MATERIAL`、`reasonCodes`、`judge-aggregate`、裸枚举不得出现在可见文本中。
 
 ## 12. 渐变页头、药丸页签与名录卡片（2026-11-24，参考商业名录页）
 
@@ -225,7 +224,7 @@
 ## 16. 公司档案：主档案 + 关联公司（2026-11-25）
 
 ### 16.1 产品口径
-- 引擎/PRD（`phase-1-01-04` §2）允许**一个工作空间多份公司档案**（集团/多品牌），每份独立维护 Claim/Offering/ICP；
+- 引擎允许**一个工作空间多份公司档案**（集团/多品牌），每份独立维护 Claim/Offering/ICP；
   引擎侧没有「主档案」概念，只有 BFF 的 `Workspace.onboardingCompanyId` 记录注册时填写的那家公司。
 - 产品层因此显式引入「主档案」：**注册公司永远是主档案**，日常操作与寻源以它为准；其他档案收在「关联公司」，
   添加前必须说明用途（集团/多品牌），避免用户把它当成「随便再建几家公司」。
@@ -313,8 +312,7 @@
   浮窗高度等于被扣两次；加在路由视图容器的 `padding-bottom` 上，容器高度固定、内容溢出时内边距不在内容后面，等于没加。
   买家画像页贴底的「下一步」用 `bottom: calc(12px + var(--gs-flow-bar-h))` 抬到浮窗上方；滚到页底时它回到页面里自己的位置。
 - 命名：五步是「完善档案 / 设定买家画像 / 确认寻源方案 / 等待寻源 / 判断线索」。主流程页面上不要再放和某一步同名的按钮，
-  否则读屏软件和按名称定位都分不清：页面内的新建入口叫「新建画像」，跨页跳转的叫「去买家画像」
-  （`ux-round-2-flow-bar` 对每个主流程页面断言五个步骤名各只命中一个按钮）。
+  否则读屏软件和按名称定位都分不清：页面内的新建入口叫「新建画像」，跨页跳转的叫「去买家画像」。
 - 进度数据：`composables/use-main-chain-progress.ts`（模块级共享状态）。浮窗挂载时取数、每 30 秒刷新、页面路径变化时刷新；
   关键操作成功后页面调用 `notifyChainChanged()`（新建或激活画像、确认方案、发起寻源、确认档案、审批事实）。
   至少取到一次数据才显示，免得先画在第 1 步再跳。

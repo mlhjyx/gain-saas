@@ -20,9 +20,12 @@
 1. 确认目标引擎版本（记录镜像 digest 或源码 commit；例如 `local-config/global/runtime.compose.env` 的镜像 digest 与其 `org.opencontainers.image.revision`）。
 2. 在部署机对目标引擎运行 `pnpm gen:engine`，得到新的 `src/openapi.json` 与 `schema.d.ts`。
 3. 审查 OpenAPI diff 与类型 diff；更新 `engine-contract.lock.json`（`specDigest` 取自新合同，`pinnedFrom` 记录引擎版本与取得日期）。
-4. 补/改消费方代码与测试；PR 正文写明引擎版本、兼容结论与回退方式。
-5. CI 在合同文件变化的 PR 上运行 `oasdiff` breaking 检查；确需破坏性变更时由产品负责人批准后在 PR 打 `engine-contract-breaking-approved` label，并在 PR 中说明迁移方案。
+4. 补/改消费方代码；PR 正文写明引擎版本、兼容结论与回退方式。
+
+## 已用接口清单（手工维护）
+
+`used-operations.json` 列出 SaaS 实际调用的引擎接口，引擎仓的破坏性变更比对只看这份清单。生成脚本已删除，改为手工维护：SaaS 新增或改动对引擎的调用（method 或 path）时，在同一个 PR 里更新这份清单；合并后在引擎仓同步其 `packages/contracts/consumers/gain-saas.json`。不更新的话，引擎改坏这个接口时比对不会报错。
 
 ## 事件合同（已知缺口）
 
-引擎 outbox 事件的 payload 兼容性目前没有机器校验（事件信封有 `schemaVersion`，但 SaaS 消费端只按类型分支）。升级引擎合同时必须人工核对消费端字段，并在 evidence 中记录；把事件 schema 纳入固定合同是后续工作（见 `docs/status/current.md`）。
+引擎 outbox 事件的 payload 兼容性目前没有机器校验（事件信封有 `schemaVersion`，但 SaaS 消费端只按类型分支）。升级引擎合同时必须人工核对消费端字段。

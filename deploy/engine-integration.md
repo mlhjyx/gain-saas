@@ -16,7 +16,7 @@ SaaS 侧代码不依赖本文件即可开发与测试;但以下 4 项不完成,*
 - 寻源完成与 `LeadQualified` 从引擎事件出口进入 SaaS 的耐久 inbox。投影和 ACK 各有证据。查看状态时先确认 API、Worker 与事件游标，再追具体任务的入箱、投影和对账。
 - 现有 SaaS 寻源任务仍使用已固定的旧版请求。Backend 新增计划上下文操作 `DiscoveryController_v3PlanContext_v1`。原执行接口的 v3 分支拒绝旧 `taskRef`，两仓还须验证运行时装配、已关联的 `QUEUED` 到终态投影、成本事件和回退。切换沿单独的批准与验收流程执行。接口 pin 检查覆盖合同文件，事件消费字段另按生产者 schema 与固定来样核对。
 - SaaS `/health/ready` 返回自有数据库和引擎存活探测结果。联调时核对响应体状态，再分别验证 Backend readiness、事件消费和实际业务结果。
-- 操作前核对 [本机运行读回](../docs/status/current.md)、部署入口和现行模式。下方 0–4 节的脚本、参数示例与回退步骤源自 R4 迁移批次，先与当前配置和受管进程核对，再按授权执行。第 5 节先列现行核验，再保留原迁移步骤。
+- 操作前核对本机运行读回、部署入口和现行模式。下方 0–4 节的脚本、参数示例与回退步骤源自 R4 迁移批次，先与当前配置和受管进程核对，再按授权执行。第 5 节先列现行核验，再保留原迁移步骤。
 
 ## 0. 一键执行(需要 root)
 
@@ -223,7 +223,7 @@ apply 后 `POST /api/companies` 应返回 **202**(不再 402);`verify-engine-int
 
 1. SaaS 就绪查看 `/health/ready` 响应体的 `status=ok`、`checks.db.ok=true` 和 `checks.engine.ok=true`。`200/degraded` 表示降级。`checks.engine` 测量引擎存活，另核对 Backend `/api/v1/health/ready` 的状态。`capabilities.event_consumer` 是配置读数，Worker 消费和业务结果各有独立证据。旧[对接脚本](verify-engine-integration.mjs)的 SaaS 健康步骤只检查 HTTP 结果，应以本项响应体核验为准。
 2. 只读核对事件接收时，在获批的隔离联调证据中选取一条[注册的外部集成事件](https://github.com/mlhjyx/global-backend/blob/main/apps/api/src/relay/event-registry.ts)，例如 `DiscoveryRunCompleted`。按同一事件 ID 核对引擎投递账本、SaaS 入箱、投影结果与 ACK。创建企业发出的 `CompanyProfileCreated` 是内部工作流命令，验证外部投递应选用集成事件。
-3. 旧对接脚本的三角色回执覆盖管理员、成员及事件消费。运营渠道另按本页的 `saas-ops` 现行映射核对。真实业务验收见[当前状态](../docs/status/current.md)。
+3. 旧对接脚本的三角色回执覆盖管理员、成员及事件消费。运营渠道另按本页的 `saas-ops` 现行映射核对。真实业务验收按当次发布验收口径执行。
 
 ### 原迁移步骤（历史）
 
