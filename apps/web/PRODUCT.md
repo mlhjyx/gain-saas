@@ -4,19 +4,19 @@
 
 ## Platform
 
-web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps/web` 与 vendored `packages/vben`；Next.js / React、双端改造与去租户化仍属待定后续输入，见 [CON-FE-006](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md)）
+web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps/web` 与 vendored `packages/vben`）
 
 ## Users
 
 - **主要操作者（外贸业务员 / 海外增长运营，`member` 角色）**：供职于中国 B2B 出口企业（制造、工贸一体及高客单传统出口企业），负责定义买家画像、发起多渠道买家挖掘、依据五项判据与原始证据研判候选企业、开展合规门控下的单次轻触达，推进合格商机与销售结果记录。后续 P1 协作设计包含成员起草与提交战役及外发批次，目前相关创建和提交接口仍要求管理员。企业建档与资料上传在工作台启航清单与 `WorkspaceContext` 动作声明中当前按管理员门控，但部分 BFF 企业/资料写路由在源码中仍允许 `member`，两处口径对齐与具体成员写范围待专项裁决。
 - **企业管理者与合规把关人（外贸老板 / 出海负责人，`admin` 角色）**：关注真实海外买家机会产出、执行成本边界与跨境合规风险，负责团队成员管理、工作空间启航与企业资料确认、企业核心声明审批、制裁人工复核、禁联名单与数据主体删除（DSR）治理、具名决策人联系方式发现核验、战役与外发审批授权、真实发信执行、发信设施与熔断恢复及审计追踪。
-- **平台内部运营人员（`operator` 角色，使用独立的 `/ops` 身份域）**：负责跨租户运行健康监控、数据源治理、存储配额与积分额度调控、调度运维、平台安全撤销及官网合作意向跟进。
+- **平台内部运营人员（`operator` 角色，使用独立的 `/ops` 身份域）**：负责跨租户运行健康监控、数据源治理、存储配额调控、调度运维与官网合作意向跟进。
 - **已确认协作模式**：以「主管把关审批 + 业务员日常作业（Maker-Checker）」为主线协作形态；P0 先在前端屏蔽会触发 403 的管理员写按钮（菜单与按钮隐藏不替代服务端权限校验），后续 P1 计划让 `member` 起草与提交战役或外发草稿，审批、授权与实际发送保留管理员门。实际启用仍待验。
 
 ## Product Purpose
 
 - **核心使命**：GainOS 是面向中国 B2B 出海企业的「海外增长机会操作系统」（Export growth opportunity OS）。客户说明自身产品与目标市场后，系统协助研判目标市场、识别高匹配海外买家、核验需求与业务证据并支持合规触达，将模糊的出海获客目标转化为有证据支撑、可联系、合规可用且销售愿意接手的商机，并通过结果反馈持续校准获客精准度。
-- **北极星与验证口径**：以「每活跃工作空间每月新增合格增长商机（QGO）」为核心产出单位，以销售接受的商机（SAO）作为商业验证层；首发核心目标是在可解释成本内帮助中国 B2B 出口企业尽快获得首批可解释推荐买家并推进至人工 QGO 判断。现役 QGO / SAO / 商业结果源码归 `gain-saas` 持有，未来宿主归属仍按 [PRD4-D4](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) 待定。
+- **北极星与验证口径**：以「每活跃工作空间每月新增合格增长商机（QGO）」为核心产出单位，以销售接受的商机（SAO）作为商业验证层；首发核心目标是在可解释成本内帮助中国 B2B 出口企业尽快获得首批可解释推荐买家并推进至人工 QGO 判断。现役 QGO / SAO / 商业结果源码归 `gain-saas` 持有。
 - **已确认阶段优先级（P1 双线受控推进）**：优先打磨「冷启动 -> 找买家 -> 线索筛选 -> QGO 商机」主链路体验与转化效率，同时补齐受控外发剩余运维能力（域名/邮箱管理、D3 同意台账与资格预检、手动回复录入）；发送受管理员权限、批次授权、发送开关与影子模式等条件限制，队列另有 Worker 开关。正式外发与实际开关仍待核验。
 
 ## Positioning
@@ -43,13 +43,12 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
   - 获客与筛选：企业档案（`/companies`）、买家画像（`/find-buyers`，`ICP_ADVANCED_HIDDEN=true` 默认隐藏高级规则与回测）、寻源记录（`/tasks`，含 `/tasks/:taskId`、`/runs/:runId`）、买家线索（`/leads`，含 `/leads/:leadId` 与判定复核视图）；
   - 触达与转化：外发与战役（`/outreach`）、商机管线（`/opportunities`），#261 将主线的 [`GROWTH_PAGE_HIDDEN`](src/feature-flags.ts) 设为 `false`，侧栏显示这组入口，深链与历史重定向保留。
   - 设置：整页 `/settings/*`（账号 `/settings/account`、成员 `/settings/members`，以及仅管理员可见的禁联名单 `/settings/suppressions`、数据源 `/settings/sources`、隐私与数据 `/settings/privacy`、审计 `/settings/audit`，另含管理员路由 `/settings/outreach-mailboxes`）。历史路由重定向见[发布手册](../../docs/engineering/frontend-release-rollback.md#3-历史深链redirect-2-个发布版本)。
-- **基线能力与跨仓状态（`gain-saas@ff45fa4` / `backend@a5ef77f6`，2026-11-28 核对）**：
-  - **启航清单与企业资料**：`#246/#249/#252` 已接入工作台启航清单，支持官网、店铺、简介与画册分片上传/续传及 UN Comtrade 选国推荐；服务端不再对未完成引导实施全局 409 硬拦截，改由清单软引导并保留会话与角色守卫；
-  - **寻源任务与合同**：共用任务入口维护 `TaskRun` 并携带 legacy `taskRef` 调引擎执行；引擎接口由 [engine-client](../../packages/engine-client/README.md) 固定，BFF 支持线索拒绝结构化反馈。Discovery v3 切换仍待定；
+- **现行能力与跨仓边界**：
+  - **启航清单与企业资料**：工作台启航清单支持官网、店铺、简介与画册分片上传/续传及 UN Comtrade 选国推荐；服务端不再对未完成引导实施全局 409 硬拦截，改由清单软引导并保留会话与角色守卫；
+  - **寻源任务与合同**：共用任务入口维护 `TaskRun` 并携带 `taskRef` 调引擎执行；引擎接口由 [engine-client](../../packages/engine-client/README.md) 固定，BFF 支持线索拒绝结构化反馈；
   - **合规、DSR 级联与禁联名单**：DSR 级联擦除（`DeletionCompleted` → `deletion_mirror`）、管理员查询 SaaS 派生清理回执（`GET /api/deletion-mirrors`）、异步数据导出、离网注销冷却申请均已接入 `/settings/privacy`；禁联名单已按管理员权限与引擎 `compliance:manage` 接入 `/settings/suppressions`，名单读取限当前工作空间。发送预检另查平台全局禁联；
-  - **商机与受控外联**：QGO / SAO / 商业结果、T0 轻触达（注意当前对已合格线索打开外链即记录 `contacted: true`，业务口径待裁决）与 T1 外发运维/BYO 邮箱/回复副驾已入库；代码默认关闭真实发信（`OUTREACH_SEND_ENABLED=false`）并开启影子模式（`CAMPAIGN_EXECUTION_SHADOW=true`），实际环境开关未知，正式发信与授权待定；
-  - **建站系统（Site Builder）**：租户端无用户入口（路由与页面均为零）；独立站沿用引擎独立上下文，正式冻结依 [PRD4-D1](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) 裁决，SaaS 开放范围另待确定；
-  - **保持待定的后续方向**：正式发信、授权、商业收费、Discovery v3 切换、去租户化与未来前端框架（`CON-FE-006`）均保持待定。
+  - **商机与受控外联**：QGO / SAO / 商业结果、T0 轻触达与 T1 外发运维/BYO 邮箱/回复副驾已入库；代码默认关闭真实发信（`OUTREACH_SEND_ENABLED=false`）并开启影子模式（`CAMPAIGN_EXECUTION_SHADOW=true`）；
+  - **建站系统（Site Builder）**：租户端无用户入口（路由与页面均为零）。
 
 ## Brand Commitments
 

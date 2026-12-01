@@ -1,6 +1,6 @@
 # gain-saas（GainOS SaaS）
 
-GainOS 的登录、企业工作空间与成员、租户 Web、受控触达、商机、运营台和预付积分钱包在本仓。获客后端通过 BFF 和事件合同对接。
+GainOS 的登录、企业工作空间与成员、租户 Web、受控外联、商机与运营台在本仓。获客引擎（`global/backend`）通过 BFF 和事件合同对接。
 
 ## 文档入口
 
@@ -15,7 +15,7 @@ GainOS 的登录、企业工作空间与成员、租户 Web、受控触达、商
 ```
 apps/web                 vben SPA（租户域 + 运营域两个路由组）
 apps/server              NestJS：租户域(tenant) / 运营域(ops) / 服务域(service) + web/worker 双进程
-packages/shared          §14.2 术语映射 + 错误三层文案（前后端唯一真值）
+packages/shared          业务词表、状态映射与错误三层文案（前后端唯一真值）
 packages/engine-client   引擎 OpenAPI 固定合同 + 生成类型（SD7：合同唯一入口）
 packages/ops-pg          运营域服务端资产移植：PG 白名单写、fail-closed 探针、双连接池（SD9）
 packages/vben            vendored vben 5（锁定 commit，见 VENDOR.md）

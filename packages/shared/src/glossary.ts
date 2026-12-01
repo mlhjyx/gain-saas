@@ -1,15 +1,10 @@
 /**
- * P6 词表（M2 版）：对象、状态与状态色的唯一真值。
- *
- * 依据：M2 步 14 设计 §4（docs/superpowers/plans/2026-11-08-p6-frontend-m2-step14.md）、
- * 计划 v1.5 §3.9 零术语红线、PRD §14.2 用语映射（M2 起按 Q32「公司为身份、任务为导航主轴」
- * 更新：run→挖掘任务、ICP→买家画像、campaign→战役计划、QGO→商机）。
+ * 业务词表：对象、状态与状态色的唯一真值。
  *
  * 规则：
  * - 引擎/系统术语（`engine` 字段）只允许出现在「技术详情」折叠区与开发者注释里；
  * - 前端用户可见文案一律从本文件取词，一处概念一个词；
  * - 状态不只靠颜色传义：色板（tone）+ 文案永远成对出现。
- * - 禁用词机检（scripts/lint-forbidden-terms.mjs）与 Playwright 文本扫描共用这套口径。
  */
 
 export type GlossaryLang = 'en-US' | 'zh-CN';

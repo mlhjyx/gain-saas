@@ -15,7 +15,6 @@ const schema = z.object({
     z.string().min(1, 'APP_DATABASE_URL 不能为空').optional(),
   ),
   ENGINE_ORIGIN: z.string().default('http://127.0.0.1:3000'),
-  ENGINE_OPENAPI_URL: z.string().default('http://127.0.0.1:3000/api/docs-json'),
   TEMPORAL_ADDRESS: z.string().default('127.0.0.1:7233'),
   TEMPORAL_NAMESPACE: z.string().default('default'),
   // 会话签名(HS256,SaaS 自有会话;与引擎 JWT 的 RS256 双钥分离)
@@ -54,8 +53,7 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   EVENT_CONSUMER_INTERVAL_MS: z.coerce.number().default(120_000),
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
-  // M2.0 Campaign 控制面（docs/technical/campaign-control-plane-m2-0.md §11 D-i3）：
-  // 审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
+  // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
   // 触达批次审批 TTL（M2 步 11-2）：超时=拒绝，默认 72h。
   OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
@@ -352,9 +350,4 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   cached = parsed.data;
   return cached;
-}
-
-/** 测试用:清缓存 */
-export function resetConfigCache(): void {
-  cached = null;
 }

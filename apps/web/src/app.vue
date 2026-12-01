@@ -1,7 +1,6 @@
 <script lang="ts">
 /**
  * GainOS 品牌令牌桥：antd 组件的色板与 gainos.css 的 --gs-* 同源取值。
- * 数值来源：docs/evidence/ui-restyle/token-mapping.md（AgentSDR AlignUI token）。
  * 这里用 TS 常量按 isDark 选择（曾尝试运行时读 getComputedStyle，
  * 但 .dark 类的施加与 computed 重算存在时序竞态，会读到切换前的颜色）。
  * 修改品牌色时需同步 gainos.css 的两套 --gs-* 令牌。
