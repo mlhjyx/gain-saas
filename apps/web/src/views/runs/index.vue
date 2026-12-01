@@ -215,7 +215,6 @@ interface TraceEvidence {
 interface TraceTech {
   agentKey: string;
   attempt: number;
-  cost: string;
   decisionType: string;
   reasonCode: string;
   rejectedCount: number;
