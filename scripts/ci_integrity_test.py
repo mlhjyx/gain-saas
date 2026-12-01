@@ -49,8 +49,7 @@ class Gates(unittest.TestCase):
 
     def test_pr_metadata_actions_use_concurrency(self):
         triggers = self.ci['on']['pull_request']['types']
-        for action in ('edited', 'labeled'):
-            self.assertIn(action, triggers)
+        self.assertCountEqual(triggers, ['opened', 'reopened', 'synchronize', 'labeled', 'unlabeled'])
         self.assertIn("github.event_name == 'pull_request'", self.ci['concurrency']['cancel-in-progress'])
 
     def test_reviewed_policy_fields(self):

@@ -3,7 +3,7 @@
 > 文档 ID：`DOC-DOCUMENTATION-RULES-GAIN-SAAS-001`
 > 生命周期：`GUIDE`
 > 制定日期：2026-10-25（2026-11-04 改为单一源引用，原副本与 backend 仅一行差异且含悬空链接）
-> 最后核验：2026-12-01（收紧门禁降级检测范围并补齐检查运行注释分页与私有仓权限说明）
+> 最后核验：2026-12-01（按负责人决定分两阶段退役 CI 降级检测器和签名回执）
 > 适用范围：gain-saas 仓的文档放置与维护。
 
 本仓不再维护独立的文档目录规则副本。规则的唯一正文以 backend 仓 `docs/documentation-rules.md` 为准（含第 8 节「文档角色表」）；两仓规则若出现差异，以 backend 版本为准并回写本仓差异清单。
@@ -16,16 +16,15 @@
 - 本仓暂无 `docs-verification` 机器政策；新增文档沿用 backend 规则的生命周期元数据约定（`> 文档 ID`、`> 生命周期`、`> 最后核验`）。
 - PR 和 main push 按同一规则检查两个 Git tree。已登记的纯说明改动可跳过 workspace 构建、测试、术语与日期检查及浏览器分片。代码包内的 Markdown、分类器本身、特殊文件模式和未知路径运行完整检查。具体路径见[分类器](../scripts/classify-ci.mjs)。
 - 每次 CI 都从已提交的策略扫描秘密。PR 使用事件基线的策略。构建任务校验工作流拓扑、固定合同、生成类型及[实际引擎调用清单](../packages/engine-client/used-operations.json)。接口调用变化后运行 `node scripts/engine-call-surface.mjs --write` 更新清单。代码改动还运行 Web 类型检查与真库测试。
-- `e2e` 汇聚读取同 workflow、同 head 的各次执行。适用时须有四个不同分片，每片至少一个实际通过的用例。必需测试首败后重跑时，PR 须保留晚于最近失败的 `ci-test-rerun-approved` 标签，当前执行的必需步骤也须全部成功。历史 attempt 经 API 确认为取消且没有 job 时跳过，取消前已有的失败仍计入。作业被取消且其中已开始的非准备步骤被中断时，分页读取该作业全部检查运行注释判定：含平台超时注释（`has exceeded the maximum execution time`）即计为测试失败（GitHub 对超时作业只报 `cancelled`），手动或并发取消不计；注释取不到即拒绝（公开仓可直接读取检查运行注释，若转为私有仓须为 `e2e` 汇聚作业补 `checks: read` 权限）。合同 breaking 检查使用专用审批标签。合入 main 后如合同变化，按提交查找合入的 PR，核对标签与合入前的时间线记录。
-- PR 的门禁降级检查从事件 base 提取脚本。仅在基线及其历史从未包含守卫时作首次引入提示。后续删除测试、添加跳过或独占标记、弱化受保护步骤或工作流环境（`ci.yml` 的 `env`/`defaults`、辅助步骤命令及测试前注入 `PATH`/`GITHUB_PATH`/`GITHUB_ENV`，以及巡检/对账/诊断/恢复工作流的权限提升、步骤删改与任何工作流新增 `pull_request_target`）、改动 `pnpm-workspace.yaml` 成员声明或仓内任意层级 `package.json` 的生命周期脚本与从根生命周期及必需步骤可达的脚本（含 `postinstall` 递归调用的 `stub` 等，调用链动态不明时按同名脚本全部纳入）、放宽或删减 `playwright.config.ts`（`retries`、`testDir`、`testMatch`/`testIgnore`、`grep`/`grepInvert`、`projects`）与 Vitest 配置（`include`/`exclude`/`passWithNoTests`，仅要求上述受保护字段可静态解析，无法静态可靠解析同样拒绝）均会阻断。扫描策略加载与扫描器须相邻。守卫和门禁脚本的改动单独列出，独立审查人须在 PR 中明确确认；单改脚本只报告，命中门禁放宽规则时阻断并按 O-C 核对负责人签名回执。测试文件剥离注释与字符串/模板字面量正文（保留模板插值代码）后统计有效断言调用：单文件断言数降为 0 或降幅超过 50%（剩余断言少于原有一半）会直接阻断，其余小幅下降仅输出提示供审查人核对（兼顾正常重构合并断言时的小幅波动，同时拦截清空断言或大面积删减断言保留空壳用例的静默弱化）。[CI 工作流](../.github/workflows/ci.yml)
-- O-C 回执由负责人在可信 Backend checkout 运行 `node scripts/sign-ci-relaxation.mjs --repository mlhjyx/gain-saas --pr "$PR" --checkout "$SAAS_CHECKOUT" --reason "$REASON" --review-ref "$REVIEW_URL" --expires-at "$EXPIRES_UTC" --key "$OWNER_SSH_KEY"` 签发。先在 SaaS checkout 执行 `git fetch --no-tags origin main "refs/pull/$PR/merge"`，确认阻断项与独立审查，再把工具生成的 JSON 与 .sig 文件按打印命令提交至 SaaS 专用分支 `ci-relaxation-receipts` 并重跑。回执路径为 `receipts/<base_sha>/<findings_sha256>.json`，摘要按检测器原顺序对命中数组执行 ECMAScript `JSON.stringify` 后取 UTF-8 SHA-256。专用签名域 `gainos-ci-gate-relaxation`，有效期自签发起最多七天。每轮按 base 公钥登记、真实 PR head 与测试合并结果核对。缺失、超期、签名或绑定错误均阻断。删除专用分支中的回执可撤销后续重跑的授权。[Backend 签发说明](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md)
-
+- `e2e` 汇聚校验当前执行的必需步骤，允许同一 run 的重跑继承成功分片。需要浏览器测试时，四个分片必须全部成功，每片至少实际执行一个用例。合同破坏审批继续使用 `engine-contract-breaking-approved`，合入 main 时按提交核对合入 PR、标签及其时间线。
 
 纯文档变更须人工核对入口链接、锚点与事实来源，也可在工作区运行跨仓只读检查，命令见 [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md)。
 
 ## 2. main 合并保护与紧急处理流程
 
 跨仓合并保护原则与紧急处置规范以 `global-backend` 的 [`docs/backend/ci-merge-automation.md`](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md) 为准，本节同步记录 `gain-saas` 自身的 `main` ruleset 真实状态与同口径紧急处理流程。
+
+门禁类改动（`.github/`、CI 门禁脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。负责人于 2026-12-01 决定退役降级检测器、O-C 签名回执及测试重跑审批标签，本次先解除汇聚对旧检查与测试重跑标签的依赖。过渡期间仍执行基线验签和工作流拓扑检查，后续由独立 PR 删除。[退役决定（工作区）](/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/closure-decision.md)
 
 ### 2026-11-30 ruleset 切换状态（产品负责人授权 O-A/O-B）
 
