@@ -3,17 +3,11 @@
 
   engine-integration-apply.py [--apply] [--rollback]
       默认 dry-run：只打印将改的键，不写文件、不重启容器。
-      --apply    证书/TLS 端点 → 备份 → 改 env → 重建 api/worker/platform-worker → 等 readiness → R4 护栏。
+      --apply    证书/TLS 端点 → 备份 → 改 env → 重建 api/worker → 等 readiness。
       --rollback 用最近一次归档还原 env 并重建容器。
 
 为什么必须 root：要写 /global/backend/.secrets/*.env、要 docker、要读 r4-pki 的 CA。
-
-为什么不能用 http 回环捷径：
-  - 引擎 admission 只接受「JWKS 与 issuer 同为 https」或「同为 http 且都是 loopback」；
-  - platform-revocation-trust.runtime.ts 复用 AUTH_JWKS_URI,且要求它 https,否则撤销信任快照为
-    null → /api/v1/platform-authority/fence-ack-jwks 503(R4 静默退化)。
-  所以这里起一个 127.0.0.1:18446 的 TLS 端点(socat),证书由 r4-pki 的 gain-saas-jwks 叶子提供
-  (growthos-server-ca 签发,引擎的 bootstrap-ca.pem 已信任),AUTH_JWKS_URI/issuer 都指向它。
+身份 JWKS 使用引擎已信任的 CA 在 HTTPS 回环端点发布。
 """
 
 from __future__ import annotations
@@ -34,7 +28,6 @@ from pathlib import Path
 BACKEND = Path("/global/backend")
 SECRETS = BACKEND / ".secrets"
 MAIN_ENV = SECRETS / "backend-runtime.env"
-PLATFORM_ENV = SECRETS / "backend-platform-worker-runtime.env"
 SAAS_ENV = Path("/global/gain-saas/.env")
 ARCHIVE_ROOT = Path("/global/_archive")
 RUNTIME_SH = Path("/global/local-config/global/runtime.sh")
@@ -46,10 +39,7 @@ TLS_UNIT_DST = Path("/etc/systemd/system/gain-saas-jwks-tls.service")
 TLS_PORT = 18446
 AUTH_ORIGIN = f"https://127.0.0.1:{TLS_PORT}"
 JWKS_URL = f"{AUTH_ORIGIN}/.well-known/jwks.json"
-BUDGET_JWKS_URL = f"{AUTH_ORIGIN}/.well-known/execution-budget-jwks.json"
-BUDGET_ISSUER = f"{AUTH_ORIGIN}/execution-budget"
 READY_URL = "http://127.0.0.1:3000/api/v1/health/ready"
-FENCE_ACK_URL = "http://127.0.0.1:3000/api/v1/platform-authority/fence-ack-jwks"
 SAAS_READY_URL = "http://127.0.0.1:4020/health/ready"
 
 AUTH_DESIRED = {
@@ -59,20 +49,6 @@ AUTH_DESIRED = {
     "AUTH_WORKSPACE_CLAIM": "workspace",
     "AUTH_ROLES_CLAIM": "roles",
 }
-
-# 只写 backend-runtime.env(api + customer-worker)。platform-worker 的
-# EXECUTION_BUDGET_GRANT_* 仍是 GrowthOS:R4 平台 Grant/撤销走那条信任根,schedules 仍 paused;
-# gain-saas 的用户写路径不再经过 GrowthOS。
-BUDGET_DESIRED = {
-    "EXECUTION_BUDGET_GRANT_JWKS_URI": BUDGET_JWKS_URL,
-    "EXECUTION_BUDGET_GRANT_ISSUER": BUDGET_ISSUER,
-    "EXECUTION_BUDGET_GRANT_AUDIENCE": "global-backend:execution-budget",
-    "EXECUTION_BUDGET_GRANT_ALGORITHMS": "RS256",
-}
-
-
-def desired_for(path: Path) -> dict[str, str]:
-    return {**AUTH_DESIRED, **(BUDGET_DESIRED if path == MAIN_ENV else {})}
 
 SAAS_ROLE_MAP = {
     "saas-admin": [
@@ -141,13 +117,6 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def target_files() -> list[Path]:
-    files = [MAIN_ENV]
-    if PLATFORM_ENV.exists() and "AUTH_JWKS_URI" in env_values(PLATFORM_ENV):
-        files.append(PLATFORM_ENV)
-    return files
-
-
 def write_atomic(target: Path, text: str) -> None:
     stat = target.stat()
     tmp = target.with_name(f"{target.name}.tmp-{os.getpid()}")
@@ -178,7 +147,7 @@ def render(entries: list[tuple[str, str | None]]) -> str:
 
 
 def plan_file(path: Path) -> tuple[list[tuple[str, str | None]], dict[str, str]]:
-    desired = desired_for(path)
+    desired = AUTH_DESIRED
     entries = parse_env(path)
     current = env_values(path)
     for key, value in desired.items():
@@ -212,14 +181,6 @@ def check_saas_env() -> str:
             f"gain-saas/.env 的 ENGINE_JWT_ISSUER={issuer!r} 与引擎 AUTH_ISSUER={AUTH_ORIGIN!r} 不一致;"
             f"先把 .env 改成 {AUTH_ORIGIN} 并重启 gain-saas web,否则所有 token 都会 401。"
         )
-    budget_issuer = values.get("ENGINE_BUDGET_GRANT_ISSUER", "")
-    if budget_issuer != BUDGET_ISSUER:
-        die(
-            f"gain-saas/.env 的 ENGINE_BUDGET_GRANT_ISSUER={budget_issuer!r} 与引擎 "
-            f"EXECUTION_BUDGET_GRANT_ISSUER={BUDGET_ISSUER!r} 不一致;先改 .env 并重启 gain-saas web。"
-        )
-    if not values.get("ENGINE_BUDGET_GRANT_PRIVATE_KEY") or not values.get("ENGINE_BUDGET_GRANT_KEY_ID"):
-        die("gain-saas/.env 缺少 ENGINE_BUDGET_GRANT_PRIVATE_KEY / ENGINE_BUDGET_GRANT_KEY_ID")
     return issuer
 
 
@@ -284,15 +245,11 @@ def provision_tls() -> None:
 
     deadline = time.time() + 30
     detail = ""
-    budget_kid = env_values(SAAS_ENV).get("ENGINE_BUDGET_GRANT_KEY_ID", "")
     while time.time() < deadline:
-        identity_ok, identity_detail = saas_jwks_ok(JWKS_URL)
-        budget_ok, budget_detail = saas_jwks_ok(BUDGET_JWKS_URL, budget_kid)
-        if identity_ok and budget_ok:
-            print(f"  https 身份 JWKS 就绪:{JWKS_URL} {identity_detail}")
-            print(f"  https 预算 JWKS 就绪:{BUDGET_JWKS_URL} {budget_detail}")
+        ready, detail = saas_jwks_ok(JWKS_URL)
+        if ready:
+            print(f"  https 身份 JWKS 就绪:{JWKS_URL} {detail}")
             return
-        detail = f"identity={identity_detail}; budget={budget_detail}"
         time.sleep(2)
     die(f"TLS JWKS 端点 30s 内不可用:{detail}(检查 gain-saas web 是否已重建重启、4020 是否在听、socat 日志)")
 
@@ -326,7 +283,7 @@ def restart_backend() -> None:
         "GIT_CONFIG_KEY_0": "safe.directory",
         "GIT_CONFIG_VALUE_0": "*",
     })
-    command = [str(RUNTIME_SH), "up", "-d", "--no-deps", "--force-recreate", "api", "worker", "platform-worker"]
+    command = [str(RUNTIME_SH), "up", "-d", "--no-deps", "--force-recreate", "api", "worker"]
     print("\n$ " + " ".join(command))
     subprocess.run(command, check=True, env=env)
 
@@ -348,16 +305,6 @@ def wait_ready(timeout: int = 240) -> dict:
     die(f"{timeout}s 内引擎没有回到 ready,最后状态:{json.dumps(last, ensure_ascii=False)[:500]}")
 
 
-def check_r4_fence_ack() -> None:
-    try:
-        status, body = http_json(FENCE_ACK_URL)
-    except Exception as exc:  # noqa: BLE001
-        die(f"R4 护栏失败:fence-ack JWKS 不可用({exc});AUTH_JWKS_URI 必须保持 https。")
-    if status != 200 or not body.get("keys"):
-        die(f"R4 护栏失败:fence-ack JWKS HTTP {status};撤销信任快照可能已退化,按 --rollback 回退。")
-    print("R4 护栏:fence-ack JWKS 200(https AUTH_JWKS_URI 未破坏撤销信任)")
-
-
 def apply() -> None:
     if os.geteuid() != 0:
         die("--apply 需要 root(写 backend/.secrets、r4-pki、docker)")
@@ -369,12 +316,10 @@ def apply() -> None:
     except Exception as exc:  # noqa: BLE001
         die(f"gain-saas web 不可达({exc});先启动 4020")
 
-    files = target_files()
+    files = [MAIN_ENV]
     plans = {path: plan_file(path) for path in files}
     print(f"\nSaaS ENGINE_JWT_ISSUER={issuer}")
     print("注意:引擎只有一个 AUTH_JWKS_URI/issuer,改指向 gain-saas 后,GrowthOS 签发的 token 将不再被接受。")
-    print("同时 backend-runtime.env 的 EXECUTION_BUDGET_GRANT_* 改指 gain-saas:api/worker 的 workspace Grant")
-    print("改由 gain-saas 签发;platform-worker 的副本仍是 GrowthOS(R4 平台 Grant/撤销,schedules paused)。")
 
     provision_tls()
     backup_dir = backup(files)
@@ -386,7 +331,6 @@ def apply() -> None:
 
     restart_backend()
     wait_ready()
-    check_r4_fence_ack()
     print("\n引擎侧已生效。下一步(以 xin 身份,非 root):")
     print("  node /global/gain-saas/deploy/verify-engine-integration.mjs")
     print("回退:python3 /global/gain-saas/deploy/engine-integration-apply.py --rollback")
@@ -398,7 +342,6 @@ def restart_only() -> None:
         die("--restart-only 需要 root(读 .secrets 并重建容器)")
     restart_backend()
     wait_ready()
-    check_r4_fence_ack()
     print("\n容器已重建。下一步(以 xin 身份,非 root):")
     print("  node /global/gain-saas/deploy/verify-engine-integration.mjs")
 
@@ -412,27 +355,24 @@ def rollback() -> None:
         snapshot = source / MAIN_ENV.name
         if not snapshot.exists():
             continue
-        if env_values(snapshot).get("AUTH_JWKS_URI") != DESIRED["AUTH_JWKS_URI"]:
+        if env_values(snapshot).get("AUTH_JWKS_URI") != AUTH_DESIRED["AUTH_JWKS_URI"]:
             candidates.append(source)
     if not candidates:
         die("找不到可回退的归档(需要 AUTH_JWKS_URI 与目标不同的 before 快照)")
     source = candidates[-1]
     print(f"使用归档:{source}")
-    for path in [MAIN_ENV, PLATFORM_ENV]:
-        copy = source / path.name
-        if copy.exists():
-            write_atomic(path, copy.read_text(encoding="utf-8"))
-            print(f"已还原 {path} ← {copy}")
+    copy = source / MAIN_ENV.name
+    write_atomic(MAIN_ENV, copy.read_text(encoding="utf-8"))
+    print(f"已还原 {MAIN_ENV} ← {copy}")
     restart_backend()
     wait_ready()
-    check_r4_fence_ack()
     print("已回退到归档状态并重建容器(TLS 端点保留;它只是回环上的只读代理)。")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="按 deploy/engine-integration.md 配置引擎侧对接")
     parser.add_argument("--apply", action="store_true", help="真正写入并重建容器(默认只演练)")
-    parser.add_argument("--restart-only", action="store_true", help="只重建 api/worker/platform-worker(env 已写入时收尾)")
+    parser.add_argument("--restart-only", action="store_true", help="只重建 api/worker(env 已写入时收尾)")
     parser.add_argument("--rollback", action="store_true", help="用最近的可回退归档还原")
     args = parser.parse_args()
     if args.rollback:
@@ -447,8 +387,7 @@ def main() -> None:
     if os.geteuid() != 0:
         die("dry-run 也要读 root 600 的 backend/.secrets 和 r4-pki;请用 sudo 运行")
     check_saas_env()
-    for path in target_files():
-        plan_file(path)
+    plan_file(MAIN_ENV)
     print("\n== TLS 端点(引擎验签用) ==")
     if (PKI / "gain-saas-jwks.pem").exists():
         print("  r4-pki 叶子已存在;--apply 会刷新 deploy/tls 副本并重启 gain-saas-jwks-tls")
@@ -456,7 +395,6 @@ def main() -> None:
         print("  r4-pki 叶子缺失;--apply 会运行 r4-pki init 生成 gain-saas-jwks(growthos-server-ca 签发)")
     if TLS_DIR.joinpath("server.pem").exists():
         print(f"  当前 https 身份 JWKS:{JWKS_URL} → {saas_jwks_ok(JWKS_URL)}")
-        print(f"  当前 https 预算 JWKS:{BUDGET_JWKS_URL} → {saas_jwks_ok(BUDGET_JWKS_URL, env_values(SAAS_ENV).get('ENGINE_BUDGET_GRANT_KEY_ID'))}")
     else:
         print("  deploy/tls 尚未就位")
     print("\n以上为 dry-run。确认后加 --apply。")

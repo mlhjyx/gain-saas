@@ -25,19 +25,6 @@ const schema = z.object({
   ENGINE_JWT_KEY_ID: z.string().min(1),
   ENGINE_JWT_ISSUER: z.string().min(1, 'ENGINE_JWT_ISSUER 必填,且必须与引擎 AUTH_ISSUER 逐字符一致'),
   ENGINE_JWT_AUDIENCE: z.string().default('global-backend'),
-  // R4 平台 Grant 与撤销签名钥（RS256，与身份钥分离），与引擎执行授权配置对齐。
-  ENGINE_BUDGET_GRANT_PRIVATE_KEY: z.preprocess(
-    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
-    z.string().min(1, 'ENGINE_BUDGET_GRANT_PRIVATE_KEY 必填(与身份钥分离的 RSA 私钥)').optional(),
-  ),
-  ENGINE_BUDGET_GRANT_KEY_ID: z.preprocess(
-    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
-    z.string().min(1, 'ENGINE_BUDGET_GRANT_KEY_ID 必填').optional(),
-  ),
-  ENGINE_BUDGET_GRANT_ISSUER: z.preprocess(
-    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
-    z.string().min(1, 'ENGINE_BUDGET_GRANT_ISSUER 必填,且必须与引擎 EXECUTION_BUDGET_GRANT_ISSUER 逐字符一致').optional(),
-  ),
   // 引擎联系人发现 attemptId（引擎镜像升级后才支持）。默认关闭时 BFF 会从转发体里
   // 剥离该字段，保持与旧引擎的 requestSha256 及 DTO 校验兼容；升级镜像后再打开。
   ENGINE_DISCOVER_ATTEMPT_ID_ENABLED: z
@@ -304,13 +291,6 @@ const schema = z.object({
     z.string().trim().min(16).optional(),
   ),
   SPA_DIST_DIR: z.string().default('../web/dist'),
-  // Wave 3 平台权威模式：
-  // - r4（默认）：100% 保留既有 R4 密钥族、7 天部署绑定、30s capability/租约心跳、mTLS 监听与自动撤销；
-  // - internal_db：轻量化内部数据库模式，启动不依赖 7 天 R4_DEPLOYMENT_BINDING_FILE、5 套 RSA 密钥、
-  //   18446/18447/18448 TLS 监听与后台轮询，R4 定时任务静默停机，运营与健康端点返回 mode='internal_db'。
-  PLATFORM_AUTHORITY_MODE: z.enum(['r4', 'internal_db']).default('r4'),
-  // R4 平台权威密钥族(P1)。与身份钥、预算钥完全分离;生产缺失时对应 JWKS 端点 503,
-  // 开发/测试缺失时生成临时密钥(仅进程内有效,重启即换)。
   R4_CAPABILITY_PRIVATE_KEY: z.string().optional(),
   R4_CAPABILITY_KEY_ID: z.string().optional(),
   R4_TEMPORAL_RUNTIME_PRIVATE_KEY: z.string().optional(),
@@ -319,8 +299,6 @@ const schema = z.object({
   // 平台只从 gain-saas 的 temporal-runtime JWKS 取钥，必须同时发布这把。
   R4_TEMPORAL_OPERATOR_PUBLIC_KEY_FILE: z.string().optional(),
   R4_TEMPORAL_OPERATOR_KEY_ID: z.string().default('temporal-operator-20260922'),
-  R4_SITE_BUILD_BUDGET_PRIVATE_KEY: z.string().optional(),
-  R4_SITE_BUILD_BUDGET_KEY_ID: z.string().optional(),
   R4_MACHINE_PRIVATE_KEY: z.string().optional(),
   R4_MACHINE_KEY_ID: z.string().optional(),
   // 机器 token 签发（P2）：issuer/audience 必须与引擎 trust 逐字符一致；
@@ -340,15 +318,6 @@ const schema = z.object({
   R4_CAPABILITY_TTL_SECONDS: z.coerce.number().int().min(1).max(30).default(30),
   // 部署绑定文件（backendSha / 摘要 / validUntil，7 天有效，由运维工具生成）
   R4_DEPLOYMENT_BINDING_FILE: z.string().optional(),
-  // 后端基址（P4 撤销投递目标；P7 切换前可不配）
-  R4_BACKEND_BASE_URL: z.string().url().optional(),
-  R4_REVOCATION_TTL_SECONDS: z.coerce.number().int().min(1).max(300).default(120),
-  // 后端 fence-ack 的签发者（P5 验 ACK 用；与 R4_BACKEND_BASE_URL 一起配置）
-  R4_FENCE_ACK_ISSUER: z.string().optional(),
-  // egress 期望值文件（引擎容器内推导出的 JSONL，P3d）
-  R4_EGRESS_EXPECTED_FILE: z.string().optional(),
-  // P8：从 GrowthOS 冻结过来的公钥 JWKS 目录（引擎三处遗留信任根改指向这里）
-  R4_LEGACY_JWKS_DIR: z.string().optional(),
   // R4 内部 TLS 监听（P5b）：配置后在同一进程上再起一个 mTLS 服务端，
   // 证书由 r4-pki 签发，引擎侧信任根不变。默认只绑回环。
   R4_TLS_PORT: z.coerce.number().int().min(1).max(65535).optional(),
@@ -362,61 +331,6 @@ const schema = z.object({
   R4_MTLS_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   // 校验客户端证书的 CA（机器客户端 CA）；缺省回退到 R4_TLS_CA_FILE
   R4_MTLS_CA_FILE: z.string().optional(),
-  // P3c：真实 Temporal schedule 读取与租约心跳（默认关闭，P7 才开）
-  R4_TEMPORAL_ENABLED: z.string().default('false').transform((v) => v === 'true'),
-  R4_TEMPORAL_ADDRESS: z.string().default('127.0.0.1:17233'),
-  R4_TEMPORAL_NAMESPACE: z.string().default('platform-automation'),
-  R4_TEMPORAL_TLS_CERT_FILE: z.string().optional(),
-  R4_TEMPORAL_TLS_KEY_FILE: z.string().optional(),
-  R4_TEMPORAL_TLS_CA_FILE: z.string().optional(),
-  // gRPC 主机名覆盖：reader 身份必须走 SNI temporal-platform-reader 才会被要求客户端证书
-  R4_TEMPORAL_SERVER_NAME: z.string().default('temporal-platform-reader'),
-  // 平台机器策略里 schedule 只读身份只有一个固定 subject（与 GrowthOS reader 共用）
-  R4_TEMPORAL_READER_SUBJECT: z.string().default('growthos-temporal-reader'),
-  // 平台运行 Grant 签发（P7 后准入 v2）：逐 schedule 的每次运行金额上限（µUSD，JSON 映射）。
-  // 默认值取引擎 policy matrix 的 required_cap_per_run_microusd（2026-10-31 实测值）。
-  R4_PLATFORM_GRANT_MAX_CAP_MICROUSD: z
-    .string()
-    .default('{"acq-sweep":"1","patents-cache-refresh":"1","intent-sweep":"10000000","sanctions-refresh":"1"}'),
-  R4_PLATFORM_GRANT_TTL_SECONDS: z.coerce.number().int().min(1).max(300).default(300),
-  // 权威自己的策略副本：逐 schedule 期望的 schedule_request_sha256 与执行包络摘要。
-  // 值取自引擎 policy matrix v2（2026-10-31）；策略矩阵变更必须同步更新这里。
-  R4_PLATFORM_GRANT_EXPECTED: z
-    .string()
-    .default(
-      '{"acq-sweep":{"requestSha256":"5e960ccef72129aa32bdd9464c9d7b546e5ed6dd7a639caad46df77edea3448e","envelopeSha256":"73a3bfea34b90f0c0916cd55a051cbfd3ce704656431362aacb9e6d012f1c44f"},' +
-        '"patents-cache-refresh":{"requestSha256":"3fbcd9326937d66243f1395d3f0c4f098c6748977d00ae90017d0f8f04202db6","envelopeSha256":"5988e194df7c1a3b911964b5d6e9ee3cb5a0e18b38aecff247a7d8017da65caf"},' +
-        '"intent-sweep":{"requestSha256":"9ef4afce408c36472e00db01a80b6e3a3e461a2b13af7f456d9ce31a7676c34a","envelopeSha256":"9d41fe91658a834aec03ee3f235b92494c5171ed5c877f2e7b7f75b3923d6688"},' +
-        '"sanctions-refresh":{"requestSha256":"50b8dfae274bb16a825147c648f46789ea0eb291b3d32964c8bacf385340dffe","envelopeSha256":"c9e22f1fdad8d91f459dc084aa779c195c38dc3f018f158fd8b4987a0f088e64"}}',
-    ),
-
-  // P4-P3 渠道抓取 Grant（platform.channel_crawl）：默认关闭；运营按需开启。
-  // 开启后仍要求请求与权威策略副本一致（technicalPolicyRevision = v3 工件
-  // channel_crawl 小节的 canonical sha256，2026-11-05 = e22cfd85…add15aa72）。
-  R4_CHANNEL_CRAWL_GRANT_ENABLED: z.string().default('false').transform((v) => v === 'true'),
-  R4_CHANNEL_CRAWL_MAX_CAP_MICROUSD: z.string().regex(/^[1-9][0-9]*$/).optional(),
-  R4_CHANNEL_CRAWL_EXPECTED_TECHNICAL_POLICY_REVISION: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/)
-    .optional(),
-  // 只接受这个客户端证书 CN 的 mTLS 调用（平台 worker）
-  R4_PLATFORM_GRANT_CLIENT_SUBJECT: z.string().default('global-backend-platform-worker'),
-  R4_LEASE_HEARTBEAT_ENABLED: z.string().default('false').transform((v) => v === 'true'),
-  // 进程角色：worker.ts 在建 Nest 上下文前注入 worker；投递循环只在 web 进程运行，
-  // 避免 worker（若启用）与 web 同时推进同一个撤销请求。
-  PROCESS_ROLE: z.enum(['web', 'worker']).default('web'),
-  // P9 撤销自动触发（默认关闭）。开启后才有策略状态同步、绑定撤销监视与投递循环。
-  R4_REVOCATION_TRIGGER_ENABLED: z.string().default('false').transform((v) => v === 'true'),
-  // 自动来源（政策停用/绑定撤销）的请求是否免人工确认直接投递。
-  // 受审计重开路径就绪前保持 false（设计 D4）；操作员发起的请求不受此开关影响。
-  R4_REVOCATION_AUTO_CONFIRM: z.string().default('false').transform((v) => v === 'true'),
-  // 三个有 egress 的 schedule 的策略状态镜像（必须与后端 policy asset 的 desired_mode
-  // 同窗口一致；不一致时引擎 capability 校验失败并 fail closed）。
-  R4_PLATFORM_POLICY_MODES: z
-    .string()
-    .default('{"acq-sweep":"ENABLED","intent-sweep":"ENABLED","sanctions-refresh":"ENABLED"}'),
-  // 撤销 target 的候选上限：只在该 schedule 最近 N 张未过期的 Grant 里找 locator。
-  R4_REVOCATION_MAX_TARGET_CANDIDATES: z.coerce.number().int().min(1).max(32).default(8),
 }).superRefine((data, ctx) => {
   if (data.NODE_ENV === 'production' && !data.APP_DATABASE_URL) {
     ctx.addIssue({

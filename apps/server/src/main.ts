@@ -11,7 +11,6 @@ import { Logger } from '@nestjs/common';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
-import { EngineBudgetGrantSigner } from './service/engine-budget-grant.signer.js';
 import { BffGuard, BffHandler, registerBffMiddleware } from './bff/bff.module.js';
 import { registerSellerDocumentUploadMiddleware } from './bff/seller-document-upload.middleware.js';
 import { SessionService } from './tenant/session.service.js';
@@ -63,8 +62,6 @@ async function bootstrap(): Promise<void> {
   // 密钥形态在启动即校验:PEM 非法直接拒绝启动(技术方案 §3)
   const signer = app.get(EngineTokenSigner);
   await signer.init();
-  const budgetSigner = app.get(EngineBudgetGrantSigner);
-  await budgetSigner.init();
 
   const distDir = join(process.cwd(), config.SPA_DIST_DIR);
   if (existsSync(distDir)) {
@@ -88,11 +85,11 @@ async function bootstrap(): Promise<void> {
   // 放宽单次 HTTP 请求总超时至 15 分钟，避免弱网/远程隧道上传 40-50MB 企业 PDF 画册撞上 Node 默认 5 分钟 requestTimeout。
   httpServer.requestTimeout = 15 * 60 * 1000;
 
-  // R4 内部 mTLS 监听：与主监听并存，未配置或 PLATFORM_AUTHORITY_MODE=internal_db 时不启动（P5b/Wave 3）。
+  // R4 内部 mTLS 监听：与主监听并存，按配置启动。
   const r4Tls = await startR4TlsServers(app, config);
   for (const handle of r4Tls) console.log(`[r4] TLS listening on ${config.R4_TLS_HOST}:${handle.port}`);
   new Logger('Bootstrap').log(
-    `gain-saas web 已启动 http://${config.HOST}:${config.PORT}(JWKS: /.well-known/jwks.json, authorityMode=${config.PLATFORM_AUTHORITY_MODE})`,
+    `gain-saas web 已启动 http://${config.HOST}:${config.PORT}(JWKS: /.well-known/jwks.json)`,
   );
 }
 

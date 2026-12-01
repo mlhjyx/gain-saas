@@ -1,7 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service.js';
 import { modificationDistance } from './campaign-plan-diff.js';
-import { OpsDatabase } from './ops-database.service.js';
 
 /**
  * Campaign 指标查询层（M2.2 设计 §5，D-M2.2-e：四指标现算，不建新事实表）。
@@ -9,11 +8,7 @@ import { OpsDatabase } from './ops-database.service.js';
  * 口径钉死（与设计逐条对应）：
  *  - 审批通过率 = APPROVED / (APPROVED + DECLINED + EXPIRED)，按 workspace×campaign×周；
  *    PENDING 且已过 expiresAt 的审批按既有惰性投影口径计为 EXPIRED（与 decide 路径一致）。
- *  - 每通过计划成本 = 窗口内规划轮次成本合计 / 通过数。优先取
- *    `campaign_decision_trace.cost_actual_micros`（SaaS 侧已有字段）；无行时回退到引擎库
- *    `usage_ledger`（引擎实测形状：`meta.task='campaign.plan'`，campaignId 取
- *    `meta.runId='campaign.plan:campaign:<id>:<hash>'` 第三段，见 #886）；都无数据时如实返回
- *    `pending`（引擎归属随 M2.2-1 接线），不返回 0 冒充「零成本」。
+ *  - 历史规划成本只读 SaaS 决策轨迹，缺少记录时返回 pending。
  *  - 人工修改距离 = 批准 revision 与**首稿**（最小 revision_no）的叶子字段 diff 数；
  *    0 表示零修改通过（D-M2.2-c 结构距离）。
  *  - 重规划轮次分布 = 每个 campaign 的 `decision_type='campaign.replan'` 轨迹行数，
@@ -41,7 +36,7 @@ export interface WeeklyApprovalBucket {
 
 export interface CampaignCostStatus {
   readonly status: 'ok' | 'pending';
-  readonly source: 'campaign_decision_trace' | 'usage_ledger' | null;
+  readonly source: 'campaign_decision_trace' | null;
   readonly totalCostMicros: number | null;
   readonly costPerApprovedPlanMicros: number | null;
   readonly reason?: string;
@@ -108,12 +103,7 @@ function weekIndexKey(date: Date): string {
 
 @Injectable()
 export class OpsCampaignMetricsService {
-  private readonly log = new Logger(OpsCampaignMetricsService.name);
-
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly opsDatabase: OpsDatabase,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async campaignMetrics(query: CampaignMetricsQuery): Promise<CampaignMetricsResult> {
     const now = query.now ?? new Date();
@@ -257,7 +247,7 @@ export class OpsCampaignMetricsService {
       else distribution.rounds3plus += 1;
     }
 
-    const cost = await this.costStatus(traces, totals.approved, from, to);
+    const cost = this.costStatus(traces, totals.approved);
 
     return {
       generatedAt: now.toISOString(),
@@ -313,13 +303,7 @@ export class OpsCampaignMetricsService {
     };
   }
 
-  /** 每通过计划成本：先 SaaS 轨迹成本字段，再引擎 usage_ledger；无数据如实 pending。 */
-  private async costStatus(
-    traces: TraceRow[],
-    approvedCount: number,
-    from: Date,
-    to: Date,
-  ): Promise<CampaignCostStatus> {
+  private costStatus(traces: TraceRow[], approvedCount: number): CampaignCostStatus {
     const traceCosts = traces.filter((row) => row.costActualMicros !== null);
     if (traceCosts.length > 0) {
       const total = traceCosts.reduce((acc, row) => acc + Number(row.costActualMicros), 0);
@@ -330,44 +314,12 @@ export class OpsCampaignMetricsService {
         costPerApprovedPlanMicros: approvedCount > 0 ? Math.round(total / approvedCount) : null,
       };
     }
-    try {
-      // 形状以 2026-11-08 在 global_dev 的实测为准（#886）：meta.task 标记任务，
-      // campaignId 在 meta.runId 的第三段；旧版对 meta.campaignId/ref_type 的假设会静默归零。
-      const rows = (await this.opsDatabase.db.query(
-        `SELECT split_part(meta->>'runId', ':', 3) AS campaign_id, SUM(cost_usd) AS cost_usd
-         FROM usage_ledger
-         WHERE meta->>'task' = 'campaign.plan'
-           AND meta->>'runId' LIKE 'campaign.plan:campaign:%'
-           AND created_at >= $1 AND created_at < $2
-         GROUP BY 1`,
-        [from.toISOString(), to.toISOString()],
-      )) as { cost_usd: number | string | null }[];
-      const totalUsd = rows.reduce((acc, row) => acc + Number(row.cost_usd ?? 0), 0);
-      if (rows.length === 0) {
-        return {
-          status: 'pending',
-          source: null,
-          totalCostMicros: null,
-          costPerApprovedPlanMicros: null,
-          reason: '引擎 usage_ledger 尚无 campaign.plan 归属行（M2.2-1 成本接线前）',
-        };
-      }
-      const totalMicros = Math.round(totalUsd * 1_000_000);
-      return {
-        status: 'ok',
-        source: 'usage_ledger',
-        totalCostMicros: totalMicros,
-        costPerApprovedPlanMicros: approvedCount > 0 ? Math.round(totalMicros / approvedCount) : null,
-      };
-    } catch (error) {
-      this.log.warn(`campaign metrics: engine usage query unavailable: ${String(error)}`);
-      return {
-        status: 'pending',
-        source: null,
-        totalCostMicros: null,
-        costPerApprovedPlanMicros: null,
-        reason: '引擎运营库不可用（OPS_DATABASE_URL 未配置或连接失败）',
-      };
-    }
+    return {
+      status: 'pending',
+      source: null,
+      totalCostMicros: null,
+      costPerApprovedPlanMicros: null,
+      reason: '此时间段没有 SaaS 规划成本记录',
+    };
   }
 }

@@ -13,7 +13,6 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { ACTIVE_REQUEST_STATES } from '../r4/platform-revocation.service.js';
 import { csvFilename, toCsv, type CsvColumn } from './ops-csv.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { fetchEngineReadiness } from './ops-engine-readiness.js';
@@ -219,11 +218,10 @@ export class OpsService {
       this.engineReadiness(),
       this.temporal.health(),
     ]);
-    const [providersByStatus, sourcesByStatus, dueSources, fetchStats24h, failedFetches, sanctions, leases] =
+    const [providersByStatus, sourcesByStatus, fetchStats24h, failedFetches, sanctions, leases] =
       await Promise.all([
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM data_provider GROUP BY status`)),
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM monitored_source GROUP BY status`)),
-        this.safe(() => db.query(`SELECT count(*)::text n FROM monitored_source WHERE status = 'ACTIVE' AND next_fetch_at IS NOT NULL AND next_fetch_at <= now()`)),
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM source_fetch WHERE started_at > now() - interval '24 hours' GROUP BY status`)),
         this.safe(() => db.query(
           `SELECT f.id::text, s.source_key, s.label, left(f.error, 300) AS error, f.started_at
@@ -238,52 +236,19 @@ export class OpsService {
     const deadDeliveries = db.ownerPool
       ? await this.safe(() => db.ownerQuery(`SELECT count(*)::text n FROM outbox_delivery WHERE status = 'DEAD'`), [{ n: '-1' }])
       : [{ n: '-1' }];
-    const authorityMode = this.config.PLATFORM_AUTHORITY_MODE ?? 'r4';
-    // R4 红灯:未结撤销请求 / 投递结果未知 / 平台授权轮次耗尽(引擎库)。
-    // internal_db 轻量化模式下跳过 R4 表查询并返回 mode='internal_db'，不刷假红灯。
-    const [r4Open, r4DeliveryUnknown] =
-      authorityMode === 'internal_db'
-        ? [0, 0]
-        : await Promise.all([
-            this.prisma.r4RevocationRequest
-              .count({ where: { state: { in: [...ACTIVE_REQUEST_STATES] } } })
-              .catch(() => -1),
-            this.prisma.r4RevocationRequest
-              .count({ where: { deliveryUnknown: true } })
-              .catch(() => -1),
-          ]);
-    const platformExhausted =
-      authorityMode === 'internal_db'
-        ? [{ n: '0' }]
-        : db.ownerPool
-          ? await this.safe(() => db.ownerQuery(
-            `SELECT count(*)::text n FROM execution_budget_authority
-             WHERE authority_kind = 'PLATFORM' AND max_runs IS NOT NULL AND runs_consumed >= max_runs`,
-          ), [{ n: '-1' }])
-          : [{ n: '-1' }];
     return {
       engine,
       db: health,
       probe,
       providersByStatus,
       sourcesByStatus,
-      dueSources: Number(dueSources[0]?.n ?? 0),
       fetchStats24h,
       failedFetches,
       sanctions,
       leases,
-      modes: {
-        platformAuthority: authorityMode,
-      },
       redLights: {
         deadDeliveries: Number(deadDeliveries[0]?.n ?? -1),
         temporal: { reachable: temporalReachable },
-        r4: {
-          mode: authorityMode,
-          openRevocations: r4Open,
-          deliveryUnknown: r4DeliveryUnknown,
-          platformExhaustedAuthorities: Number(platformExhausted[0]?.n ?? -1),
-        },
       },
     };
   }
@@ -360,23 +325,6 @@ export class OpsService {
       [id],
     );
     return { source: rows[0], recentFetches: fetches };
-  }
-
-  async acquireNow(id: string, actorId: string): Promise<Row> {
-    const db = await this.database.writable();
-    const before = await db.query(`SELECT id::text, source_key, status, next_fetch_at FROM monitored_source WHERE id = $1`, [id]);
-    if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
-    if (before[0].status !== 'ACTIVE') {
-      throw new ConflictException({ error: { code: 'NOT_ACTIVE', message: `源状态为 ${String(before[0].status)},sweep 只调度 ACTIVE 源` } });
-    }
-    this.requireOwnerPool(db, '立即抓取');
-    const rows = await db.ownerQuery(
-      `UPDATE monitored_source SET next_fetch_at = now(), updated_at = now() WHERE id = $1
-       RETURNING id::text, source_key, status, next_fetch_at`,
-      [id],
-    );
-    await this.audit.record({ realm: 'ops', actorId, action: 'source.acquire-now', target: String(before[0].source_key), detail: { before: before[0], after: rows[0] } });
-    return { source: rows[0], note: '已置为立即到期;实际抓取由 ACQ_SWEEP 调度执行。' };
   }
 
   async setSourceStatus(id: string, status: string, actorId: string): Promise<Row> {

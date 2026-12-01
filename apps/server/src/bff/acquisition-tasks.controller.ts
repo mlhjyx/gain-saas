@@ -27,7 +27,7 @@ import { EngineHttp } from './engine-http.js';
 import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-/** task.icpId 为空且引擎未回传 icpId 时的占位 UUID：确保 discovery_run_link 始终落账，封堵 icpId=null 配额绕过。 */
+/** 任务与引擎响应均未提供 ICP 时使用的占位 UUID，保留该次寻源的历史记录。 */
 const UNSCOPED_TASK_ICP_ID = '00000000-0000-4000-8000-000000000000';
 const MAX_TASK_NAME = 200;
 type AcquisitionTaskStatus = 'active' | 'paused' | 'archived';
@@ -98,9 +98,8 @@ function taskView(row: TaskRow) {
 /**
  * Run 2.0（M0②）：挖掘任务对象（AcquisitionTask / TaskRun）。
  *
- * - 任务=挖掘需求，绑定引擎侧 ICP；每次执行创建一条 TaskRun，再经 BFF 的 quote→Grant
- *   流程调用引擎 `POST /query-plans/:id/execute`，并以 `taskRef` 把 (taskId, taskRunId)
- *   带给引擎（引擎写入 discovery_run.task_ref）。
+ * - 任务绑定引擎侧 ICP。每次执行创建一条 TaskRun，经 BFF 调用
+ *   `POST /query-plans/:id/execute`，并通过 `taskRef` 传入 taskId 和 taskRunId。
  * - TaskRun.status 镜像引擎 run 状态：事件消费者在 `DiscoveryRunCompleted` 时回写，
  *   这里只在发起时置 RUNNING、失败时置 FAILED。
  */

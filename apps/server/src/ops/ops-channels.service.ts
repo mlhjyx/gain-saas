@@ -204,11 +204,6 @@ export class OpsChannelsService {
     return engineData(result);
   }
 
-  async preview(actorId: string, channelId: string): Promise<unknown> {
-    this.assertChannelId(channelId);
-    return this.crawl(`/source-channels/${channelId}/preview`, 'channel.preview', actorId, channelId);
-  }
-
   /** 渠道最近物化的抓取记录（含联系人字段；只读，不写审计——与 list 同）。 */
   async records(
     actorId: string,
@@ -261,27 +256,6 @@ export class OpsChannelsService {
         reviewed: data?.reviewed ?? null,
         autoDisabled: data?.autoDisabled ?? null,
       },
-    });
-    if (result.status >= 300) throw engineError(result);
-    return engineData(result);
-  }
-
-  async run(actorId: string, channelId: string): Promise<unknown> {
-    this.assertChannelId(channelId);
-    return this.crawl(`/source-channels/${channelId}/run`, 'channel.run', actorId, channelId);
-  }
-
-  /** 抓取意图无论引擎接受还是 fail-closed 都留审计（平台出网意图必须可回溯）。 */
-  private async crawl(path: string, action: string, actorId: string, channelId: string): Promise<unknown> {
-    const result = await this.engine.call(actorId, 'POST', path, {});
-    const engineCode =
-      (result.body as { error?: { code?: string } } | null)?.error?.code ?? null;
-    await this.audit.record({
-      realm: 'ops',
-      actorId,
-      action,
-      target: channelId,
-      detail: { engineStatus: result.status, engineCode },
     });
     if (result.status >= 300) throw engineError(result);
     return engineData(result);

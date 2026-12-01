@@ -24,12 +24,9 @@
 
 ## 已用接口清单（手工维护）
 
-`used-operations.json` 列出 SaaS 实际调用的引擎接口，引擎仓的破坏性变更比对只看这份清单。生成脚本已删除，改为手工维护：SaaS 新增或改动对引擎的调用（method 或 path）时，在同一个 PR 里更新这份清单；合并后在引擎仓同步其 `packages/contracts/consumers/gain-saas.json`。不更新的话，引擎改坏这个接口时比对不会报错。
+[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。合并后，引擎仓用该提交的清单更新 `packages/contracts/consumers/gain-saas.json`，再移除对应引擎路由。
 
-## 维护消费端点清单
-
-手工维护 [used-operations.json](used-operations.json)。新增或停止调用引擎端点时，在同一 PR 更新方法、完整版本化路径与源码入口，供引擎仓同步消费者清单。
-SaaS 已停止调用工作区技术报价与计费对账，清单已移除这两条。固定 OpenAPI 和生成类型按独立合同升级流程更新。
+平台撤销、fence-ACK JWKS、渠道试跑和运行已移出清单。渠道注册、状态变更、探针、存量记录和审核仍在用。固定 OpenAPI 和生成类型按独立合同升级流程更新。
 
 ## 事件合同（已知缺口）
 

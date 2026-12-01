@@ -1,7 +1,5 @@
 # gain-saas 的引擎验签 JWKS TLS 端点。
-# 引擎 development 要求 AUTH_JWKS_URI 与 AUTH_ISSUER 同为 https;
-# 撤销信任(platform-revocation-trust.runtime.ts)复用 AUTH_JWKS_URI 并要求 https,
-# 所以不能把 4020 的 http JWKS 直接给引擎,必须有一个被引擎信任的 TLS 回环入口。
+# AUTH_JWKS_URI 经 TLS 回环入口提供公钥，并与 AUTH_ISSUER 使用同一 HTTPS 来源。
 # 证书由 r4-pki 的 gain-saas-jwks 叶子提供(growthos-server-ca 签发,引擎 bootstrap-ca.pem 已信任)。
 # 安装(root):cp 到 /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now gain-saas-jwks-tls
 # 前置:gain-saas web 在 127.0.0.1:4020 提供 /.well-known/jwks.json;deploy/tls/{server.pem,server.key} 就位

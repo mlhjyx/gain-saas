@@ -4,29 +4,27 @@ SaaS 侧代码不依赖本文件即可开发与测试;但以下 4 项不完成,*
 
 > 2026-10-29 实测修正(旧版本有四处会导致静默失败):
 > - `AUTH_WORKSPACE_CLAIM` 的代码默认值是 `workspace_id`,**不是** `workspace`;不显式设成 `workspace`,SaaS 的 token 全部 `TOKEN_INVALID`。
-> - dev 下不能用 `http://172.18.0.1:4020` + `https://gain-saas.local`:准入要求 JWKS 与 issuer 同为 https(或同为 http+loopback);而**撤销信任复用 `AUTH_JWKS_URI` 并要求它是 https**,纯 http 会让 `/api/v1/platform-authority/fence-ack-jwks` 变 503(R4 静默退化)。
 > - 因此本机走 **https 回环端点** `https://127.0.0.1:18446`(TLS 由 socat 终止,证书由引擎已信任的 `growthos-server-ca` 签发),不是 4020 裸 http。
 > - `outbox_event` 对 `app_user` 启用 RLS,回填用 `OPS_APP_DATABASE_URL` 会静默读到 0 行,必须用 owner/BYPASSRLS 连接。
 
-## 现行对接与模式
+## 现行对接
 
 - 用户身份继续由 SaaS 签发，引擎核对 JWKS、issuer 与 scope。引擎合同以 [engine-client](../packages/engine-client/README.md) 为准。
-- 租户写请求使用 SaaS 签发的引擎身份 JWT。仍运行旧版引擎时，引擎侧需要 `LEGACY_EXECUTION_BUDGET_MODE=bypass`。
-- `PLATFORM_AUTHORITY_MODE` 默认 `r4`。R4 运行使用 gain-saas 的绑定、签发和撤销接缝。`internal_db` 的启停与回退步骤见 [Backend 平台授权手册](https://github.com/mlhjyx/global-backend/blob/main/docs/runbooks/platform-authority-internal-db-and-slimming.md)。
-- 寻源完成与 `LeadQualified` 从引擎事件出口进入 SaaS 的耐久 inbox。投影和 ACK 各有证据。查看状态时先确认 API、Worker 与事件游标，再追具体任务的入箱、投影和对账。
-- 现有 SaaS 寻源任务仍使用已固定的旧版请求。Backend 新增计划上下文操作 `DiscoveryController_v3PlanContext_v1`。原执行接口的 v3 分支拒绝旧 `taskRef`，两仓还须验证运行时装配、已关联的 `QUEUED` 到终态投影、成本事件和回退。切换沿单独的批准与验收流程执行。接口 pin 检查覆盖合同文件，事件消费字段另按生产者 schema 与固定来样核对。
+- R4 继续签发客户 Temporal 机器令牌和部署探针使用的 capability。签发配置、端点和换镜像核对见第 4 节。
+- 寻源完成与 `LeadQualified` 从引擎事件出口进入 SaaS 的耐久 inbox。投影和 ACK 各有证据。查看状态时先确认 API、Worker 与事件游标，再追具体任务的入箱、投影和 ACK。
+- SaaS 寻源任务仍向 `POST /api/v1/query-plans/{planId}/execute` 发送 `taskRef`。引擎负责内部无预算派单，SaaS 通过现有事件合同更新任务和合格线索。两仓在同一停机窗口切换。
 - SaaS `/health/ready` 返回自有数据库和引擎存活探测结果。联调时核对响应体状态，再分别验证 Backend readiness、事件消费和实际业务结果。
-- 操作前核对本机运行读回、部署入口和现行模式。下方 0–4 节的脚本、参数示例与回退步骤源自 R4 迁移批次，先与当前配置和受管进程核对，再按授权执行。第 5 节先列现行核验，再保留原迁移步骤。
+- 操作前核对本机运行读回、部署入口和现行模式。按当次授权执行相应的操作。
 
 ## 0. 一键执行(需要 root)
 
-> 2026-10 迁移操作记录。仅在适用的 R4 场景复用，并先核对回退基线。
+> 此脚本只处理引擎身份配置和回环 JWKS。预算第二步的成套发布、数据库迁移和回退见第 4 节。
 
 ```bash
 # 1) 演练:只打印将改的键,不写文件、不起服务
 sudo python3 /global/gain-saas/deploy/engine-integration-apply.py
 
-# 2) 真正执行:TLS 端点 → 归档 → 合并 env(AUTH + 预算 Grant 信任根)→ 重建 api/worker/platform-worker → readiness → R4 护栏
+# 2) 真正执行:TLS 端点 → 归档 → 合并身份配置 → 重建 api/worker → readiness
 sudo python3 /global/gain-saas/deploy/engine-integration-apply.py --apply
 
 # 3) 验证(以 xin 身份,非 root)
@@ -47,10 +45,10 @@ sudo python3 /global/gain-saas/deploy/engine-integration-apply.py --rollback
 
 ## 1. JWKS 验签指向 gain-saas(https 回环端点)
 
-引擎经 `AUTH_JWKS_URI / AUTH_ISSUER / AUTH_AUDIENCE` 验签(`global/backend/apps/api/src/auth/jwks-token-verifier.ts`),env 在 `/global/backend/.secrets/backend-runtime.env`(api/worker);`backend-platform-worker-runtime.env` 里有一份同名副本,两处必须同步——脚本会一起改。
+引擎经 `AUTH_JWKS_URI / AUTH_ISSUER / AUTH_AUDIENCE` 验签(`global/backend/apps/api/src/auth/jwks-token-verifier.ts`),env 在 `/global/backend/.secrets/backend-runtime.env`（api 和客户 worker）。
 
 ```bash
-# /global/backend/.secrets/backend-runtime.env(以及 backend-platform-worker-runtime.env)
+# /global/backend/.secrets/backend-runtime.env
 AUTH_JWKS_URI=https://127.0.0.1:18446/.well-known/jwks.json
 AUTH_ISSUER=https://127.0.0.1:18446
 AUTH_AUDIENCE=global-backend
@@ -65,8 +63,6 @@ SaaS 侧 `.env` 的 `ENGINE_JWT_ISSUER` 必须与 `AUTH_ISSUER` **逐字符一�
 
 - api/worker 是 `network_mode: host`,容器直接看到宿主 `127.0.0.1`。
 - `apps/api/src/runtime/runtime-admission.ts` 的 `inspectAuth`:non-test 模式要求 JWKS 与 issuer **同时为 https**;唯一豁免是 development 下两者都是 http 且 hostname 都是 loopback。
-- `apps/api/src/platform-authority/platform-revocation-trust.runtime.ts` 把 `AUTH_JWKS_URI` 也算进撤销信任的 URI 集合,`httpsUri()` 对它强制 https;不满足时快照为 null,`fence-ack-jwks` 直接 503。**这条决定了不能用 http 捷径。**
-- 代价是 fence-ack 每次 `open()` 都会抓这个 JWKS(2 秒超时),所以 gain-saas web + TLS 端点必须常驻;这和之前依赖 GrowthOS JWKS 是同一类本地依赖。
 - 引擎的 `NODE_EXTRA_CA_CERTS` 是 `/run/secrets/machine/bootstrap-ca.pem`(= `growthos-server-ca`),所以 TLS 端点用该 CA 签一张专用叶子即可,不需要改信任束。
 
 ### TLS 端点(脚本自动完成)
@@ -89,7 +85,7 @@ curl --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.well-
 
 证书 365 天。`r4-pki renew` 会重签它(私钥保留);续期后重跑 `r4-pki install` 并**同时重启 `gain-saas-jwks-tls` 与 `gain-saas-web`**（后者持 `172.20.0.1:18447/18448` 监听，只重启 socat 不够）。
 
-**SaaS JWKS 私钥泄露已修 + 已轮换**:2026-10-29 之前 `/.well-known/jwks.json` 把 RSA 私钥参数(`d/p/q/dp/dq/qi`)一起公开;现在只输出 `kty/n/e/kid/alg/use`。旧私钥已在任何引擎开始信任它之前作废,新钥 `kid=dev-2026-10-29-b`(引擎首次信任的就是这一把)。引擎的 `loadExecutionBudgetJwks` 也会把带私钥字段的 JWKS 判为不可用,所以这个修复同时是撤销信任的前提。验证:
+**SaaS JWKS 私钥泄露已修 + 已轮换**:2026-10-29 之前 `/.well-known/jwks.json` 把 RSA 私钥参数(`d/p/q/dp/dq/qi`)一起公开;现在只输出 `kty/n/e/kid/alg/use`。旧私钥已在任何引擎开始信任它之前作废,新钥 `kid=dev-2026-10-29-b`(引擎首次信任的就是这一把)。验证方式如下。
 
 ```bash
 curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.well-known/jwks.json \
@@ -145,52 +141,26 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
 
 脚本同时修了三个问题:导入路径(`./shared` → `../shared`)、根 `package.json` 缺 `bootstrap:backfill`、registry 外键缺影子 workspace。
 
-## 4. R4 平台授权和撤销公钥
+## 4. R4 机器身份与部署绑定
 
-SaaS 的 R4 平台 Grant、渠道抓取 Grant 与撤销依赖独立 RSA 钥，由 `ENGINE_BUDGET_GRANT_PRIVATE_KEY`、
-`ENGINE_BUDGET_GRANT_KEY_ID` 和 `ENGINE_BUDGET_GRANT_ISSUER` 配置，与用户身份钥分离。
-`/.well-known/execution-budget-jwks.json` 继续发布公钥。引擎平台 Worker 与 API 的
-`EXECUTION_BUDGET_GRANT_JWKS_URI` 和 `EXECUTION_BUDGET_GRANT_ISSUER` 需要指向对应的 SaaS 公钥端点和 issuer。
+- `POST /api/internal/v1/platform-machine-tokens` 经内部 TLS 提供 `temporal-customer-client`、`temporal-customer-worker` 和 `capability-request`。生产签发继续校验 mTLS 客户端证书及其 CN。客户 Temporal 令牌用 `/.well-known/temporal-runtime-jwks.json` 验签，探针身份用 `/.well-known/machine-jwks.json` 验签。
+- `POST /api/internal/v1/platform-automation/capabilities` 经内部 TLS 接收 `{ nonce }`，实时读取 `R4_DEPLOYMENT_BINDING_FILE`，对已撤销、过期或无效的绑定返回 503。响应仍为 `application/jose`，以 `/.well-known/platform-capability-jwks.json` 验签。平台任务退役后，`rows` 为空数组。
+- 工作区 `gctl switch-backend` 第 5 步继续更新部署绑定。第 6、8 步的探针需验签并核对 issuer、audience、新镜像的 `backendSha`、nonce、有效期及 `rows: []`，原先检查四条 `temporal_proof` 的逻辑随定时任务退役。消费者租约表及读写路径保留，原四个平台任务的心跳已停。
 
-### 平台渠道抓取 Grant（`platform.channel_crawl`，P4-P3）
+### 预算第二步停机窗口
 
-引擎平台 worker 经同一道 mTLS 门（CN=`global-backend-platform-worker`）调用
-`POST /api/internal/v1/platform-channel-crawl-grants` 取渠道抓取 Grant。签发**默认关闭**，运营按需开启：
-
-```bash
-R4_CHANNEL_CRAWL_GRANT_ENABLED=true
-R4_CHANNEL_CRAWL_MAX_CAP_MICROUSD=5000000
-R4_CHANNEL_CRAWL_EXPECTED_TECHNICAL_POLICY_REVISION=e22cfd856be8698114106b1b24dd39232151c80b2ca22d3fd067b0caad15aa72
-# 期望值 = sha256(canonicalJson(v3 工件 channel_crawl 小节) + "\n")；2026-11-05 reviewed-v3 的值
-```
-
-请求字段：`channelId`(UUID)、`mode`(preview|run|refresh)、`pageCap`(preview 固定 1；run/refresh 1–50)、
-`crawlRunId`(UUID，一次性绑定)、`requestSha256`=sha256(规范 JSON `{"channelId":…,"mode":…,"pageCap":…}`，UTF-8 无换行)、
-`technicalPolicyRevision`（=上面的期望值）、`capPerRunMicrousd`、`campaignCapMicrousd`（≥单轮上限）。
-权威侧硬执行：单渠道 UTC 日累计签发页数 ≤500（引擎侧再按 `source_channel_run` 实际页数二次执行）、
-部署绑定未撤销未过期、任一 egress schedule 处于 DISABLED 时整体拒绝。签发记录落 `r4_channel_crawl_grant`
-（replay 以 `crawl_run_id` 唯一）。上线顺序：引擎镜像先含 P4-P1 契约与 reviewed-v3 工件 → 应用本配置 →
-引擎 P4-P4 接线后，渠道试跑/运行端点才会从 409 切到授权路径。
-
-apply 前必须让 gain-saas web 加载新代码和预算钥:
-
-```bash
-cd /global/gain-saas && pnpm --filter @gain-saas/shared build && pnpm --filter @gain-saas/server build
-# 重启 4020（systemd 托管；不要用 nohup 手工起受管进程）
-sudo systemctl restart gain-saas-web
-curl -s http://127.0.0.1:4020/.well-known/execution-budget-jwks.json   # 应 200 且 kid=budget-2026-10-29
-sudo python3 /global/gain-saas/deploy/engine-integration-apply.py --apply
-```
-
-apply 后 `POST /api/companies` 应返回 **202**(不再 402);`verify-engine-integration.mjs` 增加预算 JWKS 与引擎 readiness 检查。
+1. 停止新受理和平台调度，排空寻源、内部命令和两仓事件交付，确认旧平台工作流及未决撤销的处置。保留两库一致的恢复点、原制品和 Temporal／队列水位。
+2. 停止旧进程后执行两仓迁移并成对换制品。更新部署绑定和工作区探针，核对 R4 客户身份、引擎 readiness 和制裁名单时效。
+3. 按批准的验收空间跑一次建档、画像、计划、寻源、资格判断、采纳及合格线索投影，核对任务历史和事件 ACK 后开放流量。
+4. DDL 未提交时核对事务已撤销。删表已提交时优先按新结构修复。需要回旧版本时，先停写并按同一水位恢复两库与配对制品，有新写入时先核对及补录增量。
 
 ## 5. 开启事件消费并验证
 
 ### 现行核验
 
-1. SaaS 就绪查看 `/health/ready` 响应体的 `status=ok`、`checks.db.ok=true` 和 `checks.engine.ok=true`。`200/degraded` 表示降级。`checks.engine` 测量引擎存活，另核对 Backend `/api/v1/health/ready` 的状态。`capabilities.event_consumer` 是配置读数，Worker 消费和业务结果各有独立证据。旧[对接脚本](verify-engine-integration.mjs)的 SaaS 健康步骤只检查 HTTP 结果，应以本项响应体核验为准。
+1. SaaS 就绪查看 `/health/ready` 响应体的 `status=ok`、`checks.db.ok=true` 和 `checks.engine.ok=true`。`200/degraded` 表示降级。`checks.engine` 测量引擎存活，另核对 Backend `/api/v1/health/ready` 的状态。`capabilities.event_consumer` 是配置读数，Worker 消费和业务结果各有独立证据。 [对接检查](verify-engine-integration.mjs)
 2. 只读核对事件接收时，在获批的隔离联调证据中选取一条[注册的外部集成事件](https://github.com/mlhjyx/global-backend/blob/main/apps/api/src/relay/event-registry.ts)，例如 `DiscoveryRunCompleted`。按同一事件 ID 核对引擎投递账本、SaaS 入箱、投影结果与 ACK。创建企业发出的 `CompanyProfileCreated` 是内部工作流命令，验证外部投递应选用集成事件。
-3. 旧对接脚本的三角色回执覆盖管理员、成员及事件消费。运营渠道另按本页的 `saas-ops` 现行映射核对。真实业务验收按当次发布验收口径执行。
+3. 对接脚本的三角色回执覆盖管理员、成员及事件消费。运营渠道另按本页的 `saas-ops` 现行映射核对。真实业务验收按当次发布验收口径执行。
 
 ### 原迁移步骤（历史）
 
@@ -213,6 +183,6 @@ DB=$(grep '^DATABASE_URL=' /global/gain-saas/.env | cut -d= -f2-); psql "$DB" -c
 
 #### 验证顺序
 
-1. `node /global/gain-saas/deploy/verify-engine-integration.mjs` → JWKS 无私钥、三种角色调用 200、`saas-member` 拉事件 403、**R4 fence-ack 仍 200**(https `AUTH_JWKS_URI` 没有破坏撤销信任)。
+1. `node /global/gain-saas/deploy/verify-engine-integration.mjs` → JWKS 无私钥、三种角色调用 200、`saas-member` 拉事件 403、引擎身份 JWKS 就绪。
 2. `curl http://127.0.0.1:4020/health/ready` → `engine.ok=true`;浏览器注册一个工作空间,携带 cookie 调 `GET /api/leads`(经 BFF)→ 不再是 401/403 的"授权无效"文案。
 3. 引擎侧制造一条事件(如 `POST /api/v1/companies`)→ worker 轮询后 SaaS `notification`/`event_inbox` 出现该事件 → `outbox_delivery.acked_at` 非空。

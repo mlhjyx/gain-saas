@@ -34,7 +34,6 @@
 | --- | --- |
 | 流式 SSE | 引擎设 `MODEL_GATEWAY_STREAM_CHAT_COMPLETIONS=false`(获客任务本来非流式) |
 | 站点构建 settlement | 带 `X-New-API-Settlement-Request-Id/Nonce` 的调用与 `/responses`、`/messages`、`/embeddings` 透明转发给本机 new-api;`/api/settlement-readback/v1/capability` 由 gain-saas 本地应答,其余读回请求代理到 new-api。获客调用不经过 new-api |
-| 配额/计费 | 本页只做模型路由与调用元数据;执行预算仍由引擎 Grant/预算体系控制 |
 
 ## 3. 配置步骤
 

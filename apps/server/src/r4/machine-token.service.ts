@@ -12,7 +12,7 @@ import { R4Keyring } from './r4-keyring.service.js';
  *  - 外层信封恰好 8 个键，schemaVersion = platform-machine-token/v1
  *  - JWT header 恰好 alg/kid/typ；typ 按 profile 二选一
  *  - capability 的 aud 与 scope 都必须是 platform-automation-capability-read
- *  - temporal 侧 permissions 必须是固定的三条之一，且顺序一致
+ *  - 客户 Temporal 的 permissions 必须与 profile 对应，且顺序一致
  *  - exp - iat 必须恰好 300 秒；jti 必须是 UUID
  * 任何一处偏离都会被引擎判 MachineTokenDeniedError，所以这里不做「宽松处理」。
  */
@@ -20,26 +20,14 @@ import { R4Keyring } from './r4-keyring.service.js';
 export const MACHINE_TOKEN_SCHEMA_VERSION = 'platform-machine-token/v1';
 export const MACHINE_TOKEN_TTL_SECONDS = 300;
 
-export type MachineTokenProfile =
-  | 'capability-request'
-  | 'temporal-platform-worker'
-  | 'temporal-customer-worker'
-  | 'temporal-customer-client'
-  // 平台上的 schedule 只读身份（GrowthOS reader 同一 subject：growthos-temporal-reader）
-  | 'temporal-reader'
-  // P4-P4b：引擎 API 以平台 schedule writer 身份启动 platform-automation 工作流
-  // （抓取运行）。权限串与平台授权器的 ScheduleWriterSubject 身份逐字一致。
-  | 'temporal-platform-client';
-
-const CAPABILITY_AUDIENCE = 'platform-automation-capability-read';
-
-const TEMPORAL_PERMISSIONS: Record<string, readonly string[]> = {
-  'temporal-platform-worker': ['platform-automation:worker'],
+const TEMPORAL_PERMISSIONS = {
   'temporal-customer-worker': ['default:worker'],
   'temporal-customer-client': ['default:read', 'default:write'],
-  'temporal-reader': ['platform-automation:read'],
-  'temporal-platform-client': ['platform-automation:write'],
-};
+} as const;
+
+export type MachineTokenProfile = 'capability-request' | keyof typeof TEMPORAL_PERMISSIONS;
+
+const CAPABILITY_AUDIENCE = 'platform-automation-capability-read';
 
 export interface MachineTokenRequest {
   profile: MachineTokenProfile;
@@ -70,7 +58,7 @@ export class MachineTokenService {
     if (!/^[0-9a-f]{32}$/.test(request.nonce)) throw new Error('nonce 必须是 32 位小写 hex');
     if (!/^[0-9a-f]{64}$/.test(request.configurationRevision))
       throw new Error('configurationRevision 必须是 64 位小写 hex');
-    if (request.profile !== 'capability-request' && !TEMPORAL_PERMISSIONS[request.profile])
+    if (request.profile !== 'capability-request' && !Object.hasOwn(TEMPORAL_PERMISSIONS, request.profile))
       throw new Error(`未知 profile: ${request.profile}`);
 
     const iat = Math.floor(now / 1000);
@@ -90,29 +78,15 @@ export class MachineTokenService {
       ? CAPABILITY_AUDIENCE
       : this.config.R4_MACHINE_TOKEN_TEMPORAL_AUDIENCE;
 
-    // 平台的 schedule-writer 是「无 profile 的固定身份」：machine_policy 要求该主体
-    // 的令牌 typ 恰为 JWT 且 payload 不得携带 profile 声明，否则一律
-    // PLATFORM_TEMPORAL_READER_AUTH_DENIED（2026-11-05 真机验收暴露）。其余 temporal
-    // 档案（reader/worker）仍走带 profile 的 temporal-runtime+jwt 形状。
-    const fixedIdentity = request.profile === 'temporal-platform-client';
-    const claims: Record<string, unknown> = capability
+    const claims = request.profile === 'capability-request'
       ? { scope: CAPABILITY_AUDIENCE }
-      : fixedIdentity
-        ? { permissions: [...(TEMPORAL_PERMISSIONS[request.profile] ?? [])] }
-        : {
-            profile: request.profile,
-            permissions: [...(TEMPORAL_PERMISSIONS[request.profile] ?? [])],
-          };
+      : { profile: request.profile, permissions: [...TEMPORAL_PERMISSIONS[request.profile]] };
 
     const token = await new SignJWT(claims)
       .setProtectedHeader({
         alg: 'RS256',
         kid,
-        typ: capability
-          ? 'platform-automation-capability-reader+jwt'
-          : fixedIdentity
-            ? 'JWT'
-            : 'temporal-runtime+jwt',
+        typ: capability ? 'platform-automation-capability-reader+jwt' : 'temporal-runtime+jwt',
       })
       .setIssuer(issuer)
       .setAudience(audience)

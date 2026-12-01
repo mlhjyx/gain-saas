@@ -38,13 +38,10 @@ export type EngineStreamResult =
 /**
  * 引擎业务域内的 403(不是「SaaS↔引擎授权未就绪」):要求用户补一个产品前提或刷新重试,
  * 页面上应给可执行的说明,不能折算成 502 的对接未就绪文案。
- * - 联系人发现缺 lawfulBasis:引擎在消费预算前就拒绝;
- * - 执行预算 Grant 的作用域/撤销拒绝:quote 与业务请求不一致或平台已撤销。
+ * 联系人发现缺少 lawfulBasis 时由引擎拒绝，页面提示补齐处理依据。
  */
 const DOMAIN_FORBIDDEN_CODES: ReadonlySet<string> = new Set([
   'CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED',
-  'EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH',
-  'EXECUTION_BUDGET_AUTHORITY_REVOKED',
 ]);
 
 function engineErrorCode(engineBody: unknown): string {
