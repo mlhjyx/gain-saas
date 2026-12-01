@@ -11,6 +11,7 @@
 ## 1. 本仓差异
 
 - 文档根为 `docs/`，人类入口为 [docs/README.md](README.md)，当前状态页为 [docs/status/current.md](status/current.md)。当前 `docs/` 下目录为 `api/`、`prd/`、`status/`、`technical/`（含 `technical/adr/`）、`engineering/`、`evidence/`、`changelog.d/`、`superpowers/plans/`、`archive/`（`archive/status/` 收状态页外移的历史原文）；随代码原位维护的文档包括 `apps/web/PRODUCT.md`、`deploy/*.md` 与 `packages/*/README.md`。文档导航列出现役入口，各目录仍保留自己的专题和历史记录。本仓没有 `modules/`、`shared/`。
+- PR 使用[三节模板](../.github/pull_request_template.md)记录改动、验证与风险。`docs/changelog.d/` 的变更片段可按需添加。
 - 发布顺序与阶段目标不在本仓维护；产品发布顺序的唯一来源是 backend 的 [docs/status/release-plan.md](https://github.com/mlhjyx/global-backend/blob/main/docs/status/release-plan.md)，本仓不建 `roadmap/`。
 - 历史文档（含一期 `DRAFT` PRD/技术方案、旧交付读数与历史证据）保留原文与原日期，只标注时效与 successor 指针，不在多处复制实时状态或运行开关值。
 - 本仓暂无 `docs-verification` 机器政策；新增文档沿用 backend 规则的生命周期元数据约定（`> 文档 ID`、`> 生命周期`、`> 最后核验`）。
