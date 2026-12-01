@@ -126,18 +126,6 @@ export class OpsController {
     return { data: await this.opsChannels.test(req.opsUser!.id, id) };
   }
 
-  @Post('channels/:id/preview')
-  @HttpCode(200)
-  async previewChannel(@Param('id') id: string, @Req() req: OpsRequest) {
-    return { data: await this.opsChannels.preview(req.opsUser!.id, id) };
-  }
-
-  @Post('channels/:id/run')
-  @HttpCode(200)
-  async runChannel(@Param('id') id: string, @Req() req: OpsRequest) {
-    return { data: await this.opsChannels.run(req.opsUser!.id, id) };
-  }
-
   @Get('channels/:id/records')
   async channelRecords(
     @Param('id') id: string,
@@ -181,12 +169,6 @@ export class OpsController {
   @Patch('sources/:id')
   async updateSource(@Param('id') id: string, @Body() body: unknown, @Req() req: OpsRequest) {
     return { data: await this.ops.updateSource(id, body, req.opsUser!.id) };
-  }
-
-  @Post('sources/:id/acquire-now')
-  @HttpCode(200)
-  async acquireNow(@Param('id') id: string, @Req() req: OpsRequest) {
-    return { data: await this.ops.acquireNow(id, req.opsUser!.id) };
   }
 
   @Post('sources/:id/status')

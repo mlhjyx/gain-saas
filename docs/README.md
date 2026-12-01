@@ -31,4 +31,3 @@
 | 文档 | 说明 |
 | --- | --- |
 | [technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录、暖场阶梯与信箱开通清单 |
-| [technical/r4-revocation-autotrigger.md](technical/r4-revocation-autotrigger.md) | R4 平台撤销自动触发模块的数据模型、配置与运营操作 |

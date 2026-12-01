@@ -4,7 +4,7 @@
  * 以 xin 身份运行:node /global/gain-saas/deploy/verify-engine-integration.mjs
  *
  * 覆盖:JWKS(经 https 回环端点)不含私钥 → SaaS 铸造三种角色的 token → 引擎接受
- * (JWKS 验签 + iss/aud + workspace claim + role→scope 映射)→ R4 fence-ack 仍可用。
+ * (JWKS 验签 + iss/aud + workspace claim + role→scope 映射)。
  * 不覆盖:浏览器 cookie 会话与完整 UI 链路(§4 仍需人工点一次)。
  */
 import { createRequire } from 'node:module';
@@ -25,9 +25,6 @@ const privateKey = await importPKCS8(process.env.ENGINE_JWT_PRIVATE_KEY, 'RS256'
 const issuer = process.env.ENGINE_JWT_ISSUER ?? 'https://127.0.0.1:18446';
 const audience = process.env.ENGINE_JWT_AUDIENCE ?? 'global-backend';
 const kid = process.env.ENGINE_JWT_KEY_ID ?? '';
-const budgetIssuer = process.env.ENGINE_BUDGET_GRANT_ISSUER ?? 'https://127.0.0.1:18446/execution-budget';
-const budgetKid = process.env.ENGINE_BUDGET_GRANT_KEY_ID ?? '';
-const budgetJwksUrl = new URL('/.well-known/execution-budget-jwks.json', budgetIssuer).href;
 const jwksUrl = new URL('/.well-known/jwks.json', issuer).href;
 
 const results = [];
@@ -108,18 +105,6 @@ try {
   report('引擎视角 JWKS 可达', false, `${jwksUrl} ${error.message}`);
 }
 
-// 1c. 预算 Grant JWKS(引擎 EXECUTION_BUDGET_GRANT_JWKS_URI)
-try {
-  const budget = await getJson(budgetJwksUrl, CA_PATH);
-  const key = budget.body?.keys?.[0] ?? {};
-  const leaked = PRIVATE_JWK_MEMBERS.filter((member) => member in key);
-  report('预算 JWKS 可达(引擎视角)', budget.status === 200 && key.kid === budgetKid,
-    `${budgetJwksUrl} HTTP ${budget.status} kid=${key.kid}`);
-  report('预算 JWKS 不含私钥成分', leaked.length === 0, leaked.length ? `泄露字段: ${leaked.join(',')}` : `kid=${key.kid}`);
-} catch (error) {
-  report('预算 JWKS 可达(引擎视角)', false, `${budgetJwksUrl} ${error.message}`);
-}
-
 // 2. 取一个已登记、启用的 workspace(事件消费凭据按 workspace 签发)
 let workspaceId = process.env.WORKSPACE_ID;
 if (!workspaceId) {
@@ -167,24 +152,13 @@ if (workspaceId) {
   }
 }
 
-// 4. R4 回归护栏:AUTH_JWKS_URI 必须保持 https,否则撤销信任快照为 null,fence-ack 503
-try {
-  const fence = await fetch(`${ENGINE}/api/v1/platform-authority/fence-ack-jwks`, {
-    signal: AbortSignal.timeout(10_000),
-  });
-  report('R4 fence-ack JWKS 仍可用', fence.status === 200, `HTTP ${fence.status}`);
-} catch (error) {
-  report('R4 fence-ack JWKS 仍可用', false, error.message);
-}
-
-// 4b. 引擎 readiness:auth_jwks 与 execution_budget_jwks 都必须是 ok
+// 4. 引擎 readiness 和身份 JWKS
 try {
   const ready = await fetch(`${ENGINE}/api/v1/health/ready`, { signal: AbortSignal.timeout(10_000) });
   const body = await ready.json().catch(() => ({}));
   const components = body.components ?? {};
-  const budgetStatus = body.capabilities?.execution_budget_jwks?.status ?? components.execution_budget_jwks?.status;
-  report('引擎 readiness', ready.ok && body.status === 'ready' && budgetStatus === 'ok',
-    `auth_jwks=${components.auth_jwks?.status} execution_budget_jwks=${budgetStatus}`);
+  report('引擎 readiness', ready.ok && body.status === 'ready' && components.auth_jwks?.status === 'ok',
+    `auth_jwks=${components.auth_jwks?.status}`);
 } catch (error) {
   report('引擎 readiness', false, error.message);
 }
@@ -192,7 +166,7 @@ try {
 // 5. SaaS 侧健康与事件消费开关
 const health = await fetch(`${URL_BASE}/health/ready`, { signal: AbortSignal.timeout(10_000) });
 const healthBody = await health.json().catch(() => ({}));
-report('SaaS /health/ready', health.ok, `engine=${healthBody?.checks?.engine?.ok}`);
+report('SaaS /health/ready', health.ok && healthBody?.status === 'ok', `engine=${healthBody?.checks?.engine?.ok}`);
 console.log(`${healthBody?.capabilities?.event_consumer ? 'ℹ' : 'ℹ'} EVENT_CONSUMER_ENABLED=${
   healthBody?.capabilities?.event_consumer === true ? 'true(worker 正在消费)' : 'false(引擎配置生效后再开,见文档 §3)'
 }`);

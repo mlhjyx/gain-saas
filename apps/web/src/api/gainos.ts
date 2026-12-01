@@ -1630,7 +1630,7 @@ export const gainosApi = {
   createAcquisitionTask: (input: { icpId?: string; name: string }) =>
     requestClient.post<AcquisitionTaskView>('/tasks', input),
   /**
-   * 发起一次任务执行：SaaS 建 TaskRun，BFF 走 quote→Grant 调引擎 execute（带 taskRef）。
+   * 发起一次任务执行：SaaS 建 TaskRun，BFF 带 taskRef 调引擎 execute。
    * P1：attemptId 是前端在「用户意图」粒度生成的幂等键——双击复用同一键只算一次；
    * 同键命中既有 TaskRun 时直接返回已记录的运行（replayed）。
    */
@@ -1734,7 +1734,7 @@ export const gainosApi = {
     requestClient.post<ImportResultView>('/imported-buyers', input),
   importedBuyers: (batchId: string) =>
     requestClient.get<Array<Record<string, unknown>>>(`/imported-buyers/${batchId}`),
-  /** 注册引导：状态查询与一次性建档（quote → Grant → 引擎 POST /companies）。 */
+  /** 注册引导：状态查询与一次性建档（引擎 POST /companies）。 */
   completeOnboarding: (input: OnboardingCompanyInput) =>
     requestClient.post<CompanyProfile>('/onboarding/company', input),
   /** 注册即建档：先官网/店铺/产品描述建草稿档案并触发理解，返回可轮询的预览。 */

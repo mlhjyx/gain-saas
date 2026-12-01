@@ -41,7 +41,7 @@ export class WriteWhitelist {
 /**
  * 运营域白名单(SD9 §13.1)。与 M4 最小权限收敛一致:
  * - app 池(app_user):只读与 withWorkspace RLS 查询(无平台表写权限)
- * - owner 池:data_provider 启停(Kill Switch)、monitored_source 增删改(含"立即抓取")
+ * - owner 池:data_provider 启停(Kill Switch)、monitored_source 增删改
  */
 export const OPS_WRITES = new WriteWhitelist();
 
@@ -49,11 +49,6 @@ OPS_WRITES.register({
   id: 'monitored_source.upsert',
   sql: 'INSERT INTO monitored_source (...) VALUES (...) ON CONFLICT (id) DO UPDATE SET ...',
   purpose: '新建/更新监控源(采集源管理)',
-});
-OPS_WRITES.register({
-  id: 'monitored_source.acquire_now',
-  sql: 'UPDATE monitored_source SET next_fetch_at = now(), updated_at = now() WHERE id = $1',
-  purpose: '「立即抓取」:置 next_fetch_at 到期,由 ACQ_SWEEP 按完整管线执行',
 });
 OPS_WRITES.register({
   id: 'monitored_source.status',

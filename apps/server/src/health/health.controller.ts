@@ -37,12 +37,6 @@ export class HealthController {
       checks: { db, engine },
       capabilities: {
         event_consumer: this.config.EVENT_CONSUMER_ENABLED,
-        // 兼容仍读取此健康字段的部署探针。
-        legacy_execution_budget_mode: 'bypass',
-        platform_authority_mode: this.config.PLATFORM_AUTHORITY_MODE,
-      },
-      platformAuthority: {
-        mode: this.config.PLATFORM_AUTHORITY_MODE,
       },
     };
   }

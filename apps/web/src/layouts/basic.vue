@@ -292,8 +292,6 @@ function notificationTitle(row: AppNotification): string {
     case 'ClaimApproved': return $t('gainos.notifications.claimApproved');
     case 'ClaimRejected': return $t('gainos.notifications.claimRejected');
     case 'SanctionsHoldDetected': return $t('gainos.notifications.sanctionsHold');
-    case 'WorkspaceQuotaWarning': return $t('gainos.notifications.quotaWarning');
-    case 'WorkspaceQuotaExceeded': return $t('gainos.notifications.quotaExceeded');
     default: return $t('gainos.notifications.default');
   }
 }
@@ -312,8 +310,6 @@ function notificationMessage(row: AppNotification): string {
     case 'ClaimApproved': return withRef($t('gainos.notifications.claimApprovedMessage'), row);
     case 'ClaimRejected': return withRef($t('gainos.notifications.claimRejectedMessage'), row);
     case 'SanctionsHoldDetected':
-    case 'WorkspaceQuotaWarning':
-    case 'WorkspaceQuotaExceeded':
       return withRef(serverTitle(row) ?? $t('gainos.notifications.default'), row);
     default: return withRef(serverTitle(row) ?? '', row);
   }

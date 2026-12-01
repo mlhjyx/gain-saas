@@ -15,8 +15,6 @@ import { OpsGuard } from './ops.guard.js';
 import { OpsService } from './ops.service.js';
 import { OpsSessionService } from './ops-session.service.js';
 import { OpsTemporalService } from './ops-temporal.service.js';
-import { OpsRevocationController } from './ops-revocation.controller.js';
-import { R4Module } from '../r4/r4.module.js';
 import { ServiceModule } from '../service/service.module.js';
 import { OpsCampaignMetricsService } from './ops-campaign-metrics.service.js';
 import { OpsChannelsService } from './ops-channels.service.js';
@@ -31,15 +29,13 @@ import { CooperationIntentService } from '../cooperation/cooperation.service.js'
 /**
  * 运营域(SD9 / PRD §13):独立登录域 + 引擎库 app/owner 双池 + 白名单写。
  * 与租户域互不可调:ops cookie/realm 独立;tenant session 不能进 /api/ops。
- * P9 起承载平台撤销的运营接口（复用 R4Module 的撤销服务）。
  */
 @Module({
-  imports: [ConfigModule, R4Module, ServiceModule],
+  imports: [ConfigModule, ServiceModule],
   controllers: [
     OpsAuthController,
     OpsController,
     OpsPlatformCapabilitiesController,
-    OpsRevocationController,
     OpsAttributionController,
     CooperationIntentOpsController,
   ],

@@ -2,12 +2,10 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { Input } from 'ant-design-vue';
 import { formatMicrosCny } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
-import GsModal from '#/components/gainos/ui/gs-modal.vue';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
@@ -46,7 +44,6 @@ const TABS = computed(() => [
   { key: 'evaluation', label: $t('opsWave3.tabs.evaluation') },
   { key: 'diagnostics', label: '诊断' },
   { key: 'schedules', label: '调度' },
-  { key: 'revocations', label: '平台撤销' },
   { key: 'audit', label: '审计' },
 ]);
 const VALID_TABS = new Set<string>([
@@ -64,7 +61,6 @@ const VALID_TABS = new Set<string>([
   'evaluation',
   'diagnostics',
   'schedules',
-  'revocations',
   'audit',
 ]);
 
@@ -100,19 +96,6 @@ function confirmOpsAction(options: {
   });
 }
 
-const cancelRevocationModal = ref<{ id: string; scheduleId: string } | null>(null);
-const cancelRevocationReason = ref('');
-const cancelRevocationError = ref('');
-const cancelRevocationOpen = computed({
-  get: () => cancelRevocationModal.value !== null,
-  set: (value: boolean) => {
-    if (!value && !revocationBusy.value) {
-      cancelRevocationModal.value = null;
-      cancelRevocationReason.value = '';
-      cancelRevocationError.value = '';
-    }
-  },
-});
 const loading = ref(false);
 const error = ref('');
 const notice = ref('');
@@ -179,19 +162,8 @@ const scheduleWhitelist = ref<Array<{ type: string; label: string }>>([]);
 const workflowRows = ref<Row[]>([]);
 const workflowStatus = ref('');
 const workflowLoading = ref(false);
-const scheduleForm = ref({ scheduleId: '', workflowType: 'acquisitionSweepWorkflow', intervalMinutes: 60, note: '' });
+const scheduleForm = ref({ scheduleId: '', workflowType: 'backlogSweepWorkflow', intervalMinutes: 60, note: '' });
 const scheduleBusy = ref(false);
-const revocationRows = ref<Row[]>([]);
-const revocationPolicy = ref<Row[]>([]);
-const revocationBusy = ref('');
-const r4Flags = ref<{ triggerEnabled: boolean; autoConfirm: boolean }>({ triggerEnabled: false, autoConfirm: false });
-const revocationForm = ref({ scheduleId: 'acq-sweep', reasonCode: 'OPERATOR_HOLD', note: '' });
-const REVOCATION_REASONS = [
-  { value: 'OPERATOR_HOLD', label: '运维停机（OPERATOR_HOLD）' },
-  { value: 'SECURITY_RESPONSE', label: '安全响应（SECURITY_RESPONSE）' },
-  { value: 'POLICY_DISABLED', label: '政策停用（POLICY_DISABLED）' },
-] as const;
-const REVOCATION_SCHEDULES = ['acq-sweep', 'intent-sweep', 'sanctions-refresh'] as const;
 const sourceDetail = ref<{ source: Row; recentFetches: Row[] } | null>(null);
 const fetchRows = ref<Row[]>([]);
 const changeRows = ref<Row[]>([]);
@@ -373,7 +345,7 @@ function pctLabel(value: number | null | undefined): string {
 function costPerApprovedLabel(cost: { status: string; costPerApprovedPlanMicros: number | null; reason?: string } | null): string {
   if (!cost) return '—';
   if (cost.status !== 'ok' || cost.costPerApprovedPlanMicros === null) {
-    return cost.reason ? `待接线（${cost.reason}）` : '待接线';
+    return cost.reason ?? '无历史成本记录';
   }
   return fmtCny(cost.costPerApprovedPlanMicros);
 }
@@ -626,40 +598,6 @@ async function submitRecordReview(
     error.value = err instanceof Error ? err.message : String(err);
   } finally {
     reviewingRecords.value = false;
-  }
-}
-
-async function previewChannel(channel: Row): Promise<void> {
-  channelBusy.value = String(channel.id);
-  error.value = '';
-  try {
-    await api(`/api/ops/channels/${channel.id}/preview`, { method: 'POST', body: '{}' });
-    notice.value = `渠道 ${channel.name} 试跑已受理`;
-    await loadChannels();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    channelBusy.value = '';
-  }
-}
-
-async function runChannel(channel: Row): Promise<void> {
-  const ok = await confirmOpsAction({
-    title: '立即运行平台渠道',
-    content: `立即运行渠道 ${channel.name}？运行受平台抓取预算上限约束（单轮页数/单渠道日配额）。`,
-    okText: '立即运行',
-  });
-  if (!ok) return;
-  channelBusy.value = String(channel.id);
-  error.value = '';
-  try {
-    await api(`/api/ops/channels/${channel.id}/run`, { method: 'POST', body: '{}' });
-    notice.value = `渠道 ${channel.name} 运行已受理`;
-    await loadChannels();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    channelBusy.value = '';
   }
 }
 
@@ -969,173 +907,11 @@ async function createSchedule(): Promise<void> {
   }
 }
 
-async function loadRevocations(): Promise<void> {
-  loading.value = true;
-  error.value = '';
-  try {
-    const [list, policy] = await Promise.all([
-      api<{ requests: Row[] }>('/api/ops/r4/revocations'),
-      api<{ states: Row[]; triggerEnabled?: boolean; autoConfirm?: boolean }>('/api/ops/r4/policy-state'),
-    ]);
-    revocationRows.value = list.requests ?? [];
-    revocationPolicy.value = policy.states ?? [];
-    r4Flags.value = {
-      triggerEnabled: policy.triggerEnabled ?? false,
-      autoConfirm: policy.autoConfirm ?? false,
-    };
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    loading.value = false;
-  }
-}
-
-/** 撤销请求状态 → 中文标签;原码保留在徽标 title/次要行,便于对审计。 */
-const REVOCATION_STATE_LABELS: Record<string, string> = {
-  ACKED: '已生效',
-  PENDING_CONFIRMATION: '待确认',
-  PENDING: '待投递',
-  BLOCKED: '投递受阻',
-  STORED_STATE_CONFLICT: '状态冲突',
-  NO_LIVE_TARGET: '无生效授权',
-  CANCELLED: '已取消',
-};
-const REVOCATION_SOURCE_LABELS: Record<string, string> = {
-  POLICY_STATE: '政策停用',
-  BINDING_REVOKED: '绑定撤销',
-  OPERATOR: '运维手动',
-};
-function revocationStateLabel(state: unknown): string {
-  const key = String(state ?? '');
-  return REVOCATION_STATE_LABELS[key] ?? key;
-}
-function revocationSourceLabel(source: unknown): string {
-  const key = String(source ?? '');
-  return REVOCATION_SOURCE_LABELS[key] ?? key;
-}
-function reasonLabel(code: unknown): string {
-  const key = String(code ?? '');
-  return REVOCATION_REASONS.find((item) => item.value === key)?.label ?? key;
-}
-
-function revocationBadge(state: unknown): string {
-  switch (String(state ?? '')) {
-    case 'ACKED': return 'is-ok';
-    case 'PENDING_CONFIRMATION':
-    case 'PENDING': return 'is-warn';
-    case 'BLOCKED':
-    case 'STORED_STATE_CONFLICT': return 'is-bad';
-    default: return 'is-muted'; // NO_LIVE_TARGET / CANCELLED 是已解决的终态,不是故障
-  }
-}
-
-/** 最近一次投递尝试的摘要;attempts 由接口按 ordinal 倒序带 3 条。 */
-function latestAttempt(row: Row): Row | null {
-  const attempts = Array.isArray(row.attempts) ? (row.attempts as Row[]) : [];
-  return attempts[0] ?? null;
-}
-function attemptSummary(attempt: Row | null): string {
-  if (!attempt) return '—';
-  const outcome = attempt.outcome ? String(attempt.outcome) : '无结果';
-  const at = attempt.createdAt ? fmt(attempt.createdAt) : '';
-  return `#${attempt.ordinal} ${outcome}${at ? ` · ${at}` : ''}`;
-}
-
 /** 底层微美元字段 → 可读人民币（¥）金额；引擎 cap/cost 字段以 microusd 计。 */
 function fmtCny(value: unknown): string {
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
   return formatMicrosCny(n);
-}
-
-async function createRevocation(): Promise<void> {
-  const form = revocationForm.value;
-  const reason = REVOCATION_REASONS.find((item) => item.value === form.reasonCode)?.label ?? form.reasonCode;
-  const confirmed = await confirmOpsAction({
-    title: '发起平台撤销',
-    content:
-      `确认对 ${form.scheduleId} 发起平台撤销（${reason}）？`
-      + '影响：关闭该 schedule 的整个出网围栏，所有在途出网立即被阻断；这不是暂停，'
-      + '且当前没有产品化的重开路径，恢复需要受审计的重开流程。操作会记入审计。',
-    okText: '确认发起撤销',
-    danger: true,
-  });
-  if (!confirmed) return;
-  revocationBusy.value = 'create';
-  error.value = '';
-  try {
-    await api('/api/ops/r4/revocations', { method: 'POST', body: JSON.stringify(form) });
-    notice.value = `${form.scheduleId} 的撤销请求已进入队列（若已有未结请求则复用该请求）`;
-    revocationForm.value = { ...form, note: '' };
-    await loadRevocations();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    revocationBusy.value = '';
-  }
-}
-
-async function confirmRevocation(id: string, scheduleId: string): Promise<void> {
-  const confirmed = await confirmOpsAction({
-    title: '确认投递撤销请求',
-    content: `确认投递 ${scheduleId} 的撤销请求？投递后 fence 会立刻生效且当前不可重开。`,
-    okText: '确认投递',
-    danger: true,
-  });
-  if (!confirmed) return;
-  revocationBusy.value = id;
-  error.value = '';
-  try {
-    await api(`/api/ops/r4/revocations/${encodeURIComponent(id)}/confirm`, { method: 'POST', body: '{}' });
-    notice.value = '撤销请求已确认，进入投递';
-    await loadRevocations();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    revocationBusy.value = '';
-  }
-}
-
-function openCancelRevocation(id: string, scheduleId: string): void {
-  cancelRevocationModal.value = { id, scheduleId };
-  cancelRevocationReason.value = '';
-  cancelRevocationError.value = '';
-}
-
-function closeCancelRevocation(): void {
-  if (revocationBusy.value) return;
-  cancelRevocationModal.value = null;
-  cancelRevocationReason.value = '';
-  cancelRevocationError.value = '';
-}
-
-async function submitCancelRevocation(): Promise<void> {
-  const target = cancelRevocationModal.value;
-  if (!target || revocationBusy.value) return;
-  const reason = cancelRevocationReason.value.trim();
-  if (!reason) {
-    cancelRevocationError.value = '请填写取消原因（必填，会记入运营审计）';
-    return;
-  }
-  revocationBusy.value = target.id;
-  cancelRevocationError.value = '';
-  error.value = '';
-  try {
-    await api(`/api/ops/r4/revocations/${encodeURIComponent(target.id)}/cancel`, {
-      method: 'POST',
-      body: JSON.stringify({ reason }),
-    });
-    cancelRevocationModal.value = null;
-    cancelRevocationReason.value = '';
-    notice.value = '撤销请求已取消';
-    await loadRevocations();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    cancelRevocationError.value = msg;
-    error.value = msg;
-  } finally {
-    revocationBusy.value = '';
-  }
 }
 
 async function switchTab(tab: string, syncUrl = true): Promise<void> {
@@ -1163,7 +939,6 @@ async function switchTab(tab: string, syncUrl = true): Promise<void> {
   }
   if (normalized === 'diagnostics') await Promise.all([loadWorkspaces(), loadGlobalDiagnostics()]);
   if (normalized === 'schedules') await loadSchedules();
-  if (normalized === 'revocations') await loadRevocations();
   if (normalized === 'audit') await loadAudit();
 }
 
@@ -1234,21 +1009,6 @@ async function toggleProvider(provider: Row): Promise<void> {
     });
     notice.value = `数据源 ${provider.key} 已改为 ${next}`;
     await loadProviders();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  }
-}
-async function acquireNow(source: Row): Promise<void> {
-  const ok = await confirmOpsAction({
-    title: '立即抓取监控源',
-    content: `立即抓取 ${source.source_key}？实际抓取仍由 ACQ_SWEEP 调度执行。`,
-    okText: '立即抓取',
-  });
-  if (!ok) return;
-  try {
-    await api(`/api/ops/sources/${source.id}/acquire-now`, { method: 'POST', body: '{}' });
-    notice.value = '已置为立即到期;等待 ACQ_SWEEP 调度';
-    await loadSources();
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
   }
@@ -1368,7 +1128,7 @@ async function saveSource(): Promise<void> {
           cadence: cadence ?? undefined,
         }),
       });
-      notice.value = `源 ${form.sourceKey} 已创建(ACTIVE);置 next_fetch_at 后由 ACQ_SWEEP 抓取`;
+      notice.value = `源 ${form.sourceKey} 已创建（ACTIVE）`;
     } else {
       await api(`/api/ops/sources/${sourceModal.value.id}`, {
         method: 'PATCH',
@@ -1499,14 +1259,10 @@ onMounted(checkSession);
               <p>{{ countOf(overview.providersByStatus) }}</p>
               <h3>监控源</h3>
               <p>{{ countOf(overview.sourcesByStatus) }}</p>
-              <p class="ops__muted">到期源 {{ overview.dueSources }}</p>
             </article>
             <article class="ops__card">
               <h3>红灯</h3>
               <p>死信投递:{{ overview.redLights?.deadDeliveries === -1 ? '暂不可用' : fmt(overview.redLights?.deadDeliveries) }}</p>
-              <p>未结平台撤销:{{ fmt(overview.redLights?.r4?.openRevocations) }}</p>
-              <p>投递结果未知:{{ fmt(overview.redLights?.r4?.deliveryUnknown) }}</p>
-              <p>平台授权轮次耗尽:{{ fmt(overview.redLights?.r4?.platformExhaustedAuthorities) }}</p>
               <p class="ops__muted">Temporal:{{ overview.redLights?.temporal?.reachable ? '可达' : '不可达' }}</p>
             </article>
             <article class="ops__card ops__card--wide">
@@ -1823,7 +1579,7 @@ onMounted(checkSession);
             </div>
             <p class="ops__muted">
               M2.2 指标口径（设计 §5）：审批通过率 = APPROVED /（APPROVED+DECLINED+EXPIRED，周桶=UTC 周一）；
-              每通过计划成本 = 规划轮次成本合计 / 通过数（含重规划成本；无归属数据时如实显示待接线，不显示 0）；
+              每通过计划成本按 SaaS 历史决策轨迹计算，缺少历史记录时显示无数据。
               人工修改距离 = 批准版本与首稿的叶子字段 diff 数（0 = 零修改通过）；重规划轮次按 campaign 分桶 0/1/2/3+。
               回复 / 会议率在步 12 归因接齐后并入。只读视图，租户不可见。
             </p>
@@ -1897,7 +1653,7 @@ onMounted(checkSession);
                 <h3>平台渠道数据源</h3>
                 <button type="button" class="ops__btn ops__btn--primary" @click="openCreateChannel">新建渠道</button>
               </div>
-              <p class="ops__muted">平台渠道的注册/治理只属于运营台（引擎 ops:write）；租户在设置页只能启用/停用已批准渠道并发起私有导入。试跑/运行需要 platform.channel_crawl 授权链，落地前引擎按 fail-closed 返回 409。</p>
+              <p class="ops__muted">运营台管理平台渠道和审核存量记录。租户可在设置页启用或停用已批准渠道，也可发起私有导入。</p>
               <table class="ops__table">
                 <thead><tr><th>名称</th><th>模式</th><th>类别</th><th>状态</th><th>失败连击</th><th>最近运行</th><th>操作</th></tr></thead>
                 <tbody>
@@ -1910,12 +1666,10 @@ onMounted(checkSession);
                     <td>{{ fmt(channel.lastRunAt) }}</td>
                     <td>
                       <button type="button" class="ops__btn" @click="openEditChannel(channel)">编辑</button>
-                      <button type="button" class="ops__btn" :disabled="channelBusy === channel.id || channel.mode !== 'crawl'" @click="previewChannel(channel)">试跑</button>
-                      <button type="button" class="ops__btn" :disabled="channelBusy === channel.id || channel.mode !== 'crawl'" @click="runChannel(channel)">运行</button>
                       <button type="button" class="ops__btn" @click="openChannelRecords(channel)">记录</button>
                     </td>
                   </tr>
-                  <tr v-if="channelRows.length === 0"><td colspan="7" class="ops__muted">没有渠道；先新建一个导入渠道，或等运营在引擎侧完成 crawl 渠道治理后试跑</td></tr>
+                  <tr v-if="channelRows.length === 0"><td colspan="7" class="ops__muted">没有渠道，可以新建导入渠道</td></tr>
                 </tbody>
               </table>
             </article>
@@ -1928,25 +1682,23 @@ onMounted(checkSession);
             </div>
             <div class="ops__table-wrap">
             <table class="ops__table">
-              <thead><tr><th>Source</th><th>状态</th><th>最近抓取</th><th>下次</th><th>抓取/实体</th><th></th></tr></thead>
+              <thead><tr><th>Source</th><th>状态</th><th>最近抓取</th><th>抓取/实体</th><th></th></tr></thead>
               <tbody>
                 <tr v-for="source in sources" :key="source.id">
                   <td><strong>{{ source.source_key }}</strong><br /><small class="ops__muted">{{ source.label }}</small></td>
                   <td><span class="ops__badge" :class="badgeClass(source.status)">{{ source.status }}</span></td>
                   <td>{{ fmt(source.last_fetch_at) }}<br /><small class="ops__muted">{{ source.last_fetch_status }}</small></td>
-                  <td>{{ fmt(source.next_fetch_at) }}</td>
                   <td>{{ source.fetch_count }} / {{ source.entity_count }}</td>
                   <td class="ops__row-actions">
                     <button type="button" class="ops__btn" @click="openSource(source)">详情</button>
                     <button type="button" class="ops__btn" @click="openEditSource(source)">编辑</button>
-                    <button type="button" class="ops__btn" @click="acquireNow(source)">立即抓取</button>
                     <select :value="source.status" @change="handleSourceStatus(source, $event)">
                       <option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option><option value="ARCHIVED">ARCHIVED</option>
                     </select>
                     <button type="button" class="ops__btn ops__btn--danger" @click="deleteSource(source)">删除</button>
                   </td>
                 </tr>
-                <tr v-if="sources.length === 0"><td colspan="6" class="ops__muted">没有监控源</td></tr>
+                <tr v-if="sources.length === 0"><td colspan="5" class="ops__muted">没有监控源</td></tr>
               </tbody>
             </table>
             <section v-if="sourceDetail" class="ops__detail">
@@ -2081,7 +1833,7 @@ onMounted(checkSession);
             <article class="ops__card ops__card--wide">
               <h3>新建 schedule</h3>
               <div class="ops__inline-form">
-                <label class="ops__field"><span>Schedule ID</span><input v-model="scheduleForm.scheduleId" placeholder="acq-sweep-2" /></label>
+                <label class="ops__field"><span>Schedule ID</span><input v-model="scheduleForm.scheduleId" placeholder="backlog-sweep-2" /></label>
                 <label class="ops__field"><span>Workflow</span>
                   <select v-model="scheduleForm.workflowType">
                     <option v-for="item in scheduleWhitelist" :key="item.type" :value="item.type">{{ item.label }} · {{ item.type }}</option>
@@ -2119,89 +1871,6 @@ onMounted(checkSession);
                     <td>{{ fmt(workflow.closeTime) }}</td>
                   </tr>
                   <tr v-if="workflowRows.length === 0"><td colspan="5" class="ops__muted">没有匹配的 workflow</td></tr>
-                </tbody>
-              </table>
-            </article>
-          </section>
-
-          <section v-else-if="active === 'revocations'" class="ops__stack">
-            <article class="ops__card ops__card--wide">
-              <div class="ops__toolbar">
-                <h3>平台策略状态</h3>
-                <span class="ops__badge" :class="r4Flags.triggerEnabled ? 'is-ok' : 'is-warn'">
-                  撤销自动触发：{{ r4Flags.triggerEnabled ? '已启用' : '未启用' }}
-                </span>
-                <span class="ops__badge" :class="r4Flags.autoConfirm ? 'is-warn' : 'is-ok'">
-                  自动确认：{{ r4Flags.autoConfirm ? '开启（自动来源请求确认后直接投递）' : '关闭（自动来源请求需人工确认）' }}
-                </span>
-              </div>
-              <table class="ops__table">
-                <thead><tr><th>Schedule</th><th>模式</th><th>更新人</th><th>更新时间</th></tr></thead>
-                <tbody>
-                  <tr v-for="state in revocationPolicy" :key="state.scheduleId">
-                    <td>{{ state.scheduleId }}</td>
-                    <td><span class="ops__badge" :class="state.mode === 'ENABLED' ? 'is-ok' : 'is-warn'">{{ state.mode === 'ENABLED' ? '启用（ENABLED）' : state.mode }}</span></td>
-                    <td>{{ state.updatedBy }}</td>
-                    <td>{{ fmt(state.updatedAt) }}</td>
-                  </tr>
-                  <tr v-if="revocationPolicy.length === 0"><td colspan="4" class="ops__muted">还没有策略状态记录（首次启用后会建立基线）。</td></tr>
-                </tbody>
-              </table>
-              <p class="ops__muted">该状态是后端 policy asset 的镜像；两侧不一致会让引擎 readiness fail closed。开关状态来自服务端实际配置，与 .env 同步显示。</p>
-            </article>
-            <article class="ops__card ops__card--wide">
-              <h3>发起撤销</h3>
-              <div class="ops__inline-form">
-                <label class="ops__field"><span>Schedule</span>
-                  <select v-model="revocationForm.scheduleId">
-                    <option v-for="scheduleId in REVOCATION_SCHEDULES" :key="scheduleId" :value="scheduleId">{{ scheduleId }}</option>
-                  </select>
-                </label>
-                <label class="ops__field"><span>原因</span>
-                  <select v-model="revocationForm.reasonCode">
-                    <option v-for="reason in REVOCATION_REASONS" :key="reason.value" :value="reason.value">{{ reason.label }}</option>
-                  </select>
-                </label>
-                <label class="ops__field"><span>备注</span><input v-model="revocationForm.note" maxlength="300" placeholder="为什么撤销（会记入审计）" /></label>
-                <button type="button" class="ops__btn ops__btn--danger" :disabled="!!revocationBusy || !r4Flags.triggerEnabled" @click="createRevocation">发起撤销</button>
-              </div>
-              <p class="ops__muted">
-                撤销按 schedule 生效、当前不可重开；只有三个有 egress 的 schedule 可撤销。
-                {{ r4Flags.triggerEnabled
-                  ? (r4Flags.autoConfirm
-                    ? '自动确认已开启：所有来源的请求确认后都会直接进入投递（当前为测试/特殊配置，注意风险）。'
-                    : '操作员发起的请求立即投递；自动来源的请求会停在「待确认」，需在下方人工确认。')
-                  : '撤销自动触发未启用，发起/确认/取消接口会被拒绝。' }}
-              </p>
-            </article>
-            <article class="ops__card ops__card--wide">
-              <h3>撤销请求</h3>
-              <table class="ops__table">
-                <thead><tr><th>创建</th><th>Schedule</th><th>原因 / 来源</th><th>状态</th><th>序列</th><th>投递</th><th></th></tr></thead>
-                <tbody>
-                  <tr v-for="row in revocationRows" :key="row.id">
-                    <td>{{ fmt(row.createdAt) }}</td>
-                    <td>{{ row.scheduleId }}</td>
-                    <td>{{ reasonLabel(row.reasonCode) }}<br /><small class="ops__muted">{{ revocationSourceLabel(row.source) }} · {{ row.requestedBy }}</small></td>
-                    <td>
-                      <span class="ops__badge" :class="revocationBadge(row.state)" :title="row.state">{{ revocationStateLabel(row.state) }}</span>
-                      <small class="ops__muted">{{ row.state }}</small>
-                      <template v-if="row.deliveryUnknown">
-                        <br /><span class="ops__badge is-warn" title="有投递尝试但未取得确定结果（未拿到 ACK，也不确定是否未提交）">投递结果未知</span>
-                      </template>
-                    </td>
-                    <td>{{ row.fenceSequence }}</td>
-                    <td class="ops__json">
-                      <div>最近尝试：{{ attemptSummary(latestAttempt(row)) }}<template v-if="(row.attemptCount ?? 0) > 0"> · 共 {{ row.attemptCount }} 次</template></div>
-                      <div v-if="row.state === 'ACKED'">receipt {{ row.ackReceiptId }} · generation {{ row.ackGeneration }}<template v-if="row.ackInFlightAttempts != null"> · in-flight {{ row.ackInFlightAttempts }}</template></div>
-                      <div v-else-if="row.lastError">{{ row.lastError }}</div>
-                    </td>
-                    <td class="ops__row-actions">
-                      <button v-if="row.state === 'PENDING_CONFIRMATION'" type="button" class="ops__btn ops__btn--danger" :disabled="!!revocationBusy || !r4Flags.triggerEnabled" @click="confirmRevocation(row.id, row.scheduleId)">确认投递</button>
-                      <button v-if="['PENDING_CONFIRMATION', 'BLOCKED', 'STORED_STATE_CONFLICT'].includes(row.state)" type="button" class="ops__btn" data-gs="ops-cancel-revocation-btn" :disabled="!!revocationBusy || !r4Flags.triggerEnabled" @click="openCancelRevocation(row.id, row.scheduleId)">取消</button>
-                    </td>
-                  </tr>
-                  <tr v-if="revocationRows.length === 0"><td colspan="7" class="ops__muted">还没有撤销请求。上方可对三个有 egress 的 schedule 发起撤销。</td></tr>
                 </tbody>
               </table>
             </article>
@@ -2378,45 +2047,16 @@ onMounted(checkSession);
             <label class="ops__field"><span>地区</span><input v-model="sourceForm.region" placeholder="DE / CN / global" /></label>
             <label class="ops__field"><span>系列</span><input v-model="sourceForm.seriesKey" placeholder="跨届分组,如 euroblech" /></label>
             <label class="ops__field"><span>行业标签(逗号分隔)</span><input v-model="sourceForm.sectorTags" placeholder="metal_processing, machinery" /></label>
-            <label class="ops__field"><span>抓取间隔(分钟,0=不定时)</span><input v-model.number="sourceForm.cadenceMinutes" type="number" min="0" step="1" /></label>
+            <label class="ops__field"><span>来源间隔配置（分钟）</span><input v-model.number="sourceForm.cadenceMinutes" type="number" min="0" step="1" /></label>
           </div>
           <label class="ops__field"><span>源配置 JSON *</span><textarea v-model="sourceForm.configText" rows="7" spellcheck="false" /></label>
-          <p class="ops__muted">新建源默认 ACTIVE;仅当 next_fetch_at 到期才被 ACQ_SWEEP 调度。保存会写入运营审计。</p>
+          <p class="ops__muted">新建源默认 ACTIVE，保存会写入运营审计。</p>
           <div class="ops__modal-actions">
             <button type="button" class="ops__btn" @click="closeSourceModal">取消</button>
             <button type="submit" class="ops__btn ops__btn--primary" :disabled="sourceBusy">{{ sourceBusy ? '保存中…' : '保存' }}</button>
           </div>
         </form>
       </div>
-
-      <GsModal
-        v-model:open="cancelRevocationOpen"
-        :confirm-loading="!!revocationBusy"
-        :subtitle="`取消 ${cancelRevocationModal?.scheduleId ?? ''} 的撤销请求（原因会记入运营审计，只会取消从未投递或已确定未提交的请求）。`"
-        cancel-text="返回"
-        danger
-        ok-text="确认取消撤销"
-        size="sm"
-        title="取消平台撤销请求"
-        @cancel="closeCancelRevocation"
-        @ok="submitCancelRevocation"
-      >
-        <div class="ops__stack" data-gs="ops-cancel-revocation-modal">
-          <label class="ops__field">
-            <span>取消原因 *</span>
-            <Input.TextArea
-              v-model:value="cancelRevocationReason"
-              :maxlength="300"
-              :rows="3"
-              data-gs="ops-cancel-revocation-reason"
-              placeholder="请填写取消原因（必填，记入运营审计）"
-            />
-          </label>
-          <p v-if="cancelRevocationError" class="ops__error" data-gs="ops-cancel-revocation-error" role="alert">
-            {{ cancelRevocationError }}
-          </p>
-        </div>
-      </GsModal>
 
     </template>
   </div>

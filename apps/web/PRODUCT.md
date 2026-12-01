@@ -21,7 +21,7 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
 
 ## Positioning
 
-- **证据优先、拒绝黑箱**：每条买家线索均附带可追溯的原始信息来源链接、抓取时间与五项资格判据分解；数据不足、部分源降级、预算截断或合规拦截如实披露，不做虚假兜底或夸大展示。
+- **证据优先、拒绝黑箱**：每条买家线索均附带可追溯的原始信息来源链接、抓取时间与五项资格判据分解；数据不足、部分源降级或合规拦截如实披露，不做虚假兜底或夸大展示。
 - **合规前置（Privacy & Compliance by Design）**：严格执行「一企一空间」企业注册防重；默认不向租户开放底层原始个人数据读取权限（SaaS 对接角色映射中，`personal-data:read` 仅授事件消费服务身份）；具名联系人发现限定管理员窄权限（`contact-discovery:read`）并留存合法性依据；按买家所在司法辖区（如德国/奥地利明确同意、欧盟 GDPR、英国 PECR、美国 CAN-SPAM 等）执行发前合规检查、全局禁联保护与 DSR 删除级联追踪。
 - **贴合中国 B2B 出海作业习惯**：支持官网、1688/阿里国际站店铺、中文 PDF 画册与文字简述四模态冷启动，结合联合国贸易统计（UN Comtrade）辅助选定出口目标市场，全站提供中英双语业务白话表达（向租户隐藏底层技术黑话）。
 - **待后续补充**：对外市场传播时的核心卖点排序与主要参照品类（如海外销售情报工具、海关数据平台或外贸 CRM）尚未正式拍板。
@@ -36,7 +36,7 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
 
 - **核心业务边界（硬约束）**：
   - **一企一空间**：工作空间等同于企业组织，注册执行企业名查重硬拦截（命中返回 409 `COMPANY_WORKSPACE_EXISTS`，匿名返回字段的最小披露边界待专项裁决），`POST /api/workspaces` 已 410 退役，同事通过邀请链接加入，不提供租户自助新建多工作空间。去租户化仍为待定输入。
-  - **跨系统不可变移交边界**：买家采集、身份归并、证据核验、资格研判与不可变合格线索档案包（`LeadQualifiedPackage`）由获客引擎负责；租户身份、成员、任务尝试（`TaskRun`）、战役计划、受控外发、现役商机（QGO/SAO/商业结果）、运营台与钱包由 SaaS 侧持有主状态。事件消费的引擎 ACK 仅确认入箱接收，不等同派生完成或结算成功。
+  - **跨系统不可变移交边界**：买家采集、身份归并、证据核验、资格研判与不可变合格线索档案包（`LeadQualifiedPackage`）由获客引擎负责；租户身份、成员、任务尝试（`TaskRun`）、战役计划、受控外发、现役商机（QGO/SAO/商业结果）与运营台由 SaaS 侧持有主状态。事件消费的引擎 ACK 仅确认入箱接收，不等同派生完成。
   - **零内部术语红线**：租户可见界面一律采用统一业务词表（`packages/shared/src/glossary.ts`），禁止直接暴露系统运行编号、机器枚举或技术策略码（仅允许在折叠技术详情区与 `/ops` 运营台呈现）。
 - **现役信息架构与路由（以源码为准）**：
   - 总览：工作台（`/workspace`，注册和接受邀请后进入。按空间进度展示启航清单，管理员可在清单中建档。旧 `/onboarding` 重定向至 `/workspace?setup=1`）、成效复盘（`/analytics`，常驻可见，#261 已接入管理员周报摘要与 CSV 下载）、通知（`/notifications`）；
@@ -46,9 +46,8 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
 - **基线能力与跨仓状态（`gain-saas@ff45fa4` / `backend@a5ef77f6`，2026-11-28 核对）**：
   - **启航清单与企业资料**：`#246/#249/#252` 已接入工作台启航清单，支持官网、店铺、简介与画册分片上传/续传及 UN Comtrade 选国推荐；服务端不再对未完成引导实施全局 409 硬拦截，改由清单软引导并保留会话与角色守卫；
   - **寻源任务与合同**：共用任务入口维护 `TaskRun` 并携带 legacy `taskRef` 调引擎执行；引擎接口由 [engine-client](../../packages/engine-client/README.md) 固定，BFF 支持线索拒绝结构化反馈。Discovery v3 切换仍待定；
-  - **合规、DSR 级联与禁联名单**：DSR 级联擦除（`DeletionCompleted` → `deletion_mirror`）、管理员查询 SaaS 派生清理回执（`GET /api/deletion-mirrors`）、异步数据导出、离网注销冷却申请与钱包概览卡均已接入 `/settings/privacy`；禁联名单已按管理员权限与引擎 `compliance:manage` 接入 `/settings/suppressions`，名单读取限当前工作空间。发送预检另查平台全局禁联；
+  - **合规、DSR 级联与禁联名单**：DSR 级联擦除（`DeletionCompleted` → `deletion_mirror`）、管理员查询 SaaS 派生清理回执（`GET /api/deletion-mirrors`）、异步数据导出、离网注销冷却申请均已接入 `/settings/privacy`；禁联名单已按管理员权限与引擎 `compliance:manage` 接入 `/settings/suppressions`，名单读取限当前工作空间。发送预检另查平台全局禁联；
   - **商机与受控外联**：QGO / SAO / 商业结果、T0 轻触达（注意当前对已合格线索打开外链即记录 `contacted: true`，业务口径待裁决）与 T1 外发运维/BYO 邮箱/回复副驾已入库；代码默认关闭真实发信（`OUTREACH_SEND_ENABLED=false`）并开启影子模式（`CAMPAIGN_EXECUTION_SHADOW=true`），实际环境开关未知，正式发信与授权待定；
-  - **预付积分钱包**：`#247` 已覆盖共用寻源任务入口预占与终态结算，`#255` 支持可配置新企业试用赠点；代码默认关闭钱包计费，实际环境开关未知，正式收费规则与不明受理预占对齐待定；
   - **建站系统（Site Builder）**：租户端无用户入口（路由与页面均为零）；独立站沿用引擎独立上下文，正式冻结依 [PRD4-D1](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) 裁决，SaaS 开放范围另待确定；
   - **保持待定的后续方向**：正式发信、授权、商业收费、Discovery v3 切换、去租户化与未来前端框架（`CON-FE-006`）均保持待定。
 

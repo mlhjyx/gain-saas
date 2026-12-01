@@ -466,13 +466,6 @@
     },
     {
       "method": "GET",
-      "path": "/api/v1/platform-authority/fence-ack-jwks",
-      "sources": [
-        "apps/server/src/r4/fence-ack-verifier.service.ts"
-      ]
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/reports/battle-csv",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -1029,13 +1022,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/platform-authority/revocations",
-      "sources": [
-        "apps/server/src/r4/revocation-client.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/query-plans/{planId}/confirm",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -1072,21 +1058,7 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/source-channels/{channelId}/preview",
-      "sources": [
-        "apps/server/src/ops/ops-channels.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/source-channels/{channelId}/records/review",
-      "sources": [
-        "apps/server/src/ops/ops-channels.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/source-channels/{channelId}/run",
       "sources": [
         "apps/server/src/ops/ops-channels.service.ts"
       ]

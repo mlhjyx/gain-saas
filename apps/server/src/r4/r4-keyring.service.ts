@@ -8,27 +8,19 @@ import type { AppConfig } from '../config/configuration.js';
 /**
  * R4 平台权威的密钥族（P1）。
  *
- * 四个密钥族与身份钥、预算 Grant 钥完全分离：
- *  - machine          → `/.well-known/jwks.json` 之外的机器 token 钥族（见 R4_MACHINE_*）
+ * 三个密钥族与用户身份钥分开：
+ *  - machine          → `/.well-known/machine-jwks.json`
  *  - capability       → `/.well-known/platform-capability-jwks.json`
  *  - temporalRuntime  → `/.well-known/temporal-runtime-jwks.json`
- *  - siteBuildBudget  → `/.well-known/site-build-budget-jwks.json`
  *
  * 只发布公钥参数。引擎侧的验签器会拒绝带私钥字段的 JWKS，所以这里逐字段挑选，
  * 不做「整份 JWK 去掉 d」这类容易漏字段的处理。
  */
 
-export type R4KeyFamily = 'machine' | 'capability' | 'temporalRuntime' | 'siteBuildBudget';
+export type R4KeyFamily = 'machine' | 'capability' | 'temporalRuntime';
 
 /** 公钥 JWK：DOM 的 JsonWebKey 不含 kid/alg/use，这里显式声明。 */
 export type R4PublicJwk = JsonWebKey & { kid: string; alg: 'RS256'; use: 'sig' };
-
-export const R4_JWKS_PATHS: Record<R4KeyFamily, string> = {
-  machine: '/.well-known/jwks.json',
-  capability: '/.well-known/platform-capability-jwks.json',
-  temporalRuntime: '/.well-known/temporal-runtime-jwks.json',
-  siteBuildBudget: '/.well-known/site-build-budget-jwks.json',
-};
 
 type FamilyConfig = { privateKeyPem?: string; keyId?: string };
 
@@ -36,24 +28,16 @@ type FamilyConfig = { privateKeyPem?: string; keyId?: string };
 export class R4Keyring {
   private readonly publicKeys = new Map<R4KeyFamily, R4PublicJwk>();
   private readonly privateKeys = new Map<R4KeyFamily, CryptoKey>();
-  private readonly unavailable = new Set<R4KeyFamily>();
   /** 只验签、不签发的附加公钥（如 Temporal 运维 token 的 operator 钥）。 */
   private readonly extraPublicKeys = new Map<R4KeyFamily, R4PublicJwk[]>();
 
   constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {}
 
   async init(): Promise<void> {
-    if (this.config.PLATFORM_AUTHORITY_MODE === 'internal_db') {
-      for (const family of ['machine', 'capability', 'temporalRuntime', 'siteBuildBudget'] as const) {
-        this.unavailable.add(family);
-      }
-      return;
-    }
     const families: Array<[R4KeyFamily, FamilyConfig]> = [
       ['machine', { privateKeyPem: this.config.R4_MACHINE_PRIVATE_KEY, keyId: this.config.R4_MACHINE_KEY_ID }],
       ['capability', { privateKeyPem: this.config.R4_CAPABILITY_PRIVATE_KEY, keyId: this.config.R4_CAPABILITY_KEY_ID }],
       ['temporalRuntime', { privateKeyPem: this.config.R4_TEMPORAL_RUNTIME_PRIVATE_KEY, keyId: this.config.R4_TEMPORAL_RUNTIME_KEY_ID }],
-      ['siteBuildBudget', { privateKeyPem: this.config.R4_SITE_BUILD_BUDGET_PRIVATE_KEY, keyId: this.config.R4_SITE_BUILD_BUDGET_KEY_ID }],
     ];
     for (const [family, cfg] of families) {
       if (cfg.privateKeyPem) {
@@ -61,10 +45,7 @@ export class R4Keyring {
         continue;
       }
       // 生产必须显式配置；开发/测试允许进程内临时密钥，重启即换。
-      if (this.config.NODE_ENV === 'production') {
-        this.unavailable.add(family);
-        continue;
-      }
+      if (this.config.NODE_ENV === 'production') continue;
       const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
       const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
       await this.importFamily(family, pem, `${family}-ephemeral`);

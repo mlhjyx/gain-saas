@@ -8,12 +8,8 @@ import type { AppConfig } from '../config/configuration.js';
  * 和只读 workflow 查询;workflow 由引擎 worker 执行。平台集群 17233 有 JWT 边界,不在此模块。
  */
 export const SCHEDULE_WORKFLOW_WHITELIST = [
-  { type: 'acquisitionSweepWorkflow', label: '采集 sweep' },
-  { type: 'intentSweepWorkflow', label: '意向 sweep' },
   { type: 'backlogSweepWorkflow', label: '存量对账 sweep' },
   { type: 'externalIntentSweepWorkflow', label: '外部意向 sweep' },
-  { type: 'sanctionsRefreshWorkflow', label: '制裁名单刷新' },
-  { type: 'patentsCacheRefreshWorkflow', label: '专利缓存刷新' },
   { type: 'rawRetentionSweepWorkflow', label: 'raw 保留期清理' },
 ] as const;
 
@@ -30,12 +26,9 @@ const ACQUISITION_WORKFLOW_TYPES = new Set([
   'deletionWorkflow',
   'kbIngestWorkflow',
   'refurbishWorkflow',
-  'acquisitionSweepWorkflow',
-  'intentSweepWorkflow',
   'backlogSweepWorkflow',
   'externalIntentSweepWorkflow',
   'sanctionsRefreshWorkflow',
-  'patentsCacheRefreshWorkflow',
   'rawRetentionSweepWorkflow',
   'assetObjectCleanupWorkflow',
   'personalArtifactCleanupWorkflow',

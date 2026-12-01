@@ -12,8 +12,7 @@ import { assertInternalTls } from './internal-tls-only.js';
  * 请求体恰好 `{ profile, nonce }`（引擎侧 ≤1KB 校验）；subject 与
  * configurationRevision 由部署配置给出，不从请求体读取。
  *
- * **传输层 mTLS 尚未在此实现**：引擎以客户端证书访问，证书身份与 subject 的对齐
- * 属于 P5（恢复通道真 TLS）。在那之前本端点只在开发态可用；生产缺配置即 503。
+ * 生产环境要求客户端证书已通过 TLS 校验，subject 取证书 CN。
  */
 @Controller('api/internal/v1/platform-machine-tokens')
 export class MachineTokenController {
@@ -33,15 +32,6 @@ export class MachineTokenController {
     }
     // 平台权威凭据只能经 TLS 监听口铸造；明文入口（4020/公网隧道）一律拒绝。
     assertInternalTls(req);
-    if (this.config.PLATFORM_AUTHORITY_MODE === 'internal_db') {
-      throw new ServiceUnavailableException({
-        error: {
-          code: 'PLATFORM_AUTHORITY_INTERNAL_DB_MODE',
-          mode: 'internal_db',
-          message: '平台权威运行在 internal_db 轻量化模式，不签发 R4 机器 token',
-        },
-      });
-    }
     const peerSubject = this.subjectFromPeer(req);
     const requireMtls =
       this.config.NODE_ENV === 'production' || this.config.R4_TLS_CLIENT_AUTH === 'required';
@@ -56,7 +46,8 @@ export class MachineTokenController {
     // 引擎有三个机器身份，token 的 sub 必须与调用方证书一致（引擎会逐字比对 trust.subject）。
     const subject = peerSubject ?? this.config.R4_MACHINE_SUBJECT;
     const revision = this.config.R4_MACHINE_CONFIGURATION_REVISION;
-    if (!subject || !revision || !this.keyring.isAvailable('machine')) {
+    const family = body.profile === 'capability-request' ? 'machine' : 'temporalRuntime';
+    if (!subject || !revision || !this.keyring.isAvailable(family)) {
       throw new ServiceUnavailableException({
         error: { code: 'MACHINE_TOKEN_UNAVAILABLE', message: '机器 token 签发未配置' },
       });
