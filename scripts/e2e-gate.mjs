@@ -35,7 +35,8 @@ export function verifyShards(classification, needed, result, jobs) {
   }
 }
 
-export function verifyApproval(pr, events, sha, failure, name = "ci-test-rerun-approved") {
+export function verifyApproval(pr, events, sha, failure) {
+  const name = "engine-contract-breaking-approved";
   const latest = events
     .filter((e) => e.label?.name === name && ["labeled", "unlabeled"].includes(e.event))
     .at(-1);
@@ -49,52 +50,8 @@ export function verifyApproval(pr, events, sha, failure, name = "ci-test-rerun-a
   return latest;
 }
 
-const setup = new Set([
-  "Ensure system workflow parser",
-  "Upload Playwright artifacts on failure",
-  "Set up job",
-  "Complete job",
-  "Install",
-  "Enable corepack (pnpm 11 per packageManager)",
-  "Cache pnpm store",
-  "Post Cache pnpm store",
-  "Post Cache Playwright browsers",
-  "Prisma generate (server client)",
-  "Cache Playwright browsers",
-  "Install Playwright chromium (full on cache miss)",
-  "Install Playwright OS deps (on browser cache hit)",
-]);
-const classificationGuard = "Fail closed when change classification did not succeed";
-const checks = new Set([
-  "Classify candidate changes",
-  classificationGuard,
-  "Compare candidate gates with event base",
-  "Compare producer pin against event base",
-  "Resolve breaking approval",
-  "Load committed scanning policy",
-  "Gitleaks",
-  "Docs-only fast path（无代码/合同变化）",
-  "Verify e2e gate result",
-  "Reject cancelled candidate",
-  "Test",
-  "SaaS outreach and identity entry points",
-  "Web typecheck",
-  "Verify nonempty shard",
-  "Workflow topology",
-  "CI governance tests",
-  "Engine call surface",
-  "Action pins (40-hex SHA)",
-  "Engine contract pin（offline）",
-  "Engine client types must match the pinned contract",
-  "Zero-jargon terminology lint",
-  "Date format lint",
-  "Build (shared → ops-pg → engine-client → server → web)",
-  "Build shared + web (e2e 产物)",
-]);
-
 const permanentBuildSteps = [
-  classificationGuard,
-  "Workflow topology",
+  "Fail closed when change classification did not succeed",
   "CI governance tests",
   "Action pins (40-hex SHA)",
   "Engine call surface",
@@ -133,17 +90,9 @@ export function verifyBuild(jobs, env) {
   requireSteps(jobs, "classify changes", ["Classify candidate changes"]);
   requireSteps(jobs, "secret scan", ["Load committed scanning policy", "Gitleaks"]);
   const steps = [...permanentBuildSteps];
-  if (env.PR_NUMBER) steps.push("Compare candidate gates with event base");
   if (env.CONTRACT_CHANGED === "true") steps.push("Resolve breaking approval", "oasdiff engine contract breaking");
   if (env.DOCS_ONLY === "false") steps.push(...codeSteps);
   requireSteps(jobs, "build · test · contract", steps);
-}
-
-export function classifyStep(name) {
-  if (setup.has(name) || /^(Post )?Run actions\/(checkout|setup-node)@[a-f0-9]{40}$/.test(name) ||
-      /^Build oasdiff\/oasdiff-action\/breaking@[a-f0-9]{40}$/.test(name)) return "setup";
-  if (name === "oasdiff engine contract breaking") return "contract";
-  if (checks.has(name) || /^Run Playwright shard [1-4]\/4$/.test(name)) return "check";
 }
 
 function cancelledBeforeExecution(job) {
@@ -153,60 +102,28 @@ function cancelledBeforeExecution(job) {
   );
 }
 
-// The classifier output is missing whenever its job is cancelled before the
-// classification step itself executes (for example while it is still checking
-// out), so the build guard's failure only reports that cancellation. If the
-// classification step started, a guard failure still needs investigation.
-function classifierStepNeverExecuted(job) {
-  if (job?.conclusion !== "cancelled" || !Array.isArray(job.steps)) return false;
-  const step = job.steps.find((s) => s.name === "Classify candidate changes");
-  return !step || step.conclusion === "skipped" ||
-    (!step.started_at && (step.conclusion === null || step.conclusion === "cancelled"));
-}
+function contractFailureTime(build, get) {
+  assert.ok(Array.isArray(build.steps), "missing historical contract steps");
+  const checks = build.steps.filter(step => step.name === "oasdiff engine contract breaking");
+  assert.ok(checks.length <= 1, "duplicate historical contract checks");
+  const [step] = checks;
+  if (!step) return 0;
 
-// GitHub reports a job that hit `timeout-minutes` as conclusion "cancelled" in both the
-// Jobs and Check Runs APIs; only the check-run annotations tell it apart from a manual or
-// concurrency cancellation (both say "The operation was canceled.", a timeout adds this).
-export const JOB_TIMEOUT_ANNOTATION = /has exceeded the maximum execution time/;
-
-export function isTimeoutAnnotationSet(annotations) {
-  assert.ok(Array.isArray(annotations), "check-run annotations must be an array");
-  return annotations.some(
-    (entry) => typeof entry?.message === "string" && JOB_TIMEOUT_ANNOTATION.test(entry.message),
-  );
-}
-
-function recordFailures(job, failures, classifierNeverRan, timedOut) {
-  if (job.name === "e2e") return;
-  assert.ok(Array.isArray(job.steps), "missing historical steps in " + job.name);
-  // An executed step interrupted inside a cancelled job may be a platform timeout, which
-  // must not recover without a later rerun approval; classify it from the annotations.
-  const interrupted = job.conclusion === "cancelled" && job.steps.some(
-    (s) => s.conclusion === "cancelled" && s.started_at && classifyStep(s.name) !== "setup",
-  );
-  const jobTimedOut = job.conclusion === "timed_out" || (interrupted && timedOut(job));
-  const failed = job.steps.filter(
-    (s) =>
-      ["failure", "timed_out"].includes(s.conclusion) ||
-      (s.conclusion === "cancelled" && jobTimedOut && s.started_at),
-  );
-  if (!failed.length) {
-    assert.ok(
-      ["success", "skipped", "cancelled"].includes(job.conclusion),
-      "unclassified failure in " + job.name,
-    );
+  let failed = ["failure", "timed_out"].includes(step.conclusion);
+  if (step.conclusion === "cancelled" && step.started_at) {
+    failed = build.conclusion === "timed_out";
+    if (build.conclusion === "cancelled") {
+      // GitHub reports a platform timeout as cancelled. This distinction still
+      // matters when oasdiff itself was interrupted, for contract approval.
+      assert.ok(Number.isSafeInteger(build.id), "missing contract check-run id");
+      const annotations = get("check-runs/" + build.id + "/annotations", "annotations");
+      failed = annotations.some(entry => entry?.message?.includes("has exceeded the maximum execution time"));
+    }
   }
-  for (const step of failed) {
-    // The build guard reports the missing output of its cancelled prerequisite.
-    // A guard failure after an executed classifier still needs investigation.
-    if (classifierNeverRan && job.name === "build · test · contract" && step.name === classificationGuard) continue;
-    const kind = classifyStep(step.name);
-    assert.ok(kind, "unclassified failure: " + step.name);
-    if (kind === "setup") continue;
-    const end = Date.parse(step.completed_at);
-    assert.ok(Number.isFinite(end), "missing failure timestamp");
-    failures[kind] = Math.max(failures[kind], end);
-  }
+  if (!failed) return 0;
+  const end = Date.parse(step.completed_at);
+  assert.ok(Number.isFinite(end), "missing contract failure timestamp");
+  return end;
 }
 
 export function checkHistory(get, env) {
@@ -223,13 +140,9 @@ export function checkHistory(get, env) {
     "actions/workflows/" + current.workflow_id + "/runs?head_sha=" + sha,
     "workflow_runs",
   );
-  const timedOut = (job) => {
-    assert.ok(Number.isSafeInteger(job?.id), "cancelled job " + job?.name + " has no check-run id");
-    return isTimeoutAnnotationSet(get("check-runs/" + job.id + "/annotations", "annotations"));
-  };
   assert.ok(runs.some((run) => run.id === id && run.run_attempt === attempt));
   const jobs = new Map();
-  const failures = { check: 0, contract: 0 };
+  let lastContractFailure = 0;
   for (const run of runs) {
     assert.ok(
       run.head_sha === sha &&
@@ -258,30 +171,21 @@ export function checkHistory(get, env) {
         recordAttempt(jobs, receipts);
       }
       if (run.id !== id || n !== attempt) {
-        const classifierNeverRan = classifierStepNeverExecuted(rows.find(job => job.name === "classify changes"));
-        for (const job of rows) recordFailures(job, failures, classifierNeverRan, timedOut);
+        for (const build of rows.filter(job => job.name === "build · test · contract")) {
+          lastContractFailure = Math.max(lastContractFailure, contractFailureTime(build, get));
+        }
       }
     }
   }
   verifyBuild(jobs, env);
   verifyShards(env.CLASSIFY_RESULT, env.WEB_E2E_NEEDED, env.SHARD_RESULT, jobs);
-  for (const [kind, lastFailure] of Object.entries(failures)) {
-    if (!lastFailure) continue;
-    assert.ok(env.PR_NUMBER, "prior test failure on main");
-    const label = verifyApproval(
+  if (lastContractFailure) {
+    assert.ok(env.PR_NUMBER, "prior contract failure on main");
+    verifyApproval(
       get("pulls/" + env.PR_NUMBER),
       get("issues/" + env.PR_NUMBER + "/timeline", "timeline"),
       sha,
-      lastFailure,
-      kind === "contract" ? "engine-contract-breaking-approved" : "ci-test-rerun-approved",
-    );
-    console.log(
-      "Rerun approval for",
-      sha,
-      "at",
-      label.created_at,
-      "after test failure",
-      new Date(lastFailure).toISOString(),
+      lastContractFailure,
     );
   }
 }

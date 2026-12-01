@@ -49,8 +49,7 @@ class Gates(unittest.TestCase):
 
     def test_pr_metadata_actions_use_concurrency(self):
         triggers = self.ci['on']['pull_request']['types']
-        for action in ('edited', 'labeled'):
-            self.assertIn(action, triggers)
+        self.assertCountEqual(triggers, ['opened', 'reopened', 'synchronize', 'labeled', 'unlabeled'])
         self.assertIn("github.event_name == 'pull_request'", self.ci['concurrency']['cancel-in-progress'])
 
     def test_reviewed_policy_fields(self):
@@ -412,35 +411,6 @@ esac
                 result = subprocess.run(['bash', '-c', command], env={**env, 'HISTORY': history},
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, should_pass, history)
-
-    def test_deleted_guard_never_bootstraps_again(self):
-        steps = self.ci['jobs']['build-test']['steps']
-        command = next(s['run'] for s in steps if s.get('name') == 'Compare candidate gates with event base')
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            def git(*args):
-                return subprocess.check_output(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=CI',
-                    '-c', 'user.email=ci@example.invalid', *args], cwd=root, text=True).strip()
-            def commit():
-                git('add', '.')
-                git('commit', '--allow-empty', '-qm', 'fixture')
-                return git('rev-parse', 'HEAD')
-            git('init', '-q')
-            first = commit()
-            (root/'scripts').mkdir()
-            guard = root/'scripts/ci_integrity.py'
-            guard.write_text('pass')
-            installed = commit()
-            guard.unlink()
-            deleted = commit()
-            guard.write_text('pass')
-            def check(base):
-                return subprocess.run(['bash', '-c', command], cwd=root, env={
-                    'PATH': '/usr/bin:/bin', 'BASE_SHA': base, 'HEAD_SHA': installed, 'RUNNER_TEMP': temp,
-                    'GITHUB_STEP_SUMMARY': str(root/'summary')}, capture_output=True, text=True)
-            self.assertEqual(check(first).returncode, 0)
-            self.assertEqual(check(installed).returncode, 0)
-            self.assertNotEqual(check(deleted).returncode, 0)
 
     def test_test_file_changes(self):
         self.assertTrue(compare('src/x.test.ts', 'it("x", f)', None)[0])

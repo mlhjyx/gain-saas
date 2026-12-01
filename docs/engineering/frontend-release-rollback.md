@@ -21,7 +21,7 @@
 
 1. 定位问题 PR：`git log --oneline -- apps/web/src/views/<page>`；确认其 squash 提交。
 2. 从核验后的主线在独立工作树开 revert 分支：`git revert <squash-sha>`（一个 PR 一个 revert，不夹带其它改动）。
-3. 通过独立审查、CI 和授权后合并；部署窗口按当前 service 入口采用新制品。若回到已保留的制品版本，先确认其对应 SPA、server 与数据库状态。
+3. 必需检查全绿后合并（涉及登录与权限、资金、数据迁移、CI/门禁/发布、安全的高风险改动，另由一个不同模型独立审查 1 轮）；部署窗口按当前 service 入口采用新制品。若回到已保留的制品版本，先确认其对应 SPA、server 与数据库状态。
 4. 验证清单：
    - 目标页面恢复旧行为；`pnpm exec playwright test e2e/` 全绿（含 a11y 抽样）；
    - 被该 PR 触及的深链仍可用（见 §3）；
