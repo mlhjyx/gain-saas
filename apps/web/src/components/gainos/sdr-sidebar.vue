@@ -53,13 +53,11 @@ const collapseLabel = computed(() => $t('gainosUi1.nav.toggleSidebar'));
 const expandLabel = computed(() => $t('gainosUi1.nav.expandSidebar'));
 const closeLabel = computed(() => $t('gainosUi1.nav.closeMenu'));
 const settingsLabel = computed(() => $t('gainosUi1.nav.settings'));
-const walletLabel = computed(() => $t('gainosUi1.nav.wallet'));
 const accountLabel = computed(
   () => props.userEmail || props.workspaceName || $t('gainosUi1.nav.account'),
 );
 const showFlowChip = computed(() => isFlowPath(route.path));
-const walletActive = computed(() => route.path === '/settings/account' && route.hash === '#wallet');
-const settingsActive = computed(() => route.path.startsWith('/settings') && !walletActive.value);
+const settingsActive = computed(() => route.path.startsWith('/settings'));
 
 const showRail = computed(
   () => !isMobile.value && sidebarCollapsed.value && !preferences.sidebar.hidden,
@@ -205,20 +203,6 @@ function fromDrawer(action: 'search' | 'settings') {
         <FlowProgressBar v-if="showFlowChip" compact />
 
         <ul :aria-label="settingsLabel" class="sdr-rail__menu">
-          <li>
-            <RouterLink
-              :aria-current="walletActive ? 'page' : undefined"
-              :aria-label="walletLabel"
-              :class="{ 'is-active': walletActive }"
-              :title="walletLabel"
-              class="sdr-rail__item"
-              data-gs="nav-wallet"
-              to="/settings/account#wallet"
-            >
-              <SdrIcon name="lucide:wallet" :size="17" />
-            </RouterLink>
-          </li>
-
           <li>
             <button
               :aria-current="settingsActive ? 'page' : undefined"

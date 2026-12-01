@@ -25,12 +25,7 @@ const schema = z.object({
   ENGINE_JWT_KEY_ID: z.string().min(1),
   ENGINE_JWT_ISSUER: z.string().min(1, 'ENGINE_JWT_ISSUER 必填,且必须与引擎 AUTH_ISSUER 逐字符一致'),
   ENGINE_JWT_AUDIENCE: z.string().default('global-backend'),
-  // W2 旧执行预算（RS256 Execution Grant / 二次 quote）旁路开关：
-  // - enforce（默认）：维持既有 fail-closed 行为，启动强校验 ENGINE_BUDGET_GRANT_* 私钥，写路由先 quote 再签发 Grant；
-  // - bypass：跳过二次 /api/v1/execution-budget/workspace-technical-quote 往返与 RS256 Grant 签发（消除重试 409 GRANT_REUSED），
-  //   允许不配置旧 ENGINE_BUDGET_GRANT_* 私钥，与 WALLET_BILLING_ENABLED 预占/实扣/退点无缝协同。
-  LEGACY_EXECUTION_BUDGET_MODE: z.enum(['enforce', 'bypass']).default('enforce'),
-  // 执行预算 Grant 签名钥(RS256,与身份钥分离);enforce 模式下必填且必须与引擎 EXECUTION_BUDGET_GRANT_* 一致
+  // R4 平台 Grant 与撤销签名钥（RS256，与身份钥分离），与引擎执行授权配置对齐。
   ENGINE_BUDGET_GRANT_PRIVATE_KEY: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.string().min(1, 'ENGINE_BUDGET_GRANT_PRIVATE_KEY 必填(与身份钥分离的 RSA 私钥)').optional(),
@@ -43,16 +38,15 @@ const schema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.string().min(1, 'ENGINE_BUDGET_GRANT_ISSUER 必填,且必须与引擎 EXECUTION_BUDGET_GRANT_ISSUER 逐字符一致').optional(),
   ),
-  ENGINE_BUDGET_GRANT_TTL_SECONDS: z.coerce.number().min(1).max(300).default(240),
-  // 引擎联系人发现 attemptId（引擎镜像升级后才支持）。默认关闭时 BFF 会从 quote 和转发体里
+  // 引擎联系人发现 attemptId（引擎镜像升级后才支持）。默认关闭时 BFF 会从转发体里
   // 剥离该字段，保持与旧引擎的 requestSha256 及 DTO 校验兼容；升级镜像后再打开。
   ENGINE_DISCOVER_ATTEMPT_ID_ENABLED: z
     .string()
     .default('false')
     .transform((v) => v === 'true'),
-  // P1 重试 attempt 维度（引擎 #791/B1 起支持）：默认关闭时 BFF 从 quote 与转发体里剥离
+  // P1 重试 attempt 维度（引擎 #791/B1 起支持）：默认关闭时 BFF 从转发体里剥离
   // attemptId，兼容未升级的引擎镜像；打开后三类写路由透传/兜底生成 attemptId，任务执行
-  // 每次尝试携带独立 attemptId（新请求哈希 → 新预算账户）。
+  // 每次尝试携带独立 attemptId。
   // 与 ENGINE_DISCOVER_ATTEMPT_ID_ENABLED 是同一能力的两个名字：任一为 true 即透传。
   ENGINE_RETRY_ATTEMPT_ID_ENABLED: z
     .string()
@@ -73,30 +67,6 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   EVENT_CONSUMER_INTERVAL_MS: z.coerce.number().default(120_000),
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
-  // workspace 累计预算/配额（Phase 1b 拒绝钱包攻击）：签发 Grant 前检查滚动窗口内的
-  // run 次数与花费。存量 workspace 由迁移 seed 为 enabled=false（豁免）；
-  // 新 workspace 懒创建 policy 行，按这里的默认值执行。
-  WORKSPACE_QUOTA_ENFORCE: z
-    .string()
-    .default('true')
-    .transform((v) => v === 'true'),
-  WORKSPACE_QUOTA_WINDOW_DAYS: z.coerce.number().int().min(1).max(365).default(30),
-  WORKSPACE_QUOTA_MAX_RUNS: z.coerce.number().int().min(1).default(30),
-  // M9 商业化充值钱包（Prepaid Credits Wallet W1）：默认 false 灰度开关，打开后核心收费动作走 hold -> execute -> settle/release
-  WALLET_BILLING_ENABLED: z
-    .string()
-    .default('false')
-    .transform((v) => v === 'true'),
-  // 新企业注册自动赠送试用积分（0 = 关闭；打开钱包计费后避免新注册租户首单即 402）
-  WALLET_SIGNUP_BONUS_CREDITS: z.coerce.number().int().min(0).max(1_000_000).default(0),
-  // 注册赠送积分有效天数（0 = 永久有效）
-  WALLET_SIGNUP_BONUS_EXPIRES_DAYS: z.coerce.number().int().min(0).max(3650).default(0),
-  WALLET_HOLD_TTL_MINUTES: z.coerce.number().int().min(5).max(1440).default(360),
-  WALLET_HOLD_SWEEP_ENABLED: z
-    .string()
-    .default('false')
-    .transform((v) => v === 'true'),
-  WALLET_HOLD_SWEEP_INTERVAL_MS: z.coerce.number().int().min(10_000).max(3_600_000).default(600_000),
   // M2.0 Campaign 控制面（docs/technical/campaign-control-plane-m2-0.md §11 D-i3）：
   // 审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
@@ -315,7 +285,6 @@ const schema = z.object({
     .string()
     .default('true')
     .transform((v) => v === 'true'),
-  WORKSPACE_QUOTA_MAX_SPEND_MICROS: z.coerce.number().int().min(1).default(15_000_000),
   // 运营域(SD9):未配置时运营域整体 503,不影响租户域
   OPS_APP_DATABASE_URL: z.string().optional(),
   OPS_OWNER_DATABASE_URL: z.string().optional(),
@@ -449,29 +418,6 @@ const schema = z.object({
   // 撤销 target 的候选上限：只在该 schedule 最近 N 张未过期的 Grant 里找 locator。
   R4_REVOCATION_MAX_TARGET_CANDIDATES: z.coerce.number().int().min(1).max(32).default(8),
 }).superRefine((data, ctx) => {
-  if (data.LEGACY_EXECUTION_BUDGET_MODE === 'enforce') {
-    if (!data.ENGINE_BUDGET_GRANT_PRIVATE_KEY) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['ENGINE_BUDGET_GRANT_PRIVATE_KEY'],
-        message: 'ENGINE_BUDGET_GRANT_PRIVATE_KEY 必填(与身份钥分离的 RSA 私钥)',
-      });
-    }
-    if (!data.ENGINE_BUDGET_GRANT_KEY_ID) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['ENGINE_BUDGET_GRANT_KEY_ID'],
-        message: 'ENGINE_BUDGET_GRANT_KEY_ID 必填',
-      });
-    }
-    if (!data.ENGINE_BUDGET_GRANT_ISSUER) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['ENGINE_BUDGET_GRANT_ISSUER'],
-        message: 'ENGINE_BUDGET_GRANT_ISSUER 必填,且必须与引擎 EXECUTION_BUDGET_GRANT_ISSUER 逐字符一致',
-      });
-    }
-  }
   if (data.NODE_ENV === 'production' && !data.APP_DATABASE_URL) {
     ctx.addIssue({
       code: 'custom',

@@ -5,12 +5,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Ref } from
 import { useRoute, useRouter } from 'vue-router';
 
 
-import { formatCredits, formatDateTime, glossaryStatus } from '@gain-saas/shared';
+import { formatDateTime, glossaryStatus } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 import { useUserStore } from '@vben/stores';
 import { Button } from 'ant-design-vue';
 
-import { walletApi, type WalletSummaryView } from '#/api/wallet';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { useCountUp } from '#/composables/use-count-up';
@@ -102,7 +101,6 @@ const allLeads = ref<Lead[]>([]);
 const queueCounts = ref<LeadQueueCounts | null>(null);
 const workspaceTasks = ref<AcquisitionTaskView[] | null>(null);
 const workspaceTasksLoading = ref(true);
-const walletSummary = ref<WalletSummaryView | null>(null);
 let dashboardExtrasRequest = 0;
 
 const notifications = ref<AppNotification[]>([]);
@@ -269,7 +267,6 @@ const findBuyersTo = computed(() => ({
   path: '/find-buyers',
   query: { icp: activeIcp.value?.id },
 }));
-const walletTo = { path: '/settings/account', hash: '#wallet' };
 const reviewCount = computed(() => queueCounts.value?.needs_review);
 const reviewRows = computed(() =>
   recentLeadRows.value.filter((lead) => lead.queue === 'needs_review').slice(0, 3),
@@ -319,15 +316,6 @@ const currentSourcing = computed(() => {
   }
   return null;
 });
-const walletDisplay = computed(() => {
-  const wallet = walletSummary.value;
-  if (wallet?.billingEnabled === false) return $t('gainosUi1.dashboard.walletDisabled');
-  if (wallet?.account.status === 'FROZEN') return $t('gainosB3.account.wallet.statusFrozen');
-  const available = wallet?.account.availableCredits;
-  return typeof available === 'string' && /^\d+$/.test(available)
-    ? formatCredits(available)
-    : '—';
-});
 const dashboardSummary = computed(() => [
   {
     key: 'pending',
@@ -349,13 +337,6 @@ const dashboardSummary = computed(() => [
     to: '/tasks',
     value: runningDisplay.value,
     unit: runningDisplay.value === '—' ? '' : $t('gainosUi1.dashboard.runUnit'),
-  },
-  {
-    key: 'wallet',
-    label: $t('gainosB3.account.wallet.statAvailable'),
-    to: walletTo,
-    value: walletDisplay.value,
-    unit: /^\d/.test(walletDisplay.value) ? $t('gainosB3.account.wallet.unitCredits') : '',
   },
 ]);
 
@@ -1197,9 +1178,7 @@ function alertCategoryForType(type: string): CockpitAlert['category'] {
     type === 'DiscoveryRunFailed' ||
     type === 'DiscoveryRunPartial' ||
     type === 'DiscoveryRunCancelled' ||
-    type === 'SanctionsHoldDetected' ||
-    type === 'WorkspaceQuotaExceeded' ||
-    type === 'WorkspaceQuotaWarning'
+    type === 'SanctionsHoldDetected'
   ) {
     return 'abnormal';
   }
@@ -1210,15 +1189,13 @@ function alertCategoryForType(type: string): CockpitAlert['category'] {
 function alertToneForType(type: string): CockpitTone {
   if (
     type === 'DiscoveryRunFailed' ||
-    type === 'SanctionsHoldDetected' ||
-    type === 'WorkspaceQuotaExceeded'
+    type === 'SanctionsHoldDetected'
   ) {
     return 'danger';
   }
   if (
     type === 'DiscoveryRunPartial' ||
-    type === 'DiscoveryRunCancelled' ||
-    type === 'WorkspaceQuotaWarning'
+    type === 'DiscoveryRunCancelled'
   ) {
     return 'warning';
   }
@@ -1364,7 +1341,6 @@ function loadDashboardExtras(): void {
   const request = ++dashboardExtrasRequest;
   workspaceTasksLoading.value = true;
   workspaceTasks.value = null;
-  walletSummary.value = null;
 
   void gainosApi.acquisitionTasks().then(
     (result) => {
@@ -1375,12 +1351,6 @@ function loadDashboardExtras(): void {
     () => {
       if (request === dashboardExtrasRequest) workspaceTasksLoading.value = false;
     },
-  );
-  void walletApi.summary().then(
-    (result) => {
-      if (request === dashboardExtrasRequest && result?.account) walletSummary.value = result;
-    },
-    () => { /* 余额不可用时，入口仍可打开钱包。 */ },
   );
 }
 
@@ -2600,7 +2570,7 @@ onUnmounted(() => {
 .wk__overview-link:hover { text-decoration: underline; }
 .wk__overview-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   padding: 13px 0;
   border-block: 1px solid var(--gs-divider);
 }

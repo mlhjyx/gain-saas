@@ -116,7 +116,7 @@ interface PreflightDraft {
 /**
  * 触达发送执行器（M2 步 11-3，P4 首波扩展）。
  * 门序：总开关 → 批次状态 → 审批未过期且内容哈希一致 → 逐封已批准 → 单批规模
- * → SMTP 已配置 → 执行授权 v2（batchId/内容哈希/收件人集合/caps/schedule/budget/jurisdiction）
+ * → SMTP 已配置 → 执行授权 v2（batchId/内容哈希/收件人集合/caps/schedule/jurisdiction）
  * → 退信/投诉熔断 → 法域同意门（DE/AT 无 OPT_IN 不发；US/FR 页脚必需）→ DNC（fail-closed）
  * → 控制面（信箱日/周上限、收件人当地窗口、同域限速）。
  * 批次级门（总开关/批次状态/审批与内容哈希/逐封批准/单批规模/SMTP/执行授权/熔断）

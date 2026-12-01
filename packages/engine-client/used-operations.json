@@ -417,13 +417,6 @@
     },
     {
       "method": "GET",
-      "path": "/api/v1/metrics/billing-reconciliation",
-      "sources": [
-        "apps/server/src/ops/ops-platform-capabilities.service.ts"
-      ]
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/metrics/catalog",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -843,13 +836,6 @@
       "path": "/api/v1/events/ack",
       "sources": [
         "apps/server/src/service/event-consumer.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/execution-budget/workspace-technical-quote",
-      "sources": [
-        "apps/server/src/bff/engine-budget-grant.service.ts"
       ]
     },
     {

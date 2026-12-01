@@ -92,7 +92,7 @@ async function bootstrap(): Promise<void> {
   const r4Tls = await startR4TlsServers(app, config);
   for (const handle of r4Tls) console.log(`[r4] TLS listening on ${config.R4_TLS_HOST}:${handle.port}`);
   new Logger('Bootstrap').log(
-    `gain-saas web 已启动 http://${config.HOST}:${config.PORT}(JWKS: /.well-known/jwks.json, budgetMode=${config.LEGACY_EXECUTION_BUDGET_MODE}, authorityMode=${config.PLATFORM_AUTHORITY_MODE})`,
+    `gain-saas web 已启动 http://${config.HOST}:${config.PORT}(JWKS: /.well-known/jwks.json, authorityMode=${config.PLATFORM_AUTHORITY_MODE})`,
   );
 }
 

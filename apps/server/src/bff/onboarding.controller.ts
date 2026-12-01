@@ -6,8 +6,6 @@ import {
   Get,
   Headers,
   HttpException,
-  Inject,
-  Optional,
   Post,
   Req,
   Res,
@@ -15,14 +13,10 @@ import {
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
-import { APP_CONFIG } from '../shared/config.module.js';
-import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { TenantGuard, type TenantRequestContext } from '../tenant/tenant.guard.js';
 import { EngineHttp } from './engine-http.js';
-import { EngineBudgetGrantService, EngineBudgetQuoteError } from './engine-budget-grant.service.js';
-import { WorkspaceBudgetQuotaExceededError } from './workspace-budget-policy.service.js';
 
 const TARGET_MARKET = /^[A-Z]{2}$/;
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -93,7 +87,7 @@ interface OnboardingFacts {
 }
 
 /**
- * 注册引导(SD11)：把向导收集的事实经「quote → Grant → 引擎 POST /companies」建档，
+ * 注册引导(SD11)：把向导收集的事实通过引擎 POST /companies 建档，
  * 成功后记录 `onboarding_completed_at` 与引擎 CompanyProfile id。
  * 校验与引擎 CreateCompanyDto 同构（engine 仍是最终校验方）。
  *
@@ -244,8 +238,6 @@ export class OnboardingController {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly engine: EngineHttp,
-    private readonly budget: EngineBudgetGrantService,
-    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   @Get('status')
@@ -317,20 +309,14 @@ export class OnboardingController {
         if (shouldStart) await this.startUnderstanding(tenant, companyId);
       }
     } else {
-      // 2A #51: productDescription 不进入 POST /companies 的 Execution Budget Grant 哈希。
-      const quoteBody: Record<string, string> = {
+      const createBody: Record<string, string> = {
         ...(input.website === undefined ? {} : { website: input.website }),
         ...(input.name === undefined ? {} : { name: input.name }),
-      };
-      const createBody: Record<string, string> = {
-        ...quoteBody,
         ...(input.productDescription === undefined
           ? {}
           : { productDescription: input.productDescription }),
       };
-      const grant = await this.issueGrant(tenant, { operation: 'POST /companies', body: quoteBody });
       const headers: Record<string, string> = { 'idempotency-key': previewIdempotencyKey };
-      if (grant) headers['x-execution-budget-grant'] = grant;
       const result = await this.callEngine(tenant, 'POST', '/companies', {
         body: createBody,
         headers,
@@ -459,7 +445,6 @@ export class OnboardingController {
         error: { code: 'VALIDATION_ERROR', message: '企业名称与官网至少提供一个' },
       });
     }
-    // 引擎 POST /companies 的 quote 作用域不认 industryCode（避免为此扩预算 schema）；
     // 受控行业必须走预览草稿 + onboarding-facts。
     if (body.industryCode !== undefined) {
       throw new BadRequestException({
@@ -469,10 +454,7 @@ export class OnboardingController {
         },
       });
     }
-    const { productDescription: _ignoredForQuote, ...quoteBody } = body;
-    const grant = await this.issueGrant(tenant, { operation: 'POST /companies', body: quoteBody });
     const headers: Record<string, string> = {};
-    if (grant) headers['x-execution-budget-grant'] = grant;
     if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
 
     let result;
@@ -536,48 +518,11 @@ export class OnboardingController {
     });
   }
 
-  /** quote → Grant；bypass 模式下返回 null 跳过 quote/Grant，enforce 模式下保持三层文案降级。 */
-  private async issueGrant(
-    tenant: TenantRequestContext,
-    quoteRequest: Record<string, unknown>,
-  ): Promise<string | null> {
-    if (this.config?.LEGACY_EXECUTION_BUDGET_MODE === 'bypass' || this.budget.isBypassed === true) {
-      return null;
-    }
-    try {
-      return await this.budget.issue(tenant, quoteRequest);
-    } catch (err) {
-      if (err instanceof WorkspaceBudgetQuotaExceededError) {
-        throw new HttpException(
-          this.engine.toClientError(err.status, { error: { code: err.code, message: err.message } }),
-          err.status,
-        );
-      }
-      const quoteCode = err instanceof EngineBudgetQuoteError
-        ? (err.engineBody as { error?: { code?: unknown } } | null)?.error?.code
-        : undefined;
-      const code =
-        typeof quoteCode === 'string' && quoteCode.startsWith('EXECUTION_BUDGET_')
-          ? quoteCode
-          : 'EXECUTION_BUDGET_GRANT_FAILED';
-      throw new HttpException(
-        this.engine.toClientError(502, { error: { code, message: err instanceof Error ? err.message : String(err) } }),
-        502,
-      );
-    }
-  }
-
-  /** 为失败/未启动的草稿重启一次理解（quote 绑定 attemptId，与引擎 scope 同构）。 */
+  /** 为失败/未启动的草稿重启一次理解。 */
   private async startUnderstanding(tenant: TenantRequestContext, companyId: string): Promise<void> {
     const attemptId = randomUUID();
-    const grant = await this.issueGrant(tenant, {
-      operation: 'POST /companies/:companyId/understanding/retry',
-      companyId,
-      body: { attemptId },
-    });
     const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/understanding/retry`, {
       body: { attemptId },
-      ...(grant ? { headers: { 'x-execution-budget-grant': grant } } : {}),
     });
     if (result.status >= 400) {
       const code = (result.body as { error?: { code?: unknown } } | null)?.error?.code;

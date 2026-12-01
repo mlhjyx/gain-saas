@@ -2,8 +2,7 @@
  * E2E-M2.1：Campaign 规划草稿 → 审批 → 授权（影子期不执行）全链（纯 HTTP + 真实库）。
  *
  * 两种引擎模式：
- *  - `--stub-engine`（默认）：本地起一个实现两个引擎端点的 stub（workspace 技术 quote +
- *    内部 draft 入口），并由它回调本仓 `/api/internal/v1/campaign-revisions`。
+ *  - `--stub-engine`（默认）：本地起一个实现引擎内部 draft 入口的 stub，并由它回调本仓 `/api/internal/v1/campaign-revisions`。
  *    用于没有部署引擎 M2.1-1 镜像时验证控制面状态机、幂等与审批链；
  *  - `--live`：走真实引擎（需引擎 M2.1-1 已发车，且本进程所在服务配置了
  *    ENGINE_ORIGIN / CAMPAIGN_PLAN_ENGINE_SERVICE_TOKEN）。
@@ -16,7 +15,7 @@
  * 证据输出：stdout 末行 `E2E_RESULT {...}`（job/revision/approval/authorization/trace 计数）。
  */
 import { createServer, type Server } from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 
 type Json = Record<string, unknown>;
 
@@ -74,13 +73,12 @@ function planFor(icpId: string, objective: string): Json {
     goal: { objective },
     audience: { icpIds: [icpId], sizeCap: 50 },
     motions: [{ type: 'discovery', icpIds: [icpId] }],
-    budget: { currency: 'USD' },
     approvalPolicy: { required: true },
     decisionPolicy: { maxReplans: 0 },
   };
 }
 
-/** 引擎 stub：quote + 内部 draft 入口；交付时回调本仓（服务令牌与真实引擎同形）。 */
+/** 引擎 stub：内部 draft 入口；交付时回调本仓（服务令牌与真实引擎同形）。 */
 function startStubEngine(port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
     const server = createServer(async (request, response) => {
@@ -94,51 +92,9 @@ function startStubEngine(port: number): Promise<Server> {
         response.end(JSON.stringify(payload));
       };
 
-      if (url === '/api/v1/execution-budget/workspace-technical-quote' && request.method === 'POST') {
-        // 真实引擎从租户 JWT 取 workspaceId；stub 只解码 claim（不验签，stub 无需信任根）。
-        const authorization = String(request.headers.authorization ?? '');
-        const claims = (() => {
-          try {
-            const payload = authorization.replace(/^Bearer\s+/i, '').split('.')[1] ?? '';
-            return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Json;
-          } catch {
-            return {} as Json;
-          }
-        })();
-        const operation = String(body.operation ?? '');
-        if (operation !== 'POST /campaigns/:campaignId/plan-drafts') {
-          return json(400, { error: { code: 'UNEXPECTED_OPERATION' } });
-        }
-        const campaignId = String(body.campaignId ?? '');
-        const inner = (body.body ?? {}) as Json;
-        const requestSha256 = createHash('sha256')
-          .update(JSON.stringify({ operation, campaignId, body: inner }))
-          .digest('hex');
-        return json(200, {
-          data: {
-            schemaVersion: 'execution-budget-technical-quote/v1',
-            authorityKind: 'WORKSPACE_GRANT',
-            operation,
-            workspaceId: String(claims.workspace ?? ''),
-            purpose: 'campaign.plan',
-            subjectType: 'campaign',
-            subjectId: campaignId,
-            requestSha256,
-            currency: 'USD',
-            unit: 'microusd',
-            requiredCapMicrousd: '600000',
-            policyRevision: 'e2e-stub',
-            expiresAt: new Date(Date.now() + 4 * 60_000).toISOString(),
-          },
-        });
-      }
-
       if (url === '/api/v1/internal/campaign-plans/draft' && request.method === 'POST') {
         if (request.headers['x-service-token'] !== ENGINE_TOKEN) {
           return json(401, { error: { code: 'SERVICE_TOKEN_INVALID' } });
-        }
-        if (typeof request.headers['x-execution-budget-grant'] !== 'string') {
-          return json(400, { error: { code: 'EXECUTION_BUDGET_GRANT_REQUIRED' } });
         }
         const draft = body as {
           workspaceId: string;

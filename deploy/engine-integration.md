@@ -11,7 +11,7 @@ SaaS 侧代码不依赖本文件即可开发与测试;但以下 4 项不完成,*
 ## 现行对接与模式
 
 - 用户身份继续由 SaaS 签发，引擎核对 JWKS、issuer 与 scope。引擎合同以 [engine-client](../packages/engine-client/README.md) 为准。
-- `LEGACY_EXECUTION_BUDGET_MODE` 默认 `enforce`，两仓按批准窗口统一切换。适用写路由在 `bypass` 时跳过旧 quote 与签发；客户积分的扣费开关与结算见 [钱包](../docs/technical/credits-wallet.md)。
+- 租户写请求使用 SaaS 签发的引擎身份 JWT。仍运行旧版引擎时，引擎侧需要 `LEGACY_EXECUTION_BUDGET_MODE=bypass`。
 - `PLATFORM_AUTHORITY_MODE` 默认 `r4`。R4 运行使用 gain-saas 的绑定、签发和撤销接缝。`internal_db` 的启停与回退步骤见 [Backend 平台授权手册](https://github.com/mlhjyx/global-backend/blob/main/docs/runbooks/platform-authority-internal-db-and-slimming.md)。
 - 寻源完成与 `LeadQualified` 从引擎事件出口进入 SaaS 的耐久 inbox。投影和 ACK 各有证据。查看状态时先确认 API、Worker 与事件游标，再追具体任务的入箱、投影和对账。
 - 现有 SaaS 寻源任务仍使用已固定的旧版请求。Backend 新增计划上下文操作 `DiscoveryController_v3PlanContext_v1`。原执行接口的 v3 分支拒绝旧 `taskRef`，两仓还须验证运行时装配、已关联的 `QUEUED` 到终态投影、成本事件和回退。切换沿单独的批准与验收流程执行。接口 pin 检查覆盖合同文件，事件消费字段另按生产者 schema 与固定来样核对。
@@ -128,7 +128,6 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 - **2026-10-29 的 scope 快照**：以下是迁移时的原记录。现行禁联接口经管理员 BFF 与引擎 `compliance:manage` 接线，具名联系人按下方 M4 窄 scope 核对。用户角色和服务角色的实际映射以源码及当前授权接线为准。
 - **已知的 scope 缺口(按 PRD 设计保留,不是本次遗漏)**:BFF 的 `GET /leads/:leadId`、`GET /canonical-companies/:id` 需要 `personal-data:read`,`GET /data-providers` 需要 `ops:read`,成员可见的 `/suppressions` 系列需要 `compliance:manage`;这些路由在 M3 接入前要么调整 BFF 的 access,要么由产品重新决定 scope——**不要**为了跑通就把 `personal-data:read` 塞进用户角色。
 - **联系人挖掘 M4(2026-11-01,窄 scope 方案)**:引擎镜像 `d391a5f5` 已包含 `POST /canonical-companies/:id/discover-contacts`、`POST /canonical-companies/:id/guess-emails`、`POST /contact-points/:id/verify` 与 `GET /canonical-companies/:id`(2026-11-01 用 `/api/docs-json` 核实)。产品负责人已选定**窄 scope 方案**:引擎新增 `contact-discovery:read`(只覆盖具名联系人面),`saas-admin` 的映射自此包含它,`personal-data:read` 仍只授事件消费身份。上线顺序固定:① 引擎发布含 `contact-discovery:read` 的镜像;② 再应用本文件的 role map(`engine-integration-apply.py` 会拒绝在未知 scope 上启动);③ 卡片才可读写。在此之前,卡片会显示「获客能力尚未完成授权对接」并保持只读,不会误报成功。
-- **P8 对接时的联系人发现 Grant 限制（历史行为）**:引擎的 `workspace-technical-quote` 对 `POST /canonical-companies/:id/discover-contacts` 明确 fail-closed(`EXECUTION_BUDGET_QUOTE_UNAVAILABLE`,见引擎 `workspace-technical-budget-envelope.ts`:Contact discovery is outside the company-level acquisition chain)。因此「发现联系人」动作在引擎补上联系人阶段预算账户/报价(设计稿 D7,scope=contact.discovery)前无法签发一次性 Grant;BFF 会把该错误码原样透出为「这项操作还没有可用的执行预算账户」,不会误报成功。`guess-emails`/`verify` 不受此限。
 - 事件消费验证:`EVENT_CONSUMER_ENABLED=true` 后 `gain-saas-worker` 日志不再出现"引擎拒绝事件拉取",`outbox_delivery` 的 PENDING 开始转为 ACKED。
 
 > 配置值已用引擎仓编译好的 `JwksTokenVerifier` + `createRolesToScopesPolicy` 对运行中的 SaaS 预演(2026-10-29):https token 验签通过、三角色 scope 与预期一致、不设 `AUTH_WORKSPACE_CLAIM` 时按预期 `TOKEN_INVALID`。
@@ -146,44 +145,12 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
 
 脚本同时修了三个问题:导入路径(`./shared` → `../shared`)、根 `package.json` 缺 `bootstrap:backfill`、registry 外键缺影子 workspace。
 
-## 4. 执行预算 Grant(2026-10-29 已决定迁到 gain-saas)
+## 4. R4 平台授权和撤销公钥
 
-> 以下为旧执行预算 enforce 与 R4 接线原始说明，运行模式见本页开头。
-
-> 产品负责人 2026-10-29 决定:**Grant 签发从 GrowthOS 移到 gain-saas,gain-saas 不再依赖 GrowthOS**。SD3 的“SaaS 不签发 grant”就此被取代;本文件记录新的运行合同。
-
-鉴权接通后,以下写接口还需要 **`X-Execution-Budget-Grant`**:
-
-`POST /companies`、`POST /companies/:companyId/icps`、`POST /icps/:icpId/query-plans`、`POST /query-plans/:planId/execute`、`POST /leads/:leadId/outreach-drafts`(以及未进 BFF 的 contacts/email/site-builder 写路径)。
-
-引擎合同(实测):
-- Grant 是一次性、请求绑定、≤5 分钟的 JWT(`execution-budget-grant+jwt`);引擎只验签/消费/结算,不签发。
-- `POST /api/v1/execution-budget/workspace-technical-quote` 返回签发所需的全部字段:`requestSha256`、`purpose`、`subjectId`、`requiredCapMicrousd`、`policyRevision`、`expiresAt`。`POST /companies`(hongdamuju.com)实测报价 **5,870,000 microusd**。
-- `cap_microusd` 必须与 quote 的 `requiredCapMicrousd` 一致;`subject_id` 在 `POST /companies` 上是 `request:<requestSha256>`;Grant 的 `iss` 必须等于引擎 `EXECUTION_BUDGET_GRANT_ISSUER`。
-
-### gain-saas 的实现
-
-| 件 | 位置 |
-| --- | --- |
-| 独立预算签名钥 | `.env` 的 `ENGINE_BUDGET_GRANT_PRIVATE_KEY` / `_KEY_ID`(与身份钥分离,600) |
-| Grant issuer | `ENGINE_BUDGET_GRANT_ISSUER=https://127.0.0.1:18446/execution-budget` |
-| 预算 JWKS | `https://127.0.0.1:18446/.well-known/execution-budget-jwks.json`(只含公钥) |
-| BFF 流程 | 5 条写路由先调 quote → 用 quote 签 Grant → 带 `X-Execution-Budget-Grant` 调业务接口(`apps/server/src/bff/engine-budget-grant.service.ts`) |
-
-引擎侧(只改 `backend-runtime.env`,api/worker):
-
-```bash
-EXECUTION_BUDGET_GRANT_JWKS_URI=https://127.0.0.1:18446/.well-known/execution-budget-jwks.json
-EXECUTION_BUDGET_GRANT_ISSUER=https://127.0.0.1:18446/execution-budget
-EXECUTION_BUDGET_GRANT_AUDIENCE=global-backend:execution-budget
-EXECUTION_BUDGET_GRANT_ALGORITHMS=RS256
-```
-
-P8 之前曾保留 GrowthOS 的平台信任根；迁移后 R4 平台 Worker 使用其独立环境文件里的 gain-saas 预算 JWKS 和 issuer。实际 mode、绑定与启动依赖按本页顶部梳理。
-
-**R4 取舍**:api 的 `PlatformRevocationTrustRuntime` 复用 `EXECUTION_BUDGET_GRANT_*`,改指 gain-saas 后 GrowthOS 的撤销回执不再被 api 验证;fence-ack 端点仍应 200(它会抓 gain-saas 的预算 JWKS)。apply 脚本在重建后跑 `check_r4_fence_ack()` 兜底。
-
-**预演结果(2026-10-29)**:用引擎仓编译好的 `ExecutionBudgetGrantVerifier` 对 gain-saas 签出的 Grant 做同代码路径验证,已通过(issuer `…/execution-budget`、kid `budget-2026-10-29`、cap `5870000`、purpose/workspace/request_sha256 全部匹配)。
+SaaS 的 R4 平台 Grant、渠道抓取 Grant 与撤销依赖独立 RSA 钥，由 `ENGINE_BUDGET_GRANT_PRIVATE_KEY`、
+`ENGINE_BUDGET_GRANT_KEY_ID` 和 `ENGINE_BUDGET_GRANT_ISSUER` 配置，与用户身份钥分离。
+`/.well-known/execution-budget-jwks.json` 继续发布公钥。引擎平台 Worker 与 API 的
+`EXECUTION_BUDGET_GRANT_JWKS_URI` 和 `EXECUTION_BUDGET_GRANT_ISSUER` 需要指向对应的 SaaS 公钥端点和 issuer。
 
 ### 平台渠道抓取 Grant（`platform.channel_crawl`，P4-P3）
 

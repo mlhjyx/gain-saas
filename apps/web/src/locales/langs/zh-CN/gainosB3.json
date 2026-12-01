@@ -15,7 +15,7 @@
   },
   "account": {
     "title": "账号与空间",
-    "subtitle": "管理登录密码、当前企业空间信息、存储用量与积分钱包概览。",
+    "subtitle": "管理登录密码、当前企业空间信息和存储用量。",
     "password": {
       "title": "登录密码",
       "desc": "修改后将保持当前设备登录态，并自动退出其他设备的会话。",
@@ -54,8 +54,8 @@
       "memberReadonlyHint": "空间名称仅工作空间管理员可修改。"
     },
     "usage": {
-      "title": "空间用量与钱包概览",
-      "desc": "查看当前工作空间的文档存储配额、业务对象计数与积分余额摘要。",
+      "title": "空间用量",
+      "desc": "查看当前工作空间的文档存储配额和业务对象计数。",
       "refresh": "刷新用量",
       "storageTitle": "企业资料存储配额",
       "storageBytes": "已用容量 {used} / {max}",
@@ -76,20 +76,6 @@
       "statOpportunities": "商机总数",
       "unavailableTitle": "空间用量暂未拉取成功",
       "unavailableNext": "可稍后点击刷新重试，不影响当前页面其他操作。"
-    },
-    "wallet": {
-      "title": "积分钱包摘要",
-      "desc": "实时展示当前工作空间的可用积分、预占积分与赠点余额。",
-      "statAvailable": "可用积分",
-      "statHeld": "预占中",
-      "statBonus": "赠点余额",
-      "statSpent": "累计消耗",
-      "unitCredits": "积分",
-      "statusActive": "账户正常",
-      "statusFrozen": "账户已冻结",
-      "balanceNote": "含付费余额 {paid} 积分；可用余额按标准口径约合 {cny}；当前有 {holds} 笔进行中预占。",
-      "gotoFullBilling": "查看完整账单与流水",
-      "unavailable": "暂未获取到钱包摘要信息。"
     },
     "leave": {
       "title": "退出当前工作空间",

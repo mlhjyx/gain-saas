@@ -219,7 +219,7 @@ export class OpsService {
       this.engineReadiness(),
       this.temporal.health(),
     ]);
-    const [providersByStatus, sourcesByStatus, dueSources, fetchStats24h, failedFetches, sanctions, leases, exhaustedBudgets] =
+    const [providersByStatus, sourcesByStatus, dueSources, fetchStats24h, failedFetches, sanctions, leases] =
       await Promise.all([
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM data_provider GROUP BY status`)),
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM monitored_source GROUP BY status`)),
@@ -234,13 +234,11 @@ export class OpsService {
         this.safe(() => db.query(
           `SELECT DISTINCT ON (role) role, state, last_seen_at FROM runtime_process_lease ORDER BY role, last_seen_at DESC`,
         )),
-        this.safe(() => db.query(`SELECT count(*)::text n FROM tool_budget_account WHERE exhausted = true`), [{ n: '-1' }]),
       ]);
     const deadDeliveries = db.ownerPool
       ? await this.safe(() => db.ownerQuery(`SELECT count(*)::text n FROM outbox_delivery WHERE status = 'DEAD'`), [{ n: '-1' }])
       : [{ n: '-1' }];
     const authorityMode = this.config.PLATFORM_AUTHORITY_MODE ?? 'r4';
-    const legacyBudgetMode = this.config.LEGACY_EXECUTION_BUDGET_MODE ?? 'enforce';
     // R4 红灯:未结撤销请求 / 投递结果未知 / 平台授权轮次耗尽(引擎库)。
     // internal_db 轻量化模式下跳过 R4 表查询并返回 mode='internal_db'，不刷假红灯。
     const [r4Open, r4DeliveryUnknown] =
@@ -275,12 +273,10 @@ export class OpsService {
       sanctions,
       leases,
       modes: {
-        legacyExecutionBudget: legacyBudgetMode,
         platformAuthority: authorityMode,
       },
       redLights: {
         deadDeliveries: Number(deadDeliveries[0]?.n ?? -1),
-        exhaustedBudgetAccounts: Number(exhaustedBudgets[0]?.n ?? -1),
         temporal: { reachable: temporalReachable },
         r4: {
           mode: authorityMode,
@@ -563,35 +559,6 @@ export class OpsService {
       detail: { before: before[0], after: rows[0] },
     });
     return { source: rows[0] };
-  }
-
-  async budget(): Promise<Row> {
-    const mode = this.config.LEGACY_EXECUTION_BUDGET_MODE ?? 'enforce';
-    const db = this.database.db;
-    const accountSql = `SELECT id::text, account_key, scope_key, generation, cap_cents, reserved_cents, charged_cents,
-              reserved_microusd, charged_microusd, exhausted, ref_count, closed_at, created_at, updated_at
-       FROM tool_budget_account ORDER BY updated_at DESC LIMIT 100`;
-    const accounts = db.ownerPool
-      ? await this.safe(() => db.ownerQuery(accountSql))
-      : await this.safe(() => db.query(accountSql));
-    const authorities = db.ownerPool
-      ? await this.safe(() => db.ownerQuery(
-        `SELECT id::text, workspace_id::text, jti, purpose, authority_kind, scope_key,
-                cap_microusd, cap_per_run_microusd, campaign_cap_microusd, max_runs, runs_consumed,
-                issued_at, not_before, expires_at, consumed_at, revoked_at, admission_lease_expires_at, workflow_id, schedule_id
-         FROM execution_budget_authority ORDER BY issued_at DESC LIMIT 100`,
-      ))
-      : [];
-    if (mode === 'bypass') {
-      return {
-        mode: 'bypass',
-        legacyBudgetBypassed: true,
-        note: 'LEGACY_EXECUTION_BUDGET_MODE=bypass：写路由已跳过旧执行预算 quote 与 RS256 Grant，本接口仅返回历史只读快照。',
-        accounts,
-        authorities,
-      };
-    }
-    return { mode: 'enforce', accounts, authorities };
   }
 
   async workspaces(): Promise<Row[]> {

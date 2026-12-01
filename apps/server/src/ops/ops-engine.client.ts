@@ -17,8 +17,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
  * OPS_ENGINE_WORKSPACE），错误原样透传给运营台（不做租户侧三层文案折算）——
  * 运营看到的是真实引擎码，便于排障。scope 由引擎按 AUTH_ROLE_SCOPE_MAP_JSON 授予。
  *
- * 对于引擎侧受 workspace RLS 约束的只读/评估接口（如 /metrics/billing-reconciliation、
- * /evaluation/*），通过 callForWorkspace 为运营选定的目标工作空间铸造短 TTL 令牌
+ * 对于引擎侧受 workspace RLS 约束的只读/评估接口（如 /evaluation/*），通过 callForWorkspace 为运营选定的目标工作空间铸造短 TTL 令牌
  * （仅携带 saas-admin 获客只读/标注 scope，绝不携带 personal-data:read）。
  */
 @Injectable()

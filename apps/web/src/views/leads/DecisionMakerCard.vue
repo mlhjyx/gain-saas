@@ -22,7 +22,7 @@ import type {
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
-import { formatDate as formatDateValue, formatDateTime, formatMicrosCny } from '@gain-saas/shared';
+import { formatDate as formatDateValue, formatDateTime } from '@gain-saas/shared';
 
 import { Alert, Button, Checkbox, Modal, Skeleton, Space, Tag } from 'ant-design-vue';
 
@@ -146,12 +146,6 @@ function isRecoverableEnrichment(status?: string): boolean {
   return normalized === 'FAILED' || normalized === 'RESULT_UNKNOWN' || normalized === 'APPLY_PENDING';
 }
 
-function fmtMicrousd(raw?: string | null): string {
-  if (raw === null || raw === undefined || raw === '') return '—';
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return '—';
-  return formatMicrosCny(n);
-}
 
 async function loadEnrichmentState(): Promise<void> {
   if (!props.companyId || !isAdmin.value) {
@@ -742,17 +736,7 @@ async function submit(): Promise<void> {
     await load();
     emit('enrichment-updated');
   } catch (error) {
-    const failure = failureText(error);
-    // 发现授权只绑定公司(不含 body),同一公司第二次发现必然 GRANT_REUSED;
-    // 通用文案的"重新发起"在这里会误导,按事实说明。
-    if (failure.code === 'EXECUTION_BUDGET_GRANT_REUSED' && current.kind === 'discover') {
-      actionError.value = {
-        title: failure.title,
-        next: $t('gainos.contacts.discoverOnceHint'),
-      };
-    } else {
-      actionError.value = failure;
-    }
+    actionError.value = failureText(error);
   } finally {
     busy.value = null;
   }
@@ -1130,15 +1114,6 @@ onBeforeUnmount(() => { loadSequence += 1; });
               </Tag>
             </div>
 
-            <p v-if="item.spend" class="dm-enrich-item__spend">
-              {{
-                $t('gainosB4.leadsDetail.enrichment.spendLabel', {
-                  charged: fmtMicrousd(item.spend.knownChargedMicrousd),
-                  quoted: fmtMicrousd(item.spend.quotedUpperBoundMicrousd),
-                })
-              }}
-            </p>
-
             <div
               v-if="expandedOpRef === item.operationRef"
               class="dm-enrich-detail"
@@ -1476,11 +1451,6 @@ onBeforeUnmount(() => { loadSequence += 1; });
   margin: 0;
   font-size: 12px;
   color: var(--gs-fg-2);
-}
-.dm-enrich-item__spend {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--gs-fg-muted);
 }
 .dm-enrich-detail {
   display: grid;

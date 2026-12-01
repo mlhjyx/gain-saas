@@ -5,7 +5,6 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   deriveStreamingFunnelProgress,
   formatDateTime,
-  formatMicrosCny,
   glossaryStatus,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
@@ -216,7 +215,6 @@ interface TraceEvidence {
 interface TraceTech {
   agentKey: string;
   attempt: number;
-  cost: string;
   decisionType: string;
   reasonCode: string;
   rejectedCount: number;
@@ -266,7 +264,6 @@ const traceEntries = computed<TraceEntry[]>(() =>
     const tech: TraceTech = {
       agentKey: row.agentKey,
       attempt: row.attempt,
-      cost: `${row.costEstimatedMicros == null ? '—' : fmtCny(row.costEstimatedMicros)} / ${row.costActualMicros == null ? '—' : fmtCny(row.costActualMicros)}`,
       decisionType: row.decisionType,
       reasonCode: row.reasonCode ?? '—',
       rejectedCount: traceObjectList(row.rejectedCandidates).length,
@@ -369,7 +366,7 @@ async function pollEvents(): Promise<void> {
   }
 }
 
-// P1（方案 2.5/G2）：失败/部分完成/已停止的 run 可重试——同一计划发起新 attempt（新预算账户），
+// P1（方案 2.5/G2）：失败/部分完成/已停止的 run 可重试——同一计划发起新 attempt，
 // 同一 attemptId 双击幂等；启动失败先核对任务是否其实已受理，再决定是否允许再点。
 interface AttemptRow {
   id: string;
@@ -532,12 +529,6 @@ function recordOf(key: string): Record<string, any> {
 }
 function recordValue(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : {};
-}
-/** 底层微美元字段 → 人民币（¥）可读金额(引擎 contactBudget 等以 microusd 十进制字符串计)。 */
-function fmtCny(value: unknown): string {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return '—';
-  return formatMicrosCny(n);
 }
 /** 查询跳过原因 → 双语映射（自 gainosB4.json 读取；未收录的原样回退）。 */
 function skipReasonLabel(reason: string): string {
@@ -1251,7 +1242,6 @@ onUnmounted(() => {
                 <dt>{{ $t('gainos.runs.traceTechAttempt') }}</dt><dd>{{ entry.tech.attempt }}</dd>
                 <dt>{{ $t('gainos.runs.traceTechReason') }}</dt><dd>{{ entry.tech.reasonCode }}</dd>
                 <dt>{{ $t('gainos.runs.traceTechScore') }}</dt><dd>{{ entry.tech.score }}</dd>
-                <dt>{{ $t('gainos.runs.traceTechCost') }}</dt><dd>{{ entry.tech.cost }}</dd>
                 <dt>{{ $t('gainos.runs.traceTechRejected') }}</dt><dd>{{ entry.tech.rejectedCount }}</dd>
                 <dt>{{ $t('gainos.runs.traceTechTraceId') }}</dt><dd>{{ entry.tech.traceId }}</dd>
               </dl>
@@ -1333,7 +1323,7 @@ onUnmounted(() => {
             <span v-for="(value, key) in fit" :key="key" class="run__chip">{{ key }} {{ value }}</span>
             <span v-if="Object.keys(fit).length === 0" class="run__muted">—</span>
           </div>
-          <p class="run__muted">{{ $t('gainos.runs.unjudged') }} {{ textOf(stats.fitUnjudged) }} · {{ $t('gainos.runs.skippedForBudget') }} {{ textOf(stats.fitSkippedForBudget) }}</p>
+          <p class="run__muted">{{ $t('gainos.runs.unjudged') }} {{ textOf(stats.fitUnjudged) }}</p>
         </article>
 
         <article v-if="stats.contacts !== undefined" class="run__card run__card--wide">
@@ -1345,14 +1335,9 @@ onUnmounted(() => {
             <span class="run__chip">{{ $t('gainos.runs.contactsPhones', { count: textOf(stats.contacts.phones) }) }}</span>
             <span v-if="num(stats.contacts.failed)" class="run__chip is-warn">{{ $t('gainos.runs.contactsFailed', { count: textOf(stats.contacts.failed) }) }}</span>
             <span v-if="num(stats.contacts.skippedForLease)" class="run__chip is-warn">{{ $t('gainos.runs.leaseSkipped', { count: textOf(stats.contacts.skippedForLease) }) }}</span>
-            <span v-if="stats.contacts.budgetTruncated" class="run__chip is-warn">{{ $t('gainos.runs.contactsBudgetCut') }}</span>
             <span v-for="entry in Object.entries(recordValue(stats.contacts.diagnostics))" :key="`diag-${entry[0]}`" class="run__chip">{{ entry[0] }} {{ entry[1] }}</span>
           </div>
           <dl class="run__facts">
-            <div v-if="stats.contacts.contactBudget">
-              <dt>{{ $t('gainos.runs.contactsBudget') }}</dt>
-              <dd>{{ fmtCny(stats.contacts.contactBudget.spentMicrousd) }} / {{ fmtCny(stats.contacts.contactBudget.capMicrousd) }}<template v-if="stats.contacts.contactBudget.exhausted"> · {{ $t('gainos.runs.contactsBudgetExhausted') }}</template></dd>
-            </div>
             <div v-if="stats.contacts.emailGuess">
               <dt>{{ $t('gainos.runs.emailGuess') }}</dt>
               <dd>{{ $t('gainos.runs.emailGuessValue', {
@@ -1376,7 +1361,6 @@ onUnmounted(() => {
             <div><dt>watches</dt><dd>{{ textOf(stats.watches) }}</dd></div>
             <div><dt>patentEnqueue</dt><dd>{{ textOf(stats.patentEnqueue) }}</dd></div>
             <div><dt>skippedSubjects</dt><dd>{{ textOf(stats.skippedSubjects) }}</dd></div>
-            <div><dt>budgetTruncated</dt><dd>{{ stats.budgetTruncated ? 'true' : 'false' }}</dd></div>
           </dl>
         </article>
 
@@ -1410,14 +1394,6 @@ onUnmounted(() => {
             <div v-if="num(stats.taxonomyFallback) || num(stats.taxonomyModelSkipped)">
               <dt>{{ $t('gainos.runs.taxonomy') }}</dt>
               <dd>{{ $t('gainos.runs.taxonomyValue', { fallback: textOf(stats.taxonomyFallback ?? 0), modelSkipped: textOf(stats.taxonomyModelSkipped ?? 0) }) }}</dd>
-            </div>
-            <div>
-              <dt>{{ $t('gainos.runs.budgetCutByStage') }}</dt>
-              <dd>{{ $t('gainos.runs.budgetCutValue', {
-                discovery: stats.discoveryBudgetTruncated ? '✓' : '—',
-                enrich: stats.enrichBudgetTruncated ? '✓' : '—',
-                signals: stats.signalsBudgetTruncated ? '✓' : '—',
-              }) }}</dd>
             </div>
           </dl>
         </article>
@@ -1464,8 +1440,7 @@ onUnmounted(() => {
     >
       <div class="run__inline-stack">
         <p class="run__muted">{{ $t('gainos.runs.retryLastOutcomeLabel') }} · {{ retryOutcomeText }}</p>
-        <p class="run__muted">{{ $t('gainosBuyerJourney.sourcing.retryBilling') }}</p>
-        <RouterLink class="run__task-link" :to="{ path: '/settings/account', hash: '#wallet' }">{{ $t('gainosBuyerJourney.sourcing.wallet') }}</RouterLink>
+        <p class="run__muted">{{ $t('gainosBuyerJourney.sourcing.retryConfirm') }}</p>
         <ErrorNotice v-if="retryError" v-bind="retryError" />
       </div>
     </Modal>

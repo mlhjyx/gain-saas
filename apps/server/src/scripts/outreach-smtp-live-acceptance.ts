@@ -155,7 +155,7 @@ async function main(): Promise<void> {
   const dnc: OutreachDncChecker = { check: async () => new Map() };
   const unsubscribe = new OutreachUnsubscribeService(prisma, audit);
   const controls = new OutreachSendControls(prisma, config);
-  const authorization = new OutreachAuthorizationConsumer(prisma, config);
+  const authorization = new OutreachAuthorizationConsumer(prisma);
   const mailboxes = new OutreachMailboxService(prisma, audit, config);
   const health = new OutreachHealthService(prisma, audit, config);
   const experiments = new OutreachExperimentsService(prisma, audit);

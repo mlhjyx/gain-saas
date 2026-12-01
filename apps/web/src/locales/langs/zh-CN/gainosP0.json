@@ -15,12 +15,10 @@
     "manualAudienceLabel": "买家画像（至少选择一项）",
     "manualAudiencePlaceholder": "请选择买家画像",
     "manualSizeCapLabel": "每个画像最多处理（家）",
-    "manualBudgetLabel": "预算上限（¥，可选）",
     "manualMaxReplansLabel": "自动重规划上限（0–2 次）",
     "manualSubmit": "保存为草稿版本",
     "manualRequiredError": "请填写计划目标、至少选择一个买家画像，并设置有效的数量上限（1–1000）。",
     "conclusion": "{objective}（受众：{audience}；每个画像最多 {sizeCap} 家）",
-    "conclusionWithBudget": "{objective}（受众：{audience}；每个画像最多 {sizeCap} 家；预算上限 {budget}）",
     "motionType": {
       "discovery": "发现潜在买家（只检索，不联系）",
       "outreach": "受控外联触达",

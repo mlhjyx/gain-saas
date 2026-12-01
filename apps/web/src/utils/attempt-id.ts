@@ -1,7 +1,7 @@
 /**
  * RFC4122 v4 幂等键。
  * crypto.randomUUID 只在 secure context 存在;HTTP 访问(如 100.68.31.20:4020)下不可用,
- * 因此退回 getRandomValues 手工拼 v4。用于理解重试、联系人发现等按次隔离预算账户的操作。
+ * 因此退回 getRandomValues 手工拼 v4。用于理解重试、联系人发现等需要独立幂等键的操作。
  */
 export function newAttemptId(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();

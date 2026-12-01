@@ -217,7 +217,7 @@ export interface ContactComplianceInput {
 }
 
 export interface DiscoverContactsInput extends ContactComplianceInput {
-  /** 每次点击生成的幂等键；引擎支持后用于把重复发现隔离到各自的预算账户。 */
+  /** 每次点击生成的幂等键；引擎支持后用于区分重复发现的每次请求。 */
   attemptId?: string;
 }
 
@@ -346,10 +346,6 @@ export interface ManualCampaignRevisionInput {
     type: 'discovery';
     icpIds: string[];
   }>;
-  budget: {
-    capMicros?: number;
-    currency: 'USD';
-  };
   approvalPolicy: {
     required: true;
   };
@@ -480,7 +476,6 @@ export interface CampaignPlanV0View {
   goal: { objective: string; successMetric?: string };
   audience: { icpIds: string[]; sizeCap: number };
   motions: Array<{ type: string; icpIds: string[] }>;
-  budget: { capMicros?: number; currency: string };
   approvalPolicy: { required: boolean };
   decisionPolicy: { maxReplans: number };
 }
@@ -1637,7 +1632,7 @@ export const gainosApi = {
   /**
    * 发起一次任务执行：SaaS 建 TaskRun，BFF 走 quote→Grant 调引擎 execute（带 taskRef）。
    * P1：attemptId 是前端在「用户意图」粒度生成的幂等键——双击复用同一键只算一次；
-   * 引擎侧同键重放会被预算防重放拒绝，BFF 侧命中既有 TaskRun 时直接返回（replayed）。
+   * 同键命中既有 TaskRun 时直接返回已记录的运行（replayed）。
    */
   startAcquisitionTaskRun: (taskId: string, planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<{
@@ -1759,7 +1754,6 @@ export const gainosApi = {
       objective?: string;
       icpId?: string;
       audienceSizeCap?: number;
-      budgetCapMicros?: number;
     } = {},
   ) =>
     requestClient.post<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts`, input),

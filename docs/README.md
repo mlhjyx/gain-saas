@@ -30,7 +30,5 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [technical/credits-wallet.md](technical/credits-wallet.md) | 预付积分钱包账本、预占、结算与开关说明 |
 | [technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录、暖场阶梯与信箱开通清单 |
 | [technical/r4-revocation-autotrigger.md](technical/r4-revocation-autotrigger.md) | R4 平台撤销自动触发模块的数据模型、配置与运营操作 |
-| [technical/workspace-budget-quota.md](technical/workspace-budget-quota.md) | 工作空间累计预算配额与旧额度提醒开关说明 |

@@ -4,10 +4,6 @@
  * - saasPath:前端调用路径(/api 下);enginePath:引擎 /api/v1 下的路径(支持 :param)
  * - access:'member' = 登录即可;'admin' = 追加 AdminGuard(对应 PRD §2.2 的角色→scope 划分:
  *   identity:review / compliance:manage / acquisition:export 只映射给 saas-admin)
- * - grant:true = 引擎写接口要求一次性的 Execution Budget Grant;BFF 先取 quote 再签 Grant
- *   (deploy/engine-integration.md §4/§5)。只有引擎 OpenAPI 声明 402/`X-Execution-Budget-Grant`
- *   的写路由才标这一位。
- *
  * 新增透传只在此表加一行;任何"业务逻辑"都不得进 BFF(铁律 1),否则退回。
  */
 
@@ -22,7 +18,6 @@ export interface BffRoute {
   readonly binary?: boolean;
   /** 流式下载透传(资料库下载):直接管道转发上游 ReadableStream,不在 BFF 内存整包缓冲。 */
   readonly stream?: boolean;
-  readonly grant?: true;
   /** D6：请求未带 lawfulBasis 时由 BFF 注入租户的合法依据声明。 */
   readonly complianceInject?: true;
   /** 引擎同步模型生成(ICP/查询计划/草稿)最长等待;BFF 默认 30s 会提前掐断。 */
@@ -31,8 +26,8 @@ export interface BffRoute {
 
 export const BFF_ROUTES: readonly BffRoute[] = [
   // ── 模块 02 卖家知识中心 ──
-  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'member', grant: true },
-  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'member', grant: true },
+  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'member' },
+  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'member' },
   { method: 'POST', saasPath: 'companies/:companyId/understanding/recompute', enginePath: '/companies/:companyId/understanding/recompute', access: 'member' },
   { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'member' },
   { method: 'DELETE', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
@@ -82,11 +77,11 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'POST', saasPath: 'market-candidate-sets/:setId/candidates/:candidateId/feedback', enginePath: '/market-candidate-sets/:setId/candidates/:candidateId/feedback', access: 'member' },
   { method: 'POST', saasPath: 'companies/:companyId/market-candidate-generations', enginePath: '/companies/:companyId/market-candidate-generations', access: 'member' },
   { method: 'GET', saasPath: 'market-candidate-generations/:generationId', enginePath: '/market-candidate-generations/:generationId', access: 'member' },
-  { method: 'POST', saasPath: 'market-candidate-generations/:generationId/execute', enginePath: '/market-candidate-generations/:generationId/execute', access: 'member', grant: true, timeoutMs: 240_000 },
+  { method: 'POST', saasPath: 'market-candidate-generations/:generationId/execute', enginePath: '/market-candidate-generations/:generationId/execute', access: 'member', timeoutMs: 240_000 },
   { method: 'POST', saasPath: 'market-candidate-generations/:generationId/recover', enginePath: '/market-candidate-generations/:generationId/recover', access: 'member' },
 
   // ── 模块 04 ICP 与发现 ──
-  { method: 'POST', saasPath: 'companies/:companyId/icps', enginePath: '/companies/:companyId/icps', access: 'member', grant: true, timeoutMs: 240_000 },
+  { method: 'POST', saasPath: 'companies/:companyId/icps', enginePath: '/companies/:companyId/icps', access: 'member', timeoutMs: 240_000 },
   { method: 'GET', saasPath: 'icps', enginePath: '/icps', access: 'member' },
   { method: 'GET', saasPath: 'icps/:icpId', enginePath: '/icps/:icpId', access: 'member' },
   { method: 'PATCH', saasPath: 'icps/:icpId', enginePath: '/icps/:icpId', access: 'member' },
@@ -96,10 +91,10 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'DELETE', saasPath: 'icp-rules/:ruleId', enginePath: '/icp-rules/:ruleId', access: 'admin' },
   { method: 'POST', saasPath: 'icps/:icpId/backtests', enginePath: '/icps/:icpId/backtests', access: 'member' },
   { method: 'GET', saasPath: 'icps/:icpId/backtests', enginePath: '/icps/:icpId/backtests', access: 'member' },
-  { method: 'POST', saasPath: 'icps/:icpId/query-plans', enginePath: '/icps/:icpId/query-plans', access: 'member', grant: true, timeoutMs: 240_000 },
+  { method: 'POST', saasPath: 'icps/:icpId/query-plans', enginePath: '/icps/:icpId/query-plans', access: 'member', timeoutMs: 240_000 },
   { method: 'GET', saasPath: 'icps/:icpId/query-plans', enginePath: '/icps/:icpId/query-plans', access: 'member' },
   { method: 'POST', saasPath: 'query-plans/:planId/confirm', enginePath: '/query-plans/:planId/confirm', access: 'member' },
-  { method: 'POST', saasPath: 'query-plans/:planId/execute', enginePath: '/query-plans/:planId/execute', access: 'member', grant: true },
+  { method: 'POST', saasPath: 'query-plans/:planId/execute', enginePath: '/query-plans/:planId/execute', access: 'member' },
   { method: 'GET', saasPath: 'discovery-runs/:runId', enginePath: '/discovery-runs/:runId', access: 'member' },
   { method: 'POST', saasPath: 'discovery-runs/:runId/cancel', enginePath: '/discovery-runs/:runId/cancel', access: 'member' },
   { method: 'GET', saasPath: 'discovery-runs/:runId/events', enginePath: '/discovery-runs/:runId/events', access: 'member' },
@@ -117,8 +112,8 @@ export const BFF_ROUTES: readonly BffRoute[] = [
 
   // ── 模块 04 线索工作台 ──
   { method: 'POST', saasPath: 'icps/:icpId/qualify', enginePath: '/icps/:icpId/qualify', access: 'member' },
-  // Wave 1：存量线索重判（OpenAPI 声明 acquisition:write + Execution Budget Grant；bypass 模式下自动跳过 Grant）
-  { method: 'POST', saasPath: 'icps/:icpId/rejudge', enginePath: '/icps/:icpId/rejudge', access: 'member', grant: true },
+  // Wave 1：存量线索重判（OpenAPI 声明 acquisition:write）
+  { method: 'POST', saasPath: 'icps/:icpId/rejudge', enginePath: '/icps/:icpId/rejudge', access: 'member' },
   // M2 反馈闭环：聚合与建议卡（只读）+ 幂等重算 + Phase 3B 结构化反馈学习与摘要。
   { method: 'GET', saasPath: 'icps/:icpId/feedback', enginePath: '/icps/:icpId/feedback', access: 'member' },
   { method: 'POST', saasPath: 'icps/:icpId/feedback/recompute', enginePath: '/icps/:icpId/feedback/recompute', access: 'member' },
@@ -129,7 +124,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'leads/:leadId/package', enginePath: '/leads/:leadId/package', access: 'member' },
   { method: 'POST', saasPath: 'leads/:leadId/outcomes', enginePath: '/leads/:leadId/outcomes', access: 'member' },
   { method: 'GET', saasPath: 'leads/:leadId/outreach-drafts', enginePath: '/leads/:leadId/outreach-drafts', access: 'member' },
-  { method: 'POST', saasPath: 'leads/:leadId/outreach-drafts', enginePath: '/leads/:leadId/outreach-drafts', access: 'member', grant: true, timeoutMs: 240_000 },
+  { method: 'POST', saasPath: 'leads/:leadId/outreach-drafts', enginePath: '/leads/:leadId/outreach-drafts', access: 'member', timeoutMs: 240_000 },
   { method: 'POST', saasPath: 'leads/:leadId/accept', enginePath: '/leads/:leadId/accept', access: 'member' },
   { method: 'POST', saasPath: 'leads/:leadId/reject', enginePath: '/leads/:leadId/reject', access: 'member' },
   { method: 'POST', saasPath: 'leads/:leadId/sanctions-review', enginePath: '/leads/:leadId/sanctions-review', access: 'admin' },
@@ -140,18 +135,18 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   // 两个 scope 都只映射给 saas-admin(见 deploy/engine-integration.md 的 role map)。
   // 部署侧 scope 未就绪时这些路由按「授权对接未就绪」502 降级。
   { method: 'GET', saasPath: 'canonical-companies/:id', enginePath: '/canonical-companies/:id', access: 'admin' },
-  { method: 'POST', saasPath: 'canonical-companies/:id/discover-contacts', enginePath: '/canonical-companies/:id/discover-contacts', access: 'admin', grant: true, timeoutMs: 240_000, complianceInject: true },
-  { method: 'POST', saasPath: 'canonical-companies/:id/enrich-contacts', enginePath: '/canonical-companies/:id/enrich-contacts', access: 'admin', grant: true, timeoutMs: 240_000, complianceInject: true },
+  { method: 'POST', saasPath: 'canonical-companies/:id/discover-contacts', enginePath: '/canonical-companies/:id/discover-contacts', access: 'admin', timeoutMs: 240_000, complianceInject: true },
+  { method: 'POST', saasPath: 'canonical-companies/:id/enrich-contacts', enginePath: '/canonical-companies/:id/enrich-contacts', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   // 联系人补强结果与质量事实（Batch 1.6 / Track 3B）：
   // GET 需 acquisition:read + contact-discovery:read，recover 需 acquisition:write + contact-discovery:read + compliance:manage；
-  // 均仅映射给 saas-admin，且不消费新 Execution Budget Grant、不做合法依据注入。
+  // 均仅映射给 saas-admin，且不做合法依据注入。
   { method: 'GET', saasPath: 'canonical-companies/:id/contact-enrichment-results', enginePath: '/canonical-companies/:id/contact-enrichment-results', access: 'admin' },
   { method: 'GET', saasPath: 'canonical-companies/:id/contact-enrichment-results/:operationRef', enginePath: '/canonical-companies/:id/contact-enrichment-results/:operationRef', access: 'admin' },
   { method: 'POST', saasPath: 'canonical-companies/:id/contact-enrichment-results/:operationRef/recover', enginePath: '/canonical-companies/:id/contact-enrichment-results/:operationRef/recover', access: 'admin' },
   { method: 'GET', saasPath: 'canonical-companies/:id/contact-enrichment-quality-facts', enginePath: '/canonical-companies/:id/contact-enrichment-quality-facts', access: 'admin' },
   { method: 'GET', saasPath: 'canonical-companies/:id/contact-enrichment-quality-facts/:operationRef', enginePath: '/canonical-companies/:id/contact-enrichment-quality-facts/:operationRef', access: 'admin' },
-  { method: 'POST', saasPath: 'canonical-companies/:id/guess-emails', enginePath: '/canonical-companies/:id/guess-emails', access: 'admin', grant: true, timeoutMs: 240_000, complianceInject: true },
-  { method: 'POST', saasPath: 'contact-points/:pointId/verify', enginePath: '/contact-points/:pointId/verify', access: 'admin', grant: true, timeoutMs: 120_000, complianceInject: true },
+  { method: 'POST', saasPath: 'canonical-companies/:id/guess-emails', enginePath: '/canonical-companies/:id/guess-emails', access: 'admin', timeoutMs: 240_000, complianceInject: true },
+  { method: 'POST', saasPath: 'contact-points/:pointId/verify', enginePath: '/contact-points/:pointId/verify', access: 'admin', timeoutMs: 120_000, complianceInject: true },
   // 引擎这些端点都要求 compliance:manage（仅 SaaS admin 映射），不能给 member 放行。
   { method: 'GET', saasPath: 'suppressions', enginePath: '/suppressions', access: 'admin' },
   { method: 'POST', saasPath: 'suppressions', enginePath: '/suppressions', access: 'admin' },
@@ -192,11 +187,11 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'metrics/source-yield', enginePath: '/metrics/source-yield', access: 'member' },
 ];
 
-export interface BudgetQuoteOptions {
+export interface EngineRequestOptions {
   /** 引擎是否已支持 discover-contacts 的 attemptId。默认关闭，兼容未升级的引擎镜像。 */
   readonly discoverAttemptId?: boolean;
   /** 引擎是否已支持重试 attempt 维度（`ENGINE_RETRY_ATTEMPT_ID_ENABLED`，P1）。默认关闭时
-   *  三类写路由（ICP 生成 / 查询计划生成 / 计划执行）的 attemptId 会从 quote 与转发体里剥离。 */
+   *  三类写路由（ICP 生成 / 查询计划生成 / 计划执行）的 attemptId 会从转发体里剥离。 */
   readonly writeAttemptId?: boolean;
   /** 已部署支持厂家证明的引擎后才启用；请求仍须显式携带已知版本。 */
   readonly manufacturerNetwork?: boolean;
@@ -211,7 +206,7 @@ const WRITE_ATTEMPT_ENGINE_PATHS: ReadonlySet<string> = new Set([
 
 function writeAttemptBody(
   body: unknown,
-  options: BudgetQuoteOptions,
+  options: EngineRequestOptions,
 ): { readonly body?: { readonly attemptId: string } } {
   if (!options.writeAttemptId) return {};
   const attemptId = (body as { attemptId?: unknown } | null)?.attemptId;
@@ -228,8 +223,8 @@ export function isManufacturerNetworkRevision(value: unknown): value is Manufact
   return value === 'manufacturer-network/v1' || value === 'manufacturer-network/v2';
 }
 
-/** execute 报价与实际请求共用的规范字段；taskRef 只作归因，不进入预算 hash。 */
-export function canonicalExecuteBody(body: unknown, options: BudgetQuoteOptions = {}) {
+/** 规范化 execute 请求字段，供实际发单与 TaskRun 请求指纹使用。 */
+export function canonicalExecuteBody(body: unknown, options: EngineRequestOptions = {}) {
   const value = body && typeof body === 'object' && !Array.isArray(body)
     ? (body as Record<string, unknown>).manufacturerNetworkRevision
     : undefined;
@@ -261,7 +256,6 @@ export const PLATFORM_LAWFUL_BASIS = Object.freeze({
 
 /**
  * 请求未显式携带 lawfulBasis 时，注入平台级合法依据引用。
- * 必须在 quote 构造之前调用——guess/verify 的 quote 绑定 body，注入晚于 quote 会 SCOPE_MISMATCH。
  * 显式携带（per-call override）时不覆盖。
  */
 export function injectPlatformLawfulBasis(body: unknown): unknown {
@@ -275,94 +269,13 @@ export function injectPlatformLawfulBasis(body: unknown): unknown {
 }
 
 /**
- * 把 BFF 请求映射成引擎 `POST /execution-budget/workspace-technical-quote` 的 body。
- * 必须与引擎 `workspaceExecutionBudgetRequestScope` 的 operation/字段逐项一致,
- * 否则 quote 的 requestSha256 与业务请求对不上,Grant 会被 SCOPE_MISMATCH 拒绝。
- * 只用于标了 grant:true 的路由。
- */
-export function budgetQuoteRequest(
-  route: BffRoute,
-  params: Record<string, string>,
-  body: unknown,
-  options: BudgetQuoteOptions = {},
-): Record<string, unknown> | null {
-  if (!route.grant) return null;
-  switch (route.enginePath) {
-    case '/companies':
-      return { operation: 'POST /companies', body: body ?? {} };
-    case '/companies/:companyId/understanding/retry': {
-      const attemptId = (body as { attemptId?: unknown } | null)?.attemptId;
-      return {
-        operation: 'POST /companies/:companyId/understanding/retry',
-        companyId: params.companyId,
-        body: { attemptId },
-      };
-    }
-    case '/companies/:companyId/icps':
-      return { operation: 'POST /companies/:companyId/icps', companyId: params.companyId, ...writeAttemptBody(body, options) };
-    case '/icps/:icpId/query-plans':
-      return { operation: 'POST /icps/:icpId/query-plans', icpId: params.icpId, ...writeAttemptBody(body, options) };
-    case '/icps/:icpId/rejudge':
-      return {
-        operation: 'POST /icps/:icpId/rejudge',
-        icpId: params.icpId,
-        ...(body === undefined ? {} : { body }),
-      };
-    case '/query-plans/:planId/execute':
-    {
-      const canonical = canonicalExecuteBody(body, options);
-      return { operation: 'POST /query-plans/:planId/execute', planId: params.planId,
-        ...(Object.keys(canonical).length ? { body: canonical } : {}) };
-    }
-    case '/market-candidate-generations/:generationId/execute':
-      return { operation: 'POST /market-candidate-generations/:generationId/execute', generationId: params.generationId, body };
-    case '/leads/:leadId/outreach-drafts':
-      return { operation: 'POST /leads/:leadId/outreach-drafts', leadId: params.leadId };
-    // 发现联系人绑定公司 ID；引擎支持 attemptId 后，把每次点击的幂等键并入请求哈希，
-    // 重复发现才会落在独立预算账户（未升级的旧引擎不能收到该字段）。
-    case '/canonical-companies/:id/discover-contacts': {
-      const attemptId = (body as { attemptId?: unknown } | null)?.attemptId;
-      const operation = 'POST /canonical-companies/:id/discover-contacts';
-      if (!options.discoverAttemptId || typeof attemptId !== 'string' || attemptId.length === 0) {
-        return { operation, companyId: params.id };
-      }
-      return { operation, companyId: params.id, body: { attemptId } };
-    }
-    case '/canonical-companies/:id/enrich-contacts': {
-      const attemptId = (body as { attemptId?: unknown } | null)?.attemptId;
-      return {
-        operation: 'POST /canonical-companies/:id/enrich-contacts',
-        companyId: params.id,
-        ...(typeof attemptId === 'string' && attemptId.length > 0 ? { body: { attemptId } } : {}),
-      };
-    }
-    // 猜测/验证把请求体一起绑定:引擎按 operation + ID + body 计算 requestSha256,
-    // 少传或改写 body 会被 GRANT_SCOPE_MISMATCH 拒绝。
-    case '/canonical-companies/:id/guess-emails':
-      return {
-        operation: 'POST /canonical-companies/:id/guess-emails',
-        companyId: params.id,
-        ...(body === undefined ? {} : { body }),
-      };
-    case '/contact-points/:pointId/verify':
-      return {
-        operation: 'POST /contact-points/:pointId/verify',
-        pointId: params.pointId,
-        ...(body === undefined ? {} : { body }),
-      };
-    default:
-      return null;
-  }
-}
-
-/**
  * 引擎未升级时的转发体兼容层：从 discover-contacts 请求体里移除 attemptId，
  * 避免旧 DTO 因未知字段拒绝（SaaS 前端总是发送该幂等键）。
  */
 export function engineRequestBody(
   route: BffRoute,
   body: unknown,
-  options: BudgetQuoteOptions = {},
+  options: EngineRequestOptions = {},
 ): unknown {
   const explicitManufacturer = route.enginePath === '/query-plans/:planId/execute'
     && canonicalExecuteBody(body, options).manufacturerNetworkRevision !== undefined;

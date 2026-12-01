@@ -1,15 +1,12 @@
 import {
   BadRequestException,
   HttpException,
-  Inject,
   Injectable,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
 import { z } from 'zod';
-import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
-import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { OpsEngineClient, type OpsEngineResult } from './ops-engine.client.js';
@@ -17,7 +14,6 @@ import { OpsEngineClient, type OpsEngineResult } from './ops-engine.client.js';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const AGENT_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PROVIDER_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
-const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const patchAgentStatusSchema = z.object({
   status: z.enum(['ACTIVE', 'DISABLED']),
@@ -98,37 +94,9 @@ function stripSensitiveKeys(value: unknown, depth = 0): unknown {
   return out;
 }
 
-export interface SaasWalletTableCheck {
-  table: 'wallet_account' | 'wallet_credit_lot' | 'wallet_hold' | 'wallet_ledger' | 'billing_price_card';
-  ok: boolean;
-  rowCount: number | null;
-}
-
-export interface SaasWalletReadinessChecklistItem {
-  key: string;
-  passed: boolean;
-  zhLabel: string;
-  enLabel: string;
-  detail: string;
-}
-
-export interface SaasWalletReadinessSummary {
-  walletBillingEnabled: boolean;
-  legacyExecutionBudgetMode: 'bypass' | 'enforce';
-  signupBonusCredits: number;
-  holdSweepEnabled: boolean;
-  tablesHealthy: boolean;
-  tableChecks: SaasWalletTableCheck[];
-  activePriceCardCount: number;
-  staleHeldCount: number;
-  checklist: SaasWalletReadinessChecklistItem[];
-  readyToEnable: boolean;
-}
-
 /**
  * Wave 3 运营台剩余断联能力代理服务：
  * - 平台 Agent 注册表与 Kill Switch（GET /api/v1/ops-agents, PATCH /api/v1/ops-agents/:agentKey/status）
- * - 三账费用对账视图（GET /api/v1/metrics/billing-reconciliation）
  * - 质量评估与双源覆盖估计（POST /api/v1/evaluation/sets, POST /sets/:id/labels, GET /sets/:id/report, GET /coverage）
  */
 @Injectable()
@@ -138,7 +106,6 @@ export class OpsPlatformCapabilitiesService {
     private readonly audit: AuditService,
     private readonly prisma: PrismaService,
     @Optional() private readonly database?: OpsDatabase,
-    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   private assertUuid(value: string | undefined, field: string): string {
@@ -251,208 +218,6 @@ export class OpsPlatformCapabilitiesService {
     });
     if (result.status >= 300) throw engineError(result);
     return engineData(result);
-  }
-
-  /** GET /api/v1/metrics/billing-reconciliation */
-  async billingReconciliation(
-    actorId: string,
-    query: { workspaceId?: string; from?: string; to?: string },
-  ): Promise<unknown> {
-    const workspaceId = await this.assertWorkspaceExists(query.workspaceId ?? '');
-    const from = typeof query.from === 'string' && query.from.trim() ? query.from.trim() : undefined;
-    const to = typeof query.to === 'string' && query.to.trim() ? query.to.trim() : undefined;
-    if (from && !DAY_RE.test(from)) {
-      throw new BadRequestException({
-        error: { code: 'VALIDATION', message: 'from 必须是 YYYY-MM-DD 格式' },
-      });
-    }
-    if (to && !DAY_RE.test(to)) {
-      throw new BadRequestException({
-        error: { code: 'VALIDATION', message: 'to 必须是 YYYY-MM-DD 格式' },
-      });
-    }
-    if (from && to && from > to) {
-      throw new BadRequestException({
-        error: { code: 'VALIDATION', message: 'from 不能晚于 to' },
-      });
-    }
-
-    const params = new URLSearchParams();
-    if (from) params.set('from', from);
-    if (to) params.set('to', to);
-    const qs = params.toString();
-    const path = qs ? `/metrics/billing-reconciliation?${qs}` : '/metrics/billing-reconciliation';
-
-    const result = await this.engine.callForWorkspace(actorId, workspaceId, 'GET', path);
-    if (result.status >= 300) throw engineError(result);
-    const data = engineData(result);
-    const saasWalletReadiness = await this.buildSaasWalletReadiness(workspaceId, data);
-    if (data && typeof data === 'object' && !Array.isArray(data)) {
-      return {
-        ...(data as Record<string, unknown>),
-        saasWalletReadiness,
-      };
-    }
-    return data;
-  }
-
-  /**
-   * 预充值积分钱包只读就绪核查（绝不自动翻转 WALLET_BILLING_ENABLED）：
-   * - 读取当前 WALLET_BILLING_ENABLED / LEGACY_EXECUTION_BUDGET_MODE / WALLET_HOLD_SWEEP_ENABLED 开关；
-   * - 在目标 workspace RLS 上下文内检查钱包 5 张核心表连通性与过期预占数；
-   * - 结合引擎返回的 driftAlert 与 hardCostBreakerActive 生成只读启用前检查清单。
-   */
-  private async buildSaasWalletReadiness(
-    workspaceId: string,
-    enginePayload: unknown,
-  ): Promise<SaasWalletReadinessSummary> {
-    const walletBillingEnabled = Boolean(this.config?.WALLET_BILLING_ENABLED);
-    const legacyExecutionBudgetMode = this.config?.LEGACY_EXECUTION_BUDGET_MODE ?? 'enforce';
-    const signupBonusCredits = Number(this.config?.WALLET_SIGNUP_BONUS_CREDITS ?? 0);
-    const holdSweepEnabled = Boolean(this.config?.WALLET_HOLD_SWEEP_ENABLED);
-
-    const tableChecks: SaasWalletTableCheck[] = [
-      { table: 'wallet_account', ok: false, rowCount: null },
-      { table: 'wallet_credit_lot', ok: false, rowCount: null },
-      { table: 'wallet_hold', ok: false, rowCount: null },
-      { table: 'wallet_ledger', ok: false, rowCount: null },
-      { table: 'billing_price_card', ok: false, rowCount: null },
-    ];
-    let activePriceCardCount = 0;
-    let staleHeldCount = 0;
-
-    if (typeof this.prisma.withWorkspace === 'function') {
-      try {
-        const counts = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-          const safeCount = async (
-            fn: (() => Promise<number>) | undefined,
-          ): Promise<{ ok: boolean; count: number | null }> => {
-            if (!fn) return { ok: false, count: null };
-            try {
-              const count = await fn();
-              return { ok: true, count: Number(count) };
-            } catch {
-              return { ok: false, count: null };
-            }
-          };
-
-          const [acct, lot, hold, ledger, card, activeCards, staleHolds] = await Promise.all([
-            safeCount(tx.walletAccount?.count ? () => tx.walletAccount.count({ where: { workspaceId } }) : undefined),
-            safeCount(tx.walletCreditLot?.count ? () => tx.walletCreditLot.count({ where: { workspaceId } }) : undefined),
-            safeCount(tx.walletHold?.count ? () => tx.walletHold.count({ where: { workspaceId } }) : undefined),
-            safeCount(tx.walletLedger?.count ? () => tx.walletLedger.count({ where: { workspaceId } }) : undefined),
-            safeCount(tx.billingPriceCard?.count ? () => tx.billingPriceCard.count() : undefined),
-            safeCount(
-              tx.billingPriceCard?.count ? () => tx.billingPriceCard.count({ where: { active: true } }) : undefined,
-            ),
-            safeCount(
-              tx.walletHold?.count
-                ? () =>
-                    tx.walletHold.count({
-                      where: { workspaceId, status: 'HELD', expiresAt: { lt: new Date() } },
-                    })
-                : undefined,
-            ),
-          ]);
-          return { acct, lot, hold, ledger, card, activeCards, staleHolds };
-        });
-
-        tableChecks[0] = { table: 'wallet_account', ok: counts.acct.ok, rowCount: counts.acct.count };
-        tableChecks[1] = { table: 'wallet_credit_lot', ok: counts.lot.ok, rowCount: counts.lot.count };
-        tableChecks[2] = { table: 'wallet_hold', ok: counts.hold.ok, rowCount: counts.hold.count };
-        tableChecks[3] = { table: 'wallet_ledger', ok: counts.ledger.ok, rowCount: counts.ledger.count };
-        tableChecks[4] = { table: 'billing_price_card', ok: counts.card.ok, rowCount: counts.card.count };
-        activePriceCardCount = counts.activeCards.count ?? 0;
-        staleHeldCount = counts.staleHolds.count ?? 0;
-      } catch {
-        // RLS/数据库临时不可用时安全降级，不阻断对账视图展示
-      }
-    }
-
-    const tablesHealthy = tableChecks.every((c) => c.ok);
-    const eng = (enginePayload && typeof enginePayload === 'object' ? enginePayload : {}) as {
-      driftAlert?: boolean;
-      walletReadiness?: {
-        hardCostBreakerActive?: boolean;
-        staleReservedCount?: number;
-        readyForWalletCutover?: boolean;
-      };
-    };
-    const driftOk = eng.driftAlert !== true;
-    const hardBreakerOk = eng.walletReadiness?.hardCostBreakerActive === true;
-    const noStaleHolds = staleHeldCount === 0 && (eng.walletReadiness?.staleReservedCount ?? 0) === 0;
-    const priceCardsOk = activePriceCardCount > 0;
-
-    const checklist: SaasWalletReadinessChecklistItem[] = [
-      {
-        key: 'wallet_tables_5',
-        passed: tablesHealthy,
-        zhLabel: '钱包 5 张核心表（FORCE RLS）可达',
-        enLabel: 'Wallet 5 core tables (FORCE RLS) reachable',
-        detail: tablesHealthy ? '5/5 正常' : `${tableChecks.filter((c) => c.ok).length}/5 可达`,
-      },
-      {
-        key: 'active_price_cards',
-        passed: priceCardsOk,
-        zhLabel: '商业价目表已配置生效项',
-        enLabel: 'Active billing price cards configured',
-        detail: `${activePriceCardCount} 项生效`,
-      },
-      {
-        key: 'reconciliation_drift',
-        passed: driftOk,
-        zhLabel: '网关成本对账无超限偏差（≤15%）',
-        enLabel: 'Gateway spend reconciliation within 15% drift',
-        detail: driftOk ? '无偏差告警' : '存在网关对账偏差告警',
-      },
-      {
-        key: 'hard_cost_breaker',
-        passed: hardBreakerOk,
-        zhLabel: '引擎硬成本熔断阀已就绪',
-        enLabel: 'Engine hard cost breaker armed',
-        detail:
-          eng.walletReadiness?.hardCostBreakerActive === true
-            ? '已激活'
-            : eng.walletReadiness?.hardCostBreakerActive === false
-              ? '未激活'
-              : '未上报',
-      },
-      {
-        key: 'no_stale_holds',
-        passed: noStaleHolds,
-        zhLabel: '无过期未释放预占单',
-        enLabel: 'No expired unreleased wallet holds',
-        detail: `SaaS 过期预占 ${staleHeldCount} 条 / 引擎悬空预留 ${eng.walletReadiness?.staleReservedCount ?? 0} 条`,
-      },
-      {
-        key: 'hold_sweeper',
-        passed: holdSweepEnabled,
-        zhLabel: '过期预占自动巡检开关（WALLET_HOLD_SWEEP_ENABLED）',
-        enLabel: 'Expired hold sweeper enabled (WALLET_HOLD_SWEEP_ENABLED)',
-        detail: holdSweepEnabled ? '已开启' : '未开启（建议开启前打开）',
-      },
-    ];
-
-    const readyToEnable =
-      tablesHealthy &&
-      priceCardsOk &&
-      driftOk &&
-      hardBreakerOk &&
-      noStaleHolds &&
-      eng.walletReadiness?.readyForWalletCutover !== false;
-
-    return {
-      walletBillingEnabled,
-      legacyExecutionBudgetMode,
-      signupBonusCredits,
-      holdSweepEnabled,
-      tablesHealthy,
-      tableChecks,
-      activePriceCardCount,
-      staleHeldCount,
-      checklist,
-      readyToEnable,
-    };
   }
 
   /** 列出工作空间已登记评估集与历史双源覆盖估计（直接经 OpsDatabase RLS 只读查询，未配时安全降级）。 */

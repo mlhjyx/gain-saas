@@ -209,11 +209,6 @@ export class OpsController {
     return { data: await this.ops.setWorkspaceStatus(id, status, req.opsUser!.id, note) };
   }
 
-  @Get('budget')
-  async budget() {
-    return { data: await this.ops.budget() };
-  }
-
   @Get('workspaces')
   async workspaces() {
     return { workspaces: await this.ops.workspaces() };

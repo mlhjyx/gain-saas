@@ -204,13 +204,9 @@ export class CampaignService {
   }
 
   /**
-   * M2.1：规划回调与人工提交共用同一套平面校验（zod CampaignPlan v0 + sizeCap 上限 +
-   * workspace 预算政策）。失败抛 400 `CAMPAIGN_PLAN_INVALID`（details.issues 可直接落 job）。
+   * M2.1：规划回调与人工提交共用 CampaignPlan v0 校验和受众规模上限。失败抛 400 `CAMPAIGN_PLAN_INVALID`（details.issues 可直接落 job）。
    */
-  async validateRevisionPlan(
-    workspaceId: string,
-    planInput: unknown,
-  ): Promise<{ plan: CampaignPlanV0; planHash: string }> {
+  validateRevisionPlan(planInput: unknown): { plan: CampaignPlanV0; planHash: string } {
     const validation = validateCampaignPlan(planInput);
     if (!validation.ok) {
       throw new BadRequestException({
@@ -226,22 +222,6 @@ export class CampaignService {
           details: { issues: [{ path: 'audience.sizeCap', message: '超过 workspace 允许上限' }] },
         },
       });
-    }
-    if (plan.budget.capMicros != null) {
-      const policy = await this.prisma.withWorkspace(workspaceId, (tx) =>
-        tx.workspaceBudgetPolicy.findUnique({
-          where: { workspaceId },
-        }),
-      );
-      if (policy?.enabled && BigInt(plan.budget.capMicros) > policy.maxSpendMicros) {
-        throw new BadRequestException({
-          error: {
-            code: 'CAMPAIGN_PLAN_INVALID',
-            message: '预算上限超过 workspace 配额上限',
-            details: { issues: [{ path: 'budget.capMicros', message: '超过 workspace 配额' }] },
-          },
-        });
-      }
     }
     return { plan, planHash: planHashOf(plan) };
   }
@@ -321,7 +301,7 @@ export class CampaignService {
 
   async createRevision(tenant: CampaignTenant, campaignId: string, planInput: unknown) {
     if (!UUID_RE.test(campaignId)) campaignNotFound();
-    const { plan, planHash } = await this.validateRevisionPlan(tenant.workspaceId, planInput);
+    const { plan, planHash } = this.validateRevisionPlan(planInput);
     const revision = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       this.createRevisionRecord(tx, {
         workspaceId: tenant.workspaceId,

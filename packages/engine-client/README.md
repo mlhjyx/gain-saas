@@ -26,6 +26,11 @@
 
 `used-operations.json` 列出 SaaS 实际调用的引擎接口，引擎仓的破坏性变更比对只看这份清单。生成脚本已删除，改为手工维护：SaaS 新增或改动对引擎的调用（method 或 path）时，在同一个 PR 里更新这份清单；合并后在引擎仓同步其 `packages/contracts/consumers/gain-saas.json`。不更新的话，引擎改坏这个接口时比对不会报错。
 
+## 维护消费端点清单
+
+手工维护 [used-operations.json](used-operations.json)。新增或停止调用引擎端点时，在同一 PR 更新方法、完整版本化路径与源码入口，供引擎仓同步消费者清单。
+SaaS 已停止调用工作区技术报价与计费对账，清单已移除这两条。固定 OpenAPI 和生成类型按独立合同升级流程更新。
+
 ## 事件合同（已知缺口）
 
 引擎 outbox 事件的 payload 兼容性目前没有机器校验（事件信封有 `schemaVersion`，但 SaaS 消费端只按类型分支）。升级引擎合同时必须人工核对消费端字段。

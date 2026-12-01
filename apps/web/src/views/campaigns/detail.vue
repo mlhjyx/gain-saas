@@ -5,9 +5,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { Alert, Button, Form, Input, InputNumber, Modal, Select } from 'ant-design-vue';
 
 import {
-  DEFAULT_USD_TO_CNY_RATE,
   formatDateTime,
-  formatMicrosCny,
   glossaryStatus,
   statusClass,
 } from '@gain-saas/shared';
@@ -62,7 +60,6 @@ const draft = ref<CampaignPlanJobView | null>(null);
 const showDraftForm = ref(false);
 const draftIcpId = ref('');
 const draftSizeCap = ref<number | undefined>(undefined);
-const draftBudgetCny = ref<number | undefined>(undefined);
 const pollTask = ref<VisibilityTaskHandle | null>(null);
 let pollSseUnsub: (() => void) | null = null;
 const needsHuman = ref(false);
@@ -72,7 +69,6 @@ const manualObjective = ref('');
 const manualSuccessMetric = ref('');
 const manualIcpIds = ref<string[]>([]);
 const manualSizeCap = ref<number>(50);
-const manualBudgetCny = ref<number | undefined>(undefined);
 const manualMaxReplans = ref<0 | 1 | 2>(1);
 const manualError = ref<string | null>(null);
 
@@ -98,8 +94,6 @@ const icpName = (id: string): string => {
   return found?.name ?? $t('gainos.campaigns.summaryAudience');
 };
 
-const money = (micros: number | undefined): string =>
-  typeof micros === 'number' ? formatMicrosCny(micros) : '';
 
 function traceStepLabel(stepType?: string | null): string {
   const known: Record<string, string> = {
@@ -155,19 +149,11 @@ const conclusion = computed(() => {
   const plan = latest.value?.plan;
   if (!plan) return '';
   const audience = plan.audience.icpIds.map(icpName).join('、');
-  const budget = money(plan.budget.capMicros);
-  return budget
-    ? $t('gainosP0.campaigns.conclusionWithBudget', {
-        objective: plan.goal.objective,
-        audience,
-        sizeCap: plan.audience.sizeCap,
-        budget,
-      })
-    : $t('gainosP0.campaigns.conclusion', {
-        objective: plan.goal.objective,
-        audience,
-        sizeCap: plan.audience.sizeCap,
-      });
+  return $t('gainosP0.campaigns.conclusion', {
+    objective: plan.goal.objective,
+    audience,
+    sizeCap: plan.audience.sizeCap,
+  });
 });
 
 function prefillManualForm(): void {
@@ -184,11 +170,6 @@ function prefillManualForm(): void {
     manualIcpIds.value = [];
   }
   manualSizeCap.value = draftSizeCap.value ?? plan?.audience.sizeCap ?? 50;
-  manualBudgetCny.value =
-    draftBudgetCny.value ??
-    (typeof plan?.budget.capMicros === 'number'
-      ? Number(((plan.budget.capMicros / 1_000_000) * DEFAULT_USD_TO_CNY_RATE).toFixed(2))
-      : undefined);
   const replans = plan?.decisionPolicy.maxReplans;
   manualMaxReplans.value = replans === 0 || replans === 1 || replans === 2 ? replans : 1;
   manualError.value = null;
@@ -211,7 +192,6 @@ async function submitManualRevision(): Promise<void> {
     manualError.value = $t('gainosP0.campaigns.manualRequiredError');
     return;
   }
-  const budgetCny = manualBudgetCny.value;
   const plan: ManualCampaignRevisionInput = {
     schemaVersion: 'campaign-plan/v0',
     goal: {
@@ -230,12 +210,6 @@ async function submitManualRevision(): Promise<void> {
         icpIds: [...validIcpIds],
       },
     ],
-    budget: {
-      ...(typeof budgetCny === 'number' && Number.isFinite(budgetCny) && budgetCny >= 0
-        ? { capMicros: Math.round((budgetCny / DEFAULT_USD_TO_CNY_RATE) * 1_000_000) }
-        : {}),
-      currency: 'USD',
-    },
     approvalPolicy: { required: true },
     decisionPolicy: { maxReplans: manualMaxReplans.value },
   };
@@ -348,14 +322,10 @@ async function startDraft(): Promise<void> {
   busy.value = 'draft';
   draft.value = null;
   try {
-    const budgetCny = draftBudgetCny.value;
     const job = await gainosApi.createCampaignPlanDraft(campaignId.value, {
       ...(draftIcpId.value ? { icpId: draftIcpId.value } : {}),
       ...(typeof draftSizeCap.value === 'number' && draftSizeCap.value > 0
         ? { audienceSizeCap: Math.trunc(draftSizeCap.value) }
-        : {}),
-      ...(typeof budgetCny === 'number' && budgetCny > 0
-        ? { budgetCapMicros: Math.round((budgetCny / DEFAULT_USD_TO_CNY_RATE) * 1_000_000) }
         : {}),
     });
     draft.value = job;
@@ -565,15 +535,6 @@ onUnmounted(stopPolling);
                 data-gs="manual-revision-size-cap"
               />
             </Form.Item>
-            <Form.Item :label="$t('gainosP0.campaigns.manualBudgetLabel')">
-              <InputNumber
-                v-model:value="manualBudgetCny"
-                :min="0"
-                :step="0.01"
-                class="cd__input"
-                data-gs="manual-revision-budget"
-              />
-            </Form.Item>
             <Form.Item :label="$t('gainosP0.campaigns.manualMaxReplansLabel')">
               <Select
                 v-model:value="manualMaxReplans"
@@ -634,8 +595,6 @@ onUnmounted(stopPolling);
             <dd>{{ latest.plan.audience.icpIds.map(icpName).join('、') }}</dd>
             <dt>{{ $t('gainos.campaigns.summarySizeCap') }}</dt>
             <dd>{{ latest.plan.audience.sizeCap }} {{ $t('gainos.campaigns.sizeCapUnit') }}</dd>
-            <dt>{{ $t('gainos.campaigns.summaryBudget') }}</dt>
-            <dd>{{ money(latest.plan.budget.capMicros) || $t('gainos.campaigns.noBudget') }}</dd>
             <dt>{{ $t('gainos.campaigns.summaryMotion') }}</dt>
             <dd>
               <ul v-if="latest.plan.motions?.length" class="cd__motions">
@@ -671,10 +630,6 @@ onUnmounted(stopPolling);
               <li>
                 {{ $t('gainos.campaigns.summarySizeCap') }}: {{ latest.plan.audience.sizeCap }}
                 {{ $t('gainos.campaigns.sizeCapUnit') }}
-              </li>
-              <li>
-                {{ $t('gainos.campaigns.summaryBudget') }}:
-                {{ money(latest.plan.budget.capMicros) || $t('gainos.campaigns.noBudget') }}
               </li>
               <li>{{ $t('gainos.campaigns.revision', { no: latest.revisionNo }) }} · {{ formatDateTime(latest.createdAt) }}</li>
             </ul>
@@ -740,9 +695,6 @@ onUnmounted(stopPolling);
         </Form.Item>
         <Form.Item :label="$t('gainos.campaigns.summarySizeCap')">
           <InputNumber v-model:value="draftSizeCap" :max="1000" :min="1" class="cd__input" />
-        </Form.Item>
-        <Form.Item :label="`${$t('gainos.campaigns.summaryBudget')} (¥)`">
-          <InputNumber v-model:value="draftBudgetCny" :min="0" :step="0.01" class="cd__input" />
         </Form.Item>
       </Form>
     </Modal>

@@ -15,7 +15,7 @@
   },
   "account": {
     "title": "Account & workspace",
-    "subtitle": "Manage your password, workspace profile, storage usage and credit wallet summary.",
+    "subtitle": "Manage your password, workspace profile, and storage usage.",
     "password": {
       "title": "Sign-in password",
       "desc": "Your current session stays active after updating; all other signed-in devices are signed out.",
@@ -54,8 +54,8 @@
       "memberReadonlyHint": "Only workspace admins can rename the workspace."
     },
     "usage": {
-      "title": "Workspace usage & wallet overview",
-      "desc": "Review document storage quota, workspace object counts and current credit balance.",
+      "title": "Workspace usage",
+      "desc": "Review document storage quotas and workspace activity counts.",
       "refresh": "Refresh usage",
       "storageTitle": "Company document storage quota",
       "storageBytes": "Storage used {used} / {max}",
@@ -76,20 +76,6 @@
       "statOpportunities": "Opportunities",
       "unavailableTitle": "Could not load workspace usage right now",
       "unavailableNext": "Try refreshing in a moment; other actions on this page remain available."
-    },
-    "wallet": {
-      "title": "Credit wallet summary",
-      "desc": "Live snapshot of available credits, held balance and bonus credits.",
-      "statAvailable": "Available credits",
-      "statHeld": "Held credits",
-      "statBonus": "Bonus credits",
-      "statSpent": "Lifetime spent",
-      "unitCredits": "credits",
-      "statusActive": "Active",
-      "statusFrozen": "Frozen",
-      "balanceNote": "Includes {paid} paid credits; available balance is ~{cny} reference value; {holds} active hold(s).",
-      "gotoFullBilling": "Open full billing & ledger",
-      "unavailable": "Wallet summary is temporarily unavailable."
     },
     "leave": {
       "title": "Leave current workspace",

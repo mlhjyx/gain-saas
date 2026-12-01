@@ -22,7 +22,6 @@
       "entrypointDiscovery": "Automated discovery",
       "metricsSummary": "Considered {considered} · Eligible {eligible} · Attempted {attempted} · New candidates {candidates} · Unresolved {unresolved}",
       "qualitySummary": "Quality facts: Covered {covered} · Org channels {org} · Unclassified emails {unknown}",
-      "spendLabel": "Upper bound: {quoted} (confirmed: {charged})",
       "detailLoading": "Loading operation details…",
       "detailPerContactTitle": "Per-contact breakdown",
       "detailUnavailableTitle": "Metrics unavailable in current coverage",

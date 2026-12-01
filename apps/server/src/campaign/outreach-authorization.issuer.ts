@@ -154,10 +154,6 @@ export class OutreachAuthorizationIssuer {
             notBefore: now.toISOString(),
             notAfter: notAfter.toISOString(),
           },
-          budget: {
-            currency: 'USD',
-            capMicros: batch.drafts.length * this.config.OUTREACH_COST_PER_EMAIL_MICROS,
-          },
           jurisdiction: {
             policyVersion: 'outreach-jurisdiction/v0',
             allowedCountries: countries,

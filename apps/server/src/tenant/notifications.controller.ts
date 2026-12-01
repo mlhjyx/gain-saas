@@ -1,9 +1,6 @@
-import { Controller, Delete, Get, Inject, NotFoundException, Optional, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Controller, Delete, Get, NotFoundException, Optional, Param, Post, Req, UseGuards } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
-import type { AppConfig } from '../config/configuration.js';
-import { APP_CONFIG } from '../shared/config.module.js';
-import { LEGACY_WORKSPACE_QUOTA_ALERT_TYPES, legacyWorkspaceQuotaAlertsEnabled } from '../shared/legacy-workspace-quota-alerts.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 import { TenantGuard } from './tenant.guard.js';
@@ -11,7 +8,6 @@ import { TenantGuard } from './tenant.guard.js';
 function linkFor(type: string, refId: string | null): string | undefined {
   // P5：不依赖 refId 的类型先判，避免 refId 为空时被上面的 run 兜底吞掉。
   if (type === 'SanctionsHoldDetected') return '/leads?queue=sanctions_hold';
-  if (type.startsWith('WorkspaceQuota')) return '/settings';
   if (!refId) return type.startsWith('DiscoveryRun') ? '/find-buyers' : undefined;
   if (type.startsWith('DiscoveryRun')) return `/runs/${refId}`;
   if (type === 'LeadQualified') return '/leads?queue=recommended';
@@ -25,14 +21,12 @@ function linkFor(type: string, refId: string | null): string | undefined {
 export class NotificationsController {
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
   private visibleNotifications(workspaceId: string): Prisma.NotificationWhereInput {
-    return legacyWorkspaceQuotaAlertsEnabled(this.config)
-      ? { workspaceId }
-      : { workspaceId, type: { notIn: [...LEGACY_WORKSPACE_QUOTA_ALERT_TYPES] } };
+    // 隐藏旧配额功能已经写入的历史通知。
+    return { workspaceId, type: { notIn: ['WorkspaceQuotaWarning', 'WorkspaceQuotaExceeded'] } };
   }
 
   @Get()

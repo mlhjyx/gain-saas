@@ -14,7 +14,7 @@
 
 ## 2. 仓边界
 
-- 本仓负责身份、工作空间与成员、产品页面、Campaign/QGO/SAO/Opportunity/Outcome、受控触达、运营台，以及钱包。R4 兼容模式由本仓签发平台授权；模式接线见 [引擎对接](deploy/engine-integration.md)。
+- 本仓负责身份、工作空间与成员、产品页面、Campaign/QGO/SAO/Opportunity/Outcome、受控触达与运营台。R4 兼容模式由本仓签发平台授权；模式接线见 [引擎对接](deploy/engine-integration.md)。
 - 获客引擎（`global/backend`）负责公司/买家数据、发现、身份解析、证据、联系人、资格判断与不可变 `LeadQualifiedPackage`。本仓不创建这些主状态，只经 BFF 透传租户请求、消费引擎事件。
 - 与引擎的唯一代码合同是 `packages/engine-client`（固定的 OpenAPI 合同 + 生成类型）。BFF 禁止手写与引擎平行的字段定义；合同升级流程见 [packages/engine-client/README.md](packages/engine-client/README.md)。
 
