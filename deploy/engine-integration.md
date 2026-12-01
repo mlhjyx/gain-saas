@@ -145,7 +145,7 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
 
 - `POST /api/internal/v1/platform-machine-tokens` 经内部 TLS 提供 `temporal-customer-client`、`temporal-customer-worker` 和 `capability-request`。生产签发继续校验 mTLS 客户端证书及其 CN。客户 Temporal 令牌用 `/.well-known/temporal-runtime-jwks.json` 验签，探针身份用 `/.well-known/machine-jwks.json` 验签。
 - `POST /api/internal/v1/platform-automation/capabilities` 经内部 TLS 接收 `{ nonce }`，实时读取 `R4_DEPLOYMENT_BINDING_FILE`，对已撤销、过期或无效的绑定返回 503。响应仍为 `application/jose`，以 `/.well-known/platform-capability-jwks.json` 验签。平台任务退役后，`rows` 为空数组。
-- 工作区 `gctl switch-backend` 第 5 步继续更新部署绑定，第 6 步需验证签名、issuer、audience、新镜像的 `backendSha`、nonce、有效期及 `rows: []`。消费者租约表及读写路径保留，原四个平台任务的心跳已停。
+- 工作区 `gctl switch-backend` 第 5 步继续更新部署绑定。第 6、8 步的探针需验签并核对 issuer、audience、新镜像的 `backendSha`、nonce、有效期及 `rows: []`，原先检查四条 `temporal_proof` 的逻辑随定时任务退役。消费者租约表及读写路径保留，原四个平台任务的心跳已停。
 
 ### 预算第二步停机窗口
 

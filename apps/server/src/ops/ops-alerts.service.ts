@@ -120,7 +120,7 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
         enabledSources: enabledSanctions.length,
         maxAgeDays: Number(maxAgeDays.toFixed(2)),
       },
-      remediation: '确认 sanctions-refresh 调度正常运行，避免超过 7 天触发 fail-closed 拦截。',
+      remediation: '检查客户 Worker 的制裁名单刷新任务，避免名单过期后拦截人工采纳。',
     });
   } else {
     alerts.push({

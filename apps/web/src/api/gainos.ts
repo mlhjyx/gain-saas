@@ -1527,7 +1527,7 @@ export const gainosApi = {
       peerExclusionNotes?: string[];
     },
   ) => requestClient.post<Icp>(`/companies/${companyId}/icps`, input ?? {}),
-  /** Phase 2A：UN Comtrade 目标国推荐（只读，零 Grant）。 */
+  /** UN Comtrade 目标国推荐（只读）。 */
   marketRecommendations: (companyId: string, params?: { hsCodes?: string; limit?: number }) =>
     requestClient.get<Record<string, unknown>>(
       `/companies/${companyId}/market-recommendations`,
