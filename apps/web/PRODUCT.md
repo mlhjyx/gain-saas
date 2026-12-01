@@ -51,7 +51,7 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
   - **商机与受控外联**：QGO / SAO / 商业结果、T0 轻触达（注意当前对已合格线索打开外链即记录 `contacted: true`，业务口径待裁决）与 T1 外发运维/BYO 邮箱/回复副驾已入库；代码默认关闭真实发信（`OUTREACH_SEND_ENABLED=false`）并开启影子模式（`CAMPAIGN_EXECUTION_SHADOW=true`），实际环境开关未知，正式发信与授权待定；
   - **预付积分钱包**：`#247` 已覆盖共用寻源任务入口预占与终态结算，`#255` 支持可配置新企业试用赠点；代码默认关闭钱包计费，实际环境开关未知，正式收费规则与不明受理预占对齐待定；
   - **建站系统（Site Builder）**：租户端无用户入口（路由与页面均为零）；独立站沿用引擎独立上下文，正式冻结依 [PRD4-D1](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/conflict-register.md) 裁决，SaaS 开放范围另待确定；
-  - **保持待定的后续方向**：正式发信、授权、商业收费、Discovery v3 切换、去租户化与未来前端框架（`CON-FE-006`）均保持待定，详见[当前状态](../../docs/status/current.md)。
+  - **保持待定的后续方向**：正式发信、授权、商业收费、Discovery v3 切换、去租户化与未来前端框架（`CON-FE-006`）均保持待定。
 
 ## Brand Commitments
 
@@ -62,7 +62,7 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
 
 ## Evidence on Hand
 
-- 已有集成验证、页面走查与 BFF mock 旅程。最近的源码、CI、制品与用户验收状态统一见[当前状态](../../docs/status/current.md)。
+- 最近的源码、CI、制品与用户验收状态以实际环境读回和对应验收记录为准。
 - **明确缺失（严禁虚构）**：仓库不包含可对外公开展示的真实客户证言、客户 Logo 墙、第三方行业评测报告或公开转化率基准，任何界面与引导文案均不得自行编造。
 - **待后续补充**：是否准备经授权的脱敏行业样板数据用于空态教学与引导展示。
 

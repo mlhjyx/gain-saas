@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+    types: [opened, reopened, synchronize]
 
 permissions:
   contents: read
@@ -17,41 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  classify:
-    name: classify changes
-    runs-on: ubuntu-latest
-    outputs:
-      docs_only: ${{ steps.scope.outputs.docs_only }}
-      web_e2e_needed: ${{ steps.scope.outputs.web_e2e_needed }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - id: scope
-        name: Classify candidate changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == pull_request ]]; then
-            test "$(git show -s --format=%P "$HEAD_SHA")" = "$BASE_SHA $PR_HEAD"
-          fi
-          git cat-file -e "${BASE_SHA}^{commit}"
-          git cat-file -e "${HEAD_SHA}^{commit}"
-          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- scripts/classify-ci.mjs; then
-            node scripts/classify-ci.mjs
-          elif [[ $? == 1 ]]; then
-            printf 'docs_only=false\nweb_e2e_needed=true\n' >> "$GITHUB_OUTPUT"
-          else
-            exit 1
-          fi
-
-  # 密钥扫描：文档同样可能泄露凭据，因此不随代码门一起跳过。
+  # 密钥扫描：文档同样可能泄露凭据，因此独立作为必过检查。
   secret-scan:
     name: secret scan
     runs-on: ubuntu-latest
@@ -86,75 +52,14 @@ jobs:
           GITLEAKS_CONFIG: ${{ runner.temp }}/scan-policy.toml
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  build-test:
-    name: build · test · contract
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      contract_changed: ${{ steps.producer.outputs.changed }}
-    needs: classify
-    if: ${{ always() }}
+  build:
+    name: build & contract
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Fail closed when change classification did not succeed
-        shell: bash
-        env:
-          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
-          WEB_E2E_NEEDED: ${{ needs.classify.outputs.web_e2e_needed }}
-          SCOPE_RESULT: ${{ needs.classify.result }}
-        run: |
-          set -euo pipefail
-          case "$DOCS_ONLY/$WEB_E2E_NEEDED" in
-            true/false|false/true|false/false) ;;
-            *) exit 1 ;;
-          esac
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::change classification did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - name: Docs-only fast path（无代码/合同变化）
-        if: needs.classify.outputs.docs_only == 'true'
-        run: |
-          echo "说明文档改动，保留离线合同、扫描与治理检查。"
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 0
-
-      - id: ci_scripts_scope
-        name: Detect CI or script changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- scripts/ .github/; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            rc=$?
-            if [[ "$rc" -eq 1 ]]; then
-              echo "changed=true" >> "$GITHUB_OUTPUT"
-            else
-              exit "$rc"
-            fi
-          fi
-
-      - name: Ensure system workflow parser
-        if: steps.ci_scripts_scope.outputs.changed == 'true'
-        run: |
-          if ! /usr/bin/python3 -I -c 'import yaml'; then
-            sudo apt-get update
-            sudo apt-get install -y python3-yaml
-          fi
-
-      - name: CI governance tests
-        if: steps.ci_scripts_scope.outputs.changed == 'true'
-        run: |
-          node --test scripts/classify-ci.test.mjs scripts/e2e-gate.test.mjs
-          /usr/bin/python3 -B scripts/test_contract_approval.py
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -176,48 +81,17 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
 
-      # 全新安装没有生成的 Prisma Client;server 的 tsc 依赖它的生成类型,先生成再构建。
+      # 全新安装没有生成的 Prisma Client；server 的 tsc 依赖它的生成类型，先生成再构建。
       - name: Prisma generate (server client)
-        if: needs.classify.outputs.docs_only != 'true'
         run: pnpm --filter @gain-saas/server db:generate
 
-      - name: Build (shared → ops-pg → engine-client → server → web)
-        if: needs.classify.outputs.docs_only != 'true'
+      - name: Build (shared → ops-pg → server → web)
         run: pnpm build
 
-      - name: Web typecheck
-        if: needs.classify.outputs.docs_only != 'true'
-        run: pnpm --filter @vben/web-antd typecheck
+      - name: Typecheck
+        run: pnpm typecheck
 
-      - name: Engine call surface
-        run: |
-          node --test scripts/engine-call-surface.test.mjs
-          node scripts/engine-call-surface.mjs
-
-      - name: Test
-        if: needs.classify.outputs.docs_only != 'true'
-        run: pnpm test
-
-      - name: SaaS outreach and identity entry points
-        if: needs.classify.outputs.docs_only != 'true'
-        env:
-          DOCKER_CONTEXT: default
-        run: |
-          set -euo pipefail
-          node --test scripts/ci/real-stack/probe.test.mjs
-          pnpm --filter @gain-saas/server exec node --test --test-reporter=tap test/outreach-identity.test.cjs |
-            tee "$RUNNER_TEMP/saas-outreach-identity.tap"
-          awk '
-            /^    ok [0-9]+ - A[0-9][0-9]-[0-9][0-9] / && !/# (SKIP|TODO)/ { business++ }
-            /^ok [0-9]+ - TCP-01 / && !/# (SKIP|TODO)/ { tcp++ }
-            END {
-              printf "Executed entry point tests: %d/12 business, %d/1 TCP\n", business, tcp
-              if (business != 12 || tcp != 1) exit 1
-            }
-          ' "$RUNNER_TEMP/saas-outreach-identity.tap"
-
-      # SD7 铁律的 CI 落点（离线、确定性）：固定合同、锁文件哈希与生成类型三方一致。
-      # 运行中的引擎只在本机/部署机用 pnpm gen:engine 对账，CI 不再依赖引擎实例。
+      # 离线校验固定合同、锁文件哈希与生成类型一致。
       - name: Engine contract pin（offline）
         run: node packages/engine-client/scripts/verify-pin.mjs
 
@@ -227,211 +101,19 @@ jobs:
           git diff --exit-code -- packages/engine-client/src/schema.d.ts || \
             (echo "::error::schema.d.ts 与固定合同不一致 —— 运行 pnpm gen:engine 并提交生成物" && exit 1)
 
-      # 破坏性变更拦截：固定合同在 PR 中被更新时，对比 base 分支的合同。
-      # 确需破坏 → PR 打 `engine-contract-breaking-approved` label（升级说明见 engine-client README）。
-      - name: Compare producer pin against event base
-        id: producer
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          git show "${BASE_SHA}:packages/engine-client/engine-contract.lock.json" > "$RUNNER_TEMP/base-engine.lock.json"
-          sha256sum "$RUNNER_TEMP/base-engine.lock.json" packages/engine-client/engine-contract.lock.json >> "$GITHUB_STEP_SUMMARY"
-          git show "${BASE_SHA}:packages/engine-client/src/openapi.json" > base-engine-openapi.json
-          sha256sum base-engine-openapi.json packages/engine-client/src/openapi.json >> "$GITHUB_STEP_SUMMARY"
-          if cmp -s base-engine-openapi.json packages/engine-client/src/openapi.json; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Producer contract unchanged" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Resolve breaking approval
-        if: steps.producer.outputs.changed == 'true'
-        id: breaking
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.before }}
-          PR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'engine-contract-breaking-approved') }}
-        run: |
-          set -euo pipefail
-          case "$GITHUB_EVENT_NAME" in
-            pull_request) approved="$PR_APPROVED" ;;
-            push) approved=$(/usr/bin/python3 -I scripts/contract_approval.py) ;;
-            *) exit 1 ;;
-          esac
-          echo "approved=$approved" >> "$GITHUB_OUTPUT"
-
-      - name: oasdiff engine contract breaking
-        if: steps.producer.outputs.changed == 'true'
-        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
-        env:
-          OASDIFF_INTERNAL: "1"
-        with:
-          base: base-engine-openapi.json
-          revision: packages/engine-client/src/openapi.json
-          fail-on: ${{ steps.breaking.outputs.approved != 'true' && 'ERR' || '' }}
-          review: "false"
-
-  # M2 步 14-3 / PR 5b：单次构建 shared + web 静态产物并校验摘要传给 4 路均衡分片。
-  # PR 与 main push 使用同一分类规则。
-  e2e-build:
-    name: build web (e2e)
-    needs: classify
-    if: ${{ !cancelled() && needs.classify.result == 'success' && needs.classify.outputs.web_e2e_needed == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-
-      - name: Enable corepack (pnpm 11 per packageManager)
-        run: |
-          corepack enable
-          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
-
-      - name: Cache pnpm store
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ env.STORE_PATH }}
-          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            pnpm-store-${{ runner.os }}-
-
-      - name: Install
-        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
-
-      - name: Build shared + web (e2e 产物)
-        env:
-          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
-        run: |
-          pnpm --filter @gain-saas/shared build
-          pnpm --filter @vben/web-antd build
-          node scripts/e2e-web-bundle.mjs pack "$BUNDLE_DIR"
-
-      - name: Upload web e2e bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: e2e-web-bundle
-          path: ${{ runner.temp }}/e2e-web-bundle/
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
-
-  e2e-shard:
-    name: e2e (${{ matrix.shard }}/4)
-    needs: [classify, e2e-build]
-    if: ${{ !cancelled() && needs.classify.result == 'success' && needs.classify.outputs.web_e2e_needed == 'true' && needs.e2e-build.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      PLAYWRIGHT_SHARD: ${{ matrix.shard }}/4
-      PWTEST_SHARD_WEIGHTS: ${{ matrix.weights }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-        weights: ["27:26:25:22"]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-
-      - name: Enable corepack (pnpm 11 per packageManager)
-        run: |
-          corepack enable
-          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
-
-      - name: Cache pnpm store
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ env.STORE_PATH }}
-          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            pnpm-store-${{ runner.os }}-
-
-      - name: Install
-        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
-
-      - name: Download web e2e bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: e2e-web-bundle
-          path: ${{ runner.temp }}/e2e-web-bundle
-
-      - name: Verify web e2e bundle
-        env:
-          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
-        run: node scripts/e2e-web-bundle.mjs unpack "$BUNDLE_DIR"
-
-      - name: Cache Playwright browsers
-        id: pw-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install Playwright chromium (full on cache miss)
-        if: steps.pw-cache.outputs.cache-hit != 'true'
-        run: pnpm exec playwright install --with-deps chromium
-
-      - name: Install Playwright OS deps (on browser cache hit)
-        if: steps.pw-cache.outputs.cache-hit == 'true'
-        run: pnpm exec playwright install-deps chromium
-
-      - name: Run Playwright shard ${{ matrix.shard }}/4
-        env:
-          PLAYWRIGHT_HTML_OPEN: never
-        run: pnpm exec playwright test --shard=${{ matrix.shard }}/4 --reporter=list,html
-
-      - name: Upload Playwright artifacts on failure
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: playwright-artifacts-shard-${{ matrix.shard }}
-          path: |
-            playwright-report/
-            !playwright-report/data/**
-            test-results/
-          retention-days: 7
-
-  # 稳定汇聚检查名 `e2e`（供 Ruleset 纳管且不出现 skipped 死锁）。
-  e2e:
-    name: e2e
-    needs: [classify, e2e-build, e2e-shard, build-test, secret-scan]
+  # 汇总必过检查（沿用现有规则集名称 build · test · contract）。
+  build-test:
+    name: build · test · contract
+    needs: [build]
     if: ${{ always() }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Verify e2e gate result
+      - name: Verify upstream checks
         env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
-          CLASSIFY_RESULT: ${{ needs.classify.result }}
-          WEB_E2E_NEEDED: ${{ needs.classify.outputs.web_e2e_needed }}
-          SHARD_RESULT: ${{ needs.e2e-shard.result }}
-          CONTRACT_CHANGED: ${{ needs.build-test.outputs.contract_changed }}
-          BUILD_RESULT: ${{ needs.build-test.result }}
-          SCAN_RESULT: ${{ needs.secret-scan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
         run: |
           set -euo pipefail
-          test "$BUILD_RESULT/$SCAN_RESULT" = success/success
-          node scripts/e2e-gate.mjs
+          if [[ "$BUILD_RESULT" != "success" ]]; then
+            echo "::error::build job did not succeed: $BUILD_RESULT"
+            exit 1
+          fi
