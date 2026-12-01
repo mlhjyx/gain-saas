@@ -41,6 +41,7 @@ overrides:
   multer: 2.5.0
   pinia: 'catalog:'
   prosemirror-view: ^1.42.6
+  tinypool: 2.1.2
   vue: 'catalog:'
 
 catalog:
