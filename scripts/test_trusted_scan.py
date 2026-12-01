@@ -6,12 +6,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from ci_integrity import read_yaml
+
+import yaml
 
 
 class TrustedScan(unittest.TestCase):
     def test_candidate_relaxations_and_existing_exception(self):
-        steps = read_yaml(Path('.github/workflows/ci.yml').read_text())['jobs']['secret-scan']['steps']
+        workflow = yaml.load(Path('.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)
+        steps = workflow['jobs']['secret-scan']['steps']
         loader = next(s['run'] for s in steps if s.get('name') == 'Load committed scanning policy')
         for trusted_toml in (True, False):
             with self.subTest(trusted_toml=trusted_toml), tempfile.TemporaryDirectory() as temp:

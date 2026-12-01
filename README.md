@@ -56,6 +56,6 @@ pnpm dev:server            # API http://127.0.0.1:4020
 pnpm dev:web               # vben dev（vite），代理到 4020
 ```
 
-提交前按改动范围跑 `pnpm lint:terms`、`pnpm lint:date`、`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。根 `pnpm test` 及 CI 治理脚本（`scripts/ci_integrity.py`、`scripts/e2e-gate.test.mjs`、`scripts/e2e-shard-union.test.mjs`）依赖系统 `/usr/bin/python3` 与 `python3-yaml`（PyYAML），缺少时会直接报错失败而不会静默跳过。PR 上的 CI 执行同名检查；CI 浏览器分片失败归档（`playwright-artifacts-shard-*`）为消除重复附件排除了 `playwright-report/data/**`（离线 HTML 内的附件跳转链接失效），排障时直接打开 `playwright-report/index.html` 查看首错与调用日志，轨迹文件（`npx playwright show-trace`）、失败截图与 `error-context.md` 从同制品的 `test-results/` 目录打开。
+提交前按改动范围跑 `pnpm lint:terms`、`pnpm lint:date`、`pnpm --filter @gain-saas/server test`、`pnpm build`；前端改动另跑 `pnpm exec playwright test`。根 `pnpm test` 中的分片清单测试（`scripts/e2e-shard-union.test.mjs`）及可信扫描回归（`scripts/test_trusted_scan.py`）依赖系统 `/usr/bin/python3` 与 `python3-yaml`（PyYAML），缺少时会直接报错失败而不会静默跳过。PR 上的 CI 执行同名检查；CI 浏览器分片失败归档（`playwright-artifacts-shard-*`）为消除重复附件排除了 `playwright-report/data/**`（离线 HTML 内的附件跳转链接失效），排障时直接打开 `playwright-report/index.html` 查看首错与调用日志，轨迹文件（`npx playwright show-trace`）、失败截图与 `error-context.md` 从同制品的 `test-results/` 目录打开。
 
 引擎 OpenAPI 合同：`pnpm gen:engine` 从运行中的引擎拉取 `/api/docs-json` 并生成 `packages/engine-client/src/{openapi.json,schema.d.ts}`。只在升级引擎合同时运行并提交生成物；CI 离线校验 `schema.d.ts` 与固定合同一致、固定合同与 `engine-contract.lock.json` 记录的哈希一致。升级与破坏性变更流程见 [packages/engine-client/README.md](packages/engine-client/README.md)。

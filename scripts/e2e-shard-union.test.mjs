@@ -37,7 +37,13 @@ function readWorkflowShardConfig() {
         "matrix = doc['jobs']['e2e-shard']['strategy']['matrix']",
         "build_steps = doc['jobs']['e2e-build']['steps']",
         "pack_step = next(s for s in build_steps if s.get('name') == 'Build shared + web (e2e 产物)')",
+        "aggregate_steps = doc['jobs']['e2e']['steps']",
+        "download = next(s for s in aggregate_steps if s.get('name') == 'Download web e2e bundle')",
+        "union = next(s for s in aggregate_steps if s.get('name') == 'Verify e2e shard plan union')",
         "print(json.dumps({",
+        "  'downloadId': download.get('id'),",
+        "  'downloadBeforeUnion': aggregate_steps.index(download) < aggregate_steps.index(union),",
+        "  'unionCondition': union['if'],",
         "  'shards': matrix['shard'],",
         "  'matrixWeights': matrix['weights'],",
         "  'producerWeights': pack_step.get('env', {}).get('PWTEST_SHARD_WEIGHTS')",
@@ -47,6 +53,13 @@ function readWorkflowShardConfig() {
     { encoding: "utf8" },
   );
   const parsed = JSON.parse(out);
+  assert.ok(parsed.downloadBeforeUnion, "the aggregate must download before verifying the union");
+  assert.equal(parsed.downloadId, "web_e2e_bundle");
+  assert.equal(
+    parsed.unionCondition,
+    "${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' && steps.web_e2e_bundle.conclusion != 'failure' }}",
+    "only an explicit download failure exempts the requested union check",
+  );
   assert.deepEqual(parsed.shards, ["1", "2", "3", "4"]);
   assert.equal(parsed.matrixWeights.length, 1);
   const weights = parsed.matrixWeights[0];
