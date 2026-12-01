@@ -59,21 +59,6 @@ function parseHttpHostname(raw: unknown): { normalizedUrl: string; host: string 
   }
 }
 
-/**
- * 严格按 hostname 判定是否为卖家自建档白名单店铺（仅限 1688 / 阿里国际站，与买家黑名单彻底隔离）。
- */
-export function isSellerMarketplaceStoreUrl(raw: unknown): raw is string {
-  const parsed = parseHttpHostname(raw);
-  if (!parsed) return false;
-  const { host } = parsed;
-  return (
-    host === '1688.com' ||
-    host.endsWith('.1688.com') ||
-    host === 'alibaba.com' ||
-    host.endsWith('.alibaba.com')
-  );
-}
-
 export function parseSellerIntakeSource(raw: string): SellerIntakeSourceResult {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -156,79 +141,6 @@ function asStringList(value: unknown): string[] {
   if (Array.isArray(value)) return uniqueStrings(value);
   if (typeof value === 'string' && value.trim()) return [value.trim()];
   return [];
-}
-
-/**
- * 按卖方产品与行业自动派生同行排除词（避免卖组件搜出组件厂、卖泵阀搜出竞品泵厂）。
- */
-export function derivePeerExclusions(
-  products: ReadonlyArray<string>,
-  industry?: string | null,
-): string[] {
-  const corpus = [...products, industry ?? ''].join(' ').toLowerCase();
-  const derived: string[] = [];
-  if (/光伏|太阳能|组件|电池片|逆变器|储能|solar|pv|photovoltaic|bipv|hjt|topcon/i.test(corpus)) {
-    derived.push('同类光伏组件/电池片制造商', '上游硅片与辅材代工厂');
-  }
-  if (/泵|阀|压缩机|流体|pump|valve|compressor|hydraulic/i.test(corpus)) {
-    derived.push('同类工业泵阀整机制造商', '竞品流体设备原厂');
-  }
-  if (/机器人|机械臂|伺服|自动化|传感器|robot|cobot|servo|automation|plc/i.test(corpus)) {
-    derived.push('同类工业机器人本体厂商', '纯软件 RPA 服务商');
-  }
-  if (/医疗|器械|诊断|医用|medical|ivd|surgical|clinic/i.test(corpus)) {
-    derived.push('同类医疗器械生产原厂', '非医疗美容消费品商户');
-  }
-  if (/机加工|cnc|冲压|注塑|钣金|轴承|紧固件|machining|casting|stamping|bearing/i.test(corpus)) {
-    derived.push('同类代工加工厂与外协同行');
-  }
-  if (derived.length === 0 && products.length > 0) {
-    derived.push('同赛道上游生产制造商', '竞品原厂与纯贸易同行');
-  }
-  return uniqueStrings(derived);
-}
-
-export function buildThreeLayerPreview(input: {
-  companyName?: string | null;
-  industry?: string | null;
-  products?: ReadonlyArray<string>;
-  sellingPoints?: ReadonlyArray<string>;
-  technicalSpecs?: ReadonlyArray<string>;
-  sourceSummary?: string | null;
-  targetMarkets?: ReadonlyArray<string>;
-  buyerRoles?: ReadonlyArray<string>;
-  categoryBroad?: string | null;
-  procurementScenario?: string | null;
-  procurementScenarios?: ReadonlyArray<string>;
-  customExclusions?: ReadonlyArray<string>;
-}): ThreeLayerProfileView {
-  const products = uniqueStrings(input.products ?? []);
-  const autoDerived = derivePeerExclusions(products, input.industry);
-  const custom = uniqueStrings(input.customExclusions ?? []);
-  return {
-    sellerProfile: {
-      companyName: (input.companyName ?? '').trim(),
-      industry: (input.industry ?? '').trim(),
-      products,
-      sellingPoints: uniqueStrings(input.sellingPoints ?? []),
-      technicalSpecs: uniqueStrings(input.technicalSpecs ?? []),
-      sourceSummary: (input.sourceSummary ?? '').trim(),
-    },
-    buyerSpec: {
-      targetMarkets: normalizeMarketCodes(input.targetMarkets ?? []),
-      buyerRoles: uniqueStrings(input.buyerRoles ?? []),
-      categoryBroad: (input.categoryBroad ?? '').trim(),
-      procurementScenario: input.procurementScenario?.trim() || null,
-      procurementScenarios: uniqueStrings(input.procurementScenarios ?? []),
-      keywords: [],
-    },
-    peerExclusions: {
-      autoDerived,
-      custom,
-      combined: uniqueStrings([...autoDerived, ...custom]),
-      rationale: null,
-    },
-  };
 }
 
 /**
@@ -412,7 +324,7 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-export function normalizeComtradeRecommendations(raw: unknown): ComtradeMarketRecommendation[] {
+function normalizeComtradeRecommendations(raw: unknown): ComtradeMarketRecommendation[] {
   let list: unknown[] = [];
   if (Array.isArray(raw)) {
     list = raw;

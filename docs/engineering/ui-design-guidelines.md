@@ -55,8 +55,6 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 12. **验收方式**
     - 按 [UX-15](#ux-15) 验证，请没看过文档的人独立完成主流程。需要口头解释内部概念时，回到设计定位原因。
 
-判断标准一句话：**运营不需要知道 new-api、模型别名或接口路径，也能把 AI 配好并看到成功。**
-
 ### 空状态补充（2026-11-22）
 
 空态给 **2–3 条真实可行的起步路径**（例如新建 / 导入 / 从上游转入），主行动按上面的第 9 条呈现。禁止只写“暂无数据”。
@@ -89,11 +87,11 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ## 产品体验执行要求（UX-01–UX-16）
 
-任务卡写明角色、用户结果及适用编号，按影响选验收场景。Backend 链接指向 2026-08 的目标规范（`ACTIVE_INPUT`）。SaaS 以现役规则和接口合同为准。
+任务卡写明角色、用户结果及适用编号，按影响选验收场景。SaaS 以现役规则和接口合同为准。
 
 ### UX-01
 
-按目标规范 [EXP-FE-001][exp] 和[系统承担推导、发现与校验](#用户友好设计准则)设计主路径。验收走真实入口，核对任务结果及缺数据或依赖不可用时的下一步。
+按[系统承担推导、发现与校验](#用户友好设计准则)设计主路径。验收走真实入口，核对任务结果及缺数据或依赖不可用时的下一步。
 
 ### UX-02
 
@@ -105,11 +103,11 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-04
 
-按目标规范[§6 分级自动化][ai]评估动作，按实际授权执行。验收查低风险动作能否纠正、服务端是否拒绝越权、重试是否幂等且符合费用约束。
+按分级自动化评估动作风险，按实际授权执行。验收查低风险动作能否纠正、服务端是否拒绝越权、重试是否幂等。
 
 ### UX-05
 
-按[统一业务词表][constraints]、目标规范 [EXP-FE-011][exp] 和[组件实现路径][components]处理同一概念及状态。验收对照受影响入口的状态、金额、文案和动作，检查适用角色、语言和主题。
+按[统一业务词表][constraints]和[组件实现路径][components]处理同一概念及状态。验收对照受影响入口的状态、金额、文案和动作，检查适用角色、语言和主题。
 
 ### UX-06
 
@@ -129,11 +127,11 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-10
 
-按目标规范 [EXP-FE-002、EXP-FE-012][exp] 和[产品原则][principles]衔接用户目标与业务结果。验收从指定入口完成任务，再从获准入口找回同一结果。
+按[产品原则][principles]衔接用户目标与业务结果。验收从指定入口完成任务，再从获准入口找回同一结果。
 
 ### UX-11
 
-按目标规范的[§1 控制链、§2 四类信息][ai]及[字段映射](#33-字段金额与状态映射)呈现证据和状态。验收用真实回执和权限核对状态、可见证据和下一步。
+按控制链与[字段映射](#33-字段金额与状态映射)呈现证据和状态。验收用真实回执和权限核对状态、可见证据和下一步。
 
 ### UX-12
 
@@ -160,11 +158,11 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 #### 3.1 信息架构与组件
 
 - 角色和场景见[产品定义][users]及[作业环境][context]。重大方向用同一业务样例比较实质不同的方案，由负责人决定。组件覆盖实际状态，参数见[设计系统][system]。
-- 图表参照目标规范的[数据可视化][charts]，按比较、趋势或组成选图，注明来源。分母缺失或不适用时说明口径，省略百分比。雷达图等维度评分缺失时，不在零点绘制，改为空缺并标「未评分」，且不计入均值（有效维度不足 3 项时不画多边形，改用文字说明）。运营诊断范围见[角色权限][users]。
+- 图表按比较、趋势或组成选图，注明来源。分母缺失或不适用时说明口径，省略百分比。雷达图等维度评分缺失时，不在零点绘制，改为空缺并标「未评分」，且不计入均值（有效维度不足 3 项时不画多边形，改用文字说明）。运营诊断范围见[角色权限][users]。
 
 #### 3.2 AI、长任务与人工控制
 
-- 参照目标规范的[§4 证据、§5 审核与批准][ai]，按合同显示获准披露的输入范围、费用依据和结果。
+- 按合同显示获准披露的输入范围、依据、审批状态和结果。
 - 用原任务标识读回状态，按回执区分受理、部分完成与终态。回执不明时先核对原请求，确认可重试后再执行。取消待确认与已停止分别呈现。撤销、取消和恢复入口须有服务端支持。
 - 通知按重要性与操作需要分级。后台更新保留编辑和焦点，必要异常持续可见。无法测量进度时表达等待状态。
 
@@ -180,19 +178,14 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 #### 3.5 恢复、适配与无障碍
 
-- 参照目标规范的[§2 状态、§4 并发][states]。刷新、返回或重连时回读原对象，遇到版本冲突提示处理路径。退出、权限或上下文变化时清除或隔离旧数据，对可能丢失的未保存内容提前告知。
+- 刷新、返回或重连时回读原对象，遇到版本冲突提示处理路径。退出、权限或上下文变化时清除或隔离旧数据，对可能丢失的未保存内容提前告知。
 - 按[现行无障碍要求][accessibility]和[设计系统响应式规则][responsive]实测受影响任务的键盘、焦点、缩放、读屏、长文本和适用内容区宽度。窄屏操作受限时提供合同允许的继续路径。
 
 #### 3.6 真实任务验收
 
 - 用可比的任务、角色、数据规模和环境比较基线与候选，按风险选择完成情况、操作数、用时、错误、恢复或理解情况。
-- 参考目标规范的[测试层级][tests]，按影响实测浏览器或隔离接口，复验失败路径。各检查记录实测覆盖，真实用户验收另记。新增行为采集依现行隐私及授权要求。
+- 按影响实测浏览器或隔离接口，复验失败路径。各检查记录实测覆盖，真实用户验收另记。新增行为采集依现行隐私及授权要求。
 
-[exp]: https://github.com/mlhjyx/global-backend/blob/main/docs/frontend/01-product-experience-principles.md#1-原则
-[ai]: https://github.com/mlhjyx/global-backend/blob/main/docs/frontend/08-ai-approval-evidence-and-human-control.md
-[charts]: https://github.com/mlhjyx/global-backend/blob/main/docs/frontend/09-design-system-and-content-guidelines.md#7-图标图片和数据可视化
-[states]: https://github.com/mlhjyx/global-backend/blob/main/docs/frontend/07-state-error-degradation-and-recovery.md
-[tests]: https://github.com/mlhjyx/global-backend/blob/main/docs/frontend/12-analytics-testing-and-release-evidence.md#5-测试层级
 [constraints]: ../../apps/web/PRODUCT.md#capabilities-and-constraints
 [principles]: ../../apps/web/PRODUCT.md#product-principles
 [brand]: ../../apps/web/PRODUCT.md#brand-commitments

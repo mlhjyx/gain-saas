@@ -9,7 +9,7 @@
 | 仓库概览与本地运行 | [README.md](../README.md) | 仓结构、独立开发环境启动与常用命令 |
 | 工程执行规则 | [AGENTS.md](../AGENTS.md) | 仓边界、工作区约定、开发与 PR 规则 |
 | 现役 Web 产品说明 | [apps/web/PRODUCT.md](../apps/web/PRODUCT.md) | 现役 Vue 3 / Vben 5 / Ant Design Vue 角色、导航与功能边界 |
-| 引擎对接与部署 | [deploy/engine-integration.md](../deploy/engine-integration.md) | 身份、预算模式、平台授权模式（R4 / `internal_db`）与事件对接 |
+| 引擎对接与部署 | [deploy/engine-integration.md](../deploy/engine-integration.md) | 身份验签、角色映射、客户 Temporal 机器身份与事件消费 |
 | 引擎 OpenAPI 固定合同 | [packages/engine-client/README.md](../packages/engine-client/README.md) | 离线 pin 校验、`schema.d.ts` 生成与合同升级步骤 |
 
 ## `docs/api/` — 公开接口说明

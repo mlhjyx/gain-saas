@@ -1,17 +1,6 @@
 /**
- * 引擎响应信封(envelope)与 BFF 透传信封的类型。
- * 引擎响应形如 { data, ...page 字段 };BFF 失败时返回 { error: {...}, meta? }。
+ * BFF 给前端的错误响应信封：用户文案三层 + 技术详情（前端折叠）。
  */
-
-export interface EngineErrorBody {
-  error: {
-    code: string;
-    message: string;
-    details?: unknown;
-  };
-}
-
-/** BFF 给前端的错误响应:用户文案三层 + 技术详情(前端折叠)。 */
 export interface ClientErrorBody {
   error: {
     code: string;

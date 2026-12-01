@@ -5,7 +5,7 @@
 - 引擎 API 基路径：**`{ENGINE_ORIGIN}/api/v1`**（全局前缀 `/api` + URI 版本化，默认 v1）；文档/合同端点（`/api/docs-json`）不在版本化前缀下。
 - `pnpm gen`（或根目录 `pnpm gen:engine`）：从运行中的引擎 `GET /api/docs-json` 拉取合同 → `src/openapi.json` → `openapi-typescript` 生成 `src/schema.d.ts`。只在**升级引擎合同**时运行。
 - `pnpm -F @gain-saas/engine-client gen:types`：只从仓库内的固定合同重新生成 `src/schema.d.ts`（离线）。
-- BFF 禁止手写与引擎平行的字段定义（技术方案 §6）；生成物不得手工编辑。
+- BFF 禁止手写与引擎平行的字段定义；生成物不得手工编辑。
 
 ## 合同固定（pin）与 CI
 
@@ -24,9 +24,7 @@
 
 ## 已用接口清单（手工维护）
 
-[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。合并后，引擎仓用该提交的清单更新 `packages/contracts/consumers/gain-saas.json`，再移除对应引擎路由。
-
-平台撤销、fence-ACK JWKS、渠道试跑和运行已移出清单。渠道注册、状态变更、探针、存量记录和审核仍在用。固定 OpenAPI 和生成类型按独立合同升级流程更新。
+[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。合并后，引擎仓用该提交的清单更新 `packages/contracts/consumers/gain-saas.json`，再移除对应引擎路由。固定 OpenAPI 和生成类型按上方独立合同升级流程更新。
 
 客户 Temporal 机器令牌和 JWKS 由 SaaS 提供给引擎侧，现行接线见 [客户 Temporal 机器身份](../../deploy/engine-integration.md#4-客户-temporal-机器身份)。
 

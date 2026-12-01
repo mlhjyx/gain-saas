@@ -1,6 +1,0 @@
-{
-  "schemaVersion": "bff-openapi-coverage/v1",
-  "pinnedAt": "2026-11-30",
-  "reason": "固定到 mlhjyx/global-backend@a1d1e22b99dfe0c1dc4bb067344bafdd5c6d9b8f 的 code-first 合同。全部 123 条通用 BFF 路由仍有合同覆盖。",
-  "uncovered": []
-}

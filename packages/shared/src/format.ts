@@ -1,11 +1,8 @@
 /**
- * 日期/时间显示的唯一口径（v3.0 ch07 QW14）。
+ * 日期/时间显示的唯一口径。
  *
- * 租户界面此前 14 个视图各写各的 `toLocaleString()`：同一时刻在不同时区、
- * 不同浏览器 locale 下显示成完全不同的字符串，审计与截图无法对照。
- * 这里固定为「YYYY-MM-DD」「YYYY-MM-DD HH:mm」两种形状（本地时区），
- * 视图只能用 DateText 组件或本文件的函数；`scripts/lint-date-format.mjs`
- * 会在 CI 里禁止 views 直接调用 toLocale*。
+ * 固定为「YYYY-MM-DD」「YYYY-MM-DD HH:mm」两种形状（本地时区），
+ * 视图统一使用本文件函数，避免各页面 `toLocaleString()` 随环境漂移。
  */
 
 export type DateInput = Date | null | number | string | undefined;
@@ -34,15 +31,8 @@ export function formatDateTime(value: DateInput): string {
   return `${formatDate(date)} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-/** 日期时间到秒：2026-11-09 17:05:42（审计/轨迹这类需要精确时刻的场合）。 */
-export function formatDateTimeSeconds(value: DateInput): string {
-  const date = toDate(value);
-  if (!date) return '';
-  return `${formatDateTime(date)}:${pad2(date.getSeconds())}`;
-}
-
 /** 默认美元兑人民币展示汇率（仅用于前端人民币展示折算，不改变底层 micro-USD 接口字段）。 */
-export const DEFAULT_USD_TO_CNY_RATE = 7.2;
+const DEFAULT_USD_TO_CNY_RATE = 7.2;
 
 /**
  * 将引擎 micro-USD 数值按可配置汇率折算为人民币（¥）展示：

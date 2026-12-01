@@ -158,36 +158,6 @@ export const ENGINE_ERROR_COPY = {
       next: "Go back to the list; if the link came from someone else, confirm you joined the right workspace.",
     },
   },
-  EXECUTION_BUDGET_AUTHORITY_REVOKED: {
-    title: '执行预算授权已被平台撤销',
-    why: '平台策略发生了变化,这期间的写操作会被引擎拒绝,操作没有写入任何数据。',
-    next: '稍后重试;若持续出现请联系运营确认平台策略状态。',
-    en: {
-      title: "The execution-budget authorization was revoked by the platform",
-      why: "The platform policy changed; the engine rejects write actions during this window and nothing was written.",
-      next: "Retry shortly; if it persists, ask operations to check the platform policy state.",
-    },
-  },
-  EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH: {
-    title: '执行预算授权与本次操作不匹配',
-    why: '授权绑定的是另一份请求内容(例如页面内容在两次请求之间变了)。',
-    next: '刷新页面后重新提交。',
-    en: {
-      title: "The grant does not match this action",
-      why: "The grant is bound to a different request payload (for example the page content changed between requests).",
-      next: "Refresh the page and submit again.",
-    },
-  },
-  EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE: {
-    title: '执行预算校验暂时不可用',
-    why: '引擎暂时无法读取预算授权方的公钥或校验服务不可用。',
-    next: '稍后重试;持续失败请联系运营。',
-    en: {
-      title: "Budget verification is temporarily unavailable",
-      why: "The engine cannot currently read the budget authority's public keys or the verification service is down.",
-      next: "Retry shortly; if it keeps failing, contact operations.",
-    },
-  },
   RUNTIME_ADMISSION_CLOSED: {
     title: '获客服务暂时无法接受新的操作',
     why: '服务当前已暂停接收新的操作请求。',

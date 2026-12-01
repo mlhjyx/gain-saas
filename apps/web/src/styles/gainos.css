@@ -1,8 +1,7 @@
 /**
  * GainOS 设计令牌（浅色 / 深色双套）
  *
- * 视觉来源：AgentSDR / AlignUI（/home/xin/gain-ref/AgentSDR/src/app/globals.css）。
- * 数值与 AntDV ConfigProvider 的映射见 docs/evidence/ui-restyle/token-mapping.md。
+ * 与 app.vue 的 GS_BRAND 品牌令牌桥保持同源取值。
  * 组件里优先用 AntDV token；页面级自定义表面/状态用 var(--gs-*)。
  * 深色切换由 Vben 在 html 上打 .dark 类；两套值必须同时维护。
  */
