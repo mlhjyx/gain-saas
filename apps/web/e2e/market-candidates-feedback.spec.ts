@@ -11,6 +11,7 @@ import {
   keyboardType,
   safeErrorCopy,
 } from "./support/market-candidates-fixtures";
+test.describe.configure({ mode: "parallel" });
 for (const cell of matrix)
   test.describe(cell.label, () => {
     let nativeDialogs: string[] = [];

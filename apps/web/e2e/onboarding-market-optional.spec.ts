@@ -12,6 +12,7 @@ import { installMockBackend, type MockBackend } from './support/mock-backend';
 
 // 设计独立体验需要成功格的原始 trace，不只失败格。
 test.use({ trace: 'on' });
+test.describe.configure({ mode: 'parallel' });
 
 type Lang = 'zh-CN' | 'en-US';
 type Theme = 'light' | 'dark';
@@ -1044,6 +1045,7 @@ const FAMILIES = [
 ] as const;
 
 test.describe('B0 未指定市场也可保存：12 族 × 96 格', () => {
+  test.describe.configure({ mode: 'parallel' });
   for (const family of FAMILIES) {
     for (const lang of LANGS) {
       for (const theme of THEMES) {
@@ -1168,6 +1170,7 @@ test('校准：source-over、alpha 语义与未知格式 fail-closed', () => {
 });
 
 test.describe('R4 通知关闭焦点', () => {
+  test.describe.configure({ mode: 'parallel' });
   for (const lang of LANGS) {
     for (const theme of THEMES) {
       for (const width of Object.keys(WIDTHS) as Width[]) {

@@ -58,8 +58,11 @@ async function openCompanyDocuments(page: Page, which: "primary" | "related", la
   await expect(page.locator('[data-gs="company-docs"]')).toBeVisible();
 }
 
+test.describe.configure({ mode: "parallel" });
+
 for (const cell of matrix) {
   test.describe(cell.label, () => {
+    test.describe.configure({ mode: "parallel" });
     test.afterEach(async ({ page }, info) => {
       await accessibleState(page);
       const screenshot = info.outputPath("state.png");

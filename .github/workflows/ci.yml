@@ -131,23 +131,13 @@ jobs:
             sudo apt-get install -y python3-yaml
           fi
 
-      - name: Compare candidate gates with event base
-        if: github.event_name == 'pull_request'
-        # 过渡占位：产品负责人 2026-12-01 决定退役降级检测器与 O-C 回执，不再签发。
-        # 旧版 e2e 汇聚规则仍要求这一步存在且成功，下一次改 ci.yml 时连同 ci_integrity.py 一起删除。
-        run: echo "::notice::降级检测器已按负责人 2026-12-01 决定退役，本步骤仅为过渡占位"
-
-      - name: Workflow topology
-        run: |
-          /usr/bin/python3 -I scripts/ci_integrity.py
-          /usr/bin/python3 -B scripts/ci_integrity_test.py
-          /usr/bin/python3 -B scripts/test_contract_approval.py
-
       - name: Action pins (40-hex SHA)
         run: node scripts/check-action-pins.mjs
 
       - name: CI governance tests
-        run: node --test scripts/classify-ci.test.mjs scripts/e2e-gate.test.mjs
+        run: |
+          node --test scripts/classify-ci.test.mjs scripts/e2e-gate.test.mjs
+          /usr/bin/python3 -B scripts/test_contract_approval.py
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -277,18 +267,14 @@ jobs:
           fail-on: ${{ steps.breaking.outputs.approved != 'true' && 'ERR' || '' }}
           review: "false"
 
-  # M2 步 14-3：Playwright 主链路（BFF mock，4 路分片并行 + pnpm/Chromium 缓存）。
+  # M2 步 14-3 / PR 5b：单次构建 shared + web 静态产物并校验摘要传给 4 路均衡分片。
   # PR 与 main push 使用同一分类规则。
-  e2e-shard:
-    name: e2e (${{ matrix.shard }}/4)
+  e2e-build:
+    name: build web (e2e)
     needs: classify
-    if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
+    if: ${{ !cancelled() && needs.classify.result == 'success' && needs.classify.outputs.web_e2e_needed == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -315,9 +301,72 @@ jobs:
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
 
       - name: Build shared + web (e2e 产物)
+        env:
+          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
+          PWTEST_SHARD_WEIGHTS: "27:26:25:22"
         run: |
           pnpm --filter @gain-saas/shared build
           pnpm --filter @vben/web-antd build
+          node scripts/e2e-web-bundle.mjs pack "$BUNDLE_DIR"
+
+      - name: Upload web e2e bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-web-bundle
+          path: ${{ runner.temp }}/e2e-web-bundle/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  e2e-shard:
+    name: e2e (${{ matrix.shard }}/4)
+    needs: [classify, e2e-build]
+    if: ${{ !cancelled() && needs.classify.result == 'success' && needs.classify.outputs.web_e2e_needed == 'true' && needs.e2e-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PLAYWRIGHT_SHARD: ${{ matrix.shard }}/4
+      PWTEST_SHARD_WEIGHTS: ${{ matrix.weights }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+        weights: ["27:26:25:22"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Enable corepack (pnpm 11 per packageManager)
+        run: |
+          corepack enable
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - name: Cache pnpm store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+
+      - name: Install
+        run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
+
+      - name: Download web e2e bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: e2e-web-bundle
+          path: ${{ runner.temp }}/e2e-web-bundle
+
+      - name: Verify web e2e bundle
+        env:
+          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
+        run: node scripts/e2e-web-bundle.mjs unpack "$BUNDLE_DIR"
 
       - name: Cache Playwright browsers
         id: pw-cache
@@ -352,6 +401,7 @@ jobs:
           name: playwright-artifacts-shard-${{ matrix.shard }}
           path: |
             playwright-report/
+            !playwright-report/data/**
             test-results/
           retention-days: 7
 
@@ -397,6 +447,28 @@ jobs:
           fi
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/scripts/e2e-gate.mjs?ref=$ref" > "$RUNNER_TEMP/e2e-gate.mjs"
           node "$RUNNER_TEMP/e2e-gate.mjs"
+
+      - if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - id: web_e2e_bundle
+        name: Download web e2e bundle
+        if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: e2e-web-bundle
+          path: ${{ runner.temp }}/e2e-web-bundle
+
+      # A failed download already fails the job. Avoid a second failure from the missing input.
+      - name: Verify e2e shard plan union
+        if: ${{ !cancelled() && needs.classify.outputs.web_e2e_needed == 'true' && steps.web_e2e_bundle.conclusion != 'failure' }}
+        env:
+          BUNDLE_DIR: ${{ runner.temp }}/e2e-web-bundle
+          EXPECTED_GIT_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/e2e-web-bundle.mjs verify-plan "$BUNDLE_DIR"
+
       - name: Reject cancelled candidate
         if: cancelled()
         run: exit 1

@@ -3,7 +3,7 @@
 > 文档 ID：`DOC-DOCUMENTATION-RULES-GAIN-SAAS-001`
 > 生命周期：`GUIDE`
 > 制定日期：2026-10-25（2026-11-04 改为单一源引用，原副本与 backend 仅一行差异且含悬空链接）
-> 最后核验：2026-12-01（按负责人决定分两阶段退役 CI 降级检测器和签名回执）
+> 最后核验：2026-12-01（按负责人决定完成 CI 退役清理）
 > 适用范围：gain-saas 仓的文档放置与维护。
 
 本仓不再维护独立的文档目录规则副本。规则的唯一正文以 backend 仓 `docs/documentation-rules.md` 为准（含第 8 节「文档角色表」）；两仓规则若出现差异，以 backend 版本为准并回写本仓差异清单。
@@ -16,8 +16,8 @@
 - 历史文档（含一期 `DRAFT` PRD/技术方案、旧交付读数与历史证据）保留原文与原日期，只标注时效与 successor 指针，不在多处复制实时状态或运行开关值。
 - 本仓暂无 `docs-verification` 机器政策；新增文档沿用 backend 规则的生命周期元数据约定（`> 文档 ID`、`> 生命周期`、`> 最后核验`）。
 - PR 和 main push 按同一规则检查两个 Git tree。已登记的纯说明改动可跳过 workspace 构建、测试、术语与日期检查及浏览器分片。代码包内的 Markdown、分类器本身、特殊文件模式和未知路径运行完整检查。具体路径见[分类器](../scripts/classify-ci.mjs)。
-- 每次 CI 都从已提交的策略扫描秘密。PR 使用事件基线的策略。构建任务校验工作流拓扑、固定合同、生成类型及[实际引擎调用清单](../packages/engine-client/used-operations.json)。接口调用变化后运行 `node scripts/engine-call-surface.mjs --write` 更新清单。代码改动还运行 Web 类型检查与真库测试。
-- `e2e` 汇聚校验当前执行的必需步骤，允许同一 run 的重跑继承成功分片。需要浏览器测试时，四个分片必须全部成功，每片至少实际执行一个用例。合同破坏审批继续使用 `engine-contract-breaking-approved`，合入 main 时按提交核对合入 PR、标签及其时间线。
+- 每次 CI 都从已提交的策略扫描秘密。PR 使用事件基线的策略。构建任务校验第三方 Action 固定版本、固定合同、生成类型及[实际引擎调用清单](../packages/engine-client/used-operations.json)。接口调用变化后运行 `node scripts/engine-call-surface.mjs --write` 更新清单。代码改动还运行 Web 类型检查与真库测试。
+- `e2e` 汇聚校验当前执行的必需步骤，允许同一 run 的重跑继承成功分片。需要浏览器测试时，四个分片复用同一次 Web 构建产物，必须全部成功且每片至少有一个实际通过的用例。汇聚验证四片清单互不重叠、每片非空，且并集等于全量。合同破坏审批继续使用 `engine-contract-breaking-approved`，合入 main 时按提交核对合入 PR、标签及其时间线。
 
 纯文档变更须人工核对入口链接、锚点与事实来源，也可在工作区运行跨仓只读检查，命令见 [Backend 文档自动校验](https://github.com/mlhjyx/global-backend/blob/main/docs/governance/docs-verification.md)。
 
@@ -25,7 +25,7 @@
 
 跨仓合并保护原则与紧急处置规范以 `global-backend` 的 [`docs/backend/ci-merge-automation.md`](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/ci-merge-automation.md) 为准，本节同步记录 `gain-saas` 自身的 `main` ruleset 真实状态与同口径紧急处理流程。
 
-门禁类改动（`.github/`、CI 门禁脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。负责人于 2026-12-01 决定退役降级检测器、O-C 签名回执及测试重跑审批标签，本次先解除汇聚对旧检查与测试重跑标签的依赖。过渡期间仍执行基线验签和工作流拓扑检查，后续由独立 PR 删除。退役决定存于工作区 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/closure-decision.md`。
+门禁类改动（`.github/`、CI 门禁脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。负责人于 2026-12-01 决定退役降级检测器、O-C 签名回执及测试重跑审批标签，相关流程与脚本已移除。退役决定存于工作区 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/closure-decision.md`。
 
 ### 2026-11-30 ruleset 切换状态（产品负责人授权 O-A/O-B）
 
