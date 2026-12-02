@@ -1653,7 +1653,7 @@ onMounted(checkSession);
                 <h3>平台渠道数据源</h3>
                 <button type="button" class="ops__btn ops__btn--primary" @click="openCreateChannel">新建渠道</button>
               </div>
-              <p class="ops__muted">运营台管理平台渠道和审核存量记录。租户可在设置页启用或停用已批准渠道，也可发起私有导入。</p>
+              <p class="ops__muted">运营台管理平台渠道和审核存量记录。寻源使用平台已启用的渠道。</p>
               <table class="ops__table">
                 <thead><tr><th>名称</th><th>模式</th><th>类别</th><th>状态</th><th>失败连击</th><th>最近运行</th><th>操作</th></tr></thead>
                 <tbody>

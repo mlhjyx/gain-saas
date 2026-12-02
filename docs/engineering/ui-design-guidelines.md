@@ -79,7 +79,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 - 侧边栏按 3 组业务分组（总览 / 获客与筛选 / 触达与转化）+ 底部「设置」直达整页入口；路由保持扁平，不新增多余层级路由。
 - 首页 `/workspace` 是行动驾驶舱：今日摘要 → 阶段漏斗 → 行动清单（待办/已归档）→ 提醒（异常/机会/建议）→ 今日建议。
 - 列表页统一「筛选区 + 表格/列表 + [空状态](#空状态补充2026-11-22)」。详情页标题与页头见设计系统的[字阶](ui-design-system.md#2-字阶)和[间距与布局](ui-design-system.md#3-间距与布局)。
-- 设置统一收口为整页 `/settings/*` 单轨模式（已退役弹窗 `SettingsDialog`）：侧栏底部「设置」直达 `/settings/account`，由 `SettingsShell` 提供整页左侧分组子导航 + 右侧内容区（响应式 `@container` 窄屏自动转为顶部横向分段条），按角色动态展示子页（全员可见账号与空间、成员与角色；管理员额外可见禁联名单、数据来源、隐私与数据、审计日志、发信邮箱）。
+- 设置统一收口为整页 `/settings/*` 单轨模式（已退役弹窗 `SettingsDialog`）：侧栏底部「设置」直达 `/settings/account`，由 `SettingsShell` 提供整页左侧分组子导航 + 右侧内容区（响应式 `@container` 窄屏自动转为顶部横向分段条），按角色动态展示子页（全员可见账号与空间、成员与角色；管理员额外可见审计日志、发信邮箱）。
 
 ### 受保护路径
 

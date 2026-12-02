@@ -1934,9 +1934,7 @@ onUnmounted(() => {
             {{ $t('gainos.companies.emptyCta') }}
           </Button>
           <Button @click="router.push('/leads')">{{ $t('gainos.leads.title') }}</Button>
-          <Button @click="router.push(isAdmin ? '/settings/sources' : '/tasks')">
-            {{ isAdmin ? $t('gainos.sources.title') : $t('gainos.tasks.title') }}
-          </Button>
+          <Button @click="router.push('/tasks')">{{ $t('gainos.tasks.title') }}</Button>
         </template>
       </GsEmpty>
     </GsCard>

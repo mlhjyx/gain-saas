@@ -2,9 +2,6 @@
   "menu": {
     "account": "账号与空间",
     "members": "成员与角色",
-    "suppressions": "禁联名单",
-    "sources": "数据来源",
-    "privacy": "隐私与数据",
     "audit": "审计日志",
     "outreachMailboxes": "发信邮箱"
   },
@@ -90,62 +87,5 @@
   },
   "members": {
     "readonlyHint": "你当前是普通成员，可浏览团队成员清单；邀请成员、调整角色与移除操作仅工作空间管理员可用。"
-  },
-  "suppressions": {
-    "decisions": {
-      "button": "审批历史",
-      "drawerTitle": "解除与更正决策历史",
-      "drawerSubtitle": "禁联对象：{value}",
-      "empty": "这条禁联记录还没有解除或更正审批历史。",
-      "loadMore": "加载更多记录",
-      "colTime": "记录时间",
-      "colDecision": "决策结果",
-      "colRequested": "申请类型",
-      "colReason": "原因说明",
-      "colActor": "操作人",
-      "actorAdmin": "空间管理员",
-      "note": "禁联决策采用只追加留痕机制，法定保护项的解除申请会被自动拦截并永久保留审计记录。",
-      "decisionLabel": {
-        "RELEASE_REQUESTED": "已受理解除申请",
-        "RELEASE_REQUEST_DENIED": "已拒绝解除（法定保护）",
-        "IDENTITY_CORRECTION_REQUESTED": "已登记主体更正",
-        "UNKNOWN": "已登记决策"
-      },
-      "reasonLabel": {
-        "PREFERENCE_RELEASE": "偏好类禁联解除申请",
-        "LEGAL_SUPPRESSION_PROTECTED": "受法定合规保护，不可解除",
-        "LEGAL_PROTECTED": "受法定合规保护，不可解除",
-        "IDENTITY_MISMATCH": "主体信息不匹配",
-        "DUPLICATE_IDENTITY": "重复主体归并",
-        "OPERATOR_REQUEST": "管理员发起申请",
-        "ADMIN_REVIEW": "管理员复核",
-        "MANUAL": "人工操作",
-        "UNKNOWN": "常规审批记录"
-      }
-    }
-  },
-  "privacy": {
-    "mirrors": {
-      "title": "级联清理回执",
-      "desc": "记录每笔删除请求在本端工作空间完成的级联清理结果与清理条数（仅管理员只读查看）。",
-      "totalCount": "共 {count} 条回执",
-      "empty": "还没有级联清理回执记录。",
-      "loadMore": "加载更多回执",
-      "filterLabel": "按清理状态筛选",
-      "statusAll": "全部状态",
-      "statusCompleted": "清理完成",
-      "statusFrozen": "已冻结禁联",
-      "statusErasing": "正在清理",
-      "statusReceived": "已受理",
-      "statusFailed": "未完成",
-      "statusUnknown": "处理中",
-      "colId": "回执编号",
-      "colRequest": "关联删除单",
-      "colStatus": "清理状态",
-      "colDeleted": "本端清理条数",
-      "colAt": "回执时间",
-      "deletedCount": "清理 {count} 条",
-      "note": "回执仅展示清理结果与计数，不包含任何已删除的个人联系信息。"
-    }
   }
 }

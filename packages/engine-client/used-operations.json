@@ -23,20 +23,6 @@
       ]
     },
     {
-      "method": "DELETE",
-      "path": "/api/v1/source-channels/{channelId}/enable",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "DELETE",
-      "path": "/api/v1/suppressions/{id}",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
       "method": "GET",
       "path": "/api/v1/canonical-companies",
       "sources": [
@@ -179,41 +165,6 @@
     },
     {
       "method": "GET",
-      "path": "/api/v1/data-exports",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/data-exports/{exportId}",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/data-exports/{exportId}/download",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/deletion-requests",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/deletion-requests/{id}",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/discovery-runs/{runId}",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -327,13 +278,6 @@
     {
       "method": "GET",
       "path": "/api/v1/icps/{icpId}/query-plans",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/imported-buyers/{batchId}",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
@@ -515,20 +459,6 @@
     },
     {
       "method": "GET",
-      "path": "/api/v1/source-channels/available",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/source-channels/import-template",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/source-channels/{channelId}",
       "sources": [
         "apps/server/src/ops/ops-channels.service.ts"
@@ -539,20 +469,6 @@
       "path": "/api/v1/source-channels/{channelId}/records",
       "sources": [
         "apps/server/src/ops/ops-channels.service.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/suppressions",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/suppressions/{id}/decisions",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
       ]
     },
     {
@@ -791,20 +707,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/data-exports",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/deletion-requests",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/discovery-runs/{runId}/cancel",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -890,20 +792,6 @@
     {
       "method": "POST",
       "path": "/api/v1/icps/{icpId}/rules",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/imported-buyers",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/imported-buyers/preview",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
@@ -1051,13 +939,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/source-channels/{channelId}/enable",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/source-channels/{channelId}/records/review",
       "sources": [
         "apps/server/src/ops/ops-channels.service.ts"
@@ -1068,20 +949,6 @@
       "path": "/api/v1/source-channels/{channelId}/test",
       "sources": [
         "apps/server/src/ops/ops-channels.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/suppressions",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/suppressions/{id}/decisions",
-      "sources": [
-        "apps/server/src/bff/routes.ts"
       ]
     },
     {

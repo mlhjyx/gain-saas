@@ -42,11 +42,11 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
   - 总览：工作台（`/workspace`，注册和接受邀请后进入。按空间进度展示启航清单，管理员可在清单中建档。旧 `/onboarding` 重定向至 `/workspace?setup=1`）、成效复盘（`/analytics`，常驻可见，#261 已接入管理员周报摘要与 CSV 下载）、通知（`/notifications`）；
   - 获客与筛选：企业档案（`/companies`）、买家画像（`/find-buyers`，`ICP_ADVANCED_HIDDEN=true` 默认隐藏高级规则与回测）、寻源记录（`/tasks`，含 `/tasks/:taskId`、`/runs/:runId`）、买家线索（`/leads`，含 `/leads/:leadId` 与判定复核视图）；
   - 触达与转化：外发与战役（`/outreach`）、商机管线（`/opportunities`），#261 将主线的 [`GROWTH_PAGE_HIDDEN`](src/feature-flags.ts) 设为 `false`，侧栏显示这组入口，深链与历史重定向保留。
-  - 设置：整页 `/settings/*`（账号 `/settings/account`、成员 `/settings/members`，以及仅管理员可见的禁联名单 `/settings/suppressions`、数据源 `/settings/sources`、隐私与数据 `/settings/privacy`、审计 `/settings/audit`，另含管理员路由 `/settings/outreach-mailboxes`）。历史路由重定向见[发布手册](../../docs/engineering/frontend-release-rollback.md#3-历史深链redirect-2-个发布版本)。
+  - 设置：整页 `/settings/*`（账号 `/settings/account`、成员 `/settings/members`，以及仅管理员可见的审计日志 `/settings/audit` 与发信邮箱 `/settings/outreach-mailboxes`）。历史路由重定向见[发布手册](../../docs/engineering/frontend-release-rollback.md#3-历史深链redirect-2-个发布版本)。
 - **现行能力与跨仓边界**：
   - **启航清单与企业资料**：工作台启航清单支持官网、店铺、简介与画册分片上传/续传及 UN Comtrade 选国推荐；服务端不再对未完成引导实施全局 409 硬拦截，改由清单软引导并保留会话与角色守卫；
   - **寻源任务与合同**：共用任务入口维护 `TaskRun` 并携带 `taskRef` 调引擎执行；引擎接口由 [engine-client](../../packages/engine-client/README.md) 固定，BFF 支持线索拒绝结构化反馈；
-  - **合规、DSR 级联与禁联名单**：DSR 级联擦除（`DeletionCompleted` → `deletion_mirror`）、管理员查询 SaaS 派生清理回执（`GET /api/deletion-mirrors`）、异步数据导出、离网注销冷却申请均已接入 `/settings/privacy`；禁联名单已按管理员权限与引擎 `compliance:manage` 接入 `/settings/suppressions`，名单读取限当前工作空间。发送预检另查平台全局禁联；
+  - **合规与数据清理**：获客与发送预检执行禁联校验。SaaS 消费 `DeletionCompleted` 事件并将回执写入 `deletion_mirror`。整空间注销由平台运营在运营台执行。
   - **商机与受控外联**：QGO / SAO / 商业结果、T0 轻触达与 T1 外发运维/BYO 邮箱/回复副驾已入库；代码默认关闭真实发信（`OUTREACH_SEND_ENABLED=false`）并开启影子模式（`CAMPAIGN_EXECUTION_SHADOW=true`）；
   - **建站系统（Site Builder）**：租户端无用户入口（路由与页面均为零）。
 

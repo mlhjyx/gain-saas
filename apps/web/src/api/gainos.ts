@@ -734,36 +734,6 @@ export interface DiscoveryRun {
   completedAt?: string | null;
 }
 
-/** M1 渠道数据源：平台渠道注册表（状态/治理/最近运行）。 */
-export interface SourceChannelView {
-  id: string;
-  name: string;
-  mode: 'api' | 'crawl' | 'import' | string;
-  category: string;
-  status: 'DISABLED' | 'ENABLED' | 'AUTO_DISABLED' | string;
-  license?: string | null;
-  tosUrl?: string | null;
-  robotsPolicy?: string | null;
-  failureStreak: number;
-  lastRunAt: string | null;
-  runs: Array<{
-    id: string;
-    status: string;
-    pagesFetched: number;
-    recordsFound: number;
-    recordsMaterialized: number;
-    failures: number;
-    errorCode: string | null;
-    startedAt: string;
-    finishedAt: string | null;
-  }>;
-}
-
-/** 租户可用渠道 + 本工作空间是否已启用。 */
-export interface AvailableChannelView extends Omit<SourceChannelView, 'config' | 'runs'> {
-  enabled: boolean;
-}
-
 /** M2 反馈闭环：ICP 建议卡与聚合。 */
 export interface IcpSuggestion {
   type: string;
@@ -784,27 +754,6 @@ export interface IcpFeedbackReport {
   }>;
   families: Array<{ queryFamily: string; samples: number; accepted: number; qualityEma: number }>;
   suggestions: IcpSuggestion[];
-}
-
-export interface ImportPreviewView {
-  headers: string[];
-  mapping: { name: string; domain?: string; website?: string; country?: string; industry?: string };
-  totalRows: number;
-  validRows: number;
-  invalid: Array<{ rowNumber: number; reason: string }>;
-  invalidCount: number;
-  preview: { duplicate: number; suppressed: number };
-  sample: Array<{ rowNumber: number; name: string; domain: string | null; country: string | null; industry: string | null }>;
-}
-
-export interface ImportResultView {
-  batchId: string;
-  totalRows: number;
-  validRows: number;
-  materialized: number;
-  duplicates: number;
-  suppressed: number;
-  invalidCount: number;
 }
 
 /** M0⑤：run 进度事件（按 seq 增量拉取）。 */
@@ -879,18 +828,6 @@ export interface AppNotification {
 export interface NotificationPage {
   unreadCount: number;
   items: AppNotification[];
-}
-
-export type SuppressionType = 'company_name' | 'domain' | 'email';
-export type SuppressionReason = 'bounce' | 'complaint' | 'legal' | 'manual' | 'unsubscribe';
-
-export interface SuppressionRecordView {
-  createdAt: string;
-  id: string;
-  protectionClass: 'LEGAL' | 'PREFERENCE' | string;
-  reason: SuppressionReason | string | null;
-  type: SuppressionType | string;
-  value: string;
 }
 
 export interface WorkspaceSummary {
@@ -1120,66 +1057,6 @@ export interface ComplianceInfoView {
   declarations: ComplianceDeclarationView[];
 }
 
-export interface DeletionRequestView {
-  id: string;
-  status: string;
-  subjectType: string;
-  subjectId: string;
-  reason?: string | null;
-  requestRef?: string | null;
-  createdAt: string;
-  completedAt?: string | null;
-  receipt?: {
-    contactsErased: number;
-    contactPointsErased: number;
-    fieldEvidenceErased: number;
-    signalsRevoked: number;
-    companiesSuppressed: number;
-    leadsRescoreRequested: number;
-    patentCacheErased: number;
-    ruleVersion: string;
-    createdAt: string;
-  } | null;
-}
-
-export type DataExportScope = 'leads' | 'companies' | 'contacts' | 'outreach' | 'full_archive';
-export type DataExportFormat = 'csv' | 'jsonl';
-export type DataExportStatus = 'pending' | 'processing' | 'ready' | 'failed' | 'expired';
-
-export interface DataExportJobView {
-  id: string;
-  workspaceId: string;
-  requestedBy: string;
-  scope: DataExportScope | string;
-  format: DataExportFormat | string;
-  status: DataExportStatus | string;
-  contentType: string | null;
-  filename: string | null;
-  byteSize: number | null;
-  rowCount: number | null;
-  errorCode: string | null;
-  expiresAt: string | null;
-  completedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface WorkspaceOffboardingView {
-  id: string;
-  workspaceId: string;
-  status: 'SCHEDULED' | 'CANCELLED' | 'PURGED' | string;
-  requestedBy: string;
-  reason: string | null;
-  requestedAt: string;
-  coolOffEndsAt: string;
-  cancelledBy: string | null;
-  cancelledAt: string | null;
-  purgedBy: string | null;
-  purgedAt: string | null;
-  canCancel: boolean;
-  remainingDays: number;
-}
-
 export interface AuditEntry {
   id: string;
   realm: string;
@@ -1199,52 +1076,6 @@ export const gainosApi = {
       '/audit',
       { params },
     ),
-  createDeletionRequest: (input: { subjectType: 'company' | 'contact'; subjectId: string; reason?: string; requestRef?: string }) =>
-    requestClient.post<DeletionRequestView>('/deletion-requests', input),
-  deletionRequests: (params: { cursor?: string; limit?: number; status?: string } = {}) =>
-    pagedGet<DeletionRequestView>('/deletion-requests', params),
-  deletionRequest: (id: string) => requestClient.get<DeletionRequestView>(`/deletion-requests/${id}`),
-  dataExports: (params: { cursor?: string; limit?: number; status?: string } = {}) =>
-    pagedGet<DataExportJobView>('/data-exports', params),
-  createDataExport: (input: { scope: DataExportScope; format: DataExportFormat }) =>
-    requestClient.post<DataExportJobView>('/data-exports', input),
-  dataExport: (exportId: string) =>
-    requestClient.get<DataExportJobView>(`/data-exports/${encodeURIComponent(exportId)}`),
-  downloadDataExport: async (exportId: string, fallbackFilename?: string | null): Promise<string> => {
-    const base = (apiURL || '/api').replace(/\/$/, '');
-    const res = await fetch(`${base}/data-exports/${encodeURIComponent(exportId)}/download`, {
-      method: 'GET',
-      credentials: 'include',
-      headers: { 'Accept-Language': preferences.app.locale },
-    });
-    if (!res.ok) {
-      const ct = res.headers.get('content-type') ?? '';
-      if (ct.includes('application/json')) {
-        const json = await res.json().catch(() => null);
-        const title = json?.error?.userCopy?.title ?? json?.error?.message ?? `HTTP ${res.status}`;
-        throw Object.assign(new Error(title), { response: { status: res.status, data: json } });
-      }
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const blob = await res.blob();
-    const filename =
-      parseContentDispositionFilename(res.headers.get('content-disposition')) ||
-      fallbackFilename?.trim() ||
-      `export-${exportId.slice(0, 8)}`;
-    const objectUrl = URL.createObjectURL(blob);
-    try {
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      anchor.style.display = 'none';
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-    } finally {
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    }
-    return filename;
-  },
   /** 2026-11-04 取消租户声明：平台统一合法依据 + 本工作空间只读历史。requestClient 已解包 {data}。 */
   complianceInfo: () => requestClient.get<ComplianceInfoView>('/settings/compliance'),
   members: () => requestClient.get<MembersResponse>('/members'),
@@ -1692,48 +1523,13 @@ export const gainosApi = {
     }),
   leaveWorkspace: (workspaceId: string) =>
     requestClient.post<{ left: boolean; currentWorkspace: boolean }>(`/workspaces/${workspaceId}/leave`, {}),
-  workspaceOffboarding: (workspaceId: string) =>
-    requestClient.get<WorkspaceOffboardingView | null>(`/workspaces/${encodeURIComponent(workspaceId)}/offboarding`),
-  requestWorkspaceOffboarding: (workspaceId: string, input: { confirmName: string; reason?: string }) =>
-    requestClient.post<WorkspaceOffboardingView>(`/workspaces/${encodeURIComponent(workspaceId)}/offboarding`, input),
-  cancelWorkspaceOffboarding: (workspaceId: string) =>
-    requestClient.post<WorkspaceOffboardingView>(`/workspaces/${encodeURIComponent(workspaceId)}/offboarding/cancel`, {}),
   switchWorkspace: (workspaceId: string) =>
     requestClient.post<{ workspace: { id: string }; role: string }>('/auth/switch-workspace', { workspaceId }),
-  // ── 设置 · 禁联名单（C2，M2 P6）：经 BFF 代理引擎 suppressions（admin）──
-  suppressions: (params: { limit?: number; cursor?: string } = {}) =>
-    requestClient.get<{ data: SuppressionRecordView[]; page?: { has_more?: boolean; next_cursor?: string } }>(
-      '/suppressions',
-      { params },
-    ),
-  createSuppression: (input: { type: SuppressionType; value: string; reason?: SuppressionReason }) =>
-    requestClient.post<SuppressionRecordView>('/suppressions', input),
-  /** 解除申请：引擎语义为 append-only release request（不物理删除），响应 deleted 恒为 false。 */
-  requestSuppressionRelease: (id: string) =>
-    requestClient.delete<{ deleted: boolean; releaseRequested: boolean; decisionId?: string }>(
-      `/suppressions/${id}`,
-    ),
   /** 注册策略（公开）：邀请码是否由部署侧启用。 */
   registrationPolicy: () =>
     requestClient.get<{ inviteCodeRequired: boolean }>('/auth/registration-policy'),
   /** 工作空间上下文（SD11）：角色、允许动作与引导状态。 */
   workspaceContext: () => requestClient.get<WorkspaceContextView>('/workspace/context'),
-  /** M1：租户可用渠道（已批准）+ 是否已启用。平台渠道的注册/治理只属于运营台（P3）。 */
-  availableChannels: () => requestClient.get<AvailableChannelView[]>('/source-channels/available'),
-  enableChannel: (channelId: string) =>
-    requestClient.post<{ channelId: string; enabled: boolean }>(`/source-channels/${channelId}/enable`, {}),
-  disableChannel: (channelId: string) =>
-    requestClient.delete<{ channelId: string; enabled: boolean }>(`/source-channels/${channelId}/enable`),
-  importTemplate: () =>
-    requestClient.get<{ csv: string; columns?: string[]; mapping?: Record<string, string> }>(
-      '/source-channels/import-template',
-    ),
-  previewImport: (input: { csv: string; mapping: Record<string, string> }) =>
-    requestClient.post<ImportPreviewView>('/imported-buyers/preview', input),
-  commitImport: (input: { csv: string; mapping: Record<string, string>; channelId?: string }) =>
-    requestClient.post<ImportResultView>('/imported-buyers', input),
-  importedBuyers: (batchId: string) =>
-    requestClient.get<Array<Record<string, unknown>>>(`/imported-buyers/${batchId}`),
   /** 注册引导：状态查询与一次性建档（引擎 POST /companies）。 */
   completeOnboarding: (input: OnboardingCompanyInput) =>
     requestClient.post<CompanyProfile>('/onboarding/company', input),

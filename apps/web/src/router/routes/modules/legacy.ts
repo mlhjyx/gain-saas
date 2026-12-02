@@ -20,6 +20,9 @@ export const LEGACY_REDIRECTS: Array<{ name: string; path: string; to: string }>
     path: '/settings/workspaces',
     to: '/settings/members',
   },
+  { name: 'LegacySettingsSuppressions', path: '/settings/suppressions', to: '/settings/account' },
+  { name: 'LegacySettingsSources', path: '/settings/sources', to: '/settings/account' },
+  { name: 'LegacySettingsPrivacy', path: '/settings/privacy', to: '/settings/account' },
   { name: 'LegacyCampaigns', path: '/campaigns', to: '/outreach?tab=campaigns' },
   {
     name: 'LegacyCampaignDetail',

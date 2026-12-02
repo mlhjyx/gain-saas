@@ -101,15 +101,6 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'discovery-runs/:runId/jobs', enginePath: '/discovery-runs/:runId/jobs', access: 'member' },
   { method: 'GET', saasPath: 'discovery-runs/:runId/streaming-progress', enginePath: '/discovery-runs/:runId/streaming-progress', access: 'member' },
   { method: 'GET', saasPath: 'discovery-runs/:runId/result-view', enginePath: '/discovery-runs/:runId/result-view', access: 'member' },
-  // ── M1 渠道数据源：租户面（P3 起平台渠道注册/治理/试跑只走运营台 /api/ops/channels）──
-  { method: 'GET', saasPath: 'source-channels/available', enginePath: '/source-channels/available', access: 'member' },
-  { method: 'GET', saasPath: 'source-channels/import-template', enginePath: '/source-channels/import-template', access: 'admin' },
-  { method: 'POST', saasPath: 'source-channels/:channelId/enable', enginePath: '/source-channels/:channelId/enable', access: 'admin' },
-  { method: 'DELETE', saasPath: 'source-channels/:channelId/enable', enginePath: '/source-channels/:channelId/enable', access: 'admin' },
-  { method: 'POST', saasPath: 'imported-buyers/preview', enginePath: '/imported-buyers/preview', access: 'admin' },
-  { method: 'POST', saasPath: 'imported-buyers', enginePath: '/imported-buyers', access: 'admin' },
-  { method: 'GET', saasPath: 'imported-buyers/:batchId', enginePath: '/imported-buyers/:batchId', access: 'admin' },
-
   // ── 模块 04 线索工作台 ──
   { method: 'POST', saasPath: 'icps/:icpId/qualify', enginePath: '/icps/:icpId/qualify', access: 'member' },
   // Wave 1：存量线索重判（OpenAPI 声明 acquisition:write）
@@ -129,7 +120,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'POST', saasPath: 'leads/:leadId/reject', enginePath: '/leads/:leadId/reject', access: 'member' },
   { method: 'POST', saasPath: 'leads/:leadId/sanctions-review', enginePath: '/leads/:leadId/sanctions-review', access: 'admin' },
 
-  // ── 模块 03 知识视图与禁联 ──
+  // ── 模块 03 知识视图 ──
   { method: 'GET', saasPath: 'canonical-companies', enginePath: '/canonical-companies', access: 'member' },
   // 决策人（联系人挖掘 M4）：引擎这些端点要求 compliance:manage + contact-discovery:read,
   // 两个 scope 都只映射给 saas-admin(见 deploy/engine-integration.md 的 role map)。
@@ -147,27 +138,10 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'canonical-companies/:id/contact-enrichment-quality-facts/:operationRef', enginePath: '/canonical-companies/:id/contact-enrichment-quality-facts/:operationRef', access: 'admin' },
   { method: 'POST', saasPath: 'canonical-companies/:id/guess-emails', enginePath: '/canonical-companies/:id/guess-emails', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   { method: 'POST', saasPath: 'contact-points/:pointId/verify', enginePath: '/contact-points/:pointId/verify', access: 'admin', timeoutMs: 120_000, complianceInject: true },
-  // 引擎这些端点都要求 compliance:manage（仅 SaaS admin 映射），不能给 member 放行。
-  { method: 'GET', saasPath: 'suppressions', enginePath: '/suppressions', access: 'admin' },
-  { method: 'POST', saasPath: 'suppressions', enginePath: '/suppressions', access: 'admin' },
-  { method: 'POST', saasPath: 'suppressions/:id/decisions', enginePath: '/suppressions/:id/decisions', access: 'admin' },
-  { method: 'GET', saasPath: 'suppressions/:id/decisions', enginePath: '/suppressions/:id/decisions', access: 'admin' },
-  { method: 'DELETE', saasPath: 'suppressions/:id', enginePath: '/suppressions/:id', access: 'admin' },
 
   // ── 周报与多通道作战清表(D10/D11 / Batch 1.4-C；ReportController 要求 acquisition:read + acquisition:export，仅 saas-admin)──
   { method: 'GET', saasPath: 'reports/weekly', enginePath: '/reports/weekly', access: 'admin' },
   { method: 'GET', saasPath: 'reports/battle-csv', enginePath: '/reports/battle-csv', access: 'admin' },
-
-  // ── 数据主体删除请求(DSR,A6)──
-  { method: 'POST', saasPath: 'deletion-requests', enginePath: '/deletion-requests', access: 'admin' },
-  { method: 'GET', saasPath: 'deletion-requests', enginePath: '/deletion-requests', access: 'admin' },
-  { method: 'GET', saasPath: 'deletion-requests/:id', enginePath: '/deletion-requests/:id', access: 'admin' },
-
-  // ── 异步租户数据导出(MT-P1: scope acquisition:read + acquisition:export, 仅管理员)──
-  { method: 'POST', saasPath: 'data-exports', enginePath: '/data-exports', access: 'admin' },
-  { method: 'GET', saasPath: 'data-exports', enginePath: '/data-exports', access: 'admin' },
-  { method: 'GET', saasPath: 'data-exports/:exportId', enginePath: '/data-exports/:exportId', access: 'admin' },
-  { method: 'GET', saasPath: 'data-exports/:exportId/download', enginePath: '/data-exports/:exportId/download', access: 'admin', stream: true, timeoutMs: 180_000 },
 
   // ── 判定复核队列(引擎 P3 J17;scope acquisition:review / acquisition:read)──
   // 两个 scope 都映射给 saas-admin 与 saas-member,队列与裁决对成员开放

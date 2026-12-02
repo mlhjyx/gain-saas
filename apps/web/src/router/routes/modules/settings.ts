@@ -32,36 +32,6 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
-        name: 'SettingsSuppressions',
-        path: 'suppressions',
-        component: () => import('#/views/settings/suppressions.vue'),
-        meta: {
-          authority: ['admin'],
-          icon: 'lucide:ban',
-          title: 'gainos.menu.suppressions',
-        },
-      },
-      {
-        name: 'SettingsSources',
-        path: 'sources',
-        component: () => import('#/views/settings/sources.vue'),
-        meta: {
-          authority: ['admin'],
-          icon: 'lucide:database',
-          title: 'gainos.menu.sources',
-        },
-      },
-      {
-        name: 'SettingsPrivacy',
-        path: 'privacy',
-        component: () => import('#/views/settings/privacy.vue'),
-        meta: {
-          authority: ['admin'],
-          icon: 'lucide:shield-check',
-          title: 'gainos.menu.privacy',
-        },
-      },
-      {
         name: 'SettingsAudit',
         path: 'audit',
         component: () => import('#/views/settings/audit.vue'),

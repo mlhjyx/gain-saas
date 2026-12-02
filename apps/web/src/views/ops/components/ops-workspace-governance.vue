@@ -37,7 +37,23 @@ const quotaForm = ref({
 
 const purgeForm = ref({
   idempotencyKey: '',
-  force: false,
+  confirmName: '',
+});
+
+const canPurge = computed(() => {
+  const workspace = detail.value?.workspace;
+  const name = workspace?.name;
+  const status = purgeReceipt.value?.status;
+  return Boolean(
+    !detailLoading.value &&
+    workspace?.id === props.selectedWorkspaceId &&
+    typeof name === 'string' &&
+    name.length > 0 &&
+    purgeForm.value.confirmName === name &&
+    status !== 'IN_PROGRESS' &&
+    status !== 'COMPLETED' &&
+    (workspace.statusNote !== 'PURGED' || status === 'FAILED'),
+  );
 });
 
 function confirmDanger(options: {
@@ -154,6 +170,7 @@ async function loadReconcile(): Promise<void> {
 
 async function loadDetail(workspaceId: string): Promise<void> {
   if (!workspaceId) {
+    detailLoading.value = false;
     detail.value = null;
     storageQuotaData.value = null;
     purgeReceipt.value = null;
@@ -170,6 +187,7 @@ async function loadDetail(workspaceId: string): Promise<void> {
         data: null,
       })),
     ]);
+    if (workspaceId !== props.selectedWorkspaceId) return;
     detail.value = detailRes.data ?? null;
     storageQuotaData.value = quotaRes.data ?? null;
     purgeReceipt.value = purgeRes.data ?? null;
@@ -183,13 +201,13 @@ async function loadDetail(workspaceId: string): Promise<void> {
       };
     }
     purgeForm.value = {
-      idempotencyKey: `purge-${workspaceId}`,
-      force: false,
+      idempotencyKey: purgeReceipt.value?.idempotencyKey ?? `purge-${workspaceId}`,
+      confirmName: '',
     };
   } catch (err) {
     emit('error', err instanceof Error ? err.message : String(err));
   } finally {
-    detailLoading.value = false;
+    if (workspaceId === props.selectedWorkspaceId) detailLoading.value = false;
   }
 }
 
@@ -222,40 +240,36 @@ async function saveStorageQuota(): Promise<void> {
 
 async function executePurge(): Promise<void> {
   const wsId = props.selectedWorkspaceId;
-  if (!wsId || purging.value) return;
-  const wsName = detail.value?.workspace?.name || wsId;
-  const ok1 = await confirmDanger({
-    title: '高危操作：确认整空间物理清理',
-    content:
-      `确认对工作空间「${wsName}」执行整空间物理清理？` +
-      '清理会立即吊销全部会话、停用事件游标、清空 gain_saas 租户数据并通知引擎清理数据库与对象存储。',
-    okText: '继续清理',
-  });
-  if (!ok1) return;
-  if (purgeForm.value.force) {
-    const ok2 = await confirmDanger({
-      title: '二次危险确认（force=true）',
-      content: '已勾选 force=true（跳过 7 天离网冷却期），请再次确认是否强制立即物理清理？此操作不可撤销。',
-      okText: '强制立即清理',
-    });
-    if (!ok2) return;
-  }
+  if (!wsId || !canPurge.value || purging.value) return;
+  const { confirmName, idempotencyKey } = purgeForm.value;
   purging.value = true;
   try {
+    const confirmed = await confirmDanger({
+      title: '高危操作：确认整空间物理清理',
+      content:
+        `确认对工作空间「${confirmName}」执行整空间物理清理？` +
+        '清理会立即吊销全部会话、停用事件游标、清空 gain_saas 租户数据并通知引擎清理数据库与对象存储。此操作不可撤销。',
+      okText: '确认清理',
+    });
+    if (!confirmed || props.selectedWorkspaceId !== wsId) return;
     const res = await api<{ data: Row }>(`/api/ops/workspaces/${encodeURIComponent(wsId)}/purge`, {
       method: 'POST',
       body: JSON.stringify({
-        idempotencyKey: purgeForm.value.idempotencyKey.trim() || `purge-${wsId}`,
-        force: purgeForm.value.force,
+        idempotencyKey: idempotencyKey.trim() || `purge-${wsId}`,
+        confirmName,
       }),
     });
+    if (props.selectedWorkspaceId !== wsId) {
+      emit('purged');
+      return;
+    }
     purgeReceipt.value = res.data ?? null;
     emit('notice', `工作空间 ${wsId} 物理清理已提交（回执状态：${purgeReceipt.value?.status ?? 'COMPLETED'}）`);
     emit('purged');
     await loadDetail(wsId);
   } catch (err) {
     emit('error', err instanceof Error ? err.message : String(err));
-    await loadDetail(wsId);
+    if (props.selectedWorkspaceId === wsId) await loadDetail(wsId);
   } finally {
     purging.value = false;
   }
@@ -403,14 +417,14 @@ watch(
               <span>幂等键</span>
               <input v-model="purgeForm.idempotencyKey" type="text" data-gs="ops-purge-key" />
             </label>
-            <label class="ops__check">
-              <input v-model="purgeForm.force" type="checkbox" data-gs="ops-purge-force" />
-              force（跳过 7 天冷却期，慎用）
+            <label class="ops__gov-label">
+              <span>输入空间全名「{{ detail.workspace?.name }}」确认</span>
+              <input v-model="purgeForm.confirmName" type="text" autocomplete="off" data-gs="ops-purge-confirm-name" />
             </label>
             <button
               type="button"
               class="ops__btn ops__btn--danger"
-              :disabled="purging"
+              :disabled="purging || !canPurge"
               data-gs="ops-purge-btn"
               @click="executePurge"
             >
