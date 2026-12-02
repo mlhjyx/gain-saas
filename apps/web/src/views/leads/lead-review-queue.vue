@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import LeadContactFlags from './lead-contact-flags.vue';
 import type { Lead } from '#/api/gainos';
 
 import { Checkbox } from 'ant-design-vue';
@@ -62,6 +63,7 @@ const emit = defineEmits<{
         >
           <span class="review-queue__company">
             <strong>{{ lead.company?.name || $t('gainos.leads.unknownCompany') }}</strong>
+          <LeadContactFlags :lead="lead" />
             <span v-if="lead.company?.country || lead.company?.domain">
               {{ [lead.company?.country, lead.company?.domain].filter(Boolean).join(' · ') }}
             </span>

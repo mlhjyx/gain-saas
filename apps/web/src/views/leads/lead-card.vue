@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import LeadContactFlags from './lead-contact-flags.vue';
 /**
  * 买家线索卡（参考商业名录卡片：公司 / 评分 / 判断结果 / 判定维度 / 操作）。
  *
@@ -259,6 +260,7 @@ function onMenu(info: MenuClickInfo): void {
               {{ lead.company?.name || $t('gainos.leads.unknownCompany') }}
             </RouterLink>
           </h2>
+          <LeadContactFlags :lead="lead" />
           <p v-if="meta" class="lead-card__meta">
             <svg
               aria-hidden="true"

@@ -1,7 +1,7 @@
 {
   "schemaVersion": "engine-contract-pin/v1",
-  "specDigest": "73922451fef427b9-e81d448622509d37-c13f566698f6183a-90ab749e48c9acbf",
+  "specDigest": "c74b9ac06db92ffd-a4ba837b33843109-84f5dd3d059ca84f-fcb5ecd09f89f5eb",
   "pinnedAt": "2026-12-03",
-  "pinnedFrom": "mlhjyx/global-backend@3b90abb8129a0eb26aa6cff00186a72142f42e90 · 读取已提交的 code-first 导出，经本机隔离 HTTP 运行 pnpm gen:engine。",
+  "pinnedFrom": "mlhjyx/global-backend@0f70392554510c7fe9360c8fb5c162685ef40719 · #1250 合入 main 的 squash 提交，取自该提交的 code-first 导出。",
   "action": "Upgrading the engine contract is a separate PR: run pnpm gen:engine against the target engine, review the OpenAPI diff (CI runs oasdiff breaking when this file changes), regenerate schema.d.ts, update specDigest here, and record the engine image/source SHA in the PR body."
 }

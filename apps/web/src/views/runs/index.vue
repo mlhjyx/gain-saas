@@ -61,6 +61,13 @@ function selectTab(key: string | number): void {
 }
 
 const run = ref<DiscoveryRun | null>(null);
+const finder = computed(() => run.value?.stats?.finderAvailability);
+const availableFinders = computed(() => {
+  const data = finder.value;
+  if (!Array.isArray(data?.enabledFinders)) return $t('gainos.streaming.unmeasured');
+  const stopped = new Set(data.stops?.map(stop => stop.provider));
+  return data.enabledFinders.filter(name => !stopped.has(name)).join(', ') || $t('gainos.streaming.noFinders');
+});
 const streamingDto = ref<StreamingProgressDto | null>(null);
 const resultView = ref<DiscoveryRunResultView | null>(null);
 const loading = ref(true);
@@ -1078,6 +1085,14 @@ onUnmounted(() => {
           <Button v-if="canRetry" type="primary" @click="retryDialog = true">{{ $t('gainosBuyerJourney.sourcing.restart') }}</Button>
         </header>
         <p v-if="retryNotice" class="run__muted" role="status">{{ retryNotice }}</p>
+        <section v-if="finder?.stops?.length" class="run__inline-stack" data-gs="finder-stops">
+          <strong>{{ $t('gainos.streaming.finderStopped') }}</strong>
+          <p v-for="stop in finder.stops" :key="stop.provider" class="run__muted">
+            {{ stop.provider }} · {{ $t(`gainos.streaming.finderReason.${stop.reason ?? 'unknown'}`) }} ·
+            {{ $t('gainos.streaming.finderUntil', { time: stop.until ? formatDateTime(stop.until) : $t('gainos.streaming.unmeasured') }) }}
+          </p>
+          <p class="run__muted">{{ $t('gainos.streaming.availableFinders', { names: availableFinders }) }}</p>
+        </section>
         <DiscoveryQueryLossDetails :query-loss="run.stats?.queryLoss" />
         <Tabs :active-key="activeTab" @change="selectTab">
           <TabPane key="results" :tab="$t('gainosBuyerJourney.results.results')">

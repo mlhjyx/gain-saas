@@ -228,6 +228,8 @@ const headerStatusLabel = computed(() => {
           <span>
             {{ $t('gainos.streaming.l2Contacts', { count: progress.l2.contactsFound }) }}
           </span>
+          <span>{{ $t('gainos.streaming.validEmails', { count: progress.l2.validEmailCount ?? $t('gainos.streaming.unmeasured') }) }}</span>
+          <span>{{ $t('gainos.streaming.validNamedEmails', { count: progress.l2.validNamedEmailCount ?? $t('gainos.streaming.unmeasured') }) }}</span>
         </div>
       </div>
     </div>

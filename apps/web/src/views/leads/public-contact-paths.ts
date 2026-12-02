@@ -4,7 +4,7 @@ import { evaluateT0Channels, isSafeLinkedinUrl, normalizePhoneDigits } from '@ga
 
 const websiteContactKinds = new Set(['contact_form', 'contact_page', 'impressum_page', 'supplier_page']);
 const hosts = new Map([
-  ['facebook', ['facebook.com']],
+  ['facebook', ['facebook.com', 'fb.com']],
   ['instagram', ['instagram.com']],
   ['whatsapp', ['whatsapp.com', 'wa.me']],
   ['x', ['x.com', 'twitter.com']],
@@ -120,4 +120,21 @@ export function hasCompanyWrittenContact(pkg: LeadPackage): boolean {
     if (url.hostname === 'wa.me') return /^\/(?:\d{7,15}|message\/[a-z0-9]+)\/?$/i.test(url.pathname);
     return /^\/send\/?$/.test(url.pathname) && /^\+?\d{7,15}$/.test(url.searchParams.get('phone') ?? '');
   }));
+}
+
+/** Prefer the applied delivery revision for accepted leads. A missing field identifies a legacy event. */
+export function deliveredCompanyPackage(pkg: LeadPackage): LeadPackage {
+  const delivery = pkg.qualifiedDelivery;
+  if (!delivery) return pkg;
+  const channels = delivery.company_channels;
+  const profiles = delivery.social_profiles;
+  return {
+    ...pkg,
+    company_channels: channels?.filter(c => c.channel !== 'whatsapp')
+      .map(c => ({ ...c, channel: c.channel === 'form' ? 'form_url' : c.channel })) ?? pkg.company_channels,
+    social_profiles: [...(profiles ?? pkg.social_profiles ?? []),
+      ...(channels ?? []).filter(c => c.channel === 'whatsapp').map(c => ({ platform: 'whatsapp', url: c.value }))],
+    contact_points: pkg.contact_points?.filter(p => !(channels && p.kind === 'contact_form') &&
+      !(profiles && ['linkedin_company_page','x_company_account'].includes(p.kind))),
+  };
 }

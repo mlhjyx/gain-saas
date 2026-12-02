@@ -1,3 +1,4 @@
+import { validQualifiedDelivery } from '@gain-saas/shared';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -187,7 +188,7 @@ function inboxEvent(input: unknown, workspaceId: string) {
     projectionError = 'INVALID_DISCOVERY_COMPLETION';
   } else if (type === 'LeadQualifiedContactsRefreshed' && !isContactRefresh(input.payload, aggregateId)) {
     projectionError = 'INVALID_QUALIFIED_CONTACT_REFRESH';
-  } else if (type === 'LeadQualified' && !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId)) {
+  } else if (type === 'LeadQualified' && (!validQualifiedDelivery(input.payload) || !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId))) {
     projectionError = 'INVALID_QUALIFIED_LEAD';
   }
 
@@ -195,7 +196,7 @@ function inboxEvent(input: unknown, workspaceId: string) {
     eventId: text(input.event_id).toLowerCase(),
     workspaceId,
     type,
-    payload: type === 'LeadQualifiedContactsRefreshed' && projectionError
+    payload: (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') && projectionError
       ? { redacted: true, reason: projectionError }
       : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
     occurredAt: Number.isFinite(occurredAt.getTime()) ? occurredAt : now,

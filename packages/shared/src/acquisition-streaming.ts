@@ -492,6 +492,8 @@ export interface StreamingProgressDto {
       selected?: number;
       enriched?: number;
       contactsFound?: number;
+      validEmailCount?: number | null;
+      validNamedEmailCount?: number | null;
       watchesRegistered?: number;
       failed?: number;
       startedAt?: string | null;
@@ -533,6 +535,8 @@ export interface StreamingFunnelProgress {
     queued: number;
     enriched: number;
     contactsFound: number;
+    validEmailCount: number | null;
+    validNamedEmailCount: number | null;
     signalsCount: number;
     percent: number;
   };
@@ -739,6 +743,8 @@ export function deriveStreamingFunnelProgress(input: {
         percent: l1Pct,
       },
       l2: {
+        validEmailCount: l2Dto.validEmailCount ?? null,
+        validNamedEmailCount: l2Dto.validNamedEmailCount ?? null,
         status: l2Status,
         queued,
         enriched,
@@ -871,6 +877,8 @@ export function deriveStreamingFunnelProgress(input: {
         percent: l1Pct,
       },
       l2: {
+        validEmailCount: null,
+        validNamedEmailCount: null,
         status: l2Status,
         queued,
         enriched,
@@ -970,6 +978,8 @@ export function deriveStreamingFunnelProgress(input: {
       percent: isTerminal && !isStopped ? 100 : clampPct(judged, recalled),
     },
     l2: {
+      validEmailCount: null,
+      validNamedEmailCount: null,
       status: l2Status,
       queued,
       enriched,

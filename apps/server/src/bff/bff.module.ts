@@ -3,6 +3,8 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { type CanActivate, type ExecutionContext, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { PrismaService } from '../shared/prisma.service.js';
+import { withQualifiedDelivery } from './qualified-delivery.js';
 import { EngineHttp } from './engine-http.js';
 import { OnboardingController } from './onboarding.controller.js';
 import { AcquisitionTasksController } from './acquisition-tasks.controller.js';
@@ -83,6 +85,7 @@ export class BffHandler {
     private readonly audit: AuditService,
     private readonly compliance: ComplianceDeclarationService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly prisma: PrismaService,
     @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
@@ -274,7 +277,10 @@ export class BffHandler {
         res.status(result.status).type(contentType).send(result.body);
         return;
       }
-      res.status(result.status).json(result.body);
+      const response = route.saasPath === 'leads/:leadId/package'
+        ? await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body)
+        : result.body;
+      res.status(result.status).json(response);
     } catch (err) {
       // 引擎不可达:三层文案 + 技术详情(与引擎业务错误同构)
       const clientError = this.engine.toClientError(
