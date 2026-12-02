@@ -18,6 +18,7 @@ import { notifyChainChanged } from '#/composables/use-main-chain-progress';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 
+import DiscoveryQueryLossDetails from '#/components/gainos/discovery-query-loss-details.vue';
 import StreamingProgressBoard from '#/components/gainos/StreamingProgressBoard.vue';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
@@ -1075,6 +1076,7 @@ onUnmounted(() => {
           <Button v-if="canRetry" type="primary" @click="retryDialog = true">{{ $t('gainosBuyerJourney.sourcing.restart') }}</Button>
         </header>
         <p v-if="retryNotice" class="run__muted" role="status">{{ retryNotice }}</p>
+        <DiscoveryQueryLossDetails :query-loss="run.stats?.queryLoss" />
         <Tabs :active-key="activeTab" @change="selectTab">
           <TabPane key="results" :tab="$t('gainosBuyerJourney.results.results')">
             <RunResults :error="resultsError" :loading="resultsLoading" :result="resultView" :status="run.status" @retry="loadResult" />
@@ -1368,9 +1370,9 @@ onUnmounted(() => {
           <h2>{{ $t('gainos.runs.skipsTitle') }}</h2>
           <dl class="run__facts">
             <div v-if="recordOf('skippedQueries') && Object.keys(recordOf('skippedQueries')).length">
-              <dt>{{ $t('gainos.runs.skippedQueries') }}</dt>
+              <dt>{{ $t('gainos.runs.queryLoss.routing') }}</dt>
               <dd>
-                <span v-for="(count, reason) in recordOf('skippedQueries')" :key="reason" class="run__chip is-warn" style="margin-right:6px">{{ skipReasonLabel(String(reason)) }} {{ count }}</span>
+                <span v-for="(count, reason) in recordOf('skippedQueries')" :key="reason" class="run__chip" style="margin-right:6px">{{ skipReasonLabel(String(reason)) }} {{ count }}</span>
               </dd>
             </div>
             <div v-if="recordOf('skippedForLease') && Object.keys(recordOf('skippedForLease')).length">
