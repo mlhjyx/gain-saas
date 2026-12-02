@@ -525,6 +525,7 @@ export interface StreamingFunnelProgress {
     matched: number;
     weak: number;
     excluded: number;
+    webEmailsFound: number | null;
     percent: number;
   };
   l2: {
@@ -532,7 +533,6 @@ export interface StreamingFunnelProgress {
     queued: number;
     enriched: number;
     contactsFound: number;
-    verifiedEmails: number;
     signalsCount: number;
     percent: number;
   };
@@ -614,6 +614,11 @@ function normalizeRecentCandidates(rawList: unknown): StreamingRecentCandidate[]
   return out;
 }
 
+function countRecentWebEmails(candidates: StreamingRecentCandidate[]): number | null {
+  if (!candidates.length) return null;
+  return candidates.reduce((sum, candidate) => sum + candidate.channelsFound.emails, 0);
+}
+
 export function deriveStreamingFunnelProgress(input: {
   streamingProgress?: StreamingProgressDto | null;
   run?: {
@@ -679,10 +684,6 @@ export function deriveStreamingFunnelProgress(input: {
     const signalsCount = nonNegInt(l2Dto.watchesRegistered);
 
     const recentCandidates = normalizeRecentCandidates(sp.recentCandidates);
-    const verifiedEmails = recentCandidates.reduce(
-      (sum, item) => sum + (item.channelsFound.emails > 0 ? item.channelsFound.emails : 0),
-      0,
-    );
 
     const l0Status = mapDtoStageStatus(
       l0Dto.status,
@@ -734,6 +735,7 @@ export function deriveStreamingFunnelProgress(input: {
         matched,
         weak,
         excluded,
+        webEmailsFound: countRecentWebEmails(recentCandidates),
         percent: l1Pct,
       },
       l2: {
@@ -741,7 +743,6 @@ export function deriveStreamingFunnelProgress(input: {
         queued,
         enriched,
         contactsFound,
-        verifiedEmails,
         signalsCount,
         percent: l2Pct,
       },
@@ -763,6 +764,7 @@ export function deriveStreamingFunnelProgress(input: {
   );
   const hasStreamPayload =
     String(run?.mode ?? '').toLowerCase() === 'streaming' ||
+    streamObj['pipelineMode'] === 'streaming' ||
     Boolean(
       streamObj['l0'] ||
         streamObj['l1'] ||
@@ -795,8 +797,8 @@ export function deriveStreamingFunnelProgress(input: {
     const queued = nonNegInt(l2Raw['selected'] ?? l2Raw['queued'] ?? l2Raw['topKCap'], matched);
     const enriched = nonNegInt(l2Raw['enriched'] ?? l2Raw['completed']);
     const contactsFound = nonNegInt(l2Raw['contactsFound'] ?? l2Raw['contacts']);
-    const verifiedEmails = nonNegInt(l2Raw['verifiedEmails'] ?? l2Raw['validEmails']);
     const signalsCount = nonNegInt(l2Raw['watchesRegistered'] ?? l2Raw['signalsCount']);
+    const recentCandidates = normalizeRecentCandidates(streamObj['recentCandidates']);
 
     const l0Pct = isTerminal && !isStopped
       ? 100
@@ -865,6 +867,7 @@ export function deriveStreamingFunnelProgress(input: {
         matched,
         weak,
         excluded,
+        webEmailsFound: countRecentWebEmails(recentCandidates),
         percent: l1Pct,
       },
       l2: {
@@ -872,12 +875,11 @@ export function deriveStreamingFunnelProgress(input: {
         queued,
         enriched,
         contactsFound,
-        verifiedEmails,
         signalsCount,
         percent: l2Pct,
       },
       readyCandidates: Math.max(matched, nonNegInt(stats['leads'])),
-      recentCandidates: normalizeRecentCandidates(streamObj['recentCandidates']),
+      recentCandidates,
       elapsedSec,
       firstBuyerSeconds,
       httpFirstRatioPct,
@@ -964,6 +966,7 @@ export function deriveStreamingFunnelProgress(input: {
       matched,
       weak,
       excluded,
+      webEmailsFound: null,
       percent: isTerminal && !isStopped ? 100 : clampPct(judged, recalled),
     },
     l2: {
@@ -971,7 +974,6 @@ export function deriveStreamingFunnelProgress(input: {
       queued,
       enriched,
       contactsFound: nonNegInt(stats['contacts']),
-      verifiedEmails: nonNegInt(stats['verifiedEmails']),
       signalsCount: nonNegInt(stats['signals']),
       percent: isTerminal && !isStopped ? 100 : clampPct(enriched, queued),
     },

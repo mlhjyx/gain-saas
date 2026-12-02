@@ -570,7 +570,7 @@ async function loadActiveStreamingRun(): Promise<void> {
     }
     activeRunId.value = runningRun.runId;
     const sp = await gainosApi.streamingProgress(runningRun.runId);
-    if (sp && typeof sp === 'object' && 'stages' in sp) {
+    if (sp?.runId === runningRun.runId && sp.stages) {
       activeRunStreaming.value = sp;
     } else {
       activeRunStreaming.value = null;
@@ -1209,7 +1209,7 @@ onUnmounted(() => {
       </div>
 
       <StreamingProgressBoard
-        v-if="liveStreamingProgress && liveStreamingProgress.isRunning"
+        v-if="liveStreamingProgress?.isStreamingMode && liveStreamingProgress.isRunning"
         :progress="liveStreamingProgress"
         :show-leads-action="false"
         compact

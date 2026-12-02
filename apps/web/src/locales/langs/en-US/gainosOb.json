@@ -37,6 +37,8 @@
     "pending": "We're reviewing the website in the background. You can edit your industry, products, and target markets now and save when the review is ready.",
     "queueHint": "Queued for background upload: {names}",
     "failedHint": "Retry the website review or enter your industry and products manually.",
+    "websiteUnreadableHint": "We couldn’t read the website. Upload a product catalog or other PDF to generate a company profile from the material, or enter the industry and products manually.",
+    "uploadMaterials": "Upload a catalog or other material",
     "previewFailed": "We couldn't load the latest company details. Try again.",
     "sessionChanged": "Your sign-in changed. Refresh the page before continuing company setup.",
     "profileNeedCompany": "Add a company name and at least one main product before creating a buyer profile.",
