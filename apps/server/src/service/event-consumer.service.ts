@@ -2,7 +2,7 @@ import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
-import { applyQualifiedContactRefresh, filterErasedRefreshContacts, isContactRefresh } from './qualified-contact-refresh.js';
+import { applyQualifiedContactRefresh, previouslyErasedRefs, isContactRefresh } from './qualified-contact-refresh.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
@@ -124,6 +124,14 @@ function scrubAuditPackage(
   }
 
   return changed ? { changed: true, value: nextPkg } : { changed: false, value: pkg };
+}
+
+function collectUuidRefs(value: unknown, ids: Set<string>, depth = 0): void {
+  if (depth > 8) return;
+  if (typeof value === 'string' && UUID.test(value)) ids.add(value.toLowerCase());
+  else if (value && typeof value === 'object') {
+    for (const entry of Object.values(value)) collectUuidRefs(entry, ids, depth + 1);
+  }
 }
 
 function scrubQualifiedLeadContacts(
@@ -445,20 +453,25 @@ export class EventConsumerService implements OnModuleInit {
   /** 派生:LeadQualified→qualified_lead;终态/关键事件→notification。 */
   private async derive(tx: Prisma.TransactionClient, event: ProjectionEvent): Promise<void> {
     const { type, workspaceId } = event;
-    const payload = (event.payload ?? {}) as Record<string, unknown>;
+    let payload = (event.payload ?? {}) as Record<string, unknown>;
     const aggregateId = event.aggregateId ?? '';
 
+    if (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') {
+      const ids = new Set<string>();
+      collectUuidRefs(payload, ids);
+      const erased = await previouslyErasedRefs(tx, workspaceId, [...ids]);
+      if (erased.size) {
+        const scrubbed = scrubQualifiedLeadContacts(payload, erased).value as Record<string, unknown>;
+        // A company deletion (or an erased reference outside the contact list)
+        // invalidates the entire handoff. A contact-only deletion retains the revision.
+        payload = jsonContainsUuidRef(scrubbed, erased) ? { redacted: true, reason: 'GDPR_ART17' } : scrubbed;
+        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: payload as Prisma.InputJsonValue } });
+        if (payload.redacted === true) return;
+      }
+    }
     if (type === 'LeadQualifiedContactsRefreshed') {
       if (!isContactRefresh(payload, aggregateId)) throw new Error('INVALID_QUALIFIED_CONTACT_REFRESH');
-      const safe = await filterErasedRefreshContacts(tx, workspaceId, payload);
-      if (!safe) {
-        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: { redacted: true, reason: 'GDPR_ART17' } } });
-        return;
-      }
-      if (safe !== payload) {
-        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: { ...safe } } });
-      }
-      await applyQualifiedContactRefresh(tx, workspaceId, safe.lead_id, safe.qualification_event_id);
+      await applyQualifiedContactRefresh(tx, workspaceId, payload.lead_id, payload.qualification_event_id);
       return;
     }
 
@@ -849,20 +862,18 @@ export class EventConsumerService implements OnModuleInit {
         eventId: { not: event.eventId },
         type: { not: 'DeletionCompleted' },
       },
-      select: { id: true, eventId: true, type: true, payload: true },
+      select: { id: true, eventId: true, type: true, aggregateId: true, payload: true },
     });
     for (const row of inboxRows) {
       if (jsonContainsUuidRef(row.payload, targetRefs)) {
-        await tx.eventInbox.update({
-          where: { id: row.id },
-          data: {
-            payload: {
-              redacted: true,
-              reason: 'GDPR_ART17',
-              deletionRequestId,
-            },
-          },
-        });
+        let retained: unknown = null;
+        if (!companyRef && (row.type === 'LeadQualified' ||
+            (row.type === 'LeadQualifiedContactsRefreshed' && isContactRefresh(row.payload, row.aggregateId)))) {
+          retained = scrubQualifiedLeadContacts(row.payload, contactRefSet).value;
+        }
+        const payload = retained && !jsonContainsUuidRef(retained, targetRefs)
+          ? retained : { redacted: true, reason: 'GDPR_ART17', deletionRequestId };
+        await tx.eventInbox.update({ where: { id: row.id }, data: { payload: payload as Prisma.InputJsonValue } });
         saasDeleted += 1;
       }
     }
