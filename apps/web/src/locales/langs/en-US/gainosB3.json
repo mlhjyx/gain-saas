@@ -2,9 +2,6 @@
   "menu": {
     "account": "Account & workspace",
     "members": "Members & roles",
-    "suppressions": "Do-not-contact list",
-    "sources": "Data sources",
-    "privacy": "Privacy & data",
     "audit": "Audit log",
     "outreachMailboxes": "Outreach mailboxes"
   },
@@ -90,62 +87,5 @@
   },
   "members": {
     "readonlyHint": "You are signed in as a member and can browse the team roster; inviting, role changes and removal require an admin."
-  },
-  "suppressions": {
-    "decisions": {
-      "button": "Decision history",
-      "drawerTitle": "Release & correction decision history",
-      "drawerSubtitle": "Entry: {value}",
-      "empty": "No release or correction decisions have been recorded for this entry yet.",
-      "loadMore": "Load more records",
-      "colTime": "Recorded at",
-      "colDecision": "Outcome",
-      "colRequested": "Requested action",
-      "colReason": "Reason",
-      "colActor": "Actor",
-      "actorAdmin": "Workspace admin",
-      "note": "Suppression decisions are append-only. Release requests for legally protected entries are blocked automatically and kept in the audit trail.",
-      "decisionLabel": {
-        "RELEASE_REQUESTED": "Release requested",
-        "RELEASE_REQUEST_DENIED": "Release denied (legal protection)",
-        "IDENTITY_CORRECTION_REQUESTED": "Identity correction requested",
-        "UNKNOWN": "Decision recorded"
-      },
-      "reasonLabel": {
-        "PREFERENCE_RELEASE": "Preference-based release request",
-        "LEGAL_SUPPRESSION_PROTECTED": "Legally protected and cannot be released",
-        "LEGAL_PROTECTED": "Legally protected and cannot be released",
-        "IDENTITY_MISMATCH": "Identity mismatch",
-        "DUPLICATE_IDENTITY": "Duplicate identity merge",
-        "OPERATOR_REQUEST": "Admin request",
-        "ADMIN_REVIEW": "Admin review",
-        "MANUAL": "Manual action",
-        "UNKNOWN": "Standard review entry"
-      }
-    }
-  },
-  "privacy": {
-    "mirrors": {
-      "title": "Cascade cleanup receipts",
-      "desc": "Read-only log of local workspace cleanup receipts generated for data deletion requests (admins only).",
-      "totalCount": "{count} receipts",
-      "empty": "No cascade cleanup receipts have been recorded yet.",
-      "loadMore": "Load more receipts",
-      "filterLabel": "Filter by cleanup status",
-      "statusAll": "All statuses",
-      "statusCompleted": "Completed",
-      "statusFrozen": "Frozen",
-      "statusErasing": "Cleaning up",
-      "statusReceived": "Received",
-      "statusFailed": "Did not finish",
-      "statusUnknown": "Processing",
-      "colId": "Receipt",
-      "colRequest": "Deletion request",
-      "colStatus": "Status",
-      "colDeleted": "Local records cleared",
-      "colAt": "Recorded at",
-      "deletedCount": "{count} cleared",
-      "note": "Receipts record cleanup counts and status only; no erased personal contact details are retained."
-    }
   }
 }

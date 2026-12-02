@@ -4,7 +4,7 @@
  * - 退役双轨 SettingsDialog，所有 /settings/* 统一为「左侧分组子导航 + 右侧内容区」；
  * - 响应式按内容区宽度（@container）：宽屏（>=840px）左栏 224px 分组导航，窄屏（<840px）顶部横向分段条；
  * - 角色门控与后端权限对齐（useWorkspaceAccess fail-closed）：
- *   全员可见「账号与空间」「成员与角色」；admin 额外可见「禁联名单」「数据来源」「隐私与数据」「审计日志」「发信邮箱」。
+ *   全员可见「账号与空间」「成员与角色」；admin 额外可见「审计日志」「发信邮箱」。
  */
 import { computed, onMounted } from 'vue';
 import { useRoute } from 'vue-router';
@@ -53,24 +53,6 @@ const NAV_GROUPS: SettingsNavGroup[] = [
     adminOnly: true,
     id: 'governance',
     items: [
-      {
-        adminOnly: true,
-        icon: 'lucide:ban',
-        labelKey: 'gainosB3.menu.suppressions',
-        path: '/settings/suppressions',
-      },
-      {
-        adminOnly: true,
-        icon: 'lucide:database',
-        labelKey: 'gainosB3.menu.sources',
-        path: '/settings/sources',
-      },
-      {
-        adminOnly: true,
-        icon: 'lucide:shield-check',
-        labelKey: 'gainosB3.menu.privacy',
-        path: '/settings/privacy',
-      },
       {
         adminOnly: true,
         icon: 'lucide:scroll-text',

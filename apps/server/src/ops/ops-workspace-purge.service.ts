@@ -14,6 +14,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// eslint-disable-next-line no-control-regex -- 拒绝幂等键中的控制字符。
 const NO_CONTROL_CHARS_RE = /^[^\u0000-\u001f\u007f]+$/;
 
 const PurgeWorkspaceBodySchema = z
@@ -24,7 +25,8 @@ const PurgeWorkspaceBodySchema = z
       .transform((value) => value.trim())
       .refine((value) => value.length >= 1 && value.length <= 128, 'idempotencyKey 长度须在 1..128 之间')
       .optional(),
-    force: z.boolean().optional(),
+    // 首次清理必填；同幂等键重试 FAILED 回执时空间名已匿名为 PURGED，不再校验。
+    confirmName: z.string().min(1).optional(),
   })
   .strict();
 
@@ -129,12 +131,12 @@ function serializeReceipt(row: PurgeReceiptRow): WorkspacePurgeReceiptDto {
 
 /**
  * 运营整空间物理清理服务（MT-P1）：
- * 1. 缺内部服务令牌 fail-closed 503；idempotencyKey 拒绝控制字符；非强制清理须满足 7 天离网冷却期已到期。
+ * 1. 缺内部服务令牌 fail-closed 503；idempotencyKey 拒绝控制字符；运营须输入当前工作空间名称。
  * 2. 在 gain_saas 租户上下文事务（含 workspace 级事务咨询锁）内完成：吊销并清除全部会话、停用 workspace_registry、
- *    归档匿名化 workspace、按外键安全顺序清空全部 50 张租户业务/PII 表、脱敏租户审计日志与离网 reason、落 IN_PROGRESS 回执
+ *    归档匿名化 workspace、按外键安全顺序清空全部 50 张租户业务/PII 表、脱敏租户审计日志、落 IN_PROGRESS 回执
  *    （同时持久化无 PII 的 campaignPlanJobIds，确保 FAILED 重试不丢失且累计保留首次真实计数）。
  * 3. 事务外调用引擎 POST /api/v1/internal/workspaces/:id/purge（x-service-token）清理引擎数据与 MinIO。
- * 4. 引擎成功后将回执标 COMPLETED、同步离网申请为 PURGED 并记 ops 审计；引擎失败标 FAILED 并抛 502（可同幂等键重试）。
+ * 4. 引擎成功后将回执标 COMPLETED 并记 ops 审计；引擎失败标 FAILED 并抛 502（可同幂等键重试）。
  */
 @Injectable()
 export class OpsWorkspacePurgeService {
@@ -201,7 +203,7 @@ export class OpsWorkspacePurgeService {
       });
     }
 
-    const force = parsed.data.force === true;
+    const { confirmName } = parsed.data;
     const idempotencyKey = parsed.data.idempotencyKey ?? `purge-${workspaceId}`;
 
     const phase1 = await this.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -229,29 +231,45 @@ export class OpsWorkspacePurgeService {
         throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
       }
 
-      const offboarding = await tx.workspaceOffboardingRequest.findFirst({
-        where: { workspaceId, status: 'SCHEDULED' },
-        orderBy: { requestedAt: 'desc' },
-      });
+      if (!isFailedRetry && workspace.status === 'ARCHIVED' && workspace.statusNote === 'PURGED') {
+        throw new ConflictException({
+          error: {
+            code: 'WORKSPACE_PURGE_ALREADY_STARTED',
+            message: '该工作空间已进入物理清理，请查看回执或使用原幂等键重试',
+          },
+        });
+      }
 
-      // FAILED 同幂等键重试已于首次通过冷却期校验并完成本地清理，不再重复要求存在 SCHEDULED 申请
-      if (!force && !isFailedRetry) {
-        if (!offboarding) {
+      if (!isFailedRetry && !confirmName) {
+        throw new BadRequestException({
+          error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
+        });
+      }
+
+      // 首次清理：名称校验与归档合在同一条写入中，避免并发改名后按旧名称清理。
+      // 同幂等键重试 FAILED：首次已通过名称校验且本地已匿名归档，只认已清理状态，不再比对名称。
+      const archived = await tx.workspace.updateMany({
+        where: isFailedRetry
+          ? { id: workspaceId, status: 'ARCHIVED', statusNote: 'PURGED' }
+          : { id: workspaceId, name: confirmName },
+        data: {
+          status: 'ARCHIVED',
+          name: 'PURGED',
+          onboardingCompanyId: null,
+          statusNote: 'PURGED',
+          statusUpdatedAt: now,
+          statusUpdatedBy: opsActorId,
+        },
+      });
+      if (archived.count !== 1) {
+        if (isFailedRetry) {
           throw new ConflictException({
-            error: {
-              code: 'OFFBOARDING_NOT_SCHEDULED',
-              message: '该工作空间未发起离网注销申请；如需紧急强制清理请显式传入 force=true',
-            },
+            error: { code: 'WORKSPACE_PURGE_STATE_MISMATCH', message: '回执为失败但工作空间不处于已清理状态，请人工核对' },
           });
         }
-        if (offboarding.coolOffEndsAt.getTime() > now.getTime()) {
-          throw new ConflictException({
-            error: {
-              code: 'OFFBOARDING_COOL_OFF_ACTIVE',
-              message: '该工作空间仍处于 7 天离网冷却期内，冷却期结束前不可物理清理',
-            },
-          });
-        }
+        throw new BadRequestException({
+          error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
+        });
       }
 
       const planJobs = await tx.campaignPlanJob.findMany({
@@ -273,21 +291,10 @@ export class OpsWorkspacePurgeService {
       });
       const deletedSessions = await tx.session.deleteMany({ where: { workspaceId } });
 
-      // 2. 停用事件消费游标并归档匿名化工作空间壳记录（保留无 PII 壳行以满足 workspace_registry 外键与防重复创建）
+      // 2. 停用事件消费游标，保留已匿名化的工作空间壳记录与 registry。
       await tx.workspaceRegistry.updateMany({
         where: { workspaceId },
         data: { enabled: false, cursor: null },
-      });
-      await tx.workspace.update({
-        where: { id: workspaceId },
-        data: {
-          status: 'ARCHIVED',
-          name: 'PURGED',
-          onboardingCompanyId: null,
-          statusNote: 'PURGED',
-          statusUpdatedAt: now,
-          statusUpdatedBy: opsActorId,
-        },
       });
 
       // 3. 按外键子表先于父表顺序清空全部 50 张租户业务与 PII 表
@@ -362,21 +369,12 @@ export class OpsWorkspacePurgeService {
         freshDeletedCounts.tenant_audit_redacted = redactedAudit.count;
       }
 
-      // 5. 立即擦除该工作空间全部离网申请历史中的自由文本 reason（防含 PII）；
-      //    离网申请状态推进至 PURGED 留待 Phase 2 引擎清理成功后再落终态，避免失败重试语义断裂。
-      await tx.workspaceOffboardingRequest.updateMany({
-        where: { workspaceId },
-        data: { reason: null },
-      });
-
       const totalRevokedSessions = (existing?.revokedSessions ?? 0) + revoked.count;
       const mergedDeletedCounts = isFailedRetry
         ? mergeDeletedCounts(existing?.deletedCounts, freshDeletedCounts)
         : freshDeletedCounts;
-      const targetOffboardingId = existing?.offboardingRequestId ?? offboarding?.id ?? null;
-      const effectiveForced = (existing?.forced ?? false) || force;
 
-      // 6. 写入或复用（重试 FAILED）无 PII 清理回执（累加保留首次真实清理计数与 campaignPlanJobIds）
+      // 5. 写入或复用（重试 FAILED）无 PII 清理回执（累加保留首次真实清理计数与 campaignPlanJobIds）
       let receiptRow: PurgeReceiptRow;
       if (existing) {
         receiptRow = await tx.workspacePurgeReceipt.update({
@@ -384,8 +382,6 @@ export class OpsWorkspacePurgeService {
           data: {
             status: 'IN_PROGRESS',
             requestedBy: opsActorId,
-            offboardingRequestId: targetOffboardingId,
-            forced: effectiveForced,
             revokedSessions: totalRevokedSessions,
             deletedCounts: mergedDeletedCounts,
             campaignPlanJobIds,
@@ -401,8 +397,6 @@ export class OpsWorkspacePurgeService {
               idempotencyKey,
               status: 'IN_PROGRESS',
               requestedBy: opsActorId,
-              offboardingRequestId: targetOffboardingId,
-              forced: effectiveForced,
               revokedSessions: totalRevokedSessions,
               deletedCounts: mergedDeletedCounts,
               campaignPlanJobIds,
@@ -421,8 +415,7 @@ export class OpsWorkspacePurgeService {
       return {
         replay: false as const,
         receiptId: receiptRow.id,
-        offboardingRequestId: targetOffboardingId,
-        forced: effectiveForced,
+        forced: receiptRow.forced,
         revokedSessions: totalRevokedSessions,
         deletedCounts: mergedDeletedCounts,
         campaignPlanJobIds,
@@ -474,19 +467,8 @@ export class OpsWorkspacePurgeService {
     }
 
     const completedAt = new Date();
-    const completed = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      if (phase1.offboardingRequestId) {
-        await tx.workspaceOffboardingRequest.update({
-          where: { id: phase1.offboardingRequestId },
-          data: {
-            status: 'PURGED',
-            purgedBy: opsActorId,
-            purgedAt: completedAt,
-            reason: null,
-          },
-        });
-      }
-      return tx.workspacePurgeReceipt.update({
+    const completed = await this.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.workspacePurgeReceipt.update({
         where: { id: phase1.receiptId },
         data: {
           status: 'COMPLETED',
@@ -495,8 +477,8 @@ export class OpsWorkspacePurgeService {
           errorCode: null,
           completedAt,
         },
-      });
-    });
+      }),
+    );
 
     await this.audit.record({
       realm: 'ops',
