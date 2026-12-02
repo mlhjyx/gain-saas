@@ -1,61 +1,76 @@
 # gain-saas（GainOS SaaS）
 
-GainOS 的登录、企业工作空间与成员、租户 Web、受控外联、商机与运营台在本仓。获客引擎（`global/backend`）通过 BFF 和事件合同对接。
+GainOS 的用户登录与会话、工作空间与成员、租户 Web、受控外联、商机管线与平台运营台在本仓。获客引擎（`mlhjyx/global-backend`）通过 BFF 代理、固定 OpenAPI 合同与出箱事件对接。
 
 ## 文档入口
 
 | 要了解 | 入口 |
 | --- | --- |
+| 全部现行文档索引 | [docs/README.md](docs/README.md) |
+| 仓内工程执行规则 | [AGENTS.md](AGENTS.md)（Claude 入口见 [CLAUDE.md](CLAUDE.md)） |
 | 现役 Web 产品定位、角色与导航 | [apps/web/PRODUCT.md](apps/web/PRODUCT.md) |
-| 文档导航（全部现行说明书） | [docs/README.md](docs/README.md) |
-| 工程执行规则（Agent / 协作者） | [AGENTS.md](AGENTS.md) |
 
-## 结构
+## 目录结构
 
+```text
+apps/web                 租户端与运营台 SPA（Vue 3 + Vben 5 + Ant Design Vue）
+apps/server              NestJS 服务端（租户 BFF、运营域 /ops、服务域与 web/worker 双进程）
+packages/shared          前后端共用的业务词表、状态映射与三层错误文案
+packages/engine-client   引擎 OpenAPI 固定合同、生成类型与已用接口清单
+packages/ops-pg          运营域连接引擎数据库的白名单读写与双连接池封装
+packages/vben            引入的第三方 Vben 5 框架（锁定版本见 packages/vben/VENDOR.md）
+deploy/                  开发数据库 Compose、systemd 单元样本与引擎对接脚本
+docs/                    公开接口说明、前端发布与界面规范、发信域开通清单
 ```
-apps/web                 vben SPA（租户域 + 运营域两个路由组）
-apps/server              NestJS：租户域(tenant) / 运营域(ops) / 服务域(service) + web/worker 双进程
-packages/shared          业务词表、状态映射与错误三层文案（前后端唯一真值）
-packages/engine-client   引擎 OpenAPI 固定合同 + 生成类型（SD7：合同唯一入口）
-packages/ops-pg          运营域服务端资产移植：PG 白名单写、fail-closed 探针、双连接池（SD9）
-packages/vben            vendored vben 5（锁定 commit，见 VENDOR.md）
-deploy/                  开发数据库 Compose、托管单元与引擎对接
-```
 
-## 开发
+## 在 xin 上开工作树
 
-xin 上先按 [AGENTS.md](AGENTS.md) 建隔离 worktree。体验现行本机服务或做发布验收时，按[发布与回退](docs/engineering/frontend-release-rollback.md)使用既有 Web 及独立预览端口。
-
-### xin 工作树
-
-先核对 `git worktree list` 和任务 owner。以下示例使用已在本地存在的远端 main 对象；如对象尚不可用，先在获授权的仓库操作中取得该对象，再建工作树。
+在 xin 本机开发一律按 [AGENTS.md](AGENTS.md) 在 `/global/.agy-worktrees/gain-saas/` 建独立工作树，不直接改动 `/global/gain-saas` 根 checkout：
 
 ```bash
-saas_task_topic=docs-example
+saas_task_topic=your-topic
 git -C /global/gain-saas worktree list
 saas_remote_main=$(git -C /global/gain-saas ls-remote --exit-code origin refs/heads/main) &&
   saas_base=${saas_remote_main%%$'\t'*} &&
   git -C /global/gain-saas cat-file -e "${saas_base}^{commit}" &&
-  git -C /global/gain-saas worktree add -b "docs/$saas_task_topic" "/global/.agy-worktrees/gain-saas/$saas_task_topic" "$saas_base"
+  git -C /global/gain-saas worktree add -b "feat/$saas_task_topic" "/global/.agy-worktrees/gain-saas/$saas_task_topic" "$saas_base"
 ```
 
-进入新目录，用 `git status --short --branch` 和 `git rev-parse HEAD` 确认分支与基线。
+体验本机托管服务或做前端预览，按 [前端发布与回退](docs/engineering/frontend-release-rollback.md) 使用独立预览端口（`:5666`）。
 
-### 独立开发环境
+## 独立开发环境运行
 
-下面的步骤用于新克隆的独立开发环境，依赖、数据库和监听均指向自己的开发实例：
+在新克隆或隔离的本机环境里独立启动前后端：
 
 ```bash
-corepack enable            # packageManager 字段驱动：本仓 pnpm 11，引擎仓仍 9
+corepack enable            # packageManager 固定本仓 pnpm 11
 pnpm install --frozen-lockfile
-cp .env.example .env       # 填 SESSION_SECRET / ENGINE_JWT_PRIVATE_KEY 等
+cp .env.example .env       # 填写 SESSION_SECRET、ENGINE_JWT_PRIVATE_KEY 等；起 Compose 库另需 POSTGRES_PASSWORD
 
-docker compose -f deploy/compose.postgres.yml up -d   # 独立开发机，宿主端口 5433
+docker compose -f deploy/compose.postgres.yml up -d   # 宿主端口 5433；无 Docker 可用 pnpm --filter @gain-saas/server dev:db
 pnpm db:generate && pnpm db:migrate
 pnpm dev:server            # API http://127.0.0.1:4020
-pnpm dev:web               # vben dev（vite），代理到 4020
+pnpm dev:web               # Vite 开发服务，将 /api 代理到 4020
 ```
 
-提交前按改动范围跑 `pnpm build`、`pnpm typecheck` 与 `pnpm --filter @gain-saas/engine-client verify:pin`。PR 上的 CI 执行构建、类型检查、引擎固定合同校验与密钥扫描。
+如需在本机跑事件消费进程，再启动 `pnpm --filter @gain-saas/server dev:worker`。
 
-引擎 OpenAPI 合同：`pnpm gen:engine` 从运行中的引擎拉取 `/api/docs-json` 并生成 `packages/engine-client/src/{openapi.json,schema.d.ts}`。只在升级引擎合同时运行并提交生成物；CI 离线校验 `schema.d.ts` 与固定合同一致、固定合同与 `engine-contract.lock.json` 记录的哈希一致。合同升级流程见 [packages/engine-client/README.md](packages/engine-client/README.md)。
+## 检查与合同
+
+本仓不放测试代码，也没有单独的 `lint` 脚本。提交前可按改动范围运行以下检查（与 CI 一致）：
+
+```bash
+pnpm --filter @gain-saas/server db:generate
+pnpm build
+pnpm typecheck
+pnpm --filter @gain-saas/engine-client verify:pin
+pnpm --filter @gain-saas/engine-client gen:types && git diff --exit-code -- packages/engine-client/src/schema.d.ts
+```
+
+PR 上的 CI 执行密钥扫描（`gitleaks`）和上述构建、类型检查与合同校验。
+
+升级引擎 OpenAPI 合同时，对目标引擎运行 `pnpm gen:engine` 生成 `packages/engine-client/src/{openapi.json,schema.d.ts}` 并更新锁文件，完整步骤见 [packages/engine-client/README.md](packages/engine-client/README.md)。
+
+## 发布包构建提示
+
+用 `git archive` 生成发布目录时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL` 导致前端请求落回 SPA HTML。构建发布包前，先从根 checkout 复制这两个文件到发布目录的 `apps/web/`，构建后核对 `apps/web/dist/_app-config-*.js` 含 `"VITE_GLOB_API_URL":"/api"`。详见 [前端发布与回退](docs/engineering/frontend-release-rollback.md) 与 [引擎对接](deploy/engine-integration.md)。

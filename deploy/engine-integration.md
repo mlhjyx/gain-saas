@@ -102,7 +102,9 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 说明：
 - `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
-- `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、猜测与验证面。
+- `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
+- `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 查询。
+- `acquisition:export` 只授予 `saas-admin`，当前用于管理员周报（`/api/reports/weekly`）与多通道作战清表（`/api/reports/battle-csv`）。
 - `ops:read` / `ops:write` 只授予运营台专用的 `saas-ops`（由服务端在 ops 会话下现铸，workspace claim 用哨兵 UUID `00000000-0000-4000-8000-000000000000`）。[对接脚本](engine-integration-apply.py) 维护管理员、成员与事件消费三种角色，合并映射时保留已存在的 `saas-ops`。
 
 ## 3. 存量工作空间登记回填
@@ -131,3 +133,12 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
    - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、三角色调用 200、`saas-member` 拉事件 403）。
    - `curl http://127.0.0.1:4020/health/ready` 确认 `status=ok`、`checks.db.ok=true`、`checks.engine.ok=true`，另核对引擎 `/api/v1/health/ready`。
 3. 核对事件链路：选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。
+
+## 6. SaaS 发布包构建与单元说明
+
+- **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL`，导致浏览器请求 `/auth/session` 拿到 SPA HTML 无法登录。构建前必须从根 checkout 复制这两个文件：
+  ```bash
+  cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
+  ```
+  构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。
+- **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`，SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）；`deploy/systemd/gain-saas-db.service` 与 `deploy/systemd/gain-saas-web.service.d/10-gain-saas-db.conf` 仅对应旧嵌入式 PG18 形态。

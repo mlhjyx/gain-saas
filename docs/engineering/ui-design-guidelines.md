@@ -57,7 +57,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### 空状态补充（2026-11-22）
 
-空态给 **2–3 条真实可行的起步路径**（例如新建 / 导入 / 从上游转入），主行动按上面的第 9 条呈现。禁止只写“暂无数据”。
+空态给 **2–3 条真实可行的起步路径**（例如新建 / 完善上游档案 / 前往寻源），主行动按上面的第 9 条呈现。禁止只写“暂无数据”。
 
 ## 2026-11 视觉与交互基线
 
@@ -83,7 +83,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### 受保护路径
 
-- 受保护路径零差异：`apps/web/src/api/**`、`apps/server/**`、`packages/engine-client/**`、`store/**`、`router/guard.ts`、`router/access.ts`、所有路由模块。
+- 受保护路径零差异：`apps/web/src/api/**`、`apps/server/**`、`packages/engine-client/**`、`apps/web/src/store/**`、`apps/web/src/stores/**`、`apps/web/src/router/guard.ts`、`apps/web/src/router/access.ts`、`apps/web/src/router/routes/**`。
 
 ## 产品体验执行要求（UX-01–UX-16）
 
@@ -99,7 +99,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-03
 
-按[渐进披露](#用户友好设计准则)组织内容，决策前提供费用、限制、后果、证据和恢复入口。验收用键盘查信息和错误，核对折叠后输入。
+按[渐进披露](#用户友好设计准则)组织内容，决策前提供限制、后果、证据和恢复入口。验收用键盘查信息和错误，核对折叠后输入。
 
 ### UX-04
 
@@ -107,7 +107,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-05
 
-按[统一业务词表][constraints]和[组件实现路径][components]处理同一概念及状态。验收对照受影响入口的状态、金额、文案和动作，检查适用角色、语言和主题。
+按[统一业务词表][constraints]和[组件实现路径][components]处理同一概念及状态。验收对照受影响入口的状态、数值、文案和动作，检查适用角色、语言和主题。
 
 ### UX-06
 
@@ -119,7 +119,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-08
 
-以真实任务基线减少重复输入、无效跳转与确认，常用操作少步骤，保留必要的业务、权限和费用审批。验收对比同角色的必要步骤，按[防错准则](#用户友好设计准则)检查误触与批量操作范围。
+以真实任务基线减少重复输入、无效跳转与确认，常用操作少步骤，保留必要的业务与权限审批。验收对比同角色的必要步骤，按[防错准则](#用户友好设计准则)检查误触与批量操作范围。
 
 ### UX-09
 
@@ -131,11 +131,11 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-11
 
-按控制链与[字段映射](#33-字段金额与状态映射)呈现证据和状态。验收用真实回执和权限核对状态、可见证据和下一步。
+按控制链与[字段映射](#33-字段数值与状态映射)呈现证据和状态。验收用真实回执和权限核对状态、可见证据和下一步。
 
 ### UX-12
 
-采用[默认值、向导和渐进披露](#用户友好设计准则)规则，默认值保持现有权限、费用与数据范围。验收走新手与适用的直接路径，核对高级值保存回读及失效提示。
+采用[默认值、向导和渐进披露](#用户友好设计准则)规则，默认值保持现有权限、限制与数据范围。验收走新手与适用的直接路径，核对高级值保存回读及失效提示。
 
 ### UX-13
 
@@ -151,7 +151,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### UX-16
 
-按[现行业务边界][constraints]和[角色权限][users]设计交互，保留合同允许的修正、拒绝和退出入口。验收从服务端核对受影响的越权、跨空间、重复提交、费用及副作用。
+按[现行业务边界][constraints]和[角色权限][users]设计交互，保留合同允许的修正、拒绝和退出入口。验收从服务端核对受影响的越权、跨空间、重复提交及副作用。
 
 ### 六项专题要点
 
@@ -166,9 +166,9 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 - 用原任务标识读回状态，按回执区分受理、部分完成与终态。回执不明时先核对原请求，确认可重试后再执行。取消待确认与已停止分别呈现。撤销、取消和恢复入口须有服务端支持。
 - 通知按重要性与操作需要分级。后台更新保留编辑和焦点，必要异常持续可见。无法测量进度时表达等待状态。
 
-#### 3.3 字段、金额与状态映射
+#### 3.3 字段、数值与状态映射
 
-- 区分已确认零值、查询成功但无记录、未知待核对、未执行或未配置、读取失败、无权、过期、降级与部分成功。未知成本不计作零，汇总和毛利沿用实际口径。金额标明币种，数量标明单位，时间标明时区或本地化口径。
+- 区分已确认零值、查询成功但无记录、未知待核对、未执行或未配置、读取失败、无权、过期、降级与部分成功。未知数值不计作零；数量标明单位，时间标明时区或本地化口径。
 - 用接口字段、服务端权限及可执行动作映射页面状态，同一映射供相关入口复用。验收核对输入和显示的正反例。线索五项判定的现行展示见[专门契约][judging]。
 
 #### 3.4 动效与微交互
