@@ -4,7 +4,7 @@ import { evaluateT0Channels, isSafeLinkedinUrl, normalizePhoneDigits } from '@ga
 
 const websiteContactKinds = new Set(['contact_form', 'contact_page', 'impressum_page', 'supplier_page']);
 const hosts = new Map([
-  ['facebook', ['facebook.com']],
+  ['facebook', ['facebook.com', 'fb.com']],
   ['instagram', ['instagram.com']],
   ['whatsapp', ['whatsapp.com', 'wa.me']],
   ['x', ['x.com', 'twitter.com']],

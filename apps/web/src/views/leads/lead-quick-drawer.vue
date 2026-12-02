@@ -69,6 +69,7 @@ const contactSummaryAllowed = computed(() => Boolean(
   hasPublicContactAccess(pkg.value),
 ));
 const companyWrittenContact = computed(() => {
+  if (pkg.value?.qualifiedDelivery?.company_channels !== undefined) return hasCompanyWrittenContact(pkg.value);
   if (props.lead?.hasCompanyWrittenChannel !== undefined) return props.lead.hasCompanyWrittenChannel;
   return pkg.value ? hasCompanyWrittenContact(pkg.value) : null;
 });

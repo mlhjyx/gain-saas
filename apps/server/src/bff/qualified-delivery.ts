@@ -6,7 +6,7 @@ const rows = (v: unknown) => Array.isArray(v) ? v.filter(object) : [];
 const urlKey = (v: string) => v.replace(/\/$/u, '');
 const key = (kind: unknown, value: unknown) => {
   if (typeof value !== 'string') return '';
-  if (kind === 'phone') return 'phone:' + value.replace(/[\s()/-]/gu, '');
+  if (kind === 'phone') return 'phone:' + value.replace(/[\s()/-]/gu, '').replace(/^00/u, '+');
   if (kind === 'email') return 'email:' + value.toLowerCase();
   return String(kind) + ':' + urlKey(value);
 };
@@ -32,8 +32,10 @@ export async function withQualifiedDelivery(db: PrismaService, ws: string, leadI
     if (['VALID','RISKY','UNVERIFIED'].includes(String(c.status))) live.set(key(c.channel === 'form_url' ? 'form' : c.channel,c.value),c);
   }
   for (const c of rows(pkg.contact_points)) {
-    if (c.kind === 'contact_form' && ['VALID','UNVERIFIED'].includes(String(c.status)))
-      live.set(key('form',c.url),{ status:c.status, source_url:c.url });
+    const formKey = key('form', c.url);
+    if (c.kind === 'contact_form' && !live.has(formKey) && ['VALID','UNVERIFIED'].includes(String(c.status))) {
+      live.set(formKey, { status: c.status, source_url: c.url });
+    }
   }
   const profiles = new Set(rows(pkg.social_profiles).map(p => key(p.platform,p.url)));
   const delivery: QualifiedDelivery = {};

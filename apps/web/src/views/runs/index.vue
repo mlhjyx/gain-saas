@@ -1123,10 +1123,6 @@ onUnmounted(() => {
         @view-leads="selectTab('results')"
       />
       <section v-else class="run__user-stages" :aria-label="$t('gainos.runs.userProgress')">
-        <p class="run__muted">
-          {{ $t('gainos.streaming.validEmails', { count: streamingDto?.stages?.l2TopKEnrich?.validEmailCount ?? $t('gainos.streaming.unmeasured') }) }} ·
-          {{ $t('gainos.streaming.validNamedEmails', { count: streamingDto?.stages?.l2TopKEnrich?.validNamedEmailCount ?? $t('gainos.streaming.unmeasured') }) }}
-        </p>
         <article
           v-for="(stage, index) in userStages"
           :key="stage.key"

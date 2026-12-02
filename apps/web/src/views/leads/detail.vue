@@ -1632,7 +1632,7 @@ watch(leadId, () => {
             :key="pkg.lead_id"
             :draft="draft"
             :is-admin="isAdmin"
-            :pkg="pkg"
+            :pkg="channelPackage ?? pkg"
             @touches-updated="onTouchesUpdated"
           />
         </div>

@@ -129,6 +129,8 @@ const primaryFormUrl = computed(() => {
   for (const ch of props.pkg.company_channels ?? []) {
     if (ch.channel === 'form_url' && isSafeHttpUrl(ch.value)) return ch.value;
   }
+  // An explicit delivery (including []) is authoritative for written company channels.
+  if (props.pkg.qualifiedDelivery?.company_channels !== undefined) return '';
   for (const pt of props.pkg.contact_points ?? []) {
     if (isSafeHttpUrl(pt.url)) return pt.url;
   }
