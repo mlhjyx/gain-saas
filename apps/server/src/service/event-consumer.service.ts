@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
+import { applyQualifiedContactRefresh, filterErasedRefreshContacts, isContactRefresh } from './qualified-contact-refresh.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
@@ -176,6 +177,8 @@ function inboxEvent(input: unknown, workspaceId: string) {
   } else if (type === 'DiscoveryRunCompleted' &&
       (!TERMINAL_STATUSES.has(text(input.payload.status)) || !UUID.test(discoveryRunId(input.payload, aggregateId)))) {
     projectionError = 'INVALID_DISCOVERY_COMPLETION';
+  } else if (type === 'LeadQualifiedContactsRefreshed' && !isContactRefresh(input.payload, aggregateId)) {
+    projectionError = 'INVALID_QUALIFIED_CONTACT_REFRESH';
   } else if (type === 'LeadQualified' && !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId)) {
     projectionError = 'INVALID_QUALIFIED_LEAD';
   }
@@ -184,7 +187,9 @@ function inboxEvent(input: unknown, workspaceId: string) {
     eventId: text(input.event_id).toLowerCase(),
     workspaceId,
     type,
-    payload: (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
+    payload: type === 'LeadQualifiedContactsRefreshed' && projectionError
+      ? { redacted: true, reason: projectionError }
+      : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
     occurredAt: Number.isFinite(occurredAt.getTime()) ? occurredAt : now,
     aggregateId,
     schemaVersion,
@@ -375,13 +380,19 @@ export class EventConsumerService implements OnModuleInit {
       let applied = false;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
+        const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted'].includes(event.type);
+        if (serial) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'), hashtext(${event.workspaceId}))`;
+        }
         const claimed = await tx.eventInbox.updateMany({
           where,
           data: { projectionStatus: 'APPLIED', projectionNextAttemptAt: null, projectionError: null },
         });
         if (claimed.count === 0) return;
         applied = true;
-        await this.derive(tx, event);
+        const current = serial ? await tx.eventInbox.findUniqueOrThrow({ where: { eventId: event.eventId }, select: { payload: true } }) : event;
+        if (isObject(current.payload) && current.payload.redacted === true) return;
+        await this.derive(tx, { ...event, payload: current.payload });
       });
       if (applied) {
         this.emitRealtimeEvent(event);
@@ -437,6 +448,20 @@ export class EventConsumerService implements OnModuleInit {
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const aggregateId = event.aggregateId ?? '';
 
+    if (type === 'LeadQualifiedContactsRefreshed') {
+      if (!isContactRefresh(payload, aggregateId)) throw new Error('INVALID_QUALIFIED_CONTACT_REFRESH');
+      const safe = await filterErasedRefreshContacts(tx, workspaceId, payload);
+      if (!safe) {
+        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: { redacted: true, reason: 'GDPR_ART17' } } });
+        return;
+      }
+      if (safe !== payload) {
+        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: { ...safe } } });
+      }
+      await applyQualifiedContactRefresh(tx, workspaceId, safe.lead_id, safe.qualification_event_id);
+      return;
+    }
+
     if (type === 'LeadQualified') {
       const leadId =
         (typeof payload.lead_id === 'string' && payload.lead_id) ||
@@ -451,6 +476,7 @@ export class EventConsumerService implements OnModuleInit {
           snapshot: payload as Prisma.InputJsonValue,
         },
       });
+      await applyQualifiedContactRefresh(tx, workspaceId, leadId, event.eventId);
       await this.notify(
         tx,
         workspaceId,
