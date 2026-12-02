@@ -62,7 +62,7 @@ pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --template try-gainos.com
 | W3（5–6 周） | 30 | 150 | 正常批次 + 种子 + DMARC 收紧准备 |
 | MATURE（7 周起） | 40 | 200 | 稳定；扩容靠加信箱/加域 |
 
-入库（自助，API）：
+入库与 BYO 接入（管理员界面 `/settings/outreach-mailboxes` 或 API）：
 
 ```bash
 # 建信箱（AdminGuard 会话 cookie）
@@ -73,6 +73,8 @@ curl -X POST http://127.0.0.1:4020/api/outreach/mailboxes \
 curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 ```
 
+客户自有邮箱可通过 `/settings/outreach-mailboxes` 或 `POST /api/outreach/mailboxes/:mailboxId/credentials` 录入 SMTP/IMAP 凭据，或通过 Google Workspace / Microsoft 365 OAuth2 授权接入。
+
 暖场供应商（只做暖场，不接管发送）：Instantly Growth / Mailreach（采购前确认可独立运行）。
 
 ## 4. 上线前验收（每域）
@@ -80,12 +82,12 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 1. mail-tester 10/10（免费 3 次/24h）；
 2. 种子测试（GlockApps/InboxAlly 免费档起步）→ `POST /api/outreach/seed-tests` 记录；
 3. DMARC rua 连续 4 周无未知发送源；
-4. `GET /api/outreach/warmup/checklist` 显示 seedFresh/inboxOk/spamOk/mailboxesOk 四项全绿；
-5. 在 `.env` 配置 `OUTREACH_SMTP_HOST/PORT/USER/PASSWORD/FROM_ADDRESS` 与 DKIM（私钥文件 0600）。
+4. `GET /api/outreach/warmup/checklist` 显示 `seedFresh` / `inboxOk` / `spamOk` / `mailboxesOk` 四项全绿；
+5. 走进程级 SMTP 出口时，在 `.env` 配置 `OUTREACH_SMTP_HOST`、`OUTREACH_SMTP_PORT`、`OUTREACH_SMTP_USER`、`OUTREACH_SMTP_PASSWORD`、`OUTREACH_SMTP_FROM_ADDRESS`，把目标主机加入 `OUTREACH_SMTP_ALLOWED_HOSTS`（默认只放行回环 `127.0.0.1,localhost,::1`），并配置 DKIM（`OUTREACH_DKIM_DOMAIN` / `OUTREACH_DKIM_SELECTOR` / `OUTREACH_DKIM_PRIVATE_KEY_PATH`，私钥文件权限 `0600`）。
 
 ## 5. 发车次序（授权后）
 
-1. 批次审批 → `POST /api/outreach/batches/:id/authorize` 签发 v2 授权；
-2. `OUTREACH_SEND_ENABLED=true` 且 `CAMPAIGN_EXECUTION_SHADOW=false` 前，先用影子模式演练一轮（`SEND_SHADOWED` 事件核对）；
+1. 批次审批 → `POST /api/outreach/batches/:batchId/authorize` 签发授权；
+2. `OUTREACH_SEND_ENABLED=true` 且 `CAMPAIGN_EXECUTION_SHADOW=false` 前，先用影子模式演练一轮（核对 `SEND_SHADOWED` 事件）；
 3. `OUTREACH_SENDER_ENABLED=true` 打开 job worker（批次队列自动消费）；
 4. IMAP：安装凭据后 `OUTREACH_IMAP_ENABLED=true`，验证「取未读 → ingest → 标记已读」后关闭手工兜底。

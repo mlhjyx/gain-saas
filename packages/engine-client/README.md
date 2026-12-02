@@ -13,7 +13,7 @@
 
 - `engine-contract.lock.json` 记录合同文件的 `specDigest`（SHA-256，分段存储）。CI 运行 `scripts/verify-pin.mjs`，合同字节与锁文件不一致即失败。
 - CI 另跑 `gen:types` 并用 `git diff --exit-code -- src/schema.d.ts` 证明生成类型与固定合同一致。
-- 运行中的引擎实例只在本机/部署机用 `pnpm gen:engine` 对账，CI 不依赖引擎实例（2026-11-11 前该检查因依赖实例而 `continue-on-error` 长期失效）。
+- 运行中的引擎实例只在本机/部署机用 `pnpm gen:engine` 对账，CI 全程离线校验、不依赖引擎实例。
 
 ## 升级引擎合同（独立 PR，按高风险变更处理）
 
@@ -24,7 +24,7 @@
 
 ## 已用接口清单（手工维护）
 
-[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。合并后，引擎仓用该提交的清单更新 `packages/contracts/consumers/gain-saas.json`，再移除对应引擎路由。固定 OpenAPI 和生成类型按上方独立合同升级流程更新。
+[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。下线某个引擎接口必须先在 SaaS 停止调用、合并并上线，再由引擎仓按该提交更新 `packages/contracts/consumers/gain-saas.json` 并移除对应引擎路由。固定 OpenAPI 和生成类型按上方独立合同升级流程更新。
 
 客户 Temporal 机器令牌和 JWKS 由 SaaS 提供给引擎侧，现行接线见 [客户 Temporal 机器身份](../../deploy/engine-integration.md#4-客户-temporal-机器身份)。
 

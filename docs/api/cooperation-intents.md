@@ -122,16 +122,15 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 
 提交内容在写库前统一清洗，任一字段不通过则整条请求 `400 INVALID_CONTENT`，**不会落库**：
 
-1. Unicode NFKC 归一化；去掉零宽字符与除 `\n`/`\t` 外的控制字符；
+1. 存储使用 Unicode NFC 归一化（保留中文全角标点），去掉零宽/双向控制字符与除 `\n`/`\t` 外的控制字符；
 2. 单行字段把换行/制表折叠为空格并 `trim`；`message` 保留换行；
-3. 拒绝以下载荷：
-   - HTML 标签（`<script>`、`<img>`、`<svg>`、闭合标签等任何 `<tag` / `</tag` 形态）；
+3. 在 NFKC 归一化、双次 HTML 实体解码与去空白三份视图上检查，拒绝以下载荷：
+   - HTML 标签（`<script>`、`<img>`、`<svg>`、闭合标签及 `<!`/`</` 等 `<tag` 形态）；
    - `javascript:`、`vbscript:`、`data:text/html`、`data:image/svg` 协议；
-   - 事件处理器（`onerror=`、`onload=` 等 `on<xxx>=`）；
-   - CSS `expression(`；
-   - HTML 实体编码形式（`&lt;`、`&gt;`、`&colon;`、`&#60;`、`&#x3c;` 及无分号的数字实体）；
+   - 属性边界处的事件处理器（`onerror=`、`onload=` 等 `on<3+字母>=`，避免误伤 URL 查询参数）；
+   - HTML 实体编码尖括号/引号及冒号（`&lt;`、`&gt;`、`&colon;`、`&#60;`、`&#x3c;` 及无分号数字实体）；
    - 用空白/换行拆分协议名（`java\nscript:`、`data : text/html`）；
-4. 邮箱额外校验格式（`local@domain.tld`）并转小写。
+4. 邮箱额外校验格式（`local@domain.tld`）并转小写（转小写后再次校验 254 码点上限）。
 
 普通文本中的裸 `<`（如「营收 < 500 万」）允许；只有构成标签/协议的形态才会被拒绝。
 运营台展示同样是 Vue 文本插值（自动转义），存储层不保留 HTML。
