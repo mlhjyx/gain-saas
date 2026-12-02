@@ -6,6 +6,8 @@ import { formatMicrosCny } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
+import type { DiscoveryRun } from '#/api/gainos';
+import DiscoveryQueryLossDetails from '#/components/gainos/discovery-query-loss-details.vue';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
@@ -17,6 +19,14 @@ import OpsWorkspaceGovernance from './components/ops-workspace-governance.vue';
 defineOptions({ name: 'OpsConsole' });
 
 type Row = Record<string, any>;
+
+interface DiagnosticRun {
+  id: string;
+  status: string;
+  stats?: DiscoveryRun['stats'] | null;
+  created_at: string;
+  completed_at: string | null;
+}
 
 const route = useRoute();
 const router = useRouter();
@@ -153,7 +163,7 @@ const campaignMetrics = ref<{
   window: { from: string; to: string };
 } | null>(null);
 const batchRows = ref<Row[]>([]);
-const runs = ref<Row[]>([]);
+const runs = ref<DiagnosticRun[]>([]);
 const leads = ref<Row[]>([]);
 const outbox = ref<Row[]>([]);
 const auditEntries = ref<Row[]>([]);
@@ -229,6 +239,7 @@ function fmt(value: unknown): string {
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);
 }
+
 function badgeClass(status: unknown): string {
   const value = String(status ?? '').toUpperCase();
   if (['ENABLED', 'ACTIVE', 'READY', 'SUCCEEDED', 'QUALIFIED', 'DONE', 'OK'].includes(value)) return 'is-ok';
@@ -672,7 +683,7 @@ async function loadDiagnostics(): Promise<void> {
     const traceQuery = new URLSearchParams({ limit: '100' });
     if (traceStatus.value) traceQuery.set('status', traceStatus.value);
     const [runRes, leadRes, outboxRes, traceRes] = await Promise.all([
-      api<{ runs: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/runs`),
+      api<{ runs: DiagnosticRun[] }>(`/api/ops/workspaces/${workspaceId.value}/runs`),
       api<{ leads: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/leads`),
       api<{ outbox: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/outbox`),
       api<{ traces: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/traces?${traceQuery.toString()}`),
@@ -1784,8 +1795,23 @@ onMounted(checkSession);
             <article class="ops__card ops__card--wide">
               <h3>寻源任务</h3>
               <table class="ops__table"><thead><tr><th>ID</th><th>状态</th><th>统计</th><th>创建</th><th>完成</th></tr></thead>
-                <tbody><tr v-for="run in runs" :key="run.id"><td>{{ run.id }}</td><td><span class="ops__badge" :class="badgeClass(run.status)">{{ run.status }}</span></td><td class="ops__json">{{ fmt(run.stats) }}</td><td>{{ fmt(run.created_at) }}</td><td>{{ fmt(run.completed_at) }}</td></tr>
-                  <tr v-if="runs.length === 0"><td colspan="5" class="ops__muted">无</td></tr></tbody>
+                <tbody>
+                  <tr v-for="run in runs" :key="run.id">
+                    <td>{{ run.id }}</td>
+                    <td><span class="ops__badge" :class="badgeClass(run.status)">{{ run.status }}</span></td>
+                    <td>
+                      <DiscoveryQueryLossDetails :query-loss="run.stats?.queryLoss" />
+                      <details v-if="run.stats?.queryLoss" class="ops__raw-run-stats">
+                        <summary>{{ $t('gainos.runs.queryLoss.rawStats') }}</summary>
+                        <div class="ops__json">{{ fmt(run.stats) }}</div>
+                      </details>
+                      <div v-else class="ops__json">{{ fmt(run.stats) }}</div>
+                    </td>
+                    <td>{{ fmt(run.created_at) }}</td>
+                    <td>{{ fmt(run.completed_at) }}</td>
+                  </tr>
+                  <tr v-if="runs.length === 0"><td colspan="5" class="ops__muted">无</td></tr>
+                </tbody>
               </table>
             </article>
             <article class="ops__card ops__card--wide">
@@ -2119,6 +2145,8 @@ onMounted(checkSession);
 .ops__message { max-width: 320px; white-space: pre-wrap; word-break: break-word; }
 .ops__note-input { width: 150px; border: 1px solid var(--gs-border-strong); border-radius: 6px; padding: 4px 6px; font-size: 12px; margin-right: 4px; background: var(--gs-surface); color: var(--gs-fg); }
 .ops__json { max-width: 320px; word-break: break-all; color: var(--gs-fg-muted); }
+.ops__raw-run-stats:not(:first-child) { margin-top: 8px; }
+.ops__raw-run-stats > summary { color: var(--gs-fg-muted); cursor: pointer; }
 .ops__badge, .ops :deep(.ops__badge) { font-size: 11px; font-weight: 650; border-radius: 999px; padding: 2px 8px; background: var(--gs-surface-2); color: var(--gs-fg-2); }
 .ops__badge.is-ok, .ops :deep(.ops__badge.is-ok) { background: var(--gs-success-bg); color: var(--gs-success-fg); }
 .ops__badge.is-warn, .ops :deep(.ops__badge.is-warn) { background: var(--gs-warn-bg); color: var(--gs-warn-fg); }

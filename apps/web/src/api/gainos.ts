@@ -720,12 +720,17 @@ export interface QueryPlan {
   createdAt: string;
 }
 
+type DiscoveryRunStats =
+  operations['DiscoveryController_getRun_v1']['responses'][200]['content']['application/json']['data']['stats'];
+
+export type DiscoveryQueryLoss = NonNullable<DiscoveryRunStats['queryLoss']>;
+
 export interface DiscoveryRun {
   id: string;
   planId: string;
   icpId: string;
   status: string;
-  stats: Record<string, unknown>;
+  stats: DiscoveryRunStats;
   /** Run 2.0（M0）：任务归因 {taskId, taskRunId}；旧 run 为 null。 */
   taskRef?: { taskId: string; taskRunId: string } | null;
   phases?: Record<string, unknown> | null;
