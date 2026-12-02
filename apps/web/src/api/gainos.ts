@@ -135,7 +135,8 @@ export interface LeadChannelSummary {
   verifiedEmailCount: number;
 }
 
-export interface Lead {
+type LeadListItem = operations['LeadController_list_v1']['responses'][200]['content']['application/json']['data'][number];
+export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'hasNamedContactEmail'> {
   id: string;
   icpId?: string;
   canonicalCompanyId?: string;
@@ -389,6 +390,7 @@ type EngineLeadPackage =
 export type LeadCompanyOverview = NonNullable<EngineLeadPackage['company_overview']>;
 
 export interface LeadPackage {
+  qualifiedDelivery?: import('@gain-saas/shared').QualifiedDelivery;
   company_overview?: LeadCompanyOverview | null;
   lead_id: string;
   status: string;

@@ -17,13 +17,12 @@ import { Button, Skeleton, Tag } from 'ant-design-vue';
 import { failureText, gainosApi } from '#/api/gainos';
 import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
-import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { $t } from '#/locales';
 
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadReviewPane from './lead-review-pane.vue';
 import {
-  canUseContactPoint,
+  deliveredCompanyPackage,
   companyContactPaths,
   companyPublicProfiles,
   hasCompanyWrittenContact,
@@ -65,19 +64,17 @@ const emit = defineEmits<{
 const pkg = ref<LeadPackage | null>(null);
 const pkgLoading = ref(false);
 const pkgError = ref<string | null>(null);
-const { isAdmin } = useWorkspaceAccess();
 const contactSummaryAllowed = computed(() => Boolean(
   pkg.value && !['sanctions_hold', 'suppressed'].includes(props.lead?.queue ?? '') &&
   hasPublicContactAccess(pkg.value),
 ));
-const companyWrittenContact = computed(() => pkg.value && hasCompanyWrittenContact(pkg.value));
-const namedEmail = ref<boolean | null>(null);
-const namedEmailLoading = ref(false);
-const namedEmailStatus = computed(() => {
-  if (namedEmailLoading.value) return $t('gainos.common.loading');
-  if (namedEmail.value === null) return $t('gainos.leads.namedContactEmailUnknown');
-  return $t(namedEmail.value ? 'gainos.leads.namedContactEmailFound' : 'gainos.leads.namedContactEmailMissing');
+const companyWrittenContact = computed(() => {
+  if (props.lead?.hasCompanyWrittenChannel !== undefined) return props.lead.hasCompanyWrittenChannel;
+  return pkg.value ? hasCompanyWrittenContact(pkg.value) : null;
 });
+const namedEmail = computed(() => props.lead?.hasNamedContactEmail ?? null);
+const namedEmailStatus = computed(() => $t(namedEmail.value === null ? 'gainos.leads.namedContactEmailUnknown'
+  : namedEmail.value ? 'gainos.leads.namedContactEmailFound' : 'gainos.leads.namedContactEmailMissing'));
 let fetchSeq = 0;
 
 async function loadPackage(): Promise<void> {
@@ -89,7 +86,7 @@ async function loadPackage(): Promise<void> {
   if (!open.value || !leadId) return;
   try {
     const data = await gainosApi.leadPackage(leadId);
-    if (seq === fetchSeq) pkg.value = data;
+    if (seq === fetchSeq) pkg.value = deliveredCompanyPackage(data);
   } catch (error) {
     if (seq === fetchSeq) pkgError.value = failureText(error).title;
   } finally {
@@ -102,35 +99,6 @@ watch(
   loadPackage,
   { immediate: true },
 );
-
-watch([pkg, isAdmin, contactSummaryAllowed], async ([record, admin, allowed], _, onCleanup) => {
-  namedEmail.value = null;
-  namedEmailLoading.value = false;
-  if (!record?.company?.canonical_company_id || !admin || !allowed) return;
-  const companyId = record.company.canonical_company_id;
-
-  let active = true;
-  onCleanup(() => { active = false; });
-  namedEmailLoading.value = true;
-  try {
-    const detail = await gainosApi.canonicalCompany(companyId);
-    const contacts = detail?.company?.contacts;
-    if (!active || detail?.company?.id !== companyId || !Array.isArray(contacts)) return;
-    const companyEmails = new Set(record.company_channels
-      ?.filter((channel) => channel.channel === 'email')
-      .map((channel) => channel.value.trim().toLowerCase()));
-    namedEmail.value = contacts.some((contact) => contact.fullName?.trim() &&
-      contact.contactPoints?.some((point) => {
-        const address = point.value?.trim().toLowerCase() ?? '';
-        return point.type === 'email' && canUseContactPoint(point.status) &&
-          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address) && !companyEmails.has(address);
-      }));
-  } catch {
-    // Keep the separate named-email status unknown when its read fails.
-  } finally {
-    if (active) namedEmailLoading.value = false;
-  }
-});
 
 const companyName = computed(
   () => props.lead?.company?.name || $t('gainos.leads.unknownCompany'),
@@ -351,12 +319,12 @@ const hasChannels = computed(
 
       <!-- 公开渠道摘要 -->
       <section v-if="contactSummaryAllowed" class="qd-section qd-channel-section" data-gs="quick-public-channels">
-        <h3 class="qd-sec-title">{{ $t('gainosUi2.leads.quickReviewChannels') }}</h3>
+        <h3 class="qd-sec-title">{{ $t(pkg?.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leads.quickReviewChannels') }}</h3>
         <div class="qd-channels" data-gs="quick-contact-coverage">
           <GsTag :tone="companyWrittenContact ? 'success' : 'neutral'" :title="$t('gainos.leads.companyWrittenContactHint')">
-            {{ $t(companyWrittenContact ? 'gainos.leads.companyWrittenContact' : 'gainos.leads.companyWrittenContactMissing') }}
+            {{ $t(companyWrittenContact === null ? 'gainos.leads.contactUnknown' : companyWrittenContact ? 'gainos.leads.companyWrittenContact' : 'gainos.leads.companyWrittenContactMissing') }}
           </GsTag>
-          <GsTag v-if="isAdmin" :tone="namedEmail ? 'success' : 'neutral'">
+          <GsTag :tone="namedEmail ? 'success' : 'neutral'">
             {{ $t('gainos.leads.namedContactEmailStatus', { status: namedEmailStatus }) }}
           </GsTag>
         </div>

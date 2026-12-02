@@ -345,7 +345,7 @@ export interface paths {
         };
         /**
          * 理解预览（注册即建档）：状态、已分析页数、行业/产品/市场候选（只读）
-         * @description 复用一次真实 understanding run 的已落库结果：不新增模型调用、不出网、不消费预算。industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；markets 只收官网文本里明确提到的国家并附原句；受控行业词表随响应下发。
+         * @description 复用一次真实 understanding run 的已落库结果：不新增模型调用、不出网、不消费预算。industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；markets 只收有出口或海外销售证据的国家；marketRegions 保留站点明确的大区表述。
          */
         get: operations["CompanyController_preview_v1"];
         put?: never;
@@ -5510,6 +5510,11 @@ export interface operations {
                                 evidence?: string;
                                 sourceUrl?: string | null;
                             }[];
+                            marketRegions?: {
+                                region: string;
+                                evidence: string;
+                                sourceUrl: string | null;
+                            }[];
                             documents?: {
                                 total: number;
                                 ready: number;
@@ -7301,9 +7306,26 @@ export interface operations {
                             icpId: string;
                             status: string;
                             stats: {
+                                finderAvailability?: {
+                                    /** Format: date-time */
+                                    observedAt?: string;
+                                    enabledFinders?: string[] | null;
+                                    skippedFinderContacts?: number | null;
+                                    stops?: {
+                                        provider?: string;
+                                        /** @enum {string} */
+                                        reason?: "insufficient_credits" | "temporarily_unavailable" | "plan_restricted" | "unknown";
+                                        /** Format: date-time */
+                                        until?: string | null;
+                                    }[];
+                                };
                                 /** @description L0 已写入的损失计数；历史运行可缺省。 */
                                 queryLoss?: {
                                     abandonedQueries: number;
+                                    /** @description 已完成或放弃的冻结查询序号与买家分段。 */
+                                    querySegments?: {
+                                        [key: string]: "product_channel" | "application_channel" | "oem_integrator" | "end_user";
+                                    };
                                     bySource: {
                                         sourceClass: string;
                                         /** @description 查询级计数为 null。 */
@@ -7862,6 +7884,10 @@ export interface operations {
                                     selected: number;
                                     enriched: number;
                                     contactsFound: number;
+                                    /** @description 整轮 L2 实际读取的联系人截至阶段结束时的 VALID 邮箱地址去重数，含当时已有存量。回执不齐或状态不可重建为 null。 */
+                                    validEmailCount?: number | null;
+                                    /** @description 其中归类为 personal 的非占位联系人邮箱地址去重数。无个人数据读取权限或未统计为 null。 */
+                                    validNamedEmailCount?: number | null;
                                     watchesRegistered: number;
                                     failed: number;
                                     /** Format: date-time */
@@ -8499,6 +8525,14 @@ export interface operations {
                                 costBasis: "estimated_upper_bound";
                             };
                             unavailableMetrics: ("eligibleUniqueContacts" | "stockValidPersonalContacts" | "organizationChannelContacts" | "unknownEmailTypeContacts" | "physicallyAttemptedUniqueContacts" | "newValidPersonalContacts" | "unresolvedUniqueContacts" | "skippedByReason")[];
+                            /** @description 流式操作可归因的尝试，未捕获冻结目标或完整质量事实。 */
+                            streamingAttempts?: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** @enum {string} */
+                                reasonCode: "PENDING" | "GOVERNANCE_PENDING" | "RESULT_UNKNOWN" | "INPUT_CONFLICT" | "SAVE_PENDING" | "NO_MATCH" | "STORED" | "REUSED" | "REDACTED" | "NO_DOMAIN" | "NO_CONTACTS" | "SUPPRESSED" | "INVALID_ALL" | "UNAVAILABLE" | "DEADLINE" | "BUDGET_CAP";
+                                attemptRefs: string[];
+                            }[];
                         }[];
                         page: {
                             /** @description 下一页游标；null = 没有更多 */
@@ -8605,6 +8639,14 @@ export interface operations {
                                 costBasis: "estimated_upper_bound";
                             };
                             unavailableMetrics: ("eligibleUniqueContacts" | "stockValidPersonalContacts" | "organizationChannelContacts" | "unknownEmailTypeContacts" | "physicallyAttemptedUniqueContacts" | "newValidPersonalContacts" | "unresolvedUniqueContacts" | "skippedByReason")[];
+                            /** @description 流式操作可归因的尝试，未捕获冻结目标或完整质量事实。 */
+                            streamingAttempts?: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** @enum {string} */
+                                reasonCode: "PENDING" | "GOVERNANCE_PENDING" | "RESULT_UNKNOWN" | "INPUT_CONFLICT" | "SAVE_PENDING" | "NO_MATCH" | "STORED" | "REUSED" | "REDACTED" | "NO_DOMAIN" | "NO_CONTACTS" | "SUPPRESSED" | "INVALID_ALL" | "UNAVAILABLE" | "DEADLINE" | "BUDGET_CAP";
+                                attemptRefs: string[];
+                            }[];
                         };
                     };
                 };
@@ -8843,6 +8885,10 @@ export interface operations {
                              * @enum {string}
                              */
                             queueBasis: "fit_gate_preset" | "score" | "human_accept" | "human_reject";
+                            /** @description 至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。 */
+                            hasCompanyWrittenChannel?: boolean | null;
+                            /** @description 有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。 */
+                            hasNamedContactEmail?: boolean | null;
                         } & {
                             [key: string]: unknown;
                         })[];
@@ -9052,6 +9098,7 @@ export interface operations {
                                 email_type?: string | null;
                                 status: string;
                                 source_type: string;
+                                published_on_official_site_other_domain?: boolean;
                                 source_url?: string | null;
                             }[];
                             social_profiles?: {

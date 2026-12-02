@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import LeadContactFlags from './lead-contact-flags.vue';
 /**
  * 买家线索高密度紧凑表（PR-UI2：对标 Attio / Clay / Stripe）：
  * - 单行 52–56px，1440×900 首屏轻松呈现 8–10+ 家海外买家；
@@ -269,6 +270,7 @@ const rows = computed<RowModel[]>(() =>
                     {{ $t('gainosUi2.leads.verifiedEmailShort', { count: row.verifiedEmailCount }) }}
                   </span>
                 </div>
+          <LeadContactFlags :lead="row.lead" />
                 <p v-if="row.companyMeta" class="lt-company__meta" :title="row.companyMeta">
                   {{ row.companyMeta }}
                 </p>

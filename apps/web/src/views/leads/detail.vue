@@ -78,6 +78,7 @@ import {
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import {
   canUseContactPoint,
+  deliveredCompanyPackage,
   companyContactPaths,
   companyPublicProfiles,
   contactEmailHref,
@@ -141,6 +142,7 @@ function selectTab(next: number | string): void {
 }
 
 const pkg = ref<LeadPackage | null>(null);
+const channelPackage = computed(() => pkg.value && deliveredCompanyPackage(pkg.value));
 const contactRestricted = computed(() => pkg.value ? !hasPublicContactAccess(pkg.value) : false);
 const canReadNamedContacts = computed(() => isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
 const loading = ref(true);
@@ -638,7 +640,7 @@ const companyPhones = computed(() =>
 );
 
 function publicCompanyContactPoints(kind: 'email' | 'phone') {
-  const lead = pkg.value;
+  const lead = channelPackage.value;
   if (!lead || contactRestricted.value) return [];
   return (lead.company_channels ?? [])
     .filter((item) => item.channel === kind && item.value)
@@ -653,7 +655,7 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
 }
 
 const companySocials = computed(() =>
-  pkg.value ? companyPublicProfiles(pkg.value).map((item) => ({
+  channelPackage.value ? companyPublicProfiles(channelPackage.value).map((item) => ({
     ...item,
     label: socialPlatformLabel(item.platform),
   })) : [],
@@ -667,7 +669,7 @@ const companySocialGroups = computed(() => {
   }
   return [...groups].map(([platform, entries]) => ({ platform, entries }));
 });
-const contactPaths = computed(() => pkg.value ? companyContactPaths(pkg.value) : []);
+const contactPaths = computed(() => channelPackage.value ? companyContactPaths(channelPackage.value) : []);
 const hasAnyContactPath = computed(
   () =>
     companyEmails.value.length > 0 ||
@@ -1773,7 +1775,7 @@ watch(leadId, () => {
 
           <!-- 全员可见的公司公开渠道摘要 -->
           <section class="ld-insp__sec" data-gs="contact-paths">
-            <h2 class="ld-insp__title">{{ $t('gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
+            <h2 class="ld-insp__title">{{ $t(pkg.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
             <div v-if="hasAnyContactPath" class="grid gap-2.5">
               <div v-if="companyEmails.length > 0" class="grid gap-1">
                 <p class="m-0 text-[11.5px] font-medium text-[var(--gs-fg-muted)]">
