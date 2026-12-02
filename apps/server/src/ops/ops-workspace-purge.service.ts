@@ -25,7 +25,8 @@ const PurgeWorkspaceBodySchema = z
       .transform((value) => value.trim())
       .refine((value) => value.length >= 1 && value.length <= 128, 'idempotencyKey 长度须在 1..128 之间')
       .optional(),
-    confirmName: z.string().min(1),
+    // 首次清理必填；同幂等键重试 FAILED 回执时空间名已匿名为 PURGED，不再校验。
+    confirmName: z.string().min(1).optional(),
   })
   .strict();
 
@@ -239,9 +240,18 @@ export class OpsWorkspacePurgeService {
         });
       }
 
-      // 将名称校验与归档合在同一条写入中，避免并发改名后按旧名称清理。
+      if (!isFailedRetry && !confirmName) {
+        throw new BadRequestException({
+          error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
+        });
+      }
+
+      // 首次清理：名称校验与归档合在同一条写入中，避免并发改名后按旧名称清理。
+      // 同幂等键重试 FAILED：首次已通过名称校验且本地已匿名归档，只认已清理状态，不再比对名称。
       const archived = await tx.workspace.updateMany({
-        where: { id: workspaceId, name: confirmName },
+        where: isFailedRetry
+          ? { id: workspaceId, status: 'ARCHIVED', statusNote: 'PURGED' }
+          : { id: workspaceId, name: confirmName },
         data: {
           status: 'ARCHIVED',
           name: 'PURGED',
@@ -252,6 +262,11 @@ export class OpsWorkspacePurgeService {
         },
       });
       if (archived.count !== 1) {
+        if (isFailedRetry) {
+          throw new ConflictException({
+            error: { code: 'WORKSPACE_PURGE_STATE_MISMATCH', message: '回执为失败但工作空间不处于已清理状态，请人工核对' },
+          });
+        }
         throw new BadRequestException({
           error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
         });

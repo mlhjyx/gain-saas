@@ -40,6 +40,11 @@ const purgeForm = ref({
   confirmName: '',
 });
 
+// 本地已清理、引擎侧失败：用原幂等键重试，不再要求输入（已匿名为 PURGED 的）空间名。
+const isPurgeRetry = computed(
+  () => purgeReceipt.value?.status === 'FAILED' && detail.value?.workspace?.statusNote === 'PURGED',
+);
+
 const canPurge = computed(() => {
   const workspace = detail.value?.workspace;
   const name = workspace?.name;
@@ -49,7 +54,7 @@ const canPurge = computed(() => {
     workspace?.id === props.selectedWorkspaceId &&
     typeof name === 'string' &&
     name.length > 0 &&
-    purgeForm.value.confirmName === name &&
+    (isPurgeRetry.value || purgeForm.value.confirmName === name) &&
     status !== 'IN_PROGRESS' &&
     status !== 'COMPLETED' &&
     (workspace.statusNote !== 'PURGED' || status === 'FAILED'),
@@ -242,21 +247,23 @@ async function executePurge(): Promise<void> {
   const wsId = props.selectedWorkspaceId;
   if (!wsId || !canPurge.value || purging.value) return;
   const { confirmName, idempotencyKey } = purgeForm.value;
+  const retry = isPurgeRetry.value;
   purging.value = true;
   try {
     const confirmed = await confirmDanger({
-      title: '高危操作：确认整空间物理清理',
-      content:
-        `确认对工作空间「${confirmName}」执行整空间物理清理？` +
-        '清理会立即吊销全部会话、停用事件游标、清空 gain_saas 租户数据并通知引擎清理数据库与对象存储。此操作不可撤销。',
-      okText: '确认清理',
+      title: retry ? '重试引擎侧清理' : '高危操作：确认整空间物理清理',
+      content: retry
+        ? `工作空间（ID: ${wsId}）本地数据已清理，上次引擎侧清理失败。确认用原幂等键重试引擎侧清理？`
+        : `确认对工作空间「${confirmName}」（ID: ${wsId}）执行整空间物理清理？` +
+          '清理会立即吊销全部会话、停用事件游标、清空 gain_saas 租户数据并通知引擎清理数据库与对象存储。此操作不可撤销，没有撤回期，执行前请核实客户授权与空间 ID。',
+      okText: retry ? '确认重试' : '确认清理',
     });
     if (!confirmed || props.selectedWorkspaceId !== wsId) return;
     const res = await api<{ data: Row }>(`/api/ops/workspaces/${encodeURIComponent(wsId)}/purge`, {
       method: 'POST',
       body: JSON.stringify({
         idempotencyKey: idempotencyKey.trim() || `purge-${wsId}`,
-        confirmName,
+        ...(retry ? {} : { confirmName }),
       }),
     });
     if (props.selectedWorkspaceId !== wsId) {
@@ -417,8 +424,11 @@ watch(
               <span>幂等键</span>
               <input v-model="purgeForm.idempotencyKey" type="text" data-gs="ops-purge-key" />
             </label>
-            <label class="ops__gov-label">
-              <span>输入空间全名「{{ detail.workspace?.name }}」确认</span>
+            <span v-if="isPurgeRetry" class="ops__muted" data-gs="ops-purge-retry-hint">
+              本地已清理，上次引擎侧清理失败；确认后用原幂等键重试。
+            </span>
+            <label v-else class="ops__gov-label">
+              <span>输入空间全名「{{ detail.workspace?.name }}」确认（ID: {{ detail.workspace?.id }}）</span>
               <input v-model="purgeForm.confirmName" type="text" autocomplete="off" data-gs="ops-purge-confirm-name" />
             </label>
             <button
