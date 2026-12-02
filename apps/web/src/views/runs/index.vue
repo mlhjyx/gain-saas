@@ -756,7 +756,7 @@ function userStageLabel(key: string): string {
 type UserStageKey = 'collect' | 'enrich' | 'match' | 'output' | 'search';
 
 const userStages = computed(() => {
-  const terminal = Boolean(run.value) && run.value!.status !== 'RUNNING';
+  const terminal = Boolean(run.value && !isRunInProgress(run.value.status));
   const failedKey = FAILURE_STAGE[String(recordOf('failure').stage ?? '')];
   // 引擎 2.0 的进度以 run.phases 为准。旧版的统计字段（搜索组数、企业数、匹配数）不再回填，
   // 只靠它们判断，会把已经走过的步骤一直显示成「等待开始」。
@@ -769,6 +769,8 @@ const userStages = computed(() => {
   const deepStarted = filled(phases?.deepStartedAt);
   const deepDone = filled(phases?.deepDoneAt);
   const deepRunning = deepStarted && !deepDone;
+  const hasQuickDeepPipeline = quickStarted || quickDone || deepStarted || deepDone
+    || stats.value.quickScan !== undefined || stats.value.deep !== undefined;
   const legacyFit = stats.value.fit !== undefined;
   const hasSignals = stats.value.signals !== undefined;
   const signalMatched = Number(stats.value.signals?.matched ?? 0);
@@ -805,18 +807,18 @@ const userStages = computed(() => {
     },
     {
       key: 'match',
-      label: userStageLabel('match'),
+      label: userStageLabel(hasQuickDeepPipeline ? 'quickScan' : 'match'),
       value:
         withCount(legacyFit ? (fit.value.match ?? 0) : quickScan.value.match, 'matchValue') ||
         (quickDone ? done : quickStarted ? running : waiting),
-      hint: $t('gainos.runs.userStage.matchHint'),
+      hint: $t(hasQuickDeepPipeline ? 'gainos.runs.userStage.quickScanHint' : 'gainos.runs.userStage.matchHint'),
       // 快扫进行中时匹配数会先出来一部分，这时仍算「进行中」，等快扫结束才算完成。
       has: legacyFit || quickDone || (terminal && quickScan.value.match !== undefined),
     },
     {
       key: 'enrich',
-      label: userStageLabel('enrich'),
-      value: hasSignals
+      label: userStageLabel(hasQuickDeepPipeline ? 'deep' : 'enrich'),
+      value: withCount(deepStage.value.done, 'deepValue') || (hasSignals
         ? signalMatched > 0
           ? $t('gainos.runs.userStage.enrichValue', { count: textOf(signalMatched) })
           : $t('gainos.runs.userStage.noExtraSignals')
@@ -824,8 +826,8 @@ const userStages = computed(() => {
           ? done
           : deepRunning
             ? running
-            : waiting,
-      hint: $t('gainos.runs.userStage.enrichHint'),
+            : waiting),
+      hint: $t(hasQuickDeepPipeline ? 'gainos.runs.userStage.deepHint' : 'gainos.runs.userStage.enrichHint'),
       // 深挖还没结束时信号数会先出来一部分，这时仍算「进行中」。
       has: deepDone || (hasSignals && !deepRunning),
     },
@@ -939,7 +941,7 @@ async function loadProgress(): Promise<void> {
   progressLoading.value = true;
   try {
     const res = await gainosApi.streamingProgress(runId);
-    streamingDto.value = res && typeof res === 'object' && 'stages' in res ? res : null;
+    if (!disposed) streamingDto.value = res?.runId === runId ? res : null;
     progressError.value = null;
   } catch (err) {
     progressError.value = failureText(err);
@@ -1096,7 +1098,7 @@ onUnmounted(() => {
                 <Button class="justify-self-start" @click="loadProgress">{{ $t('gainos.common.retry') }}</Button>
               </div>
       <StreamingProgressBoard
-        v-if="streamingDto && streamingFunnel"
+        v-if="streamingFunnel?.isStreamingMode"
         :cancelling="stopping"
         :progress="streamingFunnel"
         :show-cancel-action="false"
@@ -1105,7 +1107,7 @@ onUnmounted(() => {
         @refresh="load"
         @view-leads="selectTab('results')"
       />
-      <section v-if="!streamingDto" class="run__user-stages" :aria-label="$t('gainos.runs.userProgress')">
+      <section v-else class="run__user-stages" :aria-label="$t('gainos.runs.userProgress')">
         <article
           v-for="(stage, index) in userStages"
           :key="stage.key"

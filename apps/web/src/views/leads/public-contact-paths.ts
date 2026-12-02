@@ -102,3 +102,22 @@ export function companyPublicProfiles(pkg: LeadPackage) {
   }
   return [...profiles.values()];
 }
+
+/** A recorded way to write to the company. General contact pages and phone numbers do not qualify. */
+export function hasCompanyWrittenContact(pkg: LeadPackage): boolean {
+  if (!hasPublicContactAccess(pkg)) return false;
+  const hasCompanyChannel = pkg.company_channels?.some((item) => {
+    if (!canUseContactPoint(item.status)) return false;
+    if (item.channel === 'email') return Boolean(contactEmailHref(pkg, item.value));
+    return item.channel === 'form_url' && Boolean(safePublicUrl(item.value));
+  });
+  const hasExplicitForm = pkg.contact_points?.some((item) =>
+    item.kind === 'contact_form' && canUseContactPoint(item.status) && Boolean(safePublicUrl(item.url)),
+  );
+  return Boolean(hasCompanyChannel || hasExplicitForm || companyPublicProfiles(pkg).some((profile) => {
+    if (profile.platform !== 'whatsapp') return false;
+    const url = new URL(profile.url);
+    if (url.hostname === 'wa.me') return /^\/(?:\d{7,15}|message\/[a-z0-9]+)\/?$/i.test(url.pathname);
+    return /^\/send\/?$/.test(url.pathname) && /^\+?\d{7,15}$/.test(url.searchParams.get('phone') ?? '');
+  }));
+}
