@@ -510,7 +510,7 @@ export class OpsService {
   }
 
   async workspaces(): Promise<Row[]> {
-    // workspace 是 SaaS 自有库（5433）的表；member_count 经 SECURITY DEFINER RPC 跨空间聚合（FORCE RLS 下不泄漏行）。
+    // workspace 是 SaaS 自有库的表；member_count 经 SECURITY DEFINER RPC 跨空间聚合（FORCE RLS 下不泄漏行）。
     const rows = await this.prisma.$queryRaw<
       Array<{
         id: string;

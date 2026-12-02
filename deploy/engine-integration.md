@@ -141,4 +141,4 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
   cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
   ```
   构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。
-- **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`，SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）；`deploy/systemd/gain-saas-db.service` 与 `deploy/systemd/gain-saas-web.service.d/10-gain-saas-db.conf` 仅对应旧嵌入式 PG18 形态。
+- **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
