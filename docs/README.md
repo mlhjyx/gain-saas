@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | 仓库概览与本地运行 | [README.md](../README.md) | 仓结构、独立开发环境启动与常用命令 |
 | 工程执行规则 | [AGENTS.md](../AGENTS.md) | 仓边界、工作区约定、开发与 PR 规则 |
+| 文档维护 | [文档目录与维护规则](documentation-rules.md) | 文档放置、归属、更新和清理 |
+| 模块产品设计 | [模块产品总设计模板](shared/templates/product.md) | 职责、流程、外部协作和可验证的验收标准 |
 | 现役 Web 产品说明 | [apps/web/PRODUCT.md](../apps/web/PRODUCT.md) | 现役 Vue 3 / Vben 5 / Ant Design Vue 角色、导航与功能边界 |
 | 引擎对接与部署 | [deploy/engine-integration.md](../deploy/engine-integration.md) | 身份验签、角色映射、客户 Temporal 机器身份与事件消费 |
 | 引擎 OpenAPI 固定合同 | [packages/engine-client/README.md](../packages/engine-client/README.md) | 离线 pin 校验、`schema.d.ts` 生成与合同升级步骤 |
