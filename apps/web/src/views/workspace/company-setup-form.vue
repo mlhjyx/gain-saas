@@ -486,6 +486,8 @@ async function save(): Promise<void> {
         <Button type="text" data-gs="back-to-start-btn" @click="editingSource = true">{{ $t(pending ? 'gainosOb.setup.uploadMore' : 'gainos.onboarding.backToStart') }}</Button>
       </div>
       <p v-if="pending" class="setup-intake__status" role="status">{{ $t('gainosOb.setup.pending') }}</p>
+      <Alert v-else-if="preview.state === 'ready' && preview.partial" type="warning" show-icon
+        data-gs="setup-understanding-partial" :message="$t('gainosOb.setup.partialTitle')" />
       <p v-else-if="preview.state === 'ready'" class="setup-intake__status">{{ $t('gainos.onboarding.previewTitle') }}</p>
       <Alert v-else-if="preview.state === 'failed'" type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')"
         :description="$t(websiteUnreadable ? 'gainosOb.setup.websiteUnreadableHint' : 'gainosOb.setup.failedHint')">

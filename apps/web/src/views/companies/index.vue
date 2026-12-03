@@ -8,6 +8,7 @@ import { notifyChainChanged } from '#/composables/use-main-chain-progress';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { newAttemptId } from '#/utils/attempt-id';
 import { Plus, RotateCw } from '@vben/icons';
+import { usePreferences } from '@vben/preferences';
 
 import {
   Alert,
@@ -16,6 +17,7 @@ import {
   Input,
   Menu,
   Modal,
+  Select,
   Skeleton,
   Space,
   Tag,
@@ -56,6 +58,8 @@ import {
   type DocumentChunkView,
   type DocumentClaimPreview,
   type Icp,
+  type OnboardingIndustryOption,
+  type OnboardingPreview,
   type SellerDocument,
   type UpdateCompanyInput,
   type WebsiteCandidate,
@@ -63,6 +67,7 @@ import {
 
 defineOptions({ name: 'Companies' });
 
+const { locale } = usePreferences();
 const route = useRoute();
 const router = useRouter();
 const uploadQueue = useUploadQueueStore();
@@ -682,6 +687,7 @@ const claimActionError = ref<string | null>(null);
 const claimNotice = ref<string | null>(null);
 const rejectArmed = ref(false);
 const companyOverview = ref<CompanyProfile | null>(null);
+const companyUnderstandingPartial = ref(false);
 const completeness = ref<CompanyCompleteness | null>(null);
 const offerings = ref<CompanyOffering[]>([]);
 const overviewLoading = ref(false);
@@ -762,6 +768,7 @@ async function openClaims(
   claimsEpoch += 1;
   claims.value = [];
   companyOverview.value = null;
+  companyUnderstandingPartial.value = false;
   completeness.value = null;
   offerings.value = [];
   conflicts.value = [];
@@ -787,6 +794,51 @@ function unwrap<T>(value: T | { data?: T }): T {
   return wrapped?.data ?? (value as T);
 }
 
+const cachedIndustryTaxonomy = ref<OnboardingIndustryOption[]>([]);
+
+async function fetchUnderstandingPreview(companyId: string): Promise<OnboardingPreview | null> {
+  try {
+    const direct = unwrap(await gainosApi.companyUnderstandingPreview(companyId));
+    if (direct && typeof direct === 'object' && direct.companyId) return direct;
+  } catch {
+    // 兼容尚未部署新 BFF 路由的预览环境：直连返回 404 时回退只读 /onboarding/preview。
+  }
+  try {
+    const fallback = unwrap(await gainosApi.onboardingPreview({ silentErrorToast: true }));
+    if (fallback?.started && fallback.preview?.companyId === companyId) {
+      return fallback.preview;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function fetchIndustryTaxonomy(companyId: string): Promise<OnboardingIndustryOption[]> {
+  if (cachedIndustryTaxonomy.value.length > 0) return cachedIndustryTaxonomy.value;
+  try {
+    const direct = unwrap(await gainosApi.companyUnderstandingPreview(companyId));
+    const options = direct?.industry?.options ?? [];
+    if (options.length > 0) {
+      cachedIndustryTaxonomy.value = options;
+      return options;
+    }
+  } catch {
+    // 兼容尚未部署新 BFF 路由的预览环境：受控行业词表平台内一致，可从 /onboarding/preview 读取。
+  }
+  try {
+    const fallback = unwrap(await gainosApi.onboardingPreview({ silentErrorToast: true }));
+    const options = fallback?.started ? (fallback.preview?.industry?.options ?? []) : [];
+    if (options.length > 0) {
+      cachedIndustryTaxonomy.value = options;
+      return options;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
 async function loadCompanyOverview(silent = false): Promise<void> {
   const companyId = claimsCompany.value?.id;
   const epoch = claimsEpoch;
@@ -796,13 +848,18 @@ async function loadCompanyOverview(silent = false): Promise<void> {
   if (!silent || !companyOverview.value) overviewLoading.value = true;
   overviewError.value = null;
   try {
-    const [detail, stats, items] = await Promise.all([
+    const [detail, stats, items, preview] = await Promise.all([
       gainosApi.companyDetail(companyId),
       gainosApi.companyCompleteness(companyId),
       gainosApi.companyOfferings(companyId),
+      fetchUnderstandingPreview(companyId),
     ]);
     if (!current()) return;
     companyOverview.value = unwrap(detail);
+    companyUnderstandingPartial.value = Boolean(preview?.state === 'ready' && preview?.partial === true);
+    if (preview?.industry?.options?.length && cachedIndustryTaxonomy.value.length === 0) {
+      cachedIndustryTaxonomy.value = preview.industry.options;
+    }
     completeness.value = unwrap(stats);
     const rows = unwrap(items);
     offerings.value = Array.isArray(rows) ? rows : [];
@@ -1162,6 +1219,37 @@ const editCompany = ref<CompanyProfile | null>(null);
 const editSaving = ref(false);
 const editError = ref<string | null>(null);
 const editForm = reactive({ name: '', website: '', industry: '', businessEmail: '', markets: '' });
+const editIndustryCode = ref<string | undefined>(undefined);
+const editCustomIndustry = ref(false);
+const editIndustryLoading = ref(false);
+let editInitialIndustry: { code?: string; label: string } = { code: undefined, label: '' };
+let editIndustryEpoch = 0;
+
+const editIndustryOptions = computed(() => {
+  const mapped = cachedIndustryTaxonomy.value.map((option) => ({
+    label:
+      option.labels?.[locale.value] ??
+      (locale.value === 'en-US' ? option.labelEn : option.label) ??
+      option.label,
+    value: option.code,
+  }));
+  const currentCode = editIndustryCode.value;
+  if (currentCode && !mapped.some((row) => row.value === currentCode)) {
+    return [
+      { label: editCompany.value?.industry?.trim() || currentCode, value: currentCode },
+      ...mapped,
+    ];
+  }
+  return mapped;
+});
+
+function toggleEditCustomIndustry(): void {
+  editCustomIndustry.value = !editCustomIndustry.value;
+  if (editCustomIndustry.value && editInitialIndustry.code && editForm.industry.trim() === editInitialIndustry.label) {
+    editForm.industry = '';
+  }
+}
+
 const candidates = ref<WebsiteCandidate[]>([]);
 const candidatesLoading = ref(false);
 const candidatesError = ref<string | null>(null);
@@ -1179,10 +1267,22 @@ function openEdit(company: CompanyProfile): void {
   editForm.industry = company.industry ?? '';
   editForm.businessEmail = company.businessEmail ?? '';
   editForm.markets = (company.targetMarkets ?? []).join(', ');
+  const initialCode = company.industryCode?.trim() || undefined;
+  const initialLabel = (company.industry ?? '').trim();
+  editInitialIndustry = { code: initialCode, label: initialLabel };
+  editIndustryCode.value = initialCode;
+  editCustomIndustry.value = Boolean(!initialCode && initialLabel);
   candidates.value = [];
   candidatesError.value = null;
   editError.value = null;
   editOpen.value = true;
+  if (company.id && cachedIndustryTaxonomy.value.length === 0) {
+    const epoch = ++editIndustryEpoch;
+    editIndustryLoading.value = true;
+    void fetchIndustryTaxonomy(company.id).finally(() => {
+      if (editIndustryEpoch === epoch) editIndustryLoading.value = false;
+    });
+  }
 }
 
 function parseMarkets(raw: string): string[] | null {
@@ -1245,8 +1345,22 @@ async function saveEdit(): Promise<void> {
   }
   const payload: UpdateCompanyInput = {};
   if (editForm.name.trim()) payload.name = editForm.name.trim();
-  if (website) payload.website = website;
-  if (editForm.industry.trim()) payload.industry = editForm.industry.trim();
+  if (website && website !== (editCompany.value?.website ?? '')) payload.website = website;
+  // 行业未改时不提交 industry/industryCode，避免引擎按自由文本覆盖并清空受控行业码。
+  if (!editCustomIndustry.value) {
+    const nextCode = editIndustryCode.value?.trim() || undefined;
+    if (nextCode && nextCode !== editInitialIndustry.code) {
+      const selected = editIndustryOptions.value.find((row) => row.value === nextCode);
+      payload.industryCode = nextCode;
+      if (selected?.label) payload.industry = selected.label;
+    }
+  } else {
+    const nextIndustry = editForm.industry.trim();
+    const changed = Boolean(editInitialIndustry.code) || nextIndustry !== editInitialIndustry.label;
+    if (nextIndustry && changed) {
+      payload.industry = nextIndustry;
+    }
+  }
   if (editForm.businessEmail.trim()) payload.businessEmail = editForm.businessEmail.trim();
   if (markets.length > 0) payload.targetMarkets = markets;
   const websiteNewlySet = !editCompany.value?.website && Boolean(website);
@@ -1259,6 +1373,9 @@ async function saveEdit(): Promise<void> {
       await startUnderstanding(companyId);
     } else {
       await load();
+    }
+    if (claimsCompany.value?.id === companyId) {
+      await loadCompanyOverview(true);
     }
   } catch (err) {
     editError.value = failureText(err).title;
@@ -2289,6 +2406,12 @@ onUnmounted(() => {
               </Button>
             </div>
             <div v-else class="co-overview">
+              <GsAlert
+                v-if="companyUnderstandingPartial"
+                data-gs="company-understanding-partial"
+                :title="$t('gainosOb.companies.understandingPartial')"
+                tone="warning"
+              />
               <!-- 简介整段展示：左栏本来就有余量，不再沿用弹窗时代的截断加内滚动。 -->
               <div v-if="companyOverview?.summary || hasOverviewFacts" class="co-overview__sheet">
                 <p v-if="companyOverview?.summary" class="co-overview__summary">
@@ -2884,14 +3007,42 @@ onUnmounted(() => {
             </ul>
           </template>
         </div>
-        <label class="co-field">
-          <span>{{ $t('gainos.companies.industryLabel') }}</span>
+        <div class="co-field">
+          <label :for="editCustomIndustry || (!editIndustryOptions.length && !editIndustryLoading) ? 'edit-industry-custom' : 'edit-industry-select'">
+            {{ $t('gainos.companies.industryLabel') }}
+          </label>
           <Input
+            v-if="editCustomIndustry || (!editIndustryOptions.length && !editIndustryLoading)"
+            id="edit-industry-custom"
             v-model:value="editForm.industry"
             :maxlength="200"
             :placeholder="$t('gainos.companies.industryPlaceholder')"
+            data-gs="edit-industry-custom"
           />
-        </label>
+          <Select
+            v-else
+            id="edit-industry-select"
+            v-model:value="editIndustryCode"
+            allow-clear
+            :aria-label="$t('gainos.companies.industryLabel')"
+            :loading="editIndustryLoading"
+            option-filter-prop="label"
+            :options="editIndustryOptions"
+            :placeholder="$t('gainos.onboarding.industryPlaceholder')"
+            show-search
+            data-gs="edit-industry-select"
+          />
+          <div v-if="editIndustryOptions.length > 0" class="justify-self-start">
+            <Button
+              data-gs="edit-toggle-custom-industry"
+              size="small"
+              type="link"
+              @click="toggleEditCustomIndustry"
+            >
+              {{ $t(editCustomIndustry ? 'gainos.onboarding.industryUseSelect' : 'gainos.onboarding.industryUseCustom') }}
+            </Button>
+          </div>
+        </div>
         <label class="co-field">
           <span>{{ $t('gainos.companies.businessEmailLabel') }}</span>
           <Input

@@ -919,6 +919,8 @@ export interface OnboardingPreview {
   status: string;
   state: 'not_started' | 'queued' | 'running' | 'ready' | 'failed';
   failure: { stage: string; code: string } | null;
+  /** state=ready 且只分析了部分官网页面时为 true（引擎 2ed00d16 起）。 */
+  partial?: boolean;
   pagesAnalyzed: number;
   industry: {
     raw: string | null;
@@ -953,6 +955,7 @@ export interface UpdateCompanyInput {
   name?: string;
   website?: string;
   industry?: string;
+  industryCode?: string;
   targetMarkets?: string[];
   businessEmail?: string;
 }
@@ -1127,6 +1130,12 @@ export const gainosApi = {
     ),
   updateCompany: (companyId: string, input: UpdateCompanyInput) =>
     requestClient.patch<CompanyProfile>(`/companies/${companyId}`, input),
+  /** 只读获取企业官网理解预览（含受控行业词表与 partial 标记；不触发模型调用）。 */
+  companyUnderstandingPreview: (companyId: string) =>
+    requestClient.get<OnboardingPreview>(
+      `/companies/${encodeURIComponent(companyId)}/understanding-preview`,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
   deleteCompany: (companyId: string) =>
     requestClient.delete<{ id: string }>(`/companies/${companyId}`),
   companyWebsiteCandidates: (companyId: string) =>
@@ -1545,7 +1554,11 @@ export const gainosApi = {
   startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string }) =>
     requestClient.post<{ started: true; preview: OnboardingPreview }>('/onboarding/preview', input),
   /** 恢复进行中的理解预览；未开始时返回 { started: false }。 */
-  onboardingPreview: () => requestClient.get<OnboardingPreviewState>('/onboarding/preview'),
+  onboardingPreview: (options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<OnboardingPreviewState>(
+      '/onboarding/preview',
+      options?.silentErrorToast ? ({ silentErrorToast: true } as Record<string, unknown>) : undefined,
+    ),
   // ── M2.1 Campaign 控制面（docs/superpowers/plans/2026-11-08-campaign-planner-m2-1.md）──
   campaigns: () => requestClient.get<CampaignSummary[]>('/campaigns'),
   campaign: (campaignId: string) => requestClient.get<CampaignDetail>(`/campaigns/${campaignId}`),

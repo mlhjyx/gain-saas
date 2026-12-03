@@ -42,6 +42,7 @@ interface EnginePreview {
   status: string;
   state: 'not_started' | 'queued' | 'running' | 'ready' | 'failed';
   failure: { stage: string; code: string } | null;
+  partial?: boolean;
   pagesAnalyzed: number;
   industry: {
     raw: string | null;
