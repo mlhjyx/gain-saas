@@ -5474,6 +5474,8 @@ export interface operations {
                                 code?: string;
                             } | null;
                             pagesAnalyzed: number;
+                            /** @description 已保存可审阅的结果，部分官网页面未分析。 */
+                            partial?: boolean;
                             industry: {
                                 raw?: string | null;
                                 suggested?: {

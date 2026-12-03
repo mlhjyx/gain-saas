@@ -29,6 +29,9 @@
     "removeFile": "Remove",
     "uploadRejected": "Some brochures couldn't be queued. Check the files and try again.",
     "start": "Start background analysis",
+    "manualSkipAnalysis": "Skip analysis, fill in manually",
+    "manualWebsiteHint": "Saved to your company profile to exclude your own domain without starting website analysis",
+    "partialTitle": "Some website pages were not analyzed. Review what we found so far, or go back to upload product materials.",
     "uploadMore": "Upload more brochures",
     "backToFacts": "Return to company details",
     "factsTitle": "Confirm company details",
@@ -68,7 +71,8 @@
     "assetUpdatedNotice": "Document progress changed. Company documents and pending facts have been refreshed.",
     "activeTransfersTitle": "Background transfers & reading",
     "priorityReadyBadge": "First {parsed} / {total} pages ready",
-    "visionBadge": "Visual text recognition"
+    "visionBadge": "Visual text recognition",
+    "understandingPartial": "Some website pages were not analyzed. Showing what was extracted so far; you can upload materials in Documents and recompute the profile."
   },
   "uploadQueue": {
     "trayTitle": "Background transfers",

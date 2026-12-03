@@ -85,10 +85,30 @@ function readAuthMarker(): string | null {
 }
 
 const initialAuthMarker = readAuthMarker();
+const MANUAL_WEBSITE_PREFIX = 'gainos:setup:manual-website:';
+function manualWebsiteKey(companyId: string): string {
+  return `${MANUAL_WEBSITE_PREFIX}${companyId}`;
+}
+function readManualWebsite(companyId: string): string {
+  try {
+    return window.sessionStorage.getItem(manualWebsiteKey(companyId)) ?? '';
+  } catch {
+    return '';
+  }
+}
+function writeManualWebsite(companyId: string, website: string): void {
+  try {
+    if (website) window.sessionStorage.setItem(manualWebsiteKey(companyId), website);
+    else window.sessionStorage.removeItem(manualWebsiteKey(companyId));
+  } catch {
+    // ignore storage errors
+  }
+}
 function currentSession(): boolean {
   if (readAuthMarker() !== initialAuthMarker) {
     sessionExpired.value = true;
     files.value = [];
+    if (preview.value?.companyId) writeManualWebsite(preview.value.companyId, '');
     clearTimeout(timer);
   }
   return !sessionExpired.value;
@@ -129,6 +149,7 @@ const canStart = computed(() => Boolean(
 const canSave = computed(() => Boolean(
   preview.value && !pending.value && !starting.value && !saving.value && !sessionExpired.value &&
   name.value.trim() && products.value.length &&
+  (preview.value.website ? true : sourceValid.value) &&
   (!businessEmail.value.trim() || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(businessEmail.value.trim())),
 ));
 const industryOptions = computed(() => (preview.value?.industry.options ?? []).map((option) => ({
@@ -161,12 +182,18 @@ const marketCapacityReached = computed(() => markets.value.length >= MAX_MARKETS
 watch(() => props.targetMarkets, (value) => {
   if (!marketsEdited) markets.value = [...value];
 });
+watch(url, () => {
+  const id = preview.value?.companyId;
+  if (!id || preview.value?.website) return;
+  const next = url.value.trim() && sourceValid.value ? normalizedSource.value.normalizedUrl : '';
+  writeManualWebsite(id, next);
+});
 
 function applyPreview(value: OnboardingPreview, restoreIdentity = false): void {
   preview.value = value;
   if (restoreIdentity) {
     name.value = value.name || props.workspaceName;
-    url.value = value.website ?? '';
+    url.value = value.website ?? readManualWebsite(value.companyId);
     mode.value = parseSellerIntakeSource(url.value).kind === 'alibaba_store' ? 'store' : 'website';
     const documents = value.documents?.items ?? [];
     queuedNames.value = documents.map((document) => document.filename);
@@ -311,7 +338,9 @@ async function start(manual = false): Promise<void> {
       if (queueFiles(preview.value.companyId)) closeSource();
       return;
     }
-    const source = !manual && url.value.trim() ? normalizedSource.value.normalizedUrl : '';
+    const trimmedUrl = url.value.trim();
+    const manualWebsite = manual && trimmedUrl && sourceValid.value ? normalizedSource.value.normalizedUrl : '';
+    const source = !manual && trimmedUrl ? normalizedSource.value.normalizedUrl : '';
     const brief = productBrief.value.trim();
     const response = await gainosApi.startOnboardingPreview({
       name: name.value.trim(),
@@ -327,7 +356,13 @@ async function start(manual = false): Promise<void> {
       queueFiles(response.preview.companyId);
       return;
     }
-    if (source) url.value = source;
+    if (source) {
+      url.value = source;
+      writeManualWebsite(response.preview.companyId, '');
+    } else if (manual) {
+      url.value = manualWebsite;
+      writeManualWebsite(response.preview.companyId, manualWebsite);
+    }
     previewError.value = '';
     applyPreview(response.preview);
     emit('draft', response.preview.companyId);
@@ -388,9 +423,13 @@ async function save(): Promise<void> {
   const code = !customIndustry.value ? industryCode.value : undefined;
   const label = code ? industryOptions.value.find((row) => row.value === code)?.label : industry.value.trim();
   const targetMarkets = [...markets.value];
+  const manualWebsite = !preview.value?.website && url.value.trim() && sourceValid.value
+    ? normalizedSource.value.normalizedUrl
+    : '';
   try {
-    await gainosApi.completeOnboarding({
+    const saved = await gainosApi.completeOnboarding({
       name: name.value.trim(),
+      ...(manualWebsite ? { website: manualWebsite } : {}),
       ...(code ? { industryCode: code } : {}),
       ...(label ? { industry: label } : {}),
       products: [...products.value],
@@ -398,6 +437,10 @@ async function save(): Promise<void> {
       ...(productBrief.value.trim() ? { productDescription: productBrief.value.trim() } : {}),
       ...(businessEmail.value.trim() ? { businessEmail: businessEmail.value.trim() } : {}),
     });
+    if (manualWebsite && !saved?.website) {
+      await gainosApi.updateCompany(id, { website: manualWebsite });
+    }
+    writeManualWebsite(id, '');
     if (!disposed) emit('saved', { companyId: id, targetMarkets });
   } catch (failure) {
     if (!disposed) error.value = failureText(failure).title;
@@ -474,7 +517,7 @@ async function save(): Promise<void> {
           {{ $t(uploadingAfterWebsiteFailure ? 'gainosOb.setup.uploadMaterials' : pending ? 'gainosOb.setup.uploadMore' : 'gainosOb.setup.start') }}
         </Button>
         <Button v-if="!pending && !preview" type="text" :disabled="!name.trim() || starting || sessionExpired" data-gs="setup-manual" @click="start(true)">
-          {{ $t('gainos.onboarding.noWebsite') }}
+          {{ $t(url.trim() ? 'gainosOb.setup.manualSkipAnalysis' : 'gainos.onboarding.noWebsite') }}
         </Button>
         <Button v-if="preview" type="text" @click="closeSource">{{ $t('gainosOb.setup.backToFacts') }}</Button>
       </div>
@@ -486,6 +529,8 @@ async function save(): Promise<void> {
         <Button type="text" data-gs="back-to-start-btn" @click="editingSource = true">{{ $t(pending ? 'gainosOb.setup.uploadMore' : 'gainos.onboarding.backToStart') }}</Button>
       </div>
       <p v-if="pending" class="setup-intake__status" role="status">{{ $t('gainosOb.setup.pending') }}</p>
+      <Alert v-else-if="preview.state === 'ready' && preview.partial" type="warning" show-icon
+        data-gs="setup-understanding-partial" :message="$t('gainosOb.setup.partialTitle')" />
       <p v-else-if="preview.state === 'ready'" class="setup-intake__status">{{ $t('gainos.onboarding.previewTitle') }}</p>
       <Alert v-else-if="preview.state === 'failed'" type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')"
         :description="$t(websiteUnreadable ? 'gainosOb.setup.websiteUnreadableHint' : 'gainosOb.setup.failedHint')">
@@ -511,6 +556,18 @@ async function save(): Promise<void> {
           <span>{{ $t('gainos.onboarding.businessEmail') }}</span>
           <Input v-model:value="businessEmail" type="email" :maxlength="254" />
         </label>
+      </div>
+      <div v-if="!preview.website" class="setup-intake__fields">
+        <label>
+          <span>{{ $t(mode === 'store' ? 'gainos.onboarding.storeUrlLabel' : 'gainosOb.setup.websiteOptional') }}</span>
+          <Input v-model:value="url" inputmode="url" :maxlength="2048"
+            :placeholder="$t(mode === 'store' ? 'gainos.onboarding.storeUrlPlaceholder' : 'gainos.onboarding.websitePlaceholder')"
+            data-gs="setup-facts-website" />
+        </label>
+        <p v-if="url.trim() && !sourceValid" class="setup-intake__warning">
+          {{ $t(mode === 'store' ? 'gainos.onboarding.storeUrlInvalid' : 'gainos.onboarding.websiteInvalidHint') }}
+        </p>
+        <p v-else class="setup-intake__muted">{{ $t('gainosOb.setup.manualWebsiteHint') }}</p>
       </div>
       <div class="setup-intake__fields">
         <label v-if="customIndustry || !industryOptions.length">

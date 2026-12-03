@@ -160,7 +160,8 @@
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/understanding-preview",
       "sources": [
-        "apps/server/src/bff/onboarding.controller.ts"
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts"
       ]
     },
     {
