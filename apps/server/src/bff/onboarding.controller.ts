@@ -382,7 +382,6 @@ export class OnboardingController {
     const body = parseOnboardingBody(raw);
 
     let companyId = tenant.onboardingCompanyId;
-    let existingCompany: EngineCompany | null = null;
     if (companyId) {
       const fetched = await this.callEngine(tenant, 'GET', `/companies/${companyId}`);
       if (fetched.status === 404) {
@@ -392,7 +391,6 @@ export class OnboardingController {
         throw this.engineHttpError(fetched.status, fetched.body);
       } else {
         const company = (fetched.body as { data?: EngineCompany } | null)?.data ?? null;
-        existingCompany = company;
         // ENRICHING，或 DRAFT + 有官网 + 无失败标记（已排队/刚接受重试）都不能写事实：
         // 后者虽然还是 DRAFT，但 understanding 的 extract_profile 稍后会改写 industry。
         const understandingPending =
@@ -426,21 +424,6 @@ export class OnboardingController {
         body: facts,
       });
       if (result.status >= 400) throw this.engineHttpError(result.status, result.body);
-
-      let responseStatus = result.status;
-      let responseBody = result.body;
-      const website = typeof body.website === 'string' ? body.website.trim() : '';
-      // 手工建档保留已填官网：在 onboarding-facts 写入后再 PATCH website（DRAFT 可改），
-      // 既能保留卖家域名用于后续寻源排除，又不会写 CompanyProfileCreated 触发官网理解。
-      if (website && existingCompany?.status === 'DRAFT' && website !== existingCompany.website) {
-        const patched = await this.callEngine(tenant, 'PATCH', `/companies/${companyId}`, {
-          body: { website },
-        });
-        if (patched.status >= 400) throw this.engineHttpError(patched.status, patched.body);
-        responseStatus = patched.status;
-        responseBody = patched.body;
-      }
-
       await this.prisma.workspace.update({
         where: { id: tenant.workspaceId },
         data: { onboardingCompletedAt: new Date(), onboardingCompanyId: companyId },
@@ -453,8 +436,8 @@ export class OnboardingController {
         target: tenant.workspaceId,
         detail: { companyId, ...completionMetrics(before, facts) },
       });
-      res.status(responseStatus);
-      return responseBody;
+      res.status(result.status);
+      return result.body;
     }
 
     // 旧路径：没有预览草稿（旧客户端/直接提交）。保持原语义与幂等头。

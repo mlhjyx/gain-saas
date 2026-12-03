@@ -29,8 +29,6 @@
     "removeFile": "Remove",
     "uploadRejected": "Some brochures couldn't be queued. Check the files and try again.",
     "start": "Start background analysis",
-    "manualSkipAnalysis": "Skip analysis, fill in manually",
-    "manualWebsiteHint": "Saved to your company profile to exclude your own domain without starting website analysis",
     "partialTitle": "Some website pages were not analyzed. Review what we found so far, or go back to upload product materials.",
     "uploadMore": "Upload more brochures",
     "backToFacts": "Return to company details",
