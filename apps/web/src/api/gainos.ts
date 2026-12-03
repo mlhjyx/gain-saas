@@ -391,6 +391,7 @@ export type LeadCompanyOverview = NonNullable<EngineLeadPackage['company_overvie
 
 export interface LeadPackage {
   qualifiedDelivery?: import('@gain-saas/shared').QualifiedDelivery;
+  qualifiedProjection?: import('@gain-saas/shared').QualifiedProjectionState;
   company_overview?: LeadCompanyOverview | null;
   lead_id: string;
   status: string;

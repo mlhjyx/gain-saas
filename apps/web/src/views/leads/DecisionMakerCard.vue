@@ -22,7 +22,11 @@ import type {
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
-import { formatDate as formatDateValue, formatDateTime } from '@gain-saas/shared';
+import {
+  formatDate as formatDateValue,
+  formatDateTime,
+  isEnrichmentResultActive,
+} from '@gain-saas/shared';
 
 import { Alert, Button, Checkbox, Modal, Skeleton, Space, Tag } from 'ant-design-vue';
 
@@ -63,6 +67,7 @@ const props = withDefaults(
 );
 
 const emit = defineEmits<{
+  'enrichment-state': [state: { active: boolean; results: ContactEnrichmentResultView[] }];
   'enrichment-updated': [];
 }>();
 
@@ -98,6 +103,8 @@ let platformBasisLoaded = false;
 const enrichmentResults = ref<ContactEnrichmentResultView[]>([]);
 const qualityFacts = ref<ContactEnrichmentQualityFactView[]>([]);
 const enrichmentLoading = ref(false);
+let enrichmentSeq = 0;
+let qualityFactsLoadedOnce = false;
 const recoveringOpRef = ref<string | null>(null);
 const expandedOpRef = ref<string | null>(null);
 const detailLoadingOpRef = ref<string | null>(null);
@@ -147,22 +154,59 @@ function isRecoverableEnrichment(status?: string): boolean {
 }
 
 
-async function loadEnrichmentState(): Promise<void> {
+function enrichmentFingerprint(rows: ContactEnrichmentResultView[]): string {
+  return rows
+    .map((row) => `${row.operationRef}:${row.status}:${row.resultRevision ?? ''}`)
+    .join('|');
+}
+
+function emitEnrichmentState(rows: ContactEnrichmentResultView[]): void {
+  emit('enrichment-state', {
+    active: rows.some((item) => isEnrichmentResultActive(item.status)),
+    results: rows,
+  });
+}
+
+async function loadEnrichmentState(options: { silent?: boolean } = {}): Promise<void> {
+  const seq = ++enrichmentSeq;
   if (!props.companyId || !isAdmin.value) {
     enrichmentResults.value = [];
     qualityFacts.value = [];
+    qualityFactsLoadedOnce = false;
+    emitEnrichmentState([]);
     return;
   }
-  enrichmentLoading.value = true;
+  const silent = Boolean(options.silent);
+  if (!silent) enrichmentLoading.value = true;
   try {
-    const [resultsPage, factsPage] = await Promise.all([
-      gainosApi.contactEnrichmentResults(props.companyId).catch(() => ({ data: [] as ContactEnrichmentResultView[] })),
-      gainosApi.contactEnrichmentQualityFacts(props.companyId).catch(() => ({ data: [] as ContactEnrichmentQualityFactView[] })),
-    ]);
-    enrichmentResults.value = Array.isArray(resultsPage?.data) ? resultsPage.data : [];
-    qualityFacts.value = Array.isArray(factsPage?.data) ? factsPage.data : [];
+    const prevFingerprint = enrichmentFingerprint(enrichmentResults.value);
+    const resultsPage = await gainosApi
+      .contactEnrichmentResults(props.companyId)
+      .catch(() => null);
+    if (seq !== enrichmentSeq) return;
+    const nextResults = Array.isArray(resultsPage?.data)
+      ? resultsPage.data
+      : silent
+        ? enrichmentResults.value
+        : [];
+    enrichmentResults.value = nextResults;
+    emitEnrichmentState(nextResults);
+
+    const changed = enrichmentFingerprint(nextResults) !== prevFingerprint;
+    if (!silent || !qualityFactsLoadedOnce || changed) {
+      const factsPage = await gainosApi
+        .contactEnrichmentQualityFacts(props.companyId)
+        .catch(() => null);
+      if (seq !== enrichmentSeq) return;
+      if (Array.isArray(factsPage?.data)) {
+        qualityFacts.value = factsPage.data;
+        qualityFactsLoadedOnce = true;
+      } else if (!silent) {
+        qualityFacts.value = [];
+      }
+    }
   } finally {
-    enrichmentLoading.value = false;
+    if (seq === enrichmentSeq && !silent) enrichmentLoading.value = false;
   }
 }
 
@@ -589,7 +633,7 @@ function setNotice(text: string, tone: NoticeTone = 'success'): void {
   noticeTone.value = tone;
 }
 
-async function load(): Promise<void> {
+async function load(options: { silent?: boolean } = {}): Promise<void> {
   if (!props.companyId) return;
   const sequence = ++loadSequence;
   await ensureLoaded();
@@ -598,21 +642,29 @@ async function load(): Promise<void> {
     detail.value = null;
     enrichmentResults.value = [];
     qualityFacts.value = [];
+    qualityFactsLoadedOnce = false;
+    emitEnrichmentState([]);
     return;
   }
-  loading.value = true;
-  loadError.value = null;
+  const silent = Boolean(options.silent && detail.value);
+  if (!silent) {
+    loading.value = true;
+    loadError.value = null;
+  }
   try {
     const currentDetail = await gainosApi.canonicalCompany(props.companyId);
     if (sequence !== loadSequence) return;
     detail.value = currentDetail;
-    void loadEnrichmentState();
+    loadError.value = null;
+    await loadEnrichmentState({ silent });
   } catch (error) {
     if (sequence !== loadSequence) return;
-    loadError.value = failureText(error);
-    detail.value = null;
+    if (!silent) {
+      loadError.value = failureText(error);
+      detail.value = null;
+    }
   } finally {
-    if (sequence === loadSequence) loading.value = false;
+    if (sequence === loadSequence && !silent) loading.value = false;
   }
 }
 
@@ -757,6 +809,7 @@ const needsScopeHint = computed(() => {
 watch(
   () => [props.companyId, isAdmin.value],
   () => {
+    qualityFactsLoadedOnce = false;
     void load();
   },
 );
@@ -765,7 +818,14 @@ onMounted(() => {
   void load();
 });
 
-onBeforeUnmount(() => { loadSequence += 1; });
+onBeforeUnmount(() => {
+  loadSequence += 1;
+  enrichmentSeq += 1;
+});
+
+defineExpose({
+  refresh: (options?: { silent?: boolean }) => load(options),
+});
 </script>
 
 <template>
@@ -910,7 +970,7 @@ onBeforeUnmount(() => { loadSequence += 1; });
     <div v-else-if="loadError" class="dm__state" data-gs="decision-makers-error">
       <ErrorNotice :next="loadError.next" :title="loadError.title" />
       <p v-if="needsScopeHint" class="dm__hint">{{ $t('gainos.contacts.scopeHint') }}</p>
-      <Button class="dm__state-button" @click="load">{{ $t('gainos.common.refresh') }}</Button>
+      <Button class="dm__state-button" @click="() => load()">{{ $t('gainos.common.refresh') }}</Button>
     </div>
 
     <template v-else>
@@ -1013,7 +1073,7 @@ onBeforeUnmount(() => { loadSequence += 1; });
             :loading="enrichmentLoading"
             data-gs="enrichment-refresh-btn"
             size="small"
-            @click="loadEnrichmentState"
+            @click="() => loadEnrichmentState()"
           >
             {{ $t('gainosB4.leadsDetail.enrichment.refresh') }}
           </Button>

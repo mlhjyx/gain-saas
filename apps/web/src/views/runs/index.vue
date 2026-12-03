@@ -6,6 +6,7 @@ import {
   deriveStreamingFunnelProgress,
   formatDateTime,
   glossaryStatus,
+  isStreamingL2InProgress,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
@@ -86,6 +87,7 @@ const progressError = ref<ReturnType<typeof failureText> | null>(null);
 let disposed = false;
 let runRequest = false;
 let resultRequest = false;
+let progressSeq = 0;
 const streamingFunnel = computed(() =>
   run.value || streamingDto.value
     ? deriveStreamingFunnelProgress({
@@ -95,6 +97,11 @@ const streamingFunnel = computed(() =>
       })
     : null,
 );
+const shouldKeepSyncing = computed(() => {
+  if (!run.value) return false;
+  if (isRunInProgress(run.value.status)) return true;
+  return Boolean(streamingFunnel.value?.isStreamingMode && streamingFunnel.value.isRunning);
+});
 const error = ref<{ title: string; next?: string } | null>(null);
 const auto = ref(true);
 let runSseUnsub: (() => void) | null = null;
@@ -944,18 +951,23 @@ async function loadPlan(): Promise<void> {
 }
 
 async function loadProgress(): Promise<void> {
-  if (progressLoading.value) return;
+  const seq = ++progressSeq;
   progressLoading.value = true;
   try {
     const res = await gainosApi.streamingProgress(runId);
-    if (!disposed) streamingDto.value = res?.runId === runId ? res : null;
+    if (seq !== progressSeq || disposed) return;
+    streamingDto.value = res?.runId === runId ? res : null;
     progressError.value = null;
   } catch (err) {
+    if (seq !== progressSeq || disposed) return;
     progressError.value = failureText(err);
   } finally {
-    progressLoading.value = false;
+    if (seq === progressSeq) {
+      progressLoading.value = false;
+      schedule();
+    }
   }
-  if (diagnosticsOpen.value) await pollEvents();
+  if (seq === progressSeq && !disposed && diagnosticsOpen.value) await pollEvents();
 }
 
 function toggleDiagnostics(event: Event): void {
@@ -981,8 +993,11 @@ async function load(): Promise<void> {
     const initial = !run.value;
     run.value = data;
     error.value = null;
+    if (activeTab.value !== 'progress' && streamingDto.value && !isStreamingL2InProgress(null, data)) {
+      streamingDto.value = null;
+    }
     if (initial || activeTab.value === 'results') void loadResult();
-    if (activeTab.value === 'progress') void loadProgress();
+    if (activeTab.value === 'progress') await loadProgress();
     if (activeTab.value === 'plan' && !plan.value) void loadPlan();
     if (initial && data.taskRef?.taskId) void loadTaskAttempts(data.taskRef.taskId);
   } catch (err) {
@@ -1002,7 +1017,7 @@ function stopRealtimeSync(): void {
 }
 
 function schedule(): void {
-  const shouldSync = !disposed && auto.value && Boolean(run.value && isRunInProgress(run.value.status));
+  const shouldSync = !disposed && auto.value && shouldKeepSyncing.value;
   if (!shouldSync) {
     stopRealtimeSync();
     return;
@@ -1020,9 +1035,10 @@ function schedule(): void {
   }
   if (!runFallbackTask) {
     runFallbackTask = realtimeEventBus.registerVisibilityTask({
+      name: `discovery-run:${runId}`,
       intervalMs: 10_000,
       disconnectedIntervalMs: 5_000,
-      enabled: () => !disposed && auto.value && Boolean(run.value && isRunInProgress(run.value.status)),
+      enabled: () => !disposed && auto.value && shouldKeepSyncing.value,
       syncOnVisible: true,
       tick: () => load(),
     });
@@ -1043,6 +1059,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   disposed = true;
+  progressSeq += 1;
   stopRealtimeSync();
 });
 </script>
@@ -1101,7 +1118,7 @@ onUnmounted(() => {
           <TabPane key="progress" :tab="$t('gainosBuyerJourney.results.progress')">
             <div class="run__inline-stack">
               <div class="run__head-actions">
-                <label v-if="isRunInProgress(run.status)" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
+                <label v-if="shouldKeepSyncing" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
                 <Button @click="load">{{ $t('gainos.common.refresh') }}</Button>
                 <Button v-if="canStop" danger :loading="stopping" @click="stopDeep">{{ $t('gainos.runs.stopDeep') }}</Button>
               </div>
