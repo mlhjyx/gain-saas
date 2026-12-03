@@ -127,14 +127,35 @@ export function mapEventInboxToRealtimeSignals(event: EventInboxRealtimeRow): Ma
 
   if (
     event.type === 'LeadQualified' ||
+    event.type === 'LeadQualifiedContactsRefreshed' ||
     event.type === 'LeadsScored' ||
     event.type.includes('Enrich') ||
     event.type.startsWith('Claim') ||
     event.type.startsWith('Company')
   ) {
+    const companyRef =
+      payload.company_ref && typeof payload.company_ref === 'object' && !Array.isArray(payload.company_ref)
+        ? (payload.company_ref as Record<string, unknown>)
+        : null;
+    const companyId =
+      extractOptionalText(payload.canonical_company_id) ??
+      extractOptionalText(companyRef?.canonical_company_id) ??
+      extractOptionalText(payload.companyId) ??
+      extractOptionalText(payload.company_id);
+    const leadId =
+      extractOptionalText(payload.lead_id) ??
+      extractOptionalText(payload.leadId) ??
+      (event.type === 'LeadQualified' || event.type === 'LeadQualifiedContactsRefreshed'
+        ? extractOptionalText(event.aggregateId)
+        : undefined);
     signals.push({
       type: 'enrichment.ready',
-      data: { eventType: event.type, refId },
+      data: {
+        eventType: event.type,
+        refId,
+        ...(leadId ? { leadId } : {}),
+        ...(companyId ? { companyId } : {}),
+      },
       coalesceKey: `enrich:${refId ?? event.type}`,
     });
   }
