@@ -1447,8 +1447,6 @@
     "stageWebsite": "网站画像",
     "stageEnrich": "公司富集",
     "stageSignals": "信号富集",
-    "stageWatches": "变更监控",
-    "stagePatents": "专利预热",
     "stageState": {
       "done": "完成",
       "current": "进行中",

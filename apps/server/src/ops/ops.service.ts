@@ -63,6 +63,9 @@ const updateStorageQuotaSchema = z
 
 const PROVIDER_STATUSES = new Set(['ENABLED', 'DISABLED']);
 const SOURCE_STATUSES = new Set(['ACTIVE', 'PAUSED', 'ARCHIVED']);
+const WEB_WATCH_PROVIDER = 'web_watch';
+// 调度已退役。读接口显示运行状态，表内登记状态仍保留。
+const SOURCE_OPERATING_STATUS = `CASE WHEN s.provider_key = '${WEB_WATCH_PROVIDER}' THEN 'RETIRED' ELSE s.status END`;
 /** workspace 生命周期：ACTIVE 正常 / DISABLED 停用（可恢复）/ ARCHIVED 归档（仅运营可还原）。 */
 const WORKSPACE_STATUSES = new Set(['ACTIVE', 'DISABLED', 'ARCHIVED']);
 /** 导出单次行数上限（与各导出 SQL 的 LIMIT 一致），命中即视为截断。 */
@@ -221,7 +224,7 @@ export class OpsService {
     const [providersByStatus, sourcesByStatus, fetchStats24h, failedFetches, sanctions, leases] =
       await Promise.all([
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM data_provider GROUP BY status`)),
-        this.safe(() => db.query(`SELECT status, count(*)::text n FROM monitored_source GROUP BY status`)),
+        this.safe(() => db.query(`SELECT ${SOURCE_OPERATING_STATUS} AS status, count(*)::text n FROM monitored_source s GROUP BY 1`)),
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM source_fetch WHERE started_at > now() - interval '24 hours' GROUP BY status`)),
         this.safe(() => db.query(
           `SELECT f.id::text, s.source_key, s.label, left(f.error, 300) AS error, f.started_at
@@ -269,7 +272,9 @@ export class OpsService {
 
   async providers(): Promise<Row[]> {
     return this.database.db.query(
-      `SELECT id::text, key, class, status, cost_per_call_cents, config, created_at FROM data_provider ORDER BY key`,
+      `SELECT id::text, key, class, status, cost_per_call_cents, config, created_at,
+              CASE WHEN key IN ('${WEB_WATCH_PROVIDER}', 'google_patents') THEN 'RETIRED' END AS automation_status
+       FROM data_provider ORDER BY key`,
     );
   }
 
@@ -293,13 +298,13 @@ export class OpsService {
   async sources(query: { status?: string; q?: string; limit?: number }): Promise<Row[]> {
     const limit = Math.min(query.limit ?? 100, 500);
     return this.database.db.query(
-      `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.region, s.series_key, s.status,
+      `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.region, s.series_key, ${SOURCE_OPERATING_STATUS} AS status,
               s.cadence, s.sector_tags, s.last_fetch_at, s.next_fetch_at, s.created_at,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*)::text FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count,
               (SELECT f.status FROM source_fetch f WHERE f.source_id = s.id ORDER BY f.started_at DESC LIMIT 1) AS last_fetch_status
        FROM monitored_source s
-       WHERE ($1::text IS NULL OR s.status = $1)
+       WHERE ($1::text IS NULL OR ${SOURCE_OPERATING_STATUS} = $1)
          AND ($2::text IS NULL OR s.source_key ILIKE '%' || $2 || '%' OR s.label ILIKE '%' || $2 || '%')
        ORDER BY s.created_at DESC LIMIT $3`,
       [query.status ?? null, query.q ?? null, limit],
@@ -310,7 +315,7 @@ export class OpsService {
     const db = this.database.db;
     const rows = await db.query(
       `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.config, s.sector_tags, s.region, s.series_key,
-              s.status, s.cadence, s.last_fetch_at, s.next_fetch_at, s.created_at, s.updated_at,
+              ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.last_fetch_at, s.next_fetch_at, s.created_at, s.updated_at,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id AND f.status = 'FAILED') AS failed_fetch_count,
               (SELECT count(*)::text FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count
@@ -433,6 +438,11 @@ export class OpsService {
     const parsed = createSourceSchema.safeParse(input);
     if (!parsed.success) throw validationError(parsed.error);
     const b = parsed.data;
+    if (b.providerKey === WEB_WATCH_PROVIDER) {
+      throw new ConflictException({
+        error: { code: 'WEBSITE_WATCH_RETIRED', message: '官网监测已停运，无法新建登记' },
+      });
+    }
     if (b.nextFetchAt && Number.isNaN(Date.parse(b.nextFetchAt))) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'nextFetchAt 需要 ISO 时间' } });
     }
@@ -1145,12 +1155,12 @@ export class OpsService {
   async exportSources(actorId: string, status?: string): Promise<{ csv: string; filename: string }> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
-      `SELECT s.source_key, s.label, s.provider_key, s.status, s.cadence, s.region, s.series_key,
+      `SELECT s.source_key, s.label, s.provider_key, ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.region, s.series_key,
               s.last_fetch_at, s.next_fetch_at, s.created_at,
               (SELECT count(*) FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*) FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count
        FROM monitored_source s
-       WHERE ($1::text IS NULL OR s.status = $1)
+       WHERE ($1::text IS NULL OR ${SOURCE_OPERATING_STATUS} = $1)
        ORDER BY s.created_at DESC LIMIT 5000`,
       [status ?? null],
     );
