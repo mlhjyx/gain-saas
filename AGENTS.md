@@ -2,7 +2,7 @@
 
 本仓是 GainOS 的 SaaS 应用（`mlhjyx/gain-saas`），负责用户登录与会话、工作空间与成员、租户 Web、Campaign / QGO / SAO / 商机结果、受控外联、平台运营台 `/ops`，以及客户 Temporal 机器令牌与 JWKS 签发。
 
-它通过 BFF 代理和外部事件与获客引擎（`mlhjyx/global-backend`）协作：接口结构固定在 `packages/engine-client`（OpenAPI 合同与生成类型）；实际调用清单维护在 `packages/engine-client/used-operations.json`，与引擎侧 `packages/contracts/consumers/gain-saas.json` 对应固定；`gain-saas-worker` 消费引擎出箱事件写入 `event_inbox` 并派生投影。
+它通过 BFF 代理和外部事件与获客引擎（`mlhjyx/global-backend`）协作。接口结构固定在 `packages/engine-client`（OpenAPI 合同与生成类型），实际调用清单维护在 `packages/engine-client/used-operations.json`。`gain-saas-worker` 消费引擎出箱事件写入 `event_inbox` 并派生投影。
 
 ## 1. 目录地图
 
@@ -40,7 +40,7 @@ pnpm --filter @gain-saas/engine-client gen:types && git diff --exit-code -- pack
 - **获客链路与发信避让**：建档 → 画像 → 计划 → 寻源 → 资格判断 → 联系人补强 → 人工采纳 → 合格线索必须保持畅通；发信对禁联、退订、退信的避让不得绕过或削弱。
 - **租户隔离与行级权限（RLS）**：生产运行时必须使用低权限非属主连接 `APP_DATABASE_URL`；`SECURITY DEFINER` 函数保留 `SET search_path = pg_catalog, public, pg_temp`。
 - **数据库迁移**：只做前向兼容变更，设 `lock_timeout`，新增约束先 `NOT VALID` 再单独校验；删表、删列、删角色按高风险变更处理。
-- **跨仓合同兼容顺序**：停止调用某个引擎接口时，先在 SaaS 删去调用与 `used-operations.json` 对应项、合并并上线，引擎再更新 `packages/contracts/consumers/gain-saas.json` 并删除路由。
+- **跨仓合同兼容顺序**：下线引擎接口时，先在 SaaS 删去调用与 `used-operations.json` 对应项、合并并上线，再由引擎提交删除路由的 PR 并加 `breaking-api` 标签。
 - **界面规范**：登录后业务页面遵循 [界面设计准则](docs/engineering/ui-design-guidelines.md) 与 [界面设计系统](docs/engineering/ui-design-system.md)。
 - **公开仓库安全**：密钥、令牌与私密连接串只走环境变量或受管存储，不读取、不打印、不提交。
 

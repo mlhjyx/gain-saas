@@ -24,7 +24,7 @@
 
 ## 已用接口清单（手工维护）
 
-[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。下线某个引擎接口必须先在 SaaS 停止调用、合并并上线，再由引擎仓按该提交更新 `packages/contracts/consumers/gain-saas.json` 并移除对应引擎路由。固定 OpenAPI 和生成类型按上方独立合同升级流程更新。
+[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。下线某个引擎接口必须先在 SaaS 停止调用、合并并上线，再由引擎仓提交移除对应路由的 PR 并加 `breaking-api` 标签。固定 OpenAPI 和生成类型按上方独立合同升级流程更新。
 
 客户 Temporal 机器令牌和 JWKS 由 SaaS 提供给引擎侧，现行接线见 [客户 Temporal 机器身份](../../deploy/engine-integration.md#4-客户-temporal-机器身份)。
 
