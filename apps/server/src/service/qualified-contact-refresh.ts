@@ -53,12 +53,13 @@ export async function applyQualifiedContactRefresh(
   if (!latest || !isContactRefresh(latest.payload, leadId)) return;
   const currentRevision = qualified.snapshot.contact_refresh_revision;
   if (typeof currentRevision === 'number' && currentRevision > latest.payload.revision) return;
-  await tx.qualifiedLead.update({ where: { id: qualified.id }, data: { snapshot: {
+  const updated = await tx.qualifiedLead.update({ where: { id: qualified.id }, data: { snapshot: {
     ...qualified.snapshot,
     ...(latest.payload.company_channels === undefined ? {} : { company_channels: latest.payload.company_channels }),
     ...(latest.payload.social_profiles === undefined ? {} : { social_profiles: latest.payload.social_profiles }),
     contact_refs: latest.payload.contact_refs, contact_refresh_revision: latest.payload.revision,
-  } as Prisma.InputJsonObject } });
+  } as Prisma.InputJsonObject }, select: { id: true, snapshot: true } });
+  return { ...updated, revision: latest.payload.revision };
 }
 
 /** Already applied Art.17 deletions relevant to a late acceptance or refresh. */

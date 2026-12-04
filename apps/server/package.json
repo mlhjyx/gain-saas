@@ -13,6 +13,7 @@
     "db:migrate": "prisma migrate deploy",
     "dev:db": "tsx src/scripts/dev-postgres.ts",
     "bootstrap:backfill": "tsx src/scripts/backfill-workspaces.ts",
+    "followup:backfill-deliveries": "node dist/scripts/backfill-followup-deliveries.js",
     "bootstrap:operator": "tsx src/scripts/bootstrap-operator.ts"
   },
   "dependencies": {
