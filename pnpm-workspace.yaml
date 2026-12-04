@@ -33,16 +33,24 @@ overrides:
   '@ctrl/tinycolor': 'catalog:'
   clsx: 'catalog:'
   deepmerge-ts: 8.0.0
-  glob: 14.0.2
+  glob: 14.0.6 # GHSA-qxr8-q827-836c
+  'cross-spawn@>=7.0.0 <7.1.0': 7.1.0 # GHSA-ghv9-86vm-4v8m
   'effect@>=3.0.0 <3.22.1': 3.22.1
-  'node-forge@<=1.4.2': 1.4.3
+  'node-forge@<=1.4.3': 1.4.4 # GHSA-w73w-hhm4-q25p
   'postcss-selector-parser@<6.1.5': 6.1.5
-  'minimatch@>=7.0.0 <11.0.1': 11.0.1
+  'minimatch@>=7.0.0 <11.0.8': 11.0.8 # GHSA-c859-jr93-m5j4、GHSA-cf2h-pxjq-68xw
+  'terser@>=5.0.0 <5.51.3': 5.51.4 # GHSA-6jpm-p5cq-9q44
+  # GHSA-ph3c-p786-j4rp。node-pre-gyp 2 仍需 tar 7 的 Node 流和回调接口。
+  '@mapbox/node-pre-gyp>tar': 7.5.24
   multer: 2.5.0
   pinia: 'catalog:'
   prosemirror-view: ^1.42.6
   tinypool: 2.1.2
   vue: 'catalog:'
+
+# Use glob's unbundled entry points so the minimatch security override applies.
+patchedDependencies:
+  glob@14.0.6: patches/glob@14.0.6.patch
 
 catalog:
   '@ast-grep/napi': ^0.51.0
