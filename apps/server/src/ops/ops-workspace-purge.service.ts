@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -133,7 +134,7 @@ function serializeReceipt(row: PurgeReceiptRow): WorkspacePurgeReceiptDto {
  * 运营整空间物理清理服务（MT-P1）：
  * 1. 缺内部服务令牌 fail-closed 503；idempotencyKey 拒绝控制字符；运营须输入当前工作空间名称。
  * 2. 在 gain_saas 租户上下文事务（含 workspace 级事务咨询锁）内完成：吊销并清除全部会话、停用 workspace_registry、
- *    归档匿名化 workspace、按外键安全顺序清空全部 50 张租户业务/PII 表、脱敏租户审计日志、落 IN_PROGRESS 回执
+ *    归档匿名化 workspace、按外键安全顺序清空租户业务与个人数据表、脱敏租户审计日志、落 IN_PROGRESS 回执
  *    （同时持久化无 PII 的 campaignPlanJobIds，确保 FAILED 重试不丢失且累计保留首次真实计数）。
  * 3. 事务外调用引擎 POST /api/v1/internal/workspaces/:id/purge（x-service-token）清理引擎数据与 MinIO。
  * 4. 引擎成功后将回执标 COMPLETED 并记 ops 审计；引擎失败标 FAILED 并抛 502（可同幂等键重试）。
@@ -209,6 +210,8 @@ export class OpsWorkspacePurgeService {
     const phase1 = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       // 串行化同一工作空间的物理清理请求，防止并发击穿唯一索引产生 500
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-purge'), hashtext(${workspaceId}))`;
+
+      await lockFollowupProjection(tx, workspaceId);
 
       const existing = await tx.workspacePurgeReceipt.findFirst({
         where: { workspaceId, idempotencyKey },
@@ -297,9 +300,12 @@ export class OpsWorkspacePurgeService {
         data: { enabled: false, cursor: null },
       });
 
-      // 3. 按外键子表先于父表顺序清空全部 50 张租户业务与 PII 表
+      // 3. 按外键子表先于父表清理租户业务与个人数据表
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
+        ['followup_contact_plan_ref', () => tx.followupContactPlanRef.deleteMany({ where })],
+        ['followup_delivery', () => tx.followupDelivery.deleteMany({ where })],
+        ['followup_engagement', () => tx.followupEngagement.deleteMany({ where })],
         ['outreach_send_job', () => tx.outreachSendJob.deleteMany({ where })],
         ['outreach_send', () => tx.outreachSend.deleteMany({ where })],
         ['outreach_bounce_writeback', () => tx.outreachBounceWriteback.deleteMany({ where })],

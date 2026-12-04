@@ -4,6 +4,7 @@ import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { type CanActivate, type ExecutionContext, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
+import { FollowupEngagementsController } from '../followup/engagements.controller.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
 import { EngineHttp } from './engine-http.js';
 import { OnboardingController } from './onboarding.controller.js';
@@ -347,6 +348,10 @@ export function registerBffMiddleware(
   guard: BffGuard,
 ): void {
   express.use(async (req: Request, res: Response, next: () => void) => {
+    if (req.path === '/api/followup/engagements' || req.path.startsWith('/api/followup/engagements/')) {
+      next();
+      return;
+    }
     if (!req.path.startsWith('/api/') || req.path.startsWith('/api/auth') || req.path.startsWith('/api/members') || req.path.startsWith('/api/ops') || req.path.startsWith('/api/audit') || req.path.startsWith('/api/runs') || req.path.startsWith('/api/notifications') || req.path.startsWith('/api/v1/events') || req.path.startsWith('/api/workspace') || req.path.startsWith('/api/onboarding') || req.path.startsWith('/api/tasks') || req.path.startsWith('/api/campaigns') || req.path.startsWith('/api/qgos') || req.path.startsWith('/api/saos') || req.path.startsWith('/api/outreach') || req.path.startsWith('/api/public/outreach') || req.path.startsWith('/api/public/cooperation-intents') || req.path.startsWith('/api/internal/')) {
       next();
       return;
@@ -378,7 +383,7 @@ export function registerBffMiddleware(
 
 @Module({
   imports: [ConfigModule, TenantModule, ServiceModule],
-  controllers: [OnboardingController, AcquisitionTasksController],
+  controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController],
   providers: [
     EngineHttp,
     BffHandler,

@@ -4,6 +4,12 @@ import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { applyQualifiedContactRefresh, previouslyErasedRefs, isContactRefresh } from './qualified-contact-refresh.js';
+import {
+  advanceDeliveryContactRevision,
+  eraseFollowupCompany,
+  lockFollowupProjection,
+  projectFollowupDelivery,
+} from '../followup/delivery-projection.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
@@ -294,6 +300,9 @@ export class EventConsumerService implements OnModuleInit {
         if (seenIds.has(event.eventId)) continue;
 
         const inboxOutcome = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+          // An event response may arrive after purge acquired its workspace fence.
+          await lockFollowupProjection(tx, workspaceId);
+          if (await this.isPurgedWorkspace(tx, workspaceId)) return 'purged' as const;
           const inserted = await tx.eventInbox.createMany({ data: event, skipDuplicates: true });
           if (inserted.count === 0) {
             const known = await tx.eventInbox.findUnique({
@@ -304,6 +313,7 @@ export class EventConsumerService implements OnModuleInit {
           }
           return 'inserted' as const;
         });
+        if (inboxOutcome === 'purged') return { pulled, acked };
         if (inboxOutcome === 'foreign') {
           this.logger.warn(`workspace ${workspaceId} event ${event.eventId} 收件箱归属无法确认，未 ACK`);
           continue;
@@ -391,7 +401,8 @@ export class EventConsumerService implements OnModuleInit {
         // The conditional update locks the pending row. This state and every effect commit together.
         const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted'].includes(event.type);
         if (serial) {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'), hashtext(${event.workspaceId}))`;
+          await lockFollowupProjection(tx, event.workspaceId);
+          if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
         }
         const claimed = await tx.eventInbox.updateMany({
           where,
@@ -442,10 +453,17 @@ export class EventConsumerService implements OnModuleInit {
     }
   }
 
+  private async isPurgedWorkspace(tx: Prisma.TransactionClient, workspaceId: string): Promise<boolean> {
+    const workspace = await tx.workspace.findUnique({
+      where: { id: workspaceId }, select: { status: true, statusNote: true },
+    });
+    return !workspace || (workspace.status === 'ARCHIVED' && workspace.statusNote === 'PURGED');
+  }
+
   private async touchRegistry(workspaceId: string, cursor: string | null): Promise<void> {
     await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.workspaceRegistry.update({
-        where: { workspaceId },
+      tx.workspaceRegistry.updateMany({
+        where: { workspaceId, enabled: true },
         data: { cursor, lastPulledAt: new Date() },
       }),
     );
@@ -472,7 +490,10 @@ export class EventConsumerService implements OnModuleInit {
     }
     if (type === 'LeadQualifiedContactsRefreshed') {
       if (!isContactRefresh(payload, aggregateId)) throw new Error('INVALID_QUALIFIED_CONTACT_REFRESH');
-      await applyQualifiedContactRefresh(tx, workspaceId, payload.lead_id, payload.qualification_event_id);
+      const refreshed = await applyQualifiedContactRefresh(tx, workspaceId, payload.lead_id, payload.qualification_event_id);
+      if (refreshed && this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) {
+        await advanceDeliveryContactRevision(tx, workspaceId, refreshed.id, refreshed.revision);
+      }
       return;
     }
 
@@ -481,7 +502,7 @@ export class EventConsumerService implements OnModuleInit {
         (typeof payload.lead_id === 'string' && payload.lead_id) ||
         (typeof payload.leadId === 'string' && payload.leadId) ||
         aggregateId;
-      await tx.qualifiedLead.create({
+      const qualified = await tx.qualifiedLead.create({
         data: {
           eventId: event.eventId,
           workspaceId,
@@ -490,7 +511,15 @@ export class EventConsumerService implements OnModuleInit {
           snapshot: payload as Prisma.InputJsonValue,
         },
       });
-      await applyQualifiedContactRefresh(tx, workspaceId, leadId, event.eventId);
+      const refreshed = await applyQualifiedContactRefresh(tx, workspaceId, leadId, event.eventId);
+      if (this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) {
+        const effective = refreshed ? { ...qualified, snapshot: refreshed.snapshot } : qualified;
+        const result = await projectFollowupDelivery(tx, effective);
+        if (result === 'conflicts' || result === 'missingKeys') {
+          // Retain the legacy projection. This delivery remains unlinked pending investigation.
+          this.logger.warn(`跟进交付暂未关联 (${result})`);
+        }
+      }
       await this.notify(
         tx,
         workspaceId,
@@ -706,7 +735,8 @@ export class EventConsumerService implements OnModuleInit {
       return;
     }
 
-    let saasDeleted = 0;
+    // A1a stores no person/contact-point references. A company deletion removes every product line.
+    let saasDeleted = companyRef ? await eraseFollowupCompany(tx, workspaceId, companyRef) : 0;
     const deletionRequestId = refId || event.eventId;
     const targetRefs = new Set<string>([...contactRefs, ...(companyRef ? [companyRef] : [])]);
     const matchedDraftIds = new Set<string>();

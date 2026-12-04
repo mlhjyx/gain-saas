@@ -50,6 +50,9 @@ model Workspace {
   updatedAt DateTime @updatedAt @map("updated_at")
 
   memberships Membership[]
+  followupEngagements FollowupEngagement[]
+  followupDeliveries FollowupDelivery[]
+  followupContactPlanRefs FollowupContactPlanRef[]
   registry    WorkspaceRegistry?
   invitations Invitation[]
   runLinks    DiscoveryRunLink[]
@@ -134,7 +137,9 @@ model Campaign {
   workspace Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   revisions CampaignRevision[]
   planJobs  CampaignPlanJob[]
+  followupDeliveries FollowupDelivery[]
 
+  @@unique([workspaceId, id])
   @@index([workspaceId, status])
   @@map("campaign")
 }
@@ -1141,7 +1146,10 @@ model Membership {
   user      User      @relation(fields: [userId], references: [id])
   workspace Workspace @relation(fields: [workspaceId], references: [id])
 
+  followupEngagements FollowupEngagement[]
+
   @@unique([userId, workspaceId])
+  @@unique([workspaceId, id])
   @@map("membership")
 }
 
@@ -1240,7 +1248,11 @@ model QualifiedLead {
   snapshot    Json
   createdAt   DateTime @default(now()) @map("created_at")
 
+  followupDelivery FollowupDelivery?
+
+  @@unique([workspaceId, id])
   @@index([workspaceId])
+  @@index([workspaceId, createdAt, id])
   @@map("qualified_lead")
 }
 
@@ -1529,4 +1541,81 @@ model CooperationIntent {
   @@index([createdAt], map: "cooperation_intent_created_at_idx")
   @@index([email], map: "cooperation_intent_email_idx")
   @@map("cooperation_intent")
+}
+
+model FollowupEngagement {
+  id                String   @id @default(uuid()) @db.Uuid
+  workspaceId       String   @map("workspace_id") @db.Uuid
+  buyerCompanyId    String   @map("buyer_company_id") @db.Uuid
+  productLineId     String   @map("product_line_id") @db.Uuid
+  ownerMembershipId String?  @map("owner_membership_id") @db.Uuid
+  sellerCompanyId   String?  @map("seller_company_id") @db.Uuid
+  state             String   @default("pending_contact")
+  version           Int      @default(1)
+  holdReason        String?  @default("live_qualification_required") @map("hold_reason")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace       Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  ownerMembership Membership?        @relation(fields: [workspaceId, ownerMembershipId], references: [workspaceId, id], onDelete: Restrict)
+  deliveries      FollowupDelivery[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, buyerCompanyId, productLineId])
+  @@unique([workspaceId, id, productLineId])
+  @@index([workspaceId, ownerMembershipId, state, updatedAt, id], map: "followup_engagement_owner_state_idx")
+  @@map("followup_engagement")
+}
+
+model FollowupDelivery {
+  id                   String    @id @default(uuid()) @db.Uuid
+  workspaceId          String    @map("workspace_id") @db.Uuid
+  engagementId         String    @map("engagement_id") @db.Uuid
+  qualifiedLeadId      String    @map("qualified_lead_id") @db.Uuid
+  qualificationEventId String    @map("qualification_event_id")
+  leadId               String    @map("lead_id") @db.Uuid
+  icpId                String    @map("icp_id") @db.Uuid
+  icpVersion           Int?      @map("icp_version")
+  snapshotVersion      Int       @map("snapshot_version")
+  evidenceDigest       String?   @map("evidence_digest")
+  contactRevision      Int?      @map("contact_revision")
+  campaignId           String?   @map("campaign_id") @db.Uuid
+  candidateBatchRef    String?   @map("candidate_batch_ref")
+  discoverySourceRefs  Json      @default("[]") @map("discovery_source_refs")
+  validUntil           DateTime? @map("valid_until") @db.Timestamptz
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace    Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  engagement   FollowupEngagement       @relation(fields: [workspaceId, engagementId, icpId], references: [workspaceId, id, productLineId], onDelete: Cascade)
+  qualifiedLead QualifiedLead           @relation(fields: [workspaceId, qualifiedLeadId], references: [workspaceId, id], onDelete: Cascade)
+  campaign     Campaign?                @relation(fields: [workspaceId, campaignId], references: [workspaceId, id], onDelete: Restrict)
+  contactPlans FollowupContactPlanRef[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, qualificationEventId])
+  @@unique([workspaceId, qualifiedLeadId])
+  @@index([workspaceId, engagementId, createdAt, id], map: "followup_delivery_engagement_created_idx")
+  @@index([workspaceId, leadId], map: "followup_delivery_lead_idx")
+  @@map("followup_delivery")
+}
+
+model FollowupContactPlanRef {
+  id              String    @id @default(uuid()) @db.Uuid
+  workspaceId     String    @map("workspace_id") @db.Uuid
+  deliveryId      String    @map("delivery_id") @db.Uuid
+  upstreamPlanRef String?   @map("upstream_plan_ref")
+  revision        Int
+  sourceEventId   String    @map("source_event_id")
+  status          String
+  missingReason   String?   @map("missing_reason")
+  validUntil      DateTime? @map("valid_until") @db.Timestamptz
+  policyVersion   String?   @map("policy_version")
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  delivery  FollowupDelivery @relation(fields: [workspaceId, deliveryId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, deliveryId, revision])
+  @@map("followup_contact_plan_ref")
 }
