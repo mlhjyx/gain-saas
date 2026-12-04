@@ -1447,8 +1447,6 @@
     "stageWebsite": "Website profile",
     "stageEnrich": "Enrich",
     "stageSignals": "Signals",
-    "stageWatches": "Change watches",
-    "stagePatents": "Patent warm-up",
     "stageState": {
       "done": "Done",
       "current": "In progress",

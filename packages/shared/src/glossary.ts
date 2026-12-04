@@ -45,6 +45,8 @@ export const GLOSSARY = {
     note: '2026-11-08 起替代旧词「目标买家」（PRD §14.2 旧表）。',
   },
   queryPlan: { zh: '寻源方案', en: 'Discovery plan', engine: ['QueryPlan', 'plan'] },
+  websiteMonitoring: { zh: '官网监测', en: 'Website monitoring' },
+  patentLookupQueue: { zh: '专利查询队列', en: 'Patent lookup queue' },
   campaign: { zh: '战役计划', en: 'Campaign plan', engine: ['Campaign', 'CampaignPlan'] },
   campaignRevision: {
     zh: '计划版本',
@@ -324,6 +326,10 @@ export const METRIC_STATUS = {
   RETIRED: { zh: '已停用', en: 'Retired', tone: 'neutral', engine: ['RETIRED'] },
 } as const satisfies Record<string, GlossaryStatus>;
 
+export const PLATFORM_AUTOMATION_STATUS = {
+  RETIRED: { zh: '已停运', en: 'Retired', tone: 'neutral' },
+} as const satisfies Record<string, GlossaryStatus>;
+
 export const STATUS_TABLES = {
   run: RUN_STATUS,
   icp: ICP_STATUS,
@@ -343,6 +349,7 @@ export const STATUS_TABLES = {
   reviewVerdict: REVIEW_VERDICT,
   criterionLabel: REVIEW_CRITERION_LABEL,
   metricStatus: METRIC_STATUS,
+  platformAutomation: PLATFORM_AUTOMATION_STATUS,
 } as const;
 
 export type StatusDomain = keyof typeof STATUS_TABLES;

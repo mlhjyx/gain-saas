@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { formatMicrosCny } from '@gain-saas/shared';
+import { formatMicrosCny, glossaryStatus, glossaryTerm } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
@@ -30,6 +30,9 @@ interface DiagnosticRun {
 
 const route = useRoute();
 const router = useRouter();
+const retiredLabel = computed(() =>
+  glossaryStatus('platformAutomation', 'RETIRED', preferences.app.locale)?.label,
+);
 
 const authed = ref(false);
 const checking = ref(true);
@@ -1507,7 +1510,13 @@ onMounted(checkSession);
                 <tr v-for="provider in providers" :key="provider.key">
                   <td>{{ provider.key }}</td>
                   <td>{{ fmt(provider.class) }}</td>
-                  <td><span class="ops__badge" :class="badgeClass(provider.status)">{{ provider.status }}</span></td>
+                  <td>
+                    <span class="ops__badge" :class="badgeClass(provider.status)">{{ provider.status }}</span>
+                    <div v-if="provider.automation_status === 'RETIRED'" class="ops__muted">
+                      {{ glossaryTerm(provider.key === 'web_watch' ? 'websiteMonitoring' : 'patentLookupQueue', preferences.app.locale) }}
+                      · {{ retiredLabel }}
+                    </div>
+                  </td>
                   <td>{{ fmt(provider.cost_per_call_cents) }}</td>
                   <td class="ops__json">{{ fmt(provider.config) }}</td>
                   <td><button type="button" class="ops__btn" @click="toggleProvider(provider)">{{ provider.status === 'ENABLED' ? '停用' : '启用' }}</button></td>
@@ -1697,13 +1706,13 @@ onMounted(checkSession);
               <tbody>
                 <tr v-for="source in sources" :key="source.id">
                   <td><strong>{{ source.source_key }}</strong><br /><small class="ops__muted">{{ source.label }}</small></td>
-                  <td><span class="ops__badge" :class="badgeClass(source.status)">{{ source.status }}</span></td>
+                  <td><span class="ops__badge" :class="badgeClass(source.status)">{{ source.status === 'RETIRED' ? retiredLabel : source.status }}</span></td>
                   <td>{{ fmt(source.last_fetch_at) }}<br /><small class="ops__muted">{{ source.last_fetch_status }}</small></td>
                   <td>{{ source.fetch_count }} / {{ source.entity_count }}</td>
                   <td class="ops__row-actions">
                     <button type="button" class="ops__btn" @click="openSource(source)">详情</button>
                     <button type="button" class="ops__btn" @click="openEditSource(source)">编辑</button>
-                    <select :value="source.status" @change="handleSourceStatus(source, $event)">
+                    <select v-if="source.status !== 'RETIRED'" :value="source.status" @change="handleSourceStatus(source, $event)">
                       <option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option><option value="ARCHIVED">ARCHIVED</option>
                     </select>
                     <button type="button" class="ops__btn ops__btn--danger" @click="deleteSource(source)">删除</button>
@@ -1714,6 +1723,9 @@ onMounted(checkSession);
             </table>
             <section v-if="sourceDetail" class="ops__detail">
               <header><strong>{{ sourceDetail.source.source_key }}</strong><button type="button" class="ops__btn" @click="closeSourceDetail">关闭</button></header>
+              <p v-if="sourceDetail.source.status === 'RETIRED'" class="ops__muted">
+                {{ glossaryTerm('websiteMonitoring', preferences.app.locale) }} · {{ retiredLabel }}
+              </p>
               <p class="ops__muted">最近抓取</p>
               <table class="ops__table">
                 <thead><tr><th>状态</th><th>总数</th><th>新增</th><th>失败原因</th><th>开始</th><th>结束</th></tr></thead>

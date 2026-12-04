@@ -6,6 +6,7 @@ import {
   deriveStreamingFunnelProgress,
   formatDateTime,
   glossaryStatus,
+  glossaryTerm,
   isStreamingL2InProgress,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
@@ -42,7 +43,7 @@ import { isRunInProgress, mintAttemptId, queryValue, sourcingPlansLocation, sour
 
 defineOptions({ name: 'DiscoveryRunView' });
 
-type Tone = 'done' | 'current' | 'pending' | 'skipped' | 'failed';
+type Tone = 'done' | 'current' | 'pending' | 'skipped' | 'failed' | 'retired';
 
 const route = useRoute();
 const router = useRouter();
@@ -674,23 +675,24 @@ const stages = computed<StageView[]>(() => {
     },
     {
       key: 'watches',
-      label: $t('gainos.runs.stageWatches'),
-      has: s.watches !== undefined,
-      value: textOf(s.watches?.registered),
-      hint: $t('gainos.runs.ofHint', { of: textOf(s.watches?.of), provider: '—' }),
+      label: glossaryTerm('websiteMonitoring', preferences.app.locale),
+      retired: true,
+      value: '',
+      hint: '',
     },
     {
       key: 'patentEnqueue',
-      label: $t('gainos.runs.stagePatents'),
-      has: s.patentEnqueue !== undefined,
-      value: textOf(s.patentEnqueue?.enqueued),
-      hint: $t('gainos.runs.ofHint', { of: textOf(s.patentEnqueue?.of), provider: '—' }),
+      label: glossaryTerm('patentLookupQueue', preferences.app.locale),
+      retired: true,
+      value: '',
+      hint: '',
     },
   ];
   let assignedCurrent = false;
   return defs.map((def) => {
     let tone: Tone;
-    if (def.has) tone = 'done';
+    if (def.retired) tone = 'retired';
+    else if (def.has) tone = 'done';
     else if (failureStage === def.key) tone = 'failed';
     else if (!terminal) {
       if (phaseCurrent) {
@@ -908,6 +910,9 @@ function statusLabel(status?: string): string {
 }
 
 function toneLabel(tone: Tone): string {
+  if (tone === 'retired') {
+    return glossaryStatus('platformAutomation', 'RETIRED', preferences.app.locale)?.label ?? '';
+  }
   return $t(`gainos.runs.stageState.${tone}`);
 }
 
@@ -1306,8 +1311,8 @@ onUnmounted(() => {
               <span class="run__stage-state">{{ toneLabel(stage.tone) }}</span>
             </div>
             <strong>{{ stage.label }}</strong>
-            <span class="run__stage-value">{{ stage.value }}</span>
-            <span class="run__stage-hint">{{ stage.hint }}</span>
+            <span v-if="stage.value" class="run__stage-value">{{ stage.value }}</span>
+            <span v-if="stage.hint" class="run__stage-hint">{{ stage.hint }}</span>
           </article>
         </section>
       </details>
