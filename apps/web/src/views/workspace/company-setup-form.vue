@@ -311,12 +311,13 @@ async function start(manual = false): Promise<void> {
       if (queueFiles(preview.value.companyId)) closeSource();
       return;
     }
-    const source = !manual && url.value.trim() ? normalizedSource.value.normalizedUrl : '';
+    const source = sourceValid.value ? normalizedSource.value.normalizedUrl : '';
     const brief = productBrief.value.trim();
     const response = await gainosApi.startOnboardingPreview({
       name: name.value.trim(),
       ...(source ? { website: source } : {}),
       ...(brief ? { productDescription: brief } : {}),
+      ...(manual ? { manual: true } : {}),
     });
     if (!currentSession()) return;
     if (!response?.preview?.companyId) {

@@ -331,7 +331,7 @@ export interface paths {
         head?: never;
         /**
          * 编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）
-         * @description 补填官网后，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant 来启动理解；本接口不消费 Grant。
+         * @description 本接口只保存档案，不触发理解或消费 Grant。如需启动理解，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant。
          */
         patch: operations["CompanyController_update_v1"];
         trace?: never;
@@ -345,7 +345,7 @@ export interface paths {
         };
         /**
          * 理解预览（注册即建档）：状态、已分析页数、行业/产品/市场候选（只读）
-         * @description 复用一次真实 understanding run 的已落库结果：不新增模型调用、不出网、不消费预算。industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；markets 只收有出口或海外销售证据的国家；marketRegions 保留站点明确的大区表述。
+         * @description 返回官网理解状态和已落库结果，不新增模型调用、不出网、不消费预算。industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；markets 只收有出口或海外销售证据的国家；marketRegions 保留站点明确的大区表述。
          */
         get: operations["CompanyController_preview_v1"];
         put?: never;
@@ -367,7 +367,7 @@ export interface paths {
         put?: never;
         /**
          * 注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）
-         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。ENRICHING 期间返回 409，避免理解回填稍后覆盖客户选择。
+         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -5467,7 +5467,10 @@ export interface operations {
                             summary?: string | null;
                             /** @enum {string} */
                             status?: "DRAFT" | "ENRICHING" | "REVIEW" | "ACTIVE";
-                            /** @enum {string} */
+                            /**
+                             * @description not_started 表示档案尚无已受理的理解请求，档案可以有官网。queued 表示请求已受理且尚未写入运行状态。
+                             * @enum {string}
+                             */
                             state: "not_started" | "queued" | "running" | "ready" | "failed";
                             failure?: {
                                 stage?: string;
