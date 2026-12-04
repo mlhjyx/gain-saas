@@ -41,12 +41,15 @@ export interface SmtpConnectionTestResult {
   readonly authMode: MailboxAuthMode;
 }
 
+export const OUTREACH_SANDBOX_MAILBOX = 'capture@example.invalid';
+
 export interface OutreachTransport {
   /** 配置缺失时抛错；调用方在写入任何失败台账前先调用，避免把配置问题记成逐封失败。 */
-  ensureConfigured(credentials?: OutreachSmtpCredentials): void;
+  ensureConfigured(credentials?: OutreachSmtpCredentials, sandbox?: boolean): void;
   send(
     message: OutreachMailMessage,
     credentials?: OutreachSmtpCredentials,
+    sandbox?: boolean,
   ): Promise<{ messageId: string }>;
   testConnection?(credentials: OutreachSmtpCredentials): Promise<SmtpConnectionTestResult>;
 }
@@ -339,7 +342,13 @@ export function buildMimeMessage(input: {
 export class SmtpOutreachTransport implements OutreachTransport {
   constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {}
 
-  ensureConfigured(credentials?: OutreachSmtpCredentials): void {
+  ensureConfigured(credentials?: OutreachSmtpCredentials, sandbox = false): void {
+    if (sandbox) {
+      if (!this.config.OUTREACH_SANDBOX_SMTP_PORT) {
+        throw new Error('未启用本地测试收件箱，拒绝发送');
+      }
+      return;
+    }
     if (credentials) {
       if (!credentials.host || !credentials.fromAddress) {
         throw new Error('BYO 发信箱缺少 SMTP 主机或发件地址，拒绝发送');
@@ -523,14 +532,28 @@ export class SmtpOutreachTransport implements OutreachTransport {
   async send(
     message: OutreachMailMessage,
     credentials?: OutreachSmtpCredentials,
+    sandbox = false,
   ): Promise<{ messageId: string }> {
     let session: SmtpSession | undefined;
     let bodySubmitted = false;
     try {
-      this.ensureConfigured(credentials);
-      const { effective, isByo } = this.resolveEffectiveCredentials(credentials);
-      const dkim = isByo ? null : this.dkimOptions();
-      const toAddress = assertSafeEnvelopeAddress(message.to, 'RCPT TO');
+      this.ensureConfigured(credentials, sandbox);
+      const { effective, isByo } = sandbox
+        ? {
+            effective: {
+              host: '127.0.0.1',
+              port: this.config.OUTREACH_SANDBOX_SMTP_PORT!,
+              secure: false,
+              starttls: false,
+              fromAddress: OUTREACH_SANDBOX_MAILBOX,
+              fromName: 'GainOS sandbox',
+              authMode: 'password' as const,
+            },
+            isByo: false,
+          }
+        : this.resolveEffectiveCredentials(credentials);
+      const dkim = sandbox || isByo ? null : this.dkimOptions();
+      const toAddress = assertSafeEnvelopeAddress(sandbox ? OUTREACH_SANDBOX_MAILBOX : message.to, 'RCPT TO');
       const fromAddress = assertSafeEnvelopeAddress(effective.fromAddress, 'MAIL FROM');
       const messageId = message.messageId ?? `${randomUUID()}@${fromAddress.split('@')[1] || 'localhost'}`;
       if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/.test(messageId)) {

@@ -28,7 +28,7 @@ export function qualificationExpiry(value: unknown): Date | null {
 
 /** The same fence is used by qualification, refresh, Art.17, purge and backfill. */
 export async function lockFollowupProjection(tx: Prisma.TransactionClient, workspaceId: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'), hashtext(${workspaceId}))`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'), hashtext(${workspaceId.toLowerCase()}))`;
 }
 
 type Exclusion = 'erased' | 'missingKeys' | 'invalidExpiry' | 'conflicts' | 'ineligible';

@@ -157,7 +157,14 @@ export class BffHandler {
     try {
       forwardBody = engineRequestBody(route, body, requestOptions);
     } catch (error) {
-      if (!(error instanceof Error) || !['MANUFACTURER_NETWORK_REVISION_INVALID', 'MANUFACTURER_NETWORK_NOT_AVAILABLE'].includes(error.message)) throw error;
+      if (!(error instanceof Error)) throw error;
+      if (error.message === 'ICP_FEEDBACK_REJECTION_ONLY') {
+        res.status(400).json(this.engine.toClientError(400, {
+          error: { code: 'VALIDATION_ERROR', message: '此接口只接受线索驳回反馈' },
+        }, req.headers?.['accept-language'] as string | undefined));
+        return;
+      }
+      if (!['MANUFACTURER_NETWORK_REVISION_INVALID', 'MANUFACTURER_NETWORK_NOT_AVAILABLE'].includes(error.message)) throw error;
       res.status(400).json(this.engine.toClientError(400, { error: { code: error.message, message: '当前搜索配置不可用，请刷新后重试' } }, req.headers?.['accept-language'] as string | undefined));
       return;
     }

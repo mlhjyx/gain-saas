@@ -252,6 +252,14 @@ export function engineRequestBody(
   body: unknown,
   options: EngineRequestOptions = {},
 ): unknown {
+  // The tenant lead workbench uses this entry point for acquisition rejections.
+  // Outreach results must carry provenance through the outreach relay.
+  if (route.enginePath === '/icps/:icpId/feedback/record') {
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !Object.hasOwn(body, 'outcome') || (body as { outcome: unknown }).outcome !== 'rejected') {
+      throw new Error('ICP_FEEDBACK_REJECTION_ONLY');
+    }
+  }
   const explicitManufacturer = route.enginePath === '/query-plans/:planId/execute'
     && canonicalExecuteBody(body, options).manufacturerNetworkRevision !== undefined;
   // 旧引擎镜像不认识 attemptId：未升级前从转发体里剥离，保持 requestSha256 与 DTO 校验兼容。

@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
@@ -33,7 +34,12 @@ export class OutreachUnsubscribeService {
     @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
-  async issue(tenant: OutreachTenant, contactRef: string, recipientEmail?: string | null) {
+  async issue(
+    tenant: OutreachTenant,
+    contactRef: string,
+    recipientEmail?: string | null,
+    localOnly = false,
+  ) {
     if (!UUID_RE.test(contactRef)) invalidToken();
     const email =
       typeof recipientEmail === 'string' && recipientEmail.includes('@')
@@ -55,6 +61,7 @@ export class OutreachUnsubscribeService {
           workspaceId: tenant.workspaceId,
           contactRef,
           recipientEmail: storedEmail,
+          localOnly,
           tokenHash,
           expiresAt,
         },
@@ -76,6 +83,7 @@ export class OutreachUnsubscribeService {
     workspaceId: string;
     recipientEmail: string | null;
     alreadyUsed: boolean;
+    allowGlobalSuppression: boolean;
   }> {
     if (typeof token !== 'string' || token.length < 16 || token.length > 128) {
       invalidToken();
@@ -113,15 +121,24 @@ export class OutreachUnsubscribeService {
         workspaceId: row.workspaceId,
         recipientEmail: row.recipientEmail,
         alreadyUsed: true,
+        allowGlobalSuppression: false,
       };
     }
     const used = await this.prisma.withWorkspace(row.workspaceId, async (tx) => {
+      await lockFollowupClass(tx, row.workspaceId, 'shared');
       await lockOutreachContact(tx, row.workspaceId, row.contactRef);
       const claimed = await tx.outreachUnsubscribeToken.updateMany({
         where: { id: row.id, usedAt: null },
         data: { usedAt: new Date() },
       });
-      if (claimed.count === 0) return false;
+      if (claimed.count === 0) return null;
+      const saved = await tx.outreachUnsubscribeToken.findUniqueOrThrow({
+        where: { id: row.id }, select: { localOnly: true },
+      });
+      const classification = await tx.followupWorkspaceClass.findUnique({
+        where: { workspaceId: row.workspaceId }, select: { dataClass: true },
+      });
+      const localOnly = saved.localOnly || classification?.dataClass === 'test' || classification?.dataClass === 'demo';
       await tx.outreachConsent.create({
         data: {
           workspaceId: row.workspaceId,
@@ -130,10 +147,10 @@ export class OutreachUnsubscribeService {
           status: 'OPT_OUT',
           source: 'unsubscribe',
           lawfulBasis: 'consent_withdrawal',
-          evidence: { tokenId: row.id },
+          evidence: { tokenId: row.id, ...(localOnly ? { localOnly: true } : {}) },
         },
       });
-      return true;
+      return { localOnly };
     });
     if (!used) {
       return {
@@ -141,6 +158,7 @@ export class OutreachUnsubscribeService {
         workspaceId: row.workspaceId,
         recipientEmail: row.recipientEmail,
         alreadyUsed: true,
+        allowGlobalSuppression: false,
       };
     }
     await this.audit.record({
@@ -156,6 +174,7 @@ export class OutreachUnsubscribeService {
       workspaceId: row.workspaceId,
       recipientEmail: row.recipientEmail,
       alreadyUsed: false,
+      allowGlobalSuppression: !used.localOnly,
     };
   }
 }

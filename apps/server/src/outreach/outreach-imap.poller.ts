@@ -570,6 +570,8 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         const result = await this.ingest.ingest(
           { userId: 'imap-ingest', workspaceId: row.workspace_id, role: 'admin' },
           message.raw,
+          undefined,
+          isIsolatedByo ? 'bound_imap' : 'legacy_imap',
         );
         if (result.outcome === 'DUPLICATE') summary.duplicates += 1;
         else if (result.outcome === 'UNMATCHED') summary.unmatched += 1;

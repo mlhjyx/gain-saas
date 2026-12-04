@@ -1,3 +1,4 @@
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import {
   OutreachReplyClassification,
@@ -132,7 +133,11 @@ export class OutreachReplyService {
     };
   }
 
-  async record(tenant: OutreachTenant, input: OutreachReplyInput) {
+  async record(
+    tenant: OutreachTenant,
+    input: OutreachReplyInput,
+    origin: { observer: 'bound_imap' | 'legacy_imap' | 'member'; sendId: string } | undefined = undefined,
+  ) {
     if (!UUID_RE.test(input.contactRef)) {
       invalid('VALIDATION_ERROR', 'contactRef must be a UUID');
     }
@@ -181,6 +186,7 @@ export class OutreachReplyService {
     let stoppedCompanyDraftsCount = 0;
 
     const row = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      await lockFollowupClass(tx, tenant.workspaceId, 'shared');
       if (shouldAutoStop) await lockOutreachReplyStop(tx, tenant.workspaceId);
       await lockOutreachContact(tx, tenant.workspaceId, input.contactRef);
       if (saoId) {
@@ -197,6 +203,10 @@ export class OutreachReplyService {
             OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL,
           )
         : recipientEmail;
+      await tx.$executeRaw`
+        SELECT set_config('app.followup_reply_observer', ${origin?.observer ?? 'member'}, true),
+               set_config('app.followup_reply_send_id', ${origin?.sendId ?? ''}, true)
+      `;
       const reply = await tx.outreachReply.create({
         data: {
           workspaceId: tenant.workspaceId,
@@ -403,6 +413,7 @@ export class OutreachReplyService {
     const corpDomain = corporateEmailDomain(recipientEmail);
     if (kind === 'REPLY' && classification === 'POSITIVE') {
       this.feedbackRelay?.relayNonBlocking(tenant, {
+        origin: { kind: 'reply', id: row.id },
         eventId: `outreach:reply:${row.id}`,
         eventType: 'outreach_reply_positive',
         contactRef: input.contactRef,
@@ -413,6 +424,7 @@ export class OutreachReplyService {
       });
     } else if (kind === 'BOUNCE' && (input.hardBounce ?? shouldSuppress)) {
       this.feedbackRelay?.relayNonBlocking(tenant, {
+        origin: { kind: 'reply', id: row.id },
         eventId: `outreach:bounce:${row.id}`,
         eventType: 'outreach_hard_bounce',
         contactRef: input.contactRef,
