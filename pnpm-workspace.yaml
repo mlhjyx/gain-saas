@@ -48,6 +48,10 @@ overrides:
   tinypool: 2.1.2
   vue: 'catalog:'
 
+# Use glob's unbundled entry points so the minimatch security override applies.
+patchedDependencies:
+  glob@14.0.6: patches/glob@14.0.6.patch
+
 catalog:
   '@ast-grep/napi': ^0.51.0
   '@changesets/changelog-github': ^1.0.1
