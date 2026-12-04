@@ -515,7 +515,7 @@ export class EventConsumerService implements OnModuleInit {
       if (this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) {
         const effective = refreshed ? { ...qualified, snapshot: refreshed.snapshot } : qualified;
         const result = await projectFollowupDelivery(tx, effective);
-        if (result === 'conflicts' || result === 'missingKeys') {
+        if (result !== 'created' && result !== 'linked' && result !== 'erased') {
           // Retain the legacy projection. This delivery remains unlinked pending investigation.
           this.logger.warn(`跟进交付暂未关联 (${result})`);
         }

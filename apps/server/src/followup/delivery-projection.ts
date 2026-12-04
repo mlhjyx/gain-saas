@@ -1,4 +1,5 @@
 import type { Prisma, QualifiedLead } from '@prisma/client';
+import { z } from 'zod';
 import { previouslyErasedRefs } from '../service/qualified-contact-refresh.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -18,10 +19,11 @@ function version(value: unknown): number | null {
     ? value : null;
 }
 
+const qualificationExpirySchema = z.iso.datetime({ offset: true });
+
 export function qualificationExpiry(value: unknown): Date | null {
-  if (typeof value !== 'string') return null;
-  const parsed = new Date(value);
-  return Number.isFinite(parsed.getTime()) ? parsed : null;
+  const parsed = qualificationExpirySchema.safeParse(value);
+  return parsed.success ? new Date(parsed.data) : null;
 }
 
 /** The same fence is used by qualification, refresh, Art.17, purge and backfill. */
@@ -29,27 +31,29 @@ export async function lockFollowupProjection(tx: Prisma.TransactionClient, works
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'), hashtext(${workspaceId}))`;
 }
 
-type Exclusion = 'erased' | 'missingKeys' | 'conflicts' | 'ineligible';
+type Exclusion = 'erased' | 'missingKeys' | 'invalidExpiry' | 'conflicts' | 'ineligible';
 
 export function followupDeliveryInput(row: QualifiedLead) {
   const snapshot = followupRecord(row.snapshot);
   if (snapshot?.redacted === true) return 'erased' as const;
 
+  const snapshotWorkspaceId = followupUuid(snapshot?.workspace_id);
+  const snapshotLeadId = followupUuid(snapshot?.lead_id);
+  const snapshotIcpId = followupUuid(snapshot?.icp_id);
   const leadId = followupUuid(row.leadId);
-  const icpId = followupUuid(row.icpId ?? snapshot?.icp_id);
+  const icpId = row.icpId === null ? snapshotIcpId : followupUuid(row.icpId);
   const buyerCompanyId = followupUuid(followupRecord(snapshot?.company_ref)?.canonical_company_id);
   const snapshotVersion = snapshot?.snapshot_version;
-  if (!snapshot || !leadId || !icpId || !buyerCompanyId || !followupUuid(row.eventId) ||
+  if (!snapshot || !snapshotWorkspaceId || !snapshotLeadId || !snapshotIcpId ||
+      !leadId || !icpId || !buyerCompanyId || !followupUuid(row.eventId) ||
       (snapshotVersion !== 1 && snapshotVersion !== 2)) return 'missingKeys' as const;
 
-  if (followupUuid(snapshot.workspace_id) !== row.workspaceId ||
-      followupUuid(snapshot.lead_id) !== leadId || followupUuid(snapshot.icp_id) !== icpId) {
+  if (snapshotWorkspaceId !== row.workspaceId || snapshotLeadId !== leadId || snapshotIcpId !== icpId) {
     return 'conflicts' as const;
   }
 
   const validUntil = qualificationExpiry(snapshot.valid_until);
-  if (snapshot.suppression_state === 'suppressed' ||
-      (validUntil && validUntil <= new Date())) return 'ineligible' as const;
+  if (snapshot.valid_until != null && validUntil === null) return 'invalidExpiry' as const;
 
   const { evidence_digest, candidate_batch_ref } = snapshot;
   return {
@@ -64,6 +68,7 @@ export function followupDeliveryInput(row: QualifiedLead) {
     candidateBatchRef: typeof candidate_batch_ref === 'string' && /^qualify:[\w:-]{1,140}$/.test(candidate_batch_ref)
       ? candidate_batch_ref : null,
     validUntil,
+    suppressed: snapshot.suppression_state === 'suppressed',
   };
 }
 
@@ -77,13 +82,13 @@ export async function advanceDeliveryContactRevision(
   });
 }
 
-/** Caller holds the workspace fence and has just created the projection or verified an APPLIED receipt. */
+/** Caller holds the workspace fence and has verified that a successful qualification exists. */
 export async function projectFollowupDelivery(
-  tx: Prisma.TransactionClient, row: QualifiedLead,
-): Promise<'linked' | Exclusion> {
+  tx: Prisma.TransactionClient, row: QualifiedLead, createIfMissing = true,
+): Promise<'linked' | 'created' | 'unlinked' | Exclusion> {
   const input = followupDeliveryInput(row);
   if (typeof input === 'string') return input;
-  const { buyerCompanyId, ...delivery } = input;
+  const { buyerCompanyId, suppressed, ...delivery } = input;
   const workspaceId = row.workspaceId;
   const erased = await previouslyErasedRefs(tx, workspaceId, [buyerCompanyId]);
   if (erased.size) return 'erased';
@@ -106,6 +111,9 @@ export async function projectFollowupDelivery(
     return 'linked';
   }
 
+  if (suppressed) return 'ineligible';
+  if (!createIfMissing) return 'unlinked';
+
   const identity = { workspaceId, buyerCompanyId, productLineId: delivery.icpId };
   // We never upsert mutable state: a later delivery must leave ownership and status intact.
   await tx.followupEngagement.createMany({ data: identity, skipDuplicates: true });
@@ -125,7 +133,7 @@ export async function projectFollowupDelivery(
       status: 'pending_upstream', missingReason: 'upstream_contract_unavailable',
     },
   });
-  return 'linked';
+  return 'created';
 }
 
 export async function eraseFollowupCompany(

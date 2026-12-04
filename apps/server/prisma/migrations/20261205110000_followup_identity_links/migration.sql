@@ -92,8 +92,8 @@ BEGIN
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', relation);
     EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', relation);
     EXECUTE format(
-      'CREATE POLICY tenant_isolation ON public.%I USING (workspace_id = public.current_workspace_id()) WITH CHECK (workspace_id = public.current_workspace_id())',
-      relation
+      'CREATE POLICY %I ON public.%I USING (workspace_id = public.current_workspace_id()) WITH CHECK (workspace_id = public.current_workspace_id())',
+      relation || '_tenant_isolation', relation
     );
     EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, gain_saas_app', relation);
     EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.%I TO gain_saas_app', relation);

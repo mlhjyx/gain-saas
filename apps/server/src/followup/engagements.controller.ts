@@ -32,7 +32,7 @@ const deliverySummary = {
   validUntil: true,
   createdAt: true,
   contactPlans: {
-    where: { revision: 0 },
+    orderBy: { revision: 'desc' },
     select: { id: true, status: true, missingReason: true },
     take: 1,
   },

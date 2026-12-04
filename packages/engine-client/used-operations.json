@@ -329,7 +329,8 @@
       "method": "GET",
       "path": "/api/v1/leads/{leadId}/package",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/scripts/backfill-followup-deliveries.ts"
       ]
     },
     {

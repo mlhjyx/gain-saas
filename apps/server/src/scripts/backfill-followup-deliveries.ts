@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../config/configuration.js';
-import { backfillFollowupDeliveries, liveQualification } from '../followup/backfill-deliveries.js';
+import { backfillFollowupDeliveries, emptyFollowupBackfillCounts, liveQualification } from '../followup/backfill-deliveries.js';
 import { followupUuid } from '../followup/delivery-projection.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -23,7 +23,7 @@ async function main() {
     const workspaces = workspace ? [{ id: workspace }] : await prisma.$queryRaw<Array<{ id: string }>>`
       SELECT id FROM public.app_ops_list_workspaces() WHERE status = 'ACTIVE' ORDER BY id
     `;
-    const total = { total: 0, linked: 0, erased: 0, missingKeys: 0, conflicts: 0, ineligible: 0, linkedUnverified: 0 };
+    const total = emptyFollowupBackfillCounts();
     for (const { id } of workspaces) {
       const counts = await backfillFollowupDeliveries(prisma, id, pageSize, async (candidate) => {
         try {
