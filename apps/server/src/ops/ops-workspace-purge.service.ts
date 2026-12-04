@@ -307,6 +307,10 @@ export class OpsWorkspacePurgeService {
       // 3. 按外键子表先于父表清理租户业务与个人数据表
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
+        ['followup_message_subject', () => tx.followupMessageSubject.deleteMany({ where })],
+        ['followup_message', () => tx.followupMessage.deleteMany({ where })],
+        ['followup_thread', () => tx.followupThread.deleteMany({ where })],
+        ['followup_touch', () => tx.followupTouch.deleteMany({ where })],
         ['followup_contact_plan_ref', () => tx.followupContactPlanRef.deleteMany({ where })],
         ['followup_delivery', () => tx.followupDelivery.deleteMany({ where })],
         ['followup_engagement', () => tx.followupEngagement.deleteMany({ where })],

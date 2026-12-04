@@ -10,6 +10,9 @@ import { randomUUID } from 'node:crypto';
 import { Prisma, type OutreachBatchApproval, type OutreachDraft, type OutreachSend } from '@prisma/client';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
+import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -201,6 +204,8 @@ export class OutreachSendService {
     private readonly health: OutreachHealthService,
     private readonly experiments: OutreachExperimentsService,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly followupDraft?: FollowupDraftEvidenceService,
+    @Optional() private readonly followupMail?: FollowupMailLinksService,
   ) {}
 
   private decryptDraftEmail(workspaceId: string, stored: string): string {
@@ -823,6 +828,16 @@ export class OutreachSendService {
         continue;
       }
 
+      let verifiedTouchId: string | null = null;
+      if (!plan.skip && this.followupDraft) {
+        try {
+          verifiedTouchId = await this.followupDraft.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail);
+        } catch {
+          deferredCount += 1;
+          results.push({ draftId: draft.id, status: 'DEFERRED', error: 'FOLLOWUP_DELIVERY_NOT_VERIFIED' });
+          continue;
+        }
+      }
       const domain = effectiveMailboxAddress.split('@')[1];
       const messageId = `${randomUUID()}@${domain && /^[a-zA-Z0-9.-]{1,219}$/.test(domain) ? domain : 'localhost'}`;
       let mailPayload: OutreachMailMessage | undefined;
@@ -849,6 +864,8 @@ export class OutreachSendService {
       signal?.throwIfAborted();
       const decision = await this.prepareDispatch(
         tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version, plan.skip, signal,
+        { verifiedTouchId, mailboxId: mailboxAsset?.address.toLowerCase() === effectiveMailboxAddress.toLowerCase()
+          ? mailboxAsset.id : null },
       ).catch((error) => {
         signal?.throwIfAborted();
         return this.rejectBatch(
@@ -1062,6 +1079,7 @@ export class OutreachSendService {
     expectedClassVersion: number,
     skip?: DraftPreflight['skip'],
     signal?: AbortSignal,
+    followup?: { verifiedTouchId: string | null; mailboxId: string | null },
   ): Promise<DispatchDecision> {
     const { workspaceId } = tenant;
     const { batchId, authorizationId } = grant;
@@ -1069,7 +1087,9 @@ export class OutreachSendService {
     const attempt = (previous?.attempt ?? 0) + 1;
     const idempotencyKey = sendJobKey(batchId, draft.id, attempt);
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
-      // 排序为空间分类、批次、工作空间停发、联系人、作业、草稿、授权。
+      // 与空间清理、派生和回信保持相同锁序。
+      if (this.followupDraft) await lockFollowupProjection(tx, workspaceId);
+      // 排序为投影、分类、批次、空间停发、联系人、作业、草稿、授权。
       await lockFollowupClass(tx, workspaceId, 'shared');
       const workspace = await tx.workspace.findUnique({
         where: { id: workspaceId },
@@ -1198,6 +1218,18 @@ export class OutreachSendService {
         return { status: 'SKIPPED', code: skipCode };
       }
 
+      if (this.followupDraft) {
+        const touch = await tx.followupTouch.findUnique({
+          where: { workspaceId_draftId: { workspaceId, draftId: draft.id } },
+          include: { delivery: { include: {
+            engagement: { select: { buyerCompanyId: true } }, qualifiedLead: { select: { snapshot: true } },
+          } } },
+        });
+        if ((touch?.id ?? null) !== (followup?.verifiedTouchId ?? null)) {
+          return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
+        }
+        if (touch) this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
+      }
       signal?.throwIfAborted();
       const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);
       signal?.throwIfAborted();
@@ -1210,6 +1242,11 @@ export class OutreachSendService {
           deliveryState: 'UNCONFIRMED', error: HANDOFF_UNCONFIRMED,
         },
       });
+      if (followup?.verifiedTouchId) {
+        if (!this.followupMail) throw new Error('FOLLOWUP_MAIL_LINKS_UNAVAILABLE');
+        await this.followupMail.recordOutbound(tx, workspaceId, followup.verifiedTouchId,
+          row.id, messageId, draft.recipientEmail, followup.mailboxId);
+      }
       if (job) {
         // 许可后即使进程消失，队列也不能重新发这封。
         await tx.outreachSendJob.update({

@@ -5,6 +5,9 @@ import { Logger } from '@nestjs/common';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EventConsumerService } from './service/event-consumer.service.js';
+import { PrismaService } from './shared/prisma.service.js';
+import { expireFollowupInbox } from './followup/mail-erasure.js';
+import { lockFollowupProjection } from './followup/delivery-projection.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
 
 /**
@@ -39,6 +42,29 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  // Expiry still runs when intake and the legacy event consumer are paused.
+  const prisma = app.get(PrismaService);
+  let expiring = false;
+  const expireInbox = async () => {
+    if (expiring) return;
+    expiring = true;
+    try {
+      const workspaces = await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.app_ops_list_workspaces() ORDER BY id
+      `;
+      const now = new Date();
+      for (const { id } of workspaces) await prisma.withWorkspace(id, async (tx) => {
+        await lockFollowupProjection(tx, id);
+        await expireFollowupInbox(tx, id, now);
+      });
+    } catch {
+      logger.warn('待认领来信保留期清理失败，下一轮重试');
+    } finally {
+      expiring = false;
+    }
+  };
+  setInterval(() => void expireInbox(), 15 * 60_000).unref();
+  await expireInbox();
   await tick();
   if (enabled) {
     setInterval(() => void tick(), config.EVENT_CONSUMER_INTERVAL_MS);

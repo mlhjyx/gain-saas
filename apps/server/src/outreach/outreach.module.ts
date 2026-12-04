@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
+import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
+import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { CampaignModule } from '../campaign/campaign.module.js';
 import { ConfigModule } from '../shared/config.module.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
+import { ServiceModule } from '../service/service.module.js';
 import { TenantModule } from '../tenant/tenant.module.js';
 import { OutreachBatchController } from './outreach-batch.controller.js';
 import { OutreachBatchService } from './outreach-batch.service.js';
@@ -89,7 +92,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
  * 11-2/11-3 复用 OutreachConsentService；审批链仍走 M2.0 CampaignModule。
  */
 @Module({
-  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule],
+  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule],
   controllers: [
     OutreachController,
     OutreachBatchController,
@@ -111,6 +114,8 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachT1Controller,
   ],
   providers: [
+    FollowupDraftEvidenceService,
+    FollowupMailLinksService,
     OutreachConsentService,
     OutreachT0Service,
     { provide: OUTREACH_DNS_RESOLVER, useValue: NODE_DNS_RESOLVER },

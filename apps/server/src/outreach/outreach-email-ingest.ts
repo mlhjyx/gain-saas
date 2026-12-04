@@ -32,7 +32,7 @@ export interface ParsedEmail {
 }
 
 function splitHeaderBlock(block: string): EmailHeaders {
-  const headers: EmailHeaders = {};
+  const headers: EmailHeaders = Object.create(null) as EmailHeaders;
   let lastName: string | null = null;
   for (const line of block.split('\n')) {
     if (!line.trim()) continue;

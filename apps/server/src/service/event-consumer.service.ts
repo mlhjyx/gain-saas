@@ -1,3 +1,5 @@
+import { eraseFollowupMail } from '../followup/mail-erasure.js';
+import { PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
 import { validQualifiedDelivery } from '@gain-saas/shared';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
 import { Prisma, type EventInbox } from '@prisma/client';
@@ -646,14 +648,15 @@ export class EventConsumerService implements OnModuleInit {
         (typeof payload.deletion_request_id === 'string' && payload.deletion_request_id) ||
         (typeof payload.deletionRequestId === 'string' && payload.deletionRequestId) ||
         aggregateId;
-      await this.cascadeDeletionCompleted(tx, event, refId);
+      const erasurePending = await this.cascadeDeletionCompleted(tx, event, refId);
       await this.notify(
         tx,
         workspaceId,
         'DeletionCompleted',
         refId,
-        '数据删除请求（GDPR Art.17）已完成，相关个人数据已擦除',
-        'Data erasure request (GDPR Art.17) completed — personal data has been removed',
+        erasurePending ? '已删除可确认的个人数据，待认领来信仍在受限核对' : '数据删除请求（GDPR Art.17）已完成，相关个人数据已擦除',
+        erasurePending ? 'Known personal data was erased. Restricted inbound messages are pending verification.'
+          : 'Data erasure request (GDPR Art.17) completed — personal data has been removed',
       );
       return;
     }
@@ -705,7 +708,7 @@ export class EventConsumerService implements OnModuleInit {
     tx: Prisma.TransactionClient,
     event: ProjectionEvent,
     refId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const workspaceId = event.workspaceId;
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const rawSubjectType = text(payload.subject_type) || text(payload.subjectType);
@@ -732,40 +735,38 @@ export class EventConsumerService implements OnModuleInit {
         : null;
 
     if (!companyRef && contactRefs.length === 0) {
-      return;
+      return false;
     }
 
-    // A1a stores no person/contact-point references. A company deletion removes every product line.
-    let saasDeleted = companyRef ? await eraseFollowupCompany(tx, workspaceId, companyRef) : 0;
     const deletionRequestId = refId || event.eventId;
     const targetRefs = new Set<string>([...contactRefs, ...(companyRef ? [companyRef] : [])]);
-    const matchedDraftIds = new Set<string>();
+    const matchedDrafts = contactRefs.length ? await tx.outreachDraft.findMany({
+      where: { workspaceId, contactRef: { in: contactRefs } },
+      select: { id: true, contactPointId: true },
+    }) : [];
+    const contactPointIds = [...new Set(matchedDrafts.flatMap(draft => draft.contactPointId ? [draft.contactPointId] : []))];
+    const mailErase = await eraseFollowupMail(tx, workspaceId, {
+      buyerCompanyId: companyRef, contactIds: contactRefs, contactPointIds, draftIds: matchedDrafts.map(draft => draft.id),
+    });
+    let saasDeleted = mailErase.deleted;
+    if (companyRef) saasDeleted += await eraseFollowupCompany(tx, workspaceId, companyRef);
 
+    const draftIds = [...new Set([...matchedDrafts.map(draft => draft.id), ...mailErase.draftIds])];
+    const matchedDraftIds = new Set(draftIds.map(id => id.toLowerCase()));
+    if (draftIds.length) {
+      saasDeleted += (await tx.outreachSendJob.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
+      saasDeleted += (await tx.outreachSend.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
+      saasDeleted += (await tx.outreachDraft.deleteMany({ where: { workspaceId, id: { in: draftIds } } })).count;
+    }
+    if (contactPointIds.length) {
+      saasDeleted += (await tx.outreachBounceWriteback.deleteMany({ where: { workspaceId, contactPointId: { in: contactPointIds } } })).count;
+    }
+    if (contactRefs.length || mailErase.replyIds.length) {
+      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, OR: [
+        { contactRef: { in: contactRefs } }, { id: { in: mailErase.replyIds } },
+      ] } })).count;
+    }
     if (contactRefs.length > 0) {
-      const matchedDrafts = await tx.outreachDraft.findMany({
-        where: { workspaceId, contactRef: { in: contactRefs } },
-        select: { id: true, batchId: true, contactPointId: true },
-      });
-      const draftIds = matchedDrafts.map((d) => d.id);
-      for (const draftId of draftIds) matchedDraftIds.add(draftId.toLowerCase());
-      const contactPointIds = [
-        ...new Set(matchedDrafts.map((d) => d.contactPointId).filter((id): id is string => typeof id === 'string' && id.length > 0)),
-      ];
-
-      if (draftIds.length > 0) {
-        saasDeleted += (await tx.outreachSendJob.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
-        saasDeleted += (await tx.outreachSend.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
-      }
-      if (contactPointIds.length > 0) {
-        saasDeleted += (
-          await tx.outreachBounceWriteback.deleteMany({
-            where: { workspaceId, contactPointId: { in: contactPointIds } },
-          })
-        ).count;
-      }
-
-      saasDeleted += (await tx.outreachDraft.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
-      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
       saasDeleted += (
         await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })
       ).count;
@@ -909,22 +910,24 @@ export class EventConsumerService implements OnModuleInit {
       }
     }
 
-    if (refId) {
+    if (refId || mailErase.pendingReview) {
+      const status = mailErase.pendingReview ? PENDING_FOLLOWUP_ERASURE : 'COMPLETED';
       await tx.deletionMirror.upsert({
-        where: { engineRequestId: refId },
+        where: { engineRequestId: deletionRequestId },
         create: {
           workspaceId,
-          engineRequestId: refId,
-          status: 'COMPLETED',
+          engineRequestId: deletionRequestId,
+          status,
           saasDeleted,
         },
         update: {
-          status: 'COMPLETED',
+          status,
           saasDeleted,
           at: new Date(),
         },
       });
     }
+    return mailErase.pendingReview;
   }
 
   private async notify(

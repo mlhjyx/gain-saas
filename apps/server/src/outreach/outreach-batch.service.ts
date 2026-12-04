@@ -10,6 +10,8 @@ import {
 import { Prisma } from '@prisma/client';
 import { validateT1Attachments, type T1AttachmentRef } from '@gain-saas/shared';
 import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.issuer.js';
+import { FollowupDraftEvidenceService, type FollowupDraftChoice } from '../followup/draft-evidence.service.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -42,7 +44,7 @@ function conflict(code: string, message: string): never {
   throw new ConflictException({ error: { code, message } });
 }
 
-export interface OutreachDraftInput {
+export interface OutreachDraftInput extends FollowupDraftChoice {
   contactRef: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用，可空（legacy 兼容）。 */
   contactPointId?: string | null;
@@ -110,6 +112,7 @@ export class OutreachBatchService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly authorizationIssuer: OutreachAuthorizationIssuer,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly followup?: FollowupDraftEvidenceService,
   ) {
     this.approvalTtlMs = config.OUTREACH_APPROVAL_TTL_HOURS * 3600_000;
     // 单批收件人上限（M2 D-11-d：≤50），建草稿与提交两个入口都拦。
@@ -289,12 +292,21 @@ export class OutreachBatchService {
     return checked.valid;
   }
 
+  private async selectFollowup(tenant: OutreachTenant, input: OutreachDraftInput, email: string) {
+    if (input.deliveryId === undefined && input.engagementId === undefined &&
+        input.contactId === undefined && input.companyChannelRef === undefined) return null;
+    if (!this.followup) conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
+    return this.followup.select(tenant, input, input.contactRef, email);
+  }
+
   async addDraft(tenant: OutreachTenant, batchId: string, input: OutreachDraftInput) {
     const normalized = normalizeDraft(input);
     const validatedAttachments = this.validateAttachmentsOrThrow(input.attachments);
     if (!UUID_RE.test(batchId)) notFound();
+    const selection = await this.selectFollowup(tenant, input, normalized.recipientEmail);
     try {
       const draft = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        if (selection) await lockFollowupProjection(tx, tenant.workspaceId);
         await lockOutreachBatch(tx, tenant.workspaceId, batchId);
         await this.requireDraftableBatchTx(tx, tenant, batchId);
         await lockOutreachContact(tx, tenant.workspaceId, normalized.contactRef);
@@ -313,6 +325,9 @@ export class OutreachBatchService {
             recipientEmail: this.encryptDraftEmail(tenant.workspaceId, normalized.recipientEmail),
           },
         });
+        if (selection) {
+          await this.followup!.bindDraft(tx, tenant.workspaceId, created.id, selection, normalized.recipientEmail);
+        }
         return this.decryptDraft(tenant.workspaceId, created);
       });
       await this.event(tenant, batchId, 'DRAFT_ADDED', {
@@ -345,7 +360,9 @@ export class OutreachBatchService {
     const normalized = normalizeDraft(input);
     const validatedAttachments = this.validateAttachmentsOrThrow(input.attachments);
     if (!UUID_RE.test(batchId)) notFound();
+    const selection = await this.selectFollowup(tenant, input, normalized.recipientEmail);
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (selection) await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.requireDraftableBatchTx(tx, tenant, batchId);
       await lockOutreachContact(tx, tenant.workspaceId, normalized.contactRef);
@@ -366,6 +383,24 @@ export class OutreachBatchService {
       const existingEmail = this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail);
       if (normalized.recipientEmail !== existingEmail && input.contactPointId === undefined) {
         data.contactPointId = null;
+      }
+      const touch = this.followup && await tx.followupTouch.findUnique({
+        where: { workspaceId_draftId: { workspaceId: tenant.workspaceId, draftId } },
+      });
+      if (touch && (
+        normalized.recipientEmail !== existingEmail || normalized.contactRef.toLowerCase() !== draft.contactRef ||
+        (data.contactPointId !== undefined && data.contactPointId !== draft.contactPointId) ||
+        (selection && (selection.deliveryId !== touch.deliveryId || selection.contactId !== touch.contactId ||
+          selection.contactPointId !== touch.contactPointId || Boolean(selection.companyChannelRef) !== Boolean(touch.companyChannelRef)))
+      )) {
+        conflict('FOLLOWUP_DRAFT_RECIPIENT_CHANGED', '更换已关联的交付或收件地址时，请新建草稿');
+      }
+      if (selection && !touch) {
+        const attempted = await tx.outreachSend.findFirst({
+          where: { workspaceId: tenant.workspaceId, draftId }, select: { id: true },
+        });
+        if (attempted) conflict('FOLLOWUP_DRAFT_ALREADY_ATTEMPTED', '不能为已登记发送尝试的草稿补挂交付');
+        await this.followup!.bindDraft(tx, tenant.workspaceId, draftId, selection, normalized.recipientEmail);
       }
       data.recipientEmail = this.encryptDraftEmail(tenant.workspaceId, normalized.recipientEmail);
       const saved = await tx.outreachDraft.update({
@@ -394,6 +429,8 @@ export class OutreachBatchService {
 
   async removeDraft(tenant: OutreachTenant, batchId: string, draftId: string) {
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (this.followup) await lockFollowupProjection(tx, tenant.workspaceId);
+      await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.requireDraftableBatchTx(tx, tenant, batchId);
       const deleted = await tx.outreachDraft.deleteMany({
         where: { id: draftId, batchId, workspaceId: tenant.workspaceId },

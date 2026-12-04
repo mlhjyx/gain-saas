@@ -137,6 +137,7 @@ export class OutreachReplyService {
     tenant: OutreachTenant,
     input: OutreachReplyInput,
     origin: { observer: 'bound_imap' | 'legacy_imap' | 'member'; sendId: string } | undefined = undefined,
+    afterCommit?: Array<() => Promise<void>>,
   ) {
     if (!UUID_RE.test(input.contactRef)) {
       invalid('VALIDATION_ERROR', 'contactRef must be a UUID');
@@ -394,45 +395,49 @@ export class OutreachReplyService {
       return reply;
     });
 
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.reply.recorded',
-      target: input.contactRef,
-      detail: {
-        replyId: row.id,
-        kind,
-        classification,
-        suppressed: shouldSuppress,
-        ...(stoppedJobsCount > 0 ? { stoppedJobsCount } : {}),
-        ...(stoppedCompanyDraftsCount > 0 ? { stoppedCompanyDraftsCount } : {}),
-        ...(referredEmails.length > 0 ? { referredCount: referredEmails.length } : {}),
-      },
-    });
-    const corpDomain = corporateEmailDomain(recipientEmail);
-    if (kind === 'REPLY' && classification === 'POSITIVE') {
-      this.feedbackRelay?.relayNonBlocking(tenant, {
-        origin: { kind: 'reply', id: row.id },
-        eventId: `outreach:reply:${row.id}`,
-        eventType: 'outreach_reply_positive',
-        contactRef: input.contactRef,
-        companyDomain: corpDomain,
-        occurredAt: receivedAt,
-        intent: input.replyIntent ?? 'POSITIVE_REPLY',
-        stage: 'OUTREACH_REPLY',
+    const publish = async () => {
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'outreach.reply.recorded',
+        target: input.contactRef,
+        detail: {
+          replyId: row.id,
+          kind,
+          classification,
+          suppressed: shouldSuppress,
+          ...(stoppedJobsCount > 0 ? { stoppedJobsCount } : {}),
+          ...(stoppedCompanyDraftsCount > 0 ? { stoppedCompanyDraftsCount } : {}),
+          ...(referredEmails.length > 0 ? { referredCount: referredEmails.length } : {}),
+        },
       });
-    } else if (kind === 'BOUNCE' && (input.hardBounce ?? shouldSuppress)) {
-      this.feedbackRelay?.relayNonBlocking(tenant, {
-        origin: { kind: 'reply', id: row.id },
-        eventId: `outreach:bounce:${row.id}`,
-        eventType: 'outreach_hard_bounce',
-        contactRef: input.contactRef,
-        companyDomain: corpDomain,
-        occurredAt: receivedAt,
-        stage: 'HARD_BOUNCE',
-      });
-    }
+      const corpDomain = corporateEmailDomain(recipientEmail);
+      if (kind === 'REPLY' && classification === 'POSITIVE') {
+        this.feedbackRelay?.relayNonBlocking(tenant, {
+          origin: { kind: 'reply', id: row.id },
+          eventId: `outreach:reply:${row.id}`,
+          eventType: 'outreach_reply_positive',
+          contactRef: input.contactRef,
+          companyDomain: corpDomain,
+          occurredAt: receivedAt,
+          intent: input.replyIntent ?? 'POSITIVE_REPLY',
+          stage: 'OUTREACH_REPLY',
+        });
+      } else if (kind === 'BOUNCE' && (input.hardBounce ?? shouldSuppress)) {
+        this.feedbackRelay?.relayNonBlocking(tenant, {
+          origin: { kind: 'reply', id: row.id },
+          eventId: `outreach:bounce:${row.id}`,
+          eventType: 'outreach_hard_bounce',
+          contactRef: input.contactRef,
+          companyDomain: corpDomain,
+          occurredAt: receivedAt,
+          stage: 'HARD_BOUNCE',
+        });
+      }
+    };
+    if (afterCommit) afterCommit.push(publish);
+    else await publish();
     return this.decryptReplyRow(tenant.workspaceId, row);
   }
 

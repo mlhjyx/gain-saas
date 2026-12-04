@@ -148,6 +148,14 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
 
 跟进派生和查询需要回退时，在 Web 和 Worker 都设置 `FOLLOWUP_ENGAGEMENTS_ENABLED=false`。旧线索投影与擦除继续运作。恢复时开启开关，再用同一命令补齐差额。
 
+### 跟进邮件关联与回退
+
+建稿可同时提交 `deliveryId` 和 `engagementId`。具名邮箱需要声明 `contactId` 和 `contactPointId`，由服务端核对交付、联系人、联系点和地址。公司邮箱以交付快照和实时合格包的相同邮箱为准，由服务端生成 `companyChannelRef`。使用旧参数建稿时保留原手工流程。
+
+已有档案查询支持 `afterTouch` 和 `afterThread`，分别使用触达和线程页的游标。只列出已经归属该档案的线程和邮件摘要。独立邮箱归属不明的邮件最多保留七天加密摘录，共享箱归属不明时保留未读。
+
+需要逻辑回退时，在 Web 和 Worker 设置 `FOLLOWUP_MESSAGE_LINKS_ENABLED=false`，暂停新关联和 IMAP 取件。已有关联草稿暂停发送，旧手工流程和数据擦除继续。保留迁移及收件凭据以便复查与恢复。
+
 ## 6. SaaS 发布包构建与单元说明
 
 - **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL`，导致浏览器请求 `/auth/session` 拿到 SPA HTML 无法登录。构建前必须从根 checkout 复制这两个文件：

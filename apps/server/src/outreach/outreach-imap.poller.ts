@@ -36,6 +36,8 @@ export const OUTREACH_IMAP_CLIENT = Symbol('OUTREACH_IMAP_CLIENT');
 
 export interface OutreachImapMessage {
   uid: number;
+  uidValidity: bigint;
+  folder: string;
   raw: string;
 }
 
@@ -54,6 +56,8 @@ export interface OutreachImapCredentials {
 export interface OutreachImapCallOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly expectedUidValidity?: bigint;
+  readonly expectedFolder?: string;
 }
 
 /**
@@ -212,10 +216,15 @@ export class ImapFlowClient implements OutreachImapClient {
       credentials,
       async (client, signal) => {
         const messages: OutreachImapMessage[] = [];
+        const mailbox = client.mailbox;
+        if (!mailbox || mailbox.uidValidity < 1n) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
         for await (const message of client.fetch({ seen: false }, { source: true, uid: true })) {
           if (signal.aborted) break;
           if (!message.source) continue;
-          messages.push({ uid: message.uid, raw: message.source.toString('utf8') });
+          messages.push({
+            uid: message.uid, uidValidity: mailbox.uidValidity, folder: mailbox.path,
+            raw: message.source.toString('utf8'),
+          });
         }
         return messages;
       },
@@ -232,7 +241,13 @@ export class ImapFlowClient implements OutreachImapClient {
     await this.withClient(
       credentials,
       async (client) => {
-        await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
+        const mailbox = client.mailbox;
+        if (!mailbox || mailbox.uidValidity !== options?.expectedUidValidity || mailbox.path !== options?.expectedFolder) {
+          throw new Error('IMAP_MAILBOX_GENERATION_CHANGED');
+        }
+        if (!await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true })) {
+          throw new Error('IMAP_SEEN_NOT_CONFIRMED');
+        }
       },
       options,
     );
@@ -412,7 +427,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
 
   async pollOnce(now: Date = new Date()): Promise<ImapPollSummary> {
     const summary: ImapPollSummary = { processed: 0, duplicates: 0, unmatched: 0, errors: 0 };
-    if (this.polling) return summary;
+    if (this.polling || this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED === false) return summary;
     this.polling = true;
     try {
       const concurrency = this.concurrency();
@@ -434,12 +449,6 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       `;
 
       const hasGlobalImapEnv = Boolean(this.config.OUTREACH_IMAP_HOST);
-      const legacyWorkspaces = new Set(
-        rows
-          .filter((r) => !r.credentials_ciphertext && !r.imap_host)
-          .map((r) => r.workspace_id),
-      );
-      const legacyMultiTenant = legacyWorkspaces.size > 1;
       const nowMs = now.getTime();
       const timeoutMs = this.mailboxTimeoutMs();
 
@@ -451,7 +460,6 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           nowMs,
           timeoutMs,
           hasGlobalImapEnv,
-          legacyMultiTenant,
           summary,
         });
       });
@@ -469,7 +477,6 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     nowMs: number;
     timeoutMs: number;
     hasGlobalImapEnv: boolean;
-    legacyMultiTenant: boolean;
     summary: ImapPollSummary;
   }): Promise<void> {
     const {
@@ -479,7 +486,6 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       nowMs,
       timeoutMs,
       hasGlobalImapEnv,
-      legacyMultiTenant,
       summary,
     } = params;
 
@@ -565,33 +571,45 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    let messageFailures = 0;
     for (const message of messages) {
       try {
+        if (isIsolatedByo && !row.id) throw new Error('IMAP_MAILBOX_ID_REQUIRED');
         const result = await this.ingest.ingest(
           { userId: 'imap-ingest', workspaceId: row.workspace_id, role: 'admin' },
           message.raw,
-          undefined,
-          isIsolatedByo ? 'bound_imap' : 'legacy_imap',
+          { imap: { mailboxId: isIsolatedByo ? row.id ?? null : null, accountAddress: row.address,
+            folder: message.folder, uidValidity: message.uidValidity, uid: message.uid } },
         );
         if (result.outcome === 'DUPLICATE') summary.duplicates += 1;
         else if (result.outcome === 'UNMATCHED') summary.unmatched += 1;
         else summary.processed += 1;
 
-        // 隔离 BYO 信箱归属单一租户：所有处理完的邮件（含 UNMATCHED）都立即标 \Seen，
-        // 根治不标 \Seen 反复重扫死循环；仅历史共享全局邮箱保留防跨租户吞信守卫。
-        if (isIsolatedByo || !legacyMultiTenant || result.outcome !== 'UNMATCHED') {
+        // An unassigned shared-box message stays unread. A BYO pending receipt must have committed.
+        if (result.outcome !== 'UNMATCHED' || result.messageId) {
           await runWithHardTimeout(
             timeoutMs,
-            (signal) =>
-              this.client.markSeen(row.address, message.uid, credentials, { signal, timeoutMs }),
-            { label: `IMAP markSeen workspace=${row.workspace_id}` },
+            (signal) => this.client.markSeen(row.address, message.uid, credentials, {
+              signal, timeoutMs, expectedUidValidity: message.uidValidity, expectedFolder: message.folder,
+            }),
+            { label: 'IMAP markSeen' },
           );
         }
       } catch {
         summary.errors += 1;
+        messageFailures += 1;
       }
     }
 
+    if (messageFailures) {
+      const errorCode = 'IMAP_MESSAGES_NOT_ACKNOWLEDGED';
+      const retry = this.backoff.recordFailure(key, nowMs, errorCode, {
+        previousFailures: row.imap_consecutive_failures ?? 0,
+        baseMs: this.backoffBaseMs(), maxMs: this.backoffMaxMs(),
+      });
+      await this.releaseMailboxLeaseTagged(row, leaseToken, now, false, retry.backoffUntil, errorCode);
+      return;
+    }
     this.backoff.recordSuccess(key);
     await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
   }

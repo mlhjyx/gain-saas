@@ -32,6 +32,10 @@ const attachmentRefBody = z.object({
 });
 
 const draftBody = z.object({
+  deliveryId: z.string().uuid().optional(),
+  engagementId: z.string().uuid().optional(),
+  contactId: z.string().uuid().optional(),
+  companyChannelRef: z.string().trim().min(1).max(180).optional(),
   contactRef: z.string().uuid(),
   contactPointId: z.string().uuid().nullish(),
   recipientEmail: z.string().trim().email().max(320),
