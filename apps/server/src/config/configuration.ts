@@ -53,6 +53,8 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   EVENT_CONSUMER_INTERVAL_MS: z.coerce.number().default(120_000),
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
+  // 逻辑回退可暂停跟进派生和查询，继续执行擦除与旧投影。
+  FOLLOWUP_ENGAGEMENTS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
   // 触达批次审批 TTL（M2 步 11-2）：超时=拒绝，默认 72h。

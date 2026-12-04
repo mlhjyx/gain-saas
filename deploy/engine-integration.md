@@ -134,6 +134,20 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
    - `curl http://127.0.0.1:4020/health/ready` 确认 `status=ok`、`checks.db.ok=true`、`checks.engine.ok=true`，另核对引擎 `/api/v1/health/ready`。
 3. 核对事件链路：选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。
 
+### 跟进档案历史回填
+
+SaaS 迁移部署并构建完成后，在获准的换版窗口用部署环境执行以下命令。它使用低权限 `APP_DATABASE_URL`、现有 `saas-event-consumer` 身份和同一档案派生逻辑。命令默认扫描活跃空间，也可通过 `--workspace <UUID>` 限定空间，`--page-size` 接受 1–200。
+
+```bash
+pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
+```
+
+以存在的 LeadQualified 投影为输入，接受 APPLIED 收据，以及在投影状态列启用前已写入投影的旧收据。命令按空间、UTC 创建时间和 ID 分页，分别统计两种投影来源。重复执行时，已关联交付沿用原关系并补齐较新的联系修订，无需再次请求引擎。
+
+过期的交付可以保留冻结档案。已被明确撤回或归属冲突的未关联交付不补写。命令仅输出聚合数，包含擦除、缺键、无效日期、冲突和失效，以及本轮因实时查验未获确认而新建的冻结关系。发件前仍须使用实时合格包与交付快照重验。
+
+跟进派生和查询需要回退时，在 Web 和 Worker 都设置 `FOLLOWUP_ENGAGEMENTS_ENABLED=false`。旧线索投影与擦除继续运作。恢复时开启开关，再用同一命令补齐差额。
+
 ## 6. SaaS 发布包构建与单元说明
 
 - **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL`，导致浏览器请求 `/auth/session` 拿到 SPA HTML 无法登录。构建前必须从根 checkout 复制这两个文件：
