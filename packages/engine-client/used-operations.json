@@ -33,7 +33,8 @@
       "method": "GET",
       "path": "/api/v1/canonical-companies/{id}",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts"
       ]
     },
     {
@@ -330,6 +331,7 @@
       "path": "/api/v1/leads/{leadId}/package",
       "sources": [
         "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts",
         "apps/server/src/scripts/backfill-followup-deliveries.ts"
       ]
     },

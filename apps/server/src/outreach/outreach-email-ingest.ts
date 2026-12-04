@@ -32,7 +32,7 @@ export interface ParsedEmail {
 }
 
 function splitHeaderBlock(block: string): EmailHeaders {
-  const headers: EmailHeaders = {};
+  const headers: EmailHeaders = Object.create(null) as EmailHeaders;
   let lastName: string | null = null;
   for (const line of block.split('\n')) {
     if (!line.trim()) continue;
@@ -133,7 +133,7 @@ export function normalizeMessageId(value: string | null | undefined): string | n
   return id || null;
 }
 
-const MAX_RAW_EMAIL_BYTES = 256 * 1024;
+export const MAX_RAW_EMAIL_BYTES = 256 * 1024;
 const MAX_MIME_DEPTH = 6;
 
 function decodeRfc2047Word(charset: string, encoding: string, encoded: string): string {

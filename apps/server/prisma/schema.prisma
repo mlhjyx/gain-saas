@@ -76,6 +76,11 @@ model Workspace {
   saos        Sao[]
   opportunityOutcomes OpportunityOutcome[]
 
+  followupTouches FollowupTouch[]
+  followupThreads FollowupThread[]
+  followupMessages FollowupMessage[]
+  followupMessageSubjects FollowupMessageSubject[]
+
   @@map("workspace")
 }
 
@@ -487,6 +492,10 @@ model OutreachDraft {
   workspace Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   batch     OutreachBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
 
+  followupTouch FollowupTouch?
+
+  @@unique([workspaceId, id])
+
   @@unique([batchId, contactRef])
   @@index([workspaceId, batchId, status])
   @@index([workspaceId, contactRef])
@@ -579,6 +588,10 @@ model OutreachSend {
 
   workspace Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   batch     OutreachBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  followupMessage FollowupMessage?
+
+  @@unique([workspaceId, id])
 
   @@unique([batchId, draftId, attempt])
   @@index([workspaceId, batchId, status])
@@ -909,6 +922,11 @@ model OutreachMailbox {
   counters OutreachMailboxCounter[]
   batches  OutreachBatch[]
 
+  followupThreads FollowupThread[]
+  followupMessages FollowupMessage[]
+
+  @@unique([workspaceId, id])
+
   @@unique([workspaceId, address])
   @@map("outreach_mailbox")
 }
@@ -1022,6 +1040,10 @@ model OutreachReply {
   createdAt      DateTime                   @default(now()) @map("created_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  followupMessage FollowupMessage?
+
+  @@unique([workspaceId, id])
 
   @@index([workspaceId, contactRef, receivedAt])
   @@index([workspaceId, kind, receivedAt])
@@ -1644,6 +1666,10 @@ model FollowupDelivery {
   campaign     Campaign?                @relation(fields: [workspaceId, campaignId], references: [workspaceId, id], onDelete: Restrict)
   contactPlans FollowupContactPlanRef[]
 
+  touches FollowupTouch[]
+
+  @@unique([workspaceId, engagementId, id])
+
   @@unique([workspaceId, id])
   @@unique([workspaceId, qualificationEventId])
   @@unique([workspaceId, qualifiedLeadId])
@@ -1671,4 +1697,113 @@ model FollowupContactPlanRef {
   @@unique([workspaceId, id])
   @@unique([workspaceId, deliveryId, revision])
   @@map("followup_contact_plan_ref")
+}
+
+model FollowupTouch {
+  id                String   @id @default(uuid()) @db.Uuid
+  workspaceId       String   @map("workspace_id") @db.Uuid
+  engagementId      String   @map("engagement_id") @db.Uuid
+  deliveryId        String   @map("delivery_id") @db.Uuid
+  draftId           String   @map("draft_id") @db.Uuid
+  contactId         String?  @map("contact_id") @db.Uuid
+  contactPointId    String?  @map("contact_point_id") @db.Uuid
+  companyChannelRef String?  @map("company_channel_ref")
+  channel           String   @default("email")
+  origin            String   @default("seller_draft")
+  operationKey      String   @map("operation_key") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  delivery  FollowupDelivery @relation(fields: [workspaceId, engagementId, deliveryId], references: [workspaceId, engagementId, id], onDelete: Cascade)
+  draft     OutreachDraft    @relation(fields: [workspaceId, draftId], references: [workspaceId, id], onDelete: Cascade)
+  threads   FollowupThread[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, engagementId, id])
+  @@unique([workspaceId, operationKey])
+  @@unique([workspaceId, draftId])
+  @@index([workspaceId, engagementId, createdAt, id], map: "followup_touch_engagement_created_idx")
+  @@index([workspaceId, contactId], map: "followup_touch_contact_idx")
+  @@index([workspaceId, contactPointId], map: "followup_touch_contact_point_idx")
+  @@map("followup_touch")
+}
+
+model FollowupThread {
+  id           String   @id @default(uuid()) @db.Uuid
+  workspaceId  String   @map("workspace_id") @db.Uuid
+  engagementId String?  @map("engagement_id") @db.Uuid
+  touchId      String?  @map("touch_id") @db.Uuid
+  mailboxId    String?  @map("mailbox_id") @db.Uuid
+  mailboxScope String   @map("mailbox_scope")
+  claimState   String   @map("claim_state")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  touch     FollowupTouch?    @relation(fields: [workspaceId, engagementId, touchId], references: [workspaceId, engagementId, id], onDelete: Cascade)
+  /// SQL migration sets only mailbox_id to NULL, preserving workspace_id and mailbox_scope.
+  mailbox   OutreachMailbox?  @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: SetNull)
+  messages  FollowupMessage[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, id, mailboxScope])
+  @@unique([workspaceId, touchId, mailboxScope])
+  @@index([workspaceId, engagementId, createdAt, id], map: "followup_thread_engagement_created_idx")
+  @@index([workspaceId, claimState, createdAt, id], map: "followup_thread_claim_created_idx")
+  @@index([workspaceId, mailboxId], map: "followup_thread_mailbox_idx")
+  @@map("followup_thread")
+}
+
+model FollowupMessage {
+  id                      String    @id @default(uuid()) @db.Uuid
+  workspaceId             String    @map("workspace_id") @db.Uuid
+  threadId                String?   @map("thread_id") @db.Uuid
+  direction               String
+  mailboxId               String?   @map("mailbox_id") @db.Uuid
+  mailboxScope            String    @map("mailbox_scope")
+  messageKey              String    @map("message_key")
+  inReplyToKey            String?   @map("in_reply_to_key")
+  referenceKeys           String[]  @default([]) @map("reference_keys")
+  sendId                  String?   @map("send_id") @db.Uuid
+  replyId                 String?   @map("reply_id") @db.Uuid
+  folderKey               String?   @map("folder_key")
+  uidValidity             BigInt?   @map("uid_validity")
+  uid                     BigInt?
+  arrivedAt               DateTime  @default(now()) @map("arrived_at") @db.Timestamptz
+  encryptedPendingContent String?  @map("encrypted_pending_content")
+  retentionUntil          DateTime? @map("retention_until") @db.Timestamptz
+  erasedAt                DateTime? @map("erased_at") @db.Timestamptz
+  erasureHoldAt           DateTime? @map("erasure_hold_at") @db.Timestamptz
+
+  workspace Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  thread    FollowupThread?          @relation(fields: [workspaceId, threadId, mailboxScope], references: [workspaceId, id, mailboxScope], onDelete: Cascade)
+  /// SQL migration sets only mailbox_id to NULL, preserving workspace_id and mailbox_scope.
+  mailbox   OutreachMailbox?         @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: SetNull)
+  send      OutreachSend?            @relation(fields: [workspaceId, sendId], references: [workspaceId, id], onDelete: Cascade)
+  reply     OutreachReply?           @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Cascade)
+  subjects  FollowupMessageSubject[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, mailboxScope, messageKey])
+  @@unique([workspaceId, sendId])
+  @@unique([workspaceId, replyId])
+  @@unique([workspaceId, mailboxScope, folderKey, uidValidity, uid], map: "followup_message_imap_delivery_key")
+  @@index([workspaceId, threadId, arrivedAt, id], map: "followup_message_thread_arrived_idx")
+  @@index([workspaceId, retentionUntil], map: "followup_message_retention_idx")
+  @@index([workspaceId, mailboxId], map: "followup_message_mailbox_idx")
+  @@map("followup_message")
+}
+
+model FollowupMessageSubject {
+  workspaceId String @map("workspace_id") @db.Uuid
+  messageId   String @map("message_id") @db.Uuid
+  subjectKind String @map("subject_kind")
+  subjectId   String @map("subject_id")
+  role        String
+
+  workspace Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  message   FollowupMessage @relation(fields: [workspaceId, messageId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@id([workspaceId, messageId, subjectKind, subjectId, role])
+  @@index([workspaceId, subjectKind, subjectId], map: "followup_message_subject_lookup_idx")
+  @@map("followup_message_subject")
 }
