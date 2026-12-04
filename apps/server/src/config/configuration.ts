@@ -92,6 +92,8 @@ const schema = z.object({
     .string()
     .default('true')
     .transform((v) => v === 'true'),
+  // Optional Mailpit capture port, always on 127.0.0.1. Test/demo never uses the live SMTP route.
+  OUTREACH_SANDBOX_SMTP_PORT: z.coerce.number().int().min(1024).max(65535).optional(),
   OUTREACH_SMTP_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
   // 单次发送调用的草稿上限（防止一次请求无限期占用连接）；超出部分留待下次。
   OUTREACH_SEND_BATCH_LIMIT: z.coerce.number().int().min(1).max(500).default(50),

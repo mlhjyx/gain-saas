@@ -7,6 +7,7 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -207,6 +208,7 @@ export class OpsWorkspacePurgeService {
     const idempotencyKey = parsed.data.idempotencyKey ?? `purge-${workspaceId}`;
 
     const phase1 = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await lockFollowupClass(tx, workspaceId, 'exclusive');
       // 串行化同一工作空间的物理清理请求，防止并发击穿唯一索引产生 500
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-purge'), hashtext(${workspaceId}))`;
 
@@ -297,7 +299,7 @@ export class OpsWorkspacePurgeService {
         data: { enabled: false, cursor: null },
       });
 
-      // 3. 按外键子表先于父表顺序清空全部 50 张租户业务与 PII 表
+      // 3. 按外键子表先于父表顺序清空租户业务与 PII 表
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
         ['outreach_send_job', () => tx.outreachSendJob.deleteMany({ where })],
@@ -353,6 +355,12 @@ export class OpsWorkspacePurgeService {
       const freshDeletedCounts: Record<string, number> = {
         session: deletedSessions.count,
       };
+      const followupDeletions = await tx.$queryRaw<Array<{ table_name: string; deleted: number }>>`
+        SELECT table_name, deleted FROM public.app_purge_followup_data()
+      `;
+      for (const { table_name, deleted } of followupDeletions) {
+        if (deleted > 0) freshDeletedCounts[table_name] = deleted;
+      }
       for (const [tableName, runDelete] of tableDeletions) {
         const res = await runDelete();
         if (res.count > 0) {

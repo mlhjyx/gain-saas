@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { EngineHttp } from '../bff/engine-http.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 
@@ -43,6 +44,7 @@ const FREEMAIL_DOMAINS = new Set([
 export type FeedbackTenant = Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>;
 
 export interface OutreachFeedbackRelayInput {
+  readonly origin: { kind: 'qgo' | 'outcome' | 'reply'; id: string };
   readonly eventId: string;
   readonly eventType: OutreachFeedbackEventType;
   readonly leadId?: string | null;
@@ -170,22 +172,35 @@ export class OutreachFeedbackRelayService {
       ...(note ? { note } : {}),
     };
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`OUTREACH_FEEDBACK_TIMEOUT_${this.timeoutMs}MS`));
-        }, this.timeoutMs);
-        timer.unref?.();
-      });
-
-      const res = await Promise.race([
-        this.engine.call(tenant, 'POST', '/icps/outcomes/outreach', {
+      const res = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        await lockFollowupClass(tx, tenant.workspaceId, 'shared');
+        const workspace = await tx.workspace.findUnique({
+          where: { id: tenant.workspaceId },
+          select: { status: true, followupClass: { select: { dataClass: true, version: true } } },
+        });
+        const current = workspace?.followupClass;
+        if (workspace?.status !== 'ACTIVE' || current?.dataClass !== 'live') return null;
+        const stamp = await tx.followupSourceStamp.findUnique({
+          where: {
+            workspaceId_originKind_originId_originRevision: {
+              workspaceId: tenant.workspaceId,
+              originKind: input.origin.kind,
+              originId: input.origin.id,
+              originRevision: 1,
+            },
+          },
+        });
+        if (stamp?.workspaceClass !== 'live' || stamp.classVersion !== current.version ||
+            (stamp.sourceCategory !== 'seller_confirmed' && stamp.sourceCategory !== 'system_observed')) {
+          return null;
+        }
+        return this.engine.call(tenant, 'POST', '/icps/outcomes/outreach', {
           body: payload,
           timeoutMs: this.timeoutMs,
-        }),
-        timeoutPromise,
-      ]);
+        });
+      }, { timeout: this.timeoutMs + 2_000 });
+      if (!res) return { sent: false, skipped: true, reason: 'followup_source_excluded' };
 
       if (res.status >= 200 && res.status < 300) {
         const body = res.body as { data?: { deduplicated?: boolean } } | null;
@@ -201,18 +216,13 @@ export class OutreachFeedbackRelayService {
       );
       return { sent: false, status: res.status, reason: `http_${res.status}` };
     } catch (err) {
-      const reason =
-        err instanceof Error && err.message.startsWith('OUTREACH_FEEDBACK_TIMEOUT')
-          ? 'timeout'
-          : err instanceof Error && err.name === 'TimeoutError'
-            ? 'timeout'
-            : 'network_error';
+      const reason = err instanceof Error && ['TimeoutError', 'AbortError'].includes(err.name)
+        ? 'timeout'
+        : 'relay_unavailable';
       this.logger.warn(
         `outreach feedback relay failed workspace=${tenant.workspaceId} eventType=${input.eventType} eventId=${eventId} reason=${reason}`,
       );
       return { sent: false, reason };
-    } finally {
-      if (timer) clearTimeout(timer);
     }
   }
 

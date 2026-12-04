@@ -69,6 +69,7 @@ export class OutreachIngestService {
     tenant: OutreachTenant,
     raw: string,
     opts?: { saoId?: string | null },
+    observer: 'bound_imap' | 'legacy_imap' | 'member' = 'member',
   ): Promise<OutreachIngestOutcome> {
     if (typeof raw !== 'string' || !raw.trim()) invalid('邮件原文不能为空');
     if (Buffer.byteLength(raw, 'utf8') > MAX_RAW_BYTES) {
@@ -115,7 +116,7 @@ export class OutreachIngestService {
           workspaceId: tenant.workspaceId,
           messageId: { in: candidates },
         },
-        select: { draftId: true, recipientEmail: true },
+        select: { id: true, draftId: true, recipientEmail: true },
       });
       if (!foundSend) return { send: null, draft: null };
       const foundDraft = await tx.outreachDraft.findFirst({
@@ -186,7 +187,7 @@ export class OutreachIngestService {
           : {}),
         // 仅明确退订/投诉/硬退/NEGATIVE 拒联写 OPT_OUT；正向/中性/休假/软退不误拉黑买家。
         suppress: shouldSuppress,
-      });
+      }, { observer, sendId: send.id });
     } catch (error) {
       // 并发 ingest（HTTP 端点 + IMAP 轮询/双 poller）在查重与插入之间竞态：
       // 数据库的部分唯一索引兜底，输家按 DUPLICATE 处理，与查重路径一致。

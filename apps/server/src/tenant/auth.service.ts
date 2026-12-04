@@ -120,6 +120,7 @@ export class AuthService {
         },
         include: { memberships: true },
       });
+      await tx.$executeRaw`SELECT public.app_classify_followup_registration()`;
       return { user: createdUser, workspace: createdWorkspace };
     });
     await this.audit.record({ realm: 'tenant', actorId: user.id, workspaceId: workspace.id, action: 'auth.register', target: workspace.id, detail: { email } });

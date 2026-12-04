@@ -1,3 +1,4 @@
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { OutreachFeedbackRelayService } from '../outreach/outreach-feedback-relay.service.js';
@@ -146,6 +147,7 @@ export class QgoService {
     if (campaignId !== undefined && !UUID.test(campaignId)) invalid('campaignId 必须是 UUID');
 
     const outcome = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockFollowupClass(tx, ctx.workspaceId, 'shared');
       if (campaignId !== undefined) {
         const campaign = await tx.campaign.findFirst({
           where: { id: campaignId, workspaceId: ctx.workspaceId },
@@ -233,6 +235,7 @@ export class QgoService {
       detail: { leadRef, evidenceCount: evidence.length, campaignId: campaignId ?? null },
     });
     this.feedbackRelay?.relayNonBlocking(ctx, {
+      origin: { kind: 'qgo', id: outcome.createdId },
       eventId: `qgo:promote:${outcome.createdId}`,
       eventType: 'opportunity_created',
       leadId: outcome.qgo.leadRef,
@@ -395,6 +398,7 @@ export class QgoService {
     if (evidenceRef !== undefined && evidenceRef.length > 2048) invalid('evidenceRef 最多 2048 字符');
 
     const outcomeResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockFollowupClass(tx, ctx.workspaceId, 'shared');
       const sao = await tx.sao.findFirst({
         where: { id: saoId, workspaceId: ctx.workspaceId },
         select: {
@@ -443,6 +447,7 @@ export class QgoService {
     });
     if (linkedQgo && (outcome === 'WON' || outcome === 'REPLIED')) {
       this.feedbackRelay?.relayNonBlocking(ctx, {
+        origin: { kind: 'outcome', id: created.id },
         eventId: `outcome:${outcome.toLowerCase()}:${created.id}`,
         eventType: outcome === 'WON' ? 'opportunity_won' : 'outreach_reply_positive',
         leadId: linkedQgo.leadRef,

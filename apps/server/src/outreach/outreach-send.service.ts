@@ -13,6 +13,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { hashDraftField, hashJson, hashOutreachDrafts } from './outreach-content.js';
 import {
   OUTREACH_DNC_CHECKER,
@@ -39,6 +40,7 @@ import { sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendControls } from './outreach-send-controls.js';
 import {
+  OUTREACH_SANDBOX_MAILBOX,
   OUTREACH_TRANSPORT,
   smtpConfirmedNotSent,
   smtpFailureTelemetry,
@@ -555,9 +557,17 @@ export class OutreachSendService {
       }
     }
 
+    const followupClass = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      tx.followupWorkspaceClass.findUnique({ where: { workspaceId: tenant.workspaceId } }),
+    );
+    if (!followupClass || followupClass.dataClass === 'unclassified') {
+      return this.rejectBatch(tenant, batchId, 'OUTREACH_WORKSPACE_UNCLASSIFIED', '工作空间分类待核实，暂停发送');
+    }
+    const sandbox = followupClass.dataClass !== 'live';
+
     // 优先加载租户自有 BYO 加密凭据发信箱；未配置时兼容回退旧 env 出口。
     const preferredMailboxId = (batch as { mailboxId?: string | null }).mailboxId ?? null;
-    const byoMailbox = this.mailboxes.findActiveByoMailbox
+    const byoMailbox = !sandbox && this.mailboxes.findActiveByoMailbox
       ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId).catch(() => null)
       : null;
     let smtpCredentials: OutreachSmtpCredentials | undefined;
@@ -594,7 +604,7 @@ export class OutreachSendService {
     }
 
     try {
-      this.transport.ensureConfigured(smtpCredentials);
+      this.transport.ensureConfigured(smtpCredentials, sandbox);
     } catch (error) {
       await this.rejectBatch(
         tenant,
@@ -677,7 +687,7 @@ export class OutreachSendService {
     }
     // 发件信箱资产（P4-02 + M9 BYO）：状态非 ACTIVE 整批停发；日/周上限取 min(env, 信箱, 授权)；
     // 用量优先读落库计数（跨进程/重启一致），无资产时回退台账回读。
-    const mailboxAsset =
+    const mailboxAsset = sandbox ? null :
       byoMailbox ??
       (await this.mailboxes
         .ensureDefaultMailbox(tenant.workspaceId, this.config.OUTREACH_SMTP_FROM_ADDRESS, {
@@ -693,10 +703,9 @@ export class OutreachSendService {
         `发件信箱 ${mailboxAsset.address} 处于 ${mailboxAsset.state}，整批停发`,
       );
     }
-    const effectiveMailboxAddress =
-      smtpCredentials?.fromAddress ?? mailboxAsset?.address ?? this.controls.mailboxAddress();
-    const effectiveHealthAddress =
+    const effectiveHealthAddress = sandbox ? OUTREACH_SANDBOX_MAILBOX :
       smtpCredentials?.fromAddress ?? mailboxAsset?.address ?? this.config.OUTREACH_SMTP_FROM_ADDRESS;
+    const effectiveMailboxAddress = effectiveHealthAddress ?? this.controls.mailboxAddress();
     // P4-08：持久化熔断器（OPEN 整批停发；HALF_OPEN 限制小批复核），先于逐封循环检查。
     let halfOpenCap: number | undefined;
     try {
@@ -868,9 +877,25 @@ export class OutreachSendService {
       const attemptStartedAt = Date.now();
       let receipt: { messageId: string };
       try {
-        receipt = smtpCredentials
-          ? await this.transport.send(mailPayload!, smtpCredentials)
-          : await this.transport.send(mailPayload!);
+        const handoff = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+          await lockFollowupClass(tx, tenant.workspaceId, 'shared');
+          const workspace = await tx.workspace.findUnique({
+            where: { id: tenant.workspaceId },
+            select: { status: true, followupClass: { select: { version: true } } },
+          });
+          if (workspace?.status !== 'ACTIVE' || workspace.followupClass?.version !== followupClass.version) {
+            return null;
+          }
+          return this.transport.send(mailPayload!, smtpCredentials, sandbox);
+        }, { timeout: 18 * (smtpCredentials?.timeoutMs ?? this.config.OUTREACH_SMTP_TIMEOUT_MS) + 5_000 });
+        if (!handoff) {
+          await this.finishDispatch(tenant, draft, decision, {
+            deliveryState: 'NOT_SENT', status: 'FAILED', error: 'OUTREACH_WORKSPACE_CLASS_CHANGED',
+          });
+          results.push({ draftId: draft.id, status: 'FAILED', error: 'OUTREACH_WORKSPACE_CLASS_CHANGED' });
+          break;
+        }
+        receipt = handoff;
       } catch (error) {
         const notSent = smtpConfirmedNotSent(error);
         const telemetry = smtpFailureTelemetry(error);
@@ -891,7 +916,7 @@ export class OutreachSendService {
             smtpStatusCode: telemetry.smtpStatusCode,
             response: telemetry.smtpResponse,
           });
-          if (draft.contactPointId) {
+          if (!sandbox && draft.contactPointId) {
             await this.writeback
               .enqueue(tenant, {
                 contactPointId: draft.contactPointId,
@@ -1057,7 +1082,8 @@ export class OutreachSendService {
     const attempt = (previous?.attempt ?? 0) + 1;
     const idempotencyKey = sendJobKey(batchId, draft.id, attempt);
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
-      // 排序为批次、工作空间停发、联系人、作业、草稿、授权。
+      // 排序为空间分类、批次、工作空间停发、联系人、作业、草稿、授权。
+      await lockFollowupClass(tx, workspaceId, 'shared');
       await lockOutreachBatch(tx, workspaceId, batchId);
       await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, draft.contactRef);

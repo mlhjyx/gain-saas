@@ -13,6 +13,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { FOLLOWUP_WORKSPACE_CLASSES, lockFollowupClass } from '../shared/followup-classification.js';
 import { csvFilename, toCsv, type CsvColumn } from './ops-csv.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { fetchEngineReadiness } from './ops-engine-readiness.js';
@@ -23,6 +24,14 @@ import { DEFAULT_STORAGE_QUOTA } from '../tenant/workspace-context.controller.js
 type Row = Record<string, unknown>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const updateFollowupClassSchema = z.strictObject({
+  class: z.enum(FOLLOWUP_WORKSPACE_CLASSES),
+  expectedVersion: z.number().int().min(0).max(2_147_483_646),
+  reasonCode: z.enum([
+    'verified_business', 'verified_test', 'verified_demo', 'insufficient_evidence', 'correction',
+  ]),
+});
 
 const positiveIntField = (min: number, max: number, label: string) =>
   z.union([z.number().int(), z.string().regex(/^\d+$/)]).transform((value, ctx) => {
@@ -355,6 +364,7 @@ export class OpsService {
     }
     const now = new Date();
     const { before, after, revokedAuthorizations, revokedSessions } = await this.prisma.withWorkspace(id, async (tx) => {
+      await lockFollowupClass(tx, id, 'exclusive');
       const current = await tx.workspace.findUnique({
         where: { id },
         select: { id: true, name: true, status: true },
@@ -817,6 +827,46 @@ export class OpsService {
       activeSessions,
       engine,
     };
+  }
+
+  async getWorkspaceFollowupClass(workspaceId: string) {
+    this.assertUuid(workspaceId);
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } });
+      if (!workspace) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      }
+      const classification = await tx.followupWorkspaceClass.findUnique({ where: { workspaceId } });
+      return classification ?? { workspaceId, dataClass: 'unclassified', version: 0 };
+    });
+  }
+
+  async updateWorkspaceFollowupClass(workspaceId: string, input: unknown, actorId: string) {
+    this.assertUuid(workspaceId);
+    const parsed = updateFollowupClassSchema.safeParse(input);
+    if (!parsed.success) throw validationError(parsed.error);
+    const data = parsed.data;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const workspace = await tx.workspace.findUnique({
+        where: { id: workspaceId },
+        select: { id: true },
+      });
+      if (!workspace) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      }
+      const [saved] = await tx.$queryRaw<Array<{ version: number; classifiedAt: Date }>>`
+        SELECT version, classified_at AS "classifiedAt"
+        FROM public.app_update_followup_class(
+          ${data.expectedVersion}::integer, ${data.class}, ${data.reasonCode}, ${actorId}::uuid
+        )
+      `;
+      if (!saved) {
+        throw new ConflictException({
+          error: { code: 'FOLLOWUP_CLASS_CONFLICT', message: '空间已归档或分类版本已变化，请刷新' },
+        });
+      }
+      return { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
+    });
   }
 
   async getWorkspaceStorageQuota(workspaceId: string) {

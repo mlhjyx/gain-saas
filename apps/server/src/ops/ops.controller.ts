@@ -206,6 +206,20 @@ export class OpsController {
     return { data: await this.ops.workspaceDetail(id) };
   }
 
+  @Get('workspaces/:id/followup-class')
+  async getWorkspaceFollowupClass(@Param('id') id: string) {
+    return { data: await this.ops.getWorkspaceFollowupClass(id) };
+  }
+
+  @Put('workspaces/:id/followup-class')
+  async updateWorkspaceFollowupClass(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: OpsRequest,
+  ) {
+    return { data: await this.ops.updateWorkspaceFollowupClass(id, body, req.opsUser!.id) };
+  }
+
   @Get('workspaces/:id/storage-quota')
   async getWorkspaceStorageQuota(@Param('id') id: string) {
     return { data: await this.ops.getWorkspaceStorageQuota(id) };

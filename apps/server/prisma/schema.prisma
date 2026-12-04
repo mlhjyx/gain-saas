@@ -50,6 +50,8 @@ model Workspace {
   updatedAt DateTime @updatedAt @map("updated_at")
 
   memberships Membership[]
+  followupClass FollowupWorkspaceClass?
+  followupSourceStamps FollowupSourceStamp[]
   registry    WorkspaceRegistry?
   invitations Invitation[]
   runLinks    DiscoveryRunLink[]
@@ -72,6 +74,53 @@ model Workspace {
   opportunityOutcomes OpportunityOutcome[]
 
   @@map("workspace")
+}
+
+model FollowupWorkspaceClass {
+  workspaceId String   @id @map("workspace_id") @db.Uuid
+  dataClass   String   @map("class")
+  version     Int
+  basisCode   String   @map("basis_code")
+  classifiedAt DateTime @default(now()) @map("classified_at") @db.Timestamptz
+  classifiedByRef String? @map("classified_by_ref") @db.Uuid
+  reasonCode String? @map("reason_code")
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  changes   FollowupWorkspaceClassChange[]
+
+  @@map("followup_workspace_class")
+}
+
+model FollowupWorkspaceClassChange {
+  workspaceId String @map("workspace_id") @db.Uuid
+  version     Int
+  dataClass   String @map("class")
+  basisCode   String @map("basis_code")
+  classifiedAt DateTime @map("classified_at") @db.Timestamptz
+  classifiedByRef String? @map("classified_by_ref") @db.Uuid
+  reasonCode String? @map("reason_code")
+
+  classification FollowupWorkspaceClass @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
+
+  @@id([workspaceId, version])
+  @@map("followup_workspace_class_change")
+}
+
+model FollowupSourceStamp {
+  workspaceId    String @map("workspace_id") @db.Uuid
+  originKind     String @map("origin_kind")
+  originId       String @map("origin_id") @db.Uuid
+  originRevision Int    @map("origin_revision")
+  actorKind      String @map("actor_kind")
+  sourceCategory String? @map("source_category")
+  workspaceClass String @map("workspace_class")
+  classVersion   Int    @map("class_version")
+  state          String
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@id([workspaceId, originKind, originId, originRevision])
+  @@map("followup_source_stamp")
 }
 
 // ─── M2.0 Campaign 控制面（docs/technical/campaign-control-plane-m2-0.md · ADR-0001） ───

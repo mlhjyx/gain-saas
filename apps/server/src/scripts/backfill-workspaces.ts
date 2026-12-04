@@ -3,7 +3,7 @@ import '../shared/load-env.js';
  * 存量回放准备(SD4 / PRD G4):把引擎 outbox_event 中出现过的工作空间登记进
  * SaaS workspace_registry,使 worker 能拉取这些 workspace 的存量事件。
  *
- * 运行:pnpm bootstrap:backfill(只读引擎库)。
+ * 运行:pnpm bootstrap:backfill（只读引擎库，SaaS 端需要迁移属主身份）。
  * 连接必须是能看到 outbox_event 的角色:引擎对 app_user 启用 RLS,只给 app_user
  * 会静默读到 0 行;用 OPS_BACKFILL_DATABASE_URL / ENGINE_DATABASE_URL 指向 owner
  * (或带 BYPASSRLS 的只读角色)。
@@ -13,6 +13,14 @@ import { Pool } from 'pg';
 import { PrismaClient } from '@prisma/client';
 
 async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const [mode, workspaceId] = args;
+  const provision = mode === '--test' || mode === '--demo';
+  const validUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (args.length !== 0 && !(provision && args.length === 2 && validUuid.test(workspaceId))) {
+    throw new Error('用法：bootstrap:backfill [--test <workspace-uuid> | --demo <workspace-uuid>]');
+  }
+  const dataClass = provision ? mode.slice(2) : 'unclassified';
   const connectionString =
     process.env.OPS_BACKFILL_DATABASE_URL ??
     process.env.ENGINE_DATABASE_URL ??
@@ -29,9 +37,10 @@ async function main(): Promise<void> {
       `SELECT e.workspace_id::text, count(*)::text AS events, w.name
        FROM outbox_event e
        LEFT JOIN workspace w ON w.id = e.workspace_id
-       WHERE e.workspace_id IS NOT NULL
+       WHERE e.workspace_id IS NOT NULL AND ($1::uuid IS NULL OR e.workspace_id = $1::uuid)
        GROUP BY e.workspace_id, w.name
        ORDER BY count(*) DESC`,
+      [workspaceId ?? null],
     );
     console.log(`引擎侧共 ${rows.length} 个有事件的工作空间`);
     if (rows.length === 0) {
@@ -39,23 +48,35 @@ async function main(): Promise<void> {
     }
     let created = 0;
     for (const row of rows) {
-      // workspace_registry 对 workspace 有外键:历史工作空间在 SaaS 侧没有行,先建影子行(无成员,不进任何人的切换器)
-      await prisma.workspace.upsert({
-        where: { id: row.workspace_id },
-        create: { id: row.workspace_id, name: row.name ?? `引擎存量工作空间 ${row.workspace_id.slice(0, 8)}` },
-        update: {},
+      const registered = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${row.workspace_id}, true)`;
+        const workspace = await tx.workspace.upsert({
+          where: { id: row.workspace_id },
+          create: { id: row.workspace_id, name: row.name ?? `引擎存量工作空间 ${row.workspace_id.slice(0, 8)}` },
+          update: {},
+          select: { status: true },
+        });
+        if (workspace.status === 'ARCHIVED') return false;
+
+        // 只有本事务新建的影子空间可由本次供应标记分类，重跑不覆盖运营决定。
+        await tx.$executeRaw`
+          INSERT INTO public.followup_workspace_class (workspace_id, class, version, basis_code)
+          SELECT id, ${dataClass}, 1, ${dataClass === 'unclassified' ? 'import_unverified' : 'provisioning'}
+          FROM public.workspace
+          WHERE id = ${row.workspace_id}::uuid AND xmin = pg_current_xact_id()::xid
+          ON CONFLICT (workspace_id) DO NOTHING
+        `;
+        const existing = await tx.workspaceRegistry.findUnique({ where: { workspaceId: row.workspace_id } });
+        await tx.workspaceRegistry.upsert({
+          where: { workspaceId: row.workspace_id },
+          create: { workspaceId: row.workspace_id },
+          update: { enabled: true },
+        });
+        return !existing;
       });
-      const existing = await prisma.workspaceRegistry.findUnique({ where: { workspaceId: row.workspace_id } });
-      if (existing) {
-        await prisma.workspaceRegistry.update({ where: { workspaceId: row.workspace_id }, data: { enabled: true } });
-        console.log(`  已存在,重新启用:${row.workspace_id}(${row.events} 事件)`);
-      } else {
-        await prisma.workspaceRegistry.create({ data: { workspaceId: row.workspace_id } });
-        created += 1;
-        console.log(`  登记待消费:${row.workspace_id}(${row.events} 事件)`);
-      }
+      if (registered) created += 1;
     }
-    console.log(`回填完成:新建 ${created},共 ${rows.length} 个 workspace 进入消费清单。`);
+    console.log(`回填完成:新建 ${created},核对 ${rows.length} 个 workspace。`);
   } finally {
     await pool.end().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);

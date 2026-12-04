@@ -35,6 +35,8 @@
 
 ## 外联设施运维
 
+- [跟进空间分类与历史标注](engineering/followup-workspace-class.md)
+
 | 文档 | 用途 |
 | --- | --- |
 | [docs/technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录与自检、暖场阶梯、BYO 信箱接入与上线检查清单 |
