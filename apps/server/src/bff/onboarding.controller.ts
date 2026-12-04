@@ -30,8 +30,6 @@ interface EngineCompany {
   status?: string;
   industry?: string | null;
   industryCode?: string | null;
-  understandingFailedAt?: string | null;
-  understandingLastError?: string | null;
 }
 
 /** 引擎 GET /companies/:id/understanding-preview 的本端视图。 */
@@ -75,6 +73,10 @@ interface EnginePreview {
     sourceUrl?: string | null;
   }>;
   updatedAt?: string;
+}
+
+function isUnderstandingPending(preview: EnginePreview | null): boolean {
+  return preview?.state === 'queued' || preview?.state === 'running';
 }
 
 interface OnboardingFacts {
@@ -186,11 +188,12 @@ function parseOnboardingBody(input: unknown): Record<string, unknown> {
   };
 }
 
-/** 预览启动入参：官网与名称至少一个（无官网=手动/多模态模式，支持附带 productDescription）。 */
+/** 预览启动入参。manual 为 true 时可以保存官网，理解留待用户另行发起。 */
 function parsePreviewBody(input: unknown): {
   website?: string;
   name?: string;
   productDescription?: string;
+  manual?: boolean;
 } {
   const invalid = (message: string): never => {
     throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
@@ -199,7 +202,7 @@ function parsePreviewBody(input: unknown): {
     return invalid('请求体必须是对象');
   }
   const body = input as Record<string, unknown>;
-  const allowed = new Set(['website', 'name', 'productDescription']);
+  const allowed = new Set(['website', 'name', 'productDescription', 'manual']);
   if (Object.keys(body).some((key) => !allowed.has(key))) {
     return invalid('请求体包含未知字段');
   }
@@ -220,6 +223,12 @@ function parsePreviewBody(input: unknown): {
   ) {
     return invalid('productDescription 长度须为 1–2000');
   }
+  if (body.manual !== undefined && typeof body.manual !== 'boolean') {
+    return invalid('manual 必须是布尔值');
+  }
+  if (body.manual === true && typeof body.name !== 'string') {
+    return invalid('手工建档须提供企业名称');
+  }
   if (typeof body.website !== 'string' && typeof body.name !== 'string') {
     return invalid('企业名称与官网至少提供一个');
   }
@@ -229,6 +238,7 @@ function parsePreviewBody(input: unknown): {
     ...(body.productDescription === undefined
       ? {}
       : { productDescription: (body.productDescription as string).trim() }),
+    ...(body.manual === undefined ? {} : { manual: body.manual as boolean }),
   };
 }
 
@@ -259,10 +269,11 @@ export class OnboardingController {
     this.assertAdmin(tenant);
     this.assertNotCompleted(tenant);
     const input = parsePreviewBody(raw);
-    // 同一工作空间 + 同一官网/名称的重复/并发启动复用同一次建档（引擎幂等键），
+    const websiteForCreate = input.manual ? undefined : input.website;
+    // 同一工作空间 + 同一创建请求中的官网/名称复用同一次建档（引擎幂等键），
     // 避免超时重试或双击建出第二份草稿与第二条理解事件。
     const previewIdempotencyKey = `onboarding-preview:${createHash('sha256')
-      .update(`${tenant.workspaceId}|${input.website ?? ''}|${input.name ?? ''}`)
+      .update(`${tenant.workspaceId}|${websiteForCreate ?? ''}|${input.name ?? ''}`)
       .digest('hex')}`;
 
     let companyId = tenant.onboardingCompanyId;
@@ -281,9 +292,9 @@ export class OnboardingController {
 
     if (companyId && existing) {
       if (existing.status === 'DRAFT') {
-        // 理解已排队/进行中（有官网、无失败标记）时改官网不会生效：outbox 事件里是旧网址。
-        // 直接给可执行的 409，等本轮结束后再改。
-        const pending = Boolean(existing.website) && !existing.understandingFailedAt;
+        const current = await this.fetchPreview(tenant, companyId);
+        const pending = isUnderstandingPending(current);
+        // 待处理的理解命令携带旧官网，等本轮结束再改。
         if (
           pending &&
           input.website !== undefined &&
@@ -301,17 +312,19 @@ export class OnboardingController {
         if (input.website !== undefined && input.website !== existing.website) patch.website = input.website;
         if (input.productDescription !== undefined) patch.productDescription = input.productDescription;
         if (Object.keys(patch).length > 0) {
-          const patched = await this.callEngine(tenant, 'PATCH', `/companies/${companyId}`, { body: patch });
-          if (patched.status >= 400) throw this.engineHttpError(patched.status, patched.body);
+          await this.patchDraft(tenant, companyId, patch);
         }
         const shouldStart =
-          (patch.website !== undefined || Boolean(existing.understandingFailedAt)) &&
-          Boolean(patch.website ?? existing.website);
+          !input.manual && !pending &&
+          Boolean(patch.website ?? existing.website) &&
+          (patch.website !== undefined ||
+            current.state === 'failed' ||
+            (input.website !== undefined && current.state === 'not_started'));
         if (shouldStart) await this.startUnderstanding(tenant, companyId);
       }
     } else {
       const createBody: Record<string, string> = {
-        ...(input.website === undefined ? {} : { website: input.website }),
+        ...(websiteForCreate === undefined ? {} : { website: websiteForCreate }),
         ...(input.name === undefined ? {} : { name: input.name }),
         ...(input.productDescription === undefined
           ? {}
@@ -335,6 +348,10 @@ export class OnboardingController {
         where: { id: tenant.workspaceId },
         data: { onboardingCompanyId: companyId },
       });
+      if (input.manual && input.website !== undefined) {
+        // 先关联草稿，保存官网失败时下一次可复用同一份档案。
+        await this.patchDraft(tenant, companyId, { website: input.website });
+      }
     }
 
     await this.audit.record({
@@ -345,7 +362,7 @@ export class OnboardingController {
       target: tenant.workspaceId,
       detail: {
         companyId,
-        kind: input.website === undefined ? 'manual' : 'website',
+        kind: input.manual || input.website === undefined ? 'manual' : 'website',
       },
     });
     const preview = await this.fetchPreview(tenant, companyId);
@@ -382,6 +399,7 @@ export class OnboardingController {
     const body = parseOnboardingBody(raw);
 
     let companyId = tenant.onboardingCompanyId;
+    let before: EnginePreview | null = null;
     if (companyId) {
       const fetched = await this.callEngine(tenant, 'GET', `/companies/${companyId}`);
       if (fetched.status === 404) {
@@ -390,13 +408,8 @@ export class OnboardingController {
       } else if (fetched.status >= 400) {
         throw this.engineHttpError(fetched.status, fetched.body);
       } else {
-        const company = (fetched.body as { data?: EngineCompany } | null)?.data ?? null;
-        // ENRICHING，或 DRAFT + 有官网 + 无失败标记（已排队/刚接受重试）都不能写事实：
-        // 后者虽然还是 DRAFT，但 understanding 的 extract_profile 稍后会改写 industry。
-        const understandingPending =
-          company?.status === 'ENRICHING' ||
-          (company?.status === 'DRAFT' && Boolean(company.website) && !company.understandingFailedAt);
-        if (understandingPending) {
+        before = await this.fetchPreviewSafe(tenant, companyId);
+        if (isUnderstandingPending(before)) {
           throw new ConflictException({
             error: {
               code: 'ONBOARDING_UNDERSTANDING_IN_PROGRESS',
@@ -419,7 +432,6 @@ export class OnboardingController {
           : { productDescription: body.productDescription as string }),
         ...(body.businessEmail === undefined ? {} : { businessEmail: body.businessEmail as string }),
       };
-      const before = await this.fetchPreviewSafe(tenant, companyId);
       const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/onboarding-facts`, {
         body: facts,
       });
@@ -519,7 +531,16 @@ export class OnboardingController {
     });
   }
 
-  /** 为失败/未启动的草稿重启一次理解。 */
+  private async patchDraft(
+    tenant: TenantRequestContext,
+    companyId: string,
+    body: Record<string, string>,
+  ): Promise<void> {
+    const result = await this.callEngine(tenant, 'PATCH', `/companies/${companyId}`, { body });
+    if (result.status >= 400) throw this.engineHttpError(result.status, result.body);
+  }
+
+  /** 为失败/未启动的草稿启动一次理解。 */
   private async startUnderstanding(tenant: TenantRequestContext, companyId: string): Promise<void> {
     const attemptId = randomUUID();
     const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/understanding/retry`, {
@@ -574,7 +595,7 @@ export class OnboardingController {
     try {
       return await this.fetchPreview(tenant, companyId);
     } catch {
-      return null; // 指标采集失败不阻断建档
+      return null; // 引擎的 onboarding-facts 接口仍按真实理解状态决定是否可写。
     }
   }
 

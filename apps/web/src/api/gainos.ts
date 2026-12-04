@@ -1550,8 +1550,8 @@ export const gainosApi = {
   /** 注册引导：状态查询与一次性建档（引擎 POST /companies）。 */
   completeOnboarding: (input: OnboardingCompanyInput) =>
     requestClient.post<CompanyProfile>('/onboarding/company', input),
-  /** 注册即建档：先官网/店铺/产品描述建草稿档案并触发理解，返回可轮询的预览。 */
-  startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string }) =>
+  /** 注册即建档：保存或读取官网，返回草稿档案和当前理解状态。 */
+  startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string; manual?: boolean }) =>
     requestClient.post<{ started: true; preview: OnboardingPreview }>('/onboarding/preview', input),
   /** 恢复进行中的理解预览；未开始时返回 { started: false }。 */
   onboardingPreview: (options?: { silentErrorToast?: boolean }) =>
