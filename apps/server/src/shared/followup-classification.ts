@@ -14,3 +14,28 @@ export async function lockFollowupClass(
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
   }
 }
+
+export async function isCurrentLiveFollowupSource(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  origin: { kind: 'qgo' | 'outcome' | 'reply' | 'send'; id: string },
+): Promise<boolean> {
+  const workspace = await tx.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { status: true, followupClass: { select: { dataClass: true, version: true } } },
+  });
+  const current = workspace?.followupClass;
+  if (workspace?.status !== 'ACTIVE' || current?.dataClass !== 'live') return false;
+  const stamp = await tx.followupSourceStamp.findUnique({
+    where: {
+      workspaceId_originKind_originId_originRevision: {
+        workspaceId,
+        originKind: origin.kind,
+        originId: origin.id,
+        originRevision: origin.kind === 'send' ? 2 : 1,
+      },
+    },
+  });
+  return stamp?.workspaceClass === 'live' && stamp.classVersion === current.version &&
+    (stamp.sourceCategory === 'seller_confirmed' || stamp.sourceCategory === 'system_observed');
+}

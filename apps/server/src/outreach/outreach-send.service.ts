@@ -827,7 +827,9 @@ export class OutreachSendService {
       const messageId = `${randomUUID()}@${domain && /^[a-zA-Z0-9.-]{1,219}$/.test(domain) ? domain : 'localhost'}`;
       let mailPayload: OutreachMailMessage | undefined;
       if (!plan.skip) {
-        const unsubscribe = await this.unsubscribe.issue(tenant, draft.contactRef, draft.recipientEmail);
+        const unsubscribe = await this.unsubscribe.issue(
+          tenant, draft.contactRef, sandbox ? OUTREACH_SANDBOX_MAILBOX : draft.recipientEmail, sandbox,
+        );
         const unsubscribeUrl = this.unsubscribeUrl(unsubscribe.token);
         const footer = ['---', ...plan.footerLines, `Abmelden / Unsubscribe: ${unsubscribeUrl}`].join(
           '\r\n',
@@ -846,7 +848,7 @@ export class OutreachSendService {
 
       signal?.throwIfAborted();
       const decision = await this.prepareDispatch(
-        tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, plan.skip, signal,
+        tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version, plan.skip, signal,
       ).catch((error) => {
         signal?.throwIfAborted();
         return this.rejectBatch(
@@ -860,6 +862,7 @@ export class OutreachSendService {
       if (decision.status === 'DEFERRED') deferredCount += 1;
       if (decision.status !== 'PERMITTED') {
         results.push({ draftId: draft.id, status: decision.status, error: decision.code });
+        if (decision.code === 'OUTREACH_WORKSPACE_CLASS_CHANGED') break;
         continue;
       }
 
@@ -877,25 +880,7 @@ export class OutreachSendService {
       const attemptStartedAt = Date.now();
       let receipt: { messageId: string };
       try {
-        const handoff = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-          await lockFollowupClass(tx, tenant.workspaceId, 'shared');
-          const workspace = await tx.workspace.findUnique({
-            where: { id: tenant.workspaceId },
-            select: { status: true, followupClass: { select: { version: true } } },
-          });
-          if (workspace?.status !== 'ACTIVE' || workspace.followupClass?.version !== followupClass.version) {
-            return null;
-          }
-          return this.transport.send(mailPayload!, smtpCredentials, sandbox);
-        }, { timeout: 18 * (smtpCredentials?.timeoutMs ?? this.config.OUTREACH_SMTP_TIMEOUT_MS) + 5_000 });
-        if (!handoff) {
-          await this.finishDispatch(tenant, draft, decision, {
-            deliveryState: 'NOT_SENT', status: 'FAILED', error: 'OUTREACH_WORKSPACE_CLASS_CHANGED',
-          });
-          results.push({ draftId: draft.id, status: 'FAILED', error: 'OUTREACH_WORKSPACE_CLASS_CHANGED' });
-          break;
-        }
-        receipt = handoff;
+        receipt = await this.transport.send(mailPayload!, smtpCredentials, sandbox);
       } catch (error) {
         const notSent = smtpConfirmedNotSent(error);
         const telemetry = smtpFailureTelemetry(error);
@@ -920,6 +905,7 @@ export class OutreachSendService {
             await this.writeback
               .enqueue(tenant, {
                 contactPointId: draft.contactPointId,
+                origin: { kind: 'send', id: decision.sendId },
                 event: 'hard_bounce',
                 messageId: `saas-smtp-${draft.id}-${attempt}`,
                 smtpCode: telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined,
@@ -1073,6 +1059,7 @@ export class OutreachSendService {
     lock: BatchSendLock,
     mailboxAddress: string,
     messageId: string,
+    expectedClassVersion: number,
     skip?: DraftPreflight['skip'],
     signal?: AbortSignal,
   ): Promise<DispatchDecision> {
@@ -1084,6 +1071,13 @@ export class OutreachSendService {
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       // 排序为空间分类、批次、工作空间停发、联系人、作业、草稿、授权。
       await lockFollowupClass(tx, workspaceId, 'shared');
+      const workspace = await tx.workspace.findUnique({
+        where: { id: workspaceId },
+        select: { status: true, followupClass: { select: { version: true } } },
+      });
+      if (workspace?.status !== 'ACTIVE' || workspace.followupClass?.version !== expectedClassVersion) {
+        return { status: 'DEFERRED', code: 'OUTREACH_WORKSPACE_CLASS_CHANGED' };
+      }
       await lockOutreachBatch(tx, workspaceId, batchId);
       await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, draft.contactRef);

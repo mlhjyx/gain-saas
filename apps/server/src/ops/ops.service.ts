@@ -846,7 +846,7 @@ export class OpsService {
     const parsed = updateFollowupClassSchema.safeParse(input);
     if (!parsed.success) throw validationError(parsed.error);
     const data = parsed.data;
-    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const saved = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       const workspace = await tx.workspace.findUnique({
         where: { id: workspaceId },
         select: { id: true },
@@ -867,6 +867,15 @@ export class OpsService {
       }
       return { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
     });
+    await this.audit.record({
+      realm: 'ops',
+      actorId,
+      workspaceId,
+      action: 'workspace.followup-class.update',
+      target: workspaceId,
+      detail: { class: saved.dataClass, version: saved.version, reasonCode: saved.reasonCode },
+    });
+    return saved;
   }
 
   async getWorkspaceStorageQuota(workspaceId: string) {

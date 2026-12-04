@@ -104,7 +104,7 @@ export class OutreachPublicController {
     const token = queryToken ?? bodyToken;
     const result = await this.unsubscribe.consume(token);
 
-    if (result.recipientEmail && !result.alreadyUsed) {
+    if (result.recipientEmail && result.allowGlobalSuppression) {
       let lastError: unknown;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {

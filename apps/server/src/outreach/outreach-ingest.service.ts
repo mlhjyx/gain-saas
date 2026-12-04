@@ -202,6 +202,7 @@ export class OutreachIngestService {
       await this.writeback
         .enqueue(tenant, {
           contactPointId: draft.contactPointId,
+          origin: { kind: 'reply', id: reply.id },
           event: hardBounce ? 'hard_bounce' : 'soft_bounce',
           messageId: externalId,
           receivedAt: new Date(),

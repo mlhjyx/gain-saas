@@ -110,17 +110,16 @@ export class AuthService {
       const createdUser = await tx.user.create({ data: { email, passwordHash } });
       const workspaceId = randomUUID();
       await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${workspaceId}, true)`;
-      // 工作空间 + 管理员成员 + 事件消费登记,同一事务
-      const createdWorkspace = await tx.workspace.create({
-        data: {
-          id: workspaceId,
-          name: companyName,
-          memberships: { create: { userId: createdUser.id, role: 'admin' } },
-          registry: { create: {} },
-        },
+      // 一次提交工作空间、默认分类、管理员与事件消费登记。
+      await tx.$executeRaw`
+        SELECT public.app_register_followup_workspace(${companyName}, ${createdUser.id}::uuid)
+      `;
+      await tx.membership.create({ data: { workspaceId, userId: createdUser.id, role: 'admin' } });
+      await tx.workspaceRegistry.create({ data: { workspaceId } });
+      const createdWorkspace = await tx.workspace.findUniqueOrThrow({
+        where: { id: workspaceId },
         include: { memberships: true },
       });
-      await tx.$executeRaw`SELECT public.app_classify_followup_registration()`;
       return { user: createdUser, workspace: createdWorkspace };
     });
     await this.audit.record({ realm: 'tenant', actorId: user.id, workspaceId: workspace.id, action: 'auth.register', target: workspace.id, detail: { email } });

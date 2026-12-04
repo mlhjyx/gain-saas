@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { EngineHttp } from '../bff/engine-http.js';
-import { lockFollowupClass } from '../shared/followup-classification.js';
+import { isCurrentLiveFollowupSource, lockFollowupClass } from '../shared/followup-classification.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 
@@ -175,26 +175,7 @@ export class OutreachFeedbackRelayService {
     try {
       const res = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
         await lockFollowupClass(tx, tenant.workspaceId, 'shared');
-        const workspace = await tx.workspace.findUnique({
-          where: { id: tenant.workspaceId },
-          select: { status: true, followupClass: { select: { dataClass: true, version: true } } },
-        });
-        const current = workspace?.followupClass;
-        if (workspace?.status !== 'ACTIVE' || current?.dataClass !== 'live') return null;
-        const stamp = await tx.followupSourceStamp.findUnique({
-          where: {
-            workspaceId_originKind_originId_originRevision: {
-              workspaceId: tenant.workspaceId,
-              originKind: input.origin.kind,
-              originId: input.origin.id,
-              originRevision: 1,
-            },
-          },
-        });
-        if (stamp?.workspaceClass !== 'live' || stamp.classVersion !== current.version ||
-            (stamp.sourceCategory !== 'seller_confirmed' && stamp.sourceCategory !== 'system_observed')) {
-          return null;
-        }
+        if (!await isCurrentLiveFollowupSource(tx, tenant.workspaceId, input.origin)) return null;
         return this.engine.call(tenant, 'POST', '/icps/outcomes/outreach', {
           body: payload,
           timeoutMs: this.timeoutMs,

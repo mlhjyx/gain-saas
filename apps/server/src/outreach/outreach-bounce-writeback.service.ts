@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EngineHttp } from '../bff/engine-http.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { isCurrentLiveFollowupSource, lockFollowupClass } from '../shared/followup-classification.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
@@ -9,6 +10,7 @@ export type BounceEvent = 'hard_bounce' | 'soft_bounce';
 
 export interface BounceWritebackInput {
   contactPointId: string;
+  origin: { kind: 'reply' | 'send'; id: string };
   event: BounceEvent;
   messageId: string;
   smtpCode?: string | null;
@@ -44,18 +46,22 @@ export class OutreachBounceWritebackService {
     const messageId = input.messageId.slice(0, 256);
     if (!messageId) return;
     await this.prisma
-      .withWorkspace(tenant.workspaceId, (tx) =>
-        tx.outreachBounceWriteback.create({
+      .withWorkspace(tenant.workspaceId, async (tx) => {
+        await lockFollowupClass(tx, tenant.workspaceId, 'shared');
+        if (!await isCurrentLiveFollowupSource(tx, tenant.workspaceId, input.origin)) return;
+        await tx.outreachBounceWriteback.create({
           data: {
             workspaceId: tenant.workspaceId,
             contactPointId: input.contactPointId,
+            originKind: input.origin.kind,
+            originId: input.origin.id,
             event: input.event,
             messageId,
             smtpCode: input.smtpCode?.slice(0, 64) ?? null,
             receivedAt: input.receivedAt ?? new Date(),
           },
-        }),
-      )
+        });
+      })
       .catch(() => undefined); // 唯一索引吸收重复入队；队列故障不阻塞发送主链路
   }
 
@@ -95,6 +101,28 @@ export class OutreachBounceWritebackService {
         role: 'member',
       } as OutreachTenant;
       try {
+        const eligible = await this.prisma.withWorkspace(row.workspaceId, async (tx) => {
+          await lockFollowupClass(tx, row.workspaceId, 'shared');
+          const pending = await tx.outreachBounceWriteback.findUnique({
+            where: { id: row.id },
+            select: { status: true, originKind: true, originId: true },
+          });
+          if (pending?.status !== 'PENDING') return false;
+          const { originKind, originId } = pending;
+          if (originId && (originKind === 'reply' || originKind === 'send') &&
+              await isCurrentLiveFollowupSource(tx, row.workspaceId, { kind: originKind, id: originId })) {
+            return true;
+          }
+          await tx.outreachBounceWriteback.updateMany({
+            where: { id: row.id, status: 'PENDING' },
+            data: { status: 'FAILED', lastError: 'FOLLOWUP_SOURCE_EXCLUDED' },
+          });
+          return false;
+        });
+        if (!eligible) {
+          skipped += 1;
+          continue;
+        }
         const result = await this.engine.call(tenant, 'POST', `/contact-points/${row.contactPointId}/bounce-events`, {
           body: {
             workspaceId: row.workspaceId,
@@ -113,8 +141,8 @@ export class OutreachBounceWritebackService {
         }
         done += 1;
         await this.prisma.withWorkspace(row.workspaceId, (tx) =>
-          tx.outreachBounceWriteback.update({
-            where: { id: row.id },
+          tx.outreachBounceWriteback.updateMany({
+            where: { id: row.id, status: 'PENDING' },
             data: { status: 'DONE', lastError: null },
           }),
         );
@@ -124,8 +152,8 @@ export class OutreachBounceWritebackService {
         const attempts = row.attempts + 1;
         const terminal = permanent || attempts >= MAX_ATTEMPTS;
         await this.prisma.withWorkspace(row.workspaceId, (tx) =>
-          tx.outreachBounceWriteback.update({
-            where: { id: row.id },
+          tx.outreachBounceWriteback.updateMany({
+            where: { id: row.id, status: 'PENDING' },
             data: { status: terminal ? 'FAILED' : 'PENDING', attempts, lastError: message },
           }),
         );

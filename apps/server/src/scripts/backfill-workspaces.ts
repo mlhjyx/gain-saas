@@ -11,6 +11,7 @@ import '../shared/load-env.js';
  */
 import { Pool } from 'pg';
 import { PrismaClient } from '@prisma/client';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -50,22 +51,32 @@ async function main(): Promise<void> {
     for (const row of rows) {
       const registered = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${row.workspace_id}, true)`;
-        const workspace = await tx.workspace.upsert({
+        await lockFollowupClass(tx, row.workspace_id, 'exclusive');
+        const existingWorkspace = await tx.workspace.findUnique({
           where: { id: row.workspace_id },
-          create: { id: row.workspace_id, name: row.name ?? `引擎存量工作空间 ${row.workspace_id.slice(0, 8)}` },
-          update: {},
           select: { status: true },
         });
-        if (workspace.status === 'ARCHIVED') return false;
+        if (existingWorkspace?.status === 'ARCHIVED') return false;
 
-        // 只有本事务新建的影子空间可由本次供应标记分类，重跑不覆盖运营决定。
-        await tx.$executeRaw`
-          INSERT INTO public.followup_workspace_class (workspace_id, class, version, basis_code)
-          SELECT id, ${dataClass}, 1, ${dataClass === 'unclassified' ? 'import_unverified' : 'provisioning'}
-          FROM public.workspace
-          WHERE id = ${row.workspace_id}::uuid AND xmin = pg_current_xact_id()::xid
-          ON CONFLICT (workspace_id) DO NOTHING
-        `;
+        if (!existingWorkspace) {
+          const inserted = await tx.workspace.createMany({
+            data: {
+              id: row.workspace_id,
+              name: row.name ?? `引擎存量工作空间 ${row.workspace_id.slice(0, 8)}`,
+            },
+            skipDuplicates: true,
+          });
+          if (inserted.count === 1) {
+            await tx.followupWorkspaceClass.create({
+              data: {
+                workspaceId: row.workspace_id,
+                dataClass,
+                version: 1,
+                basisCode: provision ? 'provisioning' : 'import_unverified',
+              },
+            });
+          }
+        }
         const existing = await tx.workspaceRegistry.findUnique({ where: { workspaceId: row.workspace_id } });
         await tx.workspaceRegistry.upsert({
           where: { workspaceId: row.workspace_id },

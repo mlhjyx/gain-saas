@@ -2,6 +2,14 @@ BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
+ALTER TABLE public.outreach_unsubscribe_token
+  ADD COLUMN local_only boolean NOT NULL DEFAULT false;
+ALTER TABLE public.outreach_bounce_writeback
+  ADD COLUMN origin_kind text,
+  ADD COLUMN origin_id uuid;
+CREATE INDEX outreach_bounce_writeback_workspace_origin_idx
+  ON public.outreach_bounce_writeback (workspace_id, origin_kind, origin_id);
+
 CREATE TABLE public.followup_workspace_class (
   workspace_id uuid PRIMARY KEY REFERENCES public.workspace(id) ON DELETE RESTRICT ON UPDATE CASCADE,
   class text NOT NULL CHECK (class IN ('live', 'test', 'demo', 'unclassified')),
@@ -79,31 +87,32 @@ REVOKE ALL ON FUNCTION public.followup_class_audit() FROM PUBLIC;
 CREATE TRIGGER followup_class_audit AFTER INSERT OR UPDATE ON public.followup_workspace_class
 FOR EACH ROW EXECUTE FUNCTION public.followup_class_audit();
 
-CREATE FUNCTION public.app_classify_followup_registration() RETURNS void
+CREATE FUNCTION public.app_register_followup_workspace(workspace_name text, registrant_id uuid) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
   ws uuid := public.current_workspace_id();
   needs_review boolean;
 BEGIN
-  -- Registration can only classify a workspace inserted in this transaction. Its
-  -- database name and the new admin's actual email can only lower trust.
-  SELECT w.name ~* '验收|测试|演示|冒烟|联调|回归|试验|本地验证|预发验证|(^|[^a-z0-9])(f3[ab]?|test[0-9]*|testing|qa|demo|smoke|fixture|sandbox|e2e|uat)([^a-z0-9]|$)'
+  IF ws IS NULL OR workspace_name IS NULL OR length(btrim(workspace_name)) NOT BETWEEN 1 AND 128 THEN
+    RAISE check_violation USING MESSAGE = 'workspace context and registration name required';
+  END IF;
+
+  SELECT workspace_name ~* '验收|测试|演示|冒烟|联调|回归|试验|本地验证|预发验证|(^|[^a-z0-9])(f3[ab]?|test[0-9]*|testing|qa|demo|smoke|fixture|sandbox|e2e|uat)([^a-z0-9]|$)'
     OR lower(split_part(u.email, '@', 2)) ~ '(^|\.)(example\.(com|org|net)|test|invalid|local|localhost|mailpit|internal)$'
   INTO STRICT needs_review
-  FROM public.workspace w
-  JOIN public.workspace_registry r ON r.workspace_id = w.id
-  JOIN public.membership m ON m.workspace_id = w.id AND m.role = 'admin'
-  JOIN public.users u ON u.id = m.user_id
-  WHERE w.id = ws AND w.status = 'ACTIVE' AND w.xmin = pg_current_xact_id()::xid;
+  FROM public.users u WHERE u.id = registrant_id AND u.status = 'active';
 
+  -- The primary key enforces a fresh insert. Updating a workspace in the same
+  -- transaction cannot give this function permission to classify it.
+  INSERT INTO public.workspace (id, name, updated_at) VALUES (ws, workspace_name, now());
   INSERT INTO public.followup_workspace_class (workspace_id, class, version, basis_code)
   VALUES (ws, CASE WHEN needs_review THEN 'unclassified' ELSE 'live' END, 1,
           CASE WHEN needs_review THEN 'registration_review' ELSE 'commercial_registration' END);
 END
 $$;
-REVOKE ALL ON FUNCTION public.app_classify_followup_registration() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.app_classify_followup_registration() TO gain_saas_app;
+REVOKE ALL ON FUNCTION public.app_register_followup_workspace(text, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.app_register_followup_workspace(text, uuid) TO gain_saas_app;
 
 CREATE FUNCTION public.app_update_followup_class(
   expected_version integer, new_class text, reason text, operator_id uuid
@@ -183,8 +192,13 @@ DECLARE
   inherited text;
   revision integer := 1;
   related_send uuid;
+  related_send_class text;
 BEGIN
   IF TG_OP = 'DELETE' THEN
+    IF kind IN ('send', 'reply') THEN
+      UPDATE public.outreach_bounce_writeback SET origin_kind = NULL, origin_id = NULL
+        WHERE workspace_id = OLD.workspace_id AND origin_kind = kind AND origin_id = OLD.id;
+    END IF;
     DELETE FROM public.followup_source_stamp
       WHERE workspace_id = OLD.workspace_id AND origin_kind = kind AND origin_id = OLD.id;
     RETURN OLD;
@@ -226,8 +240,12 @@ BEGIN
       END CASE;
       related_send := nullif(current_setting('app.followup_reply_send_id', true), '')::uuid;
       IF related_send IS NOT NULL THEN
-        SELECT source_category INTO inherited FROM public.followup_source_stamp
+        SELECT source_category, workspace_class INTO inherited, related_send_class
+        FROM public.followup_source_stamp
         WHERE workspace_id = ws AND origin_kind = 'send' AND origin_id = related_send AND origin_revision = 1;
+        IF NEW.kind = 'BOUNCE' AND related_send_class IS DISTINCT FROM 'live' THEN
+          source := NULL;
+        END IF;
       END IF;
     WHEN 'outcome' THEN
       IF NEW.source = 'MANUAL' THEN

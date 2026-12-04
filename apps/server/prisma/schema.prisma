@@ -370,6 +370,7 @@ model OutreachUnsubscribeToken {
   contactRef  String    @map("contact_ref") @db.Uuid
   /// 退订时同步平台级抑制所需；11-1 签发的旧 token 为 NULL（只做租户内退订）；M9-PR2 起支持 enc:v2 加密落库。
   recipientEmail String? @map("recipient_email") @db.Text
+  localOnly   Boolean   @default(false) @map("local_only")
   tokenHash   String    @unique @map("token_hash") @db.Char(64)
   expiresAt   DateTime  @map("expires_at")
   usedAt      DateTime? @map("used_at")
@@ -1027,6 +1028,8 @@ model OutreachReply {
 model OutreachBounceWriteback {
   id             String   @id @default(uuid()) @db.Uuid
   workspaceId    String   @map("workspace_id") @db.Uuid
+  originKind     String?  @map("origin_kind")
+  originId       String?  @map("origin_id") @db.Uuid
   contactPointId String   @map("contact_point_id") @db.Uuid
   event          String   @db.VarChar(32)
   messageId      String   @map("message_id") @db.VarChar(256)
@@ -1039,6 +1042,7 @@ model OutreachBounceWriteback {
 
   @@unique([contactPointId, messageId])
   @@index([status, createdAt])
+  @@index([workspaceId, originKind, originId], map: "outreach_bounce_writeback_workspace_origin_idx")
   @@map("outreach_bounce_writeback")
 }
 
