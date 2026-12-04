@@ -1740,7 +1740,8 @@ model FollowupThread {
 
   workspace Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   touch     FollowupTouch?    @relation(fields: [workspaceId, engagementId, touchId], references: [workspaceId, engagementId, id], onDelete: Cascade)
-  mailbox   OutreachMailbox?  @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: Cascade)
+  /// SQL migration sets only mailbox_id to NULL, preserving workspace_id and mailbox_scope.
+  mailbox   OutreachMailbox?  @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: SetNull)
   messages  FollowupMessage[]
 
   @@unique([workspaceId, id])
@@ -1775,7 +1776,8 @@ model FollowupMessage {
 
   workspace Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   thread    FollowupThread?          @relation(fields: [workspaceId, threadId, mailboxScope], references: [workspaceId, id, mailboxScope], onDelete: Cascade)
-  mailbox   OutreachMailbox?         @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: Cascade)
+  /// SQL migration sets only mailbox_id to NULL, preserving workspace_id and mailbox_scope.
+  mailbox   OutreachMailbox?         @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: SetNull)
   send      OutreachSend?            @relation(fields: [workspaceId, sendId], references: [workspaceId, id], onDelete: Cascade)
   reply     OutreachReply?           @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Cascade)
   subjects  FollowupMessageSubject[]

@@ -86,8 +86,8 @@ function normalizeDraft(input: OutreachDraftInput) {
     invalid('VALIDATION_ERROR', 'countryCode 必须是 ISO 3166-1 两位国家代码');
   }
   return {
-    contactRef: input.contactRef,
-    contactPointId: input.contactPointId?.trim() || null,
+    contactRef: input.contactRef.toLowerCase(),
+    contactPointId: input.contactPointId?.trim().toLowerCase() || null,
     recipientEmail,
     companyName,
     subject,

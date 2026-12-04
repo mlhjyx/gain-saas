@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable, Optional } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import type { AppConfig } from '../config/configuration.js';
@@ -14,12 +14,11 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
   classifyReplyIntent, headerValues, isAutoReplyOrOoo, looksLikeUnsubscribe, parseArf, parseDsn, parseEmail,
-  type OutreachReplyIntent, type ParsedEmail,
+  MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService } from './outreach-reply.service.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
 
-const MAX_RAW_BYTES = 256 * 1024;
 const EMAIL = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,63}/gi;
 
 export type OutreachIngestOutcome =
@@ -32,7 +31,7 @@ export type OutreachIngestOutcome =
       replyIntent?: OutreachReplyIntent;
       referredEmails?: readonly string[];
     }
-  | { outcome: 'DUPLICATE'; externalId: string }
+  | { outcome: 'DUPLICATE'; externalId: string; messageId?: string; replyId?: string }
   | { outcome: 'UNMATCHED'; reason: string; messageId?: string };
 
 function invalid(message: string): never {
@@ -56,9 +55,16 @@ type IngestOptions = { saoId?: string | null; imap?: FollowupImapSource };
 type Transaction = Prisma.TransactionClient;
 type PostCommit = Array<() => Promise<void>>;
 
+function duplicate(externalId: string, receipt?: { id: string; replyId: string | null } | null): OutreachIngestOutcome {
+  return { outcome: 'DUPLICATE', externalId,
+    ...(receipt ? { messageId: receipt.id, ...(receipt.replyId ? { replyId: receipt.replyId } : {}) } : {}) };
+}
+
 /** A durable inbound receipt and any legacy reply/stop records commit together before IMAP acknowledgement. */
 @Injectable()
 export class OutreachIngestService {
+  private readonly logger = new Logger(OutreachIngestService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly replies: OutreachReplyService,
@@ -71,7 +77,10 @@ export class OutreachIngestService {
 
   async ingest(tenant: OutreachTenant, raw: string, opts: IngestOptions = {}): Promise<OutreachIngestOutcome> {
     if (typeof raw !== 'string' || !raw.trim()) invalid('邮件原文不能为空');
-    if (Buffer.byteLength(raw, 'utf8') > MAX_RAW_BYTES) invalid('邮件原文超过 256KB 上限');
+    if (Buffer.byteLength(raw, 'utf8') > MAX_RAW_EMAIL_BYTES) {
+      if (!opts.imap) invalid('邮件原文超过 256KB 上限');
+      raw = Buffer.from(raw, 'utf8').subarray(0, MAX_RAW_EMAIL_BYTES).toString('utf8');
+    }
     const email = parseEmail(raw);
     const externalId = (email.messageId ?? createHash('sha256').update(raw, 'utf8').digest('hex')).slice(0, 256);
     const dsn = parseDsn(email);
@@ -88,16 +97,22 @@ export class OutreachIngestService {
       await lockFollowupProjection(tx, workspaceId);
       const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { status: true } });
       if (workspace?.status !== 'ACTIVE') throw new Error('FOLLOWUP_WORKSPACE_INACTIVE');
-      if (opts.imap?.mailboxId) {
-        const mailbox = await tx.outreachMailbox.findFirst({
-          where: { id: opts.imap.mailboxId, workspaceId, state: 'ACTIVE',
-            address: { equals: opts.imap.accountAddress, mode: 'insensitive' } },
-          select: { id: true },
-        });
-        if (!mailbox) throw new Error('FOLLOWUP_IMAP_MAILBOX_CHANGED');
-      }
+      const mailbox = opts.imap?.mailboxId ? await tx.outreachMailbox.findFirst({
+        where: { id: opts.imap.mailboxId, workspaceId, state: 'ACTIVE',
+          address: { equals: opts.imap.accountAddress, mode: 'insensitive' } },
+        select: { id: true },
+      }) : null;
       let keys = followup?.keys(workspaceId, email.messageId, raw, candidates, email.inReplyTo, opts.imap);
-      if (keys && await followup!.findInbound(tx, workspaceId, keys)) return { outcome: 'DUPLICATE', externalId };
+      if (keys && followup) {
+        const seen = await followup.findInbound(tx, workspaceId, keys);
+        if (seen) return duplicate(externalId, seen);
+        const erased = await followup.findErasedInbound(tx, workspaceId, keys);
+        if (erased || await followup.hasErasedReference(tx, workspaceId, candidates)) {
+          const receipt = mailbox ? await followup.recordErasedInbound(tx, workspaceId, keys) : erased;
+          return duplicate(externalId, receipt);
+        }
+      }
+      if (opts.imap?.mailboxId && !mailbox) throw new Error('FOLLOWUP_IMAP_MAILBOX_CHANGED');
 
       const send = await this.matchSend(tx, workspaceId, candidates, opts.imap);
       const draft = send && await tx.outreachDraft.findFirst({
@@ -112,16 +127,20 @@ export class OutreachIngestService {
       if (keys && thread && (!opts.imap || !opts.imap.mailboxId)) {
         // A human paste or a confirmed shared-box match may reuse the original sender-box namespace.
         keys = { ...keys, mailboxId: thread.mailboxId, mailboxScope: thread.mailboxScope };
-        if (await followup!.findInbound(tx, workspaceId, keys)) return { outcome: 'DUPLICATE', externalId };
+        const seen = await followup!.findInbound(tx, workspaceId, keys);
+        if (seen) return duplicate(externalId, seen);
       }
 
       const existingReply = await tx.outreachReply.findFirst({
         where: { workspaceId, externalId },
         select: { id: true },
       });
-      if (existingReply && !keys) return { outcome: 'DUPLICATE', externalId };
+      if (existingReply && !keys) return duplicate(externalId);
 
       if (!send || !draft || (thread && keys && keys.mailboxScope !== thread.mailboxScope) || existingReply) {
+        if (existingReply) {
+          this.logger.warn(`LEGACY_EXTERNAL_ID_COLLISION workspace=${workspaceId} mailbox=${opts.imap?.mailboxId ?? 'unbound'}`);
+        }
         return this.unmatched(tx, tenant, email, opts, keys, followup,
           existingReply ? 'LEGACY_EXTERNAL_ID_COLLISION' : !candidates.length ? 'NO_MESSAGE_ID' : 'SEND_NOT_FOUND');
       }

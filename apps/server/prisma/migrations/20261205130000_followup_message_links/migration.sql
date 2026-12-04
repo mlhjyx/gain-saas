@@ -55,11 +55,15 @@ CREATE TABLE followup_thread (
     (claim_state = 'linked' AND engagement_id IS NOT NULL AND touch_id IS NOT NULL)
     OR (claim_state IN ('legacy_matched', 'pending') AND engagement_id IS NULL AND touch_id IS NULL)
   ),
-  CHECK (mailbox_scope IN ('legacy', 'manual') AND mailbox_id IS NULL OR mailbox_scope = 'mailbox:' || mailbox_id::text AND mailbox_id IS NOT NULL),
+  CHECK (
+    (mailbox_scope IN ('legacy', 'manual') AND mailbox_id IS NULL)
+    OR (mailbox_scope ~ '^mailbox:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      AND (mailbox_id IS NULL OR mailbox_scope = 'mailbox:' || mailbox_id::text))
+  ),
   FOREIGN KEY (workspace_id, engagement_id, touch_id)
     REFERENCES followup_touch(workspace_id, engagement_id, id) ON DELETE CASCADE ON UPDATE CASCADE,
   FOREIGN KEY (workspace_id, mailbox_id)
-    REFERENCES outreach_mailbox(workspace_id, id) ON DELETE CASCADE ON UPDATE CASCADE
+    REFERENCES outreach_mailbox(workspace_id, id) ON DELETE SET NULL (mailbox_id) ON UPDATE CASCADE
 );
 CREATE INDEX followup_thread_engagement_created_idx ON followup_thread(workspace_id, engagement_id, created_at, id);
 CREATE INDEX followup_thread_claim_created_idx ON followup_thread(workspace_id, claim_state, created_at, id);
@@ -90,10 +94,14 @@ CREATE TABLE followup_message (
   UNIQUE (workspace_id, send_id),
   UNIQUE (workspace_id, reply_id),
   CONSTRAINT followup_message_imap_delivery_key UNIQUE (workspace_id, mailbox_scope, folder_key, uid_validity, uid),
-  CHECK (mailbox_scope IN ('legacy', 'manual') AND mailbox_id IS NULL OR mailbox_scope = 'mailbox:' || mailbox_id::text AND mailbox_id IS NOT NULL),
+  CHECK (
+    (mailbox_scope IN ('legacy', 'manual') AND mailbox_id IS NULL)
+    OR (mailbox_scope ~ '^mailbox:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      AND (mailbox_id IS NULL OR mailbox_scope = 'mailbox:' || mailbox_id::text))
+  ),
   CHECK (
     (folder_key IS NULL AND uid_validity IS NULL AND uid IS NULL)
-    OR (direction = 'inbound' AND folder_key IS NOT NULL AND uid_validity BETWEEN 1 AND 4294967295
+    OR (direction = 'inbound' AND folder_key IS NOT NULL AND uid_validity > 0
       AND uid BETWEEN 1 AND 4294967295 AND uid_validity IS NOT NULL AND uid IS NOT NULL)
   ),
   CHECK (
@@ -110,7 +118,7 @@ CREATE TABLE followup_message (
   FOREIGN KEY (workspace_id, thread_id, mailbox_scope)
     REFERENCES followup_thread(workspace_id, id, mailbox_scope) ON DELETE CASCADE ON UPDATE CASCADE,
   FOREIGN KEY (workspace_id, mailbox_id)
-    REFERENCES outreach_mailbox(workspace_id, id) ON DELETE CASCADE ON UPDATE CASCADE,
+    REFERENCES outreach_mailbox(workspace_id, id) ON DELETE SET NULL (mailbox_id) ON UPDATE CASCADE,
   FOREIGN KEY (workspace_id, send_id)
     REFERENCES outreach_send(workspace_id, id) ON DELETE CASCADE ON UPDATE CASCADE,
   FOREIGN KEY (workspace_id, reply_id)
@@ -118,6 +126,8 @@ CREATE TABLE followup_message (
 );
 CREATE INDEX followup_message_thread_arrived_idx ON followup_message(workspace_id, thread_id, arrived_at, id);
 CREATE INDEX followup_message_retention_idx ON followup_message(workspace_id, retention_until);
+CREATE INDEX followup_message_erased_key_idx ON followup_message(workspace_id, direction, message_key)
+  WHERE erased_at IS NOT NULL;
 CREATE INDEX followup_message_mailbox_idx ON followup_message(workspace_id, mailbox_id);
 
 CREATE TABLE followup_message_subject (

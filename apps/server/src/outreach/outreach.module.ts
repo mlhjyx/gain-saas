@@ -1,6 +1,5 @@
 import { Module } from '@nestjs/common';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
-import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { CampaignModule } from '../campaign/campaign.module.js';
 import { ConfigModule } from '../shared/config.module.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
@@ -115,7 +114,6 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
   ],
   providers: [
     FollowupDraftEvidenceService,
-    FollowupMailLinksService,
     OutreachConsentService,
     OutreachT0Service,
     { provide: OUTREACH_DNS_RESOLVER, useValue: NODE_DNS_RESOLVER },

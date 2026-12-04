@@ -1,5 +1,5 @@
 import { eraseFollowupMail } from '../followup/mail-erasure.js';
-import { PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
+import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
 import { validQualifiedDelivery } from '@gain-saas/shared';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
 import { Prisma, type EventInbox } from '@prisma/client';
@@ -226,6 +226,7 @@ export class EventConsumerService implements OnModuleInit {
     private readonly signer: EngineTokenSigner,
     private readonly prisma: PrismaService,
     @Optional() private readonly realtime?: RealtimeEventsService,
+    @Optional() private readonly followupMail?: FollowupMailLinksService,
   ) {}
 
   onModuleInit(): void {
@@ -739,20 +740,16 @@ export class EventConsumerService implements OnModuleInit {
     }
 
     const deletionRequestId = refId || event.eventId;
-    const targetRefs = new Set<string>([...contactRefs, ...(companyRef ? [companyRef] : [])]);
-    const matchedDrafts = contactRefs.length ? await tx.outreachDraft.findMany({
-      where: { workspaceId, contactRef: { in: contactRefs } },
-      select: { id: true, contactPointId: true },
-    }) : [];
-    const contactPointIds = [...new Set(matchedDrafts.flatMap(draft => draft.contactPointId ? [draft.contactPointId] : []))];
     const mailErase = await eraseFollowupMail(tx, workspaceId, {
-      buyerCompanyId: companyRef, contactIds: contactRefs, contactPointIds, draftIds: matchedDrafts.map(draft => draft.id),
-    });
+      buyerCompanyId: companyRef, contactIds: contactRefs,
+    }, this.followupMail);
+    const { outreachRefs, contactPointIds, draftIds } = mailErase;
+    const targetRefs = new Set<string>(outreachRefs);
+    const erasedContactIds = new Set(mailErase.contactIds);
     let saasDeleted = mailErase.deleted;
     if (companyRef) saasDeleted += await eraseFollowupCompany(tx, workspaceId, companyRef);
 
-    const draftIds = [...new Set([...matchedDrafts.map(draft => draft.id), ...mailErase.draftIds])];
-    const matchedDraftIds = new Set(draftIds.map(id => id.toLowerCase()));
+    const matchedDraftIds = new Set(draftIds);
     if (draftIds.length) {
       saasDeleted += (await tx.outreachSendJob.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
       saasDeleted += (await tx.outreachSend.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
@@ -761,19 +758,17 @@ export class EventConsumerService implements OnModuleInit {
     if (contactPointIds.length) {
       saasDeleted += (await tx.outreachBounceWriteback.deleteMany({ where: { workspaceId, contactPointId: { in: contactPointIds } } })).count;
     }
-    if (contactRefs.length || mailErase.replyIds.length) {
-      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, OR: [
-        { contactRef: { in: contactRefs } }, { id: { in: mailErase.replyIds } },
-      ] } })).count;
+    if (mailErase.replyIds.length) {
+      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, id: { in: mailErase.replyIds } } })).count;
     }
-    if (contactRefs.length > 0) {
+    if (outreachRefs.length > 0) {
       saasDeleted += (
-        await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })
+        await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })
       ).count;
-      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
+      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })).count;
 
       const matchedBases = await tx.outreachCallBasis.findMany({
-        where: { workspaceId, contactRef: { in: contactRefs } },
+        where: { workspaceId, contactRef: { in: outreachRefs } },
         select: { id: true },
       });
       const basisIds = matchedBases.map((b) => b.id);
@@ -782,10 +777,10 @@ export class EventConsumerService implements OnModuleInit {
           await tx.outreachCallAttempt.deleteMany({ where: { workspaceId, basisId: { in: basisIds } } })
         ).count;
       }
-      saasDeleted += (await tx.outreachCallBasis.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
+      saasDeleted += (await tx.outreachCallBasis.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })).count;
       saasDeleted += (
         await tx.outreachExperimentAssignment.deleteMany({
-          where: { workspaceId, subjectType: 'contact', subjectRef: { in: contactRefs } },
+          where: { workspaceId, subjectType: 'contact', subjectRef: { in: mailErase.contactIds } },
         })
       ).count;
     }
@@ -817,7 +812,7 @@ export class EventConsumerService implements OnModuleInit {
       select: { id: true, package: true },
     });
     for (const pkgRow of auditPackages) {
-      const scrubbed = scrubAuditPackage(pkgRow.package, contactRefSet, matchedRefs, deletionRequestId);
+      const scrubbed = scrubAuditPackage(pkgRow.package, targetRefs, matchedRefs, deletionRequestId);
       if (scrubbed.changed) {
         await tx.outreachAuditPackage.update({
           where: { id: pkgRow.id },
@@ -877,7 +872,7 @@ export class EventConsumerService implements OnModuleInit {
         select: { id: true, leadId: true, snapshot: true },
       });
       for (const row of qualifiedLeads) {
-        const scrubbed = scrubQualifiedLeadContacts(row.snapshot, contactRefSet);
+        const scrubbed = scrubQualifiedLeadContacts(row.snapshot, erasedContactIds);
         if (scrubbed.changed) {
           await tx.qualifiedLead.update({
             where: { id: row.id },
@@ -901,7 +896,7 @@ export class EventConsumerService implements OnModuleInit {
         let retained: unknown = null;
         if (!companyRef && (row.type === 'LeadQualified' ||
             (row.type === 'LeadQualifiedContactsRefreshed' && isContactRefresh(row.payload, row.aggregateId)))) {
-          retained = scrubQualifiedLeadContacts(row.payload, contactRefSet).value;
+          retained = scrubQualifiedLeadContacts(row.payload, erasedContactIds).value;
         }
         const payload = retained && !jsonContainsUuidRef(retained, targetRefs)
           ? retained : { redacted: true, reason: 'GDPR_ART17', deletionRequestId };
@@ -919,11 +914,12 @@ export class EventConsumerService implements OnModuleInit {
           engineRequestId: deletionRequestId,
           status,
           saasDeleted,
+          at: mailErase.at,
         },
         update: {
           status,
           saasDeleted,
-          at: new Date(),
+          at: mailErase.at,
         },
       });
     }

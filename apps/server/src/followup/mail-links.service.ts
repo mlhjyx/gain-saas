@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
+import { normalizeMessageId } from '../outreach/outreach-email-ingest.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 
@@ -73,7 +74,7 @@ export class FollowupMailLinksService {
     const identity = `inbound:${messageId ?? `raw:${createHash('sha256').update(raw).digest('hex')}`}`;
     const folder = source?.folder;
     if (source && (!folder || !Number.isInteger(source.uid) || source.uid < 1 || source.uid > 4294967295 ||
-        typeof source.uidValidity !== 'bigint' || source.uidValidity < 1n || source.uidValidity > 4294967295n)) {
+        typeof source.uidValidity !== 'bigint' || source.uidValidity < 1n || source.uidValidity > 9_223_372_036_854_775_807n)) {
       throw new Error('FOLLOWUP_IMAP_DELIVERY_KEY_INVALID');
     }
     const folderName = folder?.toLowerCase() === 'inbox' ? 'INBOX' : folder;
@@ -96,7 +97,74 @@ export class FollowupMailLinksService {
         { messageKey: { in: keys.messageKeys } },
         ...(keys.uid === null ? [] : [{ folderKey: { in: keys.folderKeys }, uidValidity: keys.uidValidity, uid: keys.uid }]),
       ] },
+      select: { id: true, replyId: true },
+    });
+  }
+
+  async findErasedInbound(tx: Prisma.TransactionClient, workspaceId: string, keys: InboundKeys) {
+    // A manual paste or shared-box retry cannot reconstruct the erased BYO mailbox ID.
+    // Independent BYO mailboxes retain separate histories for reused Message-IDs.
+    return tx.followupMessage.findFirst({
+      where: {
+        workspaceId, direction: 'inbound', erasedAt: { not: null }, messageKey: { in: keys.messageKeys },
+        ...(keys.mailboxId ? { mailboxScope: { in: [keys.mailboxScope, 'manual', 'legacy'] } } : {}),
+      },
+      orderBy: [{ arrivedAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, replyId: true },
+    });
+  }
+
+  async hasErasedReference(tx: Prisma.TransactionClient, workspaceId: string, candidates: string[]) {
+    if (!candidates.length) return false;
+    const keyring = this.crypto.requireKeyring();
+    const referenceKeys = candidates.slice(0, 40).flatMap(ref =>
+      computeAllPiiBlindIndexes(keyring, workspaceId, `outbound:${ref}`, MESSAGE_PURPOSE),
+    );
+    return Boolean(await tx.followupMessage.findFirst({
+      where: { workspaceId, direction: 'outbound', erasedAt: { not: null }, messageKey: { in: referenceKeys } },
       select: { id: true },
+    }));
+  }
+
+  async recordErasedInbound(tx: Prisma.TransactionClient, workspaceId: string, keys: InboundKeys) {
+    const { mailboxId, mailboxScope, messageKey, folderKey, uidValidity, uid } = keys;
+    return tx.followupMessage.create({
+      data: { workspaceId, direction: 'inbound', mailboxId, mailboxScope,
+        messageKey, folderKey, uidValidity, uid, erasedAt: new Date() },
+      select: { id: true, replyId: true },
+    });
+  }
+
+  addressKeysBeforeErasure(workspaceId: string, stored: string | null, purpose: string): string[] {
+    if (!stored || !this.crypto.enabled) return [];
+    try {
+      const email = this.crypto.decryptField(workspaceId, stored, purpose).trim().toLowerCase();
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 320 ? this.addressKeys(workspaceId, email) : [];
+    } catch {
+      // A missing historical key must not block deleting the source records.
+      return [];
+    }
+  }
+
+  async retainLegacyErasureKeys(
+    tx: Prisma.TransactionClient, workspaceId: string, now: Date,
+    outbound: (string | null)[], inbound: (string | null)[],
+  ) {
+    if (!this.crypto.enabled) return;
+    const rows = [
+      ...outbound.flatMap(raw => {
+        const id = normalizeMessageId(raw);
+        return id ? [{ direction: 'outbound', messageKey: this.key(workspaceId, `outbound:${id}`, MESSAGE_PURPOSE) }] : [];
+      }),
+      ...inbound.flatMap(raw => {
+        // Older paste/IMAP ingestion used the SHA-256 of the raw message when no header existed.
+        const id = raw && /^[a-f0-9]{64}$/.test(raw) ? `raw:${raw}` : normalizeMessageId(raw);
+        return id ? [{ direction: 'inbound', messageKey: this.key(workspaceId, `inbound:${id}`, MESSAGE_PURPOSE) }] : [];
+      }),
+    ];
+    if (rows.length) await tx.followupMessage.createMany({
+      data: rows.map(row => ({ ...row, workspaceId, mailboxScope: 'legacy', erasedAt: now })),
+      skipDuplicates: true,
     });
   }
 
@@ -141,14 +209,10 @@ export class FollowupMailLinksService {
       select: { id: true },
     });
     const now = new Date();
-    const unresolved = pendingExcerpt !== null && await tx.deletionMirror.findFirst({
-      where: { workspaceId, status: PENDING_FOLLOWUP_ERASURE }, select: { id: true },
-    });
     const message = await tx.followupMessage.create({
       data: { ...identity, workspaceId, threadId: thread.id, direction: 'inbound', replyId,
         encryptedPendingContent: pendingExcerpt === null ? null : this.crypto.encryptSecret(workspaceId, pendingExcerpt, CONTENT_PURPOSE).ciphertext,
         retentionUntil: pendingExcerpt === null ? null : new Date(now.getTime() + PENDING_RETENTION_MS),
-        erasureHoldAt: unresolved ? now : null,
       },
       select: { id: true },
     });

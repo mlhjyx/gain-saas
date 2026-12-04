@@ -13,6 +13,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { resolveAndAssertSafeMailHost } from './outreach-host-guard.js';
+import { MAX_RAW_EMAIL_BYTES } from './outreach-email-ingest.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
 import {
@@ -218,7 +219,7 @@ export class ImapFlowClient implements OutreachImapClient {
         const messages: OutreachImapMessage[] = [];
         const mailbox = client.mailbox;
         if (!mailbox || mailbox.uidValidity < 1n) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
-        for await (const message of client.fetch({ seen: false }, { source: true, uid: true })) {
+        for await (const message of client.fetch({ seen: false }, { source: { maxLength: MAX_RAW_EMAIL_BYTES }, uid: true })) {
           if (signal.aborted) break;
           if (!message.source) continue;
           messages.push({
@@ -598,6 +599,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       } catch {
         summary.errors += 1;
         messageFailures += 1;
+        this.logger.warn(`IMAP_MESSAGE_NOT_ACKNOWLEDGED workspace=${row.workspace_id} mailbox=${row.id ?? 'legacy'}`);
       }
     }
 
