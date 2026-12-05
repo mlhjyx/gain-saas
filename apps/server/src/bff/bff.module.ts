@@ -6,6 +6,8 @@ import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
+import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
+import { DiscoveryDispatchWorker } from './discovery-dispatch-worker.js';
 import { EngineHttp } from './engine-http.js';
 import { OnboardingController } from './onboarding.controller.js';
 import { AcquisitionTasksController } from './acquisition-tasks.controller.js';
@@ -339,6 +341,12 @@ export function registerBffMiddleware(
       next();
       return;
     }
+    if (req.method === 'POST' && /^\/api\/query-plans\/[^/]+\/execute\/?$/.test(req.path)) {
+      res.once('finish', () => Logger.log(JSON.stringify({
+        metric: 'discovery.generic_execute', count: 1, date: new Date().toISOString().slice(0, 10),
+        caller: req.tenant?.role ?? 'unauthenticated', status: res.statusCode,
+      }), 'BffUsage'));
+    }
     try {
       const canActivate = await guard.canActivate(
         { switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }) } as unknown as ExecutionContext,
@@ -356,10 +364,11 @@ export function registerBffMiddleware(
   controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController],
   providers: [
     EngineHttp,
+    DiscoveryDispatchService, DiscoveryDispatchWorker,
     BffHandler,
     BffGuard,
     ComplianceDeclarationService,
   ],
-  exports: [EngineHttp, BffHandler, BffGuard],
+  exports: [DiscoveryDispatchWorker, EngineHttp, BffHandler, BffGuard],
 })
 export class BffModule {}

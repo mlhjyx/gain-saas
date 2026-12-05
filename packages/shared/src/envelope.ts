@@ -14,6 +14,7 @@ export interface ClientErrorBody {
     };
     retryAfterSeconds?: number;
     details?:
+      | { taskId: string; taskRunId: string }
       | { field: string; reason: string }[]
       | { issues: { path: string; message: string }[] };
   };

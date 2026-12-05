@@ -421,6 +421,20 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/query-plans/{planId}/execution-context",
+      "sources": [
+        "apps/server/src/bff/discovery-dispatch.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/reports/battle-csv",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -952,7 +966,8 @@
       "path": "/api/v1/query-plans/{planId}/execute",
       "sources": [
         "apps/server/src/bff/acquisition-tasks.controller.ts",
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/bff/discovery-dispatch.service.ts"
       ]
     },
     {

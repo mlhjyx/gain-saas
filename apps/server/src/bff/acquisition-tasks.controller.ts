@@ -13,16 +13,19 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import type { TaskRun } from '@prisma/client';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
+import { DiscoveryDispatchService, lockDispatchPlan } from './discovery-dispatch.service.js';
+import { unresolved } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
 
@@ -62,6 +65,9 @@ interface TaskRow {
     planId?: string | null;
     attempt?: number;
     rerunOf?: string | null;
+    dispatchState?: string | null;
+    requestedBy?: string;
+    attemptKey?: string | null;
     trigger: string;
     status: string;
     startedAt: Date;
@@ -69,13 +75,16 @@ interface TaskRow {
   }>;
 }
 
-function taskView(row: TaskRow) {
+function taskView(row: TaskRow, userId: string) {
   const runs = (row.runs ?? []).map((run) => ({
     id: run.id,
     runId: run.engineRunId,
     planId: run.planId ?? null,
     attempt: run.attempt ?? 1,
     rerunOf: run.rerunOf ?? null,
+    dispatchState: run.dispatchState ?? null,
+    ...(run.dispatchState && run.requestedBy === userId ? { intentId: run.attemptKey } : {}),
+    historicalUnverified: !run.dispatchState && !run.engineRunId,
     trigger: run.trigger,
     status: run.status,
     startedAt: run.startedAt.toISOString(),
@@ -112,6 +121,7 @@ export class AcquisitionTasksController {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly engine: EngineHttp,
+    private readonly dispatch: DiscoveryDispatchService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
@@ -130,7 +140,7 @@ export class AcquisitionTasksController {
         },
       }),
     );
-    return { data: (rows as unknown as TaskRow[]).map(taskView) };
+    return { data: (rows as unknown as TaskRow[]).map(row => taskView(row, tenant.userId)) };
   }
 
   @Get(':taskId')
@@ -149,7 +159,7 @@ export class AcquisitionTasksController {
     if (!task) {
       throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND', message: '任务不存在' } });
     }
-    return { data: taskView(task as unknown as TaskRow) };
+    return { data: taskView(task as unknown as TaskRow, tenant.userId) };
   }
 
   @Patch(':taskId')
@@ -234,7 +244,7 @@ export class AcquisitionTasksController {
       },
     });
 
-    return { data: taskView(updated as unknown as TaskRow) };
+    return { data: taskView(updated as unknown as TaskRow, tenant.userId) };
   }
 
   @Post()
@@ -266,7 +276,20 @@ export class AcquisitionTasksController {
       target: task.id,
       detail: { icpId: task.icpId },
     });
-    return { data: taskView({ ...task, runs: [] } as unknown as TaskRow) };
+    return { data: taskView({ ...task, runs: [] } as unknown as TaskRow, tenant.userId) };
+  }
+
+  @Get(':taskId/runs/:taskRunId')
+  async readRun(@Req() req: Request, @Param('taskId') taskId: string, @Param('taskRunId') taskRunId: string) {
+    return { data: await this.dispatch.get(req.tenant!, taskId, taskRunId) };
+  }
+
+  @Post(':taskId/runs/:taskRunId/resume')
+  async resume(@Req() req: Request, @Param('taskId') taskId: string, @Param('taskRunId') taskRunId: string,
+    @Body() input: Record<string, unknown>, @Res({ passthrough: true }) res: Response) {
+    const data = await this.dispatch.resume(req.tenant!, taskId, taskRunId, input);
+    res.status(unresolved.includes(data.dispatchState ?? '') ? 202 : 200);
+    return { data };
   }
 
   @Post(':taskId/runs')
@@ -274,11 +297,18 @@ export class AcquisitionTasksController {
     @Req() req: Request,
     @Param('taskId') taskId: string,
     @Body() body: Record<string, unknown>,
+    @Res({ passthrough: true }) res: Response,
   ) {
     const tenant = req.tenant!;
     if (!UUID.test(taskId)) invalid('taskId 必须是 UUID');
     const planId = typeof body?.planId === 'string' ? body.planId : '';
     if (!UUID.test(planId)) invalid('planId 必须是 UUID');
+
+    const managed = await this.dispatch.start(tenant, taskId, planId, body);
+    if (managed) {
+      res.status(unresolved.includes(managed.dispatchState ?? '') ? 202 : managed.replayed ? 200 : 201);
+      return { data: managed };
+    }
 
     const task = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.acquisitionTask.findFirst({
@@ -465,6 +495,9 @@ export class AcquisitionTasksController {
   ): Promise<TaskRunAllocation> {
     try {
       return await this.prisma.withWorkspace(workspaceId, async (tx) => {
+        await lockDispatchPlan(tx, workspaceId, planId);
+        const pending = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: { in: unresolved } } });
+        if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING' } });
         await tx.$queryRaw`SELECT "id" FROM "acquisition_task" WHERE "id" = ${taskId}::uuid FOR UPDATE`;
         const last = await tx.taskRun.findFirst({
           where: { taskId },
@@ -526,7 +559,7 @@ export class AcquisitionTasksController {
     try {
       await this.prisma.withWorkspace(workspaceId, async (tx) => {
         await tx.taskRun.updateMany({
-          where: { id: taskRunId, workspaceId, status: 'RUNNING' },
+          where: { id: taskRunId, workspaceId, dispatchState: null, status: 'RUNNING' },
           data: { status: 'FAILED', finishedAt: new Date() },
         });
       });

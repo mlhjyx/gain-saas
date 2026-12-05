@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import DispatchStatus from '#/views/tasks/dispatch-status.vue';
+import { dispatchLabel, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
 
 import { computed, onMounted, ref, watch } from 'vue';
@@ -40,6 +42,7 @@ import QueryPlanSummary from './query-plan-summary.vue';
  */
 defineOptions({ name: 'Tasks' });
 
+const dispatch = useDiscoveryIntent();
 const router = useRouter();
 const route = useRoute();
 const { can, ensureLoaded, loaded: accessLoaded } = useWorkspaceAccess();
@@ -75,7 +78,7 @@ const scopedTasks = computed(() => {
   return id ? tasks.value.filter((task) => task.icpId === id) : [];
 });
 const taskInProgress = computed(() => scopedTasks.value.some((task) =>
-  (task.runs ?? []).some((run) => isRunInProgress(run.status)),
+  (task.runs ?? []).some((run) => isDispatchPending(run.dispatchState) || isRunInProgress(run.status)),
 ));
 const planTask = computed(() => scopedTasks.value.find((task) => task.status === 'active') ??
   scopedTasks.value.find((task) => task.status === 'paused'));
@@ -249,7 +252,7 @@ async function launchPlan(): Promise<void> {
     const latest = await gainosApi.acquisitionTasks(profile.id);
     if (!Array.isArray(latest)) throw new Error('Invalid task list');
     const scoped = latest.filter((task) => task.icpId === profile.id);
-    if (scoped.some((task) => (task.runs ?? []).some((run) => isRunInProgress(run.status)))) {
+    if (scoped.some((task) => (task.runs ?? []).some((run) => isDispatchPending(run.dispatchState) || isRunInProgress(run.status)))) {
       operationError.value = { title: $t('gainosBuyerJourney.sourcing.progressBlocked'), why: undefined, next: undefined };
       await loadTasks();
       return;
@@ -264,7 +267,7 @@ async function launchPlan(): Promise<void> {
       icpId: profile.id,
       name: Array.from(profile.name).slice(0, 120).join(''),
     });
-    const result = await gainosApi.startAcquisitionTaskRun(task.id, plan.id, attempt(key));
+    const result = await dispatch.start(task.id, plan.id);
     dialog.value = null;
     notifyChainChanged();
     if (result.runId) {
@@ -393,6 +396,7 @@ const columns = computed(() => [
       </nav>
     </template>
 
+    <DispatchStatus :tasks="tasks" @settled="loadTasks" />
     <section v-if="activeTab === 'plan'" class="tasks-body" data-gs="icp-plans">
       <header class="tasks-header">
         <h2>{{ $t('gainosBuyerJourney.sourcing.plans') }}</h2>
@@ -516,7 +520,7 @@ const columns = computed(() => [
           </template>
           <template v-else-if="column.key === 'status'">
             <span v-if="latestRun(record as AcquisitionTaskView)" class="gs-badge" :class="runBadgeClass(latestRun(record as AcquisitionTaskView)!.status)">
-              {{ runLabel(latestRun(record as AcquisitionTaskView)!.status) }}
+              {{ dispatchLabel(latestRun(record as AcquisitionTaskView)!, runLabel) }}
             </span>
             <span v-else class="tk__muted">{{ $t('gainos.tasks.noRun') }}</span>
           </template>
@@ -560,7 +564,7 @@ const columns = computed(() => [
     <section v-else class="tasks-body">
       <template v-if="newestRun && !error && !loading">
         <h2>{{ newestRun.task.name }}</h2>
-        <p class="tk__muted">{{ runLabel(newestRun.run.status) }} · {{ fmtTime(newestRun.run.startedAt) }}</p>
+        <p class="tk__muted">{{ dispatchLabel(newestRun.run, runLabel) }} · {{ fmtTime(newestRun.run.startedAt) }}</p>
         <RouterLink class="tk__link" :to="taskRunLocation(newestRun.task, newestRun.run)">{{ $t('gainosBuyerJourney.profile.seeLast') }}</RouterLink>
       </template>
       <template v-else-if="!error && !loading">

@@ -45,7 +45,7 @@ export class EngineHttp {
     tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     enginePath: string,
-    options: { query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number } = {},
+    options: { query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect } = {},
   ): Promise<EngineCallResult> {
     const role: SaasRole = tenant.role === 'admin' ? 'saas-admin' : 'saas-member';
     const token = await this.signer.mint({
@@ -61,6 +61,7 @@ export class EngineHttp {
     const hasBinaryBody = options.binaryBody !== undefined;
     const res = await fetch(url, {
       method,
+      redirect: options.redirect,
       headers: {
         authorization: `Bearer ${token}`,
         ...(hasBinaryBody
@@ -89,6 +90,17 @@ export class EngineHttp {
     // 非 JSON(周报 CSV)按原始字节透传:res.text() 按 fetch 规范吞掉 UTF-8 BOM,
     // 浏览器下载的 CSV 在 Excel 里会中文乱码。Buffer 原样交给 res.send。
     return { status: res.status, body: Buffer.from(await res.arrayBuffer()), contentType, headers };
+  }
+
+  async executionAdmission(workspaceId: string, planId: string, attemptId: string, digest: string) {
+    const token = await this.signer.mintDiscoveryReconciler(workspaceId);
+    const path = '/api/v1/query-plans/' + encodeURIComponent(planId.toLowerCase())
+      + '/execution-attempts/' + encodeURIComponent(attemptId.toLowerCase());
+    const res = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
+      headers: { authorization: 'Bearer ' + token, 'X-Execution-Request-SHA256': digest },
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5_000),
+    });
+    return { status: res.status, body: await res.json().catch(() => null), headers: res.headers };
   }
 
   async openStream(

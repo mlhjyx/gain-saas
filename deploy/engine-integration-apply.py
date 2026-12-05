@@ -62,6 +62,7 @@ SAAS_ROLE_MAP = {
     "saas-member": [
         "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write",
     ],
+    "saas-discovery-reconciler": ["acquisition:admission:read"],
     "saas-event-consumer": [
         "acquisition:read", "personal-data:read", "acquisition:event:ack",
     ],

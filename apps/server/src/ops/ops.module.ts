@@ -11,6 +11,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { OpsExportThrottle } from './ops-export-throttle.js';
+import { DispatchReviewController } from './dispatch-review.controller.js';
 import { OpsGuard } from './ops.guard.js';
 import { OpsService } from './ops.service.js';
 import { OpsSessionService } from './ops-session.service.js';
@@ -36,6 +37,7 @@ import { CooperationIntentService } from '../cooperation/cooperation.service.js'
   imports: [ConfigModule, ServiceModule, RealtimeEventsModule],
   controllers: [
     OpsAuthController,
+    DispatchReviewController,
     OpsController,
     OpsPlatformCapabilitiesController,
     OpsAttributionController,

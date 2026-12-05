@@ -1265,6 +1265,20 @@ model TaskRun {
   attemptKey  String?   @map("attempt_key") @db.Uuid
   /// 显式新版执行请求绑定；旧运行保留 NULL，不追认新证据规则。
   executionRequestSha256 String? @map("execution_request_sha256") @db.VarChar(64)
+  dispatchState String? @map("dispatch_state")
+  dispatchSnapshot Json? @map("dispatch_snapshot")
+  engineRequestSha256 String? @map("engine_request_sha256") @db.VarChar(64)
+  dispatchVersion Int @default(0) @map("dispatch_version")
+  nextCheckAt DateTime? @map("dispatch_next_check_at")
+  checkCount Int @default(0) @map("dispatch_check_count")
+  misses Int @default(0) @map("dispatch_consecutive_misses")
+  leaseUntil DateTime? @map("dispatch_lease_until")
+  verifySince DateTime? @map("dispatch_verify_since")
+  resumeKey String? @map("dispatch_resume_key") @db.Uuid
+  candidateEventId String? @map("dispatch_candidate_event_id")
+  candidateRunId String? @map("dispatch_candidate_run_id") @db.Uuid
+  dispatchError String? @map("dispatch_error")
+  review DispatchReview?
   rerunOf     String?   @map("rerun_of") @db.Uuid
 
   workspace  Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
@@ -1275,7 +1289,24 @@ model TaskRun {
   @@unique([taskId, attempt])
   @@unique([taskId, attemptKey])
   @@index([workspaceId, taskId, createdAt])
+  @@unique([workspaceId, id])
   @@map("task_run")
+}
+
+/// A single claimable operations record per unresolved dispatch, retained after resolution.
+model DispatchReview {
+  workspaceId String @map("workspace_id") @db.Uuid
+  taskRunId String @map("task_run_id") @db.Uuid
+  openedAt DateTime @default(now()) @map("opened_at")
+  reason String
+  claimedBy String? @map("claimed_by") @db.Uuid
+  authorizedAt DateTime? @map("authorized_at")
+  closedAt DateTime? @map("closed_at")
+  run TaskRun @relation(fields: [workspaceId, taskRunId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@id([workspaceId, taskRunId])
+  @@index([workspaceId, closedAt, openedAt])
+  @@map("dispatch_review")
 }
 
 /// (user, workspace) 多对多,SD2:模型必做,UI 只做切换器。

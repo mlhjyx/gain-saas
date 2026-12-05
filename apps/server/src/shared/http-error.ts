@@ -57,6 +57,14 @@ function publicDetails(
   value: unknown,
   message: string,
 ): ClientErrorBody['error']['details'] {
+  if (code === 'DISCOVERY_DISPATCH_PENDING') {
+    const details = record(value);
+    const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+    if (typeof details?.taskId === 'string' && uuid.test(details.taskId)
+      && typeof details.taskRunId === 'string' && uuid.test(details.taskRunId)) {
+      return { taskId: details.taskId, taskRunId: details.taskRunId };
+    }
+  }
   if (code === 'INVALID_CONTENT' && Array.isArray(value)) {
     const fields = value.slice(0, 10).flatMap((item: unknown) => {
       const row = record(item);
