@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyForError } from '@gain-saas/shared';
 import { computed, reactive, ref } from 'vue';
 
 import { preferences } from '@vben/preferences';
@@ -21,6 +22,12 @@ const showPassword = ref(false);
 const showForgotHint = ref(false);
 const submitting = ref(false);
 const failure = ref<string | null>(null);
+const joinStatus = ref<'JOIN_REQUEST_PENDING' | 'JOIN_REQUEST_CLOSED' | null>(null);
+const failureMessage = computed(() => {
+  if (!joinStatus.value) return failure.value;
+  const copy = copyForError(joinStatus.value, preferences.app.locale);
+  return `${copy.title} · ${copy.next}`;
+});
 
 const emailValid = computed(() =>
   /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim()),
@@ -42,6 +49,7 @@ function validate(): boolean {
 
 async function onSubmit() {
   failure.value = null;
+  joinStatus.value = null;
   if (!validate()) return;
   submitting.value = true;
   try {
@@ -55,6 +63,7 @@ async function onSubmit() {
         response?: {
           data?: {
             error?: {
+              code?: string;
               message?: string;
               userCopy?: { title?: string; next?: string };
             };
@@ -64,7 +73,9 @@ async function onSubmit() {
       }
     )?.response;
     const detail = response?.data?.error;
-    if (response?.status === 401 || response?.status === 403) {
+    if (detail?.code === 'JOIN_REQUEST_PENDING' || detail?.code === 'JOIN_REQUEST_CLOSED') {
+      joinStatus.value = detail.code;
+    } else if (response?.status === 401 || response?.status === 403) {
       // QW13：凭据错误给业务文案，不把 "Unauthorized" 这类原始信息丢给用户。
       failure.value = $t('gainos.login.errUnauthorized');
     } else {
@@ -194,7 +205,7 @@ async function onSubmit() {
           </label>
 
           <Transition name="g-fade">
-            <p v-if="failure" class="g-failure" role="alert">{{ failure }}</p>
+            <p v-if="failureMessage" class="g-failure" role="alert">{{ failureMessage }}</p>
           </Transition>
 
           <button class="g-submit" type="submit" :disabled="submitting" :class="{ 'is-loading': submitting }">

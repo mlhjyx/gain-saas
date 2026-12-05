@@ -1,5 +1,5 @@
 import {
-  ConflictException,
+  Logger,
   ForbiddenException,
   Inject,
   Injectable,
@@ -21,6 +21,7 @@ import {
   validateEmail,
   validatePassword,
 } from './auth.helpers.js';
+import { JoinRequestsService } from './join-requests.service.js';
 import { SessionService } from './session.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 
@@ -39,18 +40,14 @@ export function normalizeCompanyName(name: string): string {
   return name.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
 }
 
-export function findEnterpriseConflict(input: string, existing: readonly string[]): string | null {
-  const a = normalizeCompanyName(input);
-  if (!a) return null;
-  for (const name of existing) {
-    const b = normalizeCompanyName(name);
-    if (!b) continue;
-    if (a === b) return name;
-    const shorter = a.length <= b.length ? a : b;
-    const longer = a.length <= b.length ? b : a;
-    if (shorter.length >= 6 && longer.includes(shorter)) return name;
-  }
-  return null;
+function matchingWorkspaces(input: string, workspaces: Array<{ id: string; name: string }>) {
+  const name = normalizeCompanyName(input);
+  const exact = workspaces.filter(w => normalizeCompanyName(w.name) === name);
+  if (exact.length) return exact;
+  return workspaces.filter(w => {
+    const other = normalizeCompanyName(w.name);
+    return Math.min(name.length, other.length) >= 6 && (other.includes(name) || name.includes(other));
+  });
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -58,9 +55,12 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 @Injectable()
 export class AuthService {
 
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly prisma: PrismaService,
+    private readonly joinRequests: JoinRequestsService,
     private readonly sessions: SessionService,
     private readonly audit: AuditService,
     private readonly throttle: AuthThrottleService,
@@ -101,28 +101,30 @@ export class AuthService {
     if (this.config.INVITE_CODE && input.inviteCode !== this.config.INVITE_CODE) {
       throw new UnauthorizedException({ error: { code: 'INVITE_CODE_INVALID', message: '邀请码无效' } });
     }
-    const existing = await this.prisma.user.findUnique({ where: { email } });
+    const existing = await this.prisma.user.findUnique({ where: { email }, select: { id: true } });
     if (existing) {
-      throw new UnauthorizedException({ error: { code: 'EMAIL_TAKEN', message: '该邮箱已注册,请直接登录' } });
+      // A retry with a new company name must also free an expired registration.
+      await this.joinRequests.applicantStatus(existing.id);
     }
-    // 一企一空间：企业查重在下方的写入事务内(fail-fast;advisory lock 防并发同名)。
     const passwordHash = await argon2.hash(password);
-    // 查重 + user + workspace 一个事务,并用 advisory lock 串行化同名企业:
-    // 否则两个并发注册都能通过 findMany,各自建出重复空间(正是本功能要消灭的形态)。
-    const { user, workspace } = await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${normalizeCompanyName(companyName)}))`;
+    const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-email'), hashtext(${email}))`;
+      if (await tx.user.findUnique({ where: { email }, select: { id: true } })) {
+        throw new UnauthorizedException({ error: { code: 'EMAIL_TAKEN', message: '该邮箱已注册,请直接登录' } });
+      }
+      // The matching rule includes substrings, so different input names can collide.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-company'))`;
       const activeWorkspaces = await tx.workspace.findMany({
-        where: { status: 'ACTIVE' },
-        select: { name: true },
+        where: { status: 'ACTIVE' }, select: { id: true, name: true },
       });
-      const conflict = findEnterpriseConflict(
-        companyName,
-        activeWorkspaces.map((w) => w.name),
-      );
-      if (conflict) {
-        throw new ConflictException({
-          error: { code: 'COMPANY_WORKSPACE_EXISTS', message: '该企业已开通工作空间，请通过邀请加入' },
-        });
+      const matches = matchingWorkspaces(companyName, activeWorkspaces);
+      if (matches.length) {
+        if (matches.length === 1) {
+          await this.joinRequests.submit(tx, matches[0]!.id, email, passwordHash, companyName);
+        } else {
+          this.logger.log('registration.ambiguous_company_match count=1');
+        }
+        return null;
       }
       const createdUser = await tx.user.create({ data: { email, passwordHash } });
       const workspaceId = randomUUID();
@@ -139,10 +141,12 @@ export class AuthService {
       });
       return { user: createdUser, workspace: createdWorkspace };
     });
+    if (!result) return { kind: 'submitted' as const };
+    const { user, workspace } = result;
     await this.audit.record({ realm: 'tenant', actorId: user.id, workspaceId: workspace.id, action: 'auth.register', target: workspace.id, detail: { email } });
     const membership = workspace.memberships[0];
     const session = await this.sessions.issue(user.id, workspace.id, 'admin');
-    return { user, workspace, membership, session };
+    return { kind: 'registered' as const, user, workspace, membership, session };
   }
 
   async login(input: Record<string, unknown>) {
@@ -157,10 +161,17 @@ export class AuthService {
       // 统一文案,不区分"用户不存在/密码错"(防枚举)
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
     }
+    const requestStatus = await this.joinRequests.applicantStatus(user.id);
     const memberships = await this.prisma.$queryRaw<
       Array<{ id: string; workspace_id: string; role: string; workspace_status: string }>
     >`SELECT id, workspace_id, role, workspace_status FROM public.app_find_login_membership(${user.id}::uuid)`;
     if (memberships.length === 0) {
+      if (requestStatus === 'PENDING') {
+        throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_PENDING', message: '加入申请等待企业管理员确认' } });
+      }
+      if (requestStatus === 'EXPIRED' || requestStatus === 'REJECTED') {
+        throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_CLOSED', message: '加入申请已关闭，可重新注册' } });
+      }
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
     }
     if (user.status !== 'active') {

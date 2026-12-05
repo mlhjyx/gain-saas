@@ -1,7 +1,8 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuthService } from './auth.service.js';
+import { JoinRequestsService } from './join-requests.service.js';
 import { AdminGuard } from './admin.guard.js';
 import { TenantGuard } from './tenant.guard.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
@@ -14,6 +15,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export class MembersController {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly joinRequests: JoinRequestsService,
     private readonly auth: AuthService,
     private readonly realtime: RealtimeEventsService,
   ) {}
@@ -39,6 +41,28 @@ export class MembersController {
         invitations,
       },
     };
+  }
+
+  @Get('join-requests')
+  @UseGuards(AdminGuard)
+  async requests(@Req() req: Request) {
+    return { data: await this.joinRequests.list(req.tenant!.workspaceId) };
+  }
+
+  @Post('join-requests/:id/approve')
+  @UseGuards(AdminGuard)
+  async approve(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
+    const { workspaceId, userId } = req.tenant!;
+    await this.joinRequests.decide(workspaceId, userId, id, true);
+    return { data: { ok: true } };
+  }
+
+  @Post('join-requests/:id/reject')
+  @UseGuards(AdminGuard)
+  async reject(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
+    const { workspaceId, userId } = req.tenant!;
+    await this.joinRequests.decide(workspaceId, userId, id, false);
+    return { data: { ok: true } };
   }
 
   @Post('invite')

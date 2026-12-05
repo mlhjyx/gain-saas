@@ -34,6 +34,10 @@ export class AuthController {
   @HttpCode(200)
   async register(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const result = await this.auth.register(body ?? {}, req.ip ?? 'unknown');
+    if (result.kind === 'submitted') {
+      res.status(202);
+      return { data: { code: 'JOIN_REQUEST_SUBMITTED', message: '已提交，等待企业管理员确认' } };
+    }
     this.setSession(res, result.session);
     return {
       data: {

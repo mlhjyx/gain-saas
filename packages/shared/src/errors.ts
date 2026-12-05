@@ -360,6 +360,36 @@ export const ENGINE_ERROR_COPY = {
       next: "It recovers automatically once the list refreshes; ask operations for the refresh status and retry later.",
     },
   },
+  JOIN_REQUEST_PENDING: {
+    title: '加入申请等待企业管理员确认',
+    why: '管理员正在审核你的加入申请。',
+    next: '请稍后再登录查看。',
+    en: {
+      title: 'Your join request is awaiting administrator approval',
+      why: 'A workspace administrator needs to review your request.',
+      next: 'Sign in again later to check.',
+    },
+  },
+  JOIN_REQUEST_CLOSED: {
+    title: '加入申请已关闭',
+    why: '这次申请已结束。',
+    next: '如仍需加入，请重新注册或联系管理员。',
+    en: {
+      title: 'Your join request is closed',
+      why: 'This request is no longer pending.',
+      next: 'Register again or contact an administrator if you still need access.',
+    },
+  },
+  JOIN_REQUEST_UNAVAILABLE: {
+    title: '没有可处理的加入申请',
+    why: '该申请已关闭或不存在。',
+    next: '刷新成员管理页查看待处理的申请。',
+    en: {
+      title: 'Join request unavailable',
+      why: 'The request is closed or could not be found.',
+      next: 'Refresh Members to see pending requests.',
+    },
+  },
   COMPANY_WORKSPACE_EXISTS: {
     title: '贵司已开通工作空间',
     why: '该企业已注册过工作空间。按「一企一空间」原则，同一企业只有一个工作空间，同事通过邀请加入，不再重复开通。',
