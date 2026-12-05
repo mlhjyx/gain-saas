@@ -4,6 +4,10 @@ import { z } from 'zod';
  * 启动即校验(仿引擎 config 模式):非法配置拒绝启动。
  * 密钥与会话签名钥走环境注入,不入库不入仓。
  */
+const opsUserIds = z.string().default('')
+  .transform((value) => value.split(',').map((id) => id.trim().toLowerCase()).filter(Boolean))
+  .pipe(z.array(z.string().uuid()));
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: z.string().default('127.0.0.1'),
@@ -290,6 +294,9 @@ const schema = z.object({
   OPS_SESSION_TTL_MINUTES: z.coerce.number().min(5).max(24 * 60).default(480),
   /** 运营台批量导出：每个操作员每小时的导出次数上限（进程内滑动窗口）。 */
   OPS_EXPORT_HOURLY_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),
+  OPS_WORKSPACE_PURGE_COOLDOWN_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
+  OPS_WORKSPACE_PURGE_EXECUTOR_IDS: opsUserIds,
+  OPS_WORKSPACE_PURGE_APPROVER_IDS: opsUserIds,
   // 运营触发整空间物理清理调用引擎 POST /api/v1/internal/workspaces/:id/purge 的内部服务令牌（缺省 fail-closed 503）
   WORKSPACE_PURGE_INTERNAL_SERVICE_TOKEN: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
