@@ -254,6 +254,10 @@ export class CooperationIntentService {
   }
 
   async eraseExpiredBatch(retentionMonths: number): Promise<number> {
+    // 防御：0、负数或小数会让 make_interval 立即擦掉未到期记录。
+    if (!Number.isInteger(retentionMonths) || retentionMonths < 1 || retentionMonths > 12) {
+      throw new RangeError('retentionMonths must be an integer between 1 and 12');
+    }
     return this.prisma.$transaction(async (tx) => {
       const matches = await tx.$queryRaw<Array<{ id: string; email: string }>>`
         SELECT id, email FROM public.cooperation_intent

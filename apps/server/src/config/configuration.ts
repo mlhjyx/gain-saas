@@ -50,6 +50,7 @@ const schema = z.object({
   PUBLIC_COOPERATION_ALLOWED_ORIGINS: z.string().default('*'),
   // 合作意向保留期由 worker 校验，非法值告警后回退默认期限。
   COOPERATION_INTENT_RETENTION_MONTHS: z.string().optional(),
+  COOPERATION_INTENT_RETENTION_ENABLED: z.string().optional(),
   // SD6:design partner 阶段的注册邀请码;不配置 = 不校验(开发期)
   INVITE_CODE: z.string().optional(),
   JOIN_REQUEST_PENDING_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),

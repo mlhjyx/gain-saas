@@ -19,6 +19,12 @@ export class CooperationIntentRetentionWorker implements OnApplicationBootstrap,
   ) {}
 
   onApplicationBootstrap(): void {
+    // 紧急停用开关：只停这一个任务，不必回退整个 worker。
+    const enabled = (this.config.COOPERATION_INTENT_RETENTION_ENABLED ?? 'true').trim().toLowerCase();
+    if (['false', 'off', '0', 'no'].includes(enabled)) {
+      this.logger.warn('合作意向到期擦除已停用（COOPERATION_INTENT_RETENTION_ENABLED）');
+      return;
+    }
     const retentionMonths = this.retentionMonths();
     this.timer = setInterval(() => void this.run(retentionMonths), DAILY_INTERVAL_MS).unref();
     void this.run(retentionMonths);
@@ -42,12 +48,16 @@ export class CooperationIntentRetentionWorker implements OnApplicationBootstrap,
     this.running = true;
     let erased = 0;
     try {
+      let capped = false;
       for (let batch = 0; batch < MAX_BATCHES_PER_RUN; batch += 1) {
         const count = await this.intents.eraseExpiredBatch(retentionMonths);
         erased += count;
         if (count < COOPERATION_ERASURE_BATCH_SIZE) break;
+        if (batch === MAX_BATCHES_PER_RUN - 1) capped = true;
       }
-      this.logger.log(`合作意向到期擦除条数 ${erased}`);
+      this.logger.log(capped
+        ? `合作意向到期擦除条数 ${erased}（已达单轮上限，余量下一轮继续）`
+        : `合作意向到期擦除条数 ${erased}`);
     } catch {
       this.logger.warn(`合作意向到期擦除未完成，已擦除 ${erased} 条，下一轮重试`);
     } finally {
