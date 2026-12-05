@@ -1,6 +1,80 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from './mail-links.service.js';
+
+export type ErasureAddress = { ref: string; email: string; shared: boolean };
+
+type Referral = { sourceRef: string; newRef: string; draftId: string; replyId?: string };
+
+const ROLE_MAILBOXES = new Set(['admin', 'contact', 'hello', 'info', 'office', 'sales', 'support', 'team']);
+
+export function isRoleMailbox(email: string): boolean {
+  return ROLE_MAILBOXES.has(email.split(/[+@]/u, 1)[0]!);
+}
+
+async function recipientAddresses(
+  tx: Prisma.TransactionClient, workspaceId: string, links: FollowupMailLinksService,
+): Promise<ErasureAddress[]> {
+  const sources = [
+    [Prisma.sql`public.outreach_draft r`, Prisma.sql`r.contact_ref`, Prisma.empty, OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL],
+    [Prisma.sql`public.outreach_send r JOIN public.outreach_draft d
+      ON d.workspace_id = r.workspace_id AND d.id = r.draft_id`, Prisma.sql`d.contact_ref`, Prisma.empty,
+    OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL],
+    // For imported replies the sender can be a colleague. Only a manual
+    // history row associates its recipient address directly with its contact.
+    [Prisma.sql`public.outreach_reply r`, Prisma.sql`r.contact_ref`, Prisma.sql`AND NOT EXISTS (
+      SELECT 1 FROM public.followup_message m WHERE m.workspace_id = r.workspace_id AND m.reply_id = r.id
+    )`, OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL],
+    [Prisma.sql`public.outreach_unsubscribe_token r`, Prisma.sql`r.contact_ref`, Prisma.empty,
+      OUTREACH_PII_PURPOSE.UNSUBSCRIBE_RECIPIENT_EMAIL],
+  ] as const;
+  const addresses = new Map<string, ErasureAddress>();
+  for (const [source, ref, filter, purpose] of sources) {
+    let after: string | undefined;
+    for (;;) {
+      const rows: { id: string; ref: string; email: string }[] = await tx.$queryRaw(Prisma.sql`
+        SELECT r.id, ${ref} AS ref, r.recipient_email AS email FROM ${source}
+        WHERE r.workspace_id = ${workspaceId}::uuid AND r.recipient_email IS NOT NULL ${filter}
+          ${after ? Prisma.sql`AND r.id > ${after}::uuid` : Prisma.empty}
+        ORDER BY r.id LIMIT 250
+      `);
+      for (const row of rows) {
+        const email = links.readAddressBeforeErasure(workspaceId, row.email, purpose);
+        if (email) addresses.set(`${row.ref}:${email}`, { ref: row.ref, email, shared: isRoleMailbox(email) });
+      }
+      if (rows.length < 250) break;
+      after = rows[rows.length - 1]!.id;
+    }
+  }
+  return [...addresses.values()];
+}
+
+async function addReferralContacts(
+  tx: Prisma.TransactionClient, workspaceId: string, contacts: Set<string>,
+  matchingDrafts: ReadonlySet<string>, referrals: readonly Referral[],
+) {
+  if (!referrals.length) return;
+  const replies = await tx.outreachReply.findMany({
+    where: { workspaceId, id: { in: referrals.flatMap(row => row.replyId ?? []) } },
+    select: { id: true, contactRef: true },
+  });
+  const replyContacts = new Map(replies.map(row => [row.id, row.contactRef]));
+  const descendants = new Map<string, Set<string>>();
+  const matched = new Set(contacts);
+  for (const { sourceRef, newRef, replyId, draftId } of referrals) {
+    if (matchingDrafts.has(draftId)) matched.add(newRef);
+    const replyContact = replyId && replyContacts.get(replyId);
+    for (const ref of replyContact ? [sourceRef, replyContact] : [sourceRef]) {
+      const children = descendants.get(ref) ?? new Set<string>();
+      children.add(newRef);
+      descendants.set(ref, children);
+    }
+  }
+  for (const ref of matched) {
+    contacts.add(ref);
+    for (const child of descendants.get(ref) ?? []) matched.add(child);
+  }
+}
 
 async function shredMessages(tx: Prisma.TransactionClient, workspaceId: string, ids: string[], now: Date) {
   if (!ids.length) return 0;
@@ -21,17 +95,27 @@ async function shredMessages(tx: Prisma.TransactionClient, workspaceId: string, 
 
 export async function eraseFollowupMail(
   tx: Prisma.TransactionClient, workspaceId: string,
-  input: { buyerCompanyId: string | null; contactIds: string[] },
+  input: { buyerCompanyId: string | null; contactIds: string[]; referrals: readonly Referral[] },
   links?: FollowupMailLinksService,
 ) {
   const { buyerCompanyId } = input;
   const now = new Date();
-  const explicitRefs = [...input.contactIds, ...(buyerCompanyId ? [buyerCompanyId] : [])];
+  const contactRefSet = new Set(input.contactIds);
+  const companyDrafts = buyerCompanyId ? await tx.followupTouch.findMany({
+    where: { workspaceId, delivery: { engagement: { buyerCompanyId } } },
+    select: { draftId: true, contactId: true, draft: { select: { contactRef: true } } },
+  }) : [];
+  for (const draft of companyDrafts) {
+    if (draft.contactId) contactRefSet.add(draft.contactId);
+    if (draft.draft.contactRef !== buyerCompanyId) contactRefSet.add(draft.draft.contactRef);
+  }
+  await addReferralContacts(tx, workspaceId, contactRefSet, new Set(companyDrafts.map(row => row.draftId)), input.referrals);
+  const initialRefs = [...contactRefSet, ...(buyerCompanyId ? [buyerCompanyId] : [])];
   const touches = await tx.followupTouch.findMany({
     where: {
       workspaceId, OR: [
-        { contactId: { in: input.contactIds } },
-        { draft: { workspaceId, contactRef: { in: explicitRefs } } },
+        { contactId: { in: [...contactRefSet] } },
+        { draft: { workspaceId, contactRef: { in: initialRefs } } },
         ...(buyerCompanyId ? [{ delivery: { engagement: { buyerCompanyId } } }] : []),
       ],
     },
@@ -39,18 +123,18 @@ export async function eraseFollowupMail(
   });
   const touchIds = touches.map(touch => touch.id);
   const threadIds = touches.flatMap(touch => touch.threads.map(thread => thread.id));
-  const contactIds = [...new Set([...input.contactIds, ...touches.flatMap(touch => touch.contactId ? [touch.contactId] : [])])];
-  const outreachRefs = [...new Set([...explicitRefs, ...contactIds])];
+  const contactIds = [...new Set([...contactRefSet, ...touches.flatMap(touch => touch.contactId ? [touch.contactId] : [])])];
+  const outreachRefs = [...new Set([...initialRefs, ...contactIds])];
   const drafts = await tx.outreachDraft.findMany({
     where: { workspaceId, OR: [
       { contactRef: { in: outreachRefs } }, { id: { in: touches.map(touch => touch.draftId) } },
     ] },
-    select: { id: true, contactRef: true, contactPointId: true, recipientEmail: true },
+    select: { id: true, contactPointId: true },
   });
   const contactPointIds = [...new Set([...touches, ...drafts].flatMap(row => row.contactPointId ? [row.contactPointId] : []))];
   const draftIds = drafts.map(draft => draft.id);
 
-  const [outbound, sends, replies] = await Promise.all([
+  const [outbound, sends, replies, addresses] = await Promise.all([
     tx.followupMessage.findMany({
       where: { workspaceId, direction: 'outbound', threadId: { in: threadIds }, erasedAt: null },
       select: {
@@ -60,52 +144,84 @@ export async function eraseFollowupMail(
     }),
     tx.outreachSend.findMany({
       where: { workspaceId, draftId: { in: draftIds } },
-      select: { id: true, draftId: true, recipientEmail: true, messageId: true, followupMessage: { select: { id: true } } },
+      select: { id: true, messageId: true, followupMessage: { select: { id: true } } },
     }),
     tx.outreachReply.findMany({
       where: { workspaceId, contactRef: { in: outreachRefs } },
-      select: { id: true, contactRef: true, recipientEmail: true, externalId: true, followupMessage: { select: { id: true } } },
+      select: { id: true, externalId: true, followupMessage: { select: { id: true } } },
     }),
+    links ? recipientAddresses(tx, workspaceId, links) : [],
   ]);
+  const erasedRefs = new Set(outreachRefs);
   const aliasKeys = new Set(outbound.flatMap(row => row.subjects.map(item => item.subjectId)));
   const knownContacts = new Set(outbound.filter(row => row.subjects.length > 0).map(row => row.thread?.touch?.contactId));
-  const draftRefs = new Map(drafts.map(draft => [draft.id, draft.contactRef]));
-  const addresses: { ref: string; email: string }[] = [];
+  const sharedKeys = new Set<string>();
+  const addressKeys = new Map<string, string[]>();
   if (links) {
-    const identifiable = [
-      ...drafts.map(row => ({ ref: row.contactRef, email: row.recipientEmail, purpose: OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL })),
-      ...sends.map(row => ({ ref: draftRefs.get(row.draftId), email: row.recipientEmail, purpose: OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL })),
-      // A matched inbound reply may come from a colleague. Only the historical manual
-      // reply's explicit subject can supply an additional recipient alias here.
-      ...replies.filter(row => !row.followupMessage).map(row => ({
-        ref: row.contactRef, email: row.recipientEmail, purpose: OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL,
-      })),
-    ];
-    for (const { ref, email, purpose } of identifiable) {
-      const address = links.readAddressBeforeErasure(workspaceId, email, purpose);
-      if (!address) continue;
-      if (ref) addresses.push({ ref, email: address });
-      const keys = links.addressKeysBeforeErasure(workspaceId, address);
-      if (keys.length && ref) knownContacts.add(ref);
+    for (const { ref, email } of addresses) {
+      if (!erasedRefs.has(ref)) continue;
+      const keys = addressKeys.get(email) ?? links.addressKeysBeforeErasure(workspaceId, email);
+      addressKeys.set(email, keys);
+      if (keys.length) knownContacts.add(ref);
       for (const key of keys) aliasKeys.add(key);
+    }
+    const covered = new Set([...addressKeys.values()].flat());
+    const hasBlindOnlyAlias = [...aliasKeys].some(key => !covered.has(key));
+    for (const { ref, email, shared } of addresses) {
+      if (!shared && erasedRefs.has(ref)) continue;
+      // A foreign address with different plaintext cannot share the keyed
+      // index. Check the rest only when an outbound alias has no plaintext.
+      const keys = addressKeys.get(email) ?? (hasBlindOnlyAlias ? links.addressKeysBeforeErasure(workspaceId, email) : []);
+      for (const key of keys) if (aliasKeys.has(key)) sharedKeys.add(key);
     }
     await links.retainLegacyErasureKeys(tx, workspaceId, now,
       sends.filter(row => !row.followupMessage).map(row => row.messageId),
       replies.filter(row => !row.followupMessage).map(row => row.externalId));
   }
 
-  const subject: Prisma.FollowupMessageSubjectWhereInput[] = [
-    { subjectKind: 'contact', subjectId: { in: outreachRefs } },
+  const direct: Prisma.FollowupMessageWhereInput[] = [
+    { threadId: { in: threadIds } },
+    { sendId: { in: sends.map(row => row.id) } },
+    { replyId: { in: replies.map(row => row.id) } },
+    { subjects: { some: { workspaceId, subjectKind: 'contact', subjectId: { in: outreachRefs } } } },
+    ...(buyerCompanyId ? [{ subjects: { some: { workspaceId, subjectKind: 'buyer_company', subjectId: buyerCompanyId } } }] : []),
+  ];
+  const addressOrPoint: Prisma.FollowupMessageSubjectWhereInput[] = [
     { subjectKind: 'contact_point', subjectId: { in: contactPointIds } },
     { subjectKind: 'address', subjectId: { in: [...aliasKeys] } },
-    ...(buyerCompanyId ? [{ subjectKind: 'buyer_company', subjectId: buyerCompanyId }] : []),
   ];
   const targets = await tx.followupMessage.findMany({
-    where: { workspaceId, erasedAt: null, OR: [
-      { threadId: { in: threadIds } }, { subjects: { some: { workspaceId, OR: subject } } },
-    ] },
-    select: { id: true, replyId: true },
+    where: { workspaceId, erasedAt: null, OR: direct }, select: { id: true, replyId: true },
   });
+  const directIds = new Set(targets.map(row => row.id));
+  const candidates = await tx.followupMessage.findMany({
+    where: { workspaceId, erasedAt: null, subjects: { some: { workspaceId, OR: addressOrPoint } } },
+    select: {
+      id: true, replyId: true, sendId: true,
+      thread: { select: { touchId: true } },
+      subjects: { where: { workspaceId }, select: { subjectKind: true, subjectId: true } },
+    },
+  });
+  const indirect = candidates.filter(row => !directIds.has(row.id));
+  const isBound = (row: typeof indirect[number]) => Boolean(row.thread?.touchId || row.replyId || row.sendId ||
+    row.subjects.some(item => item.subjectKind === 'contact' || item.subjectKind === 'buyer_company'));
+  for (const row of indirect.filter(isBound)) {
+    for (const item of row.subjects) if (item.subjectKind === 'address') sharedKeys.add(item.subjectId);
+  }
+  const pointIds = new Set(contactPointIds);
+  for (const row of indirect) {
+    if (isBound(row)) continue;
+    if (row.subjects.some(item => item.subjectKind === 'contact_point' && pointIds.has(item.subjectId))) {
+      targets.push({ id: row.id, replyId: row.replyId });
+      continue;
+    }
+    const keys = row.subjects.filter(item => item.subjectKind === 'address').map(item => item.subjectId);
+    if (keys.some(key => aliasKeys.has(key) && sharedKeys.has(key))) continue;
+    if (keys.some(key => aliasKeys.has(key))) targets.push({ id: row.id, replyId: row.replyId });
+  }
+  for (const address of addresses) {
+    address.shared ||= addressKeys.get(address.email)?.some(key => sharedKeys.has(key)) ?? false;
+  }
   const erased = await shredMessages(tx, workspaceId, targets.map(row => row.id), now);
   const removedTouches = await tx.followupTouch.deleteMany({ where: { workspaceId, id: { in: touchIds } } });
   const uncertain = Boolean(buyerCompanyId) || contactIds.some(contact => !knownContacts.has(contact));

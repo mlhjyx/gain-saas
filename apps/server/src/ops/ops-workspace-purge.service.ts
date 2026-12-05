@@ -11,6 +11,7 @@ import { lockFollowupClass } from '../shared/followup-classification.js';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { WORKSPACE_PURGE_AUDIT_REFERENCES } from '../shared/audit.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -392,11 +393,12 @@ export class OpsWorkspacePurgeService {
       `;
       if (removedPrincipals.count) freshDeletedCounts.followup_service_principal = removedPrincipals.count;
 
-      // 4. 清除该工作空间各域审计中的主体副本，保留操作人 ID、动作和时间。
+      // 4. 各域审计清除主体副本，清理操作只存审批或回执 ID 的审计可保留。
       const redactedAudit = await tx.auditLog.updateMany({
         where: {
           workspaceId,
           OR: [{ target: { not: null } }, { detail: { not: { redacted: true } } }],
+          NOT: WORKSPACE_PURGE_AUDIT_REFERENCES,
         },
         data: { detail: { redacted: true }, target: null },
       });

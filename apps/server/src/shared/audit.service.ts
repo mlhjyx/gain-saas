@@ -2,6 +2,22 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from './prisma.service.js';
 
+// These ops events point to an approval or purge receipt by ID. Legacy purge
+// events with a free-text detail are still eligible for privacy erasure.
+export const WORKSPACE_PURGE_AUDIT_REFERENCES = {
+  realm: 'ops',
+  action: { in: [
+    'workspace.purge.approval_requested',
+    'workspace.purge.approval_granted',
+    'workspace.purge.started',
+    'workspace.purge.retried',
+    'workspace.purge.failed',
+    'workspace.purge',
+  ] },
+  target: { not: null },
+  detail: { equals: Prisma.DbNull },
+} satisfies Prisma.AuditLogWhereInput;
+
 /**
  * 控制面审计(A7):注册/登录/登出/邀请/角色变更/移除/工作空间创建与切换全量留痕。
  * SaaS 自查库,不依赖引擎。
