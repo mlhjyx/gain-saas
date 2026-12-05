@@ -20,6 +20,7 @@ import { fetchEngineReadiness } from './ops-engine-readiness.js';
 import { OpsExportThrottle } from './ops-export-throttle.js';
 import { OpsTemporalService, SCHEDULE_WORKFLOW_WHITELIST } from './ops-temporal.service.js';
 import { DEFAULT_STORAGE_QUOTA } from '../tenant/workspace-context.controller.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 
 type Row = Record<string, unknown>;
 
@@ -174,6 +175,7 @@ export class OpsService {
     private readonly audit: AuditService,
     private readonly prisma: PrismaService,
     private readonly exportThrottle: OpsExportThrottle,
+    private readonly realtime: RealtimeEventsService,
   ) {}
 
   /** 导出入闸：每个操作员每小时最多 N 次（OPS_EXPORT_HOURLY_LIMIT）。 */
@@ -393,7 +395,7 @@ export class OpsService {
         data: { enabled: status === 'ACTIVE' },
       });
       if (status === 'ACTIVE') {
-        return { before: current, after: updated, revokedAuthorizations: 0, revokedSessions: 0 };
+        return { before: current, after: updated, revokedAuthorizations: 0, revokedSessions: [] };
       }
       // M2.0：停用/归档联动撤销该空间全部未过期执行授权（campaign 控制面 §8）与活跃租户会话。
       const authResult = await tx.campaignExecutionAuthorization.updateMany({
@@ -405,7 +407,7 @@ export class OpsService {
         select: { userId: true },
       });
       const memberIds = members.map((member) => member.userId);
-      const sessionResult = await tx.session.updateMany({
+      const sessions = await tx.session.updateManyAndReturn({
         where: {
           realm: 'tenant',
           subjectType: 'user',
@@ -416,21 +418,26 @@ export class OpsService {
           ],
         },
         data: { revokedAt: now },
+        select: { jti: true },
       });
       return {
         before: current,
         after: updated,
         revokedAuthorizations: authResult.count,
-        revokedSessions: sessionResult.count,
+        revokedSessions: sessions,
       };
     });
+    if (after.status !== 'ACTIVE') {
+      this.realtime.disconnectWorkspaceAccess(after.id);
+      this.realtime.disconnectSessions(revokedSessions);
+    }
     await this.audit.record({
       realm: 'ops',
       actorId,
       workspaceId: id,
       action: 'workspace.status',
       target: String(before.name),
-      detail: { before, after, revokedAuthorizations, revokedSessions },
+      detail: { before, after, revokedAuthorizations, revokedSessions: revokedSessions.length },
     });
     return { workspace: after };
   }
@@ -1033,13 +1040,17 @@ export class OpsService {
     }
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
-    const updated = await this.prisma.user.update({ where: { id: userId }, data: { status } });
-    if (status === 'disabled') {
-      await this.prisma.session.updateMany({
-        where: { realm: 'tenant', subjectType: 'user', subjectId: userId, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const next = await tx.user.update({ where: { id: user.id }, data: { status } });
+      if (status === 'disabled') {
+        await tx.session.updateMany({
+          where: { realm: 'tenant', subjectType: 'user', subjectId: next.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return next;
+    });
+    if (status === 'disabled') this.realtime.disconnectUser(updated.id);
     await this.audit.record({
       realm: 'ops',
       actorId,

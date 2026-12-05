@@ -16,6 +16,7 @@ import { OpsService } from './ops.service.js';
 import { OpsSessionService } from './ops-session.service.js';
 import { OpsTemporalService } from './ops-temporal.service.js';
 import { ServiceModule } from '../service/service.module.js';
+import { RealtimeEventsModule } from '../tenant/realtime-events.module.js';
 import { OpsCampaignMetricsService } from './ops-campaign-metrics.service.js';
 import { OpsChannelsService } from './ops-channels.service.js';
 import { OpsAlertsService } from './ops-alerts.service.js';
@@ -31,7 +32,7 @@ import { CooperationIntentService } from '../cooperation/cooperation.service.js'
  * 与租户域互不可调:ops cookie/realm 独立;tenant session 不能进 /api/ops。
  */
 @Module({
-  imports: [ConfigModule, ServiceModule],
+  imports: [ConfigModule, ServiceModule, RealtimeEventsModule],
   controllers: [
     OpsAuthController,
     OpsController,

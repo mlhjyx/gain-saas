@@ -14,6 +14,7 @@ import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // eslint-disable-next-line no-control-regex -- 拒绝幂等键中的控制字符。
@@ -146,6 +147,7 @@ export class OpsWorkspacePurgeService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly realtime: RealtimeEventsService,
   ) {}
 
   async getPurgeReceipt(workspaceId: string): Promise<WorkspacePurgeReceiptDto | null> {
@@ -449,6 +451,7 @@ export class OpsWorkspacePurgeService {
     if (phase1.replay) {
       return phase1.receipt;
     }
+    this.realtime.disconnectWorkspaceAccess(workspaceId);
 
     // Phase 2（事务外）：调用引擎内部整空间物理清理接口
     const engineResult = await this.invokeEnginePurge(workspaceId, token, {

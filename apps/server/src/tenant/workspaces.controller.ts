@@ -5,6 +5,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import { TenantGuard } from './tenant.guard.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 
 /**
  * 工作空间管理(A3/SD2):一企一空间——空间随企业注册创建，成员经邀请加入；
@@ -23,6 +24,7 @@ export class WorkspacesController {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly sessions: SessionService,
+    private readonly realtime: RealtimeEventsService,
     @Optional() private readonly engine?: EngineHttp,
   ) {}
 
@@ -149,6 +151,7 @@ export class WorkspacesController {
         data: { revokedAt: new Date() },
       });
     });
+    this.realtime.disconnectWorkspaceAccess(workspaceId, tenant.userId);
     await this.audit.record({ realm: 'tenant', actorId: tenant.userId, workspaceId, action: 'workspaces.leave', target: workspaceId });
     if (workspaceId === tenant.workspaceId) {
       await this.sessions.revoke(tenant.jti);

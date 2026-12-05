@@ -5,6 +5,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { shouldRefreshSession } from './auth.helpers.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 
 /**
  * SaaS 自有会话:HS256 JWT(httpOnly cookie)+ session 行(可吊销)。
@@ -31,6 +32,7 @@ export class SessionService {
   constructor(
     @Inject(APP_CONFIG) config: AppConfig,
     private readonly prisma: PrismaService,
+    private readonly realtime: RealtimeEventsService,
   ) {
     this.secret = new TextEncoder().encode(config.SESSION_SECRET);
     this.ttlSeconds = config.SESSION_TTL_MINUTES * 60;
@@ -78,6 +80,7 @@ export class SessionService {
 
   async revoke(jti: string): Promise<void> {
     await this.prisma.session.updateMany({ where: { jti }, data: { revokedAt: new Date() } });
+    this.realtime.disconnectSessions([{ jti }]);
   }
 
   clearCookieOptions() {
