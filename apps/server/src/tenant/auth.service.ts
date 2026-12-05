@@ -227,8 +227,9 @@ export class AuthService {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
     await this.sessions.revoke(jti);
-    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId, action: 'auth.switch_workspace', target: workspaceId });
-    return this.sessions.issue(userId, workspaceId, membership.role as 'admin' | 'member');
+    const targetWorkspaceId = membership.workspaceId;
+    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId: targetWorkspaceId, action: 'auth.switch_workspace', target: targetWorkspaceId });
+    return this.sessions.issue(userId, targetWorkspaceId, membership.role as 'admin' | 'member');
   }
 
   async createInvitation(workspaceId: string, actorId: string, input: Record<string, unknown>) {

@@ -116,10 +116,11 @@ export class WorkspacesController {
   }
 
   @Post(':workspaceId/leave')
-  async leave(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param('workspaceId') workspaceId: string) {
+  async leave(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param('workspaceId') inputWorkspaceId: string) {
     const tenant = req.tenant!;
-    if (!this.isUuid(workspaceId)) throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
-    await this.prisma.withWorkspace(workspaceId, async (tx) => {
+    if (!this.isUuid(inputWorkspaceId)) throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
+    const workspaceId = inputWorkspaceId.toLowerCase();
+    const revokedSessions = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-membership'), hashtext(${workspaceId}))`;
       const membership = await tx.membership.findFirst({
         where: { userId: tenant.userId, workspaceId, status: 'active' },
@@ -140,21 +141,22 @@ export class WorkspacesController {
         throw new BadRequestException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员；请先移交管理员角色' } });
       }
       await tx.membership.update({ where: { id: membership.id }, data: { status: 'left' } });
-      await tx.session.updateMany({
+      return tx.session.updateManyAndReturn({
         where: {
           realm: 'tenant',
           subjectType: 'user',
           subjectId: tenant.userId,
-          workspaceId,
+          OR: [{ workspaceId }, { workspaceId: null }],
           revokedAt: null,
         },
         data: { revokedAt: new Date() },
+        select: { jti: true },
       });
     });
     this.realtime.disconnectWorkspaceAccess(workspaceId, tenant.userId);
+    this.realtime.disconnectSessions(revokedSessions);
     await this.audit.record({ realm: 'tenant', actorId: tenant.userId, workspaceId, action: 'workspaces.leave', target: workspaceId });
     if (workspaceId === tenant.workspaceId) {
-      await this.sessions.revoke(tenant.jti);
       const clearOpts = this.sessions.clearCookieOptions?.();
       if (clearOpts) res.clearCookie(SESSION_COOKIE, clearOpts);
       else res.clearCookie(SESSION_COOKIE);

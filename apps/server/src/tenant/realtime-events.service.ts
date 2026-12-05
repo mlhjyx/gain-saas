@@ -27,7 +27,7 @@ export interface RealtimeClientHandle {
   readonly id: string;
   readonly workspaceId: string;
   readonly userId: string;
-  readonly authorize: () => Promise<boolean>;
+  readonly authorize: () => Promise<'valid' | 'invalid' | 'unavailable'>;
   readonly activate: () => void;
   readonly unsubscribe: () => void;
 }
@@ -53,10 +53,10 @@ interface ConnectedClient {
   readonly workspaceId: string;
   readonly userId: string;
   readonly jti: string;
-  readonly exp: number;
   readonly res: Pick<Response, 'write' | 'destroy' | 'writableEnded' | 'destroyed'>;
   active: boolean;
   closed: boolean;
+  accessCheckFailed: boolean;
 }
 
 interface PendingCoalescedEvent {
@@ -79,6 +79,7 @@ const DEFAULT_HEARTBEAT_MS = 25_000;
 const DEFAULT_COALESCE_MS = 250;
 const DEFAULT_CROSS_PROCESS_SYNC_MS = 5_000;
 const ACCESS_RECHECK_MS = 30_000;
+const ACCESS_RECHECK_RETRY_MS = 5_000;
 const ACCESS_RECHECK_CONCURRENCY = 4;
 const MAX_SEEN_IDS_PER_WORKSPACE = 500;
 const MAX_SYNC_ROWS_PER_TICK = 50;
@@ -228,6 +229,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private crossProcessSyncTimer: NodeJS.Timeout | null = null;
   private accessRecheckTimer: NodeJS.Timeout | null = null;
+  private nextFullAccessRecheckAt = 0;
   private syncInFlight = false;
   private accessRecheckInFlight = false;
 
@@ -287,14 +289,13 @@ export class RealtimeEventsService implements OnModuleDestroy {
   }
 
   getWorkspaceConnectionCount(workspaceId: string): number {
-    return this.clientsByWorkspace.get(workspaceId)?.size ?? 0;
+    return this.clientsByWorkspace.get(workspaceId.toLowerCase())?.size ?? 0;
   }
 
   subscribe(input: {
     workspaceId: string;
     userId: string;
     jti: string;
-    exp: number;
     res: ConnectedClient['res'];
   }): SubscribeResult {
     const globalLimit = this.maxTotal();
@@ -302,28 +303,29 @@ export class RealtimeEventsService implements OnModuleDestroy {
       return { ok: false, reason: 'GLOBAL_LIMIT', limit: globalLimit };
     }
 
+    const workspaceId = input.workspaceId.toLowerCase();
     const wsLimit = this.maxPerWorkspace();
-    let bucket = this.clientsByWorkspace.get(input.workspaceId);
+    let bucket = this.clientsByWorkspace.get(workspaceId);
     if (bucket && bucket.size >= wsLimit) {
       return { ok: false, reason: 'WORKSPACE_LIMIT', limit: wsLimit };
     }
 
     const client: ConnectedClient = {
       id: randomUUID(),
-      workspaceId: input.workspaceId,
+      workspaceId,
       userId: input.userId,
       jti: input.jti,
-      exp: input.exp,
       res: input.res,
       active: false,
       closed: false,
+      accessCheckFailed: false,
     };
 
     if (!bucket) {
       bucket = new Set<ConnectedClient>();
-      this.clientsByWorkspace.set(input.workspaceId, bucket);
+      this.clientsByWorkspace.set(workspaceId, bucket);
       const now = new Date();
-      this.workspaceCursors.set(input.workspaceId, {
+      this.workspaceCursors.set(workspaceId, {
         eventSince: now,
         notificationSince: now,
         seenEventIds: new Set<string>(),
@@ -345,7 +347,8 @@ export class RealtimeEventsService implements OnModuleDestroy {
         userId: client.userId,
         authorize: async () => {
           const valid = await this.findValidClients(client.workspaceId, [client]);
-          return !client.closed && valid.has(client);
+          if (valid === null) return 'unavailable';
+          return !client.closed && valid.has(client) ? 'valid' : 'invalid';
         },
         activate: () => { client.active = true; },
         unsubscribe,
@@ -377,7 +380,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
     }
   }
 
-  private async findValidClients(workspaceId: string, clients: readonly ConnectedClient[]): Promise<Set<ConnectedClient>> {
+  private async findValidClients(workspaceId: string, clients: readonly ConnectedClient[]): Promise<Set<ConnectedClient> | null> {
     try {
       const [memberships, sessions] = await this.prisma.withWorkspace(workspaceId, async (tx) => {
         return Promise.all([
@@ -410,26 +413,38 @@ export class RealtimeEventsService implements OnModuleDestroy {
         const session = sessionsByJti.get(client.jti);
         return activeUsers.has(client.userId) &&
           session?.subjectId === client.userId &&
-          session.expiresAt.getTime() > now && client.exp * 1000 > now;
+          session.expiresAt.getTime() > now;
       }));
-    } catch {
-      this.logger.warn('SSE 权限复核查询失败，关闭无法确认权限的连接');
-      return new Set();
+    } catch (err) {
+      // Prisma 错误正文可能含连接信息或查询参数，只记录错误类型和诊断码。
+      const error = err as { name?: string; code?: string; errorCode?: string };
+      this.logger.warn(`SSE 权限复核查询失败 workspace=${workspaceId} error=${error?.name ?? 'Unknown'} code=${error?.code ?? error?.errorCode ?? 'unknown'}`);
+      return null;
     }
   }
 
   private async recheckAccess(): Promise<void> {
     if (this.accessRecheckInFlight) return;
+    const now = Date.now();
+    const fullCheck = now >= this.nextFullAccessRecheckAt;
+    if (fullCheck) this.nextFullAccessRecheckAt = now + ACCESS_RECHECK_MS;
     this.accessRecheckInFlight = true;
     try {
       const workspaces = [...this.clientsByWorkspace.entries()];
       for (let offset = 0; offset < workspaces.length; offset += ACCESS_RECHECK_CONCURRENCY) {
         await Promise.all(workspaces.slice(offset, offset + ACCESS_RECHECK_CONCURRENCY).map(async ([workspaceId, bucket]) => {
-          const clients = [...bucket].filter((client) => client.active);
+          const clients = [...bucket].filter((client) => !client.closed && client.active && (fullCheck || client.accessCheckFailed));
           if (clients.length === 0) return;
           const valid = await this.findValidClients(workspaceId, clients);
           for (const client of clients) {
-            if (!valid.has(client)) this.closeClient(client);
+            if (valid === null) {
+              if (client.accessCheckFailed) this.closeClient(client);
+              else client.accessCheckFailed = true;
+            } else if (valid.has(client)) {
+              client.accessCheckFailed = false;
+            } else {
+              this.closeClient(client);
+            }
           }
         }));
       }
@@ -442,12 +457,13 @@ export class RealtimeEventsService implements OnModuleDestroy {
    * 仅向指定 workspaceId 的已连接客户端发送事件；支持轻量合并（coalesceKey）。
    */
   publish(
-    workspaceId: string,
+    inputWorkspaceId: string,
     type: Exclude<RealtimeEventType, 'heartbeat'>,
     data: Record<string, unknown> = {},
     options: { coalesceKey?: string; immediate?: boolean } = {},
   ): void {
-    if (!workspaceId) return;
+    if (!inputWorkspaceId) return;
+    const workspaceId = inputWorkspaceId.toLowerCase();
     const bucket = this.clientsByWorkspace.get(workspaceId);
     if (!bucket || bucket.size === 0) return;
 
@@ -500,7 +516,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
     try {
       const activeWorkspaceIds = [...this.clientsByWorkspace.keys()];
       for (const workspaceId of activeWorkspaceIds) {
-        if (!this.clientsByWorkspace.has(workspaceId)) continue;
+        if (!this.canDeliverBusinessEvents(workspaceId)) continue;
         const cursor = this.workspaceCursors.get(workspaceId);
         if (!cursor) continue;
 
@@ -545,8 +561,8 @@ export class RealtimeEventsService implements OnModuleDestroy {
             };
           });
 
-          // 再次确认工作空间在异步查询期间尚未全部断开，防止写入已清理游标。
-          if (!this.clientsByWorkspace.has(workspaceId)) continue;
+          // 查库期间若所有连接都已断开或进入复核等待，保留当前游标。
+          if (this.workspaceCursors.get(workspaceId) !== cursor || !this.canDeliverBusinessEvents(workspaceId)) continue;
 
           for (const ev of delta.events) {
             if (ev.createdAt > cursor.eventSince) {
@@ -596,10 +612,11 @@ export class RealtimeEventsService implements OnModuleDestroy {
   }
 
   private deliver(
-    workspaceId: string,
+    inputWorkspaceId: string,
     type: RealtimeEventType,
     data: Record<string, unknown>,
   ): void {
+    const workspaceId = inputWorkspaceId.toLowerCase();
     const bucket = this.clientsByWorkspace.get(workspaceId);
     if (!bucket || bucket.size === 0) return;
 
@@ -618,6 +635,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
         continue;
       }
       if (!client.active) continue;
+      if (client.accessCheckFailed && type !== 'heartbeat') continue;
       try {
         client.res.write(frame);
       } catch {
@@ -627,6 +645,13 @@ export class RealtimeEventsService implements OnModuleDestroy {
     for (const dead of stale) {
       this.closeClient(dead);
     }
+  }
+
+  private canDeliverBusinessEvents(workspaceId: string): boolean {
+    for (const client of this.clientsByWorkspace.get(workspaceId) ?? []) {
+      if (client.active && !client.accessCheckFailed) return true;
+    }
+    return false;
   }
 
   private closeClient(client: ConnectedClient): void {
@@ -690,9 +715,10 @@ export class RealtimeEventsService implements OnModuleDestroy {
 
   private ensureAccessRecheck(): void {
     if (this.accessRecheckTimer !== null || this.totalConnections === 0) return;
+    this.nextFullAccessRecheckAt = Date.now() + ACCESS_RECHECK_MS;
     this.accessRecheckTimer = setInterval(() => {
       void this.recheckAccess();
-    }, ACCESS_RECHECK_MS);
+    }, ACCESS_RECHECK_RETRY_MS);
     this.accessRecheckTimer.unref();
   }
 

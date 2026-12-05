@@ -43,18 +43,47 @@ export class SessionService {
     const jti = randomBytes(16).toString('hex');
     const now = Math.floor(Date.now() / 1000);
     const exp = now + this.ttlSeconds;
-    const token = await new SignJWT({ wid: workspaceId, role })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuer('gain-saas:tenant')
-      .setSubject(userId)
-      .setJti(jti)
-      .setIssuedAt(now)
-      .setExpirationTime(exp)
-      .sign(this.secret);
+    const claims = { userId, workspaceId, role, jti, exp };
+    const token = await this.sign(claims, now);
     await this.prisma.session.create({
       data: { jti, realm: 'tenant', subjectType: 'user', subjectId: userId, workspaceId, expiresAt: new Date(exp * 1000) },
     });
-    return { token, claims: { userId, workspaceId, role, jti, exp } };
+    return { token, claims };
+  }
+
+  async refresh(claims: SessionClaims, role: SessionClaims['role']): Promise<{ token: string; claims: SessionClaims } | null> {
+    const now = new Date();
+    const issuedAt = Math.floor(now.getTime() / 1000);
+    const exp = issuedAt + this.ttlSeconds;
+    const expiresAt = new Date(exp * 1000);
+    // 保留 jti，且并发时较早发起的写入不能缩短已续期的会话。
+    const { count } = await this.prisma.session.updateMany({
+      where: {
+        jti: claims.jti,
+        realm: 'tenant',
+        subjectType: 'user',
+        subjectId: claims.userId,
+        revokedAt: null,
+        expiresAt: { gt: now, lte: expiresAt },
+        OR: [{ workspaceId: claims.workspaceId }, { workspaceId: null }],
+      },
+      data: { expiresAt },
+    });
+    if (count === 0) return null;
+    const renewedClaims = { ...claims, role, exp };
+    const token = await this.sign(renewedClaims, issuedAt);
+    return { token, claims: renewedClaims };
+  }
+
+  private sign(claims: SessionClaims, issuedAt: number): Promise<string> {
+    return new SignJWT({ wid: claims.workspaceId, role: claims.role })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuer('gain-saas:tenant')
+      .setSubject(claims.userId)
+      .setJti(claims.jti)
+      .setIssuedAt(issuedAt)
+      .setExpirationTime(claims.exp)
+      .sign(this.secret);
   }
 
   async verify(token: string): Promise<SessionClaims | null> {
@@ -62,13 +91,14 @@ export class SessionService {
       const { payload } = await jwtVerify(token, this.secret, { issuer: 'gain-saas:tenant' });
       const role = payload.role === 'admin' ? 'admin' : payload.role === 'member' ? 'member' : null;
       if (!payload.sub || typeof payload.wid !== 'string' || !role) return null;
+      const workspaceId = payload.wid.toLowerCase();
       // 吊销/过期检查(session 表为准,cookie 只是凭证载体)
       const row = await this.prisma.session.findUnique({ where: { jti: String(payload.jti) } });
       if (!row || row.realm !== 'tenant' || row.revokedAt || row.expiresAt.getTime() < Date.now()) return null;
-      if (row.workspaceId !== null && row.workspaceId !== payload.wid) return null;
+      if (row.workspaceId !== null && row.workspaceId !== workspaceId) return null;
       return {
         userId: payload.sub,
-        workspaceId: payload.wid,
+        workspaceId,
         role,
         jti: String(payload.jti),
         exp: Number(payload.exp),

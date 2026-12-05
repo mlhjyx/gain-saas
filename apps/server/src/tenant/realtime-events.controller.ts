@@ -17,6 +17,7 @@ export class RealtimeEventsController {
 
   @Get('stream')
   async stream(@Req() req: Request, @Res() res: Response): Promise<void> {
+    if (req.destroyed || res.destroyed || res.writableEnded) return;
     const tenant = req.tenant;
     if (!tenant?.workspaceId || !tenant?.userId) {
       res.status(HttpStatus.UNAUTHORIZED).json({
@@ -29,7 +30,6 @@ export class RealtimeEventsController {
       workspaceId: tenant.workspaceId,
       userId: tenant.userId,
       jti: tenant.jti,
-      exp: tenant.exp,
       res,
     });
 
@@ -65,7 +65,14 @@ export class RealtimeEventsController {
       cleanup();
       return;
     }
-    if (!authorized) {
+    if (authorized === 'unavailable') {
+      cleanup();
+      res.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+        error: { code: 'SERVICE_UNAVAILABLE', message: '暂时无法确认实时连接权限，请稍后重试' },
+      });
+      return;
+    }
+    if (authorized === 'invalid') {
       cleanup();
       res.status(HttpStatus.UNAUTHORIZED).json({
         error: { code: 'AUTH_REQUIRED', message: '实时连接的会话或成员资格已失效' },
@@ -76,7 +83,7 @@ export class RealtimeEventsController {
     const connectedFrame = formatSseFrame({
       id: randomUUID(),
       type: 'heartbeat',
-      workspaceId: tenant.workspaceId,
+      workspaceId: subscribed.handle.workspaceId,
       occurredAt: new Date().toISOString(),
       data: { connected: true, serverTime: new Date().toISOString() },
     });
