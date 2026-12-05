@@ -18,6 +18,36 @@ export interface ErrorCopy {
 }
 
 export const ENGINE_ERROR_COPY = {
+  PROFILE_SUGGESTION_STALE: {
+    title: '档案已变更',
+    why: '这条建议基于较早的档案版本。',
+    next: '刷新档案后重新提交。审核时可以驳回旧建议。',
+    en: {
+      title: 'The profile has changed',
+      why: 'This suggestion uses an earlier profile version.',
+      next: 'Refresh the profile and submit again. Reviewers can reject the earlier suggestion.',
+    },
+  },
+  PROFILE_SUGGESTION_ALREADY_REVIEWED: {
+    title: '这条建议已处理',
+    why: '这条建议已被批准或驳回。',
+    next: '刷新待审列表。',
+    en: {
+      title: 'This suggestion has been reviewed',
+      why: 'It has already been approved or rejected.',
+      next: 'Refresh the list of pending suggestions.',
+    },
+  },
+  COMPANY_NOT_EDITABLE: {
+    title: '当前档案无法编辑',
+    why: '只有草稿档案支持编辑和应用修改建议。',
+    next: '刷新后查看档案状态。管理员可以驳回待审建议。',
+    en: {
+      title: 'This profile cannot be edited',
+      why: 'Only draft profiles support edits and suggested changes.',
+      next: 'Refresh to check the profile status. Administrators can reject pending suggestions.',
+    },
+  },
   SUPPRESSED: {
     title: '该对象在禁联名单中,不能继续操作',
     why: '退订、投诉或删除请求过的对象,任何对外动作前都会被拦下,这是合规红线。',

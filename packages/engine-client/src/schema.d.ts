@@ -174,7 +174,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 检查邮箱是否被租户禁联名单或平台全局抑制命中
+         * 检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制
          * @description 任一命中即 suppressed=true；调用方必须 fail closed。返回规范化邮箱的 SHA-256 与命中来源，不回传明文。
          */
         post: operations["OutreachDncController_check_v1"];
@@ -195,7 +195,7 @@ export interface paths {
         put?: never;
         /**
          * 写入平台级外联抑制（退订/投诉/退信）
-         * @description 规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。
+         * @description 服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。
          */
         post: operations["OutreachDncController_suppress_v1"];
         delete?: never;
@@ -367,7 +367,7 @@ export interface paths {
         put?: never;
         /**
          * 注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）
-         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。
+         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -407,7 +407,7 @@ export interface paths {
         put?: never;
         /**
          * 人工确认企业可用（REVIEW → ACTIVE，显式 Gate 出口）
-         * @description 人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 acquisition:review。
+         * @description 人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 profile:write:formal。
          */
         post: operations["CompanyController_confirm_v1"];
         delete?: never;
@@ -470,6 +470,58 @@ export interface paths {
         get: operations["MarketRecommendationsController_recommend_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/profile-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看待审档案建议（按提交时间取最早 50 条） */
+        get: operations["CompanyProfileSuggestionsController_list_v1"];
+        put?: never;
+        /** 提交 DRAFT 档案修改建议，待管理员审批 */
+        post: operations["CompanyProfileSuggestionsController_submit_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 批准档案建议，在同一事务正式写入档案 */
+        post: operations["CompanyProfileSuggestionsController_approve_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 驳回档案建议，保留正式档案 */
+        post: operations["CompanyProfileSuggestionsController_reject_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -652,7 +704,7 @@ export interface paths {
         post?: never;
         /**
          * 软删资料（恢复窗口内可由运营恢复；物理清理见 DSR/清理管线）
-         * @description 软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 acquisition:review。
+         * @description 软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。
          */
         delete: operations["SellerDocumentsController_remove_v1"];
         options?: never;
@@ -815,7 +867,7 @@ export interface paths {
         put?: never;
         /**
          * 审批通过（NEEDS_REVIEW → APPROVED），发 ClaimApproved 事件
-         * @description 审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 acquisition:review。
+         * @description 审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 claims:review:formal。
          */
         post: operations["ClaimController_approve_v1"];
         delete?: never;
@@ -835,7 +887,7 @@ export interface paths {
         put?: never;
         /**
          * 驳回（NEEDS_REVIEW → REVOKED）
-         * @description 驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 acquisition:review。
+         * @description 驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 claims:review:formal。
          */
         post: operations["ClaimController_reject_v1"];
         delete?: never;
@@ -1170,8 +1222,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 记录线索真实驳回或外联结果反馈，自动沉淀 ICP 排除规则与反例
-         * @description 接收人工驳回（同行/行业不符/失效站点等）、退订、退信或正向回复反馈，自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。
+         * 记录线索审核驳回并更新 ICP 排除规则与反例
+         * @description 接收人工驳回（同行/行业不符/失效站点等），自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。
          */
         post: operations["IcpController_recordFeedbackLearning_v1"];
         delete?: never;
@@ -1194,26 +1246,6 @@ export interface paths {
         get: operations["IcpController_feedbackLearningSummary_v1"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/icps/outcomes/outreach": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重
-         * @description 由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。
-         */
-        post: operations["IcpController_recordOutreachOutcome_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2859,6 +2891,8 @@ export interface components {
              * @enum {string|null}
              */
             websiteChannel?: "official_website" | "alibaba_1688" | "alibaba_intl" | null;
+            /** @description 档案修订版本，用于提交修改建议时检测过期表单 */
+            version: number;
             /** @enum {string} */
             status: "DRAFT" | "ENRICHING" | "REVIEW" | "ACTIVE";
             /** @description 行业（注册引导填写或理解工作流回填） */
@@ -3020,6 +3054,40 @@ export interface components {
             confidence: number | null;
             /** Format: date-time */
             createdAt: string;
+        };
+        CompanyProfileSuggestionDto: {
+            /** Format: uuid */
+            id: string;
+            baseVersion: number;
+            patch: components["schemas"]["UpdateCompanyDto"];
+            /** @enum {string} */
+            status: "PENDING" | "APPROVED" | "REJECTED";
+            /** Format: date-time */
+            createdAt: string;
+        };
+        SubmitCompanyProfileSuggestionDto: {
+            /** @description 企业名称 */
+            name?: string;
+            /**
+             * Format: uri
+             * @description 企业官网（http/https）；补填后将可启动理解
+             */
+            website?: string;
+            /** @description 所属行业 */
+            industry?: string;
+            /** @description 受控行业码；不随 industry 一起给出时，改为自由文本会清空受控码。 */
+            industryCode?: string;
+            /** @description 目标市场（ISO 3166-1 alpha-2），最多 30 个 */
+            targetMarkets?: string[];
+            /**
+             * Format: email
+             * @description 业务邮箱
+             */
+            businessEmail?: string;
+            /** @description 简短产品与工厂描述（1~2000 字；写回企业简介） */
+            productDescription?: string;
+            /** @description 正在编辑的档案版本 */
+            expectedVersion: number;
         };
         PresignSellerDocumentResponseDto: {
             /** Format: uuid */
@@ -3512,10 +3580,10 @@ export interface components {
             /** @description 公司所属行业（可选，用于反例上下文与排除沉淀） */
             industry?: string;
             /**
-             * @description 真实外联或人工审核结果类型
+             * @description 人工获客审核驳回；外联结果通过 v2 签收
              * @enum {string}
              */
-            outcome: "rejected" | "replied_positive" | "booked_meeting" | "opt_out" | "wrong_contact" | "bounced";
+            outcome: "rejected";
             /**
              * @description 当 outcome 为 rejected 时的结构化驳回原因
              * @enum {string}
@@ -3524,48 +3592,6 @@ export interface components {
             /** @description 可选：补充沉淀到 peer_exclusions.excluded_keywords 的排除关键词 */
             excludedKeywords?: string[];
             /** @description 可选人工备注（写入反例前会自动脱敏去除个人邮箱与电话） */
-            note?: string;
-        };
-        RecordOutreachOutcomeDto: {
-            /** @description 幂等事件键（如外联回复或商机记录 UUID，不得含个人邮箱） */
-            eventId: string;
-            /**
-             * @description 外联正向回复、商机推进或硬退信信号类型
-             * @enum {string}
-             */
-            eventType: "outreach_reply_positive" | "opportunity_created" | "opportunity_won" | "outreach_hard_bounce";
-            /**
-             * Format: uuid
-             * @description 关联的线索 ID（icpId 与 leadId 至少提供其一）
-             */
-            leadId?: string;
-            /**
-             * Format: uuid
-             * @description 关联的 ICP ID（省略时按 leadId 自动反查）
-             */
-            icpId?: string;
-            /**
-             * Format: uuid
-             * @description 关联的规范公司 ID（可选，省略时按 lead 自动补齐）
-             */
-            canonicalCompanyId?: string;
-            /** @description 公司域名（非 PII，严禁包含 @） */
-            companyDomain?: string;
-            /**
-             * Format: uuid
-             * @description 匿名联系人引用 ID（仅 UUID，严禁明文邮箱/姓名）
-             */
-            contactRef?: string;
-            /**
-             * Format: date-time
-             * @description 事件发生时间（ISO-8601，省略时使用服务端当前时间）
-             */
-            occurredAt?: string;
-            /** @description 非 PII 回复意图标签（如 interested / quote_request） */
-            intent?: string;
-            /** @description 非 PII 商机阶段（如 QGO / SAO / WON） */
-            stage?: string;
-            /** @description 可选简短备注（服务端强制去除邮箱/电话/个人领英） */
             note?: string;
         };
         ExecuteTaskRefDto: {
@@ -5066,7 +5092,10 @@ export interface operations {
     OutreachDncController_suppress_v1: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN） */
+                "x-service-token": string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -5772,6 +5801,104 @@ export interface operations {
                             /** Format: date-time */
                             generatedAt: string;
                         };
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_list_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"][];
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_submit_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitCompanyProfileSuggestionDto"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"];
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_approve_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+                suggestionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"];
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_reject_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+                suggestionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"];
                     };
                 };
             };
@@ -7043,57 +7170,6 @@ export interface operations {
                                 /** Format: date-time */
                                 lastRecordedAt: string | null;
                             };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    IcpController_recordOutreachOutcome_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RecordOutreachOutcomeDto"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** Format: uuid */
-                            icpId: string;
-                            icpVersion: number;
-                            /** Format: uuid */
-                            leadId: string | null;
-                            /** Format: uuid */
-                            canonicalCompanyId: string | null;
-                            eventId: string;
-                            /** @enum {string} */
-                            eventType: "outreach_reply_positive" | "opportunity_created" | "opportunity_won" | "outreach_hard_bounce";
-                            deduplicated: boolean;
-                            /** Format: uuid */
-                            leadOutcomeId: string | null;
-                            memoryRecorded: boolean;
-                            calibration: {
-                                positiveSignals: number;
-                                negativeSignals: number;
-                                replyPositiveCount: number;
-                                opportunityCreatedCount: number;
-                                opportunityWonCount: number;
-                                hardBounceCount: number;
-                                scoreDeltaApplied: number;
-                            };
-                            /** Format: date-time */
-                            recordedAt: string;
                         };
                     };
                 };
@@ -9366,10 +9442,38 @@ export interface operations {
                             };
                             evidence: Record<string, never>[];
                             sanctions: {
-                                /** @enum {string} */
+                                /**
+                                 * @description Current verification. not_screened also covers missing or expired current evidence. The decision at delivery is reported separately.
+                                 * @enum {string}
+                                 */
                                 status: "clear" | "cleared_false_positive" | "not_screened" | "potential_match" | "confirmed_true_hit";
                                 /** Format: date-time */
                                 screened_at: string | null;
+                                list_versions?: {
+                                    [key: string]: string;
+                                };
+                                rule_version?: string;
+                                /** @description The company screening found no match at delivery, independent of current verification. */
+                                historical_clear?: {
+                                    /** Format: date-time */
+                                    screened_at: string;
+                                    list_versions: {
+                                        [key: string]: string;
+                                    };
+                                };
+                                /** @description A human cleared the company matches at delivery. These list entries are independent of current verification. */
+                                historical_false_positive?: {
+                                    /** Format: date-time */
+                                    screened_at: string;
+                                    list_versions: {
+                                        [key: string]: string;
+                                    };
+                                    rule_version: string;
+                                    matches: {
+                                        source_key: string;
+                                        external_id: string;
+                                    }[];
+                                };
                             };
                             /** Format: date-time */
                             valid_until: string | null;

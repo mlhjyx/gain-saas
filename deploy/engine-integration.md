@@ -86,7 +86,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
   "saas-admin": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:event:ack",
     "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
-    "contact-discovery:read"
+    "contact-discovery:read", "profile:write:formal", "claims:review:formal"
   ],
   "saas-member": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
@@ -102,10 +102,16 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 说明：
 - `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
+- `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。改映射前先保存原 `backend-runtime.env`。先在同一窗口换引擎镜像、执行档案建议迁移并启用新映射，再更新 SaaS 的引擎合同并上线建议入口。旧引擎遇到新 scope 会拒绝启动。
 - `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
 - `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 查询。
 - `acquisition:export` 只授予 `saas-admin`，当前用于管理员周报（`/api/reports/weekly`）与多通道作战清表（`/api/reports/battle-csv`）。
 - `ops:read` / `ops:write` 只授予运营台专用的 `saas-ops`（由服务端在 ops 会话下现铸，workspace claim 用哨兵 UUID `00000000-0000-4000-8000-000000000000`）。[对接脚本](engine-integration-apply.py) 维护管理员、成员与事件消费三种角色，合并映射时保留已存在的 `saas-ops`。
+
+如果只有 SaaS 需要回退，恢复上一 SaaS 版本即可。若还要回退引擎，先撤回依赖新接口的 SaaS 版本，再按工作区 RUNBOOK §2.4 暂停新 run 准入。档案建议迁移 `20261206120000_company_profile_suggestions` 已入库时，直接接回旧镜像会触发 `MIGRATION_REVISION_MISMATCH`。
+
+- 优先用保留已应用迁移、建议表及记录的前向修复，恢复受影响接口的原授权。构建、验证并换到与库内迁移匹配且不再要求新 scope 的引擎镜像后，再移除管理员映射中的两项授权。
+- 必须切回迁移前镜像时，按 RUNBOOK 停止引擎 API 和 Worker，校验并恢复本次切换归档的 `global_dev-before-migrate.dump`。核对最新完成迁移及角色授权，用变更前备份还原 `backend-runtime.env` 和 `runtime.compose.env`，再启动并核验旧版本就绪。恢复备份会丢失备份后的写入。本次映射用变更前备份恢复，`engine-integration-apply.py --rollback` 筛选的是旧 JWKS 切换归档。
 
 ## 3. 存量工作空间登记回填
 

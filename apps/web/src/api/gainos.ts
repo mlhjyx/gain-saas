@@ -17,6 +17,7 @@ const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
 
 export interface CompanyProfile {
   id?: string;
+  version?: number;
   name?: string | null;
   website?: string | null;
   domain?: string | null;
@@ -960,6 +961,14 @@ export interface UpdateCompanyInput {
   businessEmail?: string;
 }
 
+export interface CompanyProfileSuggestion {
+  id: string;
+  baseVersion: number;
+  patch: UpdateCompanyInput & { productDescription?: string };
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  createdAt: string;
+}
+
 export interface SellerDocument {
   id: string;
   companyId?: string;
@@ -1130,6 +1139,16 @@ export const gainosApi = {
     ),
   updateCompany: (companyId: string, input: UpdateCompanyInput) =>
     requestClient.patch<CompanyProfile>(`/companies/${companyId}`, input),
+  submitCompanyProfileSuggestion: (companyId: string, input: UpdateCompanyInput & { expectedVersion: number }) =>
+    requestClient.post<CompanyProfileSuggestion>(`/companies/${companyId}/profile-suggestions`, input, { silentErrorToast: true } as Record<string, unknown>),
+  companyProfileSuggestions: (companyId: string) =>
+    requestClient.get<CompanyProfileSuggestion[]>(`/companies/${companyId}/profile-suggestions`, { silentErrorToast: true } as Record<string, unknown>),
+  reviewCompanyProfileSuggestion: (companyId: string, suggestionId: string, decision: 'approve' | 'reject') =>
+    requestClient.post<CompanyProfileSuggestion>(
+      `/companies/${companyId}/profile-suggestions/${suggestionId}/${decision}`,
+      {},
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
   /** 只读获取企业官网理解预览（含受控行业词表与 partial 标记；不触发模型调用）。 */
   companyUnderstandingPreview: (companyId: string) =>
     requestClient.get<OnboardingPreview>(

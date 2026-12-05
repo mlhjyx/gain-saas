@@ -26,10 +26,14 @@ export interface BffRoute {
 
 export const BFF_ROUTES: readonly BffRoute[] = [
   // ── 模块 02 卖家知识中心 ──
-  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'member' },
+  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'admin' },
   { method: 'POST', saasPath: 'companies/:companyId/understanding/recompute', enginePath: '/companies/:companyId/understanding/recompute', access: 'member' },
-  { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'member' },
+  { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'member' },
+  { method: 'GET', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/approve', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/approve', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/reject', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/reject', access: 'admin' },
   { method: 'DELETE', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
   { method: 'POST', saasPath: 'companies/:companyId/website-candidates', enginePath: '/companies/:companyId/website-candidates', access: 'member' },
   // ── 模块 02 卖家资料库（Phase 2c）：浏览器直传经 BFF→引擎（binary:true 透传原始字节）──

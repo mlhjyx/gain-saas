@@ -57,6 +57,7 @@ SAAS_ROLE_MAP = {
         # M4 具名联系人面（canonical 详情/发现/猜测/验证）：窄 scope，只授管理员；
         # 引擎侧必须已发布该 scope 再应用本映射，否则引擎拒绝未知 scope。
         "contact-discovery:read",
+        "profile:write:formal", "claims:review:formal",
     ],
     "saas-member": [
         "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write",
