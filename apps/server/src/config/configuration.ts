@@ -46,11 +46,15 @@ const schema = z.object({
   PUBLIC_COOPERATION_ALLOWED_ORIGINS: z.string().default('*'),
   // SD6:design partner 阶段的注册邀请码;不配置 = 不校验(开发期)
   INVITE_CODE: z.string().optional(),
+  REGISTER_RATE_LIMIT_IP: z.coerce.number().int().min(1).max(1000).default(5),
+  REGISTER_RATE_LIMIT_EMAIL: z.coerce.number().int().min(1).max(1000).default(3),
+  REGISTER_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86_400).default(3600),
   // 事件消费(SD4):M0 默认关闭,待引擎侧角色映射配置后打开
   EVENT_CONSUMER_ENABLED: z
     .string()
     .default('false')
     .transform((v) => v === 'true'),
+  FOLLOWUP_OUTCOME_DISPATCH_ENABLED: z.string().default('false').transform(v => v === 'true'),
   EVENT_CONSUMER_INTERVAL_MS: z.coerce.number().default(120_000),
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
   // 逻辑回退可暂停跟进派生和查询，继续执行擦除与旧投影。

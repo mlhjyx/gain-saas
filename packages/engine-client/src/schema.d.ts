@@ -1220,6 +1220,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/icps/outcomes/outreach/v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 持久签收外联业务事实
+         * @description 仅当前空间的 SaaS 外联派送服务可调用，需要 outreach:outcome:write。首次与同文重投均返回 HTTP 200 和首个回执，来源为测试时标 excluded_test，其余标 held。输入时间统一为六位小数的 UTC 时间，UUID 小写，证据按 kind、id 排序，意图按代码排序，对递归排序后的 JSON 用 SHA-256。该操作只持久签收，不参与学习。异文返回 409 EVENT_ID_CONFLICT，当前空间尚无前件返回 409 PARENT_PENDING，首次迟到及原事件重投命中已擦除联系人、联系点、消息或事件时均返回 410 OUTCOME_ERASED。
+         */
+        post: operations["recordOutreachOutcomeV2"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/query-plans/{planId}/confirm": {
         parameters: {
             query?: never;
@@ -7077,6 +7097,217 @@ export interface operations {
                         };
                     };
                 };
+            };
+        };
+    };
+    recordOutreachOutcomeV2: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {integer} */
+                    schemaVersion: 2;
+                    /** Format: uuid */
+                    workspaceId: string;
+                    /** Format: uuid */
+                    eventId: string;
+                    /** @enum {string} */
+                    eventType: "engagement_created" | "contact_plan_available" | "touch_attempted" | "smtp_accepted" | "bounce_invalid_address" | "bounce_temporary" | "bounce_policy" | "out_of_office" | "unsubscribed" | "complaint" | "human_reply" | "positive_reply" | "manual_touch_completed" | "seller_reported_reply" | "inquiry_drafted" | "inquiry_rejected" | "opportunity_confirmed" | "meeting_booked" | "meeting_held" | "sample_sent" | "sample_received" | "quote_issued" | "negotiation_started" | "trial_order" | "won" | "repeat_order" | "deferred" | "lost" | "legacy_opportunity_created";
+                    /**
+                     * @description 机器观察、卖家确认与测试来源分别保留。粘贴原信和卖家复核使用 seller_confirmed，复核的前件仍保留原来源。
+                     * @enum {string}
+                     */
+                    sourceCategory: "system_observed" | "seller_confirmed" | "test_or_demo";
+                    /** @enum {string} */
+                    actorKind: "user" | "service";
+                    workspaceClassVersion: number;
+                    /** @enum {string} */
+                    producerCode: "followup_delivery" | "contact_plan" | "followup_scheduler" | "outreach_sender" | "imap_ingest" | "outreach_compliance" | "seller_record" | "opportunity" | "legacy_opportunity";
+                    /**
+                     * Format: date-time
+                     * @description RFC3339，带时区，精度最多六位小数。摘要统一使用 UTC。
+                     */
+                    occurredAt: string;
+                    /**
+                     * Format: date-time
+                     * @description RFC3339，带时区，精度最多六位小数。摘要统一使用 UTC。
+                     */
+                    recordedAt: string;
+                    context: {
+                        /** Format: uuid */
+                        engagementId: string;
+                        /** Format: uuid */
+                        deliveryId: string;
+                        /** Format: uuid */
+                        qualificationEventId: string;
+                        /** Format: uuid */
+                        leadId: string;
+                        /** Format: uuid */
+                        icpId: string;
+                        /** Format: uuid */
+                        buyerCompanyId: string;
+                        /** Format: uuid */
+                        productLineId: string;
+                        icpVersion: number | null;
+                        /** Format: uuid */
+                        contactId?: string;
+                        /** Format: uuid */
+                        contactPointId?: string;
+                        /** Format: uuid */
+                        companyChannelRef?: string;
+                        /** Format: uuid */
+                        touchId?: string;
+                        /** Format: uuid */
+                        stepId?: string;
+                        /** Format: uuid */
+                        threadId?: string;
+                        /** Format: uuid */
+                        opportunityId?: string;
+                        /** Format: uuid */
+                        campaignId?: string;
+                        /** @enum {string} */
+                        channel?: "email" | "phone" | "linkedin" | "whatsapp" | "website_form" | "in_person";
+                        attribution?: {
+                            discovery?: {
+                                /** Format: uuid */
+                                sourceId?: string;
+                                /** @enum {string} */
+                                unknownReason?: "not_provided" | "ambiguous" | "erased";
+                            };
+                            contactPoint?: {
+                                /** Format: uuid */
+                                sourceId?: string;
+                                /** @enum {string} */
+                                unknownReason?: "not_provided" | "ambiguous" | "erased";
+                            };
+                            conversion?: {
+                                /** Format: uuid */
+                                touchId?: string;
+                                /** @enum {string} */
+                                unknownReason?: "not_provided" | "ambiguous" | "erased";
+                            };
+                        };
+                    };
+                    evidenceRefs: {
+                        /** @enum {string} */
+                        kind: "delivery" | "contact_plan" | "send_attempt" | "inbound_message" | "reply_insight" | "seller_record" | "stage_fact" | "quote_version" | "call_attempt" | "task_completion" | "consent_record";
+                        /** Format: uuid */
+                        id: string;
+                        version?: number;
+                    }[];
+                    details: {
+                        intents?: ("price_inquiry" | "sample_request" | "quote_request" | "meeting_request" | "referral" | "later" | "not_interested" | "wrong_person" | "other")[];
+                        /** @enum {string} */
+                        replyClass?: "human" | "out_of_office";
+                        /** @enum {string} */
+                        bounceClass?: "invalid_address" | "temporary" | "policy";
+                        /** @enum {string} */
+                        lostReason?: "price" | "minimum_order_quantity" | "certification" | "lead_time_or_capacity" | "technical_or_sample_failure" | "payment_terms" | "purchase_cancelled_or_delayed" | "unresponsive_after_quote_or_sample" | "not_a_buyer" | "competitor_price_check";
+                        /** @enum {string} */
+                        stage?: "pending_verification" | "requirements_confirmed" | "sampling" | "quotation" | "negotiation" | "trial_order" | "won" | "repeat_order";
+                        revision?: number;
+                    };
+                    /** @enum {string} */
+                    changeKind: "original" | "replace" | "retract";
+                    /**
+                     * Format: uuid
+                     * @description 同业务事实的前件。版本化证据可在同一业务对象上换成更高版本，invalid_evidence 可更换错误引用。
+                     */
+                    correctsEventId?: string;
+                    /** @enum {string} */
+                    correctionReason?: "classification_error" | "attribution_error" | "entry_error" | "duplicate_fact" | "invalid_evidence";
+                    /** Format: uuid */
+                    causalEventId?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {integer} */
+                            schemaVersion: 2;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            eventId: string;
+                            /** Format: uuid */
+                            receiptId: string;
+                            /** Format: date-time */
+                            receivedAt: string;
+                            /** @enum {string} */
+                            status: "accepted" | "duplicate";
+                            sourceDigest: string;
+                            /** @enum {string} */
+                            learningState: "held" | "excluded_test";
+                        };
+                    };
+                };
+            };
+            /** @description 事实类型、日期、证据或其他字段不符合合同 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 服务令牌缺失或无效 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 服务 scope 或工作空间不匹配 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 当前工作空间没有指定业务引用 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 事件异文、关联冲突或等待前件 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 事件或关联主体已擦除，或空间已进入清理 */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 请求频率超限，可用同一事件重试 */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 暂时无法收件 */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

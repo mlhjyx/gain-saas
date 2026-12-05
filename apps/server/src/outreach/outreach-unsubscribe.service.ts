@@ -4,6 +4,8 @@ import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
@@ -95,6 +97,7 @@ export class OutreachUnsubscribeService {
 
     const workspaceId = found.workspace_id;
     const result = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
       await lockFollowupClass(tx, workspaceId, 'shared');
       await lockOutreachContact(tx, workspaceId, found.contact_ref);
       const claimed = await tx.outreachUnsubscribeToken.updateMany({
@@ -110,7 +113,11 @@ export class OutreachUnsubscribeService {
         where: { workspaceId }, select: { dataClass: true },
       });
       const localOnly = saved.localOnly || classification?.dataClass === 'test' || classification?.dataClass === 'demo';
-      await tx.outreachConsent.create({
+      const previous = await tx.outreachConsent.findFirst({
+        where: { workspaceId, contactRef: found.contact_ref, channel: 'email' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
+      });
+      const consent = await tx.outreachConsent.create({
         data: {
           workspaceId, contactRef: found.contact_ref, channel: 'email', status: 'OPT_OUT',
           source: 'unsubscribe', lawfulBasis: 'consent_withdrawal',
@@ -121,6 +128,23 @@ export class OutreachUnsubscribeService {
       await tx.auditLog.create({ data: {
         ...audit, action: 'outreach.consent.opted_out', detail: { reason: 'public_unsubscribe_token' },
       } });
+      if (previous?.status !== 'OPT_OUT') {
+        const send = await tx.outreachSend.findUnique({
+          where: { workspaceId_unsubscribeTokenId: { workspaceId, unsubscribeTokenId: found.id } },
+          select: { id: true },
+        });
+        const message = send && await tx.followupMessage.findUnique({
+          where: { workspaceId_sendId: { workspaceId, sendId: send.id } },
+          include: { thread: { include: { touch: outcomeTouch } } },
+        });
+        const link = linkOutcomeTouch(message?.thread?.touch, message?.threadId ?? undefined);
+        await appendFollowupOutcome(tx, {
+          workspaceId, origin: { kind: 'consent', id: consent.id }, eventType: 'unsubscribed',
+          producerCode: 'outreach_compliance', actorKind: 'service', observed: 'system_observed',
+          occurredAt: consent.createdAt, link: { ...link, subjectRef: link.subjectRef ?? found.contact_ref },
+          evidence: { kind: 'consent_record', id: consent.id }, localOnly,
+        });
+      }
       if (localOnly || !saved.hasRecipient) return { alreadyUsed: false, queueId: null };
       const [queued] = await tx.$queryRaw<Array<{ id: string | null }>>`
         SELECT public.app_enqueue_global_unsubscribe(${found.id}::uuid) AS id
