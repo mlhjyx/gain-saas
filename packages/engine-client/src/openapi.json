@@ -9589,14 +9589,14 @@
             "bearer": []
           }
         ],
-        "summary": "读取租户计划归属与寻源受理状态",
+        "summary": "读取租户计划归属与计划状态",
         "tags": [
           "Discovery"
         ],
         "x-required-scopes": [
           "acquisition:read"
         ],
-        "description": "只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。"
+        "description": "只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。受理结果另由 execution-attempts 接口按原有效键和摘要查询。"
       }
     },
     "/api/v1/query-plans/{planId}/execute": {
@@ -9691,14 +9691,14 @@
             "bearer": []
           }
         ],
-        "summary": "执行查询计划（READY 首跑；EXECUTED 重跑须携带新 attemptId）：多源发现 → Raw → Canonical（异步，Temporal 编排）",
+        "summary": "执行查询计划（READY 首跑；EXECUTED 重跑须提供新有效键）：多源发现 → Raw → Canonical（异步，Temporal 编排）",
         "tags": [
           "Discovery"
         ],
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "异步受理寻源，返回 202 与 runId。READY 计划可以首跑，重跑使用新的 attemptId。v3 依据已认证的租户和调用者受理，同一 attemptId 与同一请求摘要返回原运行，admissionReadOnly 可用来恢复已受理的尝试。旧合同要求执行预算 Grant，并按旧合同核对 Grant 重放。"
+        "description": "v4 将寻源 run 和启动事件同事务写入，返回 202 与 runId。有效键按顺序取小写 attemptId、taskRef.taskRunId。READY 首跑两者都省略时会分配随机键，EXECUTED 重跑须提供新的有效键。同一空间、计划、有效键与请求摘要返回原运行。回执丢失时用 execution-attempts 接口查询。"
       }
     },
     "/api/v1/discovery-runs/{runId}/cancel": {
@@ -11249,6 +11249,265 @@
           "ops:read"
         ],
         "description": "平台级数据源注册表（状态与成本）。DISABLED 相当于该数据源的 Kill Switch。需要 ops:read。"
+      }
+    },
+    "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}": {
+      "get": {
+        "operationId": "DiscoveryAdmissionController_getExecutionAttempt_v1",
+        "parameters": [
+          {
+            "name": "planId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "example": "b0000000-0000-4000-8000-000000000002"
+            }
+          },
+          {
+            "name": "attemptId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "example": "c0000000-0000-4000-8000-000000000003"
+            },
+            "description": "原 POST 的实际有效键"
+          },
+          {
+            "name": "X-Execution-Request-SHA256",
+            "in": "header",
+            "description": "原发起人和实际 POST 参数生成的 v4 请求摘要",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "example": "35f87447037f0207d5d5a889a334aa0ea195bbc98ec85a96012defdc32236c21"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "找到已提交的受理记录，摘要和任务引用可核对",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DiscoveryAdmissionDto"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "计划、有效键或请求摘要不合法",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "X-Execution-Request-SHA256 must be 64 lowercase hexadecimal characters"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少令牌或机器身份无效",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "TOKEN_MISSING",
+                    "message": "missing bearer token"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "没有受理查询权限",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "SCOPE_REQUIRED",
+                    "message": "required authorization scope is missing"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "当前空间未见可绑定记录。外空间和不可见记录返回相同结果",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "NOT_FOUND",
+                    "message": "execution attempt not found"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前空间已占用该键，原请求摘要不匹配",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "DISCOVERY_ATTEMPT_REQUEST_CONFLICT",
+                    "message": "attempt already binds a different request"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "暂时无法可靠验签或读取受理记录",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "examples": {
+                  "authUnavailable": {
+                    "summary": "验签依赖暂不可用",
+                    "value": {
+                      "error": {
+                        "code": "AUTH_VERIFICATION_UNAVAILABLE",
+                        "message": "authentication verification is unavailable"
+                      }
+                    }
+                  },
+                  "readUnavailable": {
+                    "summary": "数据库读取暂不可用",
+                    "value": {
+                      "error": {
+                        "code": "DISCOVERY_ADMISSION_UNAVAILABLE",
+                        "message": "discovery admission lookup is unavailable"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "按原有效键和摘要读取 v4 寻源受理结果",
+        "tags": [
+          "Discovery"
+        ],
+        "x-required-scopes": [
+          "acquisition:admission:read"
+        ],
+        "description": "供 SaaS 核对已提交的 v4 寻源请求，需要 acquisition:admission:read。使用原请求的实际有效键和 SHA-256，读取签发空间内可绑定任务的受理记录。404 只反映查询时未见可用记录，可能与尚未提交的 POST 交错。查询不会受理或启动新寻源。"
       }
     },
     "/api/v1/discovery-runs/{runId}/streaming-progress": {
@@ -24655,7 +24914,7 @@
           "attemptId": {
             "type": "string",
             "format": "uuid",
-            "description": "P1 attempt 维度：「重试」的幂等键；同一 attempt 与相同请求返回原 run，请求不同时返回 409。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。"
+            "description": "执行幂等键（优先取本字段，省略时取 taskRef.taskRunId）。同一有效键与相同请求返回原 run，绑定不同时返回 409。READY 首跑可省略两者；EXECUTED 重跑须给出新的有效键。"
           }
         }
       },
@@ -24820,6 +25079,116 @@
             "maximum": 8
           }
         }
+      },
+      "DiscoveryAdmissionTaskRefDto": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "format": "uuid",
+            "example": "d0000000-0000-4000-8000-000000000004"
+          },
+          "taskRunId": {
+            "type": "string",
+            "format": "uuid",
+            "example": "e0000000-0000-4000-8000-000000000005"
+          }
+        },
+        "required": [
+          "taskId",
+          "taskRunId"
+        ]
+      },
+      "DiscoveryAdmissionDto": {
+        "type": "object",
+        "properties": {
+          "executionContractVersion": {
+            "type": "integer",
+            "enum": [
+              4
+            ],
+            "example": 4
+          },
+          "planId": {
+            "type": "string",
+            "format": "uuid",
+            "example": "b0000000-0000-4000-8000-000000000002"
+          },
+          "attemptId": {
+            "type": "string",
+            "format": "uuid",
+            "example": "c0000000-0000-4000-8000-000000000003"
+          },
+          "taskRef": {
+            "$ref": "#/components/schemas/DiscoveryAdmissionTaskRefDto"
+          },
+          "requestSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "example": "35f87447037f0207d5d5a889a334aa0ea195bbc98ec85a96012defdc32236c21"
+          },
+          "runId": {
+            "type": "string",
+            "format": "uuid",
+            "example": "f0000000-0000-4000-8000-000000000006"
+          },
+          "icpId": {
+            "type": "string",
+            "format": "uuid",
+            "example": "a0000000-0000-4000-8000-000000000007"
+          },
+          "status": {
+            "type": "string",
+            "example": "RUNNING"
+          },
+          "completedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "example": null
+          }
+        },
+        "required": [
+          "executionContractVersion",
+          "planId",
+          "attemptId",
+          "taskRef",
+          "requestSha256",
+          "runId",
+          "icpId",
+          "status",
+          "completedAt"
+        ]
+      },
+      "DiscoveryAdmissionErrorBodyDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "DiscoveryAdmissionErrorDto": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DiscoveryAdmissionErrorBodyDto"
+          }
+        },
+        "required": [
+          "error"
+        ]
       },
       "CriterionOverrideDto": {
         "type": "object",
