@@ -91,6 +91,13 @@ export interface CompanyClaim {
   createdAt?: string;
 }
 
+export interface WorkspaceJoinRequest {
+  id: string;
+  email: string;
+  companyName: string;
+  createdAt: string;
+}
+
 export interface MembersResponse {
   members: Array<{ id: string; email: string; role: 'admin' | 'member'; joinedAt: string }>;
   invitations: Array<{ id: string; email: string; role: string; expiresAt: string }>;
@@ -1099,6 +1106,9 @@ export const gainosApi = {
   /** 2026-11-04 取消租户声明：平台统一合法依据 + 本工作空间只读历史。requestClient 已解包 {data}。 */
   complianceInfo: () => requestClient.get<ComplianceInfoView>('/settings/compliance'),
   members: () => requestClient.get<MembersResponse>('/members'),
+  joinRequests: () => requestClient.get<WorkspaceJoinRequest[]>('/members/join-requests'),
+  decideJoinRequest: (id: string, action: 'approve' | 'reject') =>
+    requestClient.post<{ ok: boolean }>(`/members/join-requests/${id}/${action}`),
   inviteMember: (email: string, role: 'admin' | 'member') =>
     requestClient.post<{
       id: string;

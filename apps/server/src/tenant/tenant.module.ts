@@ -5,6 +5,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import { AuditController } from './audit.controller.js';
+import { JoinRequestsService } from './join-requests.service.js';
 import { MembersController } from './members.controller.js';
 import { DiscoveryRunsController } from './discovery-runs.controller.js';
 import { NotificationsController } from './notifications.controller.js';
@@ -33,7 +34,7 @@ import { ServiceModule } from '../service/service.module.js';
 @Module({
   imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
   controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, WorkspacesController, WorkspaceContextController],
-  providers: [AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService],
+  providers: [JoinRequestsService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule],
 })
 export class TenantModule {}

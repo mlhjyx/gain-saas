@@ -48,7 +48,7 @@ export async function loginApi(data: AuthApi.LoginParams) {
   await baseRequestClient.post('/auth/login', {
     email: data.username,
     password: data.password,
-  });
+  }, { headers: { 'Accept-Language': preferences.app.locale } });
   return { accessToken: 'cookie-session' } as AuthApi.LoginResult;
 }
 
@@ -97,7 +97,7 @@ export async function registerApi(data: {
   inviteCode?: string;
 }) {
   announceAuthChange();
-  return requestClient.post<unknown>('/auth/register', data);
+  return requestClient.post<{ code?: 'JOIN_REQUEST_SUBMITTED' }>('/auth/register', data);
 }
 
 /** 接受邀请(带 token 的链接进入；只设密码即加入) */

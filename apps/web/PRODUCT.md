@@ -35,11 +35,14 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
 ## Capabilities and Constraints
 
 - **核心业务边界（硬约束）**：
-  - **一企一空间**：工作空间等同于企业组织，注册执行企业名查重硬拦截（命中返回 409 `COMPANY_WORKSPACE_EXISTS`，匿名返回字段的最小披露边界待专项裁决），`POST /api/workspaces` 已 410 退役，同事通过邀请链接加入，不提供租户自助新建多工作空间。去租户化仍为待定输入。
+  - **一企一空间**：新企业注册成功后直接进入空间。同事可以接受邀请，也可以在注册时申请加入。`POST /api/workspaces` 已 410 退役，不提供租户自助新建多工作空间。去租户化仍为待定输入。
+    - 注册名称匹配活跃空间时返回 HTTP 202「已提交，等待企业管理员确认」。响应不含空间信息。优先匹配归一化后的全名，其次采用唯一的包含匹配。候选不唯一或待审已满时，页面显示相同结果，服务端不建账号、不发申请。
+    - 每个空间默认最多 20 条待审申请（`JOIN_REQUEST_PENDING_LIMIT`），申请 14 天有效。各管理员收到站内通知，可在成员管理页查看申请人填写的邮箱、企业名与时间，批准后授予成员角色。
+    - 拒绝或发现过期时，清理仅为该申请所建且没有任何成员关系的账号。登录先检查成员关系，已有成员按其空间状态登录。无有效成员关系的申请人可用正确密码查询待审状态。若登录时首次发现过期，当次提示申请已关闭，并可联系企业管理员获取邀请。拒绝和过期均解除申请与账号的关联。此后无有效成员关系时，登录统一提示「邮箱或密码不正确」。
   - **跨系统不可变移交边界**：买家采集、身份归并、证据核验、资格研判与不可变合格线索档案包（`LeadQualifiedPackage`）由获客引擎负责；租户身份、成员、任务尝试（`TaskRun`）、战役计划、受控外发、现役商机（QGO/SAO/商业结果）与运营台由 SaaS 侧持有主状态。事件消费的引擎 ACK 仅确认入箱接收，不等同派生完成。
   - **零内部术语红线**：租户可见界面一律采用统一业务词表（`packages/shared/src/glossary.ts`），禁止直接暴露系统运行编号、机器枚举或技术策略码（仅允许在折叠技术详情区与 `/ops` 运营台呈现）。
 - **现役信息架构与路由（以源码为准）**：
-  - 总览：工作台（`/workspace`，注册和接受邀请后进入。按空间进度展示启航清单，管理员可在清单中建档。旧 `/onboarding` 重定向至 `/workspace?setup=1`）、成效复盘（`/analytics`，常驻可见，含管理员周报摘要与 CSV 下载）、通知（`/notifications`）；
+  - 总览：工作台（`/workspace`，新企业注册和接受邀请后进入。按空间进度展示启航清单，管理员可在清单中建档。旧 `/onboarding` 重定向至 `/workspace?setup=1`）、成效复盘（`/analytics`，常驻可见，含管理员周报摘要与 CSV 下载）、通知（`/notifications`）；
   - 获客与筛选：企业档案（`/companies`）、买家画像（`/find-buyers`，`ICP_ADVANCED_HIDDEN=true` 默认隐藏高级规则与回测）、寻源记录（`/tasks`，含 `/tasks/:taskId`、`/runs/:runId`）、买家线索（`/leads`，含 `/leads/:leadId` 与判定复核视图）；
   - 触达与转化：外发与战役（`/outreach`）、商机管线（`/opportunities`），主线中 [`GROWTH_PAGE_HIDDEN`](src/feature-flags.ts) 为 `false`，侧栏显示这组入口，深链与历史重定向保留。
   - 设置：整页 `/settings/*`（账号 `/settings/account`、成员 `/settings/members`，以及仅管理员可见的审计日志 `/settings/audit` 与发信邮箱 `/settings/outreach-mailboxes`）。历史路由重定向见[发布手册](../../docs/engineering/frontend-release-rollback.md#3-历史深链redirect-2-个发布版本)。

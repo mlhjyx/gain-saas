@@ -20,6 +20,7 @@ model User {
   createdAt    DateTime     @default(now()) @map("created_at")
   updatedAt    DateTime     @updatedAt @map("updated_at")
 
+  registrationRequest WorkspaceJoinRequest?
   memberships Membership[]
   // 会话按 session.subjectType/subjectId 松引用(多态),不建 FK 关系
 
@@ -60,6 +61,7 @@ model Workspace {
   registry    WorkspaceRegistry?
   purgeApprovals WorkspacePurgeApproval[]
   invitations Invitation[]
+  joinRequests WorkspaceJoinRequest[]
   runLinks    DiscoveryRunLink[]
   complianceDeclarations WorkspaceComplianceDeclaration[]
   storageQuota WorkspaceStorageQuota?
@@ -1259,6 +1261,30 @@ model Membership {
   @@unique([userId, workspaceId])
   @@unique([workspaceId, id])
   @@map("membership")
+}
+
+enum JoinRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+model WorkspaceJoinRequest {
+  id          String            @id @default(uuid()) @db.Uuid
+  workspaceId String            @map("workspace_id") @db.Uuid
+  // Only linked to an account created in the same registration transaction.
+  applicantId String?           @unique @map("applicant_id") @db.Uuid
+  companyName String            @map("company_name") @db.VarChar(128)
+  status      JoinRequestStatus @default(PENDING)
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt   DateTime          @map("expires_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  applicant User?     @relation(fields: [applicantId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, status, expiresAt])
+  @@map("workspace_join_request")
 }
 
 model Invitation {

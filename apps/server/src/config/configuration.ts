@@ -50,6 +50,7 @@ const schema = z.object({
   PUBLIC_COOPERATION_ALLOWED_ORIGINS: z.string().default('*'),
   // SD6:design partner 阶段的注册邀请码;不配置 = 不校验(开发期)
   INVITE_CODE: z.string().optional(),
+  JOIN_REQUEST_PENDING_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),
   REGISTER_RATE_LIMIT_IP: z.coerce.number().int().min(1).max(1000).default(5),
   REGISTER_RATE_LIMIT_EMAIL: z.coerce.number().int().min(1).max(1000).default(3),
   REGISTER_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86_400).default(3600),

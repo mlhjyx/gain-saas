@@ -81,6 +81,10 @@
     "actionName": {
       "authLogin": "登录",
       "bffRequest": "业务请求",
+      "joinRequestSubmit": "提交加入申请",
+      "joinRequestApprove": "批准加入申请",
+      "joinRequestReject": "拒绝加入申请",
+      "joinRequestExpire": "加入申请过期",
       "memberInvite": "邀请成员",
       "roleChange": "角色变更",
       "memberRemove": "移除成员",

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyForError } from '@gain-saas/shared';
 import { computed, reactive, ref } from 'vue';
 
 import { preferences } from '@vben/preferences';
@@ -21,6 +22,14 @@ const showPassword = ref(false);
 const showForgotHint = ref(false);
 const submitting = ref(false);
 const failure = ref<string | null>(null);
+const loginStatusCodes = new Set(['JOIN_REQUEST_PENDING', 'JOIN_REQUEST_CLOSED', 'AUTH_DISABLED', 'WORKSPACE_DISABLED']);
+const failureCode = ref<string | null>(null);
+const failureMessage = computed(() => {
+  if (!failureCode.value) return failure.value;
+  if (failureCode.value === 'AUTH_FAILED') return $t('gainos.login.errUnauthorized');
+  const copy = copyForError(failureCode.value, preferences.app.locale);
+  return `${copy.title} · ${copy.next}`;
+});
 
 const emailValid = computed(() =>
   /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim()),
@@ -42,6 +51,7 @@ function validate(): boolean {
 
 async function onSubmit() {
   failure.value = null;
+  failureCode.value = null;
   if (!validate()) return;
   submitting.value = true;
   try {
@@ -65,10 +75,10 @@ async function onSubmit() {
       }
     )?.response;
     const detail = response?.data?.error;
-    const accountBlocked = detail?.code === 'AUTH_DISABLED' || detail?.code === 'WORKSPACE_DISABLED';
-    if (!accountBlocked && (response?.status === 401 || response?.status === 403)) {
-      // QW13：凭据错误给业务文案，不把 "Unauthorized" 这类原始信息丢给用户。
-      failure.value = $t('gainos.login.errUnauthorized');
+    if (detail?.code && loginStatusCodes.has(detail.code)) {
+      failureCode.value = detail.code;
+    } else if (response?.status === 401 || response?.status === 403) {
+      failureCode.value = 'AUTH_FAILED';
     } else {
       failure.value = detail?.userCopy
         ? `${detail.userCopy.title}${detail.userCopy.next ? ` — ${detail.userCopy.next}` : ''}`
@@ -196,7 +206,7 @@ async function onSubmit() {
           </label>
 
           <Transition name="g-fade">
-            <p v-if="failure" class="g-failure" role="alert">{{ failure }}</p>
+            <p v-if="failureMessage" class="g-failure" role="alert">{{ failureMessage }}</p>
           </Transition>
 
           <button class="g-submit" type="submit" :disabled="submitting" :class="{ 'is-loading': submitting }">

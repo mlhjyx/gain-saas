@@ -28,6 +28,18 @@ export const SAAS_ERROR_COPY = {
     ['账号已停用', '当前账号不能登录此工作空间。', '请联系工作空间管理员核对账号状态。'],
     ['Account disabled', 'This account cannot sign in to the workspace.', 'Ask your workspace admin to review the account status.'],
   ),
+  JOIN_REQUEST_PENDING: bilingual(
+    ['加入申请等待企业管理员确认', '管理员正在审核你的加入申请。', '请稍后再登录查看。'],
+    ['Your join request is awaiting administrator approval', 'A workspace administrator needs to review your request.', 'Sign in again later to check.'],
+  ),
+  JOIN_REQUEST_CLOSED: bilingual(
+    ['加入申请已关闭', '这次申请已结束。', '如仍需加入，请联系企业管理员获取邀请。'],
+    ['Your join request is closed', 'This request is no longer pending.', 'Contact a workspace administrator for an invitation if you still need access.'],
+  ),
+  JOIN_REQUEST_UNAVAILABLE: bilingual(
+    ['没有可处理的加入申请', '该申请已关闭或不存在。', '刷新成员管理页查看待处理的申请。'],
+    ['Join request unavailable', 'The request is closed or could not be found.', 'Refresh Members to see pending requests.'],
+  ),
   INVITE_CODE_INVALID: bilingual(
     ['邀请码无效', '邀请码与当前注册要求不匹配。', '检查邀请码，或向邀请方索取有效邀请码。'],
     ['Invalid invitation code', 'The code does not match the registration requirements.', 'Check the code or ask the inviter for a valid one.'],

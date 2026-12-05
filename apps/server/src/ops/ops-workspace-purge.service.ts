@@ -1,3 +1,4 @@
+import { purgeJoinRequests } from '../tenant/join-requests.service.js';
 import {
   BadRequestException,
   ConflictException,
@@ -329,6 +330,7 @@ export class OpsWorkspacePurgeService {
       // 3. 按外键子表先于父表清理租户业务与个人数据表
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
+        ['workspace_join_request', () => purgeJoinRequests(tx, workspaceId)],
         ['followup_outbox', async () => ({ count: await tx.$executeRaw`
           DELETE FROM public.followup_outbox WHERE workspace_id = ${workspaceId}::uuid
         ` })],

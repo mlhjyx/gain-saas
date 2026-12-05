@@ -1,3 +1,4 @@
+import { JOIN_NOTIFICATION } from './join-requests.service.js';
 import { Inject, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
@@ -550,6 +551,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
                 select: {
                   id: true,
                   type: true,
+                  userId: true,
                   refId: true,
                   createdAt: true,
                 },
@@ -588,6 +590,12 @@ export class RealtimeEventsService implements OnModuleDestroy {
             if (cursor.seenNotificationIds.has(notif.id)) continue;
             trackBoundedId(cursor.seenNotificationIds, notif.id);
 
+            if (notif.type === JOIN_NOTIFICATION) {
+              // Send only an invalidation. HTTP rechecks the current admin role.
+              if (notif.userId) this.refreshRecipient(workspaceId, notif.userId);
+              emitted += 1;
+              continue;
+            }
             this.publish(
               workspaceId,
               'notification.created',
@@ -611,10 +619,15 @@ export class RealtimeEventsService implements OnModuleDestroy {
     }
   }
 
+  refreshRecipient(workspaceId: string, userId: string) {
+    this.deliver(workspaceId, 'notification.created', {}, userId);
+  }
+
   private deliver(
     inputWorkspaceId: string,
     type: RealtimeEventType,
     data: Record<string, unknown>,
+    recipient?: string,
   ): void {
     const workspaceId = inputWorkspaceId.toLowerCase();
     const bucket = this.clientsByWorkspace.get(workspaceId);
@@ -634,7 +647,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
         stale.push(client);
         continue;
       }
-      if (!client.active) continue;
+      if (!client.active || (recipient && client.userId !== recipient)) continue;
       if (client.accessCheckFailed && type !== 'heartbeat') continue;
       try {
         client.res.write(frame);
