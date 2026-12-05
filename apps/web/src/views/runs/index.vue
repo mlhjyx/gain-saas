@@ -109,11 +109,19 @@ let runSseUnsub: (() => void) | null = null;
 let runFallbackTask: VisibilityTaskHandle | null = null;
 
 // M0⑤：快扫名单 / 深挖队列 / 增量事件 / 停止深挖。
+const JOBS_PAGE_SIZE = 200;
+type JobsRequest = 'refresh' | 'more';
+
 const jobs = ref<DiscoveryRunJob[]>([]);
+const jobsPageCount = ref(0);
+const jobsCursor = ref<string | null>(null);
+const jobsCoverageUnknown = ref(false);
+const jobsRequest = ref<JobsRequest | null>(null);
+const jobsError = ref<JobsRequest | null>(null);
 const lastSeq = ref(0);
-const jobError = ref<string | null>(null);
 const stopping = ref(false);
 const stopNotice = ref<string | null>(null);
+const stopError = ref<string | null>(null);
 
 const QUICK_STAGES = new Set(['queued', 'prefiltered_out', 'quick_judged']);
 const quickJobs = computed(() => jobs.value.filter((job) => QUICK_STAGES.has(job.stage)));
@@ -140,13 +148,47 @@ function jobVerdictLabel(verdict?: string | null): string {
   return value === key ? verdict : value;
 }
 
-async function loadJobs(): Promise<void> {
+async function loadJobs(mode: JobsRequest = 'refresh'): Promise<boolean> {
+  const append = mode === 'more';
+  if (disposed || jobsRequest.value || (append && !jobsCursor.value)) return false;
+  jobsRequest.value = mode;
+
+  // 刷新按已加载的页数从头重查，整批成功后再替换当前列表和游标。
+  const pagesToFetch = append ? 1 : Math.max(jobsPageCount.value, 1);
+  const byId = new Map((append ? jobs.value : []).map((job) => [job.id, job]));
+  let cursor = append ? jobsCursor.value : null;
+  let pagesFetched = 0;
+  let coverageUnknown = false;
   try {
-    const rows = await gainosApi.runJobs(runId);
-    jobs.value = Array.isArray(rows) ? rows : [];
-    jobError.value = null;
-  } catch (err) {
-    jobError.value = failureText(err).title;
+    do {
+      const { data, page } = await gainosApi.runJobs(runId, {
+        cursor: cursor ?? undefined,
+        limit: JOBS_PAGE_SIZE,
+      });
+      if (disposed) return false;
+      for (const job of data) byId.set(job.id, job);
+      pagesFetched += 1;
+
+      const next = page?.has_more && page.next_cursor !== cursor ? page.next_cursor ?? null : null;
+      coverageUnknown = page?.has_more === true
+        ? !next
+        : page?.has_more === undefined && data.length === JOBS_PAGE_SIZE;
+      cursor = next;
+    } while (cursor && pagesFetched < pagesToFetch);
+
+    jobs.value = [...byId.values()];
+    jobsPageCount.value = (append ? jobsPageCount.value : 0) + pagesFetched;
+    jobsCursor.value = cursor;
+    jobsCoverageUnknown.value = coverageUnknown;
+    if (jobsError.value === mode || (jobsError.value === 'more' && !cursor)) {
+      jobsError.value = null;
+    }
+    return true;
+  } catch {
+    if (!disposed) jobsError.value = mode;
+    return false;
+  } finally {
+    jobsRequest.value = null;
   }
 }
 
@@ -374,8 +416,11 @@ async function pollEvents(): Promise<void> {
   try {
     const page = await gainosApi.runEvents(runId, lastSeq.value);
     if (Array.isArray(page?.events) && page.events.length > 0) {
-      lastSeq.value = page.nextAfter;
-      await Promise.all([loadJobs(), diagnosticsOpen.value ? loadTrace() : Promise.resolve()]);
+      const [jobsRefreshed] = await Promise.all([
+        loadJobs(),
+        diagnosticsOpen.value ? loadTrace() : Promise.resolve(),
+      ]);
+      if (jobsRefreshed) lastSeq.value = Math.max(lastSeq.value, page.nextAfter);
     }
   } catch {
     /* 事件轮询失败不打断 run 视图；下一轮重试 */
@@ -506,13 +551,14 @@ async function stopDeep(): Promise<void> {
     onOk: async () => {
       stopping.value = true;
       stopNotice.value = null;
+      stopError.value = null;
       try {
         await gainosApi.cancelDiscoveryRun(runId);
         stopNotice.value = $t('gainos.runs.stopRequested');
         notifyChainChanged();
         await load();
       } catch (err) {
-        jobError.value = failureText(err).title;
+        stopError.value = failureText(err).title;
       } finally {
         stopping.value = false;
       }
@@ -978,7 +1024,9 @@ async function loadProgress(): Promise<void> {
 function toggleDiagnostics(event: Event): void {
   const open = (event.currentTarget as HTMLDetailsElement).open;
   diagnosticsOpen.value = open;
-  if (open && !traceRows.value.length) void Promise.all([loadJobs(), loadTrace()]);
+  if (!open) return;
+  void loadJobs();
+  if (!traceRows.value.length) void loadTrace();
 }
 
 watch(activeTab, (tab) => {
@@ -1012,6 +1060,11 @@ async function load(): Promise<void> {
     loading.value = false;
     schedule();
   }
+}
+
+function refreshRun(): void {
+  if (diagnosticsOpen.value) void loadJobs();
+  void load();
 }
 
 function stopRealtimeSync(): void {
@@ -1124,12 +1177,12 @@ onUnmounted(() => {
             <div class="run__inline-stack">
               <div class="run__head-actions">
                 <label v-if="shouldKeepSyncing" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
-                <Button @click="load">{{ $t('gainos.common.refresh') }}</Button>
+                <Button @click="refreshRun">{{ $t('gainos.common.refresh') }}</Button>
                 <Button v-if="canStop" danger :loading="stopping" @click="stopDeep">{{ $t('gainos.runs.stopDeep') }}</Button>
               </div>
               <p v-if="accessLoaded && !canManage && run.status === 'RUNNING'" class="run__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
               <p v-if="stopNotice" class="run__muted" role="status">{{ stopNotice }}</p>
-              <p v-if="jobError" class="run__error-text" role="alert">{{ jobError }}</p>
+              <p v-if="stopError" class="run__error-text" role="alert">{{ stopError }}</p>
               <div v-if="progressError" class="run__inline-stack">
                 <ErrorNotice v-bind="progressError" />
                 <Button class="justify-self-start" @click="loadProgress">{{ $t('gainos.common.retry') }}</Button>
@@ -1141,7 +1194,7 @@ onUnmounted(() => {
         :show-cancel-action="false"
         :show-refresh-action="false"
         @cancel="stopDeep"
-        @refresh="load"
+        @refresh="refreshRun"
         @view-leads="selectTab('results')"
       />
       <section v-else class="run__user-stages" :aria-label="$t('gainos.runs.userProgress')">
@@ -1210,7 +1263,37 @@ onUnmounted(() => {
 
               <details class="run__tech run__diagnostics" @toggle="toggleDiagnostics">
                 <summary>{{ $t('gainosBuyerJourney.results.diagnostics') }}</summary>
-                <div v-if="diagnosticsOpen" class="run__inline-stack">      <section class="run__grid">
+                <div v-if="diagnosticsOpen" class="run__inline-stack">
+                  <div class="run__head-actions">
+                    <p class="run__muted" role="status">
+                      <template v-if="jobsPageCount">
+                        {{ $t(jobsCoverageUnknown ? 'gainos.runs.jobsCoverageUnknown' : 'gainos.runs.jobsLoaded', { count: jobs.length }) }}
+                        <template v-if="jobsCursor"> · {{ $t('gainos.runs.jobsMoreAvailable') }}</template>
+                      </template>
+                      <template v-else-if="jobsRequest">{{ $t('gainos.common.loading') }}</template>
+                    </p>
+                    <Button
+                      v-if="jobsCursor"
+                      size="small"
+                      :disabled="!!jobsRequest"
+                      :loading="jobsRequest === 'more'"
+                      @click="loadJobs('more')"
+                    >
+                      {{ $t(jobsError === 'more' ? 'gainos.common.retry' : 'gainos.runs.jobsLoadMore') }}
+                    </Button>
+                    <Button
+                      v-if="jobsError === 'refresh'"
+                      size="small"
+                      :disabled="!!jobsRequest"
+                      @click="loadJobs()"
+                    >
+                      {{ $t('gainos.common.retry') }}
+                    </Button>
+                  </div>
+                  <p v-if="jobsError" class="run__error-text" role="alert">
+                    {{ $t(jobsError === 'more' ? 'gainos.runs.jobsMoreError' : 'gainos.runs.jobsRefreshError') }}
+                  </p>
+      <section v-if="jobsPageCount" class="run__grid">
         <article class="run__card run__card--wide">
           <h2>{{ $t('gainos.runs.quickListTitle') }}</h2>
           <p class="run__quick-toggle run__muted">
