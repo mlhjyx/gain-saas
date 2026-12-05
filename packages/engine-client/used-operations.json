@@ -893,6 +893,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/outreach/dnc/suppress",
+      "sources": [
+        "apps/server/src/outreach/outreach-global-suppression.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/outreach/contact-eligibility",
       "sources": [
         "apps/server/src/outreach/outreach-eligibility.checker.ts"
@@ -901,13 +908,6 @@
     {
       "method": "POST",
       "path": "/api/v1/outreach/dnc/check",
-      "sources": [
-        "apps/server/src/outreach/outreach-dnc.checker.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/outreach/dnc/suppress",
       "sources": [
         "apps/server/src/outreach/outreach-dnc.checker.ts"
       ]

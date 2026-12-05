@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
@@ -51,14 +52,35 @@ export class OutreachReconciliationService {
   ) {}
 
   async reconcile(tenant: OutreachTenant, dayInput?: Date): Promise<ReconciliationResult> {
+    const result = await this.inspect(tenant.workspaceId, dayInput);
+    await this.audit.record({
+      realm: 'tenant', actorId: tenant.userId, workspaceId: tenant.workspaceId,
+      action: 'outreach.reconciliation.checked', target: result.day,
+      detail: { ok: result.ok, discrepancies: result.discrepancies.length },
+    });
+    return result;
+  }
+
+  async reconcileForWorker(actor: FollowupServiceActor<'outreach_reconciliation'>, day: Date) {
+    return this.prisma.withWorkspace(actor.workspaceId, async tx => {
+      await requireServiceActor(tx, actor, 'outreach_reconciliation');
+      const result = await this.inspect(actor.workspaceId, day);
+      await recordServiceAudit(tx, actor, 'outreach.reconciliation.checked', result.day, 'scheduled_reconciliation', {
+        ok: result.ok, discrepancies: result.discrepancies.length,
+      });
+      return result;
+    });
+  }
+
+  private async inspect(workspaceId: string, dayInput?: Date): Promise<ReconciliationResult> {
     const day = utcDay(dayInput ?? new Date(Date.now() - 86_400_000));
     const dayEnd = new Date(day.getTime() + 86_400_000);
     const { sends, drafts, batchDrafts, allSentForDrafts } = await this.prisma.withWorkspace(
-      tenant.workspaceId,
+      workspaceId,
       async (tx) => {
         const sendRows = await tx.outreachSend.findMany({
           where: {
-            workspaceId: tenant.workspaceId,
+            workspaceId: workspaceId,
             createdAt: { gte: day, lt: dayEnd },
           },
           select: {
@@ -93,7 +115,7 @@ export class OutreachReconciliationService {
           batchDraftRows.length > 0
             ? await tx.outreachSend.findMany({
                 where: {
-                  workspaceId: tenant.workspaceId,
+                  workspaceId: workspaceId,
                   draftId: { in: batchDraftRows.map((draft) => draft.id) },
                   status: 'SENT',
                 },
@@ -197,14 +219,6 @@ export class OutreachReconciliationService {
         'SKIPPED 草稿不计入 DRAFT_SENT_WITHOUT_LEDGER（跳过不是发送）',
       ],
     };
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.reconciliation.checked',
-      target: result.day,
-      detail: { ok: result.ok, discrepancies: discrepancies.length },
-    });
     return result;
   }
 

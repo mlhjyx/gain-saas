@@ -426,6 +426,7 @@ export class QgoService {
           outcome,
           occurredAt,
           source: 'MANUAL',
+          actorKind: 'user',
           ...(evidenceRef === undefined || evidenceRef.length === 0 ? {} : { evidenceRef }),
           ...(note === undefined || note.length === 0 ? {} : { note }),
           createdBy: ctx.userId,

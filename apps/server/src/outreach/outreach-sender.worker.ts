@@ -6,7 +6,7 @@ import {
   OUTREACH_BATCH_LOCK,
   type OutreachBatchLock,
 } from './outreach-batch-lock.js';
-import type { OutreachTenant } from './outreach-consent.service.js';
+import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import {
   OutreachSendJobsService,
   type ClaimedSendJob,
@@ -71,6 +71,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     private readonly sends: OutreachSendService,
     @Inject(OUTREACH_BATCH_LOCK) private readonly lock: OutreachBatchLock,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly principals: FollowupServicePrincipals,
   ) {
     this.retryBackoff = config.OUTREACH_SEND_JOB_RETRY_BACKOFF_SECONDS.split(',')
       .map((value) => Number(value.trim()))
@@ -172,11 +173,13 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const tenant: OutreachTenant = {
-      userId: 'outreach-worker',
-      workspaceId,
-      role: 'admin',
-    };
+    const actor = await this.principals.resolve(workspaceId, 'outreach_send');
+    if (!actor) {
+      summary.deferred += await this.jobs.pauseClaimed(
+        workspaceId, batchId, jobs, now, 'FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED',
+      );
+      return;
+    }
     const timeoutMs = this.batchTimeoutMs();
 
     let sendErrorCode: string | null = null;
@@ -186,7 +189,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       try {
         ({ results } = await runWithHardTimeout(
           timeoutMs,
-          (signal) => this.sends.sendBatch(tenant, batchId, jobs, signal),
+          (signal) => this.sends.sendBatch(actor, batchId, jobs, signal),
           { label: `SMTP sendBatch batch=${batchId}` },
         ));
       } catch (error) {
@@ -194,6 +197,11 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
         sendErrorCode = errorCodeOf(error, 'OUTREACH_SEND_FAILED');
       }
     });
+
+    if (sendErrorCode === 'OUTREACH_DNC_SERVICE_AUTH_REQUIRED') {
+      summary.deferred += await this.jobs.pauseClaimed(workspaceId, batchId, jobs, now, sendErrorCode, actor);
+      return;
+    }
 
     if (!outcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
       // 另一个 worker 正在推进该批次：整组推迟，避免与对方竞争台账。

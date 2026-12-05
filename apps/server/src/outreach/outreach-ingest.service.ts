@@ -2,6 +2,8 @@ import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nest
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import type { AppConfig } from '../config/configuration.js';
+import { rejectServiceActor, recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
   FollowupMailLinksService, threadContext, type FollowupImapSource, type InboundKeys, type MessageParticipant,
@@ -10,13 +12,14 @@ import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
   classifyReplyIntent, headerValues, isAutoReplyOrOoo, looksLikeUnsubscribe, parseArf, parseDsn, parseEmail,
   MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
-import { OutreachReplyService } from './outreach-reply.service.js';
+import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
 
 const EMAIL = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,63}/gi;
@@ -75,7 +78,23 @@ export class OutreachIngestService {
     @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
-  async ingest(tenant: OutreachTenant, raw: string, opts: IngestOptions = {}): Promise<OutreachIngestOutcome> {
+  async ingest(
+    tenant: OutreachTenant, raw: string, opts: Pick<IngestOptions, 'saoId'> = {},
+  ): Promise<OutreachIngestOutcome> {
+    return this.ingestForActor(requireOutreachUser(tenant), raw, { saoId: opts.saoId });
+  }
+
+  async ingestMailbox(
+    actor: FollowupServiceActor<'imap_ingest'>, raw: string, imap: FollowupImapSource,
+  ): Promise<OutreachIngestOutcome> {
+    if (actor?.kind !== 'service') rejectServiceActor();
+    return this.ingestForActor(actor, raw, { imap });
+  }
+
+  private async ingestForActor(
+    actor: OutreachActor<'imap_ingest'>, raw: string, opts: IngestOptions,
+  ): Promise<OutreachIngestOutcome> {
+    const { workspaceId } = actor;
     if (typeof raw !== 'string' || !raw.trim()) invalid('邮件原文不能为空');
     if (Buffer.byteLength(raw, 'utf8') > MAX_RAW_EMAIL_BYTES) {
       if (!opts.imap) invalid('邮件原文超过 256KB 上限');
@@ -92,9 +111,12 @@ export class OutreachIngestService {
       ? undefined : this.followup;
     if (opts.imap && !followup) throw new Error('FOLLOWUP_IMAP_RECEIPT_DISABLED');
 
-    const result = await this.prisma.withWorkspace(tenant.workspaceId, async (tx): Promise<OutreachIngestOutcome> => {
-      const { workspaceId } = tenant;
+    const result = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<OutreachIngestOutcome> => {
       await lockFollowupProjection(tx, workspaceId);
+      if (actor.kind === 'service') {
+        await lockFollowupClass(tx, workspaceId, 'shared');
+        await requireServiceActor(tx, actor, 'imap_ingest');
+      }
       const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { status: true } });
       if (workspace?.status !== 'ACTIVE') throw new Error('FOLLOWUP_WORKSPACE_INACTIVE');
       const mailbox = opts.imap?.mailboxId ? await tx.outreachMailbox.findFirst({
@@ -141,7 +163,7 @@ export class OutreachIngestService {
         if (existingReply) {
           this.logger.warn(`LEGACY_EXTERNAL_ID_COLLISION workspace=${workspaceId} mailbox=${opts.imap?.mailboxId ?? 'unbound'}`);
         }
-        return this.unmatched(tx, tenant, email, opts, keys, followup,
+        return this.unmatched(tx, actor, email, opts, keys, followup,
           existingReply ? 'LEGACY_EXTERNAL_ID_COLLISION' : !candidates.length ? 'NO_MESSAGE_ID' : 'SEND_NOT_FOUND');
       }
 
@@ -164,7 +186,7 @@ export class OutreachIngestService {
       const saoId = kind === 'REPLY' && classification !== 'OUT_OF_OFFICE' ? opts.saoId ?? (sao ? sao.id : null) : null;
       const referredEmails = intent?.referredEmails ?? [];
       const replyIntent = intent && intent.intent !== 'NONE' ? intent.intent : null;
-      const reply = await this.replies.record(tenant, {
+      const input: OutreachReplyInput = {
         contactRef: draft.contactRef, recipientEmail, kind, classification,
         subject: email.subject, snippet: email.textBody.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
@@ -172,7 +194,12 @@ export class OutreachIngestService {
         ...(replyIntent ? { replyIntent } : {}),
         suppress: kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
           (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
-      }, { observer: opts.imap ? opts.imap.mailboxId ? 'bound_imap' : 'legacy_imap' : 'member', sendId: send.id }, effects);
+      };
+      const reply = actor.kind === 'service'
+        ? await this.replies.recordObserved(actor, input, {
+            observer: opts.imap?.mailboxId ? 'bound_imap' : 'legacy_imap', sendId: send.id,
+          })
+        : await this.replies.record(actor, input, { observer: 'member', sendId: send.id }, effects);
       if (keys) {
         await followup!.recordInbound(tx, workspaceId, keys,
           participants(email, referredEmails), thread, reply.id, null, thread?.touch ? [] : [
@@ -183,14 +210,14 @@ export class OutreachIngestService {
       if (kind === 'BOUNCE' && draft.contactPointId) {
         const contactPointId = draft.contactPointId;
         effects.push(async () => {
-          await this.writeback.enqueue(tenant, {
+          await this.writeback.enqueue({ workspaceId }, {
             contactPointId, origin: { kind: 'reply', id: reply.id },
             event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId, receivedAt: new Date(),
           }).catch(() => undefined);
         });
       }
-      effects.push(() => this.audit.record({
-        realm: 'tenant', actorId: tenant.userId, workspaceId,
+      if (actor.kind === 'user') effects.push(() => this.audit.record({
+        realm: 'tenant', actorId: actor.userId, workspaceId,
         action: 'outreach.reply.ingested', target: reply.id, detail: { kind, saoId },
       }));
       return {
@@ -223,15 +250,18 @@ export class OutreachIngestService {
   }
 
   private async unmatched(
-    tx: Transaction, tenant: OutreachTenant, email: ParsedEmail, opts: IngestOptions,
+    tx: Transaction, actor: OutreachActor<'imap_ingest'>, email: ParsedEmail, opts: IngestOptions,
     keys: InboundKeys | undefined, followup: FollowupMailLinksService | undefined, reason: string,
   ): Promise<OutreachIngestOutcome> {
     // A shared legacy mailbox cannot assign an ambiguous message to a tenant.
     if (opts.imap && !opts.imap.mailboxId) return { outcome: 'UNMATCHED', reason };
     const people = participants(email, []);
-    const messageId = keys && followup ? await followup.recordInbound(tx, tenant.workspaceId, keys, people, null, null,
+    const messageId = keys && followup ? await followup.recordInbound(tx, actor.workspaceId, keys, people, null, null,
       JSON.stringify({ from: people.filter(p => p.role === 'sender').map(p => p.email),
         subject: email.subject?.slice(0, 300) ?? null, excerpt: email.textBody.slice(0, 4000) })) : undefined;
+    if (messageId && actor.kind === 'service') {
+      await recordServiceAudit(tx, actor, 'outreach.imap.unmatched', messageId, reason);
+    }
     return { outcome: 'UNMATCHED', reason, ...(messageId ? { messageId } : {}) };
   }
 }

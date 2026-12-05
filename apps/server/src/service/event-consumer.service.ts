@@ -759,7 +759,23 @@ export class EventConsumerService implements OnModuleInit {
       saasDeleted += (await tx.outreachBounceWriteback.deleteMany({ where: { workspaceId, contactPointId: { in: contactPointIds } } })).count;
     }
     if (mailErase.replyIds.length) {
+      saasDeleted += (await tx.opportunityOutcome.deleteMany({
+        where: { workspaceId, source: 'SYSTEM', sourceEventId: { in: mailErase.replyIds } },
+      })).count;
       saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, id: { in: mailErase.replyIds } } })).count;
+    }
+    const erasedTokens = outreachRefs.length ? await tx.outreachUnsubscribeToken.findMany({
+      where: { workspaceId, contactRef: { in: outreachRefs } }, select: { id: true },
+    }) : [];
+    const serviceAuditTargets = [...mailErase.replyIds, ...mailErase.messageIds, ...erasedTokens.map(token => token.id)];
+    if (serviceAuditTargets.length) {
+      saasDeleted += (await tx.auditLog.updateMany({
+        where: { workspaceId, realm: 'service', target: { in: serviceAuditTargets }, action: { in: [
+          'outreach.reply.recorded', 'outcome_pending', 'outreach.imap.unmatched',
+          'outreach.consent.opted_out', 'outreach.unsubscribe.global_pending',
+        ] } },
+        data: { target: null, detail: { erased: true } },
+      })).count;
     }
     if (outreachRefs.length > 0) {
       saasDeleted += (

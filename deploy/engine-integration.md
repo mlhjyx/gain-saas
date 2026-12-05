@@ -156,6 +156,14 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
 
 需要逻辑回退时，在 Web 和 Worker 设置 `FOLLOWUP_MESSAGE_LINKS_ENABLED=false`，暂停新关联和 IMAP 取件。已有关联草稿暂停发送，旧手工流程和数据擦除继续。保留迁移及收件凭据以便复查与恢复。
 
+### 外联后台服务身份
+
+迁移后，活跃空间为每个白名单作业预置独立 UUID。新空间首次启用作业时由受限函数创建。服务主体没有用户、成员、会话或用户角色。IMAP 回信、停发、系统商机结果及服务审计一起提交，结果意图用 `outcome_pending` 保留，供后续出箱转换。
+
+引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订用原 `x-service-token` 调平台抑制。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。队列积压时 live 外发暂停，test/demo 的隔离传输不受影响。引擎 DNC 查询还需要用户的 `compliance:manage`，后台自动发信保留待发作业和原因。实际管理员操作仍走既有鉴权和审批。
+
+回退前暂停 IMAP、发送 Worker 和 live 真实发信，保留已提交的回信、未读投递、服务主体及待同步队列。人工登记仍可通过原入口。恢复具备全局退订检查的版本并确认队列清空后，再启用真实发信。
+
 ## 6. SaaS 发布包构建与单元说明
 
 - **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL`，导致浏览器请求 `/auth/session` 拿到 SPA HTML 无法登录。构建前必须从根 checkout 复制这两个文件：

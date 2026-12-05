@@ -64,7 +64,6 @@ import {
 } from './outreach-smtp.transport.js';
 import {
   EngineOutreachDncChecker,
-  OUTREACH_DNC_SUPPRESSOR,
 } from './outreach-dnc.checker.js';
 import {
   EngineContactEligibilityChecker,
@@ -84,6 +83,7 @@ import {
   OUTREACH_DNS_RESOLVER,
   OutreachT1Service,
 } from './outreach-t1.service.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 
 /**
@@ -120,6 +120,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_MAILBOX_DNS_RESOLVER, useExisting: OUTREACH_DNS_RESOLVER },
     OutreachT1Service,
     OutreachOAuthService,
+    OutreachGlobalSuppressionService,
     OutreachUnsubscribeService,
     OutreachBatchService,
     OutreachSendGate,
@@ -154,7 +155,6 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_ELIGIBILITY_CHECKER, useExisting: EngineContactEligibilityChecker },
     OutreachBounceWritebackService,
     OutreachBounceWritebackWorker,
-    { provide: OUTREACH_DNC_SUPPRESSOR, useExisting: EngineOutreachDncChecker },
     { provide: OUTREACH_TRANSPORT, useClass: SmtpOutreachTransport },
   ],
   exports: [

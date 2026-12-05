@@ -8,6 +8,7 @@ import { EventConsumerService } from './service/event-consumer.service.js';
 import { PrismaService } from './shared/prisma.service.js';
 import { expireFollowupInbox } from './followup/mail-erasure.js';
 import { lockFollowupProjection } from './followup/delivery-projection.js';
+import { OutreachGlobalSuppressionService } from './outreach/outreach-global-suppression.service.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
 
 /**
@@ -19,6 +20,9 @@ async function bootstrap(): Promise<void> {
   const logger = new Logger('Worker');
   const app = await NestFactory.createApplicationContext(AppModule, { logger: ['log', 'warn', 'error'] });
   await app.get(EngineTokenSigner).init();
+  const globalSuppression = app.get(OutreachGlobalSuppressionService);
+  setInterval(() => void globalSuppression.drainOnce(), 30_000);
+  void globalSuppression.drainOnce();
 
   const consumer = app.get(EventConsumerService);
   const enabled = config.EVENT_CONSUMER_ENABLED;

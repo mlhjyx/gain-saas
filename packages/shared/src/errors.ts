@@ -1074,6 +1074,46 @@ export const ENGINE_ERROR_COPY = {
       next: 'Verify the displayed workspace name, type it exactly, and submit again.',
     },
   },
+  WORKSPACE_ALREADY_PURGED: {
+    title: '已开始物理清理的工作空间不能恢复',
+    why: '该空间已有清理标记或回执，不能重新启用。',
+    next: '需要继续业务时，请创建新的工作空间。',
+    en: {
+      title: 'Workspace purge has already started',
+      why: 'A workspace with a purge marker or receipt cannot be reactivated.',
+      next: 'Create a new workspace if you need to continue working.',
+    },
+  },
+  OUTREACH_GLOBAL_SUPPRESSION_PENDING: {
+    title: '全局退订待同步，真实发信暂停',
+    why: '还有全局退订未收到确认，系统暂时停止真实投递。',
+    next: '等待后台同步完成后重试。',
+    en: {
+      title: 'Sending paused while unsubscribe requests sync',
+      why: 'At least one global unsubscribe is waiting for confirmation.',
+      next: 'Try again after synchronization completes.',
+    },
+  },
+  OUTREACH_GLOBAL_SUPPRESSION_CHANGED: {
+    title: '退订状态已更新，需要重新检查',
+    why: '发信检查期间有新的退订，原检查结果已失效。',
+    next: '重新发起发送，让系统检查最新状态。',
+    en: {
+      title: 'Unsubscribe status changed during send checks',
+      why: 'A new unsubscribe made the earlier send checks stale.',
+      next: 'Start the send again to check the current status.',
+    },
+  },
+  OUTREACH_GLOBAL_SUPPRESSION_GATE_UNAVAILABLE: {
+    title: '暂时无法确认全局退订状态',
+    why: '发信前必须确认已同步的退订信息。',
+    next: '请稍后重试，持续发生时联系平台运营。',
+    en: {
+      title: 'Global unsubscribe status is temporarily unavailable',
+      why: 'Sending requires a successful unsubscribe status check.',
+      next: 'Try again later. Contact support if the issue persists.',
+    },
+  },
   WORKSPACE_PURGE_NOT_CONFIGURED: {
     title: '整空间物理清理服务尚未配置',
     why: '服务端未配置内部清理服务令牌，按安全默认策略拒绝执行物理清理。',

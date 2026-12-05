@@ -13,6 +13,8 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
+import type { FollowupServiceActor } from '../followup/service-principals.service.js';
+import { isOutreachServiceActor, requireOutreachUser } from './outreach-actor.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -22,6 +24,9 @@ import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
 } from './outreach-consent.service.js';
+import {
+  GLOBAL_SUPPRESSION_CHANGED, GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, GLOBAL_SUPPRESSION_PENDING, readGlobalSuppressionGate,
+} from './outreach-global-suppression.service.js';
 import type { OutreachDncChecker } from './outreach-dnc.checker.js';
 import { OUTREACH_ELIGIBILITY_CHECKER, type OutreachEligibilityChecker } from './outreach-eligibility.checker.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
@@ -435,11 +440,18 @@ export class OutreachSendService {
   }
 
   async sendBatch(
-    tenant: OutreachTenant,
+    tenant: OutreachTenant | FollowupServiceActor<'outreach_send'>,
     batchId: string,
     claims?: readonly ClaimedSendJob[],
     signal?: AbortSignal,
   ): Promise<OutreachSendSummary> {
+    if (isOutreachServiceActor(tenant)) {
+      // The current engine DNC read needs compliance:manage. A service job has no user scopes.
+      throw new ServiceUnavailableException({ error: {
+        code: 'OUTREACH_DNC_SERVICE_AUTH_REQUIRED', message: '后台发送等待专用禁联检查权限',
+      } });
+    }
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     signal?.throwIfAborted();
 
@@ -569,6 +581,18 @@ export class OutreachSendService {
       return this.rejectBatch(tenant, batchId, 'OUTREACH_WORKSPACE_UNCLASSIFIED', '工作空间分类待核实，暂停发送');
     }
     const sandbox = followupClass.dataClass !== 'live';
+    // Bind the DNC checks to a platform revision, including opt-outs queued and
+    // acknowledged while the checks are in flight.
+    let suppressionGate: Awaited<ReturnType<typeof readGlobalSuppressionGate>> | null = null;
+    if (!sandbox && this.config.CAMPAIGN_EXECUTION_SHADOW !== true) {
+      suppressionGate = await readGlobalSuppressionGate(this.prisma).catch(() => null);
+      if (!suppressionGate) {
+        return this.rejectBatch(tenant, batchId, GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, '暂时无法确认全局退订状态', 'unavailable');
+      }
+      if (suppressionGate.pending_count > 0n) {
+        return this.rejectBatch(tenant, batchId, GLOBAL_SUPPRESSION_PENDING, '全局退订待同步，暂停真实发信', 'unavailable');
+      }
+    }
 
     // 优先加载租户自有 BYO 加密凭据发信箱；未配置时兼容回退旧 env 出口。
     const preferredMailboxId = (batch as { mailboxId?: string | null }).mailboxId ?? null;
@@ -863,7 +887,7 @@ export class OutreachSendService {
 
       signal?.throwIfAborted();
       const decision = await this.prepareDispatch(
-        tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version, plan.skip, signal,
+        tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version, suppressionGate?.revision ?? null, plan.skip, signal,
         { verifiedTouchId, mailboxId: mailboxAsset?.address.toLowerCase() === effectiveMailboxAddress.toLowerCase()
           ? mailboxAsset.id : null },
       ).catch((error) => {
@@ -879,8 +903,21 @@ export class OutreachSendService {
       if (decision.status === 'DEFERRED') deferredCount += 1;
       if (decision.status !== 'PERMITTED') {
         results.push({ draftId: draft.id, status: decision.status, error: decision.code });
-        if (decision.code === 'OUTREACH_WORKSPACE_CLASS_CHANGED') break;
+        if (decision.code === 'OUTREACH_WORKSPACE_CLASS_CHANGED' ||
+            decision.code === GLOBAL_SUPPRESSION_PENDING || decision.code === GLOBAL_SUPPRESSION_CHANGED) break;
         continue;
+      }
+
+      if (suppressionGate) {
+        const latest = await readGlobalSuppressionGate(this.prisma).catch(() => null);
+        const block = !latest ? GLOBAL_SUPPRESSION_GATE_UNAVAILABLE
+          : latest.pending_count > 0n ? GLOBAL_SUPPRESSION_PENDING
+          : latest.revision !== suppressionGate.revision ? GLOBAL_SUPPRESSION_CHANGED : null;
+        if (block) {
+          await this.finishDispatch(tenant, draft, decision, { deliveryState: 'NOT_SENT', status: 'FAILED', error: block });
+          results.push({ draftId: draft.id, status: 'FAILED', error: block });
+          break;
+        }
       }
 
       // 超时可能发生在准发提交期间。尚未调用传输时可以确认本封未发。
@@ -1077,6 +1114,7 @@ export class OutreachSendService {
     mailboxAddress: string,
     messageId: string,
     expectedClassVersion: number,
+    expectedSuppressionRevision: bigint | null,
     skip?: DraftPreflight['skip'],
     signal?: AbortSignal,
     followup?: { verifiedTouchId: string | null; mailboxId: string | null },
@@ -1229,6 +1267,14 @@ export class OutreachSendService {
           return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
         }
         if (touch) this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
+      }
+      if (expectedSuppressionRevision !== null) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('outreach-global-dnc'), 0)`;
+        const latest = await readGlobalSuppressionGate(tx);
+        if (latest.pending_count > 0n) return { status: 'DEFERRED', code: GLOBAL_SUPPRESSION_PENDING };
+        if (latest.revision !== expectedSuppressionRevision) {
+          return { status: 'DEFERRED', code: GLOBAL_SUPPRESSION_CHANGED };
+        }
       }
       signal?.throwIfAborted();
       const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);

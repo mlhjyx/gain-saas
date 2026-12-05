@@ -21,6 +21,7 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { hashOutreachDrafts } from './outreach-content.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
 
 function authorizationErrorCode(error: unknown): string {
@@ -446,6 +447,7 @@ export class OutreachBatchService {
   }
 
   async submitBatch(tenant: OutreachTenant, batchId: string) {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     const { result, contentHash } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
@@ -516,6 +518,7 @@ export class OutreachBatchService {
   }
 
   async submitRetryApproval(tenant: OutreachTenant, batchId: string, sendId: string) {
+    requireOutreachUser(tenant);
     if (tenant.role !== 'admin') throw new ForbiddenException();
     if (!UUID_RE.test(batchId) || !UUID_RE.test(sendId)) notFound();
 
@@ -614,6 +617,7 @@ export class OutreachBatchService {
     approvalId: string,
     input: { decision: unknown; reason?: unknown },
   ) {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId) || !UUID_RE.test(approvalId)) notFound();
     if (input.decision !== 'approve' && input.decision !== 'decline') {
       invalid('VALIDATION_ERROR', 'decision 必须是 approve 或 decline');
@@ -819,6 +823,7 @@ export class OutreachBatchService {
   }
 
   async reopenBatch(tenant: OutreachTenant, batchId: string) {
+    requireOutreachUser(tenant);
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
@@ -870,6 +875,7 @@ export class OutreachBatchService {
     authorizationId: string | null;
     status: string;
   }> {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     if (this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED) {
       conflict(

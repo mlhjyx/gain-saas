@@ -8,6 +8,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
+import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
@@ -46,6 +47,17 @@ export class OutreachHealthService {
     private readonly audit: AuditService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
+
+  async evaluateForWorker(actor: FollowupServiceActor<'outreach_health'>, now: Date) {
+    return this.prisma.withWorkspace(actor.workspaceId, async tx => {
+      await requireServiceActor(tx, actor, 'outreach_health');
+      const result = await this.evaluateWorkspace(actor.workspaceId, now);
+      await recordServiceAudit(tx, actor, 'outreach.health.evaluated', actor.workspaceId, 'scheduled_health_evaluation', {
+        opened: result.opened,
+      });
+      return result;
+    });
+  }
 
   async evaluateWorkspace(
     workspaceId: string,

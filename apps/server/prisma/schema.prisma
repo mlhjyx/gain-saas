@@ -76,6 +76,7 @@ model Workspace {
   saos        Sao[]
   opportunityOutcomes OpportunityOutcome[]
 
+  followupServicePrincipals FollowupServicePrincipal[]
   followupTouches FollowupTouch[]
   followupThreads FollowupThread[]
   followupMessages FollowupMessage[]
@@ -1548,11 +1549,16 @@ model OpportunityOutcome {
   note          String?
   sourceEventId String?  @map("source_event_id")
   createdBy     String   @map("created_by") @db.Uuid
+  actorKind           String?   @map("actor_kind")
+  servicePrincipalId String?   @map("service_principal_id") @db.Uuid
   createdAt     DateTime @default(now()) @map("created_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   sao       Sao       @relation(fields: [saoId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
+  servicePrincipal FollowupServicePrincipal? @relation(fields: [workspaceId, servicePrincipalId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([workspaceId, servicePrincipalId])
   @@unique([saoId, sourceEventId], map: "opportunity_outcome_sao_id_source_event_id_key")
   @@index([workspaceId, occurredAt], map: "opportunity_outcome_workspace_id_occurred_at_idx")
   @@map("opportunity_outcome")
@@ -1806,4 +1812,45 @@ model FollowupMessageSubject {
   @@id([workspaceId, messageId, subjectKind, subjectId, role])
   @@index([workspaceId, subjectKind, subjectId], map: "followup_message_subject_lookup_idx")
   @@map("followup_message_subject")
+}
+
+
+/// Non-login identity for an allowlisted workspace job, provisioned by a restricted SQL function.
+model FollowupServicePrincipal {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  jobCode     String   @map("job_code")
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  outcomes  OpportunityOutcome[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, jobCode])
+  @@map("followup_service_principal")
+}
+
+/// Non-login platform job for replay that must survive tenant erasure.
+model OutreachGlobalSuppressionPrincipal {
+  jobCode  String @id @map("job_code")
+  id       String @unique @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  revision BigInt @default(0)
+
+  @@map("outreach_global_suppression_principal")
+}
+
+/// Platform-private queue. The workspace UUID is only the existing ciphertext's AAD.
+model OutreachGlobalSuppressionPending {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cryptoWorkspaceId String    @map("crypto_workspace_id") @db.Uuid
+  recipientSecret   String    @map("recipient_secret")
+  attemptCount      Int       @default(0) @map("attempt_count")
+  nextAttemptAt     DateTime  @default(now()) @map("next_attempt_at") @db.Timestamptz
+  leaseToken        String?   @map("lease_token") @db.Uuid
+  leaseUntil        DateTime? @map("lease_until") @db.Timestamptz
+  lastErrorCode     String?   @map("last_error_code")
+
+  @@index([nextAttemptAt, id], map: "outreach_global_suppression_pending_due_idx")
+  @@map("outreach_global_suppression_pending")
 }
