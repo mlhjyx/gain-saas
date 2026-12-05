@@ -5,6 +5,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { rejectServiceActor, recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { appendFollowupOutcome, linkOutcomeTouch } from '../followup/followup-outcome.service.js';
 import {
   FollowupMailLinksService, threadContext, type FollowupImapSource, type InboundKeys, type MessageParticipant,
 } from '../followup/mail-links.service.js';
@@ -174,7 +175,8 @@ export class OutreachIngestService {
       const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
       const kind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : looksLikeUnsubscribe(email) ? 'UNSUBSCRIBE' : 'REPLY';
       const intent = kind === 'REPLY' ? classifyReplyIntent(email, [recipientEmail, sendRecipientEmail, sender]) : null;
-      const classification = intent?.classification ?? (kind === 'REPLY' && isAutoReplyOrOoo(email) ? 'OUT_OF_OFFICE' : 'UNKNOWN');
+      const automatic = kind === 'REPLY' && isAutoReplyOrOoo(email);
+      const classification = automatic ? 'OUT_OF_OFFICE' : intent?.classification ?? 'UNKNOWN';
       const leadId = thread?.touch?.delivery.leadId;
       const sao = leadId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE' && await tx.sao.findFirst({
         where: { workspaceId, state: 'ACCEPTED', qgo: { leadRef: leadId }, ...(opts.saoId ? { id: opts.saoId } : {}) },
@@ -199,13 +201,35 @@ export class OutreachIngestService {
         ? await this.replies.recordObserved(actor, input, {
             observer: opts.imap?.mailboxId ? 'bound_imap' : 'legacy_imap', sendId: send.id,
           })
-        : await this.replies.record(actor, input, { observer: 'member', sendId: send.id }, effects);
+        : await this.replies.record(actor, input, { observer: 'member', sendId: send.id });
+      let messageId: string | undefined;
       if (keys) {
-        await followup!.recordInbound(tx, workspaceId, keys,
+        messageId = await followup!.recordInbound(tx, workspaceId, keys,
           participants(email, referredEmails), thread, reply.id, null, thread?.touch ? [] : [
             { subjectKind: 'contact', subjectId: draft.contactRef, role: 'context' },
             ...(draft.contactPointId ? [{ subjectKind: 'contact_point', subjectId: draft.contactPointId, role: 'context' }] : []),
           ]);
+      }
+      if (kind === 'REPLY' || kind === 'BOUNCE') {
+        const bounceClass = dsn?.status?.startsWith('5.7.') ? 'policy'
+          : dsn?.status?.startsWith('5.1.') ? 'invalid_address'
+          : dsn?.status?.startsWith('4.') ? 'temporary' : null;
+        const eventType = kind === 'REPLY' ? automatic ? 'out_of_office' : 'human_reply'
+          : bounceClass === 'policy' ? 'bounce_policy'
+          : bounceClass === 'invalid_address' ? 'bounce_invalid_address' : 'bounce_temporary';
+        const link = linkOutcomeTouch(thread?.touch, thread?.id);
+        const verifiedSender = sender !== null && sender.toLowerCase() === sendRecipientEmail.toLowerCase();
+        await appendFollowupOutcome(tx, {
+          workspaceId, origin: messageId ? { kind: 'inbound_message', id: messageId } : { kind: 'reply', id: reply.id },
+          stamp: { kind: 'reply', id: reply.id }, eventType,
+          producerCode: actor.kind === 'service' ? 'imap_ingest' : 'seller_record',
+          actorKind: actor.kind, actorRef: actor.kind === 'service' ? actor.principalId : actor.userId,
+          observed: actor.kind === 'service' ? 'system_observed' : 'seller_confirmed', occurredAt: reply.receivedAt,
+          link: { ...link, subjectRef: link.subjectRef ?? draft.contactRef },
+          ...(messageId ? { evidence: { kind: 'inbound_message', id: messageId } } : {}),
+          ...(kind === 'REPLY' && !verifiedSender ? { held: 'FOLLOWUP_SENDER_UNVERIFIED' } : {}),
+          ...(kind === 'BOUNCE' ? bounceClass ? { details: { bounceClass } } : { held: 'FOLLOWUP_BOUNCE_CLASS_UNKNOWN' } : {}),
+        });
       }
       if (kind === 'BOUNCE' && draft.contactPointId) {
         const contactPointId = draft.contactPointId;

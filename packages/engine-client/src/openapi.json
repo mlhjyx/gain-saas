@@ -8844,6 +8844,571 @@
         ]
       }
     },
+    "/api/v1/icps/outcomes/outreach/v2": {
+      "post": {
+        "operationId": "recordOutreachOutcomeV2",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "schemaVersion",
+                  "workspaceId",
+                  "eventId",
+                  "eventType",
+                  "sourceCategory",
+                  "actorKind",
+                  "workspaceClassVersion",
+                  "producerCode",
+                  "occurredAt",
+                  "recordedAt",
+                  "context",
+                  "evidenceRefs",
+                  "details",
+                  "changeKind"
+                ],
+                "properties": {
+                  "schemaVersion": {
+                    "type": "integer",
+                    "enum": [
+                      2
+                    ]
+                  },
+                  "workspaceId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                  },
+                  "eventId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                  },
+                  "eventType": {
+                    "type": "string",
+                    "enum": [
+                      "engagement_created",
+                      "contact_plan_available",
+                      "touch_attempted",
+                      "smtp_accepted",
+                      "bounce_invalid_address",
+                      "bounce_temporary",
+                      "bounce_policy",
+                      "out_of_office",
+                      "unsubscribed",
+                      "complaint",
+                      "human_reply",
+                      "positive_reply",
+                      "manual_touch_completed",
+                      "seller_reported_reply",
+                      "inquiry_drafted",
+                      "inquiry_rejected",
+                      "opportunity_confirmed",
+                      "meeting_booked",
+                      "meeting_held",
+                      "sample_sent",
+                      "sample_received",
+                      "quote_issued",
+                      "negotiation_started",
+                      "trial_order",
+                      "won",
+                      "repeat_order",
+                      "deferred",
+                      "lost",
+                      "legacy_opportunity_created"
+                    ]
+                  },
+                  "sourceCategory": {
+                    "type": "string",
+                    "enum": [
+                      "system_observed",
+                      "seller_confirmed",
+                      "test_or_demo"
+                    ],
+                    "description": "机器观察、卖家确认与测试来源分别保留。粘贴原信和卖家复核使用 seller_confirmed，复核的前件仍保留原来源。"
+                  },
+                  "actorKind": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "service"
+                    ]
+                  },
+                  "workspaceClassVersion": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2147483647
+                  },
+                  "producerCode": {
+                    "type": "string",
+                    "enum": [
+                      "followup_delivery",
+                      "contact_plan",
+                      "followup_scheduler",
+                      "outreach_sender",
+                      "imap_ingest",
+                      "outreach_compliance",
+                      "seller_record",
+                      "opportunity",
+                      "legacy_opportunity"
+                    ]
+                  },
+                  "occurredAt": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}[Tt]\\d{2}:\\d{2}:[0-5]\\d(\\.\\d{1,6})?([Zz]|[+-]\\d{2}:\\d{2})$",
+                    "description": "RFC3339，带时区，精度最多六位小数。摘要统一使用 UTC。"
+                  },
+                  "recordedAt": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}[Tt]\\d{2}:\\d{2}:[0-5]\\d(\\.\\d{1,6})?([Zz]|[+-]\\d{2}:\\d{2})$",
+                    "description": "RFC3339，带时区，精度最多六位小数。摘要统一使用 UTC。"
+                  },
+                  "context": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "engagementId",
+                      "deliveryId",
+                      "qualificationEventId",
+                      "leadId",
+                      "icpId",
+                      "buyerCompanyId",
+                      "productLineId",
+                      "icpVersion"
+                    ],
+                    "properties": {
+                      "engagementId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "deliveryId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "qualificationEventId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "leadId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "icpId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "buyerCompanyId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "productLineId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "icpVersion": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2147483647,
+                        "nullable": true
+                      },
+                      "contactId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "contactPointId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "companyChannelRef": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "touchId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "stepId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "threadId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "opportunityId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "campaignId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                      },
+                      "channel": {
+                        "type": "string",
+                        "enum": [
+                          "email",
+                          "phone",
+                          "linkedin",
+                          "whatsapp",
+                          "website_form",
+                          "in_person"
+                        ]
+                      },
+                      "attribution": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [],
+                        "properties": {
+                          "discovery": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [],
+                            "properties": {
+                              "sourceId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                              },
+                              "unknownReason": {
+                                "type": "string",
+                                "enum": [
+                                  "not_provided",
+                                  "ambiguous",
+                                  "erased"
+                                ]
+                              }
+                            }
+                          },
+                          "contactPoint": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [],
+                            "properties": {
+                              "sourceId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                              },
+                              "unknownReason": {
+                                "type": "string",
+                                "enum": [
+                                  "not_provided",
+                                  "ambiguous",
+                                  "erased"
+                                ]
+                              }
+                            }
+                          },
+                          "conversion": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [],
+                            "properties": {
+                              "touchId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                              },
+                              "unknownReason": {
+                                "type": "string",
+                                "enum": [
+                                  "not_provided",
+                                  "ambiguous",
+                                  "erased"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "evidenceRefs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "delivery",
+                            "contact_plan",
+                            "send_attempt",
+                            "inbound_message",
+                            "reply_insight",
+                            "seller_record",
+                            "stage_fact",
+                            "quote_version",
+                            "call_attempt",
+                            "task_completion",
+                            "consent_record"
+                          ]
+                        },
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 2147483647
+                        }
+                      }
+                    }
+                  },
+                  "details": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {
+                      "intents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 9,
+                        "uniqueItems": true,
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "price_inquiry",
+                            "sample_request",
+                            "quote_request",
+                            "meeting_request",
+                            "referral",
+                            "later",
+                            "not_interested",
+                            "wrong_person",
+                            "other"
+                          ]
+                        }
+                      },
+                      "replyClass": {
+                        "type": "string",
+                        "enum": [
+                          "human",
+                          "out_of_office"
+                        ]
+                      },
+                      "bounceClass": {
+                        "type": "string",
+                        "enum": [
+                          "invalid_address",
+                          "temporary",
+                          "policy"
+                        ]
+                      },
+                      "lostReason": {
+                        "type": "string",
+                        "enum": [
+                          "price",
+                          "minimum_order_quantity",
+                          "certification",
+                          "lead_time_or_capacity",
+                          "technical_or_sample_failure",
+                          "payment_terms",
+                          "purchase_cancelled_or_delayed",
+                          "unresponsive_after_quote_or_sample",
+                          "not_a_buyer",
+                          "competitor_price_check"
+                        ]
+                      },
+                      "stage": {
+                        "type": "string",
+                        "enum": [
+                          "pending_verification",
+                          "requirements_confirmed",
+                          "sampling",
+                          "quotation",
+                          "negotiation",
+                          "trial_order",
+                          "won",
+                          "repeat_order"
+                        ]
+                      },
+                      "revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2147483647
+                      }
+                    }
+                  },
+                  "changeKind": {
+                    "type": "string",
+                    "enum": [
+                      "original",
+                      "replace",
+                      "retract"
+                    ]
+                  },
+                  "correctsEventId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$",
+                    "description": "同业务事实的前件。版本化证据可在同一业务对象上换成更高版本，invalid_evidence 可更换错误引用。"
+                  },
+                  "correctionReason": {
+                    "type": "string",
+                    "enum": [
+                      "classification_error",
+                      "attribution_error",
+                      "entry_error",
+                      "duplicate_fact",
+                      "invalid_evidence"
+                    ]
+                  },
+                  "causalEventId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "schemaVersion",
+                        "workspaceId",
+                        "eventId",
+                        "receiptId",
+                        "receivedAt",
+                        "status",
+                        "sourceDigest",
+                        "learningState"
+                      ],
+                      "properties": {
+                        "schemaVersion": {
+                          "type": "integer",
+                          "enum": [
+                            2
+                          ]
+                        },
+                        "workspaceId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                        },
+                        "eventId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                        },
+                        "receiptId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+                        },
+                        "receivedAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "accepted",
+                            "duplicate"
+                          ]
+                        },
+                        "sourceDigest": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$"
+                        },
+                        "learningState": {
+                          "type": "string",
+                          "enum": [
+                            "held",
+                            "excluded_test"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "事实类型、日期、证据或其他字段不符合合同"
+          },
+          "401": {
+            "description": "服务令牌缺失或无效"
+          },
+          "403": {
+            "description": "服务 scope 或工作空间不匹配"
+          },
+          "404": {
+            "description": "当前工作空间没有指定业务引用"
+          },
+          "409": {
+            "description": "事件异文、关联冲突或等待前件"
+          },
+          "410": {
+            "description": "事件或关联主体已擦除，或空间已进入清理"
+          },
+          "429": {
+            "description": "请求频率超限，可用同一事件重试"
+          },
+          "503": {
+            "description": "暂时无法收件"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "持久签收外联业务事实",
+        "tags": [
+          "ICP"
+        ],
+        "x-required-scopes": [
+          "outreach:outcome:write"
+        ],
+        "description": "仅当前空间的 SaaS 外联派送服务可调用，需要 outreach:outcome:write。首次与同文重投均返回 HTTP 200 和首个回执，来源为测试时标 excluded_test，其余标 held。输入时间统一为六位小数的 UTC 时间，UUID 小写，证据按 kind、id 排序，意图按代码排序，对递归排序后的 JSON 用 SHA-256。该操作只持久签收，不参与学习。异文返回 409 EVENT_ID_CONFLICT，当前空间尚无前件返回 409 PARENT_PENDING，首次迟到及原事件重投命中已擦除联系人、联系点、消息或事件时均返回 410 OUTCOME_ERASED。"
+      }
+    },
     "/api/v1/query-plans/{planId}/confirm": {
       "post": {
         "operationId": "IcpController_confirmQueryPlan_v1",

@@ -11,6 +11,7 @@ import { Prisma, type OutreachBatchApproval, type OutreachDraft, type OutreachSe
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import type { FollowupServiceActor } from '../followup/service-principals.service.js';
@@ -865,10 +866,12 @@ export class OutreachSendService {
       const domain = effectiveMailboxAddress.split('@')[1];
       const messageId = `${randomUUID()}@${domain && /^[a-zA-Z0-9.-]{1,219}$/.test(domain) ? domain : 'localhost'}`;
       let mailPayload: OutreachMailMessage | undefined;
+      let unsubscribeTokenId: string | undefined;
       if (!plan.skip) {
         const unsubscribe = await this.unsubscribe.issue(
           tenant, draft.contactRef, sandbox ? OUTREACH_SANDBOX_MAILBOX : draft.recipientEmail, sandbox,
         );
+        unsubscribeTokenId = unsubscribe.tokenId;
         const unsubscribeUrl = this.unsubscribeUrl(unsubscribe.token);
         const footer = ['---', ...plan.footerLines, `Abmelden / Unsubscribe: ${unsubscribeUrl}`].join(
           '\r\n',
@@ -888,7 +891,7 @@ export class OutreachSendService {
       signal?.throwIfAborted();
       const decision = await this.prepareDispatch(
         tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version, suppressionGate?.revision ?? null, plan.skip, signal,
-        { verifiedTouchId, mailboxId: mailboxAsset?.address.toLowerCase() === effectiveMailboxAddress.toLowerCase()
+        { verifiedTouchId, unsubscribeTokenId, mailboxId: mailboxAsset?.address.toLowerCase() === effectiveMailboxAddress.toLowerCase()
           ? mailboxAsset.id : null },
       ).catch((error) => {
         signal?.throwIfAborted();
@@ -1117,7 +1120,7 @@ export class OutreachSendService {
     expectedSuppressionRevision: bigint | null,
     skip?: DraftPreflight['skip'],
     signal?: AbortSignal,
-    followup?: { verifiedTouchId: string | null; mailboxId: string | null },
+    followup?: { verifiedTouchId: string | null; mailboxId: string | null; unsubscribeTokenId?: string },
   ): Promise<DispatchDecision> {
     const { workspaceId } = tenant;
     const { batchId, authorizationId } = grant;
@@ -1284,7 +1287,7 @@ export class OutreachSendService {
       }
       const row = await tx.outreachSend.create({
         data: {
-          ...sendData, authorizationUse, messageId, status: 'FAILED',
+          ...sendData, authorizationUse, messageId, unsubscribeTokenId: followup?.unsubscribeTokenId, status: 'FAILED',
           deliveryState: 'UNCONFIRMED', error: HANDOFF_UNCONFIRMED,
         },
       });
@@ -1314,8 +1317,11 @@ export class OutreachSendService {
     receipt: Prisma.OutreachSendUpdateInput & { status: 'SENT' | 'FAILED'; deliveryState: string },
   ): Promise<void> {
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const { workspaceId } = tenant;
+      await lockFollowupProjection(tx, workspaceId);
+      await lockFollowupClass(tx, workspaceId, 'shared');
       // 与回复对原作业、草稿的写入保持相同顺序。UNKNOWN 不会掩盖后来成功回写的 250。
-      await tx.outreachSend.update({
+      const saved = await tx.outreachSend.update({
         where: { id: dispatch.sendId, workspaceId: tenant.workspaceId, deliveryState: 'UNCONFIRMED' },
         data: receipt,
       });
@@ -1336,6 +1342,24 @@ export class OutreachSendService {
         },
         data: { status: receipt.status },
       });
+      if (saved.deliveryState === 'ACCEPTED' && saved.sentAt && saved.smtpStatusCode === 250) {
+        const message = await tx.followupMessage.findUnique({
+          where: { workspaceId_sendId: { workspaceId, sendId: saved.id } },
+          include: { thread: { include: { touch: outcomeTouch } } },
+        });
+        const link = linkOutcomeTouch(message?.thread?.touch, message?.threadId ?? undefined);
+        await appendFollowupOutcome(tx, {
+          workspaceId, origin: { kind: 'send', id: saved.id, revision: 2 },
+          stamp: { kind: 'send', id: saved.id, revision: 2 }, eventType: 'smtp_accepted',
+          producerCode: 'outreach_sender', actorKind: 'user', actorRef: tenant.userId, observed: 'system_observed',
+          occurredAt: saved.sentAt, link: { ...link, subjectRef: link.subjectRef ?? draft.contactRef, contactPointId: link.contactPointId ?? draft.contactPointId },
+          evidence: { kind: 'send_attempt', id: saved.id },
+        });
+        await tx.auditLog.create({ data: {
+          workspaceId, realm: 'tenant', actorId: tenant.userId, action: 'outreach.smtp.accepted', target: saved.id,
+          detail: { reason: 'smtp_receipt', smtpStatusCode: 250 },
+        } });
+      }
     });
   }
 
