@@ -8,7 +8,6 @@ export interface ThrottlePolicy {
 
 export const THROTTLE_POLICIES = {
   tenantLogin: { limit: 5, windowMs: 15 * 60 * 1000 },
-  tenantRegister: { limit: 5, windowMs: 60 * 60 * 1000 },
   tenantAcceptInvite: { limit: 10, windowMs: 15 * 60 * 1000 },
   opsLogin: { limit: 5, windowMs: 15 * 60 * 1000 },
   // 官网合作意向（公开端点，无登录态）：IP 短窗防连点/脚本刷，IP 日窗防批量；

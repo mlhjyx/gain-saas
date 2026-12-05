@@ -7,11 +7,12 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import * as argon2 from 'argon2';
-import { randomUUID, randomBytes } from 'node:crypto';
+import { createHmac, randomUUID, randomBytes } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
+import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import {
   invitationExpiry,
   isInvitationUsable,
@@ -60,6 +61,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly sessions: SessionService,
     private readonly audit: AuditService,
+    private readonly throttle: AuthThrottleService,
   ) {}
 
   /** 注册策略（公开）：邀请码仅在部署侧配置了 INVITE_CODE 时需要。 */
@@ -67,8 +69,22 @@ export class AuthService {
     return { inviteCodeRequired: Boolean(this.config.INVITE_CODE) };
   }
 
-  async register(input: Record<string, unknown>) {
+  async register(input: Record<string, unknown>, ip: string) {
+    const windowMs = this.config.REGISTER_RATE_LIMIT_WINDOW_SECONDS * 1000;
+    await this.throttle.consume(`tenant-register:${ip}`, {
+      limit: this.config.REGISTER_RATE_LIMIT_IP,
+      windowMs,
+    });
     const email = validateEmail(input.email);
+    if (email) {
+      const digest = createHmac('sha256', this.config.SESSION_SECRET)
+        .update(`tenant-register:email:${email}`)
+        .digest('hex');
+      await this.throttle.consume(`tenant-register:email:${digest}`, {
+        limit: this.config.REGISTER_RATE_LIMIT_EMAIL,
+        windowMs,
+      });
+    }
     const password = validatePassword(input.password);
     const companyName = typeof input.companyName === 'string' && input.companyName.trim() ? input.companyName.trim().slice(0, 128) : null;
     if (!email || !password || !companyName) {
@@ -91,20 +107,15 @@ export class AuthService {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${normalizeCompanyName(companyName)}))`;
       const activeWorkspaces = await tx.workspace.findMany({
         where: { status: 'ACTIVE' },
-        select: { name: true, createdAt: true },
+        select: { name: true },
       });
       const conflict = findEnterpriseConflict(
         companyName,
         activeWorkspaces.map((w) => w.name),
       );
       if (conflict) {
-        const hit = activeWorkspaces.find((w) => w.name === conflict)!;
         throw new ConflictException({
-          error: { code: 'COMPANY_WORKSPACE_EXISTS', message: '该企业已开通工作空间,请通过邀请加入' },
-          meta: {
-            existingWorkspaceName: hit.name,
-            existingCreatedAt: hit.createdAt.toISOString().slice(0, 10),
-          },
+          error: { code: 'COMPANY_WORKSPACE_EXISTS', message: '该企业已开通工作空间，请通过邀请加入' },
         });
       }
       const createdUser = await tx.user.create({ data: { email, passwordHash } });
