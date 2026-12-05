@@ -803,7 +803,7 @@ model OutreachMetricSnapshot {
   denominator       Int
   windowStart       DateTime @map("window_start")
   windowEnd         DateTime @map("window_end")
-  definitionVersion String   @map("definition_version") @db.VarChar(16)
+  definitionVersion String   @map("definition_version") @db.VarChar(32)
   laborHours        Float?   @map("labor_hours")
   costMicros        Int?     @map("cost_micros")
   computedAt        DateTime @default(now()) @map("computed_at")
