@@ -1,7 +1,7 @@
 import './shared/load-env.js';
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import { Logger } from '@nestjs/common';
+import { Logger, Module } from '@nestjs/common';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EventConsumerService } from './service/event-consumer.service.js';
@@ -10,6 +10,10 @@ import { expireFollowupInbox } from './followup/mail-erasure.js';
 import { lockFollowupProjection } from './followup/delivery-projection.js';
 import { OutreachGlobalSuppressionService } from './outreach/outreach-global-suppression.service.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
+import { FollowupOutcomeDispatcher, FollowupOutcomeWorkerModule } from './followup/followup-outcome.dispatcher.js';
+
+@Module({ imports: [AppModule, FollowupOutcomeWorkerModule] })
+class WorkerModule {}
 
 /**
  * worker 进程:事件消费(SD4)+ 通知派发。无监听端口,独立 systemd 单元
@@ -18,8 +22,13 @@ import { EngineTokenSigner } from './service/engine-token.signer.js';
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
   const logger = new Logger('Worker');
-  const app = await NestFactory.createApplicationContext(AppModule, { logger: ['log', 'warn', 'error'] });
+  const app = await NestFactory.createApplicationContext(WorkerModule, { logger: ['log', 'warn', 'error'] });
   await app.get(EngineTokenSigner).init();
+  if (config.FOLLOWUP_OUTCOME_DISPATCH_ENABLED) {
+    const dispatcher = app.get(FollowupOutcomeDispatcher);
+    setInterval(() => void dispatcher.drainOnce(), 5_000);
+    void dispatcher.drainOnce();
+  }
   const globalSuppression = app.get(OutreachGlobalSuppressionService);
   setInterval(() => void globalSuppression.drainOnce(), 30_000);
   void globalSuppression.drainOnce();

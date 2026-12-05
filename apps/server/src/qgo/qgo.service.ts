@@ -1,7 +1,10 @@
 import { lockFollowupClass } from '../shared/followup-classification.js';
-import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { OutreachFeedbackRelayService } from '../outreach/outreach-feedback-relay.service.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import {
+  appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, linkLeadOutcome, lockOutcomeCommand, outcomeCommandId,
+} from '../followup/followup-outcome.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -46,6 +49,7 @@ export interface OutcomeInput {
   occurredAt?: string;
   evidenceRef?: string;
   note?: string;
+  commandId?: string;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -132,7 +136,6 @@ export class QgoService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-    @Optional() private readonly feedbackRelay?: OutreachFeedbackRelayService,
   ) {}
 
   /** 从已接受的线索（LeadQualified 影子行）提升为 QGO：证据门 + 幂等（workspace, leadRef）。 */
@@ -147,6 +150,7 @@ export class QgoService {
     if (campaignId !== undefined && !UUID.test(campaignId)) invalid('campaignId 必须是 UUID');
 
     const outcome = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockFollowupProjection(tx, ctx.workspaceId);
       await lockFollowupClass(tx, ctx.workspaceId, 'shared');
       if (campaignId !== undefined) {
         const campaign = await tx.campaign.findFirst({
@@ -195,56 +199,36 @@ export class QgoService {
       const score = typeof snapshot?.scores?.total === 'number' ? snapshot.scores.total : null;
       const icpRef = typeof snapshot?.icp_id === 'string' && UUID.test(snapshot.icp_id) ? snapshot.icp_id : null;
 
-      try {
-        const created = await tx.qgo.create({
-          data: {
-            workspaceId: ctx.workspaceId,
-            leadRef,
-            canonicalCompanyRef,
-            icpRef,
-            ...(campaignId === undefined ? {} : { campaignId }),
-            title,
-            score,
-            evidence: evidence as unknown as Prisma.InputJsonValue,
-            nextStep,
-            state: 'OPEN',
-            createdBy: ctx.userId,
-          },
-        });
-        return { qgo: serializeQgo(created), created: true as const, createdId: created.id };
-      } catch (err) {
-        // 并发双击：唯一键兜底 → 返回既有行（幂等语义）。
-        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          const replay = await tx.qgo.findFirst({
-            where: { workspaceId: ctx.workspaceId, leadRef },
-          });
-          if (replay) return { qgo: await this.detailRowTx(tx, ctx, replay.id), created: false as const };
-        }
-        throw err;
-      }
+      const created = await tx.qgo.create({
+        data: {
+          workspaceId: ctx.workspaceId,
+          leadRef,
+          canonicalCompanyRef,
+          icpRef,
+          ...(campaignId === undefined ? {} : { campaignId }),
+          title,
+          score,
+          evidence: evidence as unknown as Prisma.InputJsonValue,
+          nextStep,
+          state: 'OPEN',
+          createdBy: ctx.userId,
+        },
+      });
+      await tx.auditLog.create({ data: {
+        realm: 'tenant', actorId: ctx.userId, workspaceId: ctx.workspaceId, action: 'qgo.promote',
+        target: created.id, detail: { leadRef, evidenceCount: evidence.length, campaignId: campaignId ?? null },
+      } });
+      await appendFollowupOutcome(tx, {
+        workspaceId: ctx.workspaceId, origin: { kind: 'qgo', id: created.id },
+        stamp: { kind: 'qgo', id: created.id }, eventType: 'legacy_opportunity_created',
+        producerCode: 'legacy_opportunity', actorKind: 'user', actorRef: ctx.userId,
+        observed: 'seller_confirmed', occurredAt: created.createdAt,
+        link: await linkLeadOutcome(tx, ctx.workspaceId, created, created.id),
+        evidence: { kind: 'seller_record', id: created.id },
+      });
+      return { qgo: serializeQgo(created), created: true as const };
     });
-    if (!outcome.created) {
-      return { qgo: outcome.qgo, created: false as const };
-    }
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: ctx.userId,
-      workspaceId: ctx.workspaceId,
-      action: 'qgo.promote',
-      target: outcome.createdId,
-      detail: { leadRef, evidenceCount: evidence.length, campaignId: campaignId ?? null },
-    });
-    this.feedbackRelay?.relayNonBlocking(ctx, {
-      origin: { kind: 'qgo', id: outcome.createdId },
-      eventId: `qgo:promote:${outcome.createdId}`,
-      eventType: 'opportunity_created',
-      leadId: outcome.qgo.leadRef,
-      icpId: outcome.qgo.icpRef,
-      canonicalCompanyId: outcome.qgo.canonicalCompanyRef,
-      occurredAt: outcome.qgo.createdAt,
-      stage: 'QGO',
-    });
-    return { qgo: outcome.qgo, created: true as const };
+    return outcome;
   }
 
   async list(
@@ -397,7 +381,14 @@ export class QgoService {
     const evidenceRef = typeof input.evidenceRef === 'string' ? input.evidenceRef.trim() : undefined;
     if (evidenceRef !== undefined && evidenceRef.length > 2048) invalid('evidenceRef 最多 2048 字符');
 
-    const outcomeResult = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const commandId = outcomeCommandId(input.commandId);
+    const digest = commandId ? canonicalDigest({
+      saoId: saoId.toLowerCase(), actor: ctx.userId, outcome,
+      occurredAt: input.occurredAt === undefined ? null : occurredAt.toISOString(), evidenceRef: evidenceRef ?? null,
+      note: note ?? null,
+    }) : undefined;
+    const created = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockFollowupProjection(tx, ctx.workspaceId);
       await lockFollowupClass(tx, ctx.workspaceId, 'shared');
       const sao = await tx.sao.findFirst({
         where: { id: saoId, workspaceId: ctx.workspaceId },
@@ -419,6 +410,16 @@ export class QgoService {
           error: { code: 'INVALID_STATE', message: '只有已接受（ACCEPTED）的商机可以登记结果' },
         });
       }
+      if (commandId) {
+        await lockOutcomeCommand(tx, ctx.workspaceId, 'outcome', commandId);
+        const replay = await tx.opportunityOutcome.findUnique({
+          where: { workspaceId_commandId: { workspaceId: ctx.workspaceId, commandId } },
+        });
+        if (replay) {
+          assertOutcomeCommand(replay.commandDigest, digest);
+          return replay;
+        }
+      }
       const created = await tx.opportunityOutcome.create({
         data: {
           workspaceId: ctx.workspaceId,
@@ -426,38 +427,30 @@ export class QgoService {
           outcome,
           occurredAt,
           source: 'MANUAL',
-          actorKind: 'user',
+          actorKind: 'user', commandId, commandDigest: digest,
           ...(evidenceRef === undefined || evidenceRef.length === 0 ? {} : { evidenceRef }),
           ...(note === undefined || note.length === 0 ? {} : { note }),
           createdBy: ctx.userId,
         },
       });
-      return {
-        created,
-        qgo: sao.qgo ?? null,
-      };
+      await tx.auditLog.create({ data: {
+        realm: 'tenant', actorId: ctx.userId, workspaceId: ctx.workspaceId,
+        action: 'opportunity.outcome', target: saoId, detail: { outcome, occurredAt: occurredAt.toISOString() },
+      } });
+      if (outcome === 'WON' || outcome === 'REPLIED') {
+        await appendFollowupOutcome(tx, {
+          workspaceId: ctx.workspaceId, origin: { kind: 'outcome', id: created.id },
+          stamp: { kind: 'outcome', id: created.id },
+          eventType: outcome === 'REPLIED' ? 'seller_reported_reply' : 'won',
+          producerCode: 'seller_record', actorKind: 'user', actorRef: ctx.userId, observed: 'seller_confirmed',
+          occurredAt: created.occurredAt,
+          link: sao.qgo ? await linkLeadOutcome(tx, ctx.workspaceId, sao.qgo, saoId) : { context: null },
+          evidence: { kind: 'seller_record', id: created.id },
+          ...(outcome === 'WON' ? { held: 'FOLLOWUP_STAGE_FACT_MISSING' } : {}),
+        });
+      }
+      return created;
     });
-    const { created, qgo: linkedQgo } = outcomeResult;
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: ctx.userId,
-      workspaceId: ctx.workspaceId,
-      action: 'opportunity.outcome',
-      target: saoId,
-      detail: { outcome, occurredAt: occurredAt.toISOString() },
-    });
-    if (linkedQgo && (outcome === 'WON' || outcome === 'REPLIED')) {
-      this.feedbackRelay?.relayNonBlocking(ctx, {
-        origin: { kind: 'outcome', id: created.id },
-        eventId: `outcome:${outcome.toLowerCase()}:${created.id}`,
-        eventType: outcome === 'WON' ? 'opportunity_won' : 'outreach_reply_positive',
-        leadId: linkedQgo.leadRef,
-        icpId: linkedQgo.icpRef,
-        canonicalCompanyId: linkedQgo.canonicalCompanyRef,
-        occurredAt: created.occurredAt,
-        stage: outcome,
-      });
-    }
     return {
       id: created.id,
       saoId: created.saoId,
