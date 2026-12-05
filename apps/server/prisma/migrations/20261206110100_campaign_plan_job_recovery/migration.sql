@@ -1,0 +1,45 @@
+SET lock_timeout = '5s';
+
+ALTER TABLE "campaign_plan_job" ADD COLUMN "recovery_wait_until" TIMESTAMP(3);
+
+CREATE UNIQUE INDEX "campaign_plan_job_workspace_campaign_job_key"
+  ON "campaign_plan_job" ("workspace_id", "campaign_id", "id");
+
+CREATE TABLE "campaign_plan_job_recovery" (
+  "workspace_id" UUID NOT NULL,
+  "campaign_id" UUID NOT NULL,
+  "job_id" UUID NOT NULL PRIMARY KEY,
+  "previous_state" "CampaignPlanJobState" NOT NULL,
+  "new_state" "CampaignPlanJobState" NOT NULL DEFAULT 'NEEDS_HUMAN',
+  "reason" VARCHAR(64) NOT NULL,
+  "actor_id" VARCHAR(64) NOT NULL,
+  "last_progress_at" TIMESTAMP(3) NOT NULL,
+  "detected_at" TIMESTAMP(3) NOT NULL,
+  "disposed_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "responsible_user_id" UUID,
+  "inbox_event_id" VARCHAR(36),
+  "inbox_status" "EventProjectionStatus",
+  "late_success_at" TIMESTAMP(3),
+  "late_plan_hash" VARCHAR(64),
+  "late_failure_at" TIMESTAMP(3),
+  "late_failure_code" VARCHAR(64),
+  "late_failure_event_at" TIMESTAMP(3),
+  "late_failure_event_code" VARCHAR(64),
+  "late_failure_event_id" VARCHAR(36),
+  CONSTRAINT "campaign_plan_job_recovery_job_fkey"
+    FOREIGN KEY ("workspace_id", "campaign_id", "job_id")
+    REFERENCES "campaign_plan_job" ("workspace_id", "campaign_id", "id")
+    ON UPDATE CASCADE ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX "campaign_plan_job_recovery_workspace_campaign_job_key"
+  ON "campaign_plan_job_recovery" ("workspace_id", "campaign_id", "job_id");
+CREATE INDEX "campaign_plan_job_recovery_workspace_queue_idx"
+  ON "campaign_plan_job_recovery" ("workspace_id", "disposed_at", "job_id");
+
+ALTER TABLE "campaign_plan_job_recovery" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "campaign_plan_job_recovery" FORCE ROW LEVEL SECURITY;
+CREATE POLICY app_workspace_isolation ON "campaign_plan_job_recovery"
+  USING ("workspace_id" = public.current_workspace_id())
+  WITH CHECK ("workspace_id" = public.current_workspace_id());
+GRANT SELECT, INSERT, UPDATE, DELETE ON "campaign_plan_job_recovery" TO gain_saas_app;

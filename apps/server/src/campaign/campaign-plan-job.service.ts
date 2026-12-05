@@ -1,4 +1,5 @@
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   Inject,
@@ -14,6 +15,8 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { CampaignService, type CampaignTenant } from './campaign.service.js';
 import { CampaignPlanEngineClient } from './campaign-plan-engine.client.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { PLANNER_CALLBACK_OVERDUE, planRecoveryView, recordLatePlannerResult } from './campaign-plan-recovery.js';
 
 /**
  * M2.1：受限 Campaign 规划 job 的编排（docs/superpowers/plans/2026-11-08-campaign-planner-m2-1.md
@@ -101,6 +104,12 @@ export interface CampaignPlanJobView {
   revisionId: string | null;
   createdAt: Date;
   updatedAt: Date;
+  recovery: {
+    disposedAt: Date;
+    queuedForOps: boolean;
+    lateSuccessAt: Date | null;
+    lateFailureAt: Date | null;
+  } | null;
 }
 
 @Injectable()
@@ -161,6 +170,7 @@ export class CampaignPlanJobService {
     revisionId: string | null;
     createdAt: Date;
     updatedAt: Date;
+    recovery?: Prisma.CampaignPlanJobRecoveryGetPayload<{ select: typeof planRecoveryView }> | null;
   }): CampaignPlanJobView {
     return {
       id: job.id,
@@ -174,6 +184,12 @@ export class CampaignPlanJobService {
       revisionId: job.revisionId,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
+      recovery: job.recovery ? {
+        disposedAt: job.recovery.disposedAt,
+        queuedForOps: job.recovery.responsibleUserId === null,
+        lateSuccessAt: job.recovery.lateSuccessAt,
+        lateFailureAt: job.recovery.lateFailureAt ?? job.recovery.lateFailureEventAt,
+      } : null,
     };
   }
 
@@ -231,6 +247,7 @@ export class CampaignPlanJobService {
     });
     const objective = job.objective;
 
+    let accepted = true;
     try {
       await this.engine.trigger({
         workspaceId: tenant.workspaceId,
@@ -245,31 +262,36 @@ export class CampaignPlanJobService {
         ...(parsed.data.maxReplans !== undefined ? { maxReplans: parsed.data.maxReplans } : {}),
       });
     } catch (error) {
-      // 引擎拒绝或不可达时记录 job FAILED，再次发起会分配新的 jobId。
-      await this.prisma
-        .withWorkspace(tenant.workspaceId, (tx) =>
-          tx.campaignPlanJob.updateMany({
-            where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
-            data: {
-              state: 'FAILED',
-              error: 'CAMPAIGN_PLAN_TRIGGER_FAILED',
-              issues: [
-                { path: '', message: '引擎触发失败，请重试' },
-              ] as unknown as Prisma.InputJsonValue,
-            },
-          }),
-        )
-        .catch(() => undefined);
-      throw error;
+      // A timeout or 5xx may have lost the response after dispatch. Keep waiting.
+      if (error instanceof BadGatewayException) {
+        accepted = false;
+      } else {
+        await this.prisma
+          .withWorkspace(tenant.workspaceId, (tx) =>
+            tx.campaignPlanJob.updateMany({
+              where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
+              data: {
+                state: 'FAILED',
+                error: 'CAMPAIGN_PLAN_TRIGGER_FAILED',
+                issues: [
+                  { path: '', message: '引擎触发失败，请重试' },
+                ] as unknown as Prisma.InputJsonValue,
+              },
+            }),
+          )
+          .catch(() => undefined);
+        throw error;
+      }
     }
 
     const created = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await tx.campaignPlanJob.updateMany({
         where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
-        data: { state: 'RUNNING' },
+        data: accepted ? { state: 'RUNNING' } : { updatedAt: new Date() },
       });
       return tx.campaignPlanJob.findFirst({
         where: { id: jobId, workspaceId: tenant.workspaceId },
+        include: { recovery: { select: planRecoveryView } },
       });
     });
     await this.audit.record({
@@ -293,10 +315,30 @@ export class CampaignPlanJobService {
     const job = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.campaignPlanJob.findFirst({
         where: { id: jobId, campaignId, workspaceId: tenant.workspaceId },
+        include: { recovery: { select: planRecoveryView } },
       }),
     );
     if (!job) jobNotFound();
     return this.toView(job);
+  }
+
+  async getLatestPlanJob(tenant: CampaignTenant, campaignId: string): Promise<CampaignPlanJobView | null> {
+    if (!UUID_RE.test(campaignId)) campaignNotFound();
+    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const where = { campaignId, workspaceId: tenant.workspaceId };
+      const job = await tx.campaignPlanJob.findFirst({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        include: { recovery: { select: planRecoveryView } },
+      });
+      if (job) return this.toView(job);
+      const campaign = await tx.campaign.findFirst({
+        where: { id: campaignId, workspaceId: tenant.workspaceId },
+        select: { id: true },
+      });
+      if (!campaign) campaignNotFound();
+      return null;
+    });
   }
 
   /**
@@ -321,11 +363,17 @@ export class CampaignPlanJobService {
     const replanHistory = parsed.data.replanHistory;
     const { plan: validated, planHash } = this.campaigns.validateRevisionPlan(plan);
 
-    const precheck = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const result = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await lockFollowupProjection(tx, workspaceId);
       const existing = await tx.campaignPlanJob.findFirst({
         where: { id: jobId, workspaceId, campaignId },
+        include: { recovery: { select: { jobId: true } } },
       });
       if (!existing) jobNotFound();
+      if (existing.recovery && existing.state === 'NEEDS_HUMAN' && existing.error === PLANNER_CALLBACK_OVERDUE) {
+        await recordLatePlannerResult(tx, workspaceId, jobId, { kind: 'success', planHash });
+        return { kind: 'late' } as const;
+      }
       if (existing.state === 'SUCCEEDED') {
         if (existing.planHash === planHash && existing.revisionId) {
           const revision = await tx.campaignRevision.findFirst({
@@ -333,6 +381,7 @@ export class CampaignPlanJobService {
           });
           if (revision) {
             return {
+              kind: 'idempotent' as const,
               revisionId: revision.id,
               revisionNo: revision.revisionNo,
               planHash,
@@ -343,76 +392,52 @@ export class CampaignPlanJobService {
         }
         stateConflict('CAMPAIGN_PLAN_JOB_CONFLICT', 'job 已完成且计划不同');
       }
-      if (existing.state === 'FAILED') {
-        stateConflict('CAMPAIGN_PLAN_JOB_CONFLICT', 'job 已失败');
+      if (existing.state === 'FAILED' || existing.state === 'NEEDS_HUMAN') {
+        stateConflict('CAMPAIGN_PLAN_JOB_CONFLICT', 'job 已终结');
       }
-      return null;
-    });
-    if (precheck) return precheck;
-
-    let revision;
-    try {
-      revision = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-        const created = await this.campaigns.createRevisionRecord(tx, {
+      const created = await this.campaigns.createRevisionRecord(tx, {
+        workspaceId,
+        campaignId,
+        actorId: PLANNER_ACTOR,
+        actorType: 'service',
+        plan: validated,
+        planHash,
+        reasonCode: 'PLANNER_DRAFT_VALIDATED',
+      });
+      if (replanHistory !== undefined && replanHistory.length > 0) {
+        await this.writeReplanTraces(tx, {
           workspaceId,
           campaignId,
-          actorId: PLANNER_ACTOR,
-          actorType: 'service',
-          plan: validated,
+          jobId,
+          history: replanHistory,
+        });
+      }
+      const updated = await tx.campaignPlanJob.updateMany({
+        where: { id: jobId, workspaceId, state: { in: ['PENDING', 'RUNNING'] } },
+        data: {
+          state: 'SUCCEEDED',
           planHash,
-          reasonCode: 'PLANNER_DRAFT_VALIDATED',
-        });
-        if (replanHistory !== undefined && replanHistory.length > 0) {
-          await this.writeReplanTraces(tx, {
-            workspaceId,
-            campaignId,
-            jobId,
-            history: replanHistory,
-          });
-        }
-        const updated = await tx.campaignPlanJob.updateMany({
-          where: { id: jobId, workspaceId, state: { in: ['PENDING', 'RUNNING'] } },
-          data: {
-            state: 'SUCCEEDED',
-            planHash,
-            revisionId: created.id,
-            ...(replanHistory !== undefined
-              ? { replanHistory: replanHistory as unknown as Prisma.InputJsonValue }
-              : {}),
-          },
-        });
-        if (updated.count !== 1) {
-          throw new ConflictException({
-            error: { code: 'CAMPAIGN_PLAN_JOB_CONFLICT', message: 'job 状态已变化' },
-          });
-        }
-        return created;
+          revisionId: created.id,
+          ...(replanHistory !== undefined
+            ? { replanHistory: replanHistory as unknown as Prisma.InputJsonValue }
+            : {}),
+        },
       });
-    } catch (error) {
-      // 并发回调竞争：以先落库者的结果为准（同 hash 幂等返回，否则 409）。
-      const racedResult = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-        const raced = await tx.campaignPlanJob.findFirst({
-          where: { id: jobId, workspaceId, campaignId },
+      if (updated.count !== 1) {
+        throw new ConflictException({
+          error: { code: 'CAMPAIGN_PLAN_JOB_CONFLICT', message: 'job 状态已变化' },
         });
-        if (raced?.state === 'SUCCEEDED' && raced.planHash === planHash && raced.revisionId) {
-          const rev = await tx.campaignRevision.findFirst({
-            where: { id: raced.revisionId, workspaceId },
-          });
-          if (rev) {
-            return {
-              revisionId: rev.id,
-              revisionNo: rev.revisionNo,
-              planHash,
-              state: rev.state,
-              idempotent: true,
-            };
-          }
-        }
-        return null;
-      });
-      if (racedResult) return racedResult;
-      throw error;
+      }
+      return { kind: 'created', revision: created } as const;
+    });
+    if (result.kind === 'late') {
+      stateConflict('CAMPAIGN_PLAN_JOB_CONFLICT', '规划等待已结束，迟到结果已登记待人工核对');
     }
+    if (result.kind === 'idempotent') {
+      const { kind: _kind, ...revision } = result;
+      return revision;
+    }
+    const revision = result.revision;
 
     await this.audit.record({
       realm: 'service',
@@ -447,12 +472,22 @@ export class CampaignPlanJobService {
     const targetState = parsed.data.state;
     const replanHistory = parsed.data.replanHistory;
     const { job, updatedCount, raced, refreshed } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await lockFollowupProjection(tx, workspaceId);
       const found = await tx.campaignPlanJob.findFirst({
         where: { id: jobId, workspaceId },
+        include: { recovery: { select: planRecoveryView } },
       });
       if (!found) jobNotFound();
       if (found.state === 'SUCCEEDED') {
         stateConflict('CAMPAIGN_PLAN_JOB_CONFLICT', 'job 已完成，不能再回写失败');
+      }
+      if (found.recovery && found.state === 'NEEDS_HUMAN' && found.error === PLANNER_CALLBACK_OVERDUE) {
+        await recordLatePlannerResult(tx, workspaceId, jobId, { kind: 'failure', error });
+        const recorded = await tx.campaignPlanJob.findFirstOrThrow({
+          where: { id: jobId, workspaceId },
+          include: { recovery: { select: planRecoveryView } },
+        });
+        return { job: recorded, updatedCount: 0, raced: null, refreshed: null };
       }
       if (found.state === 'FAILED' || found.state === 'NEEDS_HUMAN') {
         if (found.state === targetState && found.error === error) {

@@ -565,7 +565,7 @@ export interface CampaignDetail {
 export interface CampaignPlanJobView {
   id: string;
   campaignId: string;
-  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'NEEDS_HUMAN';
   objective: string;
   error: string | null;
   issues: Array<{ path: string; message: string }> | null;
@@ -573,6 +573,12 @@ export interface CampaignPlanJobView {
   revisionId: string | null;
   createdAt: string;
   updatedAt: string;
+  recovery?: {
+    disposedAt: string;
+    queuedForOps: boolean;
+    lateSuccessAt: string | null;
+    lateFailureAt: string | null;
+  } | null;
 }
 
 export interface Icp {
@@ -1607,8 +1613,10 @@ export const gainosApi = {
     } = {},
   ) =>
     requestClient.post<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts`, input),
+  latestCampaignPlanDraft: (campaignId: string) =>
+    requestClient.get<CampaignPlanJobView | null>(`/campaigns/${campaignId}/plan-drafts/latest`),
   campaignPlanDraft: (campaignId: string, jobId: string) =>
-    requestClient.get<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts/${jobId}`),
+    requestClient.get<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts/${encodeURIComponent(jobId)}`),
   createCampaignRevision: (campaignId: string, plan: ManualCampaignRevisionInput) =>
     requestClient.post<CampaignRevisionView>(
       `/campaigns/${encodeURIComponent(campaignId)}/revisions`,

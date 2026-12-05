@@ -13,6 +13,16 @@ defineOptions({ name: 'OpsWorkspaceGovernance' });
 
 type Row = Record<string, any>;
 
+interface PlannerRecovery {
+  jobId: string;
+  campaignId: string;
+  disposedAt: string;
+  responsibleUserId: string | null;
+  lateSuccessAt: string | null;
+  lateFailureAt: string | null;
+  lateFailureEventAt: string | null;
+}
+
 interface PurgeEligibility {
   inactiveSince: string | null;
   cooldownDays: number;
@@ -44,6 +54,13 @@ const emit = defineEmits<{
   (e: 'error', message: string): void;
   (e: 'purged'): void;
 }>();
+
+const plannerRecovery = ref<PlannerRecovery[]>([]);
+const plannerJobFilter = ref('');
+const plannerNext = ref<string | null>(null);
+const plannerLoading = ref(false);
+const plannerError = ref<string | null>(null);
+let plannerRequest = 0;
 
 const reconcileData = ref<Row | null>(null);
 const reconcileLoading = ref(false);
@@ -156,6 +173,32 @@ async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
     throw new Error(opsErrorText(body, response.status, fallback));
   }
   return body as T;
+}
+
+async function loadPlannerRecovery(after?: string) {
+  const request = ++plannerRequest;
+  const workspaceId = props.selectedWorkspaceId;
+  if (!after) plannerRecovery.value = [];
+  plannerNext.value = null;
+  plannerError.value = null;
+  plannerLoading.value = Boolean(workspaceId);
+  if (!workspaceId) return;
+  const query = new URLSearchParams();
+  const jobId = plannerJobFilter.value.trim();
+  if (jobId) query.set('jobId', jobId);
+  if (after) query.set('after', after);
+  try {
+    const page = await api<{ items: PlannerRecovery[]; next: string | null }>(
+      `/api/ops/workspaces/${encodeURIComponent(workspaceId)}/campaign-plan-recoveries?${query}`,
+    );
+    if (request !== plannerRequest) return;
+    plannerRecovery.value.push(...page.items);
+    plannerNext.value = page.next;
+  } catch (err) {
+    if (request === plannerRequest) plannerError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (request === plannerRequest) plannerLoading.value = false;
+  }
 }
 
 function fmtTime(value?: string | null): string {
@@ -392,6 +435,8 @@ watch(
   () => props.selectedWorkspaceId,
   (id) => {
     approvalReason.value = '';
+    plannerJobFilter.value = '';
+    void loadPlannerRecovery();
     void loadDetail(id);
   },
   { immediate: true },
@@ -404,6 +449,56 @@ watch(() => props.statusUpdatedAt, () => {
 <template>
   <!-- terms-lint-disable-file: 运营台租户治理面板，供平台运营核对跨库对账、配额与整空间物理清理 -->
   <div class="ops__stack" data-gs="ops-workspace-governance">
+    <article v-if="selectedWorkspaceId" class="ops__card ops__card--wide" data-gs="ops-planner-recovery">
+      <h3>{{ $t('gainosP0.campaigns.plannerOpsTitle') }}</h3>
+      <form class="ops__toolbar" @submit.prevent="loadPlannerRecovery()">
+        <label for="planner-job-filter">{{ $t('gainosP0.campaigns.plannerOpsJob') }}</label>
+        <input
+          id="planner-job-filter"
+          v-model="plannerJobFilter"
+          maxlength="36"
+          :placeholder="$t('gainosP0.campaigns.plannerOpsJobPlaceholder')"
+          @input="plannerNext = null"
+        />
+        <button type="submit" class="ops__btn" :disabled="plannerLoading">
+          {{ $t('gainosP0.campaigns.plannerOpsSearch') }}
+        </button>
+      </form>
+      <p v-if="plannerError" role="alert">{{ plannerError }}</p>
+      <p v-else-if="!plannerLoading && !plannerRecovery.length">{{ $t('gainosP0.campaigns.plannerOpsEmpty') }}</p>
+      <div v-if="plannerRecovery.length" class="ops__table-wrap">
+        <table class="ops__table">
+          <thead>
+            <tr>
+              <th>{{ $t('gainosP0.campaigns.plannerOpsJob') }}</th>
+              <th>{{ $t('gainos.menu.campaigns') }}</th>
+              <th>{{ $t('gainosP0.campaigns.plannerOpsDisposition') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in plannerRecovery" :key="row.jobId">
+              <td><code>{{ row.jobId }}</code></td>
+              <td><code>{{ row.campaignId }}</code></td>
+              <td>
+                {{ $t(row.responsibleUserId
+                  ? 'gainosP0.campaigns.plannerOwnerNotified'
+                  : 'gainosP0.campaigns.plannerQueuedForOps', { at: fmtTime(row.disposedAt) }) }}
+                <p v-if="row.lateSuccessAt">
+                  {{ $t('gainosP0.campaigns.plannerLateSuccess', { at: fmtTime(row.lateSuccessAt) }) }}
+                </p>
+                <p v-if="row.lateFailureAt || row.lateFailureEventAt">
+                  {{ $t('gainosP0.campaigns.plannerLateFailure', { at: fmtTime(row.lateFailureAt ?? row.lateFailureEventAt) }) }}
+                </p>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <button v-if="plannerNext" type="button" class="ops__btn" @click="loadPlannerRecovery(plannerNext)">
+          {{ $t('gainosP0.campaigns.plannerOpsMore') }}
+        </button>
+      </div>
+    </article>
+
     <article class="ops__card ops__card--wide">
       <div class="ops__toolbar">
         <h3>跨库工作空间对账（gain_saas ↔ 引擎）</h3>

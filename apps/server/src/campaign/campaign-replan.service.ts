@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { AuditService } from '../shared/audit.service.js';
@@ -117,6 +117,7 @@ export class CampaignReplanService {
     }
     const { jobId, fromJobId } = prep;
 
+    let accepted = true;
     try {
       await this.engine.trigger({
         workspaceId: tenant.workspaceId,
@@ -133,32 +134,36 @@ export class CampaignReplanService {
         },
       });
     } catch (error) {
-      await this.prisma
-        .withWorkspace(tenant.workspaceId, (tx) =>
-          tx.campaignPlanJob.updateMany({
-            where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
-            data: { state: 'FAILED', error: 'CAMPAIGN_PLAN_TRIGGER_FAILED' },
-          }),
-        )
-        .catch(() => undefined);
-      await this.audit
-        .record({
-          realm: 'service',
-          actorId: PLANNER_ACTOR,
-          workspaceId: tenant.workspaceId,
-          action: 'campaign.replan.trigger_failed',
-          target: `campaign/${campaignId}`,
-          detail: { jobId, fromJobId },
-        })
-        .catch(() => undefined);
-      this.logger.warn(`auto replan trigger failed for campaign ${campaignId}: ${String(error)}`);
-      return;
+      if (error instanceof BadGatewayException) {
+        accepted = false;
+      } else {
+        await this.prisma
+          .withWorkspace(tenant.workspaceId, (tx) =>
+            tx.campaignPlanJob.updateMany({
+              where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
+              data: { state: 'FAILED', error: 'CAMPAIGN_PLAN_TRIGGER_FAILED' },
+            }),
+          )
+          .catch(() => undefined);
+        await this.audit
+          .record({
+            realm: 'service',
+            actorId: PLANNER_ACTOR,
+            workspaceId: tenant.workspaceId,
+            action: 'campaign.replan.trigger_failed',
+            target: `campaign/${campaignId}`,
+            detail: { jobId, fromJobId },
+          })
+          .catch(() => undefined);
+        this.logger.warn(`auto replan trigger failed for campaign ${campaignId}: ${String(error)}`);
+        return;
+      }
     }
 
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await tx.campaignPlanJob.updateMany({
         where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
-        data: { state: 'RUNNING' },
+        data: accepted ? { state: 'RUNNING' } : { updatedAt: new Date() },
       });
       await tx.campaignDecisionTrace
         .create({
@@ -167,7 +172,7 @@ export class CampaignReplanService {
             campaignId,
             revisionId,
             traceId: `campaign-plan:${jobId}`,
-            stepType: 'campaign.replan.triggered',
+            stepType: accepted ? 'campaign.replan.triggered' : 'campaign.replan.dispatch_unconfirmed',
             actor: tenant.userId,
             actorType: 'user',
             decisionType: 'campaign.replan',
@@ -188,7 +193,7 @@ export class CampaignReplanService {
         realm: 'tenant',
         actorId: tenant.userId,
         workspaceId: tenant.workspaceId,
-        action: 'campaign.replan.triggered',
+        action: accepted ? 'campaign.replan.triggered' : 'campaign.replan.dispatch_unconfirmed',
         target: `campaign/${campaignId}`,
         detail: { jobId, fromJobId },
       })

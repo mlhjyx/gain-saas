@@ -2,6 +2,11 @@ import './shared/load-env.js';
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { Logger, Module } from '@nestjs/common';
+import {
+  PLANNER_RECOVERY_INTERVAL_MS,
+  plannerTimeoutMinutes,
+  recoverOverduePlannerJobs,
+} from './campaign/campaign-plan-recovery.js';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EventConsumerService } from './service/event-consumer.service.js';
@@ -55,8 +60,26 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  // Expiry still runs when intake and the legacy event consumer are paused.
+  // Local recovery and expiry run independently of engine event intake.
   const prisma = app.get(PrismaService);
+  if (config.CAMPAIGN_PLAN_RECOVERY_ENABLED) {
+    const timeoutMinutes = plannerTimeoutMinutes(config.CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES);
+    let recovering = false;
+    const recoverPlanner = async () => {
+      if (recovering) return;
+      recovering = true;
+      try {
+        await recoverOverduePlannerJobs(prisma, new Date(), timeoutMinutes);
+      } catch {
+        logger.warn('规划作业巡检失败，下轮重试');
+      } finally {
+        recovering = false;
+      }
+    };
+    setInterval(() => void recoverPlanner(), PLANNER_RECOVERY_INTERVAL_MS);
+    void recoverPlanner();
+  }
+
   let expiring = false;
   const expireInbox = async () => {
     if (expiring) return;

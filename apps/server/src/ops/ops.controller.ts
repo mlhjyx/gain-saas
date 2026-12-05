@@ -17,6 +17,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import { PrismaService } from '../shared/prisma.service.js';
 import { OpsGuard, type OpsRequest } from './ops.guard.js';
 import { OpsChannelsService } from './ops-channels.service.js';
 import { OpsAlertsService } from './ops-alerts.service.js';
@@ -37,6 +38,7 @@ export class OpsController {
     private readonly opsChannels: OpsChannelsService,
     private readonly campaignMetrics: OpsCampaignMetricsService,
     private readonly purgePolicy: OpsWorkspacePurgePolicy,
+    private readonly prisma: PrismaService,
     @Optional() private readonly workspacePurge?: OpsWorkspacePurgeService,
     @Optional() private readonly opsAlerts?: OpsAlertsService,
   ) {}
@@ -55,6 +57,34 @@ export class OpsController {
       });
     }
     return this.opsAlerts.evaluate();
+  }
+
+  @Get('workspaces/:workspaceId/campaign-plan-recoveries')
+  async plannerRecoveryQueue(
+    @Param('workspaceId') workspaceId: string,
+    @Query('jobId') jobId?: string,
+    @Query('after') after?: string,
+  ) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    if (!uuid.test(workspaceId) ||
+        (jobId !== undefined && (typeof jobId !== 'string' || !uuid.test(jobId))) ||
+        (after !== undefined && (typeof after !== 'string' || !uuid.test(after) || jobId !== undefined))) {
+      throw new BadRequestException({ error: { code: 'PLANNER_RECOVERY_INVALID_FILTER' } });
+    }
+    const pageSize = 25;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const rows = await tx.campaignPlanJobRecovery.findMany({
+        where: {
+          workspaceId,
+          ...(jobId ? { jobId } : { responsibleUserId: null }),
+        },
+        orderBy: [{ disposedAt: 'desc' }, { jobId: 'desc' }],
+        take: pageSize + 1,
+        ...(after ? { cursor: { jobId: after }, skip: 1 } : {}),
+      });
+      const items = rows.slice(0, pageSize);
+      return { items, next: rows.length > pageSize ? items.at(-1)?.jobId ?? null : null };
+    });
   }
 
   /**
