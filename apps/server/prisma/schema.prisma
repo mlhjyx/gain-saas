@@ -179,7 +179,7 @@ enum CampaignPlanJobState {
   RUNNING
   SUCCEEDED
   FAILED
-  /// M2.2：重规划轮次/成本预算耗尽仍不合法——停在列表等人工编辑 plan JSON。
+  /// 重规划预算耗尽或 SaaS 等待规划器回执超时，需要人工处理。
   NEEDS_HUMAN
 }
 
@@ -230,11 +230,45 @@ model CampaignPlanJob {
   createdAt    DateTime             @default(now()) @map("created_at")
   updatedAt    DateTime             @updatedAt @map("updated_at")
 
+  recoveryWaitUntil DateTime? @map("recovery_wait_until")
+  recovery CampaignPlanJobRecovery?
   campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
+  @@unique([workspaceId, campaignId, id], map: "campaign_plan_job_workspace_campaign_job_key")
   @@index([workspaceId, campaignId])
   @@index([workspaceId, state])
   @@map("campaign_plan_job")
+}
+
+/// One overdue disposition per job. A null owner puts the receipt in the ops queue.
+model CampaignPlanJobRecovery {
+  workspaceId String @map("workspace_id") @db.Uuid
+  campaignId String @map("campaign_id") @db.Uuid
+  jobId String @map("job_id") @db.Uuid
+  previousState CampaignPlanJobState @map("previous_state")
+  newState CampaignPlanJobState @default(NEEDS_HUMAN) @map("new_state")
+  reason String @db.VarChar(64)
+  actorId String @map("actor_id") @db.VarChar(64)
+  lastProgressAt DateTime @map("last_progress_at")
+  detectedAt DateTime @map("detected_at")
+  disposedAt DateTime @default(now()) @map("disposed_at")
+  responsibleUserId String? @map("responsible_user_id") @db.Uuid
+  inboxEventId String? @map("inbox_event_id") @db.VarChar(36)
+  inboxStatus EventProjectionStatus? @map("inbox_status")
+  lateSuccessAt DateTime? @map("late_success_at")
+  lateSuccessAckAt DateTime? @map("late_success_ack_at")
+  latePlanHash String? @map("late_plan_hash") @db.VarChar(64)
+  lateFailureAt DateTime? @map("late_failure_at")
+  lateFailureCode String? @map("late_failure_code") @db.VarChar(64)
+  lateFailureEventAt DateTime? @map("late_failure_event_at")
+  lateFailureEventCode String? @map("late_failure_event_code") @db.VarChar(64)
+  lateFailureEventId String? @map("late_failure_event_id") @db.VarChar(36)
+
+  job CampaignPlanJob @relation(fields: [workspaceId, campaignId, jobId], references: [workspaceId, campaignId, id], onDelete: Cascade, map: "campaign_plan_job_recovery_job_fkey")
+
+  @@id([workspaceId, campaignId, jobId])
+  @@index([workspaceId, disposedAt, jobId], map: "campaign_plan_job_recovery_workspace_queue_idx")
+  @@map("campaign_plan_job_recovery")
 }
 
 /// 不可变计划版本：任何修改 = 新 revision；审批与授权都绑定 planHash。

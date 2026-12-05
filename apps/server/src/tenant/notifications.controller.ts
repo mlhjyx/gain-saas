@@ -3,13 +3,20 @@ import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
+import { PLANNER_RECOVERY_NOTIFICATION } from '../campaign/campaign-plan-recovery.js';
 import { JOIN_NOTIFICATION } from './join-requests.service.js';
 import { TenantGuard, type TenantRequestContext } from './tenant.guard.js';
+
+const PERSONAL_TYPES = [JOIN_NOTIFICATION, PLANNER_RECOVERY_NOTIFICATION];
 
 const HIDDEN_QUOTA_TYPES = ['WorkspaceQuotaWarning', 'WorkspaceQuotaExceeded'];
 
 function linkFor(type: string, refId: string | null): string | undefined {
   // P5：不依赖 refId 的类型先判，避免 refId 为空时被上面的 run 兜底吞掉。
+  if (type === PLANNER_RECOVERY_NOTIFICATION && refId) {
+    const [campaignId, jobId] = refId.split('/');
+    if (campaignId && jobId) return `/outreach/campaigns/${encodeURIComponent(campaignId)}?job=${encodeURIComponent(jobId)}`;
+  }
   if (type === JOIN_NOTIFICATION) return '/settings/members';
   if (type === 'SanctionsHoldDetected') return '/leads?queue=sanctions_hold';
   if (!refId) return type.startsWith('DiscoveryRun') ? '/find-buyers' : undefined;
@@ -28,12 +35,19 @@ export class NotificationsController {
     @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
+  private personalNotifications(tenant: TenantRequestContext): Prisma.NotificationWhereInput {
+    return {
+      userId: tenant.userId,
+      type: { in: tenant.role === 'admin' ? PERSONAL_TYPES : [PLANNER_RECOVERY_NOTIFICATION] },
+    };
+  }
+
   private accessibleNotifications(tenant: TenantRequestContext): Prisma.NotificationWhereInput {
     return {
       workspaceId: tenant.workspaceId,
       OR: [
-        { type: { not: JOIN_NOTIFICATION } },
-        ...(tenant.role === 'admin' ? [{ type: JOIN_NOTIFICATION, userId: tenant.userId }] : []),
+        { type: { notIn: PERSONAL_TYPES } },
+        this.personalNotifications(tenant),
       ],
     };
   }
@@ -75,16 +89,16 @@ export class NotificationsController {
     const tenant = req.tenant!;
     const { shared, personal } = await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
       const shared = await tx.notification.updateMany({
-        where: { workspaceId: tenant.workspaceId, type: { notIn: [...HIDDEN_QUOTA_TYPES, JOIN_NOTIFICATION] }, readAt: null },
+        where: { workspaceId: tenant.workspaceId, type: { notIn: [...HIDDEN_QUOTA_TYPES, ...PERSONAL_TYPES] }, readAt: null },
         data: { readAt: new Date() },
       });
-      const personal = tenant.role === 'admin' ? await tx.notification.updateMany({
-        where: { workspaceId: tenant.workspaceId, type: JOIN_NOTIFICATION, userId: tenant.userId, readAt: null },
+      const personal = await tx.notification.updateMany({
+        where: { workspaceId: tenant.workspaceId, ...this.personalNotifications(tenant), readAt: null },
         data: { readAt: new Date() },
-      }) : { count: 0 };
+      });
       return { shared: shared.count, personal: personal.count };
     });
-    this.realtime?.publish(
+    if (shared) this.realtime?.publish(
       tenant.workspaceId,
       'notification.created',
       { action: 'read_all', updated: shared },
@@ -102,7 +116,7 @@ export class NotificationsController {
       const row = await tx.notification.findFirst({ where, select: { type: true } });
       if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'notification not found' } });
       await tx.notification.updateMany({ where: { ...where, readAt: null }, data: { readAt: new Date() } });
-      return row.type === JOIN_NOTIFICATION;
+      return PERSONAL_TYPES.includes(row.type);
     });
     if (personal) this.realtime?.refreshRecipient(tenant.workspaceId, tenant.userId);
     else this.realtime?.publish(
@@ -122,7 +136,7 @@ export class NotificationsController {
       const row = await tx.notification.findFirst({ where, select: { type: true } });
       if (!row) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'notification not found' } });
       await tx.notification.deleteMany({ where });
-      return row.type === JOIN_NOTIFICATION;
+      return PERSONAL_TYPES.includes(row.type);
     });
     if (personal) this.realtime?.refreshRecipient(tenant.workspaceId, tenant.userId);
     else this.realtime?.publish(

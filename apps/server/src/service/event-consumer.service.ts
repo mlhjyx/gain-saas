@@ -1,3 +1,4 @@
+import { PLANNER_CALLBACK_OVERDUE, plannerDbNow, recordLatePlannerResult } from '../campaign/campaign-plan-recovery.js';
 import { eraseFollowupOutcomes } from '../followup/outcome-erasure.js';
 import { eraseFollowupMail } from '../followup/mail-erasure.js';
 import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
@@ -381,6 +382,20 @@ export class EventConsumerService implements OnModuleInit {
     return { pulled, acked };
   }
 
+  async retryPlannerFailureReceipts(workspaceId: string, eventIds: string[]): Promise<void> {
+    const pending = await this.prisma.withWorkspace(workspaceId, async (tx) => tx.eventInbox.findMany({
+      where: {
+        workspaceId, eventId: { in: eventIds }, type: 'CampaignPlanJobFailed', projectionStatus: 'PENDING',
+        projectionNextAttemptAt: { lte: await plannerDbNow(tx) },
+      },
+      select: {
+        eventId: true, workspaceId: true, type: true, payload: true,
+        occurredAt: true, aggregateId: true, projectionAttempts: true,
+      },
+    }));
+    for (const event of pending) await this.projectEvent(event);
+  }
+
   private async retryPendingProjections(workspaceId: string): Promise<void> {
     const pending = await this.prisma.withWorkspace(workspaceId, (tx) =>
       tx.eventInbox.findMany({
@@ -412,7 +427,7 @@ export class EventConsumerService implements OnModuleInit {
       let applied = false;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
-        const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted'].includes(event.type);
+        const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted', 'CampaignPlanJobFailed'].includes(event.type);
         if (serial) {
           await lockFollowupProjection(tx, event.workspaceId);
           if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
@@ -698,7 +713,14 @@ export class EventConsumerService implements OnModuleInit {
         where: { id: jobId, workspaceId, state: { in: ['PENDING', 'RUNNING'] } },
         data: { state: 'FAILED', error, ...(issues !== undefined ? { issues } : {}) },
       });
-      if (updated.count !== 1) return; // 已被主通道(PATCH)终结 → 幂等
+      if (updated.count !== 1) {
+        const overdue = await tx.campaignPlanJob.findFirst({
+          where: { id: jobId, workspaceId, state: 'NEEDS_HUMAN', error: PLANNER_CALLBACK_OVERDUE, recovery: { isNot: null } },
+          select: { id: true },
+        });
+        if (overdue) await recordLatePlannerResult(tx, workspaceId, jobId, { kind: 'failure_event', eventId: event.eventId, error });
+        return;
+      }
       const campaignId = typeof payload.campaignId === 'string' ? payload.campaignId : jobId;
       await this.notify(
         tx,

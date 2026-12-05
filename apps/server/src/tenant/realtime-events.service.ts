@@ -1,3 +1,4 @@
+import { PLANNER_RECOVERY_NOTIFICATION } from '../campaign/campaign-plan-recovery.js';
 import { JOIN_NOTIFICATION } from './join-requests.service.js';
 import { Inject, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -92,7 +93,7 @@ const NOTIFICATION_PRODUCING_EVENTS = new Set([
   'SanctionsListStale',
   'DeletionCompleted',
   'ClaimRevoked',
-  'CampaignPlanJobFailed',
+  // CampaignPlanJobFailed is signalled by its persisted notification. Late events have no notification.
 ]);
 
 function extractOptionalText(value: unknown): string | undefined {
@@ -590,8 +591,8 @@ export class RealtimeEventsService implements OnModuleDestroy {
             if (cursor.seenNotificationIds.has(notif.id)) continue;
             trackBoundedId(cursor.seenNotificationIds, notif.id);
 
-            if (notif.type === JOIN_NOTIFICATION) {
-              // Send only an invalidation. HTTP rechecks the current admin role.
+            if (notif.type === JOIN_NOTIFICATION || notif.type === PLANNER_RECOVERY_NOTIFICATION) {
+              // Send only an invalidation. HTTP rechecks the current recipient access.
               if (notif.userId) this.refreshRecipient(workspaceId, notif.userId);
               emitted += 1;
               continue;

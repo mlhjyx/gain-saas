@@ -287,6 +287,8 @@ const schema = z.object({
     .string()
     .default('true')
     .transform((v) => v === 'true'),
+  CAMPAIGN_PLAN_RECOVERY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES: z.string().optional(),
   // 运营域(SD9):未配置时运营域整体 503,不影响租户域
   OPS_APP_DATABASE_URL: z.string().optional(),
   OPS_OWNER_DATABASE_URL: z.string().optional(),

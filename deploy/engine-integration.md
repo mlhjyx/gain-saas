@@ -179,3 +179,14 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
   构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。
 - **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
 - **实时推送撤权**：当前由一个 `gain-saas-web` 进程持有浏览器 SSE 连接，独立的 worker 写入数据库，Web 轮询读取业务事件。Web 在撤权事务提交后立即关闭本进程的受影响连接，并每约 30 秒按活动工作空间批量检查成员和会话。若扩成多 Web 实例，其他实例由数据库复核发现撤权。要在多实例下保持立即断开，需要在扩容前增加跨实例撤权通知。
+
+
+## 战役规划回执超时
+
+先部署迁移和支持定向通知的新版本 Web、worker，再在 worker 设置 `CAMPAIGN_PLAN_RECOVERY_ENABLED=true`。旧 Web 会将新类型的通知视为空间共读，所有旧 Web 退出后才能开启巡检。
+
+worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记录的作业最近一次可信写入为起点，默认 75 分钟。`CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES` 接受 1 到 10080 的整数，非法配置告警并使用默认值。待投影的失败事件最多获得一个扫描周期补投影，仍无终态时关联该回执后转人工。
+
+达到阈值的活跃作业转为 `NEEDS_HUMAN / PLANNER_CALLBACK_OVERDUE` 并释放活跃名额。处置、定向通知与审计同时提交。作业发起人和战役创建人按此顺序承担责任，且必须仍是有效的空间成员。两人都无法接手时，作业进入运营台空间治理的处置队列，并通知仍有效的空间管理员。管理员也可用通知链接打开指定作业。迟到成功只保存摘要并以 409 回复引擎。引擎因这个 409 回写的拒绝码归并为同一次成功回执，首次归并留一条审计。真实迟到失败的回调与事件仍可登记，作业继续等待人工核对。
+
+暂停新处置时将 `CAMPAIGN_PLAN_RECOVERY_ENABLED` 设为 `false`。已提交的处置及定向通知继续由新版 Web 读取，迟到回执继续由新版 Web 和 worker 保护。

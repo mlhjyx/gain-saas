@@ -565,7 +565,7 @@ export interface CampaignDetail {
 export interface CampaignPlanJobView {
   id: string;
   campaignId: string;
-  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'NEEDS_HUMAN';
   objective: string;
   error: string | null;
   issues: Array<{ path: string; message: string }> | null;
@@ -573,6 +573,12 @@ export interface CampaignPlanJobView {
   revisionId: string | null;
   createdAt: string;
   updatedAt: string;
+  recovery?: {
+    disposedAt: string;
+    queuedForOps: boolean;
+    lateSuccessAt: string | null;
+    lateFailureAt: string | null;
+  } | null;
 }
 
 export interface Icp {
@@ -1548,9 +1554,9 @@ export const gainosApi = {
     requestClient.get<DiscoveryRunEventsPage>(`/discovery-runs/${runId}/events`, {
       params: { after, limit },
     }),
-  /** M0⑤：run 的公司级队列（默认取第一页 200 家）。 */
-  runJobs: (runId: string, limit = 200) =>
-    requestClient.get<DiscoveryRunJob[]>(`/discovery-runs/${runId}/jobs`, { params: { limit } }),
+  /** run 的公司级队列（不传 cursor 即第一页）。 */
+  runJobs: (runId: string, params: { cursor?: string; limit?: number } = {}) =>
+    pagedGet<DiscoveryRunJob>(`/discovery-runs/${runId}/jobs`, params),
   /** M2 步 9b-4：run 的「过程」时间线（键集分页；不传 cursor 即第一页）。 */
   runTrace: (runId: string, params: { limit?: number; cursor?: string } = {}) =>
     requestClient.get<{
@@ -1607,8 +1613,10 @@ export const gainosApi = {
     } = {},
   ) =>
     requestClient.post<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts`, input),
+  latestCampaignPlanDraft: (campaignId: string) =>
+    requestClient.get<CampaignPlanJobView | null>(`/campaigns/${campaignId}/plan-drafts/latest`),
   campaignPlanDraft: (campaignId: string, jobId: string) =>
-    requestClient.get<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts/${jobId}`),
+    requestClient.get<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts/${encodeURIComponent(jobId)}`),
   createCampaignRevision: (campaignId: string, plan: ManualCampaignRevisionInput) =>
     requestClient.post<CampaignRevisionView>(
       `/campaigns/${encodeURIComponent(campaignId)}/revisions`,
@@ -2511,6 +2519,7 @@ async function pagedGet<T>(
     !('page' in raw) &&
     'data' in raw &&
     (raw as { data?: unknown }).data &&
+    !Array.isArray((raw as { data?: unknown }).data) &&
     typeof (raw as { data?: unknown }).data === 'object'
       ? (raw as { data: PagedResult<T> }).data
       : raw
