@@ -1,6 +1,5 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import { normalizeEmailForThrottle } from './auth.helpers.js';
 import { AuthService } from './auth.service.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
 import { AuthThrottleService, THROTTLE_POLICIES } from '../shared/auth-throttle.service.js';
@@ -52,7 +51,8 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const email = typeof body.email === 'string' ? normalizeEmailForThrottle(body.email) : '';
+    // 与登录查库口径一致（只 trim + 小写），不折叠 + 子地址：否则可借变体账号的成功登录清零目标账号的失败计数。
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const throttleKey = this.throttle.keyFor('tenant-login', [req.ip ?? 'unknown', email]);
     await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantLogin);
     try {

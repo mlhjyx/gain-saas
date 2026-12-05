@@ -64,6 +64,7 @@ export class AuthThrottleService {
         update: { count: { increment: 1 } },
       });
     });
+    this.pruneExpired(now);
   }
 
   /**

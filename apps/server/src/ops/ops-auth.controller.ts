@@ -4,7 +4,6 @@ import * as argon2 from 'argon2';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { AuthThrottleService, THROTTLE_POLICIES } from '../shared/auth-throttle.service.js';
-import { normalizeEmailForThrottle } from '../tenant/auth.helpers.js';
 import { OpsGuard, type OpsRequest } from './ops.guard.js';
 import { OPS_SESSION_COOKIE, OpsSessionService } from './ops-session.service.js';
 
@@ -25,7 +24,7 @@ export class OpsAuthController {
     if (!email || !password) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: '需要 email 与 password' } });
     }
-    const throttleKey = this.throttle.keyFor('ops-login', [req.ip ?? 'unknown', normalizeEmailForThrottle(email)]);
+    const throttleKey = this.throttle.keyFor('ops-login', [req.ip ?? 'unknown', email]);
     await this.throttle.check(throttleKey, THROTTLE_POLICIES.opsLogin);
     const user = await this.prisma.opsUser.findUnique({ where: { email } });
     const ok = user && user.status === 'active' ? await argon2.verify(user.passwordHash, password).catch(() => false) : false;
