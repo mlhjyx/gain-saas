@@ -1449,6 +1449,7 @@ onMounted(checkSession);
             </div>
             <OpsWorkspaceGovernance
               :selected-workspace-id="selectedGovWorkspaceId"
+              :status-updated-at="workspaces.find((workspace) => workspace.id === selectedGovWorkspaceId)?.status_updated_at"
               @error="error = $event"
               @notice="notice = $event"
               @purged="loadWorkspaceAdmin"

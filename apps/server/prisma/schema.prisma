@@ -46,6 +46,8 @@ model Workspace {
   statusUpdatedAt DateTime?       @map("status_updated_at")
   statusUpdatedBy String?         @map("status_updated_by")
   statusNote      String?         @map("status_note")
+  /// 当前连续停用周期的起点，由数据库维护。未知的历史起点为 NULL。
+  inactiveSince   DateTime?       @map("inactive_since")
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
@@ -56,6 +58,7 @@ model Workspace {
   followupClass FollowupWorkspaceClass?
   followupSourceStamps FollowupSourceStamp[]
   registry    WorkspaceRegistry?
+  purgeApprovals WorkspacePurgeApproval[]
   invitations Invitation[]
   runLinks    DiscoveryRunLink[]
   complianceDeclarations WorkspaceComplianceDeclaration[]
@@ -1097,7 +1100,7 @@ model WorkspaceStorageQuota {
   @@map("workspace_storage_quota")
 }
 
-/// 租户整空间物理清理无 PII 回执（MT-P1：记录清理计数、吊销会话数与引擎清理回执，不含任何个人数据）。
+/// 整空间清理的运营回执，含计数、引擎回执和已执行的例外审批信息。
 model WorkspacePurgeReceipt {
   id                   String    @id @default(uuid()) @db.Uuid
   workspaceId          String    @map("workspace_id") @db.Uuid
@@ -1107,6 +1110,10 @@ model WorkspacePurgeReceipt {
   requestedBy          String    @map("requested_by") @db.Uuid
   offboardingRequestId String?   @map("offboarding_request_id") @db.Uuid
   forced               Boolean   @default(false)
+  exceptionApprovalId  String?   @unique @map("exception_approval_id") @db.Uuid
+  exceptionReason      String?   @map("exception_reason") @db.VarChar(500)
+  approvedBy           String?   @map("approved_by") @db.Uuid
+  approvedAt           DateTime? @map("approved_at")
   revokedSessions      Int       @default(0) @map("revoked_sessions")
   deletedCounts        Json      @map("deleted_counts")
   campaignPlanJobIds   Json      @default("[]") @map("campaign_plan_job_ids")
@@ -1120,6 +1127,24 @@ model WorkspacePurgeReceipt {
   @@unique([workspaceId, idempotencyKey])
   @@index([workspaceId, startedAt])
   @@map("workspace_purge_receipt")
+}
+
+model WorkspacePurgeApproval {
+  id            String    @id @default(uuid()) @db.Uuid
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  inactiveSince DateTime? @map("inactive_since")
+  requestedBy   String    @map("requested_by") @db.Uuid
+  reason        String    @db.VarChar(500)
+  requestedAt   DateTime  @default(now()) @map("requested_at")
+  approvedBy    String?   @map("approved_by") @db.Uuid
+  approvedAt    DateTime? @map("approved_at")
+  expiresAt     DateTime  @map("expires_at")
+  consumedAt    DateTime? @map("consumed_at")
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, requestedAt])
+  @@map("workspace_purge_approval")
 }
 
 /// D6 per-tenant 合法依据声明（数据处理声明）：每次（重新）声明新增一版，

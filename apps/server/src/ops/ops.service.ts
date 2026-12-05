@@ -369,6 +369,9 @@ export class OpsService {
     if (!WORKSPACE_STATUSES.has(status)) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'status 需要 ACTIVE|DISABLED|ARCHIVED' } });
     }
+    if (note === 'PURGED') {
+      throw new BadRequestException({ error: { code: 'VALIDATION', message: 'PURGED 为系统保留的清理标记' } });
+    }
     const now = new Date();
     const { before, after, revokedAuthorizations, revokedSessions } = await this.prisma.withWorkspace(id, async (tx) => {
       await lockFollowupClass(tx, id, 'exclusive');

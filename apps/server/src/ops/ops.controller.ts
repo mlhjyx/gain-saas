@@ -22,6 +22,7 @@ import { OpsChannelsService } from './ops-channels.service.js';
 import { OpsAlertsService } from './ops-alerts.service.js';
 import { OpsCampaignMetricsService } from './ops-campaign-metrics.service.js';
 import { OpsWorkspacePurgeService } from './ops-workspace-purge.service.js';
+import { OpsWorkspacePurgePolicy } from './ops-workspace-purge-policy.service.js';
 import { OpsService } from './ops.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -35,6 +36,7 @@ export class OpsController {
     private readonly ops: OpsService,
     private readonly opsChannels: OpsChannelsService,
     private readonly campaignMetrics: OpsCampaignMetricsService,
+    private readonly purgePolicy: OpsWorkspacePurgePolicy,
     @Optional() private readonly workspacePurge?: OpsWorkspacePurgeService,
     @Optional() private readonly opsAlerts?: OpsAlertsService,
   ) {}
@@ -242,6 +244,22 @@ export class OpsController {
       });
     }
     return { data: await this.workspacePurge.getPurgeReceipt(id) };
+  }
+
+  @Get('workspaces/:id/purge/eligibility')
+  async getPurgeEligibility(@Param('id') id: string, @Req() req: OpsRequest) {
+    return { data: await this.purgePolicy.eligibility(id, req.opsUser!.id) };
+  }
+
+  @Post('workspaces/:id/purge/approvals')
+  async requestPurgeApproval(@Param('id') id: string, @Body() body: unknown, @Req() req: OpsRequest) {
+    return { data: await this.purgePolicy.requestApproval(id, req.opsUser!.id, body) };
+  }
+
+  @Post('workspaces/:id/purge/approvals/:approvalId/approve')
+  @HttpCode(200)
+  async approvePurgeException(@Param('id') id: string, @Param('approvalId') approvalId: string, @Req() req: OpsRequest) {
+    return { data: await this.purgePolicy.approve(id, approvalId, req.opsUser!.id) };
   }
 
   @Post('workspaces/:id/purge')
