@@ -86,7 +86,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
   "saas-admin": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:event:ack",
     "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
-    "contact-discovery:read"
+    "contact-discovery:read", "profile:write:formal", "claims:review:formal"
   ],
   "saas-member": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
@@ -102,6 +102,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 说明：
 - `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
+- `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。先在换版窗口启用支持新 scope 和档案建议迁移的引擎，再上线 SaaS 建议入口。旧引擎遇到新 scope 会拒绝启动，回退前从映射删除这两项。
 - `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
 - `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 查询。
 - `acquisition:export` 只授予 `saas-admin`，当前用于管理员周报（`/api/reports/weekly`）与多通道作战清表（`/api/reports/battle-csv`）。

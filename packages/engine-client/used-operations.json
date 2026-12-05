@@ -131,6 +131,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/companies/{companyId}/seller-documents",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -622,6 +629,27 @@
       "path": "/api/v1/companies/{companyId}/onboarding-facts",
       "sources": [
         "apps/server/src/bff/onboarding.controller.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/approve",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/reject",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
       ]
     },
     {

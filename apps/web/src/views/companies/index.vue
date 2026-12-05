@@ -34,6 +34,7 @@ import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import GsToolbar from '#/components/gainos/ui/gs-toolbar.vue';
 import MarketCandidatesPanel from './market-candidates/market-candidates-panel.vue';
+import ProfileSuggestionsModal from './profile-suggestions-modal.vue';
 
 import {
   formatBytes,
@@ -456,6 +457,11 @@ function icpSummary(company: CompanyProfile): string {
 
 /** 主档案的「下一步」：按状态与事实进度给唯一明确的动作，而不是让用户自己找。 */
 type NextAction = 'edit' | 'facts' | 'go' | 'refresh';
+const profileEditLabel = computed(() => $t(isAdmin.value
+  ? 'gainos.companies.edit' : 'gainos.companies.suggestProfile'));
+const profileSuggestionsCompanyId = ref<string | null>(null);
+const profileSuggestionsCompany = computed(() =>
+  companies.value.find((company) => company.id === profileSuggestionsCompanyId.value));
 const nextStep = computed<{
   action: NextAction;
   desc: string;
@@ -470,17 +476,17 @@ const nextStep = computed<{
   if (company && understandingFailed(company)) {
     return {
       action: 'edit',
-      desc: $t('gainos.companies.stepEditDesc'),
-      label: $t('gainos.companies.edit'),
-      title: $t('gainos.companies.stepEdit'),
+      desc: $t(isAdmin.value ? 'gainos.companies.stepEditDesc' : 'gainos.companies.suggestProfileHint'),
+      label: profileEditLabel.value,
+      title: $t(isAdmin.value ? 'gainos.companies.stepEdit' : 'gainos.companies.suggestProfile'),
     };
   }
   if (!company || company.status === 'DRAFT') {
     return {
       action: 'edit',
-      desc: $t('gainos.companies.stepEditDesc'),
-      label: $t('gainos.companies.edit'),
-      title: $t('gainos.companies.stepEdit'),
+      desc: $t(isAdmin.value ? 'gainos.companies.stepEditDesc' : 'gainos.companies.suggestProfileHint'),
+      label: profileEditLabel.value,
+      title: $t(isAdmin.value ? 'gainos.companies.stepEdit' : 'gainos.companies.suggestProfile'),
     };
   }
   if (company.status === 'ENRICHING') {
@@ -562,7 +568,7 @@ const primaryMenuItems = computed(() => {
   if (marketContext.value) {
     items.push({ key: 'market', label: $t('gainos.companies.marketCandidates') });
   }
-  if (understandingFailed(company)) {
+  if (isAdmin.value && understandingFailed(company)) {
     items.push({ key: 'retry', label: $t('gainos.companies.retryUnderstanding') });
   }
   if (isAdmin.value && company.status === 'REVIEW') {
@@ -581,12 +587,13 @@ function onPrimaryMenu(info: { key: number | string }): void {
 
 function relatedMenuItems(company: CompanyProfile): Array<{ key: string; label: string }> {
   const items: Array<{ key: string; label: string }> = [];
-  if (company.status === 'DRAFT') items.push({ key: 'edit', label: $t('gainos.companies.edit') });
+  if (company.status === 'DRAFT') items.push({ key: 'edit', label: profileEditLabel.value });
   if (marketContext.value) items.push({ key: 'market', label: $t('gainos.companies.marketCandidates') });
   if (isAdmin.value && company.id) {
+    items.push({ key: 'suggestions', label: $t('gainos.companies.reviewProfileSuggestions') });
     items.push({ key: 'recompute', label: $t('gainosUi2.companies.recomputeProfile') });
   }
-  if (understandingFailed(company)) items.push({ key: 'retry', label: $t('gainos.companies.retryUnderstanding') });
+  if (isAdmin.value && understandingFailed(company)) items.push({ key: 'retry', label: $t('gainos.companies.retryUnderstanding') });
   if (isAdmin.value && company.status === 'REVIEW') items.push({ key: 'confirm', label: $t('gainos.companies.confirm') });
   if (isAdmin.value && company.status === 'DRAFT') items.push({ key: 'delete', label: $t('gainos.companies.delete') });
   return items;
@@ -596,6 +603,7 @@ function onRelatedMenu(info: { key: number | string }, company: CompanyProfile):
   if (key === 'edit') openEdit(company);
   if (key === 'market') openMarketCandidates(company);
   if (key === 'recompute') void recomputeUnderstanding(company);
+  if (key === 'suggestions' && isAdmin.value) profileSuggestionsCompanyId.value = company.id ?? null;
   if (key === 'retry') void retryUnderstanding(company);
   if (key === 'confirm') void confirmCompany(company);
   if (key === 'delete') removeCompany(company);
@@ -609,10 +617,11 @@ function relatedPrimaryAction(company: CompanyProfile): void {
 function relatedPrimaryLabel(company: CompanyProfile): string {
   return company.status === 'REVIEW' || company.status === 'ACTIVE'
     ? $t('gainos.companies.openFacts')
-    : $t('gainos.companies.complete');
+    : profileEditLabel.value;
 }
 
 function addRelatedCompany(): void {
+  if (!isAdmin.value) return;
   addRelatedOpen.value = true;
 }
 function continueAddRelated(): void {
@@ -1167,6 +1176,7 @@ function understandingFailed(company: CompanyProfile): boolean {
 }
 
 async function retryUnderstanding(company: CompanyProfile): Promise<void> {
+  if (!isAdmin.value) return;
   const companyId = company.id;
   if (!companyId || retryingId.value) return;
   retryingId.value = companyId;
@@ -1331,8 +1341,9 @@ async function startUnderstanding(companyId: string): Promise<void> {
 
 async function saveEdit(): Promise<void> {
   editError.value = null;
-  const companyId = editCompany.value?.id;
-  if (!companyId) return;
+  const company = editCompany.value;
+  if (!company?.id || editSaving.value) return;
+  const companyId = company.id;
   const website = editForm.website.trim();
   if (website && !/^https?:\/\/.+/i.test(website)) {
     editError.value = $t('gainos.companies.errWebsiteInvalid');
@@ -1344,8 +1355,9 @@ async function saveEdit(): Promise<void> {
     return;
   }
   const payload: UpdateCompanyInput = {};
-  if (editForm.name.trim()) payload.name = editForm.name.trim();
-  if (website && website !== (editCompany.value?.website ?? '')) payload.website = website;
+  const name = editForm.name.trim();
+  if (name && name !== company.name) payload.name = name;
+  if (website && website !== (company.website ?? '')) payload.website = website;
   // 行业未改时不提交 industry/industryCode，避免引擎按自由文本覆盖并清空受控行业码。
   if (!editCustomIndustry.value) {
     const nextCode = editIndustryCode.value?.trim() || undefined;
@@ -1361,11 +1373,29 @@ async function saveEdit(): Promise<void> {
       payload.industry = nextIndustry;
     }
   }
-  if (editForm.businessEmail.trim()) payload.businessEmail = editForm.businessEmail.trim();
-  if (markets.length > 0) payload.targetMarkets = markets;
-  const websiteNewlySet = !editCompany.value?.website && Boolean(website);
+  const businessEmail = editForm.businessEmail.trim();
+  if (businessEmail && businessEmail !== company.businessEmail) payload.businessEmail = businessEmail;
+  if (markets.join(',') !== (company.targetMarkets ?? []).join(',')) payload.targetMarkets = markets;
+  if (Object.keys(payload).length === 0) {
+    editError.value = $t('gainos.companies.profileNoChanges');
+    return;
+  }
+  const websiteNewlySet = !company.website && Boolean(website);
   editSaving.value = true;
   try {
+    if (!isAdmin.value) {
+      if (company.version === undefined) {
+        editError.value = $t('gainos.companies.profileVersionUnavailable');
+        return;
+      }
+      await gainosApi.submitCompanyProfileSuggestion(companyId, {
+        ...payload,
+        expectedVersion: company.version,
+      });
+      editOpen.value = false;
+      createdNotice.value = $t('gainos.companies.profileSuggestionSubmitted');
+      return;
+    }
     await gainosApi.updateCompany(companyId, payload);
     editOpen.value = false;
     createdNotice.value = $t('gainos.companies.saved');
@@ -1381,6 +1411,15 @@ async function saveEdit(): Promise<void> {
     editError.value = failureText(err).title;
   } finally {
     editSaving.value = false;
+  }
+}
+
+async function onProfileSuggestionReviewed(decision: 'approve' | 'reject'): Promise<void> {
+  createdNotice.value = $t(decision === 'approve'
+    ? 'gainos.companies.profileSuggestionApproved' : 'gainos.companies.profileSuggestionRejected');
+  await load(true);
+  if (claimsCompany.value?.id === profileSuggestionsCompanyId.value) {
+    await loadCompanyOverview(true);
   }
 }
 
@@ -1932,6 +1971,7 @@ async function confirmCompany(company: CompanyProfile): Promise<void> {
 }
 
 function openWizard(): void {
+  if (!isAdmin.value) return;
   form.website = '';
   form.name = '';
   formError.value = null;
@@ -1939,6 +1979,7 @@ function openWizard(): void {
 }
 
 async function create(): Promise<void> {
+  if (!isAdmin.value) return;
   formError.value = null;
   const website = form.website.trim();
   const name = form.name.trim();
@@ -2047,7 +2088,7 @@ onUnmounted(() => {
         :title="$t('gainos.companies.emptyTitle')"
       >
         <template #actions>
-          <Button v-if="!memberAwaitingPrimary" type="primary" @click="openWizard">
+          <Button v-if="isAdmin" type="primary" @click="openWizard">
             {{ $t('gainos.companies.emptyCta') }}
           </Button>
           <Button @click="router.push('/leads')">{{ $t('gainos.leads.title') }}</Button>
@@ -2113,11 +2154,11 @@ onUnmounted(() => {
               </Button>
             </div>
             <Button
-              v-if="primaryCompany.status === 'DRAFT'"
-              data-gs="primary-edit"
-              @click="openEdit(primaryCompany)"
+              v-if="isAdmin && primaryCompany.id"
+              data-gs="profile-suggestions"
+              @click="profileSuggestionsCompanyId = primaryCompany.id ?? null"
             >
-              {{ $t('gainos.companies.edit') }}
+              {{ $t('gainos.companies.reviewProfileSuggestions') }}
             </Button>
             <Button
               v-if="isAdmin && primaryCompany.id"
@@ -2127,7 +2168,7 @@ onUnmounted(() => {
             >
               {{ $t('gainosUi2.companies.recomputeProfile') }}
             </Button>
-            <Button data-gs="add-related" @click="addRelatedCompany">
+            <Button v-if="isAdmin" data-gs="add-related" @click="addRelatedCompany">
               <template #icon><Plus :size="14" /></template>
               {{ $t('gainos.companies.addRelated') }}
             </Button>
@@ -2243,9 +2284,9 @@ onUnmounted(() => {
               :placeholder="$t('gainos.companies.claimsSearch')"
             />
 
-            <div v-if="isAdmin && !claimsRecoveryReadOnly" class="cp__manual-bar">
+            <div v-if="!claimsRecoveryReadOnly" class="cp__manual-bar">
               <Button size="small" @click="manualOpen = !manualOpen">
-                {{ manualOpen ? $t('gainos.companies.manualCancel') : $t('gainos.companies.manualAdd') }}
+                {{ manualOpen ? $t('gainos.companies.manualCancel') : $t(isAdmin ? 'gainos.companies.manualAdd' : 'gainos.companies.suggestFact') }}
               </Button>
               <Button :loading="synthBusy" size="small" @click="synthesizeDrafts">
                 {{ synthBusy ? $t('gainos.common.loading') : $t('gainos.companies.synthesizeDrafts') }}
@@ -2275,7 +2316,7 @@ onUnmounted(() => {
               <div class="cp__manual-actions">
                 <Button @click="manualOpen = false">{{ $t('gainos.common.cancel') }}</Button>
                 <Button :loading="manualBusy" type="primary" @click="saveManualClaim">
-                  {{ manualBusy ? $t('gainos.common.loading') : $t('gainos.companies.manualSubmit') }}
+                  {{ manualBusy ? $t('gainos.common.loading') : $t(isAdmin ? 'gainos.companies.manualSubmit' : 'gainos.companies.submitProfileSuggestion') }}
                 </Button>
               </div>
             </div>
@@ -2829,7 +2870,7 @@ onUnmounted(() => {
             <h2 class="co-related__title">{{ $t('gainos.companies.relatedTitle') }}</h2>
             <p class="co-muted">{{ $t('gainos.companies.relatedHint') }}</p>
           </div>
-          <Button @click="addRelatedCompany">
+          <Button v-if="isAdmin" @click="addRelatedCompany">
             <template #icon><Plus :size="14" /></template>
             {{ $t('gainos.companies.addRelated') }}
           </Button>
@@ -2963,18 +3004,29 @@ onUnmounted(() => {
       </div>
     </Modal>
 
+    <ProfileSuggestionsModal
+      v-if="isAdmin && profileSuggestionsCompanyId"
+      :key="profileSuggestionsCompanyId"
+      :company-id="profileSuggestionsCompanyId"
+      :company-name="profileSuggestionsCompany?.name ?? ''"
+      :company-status="profileSuggestionsCompany?.status"
+      :company-version="profileSuggestionsCompany?.version"
+      @close="profileSuggestionsCompanyId = null"
+      @reviewed="onProfileSuggestionReviewed"
+    />
+
     <!-- 编辑档案 + 自动找官网 -->
     <Modal
       v-model:open="editOpen"
       :confirm-loading="editSaving"
-      :ok-text="$t('gainos.companies.save')"
-      :title="$t('gainos.companies.editTitle')"
+      :ok-text="$t(isAdmin ? 'gainos.companies.save' : 'gainos.companies.submitProfileSuggestion')"
+      :title="$t(isAdmin ? 'gainos.companies.editTitle' : 'gainos.companies.suggestProfile')"
       :width="640"
       data-gs="company-edit"
       @ok="saveEdit"
     >
       <div class="co-form">
-        <p class="co-muted">{{ $t('gainos.companies.editHint') }}</p>
+        <p class="co-muted">{{ $t(isAdmin ? 'gainos.companies.editHint' : 'gainos.companies.suggestProfileHint') }}</p>
         <label class="co-field">
           <span>{{ $t('gainos.companies.name') }}</span>
           <Input v-model:value="editForm.name" :maxlength="200" type="text" />
