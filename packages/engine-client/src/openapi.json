@@ -3602,6 +3602,8 @@
                               "acquisition:read",
                               "acquisition:write",
                               "acquisition:review",
+                              "profile:write:formal",
+                              "claims:review:formal",
                               "acquisition:event:ack",
                               "acquisition:label:write",
                               "acquisition:identity:review",
@@ -3904,7 +3906,7 @@
             "bearer": []
           }
         ],
-        "summary": "检查邮箱是否被租户禁联名单或平台全局抑制命中",
+        "summary": "检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制",
         "tags": [
           "Outreach"
         ],
@@ -3915,9 +3917,19 @@
     },
     "/api/v1/outreach/dnc/suppress": {
       "post": {
-        "description": "规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。",
         "operationId": "OutreachDncController_suppress_v1",
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "description": "gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3956,17 +3968,9 @@
             }
           }
         },
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
         "summary": "写入平台级外联抑制（退订/投诉/退信）",
         "tags": [
           "Outreach"
-        ],
-        "x-required-scopes": [
-          "compliance:manage"
         ]
       }
     },
@@ -4302,7 +4306,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       },
       "get": {
@@ -4576,7 +4580,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       }
     },
@@ -4738,7 +4742,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       },
       "delete": {
@@ -4792,7 +4796,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ],
         "description": "软删除 DRAFT 档案：列表与详情不再可见，关联事实与审计保留；物理删除归 owner/DSR。非 DRAFT 返回 409 COMPANY_NOT_DELETABLE。"
       }
@@ -5149,7 +5153,7 @@
     },
     "/api/v1/companies/{companyId}/onboarding-facts": {
       "post": {
-        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。",
+        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
         "operationId": "CompanyController_applyOnboardingFacts_v1",
         "parameters": [
           {
@@ -5201,7 +5205,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       }
     },
@@ -5320,9 +5324,9 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "profile:write:formal"
         ],
-        "description": "人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 acquisition:review。"
+        "description": "人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 profile:write:formal。"
       }
     },
     "/api/v1/companies/{companyId}/website-candidates": {
@@ -5665,6 +5669,221 @@
         ],
         "x-required-scopes": [
           "acquisition:read"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/profile-suggestions": {
+      "post": {
+        "operationId": "CompanyProfileSuggestionsController_submit_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitCompanyProfileSuggestionDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "提交 DRAFT 档案修改建议，待管理员审批",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "acquisition:write"
+        ]
+      },
+      "get": {
+        "operationId": "CompanyProfileSuggestionsController_list_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "查看待审档案建议（按提交时间取最早 50 条）",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "profile:write:formal"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/approve": {
+      "post": {
+        "operationId": "CompanyProfileSuggestionsController_approve_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "suggestionId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "批准档案建议，在同一事务正式写入档案",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "profile:write:formal"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/reject": {
+      "post": {
+        "operationId": "CompanyProfileSuggestionsController_reject_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "suggestionId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "驳回档案建议，保留正式档案",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "profile:write:formal"
         ]
       }
     },
@@ -6314,9 +6533,9 @@
           "Seller Documents"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
-        "description": "软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 acquisition:review。"
+        "description": "软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。"
       }
     },
     "/api/v1/seller-documents/{documentId}/download-url": {
@@ -6869,9 +7088,9 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
-        "description": "审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 acquisition:review。"
+        "description": "审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 claims:review:formal。"
       }
     },
     "/api/v1/claims/{claimId}/reject": {
@@ -6927,9 +7146,9 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
-        "description": "驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 acquisition:review。"
+        "description": "驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 claims:review:formal。"
       }
     },
     "/api/v1/companies/{companyId}/claim-drafts": {
@@ -7058,7 +7277,7 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
         "description": "撤销一条已批准事实：APPROVED → REVOKED，并发出 ClaimRevoked——下游必须停止使用该事实。"
       }
@@ -7179,7 +7398,7 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
         "description": "裁决一条冲突：保留指定的事实，另一条置 REVOKED。"
       }
@@ -8161,7 +8380,7 @@
     },
     "/api/v1/icps/{icpId}/feedback/record": {
       "post": {
-        "description": "接收人工驳回（同行/行业不符/失效站点等）、退订、退信或正向回复反馈，自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。",
+        "description": "接收人工驳回（同行/行业不符/失效站点等），自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。",
         "operationId": "IcpController_recordFeedbackLearning_v1",
         "parameters": [
           {
@@ -8474,7 +8693,7 @@
             "bearer": []
           }
         ],
-        "summary": "记录线索真实驳回或外联结果反馈，自动沉淀 ICP 排除规则与反例",
+        "summary": "记录线索审核驳回并更新 ICP 排除规则与反例",
         "tags": [
           "ICP"
         ],
@@ -8698,149 +8917,6 @@
         ],
         "x-required-scopes": [
           "acquisition:read"
-        ]
-      }
-    },
-    "/api/v1/icps/outcomes/outreach": {
-      "post": {
-        "description": "由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。",
-        "operationId": "IcpController_recordOutreachOutcome_v1",
-        "parameters": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RecordOutreachOutcomeDto"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "data"
-                  ],
-                  "properties": {
-                    "data": {
-                      "type": "object",
-                      "required": [
-                        "icpId",
-                        "icpVersion",
-                        "leadId",
-                        "canonicalCompanyId",
-                        "eventId",
-                        "eventType",
-                        "deduplicated",
-                        "leadOutcomeId",
-                        "memoryRecorded",
-                        "calibration",
-                        "recordedAt"
-                      ],
-                      "properties": {
-                        "icpId": {
-                          "type": "string",
-                          "format": "uuid"
-                        },
-                        "icpVersion": {
-                          "type": "integer"
-                        },
-                        "leadId": {
-                          "type": "string",
-                          "format": "uuid",
-                          "nullable": true
-                        },
-                        "canonicalCompanyId": {
-                          "type": "string",
-                          "format": "uuid",
-                          "nullable": true
-                        },
-                        "eventId": {
-                          "type": "string"
-                        },
-                        "eventType": {
-                          "type": "string",
-                          "enum": [
-                            "outreach_reply_positive",
-                            "opportunity_created",
-                            "opportunity_won",
-                            "outreach_hard_bounce"
-                          ]
-                        },
-                        "deduplicated": {
-                          "type": "boolean"
-                        },
-                        "leadOutcomeId": {
-                          "type": "string",
-                          "format": "uuid",
-                          "nullable": true
-                        },
-                        "memoryRecorded": {
-                          "type": "boolean"
-                        },
-                        "calibration": {
-                          "type": "object",
-                          "required": [
-                            "positiveSignals",
-                            "negativeSignals",
-                            "replyPositiveCount",
-                            "opportunityCreatedCount",
-                            "opportunityWonCount",
-                            "hardBounceCount",
-                            "scoreDeltaApplied"
-                          ],
-                          "properties": {
-                            "positiveSignals": {
-                              "type": "integer"
-                            },
-                            "negativeSignals": {
-                              "type": "integer"
-                            },
-                            "replyPositiveCount": {
-                              "type": "integer"
-                            },
-                            "opportunityCreatedCount": {
-                              "type": "integer"
-                            },
-                            "opportunityWonCount": {
-                              "type": "integer"
-                            },
-                            "hardBounceCount": {
-                              "type": "integer"
-                            },
-                            "scoreDeltaApplied": {
-                              "type": "integer"
-                            }
-                          }
-                        },
-                        "recordedAt": {
-                          "type": "string",
-                          "format": "date-time"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
-        "summary": "接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重",
-        "tags": [
-          "ICP"
-        ],
-        "x-required-scopes": [
-          "acquisition:review"
         ]
       }
     },
@@ -15862,12 +15938,85 @@
                                 "not_screened",
                                 "potential_match",
                                 "confirmed_true_hit"
-                              ]
+                              ],
+                              "description": "Current verification. not_screened also covers missing or expired current evidence. The decision at delivery is reported separately."
                             },
                             "screened_at": {
                               "type": "string",
                               "nullable": true,
                               "format": "date-time"
+                            },
+                            "list_versions": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "type": "string"
+                              }
+                            },
+                            "rule_version": {
+                              "type": "string"
+                            },
+                            "historical_clear": {
+                              "type": "object",
+                              "description": "The company screening found no match at delivery, independent of current verification.",
+                              "required": [
+                                "screened_at",
+                                "list_versions"
+                              ],
+                              "properties": {
+                                "screened_at": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "list_versions": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "historical_false_positive": {
+                              "type": "object",
+                              "description": "A human cleared the company matches at delivery. These list entries are independent of current verification.",
+                              "required": [
+                                "screened_at",
+                                "list_versions",
+                                "rule_version",
+                                "matches"
+                              ],
+                              "properties": {
+                                "screened_at": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "list_versions": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string"
+                                  }
+                                },
+                                "rule_version": {
+                                  "type": "string"
+                                },
+                                "matches": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "source_key",
+                                      "external_id"
+                                    ],
+                                    "properties": {
+                                      "source_key": {
+                                        "type": "string"
+                                      },
+                                      "external_id": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
                             }
                           }
                         },
@@ -22553,6 +22702,10 @@
             "nullable": true,
             "description": "卖家网站渠道类型（由 website 派生；仅卖家建档允许 1688 / 阿里国际站店铺链接）"
           },
+          "version": {
+            "type": "number",
+            "description": "档案修订版本，用于提交修改建议时检测过期表单"
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -22624,6 +22777,7 @@
           "id",
           "name",
           "website",
+          "version",
           "status",
           "industry",
           "summary",
@@ -22893,6 +23047,93 @@
           "evidence",
           "confidence",
           "createdAt"
+        ]
+      },
+      "CompanyProfileSuggestionDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "baseVersion": {
+            "type": "number"
+          },
+          "patch": {
+            "$ref": "#/components/schemas/UpdateCompanyDto"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "APPROVED",
+              "REJECTED"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "baseVersion",
+          "patch",
+          "status",
+          "createdAt"
+        ]
+      },
+      "SubmitCompanyProfileSuggestionDto": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "企业名称"
+          },
+          "website": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048,
+            "description": "企业官网（http/https）；补填后将可启动理解"
+          },
+          "industry": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "所属行业"
+          },
+          "industryCode": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "受控行业码；不随 industry 一起给出时，改为自由文本会清空受控码。"
+          },
+          "targetMarkets": {
+            "description": "目标市场（ISO 3166-1 alpha-2），最多 30 个",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "businessEmail": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320,
+            "description": "业务邮箱"
+          },
+          "productDescription": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "简短产品与工厂描述（1~2000 字；写回企业简介）"
+          },
+          "expectedVersion": {
+            "type": "number",
+            "minimum": 1,
+            "description": "正在编辑的档案版本"
+          }
+        },
+        "required": [
+          "expectedVersion"
         ]
       },
       "PresignSellerDocumentResponseDto": {
@@ -24341,14 +24582,9 @@
           "outcome": {
             "type": "string",
             "enum": [
-              "rejected",
-              "replied_positive",
-              "booked_meeting",
-              "opt_out",
-              "wrong_contact",
-              "bounced"
+              "rejected"
             ],
-            "description": "真实外联或人工审核结果类型"
+            "description": "人工获客审核驳回；外联结果通过 v2 签收"
           },
           "rejectionReason": {
             "type": "string",
@@ -24378,76 +24614,6 @@
         },
         "required": [
           "outcome"
-        ]
-      },
-      "RecordOutreachOutcomeDto": {
-        "type": "object",
-        "properties": {
-          "eventId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "description": "幂等事件键（如外联回复或商机记录 UUID，不得含个人邮箱）"
-          },
-          "eventType": {
-            "type": "string",
-            "enum": [
-              "outreach_reply_positive",
-              "opportunity_created",
-              "opportunity_won",
-              "outreach_hard_bounce"
-            ],
-            "description": "外联正向回复、商机推进或硬退信信号类型"
-          },
-          "leadId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "关联的线索 ID（icpId 与 leadId 至少提供其一）"
-          },
-          "icpId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "关联的 ICP ID（省略时按 leadId 自动反查）"
-          },
-          "canonicalCompanyId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "关联的规范公司 ID（可选，省略时按 lead 自动补齐）"
-          },
-          "companyDomain": {
-            "type": "string",
-            "maxLength": 255,
-            "description": "公司域名（非 PII，严禁包含 @）"
-          },
-          "contactRef": {
-            "type": "string",
-            "format": "uuid",
-            "description": "匿名联系人引用 ID（仅 UUID，严禁明文邮箱/姓名）"
-          },
-          "occurredAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "事件发生时间（ISO-8601，省略时使用服务端当前时间）"
-          },
-          "intent": {
-            "type": "string",
-            "maxLength": 64,
-            "description": "非 PII 回复意图标签（如 interested / quote_request）"
-          },
-          "stage": {
-            "type": "string",
-            "maxLength": 64,
-            "description": "非 PII 商机阶段（如 QGO / SAO / WON）"
-          },
-          "note": {
-            "type": "string",
-            "maxLength": 300,
-            "description": "可选简短备注（服务端强制去除邮箱/电话/个人领英）"
-          }
-        },
-        "required": [
-          "eventId",
-          "eventType"
         ]
       },
       "ExecuteTaskRefDto": {
