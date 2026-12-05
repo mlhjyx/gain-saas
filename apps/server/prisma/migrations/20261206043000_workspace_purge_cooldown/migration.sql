@@ -1,5 +1,6 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
 
 ALTER TABLE public.workspace ADD COLUMN inactive_since timestamp(3);
 
@@ -7,6 +8,7 @@ ALTER TABLE public.workspace ADD COLUMN inactive_since timestamp(3);
 UPDATE public.workspace
 SET inactive_since = status_updated_at
 WHERE status IN ('DISABLED', 'ARCHIVED')
+  AND inactive_since IS NULL
   AND status_note IS DISTINCT FROM 'PURGED'
   AND status_updated_by IS NOT NULL
   AND status_updated_at BETWEEN created_at AND (clock_timestamp() AT TIME ZONE 'UTC');
@@ -19,12 +21,17 @@ AS $$
 BEGIN
   IF NEW.status = 'ACTIVE' THEN
     NEW.inactive_since := NULL;
-  ELSIF NEW.status_note IS NOT DISTINCT FROM 'PURGED' THEN
-    -- Keep the original inactive date on the purged workspace shell.
-    IF TG_OP = 'UPDATE' THEN
-      NEW.inactive_since := OLD.inactive_since;
-    END IF;
-  ELSIF TG_OP = 'INSERT' OR OLD.inactive_since IS NULL OR OLD.status = 'ACTIVE' THEN
+  ELSIF TG_OP = 'INSERT' THEN
+    NEW.inactive_since := CASE WHEN NEW.status_note IS DISTINCT FROM 'PURGED'
+      THEN clock_timestamp() AT TIME ZONE 'UTC' END;
+  ELSIF OLD.status_note = 'PURGED' OR NEW.status_note = 'PURGED' THEN
+    NEW.inactive_since := OLD.inactive_since;
+  ELSIF OLD.status = 'ACTIVE' OR (
+    OLD.inactive_since IS NULL AND (
+      OLD.status IS DISTINCT FROM NEW.status
+      OR OLD.status_updated_at IS DISTINCT FROM NEW.status_updated_at
+    )
+  ) THEN
     NEW.inactive_since := clock_timestamp() AT TIME ZONE 'UTC';
   ELSE
     NEW.inactive_since := OLD.inactive_since;
@@ -34,7 +41,7 @@ END;
 $$;
 
 CREATE TRIGGER workspace_track_inactive_since
-BEFORE INSERT OR UPDATE OF status ON public.workspace
+BEFORE INSERT OR UPDATE OF status, inactive_since, status_note, status_updated_at ON public.workspace
 FOR EACH ROW EXECUTE FUNCTION public.workspace_track_inactive_since();
 
 CREATE TABLE public.workspace_purge_approval (
@@ -55,7 +62,6 @@ CREATE INDEX workspace_purge_approval_workspace_id_requested_at_idx
 ALTER TABLE public.workspace_purge_approval ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.workspace_purge_approval FORCE ROW LEVEL SECURITY;
 CREATE POLICY workspace_purge_approval_tenant_isolation ON public.workspace_purge_approval
-  TO gain_saas_app
   USING (workspace_id = public.current_workspace_id())
   WITH CHECK (workspace_id = public.current_workspace_id());
 REVOKE ALL ON TABLE public.workspace_purge_approval FROM PUBLIC, gain_saas_app;

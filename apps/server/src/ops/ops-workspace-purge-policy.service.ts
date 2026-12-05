@@ -14,8 +14,10 @@ import { lockFollowupClass } from '../shared/followup-classification.js';
 import { PrismaService } from '../shared/prisma.service.js';
 
 const DAY_MS = 86_400_000;
-const REASON_SCHEMA = z.object({ reason: z.string().trim().min(1).max(500) }).strict();
-const UUID = z.string().uuid();
+const REASON_SCHEMA = z.object({ reason: z.string() }).strict();
+const UUID = z.string().uuid().transform((value) => value.toLowerCase());
+const CONTROL_CHARACTERS = /[\p{Cc}\p{Cf}]/u;
+const EMAIL_LIKE_TEXT = /[^\s@]+@[\p{L}\p{N}.-]+/u;
 
 type WorkspaceState = { status: string; statusNote: string | null; inactiveSince: Date | null };
 
@@ -68,7 +70,7 @@ export class OpsWorkspacePurgePolicy {
       const open = canUseException && (canExecute || canApprove)
         ? await this.openApproval(tx, workspaceId, workspace.inactiveSince, now)
         : null;
-      const approval = open?.approvedBy && !await this.hasActiveApprover(tx, open.approvedBy) ? null : open;
+      const approval = open && await this.hasActiveOperators(tx, open) ? open : null;
       const isRequester = approval?.requestedBy === actorId;
       return {
         ...cooldown,
@@ -86,14 +88,21 @@ export class OpsWorkspacePurgePolicy {
   async requestApproval(workspaceId: string, actorId: string, body: unknown) {
     this.assertExecutor(actorId);
     const parsed = REASON_SCHEMA.safeParse(body);
-    if (!parsed.success) {
+    const reason = parsed.data?.reason.trim() ?? '';
+    if (!parsed.success || !reason || reason.length > 500) {
       throw new BadRequestException({ error: {
         code: 'WORKSPACE_PURGE_REASON_REQUIRED', message: '请输入 1 至 500 字的提前清理理由',
       } });
     }
+    if (CONTROL_CHARACTERS.test(parsed.data.reason) || EMAIL_LIKE_TEXT.test(reason)) {
+      throw new BadRequestException({ error: {
+        code: 'WORKSPACE_PURGE_REASON_PRIVATE',
+        message: '清理理由不得含邮箱或控制字符，请填写不含客户个人资料的理由或工单号',
+      } });
+    }
     return this.withExceptionWorkspace(workspaceId, async (tx, workspace, now) => {
       const existing = await this.openApproval(tx, workspaceId, workspace.inactiveSince, now);
-      if (existing && (!existing.approvedBy || await this.hasActiveApprover(tx, existing.approvedBy))) {
+      if (existing && await this.hasActiveOperators(tx, existing)) {
         throw new ConflictException({ error: {
           code: 'WORKSPACE_PURGE_APPROVAL_PENDING', message: '此空间已有有效的提前清理申请',
         } });
@@ -105,13 +114,12 @@ export class OpsWorkspacePurgePolicy {
         workspaceId,
         inactiveSince: workspace.inactiveSince,
         requestedBy: actorId,
-        reason: parsed.data.reason,
+        reason,
         requestedAt: now,
         expiresAt: new Date(now.getTime() + DAY_MS),
       } });
       await tx.auditLog.create({ data: {
         realm: 'ops', actorId, workspaceId, action: 'workspace.purge.approval_requested', target: approval.id,
-        detail: { reason: approval.reason },
       } });
       return this.serializeApproval(approval);
     });
@@ -123,23 +131,25 @@ export class OpsWorkspacePurgePolicy {
         code: 'WORKSPACE_PURGE_APPROVER_REQUIRED', message: '仅有审批权限的负责人可以批准提前清理',
       } });
     }
-    if (!UUID.safeParse(approvalId).success) throw this.invalidApproval();
+    const parsedId = UUID.safeParse(approvalId);
+    if (!parsedId.success) throw this.invalidApproval();
     return this.withExceptionWorkspace(workspaceId, async (tx, workspace, now) => {
       const request = await this.openApproval(tx, workspaceId, workspace.inactiveSince, now);
-      if (!request || request.id !== approvalId || request.approvedAt) throw this.invalidApproval();
+      if (!request || request.id !== parsedId.data || request.approvedAt || !await this.hasActiveOperators(tx, request)) {
+        throw this.invalidApproval();
+      }
       if (request.requestedBy === actorId) {
         throw new ForbiddenException({ error: {
           code: 'WORKSPACE_PURGE_SELF_APPROVAL', message: '申请人不能批准自己的提前清理申请',
         } });
       }
-      const approval = await tx.workspacePurgeApproval.update({ where: { id: approvalId }, data: {
+      const approval = await tx.workspacePurgeApproval.update({ where: { id: request.id }, data: {
         approvedBy: actorId,
         approvedAt: now,
         expiresAt: new Date(now.getTime() + DAY_MS),
       } });
       await tx.auditLog.create({ data: {
         realm: 'ops', actorId, workspaceId, action: 'workspace.purge.approval_granted', target: approval.id,
-        detail: { requestedBy: approval.requestedBy, reason: approval.reason, approvedAt: now.toISOString() },
       } });
       return this.serializeApproval(approval);
     });
@@ -243,6 +253,18 @@ export class OpsWorkspacePurgePolicy {
   private async hasActiveApprover(tx: Prisma.TransactionClient, approverId: string): Promise<boolean> {
     if (!this.isApprover(approverId)) return false;
     return Boolean(await tx.opsUser.findFirst({ where: { id: approverId, status: 'active' }, select: { id: true } }));
+  }
+
+  private async hasActiveOperators(
+    tx: Prisma.TransactionClient,
+    approval: Pick<WorkspacePurgeApproval, 'requestedBy' | 'approvedBy'>,
+  ): Promise<boolean> {
+    if (!this.config.OPS_WORKSPACE_PURGE_EXECUTOR_IDS.includes(approval.requestedBy)) return false;
+    const requester = await tx.opsUser.findFirst({
+      where: { id: approval.requestedBy, status: 'active' },
+      select: { id: true },
+    });
+    return Boolean(requester) && (!approval.approvedBy || await this.hasActiveApprover(tx, approval.approvedBy));
   }
 
   private serializeApproval(approval: WorkspacePurgeApproval) {

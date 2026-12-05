@@ -11,7 +11,7 @@ import { lockFollowupClass } from '../shared/followup-classification.js';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
-import { AuditService } from '../shared/audit.service.js';
+import { WORKSPACE_PURGE_AUDIT_REFERENCES } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
@@ -160,7 +160,6 @@ export class OpsWorkspacePurgeService {
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly prisma: PrismaService,
-    private readonly audit: AuditService,
     private readonly realtime: RealtimeEventsService,
     private readonly policy: OpsWorkspacePurgePolicy,
   ) {}
@@ -413,9 +412,13 @@ export class OpsWorkspacePurgeService {
       `;
       if (removedPrincipals.count) freshDeletedCounts.followup_service_principal = removedPrincipals.count;
 
-      // 4. 脱敏该工作空间的租户域审计日志（抹除明文 detail 与 target，保留无 PII 审计骨架）
+      // 4. 各域审计清除主体副本，清理操作只存审批或回执 ID 的审计可保留。
       const redactedAudit = await tx.auditLog.updateMany({
-        where: { workspaceId, realm: { in: ['tenant', 'service'] } },
+        where: {
+          workspaceId,
+          OR: [{ target: { not: null } }, { detail: { not: { redacted: true } } }],
+          NOT: WORKSPACE_PURGE_AUDIT_REFERENCES,
+        },
         data: { detail: { redacted: true }, target: null },
       });
       if (redactedAudit.count > 0) {
@@ -466,30 +469,17 @@ export class OpsWorkspacePurgeService {
         }
       }
 
-      const receipt = serializeReceipt(receiptRow);
-      const auditDetail = {
-        idempotencyKey,
-        forced: receipt.forced,
-        requestedBy: receipt.requestedBy,
-        exceptionApprovalId: receipt.exceptionApprovalId,
-        exceptionReason: receipt.exceptionReason,
-        approvedBy: receipt.approvedBy,
-        approvedAt: receipt.approvedAt,
-      };
       await tx.auditLog.create({ data: {
         realm: 'ops',
         actorId: opsActorId,
         workspaceId,
         action: isFailedRetry ? 'workspace.purge.retried' : 'workspace.purge.started',
         target: receiptRow.id,
-        detail: auditDetail,
       } });
       return {
         replay: false as const,
         receiptId: receiptRow.id,
-        auditDetail,
-        revokedSessions: totalRevokedSessions,
-        deletedCounts: mergedDeletedCounts,
+        requestedBy: receiptRow.requestedBy,
         campaignPlanJobIds,
       };
     });
@@ -502,30 +492,22 @@ export class OpsWorkspacePurgeService {
     // Phase 2（事务外）：调用引擎内部整空间物理清理接口
     const engineResult = await this.invokeEnginePurge(workspaceId, token, {
       idempotencyKey,
-      requestedBy: phase1.auditDetail.requestedBy,
+      requestedBy: phase1.requestedBy,
       campaignPlanJobIds: phase1.campaignPlanJobIds,
     });
 
     if (!engineResult.ok) {
-      await this.prisma.withWorkspace(workspaceId, (tx) =>
-        tx.workspacePurgeReceipt.update({
+      await this.prisma.withWorkspace(workspaceId, async (tx) => {
+        await tx.workspacePurgeReceipt.update({
           where: { id: phase1.receiptId },
           data: {
             status: 'FAILED',
             errorCode: engineResult.errorCode,
           },
-        }),
-      );
-      await this.audit.record({
-        realm: 'ops',
-        actorId: opsActorId,
-        workspaceId,
-        action: 'workspace.purge.failed',
-        target: phase1.receiptId,
-        detail: {
-          ...phase1.auditDetail,
-          errorCode: engineResult.errorCode,
-        },
+        });
+        await tx.auditLog.create({ data: {
+          realm: 'ops', actorId: opsActorId, workspaceId, action: 'workspace.purge.failed', target: phase1.receiptId,
+        } });
       });
       throw new HttpException(
         {
@@ -539,8 +521,8 @@ export class OpsWorkspacePurgeService {
     }
 
     const completedAt = new Date();
-    const completed = await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.workspacePurgeReceipt.update({
+    const completed = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const receipt = await tx.workspacePurgeReceipt.update({
         where: { id: phase1.receiptId },
         data: {
           status: 'COMPLETED',
@@ -549,21 +531,11 @@ export class OpsWorkspacePurgeService {
           errorCode: null,
           completedAt,
         },
-      }),
-    );
-
-    await this.audit.record({
-      realm: 'ops',
-      actorId: opsActorId,
-      workspaceId,
-      action: 'workspace.purge',
-      target: completed.id,
-      detail: {
-        ...phase1.auditDetail,
-        revokedSessions: phase1.revokedSessions,
-        enginePurgeReceiptId: engineResult.receiptId,
-        enginePurgeStatus: engineResult.status,
-      },
+      });
+      await tx.auditLog.create({ data: {
+        realm: 'ops', actorId: opsActorId, workspaceId, action: 'workspace.purge', target: receipt.id,
+      } });
+      return receipt;
     });
 
     return serializeReceipt(completed);

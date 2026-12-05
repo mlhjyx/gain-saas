@@ -140,11 +140,15 @@ async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const code = body?.error?.code;
-    if (typeof code === 'string') {
-      const key = `opsWave3.purge.errors.${code}`;
-      const translated = $t(key);
-      if (translated !== key) throw new Error(translated);
+    if (/\/purge(?:\/|$)/.test(path)) {
+      if (response.status === 502) throw new Error($t('opsWave3.purge.errors.ENGINE_PURGE_FAILED'));
+      const code = body?.error?.code;
+      if (typeof code === 'string') {
+        const key = `opsWave3.purge.errors.${code}`;
+        const translated = $t(key);
+        if (translated !== key) throw new Error(translated);
+      }
+      throw new Error($t('opsWave3.purge.errors.unexpected', { status: response.status }));
     }
     throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);
   }
@@ -354,7 +358,7 @@ async function executePurge(): Promise<void> {
       content: retry
         ? $t('opsWave3.purge.retryConfirm', { id: wsId })
         : $t('opsWave3.purge.confirmBody', { name: confirmName, id: wsId }),
-      okText: $t(retry ? 'opsWave3.common.retry' : 'opsWave3.purge.confirmAction'),
+      okText: $t(retry ? 'opsWave3.purge.confirmRetry' : 'opsWave3.purge.confirmAction'),
     });
     if (!confirmed || props.selectedWorkspaceId !== wsId) return;
     const res = await api<{ data: Row }>(`/api/ops/workspaces/${encodeURIComponent(wsId)}/purge`, {
