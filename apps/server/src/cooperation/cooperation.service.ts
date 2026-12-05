@@ -186,7 +186,7 @@ export class CooperationIntentService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '合作意向不存在' } });
       }
       throw new ConflictException({
-        error: { code: 'COOPERATION_INTENT_ERASED', message: '已擦除的合作意向无法更新' },
+        error: { code: 'COOPERATION_INTENT_ERASED' },
       });
     }
     await this.audit.record({
@@ -267,20 +267,20 @@ export class CooperationIntentService {
     } catch (error) {
       if (!(error instanceof ContentRejectedError)) throw error;
       throw new BadRequestException({
-        error: { code: 'COOPERATION_ERASE_INVALID_EMAIL', message: '请输入有效的联系人邮箱' },
+        error: { code: 'COOPERATION_ERASE_INVALID_EMAIL' },
       });
     }
   }
 
   private previewRequired(): ConflictException {
     return new ConflictException({
-      error: { code: 'COOPERATION_ERASE_PREVIEW_REQUIRED', message: '请重新预览并确认要擦除的合作意向' },
+      error: { code: 'COOPERATION_ERASE_PREVIEW_REQUIRED' },
     });
   }
 
   private erasureUnavailable(): InternalServerErrorException {
     return new InternalServerErrorException({
-      error: { code: 'COOPERATION_ERASURE_UNAVAILABLE', message: '暂时无法处理合作意向擦除' },
+      error: { code: 'COOPERATION_ERASURE_UNAVAILABLE' },
     });
   }
 

@@ -616,12 +616,12 @@ export class OutreachMailboxService {
     );
     if (!mailbox) notFound();
     if (!mailbox.smtpHost || !mailbox.credentialsCiphertext) {
-      invalid('该信箱尚未配置 SMTP 主机或凭据，请先保存凭据后再测试连通性');
+      throw new BadRequestException({ error: { code: 'OUTREACH_SMTP_CREDENTIALS_REQUIRED' } });
     }
 
     const smtpCreds = await this.resolveSmtpCredentialsForMailbox(tenant.workspaceId, mailbox);
     if (!smtpCreds) {
-      invalid('无法解析发信箱凭据');
+      throw new BadRequestException({ error: { code: 'OUTREACH_SMTP_CREDENTIALS_UNREADABLE' } });
     }
 
     let smtpOutcome: { ok: boolean; latencyMs?: number; error?: string };

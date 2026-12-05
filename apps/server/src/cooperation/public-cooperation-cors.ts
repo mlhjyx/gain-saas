@@ -1,16 +1,17 @@
 import expressLib from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
+import { writeHttpError } from '../shared/http-error.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 
 /** body-parser 的超限错误统一映射成文档里的 413；其余解析错误按 400 返回。 */
-function rejectBody(error: unknown, res: Response): void {
+function rejectBody(error: unknown, req: Request, res: Response): void {
   const status = (error as { status?: number })?.status;
   if (status === 413 || (error as { type?: string })?.type === 'entity.too.large') {
-    res.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: '请求体过大' } });
+    writeHttpError(req, res, 413);
     return;
   }
-  res.status(400).json({ error: { code: 'INVALID_BODY', message: '请求体不是合法 JSON' } });
+  writeHttpError(req, res, 400, { error: { code: 'INVALID_BODY' } });
 }
 
 /**
@@ -59,19 +60,19 @@ export function registerPublicCooperationCors(app: Express, allowedOrigins: stri
 
     const length = Number(req.headers['content-length'] ?? 0);
     if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
-      res.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: '请求体过大' } });
+      writeHttpError(req, res, 413);
       return;
     }
 
     // 真正的体积闸门：按解析出的字节数判定（无 Content-Length / chunked / gzip 也覆盖）。
     strictJson(req, res, (jsonError) => {
       if (jsonError) {
-        rejectBody(jsonError, res);
+        rejectBody(jsonError, req, res);
         return;
       }
       strictUrlencoded(req, res, (urlError) => {
         if (urlError) {
-          rejectBody(urlError, res);
+          rejectBody(urlError, req, res);
           return;
         }
         next();

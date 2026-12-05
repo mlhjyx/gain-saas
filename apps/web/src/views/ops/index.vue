@@ -2,13 +2,14 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { copyForError, formatMicrosCny, glossaryStatus, glossaryTerm } from '@gain-saas/shared';
+import { formatMicrosCny, glossaryStatus, glossaryTerm } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
 import type { DiscoveryRun } from '#/api/gainos';
 import DiscoveryQueryLossDetails from '#/components/gainos/discovery-query-loss-details.vue';
 import { feedback } from '#/feedback';
+import { opsErrorText } from '#/api/ops-error';
 import { $t } from '#/locales';
 
 import OpsAgentsPanel from './components/ops-agents-panel.vue';
@@ -236,15 +237,13 @@ const CHANNEL_STATUSES = ['DISABLED', 'ENABLED', 'AUTO_DISABLED'] as const;
 const activeLabel = computed(() => TABS.value.find((tab) => tab.key === active.value)?.label ?? '');
 
 async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    ...init,
-  });
+  const headers = new Headers({ 'content-type': 'application/json', 'Accept-Language': preferences.app.locale });
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw Object.assign(
-      new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`),
+      new Error(opsErrorText(body, response.status)),
       { code: body?.error?.code },
     );
   }
@@ -830,10 +829,8 @@ async function updateCooperationIntent(row: Row, patch: { status?: string; note?
   } catch (err) {
     if (err instanceof Error && 'code' in err && err.code === 'COOPERATION_INTENT_ERASED') {
       await loadCooperationIntents();
-      error.value = copyForError(err.code, preferences.app.locale).title;
-    } else {
-      error.value = err instanceof Error ? err.message : String(err);
     }
+    error.value = err instanceof Error ? err.message : String(err);
   } finally {
     cooperationBusy.value = '';
   }

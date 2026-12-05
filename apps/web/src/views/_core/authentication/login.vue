@@ -55,6 +55,7 @@ async function onSubmit() {
         response?: {
           data?: {
             error?: {
+              code?: string;
               message?: string;
               userCopy?: { title?: string; next?: string };
             };
@@ -64,7 +65,8 @@ async function onSubmit() {
       }
     )?.response;
     const detail = response?.data?.error;
-    if (response?.status === 401 || response?.status === 403) {
+    const accountBlocked = detail?.code === 'AUTH_DISABLED' || detail?.code === 'WORKSPACE_DISABLED';
+    if (!accountBlocked && (response?.status === 401 || response?.status === 403)) {
       // QW13：凭据错误给业务文案，不把 "Unauthorized" 这类原始信息丢给用户。
       failure.value = $t('gainos.login.errUnauthorized');
     } else {

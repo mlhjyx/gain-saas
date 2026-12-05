@@ -72,7 +72,6 @@ export class WorkspacesController {
         throw new BadRequestException({ error: { code: 'FORBIDDEN', message: '只有管理员可以修改工作空间名称' } });
       }
     });
-    const lang = req.headers?.['accept-language'] as string | undefined;
     let engineSynced = false;
     if (this.engine) {
       let engineRes;
@@ -83,21 +82,11 @@ export class WorkspacesController {
           '/workspace',
           { body: { name } },
         );
-      } catch (err) {
-        throw new HttpException(
-          this.engine.toClientError(
-            502,
-            { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: err instanceof Error ? err.message : String(err) } },
-            lang,
-          ),
-          502,
-        );
+      } catch {
+        throw new HttpException({ error: { code: 'MODEL_UPSTREAM_UNUSABLE' } }, 502);
       }
       if (engineRes.status >= 400) {
-        throw new HttpException(
-          this.engine.toClientError(engineRes.status, engineRes.body, lang),
-          this.engine.toClientStatus(engineRes.status, engineRes.body),
-        );
+        throw this.engine.clientException(engineRes.status, engineRes.body, engineRes.headers);
       }
       engineSynced = true;
     }

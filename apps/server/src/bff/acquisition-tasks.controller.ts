@@ -367,10 +367,7 @@ export class AcquisitionTasksController {
     const data = (response.body as { data?: { runId?: unknown; status?: unknown; icpId?: unknown } } | null)?.data;
     if (response.status !== 202 || !data || typeof data.runId !== 'string' || !UUID.test(data.runId)) {
       await this.failRun(tenant, run.id);
-      throw new HttpException(
-        this.engine.toClientError(response.status, response.body),
-        this.engine.toClientStatus(response.status, response.body),
-      );
+      throw this.engine.clientException(response.status, response.body, response.headers);
     }
 
     const engineRunId = data.runId;

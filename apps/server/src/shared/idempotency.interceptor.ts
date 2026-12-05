@@ -3,6 +3,7 @@ import {
   CallHandler,
   ConflictException,
   ExecutionContext,
+  HttpException,
   Injectable,
   NestInterceptor,
 } from '@nestjs/common';
@@ -15,6 +16,13 @@ import {
 } from './idempotency.service.js';
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function rejectStoredFailure(status: number, response: unknown): void {
+  if (status < 400) return;
+  // 旧版引导建档曾把上游错误写入幂等记录。重放时也要通过统一的错误出口。
+  const body = response && typeof response === 'object' ? response : {};
+  throw new HttpException(body, status);
+}
 
 /**
  * BFF 幂等拦截器（P5b-05）：请求带 `Idempotency-Key` 时
@@ -77,6 +85,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
               },
             });
           }
+          rejectStoredFailure(existing.responseStatus, existing.responseBody);
           res.status(existing.responseStatus);
           return of(existing.responseBody);
         }
@@ -103,6 +112,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
                       },
                     });
                   }
+                  rejectStoredFailure(stored.responseStatus, stored.responseBody);
                   return stored.responseBody;
                 }),
             ),
