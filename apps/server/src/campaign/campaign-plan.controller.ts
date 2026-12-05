@@ -35,6 +35,12 @@ export class CampaignPlanController {
     return { data };
   }
 
+  @Get(':campaignId/plan-drafts/latest')
+  async getLatestPlanDraft(@Req() req: Request, @Param('campaignId') campaignId: string) {
+    const data = await this.jobs.getLatestPlanJob(req.tenant!, campaignId);
+    return { data };
+  }
+
   @Get(':campaignId/plan-drafts/:jobId')
   async getPlanDraft(
     @Req() req: Request,

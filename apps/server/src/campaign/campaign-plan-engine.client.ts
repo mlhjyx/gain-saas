@@ -131,6 +131,13 @@ export class CampaignPlanEngineClient {
         },
       });
     }
+    // The engine service-token guard rejects this before it can dispatch.
+    // LAUNCH_FAILED can also mean that Temporal accepted the start but its reply was lost.
+    if (response.status === 503 && engineCode === 'CAMPAIGN_PLAN_INTERNAL_NOT_CONFIGURED') {
+      throw new ServiceUnavailableException({
+        error: { code: 'CAMPAIGN_PLAN_ENGINE_NOT_CONFIGURED', message: 'Campaign 规划引擎通道未配置' },
+      });
+    }
     if (response.status >= 400 && response.status < 500) {
       throw new CampaignPlanEngineError(
         'CAMPAIGN_PLAN_ENGINE_REJECTED',

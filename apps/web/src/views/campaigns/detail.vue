@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Alert, Button, Form, Input, InputNumber, Modal, Select } from 'ant-design-vue';
@@ -57,6 +57,10 @@ const actionError = ref<{ title: string; code?: string } | null>(null);
 const busy = ref<string | null>(null);
 
 const draft = ref<CampaignPlanJobView | null>(null);
+const recovery = computed(() => draft.value?.recovery);
+const requestedJobId = computed(() => typeof route.query.job === 'string' ? route.query.job : '');
+const jobLoadError = ref<string | null>(null);
+let jobLoadRequest = 0;
 const showDraftForm = ref(false);
 const draftIcpId = ref('');
 const draftSizeCap = ref<number | undefined>(undefined);
@@ -257,13 +261,23 @@ function stopPolling(): void {
 
 function poll(jobId: string): void {
   stopPolling();
+  const request = jobLoadRequest;
+  const selectedCampaign = campaignId.value;
   let pollTicks = 0;
   const checkDraft = async () => {
     pollTicks += 1;
     try {
-      const job = await gainosApi.campaignPlanDraft(campaignId.value, jobId);
+      const job = await gainosApi.campaignPlanDraft(selectedCampaign, jobId);
+      if (request !== jobLoadRequest || selectedCampaign !== campaignId.value) return;
       draft.value = job;
-      const state = job.state as string;
+      const state = job.state;
+      if (job.recovery) {
+        stopPolling();
+        busy.value = null;
+        needsHuman.value = false;
+        pollTimedOut.value = false;
+        return;
+      }
       if (state === 'SUCCEEDED') {
         stopPolling();
         busy.value = null;
@@ -291,6 +305,7 @@ function poll(jobId: string): void {
         pollTimedOut.value = true;
       }
     } catch {
+      if (request !== jobLoadRequest || selectedCampaign !== campaignId.value) return;
       if (pollTicks >= MAX_POLL_TICKS) {
         stopPolling();
         busy.value = null;
@@ -313,6 +328,24 @@ function poll(jobId: string): void {
   });
 }
 
+async function loadPlanJob(jobId = requestedJobId.value): Promise<void> {
+  const request = ++jobLoadRequest;
+  stopPolling();
+  jobLoadError.value = null;
+  const selectedCampaign = campaignId.value;
+  try {
+    const job = jobId
+      ? await gainosApi.campaignPlanDraft(selectedCampaign, jobId)
+      : await gainosApi.latestCampaignPlanDraft(selectedCampaign);
+    if (request !== jobLoadRequest) return;
+    draft.value = job;
+    pollTimedOut.value = false;
+    if (job?.state === 'PENDING' || job?.state === 'RUNNING') poll(job.id);
+  } catch (err) {
+    if (request === jobLoadRequest) jobLoadError.value = failureText(err).title;
+  }
+}
+
 async function startDraft(): Promise<void> {
   if (!canDraftCampaign.value) return;
   actionError.value = null;
@@ -320,6 +353,8 @@ async function startDraft(): Promise<void> {
   needsHuman.value = false;
   pollTimedOut.value = false;
   busy.value = 'draft';
+  const request = ++jobLoadRequest;
+  stopPolling();
   draft.value = null;
   try {
     const job = await gainosApi.createCampaignPlanDraft(campaignId.value, {
@@ -328,6 +363,7 @@ async function startDraft(): Promise<void> {
         ? { audienceSizeCap: Math.trunc(draftSizeCap.value) }
         : {}),
     });
+    if (request !== jobLoadRequest) return;
     draft.value = job;
     showDraftForm.value = false;
     poll(job.id);
@@ -400,7 +436,7 @@ async function decline(): Promise<void> {
     showDecline.value = false;
     declineReason.value = '';
     notice.value = $t('gainos.campaigns.declineDone');
-    await load();
+    await Promise.all([load(), loadPlanJob('')]);
   } catch (err) {
     const failure = failureText(err);
     declineError.value = failure.title;
@@ -413,7 +449,18 @@ onMounted(() => {
   void ensureLoaded();
   void load();
 });
-onUnmounted(stopPolling);
+watch(campaignId, () => void load());
+watch([campaignId, requestedJobId], () => {
+  draft.value = null;
+  needsHuman.value = false;
+  showManualForm.value = false;
+  if (busy.value === 'draft') busy.value = null;
+  void loadPlanJob();
+}, { immediate: true });
+onUnmounted(() => {
+  jobLoadRequest += 1;
+  stopPolling();
+});
 </script>
 
 <template>
@@ -461,6 +508,35 @@ onUnmounted(stopPolling);
       show-icon
       type="info"
     />
+    <Alert
+      v-if="jobLoadError && requestedJobId"
+      :message="jobLoadError"
+      show-icon
+      type="error"
+    />
+    <Alert
+      v-if="recovery"
+      :message="$t('gainosP0.campaigns.plannerOverdue')"
+      data-gs="campaign-planner-overdue"
+      role="status"
+      show-icon
+      type="warning"
+    >
+      <template #description>
+        <p>{{ $t(recovery.queuedForOps
+          ? 'gainosP0.campaigns.plannerQueuedForOps'
+          : 'gainosP0.campaigns.plannerOwnerNotified', { at: formatDateTime(recovery.disposedAt) }) }}</p>
+        <p v-if="recovery.lateSuccessAt">
+          {{ $t('gainosP0.campaigns.plannerLateSuccess', { at: formatDateTime(recovery.lateSuccessAt) }) }}
+        </p>
+        <p v-if="recovery.lateFailureAt">
+          {{ $t('gainosP0.campaigns.plannerLateFailure', { at: formatDateTime(recovery.lateFailureAt) }) }}
+        </p>
+      </template>
+      <template #action>
+        <Button size="small" @click="loadPlanJob(draft?.id)">{{ $t('gainosP0.campaigns.plannerRefresh') }}</Button>
+      </template>
+    </Alert>
     <Alert v-if="actionError" role="alert" show-icon type="error">
       <template #message>{{ actionError.title }}</template>
       <template v-if="actionError.code" #description>
