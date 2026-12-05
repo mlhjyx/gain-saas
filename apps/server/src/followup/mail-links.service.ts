@@ -135,15 +135,19 @@ export class FollowupMailLinksService {
     });
   }
 
-  addressKeysBeforeErasure(workspaceId: string, stored: string | null, purpose: string): string[] {
-    if (!stored || !this.crypto.enabled) return [];
+  readAddressBeforeErasure(workspaceId: string, stored: string | null, purpose: string): string | null {
+    if (!stored) return null;
     try {
       const email = this.crypto.decryptField(workspaceId, stored, purpose).trim().toLowerCase();
-      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 320 ? this.addressKeys(workspaceId, email) : [];
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email) && email.length <= 320 ? email : null;
     } catch {
       // A missing historical key must not block deleting the source records.
-      return [];
+      return null;
     }
+  }
+
+  addressKeysBeforeErasure(workspaceId: string, email: string): string[] {
+    return this.crypto.enabled ? this.addressKeys(workspaceId, email) : [];
   }
 
   async retainLegacyErasureKeys(

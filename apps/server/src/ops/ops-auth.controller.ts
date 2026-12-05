@@ -35,7 +35,7 @@ export class OpsAuthController {
     await this.throttle.success(throttleKey);
     const { token } = await this.sessions.issue(user.id);
     res.cookie(OPS_SESSION_COOKIE, token, this.sessions.cookieOptions(this.sessions.ttlSecondsValue));
-    await this.audit.record({ realm: 'ops', actorId: user.id, action: 'ops.login', target: user.email });
+    await this.audit.record({ realm: 'ops', actorId: user.id, action: 'ops.login' });
     return { data: { user: { id: user.id, email: user.email } } };
   }
 
@@ -52,7 +52,7 @@ export class OpsAuthController {
     const claims = await this.sessions.verify(req.cookies?.[OPS_SESSION_COOKIE]);
     if (claims) await this.sessions.revoke(claims.jti);
     res.clearCookie(OPS_SESSION_COOKIE, this.sessions.clearCookieOptions());
-    if (req.opsUser) await this.audit.record({ realm: 'ops', actorId: req.opsUser.id, action: 'ops.logout', target: req.opsUser.email });
+    if (req.opsUser) await this.audit.record({ realm: 'ops', actorId: req.opsUser.id, action: 'ops.logout' });
     return { data: { ok: true } };
   }
 }

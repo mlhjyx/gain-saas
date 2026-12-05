@@ -1061,7 +1061,7 @@ export class OpsService {
       actorId,
       action: 'ops.user.status',
       target: userId,
-      detail: { status, email: user.email },
+      detail: { status },
     });
     return { id: updated.id, email: updated.email, status: updated.status };
   }
