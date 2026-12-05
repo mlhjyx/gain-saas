@@ -8,6 +8,22 @@ function bilingual([title, why, next]: CopyLines, [enTitle, enWhy, enNext]: Copy
 
 /** SaaS 租户端和运营台使用的业务错误文案。 */
 export const SAAS_ERROR_COPY = {
+  COOPERATION_INTENT_ERASED: bilingual(
+    ['这条合作意向已擦除，无法更新', '这条意向的个人内容已经擦除。', '刷新列表查看最新状态。'],
+    ['This inquiry was erased and cannot be updated', 'The personal details in this inquiry have already been erased.', 'Refresh the list to see its current status.'],
+  ),
+  COOPERATION_ERASE_INVALID_EMAIL: bilingual(
+    ['请输入有效的联系人邮箱', '系统需要完整的邮箱地址才能查找匹配意向。', '核对邮箱地址后重新预览。'],
+    ['Enter a valid contact email', 'A complete email address is required to find matching inquiries.', 'Check the address and preview again.'],
+  ),
+  COOPERATION_ERASE_PREVIEW_REQUIRED: bilingual(
+    ['请重新预览合作意向', '确认凭据无效、已过期，或匹配记录已经变化。', '重新预览匹配结果，再确认擦除。'],
+    ['Preview matching inquiries again', 'The confirmation is invalid or expired, or the matching records changed.', 'Preview the current matches before confirming the erasure.'],
+  ),
+  COOPERATION_ERASURE_UNAVAILABLE: bilingual(
+    ['暂时无法处理合作意向擦除', '系统未能完成这次请求。', '请重试。问题持续时，联系平台运维。'],
+    ['Inquiry erasure is temporarily unavailable', 'The system could not complete the request.', 'Try again. If the issue persists, contact platform support.'],
+  ),
   AUTH_DISABLED: bilingual(
     ['账号已停用', '当前账号不能登录此工作空间。', '请联系工作空间管理员核对账号状态。'],
     ['Account disabled', 'This account cannot sign in to the workspace.', 'Ask your workspace admin to review the account status.'],
