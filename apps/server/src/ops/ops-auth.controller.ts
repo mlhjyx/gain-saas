@@ -24,7 +24,7 @@ export class OpsAuthController {
     if (!email || !password) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: '需要 email 与 password' } });
     }
-    const throttleKey = `ops-login:${req.ip ?? 'unknown'}:${email}`;
+    const throttleKey = this.throttle.keyFor('ops-login', [req.ip ?? 'unknown', email]);
     await this.throttle.check(throttleKey, THROTTLE_POLICIES.opsLogin);
     const user = await this.prisma.opsUser.findUnique({ where: { email } });
     const ok = user && user.status === 'active' ? await argon2.verify(user.passwordHash, password).catch(() => false) : false;

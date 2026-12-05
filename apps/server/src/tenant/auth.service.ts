@@ -7,7 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import * as argon2 from 'argon2';
-import { createHmac, randomUUID, randomBytes } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -67,10 +67,6 @@ export class AuthService {
     private readonly realtime: RealtimeEventsService,
   ) {}
 
-  private throttleDigest(kind: 'ip' | 'email', value: string): string {
-    return createHmac('sha256', this.config.SESSION_SECRET).update(`tenant-register:${kind}:${value}`).digest('hex');
-  }
-
   /** 注册策略（公开）：邀请码仅在部署侧配置了 INVITE_CODE 时需要。 */
   registrationPolicy(): { inviteCodeRequired: boolean } {
     return { inviteCodeRequired: Boolean(this.config.INVITE_CODE) };
@@ -79,14 +75,14 @@ export class AuthService {
   async register(input: Record<string, unknown>, ip: string) {
     const windowMs = this.config.REGISTER_RATE_LIMIT_WINDOW_SECONDS * 1000;
     // 限流键只存 HMAC 摘要，库内不落明文 IP 与邮箱。
-    await this.throttle.consume(`tenant-register:ip:${this.throttleDigest('ip', ip)}`, {
+    await this.throttle.consume(this.throttle.keyFor('tenant-register:ip', ip), {
       limit: this.config.REGISTER_RATE_LIMIT_IP,
       windowMs,
     });
     const email = validateEmail(input.email);
     if (email) {
-      const digest = this.throttleDigest('email', normalizeEmailForThrottle(email));
-      await this.throttle.consume(`tenant-register:email:${digest}`, {
+      const throttleKey = this.throttle.keyFor('tenant-register:email', normalizeEmailForThrottle(email));
+      await this.throttle.consume(throttleKey, {
         limit: this.config.REGISTER_RATE_LIMIT_EMAIL,
         windowMs,
       });
