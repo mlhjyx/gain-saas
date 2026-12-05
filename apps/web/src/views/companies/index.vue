@@ -593,6 +593,9 @@ function relatedMenuItems(company: CompanyProfile): Array<{ key: string; label: 
     items.push({ key: 'suggestions', label: $t('gainos.companies.reviewProfileSuggestions') });
     items.push({ key: 'recompute', label: $t('gainosUi2.companies.recomputeProfile') });
   }
+  if (canStartUnderstanding(company)) {
+    items.push({ key: 'start-understanding', label: $t('gainos.companies.startWebsiteUnderstanding') });
+  }
   if (isAdmin.value && understandingFailed(company)) items.push({ key: 'retry', label: $t('gainos.companies.retryUnderstanding') });
   if (isAdmin.value && company.status === 'REVIEW') items.push({ key: 'confirm', label: $t('gainos.companies.confirm') });
   if (isAdmin.value && company.status === 'DRAFT') items.push({ key: 'delete', label: $t('gainos.companies.delete') });
@@ -604,6 +607,9 @@ function onRelatedMenu(info: { key: number | string }, company: CompanyProfile):
   if (key === 'market') openMarketCandidates(company);
   if (key === 'recompute') void recomputeUnderstanding(company);
   if (key === 'suggestions' && isAdmin.value) profileSuggestionsCompanyId.value = company.id ?? null;
+  if (key === 'start-understanding' && company.id && canStartUnderstanding(company)) {
+    void startUnderstanding(company.id);
+  }
   if (key === 'retry') void retryUnderstanding(company);
   if (key === 'confirm') void confirmCompany(company);
   if (key === 'delete') removeCompany(company);
@@ -1156,6 +1162,7 @@ async function load(silent = false): Promise<void> {
     companies.value = Array.isArray(data) ? data : (data?.data ?? []);
     syncPanelState();
     void loadSummaries();
+    if (isAdmin.value) void loadStartableUnderstanding(companies.value);
   } catch (err) {
     error.value = failureText(err).title;
   } finally {
@@ -1173,6 +1180,24 @@ function statusLabel(status?: string): string {
 
 function understandingFailed(company: CompanyProfile): boolean {
   return company.status === 'DRAFT' && Boolean(company.understandingFailedAt);
+}
+
+const startableUnderstandingIds = ref(new Set<string>());
+
+async function loadStartableUnderstanding(profiles: CompanyProfile[]): Promise<void> {
+  const ids = await Promise.all(profiles.map(async (company) => {
+    if (!company.id || !company.website || company.status !== 'DRAFT' || understandingFailed(company)) return null;
+    const preview = await fetchUnderstandingPreview(company.id);
+    return preview?.state === 'not_started' ? company.id : null;
+  }));
+  if (profiles === companies.value) {
+    startableUnderstandingIds.value = new Set(ids.filter((id): id is string => id !== null));
+  }
+}
+
+function canStartUnderstanding(company: CompanyProfile): boolean {
+  return isAdmin.value && company.status === 'DRAFT' && !understandingFailed(company)
+    && Boolean(company.id && startableUnderstandingIds.value.has(company.id));
 }
 
 async function retryUnderstanding(company: CompanyProfile): Promise<void> {
@@ -1323,18 +1348,20 @@ function useCandidate(candidate: WebsiteCandidate): void {
 }
 
 async function startUnderstanding(companyId: string): Promise<void> {
+  if (!isAdmin.value || startingUnderstandingId.value) return;
   startingUnderstandingId.value = companyId;
   createdNotice.value = $t('gainos.companies.startUnderstanding');
   try {
     await gainosApi.retryCompanyUnderstanding(companyId, newAttemptId());
+    startableUnderstandingIds.value.delete(companyId);
     createdNotice.value = $t('gainos.companies.understandingQueued');
   } catch (err) {
     createdNotice.value = $t('gainos.companies.understandingStartFailed', {
       reason: failureText(err).title,
     });
   } finally {
-    startingUnderstandingId.value = null;
     await load(true);
+    startingUnderstandingId.value = null;
     setTimeout(() => void load(true), 3_000);
   }
 }
@@ -1414,11 +1441,19 @@ async function saveEdit(): Promise<void> {
   }
 }
 
-async function onProfileSuggestionReviewed(decision: 'approve' | 'reject'): Promise<void> {
+async function onProfileSuggestionReviewed(
+  decision: 'approve' | 'reject',
+  companyId: string,
+  websiteAdded: boolean,
+): Promise<void> {
   createdNotice.value = $t(decision === 'approve'
     ? 'gainos.companies.profileSuggestionApproved' : 'gainos.companies.profileSuggestionRejected');
-  await load(true);
-  if (claimsCompany.value?.id === profileSuggestionsCompanyId.value) {
+  if (websiteAdded) {
+    await startUnderstanding(companyId);
+  } else {
+    await load(true);
+  }
+  if (claimsCompany.value?.id === companyId) {
     await loadCompanyOverview(true);
   }
 }
@@ -2153,6 +2188,14 @@ onUnmounted(() => {
                 {{ nextStep.label }}
               </Button>
             </div>
+            <Button
+              v-if="primaryCompany.id && canStartUnderstanding(primaryCompany)"
+              :loading="startingUnderstandingId === primaryCompany.id"
+              data-gs="start-website-understanding"
+              @click="startUnderstanding(primaryCompany.id)"
+            >
+              {{ $t('gainos.companies.startWebsiteUnderstanding') }}
+            </Button>
             <Button
               v-if="isAdmin && primaryCompany.id"
               data-gs="profile-suggestions"
@@ -3011,6 +3054,7 @@ onUnmounted(() => {
       :company-name="profileSuggestionsCompany?.name ?? ''"
       :company-status="profileSuggestionsCompany?.status"
       :company-version="profileSuggestionsCompany?.version"
+      :company-website="profileSuggestionsCompany?.website"
       @close="profileSuggestionsCompanyId = null"
       @reviewed="onProfileSuggestionReviewed"
     />

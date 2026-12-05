@@ -549,6 +549,7 @@
     },
     "statusFailed": "Understanding failed",
     "retryUnderstanding": "Retry",
+    "startWebsiteUnderstanding": "Start website understanding",
     "retrying": "Retrying…",
     "edit": "Edit",
     "editTitle": "Edit company profile",

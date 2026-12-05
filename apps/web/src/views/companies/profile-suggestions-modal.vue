@@ -12,10 +12,11 @@ const props = defineProps<{
   companyName: string;
   companyStatus?: string;
   companyVersion?: number;
+  companyWebsite?: string | null;
 }>();
 const emit = defineEmits<{
   close: [];
-  reviewed: [decision: 'approve' | 'reject'];
+  reviewed: [decision: 'approve' | 'reject', companyId: string, websiteAdded: boolean];
 }>();
 
 const suggestions = ref<CompanyProfileSuggestion[]>([]);
@@ -64,12 +65,13 @@ async function review(suggestion: CompanyProfileSuggestion, decision: 'approve' 
   if (reviewing.value) return;
   reviewing.value = suggestion.id;
   error.value = null;
+  const { companyId, companyWebsite } = props;
   try {
-    await gainosApi.reviewCompanyProfileSuggestion(props.companyId, suggestion.id, decision);
+    const reviewed = await gainosApi.reviewCompanyProfileSuggestion(companyId, suggestion.id, decision);
     if (decision === 'approve') {
       for (const row of suggestions.value) staleSuggestions.value.add(row.id);
     }
-    emit('reviewed', decision);
+    emit('reviewed', decision, companyId, decision === 'approve' && !companyWebsite && Boolean(reviewed.patch.website));
     await load();
   } catch (cause) {
     const failure = failureText(cause);
@@ -95,7 +97,7 @@ onMounted(() => void load());
   >
     <div class="grid gap-3">
       <p v-if="companyName" class="font-medium">{{ companyName }}</p>
-      <ErrorNotice v-if="error" :title="error.title" :next="error.next" :code="error.code" />
+      <ErrorNotice v-if="error" :title="error.title" :why="error.why" :next="error.next" :code="error.code" />
       <Skeleton v-if="loading" active :paragraph="{ rows: 3 }" />
       <GsEmpty v-else-if="!suggestions.length && !error" :title="$t('gainos.companies.profileSuggestionsEmpty')" simple />
       <Button v-else-if="!suggestions.length" class="justify-self-start" @click="load">

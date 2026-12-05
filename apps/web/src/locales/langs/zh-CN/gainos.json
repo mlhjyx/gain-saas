@@ -549,6 +549,7 @@
     },
     "statusFailed": "理解失败",
     "retryUnderstanding": "重试理解",
+    "startWebsiteUnderstanding": "开始理解官网",
     "retrying": "重试中…",
     "edit": "编辑",
     "editTitle": "编辑公司档案",
