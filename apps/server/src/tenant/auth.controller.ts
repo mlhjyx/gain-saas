@@ -33,10 +33,7 @@ export class AuthController {
   @Post('register')
   @HttpCode(200)
   async register(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const throttleKey = `tenant-register:${req.ip ?? 'unknown'}`;
-    await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantRegister);
-    await this.throttle.hit(throttleKey, THROTTLE_POLICIES.tenantRegister);
-    const result = await this.auth.register(body);
+    const result = await this.auth.register(body ?? {}, req.ip ?? 'unknown');
     this.setSession(res, result.session);
     return {
       data: {

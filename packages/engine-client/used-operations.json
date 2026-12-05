@@ -739,9 +739,9 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/icps/outcomes/outreach",
+      "path": "/api/v1/icps/outcomes/outreach/v2",
       "sources": [
-        "apps/server/src/outreach/outreach-feedback-relay.service.ts"
+        "apps/server/src/followup/followup-outcome.dispatcher.ts"
       ]
     },
     {

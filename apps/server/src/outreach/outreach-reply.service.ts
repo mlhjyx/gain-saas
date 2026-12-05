@@ -5,14 +5,18 @@ import {
   OutreachReplyKind,
   Prisma,
 } from '@prisma/client';
-import { recordServiceAudit, rejectServiceActor, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
+import { recordServiceAudit, requireServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
-import { OutreachFeedbackRelayService } from './outreach-feedback-relay.service.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import {
+  appendFollowupOutcome, assertOutcomeCommand, assertOutcomeSubjectsActive, canonicalDigest, isOutcomeCalendarDate,
+  linkLeadOutcome, lockOutcomeCommand, outcomeCommandId,
+} from '../followup/followup-outcome.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
 
@@ -68,6 +72,7 @@ export interface OutreachReplyInput {
   subject?: string | null;
   snippet?: string | null;
   externalId?: string | null;
+  commandId?: string;
   receivedAt?: string;
   /** 可选：把 REPLY 回写为该 SAO 的 REPLIED outcome（12-3 归因接缝）。 */
   saoId?: string | null;
@@ -117,7 +122,6 @@ export class OutreachReplyService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     @Optional() private readonly crypto?: PiiCryptoService,
-    @Optional() private readonly feedbackRelay?: OutreachFeedbackRelayService,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
@@ -135,26 +139,22 @@ export class OutreachReplyService {
     };
   }
 
-  async record(
-    tenant: OutreachTenant, input: OutreachReplyInput, origin?: { observer: 'member'; sendId: string },
-    afterCommit?: Array<() => Promise<void>>,
-  ) {
-    return this.persistReply(requireOutreachUser(tenant), input, origin, afterCommit);
+  async record(tenant: OutreachTenant, input: OutreachReplyInput) {
+    const { reply } = await this.persistReply(requireOutreachUser(tenant), input);
+    return reply;
   }
 
-  async recordObserved(
-    actor: FollowupServiceActor<'imap_ingest'>, input: OutreachReplyInput,
-    origin: { observer: 'bound_imap' | 'legacy_imap'; sendId: string },
+  async recordInboundReply(
+    actor: OutreachActor<'imap_ingest'>, input: OutreachReplyInput, sendId: string, boundMailbox: boolean,
   ) {
-    if (actor?.kind !== 'service') rejectServiceActor();
-    return this.persistReply(actor, input, origin);
+    const observer = actor.kind === 'user' ? 'member' : boundMailbox ? 'bound_imap' : 'legacy_imap';
+    return this.persistReply(actor, input, { observer, sendId });
   }
 
   private async persistReply(
     actor: OutreachActor<'imap_ingest'>,
     input: OutreachReplyInput,
     origin?: { observer: 'bound_imap' | 'legacy_imap' | 'member'; sendId: string },
-    afterCommit?: Array<() => Promise<void>>,
   ) {
     const { workspaceId } = actor;
     if (!UUID_RE.test(input.contactRef)) {
@@ -188,8 +188,8 @@ export class OutreachReplyService {
     const mergedSnippet = [rawSnippet, referralTag].filter(Boolean).join(' ').slice(0, 500) || null;
     const externalId = input.externalId?.trim().slice(0, 256) || null;
     const receivedAt = input.receivedAt ? new Date(input.receivedAt) : new Date();
-    if (Number.isNaN(receivedAt.getTime())) {
-      invalid('VALIDATION_ERROR', 'receivedAt 不是合法时间');
+    if (!isOutcomeCalendarDate(receivedAt)) {
+      invalid('VALIDATION_ERROR', 'receivedAt 必须是 0001 至 9999 年的有效时间');
     }
     const saoId = input.saoId ?? null;
     if (saoId !== null && !UUID_RE.test(saoId)) {
@@ -201,22 +201,39 @@ export class OutreachReplyService {
         : shouldSuppressByDefault(kind, classification);
 
     const shouldAutoStop = shouldAutoStopCompanyQueue(kind, classification);
+    const commandId = outcomeCommandId(input.commandId);
+    const digest = commandId && actor.kind === 'user' ? canonicalDigest({
+      actor: actor.userId, contactRef: input.contactRef.toLowerCase(), kind, classification, recipientEmail,
+      subject, mergedSnippet, externalId, saoId,
+      receivedAt: input.receivedAt ? receivedAt.toISOString() : null, suppress: shouldSuppress,
+      hardBounce: input.hardBounce ?? null,
+    }) : undefined;
     let stoppedJobsCount = 0;
     let stoppedCompanyDraftsCount = 0;
 
-    const row = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const result = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await lockFollowupProjection(tx, workspaceId);
       await lockFollowupClass(tx, workspaceId, 'shared');
       if (actor.kind === 'service') {
         await requireServiceActor(tx, actor, 'imap_ingest');
       }
       if (shouldAutoStop) await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, input.contactRef);
-      if (saoId) {
-        const sao = await tx.sao.findFirst({
-          where: { id: saoId, workspaceId: workspaceId },
-          select: { id: true },
+      const sao = saoId ? await tx.sao.findFirst({
+        where: { id: saoId, workspaceId },
+        select: { id: true, state: true, qgo: { select: { leadRef: true, canonicalCompanyRef: true, icpRef: true } } },
+      }) : null;
+      await assertOutcomeSubjectsActive(tx, workspaceId, [input.contactRef, sao?.qgo?.canonicalCompanyRef]);
+      if (saoId && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
+      if (commandId) {
+        await lockOutcomeCommand(tx, workspaceId, 'reply', commandId);
+        const replay = await tx.outreachReply.findUnique({
+          where: { workspaceId_commandId: { workspaceId, commandId } },
         });
-        if (!sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
+        if (replay) {
+          assertOutcomeCommand(replay.commandDigest, digest);
+          return { reply: replay, consentChange: null };
+        }
       }
       const storedEmail = this.crypto
         ? this.crypto.encryptNullableField(
@@ -239,11 +256,17 @@ export class OutreachReplyService {
           subject,
           snippet: mergedSnippet,
           externalId,
-          receivedAt,
+          receivedAt, commandId, commandDigest: digest,
         },
       });
+      let consentChange: { id: string; createdAt: Date } | null = null;
       if (shouldSuppress) {
-        await tx.outreachConsent.create({
+        const compliance = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT';
+        const previous = compliance ? await tx.outreachConsent.findFirst({
+          where: { workspaceId, contactRef: input.contactRef, channel: 'email' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
+        }) : null;
+        const consent = await tx.outreachConsent.create({
           data: {
             workspaceId: workspaceId,
             contactRef: input.contactRef,
@@ -258,6 +281,19 @@ export class OutreachReplyService {
             } as Prisma.InputJsonValue,
           },
         });
+        if (compliance && previous?.status !== 'OPT_OUT') {
+          consentChange = { id: consent.id, createdAt: consent.createdAt };
+          if (!origin) {
+            await appendFollowupOutcome(tx, {
+              workspaceId, origin: { kind: 'consent', id: consent.id }, stamp: { kind: 'reply', id: reply.id },
+              actorKind: actor.kind, actorRef: actor.kind === 'service' ? actor.principalId : actor.userId,
+              producerCode: 'outreach_compliance', observed: 'seller_confirmed',
+              eventType: kind === 'COMPLAINT' ? 'complaint' : 'unsubscribed',
+              occurredAt: consent.createdAt, link: { context: null, subjectRef: input.contactRef },
+              evidence: { kind: 'consent_record', id: consent.id },
+            });
+          }
+        }
       }
       if (shouldAutoStop && tx.outreachDraft?.updateMany) {
         await tx.outreachDraft.updateMany({
@@ -419,63 +455,40 @@ export class OutreachReplyService {
         await recordServiceAudit(tx, actor, 'outreach.reply.recorded', reply.id, 'mailbox_ingest', {
           kind, classification, suppressed: shouldSuppress, stoppedJobsCount, stoppedCompanyDraftsCount,
         });
-        const factKind = kind === 'BOUNCE' ? ((input.hardBounce ?? shouldSuppress) ? 'bounce_invalid_address' : 'bounce_temporary')
-          : kind === 'UNSUBSCRIBE' ? 'unsubscribed'
-          : kind === 'COMPLAINT' ? 'complaint'
-          : classification === 'OUT_OF_OFFICE' ? 'out_of_office'
-          : classification === 'POSITIVE' ? 'positive_reply' : 'human_reply';
-        await recordServiceAudit(tx, actor, 'outcome_pending', reply.id, 'awaiting_outbox', {
-          factKind, originKind: 'reply', originId: reply.id, occurredAt: receivedAt.toISOString(),
+      } else {
+        await tx.auditLog.create({ data: {
+          realm: 'tenant', actorId: actor.userId, workspaceId,
+          action: 'outreach.reply.recorded', target: input.contactRef,
+          detail: { replyId: reply.id, kind, classification, suppressed: shouldSuppress, stoppedJobsCount, stoppedCompanyDraftsCount },
+        } });
+      }
+      if (!origin && (kind === 'BOUNCE' || kind === 'REPLY')) {
+        const eventType = kind === 'REPLY' ? (classification === 'OUT_OF_OFFICE' ? 'out_of_office' : 'seller_reported_reply')
+          : (input.hardBounce ?? shouldSuppress) ? 'bounce_invalid_address' : 'bounce_temporary';
+        const candidate = eventType === 'seller_reported_reply' && sao?.state === 'ACCEPTED' && sao.qgo
+          ? await linkLeadOutcome(tx, workspaceId, sao.qgo, sao.id) : null;
+        const knownContact = candidate?.context && await tx.followupTouch.findFirst({
+          where: { workspaceId, deliveryId: candidate.context.deliveryId,
+            OR: [{ contactId: input.contactRef }, { contactPointId: input.contactRef }] },
+          select: { contactId: true, contactPointId: true },
+        });
+        const context = knownContact && candidate?.context ? {
+          ...candidate.context,
+          ...(knownContact.contactId ? { contactId: knownContact.contactId } : {}),
+          ...(knownContact.contactPointId === input.contactRef ? { contactPointId: knownContact.contactPointId } : {}),
+        } : null;
+        await appendFollowupOutcome(tx, {
+          workspaceId, origin: { kind: 'reply', id: reply.id }, stamp: { kind: 'reply', id: reply.id },
+          actorKind: actor.kind, actorRef: actor.kind === 'service' ? actor.principalId : actor.userId,
+          producerCode: 'seller_record', observed: 'seller_confirmed', eventType, occurredAt: receivedAt,
+          link: { context, buyerCompanyId: candidate?.buyerCompanyId, subjectRef: knownContact?.contactId ?? input.contactRef,
+            contactPointId: context?.contactPointId },
+          ...(eventType === 'seller_reported_reply' ? { evidence: { kind: 'seller_record', id: reply.id } } : {}),
         });
       }
-      return reply;
+      return { reply, consentChange };
     });
-
-    if (actor.kind === 'service') return this.decryptReplyRow(workspaceId, row);
-    const publish = async () => {
-      await this.audit.record({
-        realm: 'tenant',
-        actorId: actor.userId,
-        workspaceId: workspaceId,
-        action: 'outreach.reply.recorded',
-        target: input.contactRef,
-        detail: {
-          replyId: row.id,
-          kind,
-          classification,
-          suppressed: shouldSuppress,
-          ...(stoppedJobsCount > 0 ? { stoppedJobsCount } : {}),
-          ...(stoppedCompanyDraftsCount > 0 ? { stoppedCompanyDraftsCount } : {}),
-          ...(referredEmails.length > 0 ? { referredCount: referredEmails.length } : {}),
-        },
-      });
-      const corpDomain = corporateEmailDomain(recipientEmail);
-      if (kind === 'REPLY' && classification === 'POSITIVE') {
-        this.feedbackRelay?.relayNonBlocking(actor, {
-          origin: { kind: 'reply', id: row.id },
-          eventId: `outreach:reply:${row.id}`,
-          eventType: 'outreach_reply_positive',
-          contactRef: input.contactRef,
-          companyDomain: corpDomain,
-          occurredAt: receivedAt,
-          intent: input.replyIntent ?? 'POSITIVE_REPLY',
-          stage: 'OUTREACH_REPLY',
-        });
-      } else if (kind === 'BOUNCE' && (input.hardBounce ?? shouldSuppress)) {
-        this.feedbackRelay?.relayNonBlocking(actor, {
-          origin: { kind: 'reply', id: row.id },
-          eventId: `outreach:bounce:${row.id}`,
-          eventType: 'outreach_hard_bounce',
-          contactRef: input.contactRef,
-          companyDomain: corpDomain,
-          occurredAt: receivedAt,
-          stage: 'HARD_BOUNCE',
-        });
-      }
-    };
-    if (afterCommit) afterCommit.push(publish);
-    else await publish();
-    return this.decryptReplyRow(workspaceId, row);
+    return { ...result, reply: this.decryptReplyRow(workspaceId, result.reply) };
   }
 
   async getCopilotDraft(tenant: OutreachTenant, replyId: string): Promise<ReplyCopilotDraft> {

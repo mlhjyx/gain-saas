@@ -16,6 +16,7 @@ import { OutreachIngestService } from './outreach-ingest.service.js';
 import { OutreachReplyService } from './outreach-reply.service.js';
 
 const replyBody = z.object({
+  commandId: z.string().uuid().optional(),
   contactRef: z.string().uuid(),
   recipientEmail: z.string().trim().email().max(320).optional(),
   // COMPLAINT：ARF 投诉报告或人工录入，进投诉率熔断（P4-02 v1）。

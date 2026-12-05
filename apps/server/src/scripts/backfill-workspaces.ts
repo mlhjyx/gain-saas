@@ -13,6 +13,29 @@ import { Pool } from 'pg';
 import { PrismaClient } from '@prisma/client';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 
+async function readEngineWorkspaces(pool: Pool, workspaceId?: string) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN READ ONLY');
+    const { rows } = await client.query<{ workspace_id: string; events: string; name: string | null }>(
+      `SELECT e.workspace_id::text, count(*)::text AS events, w.name
+       FROM outbox_event e
+       LEFT JOIN workspace w ON w.id = e.workspace_id
+       WHERE e.workspace_id IS NOT NULL AND ($1::uuid IS NULL OR e.workspace_id = $1::uuid)
+       GROUP BY e.workspace_id, w.name
+       ORDER BY count(*) DESC`,
+      [workspaceId ?? null],
+    );
+    await client.query('COMMIT');
+    client.release();
+    return rows;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    client.release(true);
+    throw error;
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const [mode, workspaceId] = args;
@@ -34,15 +57,7 @@ async function main(): Promise<void> {
   const pool = new Pool({ connectionString, max: 2, connectionTimeoutMillis: 5000 });
   const prisma = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
   try {
-    const { rows } = await pool.query<{ workspace_id: string; events: string; name: string | null }>(
-      `SELECT e.workspace_id::text, count(*)::text AS events, w.name
-       FROM outbox_event e
-       LEFT JOIN workspace w ON w.id = e.workspace_id
-       WHERE e.workspace_id IS NOT NULL AND ($1::uuid IS NULL OR e.workspace_id = $1::uuid)
-       GROUP BY e.workspace_id, w.name
-       ORDER BY count(*) DESC`,
-      [workspaceId ?? null],
-    );
+    const rows = await readEngineWorkspaces(pool, workspaceId);
     console.log(`引擎侧共 ${rows.length} 个有事件的工作空间`);
     if (rows.length === 0) {
       console.warn('可见 0 个:若引擎确有存量事件,该连接多半被 outbox_event 的 RLS 过滤(app_user 即如此),换 owner/BYPASSRLS 连接重跑。');

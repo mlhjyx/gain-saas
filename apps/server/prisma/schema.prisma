@@ -82,6 +82,8 @@ model Workspace {
   followupMessages FollowupMessage[]
   followupMessageSubjects FollowupMessageSubject[]
 
+  followupOutcomeEvents FollowupOutcomeEvent[]
+
   @@map("workspace")
 }
 
@@ -561,6 +563,7 @@ enum OutreachDeliveryState {
 
 /// 每次发送尝试独立留存。先写入准发与消息 ID，再回写该次交接结果。
 model OutreachSend {
+  unsubscribeTokenId String? @map("unsubscribe_token_id") @db.Uuid
   id              String             @id @default(uuid()) @db.Uuid
   workspaceId     String             @map("workspace_id") @db.Uuid
   batchId         String             @map("batch_id") @db.Uuid
@@ -596,6 +599,7 @@ model OutreachSend {
 
   @@unique([batchId, draftId, attempt])
   @@index([workspaceId, batchId, status])
+  @@unique([workspaceId, unsubscribeTokenId], map: "outreach_send_unsubscribe_token_idx")
   @@map("outreach_send")
 }
 
@@ -1028,6 +1032,8 @@ enum OutreachReplyClassification {
 /// 幂等：(workspace_id, external_id) 的部分唯一索引（external_id 非空）由迁移
 /// 20261109220000_outreach_reply_external_id_unique 管理；Prisma 不支持部分索引，勿加 @@unique。
 model OutreachReply {
+  commandId String? @map("command_id") @db.Uuid
+  commandDigest String? @map("command_digest") @db.Char(64)
   id             String                     @id @default(uuid()) @db.Uuid
   workspaceId    String                     @map("workspace_id") @db.Uuid
   contactRef     String                     @map("contact_ref") @db.Uuid
@@ -1048,6 +1054,7 @@ model OutreachReply {
 
   @@index([workspaceId, contactRef, receivedAt])
   @@index([workspaceId, kind, receivedAt])
+  @@unique([workspaceId, commandId], map: "outreach_reply_command_idx")
   @@map("outreach_reply")
 }
 
@@ -1537,6 +1544,8 @@ model Sao {
 /// 商机结果（append-only 事件序列）：回复/会议/报价/赢单/丢单/无响应/不合格。
 /// 人工登记（MANUAL）可重复；未来系统回写（SYSTEM）按 (sao_id, source_event_id) 幂等。
 model OpportunityOutcome {
+  commandId String? @map("command_id") @db.Uuid
+  commandDigest String? @map("command_digest") @db.Char(64)
   id            String   @id @default(uuid()) @db.Uuid
   workspaceId   String   @map("workspace_id") @db.Uuid
   saoId         String   @map("sao_id") @db.Uuid
@@ -1561,6 +1570,7 @@ model OpportunityOutcome {
   @@index([workspaceId, servicePrincipalId])
   @@unique([saoId, sourceEventId], map: "opportunity_outcome_sao_id_source_event_id_key")
   @@index([workspaceId, occurredAt], map: "opportunity_outcome_workspace_id_occurred_at_idx")
+  @@unique([workspaceId, commandId], map: "opportunity_outcome_command_idx")
   @@map("opportunity_outcome")
 }
 
@@ -1673,6 +1683,8 @@ model FollowupDelivery {
   contactPlans FollowupContactPlanRef[]
 
   touches FollowupTouch[]
+
+  outcomeEvents FollowupOutcomeEvent[]
 
   @@unique([workspaceId, engagementId, id])
 
@@ -1853,4 +1865,75 @@ model OutreachGlobalSuppressionPending {
 
   @@index([nextAttemptAt, id], map: "outreach_global_suppression_pending_due_idx")
   @@map("outreach_global_suppression_pending")
+}
+
+/// Frozen source facts. The SQL migration owns payload immutability, grants and RLS.
+model FollowupOutcomeEvent {
+  workspaceId           String    @map("workspace_id") @db.Uuid
+  eventId               String    @default(dbgenerated("gen_random_uuid()")) @map("event_id") @db.Uuid
+  originKind            String    @map("origin_kind")
+  originId              String?   @map("origin_id") @db.Uuid
+  originFingerprint     String    @map("origin_fingerprint") @db.Char(64)
+  originRevision        Int       @map("origin_revision")
+  eventType             String    @map("event_type")
+  occurredAt            DateTime? @map("occurred_at") @db.Timestamptz
+  recordedAt            DateTime  @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz
+  actorKind             String    @map("actor_kind")
+  actorRef              String?   @map("actor_ref") @db.Uuid
+  observedOrConfirmed   String    @map("observed_or_confirmed")
+  producerCode          String    @map("producer_code")
+  sourceCategory        String?   @map("source_category")
+  workspaceClassVersion Int?      @map("workspace_class_version")
+  engagementId          String?   @map("engagement_id") @db.Uuid
+  deliveryId            String?   @map("delivery_id") @db.Uuid
+  buyerCompanyId        String?   @map("buyer_company_id") @db.Uuid
+  subjectRef            String?   @map("subject_ref") @db.Uuid
+  contactPointId        String?   @map("contact_point_id") @db.Uuid
+  context               Json?
+  evidenceRefs          Json?     @map("evidence_refs")
+  details               Json?
+  changeKind            String    @default("original") @map("change_kind")
+  correctsEventId       String?   @map("corrects_event_id") @db.Uuid
+  causalEventId         String?   @map("causal_event_id") @db.Uuid
+  correctionReason     String?   @map("correction_reason")
+  payloadDigest        String?   @map("payload_digest") @db.Char(64)
+  erasedAt             DateTime? @map("erased_at") @db.Timestamptz
+
+  workspace  Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  /// SQL sets only engagement_id and delivery_id to NULL on deletion.
+  delivery   FollowupDelivery?      @relation(fields: [workspaceId, engagementId, deliveryId], references: [workspaceId, engagementId, id], onDelete: SetNull, onUpdate: NoAction)
+  corrects   FollowupOutcomeEvent?  @relation("OutcomeCorrection", fields: [workspaceId, correctsEventId], references: [workspaceId, eventId], onDelete: NoAction, onUpdate: NoAction)
+  successors FollowupOutcomeEvent[] @relation("OutcomeCorrection")
+  cause      FollowupOutcomeEvent?  @relation("OutcomeCause", fields: [workspaceId, causalEventId], references: [workspaceId, eventId], onDelete: NoAction, onUpdate: NoAction)
+  effects    FollowupOutcomeEvent[] @relation("OutcomeCause")
+  outbox     FollowupOutbox?
+
+  @@id([workspaceId, eventId])
+  @@unique([workspaceId, originKind, originId, originRevision, eventType])
+  @@unique([workspaceId, originFingerprint])
+  @@map("followup_outcome_event")
+}
+
+/// One delivery state row per fact. Partial queue and receipt indexes live in SQL.
+model FollowupOutbox {
+  workspaceId      String    @map("workspace_id") @db.Uuid
+  eventId          String    @map("event_id") @db.Uuid
+  state            String
+  attemptCount     Int       @default(0) @map("attempt_count")
+  nextAttemptAt    DateTime  @default(dbgenerated("clock_timestamp()")) @map("next_attempt_at") @db.Timestamptz
+  leaseToken       String?   @map("lease_token") @db.Uuid
+  leaseUntil       DateTime? @map("lease_until") @db.Timestamptz
+  firstAttemptAt   DateTime? @map("first_attempt_at") @db.Timestamptz
+  lastAttemptAt    DateTime? @map("last_attempt_at") @db.Timestamptz
+  receiptId        String?   @map("receipt_id") @db.Uuid
+  engineReceivedAt DateTime? @map("engine_received_at") @db.Timestamptz
+  ackedAt          DateTime? @map("acked_at") @db.Timestamptz
+  lastErrorCode    String?   @map("last_error_code")
+  deadAt           DateTime? @map("dead_at") @db.Timestamptz
+  replayCount      Int       @default(0) @map("replay_count")
+
+  fact FollowupOutcomeEvent @relation(fields: [workspaceId, eventId], references: [workspaceId, eventId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([workspaceId, eventId])
+  @@map("followup_outbox")
 }

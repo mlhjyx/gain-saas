@@ -360,6 +360,16 @@ export const ENGINE_ERROR_COPY = {
       next: "Ask an admin to perform it, or to adjust your role.",
     },
   },
+  WRITE_NOT_ALLOWED: {
+    title: '该运营写入已被拒绝',
+    why: '写入操作未登记，或操作员身份无效。',
+    next: '请联系平台运营核对写入权限。',
+    en: {
+      title: 'This operations write was denied',
+      why: 'The write is not registered, or the operator identity is invalid.',
+      next: 'Contact platform operations to verify write access.',
+    },
+  },
   NOT_A_MEMBER: {
     title: '你已不在该工作空间',
     why: '成员资格被移除后，原会话立即失效。',
