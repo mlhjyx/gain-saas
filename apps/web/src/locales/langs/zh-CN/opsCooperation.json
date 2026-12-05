@@ -37,6 +37,7 @@
   "cancel": "取消",
   "erasing": "正在擦除…",
   "result": "已擦除 {count} 条合作意向。该邮箱的限流记录已清理（如有）。",
+  "noChange": "本次没有需要擦除的合作意向。",
   "previewRequired": "请重新预览当前匹配结果，再确认擦除。",
   "invalidEmail": "请输入有效的联系人邮箱。",
   "authRequired": "请重新登录运营台后重试。",

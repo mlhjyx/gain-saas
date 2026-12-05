@@ -18,6 +18,8 @@ import { cleanEmail, cleanText, ContentRejectedError } from './cooperation-sanit
 
 const FOLLOWUP_STATUSES = new Set<string>(['NEW', 'CONTACTED', 'CLOSED']);
 const LIST_STATUSES = new Set([...FOLLOWUP_STATUSES, 'ERASED']);
+const ERASE_PREVIEW_TTL_MS = 10 * 60 * 1000;
+const ERASE_PREVIEW_TOKEN = /^(\d{1,16})\.([a-f0-9]{64})\.([a-f0-9]{64})$/;
 
 export interface SubmitContext {
   /** 客户端 IP（用于限流与取证；只落 HMAC 摘要，不存明文）。 */
@@ -102,18 +104,27 @@ export class CooperationIntentService {
     const offset = Math.max(query.offset ?? 0, 0);
     const where: Prisma.CooperationIntentWhereInput = status ? { status } : {};
 
-    const [intents, total, grouped] = await Promise.all([
+    const [rows, total, grouped] = await Promise.all([
       this.prisma.cooperationIntent.findMany({
         where,
         orderBy: { createdAt: 'desc' },
         take: limit,
         skip: offset,
+        select: {
+          id: true, status: true, source: true, createdAt: true, updatedAt: true, erasedAt: true,
+          name: true, email: true, company: true, contact: true, industry: true, region: true,
+          message: true, note: true, handledAt: true,
+        },
       }),
       this.prisma.cooperationIntent.count({ where }),
       this.prisma.cooperationIntent.groupBy({ by: ['status'], _count: { _all: true } }),
     ]);
 
-    const counts: Record<string, number> = { NEW: 0, CONTACTED: 0, CLOSED: 0, ERASED: 0 };
+    const intents = rows.map((row) => {
+      const { id, status, source, createdAt, updatedAt, erasedAt } = row;
+      return status === 'ERASED' ? { id, status, source, createdAt, updatedAt, erasedAt } : row;
+    });
+    const counts: Record<CooperationIntentStatus, number> = { NEW: 0, CONTACTED: 0, CLOSED: 0, ERASED: 0 };
     for (const group of grouped) counts[group.status] = group._count._all;
     return { intents, total, counts, limit, offset };
   }
@@ -163,7 +174,7 @@ export class CooperationIntentService {
     }
 
     const updated = await this.prisma.cooperationIntent.updateMany({
-      where: { id: input.id, erasedAt: null },
+      where: { id: input.id, status: { not: 'ERASED' } },
       data,
     });
     if (updated.count === 0) {
@@ -191,56 +202,58 @@ export class CooperationIntentService {
     return { id: input.id };
   }
 
-  async previewErasure(rawEmail: unknown, actorId: string): Promise<{ count: number; previewToken: string }> {
+  async previewErasure(rawEmail: unknown, actorId: string): Promise<{ count: number; previewToken: string | null }> {
     const email = this.parseErasureEmail(rawEmail);
     const matches = await this.findErasureMatches(this.prisma, email, false).catch(() => {
       throw this.erasureUnavailable();
     });
-    const digest = this.matchDigest(matches);
-    return { count: matches.length, previewToken: `${digest}.${this.signPreview(actorId, email, digest)}` };
+    if (matches.length === 0) return { count: 0, previewToken: null };
+    const expiresAt = Date.now() + ERASE_PREVIEW_TTL_MS;
+    const claims = `${expiresAt}.${this.matchDigest(matches)}`;
+    return { count: matches.length, previewToken: `${claims}.${this.signPreview(actorId, email, claims)}` };
   }
 
   async erase(rawEmail: unknown, previewToken: unknown, actorId: string): Promise<{ count: number }> {
     const email = this.parseErasureEmail(rawEmail);
-    if (typeof previewToken !== 'string' || !/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(previewToken)) {
-      throw this.previewRequired();
-    }
-    const digest = previewToken.slice(0, 64);
+    const parts = typeof previewToken === 'string' ? ERASE_PREVIEW_TOKEN.exec(previewToken) : null;
+    if (!parts) throw this.previewRequired();
+    const [, expiry = '', digest = '', signature = ''] = parts;
+    const expiresAt = Number(expiry);
+    const now = Date.now();
+    if (expiresAt <= now || expiresAt > now + ERASE_PREVIEW_TTL_MS) throw this.previewRequired();
     if (!timingSafeEqual(
-      Buffer.from(previewToken.slice(65), 'hex'),
-      Buffer.from(this.signPreview(actorId, email, digest), 'hex'),
+      Buffer.from(signature, 'hex'),
+      Buffer.from(this.signPreview(actorId, email, `${expiry}.${digest}`), 'hex'),
     )) {
       throw this.previewRequired();
     }
 
     return this.prisma.$transaction(async (tx) => {
       const matches = await this.findErasureMatches(tx, email, true);
-      // A replay after everything matched was erased is a successful no-op.
-      // Any remaining set must exactly match what the operator confirmed.
-      if (matches.length > 0 && digest !== this.matchDigest(matches)) {
+      if (expiresAt <= Date.now()) throw this.previewRequired();
+      // Matching rows can transition to ERASED only once. A retry after that
+      // transition must never touch an email throttle recreated in the meantime.
+      if (matches.length === 0) return { count: 0 };
+      if (digest !== this.matchDigest(matches)) {
         throw this.previewRequired();
       }
       const intentIds = matches.map(({ id }) => id);
-      if (intentIds.length > 0) {
-        await tx.cooperationIntent.updateMany({
-          where: { id: { in: intentIds } },
-          data: {
-            status: 'ERASED', erasedAt: new Date(),
-            name: '', email: '', contact: null, message: null, note: null,
-            company: null, industry: null, region: null,
-            ipHash: null, userAgent: null, handledBy: null, handledAt: null,
-          },
-        });
-      }
-      const throttle = await tx.authThrottle.deleteMany({ where: { key: this.emailThrottleKey(email) } });
-      if (intentIds.length > 0 || throttle.count > 0) {
-        await tx.auditLog.create({
-          data: {
-            realm: 'ops', actorId, action: 'cooperation_intent.erase',
-            detail: { intentIds, count: intentIds.length },
-          },
-        });
-      }
+      await tx.cooperationIntent.updateMany({
+        where: { id: { in: intentIds } },
+        data: {
+          status: 'ERASED', erasedAt: new Date(),
+          name: '', email: '', contact: null, message: null, note: null,
+          company: null, industry: null, region: null,
+          ipHash: null, userAgent: null, handledBy: null, handledAt: null,
+        },
+      });
+      await tx.authThrottle.deleteMany({ where: { key: this.emailThrottleKey(email) } });
+      await tx.auditLog.create({
+        data: {
+          realm: 'ops', actorId, action: 'cooperation_intent.erase',
+          detail: { intentIds, count: intentIds.length },
+        },
+      });
       return { count: intentIds.length };
     }).catch((error: unknown) => {
       if (error instanceof ConflictException) throw error;
@@ -250,7 +263,7 @@ export class CooperationIntentService {
 
   private parseErasureEmail(rawEmail: unknown): string {
     try {
-      return cleanEmail(rawEmail);
+      return cleanEmail(typeof rawEmail === 'string' ? rawEmail.normalize('NFKC') : rawEmail);
     } catch (error) {
       if (!(error instanceof ContentRejectedError)) throw error;
       throw new BadRequestException({
@@ -275,12 +288,12 @@ export class CooperationIntentService {
     // Match complete addresses in contact text, including mailto links and
     // sentence-ending punctuation, without matching longer local parts or domains.
     const literal = email.replace(/[.+]/g, '\\$&');
-    const localPartBoundary = "(?<![-a-z0-9.!#$%&'*+/=?^_`{|}~@])";
-    const contactPattern = `${localPartBoundary}${literal}(?![a-z0-9_+@-]|[.][a-z0-9-])`;
+    const contactPattern = `(?<![-a-z0-9._+@])${literal}(?![a-z0-9_+@-]|[.][a-z0-9-])`;
     return tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM cooperation_intent
-      WHERE erased_at IS NULL
-        AND (lower(btrim(email)) = ${email} OR lower(contact) ~ ${contactPattern})
+      WHERE status <> 'ERASED'
+        AND (lower(btrim(normalize(email, NFKC))) = ${email}
+          OR lower(normalize(contact, NFKC)) ~ ${contactPattern})
       ORDER BY id
       ${lockRows ? Prisma.sql`FOR UPDATE` : Prisma.empty}
     `;
@@ -290,9 +303,9 @@ export class CooperationIntentService {
     return createHash('sha256').update(matches.map(({ id }) => id).join(',')).digest('hex');
   }
 
-  private signPreview(actorId: string, email: string, digest: string): string {
+  private signPreview(actorId: string, email: string, claims: string): string {
     return createHmac('sha256', this.config.SESSION_SECRET)
-      .update(`cooperation-intent-erasure-preview:${actorId}:${email}:${digest}`).digest('hex');
+      .update(`cooperation-intent-erasure-preview:${actorId}:${email}:${claims}`).digest('hex');
   }
 
   private emailThrottleKey(email: string): string {

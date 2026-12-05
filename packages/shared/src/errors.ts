@@ -18,6 +18,46 @@ export interface ErrorCopy {
 }
 
 export const ENGINE_ERROR_COPY = {
+  COOPERATION_INTENT_ERASED: {
+    title: '这条合作意向已擦除，无法更新',
+    why: '其他运营人员已经擦除了这条意向的个人内容。',
+    next: '刷新列表查看最新状态。',
+    en: {
+      title: 'This inquiry was erased and cannot be updated',
+      why: 'An operator has already erased the personal details in this inquiry.',
+      next: 'Refresh the list to see its current status.',
+    },
+  },
+  COOPERATION_ERASE_INVALID_EMAIL: {
+    title: '请输入有效的联系人邮箱',
+    why: '系统需要完整的邮箱地址才能查找匹配意向。',
+    next: '核对邮箱地址后重新预览。',
+    en: {
+      title: 'Enter a valid contact email',
+      why: 'A complete email address is required to find matching inquiries.',
+      next: 'Check the address and preview again.',
+    },
+  },
+  COOPERATION_ERASE_PREVIEW_REQUIRED: {
+    title: '请重新预览合作意向',
+    why: '确认凭据无效、已过期，或匹配记录已经变化。',
+    next: '重新预览匹配结果，再确认擦除。',
+    en: {
+      title: 'Preview matching inquiries again',
+      why: 'The confirmation is invalid or expired, or the matching records changed.',
+      next: 'Preview the current matches before confirming the erasure.',
+    },
+  },
+  COOPERATION_ERASURE_UNAVAILABLE: {
+    title: '暂时无法处理合作意向擦除',
+    why: '系统未能完成这次请求。',
+    next: '请重试。问题持续时，联系平台运维。',
+    en: {
+      title: 'Inquiry erasure is temporarily unavailable',
+      why: 'The system could not complete the request.',
+      next: 'Try again. If the issue persists, contact platform support.',
+    },
+  },
   PROFILE_SUGGESTION_STALE: {
     title: '档案已变更',
     why: '这条建议基于较早的档案版本。',

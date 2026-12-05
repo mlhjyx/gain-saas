@@ -141,12 +141,12 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 
 | 方法 / 路径 | 说明 |
 | --- | --- |
-| `GET /api/ops/cooperation-intents?status=NEW&limit=50&offset=0` | 列表，返回 `intents`、`total`、`counts`，状态支持 `NEW`、`CONTACTED`、`CLOSED`、`ERASED` |
+| `GET /api/ops/cooperation-intents?status=NEW&limit=50&offset=0` | 列表，返回 `intents`、`total`、`counts`，状态支持 `NEW`、`CONTACTED`、`CLOSED`、`ERASED`。已擦除的对象只含 `id`、`status`、`source`、`createdAt`、`updatedAt`、`erasedAt` |
 | `PATCH /api/ops/cooperation-intents/:id` | 请求体示例 `{ "status": "CONTACTED", "note": "已电话联系" }`。状态变更记录处理人与时间，备注做 XSS 清洗。已擦除记录返回 `409` |
-| `POST /api/ops/cooperation-intents/erase/preview` | 请求体 `{ "email": "contact@example.com" }`，返回 `data.count` 和 `data.previewToken` |
-| `POST /api/ops/cooperation-intents/erase` | 确认后提交同一邮箱与 `previewToken`，返回实际擦除条数 `data.count`。若仍有匹配记录且集合已变化，返回 `409` 并要求重新预览。重复确认已完成的擦除返回 `0` |
+| `POST /api/ops/cooperation-intents/erase/preview` | 请求体 `{ "email": "contact@example.com" }`，返回 `data.count` 和有效期为 10 分钟的 `data.previewToken`。无匹配时 `previewToken` 为 `null` |
+| `POST /api/ops/cooperation-intents/erase` | 确认后提交同一邮箱与 `previewToken`，返回实际擦除条数 `data.count`。凭据失效或仍有匹配记录且集合已变化时，返回 `409` 并要求重新预览。有效期内重试已完成的擦除返回 `0`，限流和审计无新写入 |
 
-在 `/ops` 的「合作意向」页选择「按联系人擦除」。邮箱按官网提交规则归一化，
-匹配邮箱字段的完整地址及联系方式里的同一地址。执行后保留记录 ID 和提交时间，
+在 `/ops` 的「合作意向」页选择「按联系人擦除」。匹配邮箱字段的完整地址及联系方式
+里的同一地址，匹配时将全角字符归一化为对应的半角字符。执行后保留记录 ID 和提交时间，
 状态为 `ERASED`，并写入 `erasedAt`。擦除和对应邮箱的限流清理一并提交，
 审计保留操作人、实际擦除的记录 ID 与条数。

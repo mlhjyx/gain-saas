@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { formatMicrosCny, glossaryStatus, glossaryTerm } from '@gain-saas/shared';
+import { copyForError, formatMicrosCny, glossaryStatus, glossaryTerm } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
@@ -147,7 +147,8 @@ const userBusy = ref('');
 const workspaceId = ref('');
 const cooperationIntents = ref<Row[]>([]);
 const cooperationTotal = ref(0);
-const cooperationCounts = ref<{ NEW: number; CONTACTED: number; CLOSED: number }>({ NEW: 0, CONTACTED: 0, CLOSED: 0 });
+const EMPTY_COOPERATION_COUNTS = { NEW: 0, CONTACTED: 0, CLOSED: 0, ERASED: 0 };
+const cooperationCounts = ref(EMPTY_COOPERATION_COUNTS);
 const cooperationStatus = ref('');
 const cooperationOffset = ref(0);
 const COOPERATION_PAGE_SIZE = 50;
@@ -156,7 +157,8 @@ const cooperationNoteDrafts = ref<Record<string, string>>({});
 let cooperationLoadRequest = 0;
 const cooperationEraseOpen = ref(false);
 const cooperationEraseEmail = ref('');
-const cooperationErasePreview = ref<{ count: number; previewToken: string } | null>(null);
+type CooperationErasePreview = { count: number; previewToken: string | null };
+const cooperationErasePreview = ref<CooperationErasePreview | null>(null);
 const cooperationEraseResult = ref<number | null>(null);
 const cooperationEraseBusy = ref<'' | 'preview' | 'confirm' | 'erase'>('');
 const cooperationEraseError = ref('');
@@ -784,12 +786,12 @@ async function loadCooperationIntents(): Promise<void> {
     const body = await api<{
       intents: Row[];
       total: number;
-      counts: { NEW: number; CONTACTED: number; CLOSED: number };
+      counts: typeof EMPTY_COOPERATION_COUNTS;
     }>(`/api/ops/cooperation-intents${query}`);
     if (request !== cooperationLoadRequest) return;
     cooperationIntents.value = body.intents ?? [];
     cooperationTotal.value = body.total ?? 0;
-    cooperationCounts.value = body.counts ?? { NEW: 0, CONTACTED: 0, CLOSED: 0 };
+    cooperationCounts.value = body.counts ?? EMPTY_COOPERATION_COUNTS;
     for (const intent of cooperationIntents.value) {
       if (intent.status === 'ERASED') {
         delete cooperationNoteDrafts.value[intent.id];
@@ -826,7 +828,12 @@ async function updateCooperationIntent(row: Row, patch: { status?: string; note?
     notice.value = $t('opsCooperation.updated');
     await loadCooperationIntents();
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
+    if (err instanceof Error && 'code' in err && err.code === 'COOPERATION_INTENT_ERASED') {
+      await loadCooperationIntents();
+      error.value = copyForError(err.code, preferences.app.locale).title;
+    } else {
+      error.value = err instanceof Error ? err.message : String(err);
+    }
   } finally {
     cooperationBusy.value = '';
   }
@@ -882,7 +889,7 @@ async function previewCooperationErase(): Promise<void> {
   resetCooperationEraseFeedback();
   cooperationEraseBusy.value = 'preview';
   try {
-    const { data } = await api<{ data: { count: number; previewToken: string } }>(
+    const { data } = await api<{ data: CooperationErasePreview }>(
       '/api/ops/cooperation-intents/erase/preview',
       { method: 'POST', body: JSON.stringify({ email: cooperationEraseEmail.value }) },
     );
@@ -896,14 +903,17 @@ async function previewCooperationErase(): Promise<void> {
 
 async function confirmCooperationErase(): Promise<void> {
   const preview = cooperationErasePreview.value;
-  if (!preview || cooperationEraseBusy.value) return;
+  if (!preview?.previewToken || cooperationEraseBusy.value) return;
   const email = cooperationEraseEmail.value;
   cooperationEraseBusy.value = 'confirm';
   cooperationEraseError.value = '';
   try {
     const confirmed = await confirmOpsAction({
       title: $t('opsCooperation.eraseTitle'),
-      content: $t('opsCooperation.confirmMessage', { email: email.trim(), count: preview.count }),
+      content: $t('opsCooperation.confirmMessage', {
+        email: email.normalize('NFKC').trim().toLowerCase(),
+        count: preview.count,
+      }),
       okText: $t('opsCooperation.confirmErase'),
       cancelText: $t('opsCooperation.cancel'),
       autoFocusButton: 'cancel',
@@ -1472,7 +1482,9 @@ onMounted(checkSession);
                   <span>{{ $t('opsCooperation.contactEmail') }}</span>
                   <input
                     v-model="cooperationEraseEmail"
-                    type="email"
+                    inputmode="email"
+                    autocapitalize="none"
+                    :spellcheck="false"
                     maxlength="254"
                     autocomplete="off"
                     required
@@ -1484,7 +1496,7 @@ onMounted(checkSession);
                   {{ $t(cooperationEraseBusy === 'preview' ? 'opsCooperation.previewing' : 'opsCooperation.preview') }}
                 </button>
                 <button
-                  v-if="cooperationErasePreview"
+                  v-if="cooperationErasePreview?.previewToken"
                   type="button"
                   class="ops__btn ops__btn--danger"
                   :disabled="!!cooperationEraseBusy"
@@ -1495,7 +1507,7 @@ onMounted(checkSession);
                 {{ $t('opsCooperation.previewCount', { count: cooperationErasePreview.count }) }}
               </p>
               <p v-if="cooperationEraseResult !== null" class="ops__ok" role="status">
-                {{ $t('opsCooperation.result', { count: cooperationEraseResult }) }}
+                {{ $t(cooperationEraseResult === 0 ? 'opsCooperation.noChange' : 'opsCooperation.result', { count: cooperationEraseResult }) }}
               </p>
               <p v-if="cooperationEraseError" class="ops__error" role="alert">
                 {{ $t(`opsCooperation.${cooperationEraseError}`) }}

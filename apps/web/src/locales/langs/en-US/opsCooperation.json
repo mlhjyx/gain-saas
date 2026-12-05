@@ -37,6 +37,7 @@
   "cancel": "Cancel",
   "erasing": "Erasing…",
   "result": "Inquiries erased: {count}. The email rate-limit record was removed if one existed.",
+  "noChange": "There were no inquiries to erase.",
   "previewRequired": "Check the current matches again before confirming the erasure.",
   "invalidEmail": "Enter a valid contact email.",
   "authRequired": "Sign in to the ops console again and retry.",
