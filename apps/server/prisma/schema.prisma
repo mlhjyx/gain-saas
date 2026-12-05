@@ -1830,3 +1830,27 @@ model FollowupServicePrincipal {
   @@unique([workspaceId, jobCode])
   @@map("followup_service_principal")
 }
+
+/// Non-login platform job for replay that must survive tenant erasure.
+model OutreachGlobalSuppressionPrincipal {
+  jobCode  String @id @map("job_code")
+  id       String @unique @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  revision BigInt @default(0)
+
+  @@map("outreach_global_suppression_principal")
+}
+
+/// Platform-private queue. The workspace UUID is only the existing ciphertext's AAD.
+model OutreachGlobalSuppressionPending {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cryptoWorkspaceId String    @map("crypto_workspace_id") @db.Uuid
+  recipientSecret   String    @map("recipient_secret")
+  attemptCount      Int       @default(0) @map("attempt_count")
+  nextAttemptAt     DateTime  @default(now()) @map("next_attempt_at") @db.Timestamptz
+  leaseToken        String?   @map("lease_token") @db.Uuid
+  leaseUntil        DateTime? @map("lease_until") @db.Timestamptz
+  lastErrorCode     String?   @map("last_error_code")
+
+  @@index([nextAttemptAt, id], map: "outreach_global_suppression_pending_due_idx")
+  @@map("outreach_global_suppression_pending")
+}

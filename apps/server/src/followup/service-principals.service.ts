@@ -49,6 +49,8 @@ export async function requireServiceActor(
     JOIN public.workspace w ON w.id = p.workspace_id
     WHERE p.workspace_id = ${actor.workspaceId}::uuid AND p.id = ${actor.principalId}::uuid
       AND p.job_code = ${jobCode} AND p.enabled AND w.status = 'ACTIVE'
+      AND w.status_note IS DISTINCT FROM 'PURGED'
+      AND NOT EXISTS (SELECT 1 FROM public.workspace_purge_receipt r WHERE r.workspace_id = w.id)
     FOR SHARE OF w
   `;
   if (!principal) rejectServiceActor();

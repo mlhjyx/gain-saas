@@ -367,9 +367,17 @@ export class OpsService {
       await lockFollowupClass(tx, id, 'exclusive');
       const current = await tx.workspace.findUnique({
         where: { id },
-        select: { id: true, name: true, status: true },
+        select: { id: true, name: true, status: true, statusNote: true },
       });
       if (!current) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      const purgeReceipt = await tx.workspacePurgeReceipt.findFirst({
+        where: { workspaceId: id }, select: { id: true },
+      });
+      if (current.statusNote === 'PURGED' || purgeReceipt) {
+        throw new ConflictException({ error: {
+          code: 'WORKSPACE_ALREADY_PURGED', message: '已进入物理清理的工作空间不能再修改状态',
+        } });
+      }
       const updated = await tx.workspace.update({
         where: { id },
         data: {

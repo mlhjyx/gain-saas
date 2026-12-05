@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
-import { recordServiceAudit, FollowupServicePrincipals } from '../followup/service-principals.service.js';
+import { recordServiceAudit, requireServiceActor, FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -619,9 +619,15 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         baseMs: this.backoffBaseMs(), maxMs: this.backoffMaxMs(),
       });
       await this.releaseMailboxLeaseTagged(row, leaseToken, now, false, retry.backoffUntil, errorCode);
-      await this.prisma.withWorkspace(row.workspace_id, tx => recordServiceAudit(
-        tx, actor, 'outreach.imap.partial_failure', row.id ?? row.workspace_id, errorCode, { failures: messageFailures },
-      ));
+      try {
+        await this.prisma.withWorkspace(row.workspace_id, async tx => {
+          await requireServiceActor(tx, actor, 'imap_ingest');
+          await recordServiceAudit(tx, actor, 'outreach.imap.partial_failure', row.id ?? row.workspace_id,
+            errorCode, { failures: messageFailures });
+        });
+      } catch {
+        this.logger.warn(`IMAP_PARTIAL_FAILURE_AUDIT_FAILED workspace=${row.workspace_id} mailbox=${row.id ?? 'legacy'}`);
+      }
       return;
     }
     this.backoff.recordSuccess(key);

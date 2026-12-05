@@ -40,7 +40,10 @@ BEGIN
   END IF;
 
   -- Provisioning and archiving serialize on the workspace row. Never re-enable a disabled principal.
-  PERFORM 1 FROM public.workspace WHERE id = ws AND status = 'ACTIVE' FOR SHARE;
+  PERFORM 1 FROM public.workspace w
+  WHERE w.id = ws AND w.status = 'ACTIVE' AND w.status_note IS DISTINCT FROM 'PURGED'
+    AND NOT EXISTS (SELECT 1 FROM public.workspace_purge_receipt r WHERE r.workspace_id = ws)
+  FOR SHARE OF w;
   IF NOT FOUND THEN RETURN NULL; END IF;
 
   SELECT p.id INTO principal_id

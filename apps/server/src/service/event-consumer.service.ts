@@ -760,7 +760,7 @@ export class EventConsumerService implements OnModuleInit {
     }
     if (mailErase.replyIds.length) {
       saasDeleted += (await tx.opportunityOutcome.deleteMany({
-        where: { workspaceId, actorKind: 'service', sourceEventId: { in: mailErase.replyIds } },
+        where: { workspaceId, source: 'SYSTEM', sourceEventId: { in: mailErase.replyIds } },
       })).count;
       saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, id: { in: mailErase.replyIds } } })).count;
     }

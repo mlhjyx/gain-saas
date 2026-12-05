@@ -5,6 +5,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 
@@ -31,6 +32,7 @@ export class OutreachUnsubscribeService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly globalSuppression: OutreachGlobalSuppressionService,
     @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
@@ -92,13 +94,13 @@ export class OutreachUnsubscribeService {
     if (found.used_at) return { alreadyUsed: true };
 
     const workspaceId = found.workspace_id;
-    return this.prisma.withWorkspace(workspaceId, async tx => {
+    const result = await this.prisma.withWorkspace(workspaceId, async tx => {
       await lockFollowupClass(tx, workspaceId, 'shared');
       await lockOutreachContact(tx, workspaceId, found.contact_ref);
       const claimed = await tx.outreachUnsubscribeToken.updateMany({
         where: { workspaceId, id: found.id, usedAt: null }, data: { usedAt: new Date() },
       });
-      if (!claimed.count) return { alreadyUsed: true };
+      if (!claimed.count) return { alreadyUsed: true, queueId: null };
 
       const [saved] = await tx.$queryRaw<Array<{ localOnly: boolean; hasRecipient: boolean }>>`
         SELECT local_only AS "localOnly", recipient_email IS NOT NULL AS "hasRecipient"
@@ -119,13 +121,17 @@ export class OutreachUnsubscribeService {
       await tx.auditLog.create({ data: {
         ...audit, action: 'outreach.consent.opted_out', detail: { reason: 'public_unsubscribe_token' },
       } });
-      if (!localOnly && saved.hasRecipient) {
-        // The engine requires a user compliance scope in addition to its internal token.
-        await tx.auditLog.create({ data: {
-          ...audit, action: 'outreach.unsubscribe.global_pending', detail: { reason: 'dnc_service_authority_required' },
-        } });
-      }
-      return { alreadyUsed: false };
+      if (localOnly || !saved.hasRecipient) return { alreadyUsed: false, queueId: null };
+      const [queued] = await tx.$queryRaw<Array<{ id: string | null }>>`
+        SELECT public.app_enqueue_global_unsubscribe(${found.id}::uuid) AS id
+      `;
+      if (!queued?.id) throw new Error('OUTREACH_GLOBAL_SUPPRESSION_ENQUEUE_FAILED');
+      await tx.auditLog.create({ data: {
+        ...audit, action: 'outreach.unsubscribe.global_pending', detail: { reason: 'queued_for_engine' },
+      } });
+      return { alreadyUsed: false, queueId: queued.id };
     });
+    if (result.queueId) await this.globalSuppression.syncQueued(result.queueId);
+    return { alreadyUsed: result.alreadyUsed };
   }
 }

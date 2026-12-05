@@ -83,6 +83,7 @@ import {
   OUTREACH_DNS_RESOLVER,
   OutreachT1Service,
 } from './outreach-t1.service.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 
 /**
@@ -119,6 +120,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_MAILBOX_DNS_RESOLVER, useExisting: OUTREACH_DNS_RESOLVER },
     OutreachT1Service,
     OutreachOAuthService,
+    OutreachGlobalSuppressionService,
     OutreachUnsubscribeService,
     OutreachBatchService,
     OutreachSendGate,

@@ -26,7 +26,7 @@ function page(body: string): string {
  * 公共退订端点（M2 步 11-4）。无登录态，凭一次性 token：
  * - GET 只展示确认页，不消费 token（邮件扫描器/预取不会误退订）；
  * - POST 消费 token（支持邮件客户端 List-Unsubscribe=One-Click）。
- * 租户退订与待同步原因一并登记。平台同步等待专用禁联权限。
+ * 退订与全局抑制排队同事务提交。失败的全局抑制由后台重放。
  */
 const PUBLIC_RATE_LIMIT_MAX = 60;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60_000;

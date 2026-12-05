@@ -447,6 +447,7 @@ export class OutreachBatchService {
   }
 
   async submitBatch(tenant: OutreachTenant, batchId: string) {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     const { result, contentHash } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
@@ -517,6 +518,7 @@ export class OutreachBatchService {
   }
 
   async submitRetryApproval(tenant: OutreachTenant, batchId: string, sendId: string) {
+    requireOutreachUser(tenant);
     if (tenant.role !== 'admin') throw new ForbiddenException();
     if (!UUID_RE.test(batchId) || !UUID_RE.test(sendId)) notFound();
 
@@ -821,6 +823,7 @@ export class OutreachBatchService {
   }
 
   async reopenBatch(tenant: OutreachTenant, batchId: string) {
+    requireOutreachUser(tenant);
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
@@ -872,6 +875,7 @@ export class OutreachBatchService {
     authorizationId: string | null;
     status: string;
   }> {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     if (this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED) {
       conflict(
