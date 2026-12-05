@@ -2,20 +2,44 @@
  * 运营域对引擎 PostgreSQL 的访问层——自获客中台(acquisition-admin)server/src/db.ts
  * 原样移植(SD9:服务端集成资产照搬),仅做包化与最小适配。
  *
- * 安全边界(不得弱化):
+ * 安全边界:
  * - appPool(app_user):RLS 生效。平台表(无 RLS)直查;租户表必须走 withWorkspace。
- * - ownerPool(迁移 owner):仅当 OWNER_DATABASE_URL 配置时创建,服务于白名单写语句
- *   (data_provider.status 与 monitored_source 的 INSERT/UPDATE/DELETE;app_user 仅保留只读)。
+ * - ownerPool(迁移 owner):只执行预置只读查询和白名单写语句。
  * - schema 探针 fail-closed:探针未通过时,写端点整体拒绝。
  */
-import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import { createHash } from 'node:crypto';
+import { Pool, type PoolClient, type QueryConfig, type QueryResultRow } from 'pg';
+import { OPS_WRITES, WriteNotAllowedError, type OpsWriteId } from './whitelist.js';
 
 export type Row = QueryResultRow;
 
 export interface OpsPgConfig {
   readonly APP_DATABASE_URL: string;
   readonly OWNER_DATABASE_URL?: string;
+  readonly onWriteRejected: (event: OwnerWriteRejection) => Promise<void>;
 }
+
+export interface OwnerWriteRejection {
+  readonly actorId: string;
+  readonly statement: string;
+  readonly attemptedAt: string;
+}
+
+const ACTOR_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 包含跨租户汇总，须使用属主权限；只有这些固定 SQL 可进入属主只读事务。 */
+const OWNER_READS = {
+  'outbox.dead_overview': "SELECT count(*)::text n FROM outbox_delivery WHERE status = 'DEAD'",
+  'outbox.dead_alerts': "SELECT count(*)::int AS n FROM outbox_delivery WHERE status = 'DEAD'",
+  'contact_enrichment.provider_health': `SELECT provider_key,
+      count(*)::int AS total,
+      count(*) FILTER (WHERE outcome = 'error')::int AS errors,
+      count(*) FILTER (WHERE error_code = 'rate_limited')::int AS rate_limited
+    FROM contact_enrichment_attempt
+    WHERE attempted_at > now() - interval '24 hours'
+    GROUP BY provider_key`,
+  'workspace.reconcile': 'SELECT id::text, name, created_at FROM workspace ORDER BY created_at ASC',
+} as const;
 
 export class SchemaDriftError extends Error {
   readonly code = 'SCHEMA_DRIFT';
@@ -67,14 +91,20 @@ export function diffSchema(
 
 export class OpsPg {
   private readonly appPool: Pool;
-  readonly ownerPool: Pool | null;
+  readonly #ownerPool: Pool | null;
+  readonly #onWriteRejected: OpsPgConfig['onWriteRejected'];
   private probeResult: ProbeResult | null = null;
 
   constructor(config: OpsPgConfig) {
     this.appPool = new Pool({ connectionString: config.APP_DATABASE_URL, max: 8, connectionTimeoutMillis: 4000 });
-    this.ownerPool = config.OWNER_DATABASE_URL
+    this.#ownerPool = config.OWNER_DATABASE_URL
       ? new Pool({ connectionString: config.OWNER_DATABASE_URL, max: 2, connectionTimeoutMillis: 4000 })
       : null;
+    this.#onWriteRejected = config.onWriteRejected;
+  }
+
+  get hasOwnerPool(): boolean {
+    return this.#ownerPool !== null;
   }
 
   get probe(): ProbeResult | null {
@@ -107,7 +137,7 @@ export class OpsPg {
   async withWorkspace<T>(workspaceId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.appPool.connect();
     try {
-      await client.query('BEGIN');
+      await client.query('BEGIN READ ONLY');
       await client.query('SELECT set_config($1, $2, true)', ['app.current_workspace_id', workspaceId]);
       const out = await fn(client);
       await client.query('COMMIT');
@@ -130,14 +160,70 @@ export class OpsPg {
     }
   }
 
-  /** 仅限已登记的 owner 白名单语句(data_provider 启停、monitored_source 增删改)。 */
-  async ownerQuery<T extends Row = Row>(sql: string, params: unknown[] = []): Promise<T[]> {
-    if (!this.ownerPool) throw new Error('OWNER_DATABASE_URL 未配置,该操作不可用');
-    const { rows } = await this.ownerPool.query<T>(sql, params as never[]);
-    return rows;
+  async ownerRead<T extends Row = Row>(id: keyof typeof OWNER_READS): Promise<T[]> {
+    if (!Object.hasOwn(OWNER_READS, id)) throw new Error('属主读查询未登记');
+    if (!this.#ownerPool) throw new Error('OWNER_DATABASE_URL 未配置,该操作不可用');
+    const client = await this.#ownerPool.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      // 未命名扩展查询只允许一条语句，可经 PgBouncer 事务池执行。
+      const query: QueryConfig & { queryMode: 'extended' } = {
+        text: OWNER_READS[id],
+        queryMode: 'extended',
+      };
+      const { rows } = await client.query<T>(query);
+      await client.query('COMMIT');
+      client.release();
+      return rows;
+    } catch (error) {
+      // 发生错误时丢弃连接，避免把事务状态带给下一次属主调用。
+      client.release(true);
+      throw error;
+    }
+  }
+
+  async ownerWrite<T extends Row = Row>(id: OpsWriteId, params: unknown[], actorId: string): Promise<T[]> {
+    const entry = OPS_WRITES.get(id);
+    const validActor = typeof actorId === 'string' && ACTOR_ID.test(actorId);
+    if (!entry || !validActor) {
+      const statement = entry
+        ? id
+        : `sha256:${createHash('sha256').update(typeof id === 'string' ? id : '').digest('hex')}`;
+      try {
+        await this.#onWriteRejected({
+          actorId: validActor ? actorId : 'unknown',
+          statement,
+          attemptedAt: new Date().toISOString(),
+        });
+      } catch {
+        // 审计回调异常时仍返回标准拒绝错误。
+      }
+      throw new WriteNotAllowedError();
+    }
+    this.assertWritable();
+    if (!this.#ownerPool) throw new Error('OWNER_DATABASE_URL 未配置,该操作不可用');
+    if (!entry.lockSql) {
+      const { rows } = await this.#ownerPool.query<T>(entry.sql, params);
+      return rows;
+    }
+
+    const client = await this.#ownerPool.connect();
+    try {
+      // 加锁可能等待采集事务提交。写语句使用加锁完成后的新快照。
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      const locked = await client.query(entry.lockSql, [params[0]]);
+      const rows = locked.rowCount ? (await client.query<T>(entry.sql, params)).rows : [];
+      await client.query('COMMIT');
+      client.release();
+      return rows;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release(true);
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
-    await Promise.allSettled([this.appPool.end(), this.ownerPool?.end()]);
+    await Promise.allSettled([this.appPool.end(), this.#ownerPool?.end()]);
   }
 }

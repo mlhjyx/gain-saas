@@ -17,7 +17,7 @@ export class AuditService {
     action: string;
     target?: string;
     detail?: Record<string, unknown>;
-  }): Promise<void> {
+  }, onFailure?: () => void): Promise<void> {
     await this.prisma.auditLog
       .create({
         data: {
@@ -29,6 +29,6 @@ export class AuditService {
           detail: input.detail as Prisma.InputJsonValue | undefined,
         },
       })
-      .catch(() => undefined); // 审计失败不阻断业务,但生产应告警(M2 接入告警通道)
+      .catch(() => onFailure?.()); // 审计失败不阻断业务，调用方可记后备日志。
   }
 }

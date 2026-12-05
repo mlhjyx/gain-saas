@@ -1,5 +1,6 @@
-import { type ArgumentsHost, Catch, type ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
+import { type ArgumentsHost, Catch, type ExceptionFilter, ForbiddenException, HttpException, HttpStatus } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { WriteNotAllowedError } from '@gain-saas/ops-pg';
 import { copyForError } from '@gain-saas/shared';
 
 /**
@@ -35,9 +36,12 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
     const res = host.switchToHttp().getResponse<Response>();
     const lang = requestLanguage(host);
-    if (exception instanceof HttpException) {
-      const status = exception.getStatus();
-      res.status(status).json(withUserCopy(exception.getResponse(), lang));
+    const httpException = exception instanceof WriteNotAllowedError
+      ? new ForbiddenException({ error: { code: exception.code, message: exception.message } })
+      : exception;
+    if (httpException instanceof HttpException) {
+      const status = httpException.getStatus();
+      res.status(status).json(withUserCopy(httpException.getResponse(), lang));
       return;
     }
     const copy = copyForError('INTERNAL', lang);

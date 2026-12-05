@@ -10,6 +10,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { OpsEngineClient, type OpsEngineResult } from './ops-engine.client.js';
+import { sanitizeSensitiveFields } from './ops-sensitive-fields.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const AGENT_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -76,24 +77,6 @@ function engineData(result: OpsEngineResult): unknown {
   return body && typeof body === 'object' && 'data' in body ? body.data : body;
 }
 
-const SECRET_FIELD_RE = /(api[_-]?key|secret|password|passwd|private[_-]?key|access[_-]?token|refresh[_-]?token|authorization|credential)/i;
-
-/** 纵深防御：递归剥离任何疑似密钥/凭据键，防止下游字段漂移导致密钥泄露到运营台响应或审计。 */
-function stripSensitiveKeys(value: unknown, depth = 0): unknown {
-  if (depth > 10 || value === null || value === undefined || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => stripSensitiveKeys(item, depth + 1));
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SECRET_FIELD_RE.test(k)) continue;
-    out[k] = stripSensitiveKeys(v, depth + 1);
-  }
-  return out;
-}
-
 /**
  * Wave 3 运营台剩余断联能力代理服务：
  * - 平台 Agent 注册表与 Kill Switch（GET /api/v1/ops-agents, PATCH /api/v1/ops-agents/:agentKey/status）
@@ -141,7 +124,7 @@ export class OpsPlatformCapabilitiesService {
       : '/ops/provider-health';
     const result = await this.engine.call(actorId, 'GET', path, { timeoutMs: 15_000 });
     if (result.status >= 300) throw engineError(result);
-    return stripSensitiveKeys(engineData(result));
+    return sanitizeSensitiveFields(engineData(result), 'omit');
   }
 
   /** POST /api/v1/ops/provider-health/refresh（立即触发有界外部供应商巡检并写 ops 审计） */
@@ -155,7 +138,7 @@ export class OpsPlatformCapabilitiesService {
       body: {},
       timeoutMs: 25_000,
     });
-    const sanitized = result.status < 300 ? stripSensitiveKeys(engineData(result)) : null;
+    const sanitized = result.status < 300 ? sanitizeSensitiveFields(engineData(result), 'omit') : null;
     const summary =
       sanitized && typeof sanitized === 'object' && 'summary' in sanitized
         ? (sanitized as { summary?: Record<string, unknown> }).summary
