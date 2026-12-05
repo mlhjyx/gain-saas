@@ -1713,9 +1713,11 @@ model CooperationIntent {
   updatedAt DateTime                 @updatedAt @map("updated_at")
   handledAt DateTime?                @map("handled_at")
   handledBy String?                  @map("handled_by") @db.Uuid
+  closedAt  DateTime?                @map("closed_at")
   erasedAt  DateTime?                @map("erased_at")
 
   @@index([status, createdAt], map: "cooperation_intent_status_created_at_idx")
+  @@index([status, closedAt, id], map: "cooperation_intent_status_closed_at_id_idx")
   @@index([createdAt], map: "cooperation_intent_created_at_idx")
   @@index([email], map: "cooperation_intent_email_idx")
   @@map("cooperation_intent")

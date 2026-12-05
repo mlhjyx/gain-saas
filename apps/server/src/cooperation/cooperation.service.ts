@@ -20,6 +20,7 @@ const FOLLOWUP_STATUSES = new Set<string>(['NEW', 'CONTACTED', 'CLOSED']);
 const LIST_STATUSES = new Set([...FOLLOWUP_STATUSES, 'ERASED']);
 const ERASE_PREVIEW_TTL_MS = 10 * 60 * 1000;
 const ERASE_PREVIEW_TOKEN = /^(\d{1,16})\.([a-f0-9]{64})\.([a-f0-9]{64})$/;
+export const COOPERATION_ERASURE_BATCH_SIZE = 100;
 
 export interface SubmitContext {
   /** 客户端 IP（用于限流与取证；只落 HMAC 摘要，不存明文）。 */
@@ -238,16 +239,7 @@ export class CooperationIntentService {
         throw this.previewRequired();
       }
       const intentIds = matches.map(({ id }) => id);
-      await tx.cooperationIntent.updateMany({
-        where: { id: { in: intentIds } },
-        data: {
-          status: 'ERASED', erasedAt: new Date(),
-          name: '', email: '', contact: null, message: null, note: null,
-          company: null, industry: null, region: null,
-          ipHash: null, userAgent: null, handledBy: null, handledAt: null,
-        },
-      });
-      await tx.authThrottle.deleteMany({ where: { key: this.emailThrottleKey(email) } });
+      await this.eraseLockedIntents(tx, intentIds, [email]);
       await tx.auditLog.create({
         data: {
           realm: 'ops', actorId, action: 'cooperation_intent.erase',
@@ -259,6 +251,49 @@ export class CooperationIntentService {
       if (error instanceof ConflictException) throw error;
       throw this.erasureUnavailable();
     });
+  }
+
+  async eraseExpiredBatch(retentionMonths: number): Promise<number> {
+    // 防御：0、负数或小数会让 make_interval 立即擦掉未到期记录。
+    if (!Number.isInteger(retentionMonths) || retentionMonths < 1 || retentionMonths > 12) {
+      throw new RangeError('retentionMonths must be an integer between 1 and 12');
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const matches = await tx.$queryRaw<Array<{ id: string; email: string }>>`
+        SELECT id, email FROM public.cooperation_intent
+        WHERE status = 'CLOSED'
+          AND closed_at <= (statement_timestamp() AT TIME ZONE 'UTC')
+            - make_interval(months => ${retentionMonths}::int)
+        ORDER BY closed_at, id
+        LIMIT ${COOPERATION_ERASURE_BATCH_SIZE}
+        FOR UPDATE SKIP LOCKED
+      `;
+      if (matches.length === 0) return 0;
+      const intentIds = matches.map(({ id }) => id);
+      await this.eraseLockedIntents(tx, intentIds, matches.map(({ email }) => email));
+      await tx.auditLog.create({
+        data: {
+          realm: 'ops', actorId: 'system', action: 'cooperation_intent.erase_expired',
+          detail: { intentIds, count: intentIds.length },
+        },
+      });
+      return intentIds.length;
+    });
+  }
+
+  /** Both erasure paths lock the selected intents before calling this. */
+  private async eraseLockedIntents(tx: Prisma.TransactionClient, intentIds: string[], emails: string[]) {
+    await tx.cooperationIntent.updateMany({
+      where: { id: { in: intentIds } },
+      data: {
+        status: 'ERASED', erasedAt: new Date(),
+        name: '', email: '', contact: null, message: null, note: null,
+        company: null, industry: null, region: null,
+        ipHash: null, userAgent: null, handledBy: null, handledAt: null,
+      },
+    });
+    const keys = [...new Set(emails.map((email) => this.emailThrottleKey(email)))];
+    await tx.authThrottle.deleteMany({ where: { key: { in: keys } } });
   }
 
   private parseErasureEmail(rawEmail: unknown): string {
