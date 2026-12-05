@@ -24,6 +24,7 @@
 | 文档 | 用途 |
 | --- | --- |
 | [docs/api/cooperation-intents.md](api/cooperation-intents.md) | 官网合作意向公开接口的请求字段、CORS、限流、XSS 清洗规则与运营台接口 |
+| [整空间物理清理](engineering/workspace-purge.md) | 停用冷却期、临时审批、回执和失败重试 |
 
 ## 前端发布与界面规范
 
