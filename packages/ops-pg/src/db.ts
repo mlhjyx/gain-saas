@@ -8,7 +8,7 @@
  * - schema 探针 fail-closed:探针未通过时,写端点整体拒绝。
  */
 import { createHash } from 'node:crypto';
-import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import { Pool, type PoolClient, type QueryConfig, type QueryResultRow } from 'pg';
 import { OPS_WRITES, WriteNotAllowedError, type OpsWriteId } from './whitelist.js';
 
 export type Row = QueryResultRow;
@@ -137,7 +137,7 @@ export class OpsPg {
   async withWorkspace<T>(workspaceId: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.appPool.connect();
     try {
-      await client.query('BEGIN');
+      await client.query('BEGIN READ ONLY');
       await client.query('SELECT set_config($1, $2, true)', ['app.current_workspace_id', workspaceId]);
       const out = await fn(client);
       await client.query('COMMIT');
@@ -166,8 +166,12 @@ export class OpsPg {
     const client = await this.#ownerPool.connect();
     try {
       await client.query('BEGIN READ ONLY');
-      // 命名查询使用扩展协议，一次只允许执行一条语句。
-      const { rows } = await client.query<T>({ name: id, text: OWNER_READS[id] });
+      // 未命名扩展查询只允许一条语句，可经 PgBouncer 事务池执行。
+      const query: QueryConfig & { queryMode: 'extended' } = {
+        text: OWNER_READS[id],
+        queryMode: 'extended',
+      };
+      const { rows } = await client.query<T>(query);
       await client.query('COMMIT');
       client.release();
       return rows;
@@ -185,17 +189,38 @@ export class OpsPg {
       const statement = entry
         ? id
         : `sha256:${createHash('sha256').update(typeof id === 'string' ? id : '').digest('hex')}`;
-      await this.#onWriteRejected({
-        actorId: validActor ? actorId : 'unknown',
-        statement,
-        attemptedAt: new Date().toISOString(),
-      });
+      try {
+        await this.#onWriteRejected({
+          actorId: validActor ? actorId : 'unknown',
+          statement,
+          attemptedAt: new Date().toISOString(),
+        });
+      } catch {
+        // 审计回调异常时仍返回标准拒绝错误。
+      }
       throw new WriteNotAllowedError();
     }
     this.assertWritable();
     if (!this.#ownerPool) throw new Error('OWNER_DATABASE_URL 未配置,该操作不可用');
-    const { rows } = await this.#ownerPool.query<T>(entry.sql, params as never[]);
-    return rows;
+    if (!entry.lockSql) {
+      const { rows } = await this.#ownerPool.query<T>(entry.sql, params);
+      return rows;
+    }
+
+    const client = await this.#ownerPool.connect();
+    try {
+      // 加锁可能等待采集事务提交。写语句使用加锁完成后的新快照。
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      const locked = await client.query(entry.lockSql, [params[0]]);
+      const rows = locked.rowCount ? (await client.query<T>(entry.sql, params)).rows : [];
+      await client.query('COMMIT');
+      client.release();
+      return rows;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release(true);
+      throw error;
+    }
   }
 
   async close(): Promise<void> {

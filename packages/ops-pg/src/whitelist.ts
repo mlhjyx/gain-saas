@@ -2,6 +2,8 @@
 export interface WhitelistEntry {
   readonly sql: string;
   readonly purpose: string;
+  /** 与写语句在同一事务执行，使用写语句的第一个参数。 */
+  readonly lockSql?: string;
 }
 
 export class WriteNotAllowedError extends Error {
@@ -52,6 +54,8 @@ const entries = {
               cadence = CASE WHEN $2::jsonb ? 'cadence' THEN NULLIF($2::jsonb->'cadence', 'null'::jsonb) ELSE cadence END,
               updated_at = now()
           WHERE id = $1
+            AND jsonb_typeof($2::jsonb) = 'object'
+            AND (NOT ($2::jsonb ? 'config') OR jsonb_typeof($2::jsonb->'config') = 'object')
           ${sourceReturning}`,
     purpose: '按需修改监控源的标签、配置、标签分类、地区、系列和采集节奏',
   },
@@ -60,8 +64,14 @@ const entries = {
     purpose: '启用、暂停或归档监控源',
   },
   'monitored_source.delete': {
-    sql: 'DELETE FROM monitored_source WHERE id = $1 RETURNING source_key',
-    purpose: '删除运营端已检查无抓取和实体数据的监控源',
+    lockSql: 'SELECT id FROM monitored_source WHERE id = $1 FOR UPDATE',
+    sql: `DELETE FROM monitored_source s
+          WHERE s.id = $1
+            AND NOT EXISTS (SELECT 1 FROM source_fetch f WHERE f.source_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM source_entity e WHERE e.source_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM source_entity_change c WHERE c.source_id = s.id)
+          RETURNING s.id::text, s.source_key, s.status`,
+    purpose: '锁定监控源后，仅在无抓取、实体和变更记录时删除',
   },
 } as const satisfies Record<string, WhitelistEntry>;
 

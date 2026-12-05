@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -53,7 +53,7 @@ export interface OpsAlertEvaluationSignals {
     readonly total: number;
     readonly errors: number;
     readonly rateLimited: number;
-  }[];
+  }[] | null;
   readonly runtimeHealth: {
     readonly engineReady: boolean;
     readonly engineDetail: string | null;
@@ -169,7 +169,7 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
   }
 
   // 3. 外部联系人富集/验真供应商异常率
-  const badProviders = signals.providerStats24h
+  const badProviders = (signals.providerStats24h ?? [])
     .filter((p) => p.total >= 10)
     .map((p) => ({
       ...p,
@@ -178,7 +178,16 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
     }))
     .filter((p) => p.errorRate >= 0.5);
   const criticalProviders = badProviders.filter((p) => p.errorRate >= 0.7 || p.rateLimitRate >= 0.5);
-  if (criticalProviders.length > 0) {
+  if (signals.providerStats24h === null) {
+    alerts.push({
+      code: 'ENRICHMENT_PROVIDER_ERRORS',
+      title: '外部邮箱找寻/验真供应商异常率',
+      severity: 'WARN',
+      summary: '近 24 小时外部富集与验真供应商错误率未知',
+      metric: { checkedProviders: null },
+      remediation: '检查运营数据库连接和供应商错误率查询。',
+    });
+  } else if (criticalProviders.length > 0) {
     alerts.push({
       code: 'ENRICHMENT_PROVIDER_ERRORS',
       title: '外部邮箱找寻/验真供应商异常率',
@@ -273,6 +282,8 @@ export function evaluateOperationalAlerts(signals: OpsAlertEvaluationSignals): O
  */
 @Injectable()
 export class OpsAlertsService {
+  private readonly logger = new Logger(OpsAlertsService.name);
+
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly prisma: PrismaService,
@@ -312,12 +323,18 @@ export class OpsAlertsService {
         db.hasOwnerPool
           ? db
               .ownerRead('contact_enrichment.provider_health')
-              .catch(() => [])
-          : Promise.resolve([]),
+              .catch(() => {
+                this.logger.warn('无法读取供应商错误率（contact_enrichment.provider_health）');
+                return null;
+              })
+          : Promise.resolve(null),
         db.hasOwnerPool
           ? db
               .ownerRead('outbox.dead_alerts')
-              .catch(() => [])
+              .catch(() => {
+                this.logger.warn('无法读取引擎 Outbox 死信数（outbox.dead_alerts）');
+                return [];
+              })
           : Promise.resolve([]),
         this.probeEngineReady(),
         this.prisma.workspace
@@ -403,12 +420,12 @@ export class OpsAlertsService {
         haltedMailboxes,
         degradedMailboxes,
       },
-      providerStats24h: (providerRows as Array<Record<string, unknown>>).map((row) => ({
+      providerStats24h: providerRows?.map((row) => ({
         providerKey: String(row.provider_key ?? ''),
         total: Number(row.total ?? 0),
         errors: Number(row.errors ?? 0),
         rateLimited: Number(row.rate_limited ?? 0),
-      })),
+      })) ?? null,
       runtimeHealth: {
         engineReady,
         engineDetail,

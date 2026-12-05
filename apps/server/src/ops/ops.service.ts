@@ -5,6 +5,7 @@ import {
   HttpException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -18,6 +19,7 @@ import { csvFilename, toCsv, type CsvColumn } from './ops-csv.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { fetchEngineReadiness } from './ops-engine-readiness.js';
 import { OpsExportThrottle } from './ops-export-throttle.js';
+import { sanitizeSensitiveFields } from './ops-sensitive-fields.js';
 import { OpsTemporalService, SCHEDULE_WORKFLOW_WHITELIST } from './ops-temporal.service.js';
 import { DEFAULT_STORAGE_QUOTA } from '../tenant/workspace-context.controller.js';
 
@@ -114,6 +116,10 @@ function validationError(error: z.ZodError): BadRequestException {
   });
 }
 
+function sourceAuditSnapshot(row: Row): Row {
+  return { ...row, config: sanitizeSensitiveFields(row.config, 'redact') };
+}
+
 const SOURCE_EXPORT_COLUMNS: CsvColumn[] = [
   { key: 'source_key', label: '源Key' },
   { key: 'label', label: '名称' },
@@ -167,6 +173,8 @@ const LEAD_EXPORT_COLUMNS: CsvColumn[] = [
 
 @Injectable()
 export class OpsService {
+  private readonly logger = new Logger(OpsService.name);
+
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly database: OpsDatabase,
@@ -246,8 +254,11 @@ export class OpsService {
         )),
       ]);
     const deadDeliveries = db.hasOwnerPool
-      ? await this.safe(() => db.ownerRead('outbox.dead_overview'), [{ n: '-1' }])
-      : [{ n: '-1' }];
+      ? await db.ownerRead('outbox.dead_overview').catch(() => {
+          this.logger.warn('运营概览无法读取引擎 Outbox 死信数（outbox.dead_overview）');
+          return [];
+        })
+      : [];
     return {
       engine,
       db: health,
@@ -431,19 +442,27 @@ export class OpsService {
 
   async deleteSource(id: string, actorId: string): Promise<Row> {
     const db = await this.database.writable();
-    const before = await db.query(`SELECT id::text, source_key, status FROM monitored_source WHERE id = $1`, [id]);
-    if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
-    const used = await db.query(
-      `SELECT (SELECT count(*) FROM source_fetch WHERE source_id = $1) + (SELECT count(*) FROM source_entity WHERE source_id = $1) AS n`,
-      [id],
-    );
-    if (Number(used[0]?.n ?? 0) > 0) {
-      throw new ConflictException({ error: { code: 'HAS_DATA', message: '该源已有抓取/实体数据,不能删除;请改用 ARCHIVED' } });
-    }
     this.requireOwnerPool(db, '删除');
-    const rows = await db.ownerWrite<{ source_key: string }>('monitored_source.delete', [id], actorId);
-    await this.audit.record({ realm: 'ops', actorId, action: 'source.delete', target: String(rows[0]?.source_key ?? id), detail: { before: before[0] } });
-    return { deleted: rows[0]?.source_key };
+    const [deleted] = await db.ownerWrite<{ id: string; source_key: string; status: string }>(
+      'monitored_source.delete',
+      [id],
+      actorId,
+    );
+    if (!deleted) {
+      const [source] = await db.query('SELECT 1 FROM monitored_source WHERE id = $1', [id]);
+      if (!source) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
+      throw new ConflictException({
+        error: { code: 'HAS_DATA', message: '该源已有抓取、实体或变更记录，不能删除，请改用 ARCHIVED' },
+      });
+    }
+    await this.audit.record({
+      realm: 'ops',
+      actorId,
+      action: 'source.delete',
+      target: deleted.source_key,
+      detail: { before: deleted },
+    });
+    return { deleted: deleted.source_key };
   }
 
   async createSource(input: unknown, actorId: string): Promise<Row> {
@@ -484,7 +503,7 @@ export class OpsService {
       actorId,
       action: 'source.create',
       target: b.sourceKey,
-      detail: { after: rows[0] },
+      detail: { after: sourceAuditSnapshot(rows[0]) },
     });
     return { source: rows[0] };
   }
@@ -508,15 +527,16 @@ export class OpsService {
       series_key: b.seriesKey,
       cadence: b.cadence,
     });
-    const rows = await db.ownerWrite('monitored_source.update', [id, changes], actorId);
+    const [updated] = await db.ownerWrite('monitored_source.update', [id, changes], actorId);
+    if (!updated) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
     await this.audit.record({
       realm: 'ops',
       actorId,
       action: 'source.update',
       target: String(before[0].source_key),
-      detail: { before: before[0], after: rows[0] },
+      detail: { before: sourceAuditSnapshot(before[0]), after: sourceAuditSnapshot(updated) },
     });
-    return { source: rows[0] };
+    return { source: updated };
   }
 
   async workspaces(): Promise<Row[]> {
