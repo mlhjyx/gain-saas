@@ -1,5 +1,13 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+
+DO $$
+BEGIN
+  IF current_user = 'gain_saas_app' THEN
+    RAISE EXCEPTION 'RLS_DEFINER_POLICY_OWNER_MUST_NOT_BE_APP_ROLE';
+  END IF;
+END $$;
 
 CREATE TYPE "JoinRequestStatus" AS ENUM ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED');
 CREATE TABLE public.workspace_join_request (
@@ -23,14 +31,17 @@ CREATE INDEX workspace_join_request_workspace_id_status_expires_at_idx
 
 ALTER TABLE public.workspace_join_request ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.workspace_join_request FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON public.workspace_join_request
+CREATE POLICY workspace_join_request_tenant_isolation ON public.workspace_join_request
   USING (workspace_id = public.current_workspace_id())
   WITH CHECK (workspace_id = public.current_workspace_id());
 -- Pre-session lookup follows the existing invitation/login helper owner policy.
-CREATE POLICY applicant_lookup ON public.workspace_join_request FOR SELECT TO CURRENT_USER USING (true);
+CREATE POLICY workspace_join_request_definer_helper_select ON public.workspace_join_request FOR SELECT TO CURRENT_USER USING (true);
+REVOKE ALL ON TABLE public.workspace_join_request FROM PUBLIC, gain_saas_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.workspace_join_request TO gain_saas_app;
+
 CREATE FUNCTION public.app_join_request_workspace(p_applicant uuid)
 RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT workspace_id FROM public.workspace_join_request WHERE applicant_id = p_applicant AND status <> 'APPROVED'
+  SELECT workspace_id FROM public.workspace_join_request WHERE applicant_id = p_applicant AND status = 'PENDING'
 $$;
 REVOKE ALL ON FUNCTION public.app_join_request_workspace(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.app_join_request_workspace(uuid) TO gain_saas_app;

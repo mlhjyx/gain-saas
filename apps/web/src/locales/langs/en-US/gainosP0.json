@@ -81,6 +81,10 @@
     "actionName": {
       "authLogin": "Sign in",
       "bffRequest": "Business request",
+      "joinRequestSubmit": "Join request submitted",
+      "joinRequestApprove": "Join request approved",
+      "joinRequestReject": "Join request rejected",
+      "joinRequestExpire": "Join request expired",
       "memberInvite": "Invite member",
       "roleChange": "Role change",
       "memberRemove": "Remove member",

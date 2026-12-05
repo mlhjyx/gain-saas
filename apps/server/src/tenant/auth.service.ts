@@ -145,6 +145,11 @@ export class AuthService {
     return { kind: 'registered' as const, user, workspace, membership, session };
   }
 
+  private loginMemberships(userId: string) {
+    return this.prisma.$queryRaw<Array<{ id: string; workspace_id: string; role: string; workspace_status: string }>>`
+      SELECT id, workspace_id, role, workspace_status FROM public.app_find_login_membership(${userId}::uuid)`;
+  }
+
   async login(input: Record<string, unknown>) {
     const email = validateEmail(input.email);
     const password = typeof input.password === 'string' ? input.password : '';
@@ -157,18 +162,20 @@ export class AuthService {
       // 统一文案,不区分"用户不存在/密码错"(防枚举)
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
     }
-    const requestStatus = await this.joinRequests.applicantStatus(user.id);
-    const memberships = await this.prisma.$queryRaw<
-      Array<{ id: string; workspace_id: string; role: string; workspace_status: string }>
-    >`SELECT id, workspace_id, role, workspace_status FROM public.app_find_login_membership(${user.id}::uuid)`;
+    let memberships = await this.loginMemberships(user.id);
     if (memberships.length === 0) {
+      const requestStatus = await this.joinRequests.applicantStatus(user.id);
       if (requestStatus === 'PENDING') {
         throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_PENDING', message: '加入申请等待企业管理员确认' } });
       }
-      if (requestStatus === 'EXPIRED' || requestStatus === 'REJECTED') {
-        throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_CLOSED', message: '加入申请已关闭，可重新注册' } });
+      if (requestStatus === 'EXPIRED') {
+        throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_CLOSED', message: '加入申请已关闭，请联系企业管理员获取邀请' } });
       }
-      throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
+      // Approval may have committed between the membership and request lookups.
+      memberships = await this.loginMemberships(user.id);
+      if (memberships.length === 0) {
+        throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
+      }
     }
     if (user.status !== 'active') {
       throw new UnauthorizedException({ error: { code: 'AUTH_DISABLED', message: '账号已停用,请联系管理员' } });

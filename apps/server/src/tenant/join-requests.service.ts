@@ -9,7 +9,7 @@ export const JOIN_NOTIFICATION = 'WorkspaceJoinRequestSubmitted';
 type Tx = Prisma.TransactionClient;
 
 async function lockQueue(tx: Tx, workspaceId: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-join-requests'), hashtext(${workspaceId}))`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-join-requests'), hashtext(${workspaceId.toLowerCase()}))`;
 }
 
 // Only new registration accounts can own a pending request. Hold the user row
@@ -25,6 +25,11 @@ async function closePending(tx: Tx, workspaceId: string, status: 'REJECTED' | 'E
     await tx.$queryRaw`SELECT id FROM public.users WHERE id IN (${applicants}) ORDER BY id FOR UPDATE`;
     await tx.$executeRaw`DELETE FROM public.users WHERE id IN (${applicants})
       AND public.app_join_applicant_can_delete(id)`;
+    // ON DELETE SET NULL covers deleted users. Detach retained accounts after the
+    // deletion guard has checked their request, so closed requests leave login.
+    await tx.workspaceJoinRequest.updateMany({
+      where: { workspaceId, status, applicantId: { in: ids } }, data: { applicantId: null },
+    });
   }
   return rows;
 }
