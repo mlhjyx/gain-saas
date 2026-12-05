@@ -747,10 +747,26 @@ export class EventConsumerService implements OnModuleInit {
     const { outreachRefs, contactPointIds, draftIds } = mailErase;
     const targetRefs = new Set<string>(outreachRefs);
     const erasedContactIds = new Set(mailErase.contactIds);
+    const erasedTokens = outreachRefs.length ? await tx.outreachUnsubscribeToken.findMany({
+      where: { workspaceId, contactRef: { in: outreachRefs } }, select: { id: true },
+    }) : [];
+    const tokenIds = erasedTokens.map(token => token.id);
+    const consents = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM public.outreach_consent
+      WHERE workspace_id = ${workspaceId}::uuid AND (
+        contact_ref = ANY(${outreachRefs}::uuid[])
+        OR lower(evidence->>'replyId') = ANY(${mailErase.replyIds}::text[])
+        OR lower(evidence->>'tokenId') = ANY(${tokenIds}::text[])
+      )
+    `;
+    const consentIds = consents.map(consent => consent.id);
     let saasDeleted = mailErase.deleted + await eraseFollowupOutcomes(tx, workspaceId, {
       companyId: companyRef, contacts: outreachRefs, contactPoints: contactPointIds,
-      messageIds: mailErase.messageIds, replyIds: mailErase.replyIds,
+      messageIds: mailErase.messageIds, replyIds: mailErase.replyIds, sendIds: mailErase.sendIds, consentIds,
     });
+    if (consentIds.length) {
+      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, id: { in: consentIds } } })).count;
+    }
     if (companyRef) saasDeleted += await eraseFollowupCompany(tx, workspaceId, companyRef);
 
     const matchedDraftIds = new Set(draftIds);
@@ -768,10 +784,7 @@ export class EventConsumerService implements OnModuleInit {
       })).count;
       saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, id: { in: mailErase.replyIds } } })).count;
     }
-    const erasedTokens = outreachRefs.length ? await tx.outreachUnsubscribeToken.findMany({
-      where: { workspaceId, contactRef: { in: outreachRefs } }, select: { id: true },
-    }) : [];
-    const serviceAuditTargets = [...mailErase.replyIds, ...mailErase.messageIds, ...erasedTokens.map(token => token.id)];
+    const serviceAuditTargets = [...mailErase.replyIds, ...mailErase.messageIds, ...tokenIds];
     if (serviceAuditTargets.length) {
       saasDeleted += (await tx.auditLog.updateMany({
         where: { workspaceId, realm: 'service', target: { in: serviceAuditTargets }, action: { in: [
@@ -785,7 +798,6 @@ export class EventConsumerService implements OnModuleInit {
       saasDeleted += (
         await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })
       ).count;
-      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })).count;
 
       const matchedBases = await tx.outreachCallBasis.findMany({
         where: { workspaceId, contactRef: { in: outreachRefs } },

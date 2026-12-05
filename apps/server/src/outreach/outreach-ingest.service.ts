@@ -171,7 +171,9 @@ export class OutreachIngestService {
       const sendRecipientEmail = this.crypto
         ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
         : send.recipientEmail;
-      const sender = addresses(headerValues(email.headers, 'from'))[0] ?? null;
+      const senders = addresses(headerValues(email.headers, 'from'));
+      const sender = senders[0] ?? null;
+      const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
       const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
       const kind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : looksLikeUnsubscribe(email) ? 'UNSUBSCRIBE' : 'REPLY';
       const intent = kind === 'REPLY' ? classifyReplyIntent(email, [recipientEmail, sendRecipientEmail, sender]) : null;
@@ -197,11 +199,7 @@ export class OutreachIngestService {
         suppress: kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
           (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
       };
-      const reply = actor.kind === 'service'
-        ? await this.replies.recordObserved(actor, input, {
-            observer: opts.imap?.mailboxId ? 'bound_imap' : 'legacy_imap', sendId: send.id,
-          })
-        : await this.replies.record(actor, input, { observer: 'member', sendId: send.id });
+      const { reply, consentChange } = await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
       let messageId: string | undefined;
       if (keys) {
         messageId = await followup!.recordInbound(tx, workspaceId, keys,
@@ -210,7 +208,19 @@ export class OutreachIngestService {
             ...(draft.contactPointId ? [{ subjectKind: 'contact_point', subjectId: draft.contactPointId, role: 'context' }] : []),
           ]);
       }
-      if (kind === 'REPLY' || kind === 'BOUNCE') {
+      if (consentChange) {
+        const link = verifiedSender ? linkOutcomeTouch(thread?.touch, thread?.id) : { context: null };
+        await appendFollowupOutcome(tx, {
+          workspaceId, origin: { kind: 'consent', id: consentChange.id }, stamp: { kind: 'reply', id: reply.id },
+          eventType: kind === 'COMPLAINT' ? 'complaint' : 'unsubscribed', producerCode: 'outreach_compliance',
+          actorKind: actor.kind, actorRef: actor.kind === 'service' ? actor.principalId : actor.userId,
+          observed: actor.kind === 'service' ? 'system_observed' : 'seller_confirmed', occurredAt: consentChange.createdAt,
+          link, evidence: { kind: 'consent_record', id: consentChange.id },
+          ...(messageId ? { supportingEvidence: { kind: 'inbound_message', id: messageId } } : {}),
+          ...(!verifiedSender ? { held: 'FOLLOWUP_SENDER_UNVERIFIED' }
+            : !messageId ? { held: 'FOLLOWUP_EVIDENCE_MISSING' } : {}),
+        });
+      } else if (kind === 'REPLY' || kind === 'BOUNCE') {
         const bounceClass = dsn?.status?.startsWith('5.7.') ? 'policy'
           : dsn?.status?.startsWith('5.1.') ? 'invalid_address'
           : dsn?.status?.startsWith('4.') ? 'temporary' : null;
@@ -218,7 +228,6 @@ export class OutreachIngestService {
           : bounceClass === 'policy' ? 'bounce_policy'
           : bounceClass === 'invalid_address' ? 'bounce_invalid_address' : 'bounce_temporary';
         const link = linkOutcomeTouch(thread?.touch, thread?.id);
-        const verifiedSender = sender !== null && sender.toLowerCase() === sendRecipientEmail.toLowerCase();
         await appendFollowupOutcome(tx, {
           workspaceId, origin: messageId ? { kind: 'inbound_message', id: messageId } : { kind: 'reply', id: reply.id },
           stamp: { kind: 'reply', id: reply.id }, eventType,

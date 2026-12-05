@@ -120,7 +120,7 @@ GRANT UPDATE (state, attempt_count, next_attempt_at, lease_token, lease_until, f
 
 -- Refuse in-place edits of a sealed payload, including edits by a stale producer.
 CREATE FUNCTION public.followup_outcome_immutable() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
   IF OLD.erased_at IS NOT NULL OR (OLD.payload_digest IS NOT NULL AND NEW.erased_at IS NULL) THEN
     -- Deleting a delivery can detach its indexed FK, leaving the sealed payload intact.

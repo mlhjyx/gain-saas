@@ -6,6 +6,13 @@ import { requireServiceActor, recordServiceAudit, type FollowupServiceActor } fr
 
 type Dispatcher = FollowupServiceActor<'outcome_dispatch'>;
 
+const retryableOutcomeErrors = ['FOLLOWUP_ENGINE_UNAVAILABLE', 'PARENT_PENDING', 'FOLLOWUP_ATTEMPTS_EXHAUSTED'];
+const retryableHttpError = /^FOLLOWUP_ENGINE_HTTP_(429|5[0-9]{2})$/;
+
+export function isRetryableOutcomeError(code: string | null): boolean {
+  return code !== null && (retryableOutcomeErrors.includes(code) || retryableHttpError.test(code));
+}
+
 const oldIntentKind = new Map<string, OutcomeWire['eventType']>([
   ['out_of_office', 'out_of_office'], ['human_reply', 'human_reply'], ['positive_reply', 'human_reply'],
   ['bounce_invalid_address', 'bounce_invalid_address'], ['bounce_temporary', 'bounce_temporary'],
@@ -65,28 +72,33 @@ export async function adoptOutcomeIntents(prisma: PrismaService, actor: Dispatch
           : message ? { kind: 'inbound_message' as const, id: message.id } : undefined;
         const origin = consent ? { kind: 'consent' as const, id: consent.id }
           : message ? { kind: 'inbound_message' as const, id: message.id } : { kind: 'reply' as const, id: reply.id };
-        const verifiedReply = reply.kind === 'REPLY' && message?.threadId && link.context &&
-          (eventType === 'human_reply' || eventType === 'out_of_office') &&
-          (reply.classification === 'OUT_OF_OFFICE') === (eventType === 'out_of_office') &&
+        // Historical intents only retain address blind indexes. Require every
+        // stored sender key to match the original recipient before using consent.
+        const verifiedSender = message?.threadId && message.inReplyToKey && link.context &&
+          (reply.kind === 'REPLY' || compliance) &&
           (await tx.$queryRaw<Array<{ verified: boolean }>>`
-            SELECT EXISTS (
-              SELECT 1 FROM public.followup_message_subject sender
+            SELECT CASE WHEN ${compliance} THEN bool_and(recipient.subject_id IS NOT NULL)
+                         ELSE bool_or(recipient.subject_id IS NOT NULL) END AS verified
+              FROM public.followup_message_subject sender
               JOIN public.followup_message outbound ON outbound.workspace_id = sender.workspace_id
                 AND outbound.thread_id = ${message.threadId}::uuid AND outbound.direction = 'outbound'
                 AND outbound.erased_at IS NULL AND outbound.message_key = ${message.inReplyToKey}
-              JOIN public.followup_message_subject recipient ON recipient.workspace_id = sender.workspace_id
+              LEFT JOIN public.followup_message_subject recipient ON recipient.workspace_id = sender.workspace_id
                 AND recipient.message_id = outbound.id AND recipient.subject_kind = 'address'
                 AND recipient.role = 'recipient' AND recipient.subject_id = sender.subject_id
               WHERE sender.workspace_id = ${workspaceId}::uuid AND sender.message_id = ${message.id}::uuid
                 AND sender.subject_kind = 'address' AND sender.role = 'sender'
-            ) AS verified
+              GROUP BY outbound.id
           `)[0]?.verified;
+        const verifiedReply = verifiedSender && reply.kind === 'REPLY' &&
+          (eventType === 'human_reply' || eventType === 'out_of_office') &&
+          (reply.classification === 'OUT_OF_OFFICE') === (eventType === 'out_of_office');
         const previous = consent && await tx.outreachConsent.findFirst({
           where: { workspaceId, contactRef: consent.contactRef, channel: consent.channel,
             id: { not: consent.id }, createdAt: { lte: consent.createdAt } },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true, createdAt: true },
         });
-        const verifiedConsent = consent && link.context &&
+        const verifiedConsent = consent && verifiedSender &&
           (!previous || (previous.status !== 'OPT_OUT' && previous.createdAt < consent.createdAt));
         // The old heuristic positive label can only become the original human
         // reply. DSN subtypes cannot be reconstructed from the stored intent.
@@ -94,7 +106,8 @@ export async function adoptOutcomeIntents(prisma: PrismaService, actor: Dispatch
           workspaceId, origin, stamp: { kind: 'reply', id: replyId }, eventType,
           actorKind: 'service', actorRef: originActor, producerCode: compliance ? 'outreach_compliance' : 'imap_ingest',
           observed: 'system_observed', occurredAt: consent?.createdAt ?? reply.receivedAt, evidence,
-          link: { ...link, subjectRef: link.subjectRef ?? reply.contactRef },
+          ...(consent && message ? { supportingEvidence: { kind: 'inbound_message', id: message.id } } : {}),
+          link: compliance && !verifiedSender ? { context: null } : { ...link, subjectRef: link.subjectRef ?? reply.contactRef },
           ...(!verifiedReply && !verifiedConsent ? { held: 'FOLLOWUP_HISTORICAL_EVIDENCE_REVIEW' } : {}),
         });
         await tx.auditLog.update({ where: { id: audit.id }, data: { action: 'outcome_pending_imported' } });
@@ -124,6 +137,7 @@ export async function summarizeFollowupOutbox(prisma: PrismaService, workspaceId
 export async function redriveOutcome(prisma: PrismaService, actor: Dispatcher, eventId: string): Promise<boolean> {
   const { workspaceId } = actor;
   return prisma.withWorkspace(workspaceId, async tx => {
+    await lockFollowupProjection(tx, workspaceId);
     await requireServiceActor(tx, actor, 'outcome_dispatch');
     const changed = await tx.$executeRaw`
       UPDATE public.followup_outbox q SET state = 'pending', next_attempt_at = clock_timestamp(),
@@ -131,8 +145,16 @@ export async function redriveOutcome(prisma: PrismaService, actor: Dispatcher, e
       FROM public.followup_outcome_event e
       WHERE q.workspace_id = ${workspaceId}::uuid AND q.event_id = ${eventId}::uuid AND q.state = 'dead'
         AND e.workspace_id = q.workspace_id AND e.event_id = q.event_id AND e.erased_at IS NULL
-        AND (q.last_error_code IN ('FOLLOWUP_ENGINE_UNAVAILABLE', 'PARENT_PENDING', 'FOLLOWUP_ATTEMPTS_EXHAUSTED')
-          OR q.last_error_code ~ '^FOLLOWUP_ENGINE_HTTP_(429|5[0-9]{2})$')
+        AND (q.last_error_code = ANY(${retryableOutcomeErrors}::text[])
+          OR q.last_error_code ~ ${retryableHttpError.source}
+          OR (q.last_error_code = 'FOLLOWUP_PARENT_TERMINAL'
+            AND (e.corrects_event_id IS NOT NULL OR e.causal_event_id IS NOT NULL)
+            AND NOT EXISTS (
+              SELECT 1 FROM unnest(ARRAY[e.corrects_event_id, e.causal_event_id]) AS dependency(id)
+              LEFT JOIN public.followup_outbox parent
+                ON parent.workspace_id = e.workspace_id AND parent.event_id = dependency.id
+              WHERE dependency.id IS NOT NULL AND parent.state IS DISTINCT FROM 'acked'
+            )))
     `;
     if (changed) await recordServiceAudit(tx, actor, 'followup.outcome.redrive', eventId, 'retry_after_transient_failure');
     return Boolean(changed);

@@ -1,7 +1,8 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException, GoneException } from '@nestjs/common';
 import { Prisma, type FollowupDelivery, type FollowupEngagement, type FollowupTouch } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import type { operations } from '@gain-saas/engine-client';
+import { previouslyErasedRefs } from '../service/qualified-contact-refresh.js';
 import { followupUuid } from './delivery-projection.js';
 
 export type OutcomeWire = operations['recordOutreachOutcomeV2']['requestBody']['content']['application/json'];
@@ -78,6 +79,7 @@ interface Fact {
   occurredAt: Date;
   link: OutcomeLink;
   evidence?: Evidence;
+  supportingEvidence?: Evidence;
   details?: OutcomeWire['details'];
   held?: string;
   localOnly?: boolean;
@@ -97,6 +99,28 @@ export function canonicalDigest(value: unknown): string {
 
 function wireTime(date: Date): string {
   return date.toISOString().replace(/Z$/, '000Z');
+}
+
+export function isOutcomeCalendarDate(date: Date): boolean {
+  const year = date.getUTCFullYear();
+  return year >= 1 && year <= 9999;
+}
+
+export async function assertOutcomeSubjectsActive(
+  tx: Prisma.TransactionClient, workspaceId: string, refs: (string | null | undefined)[],
+) {
+  const ids = [...new Set(refs.flatMap(ref => ref ? [ref.toLowerCase()] : []))];
+  if ((await previouslyErasedRefs(tx, workspaceId, ids)).size) {
+    throw new GoneException({ error: { code: 'OUTCOME_ERASED', message: '关联联系人或公司已擦除' } });
+  }
+}
+
+function lowercaseWireStrings(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(lowercaseWireStrings);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, lowercaseWireStrings(field)]));
+  }
+  return typeof value === 'string' ? value.toLowerCase() : value;
 }
 
 interface FrozenEvent {
@@ -122,18 +146,29 @@ export function packOutcome(row: FrozenEvent): OutcomeWire | null {
   const { eventId, workspaceId, eventType, sourceCategory, actorKind, producerCode,
     workspaceClassVersion, occurredAt, recordedAt, context, evidenceRefs, details,
     changeKind, correctsEventId, causalEventId, correctionReason } = row;
-  if (!occurredAt || !workspaceClassVersion || !sourceCategory || !context || !evidenceRefs?.length || !details) return null;
-  return {
+  if (!occurredAt || !isOutcomeCalendarDate(occurredAt) || !isOutcomeCalendarDate(recordedAt) ||
+      !workspaceClassVersion || !sourceCategory || !context || !evidenceRefs?.length || !details) return null;
+  // Match the engine parser before freezing the source digest. Keep UTC T/Z
+  // and six fractional digits when serializing the two timestamps.
+  const wire = lowercaseWireStrings({
     schemaVersion: 2, eventId, workspaceId, eventType, sourceCategory, actorKind, producerCode,
-    workspaceClassVersion, occurredAt: wireTime(occurredAt), recordedAt: wireTime(recordedAt),
+    workspaceClassVersion,
     context, evidenceRefs, details, changeKind,
     ...(correctsEventId ? { correctsEventId } : {}), ...(causalEventId ? { causalEventId } : {}),
     ...(correctionReason ? { correctionReason } : {}),
-  };
+  }) as Omit<OutcomeWire, 'occurredAt' | 'recordedAt'>;
+  wire.evidenceRefs.sort((a, b) =>
+    Buffer.compare(Buffer.from(a.kind + ':' + a.id), Buffer.from(b.kind + ':' + b.id)));
+  wire.details.intents?.sort();
+  return { ...wire, occurredAt: wireTime(occurredAt), recordedAt: wireTime(recordedAt) };
 }
 
 export async function appendFollowupOutcome(tx: Prisma.TransactionClient, fact: Fact): Promise<string> {
   const { workspaceId, origin, observed, occurredAt, producerCode, actorKind, eventType, link } = fact;
+  // Producers hold the workspace projection lock through the business write and append.
+  await assertOutcomeSubjectsActive(tx, workspaceId, [
+    link.buyerCompanyId, link.context?.buyerCompanyId, link.subjectRef, link.context?.contactId,
+  ]);
   const revision = origin.revision ?? 1;
   const sourceFingerprint = canonicalDigest([workspaceId, origin.kind, origin.id, revision, eventType]);
   const stamp = fact.stamp ? await tx.followupSourceStamp.findUnique({
@@ -154,8 +189,8 @@ export async function appendFollowupOutcome(tx: Prisma.TransactionClient, fact: 
   const held = fact.held ?? (!link.context ? 'FOLLOWUP_CONTEXT_MISSING' :
     !sourceCategory ? 'FOLLOWUP_SOURCE_UNCLASSIFIED' :
     !fact.evidence ? 'FOLLOWUP_EVIDENCE_MISSING' :
-    occurredAt.getTime() > recordedAt.getTime() + 300_000 ? 'FOLLOWUP_TIME_INVALID' : null);
-  const evidenceRefs = fact.evidence ? [fact.evidence] : [];
+    !isOutcomeCalendarDate(occurredAt) || occurredAt.getTime() > recordedAt.getTime() + 300_000 ? 'FOLLOWUP_TIME_INVALID' : null);
+  const evidenceRefs = [fact.evidence, fact.supportingEvidence].filter((ref): ref is Evidence => Boolean(ref));
   const details = fact.details ?? {};
   const payload = !held && packOutcome({
     eventId, workspaceId, eventType, sourceCategory: sourceCategory as Source,

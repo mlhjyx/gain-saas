@@ -12,6 +12,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { lockFollowupProjection } from './delivery-projection.js';
 import { packOutcome, canonicalDigest, type OutcomeWire } from './followup-outcome.service.js';
 import { eraseFollowupOutcomes } from './outcome-erasure.js';
+import { isRetryableOutcomeError } from './outcome-cutover.js';
 import { FollowupServicePrincipals, requireServiceActor, type FollowupServiceActor } from './service-principals.service.js';
 
 const PATH = '/api/v1/icps/outcomes/outreach/v2';
@@ -19,6 +20,8 @@ const MAX_ATTEMPTS = 12;
 const LEASE_SIZE = 4;
 const MAX_WORKSPACE_BATCH = 25;
 const MAX_BACKOFF_SECONDS = 3600;
+const AUTH_COOLDOWN_SECONDS = 600;
+const AUTH_WARNING_INTERVAL_MS = 300_000;
 
 type ReceiptDto = operations['recordOutreachOutcomeV2']['responses'][200]['content']['application/json']['data'];
 const receiptSchema = z.strictObject({
@@ -37,7 +40,9 @@ type EventRow = Parameters<typeof packOutcome>[0] & {
   currentVersion: number | null;
   deliveryId: string | null;
   parentState: string | null;
+  parentError: string | null;
   causalState: string | null;
+  causalError: string | null;
 };
 
 function retryAfterSeconds(header: string | null): number {
@@ -50,7 +55,8 @@ function retryAfterSeconds(header: string | null): number {
 export class FollowupOutcomeDispatcher {
   private readonly logger = new Logger(FollowupOutcomeDispatcher.name);
   private running = false;
-  private pausedForAuth = false;
+  private authRetryAt = 0;
+  private nextAuthWarningAt = 0;
 
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
@@ -60,23 +66,29 @@ export class FollowupOutcomeDispatcher {
   ) {}
 
   async drainOnce() {
-    if (this.running || this.pausedForAuth) return;
+    if (this.running) return;
+    if (Date.now() < this.authRetryAt) {
+      this.warnAuthPause();
+      return;
+    }
+    const authProbe = this.authRetryAt !== 0;
     this.running = true;
     try {
       const workspaces = await this.prisma.$queryRaw<Array<{ workspace_id: string }>>`
         SELECT workspace_id FROM public.app_list_enabled_workspaces() ORDER BY workspace_id
       `;
       for (const { workspace_id } of workspaces) {
-        if (this.pausedForAuth) break;
+        if (Date.now() < this.authRetryAt) break;
         try {
           const actor = await this.principals.resolve(workspace_id, 'outcome_dispatch');
           if (!actor) continue;
-          for (let offset = 0; offset < MAX_WORKSPACE_BATCH && !this.pausedForAuth; offset += LEASE_SIZE) {
-            const leases = await this.claim(actor, Math.min(LEASE_SIZE, MAX_WORKSPACE_BATCH - offset));
+          for (let offset = 0; offset < MAX_WORKSPACE_BATCH && Date.now() >= this.authRetryAt; offset += LEASE_SIZE) {
+            const leases = await this.claim(actor, authProbe ? 1 : Math.min(LEASE_SIZE, MAX_WORKSPACE_BATCH - offset));
             if (!leases.length) break;
-            await Promise.all(leases.map(lease => this.dispatch(actor, lease).catch(() => {
+            await Promise.all(leases.map(lease => this.dispatch(actor, lease, authProbe).catch(() => {
               this.logger.error('FOLLOWUP_OUTCOME_DISPATCH_FAILED');
             })));
+            if (authProbe) return;
           }
         } catch {
           this.logger.error('FOLLOWUP_OUTCOME_WORKSPACE_DRAIN_FAILED');
@@ -87,6 +99,13 @@ export class FollowupOutcomeDispatcher {
     } finally {
       this.running = false;
     }
+  }
+
+  private warnAuthPause() {
+    const now = Date.now();
+    if (now < this.nextAuthWarningAt) return;
+    this.nextAuthWarningAt = now + AUTH_WARNING_INTERVAL_MS;
+    this.logger.warn('FOLLOWUP_OUTCOME_ENGINE_AUTH_PAUSED');
   }
 
   async claim(actor: Actor, take = LEASE_SIZE): Promise<Lease[]> {
@@ -137,7 +156,9 @@ export class FollowupOutcomeDispatcher {
           e.correction_reason AS "correctionReason", e.payload_digest AS digest, e.delivery_id AS "deliveryId",
           c.class AS "currentClass", c.version AS "currentVersion",
           CASE WHEN e.corrects_event_id IS NOT NULL THEN COALESCE(p.state, 'missing') END AS "parentState",
-          CASE WHEN e.causal_event_id IS NOT NULL THEN COALESCE(a.state, 'missing') END AS "causalState"
+          p.last_error_code AS "parentError",
+          CASE WHEN e.causal_event_id IS NOT NULL THEN COALESCE(a.state, 'missing') END AS "causalState",
+          a.last_error_code AS "causalError"
         FROM public.followup_outcome_event e JOIN public.followup_outbox q USING (workspace_id,event_id)
         JOIN public.workspace_registry r ON r.workspace_id = e.workspace_id AND r.enabled
         LEFT JOIN public.followup_workspace_class c ON c.workspace_id = e.workspace_id
@@ -155,12 +176,16 @@ export class FollowupOutcomeDispatcher {
         await this.reschedule(tx, workspaceId, lease, 'waiting_context', 'FOLLOWUP_CONTEXT_OR_CLASS_CHANGED');
         return null;
       }
-      const dependencyStates = [row.parentState, row.causalState].filter(state => state !== null && state !== 'acked');
-      if (dependencyStates.some(state => state === 'dead' || state === 'erased')) {
+      const dependencies = [
+        { state: row.parentState, error: row.parentError },
+        { state: row.causalState, error: row.causalError },
+      ].filter(({ state }) => state !== null && state !== 'acked');
+      if (dependencies.some(({ state, error }) =>
+        state === 'erased' || state === 'missing' || (state === 'dead' && !isRetryableOutcomeError(error)))) {
         await this.reschedule(tx, workspaceId, lease, 'dead', 'FOLLOWUP_PARENT_TERMINAL');
         return null;
       }
-      if (dependencyStates.length) {
+      if (dependencies.length) {
         await this.reschedule(tx, workspaceId, lease, 'pending', 'PARENT_PENDING', 15, false);
         return null;
       }
@@ -177,7 +202,7 @@ export class FollowupOutcomeDispatcher {
     });
   }
 
-  async dispatch(actor: Actor, lease: Lease): Promise<void> {
+  async dispatch(actor: Actor, lease: Lease, authProbe = false): Promise<void> {
     const candidate = await this.preflight(actor, lease);
     if (!candidate) return;
     const { wire, digest } = candidate;
@@ -197,6 +222,7 @@ export class FollowupOutcomeDispatcher {
         response = await deliver();
       }
     } catch {
+      if (authProbe) this.authRetryAt = Date.now() + AUTH_COOLDOWN_SECONDS * 1_000;
       await this.retry(actor, lease, 'FOLLOWUP_ENGINE_UNAVAILABLE');
       return;
     }
@@ -204,11 +230,15 @@ export class FollowupOutcomeDispatcher {
     const { status } = response;
     if (status === 401 || status === 403) {
       await response.body?.cancel();
-      this.pausedForAuth = true;
-      this.logger.error('FOLLOWUP_OUTCOME_ENGINE_AUTH_PAUSED');
+      this.authRetryAt = Date.now() + AUTH_COOLDOWN_SECONDS * 1_000;
+      this.warnAuthPause();
       await this.prisma.withWorkspace(actor.workspaceId, tx =>
-        this.reschedule(tx, actor.workspaceId, lease, 'pending', 'FOLLOWUP_ENGINE_AUTH', 30, false));
+        this.reschedule(tx, actor.workspaceId, lease, 'pending', 'FOLLOWUP_ENGINE_AUTH', AUTH_COOLDOWN_SECONDS, false));
       return;
+    }
+    if (authProbe) {
+      this.authRetryAt = 0;
+      this.nextAuthWarningAt = 0;
     }
     if (status === 429 || status >= 500) {
       await response.body?.cancel();
@@ -293,7 +323,7 @@ export class FollowupOutcomeDispatcher {
         AND state = 'leased' AND lease_token = ${lease.token}::uuid AND lease_until > clock_timestamp()
     `;
     if (changed && state === 'dead') this.logger.error(`FOLLOWUP_OUTCOME_DEAD ${code}`);
-    if (changed && state === 'pending') this.logger.warn(`FOLLOWUP_OUTCOME_RETRY ${code}`);
+    if (changed && state === 'pending' && code !== 'FOLLOWUP_ENGINE_AUTH') this.logger.warn(`FOLLOWUP_OUTCOME_RETRY ${code}`);
   }
 }
 

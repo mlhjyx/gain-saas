@@ -60,7 +60,7 @@ export async function eraseFollowupMail(
     }),
     tx.outreachSend.findMany({
       where: { workspaceId, draftId: { in: draftIds } },
-      select: { draftId: true, recipientEmail: true, messageId: true, followupMessage: { select: { id: true } } },
+      select: { id: true, draftId: true, recipientEmail: true, messageId: true, followupMessage: { select: { id: true } } },
     }),
     tx.outreachReply.findMany({
       where: { workspaceId, contactRef: { in: outreachRefs } },
@@ -112,6 +112,7 @@ export async function eraseFollowupMail(
   });
   return {
     at: now, draftIds, contactIds, contactPointIds, outreachRefs, messageIds: targets.map(row => row.id),
+    sendIds: sends.map(row => row.id),
     replyIds: [...new Set([...replies.map(row => row.id), ...targets.flatMap(row => row.replyId ? [row.replyId] : [])])],
     deleted: erased + removedTouches.count,
     pendingReview: uncertain && Boolean(await tx.followupMessage.findFirst({

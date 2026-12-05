@@ -3,7 +3,8 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
-  appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, linkLeadOutcome, lockOutcomeCommand, outcomeCommandId,
+  appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, isOutcomeCalendarDate, linkLeadOutcome,
+  lockOutcomeCommand, outcomeCommandId,
 } from '../followup/followup-outcome.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -372,9 +373,8 @@ export class QgoService {
     }
     let occurredAt = new Date();
     if (input.occurredAt !== undefined) {
-      const parsed = Date.parse(input.occurredAt);
-      if (Number.isNaN(parsed)) invalid('occurredAt 不是合法时间');
-      occurredAt = new Date(parsed);
+      occurredAt = new Date(Date.parse(input.occurredAt));
+      if (!isOutcomeCalendarDate(occurredAt)) invalid('occurredAt 必须是 0001 至 9999 年的有效时间');
     }
     const note = typeof input.note === 'string' ? input.note.trim() : undefined;
     if (note !== undefined && note.length > 2000) invalid('note 最多 2000 字符');
@@ -444,7 +444,7 @@ export class QgoService {
           eventType: outcome === 'REPLIED' ? 'seller_reported_reply' : 'won',
           producerCode: 'seller_record', actorKind: 'user', actorRef: ctx.userId, observed: 'seller_confirmed',
           occurredAt: created.occurredAt,
-          link: sao.qgo ? await linkLeadOutcome(tx, ctx.workspaceId, sao.qgo, saoId) : { context: null },
+          link: sao.qgo ? await linkLeadOutcome(tx, ctx.workspaceId, sao.qgo, sao.id) : { context: null },
           evidence: { kind: 'seller_record', id: created.id },
           ...(outcome === 'WON' ? { held: 'FOLLOWUP_STAGE_FACT_MISSING' } : {}),
         });
