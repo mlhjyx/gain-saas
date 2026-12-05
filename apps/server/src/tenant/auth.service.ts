@@ -16,6 +16,7 @@ import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import {
   invitationExpiry,
   isInvitationUsable,
+  normalizeEmailForThrottle,
   normalizeRole,
   validateEmail,
   validatePassword,
@@ -64,6 +65,10 @@ export class AuthService {
     private readonly throttle: AuthThrottleService,
   ) {}
 
+  private throttleDigest(kind: 'ip' | 'email', value: string): string {
+    return createHmac('sha256', this.config.SESSION_SECRET).update(`tenant-register:${kind}:${value}`).digest('hex');
+  }
+
   /** 注册策略（公开）：邀请码仅在部署侧配置了 INVITE_CODE 时需要。 */
   registrationPolicy(): { inviteCodeRequired: boolean } {
     return { inviteCodeRequired: Boolean(this.config.INVITE_CODE) };
@@ -71,15 +76,14 @@ export class AuthService {
 
   async register(input: Record<string, unknown>, ip: string) {
     const windowMs = this.config.REGISTER_RATE_LIMIT_WINDOW_SECONDS * 1000;
-    await this.throttle.consume(`tenant-register:${ip}`, {
+    // 限流键只存 HMAC 摘要，库内不落明文 IP 与邮箱。
+    await this.throttle.consume(`tenant-register:ip:${this.throttleDigest('ip', ip)}`, {
       limit: this.config.REGISTER_RATE_LIMIT_IP,
       windowMs,
     });
     const email = validateEmail(input.email);
     if (email) {
-      const digest = createHmac('sha256', this.config.SESSION_SECRET)
-        .update(`tenant-register:email:${email}`)
-        .digest('hex');
+      const digest = this.throttleDigest('email', normalizeEmailForThrottle(email));
       await this.throttle.consume(`tenant-register:email:${digest}`, {
         limit: this.config.REGISTER_RATE_LIMIT_EMAIL,
         windowMs,
