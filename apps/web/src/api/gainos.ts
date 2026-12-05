@@ -1114,7 +1114,11 @@ export const gainosApi = {
       method: 'PATCH',
     }),
   removeMember: (membershipId: string) => requestClient.delete(`/members/${membershipId}`),
-  companies: () => requestClient.get<CompanyProfile[] | { data?: CompanyProfile[] }>('/companies'),
+  companies: (options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<CompanyProfile[] | { data?: CompanyProfile[] }>(
+      '/companies',
+      options as Record<string, unknown> | undefined,
+    ),
   createCompany: (input: CreateCompanyInput) =>
     requestClient.post<CompanyProfile>('/companies', input),
   retryCompanyUnderstanding: (companyId: string, attemptId: string) =>
@@ -1237,7 +1241,7 @@ export const gainosApi = {
       input,
     ),
   confirmCompany: (companyId: string) =>
-    requestClient.post<CompanyProfile>(`/companies/${companyId}/confirm`, {}),
+    requestClient.post<CompanyProfile>(`/companies/${companyId}/confirm`, {}, { silentErrorToast: true } as Record<string, unknown>),
   companyDetail: (companyId: string) => requestClient.get<CompanyProfile>(`/companies/${companyId}`),
   companyCompleteness: (companyId: string) =>
     requestClient.get<CompanyCompleteness>(`/companies/${companyId}/completeness`),
@@ -2531,8 +2535,9 @@ export function failureText(error: unknown): {
   next: string | undefined;
   code?: string;
 } {
-  const detail = (error as { response?: { data?: { error?: { code?: string; userCopy?: { title?: string; why?: string; next?: string }; message?: string }; meta?: { engineCode?: string } } } })?.response?.data?.error;
-  const code = detail?.code ?? (detail as { meta?: { engineCode?: string } } | undefined)?.meta?.engineCode;
+  const payload = (error as { response?: { data?: { error?: { code?: string; userCopy?: { title?: string; why?: string; next?: string } }; meta?: { engineCode?: string } } } })?.response?.data;
+  const detail = payload?.error;
+  const code = detail?.code ?? payload?.meta?.engineCode;
   if (detail?.userCopy?.title) {
     return { title: detail.userCopy.title, why: detail.userCopy.why, next: detail.userCopy.next, code };
   }

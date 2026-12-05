@@ -43,10 +43,7 @@ export class RunTraceController {
       );
     }
     if (response.status >= 400) {
-      throw new HttpException(
-        this.engine.toClientError(response.status, response.body),
-        this.engine.toClientStatus(response.status, response.body),
-      );
+      throw this.engine.clientException(response.status, response.body, response.headers);
     }
     return { data: response.body };
   }

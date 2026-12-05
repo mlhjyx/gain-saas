@@ -52,7 +52,10 @@ function asArray<T>(value: T[] | { data?: T[] } | null | undefined): T[] {
 
 async function refresh(): Promise<void> {
   const request = ++requestSeq;
-  const [companies, icps] = await Promise.allSettled([gainosApi.companies(), gainosApi.icps()]);
+  const [companies, icps] = await Promise.allSettled([
+    gainosApi.companies({ silentErrorToast: true }),
+    gainosApi.icps(),
+  ]);
   if (request !== requestSeq) return;
   // 第 1 步：还没有一份确认过的公司档案。
   if (!asArray(companies.status === 'fulfilled' ? companies.value : null).some((company) => company.status === 'ACTIVE')) {

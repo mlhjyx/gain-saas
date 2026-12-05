@@ -5,6 +5,8 @@ import { formatDateTime } from '@gain-saas/shared';
 import { Input } from 'ant-design-vue';
 
 import GsModal from '#/components/gainos/ui/gs-modal.vue';
+import { preferences } from '@vben/preferences';
+
 import { $t } from '#/locales';
 
 defineOptions({ name: 'OpsEvaluationPanel' });
@@ -138,11 +140,9 @@ const covLoading = ref(false);
 const covResult = ref<CoverageEstimateRow | null>(null);
 
 async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    ...init,
-  });
+  const headers = new Headers({ 'content-type': 'application/json', 'Accept-Language': preferences.app.locale });
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);

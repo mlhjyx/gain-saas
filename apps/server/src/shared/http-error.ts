@@ -1,0 +1,122 @@
+import { HttpException, HttpStatus } from '@nestjs/common';
+import { WriteNotAllowedError } from '@gain-saas/ops-pg';
+import { ENGINE_ERROR_COPY, type ClientErrorBody, type ErrorCopy } from '@gain-saas/shared';
+import type { Request, Response } from 'express';
+
+const STATUS_CODES: Readonly<Record<number, string>> = {
+  400: 'VALIDATION_ERROR',
+  401: 'AUTH_REQUIRED',
+  403: 'FORBIDDEN',
+  404: 'NOT_FOUND',
+  409: 'CONFLICT',
+  410: 'GONE',
+  413: 'PAYLOAD_TOO_LARGE',
+  422: 'VALIDATION_ERROR',
+  429: 'RATE_LIMITED',
+  500: 'INTERNAL',
+  502: 'MODEL_UPSTREAM_UNUSABLE',
+  503: 'SERVICE_UNAVAILABLE',
+  504: 'SERVICE_UNAVAILABLE',
+};
+
+const COOPERATION_FIELDS = new Set(['name', 'email', 'company', 'contact', 'industry', 'region', 'message', 'note']);
+const CONTENT_REJECTION_REASONS = new Set(['REQUIRED', 'INVALID_TYPE', 'TOO_LONG', 'UNSAFE']);
+const ERROR_COPY: Readonly<Partial<Record<string, ErrorCopy>>> = ENGINE_ERROR_COPY;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+export function publicErrorCode(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(value) ? value : undefined;
+}
+
+export function publicRequestId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+}
+
+function publicDetails(
+  code: string,
+  value: unknown,
+  message: string,
+): ClientErrorBody['error']['details'] {
+  if (code === 'INVALID_CONTENT' && Array.isArray(value)) {
+    const fields = value.slice(0, 10).flatMap((item: unknown) => {
+      const row = record(item);
+      const field = row?.field;
+      const reason = row?.reason;
+      return typeof field === 'string' && COOPERATION_FIELDS.has(field)
+        && typeof reason === 'string' && CONTENT_REJECTION_REASONS.has(reason)
+        ? [{ field, reason }]
+        : [];
+    });
+    if (fields.length) return fields;
+  }
+  const issues = record(value)?.issues;
+  if (code === 'CAMPAIGN_PLAN_INVALID' && Array.isArray(issues)) {
+    const fields = issues.slice(0, 20).flatMap((item: unknown) => {
+      const path = record(item)?.path;
+      return typeof path === 'string' && /^[a-zA-Z0-9_.]{0,120}$/.test(path)
+        ? [{ path, message }]
+        : [];
+    });
+    if (fields.length) return { issues: fields };
+  }
+  return undefined;
+}
+
+/** 只投影明确的公开字段。异常文本、上游响应体和任意嵌套属性不参与文案生成。 */
+export function writeHttpError(req: Request, res: Response, status: number, body?: unknown): ClientErrorBody | undefined {
+  if (res.headersSent || res.destroyed || res.writableEnded) return;
+  const source = record(body);
+  const error = record(source?.error);
+  const meta = record(source?.meta);
+  const fallbackCode = STATUS_CODES[status] ?? (status >= 500 ? 'INTERNAL' : 'UNKNOWN');
+  const code = publicErrorCode(error?.code) ?? fallbackCode;
+  const lang = req.get('accept-language');
+  const fallback = ERROR_COPY[fallbackCode] ?? ENGINE_ERROR_COPY.UNKNOWN;
+  const copy = ERROR_COPY[code] ?? fallback;
+  const english = lang?.trim().toLowerCase().startsWith('en');
+  const { title, why, next } = english
+    ? copy.en ?? fallback.en ?? ENGINE_ERROR_COPY.UNKNOWN.en
+    : copy;
+  const requestId = publicRequestId(res.getHeader('x-request-id'))
+    ?? publicRequestId(req.get('x-request-id'))
+    ?? publicRequestId(meta?.requestId);
+  const traceId = publicRequestId(meta?.traceId);
+  const upstreamStatus = meta?.upstreamStatus;
+  const retry = error?.retryAfterSeconds;
+  const details = publicDetails(code, error?.details, title);
+  const response: ClientErrorBody = {
+    statusCode: status,
+    error: {
+      code,
+      message: title,
+      userCopy: { title, why, next },
+      ...(status === 429 && typeof retry === 'number' && Number.isSafeInteger(retry) && retry > 0 && retry <= 86_400
+        ? { retryAfterSeconds: retry } : {}),
+      ...(details ? { details } : {}),
+    },
+    meta: {
+      engineCode: publicErrorCode(meta?.engineCode) ?? code,
+      ...(typeof upstreamStatus === 'number' && Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus < 600
+        ? { upstreamStatus } : {}),
+      ...(requestId ? { requestId } : {}),
+      ...(traceId ? { traceId } : {}),
+    },
+  };
+  res.status(status).json(response);
+  return response;
+}
+
+export function writeHttpException(req: Request, res: Response, error: unknown): ClientErrorBody | undefined {
+  if (error instanceof WriteNotAllowedError) {
+    return writeHttpError(req, res, HttpStatus.FORBIDDEN, { error: { code: error.code } });
+  }
+  if (error instanceof HttpException) {
+    return writeHttpError(req, res, error.getStatus(), error.getResponse());
+  }
+  return writeHttpError(req, res, HttpStatus.INTERNAL_SERVER_ERROR);
+}

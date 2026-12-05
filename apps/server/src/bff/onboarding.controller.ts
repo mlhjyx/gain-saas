@@ -284,7 +284,7 @@ export class OnboardingController {
         companyId = null;
         await this.clearCompanyId(tenant.workspaceId);
       } else if (fetched.status >= 400) {
-        throw this.engineHttpError(fetched.status, fetched.body);
+        throw this.engine.clientException(fetched.status, fetched.body, fetched.headers);
       } else {
         existing = (fetched.body as { data?: EngineCompany } | null)?.data ?? null;
       }
@@ -335,7 +335,7 @@ export class OnboardingController {
         body: createBody,
         headers,
       });
-      if (result.status >= 400) throw this.engineHttpError(result.status, result.body);
+      if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
       const createdId = (result.body as { data?: { id?: unknown } } | null)?.data?.id;
       if (typeof createdId !== 'string') {
         throw new HttpException(
@@ -380,7 +380,7 @@ export class OnboardingController {
       await this.clearCompanyId(tenant.workspaceId);
       return { data: { started: false } };
     }
-    if (fetched.status >= 400) throw this.engineHttpError(fetched.status, fetched.body);
+    if (fetched.status >= 400) throw this.engine.clientException(fetched.status, fetched.body, fetched.headers);
     const preview = await this.fetchPreview(tenant, companyId);
     return { data: { started: true, preview } };
   }
@@ -406,7 +406,7 @@ export class OnboardingController {
         companyId = null;
         await this.clearCompanyId(tenant.workspaceId);
       } else if (fetched.status >= 400) {
-        throw this.engineHttpError(fetched.status, fetched.body);
+        throw this.engine.clientException(fetched.status, fetched.body, fetched.headers);
       } else {
         before = await this.fetchPreviewSafe(tenant, companyId);
         if (isUnderstandingPending(before)) {
@@ -435,7 +435,7 @@ export class OnboardingController {
       const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/onboarding-facts`, {
         body: facts,
       });
-      if (result.status >= 400) throw this.engineHttpError(result.status, result.body);
+      if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
       await this.prisma.workspace.update({
         where: { id: tenant.workspaceId },
         data: { onboardingCompletedAt: new Date(), onboardingCompanyId: companyId },
@@ -470,19 +470,9 @@ export class OnboardingController {
     const headers: Record<string, string> = {};
     if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
 
-    let result;
-    try {
-      result = await this.callEngine(tenant, 'POST', '/companies', { body, headers });
-    } catch (err) {
-      throw new HttpException(
-        this.engine.toClientError(502, { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: err instanceof Error ? err.message : String(err) } }),
-        502,
-      );
-    }
+    const result = await this.callEngine(tenant, 'POST', '/companies', { body, headers });
     if (result.status >= 400) {
-      const clientStatus = this.engine.toClientStatus(result.status, result.body);
-      res.status(clientStatus);
-      return this.engine.toClientError(result.status, result.body);
+      throw this.engine.clientException(result.status, result.body, result.headers);
     }
     const createdCompanyId = (result.body as { data?: { id?: unknown } } | null)?.data?.id;
     if (typeof createdCompanyId !== 'string') {
@@ -537,7 +527,7 @@ export class OnboardingController {
     body: Record<string, string>,
   ): Promise<void> {
     const result = await this.callEngine(tenant, 'PATCH', `/companies/${companyId}`, { body });
-    if (result.status >= 400) throw this.engineHttpError(result.status, result.body);
+    if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
   }
 
   /** 为失败/未启动的草稿启动一次理解。 */
@@ -549,7 +539,7 @@ export class OnboardingController {
     if (result.status >= 400) {
       const code = (result.body as { error?: { code?: unknown } } | null)?.error?.code;
       if (code === 'UNDERSTANDING_ALREADY_PENDING') return; // 上一轮还在排队/进行中，直接返回当前状态
-      throw this.engineHttpError(result.status, result.body);
+      throw this.engine.clientException(result.status, result.body, result.headers);
     }
   }
 
@@ -562,22 +552,14 @@ export class OnboardingController {
   ) {
     try {
       return await this.engine.call(tenant, method, path, options);
-    } catch (err) {
-      throw new HttpException(
-        this.engine.toClientError(502, {
-          error: {
-            code: 'MODEL_UPSTREAM_UNUSABLE',
-            message: err instanceof Error ? err.message : String(err),
-          },
-        }),
-        502,
-      );
+    } catch {
+      throw new HttpException({ error: { code: 'MODEL_UPSTREAM_UNUSABLE' } }, 502);
     }
   }
 
   private async fetchPreview(tenant: TenantRequestContext, companyId: string): Promise<EnginePreview> {
     const result = await this.callEngine(tenant, 'GET', `/companies/${companyId}/understanding-preview`);
-    if (result.status >= 400) throw this.engineHttpError(result.status, result.body);
+    if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
     const preview = (result.body as { data?: EnginePreview } | null)?.data;
     if (!preview || typeof preview !== 'object') {
       throw new HttpException(
@@ -597,13 +579,6 @@ export class OnboardingController {
     } catch {
       return null; // 引擎的 onboarding-facts 接口仍按真实理解状态决定是否可写。
     }
-  }
-
-  private engineHttpError(status: number, body: unknown): HttpException {
-    return new HttpException(
-      this.engine.toClientError(status, body),
-      this.engine.toClientStatus(status, body),
-    );
   }
 }
 
