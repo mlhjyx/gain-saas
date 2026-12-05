@@ -4,6 +4,7 @@ import type { Prisma } from '@prisma/client';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { CampaignPlanEngineClient } from './campaign-plan-engine.client.js';
+import { plannerDbNow } from './campaign-plan-recovery.js';
 import type { CampaignTenant } from './campaign.service.js';
 
 /**
@@ -91,6 +92,7 @@ export class CampaignReplanService {
             engineRunRef: `campaign-plan-${jobId}`,
             replanOfJobId: job.id,
             createdBy: tenant.userId,
+            updatedAt: await plannerDbNow(tx),
           },
         });
       } catch (error) {
@@ -163,7 +165,7 @@ export class CampaignReplanService {
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await tx.campaignPlanJob.updateMany({
         where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
-        data: accepted ? { state: 'RUNNING' } : { updatedAt: new Date() },
+        data: { state: accepted ? 'RUNNING' : 'PENDING', updatedAt: await plannerDbNow(tx) },
       });
       await tx.campaignDecisionTrace
         .create({

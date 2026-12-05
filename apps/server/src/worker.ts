@@ -62,23 +62,6 @@ async function bootstrap(): Promise<void> {
 
   // Local recovery and expiry run independently of engine event intake.
   const prisma = app.get(PrismaService);
-  if (config.CAMPAIGN_PLAN_RECOVERY_ENABLED) {
-    const timeoutMinutes = plannerTimeoutMinutes(config.CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES);
-    let recovering = false;
-    const recoverPlanner = async () => {
-      if (recovering) return;
-      recovering = true;
-      try {
-        await recoverOverduePlannerJobs(prisma, new Date(), timeoutMinutes);
-      } catch {
-        logger.warn('规划作业巡检失败，下轮重试');
-      } finally {
-        recovering = false;
-      }
-    };
-    setInterval(() => void recoverPlanner(), PLANNER_RECOVERY_INTERVAL_MS);
-    void recoverPlanner();
-  }
 
   let expiring = false;
   const expireInbox = async () => {
@@ -101,9 +84,30 @@ async function bootstrap(): Promise<void> {
   };
   setInterval(() => void expireInbox(), 15 * 60_000).unref();
   await expireInbox();
+  // On startup, processing the inbox and pulling the engine outbox take precedence.
   await tick();
   if (enabled) {
     setInterval(() => void tick(), config.EVENT_CONSUMER_INTERVAL_MS);
+  }
+
+  if (config.CAMPAIGN_PLAN_RECOVERY_ENABLED) {
+    const timeoutMinutes = plannerTimeoutMinutes(config.CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES);
+    let recovering = false;
+    const recoverPlanner = async () => {
+      if (recovering) return;
+      recovering = true;
+      try {
+        await recoverOverduePlannerJobs(prisma, timeoutMinutes, {
+          projectReadyReceipts: (workspaceId, eventIds) => consumer.retryPlannerFailureReceipts(workspaceId, eventIds),
+        });
+      } catch {
+        logger.warn('规划作业巡检失败，下轮重试');
+      } finally {
+        recovering = false;
+      }
+    };
+    await recoverPlanner();
+    setInterval(() => void recoverPlanner(), PLANNER_RECOVERY_INTERVAL_MS);
   }
 }
 

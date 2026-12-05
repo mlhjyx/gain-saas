@@ -1,4 +1,4 @@
-import { PLANNER_CALLBACK_OVERDUE, recordLatePlannerResult } from '../campaign/campaign-plan-recovery.js';
+import { PLANNER_CALLBACK_OVERDUE, plannerDbNow, recordLatePlannerResult } from '../campaign/campaign-plan-recovery.js';
 import { eraseFollowupOutcomes } from '../followup/outcome-erasure.js';
 import { eraseFollowupMail } from '../followup/mail-erasure.js';
 import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
@@ -380,6 +380,20 @@ export class EventConsumerService implements OnModuleInit {
     }
 
     return { pulled, acked };
+  }
+
+  async retryPlannerFailureReceipts(workspaceId: string, eventIds: string[]): Promise<void> {
+    const pending = await this.prisma.withWorkspace(workspaceId, async (tx) => tx.eventInbox.findMany({
+      where: {
+        workspaceId, eventId: { in: eventIds }, type: 'CampaignPlanJobFailed', projectionStatus: 'PENDING',
+        projectionNextAttemptAt: { lte: await plannerDbNow(tx) },
+      },
+      select: {
+        eventId: true, workspaceId: true, type: true, payload: true,
+        occurredAt: true, aggregateId: true, projectionAttempts: true,
+      },
+    }));
+    for (const event of pending) await this.projectEvent(event);
   }
 
   private async retryPendingProjections(workspaceId: string): Promise<void> {

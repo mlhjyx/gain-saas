@@ -244,7 +244,7 @@ model CampaignPlanJob {
 model CampaignPlanJobRecovery {
   workspaceId String @map("workspace_id") @db.Uuid
   campaignId String @map("campaign_id") @db.Uuid
-  jobId String @id @map("job_id") @db.Uuid
+  jobId String @map("job_id") @db.Uuid
   previousState CampaignPlanJobState @map("previous_state")
   newState CampaignPlanJobState @default(NEEDS_HUMAN) @map("new_state")
   reason String @db.VarChar(64)
@@ -256,6 +256,7 @@ model CampaignPlanJobRecovery {
   inboxEventId String? @map("inbox_event_id") @db.VarChar(36)
   inboxStatus EventProjectionStatus? @map("inbox_status")
   lateSuccessAt DateTime? @map("late_success_at")
+  lateSuccessAckAt DateTime? @map("late_success_ack_at")
   latePlanHash String? @map("late_plan_hash") @db.VarChar(64)
   lateFailureAt DateTime? @map("late_failure_at")
   lateFailureCode String? @map("late_failure_code") @db.VarChar(64)
@@ -265,7 +266,7 @@ model CampaignPlanJobRecovery {
 
   job CampaignPlanJob @relation(fields: [workspaceId, campaignId, jobId], references: [workspaceId, campaignId, id], onDelete: Cascade, map: "campaign_plan_job_recovery_job_fkey")
 
-  @@unique([workspaceId, campaignId, jobId], map: "campaign_plan_job_recovery_workspace_campaign_job_key")
+  @@id([workspaceId, campaignId, jobId])
   @@index([workspaceId, disposedAt, jobId], map: "campaign_plan_job_recovery_workspace_queue_idx")
   @@map("campaign_plan_job_recovery")
 }

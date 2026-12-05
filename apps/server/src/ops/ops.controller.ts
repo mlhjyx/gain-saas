@@ -73,14 +73,26 @@ export class OpsController {
     }
     const pageSize = 25;
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const anchor = after ? await tx.campaignPlanJobRecovery.findFirst({
+        where: { workspaceId, jobId: after, responsibleUserId: null },
+        select: { disposedAt: true, jobId: true },
+      }) : null;
+      if (after && !anchor) {
+        throw new BadRequestException({ error: { code: 'PLANNER_RECOVERY_INVALID_FILTER' } });
+      }
       const rows = await tx.campaignPlanJobRecovery.findMany({
         where: {
           workspaceId,
           ...(jobId ? { jobId } : { responsibleUserId: null }),
+          ...(anchor ? {
+            OR: [
+              { disposedAt: { lt: anchor.disposedAt } },
+              { disposedAt: anchor.disposedAt, jobId: { lt: anchor.jobId } },
+            ],
+          } : {}),
         },
         orderBy: [{ disposedAt: 'desc' }, { jobId: 'desc' }],
         take: pageSize + 1,
-        ...(after ? { cursor: { jobId: after }, skip: 1 } : {}),
       });
       const items = rows.slice(0, pageSize);
       return { items, next: rows.length > pageSize ? items.at(-1)?.jobId ?? null : null };

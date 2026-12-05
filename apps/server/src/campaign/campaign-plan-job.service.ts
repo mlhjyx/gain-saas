@@ -16,7 +16,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { CampaignService, type CampaignTenant } from './campaign.service.js';
 import { CampaignPlanEngineClient } from './campaign-plan-engine.client.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
-import { PLANNER_CALLBACK_OVERDUE, planRecoveryView, recordLatePlannerResult } from './campaign-plan-recovery.js';
+import { PLANNER_CALLBACK_OVERDUE, planRecoveryView, plannerDbNow, recordLatePlannerResult } from './campaign-plan-recovery.js';
 
 /**
  * M2.1：受限 Campaign 规划 job 的编排（docs/superpowers/plans/2026-11-08-campaign-planner-m2-1.md
@@ -230,6 +230,7 @@ export class CampaignPlanJobService {
             ...(parsed.data.icpId !== undefined ? { icpId: parsed.data.icpId } : {}),
             engineRunRef: `campaign-plan-${nextJobId}`,
             createdBy: tenant.userId,
+            updatedAt: await plannerDbNow(tx),
           },
         });
         return { jobId: nextJobId, job: createdJob };
@@ -287,7 +288,7 @@ export class CampaignPlanJobService {
     const created = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await tx.campaignPlanJob.updateMany({
         where: { id: jobId, workspaceId: tenant.workspaceId, state: 'PENDING' },
-        data: accepted ? { state: 'RUNNING' } : { updatedAt: new Date() },
+        data: { state: accepted ? 'RUNNING' : 'PENDING', updatedAt: await plannerDbNow(tx) },
       });
       return tx.campaignPlanJob.findFirst({
         where: { id: jobId, workspaceId: tenant.workspaceId },
