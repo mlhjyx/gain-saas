@@ -25,7 +25,9 @@ export class AuditService {
           actorId: input.actorId,
           ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
           action: input.action,
-          target: input.target,
+          target: input.realm === 'ops' && /[^\s@]+@[^\s@]+\.[^\s@]+/u.test(input.target ?? '')
+            ? null
+            : input.target,
           detail: input.detail as Prisma.InputJsonValue | undefined,
         },
       })

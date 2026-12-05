@@ -70,6 +70,7 @@ export async function eraseFollowupMail(
   const aliasKeys = new Set(outbound.flatMap(row => row.subjects.map(item => item.subjectId)));
   const knownContacts = new Set(outbound.filter(row => row.subjects.length > 0).map(row => row.thread?.touch?.contactId));
   const draftRefs = new Map(drafts.map(draft => [draft.id, draft.contactRef]));
+  const addresses: { ref: string; email: string }[] = [];
   if (links) {
     const identifiable = [
       ...drafts.map(row => ({ ref: row.contactRef, email: row.recipientEmail, purpose: OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL })),
@@ -81,7 +82,10 @@ export async function eraseFollowupMail(
       })),
     ];
     for (const { ref, email, purpose } of identifiable) {
-      const keys = links.addressKeysBeforeErasure(workspaceId, email, purpose);
+      const address = links.readAddressBeforeErasure(workspaceId, email, purpose);
+      if (!address) continue;
+      if (ref) addresses.push({ ref, email: address });
+      const keys = links.addressKeysBeforeErasure(workspaceId, address);
       if (keys.length && ref) knownContacts.add(ref);
       for (const key of keys) aliasKeys.add(key);
     }
@@ -111,7 +115,7 @@ export async function eraseFollowupMail(
     data: { erasureHoldAt: now },
   });
   return {
-    at: now, draftIds, contactIds, contactPointIds, outreachRefs, messageIds: targets.map(row => row.id),
+    at: now, draftIds, contactIds, contactPointIds, outreachRefs, addresses, messageIds: targets.map(row => row.id),
     sendIds: sends.map(row => row.id),
     replyIds: [...new Set([...replies.map(row => row.id), ...targets.flatMap(row => row.replyId ? [row.replyId] : [])])],
     deleted: erased + removedTouches.count,

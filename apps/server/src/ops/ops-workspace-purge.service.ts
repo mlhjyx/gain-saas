@@ -392,9 +392,12 @@ export class OpsWorkspacePurgeService {
       `;
       if (removedPrincipals.count) freshDeletedCounts.followup_service_principal = removedPrincipals.count;
 
-      // 4. 脱敏该工作空间的租户域审计日志（抹除明文 detail 与 target，保留无 PII 审计骨架）
+      // 4. 清除该工作空间各域审计中的主体副本，保留操作人 ID、动作和时间。
       const redactedAudit = await tx.auditLog.updateMany({
-        where: { workspaceId, realm: { in: ['tenant', 'service'] } },
+        where: {
+          workspaceId,
+          OR: [{ target: { not: null } }, { detail: { not: { redacted: true } } }],
+        },
         data: { detail: { redacted: true }, target: null },
       });
       if (redactedAudit.count > 0) {
