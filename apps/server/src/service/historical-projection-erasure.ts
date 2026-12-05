@@ -73,6 +73,38 @@ export function historicalReferrals(rows: Awaited<ReturnType<typeof historicalAu
   });
 }
 
+function* snapshotContacts(snapshot: Prisma.JsonValue) {
+  const data = record(snapshot);
+  for (const key of ['contact_refs', 'contacts']) {
+    const contacts = data?.[key];
+    if (!Array.isArray(contacts)) continue;
+    for (const value of contacts) {
+      const contact = record(value);
+      const ref = subjectRefs(contact, CONTACT_KEYS)[0] ?? uuid(contact?.id);
+      if (ref && contact) yield { ref, contact };
+    }
+  }
+}
+
+export function historicalContactAddresses(
+  snapshots: readonly { snapshot: Prisma.JsonValue }[],
+  auditSubjects: Awaited<ReturnType<typeof historicalAuditSubjects>>,
+): ErasureAddress[] {
+  const addresses: ErasureAddress[] = [];
+  const add = (ref: string | undefined, value: unknown) => {
+    if (!ref || typeof value !== 'string') return;
+    const email = value.trim().toLowerCase();
+    if (email.length <= 320 && /^[^*\s@]+@[^\s@]+\.[^\s@]+$/u.test(email)) {
+      addresses.push({ ref, email, shared: isRoleMailbox(email) });
+    }
+  };
+  for (const { snapshot } of snapshots) {
+    for (const { ref, contact } of snapshotContacts(snapshot)) add(ref, contact.email);
+  }
+  for (const row of auditSubjects) add(auditContactRefs(row, row.detail)[0], row.detail.contactEmail ?? row.detail.email);
+  return addresses;
+}
+
 /** Terms in unbound historical text are usable only when every known owner is being erased. */
 export function historicalProjectionRedactor(input: {
   companyRef: string | null;
@@ -121,19 +153,12 @@ export function historicalProjectionRedactor(input: {
     const company = record(data?.company_ref);
     const companyRef = uuid(company?.canonical_company_id);
     addCompany(companyRef, company?.name, company?.domain);
-    for (const key of ['contact_refs', 'contacts']) {
-      const contacts = data?.[key];
-      if (!Array.isArray(contacts)) continue;
-      for (const value of contacts) {
-        const contact = record(value);
-        const ref = subjectRefs(contact, CONTACT_KEYS)[0] ?? uuid(contact?.id);
-        if (ref && companyRef) {
-          const owner = contactCompanies.get(ref);
-          contactCompanies.set(ref, owner === undefined || owner === companyRef ? companyRef : null);
-        }
-        addName(ref, contact?.full_name ?? contact?.fullName ?? contact?.name);
-        addEmail(ref, contact?.email);
+    for (const { ref, contact } of snapshotContacts(snapshot)) {
+      if (companyRef) {
+        const owner = contactCompanies.get(ref);
+        contactCompanies.set(ref, owner === undefined || owner === companyRef ? companyRef : null);
       }
+      addName(ref, contact.full_name ?? contact.fullName ?? contact.name);
     }
   }
   for (const { ref, email, shared } of input.addresses) addEmail(ref, email, shared);
@@ -149,7 +174,6 @@ export function historicalProjectionRedactor(input: {
     const { detail } = row;
     const ref = auditContactRefs(row, detail)[0];
     addName(ref, detail.full_name ?? detail.fullName ?? detail.contactName);
-    addEmail(ref, detail.contactEmail ?? detail.email);
     addEmail(ref, detail.recipientMasked);
     if (row.action === REFERRAL_ACTION) addEmail(uuid(detail.newContactRef), detail.referredEmailMasked);
     const companyRef = subjectRefs(detail, COMPANY_KEYS)[0] ?? (ref ? companyForContact(ref) : uuid(row.target));
@@ -179,10 +203,10 @@ export function historicalProjectionRedactor(input: {
     }
     return false;
   };
-  const text = (value: string) => value.replace(pattern, (match, email, emailHost, hostname) => {
+  const text = (value: string, replacement = ERASED) => value.replace(pattern, (match, email, emailHost, hostname) => {
     const owned = email ? emails.get(email.toLowerCase()) ?? domainOwned(emailHost.toLowerCase())
       : hostname ? domainOwned(hostname.toLowerCase()) : names.get(match.toLowerCase());
-    return owned ? ERASED : match;
+    return owned ? replacement : match;
   });
 
   const foreignSubject = (contacts: string[], companies: string[]) => {
@@ -294,8 +318,11 @@ export async function eraseHistoricalPurgeReasons(
         ${after ? Prisma.sql`AND id > ${after}::uuid` : Prisma.empty}
       ORDER BY id LIMIT ${take}
     `))) {
-      const reason = redact.text(row.reason);
-      if (reason === row.reason) continue;
+      const erased = redact.text(row.reason);
+      if (erased === row.reason) continue;
+      // Both reason columns hold at most 500 characters. Use a shorter
+      // replacement when expanding matches would exceed the database limit.
+      const reason = [...erased].length <= 500 ? erased : redact.text(row.reason, '…');
       affected += await tx.$executeRaw(Prisma.sql`
         UPDATE ${table} SET ${column} = ${reason}
         WHERE workspace_id = ${workspaceId}::uuid AND id = ${row.id}::uuid AND ${column} = ${row.reason}

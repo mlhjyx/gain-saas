@@ -95,7 +95,12 @@ async function shredMessages(tx: Prisma.TransactionClient, workspaceId: string, 
 
 export async function eraseFollowupMail(
   tx: Prisma.TransactionClient, workspaceId: string,
-  input: { buyerCompanyId: string | null; contactIds: string[]; referrals: readonly Referral[] },
+  input: {
+    buyerCompanyId: string | null;
+    contactIds: string[];
+    referrals: readonly Referral[];
+    historicalAddresses: readonly ErasureAddress[];
+  },
   links?: FollowupMailLinksService,
 ) {
   const { buyerCompanyId } = input;
@@ -134,7 +139,7 @@ export async function eraseFollowupMail(
   const contactPointIds = [...new Set([...touches, ...drafts].flatMap(row => row.contactPointId ? [row.contactPointId] : []))];
   const draftIds = drafts.map(draft => draft.id);
 
-  const [outbound, sends, replies, addresses] = await Promise.all([
+  const [outbound, sends, replies, storedAddresses] = await Promise.all([
     tx.followupMessage.findMany({
       where: { workspaceId, direction: 'outbound', threadId: { in: threadIds }, erasedAt: null },
       select: {
@@ -152,6 +157,7 @@ export async function eraseFollowupMail(
     }),
     links ? recipientAddresses(tx, workspaceId, links) : [],
   ]);
+  const addresses = [...storedAddresses, ...input.historicalAddresses];
   const erasedRefs = new Set(outreachRefs);
   const aliasKeys = new Set(outbound.flatMap(row => row.subjects.map(item => item.subjectId)));
   const knownContacts = new Set(outbound.filter(row => row.subjects.length > 0).map(row => row.thread?.touch?.contactId));

@@ -18,6 +18,7 @@ import {
   eraseHistoricalPurgeReasons,
   erasurePages,
   historicalAuditSubjects,
+  historicalContactAddresses,
   historicalProjectionRedactor,
   historicalReferrals,
 } from './historical-projection-erasure.js';
@@ -749,17 +750,20 @@ export class EventConsumerService implements OnModuleInit {
     }
 
     const deletionRequestId = refId || event.eventId;
-    const auditSubjects = await historicalAuditSubjects(tx, workspaceId);
+    const [auditSubjects, qualifiedLeads] = await Promise.all([
+      historicalAuditSubjects(tx, workspaceId),
+      tx.qualifiedLead.findMany({
+        where: { workspaceId },
+        select: { id: true, leadId: true, eventId: true, snapshot: true },
+      }),
+    ]);
     const mailErase = await eraseFollowupMail(tx, workspaceId, {
       buyerCompanyId: companyRef, contactIds: contactRefs, referrals: historicalReferrals(auditSubjects),
+      historicalAddresses: historicalContactAddresses(qualifiedLeads, auditSubjects),
     }, this.followupMail);
     const { outreachRefs, contactPointIds, draftIds } = mailErase;
     const targetRefs = new Set<string>(outreachRefs);
     const erasedContactIds = new Set(mailErase.contactIds);
-    const qualifiedLeads = await tx.qualifiedLead.findMany({
-      where: { workspaceId },
-      select: { id: true, leadId: true, eventId: true, snapshot: true },
-    });
     const companyNames: { contactRef: string; companyName: string | null }[] = [];
     if (companyRef) {
       for await (const row of erasurePages((after, take) => tx.outreachDraft.findMany({
