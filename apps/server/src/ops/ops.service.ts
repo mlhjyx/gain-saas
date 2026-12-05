@@ -210,8 +210,8 @@ export class OpsService {
     });
   }
 
-  private requireOwnerPool(db: { ownerPool: unknown }, actionLabel: string): void {
-    if (!db.ownerPool) {
+  private requireOwnerPool(db: { hasOwnerPool: boolean }, actionLabel: string): void {
+    if (!db.hasOwnerPool) {
       throw new BadRequestException({
         error: { code: 'OWNER_REQUIRED', message: `${actionLabel}需要 OWNER_DATABASE_URL` },
       });
@@ -245,8 +245,8 @@ export class OpsService {
           `SELECT DISTINCT ON (role) role, state, last_seen_at FROM runtime_process_lease ORDER BY role, last_seen_at DESC`,
         )),
       ]);
-    const deadDeliveries = db.ownerPool
-      ? await this.safe(() => db.ownerQuery(`SELECT count(*)::text n FROM outbox_delivery WHERE status = 'DEAD'`), [{ n: '-1' }])
+    const deadDeliveries = db.hasOwnerPool
+      ? await this.safe(() => db.ownerRead('outbox.dead_overview'), [{ n: '-1' }])
       : [{ n: '-1' }];
     return {
       engine,
@@ -293,10 +293,7 @@ export class OpsService {
     const before = await db.query(`SELECT key, status FROM data_provider WHERE key = $1`, [key]);
     if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: `provider ${key} 不存在` } });
     this.requireOwnerPool(db, '切换数据源状态');
-    const after = await db.ownerQuery(
-      `UPDATE data_provider SET status = $2 WHERE key = $1 RETURNING key, status`,
-      [key, status],
-    );
+    const after = await db.ownerWrite('data_provider.status', [key, status], actorId);
     await this.audit.record({ realm: 'ops', actorId, action: 'provider.status', target: key, detail: { before: before[0], after: after[0] } });
     return {
       provider: after[0],
@@ -347,10 +344,7 @@ export class OpsService {
     const before = await db.query(`SELECT id::text, source_key, status FROM monitored_source WHERE id = $1`, [id]);
     if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
     this.requireOwnerPool(db, '修改源状态');
-    const rows = await db.ownerQuery(
-      `UPDATE monitored_source SET status = $2, updated_at = now() WHERE id = $1 RETURNING id::text, source_key, status`,
-      [id, status],
-    );
+    const rows = await db.ownerWrite('monitored_source.status', [id, status], actorId);
     await this.audit.record({ realm: 'ops', actorId, action: 'source.status', target: String(before[0].source_key), detail: { before: before[0], after: rows[0] } });
     return { source: rows[0] };
   }
@@ -447,7 +441,7 @@ export class OpsService {
       throw new ConflictException({ error: { code: 'HAS_DATA', message: '该源已有抓取/实体数据,不能删除;请改用 ARCHIVED' } });
     }
     this.requireOwnerPool(db, '删除');
-    const rows = await db.ownerQuery<{ source_key: string }>(`DELETE FROM monitored_source WHERE id = $1 RETURNING source_key`, [id]);
+    const rows = await db.ownerWrite<{ source_key: string }>('monitored_source.delete', [id], actorId);
     await this.audit.record({ realm: 'ops', actorId, action: 'source.delete', target: String(rows[0]?.source_key ?? id), detail: { before: before[0] } });
     return { deleted: rows[0]?.source_key };
   }
@@ -469,11 +463,8 @@ export class OpsService {
     if (dup.length > 0) throw new ConflictException({ error: { code: 'DUPLICATE', message: `source_key 已存在:${b.sourceKey}` } });
     this.requireOwnerPool(db, '新建源');
     const id = randomUUID();
-    const rows = await db.ownerQuery(
-      `INSERT INTO monitored_source
-         (id, provider_key, source_key, label, config, sector_tags, region, series_key, status, cadence, next_fetch_at, created_at, updated_at)
-       VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, 'ACTIVE', $9::jsonb, $10, now(), now())
-       RETURNING id::text, provider_key, source_key, label, config, sector_tags, region, series_key, status, cadence, next_fetch_at, created_at, updated_at`,
+    const rows = await db.ownerWrite(
+      'monitored_source.create',
       [
         id,
         b.providerKey,
@@ -486,6 +477,7 @@ export class OpsService {
         b.cadence ? JSON.stringify(b.cadence) : null,
         b.nextFetchAt ? new Date(b.nextFetchAt).toISOString() : null,
       ],
+      actorId,
     );
     await this.audit.record({
       realm: 'ops',
@@ -507,26 +499,16 @@ export class OpsService {
     );
     if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
     this.requireOwnerPool(db, '更新源');
-    const sets: string[] = [];
-    const params: unknown[] = [];
-    const add = (column: string, value: unknown, cast = ''): void => {
-      params.push(value);
-      sets.push(`${column} = $${params.length}${cast}`);
-    };
     const b = parsed.data;
-    if (b.label !== undefined) add('label', b.label);
-    if (b.config !== undefined) add('config', JSON.stringify(b.config), '::jsonb');
-    if (b.sectorTags !== undefined) add('sector_tags', b.sectorTags === null ? null : JSON.stringify(b.sectorTags), '::jsonb');
-    if (b.region !== undefined) add('region', b.region);
-    if (b.seriesKey !== undefined) add('series_key', b.seriesKey);
-    if (b.cadence !== undefined) add('cadence', b.cadence === null ? null : JSON.stringify(b.cadence), '::jsonb');
-    sets.push('updated_at = now()');
-    params.push(id);
-    const rows = await db.ownerQuery(
-      `UPDATE monitored_source SET ${sets.join(', ')} WHERE id = $${params.length}
-       RETURNING id::text, provider_key, source_key, label, config, sector_tags, region, series_key, status, cadence, next_fetch_at, created_at, updated_at`,
-      params,
-    );
+    const changes = JSON.stringify({
+      label: b.label,
+      config: b.config,
+      sector_tags: b.sectorTags,
+      region: b.region,
+      series_key: b.seriesKey,
+      cadence: b.cadence,
+    });
+    const rows = await db.ownerWrite('monitored_source.update', [id, changes], actorId);
     await this.audit.record({
       realm: 'ops',
       actorId,
@@ -596,9 +578,9 @@ export class OpsService {
     let warning: string | undefined;
     const engineMap = new Map<string, { id: string; name: string; createdAt: string | null }>();
 
-    if (db.ownerPool) {
-      const engineRows = await db.ownerQuery<{ id: string; name: string; created_at: Date | string }>(
-        `SELECT id::text, name, created_at FROM workspace ORDER BY created_at ASC`,
+    if (db.hasOwnerPool) {
+      const engineRows = await db.ownerRead<{ id: string; name: string; created_at: Date | string }>(
+        'workspace.reconcile',
       );
       for (const row of engineRows) {
         engineMap.set(row.id, {

@@ -309,22 +309,14 @@ export class OpsAlertsService {
             [ENGINE_LEASE_ROLES],
           )
           .catch(() => []),
-        db.ownerPool
+        db.hasOwnerPool
           ? db
-              .ownerQuery(
-                `SELECT provider_key,
-                        count(*)::int AS total,
-                        count(*) FILTER (WHERE outcome = 'error')::int AS errors,
-                        count(*) FILTER (WHERE error_code = 'rate_limited')::int AS rate_limited
-                 FROM contact_enrichment_attempt
-                 WHERE attempted_at > now() - interval '24 hours'
-                 GROUP BY provider_key`,
-              )
+              .ownerRead('contact_enrichment.provider_health')
               .catch(() => [])
           : Promise.resolve([]),
-        db.ownerPool
+        db.hasOwnerPool
           ? db
-              .ownerQuery(`SELECT count(*)::int AS n FROM outbox_delivery WHERE status = 'DEAD'`)
+              .ownerRead('outbox.dead_alerts')
               .catch(() => [])
           : Promise.resolve([]),
         this.probeEngineReady(),
