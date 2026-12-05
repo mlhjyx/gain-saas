@@ -41,7 +41,7 @@ export interface InboundKeys extends MailboxScope {
 }
 
 export const threadContext = {
-  touch: { include: { delivery: { include: { engagement: { select: { buyerCompanyId: true } } } } } },
+  touch: { include: { delivery: { include: { engagement: { select: { buyerCompanyId: true, productLineId: true } } } } } },
 } satisfies Prisma.FollowupThreadInclude;
 
 function generatedIds(
@@ -174,7 +174,7 @@ export class FollowupMailLinksService {
   ) {
     const touch = await tx.followupTouch.findFirstOrThrow({
       where: { id: touchId, workspaceId },
-      include: { delivery: { include: { engagement: { select: { buyerCompanyId: true } } } } },
+      include: { delivery: { include: { engagement: { select: { buyerCompanyId: true, productLineId: true } } } } },
     });
     const mailboxScope = mailboxId ? `mailbox:${mailboxId}` : 'legacy';
     const existing = await tx.followupThread.findUnique({

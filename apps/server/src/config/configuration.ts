@@ -54,6 +54,7 @@ const schema = z.object({
     .string()
     .default('false')
     .transform((v) => v === 'true'),
+  FOLLOWUP_OUTCOME_DISPATCH_ENABLED: z.string().default('false').transform(v => v === 'true'),
   EVENT_CONSUMER_INTERVAL_MS: z.coerce.number().default(120_000),
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
   // 逻辑回退可暂停跟进派生和查询，继续执行擦除与旧投影。

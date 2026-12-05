@@ -22,7 +22,6 @@ import { TenantGuard } from './tenant.guard.js';
 import { SessionService } from './session.service.js';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import { EngineHttp } from '../bff/engine-http.js';
-import { OutreachFeedbackRelayService } from '../outreach/outreach-feedback-relay.service.js';
 import { ServiceModule } from '../service/service.module.js';
 
 /**
@@ -34,7 +33,7 @@ import { ServiceModule } from '../service/service.module.js';
 @Module({
   imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
   controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, WorkspacesController, WorkspaceContextController],
-  providers: [AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, OutreachFeedbackRelayService, QgoService],
-  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, OutreachFeedbackRelayService, RealtimeEventsModule],
+  providers: [AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService],
+  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule],
 })
 export class TenantModule {}
