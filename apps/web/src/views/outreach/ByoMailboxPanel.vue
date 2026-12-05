@@ -5,6 +5,7 @@ import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Switch } fr
 
 import { formatDateTime } from '@gain-saas/shared';
 
+import { failureText } from '#/api/gainos';
 import {
   outreachByoApi,
   type ByoMailboxView,
@@ -68,11 +69,8 @@ const verifyingDomainId = ref<string | null>(null);
 const dkimSelectors = ref<Record<string, string>>({});
 
 function extractErrorMessage(err: unknown): string {
-  const apiMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data
-    ?.error?.message;
-  if (typeof apiMsg === 'string' && apiMsg.trim()) return apiMsg;
-  if (err instanceof Error && err.message.trim()) return err.message;
-  return $t('outreach-byo.actionFailed');
+  const copy = failureText(err);
+  return copy.next ? `${copy.title} · ${copy.next}` : copy.title;
 }
 
 async function loadAll(): Promise<void> {

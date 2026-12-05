@@ -1528,7 +1528,7 @@ model ModelCallLog {
 }
 
 /// 登录/注册/接受邀请的持久化限流计数(替代单进程内存 Map)。
-/// key 形如 "tenant-login:<ip>:<email>";窗口从首次尝试固定,成功后清除。
+/// key 形如 "tenant-login:<hmac-sha256-hex>";窗口从首次计数固定,登录成功后清除。
 model AuthThrottle {
   key       String   @id
   count     Int      @default(0)

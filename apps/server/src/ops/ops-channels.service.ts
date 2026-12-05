@@ -96,12 +96,12 @@ function validationError(error: z.ZodError): BadRequestException {
 }
 
 function engineError(result: OpsEngineResult): HttpException {
-  const err = (result.body as { error?: { code?: string; message?: string } } | null)?.error;
+  const err = (result.body as { error?: { code?: string } } | null)?.error;
   return new HttpException(
     {
       error: {
         code: err?.code ?? 'ENGINE_ERROR',
-        message: err?.message ?? `engine responded ${result.status}`,
+        message: `引擎渠道接口返回 HTTP ${result.status}`,
       },
     },
     result.status >= 400 ? result.status : 502,

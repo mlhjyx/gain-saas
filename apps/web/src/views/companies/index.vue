@@ -143,7 +143,7 @@ const CLAIM_TYPE_KEY: Record<string, string> = {
 type ClaimTab = 'NEEDS_REVIEW' | 'APPROVED' | 'REVOKED';
 
 const loading = ref(true);
-const error = ref<string | null>(null);
+const error = ref<{ title: string; why?: string; next?: string; code?: string } | null>(null);
 const companies = ref<CompanyProfile[]>([]);
 
 // P5b-09：列表筛选（客户端）。公司 API 一次返回全部，量级 <200 时客户端过滤足够。
@@ -1158,13 +1158,13 @@ async function load(silent = false): Promise<void> {
   if (!silent) loading.value = true;
   error.value = null;
   try {
-    const data = await gainosApi.companies();
+    const data = await gainosApi.companies({ silentErrorToast: true });
     companies.value = Array.isArray(data) ? data : (data?.data ?? []);
     syncPanelState();
     void loadSummaries();
     if (isAdmin.value) void loadStartableUnderstanding(companies.value);
   } catch (err) {
-    error.value = failureText(err).title;
+    error.value = failureText(err);
   } finally {
     loading.value = false;
     schedulePoll();
@@ -1214,7 +1214,7 @@ async function retryUnderstanding(company: CompanyProfile): Promise<void> {
     // 工作流把状态翻到 ENRICHING 需要几秒；补一次延迟刷新，让轮询接管。
     setTimeout(() => void load(true), 3_000);
   } catch (err) {
-    error.value = failureText(err).title;
+    error.value = failureText(err);
   } finally {
     retryingId.value = null;
   }
@@ -1293,7 +1293,7 @@ const startingUnderstandingId = ref<string | null>(null);
 
 function openEdit(company: CompanyProfile): void {
   if (company.status !== 'DRAFT') {
-    error.value = $t('gainos.companies.editNotAllowed');
+    error.value = { title: $t('gainos.companies.editNotAllowed') };
     return;
   }
   editCompany.value = company;
@@ -1474,7 +1474,7 @@ function removeCompany(company: CompanyProfile): void {
         createdNotice.value = $t('gainos.companies.deleted');
         await load();
       } catch (err) {
-        error.value = failureText(err).title || $t('gainos.companies.deleteFailed');
+        error.value = failureText(err);
       } finally {
         deletingId.value = null;
       }
@@ -1988,18 +1988,16 @@ async function confirmCompany(company: CompanyProfile): Promise<void> {
     notifyChainChanged();
     await load();
   } catch (err) {
-    // 事实审批达阈值会自动激活（引擎 claim 审批事务内 REVIEW→ACTIVE），
-    // 列表还停在旧的「待确认」时点确认会撞 INVALID_STATE——此时操作其实已完成。
-    const payload = (err as { response?: { data?: { error?: { code?: string; message?: string }; meta?: { engineCode?: string; engineMessage?: string } } } })?.response?.data;
-    const detail = payload?.error;
-    const code = detail?.code ?? payload?.meta?.engineCode;
-    const engineMessage = detail?.message ?? payload?.meta?.engineMessage ?? '';
-    if (code === 'INVALID_STATE' && engineMessage.includes('company is ACTIVE')) {
-      createdNotice.value = $t('gainos.companies.autoActivated');
-      await load();
-    } else {
-      error.value = failureText(err).title;
+    // 事实审批可能已把档案从 REVIEW 推进到 ACTIVE，刷新列表确认当前状态。
+    const failure = failureText(err);
+    if (failure.code === 'INVALID_STATE') {
+      await load(true);
+      if (!error.value && companies.value.some((row) => row.id === companyId && row.status === 'ACTIVE')) {
+        createdNotice.value = $t('gainos.companies.autoActivated');
+        return;
+      }
     }
+    error.value = failure;
   } finally {
     confirmingId.value = null;
   }
@@ -2110,7 +2108,7 @@ onUnmounted(() => {
     </GsCard>
 
     <div v-else-if="error" class="grid gap-3" data-gs="companies-error">
-      <ErrorNotice :next="$t('gainos.companies.errorWhy')" :title="error" />
+      <ErrorNotice :title="error.title" :why="error.why" :next="error.next" :code="error.code" />
       <Button class="justify-self-start" @click="load()">
         {{ $t('gainos.common.retry') }}
       </Button>

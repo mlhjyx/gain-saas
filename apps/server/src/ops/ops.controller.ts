@@ -66,14 +66,14 @@ export class OpsController {
     const to = typeof query.to === 'string' ? new Date(query.to) : new Date();
     const from = typeof query.from === 'string' ? new Date(query.from) : new Date(to.getTime() - 28 * DAY_MS);
     if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to) {
-      throw new BadRequestException('from/to 必须是 ISO 时间且 from < to');
+      throw new BadRequestException({ error: { code: 'OPS_CAMPAIGN_METRICS_INVALID_FILTERS' } });
     }
     if (to.getTime() - from.getTime() > 365 * DAY_MS) {
-      throw new BadRequestException('窗口最长 365 天');
+      throw new BadRequestException({ error: { code: 'OPS_CAMPAIGN_METRICS_INVALID_FILTERS' } });
     }
     const workspaceId = typeof query.workspaceId === 'string' ? query.workspaceId : undefined;
     if (workspaceId !== undefined && !UUID_RE.test(workspaceId)) {
-      throw new BadRequestException('workspaceId 必须是 UUID');
+      throw new BadRequestException({ error: { code: 'OPS_CAMPAIGN_METRICS_INVALID_FILTERS' } });
     }
     return {
       metrics: await this.campaignMetrics.campaignMetrics({

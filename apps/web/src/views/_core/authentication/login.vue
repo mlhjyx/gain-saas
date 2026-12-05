@@ -22,10 +22,12 @@ const showPassword = ref(false);
 const showForgotHint = ref(false);
 const submitting = ref(false);
 const failure = ref<string | null>(null);
-const joinStatus = ref<'JOIN_REQUEST_PENDING' | 'JOIN_REQUEST_CLOSED' | null>(null);
+const loginStatusCodes = new Set(['JOIN_REQUEST_PENDING', 'JOIN_REQUEST_CLOSED', 'AUTH_DISABLED', 'WORKSPACE_DISABLED']);
+const failureCode = ref<string | null>(null);
 const failureMessage = computed(() => {
-  if (!joinStatus.value) return failure.value;
-  const copy = copyForError(joinStatus.value, preferences.app.locale);
+  if (!failureCode.value) return failure.value;
+  if (failureCode.value === 'AUTH_FAILED') return $t('gainos.login.errUnauthorized');
+  const copy = copyForError(failureCode.value, preferences.app.locale);
   return `${copy.title} · ${copy.next}`;
 });
 
@@ -49,7 +51,7 @@ function validate(): boolean {
 
 async function onSubmit() {
   failure.value = null;
-  joinStatus.value = null;
+  failureCode.value = null;
   if (!validate()) return;
   submitting.value = true;
   try {
@@ -73,11 +75,10 @@ async function onSubmit() {
       }
     )?.response;
     const detail = response?.data?.error;
-    if (detail?.code === 'JOIN_REQUEST_PENDING' || detail?.code === 'JOIN_REQUEST_CLOSED') {
-      joinStatus.value = detail.code;
+    if (detail?.code && loginStatusCodes.has(detail.code)) {
+      failureCode.value = detail.code;
     } else if (response?.status === 401 || response?.status === 403) {
-      // QW13：凭据错误给业务文案，不把 "Unauthorized" 这类原始信息丢给用户。
-      failure.value = $t('gainos.login.errUnauthorized');
+      failureCode.value = 'AUTH_FAILED';
     } else {
       failure.value = detail?.userCopy
         ? `${detail.userCopy.title}${detail.userCopy.next ? ` — ${detail.userCopy.next}` : ''}`

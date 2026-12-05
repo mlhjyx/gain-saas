@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
-import { type CanActivate, type ExecutionContext, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
+import { type CanActivate, type ExecutionContext, ForbiddenException, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
@@ -19,7 +19,8 @@ import { APP_CONFIG, ConfigModule } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { ComplianceDeclarationService } from '../service/compliance-declaration.service.js';
-import { copyForError, ENGINE_ERROR_COPY, type ClientErrorBody } from '@gain-saas/shared';
+import { ENGINE_ERROR_COPY, type ClientErrorBody } from '@gain-saas/shared';
+import { writeHttpError, writeHttpException } from '../shared/http-error.js';
 
 /**
  * 动态 BFF 控制器:按路由表逐条注册到 Express。
@@ -90,8 +91,8 @@ export class BffHandler {
     @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
 
-  private logMarketCandidatePrepareFailure(route: BffRoute, status: number, error: ClientErrorBody): void {
-    if (route.enginePath !== '/companies/:companyId/market-candidate-generations') return;
+  private logMarketCandidatePrepareFailure(route: BffRoute, status: number, error: ClientErrorBody | undefined): void {
+    if (!error || route.enginePath !== '/companies/:companyId/market-candidate-generations') return;
     const { code } = error.error;
     this.logger.warn({
       path: route.enginePath,
@@ -115,17 +116,12 @@ export class BffHandler {
         });
         return;
       }
-      res.status(410).json({
-        error: {
-          code: 'COMPLIANCE_DECLARATION_RETIRED',
-          message: 'tenant declarations are retired; the platform provides the lawful basis',
-        },
-      });
+      writeHttpError(req, res, 410, { error: { code: 'COMPLIANCE_DECLARATION_RETIRED' } });
       return;
     }
     const matched = matchRoute(req.method, subPath);
     if (!matched) {
-      res.status(404).json({ error: { code: 'NOT_FOUND', message: `没有匹配的 BFF 路由:${req.method} ${req.path}` } });
+      writeHttpError(req, res, 404);
       return;
     }
     const { route, params } = matched;
@@ -134,7 +130,7 @@ export class BffHandler {
     try {
       query = Object.fromEntries(new URL(req.originalUrl, 'http://x').searchParams.entries());
     } catch {
-      res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: '请求 URL 编码非法' } });
+      writeHttpError(req, res, 400);
       return;
     }
     const binaryBody = route.binary ? (Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)) : undefined;
@@ -159,13 +155,11 @@ export class BffHandler {
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       if (error.message === 'ICP_FEEDBACK_REJECTION_ONLY') {
-        res.status(400).json(this.engine.toClientError(400, {
-          error: { code: 'VALIDATION_ERROR', message: '此接口只接受线索驳回反馈' },
-        }, req.headers?.['accept-language'] as string | undefined));
+        writeHttpError(req, res, 400);
         return;
       }
       if (!['MANUFACTURER_NETWORK_REVISION_INVALID', 'MANUFACTURER_NETWORK_NOT_AVAILABLE'].includes(error.message)) throw error;
-      res.status(400).json(this.engine.toClientError(400, { error: { code: error.message, message: '当前搜索配置不可用，请刷新后重试' } }, req.headers?.['accept-language'] as string | undefined));
+      writeHttpError(req, res, 400, { error: { code: error.message } });
       return;
     }
     const headers: Record<string, string> = {};
@@ -186,10 +180,7 @@ export class BffHandler {
           signal: abortController.signal,
         });
         if (result.status >= 400) {
-          const clientStatus = this.engine.toClientStatus(result.status, result.errorBody);
-          res.status(clientStatus).json(
-            this.engine.toClientError(result.status, result.errorBody, req.headers?.['accept-language'] as string | undefined),
-          );
+          writeHttpException(req, res, this.engine.clientException(result.status, result.errorBody, result.headers));
           return;
         }
         res.status(result.status);
@@ -225,13 +216,7 @@ export class BffHandler {
           if (!res.destroyed) res.destroy?.(err instanceof Error ? err : undefined);
           return;
         }
-        res.status(502).json(
-          this.engine.toClientError(
-            502,
-            { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: err instanceof Error ? err.message : String(err) } },
-            req.headers?.['accept-language'] as string | undefined,
-          ),
-        );
+        writeHttpError(req, res, 502);
       } finally {
         res.removeListener?.('close', onResClose);
       }
@@ -247,11 +232,8 @@ export class BffHandler {
         timeoutMs: route.timeoutMs,
       });
       if (result.status >= 400) {
-        // 引擎 401/403 折算 502:不能让上游授权问题触发前端「会话过期」登出
-        const clientStatus = this.engine.toClientStatus(result.status, result.body);
-        const clientError = this.engine.toClientError(result.status, result.body, req.headers?.['accept-language'] as string | undefined);
-        this.logMarketCandidatePrepareFailure(route, result.status, clientError);
-        res.status(clientStatus).json(clientError);
+        const error = writeHttpException(req, res, this.engine.clientException(result.status, result.body, result.headers));
+        this.logMarketCandidatePrepareFailure(route, result.status, error);
         return;
       }
       if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
@@ -289,15 +271,9 @@ export class BffHandler {
         ? await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body)
         : result.body;
       res.status(result.status).json(response);
-    } catch (err) {
-      // 引擎不可达:三层文案 + 技术详情(与引擎业务错误同构)
-      const clientError = this.engine.toClientError(
-        502,
-        { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: err instanceof Error ? err.message : String(err) } },
-        req.headers?.['accept-language'] as string | undefined,
-      );
-      this.logMarketCandidatePrepareFailure(route, 502, clientError);
-      res.status(502).json(clientError);
+    } catch {
+      const error = writeHttpError(req, res, 502);
+      this.logMarketCandidatePrepareFailure(route, 502, error);
     }
   }
 
@@ -367,24 +343,11 @@ export function registerBffMiddleware(
       const canActivate = await guard.canActivate(
         { switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }) } as unknown as ExecutionContext,
       );
-      if (!canActivate) return;
-    } catch (err) {
-      // 守卫抛出的 HttpException 必须和全局过滤器同形：{error:{code,userCopy{三层}},meta}。
-      // 直接 json(body) 会把 {error:{code,message}} 裸送前端，用户只看到技术码
-      //（P5 验收实测 ONBOARDING_INCOMPLETE/AUTH_REQUIRED/WORKSPACE_DISABLED 均无三层文案）。
-      const e = err as { getStatus?: () => number; getResponse?: () => unknown };
-      const status = typeof e?.getStatus === 'function' ? e.getStatus() : 401;
-      const raw = typeof e?.getResponse === 'function' ? e.getResponse() : undefined;
-      const error = (raw as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
-      const code = typeof error?.code === 'string' ? error.code : 'AUTH_REQUIRED';
-      const copy = copyForError(code, req.headers?.['accept-language'] as string | undefined);
-      res.status(status).json({
-        error: { code, userCopy: { title: copy.title, why: copy.why, next: copy.next } },
-        meta: { engineCode: code, engineMessage: typeof error?.message === 'string' ? error.message : '' },
-      });
-      return;
+      if (!canActivate) throw new ForbiddenException();
+      await handler.handle(req, res);
+    } catch (error) {
+      writeHttpException(req, res, error);
     }
-    await handler.handle(req, res);
   });
 }
 

@@ -1,3 +1,5 @@
+import { SAAS_ERROR_COPY } from './saas-error-copy.js';
+
 /**
  * 引擎错误码 → 用户三层文案(PRD §14.4:「发生了什么 / 为什么 / 怎么办」)。
  *
@@ -18,6 +20,127 @@ export interface ErrorCopy {
 }
 
 export const ENGINE_ERROR_COPY = {
+  ...SAAS_ERROR_COPY,
+  UNKNOWN: {
+    title: '操作没有成功',
+    why: '系统暂时无法完成请求。',
+    next: '请稍后重试。若问题持续，请提供错误码并联系平台支持。',
+    en: {
+      title: 'The operation could not be completed',
+      why: 'The system could not complete the request.',
+      next: 'Try again later. If the problem persists, share the error code with support.',
+    },
+  },
+  UPSTREAM_AUTH_REJECTED: {
+    title: '服务授权校验暂未通过',
+    why: '获客引擎拒绝了平台的服务凭据。',
+    next: '请联系平台运营检查服务授权。已有执行结果未确认时，先查询原操作。',
+    en: {
+      title: 'Service authorization could not be verified',
+      why: 'The acquisition engine rejected the platform’s service credentials.',
+      next: 'Ask platform support to check service authorization. Check the original operation if its result is still unconfirmed.',
+    },
+  },
+  SCOPE_REQUIRED: {
+    title: '此操作需要额外的引擎权限',
+    why: '获客引擎拒绝了当前请求的权限范围。',
+    next: '请联系平台运营检查当前角色的引擎权限。',
+    en: {
+      title: 'This action requires additional engine permissions',
+      why: 'The acquisition engine denied the current permission scope.',
+      next: 'Ask platform support to review the engine permissions for your role.',
+    },
+  },
+  COMPLIANCE_DECLARATION_RETIRED: {
+    title: '工作空间合规声明已改为只读',
+    why: '平台统一提供数据处理的合法依据。',
+    next: '可在合规设置中查看平台依据和历史声明。',
+    en: {
+      title: 'Workspace compliance declarations are now read-only',
+      why: 'The platform provides the lawful basis for data processing.',
+      next: 'Open compliance settings to view the platform’s lawful basis and past declarations.',
+    },
+  },
+  GONE: {
+    title: '此功能已停用',
+    why: '当前请求使用的入口已退役。',
+    next: '刷新页面，使用当前可用的入口。',
+    en: {
+      title: 'This feature has been retired',
+      why: 'The requested endpoint is no longer available.',
+      next: 'Refresh the page and use the current entry point.',
+    },
+  },
+  SERVICE_UNAVAILABLE: {
+    title: '服务暂不可用',
+    why: '服务现在无法完成请求。',
+    next: '请稍后重试。若问题持续，请联系平台支持。',
+    en: {
+      title: 'Service temporarily unavailable',
+      why: 'The service cannot complete the request right now.',
+      next: 'Try again later. Contact support if the problem persists.',
+    },
+  },
+  INVALID_BODY: {
+    title: '请求体不是合法 JSON',
+    why: '系统无法解析提交的内容。',
+    next: '检查请求体格式后再提交。',
+    en: {
+      title: 'The request body is not valid JSON',
+      why: 'The submitted content could not be parsed.',
+      next: 'Check the request body format and submit it again.',
+    },
+  },
+  OPS_CAMPAIGN_METRICS_INVALID_FILTERS: {
+    title: '运营指标查询条件有误',
+    why: '开始和结束时间必须使用 ISO 格式，开始时间须早于结束时间，查询跨度最长为 365 天。工作空间 ID 必须为 UUID。',
+    next: '修正查询条件后重试。',
+    en: {
+      title: 'Invalid operations metrics filters',
+      why: 'Use ISO timestamps with a start before the end, a range of at most 365 days, and a UUID for the workspace ID.',
+      next: 'Correct the filters and try again.',
+    },
+  },
+  AUTH_FAILED: {
+    title: '邮箱或密码不正确',
+    why: '平台无法验证提交的登录凭据。',
+    next: '检查邮箱和密码后重试。',
+    en: {
+      title: 'Incorrect email or password',
+      why: 'The platform could not verify the credentials.',
+      next: 'Check your email and password and try again.',
+    },
+  },
+  OPS_AUTH_REQUIRED: {
+    title: '请登录运营台',
+    why: '运营台需要有效的运营会话。',
+    next: '登录运营台后重试。',
+    en: {
+      title: 'Sign in to the operations console',
+      why: 'The operations console requires a valid operator session.',
+      next: 'Sign in to the operations console and try again.',
+    },
+  },
+  OPS_BAD_CREDENTIALS: {
+    title: '运营账号的邮箱或密码不正确',
+    why: '平台无法验证提交的运营账号凭据。',
+    next: '检查运营账号的邮箱和密码后重试。',
+    en: {
+      title: 'Incorrect operator email or password',
+      why: 'The platform could not verify the operator credentials.',
+      next: 'Check your operator email and password and try again.',
+    },
+  },
+  CAMPAIGN_PLAN_INVALID: {
+    title: '计划未通过校验',
+    why: '部分计划字段不符合要求。',
+    next: '检查计划中的字段后再次提交。',
+    en: {
+      title: 'The plan did not pass validation',
+      why: 'Some plan fields do not meet the requirements.',
+      next: 'Check the plan fields and submit it again.',
+    },
+  },
   PROFILE_SUGGESTION_STALE: {
     title: '档案已变更',
     why: '这条建议基于较早的档案版本。',
@@ -358,36 +481,6 @@ export const ENGINE_ERROR_COPY = {
       title: "Compliance screening is paused for this lead",
       why: "The sanctions list used for compliance checks is past its refresh deadline (or a list source is failing), so screening cannot auto-approve — this is a compliance safeguard, not a mistake on your side.",
       next: "It recovers automatically once the list refreshes; ask operations for the refresh status and retry later.",
-    },
-  },
-  JOIN_REQUEST_PENDING: {
-    title: '加入申请等待企业管理员确认',
-    why: '管理员正在审核你的加入申请。',
-    next: '请稍后再登录查看。',
-    en: {
-      title: 'Your join request is awaiting administrator approval',
-      why: 'A workspace administrator needs to review your request.',
-      next: 'Sign in again later to check.',
-    },
-  },
-  JOIN_REQUEST_CLOSED: {
-    title: '加入申请已关闭',
-    why: '这次申请已结束。',
-    next: '如仍需加入，请重新注册或联系管理员。',
-    en: {
-      title: 'Your join request is closed',
-      why: 'This request is no longer pending.',
-      next: 'Register again or contact an administrator if you still need access.',
-    },
-  },
-  JOIN_REQUEST_UNAVAILABLE: {
-    title: '没有可处理的加入申请',
-    why: '该申请已关闭或不存在。',
-    next: '刷新成员管理页查看待处理的申请。',
-    en: {
-      title: 'Join request unavailable',
-      why: 'The request is closed or could not be found.',
-      next: 'Refresh Members to see pending requests.',
     },
   },
   COMPANY_WORKSPACE_EXISTS: {
