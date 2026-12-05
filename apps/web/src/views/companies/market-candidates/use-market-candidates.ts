@@ -256,9 +256,11 @@ export function useMarketCandidates(company: Ref<string>, context: Ref<string>) 
     return safeErrorCopy(e).title;
   }
   function denied(e: unknown) {
-    // A personal denial is a direct SaaS session/tenant rejection: 401/403 with one of
-    // these codes. The BFF maps engine service-identity 401/403 to 502 while keeping
-    // the same code, so a 502 with an identical code is a service fault, not the user.
+    // Only direct SaaS session and tenant denials invalidate the local identity.
+    const upstreamStatus = (
+      e as { response?: { data?: { meta?: { upstreamStatus?: number } } } }
+    )?.response?.data?.meta?.upstreamStatus;
+    if (upstreamStatus !== undefined) return false;
     const status = errorStatus(e);
     if (status !== 401 && status !== 403) return false;
     return ["AUTH_REQUIRED", "SESSION_EXPIRED", "NOT_A_MEMBER", "WORKSPACE_DISABLED"].includes(

@@ -108,7 +108,6 @@ export class WorkspaceContextController {
   @Get('usage-summary')
   async usageSummary(@Req() req: Request) {
     const tenant = req.tenant!;
-    const lang = req.headers?.['accept-language'] as string | undefined;
     if (!this.engine) {
       throw new HttpException(
         { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: '引擎客户端未初始化' } },
@@ -118,21 +117,11 @@ export class WorkspaceContextController {
     let engineRes;
     try {
       engineRes = await this.engine.call(tenant, 'GET', '/workspace/usage-summary');
-    } catch (err) {
-      throw new HttpException(
-        this.engine.toClientError(
-          502,
-          { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: err instanceof Error ? err.message : String(err) } },
-          lang,
-        ),
-        502,
-      );
+    } catch {
+      throw new HttpException({ error: { code: 'MODEL_UPSTREAM_UNUSABLE' } }, 502);
     }
     if (engineRes.status >= 400) {
-      throw new HttpException(
-        this.engine.toClientError(engineRes.status, engineRes.body, lang),
-        this.engine.toClientStatus(engineRes.status, engineRes.body),
-      );
+      throw this.engine.clientException(engineRes.status, engineRes.body, engineRes.headers);
     }
     const engineData = ((engineRes.body as { data?: Record<string, unknown> } | null)?.data ?? {}) as Record<
       string,

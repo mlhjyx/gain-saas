@@ -1,15 +1,14 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
-import { copyForError, type ClientErrorBody } from '@gain-saas/shared';
+import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import type { SaasRole } from '../service/engine-token.signer.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { publicErrorCode, publicRequestId } from '../shared/http-error.js';
 
 /**
  * 引擎调用(SD7):BFF 内现铸 ≤60s RS256 token(workspace claim + 角色),调 /api/v1/*。
- * 错误一律经 packages/shared 三层文案映射为 ClientErrorBody(PRD §14.4),
- * 引擎原始码/消息放 meta(前端「技术详情」折叠)。
+ * 上游错误在转成 SaaS 异常时只提取错误码和关联 ID。
  */
 
 export interface EngineCallResult {
@@ -35,40 +34,8 @@ export type EngineStreamResult =
       errorBody?: never;
     };
 
-/**
- * 引擎业务域内的 403(不是「SaaS↔引擎授权未就绪」):要求用户补一个产品前提或刷新重试,
- * 页面上应给可执行的说明,不能折算成 502 的对接未就绪文案。
- * 联系人发现缺少 lawfulBasis 时由引擎拒绝，页面提示补齐处理依据。
- */
-const DOMAIN_FORBIDDEN_CODES: ReadonlySet<string> = new Set([
-  'CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED',
-]);
-
-function engineErrorCode(engineBody: unknown): string {
-  const code = (engineBody as { error?: { code?: unknown } } | null)?.error?.code;
-  return typeof code === 'string' ? code : 'UNKNOWN';
-}
-
-/** 服务身份失败的中性双语说明；不推断唯一原因，不承诺保留/费用/不会重执行。 */
-function serviceIdentityCopy(lang?: string | null) {
-  if (lang && lang.toLowerCase().startsWith('en')) {
-    return {
-      title: 'Service authorization could not be verified',
-      why: 'The request failed a service-to-service authorization check. This alone does not show that you need to sign in again or lack personal access.',
-      next: 'Ask platform support to check service authorization. If an earlier execution is unconfirmed, check that operation before executing again.',
-    };
-  }
-  return {
-    title: '服务授权校验暂未通过',
-    why: '当前请求的服务间授权校验未通过，不能据此判断你需要重新登录或个人无权。',
-    next: '请联系平台运营检查服务授权；已有执行结果未确认时，先查询原操作，不要直接再次执行。',
-  };
-}
-
 @Injectable()
 export class EngineHttp {
-  private readonly logger = new Logger(EngineHttp.name);
-
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly signer: EngineTokenSigner,
@@ -187,32 +154,26 @@ export class EngineHttp {
     });
   }
 
-  /** 引擎错误 → 前端三层文案(PRD §14.2/§14.4;词表唯一真值在 packages/shared)。 */
-  toClientError(status: number, engineBody: unknown, lang?: string | null): ClientErrorBody {
-    const err = (engineBody as { error?: { code?: string; message?: string } } | null)?.error;
-    const code = err?.code ?? 'UNKNOWN';
-    let copy = copyForError(code, lang);
-    if ((status === 401 || status === 403) && !DOMAIN_FORBIDDEN_CODES.has(code)) {
-      // 引擎对我们的服务身份说 401/403 = 服务间授权校验失败; 不推断唯一原因,
-      // 也绝不代表「用户会话失效」或「个人无权」——给出中性降级说明,不让前端登出用户。
-      copy = serviceIdentityCopy(lang);
-    }
-    return {
-      error: { code, userCopy: { title: copy.title, why: copy.why, next: copy.next } },
-      meta: { engineCode: code, engineMessage: err?.message ?? '' },
-    };
-  }
-
-  /**
-   * 引擎错误码 → 对客户端的状态码。
-   * 引擎 401/403 折算成 502(上游不可用),使前端不会把「引擎未授权」误判为「用户会话过期」而登出。
-   * 例外:业务域 403(见 DOMAIN_FORBIDDEN_CODES)保留为 403,让页面展示可执行的合规提示。
-   */
-  toClientStatus(engineStatus: number, engineBody?: unknown): number {
-    if (engineStatus !== 401 && engineStatus !== 403) return engineStatus;
-    if (engineBody !== undefined && DOMAIN_FORBIDDEN_CODES.has(engineErrorCode(engineBody))) {
-      return engineStatus;
-    }
-    return 502;
+  /** 引擎 401 是服务凭据被拒，保留 502，避免前端将其当成会话过期。 */
+  clientException(status: number, engineBody: unknown, headers?: Headers | Record<string, string>): HttpException {
+    const body = engineBody as {
+      error?: { code?: unknown };
+      requestId?: unknown;
+      traceId?: unknown;
+      meta?: { requestId?: unknown; traceId?: unknown };
+    } | null;
+    const engineCode = publicErrorCode(body?.error?.code);
+    const code = status === 401
+      ? 'UPSTREAM_AUTH_REJECTED'
+      : engineCode ?? (status === 403 ? 'SCOPE_REQUIRED' : 'UNKNOWN');
+    const getHeader = (name: string) => headers instanceof Headers ? headers.get(name) : headers?.[name];
+    const requestId = publicRequestId(getHeader('x-request-id'))
+      ?? publicRequestId(body?.meta?.requestId) ?? publicRequestId(body?.requestId);
+    const traceId = publicRequestId(getHeader('x-trace-id'))
+      ?? publicRequestId(body?.meta?.traceId) ?? publicRequestId(body?.traceId);
+    return new HttpException({
+      error: { code },
+      meta: { engineCode, requestId, traceId, upstreamStatus: status },
+    }, status === 401 ? 502 : status);
   }
 }

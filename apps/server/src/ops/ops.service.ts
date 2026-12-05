@@ -1309,9 +1309,9 @@ export class OpsService {
   async schedules() {
     try {
       return { schedules: await this.temporal.listSchedules(), workflowWhitelist: SCHEDULE_WORKFLOW_WHITELIST };
-    } catch (error) {
+    } catch {
       throw new ServiceUnavailableException({
-        error: { code: 'TEMPORAL_UNAVAILABLE', message: `Temporal 不可达:${error instanceof Error ? error.message : String(error)}` },
+        error: { code: 'TEMPORAL_UNAVAILABLE', message: '读取 Temporal 调度列表失败' },
       });
     }
   }
@@ -1352,9 +1352,9 @@ export class OpsService {
   async workflows(status?: string, limit?: number): Promise<Row[]> {
     try {
       return await this.temporal.listWorkflows(status, Math.min(limit ?? 50, 200));
-    } catch (error) {
+    } catch {
       throw new ServiceUnavailableException({
-        error: { code: 'TEMPORAL_UNAVAILABLE', message: `Temporal 不可达:${error instanceof Error ? error.message : String(error)}` },
+        error: { code: 'TEMPORAL_UNAVAILABLE', message: '读取 Temporal 工作流列表失败' },
       });
     }
   }

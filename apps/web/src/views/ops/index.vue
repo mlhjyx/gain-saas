@@ -9,6 +9,7 @@ import { preferences, updatePreferences } from '@vben/preferences';
 import type { DiscoveryRun } from '#/api/gainos';
 import DiscoveryQueryLossDetails from '#/components/gainos/discovery-query-loss-details.vue';
 import { feedback } from '#/feedback';
+import { opsErrorText } from '#/api/ops-error';
 import { $t } from '#/locales';
 
 import OpsAgentsPanel from './components/ops-agents-panel.vue';
@@ -224,14 +225,12 @@ const CHANNEL_STATUSES = ['DISABLED', 'ENABLED', 'AUTO_DISABLED'] as const;
 const activeLabel = computed(() => TABS.value.find((tab) => tab.key === active.value)?.label ?? '');
 
 async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    ...init,
-  });
+  const headers = new Headers({ 'content-type': 'application/json', 'Accept-Language': preferences.app.locale });
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);
+    throw new Error(opsErrorText(body, response.status));
   }
   return body as T;
 }
