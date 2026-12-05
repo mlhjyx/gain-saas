@@ -16,7 +16,8 @@ export class RealtimeEventsController {
   constructor(private readonly realtime: RealtimeEventsService) {}
 
   @Get('stream')
-  stream(@Req() req: Request, @Res() res: Response): void {
+  async stream(@Req() req: Request, @Res() res: Response): Promise<void> {
+    if (req.destroyed || res.destroyed || res.writableEnded) return;
     const tenant = req.tenant;
     if (!tenant?.workspaceId || !tenant?.userId) {
       res.status(HttpStatus.UNAUTHORIZED).json({
@@ -28,6 +29,7 @@ export class RealtimeEventsController {
     const subscribed = this.realtime.subscribe({
       workspaceId: tenant.workspaceId,
       userId: tenant.userId,
+      jti: tenant.jti,
       res,
     });
 
@@ -48,26 +50,40 @@ export class RealtimeEventsController {
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      req.off?.('close', cleanup);
-      res.off?.('close', cleanup);
-      res.off?.('error', cleanup);
+      res.off('close', cleanup);
+      res.off('error', cleanup);
       subscribed.handle.unsubscribe();
     };
 
     // 先绑定 close/error 监听再写握手响应头与首帧，避免握手期同步写错或客户端早断泄漏工作空间连接槽位。
-    req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
 
-    if (req.destroyed || res.destroyed || res.writableEnded) {
+    // 先登记待握手连接，再检查实时权限，让检查期间提交的撤权也能找到并关闭该连接。
+    const authorized = await subscribed.handle.authorize();
+    if (cleaned || res.destroyed || res.writableEnded) {
       cleanup();
+      return;
+    }
+    if (authorized === 'unavailable') {
+      cleanup();
+      res.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+        error: { code: 'SERVICE_UNAVAILABLE', message: '暂时无法确认实时连接权限，请稍后重试' },
+      });
+      return;
+    }
+    if (authorized === 'invalid') {
+      cleanup();
+      res.status(HttpStatus.UNAUTHORIZED).json({
+        error: { code: 'AUTH_REQUIRED', message: '实时连接的会话或成员资格已失效' },
+      });
       return;
     }
 
     const connectedFrame = formatSseFrame({
       id: randomUUID(),
       type: 'heartbeat',
-      workspaceId: tenant.workspaceId,
+      workspaceId: subscribed.handle.workspaceId,
       occurredAt: new Date().toISOString(),
       data: { connected: true, serverTime: new Date().toISOString() },
     });
@@ -81,8 +97,10 @@ export class RealtimeEventsController {
       res.flushHeaders?.();
       res.write(': connected\n\n');
       res.write(connectedFrame);
+      subscribed.handle.activate();
     } catch {
       cleanup();
+      res.destroy();
     }
   }
 }

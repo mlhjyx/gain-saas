@@ -22,6 +22,7 @@ import {
   validatePassword,
 } from './auth.helpers.js';
 import { SessionService } from './session.service.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 
 /**
  * 注册 / 登录 / 登出 / 邀请(A1–A4)。
@@ -63,6 +64,7 @@ export class AuthService {
     private readonly sessions: SessionService,
     private readonly audit: AuditService,
     private readonly throttle: AuthThrottleService,
+    private readonly realtime: RealtimeEventsService,
   ) {}
 
   private throttleDigest(kind: 'ip' | 'email', value: string): string {
@@ -193,12 +195,17 @@ export class AuthService {
     if (!user || !(await argon2.verify(user.passwordHash, currentPassword))) {
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '旧密码不正确' } });
     }
-    await this.prisma.user.update({ where: { id: userId }, data: { passwordHash: await argon2.hash(newPassword) } });
+    const passwordHash = await argon2.hash(newPassword);
     // 改密后让其他设备上的会话失效，当前会话保留，避免用户被立刻登出。
-    await this.prisma.session.updateMany({
-      where: { realm: 'tenant', subjectType: 'user', subjectId: userId, jti: { not: currentJti }, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
+    const [, revokedSessions] = await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: userId }, data: { passwordHash } }),
+      this.prisma.session.updateManyAndReturn({
+        where: { realm: 'tenant', subjectType: 'user', subjectId: userId, jti: { not: currentJti }, revokedAt: null },
+        data: { revokedAt: new Date() },
+        select: { jti: true },
+      }),
+    ]);
+    this.realtime.disconnectSessions(revokedSessions);
     await this.audit.record({
       realm: 'tenant',
       actorId: userId,
@@ -235,8 +242,9 @@ export class AuthService {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
     await this.sessions.revoke(jti);
-    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId, action: 'auth.switch_workspace', target: workspaceId });
-    return this.sessions.issue(userId, workspaceId, membership.role as 'admin' | 'member');
+    const targetWorkspaceId = membership.workspaceId;
+    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId: targetWorkspaceId, action: 'auth.switch_workspace', target: targetWorkspaceId });
+    return this.sessions.issue(userId, targetWorkspaceId, membership.role as 'admin' | 'member');
   }
 
   async createInvitation(workspaceId: string, actorId: string, input: Record<string, unknown>) {
