@@ -1,4 +1,7 @@
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Inject, Injectable } from '@nestjs/common';
+import { createHmac } from 'node:crypto';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from './config.module.js';
 import { PrismaService } from './prisma.service.js';
 
 export interface ThrottlePolicy {
@@ -23,7 +26,17 @@ export const THROTTLE_POLICIES = {
  */
 @Injectable()
 export class AuthThrottleService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
+  ) {}
+
+  keyFor(purpose: string, value: string | readonly string[]): string {
+    // 单字段保留注册键的原有摘要格式，多字段用 JSON 数组保留字段边界。
+    const identity = typeof value === 'string' ? value : JSON.stringify(value);
+    const digest = createHmac('sha256', this.config.SESSION_SECRET).update(`${purpose}:${identity}`).digest('hex');
+    return `${purpose}:${digest}`;
+  }
 
   async check(key: string, policy: ThrottlePolicy): Promise<void> {
     const entry = await this.prisma.authThrottle.findUnique({ where: { key } });
