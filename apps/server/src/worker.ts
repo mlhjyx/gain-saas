@@ -11,8 +11,14 @@ import { lockFollowupProjection } from './followup/delivery-projection.js';
 import { OutreachGlobalSuppressionService } from './outreach/outreach-global-suppression.service.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
 import { FollowupOutcomeDispatcher, FollowupOutcomeWorkerModule } from './followup/followup-outcome.dispatcher.js';
+import { CooperationModule } from './cooperation/cooperation.module.js';
+import { CooperationIntentRetentionWorker } from './cooperation/cooperation-retention.worker.js';
+import { ConfigModule } from './shared/config.module.js';
 
-@Module({ imports: [AppModule, FollowupOutcomeWorkerModule] })
+@Module({
+  imports: [AppModule, FollowupOutcomeWorkerModule, CooperationModule, ConfigModule],
+  providers: [CooperationIntentRetentionWorker],
+})
 class WorkerModule {}
 
 /**
