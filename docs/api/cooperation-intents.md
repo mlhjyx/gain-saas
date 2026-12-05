@@ -141,7 +141,12 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 
 | 方法 / 路径 | 说明 |
 | --- | --- |
-| `GET /api/ops/cooperation-intents?status=NEW&limit=50&offset=0` | 列表；返回 `intents`、`total`、`counts`（NEW/CONTACTED/CLOSED） |
-| `PATCH /api/ops/cooperation-intents/:id` | body `{ "status": "CONTACTED", "note": "已电话联系" }`；`status` 变更会记录处理人与时间，备注同样做 XSS 清洗 |
+| `GET /api/ops/cooperation-intents?status=NEW&limit=50&offset=0` | 列表，返回 `intents`、`total`、`counts`，状态支持 `NEW`、`CONTACTED`、`CLOSED`、`ERASED` |
+| `PATCH /api/ops/cooperation-intents/:id` | 请求体示例 `{ "status": "CONTACTED", "note": "已电话联系" }`。状态变更记录处理人与时间，备注做 XSS 清洗。已擦除记录返回 `409` |
+| `POST /api/ops/cooperation-intents/erase/preview` | 请求体 `{ "email": "contact@example.com" }`，返回 `data.count` 和 `data.previewToken` |
+| `POST /api/ops/cooperation-intents/erase` | 确认后提交同一邮箱与 `previewToken`，返回实际擦除条数 `data.count`。若仍有匹配记录且集合已变化，返回 `409` 并要求重新预览。重复确认已完成的擦除返回 `0` |
 
-运营台页面：`/ops` → 左侧「合作意向」。
+在 `/ops` 的「合作意向」页选择「按联系人擦除」。邮箱按官网提交规则归一化，
+匹配邮箱字段的完整地址及联系方式里的同一地址。执行后保留记录 ID 和提交时间，
+状态为 `ERASED`，并写入 `erasedAt`。擦除和对应邮箱的限流清理一并提交，
+审计保留操作人、实际擦除的记录 ID 与条数。

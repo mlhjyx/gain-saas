@@ -1628,6 +1628,7 @@ enum CooperationIntentStatus {
   NEW
   CONTACTED
   CLOSED
+  ERASED
 }
 
 model CooperationIntent {
@@ -1652,6 +1653,7 @@ model CooperationIntent {
   updatedAt DateTime                 @updatedAt @map("updated_at")
   handledAt DateTime?                @map("handled_at")
   handledBy String?                  @map("handled_by") @db.Uuid
+  erasedAt  DateTime?                @map("erased_at")
 
   @@index([status, createdAt], map: "cooperation_intent_status_created_at_idx")
   @@index([createdAt], map: "cooperation_intent_created_at_idx")
