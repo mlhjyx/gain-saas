@@ -21,6 +21,8 @@ export interface ClientErrorBody {
     /** 可用于支持排查的错误码及关联 ID。 */
     engineCode: string;
     upstreamStatus?: number;
+    /** 仅在通过运营员鉴权的运营路由中返回。 */
+    opsDetail?: string;
     requestId?: string;
     traceId?: string;
   };

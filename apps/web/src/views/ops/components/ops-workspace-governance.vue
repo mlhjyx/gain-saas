@@ -6,6 +6,7 @@ import { formatDateTime } from '@gain-saas/shared';
 import { feedback } from '#/feedback';
 import { preferences } from '@vben/preferences';
 
+import { opsErrorText } from '#/api/ops-error';
 import { $t } from '#/locales';
 
 defineOptions({ name: 'OpsWorkspaceGovernance' });
@@ -140,17 +141,19 @@ async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
+    let fallback: string | undefined;
     if (/\/purge(?:\/|$)/.test(path)) {
-      if (response.status === 502) throw new Error($t('opsWave3.purge.errors.ENGINE_PURGE_FAILED'));
+      fallback = response.status === 502
+        ? $t('opsWave3.purge.errors.ENGINE_PURGE_FAILED')
+        : $t('opsWave3.purge.errors.unexpected', { status: response.status });
       const code = body?.error?.code;
       if (typeof code === 'string') {
         const key = `opsWave3.purge.errors.${code}`;
         const translated = $t(key);
-        if (translated !== key) throw new Error(translated);
+        if (translated !== key) fallback = translated;
       }
-      throw new Error($t('opsWave3.purge.errors.unexpected', { status: response.status }));
     }
-    throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);
+    throw new Error(opsErrorText(body, response.status, fallback));
   }
   return body as T;
 }

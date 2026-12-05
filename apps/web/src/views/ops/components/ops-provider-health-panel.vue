@@ -5,6 +5,7 @@ import { formatCny, formatDateTime } from '@gain-saas/shared';
 
 import { preferences } from '@vben/preferences';
 
+import { opsErrorText } from '#/api/ops-error';
 import { $t } from '#/locales';
 
 defineOptions({ name: 'OpsProviderHealthPanel' });
@@ -230,7 +231,7 @@ async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);
+    throw new Error(opsErrorText(body, response.status));
   }
   return body as T;
 }

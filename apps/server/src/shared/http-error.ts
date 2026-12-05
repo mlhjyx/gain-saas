@@ -2,6 +2,7 @@ import { HttpException, HttpStatus } from '@nestjs/common';
 import { WriteNotAllowedError } from '@gain-saas/ops-pg';
 import { ENGINE_ERROR_COPY, type ClientErrorBody, type ErrorCopy } from '@gain-saas/shared';
 import type { Request, Response } from 'express';
+import type { OpsRequest } from '../ops/ops.guard.js';
 
 const STATUS_CODES: Readonly<Record<number, string>> = {
   400: 'VALIDATION_ERROR',
@@ -22,6 +23,12 @@ const STATUS_CODES: Readonly<Record<number, string>> = {
 const COOPERATION_FIELDS = new Set(['name', 'email', 'company', 'contact', 'industry', 'region', 'message', 'note']);
 const CONTENT_REJECTION_REASONS = new Set(['REQUIRED', 'INVALID_TYPE', 'TOO_LONG', 'UNSAFE']);
 const ERROR_COPY: Readonly<Partial<Record<string, ErrorCopy>>> = ENGINE_ERROR_COPY;
+const UNSAFE_OPS_DIAGNOSTICS = [
+  /\b(?:bearer\s+\S|(?:password|secret|token|authorization|api[_ -]?key)\s*[:=])/iu,
+  /\b(?:https?|postgres(?:ql)?):\/\//iu,
+  /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+.+\s+SET|DELETE\s+FROM|(?:CREATE|ALTER|DROP)\s+TABLE)\b/iu,
+  /\bat\s+\S+\s+\([^)]*:\d+:\d+\)/u,
+];
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -35,6 +42,14 @@ export function publicErrorCode(value: unknown): string | undefined {
 
 export function publicRequestId(value: unknown): string | undefined {
   return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+}
+
+function opsDiagnostic(req: OpsRequest, value: unknown): string | undefined {
+  if (!req.opsUser || !/^\/api\/ops(?:\/|$)/.test(req.path) || typeof value !== 'string') return;
+  // 仅展示本地业务异常的消息。上游客户端自行丢弃响应原文，再构造本地诊断。
+  const line = value.slice(0, 1200).replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
+  if (UNSAFE_OPS_DIAGNOSTICS.some((pattern) => pattern.test(line))) return;
+  return Array.from(line.replace(/[^\s@]+(?=@[\p{L}\p{N}.-]+\.[\p{L}]{2,})/gu, '***')).slice(0, 300).join('') || undefined;
 }
 
 function publicDetails(
@@ -67,7 +82,7 @@ function publicDetails(
   return undefined;
 }
 
-/** 只投影明确的公开字段。异常文本、上游响应体和任意嵌套属性不参与文案生成。 */
+/** 从词表生成公开文案，运营诊断单独走鉴权和长度限制。 */
 export function writeHttpError(req: Request, res: Response, status: number, body?: unknown): ClientErrorBody | undefined {
   if (res.headersSent || res.destroyed || res.writableEnded) return;
   const source = record(body);
@@ -89,6 +104,7 @@ export function writeHttpError(req: Request, res: Response, status: number, body
   const upstreamStatus = meta?.upstreamStatus;
   const retry = error?.retryAfterSeconds;
   const details = publicDetails(code, error?.details, title);
+  const opsDetail = opsDiagnostic(req, error?.message ?? source?.message);
   const response: ClientErrorBody = {
     statusCode: status,
     error: {
@@ -105,6 +121,7 @@ export function writeHttpError(req: Request, res: Response, status: number, body
         ? { upstreamStatus } : {}),
       ...(requestId ? { requestId } : {}),
       ...(traceId ? { traceId } : {}),
+      ...(opsDetail ? { opsDetail } : {}),
     },
   };
   res.status(status).json(response);

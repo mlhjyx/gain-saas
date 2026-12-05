@@ -1,3 +1,5 @@
+import { SAAS_ERROR_COPY } from './saas-error-copy.js';
+
 /**
  * 引擎错误码 → 用户三层文案(PRD §14.4:「发生了什么 / 为什么 / 怎么办」)。
  *
@@ -18,6 +20,7 @@ export interface ErrorCopy {
 }
 
 export const ENGINE_ERROR_COPY = {
+  ...SAAS_ERROR_COPY,
   UNKNOWN: {
     title: '操作没有成功',
     why: '系统暂时无法完成请求。',

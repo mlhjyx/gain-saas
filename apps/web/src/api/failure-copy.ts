@@ -34,8 +34,13 @@ function responseOf(error: unknown): ErrorLike['response'] {
 }
 
 /** 服务端响应体里可能带的原始说明：{ error: { message } } 或 { message }。 */
+interface FailureBody {
+  error?: { message?: unknown; userCopy?: { title?: unknown; next?: unknown } };
+  message?: unknown;
+}
+
 function serverMessageOf(error: unknown): string | undefined {
-  const data = responseOf(error)?.data as { error?: { message?: unknown }; message?: unknown } | null | undefined;
+  const data = responseOf(error)?.data as FailureBody | null | undefined;
   return textOf(data?.error?.message) ?? textOf(data?.message);
 }
 
@@ -68,7 +73,11 @@ export interface FailureCopy {
 }
 
 export function httpFailureCopy(error: unknown): FailureCopy {
-
+  const body = responseOf(error)?.data as FailureBody | null | undefined;
+  const canonicalTitle = textOf(body?.error?.userCopy?.title);
+  if (canonicalTitle) {
+    return { title: canonicalTitle, next: textOf(body?.error?.userCopy?.next) };
+  }
   const serverMessage = serverMessageOf(error);
   const english = preferences.app.locale === 'en-US';
   // 服务端写了本语言的说明就直接用（中文界面配中文说明，英文界面配英文说明）；
