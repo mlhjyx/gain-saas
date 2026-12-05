@@ -13,6 +13,8 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
+import type { FollowupServiceActor } from '../followup/service-principals.service.js';
+import { isOutreachServiceActor, requireOutreachUser } from './outreach-actor.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -435,11 +437,18 @@ export class OutreachSendService {
   }
 
   async sendBatch(
-    tenant: OutreachTenant,
+    tenant: OutreachTenant | FollowupServiceActor<'outreach_send'>,
     batchId: string,
     claims?: readonly ClaimedSendJob[],
     signal?: AbortSignal,
   ): Promise<OutreachSendSummary> {
+    if (isOutreachServiceActor(tenant)) {
+      // The current engine DNC read needs compliance:manage. A service job has no user scopes.
+      throw new ServiceUnavailableException({ error: {
+        code: 'OUTREACH_DNC_SERVICE_AUTH_REQUIRED', message: '后台发送等待专用禁联检查权限',
+      } });
+    }
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     signal?.throwIfAborted();
 

@@ -17,6 +17,7 @@ import {
   hashOutreachDraftSet,
   hashOutreachDrafts,
 } from '../outreach/outreach-content.js';
+import { requireOutreachUser } from '../outreach/outreach-actor.js';
 import { lockOutreachBatch } from '../outreach/outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { CampaignTokenSigner } from './campaign-token.signer.js';
@@ -59,6 +60,7 @@ export class OutreachAuthorizationIssuer {
   ) {}
 
   async issue(tenant: OutreachIssuerTenant, batchId: string) {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     const { batch, existing } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const foundBatch = await tx.outreachBatch.findFirst({

@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
+import { recordServiceAudit, FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -310,6 +311,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly oauth?: OutreachOAuthService,
+    @Optional() private readonly principals?: FollowupServicePrincipals,
   ) {}
 
   onModuleInit(): void {
@@ -516,6 +518,15 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    const actor = await this.principals?.resolve(row.workspace_id, 'imap_ingest');
+    if (!actor) {
+      summary.errors += 1;
+      const errorCode = 'FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED';
+      await this.releaseMailboxLeaseTagged(row, leaseToken, now, false,
+        new Date(nowMs + this.backoffBaseMs()), errorCode);
+      return;
+    }
+
     let credentials: OutreachImapCredentials | undefined;
     if (isIsolatedByo) {
       try {
@@ -576,12 +587,10 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     for (const message of messages) {
       try {
         if (isIsolatedByo && !row.id) throw new Error('IMAP_MAILBOX_ID_REQUIRED');
-        const result = await this.ingest.ingest(
-          { userId: 'imap-ingest', workspaceId: row.workspace_id, role: 'admin' },
-          message.raw,
-          { imap: { mailboxId: isIsolatedByo ? row.id ?? null : null, accountAddress: row.address,
-            folder: message.folder, uidValidity: message.uidValidity, uid: message.uid } },
-        );
+        const result = await this.ingest.ingestMailbox(actor, message.raw, {
+          mailboxId: isIsolatedByo ? row.id ?? null : null, accountAddress: row.address,
+          folder: message.folder, uidValidity: message.uidValidity, uid: message.uid,
+        });
         if (result.outcome === 'DUPLICATE') summary.duplicates += 1;
         else if (result.outcome === 'UNMATCHED') summary.unmatched += 1;
         else summary.processed += 1;
@@ -610,6 +619,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         baseMs: this.backoffBaseMs(), maxMs: this.backoffMaxMs(),
       });
       await this.releaseMailboxLeaseTagged(row, leaseToken, now, false, retry.backoffUntil, errorCode);
+      await this.prisma.withWorkspace(row.workspace_id, tx => recordServiceAudit(
+        tx, actor, 'outreach.imap.partial_failure', row.id ?? row.workspace_id, errorCode, { failures: messageFailures },
+      ));
       return;
     }
     this.backoff.recordSuccess(key);

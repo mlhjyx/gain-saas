@@ -379,10 +379,14 @@ export class OpsWorkspacePurgeService {
           freshDeletedCounts[tableName] = res.count;
         }
       }
+      const [removedPrincipals] = await tx.$queryRaw<Array<{ count: number }>>`
+        SELECT public.app_purge_followup_service_principals() AS count
+      `;
+      if (removedPrincipals.count) freshDeletedCounts.followup_service_principal = removedPrincipals.count;
 
       // 4. 脱敏该工作空间的租户域审计日志（抹除明文 detail 与 target，保留无 PII 审计骨架）
       const redactedAudit = await tx.auditLog.updateMany({
-        where: { workspaceId, realm: 'tenant' },
+        where: { workspaceId, realm: { in: ['tenant', 'service'] } },
         data: { detail: { redacted: true }, target: null },
       });
       if (redactedAudit.count > 0) {

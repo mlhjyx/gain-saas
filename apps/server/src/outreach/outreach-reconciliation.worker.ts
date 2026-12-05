@@ -1,4 +1,5 @@
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -17,6 +18,7 @@ export class OutreachReconciliationWorker implements OnModuleInit, OnModuleDestr
     private readonly prisma: PrismaService,
     private readonly reconciliation: OutreachReconciliationService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly principals: FollowupServicePrincipals,
   ) {}
 
   onModuleInit(): void {
@@ -41,10 +43,9 @@ export class OutreachReconciliationWorker implements OnModuleInit, OnModuleDestr
       const yesterday = new Date(now.getTime() - 86_400_000);
       let failing = 0;
       for (const row of rows) {
-        const result = await this.reconciliation.reconcile(
-          { userId: 'outreach-reconcile-worker', workspaceId: row.workspace_id, role: 'admin' },
-          yesterday,
-        );
+        const actor = await this.principals.resolve(row.workspace_id, 'outreach_reconciliation');
+        if (!actor) continue;
+        const result = await this.reconciliation.reconcileForWorker(actor, yesterday);
         if (!result.ok) failing += 1;
       }
       return { workspaces: rows.length, failing };

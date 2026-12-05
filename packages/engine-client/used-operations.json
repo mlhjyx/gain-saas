@@ -907,13 +907,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/outreach/dnc/suppress",
-      "sources": [
-        "apps/server/src/outreach/outreach-dnc.checker.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/query-plans/{planId}/confirm",
       "sources": [
         "apps/server/src/bff/routes.ts"

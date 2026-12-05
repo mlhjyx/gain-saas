@@ -1,18 +1,12 @@
 import {
   Controller,
   Get,
-  Inject,
-  Logger,
   Post,
   Query,
   Req,
   Res,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import {
-  OUTREACH_DNC_SUPPRESSOR,
-  type OutreachDncSuppressor,
-} from './outreach-dnc.checker.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 
 function escapeHtml(value: string): string {
@@ -32,21 +26,16 @@ function page(body: string): string {
  * 公共退订端点（M2 步 11-4）。无登录态，凭一次性 token：
  * - GET 只展示确认页，不消费 token（邮件扫描器/预取不会误退订）；
  * - POST 消费 token（支持邮件客户端 List-Unsubscribe=One-Click）。
- * 消费成功后尽力同步平台级抑制；同步失败不回滚租户内退订，只记日志。
+ * 租户退订与待同步原因一并登记。平台同步等待专用禁联权限。
  */
 const PUBLIC_RATE_LIMIT_MAX = 60;
 const PUBLIC_RATE_LIMIT_WINDOW_MS = 60_000;
 
 @Controller('api/public/outreach')
 export class OutreachPublicController {
-  private readonly logger = new Logger(OutreachPublicController.name);
   private readonly rateHits = new Map<string, { count: number; resetAt: number }>();
 
-  constructor(
-    private readonly unsubscribe: OutreachUnsubscribeService,
-    @Inject(OUTREACH_DNC_SUPPRESSOR)
-    private readonly suppressor: OutreachDncSuppressor,
-  ) {}
+  constructor(private readonly unsubscribe: OutreachUnsubscribeService) {}
 
   private applyPublicHeaders(res: Response): void {
     res.setHeader?.('Cache-Control', 'no-store');
@@ -103,37 +92,6 @@ export class OutreachPublicController {
         : undefined;
     const token = queryToken ?? bodyToken;
     const result = await this.unsubscribe.consume(token);
-
-    if (result.recipientEmail && result.allowGlobalSuppression) {
-      let lastError: unknown;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          await this.suppressor.suppressGlobal(
-            {
-              userId: 'public:unsubscribe',
-              workspaceId: result.workspaceId,
-              role: 'admin',
-            },
-            {
-              email: result.recipientEmail,
-              reason: 'unsubscribe',
-              source: 'gain-saas:unsubscribe',
-            },
-          );
-          lastError = undefined;
-          break;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      if (lastError) {
-        this.logger.warn(
-          `平台级抑制同步失败（已重试 1 次，租户内退订已生效）: ${
-            lastError instanceof Error ? lastError.message : 'unknown'
-          }`,
-        );
-      }
-    }
 
     if (req.accepts(['json', 'html']) === 'html') {
       return res.type('html').send(

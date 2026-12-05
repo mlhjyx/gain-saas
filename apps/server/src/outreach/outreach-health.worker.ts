@@ -1,4 +1,5 @@
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -18,6 +19,7 @@ export class OutreachHealthWorker implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly health: OutreachHealthService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly principals: FollowupServicePrincipals,
   ) {}
 
   onModuleInit(): void {
@@ -41,7 +43,9 @@ export class OutreachHealthWorker implements OnModuleInit, OnModuleDestroy {
       `;
       let opened = 0;
       for (const row of rows) {
-        const result = await this.health.evaluateWorkspace(row.workspace_id, now);
+        const actor = await this.principals.resolve(row.workspace_id, 'outreach_health');
+        if (!actor) continue;
+        const result = await this.health.evaluateForWorker(actor, now);
         opened += result.opened;
       }
       return { workspaces: rows.length, opened };

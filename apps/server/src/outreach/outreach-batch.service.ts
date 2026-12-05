@@ -21,6 +21,7 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { hashOutreachDrafts } from './outreach-content.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
 
 function authorizationErrorCode(error: unknown): string {
@@ -614,6 +615,7 @@ export class OutreachBatchService {
     approvalId: string,
     input: { decision: unknown; reason?: unknown },
   ) {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId) || !UUID_RE.test(approvalId)) notFound();
     if (input.decision !== 'approve' && input.decision !== 'decline') {
       invalid('VALIDATION_ERROR', 'decision 必须是 approve 或 decline');

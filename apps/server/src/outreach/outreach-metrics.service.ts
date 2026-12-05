@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
+import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
@@ -81,7 +82,7 @@ export class OutreachMetricsService {
   ) {}
 
   async computeWindow(
-    tenant: OutreachTenant,
+    tenant: Pick<OutreachTenant, 'workspaceId'>,
     windowStart: Date,
     windowEnd: Date,
   ): Promise<EmailWindowMetrics> {
@@ -193,15 +194,40 @@ export class OutreachMetricsService {
     };
   }
 
+  async snapshotForWorker(actor: FollowupServiceActor<'outreach_metrics'>, now: Date) {
+    return this.prisma.withWorkspace(actor.workspaceId, async tx => {
+      await requireServiceActor(tx, actor, 'outreach_metrics');
+      const created = await this.createSnapshot(actor.workspaceId, { now });
+      await recordServiceAudit(tx, actor, 'outreach.metrics.snapshot', actor.workspaceId, 'scheduled_snapshot', {
+        rows: created.length, definitionVersion: METRICS_DEFINITION_VERSION,
+      });
+      return created;
+    });
+  }
+
   /** 指标快照落库（周报只读）：每指标一行，含成本与口径版本。 */
   async snapshot(
     tenant: OutreachTenant,
     options: { windowDays?: number; now?: Date } = {},
   ) {
+    const created = await this.createSnapshot(tenant.workspaceId, options);
+    await this.audit.record({
+      realm: 'tenant',
+      actorId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      action: 'outreach.metrics.snapshot',
+      target: tenant.workspaceId,
+      detail: { windowDays: options.windowDays ?? this.config.OUTREACH_METRICS_WINDOW_DAYS,
+        definitionVersion: METRICS_DEFINITION_VERSION },
+    });
+    return created;
+  }
+
+  private async createSnapshot(workspaceId: string, options: { windowDays?: number; now?: Date }) {
     const now = options.now ?? new Date();
     const days = options.windowDays ?? this.config.OUTREACH_METRICS_WINDOW_DAYS;
     const windowStart = new Date(now.getTime() - days * 86_400_000);
-    const metrics = await this.computeWindow(tenant, windowStart, now);
+    const metrics = await this.computeWindow({ workspaceId }, windowStart, now);
     const attempts = metrics.sent + metrics.hardBounces;
     const rows = [
       { metric: 'sent', numerator: metrics.sent, denominator: 1 },
@@ -220,13 +246,13 @@ export class OutreachMetricsService {
         denominator: metrics.meetings,
       },
     ];
-    const created = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const created = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       const items = [];
       for (const row of rows) {
         items.push(
           await tx.outreachMetricSnapshot.create({
             data: {
-              workspaceId: tenant.workspaceId,
+              workspaceId: workspaceId,
               channel: 'email',
               metric: row.metric,
               numerator: row.numerator,
@@ -240,14 +266,6 @@ export class OutreachMetricsService {
         );
       }
       return items;
-    });
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.metrics.snapshot',
-      target: tenant.workspaceId,
-      detail: { windowDays: days, definitionVersion: METRICS_DEFINITION_VERSION },
     });
     return created;
   }

@@ -64,7 +64,6 @@ import {
 } from './outreach-smtp.transport.js';
 import {
   EngineOutreachDncChecker,
-  OUTREACH_DNC_SUPPRESSOR,
 } from './outreach-dnc.checker.js';
 import {
   EngineContactEligibilityChecker,
@@ -154,7 +153,6 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_ELIGIBILITY_CHECKER, useExisting: EngineContactEligibilityChecker },
     OutreachBounceWritebackService,
     OutreachBounceWritebackWorker,
-    { provide: OUTREACH_DNC_SUPPRESSOR, useExisting: EngineOutreachDncChecker },
     { provide: OUTREACH_TRANSPORT, useClass: SmtpOutreachTransport },
   ],
   exports: [

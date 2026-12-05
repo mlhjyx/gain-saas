@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
+import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 
 /** 同批草稿的同一次尝试只入队一次。 */
@@ -63,6 +64,23 @@ export class OutreachSendJobsService {
       state: 'PENDING',
       nextAttemptAt,
       lastError: error.slice(0, 1000),
+    });
+  }
+
+  async pauseClaimed(
+    workspaceId: string, batchId: string, jobs: ClaimedSendJob[], now: Date, reason: string,
+    actor?: FollowupServiceActor<'outreach_send'>,
+  ): Promise<number> {
+    if (!jobs.length) return 0;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      if (actor) await requireServiceActor(tx, actor, 'outreach_send');
+      const paused = await tx.outreachSendJob.updateMany({
+        where: { workspaceId, batchId, state: 'CLAIMED', OR: jobs.map(({ id, claimToken }) => ({ id, claimToken })) },
+        data: { state: 'PENDING', claimToken: null, claimedAt: null,
+          nextAttemptAt: new Date(now.getTime() + 3_600_000), attempts: { decrement: 1 }, lastError: reason },
+      });
+      if (actor && paused.count) await recordServiceAudit(tx, actor, 'outreach.send.paused', batchId, reason, { jobs: paused.count });
+      return paused.count;
     });
   }
 

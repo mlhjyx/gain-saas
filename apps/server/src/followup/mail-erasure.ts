@@ -111,7 +111,7 @@ export async function eraseFollowupMail(
     data: { erasureHoldAt: now },
   });
   return {
-    at: now, draftIds, contactIds, contactPointIds, outreachRefs,
+    at: now, draftIds, contactIds, contactPointIds, outreachRefs, messageIds: targets.map(row => row.id),
     replyIds: [...new Set([...replies.map(row => row.id), ...targets.flatMap(row => row.replyId ? [row.replyId] : [])])],
     deleted: erased + removedTouches.count,
     pendingReview: uncertain && Boolean(await tx.followupMessage.findFirst({

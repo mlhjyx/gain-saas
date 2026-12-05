@@ -1,4 +1,5 @@
 import { Controller, Get, Module } from '@nestjs/common';
+import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
 import { ConfigModule } from '../shared/config.module.js';
@@ -30,7 +31,7 @@ export function rolesForMembership(role: string): 'saas-admin' | 'saas-member' {
 @Module({
   imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule],
   controllers: [JwksController],
-  providers: [EngineTokenSigner, EventConsumerService, PrismaService, FollowupMailLinksService],
-  exports: [EngineTokenSigner, EventConsumerService, PrismaService, FollowupMailLinksService],
+  providers: [EngineTokenSigner, EventConsumerService, PrismaService, FollowupMailLinksService, FollowupServicePrincipals],
+  exports: [EngineTokenSigner, EventConsumerService, PrismaService, FollowupMailLinksService, FollowupServicePrincipals],
 })
 export class ServiceModule {}

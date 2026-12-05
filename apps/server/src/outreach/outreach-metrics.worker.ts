@@ -1,4 +1,5 @@
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -17,6 +18,7 @@ export class OutreachMetricsWorker implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly metrics: OutreachMetricsService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly principals: FollowupServicePrincipals,
   ) {}
 
   onModuleInit(): void {
@@ -40,10 +42,9 @@ export class OutreachMetricsWorker implements OnModuleInit, OnModuleDestroy {
       `;
       let snapshots = 0;
       for (const row of rows) {
-        const created = await this.metrics.snapshot(
-          { userId: 'outreach-metrics-worker', workspaceId: row.workspace_id, role: 'admin' },
-          { now },
-        );
+        const actor = await this.principals.resolve(row.workspace_id, 'outreach_metrics');
+        if (!actor) continue;
+        const created = await this.metrics.snapshotForWorker(actor, now);
         snapshots += created.length;
       }
       return { workspaces: rows.length, snapshots };
