@@ -59,7 +59,8 @@ async function refresh() {
   } catch (err) {
     if (active && seq === generation && rows.value.length) error.value = failureText(err).title;
   } finally {
-    if (active && seq === generation) timer = setTimeout(refresh, rows.value.length ? 5_000 : 30_000);
+    // Only unresolved dispatches need fast polling. Abandoned or late-accepted notices are terminal.
+    if (active && seq === generation) timer = setTimeout(refresh, rows.value.some(r => isDispatchPending(r.dispatchState)) ? 5_000 : 30_000);
   }
 }
 async function resume(row: DispatchHandle) {
