@@ -2187,6 +2187,12 @@ export interface OutreachT1SequenceView {
   subject: string;
   createdAt: string;
   plan: import('@gain-saas/shared').T1FollowUpSequencePlan;
+  blockedOtherChannels?: Array<'phone' | 'whatsapp'>;
+  channelSuppressions?: {
+    email: ChannelSuppressionStatus | null;
+    phone: ChannelSuppressionStatus | null;
+    whatsapp: ChannelSuppressionStatus | null;
+  };
 }
 
 export interface OutreachApprovalView {

@@ -124,8 +124,28 @@ async function revokeChannel(): Promise<void> {
       type: props.channelType,
       value: target,
     });
+    // S3: 撤回本空间手动禁联后，复查该渠道是否仍命中平台硬退信或制裁冻结，避免界面误恢复可发状态。
+    let nextStatus: ChannelSuppressionStatus = { ...NOT_SUPPRESSED_STATUS };
+    try {
+      const recheck = await gainosApi.checkWorkspaceChannels([
+        { type: props.channelType, value: target },
+      ]);
+      const hit = recheck?.results?.[0];
+      if (hit?.suppressed) {
+        nextStatus = {
+          suppressed: true,
+          reason: hit.reason ?? null,
+          actorId: hit.actorId ?? null,
+          suppressedAt: hit.suppressedAt ?? null,
+          revocable: Boolean(hit.revocable),
+          scope: hit.scope ?? null,
+        };
+      }
+    } catch {
+      // 复查失败时不打断撤回反馈，下次刷新或发信门仍以引擎实时结果为准
+    }
     feedback.message.success($t('gainos.suppression.revokeSuccess'));
-    emit('updated', { ...NOT_SUPPRESSED_STATUS });
+    emit('updated', nextStatus);
   } catch (err) {
     feedback.message.error(failureText(err).title);
   } finally {

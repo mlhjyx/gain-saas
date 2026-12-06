@@ -199,9 +199,18 @@ export class OutreachIngestService {
         suppress: kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
           (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
       };
-      const { reply, consentChange, suppressionQueueId } = await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
+      const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
+        await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
       if (suppressionQueueId) {
         effects.push(() => this.replies.syncQueuedSuppression(suppressionQueueId));
+      }
+      if (manualUserSuppression) {
+        effects.push(() =>
+          this.replies.syncManualUserSuppression(
+            manualUserSuppression.tenant,
+            manualUserSuppression.email,
+          ),
+        );
       }
       let messageId: string | undefined;
       if (keys) {

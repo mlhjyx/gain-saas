@@ -2065,6 +2065,11 @@
       "seqRoundsLabel": "Rounds",
       "seqPhonePlaceholder": "Phone number (optional, checked against suppression, e.g. +5511999998888)",
       "seqWhatsappPlaceholder": "WhatsApp URL or number (optional, checked against suppression)",
+      "seqOtherChannelsBlocked": "Other channels for this contact are suppressed ({channels}). This email sequence remains active, but do not contact via suppressed channels.",
+      "channelName": {
+        "phone": "Phone",
+        "whatsapp": "WhatsApp"
+      },
       "seqRoundOption": "{count} rounds ({days})",
       "seqPlanBtn": "Create sequence",
       "seqCreated": "Follow-up sequence created with live compliance guardrails.",
@@ -2529,8 +2534,8 @@
     "actor": {
       "platform": "Platform hard bounce",
       "system": "System",
-      "unsubscribeLink": "Unsubscribe link",
-      "complaintReport": "Complaint report",
+      "unsubscribeLink": "System (unsubscribe link)",
+      "complaintReport": "System (complaint)",
       "memberShort": "Member {id}"
     },
     "reason": {

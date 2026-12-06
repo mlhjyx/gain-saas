@@ -159,7 +159,9 @@ export class OutreachT0Service {
       suppressionReasons.push('consent:opt_out');
     }
 
-    const canonicalEmail = canonicalizeSuppressionChannel('email', input.email);
+    const rawEmail = (input.email ?? '').trim();
+    const canonicalEmail = canonicalizeSuppressionChannel('email', rawEmail);
+    const hasUncheckableEmail = Boolean(rawEmail && rawEmail.includes('@') && !canonicalEmail);
     const phoneDigits = normalizePhoneDigits(input.phone);
     const canonicalPhone =
       canonicalizeSuppressionChannel('phone', input.phone) ??
@@ -180,7 +182,7 @@ export class OutreachT0Service {
       channelsToCheck.push({ type: 'phone', value: canonicalWa });
     }
 
-    let dncCheckFailed = false;
+    let dncCheckFailed = hasUncheckableEmail;
     let sanctionsHold = Boolean(input.sanctionsHold);
     let emailHit: DncChannelCheckResult | undefined;
     let phoneHit: DncChannelCheckResult | undefined;

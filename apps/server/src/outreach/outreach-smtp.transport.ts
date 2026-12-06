@@ -83,12 +83,19 @@ export function smtpConfirmedNotSent(error: unknown): boolean {
 export interface SmtpFailureTelemetry {
   smtpStatusCode: number | null;
   smtpEnhancedCode: string | null;
+  smtpStep: string | null;
   smtpResponse: string | null;
   /** HARD=5xx 永久拒绝（地址不存在/被拒收）；SOFT=4xx、超时、网络。 */
   bounceType: 'HARD' | 'SOFT' | null;
 }
 
 const SMTP_ENHANCED_CODE_RE = /(?:^|[^\d.])([245]\.\d{1,3}\.\d{1,3})(?:$|[^\d.])/u;
+const SMTP_BOUNCE_WRITEBACK_STEPS = new Set(['RCPT TO', 'DATA', 'DATA body']);
+
+/** 仅在收件人投递/正文提交阶段（RCPT TO / DATA / DATA body）拒收时才应回写收件人硬退信，避免将 AUTH / MAIL FROM 故障误判为收件人无效。 */
+export function isSmtpBounceWritebackStep(step: string | null | undefined): boolean {
+  return typeof step === 'string' && SMTP_BOUNCE_WRITEBACK_STEPS.has(step);
+}
 
 /** 提取 RFC 3463 增强状态码（如 5.1.1 / 5.1.10 / 5.7.1），供引擎精准区分永久无效邮箱与策略拒收。 */
 export function extractEnhancedSmtpCode(response: string | null | undefined): string | null {
@@ -111,6 +118,7 @@ export function smtpFailureTelemetry(error: unknown): SmtpFailureTelemetry {
     return {
       smtpStatusCode: valid ? code : null,
       smtpEnhancedCode: extractEnhancedSmtpCode(responseText),
+      smtpStep: error.step,
       smtpResponse: responseText,
       bounceType: valid ? (code >= 500 ? 'HARD' : code >= 400 ? 'SOFT' : null) : null,
     };
@@ -118,6 +126,7 @@ export function smtpFailureTelemetry(error: unknown): SmtpFailureTelemetry {
   return {
     smtpStatusCode: null,
     smtpEnhancedCode: null,
+    smtpStep: null,
     smtpResponse: (error instanceof Error ? error.message : String(error)).slice(0, 500),
     bounceType: 'SOFT',
   };

@@ -60,7 +60,18 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
     emails: readonly string[],
   ): Promise<Map<string, string[]>> {
     if (emails.length === 0) return new Map();
-    const canonicalAll = [...new Set(emails.map((email) => email.trim().toLowerCase()))];
+    const rawToCanonical = new Map<string, string>();
+    const canonicalSet = new Set<string>();
+    for (const rawEmail of emails) {
+      const lowered = rawEmail.trim().toLowerCase();
+      const canonical = canonicalizeSuppressionChannel('email', rawEmail);
+      if (!canonical) {
+        throw new Error('DNC 检查失败：邮箱格式无法规范化');
+      }
+      rawToCanonical.set(lowered, canonical);
+      canonicalSet.add(canonical);
+    }
+    const canonicalAll = [...canonicalSet];
     const byHash = new Map<string, string[]>();
     // 引擎 /outreach/dnc/check 硬上限 50 条/请求：按 50 分块并仍对任一分块异常 fail-closed。
     for (let offset = 0; offset < canonicalAll.length; offset += DNC_CHECK_CHUNK_SIZE) {
@@ -98,6 +109,12 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
       }
       if (reasons.length > 0) out.set(canonical, reasons);
     }
+    for (const [lowered, canonical] of rawToCanonical) {
+      const reasons = out.get(canonical);
+      if (reasons && lowered !== canonical) {
+        out.set(lowered, reasons);
+      }
+    }
     return out;
   }
 
@@ -109,7 +126,9 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
     const seen = new Set<string>();
     for (const item of channels) {
       const canonical = canonicalizeSuppressionChannel(item.type, item.value);
-      if (!canonical) continue;
+      if (!canonical) {
+        throw new Error(`渠道禁联检查失败：${item.type} 值无法规范化`);
+      }
       const key = dncChannelKey(item.type, canonical);
       if (seen.has(key)) continue;
       seen.add(key);

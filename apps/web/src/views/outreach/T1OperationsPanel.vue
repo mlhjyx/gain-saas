@@ -774,6 +774,19 @@ onMounted(() => {
                 show-icon
                 type="warning"
               />
+              <Alert
+                v-if="seq.blockedOtherChannels?.length"
+                :message="
+                  $t('gainos.outreach.t1.seqOtherChannelsBlocked', {
+                    channels: seq.blockedOtherChannels
+                      .map((ch) => $t(`gainos.outreach.t1.channelName.${ch}`))
+                      .join(' / '),
+                  })
+                "
+                data-gs="t1-seq-other-channels-alert"
+                show-icon
+                type="info"
+              />
               <div class="t1-chips">
                 <Tag
                   v-for="step in seq.plan.steps"

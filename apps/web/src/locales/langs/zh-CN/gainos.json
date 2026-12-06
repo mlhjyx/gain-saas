@@ -2065,6 +2065,11 @@
       "seqRoundsLabel": "跟进轮次",
       "seqPhonePlaceholder": "电话号码（可选，用于禁联校验，如 +5511999998888）",
       "seqWhatsappPlaceholder": "WhatsApp 链接或号码（可选，用于禁联校验）",
+      "seqOtherChannelsBlocked": "该联系人的其他渠道已禁联（{channels}），不影响本邮件跟进，请勿通过已禁联渠道联系。",
+      "channelName": {
+        "phone": "电话",
+        "whatsapp": "WhatsApp"
+      },
       "seqRoundOption": "{count} 轮（{days}）",
       "seqPlanBtn": "生成跟进序列",
       "seqCreated": "跟进序列已生成并纳入合规实时守护。",
@@ -2529,8 +2534,8 @@
     "actor": {
       "platform": "平台全局硬退信",
       "system": "系统自动登记",
-      "unsubscribeLink": "退订链接",
-      "complaintReport": "投诉回执",
+      "unsubscribeLink": "系统（退订链接）",
+      "complaintReport": "系统（投诉）",
       "memberShort": "成员 {id}"
     },
     "reason": {

@@ -49,6 +49,7 @@ import { sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendControls } from './outreach-send-controls.js';
 import {
+  isSmtpBounceWritebackStep,
   OUTREACH_SANDBOX_MAILBOX,
   OUTREACH_TRANSPORT,
   smtpConfirmedNotSent,
@@ -582,16 +583,18 @@ export class OutreachSendService {
       return this.rejectBatch(tenant, batchId, 'OUTREACH_WORKSPACE_UNCLASSIFIED', '工作空间分类待核实，暂停发送');
     }
     const sandbox = followupClass.dataClass !== 'live';
-    // Bind the DNC checks to a platform revision, including opt-outs queued and
-    // acknowledged while the checks are in flight.
+    // Bind the DNC checks to this workspace's pending suppression gate & revision,
+    // including opt-outs queued and acknowledged while the checks are in flight.
     let suppressionGate: Awaited<ReturnType<typeof readGlobalSuppressionGate>> | null = null;
     if (!sandbox && this.config.CAMPAIGN_EXECUTION_SHADOW !== true) {
-      suppressionGate = await readGlobalSuppressionGate(this.prisma).catch(() => null);
+      suppressionGate = await this.prisma
+        .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
+        .catch(() => null);
       if (!suppressionGate) {
-        return this.rejectBatch(tenant, batchId, GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, '暂时无法确认全局退订状态', 'unavailable');
+        return this.rejectBatch(tenant, batchId, GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, '暂时无法确认本空间禁联同步状态', 'unavailable');
       }
       if (suppressionGate.pending_count > 0n) {
-        return this.rejectBatch(tenant, batchId, GLOBAL_SUPPRESSION_PENDING, '全局退订待同步，暂停真实发信', 'unavailable');
+        return this.rejectBatch(tenant, batchId, GLOBAL_SUPPRESSION_PENDING, '本空间退订或投诉待同步，暂停真实发信', 'unavailable');
       }
     }
 
@@ -912,7 +915,9 @@ export class OutreachSendService {
       }
 
       if (suppressionGate) {
-        const latest = await readGlobalSuppressionGate(this.prisma).catch(() => null);
+        const latest = await this.prisma
+          .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
+          .catch(() => null);
         const block = !latest ? GLOBAL_SUPPRESSION_GATE_UNAVAILABLE
           : latest.pending_count > 0n ? GLOBAL_SUPPRESSION_PENDING
           : latest.revision !== suppressionGate.revision ? GLOBAL_SUPPRESSION_CHANGED : null;
@@ -942,7 +947,7 @@ export class OutreachSendService {
         const notSent = smtpConfirmedNotSent(error);
         const telemetry = smtpFailureTelemetry(error);
         const message = telemetry.smtpResponse ?? '发送交接失败';
-        const { smtpEnhancedCode, ...dispatchTelemetry } = telemetry;
+        const { smtpEnhancedCode, smtpStep, ...dispatchTelemetry } = telemetry;
         await this.finishDispatch(tenant, draft, decision, {
           ...dispatchTelemetry,
           deliveryState: notSent ? 'NOT_SENT' : 'UNCONFIRMED',
@@ -958,9 +963,10 @@ export class OutreachSendService {
             code: 'OUTREACH_SMTP_HARD_REJECT',
             smtpStatusCode: telemetry.smtpStatusCode,
             ...(smtpEnhancedCode ? { smtpEnhancedCode } : {}),
+            ...(smtpStep ? { smtpStep } : {}),
             response: telemetry.smtpResponse,
           });
-          if (!sandbox && draft.contactPointId) {
+          if (!sandbox && draft.contactPointId && isSmtpBounceWritebackStep(smtpStep)) {
             const smtpCode =
               smtpEnhancedCode && telemetry.smtpStatusCode !== null
                 ? `${telemetry.smtpStatusCode} ${smtpEnhancedCode}`

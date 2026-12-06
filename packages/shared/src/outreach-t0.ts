@@ -317,9 +317,14 @@ export interface ChannelSuppressionStatus {
   scope: 'workspace' | 'global' | null;
 }
 
+const ENGINE_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const IPV4_LITERAL_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
 /**
- * 与引擎 suppression-value.ts 一致的渠道值规范化：
- * - email：去空白并转小写；
+ * 与引擎 suppression-value.ts / clean.ts / canonical-domain.ts 完全对齐的渠道值规范化：
+ * - email：严格 ASCII 邮箱正则、本地部分 1..64 且无首尾点/连续点、域名剥离前导 `www.` 与尾点、
+ *   拒绝 IP 字面量并校验每段 DNS label；
  * - phone / whatsapp：提取 wa.me / ?phone= / tel: / 00 / + 并规范为 E.164（+ 加 7–15 位非 0 开头数字）。
  */
 export function canonicalizeSuppressionChannel(
@@ -330,14 +335,26 @@ export function canonicalizeSuppressionChannel(
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (type === 'email') {
+    if (trimmed.length > 256) return null;
     const email = trimmed.toLowerCase();
-    if (email.length > 254 || !EMAIL_SIMPLE_RE.test(email)) return null;
+    if (email.length > 254 || !ENGINE_EMAIL_RE.test(email)) return null;
     const sep = email.lastIndexOf('@');
     const local = email.slice(0, sep);
     if (!local || local.length > 64 || local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
       return null;
     }
-    return email;
+    const domain = email
+      .slice(sep + 1)
+      .replace(/^(?:www\.)+/u, '')
+      .replace(/\.+$/u, '');
+    if (!domain || domain.length > 253 || !domain.includes('.') || IPV4_LITERAL_RE.test(domain)) {
+      return null;
+    }
+    const labels = domain.split('.');
+    if (labels.some((label) => !label || label.length > 63 || !DNS_LABEL_RE.test(label))) {
+      return null;
+    }
+    return `${local}@${domain}`;
   }
   if (trimmed.length > 128) return null;
   let candidate = trimmed;

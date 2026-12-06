@@ -77,13 +77,26 @@ export function suppressionActorLabel(
       ? $t('gainos.suppression.actor.platform')
       : $t('gainos.suppression.actor.system');
   }
-  if (raw === 'gain-saas:unsubscribe') return $t('gainos.suppression.actor.unsubscribeLink');
-  if (raw === 'gain-saas:complaint') return $t('gainos.suppression.actor.complaintReport');
-  if (raw.includes('@')) return maskEmailLocalPart(raw);
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(raw)) {
-    return $t('gainos.suppression.actor.memberShort', { id: raw.slice(0, 8) });
+  const isService = raw.startsWith('service:');
+  const normalized = isService ? raw.slice('service:'.length).trim() : raw;
+  if (!normalized) {
+    return $t('gainos.suppression.actor.system');
   }
-  return raw;
+  const lower = normalized.toLowerCase();
+  if (lower === 'gain-saas:unsubscribe' || lower === 'unsubscribe') {
+    return $t('gainos.suppression.actor.unsubscribeLink');
+  }
+  if (lower === 'gain-saas:complaint' || lower === 'complaint') {
+    return $t('gainos.suppression.actor.complaintReport');
+  }
+  if (normalized.includes('@')) return maskEmailLocalPart(normalized);
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(normalized)) {
+    return $t('gainos.suppression.actor.memberShort', { id: normalized.slice(0, 8) });
+  }
+  if (isService) {
+    return $t('gainos.suppression.actor.system');
+  }
+  return normalized;
 }
 
 export function suppressionTimeLabel(suppressedAt: string | null | undefined): string {
