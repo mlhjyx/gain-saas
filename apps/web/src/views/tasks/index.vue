@@ -597,7 +597,8 @@ const columns = computed(() => [
 </template>
 
 <style scoped>
-.tasks-body { display: grid; align-content: start; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.tasks-body { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.tasks-body :deep(.gas) { grid-template-columns: minmax(0, 1fr); }
 .tasks-body h2 { margin: 0; color: var(--gs-fg); font-size: 19px; font-weight: 600; }
 .tasks-body p { margin: 0; }
 .tasks-header, .tasks-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
