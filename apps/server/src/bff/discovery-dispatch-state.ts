@@ -53,7 +53,8 @@ export const LATE_CHECK_WINDOW = 7 * 24 * 3_600_000;
 
 /**
  * Abandoned rows stop polling for a late admission 7 days after abandonment. A later candidate event
- * reopens the same window from its receipt so a transient lookup failure cannot drop its binding.
+ * reopens the same window from its receipt, or from the operator replay that projected it, so a
+ * transient lookup failure cannot drop its binding.
  * LATE_ACCEPTED rows are not capped. The caller holds the TaskRun row lock.
  */
 export async function lateCheckClosed(tx: Prisma.TransactionClient, row: TaskRun, at: Date, lastError: string) {
@@ -63,8 +64,10 @@ export async function lateCheckClosed(tx: Prisma.TransactionClient, row: TaskRun
   if (!review?.abandonedAt) return false;
   let since = review.abandonedAt.getTime();
   const event = row.candidateEventId ? await tx.eventInbox.findFirst({ where: { workspaceId: row.workspaceId, eventId: row.candidateEventId },
-    select: { createdAt: true } }) : null;
-  if (event) since = Math.max(since, event.createdAt.getTime());
+    select: { createdAt: true, replayOperations: { where: { status: 'SUCCEEDED' }, orderBy: { completedAt: 'desc' }, take: 1,
+      select: { completedAt: true } } } }) : null;
+  // An operator replay records the candidate long after the original receipt, so the window restarts at the replay.
+  if (event) since = Math.max(since, event.createdAt.getTime(), event.replayOperations[0]?.completedAt?.getTime() ?? 0);
   if (at.getTime() - since < LATE_CHECK_WINDOW) return false;
   Logger.log('已放弃寻源单超过迟到核对期限，停止核对 ' + row.id, 'DiscoveryAdmission');
   await tx.auditLog.create({ data: { realm: 'service', workspaceId: row.workspaceId, actorId: 'saas-discovery-reconciler',

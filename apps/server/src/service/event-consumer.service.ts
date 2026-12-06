@@ -24,7 +24,7 @@ import {
   historicalReferrals,
 } from './historical-projection-erasure.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
-import { discoveryRunId, projectionInputError, TERMINAL_STATUSES } from './event-projection-input.js';
+import { discoveryRunId, projectionInputError, satisfiesPayloadFormatOne, TERMINAL_STATUSES } from './event-projection-input.js';
 import { REPLAY_SERVICE_ACTOR, replayInputBlock } from './event-replay.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
@@ -211,17 +211,25 @@ function inboxEvent(input: unknown, workspaceId: string) {
     projectionError = projectionInputError(type, schemaVersion, input.payload, aggregateId);
   }
 
+  // Contact-bearing failures and payloads that did not arrive as an object (including a missing or
+  // null payload) keep only a bounded placeholder.
+  const payload = projectionError &&
+      (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified' || !isObject(input.payload))
+    ? { redacted: true, reason: projectionError }
+    : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>;
+  const projectionStatus = projectionError ? 'QUARANTINED' as const : 'PENDING' as const;
+
   return {
     eventId: text(input.event_id).toLowerCase(),
     workspaceId,
     type,
-    payload: (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') && projectionError
-      ? { redacted: true, reason: projectionError }
-      : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
+    payload,
+    // Format 1 is written only when the row satisfies the database check. Anything else keeps NULL.
+    payloadFormat: satisfiesPayloadFormatOne({ type, projectionStatus, payload, aggregateId }) ? 1 : null,
     occurredAt: Number.isFinite(occurredAt.getTime()) ? occurredAt : now,
     aggregateId,
     schemaVersion,
-    projectionStatus: projectionError ? 'QUARANTINED' as const : 'PENDING' as const,
+    projectionStatus,
     projectionAttempts: 0,
     projectionNextAttemptAt: projectionError ? null : now,
     projectionError,

@@ -209,7 +209,7 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 
 ## 隔离事件重放
 
-1. 先部署 `event_inbox` 代次、隔离时间、载荷格式和 `event_replay_operation` 两段迁移。旧行代次为 0，隔离时间未知，载荷格式为空。
+1. 先部署 `event_inbox` 代次、隔离时间、载荷格式和 `event_replay_operation` 两段迁移。旧行代次为 0，隔离时间未知，载荷格式为空。新版 worker 入箱时，载荷满足数据库格式约束才写格式 1；入箱即隔离且载荷不是对象的，只存 `{redacted, reason}` 占位。旧版 worker 入箱仍写空格式，两者可以混跑。
 2. 换完全部 Web 和 worker。新版 worker 抢行和回写都比对工作空间、事件、代次、尝试次数和 PENDING，旧版 worker 不认识代次，不能和已排队的新一代混跑。
 3. 所有实例换完后，在 Web 开启 `EVENT_QUARANTINE_REPLAY_ENABLED=true`。默认关闭。关闭时运营台仍可查看隔离事件和重放记录，只拒绝新的重放申请。
 
