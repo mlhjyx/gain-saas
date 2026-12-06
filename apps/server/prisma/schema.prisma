@@ -1429,10 +1429,48 @@ model EventInbox {
   projectionAttempts      Int                    @default(0) @map("projection_attempts")
   projectionNextAttemptAt DateTime?              @map("projection_next_attempt_at")
   projectionError         String?                @map("projection_error")
+  /// Incremented by each accepted operator replay. Workers claim and write back only their own generation.
+  projectionGeneration    Int                    @default(0) @map("projection_generation")
+  /// NULL on legacy rows means the quarantine time is unknown.
+  projectionQuarantinedAt DateTime?              @map("projection_quarantined_at")
+  /// 1 marks a payload checked against the format 1 constraint. NULL rows keep their original evidence.
+  payloadFormat           Int?                   @map("payload_format") @db.SmallInt
+  replayOperations        EventReplayOperation[]
 
+  @@unique([workspaceId, eventId])
   @@index([workspaceId, occurredAt])
   @@index([workspaceId, projectionStatus, projectionNextAttemptAt], map: "event_inbox_projection_retry_idx")
   @@map("event_inbox")
+}
+
+/// Operator replay request for a quarantined inbox event, including bounded rejected receipts.
+model EventReplayOperation {
+  id                 String                 @id @default(uuid()) @db.Uuid
+  workspaceId        String                 @map("workspace_id") @db.Uuid
+  eventId            String                 @map("event_id")
+  operationKey       String                 @map("operation_key") @db.Uuid
+  requestSha256      String                 @map("request_sha256") @db.VarChar(64)
+  requestedBy        String                 @map("requested_by") @db.Uuid
+  reason             String                 @db.VarChar(32)
+  ticketRef          String                 @map("ticket_ref") @db.VarChar(64)
+  repairVersion      String                 @map("repair_version") @db.VarChar(32)
+  expectedGeneration Int                    @map("expected_generation")
+  fromGeneration     Int                    @map("from_generation")
+  toGeneration       Int?                   @map("to_generation")
+  previousStatus     EventProjectionStatus? @map("previous_status")
+  previousAttempts   Int                    @map("previous_attempts")
+  previousError      String?                @map("previous_error") @db.VarChar(64)
+  status             String                 @db.VarChar(16)
+  resultCode         String?                @map("result_code") @db.VarChar(64)
+  attempts           Int                    @default(0)
+  auditId            String?                @map("audit_id") @db.Uuid
+  createdAt          DateTime               @default(now()) @map("created_at")
+  completedAt        DateTime?              @map("completed_at")
+  event              EventInbox             @relation(fields: [workspaceId, eventId], references: [workspaceId, eventId], onDelete: Cascade, map: "event_replay_operation_event_fkey")
+
+  @@unique([workspaceId, operationKey], map: "event_replay_operation_workspace_key")
+  @@index([workspaceId, eventId, createdAt], map: "event_replay_operation_event_idx")
+  @@map("event_replay_operation")
 }
 
 enum EventProjectionStatus {
