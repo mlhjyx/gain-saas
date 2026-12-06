@@ -67,7 +67,8 @@ export class IdempotencyInterceptor implements NestInterceptor {
     // 响应重放给资源 B(B 永远不会执行)。req.params 在拦截器阶段已由控制器路由填充。
     const params = (req as Request & { params?: Record<string, string> }).params ?? {};
     const paramSuffix = Object.keys(params).sort().map((k) => `/${params[k]}`).join('');
-    const scope = `${method} ${req.baseUrl ?? ''}${routePath}${paramSuffix}`;
+    const actor = /^\/api\/tasks\/[^/]+\/runs(?:\/[^/]+\/resume)?\/?$/.test(req.path.replace(/\/{2,}/g, '/')) ? '/' + req.tenant!.userId : '';
+    const scope = `${method} ${req.baseUrl ?? ''}${routePath}${paramSuffix}${actor}`;
     const requestHash = this.idempotency.requestHash(req.body);
     const workspaceId = tenant.workspaceId;
 

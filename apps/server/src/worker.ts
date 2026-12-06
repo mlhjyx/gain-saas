@@ -7,6 +7,7 @@ import {
   plannerTimeoutMinutes,
   recoverOverduePlannerJobs,
 } from './campaign/campaign-plan-recovery.js';
+import { DiscoveryDispatchWorker } from './bff/discovery-dispatch-worker.js';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EventConsumerService } from './service/event-consumer.service.js';
@@ -68,6 +69,18 @@ async function bootstrap(): Promise<void> {
 
   // Local recovery and expiry run independently of engine event intake.
   const prisma = app.get(PrismaService);
+
+  // Continue settling already committed intents when new writes have been disabled.
+  const dispatch = app.get(DiscoveryDispatchWorker);
+  let checking = false;
+  const checkDispatch = async () => {
+    if (checking) return;
+    checking = true;
+    try { await dispatch.drain(); } catch { logger.warn('寻源核对本轮未完成'); }
+    finally { checking = false; }
+  };
+  void checkDispatch();
+  setInterval(() => void checkDispatch(), 1_000).unref();
 
   let expiring = false;
   const expireInbox = async () => {

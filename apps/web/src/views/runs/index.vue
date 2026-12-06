@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import DispatchStatus from '#/views/tasks/dispatch-status.vue';
+import { dispatchLabel, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
@@ -39,13 +41,14 @@ import {
 import QueryPlanSummary from '../tasks/query-plan-summary.vue';
 import RunResults from './run-results.vue';
 import SourcingLayout from './sourcing-layout.vue';
-import { isRunInProgress, mintAttemptId, queryValue, sourcingPlansLocation, sourcingRunLocation } from './sourcing-navigation';
+import { isRunInProgress, queryValue, sourcingPlansLocation, sourcingRunLocation } from './sourcing-navigation';
 
 defineOptions({ name: 'DiscoveryRunView' });
 
 type Tone = 'done' | 'current' | 'pending' | 'skipped' | 'failed' | 'retired';
 
 const route = useRoute();
+const dispatch = useDiscoveryIntent();
 const router = useRouter();
 // The router-view key is the concrete path, so switching run IDs remounts the view.
 const runId = String(route.params.runId ?? '');
@@ -430,6 +433,8 @@ async function pollEvents(): Promise<void> {
 // P1（方案 2.5/G2）：失败/部分完成/已停止的 run 可重试——同一计划发起新 attempt，
 // 同一 attemptId 双击幂等；启动失败先核对任务是否其实已受理，再决定是否允许再点。
 interface AttemptRow {
+  dispatchState?: string | null;
+  historicalUnverified?: boolean;
   id: string;
   runId: string | null;
   attempt: number;
@@ -441,11 +446,11 @@ const retrying = ref(false);
 const retryDialog = ref(false);
 const retryNotice = ref<string | null>(null);
 const retryError = ref<ReturnType<typeof failureText> | null>(null);
-const retryAttemptId = ref<string | null>(null);
 const taskDetail = ref<AcquisitionTaskView | null>(null);
 const taskAttempts = computed<AttemptRow[]>(() => (taskDetail.value?.runs ?? [])
   .map((row) => ({
     id: row.id,
+    dispatchState: row.dispatchState, historicalUnverified: row.historicalUnverified,
     runId: row.runId,
     attempt: row.attempt ?? 1,
     rerunOf: row.rerunOf ?? null,
@@ -457,7 +462,7 @@ const canRetry = computed(() => {
   const status = run.value?.status ?? '';
   return canManage.value && ['FAILED', 'PARTIAL', 'CANCELLED'].includes(status) &&
     Boolean(run.value?.planId) && taskDetail.value?.status === 'active' &&
-    !taskAttempts.value.some((attempt) => isRunInProgress(attempt.status));
+    !taskAttempts.value.some((attempt) => isDispatchPending(attempt.dispatchState) || isRunInProgress(attempt.status));
 });
 const runTitle = computed(() =>
   (run.value?.icpId ? profileNames.value.get(run.value.icpId) : undefined) ??
@@ -514,20 +519,16 @@ async function confirmRetry(): Promise<void> {
       retryError.value = { title: $t('gainos.runs.retryUnavailable'), why: undefined, next: undefined };
       return;
     }
-    retryAttemptId.value ??= mintAttemptId();
-    const result = await gainosApi.startAcquisitionTaskRun(taskId, current.planId, retryAttemptId.value);
+    const result = await dispatch.start(taskId, current.planId);
     notifyChainChanged();
     retryDialog.value = false;
     if (result.runId) {
-      retryAttemptId.value = null;
       await router.push(sourcingRunLocation(result.runId, 'progress'));
     } else {
       retryNotice.value = $t('gainosBuyerJourney.sourcing.outcomeUnknown');
       await loadTaskAttempts(taskId);
     }
   } catch (err) {
-    const status = (err as { response?: { status?: number } })?.response?.status;
-    if (status && status >= 400 && status < 500 && status !== 408) retryAttemptId.value = null;
     retryError.value = failureText(err);
   } finally {
     retrying.value = false;
@@ -1137,6 +1138,7 @@ onUnmounted(() => {
       </RouterLink>
     </template>
     <div class="run">
+      <DispatchStatus v-if="taskDetail" :tasks="[taskDetail]" :task-id="taskDetail.id" @settled="retryNotice = null; loadTaskAttempts(taskDetail.id)" />
       <div v-if="error" class="run__inline-stack">
         <ErrorNotice v-bind="error" />
         <Button class="justify-self-start" @click="load">{{ $t('gainos.common.retry') }}</Button>
@@ -1250,7 +1252,7 @@ onUnmounted(() => {
                 {{ $t('gainos.runs.attemptNth', { n: attempt.attempt }) }}
                 <small v-if="attempt.rerunOf" class="run__muted"> · {{ $t('gainos.runs.attemptRetriedFrom', { n: taskAttempts.find((row) => row.id === attempt.rerunOf)?.attempt ?? '?' }) }}</small>
               </td>
-              <td>{{ statusLabel(attempt.status) }}</td>
+              <td>{{ dispatchLabel(attempt, statusLabel) }}</td>
               <td>{{ formatDateTime(attempt.startedAt) }}</td>
               <td>
                 <button v-if="attempt.runId && attempt.runId !== runId" class="run__action" type="button" @click="router.push({ name: 'DiscoveryRun', params: { runId: attempt.runId } })">{{ $t('gainos.runs.attemptOpen') }}</button>

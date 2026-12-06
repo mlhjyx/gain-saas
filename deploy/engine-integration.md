@@ -91,6 +91,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
   "saas-member": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
   ],
+  "saas-discovery-reconciler": ["acquisition:admission:read"],
   "saas-event-consumer": [
     "acquisition:read", "personal-data:read", "acquisition:event:ack"
   ],
@@ -190,3 +191,18 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 达到阈值的活跃作业转为 `NEEDS_HUMAN / PLANNER_CALLBACK_OVERDUE` 并释放活跃名额。处置、定向通知与审计同时提交。作业发起人和战役创建人按此顺序承担责任，且必须仍是有效的空间成员。两人都无法接手时，作业进入运营台空间治理的处置队列，并通知仍有效的空间管理员。管理员也可用通知链接打开指定作业。迟到成功只保存摘要并以 409 回复引擎。引擎因这个 409 回写的拒绝码归并为同一次成功回执，首次归并留一条审计。真实迟到失败的回调与事件仍可登记，作业继续等待人工核对。
 
 暂停新处置时将 `CAMPAIGN_PLAN_RECOVERY_ENABLED` 设为 `false`。已提交的处置及定向通知继续由新版 Web 读取，迟到回执继续由新版 Web 和 worker 保护。
+
+## 寻源原请求核对
+
+1. 先部署兼容的 `task_run` 和 `dispatch_review` 迁移。旧行的 `dispatch_state` 为空。
+2. 部署支持原请求快照的 Web 和 worker。引擎须支持 v4 的 execution-attempts GET，验签配置为角色 `saas-discovery-reconciler` 独占 `acquisition:admission:read`。该 GET 的令牌只含本次空间和这个角色，签发后 60 秒过期。
+3. 所有实例换完后开启 `DISCOVERY_DISPATCH_VERIFY_ENABLED=true`。默认关闭。回退先关闭新发单格式和原单续发，保留新版状态页、事件消费者和只读核对 worker，直到待核单处置完成。
+
+租户按 `GET /api/tasks/{taskId}/runs/{taskRunId}` 查看原单。收到 202 时保留已有意图键。缺键请求会回读同一用户、任务、计划与参数的原记录。要再次执行已终结的请求，调用方须主动生成新键。
+
+超过 15 分钟仍未确认时，运营通过 `GET /api/ops/workspaces/{workspaceId}/dispatch-reviews` 查看待办。对指定记录的 `/{taskRunId}/actions` 提交 `action` 和当前 `expectedVersion`。认领用 `claim`。手动核对用 `recheck`，只唤醒 GET。连续读主库未见绑定后，认领人核实原主体、任务和计划、v4 唯一键仍受保留，且没有清理或删除，才能提交 `authorize-resume`，并将 `originalBindingVerified`、`v4KeyRetained`、`noDeletionOrPurge` 置为 true。原用户在状态页显式继续，租户端点用操作键和版本只允许一次续发。迟到的受理回执会关闭处置记录。
+
+通用 execute 路由每次响应记一条 `discovery.generic_execute` 计数，按日期、调用方角色和状态码汇总。退役观察从发布后起算，连续七天为零后再评估切换。
+
+
+运营台在“工作空间 → 治理 → 寻源待核处置”列出原单。进入 REVIEW 满 `DISCOVERY_DISPATCH_ABANDON_HOURS` 小时（默认 24）后，运营可填写理由，确认“放弃待核并解锁”。原用户已离开空间时可立即执行。操作保留原单及只读核对，关闭待办并释放计划。审计记录原键、有效键、冻结摘要、操作人、时间、理由及已接受的重复运行风险。新旧两笔请求都有可能被引擎受理。迟到受理绑定原单，租户任务历史和运营台放弃记录可查。

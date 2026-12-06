@@ -128,6 +128,22 @@ export const SAAS_ERROR_COPY = {
     ['实时连接数已达上限', '当前工作空间或实时推送服务没有空余连接。', '关闭多余的 GainOS 标签页，稍后重试。'],
     ['Live connection limit reached', 'The workspace or live update service has no free connections.', 'Close extra GainOS tabs and try again.'],
   ),
+  DISPATCH_ARCHIVE_BLOCKED: bilingual(
+    ['任务仍有待核请求', '归档会中断原单的处置。', '请等核对或运营处置完成后再归档。'],
+    ['This task has an unresolved request', 'Archiving would interrupt its review.', 'Archive the task after the request is resolved.'],
+  ),
+  DISCOVERY_DISPATCH_PENDING: bilingual(
+    ['已有请求待确认', '平台正在核对这个方案的原请求。', '打开任务查看待核进度。'],
+    ['A request is awaiting confirmation', 'The original request for this plan is being checked.', 'Open the task to view its status.'],
+  ),
+  DISPATCH_EXPLICIT_KEY_REQUIRED: bilingual(
+    ['请明确是否重新寻源', '已有历史请求，平台无法确认这次是否为重传。', '查看历史后，使用新的操作编号明确发起新一轮。'],
+    ['Confirm a new discovery run', 'An earlier request could be a retransmission.', 'Review the history and use a new attempt ID to start another run.'],
+  ),
+  DISPATCH_RESUME_UNAVAILABLE: bilingual(
+    ['当前无法续发原请求', '原单状态、版本或运营核对条件已经变化。', '刷新原单的状态后查看可用操作。'],
+    ['The original request cannot be resumed', 'Its status, version, or review conditions changed.', 'Refresh the original request to see available actions.'],
+  ),
   TASK_ATTEMPT_REQUEST_CONFLICT: bilingual(
     ['本次执行已绑定其他搜索配置', '相同的操作编号不能用于不同搜索条件。', '刷新任务，检查已有结果后再发起新执行。'],
     ['Run already uses different search settings', 'The same run reference cannot be reused for different search criteria.', 'Refresh the task and check the original run before starting another one.'],

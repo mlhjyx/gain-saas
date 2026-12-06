@@ -588,7 +588,7 @@ export class EventConsumerService implements OnModuleInit {
       if (!UUID.test(runId) || !TERMINAL_STATUSES.has(status)) {
         throw new Error('INVALID_DISCOVERY_COMPLETION');
       }
-      const taskRef = payload.taskRef as { taskRunId?: unknown } | undefined;
+      const taskRef = payload.taskRef as { taskRunId?: unknown; taskId?: unknown } | undefined;
       const taskRunId =
         taskRef && typeof taskRef.taskRunId === 'string' && UUID.test(taskRef.taskRunId)
           ? taskRef.taskRunId
@@ -599,11 +599,30 @@ export class EventConsumerService implements OnModuleInit {
         where: {
           workspaceId,
           OR: [
-            { engineRunId: runId, status: { in: ['QUEUED', 'RUNNING'] } },
-            ...(taskRunId ? [{ id: taskRunId, engineRunId: null }] : []),
+            { engineRunId: runId, status: { notIn: [...TERMINAL_STATUSES] } },
+            ...(taskRunId ? [{ id: taskRunId, engineRunId: null, dispatchState: null }] : []),
           ],
         },
-        data: { engineRunId: runId, status, finishedAt: new Date() },
+        data: { engineRunId: runId, status, finishedAt: event.occurredAt },
+      });
+      if (taskRunId && typeof taskRef?.taskId === 'string' && UUID.test(taskRef.taskId)) {
+        // A taskRef alone never binds a managed intent. The reconciler must match the original digest and runId.
+        await tx.taskRun.updateMany({
+          where: { workspaceId, id: taskRunId, taskId: taskRef.taskId, engineRunId: null,
+            dispatchState: { in: ['DISPATCHING','VERIFYING','REVIEW','ABANDONED_UNVERIFIED'] } },
+          data: { candidateEventId: event.eventId, candidateRunId: runId, nextCheckAt: new Date(),
+            leaseUntil: null, dispatchVersion: { increment: 1 } },
+        });
+        // If a receipt won between the two writes, complete the now-bound row.
+        await tx.taskRun.updateMany({
+          where: { workspaceId, id: taskRunId, engineRunId: runId, status: { notIn: [...TERMINAL_STATUSES] } },
+          data: { status, finishedAt: event.occurredAt },
+        });
+      }
+      await tx.dispatchReview.updateMany({
+        where: { workspaceId, lateAcceptedAt: { not: null }, run: { engineRunId: runId, dispatchState: 'LATE_ACCEPTED' },
+          OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...TERMINAL_STATUSES] } }] },
+        data: { lateEngineStatus: status },
       });
       const notificationType =
         status === 'PARTIAL'

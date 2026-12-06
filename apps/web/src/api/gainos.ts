@@ -636,7 +636,19 @@ export interface Backtest {
 }
 
 /** Run 2.0（M0②）：任务对象（AcquisitionTask / TaskRun）。 */
+export interface DispatchHandle {
+  taskId: string;
+  taskRunId: string;
+  runId: string | null;
+  status: string;
+  dispatchState: string | null;
+  dispatchVersion: number;
+  canResume: boolean;
+}
 export interface TaskRunView {
+  intentId?: string | null;
+  dispatchState?: string | null;
+  historicalUnverified?: boolean;
   id: string;
   runId: string | null;
   /** P1 attempt 维度：本次尝试对应的计划、任务内第 N 次尝试、重试来源（同任务同 plan 的上一 TaskRun）。 */
@@ -1521,8 +1533,14 @@ export const gainosApi = {
    * P1：attemptId 是前端在「用户意图」粒度生成的幂等键——双击复用同一键只算一次；
    * 同键命中既有 TaskRun 时直接返回已记录的运行（replayed）。
    */
+  taskIntent: (taskId: string, key: string) => requestClient.get<Pick<DispatchHandle, 'taskRunId' | 'status' | 'runId' | 'dispatchState'> | null>(
+    `/tasks/${taskId}/dispatch-intents/${key}`),
+  taskRun: (taskId: string, id: string) => requestClient.get<DispatchHandle>(`/tasks/${taskId}/runs/${id}`),
+  resumeDispatch: (taskId: string, id: string, operationKey: string, expectedVersion: number) =>
+    requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion }),
   startAcquisitionTaskRun: (taskId: string, planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<{
+      dispatchState?: string | null;
       taskRunId: string;
       runId: string | null;
       status: string;
