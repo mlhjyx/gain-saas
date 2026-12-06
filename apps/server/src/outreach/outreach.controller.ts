@@ -38,6 +38,7 @@ const t0CheckBody = z.object({
   countryCode: z.string().trim().max(8).nullish(),
   companyName: z.string().trim().max(200).nullish(),
   contactName: z.string().trim().max(200).nullish(),
+  nameDerivedPendingReview: z.boolean().optional(),
   email: z.string().trim().max(320).nullish(),
   phone: z.string().trim().max(64).nullish(),
   whatsappUrl: z.string().trim().max(500).nullish(),

@@ -98,6 +98,7 @@ export interface PlanT1SequenceInput {
   recipientEmail: string;
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
   countryCode: string;
   subject: string;
   body: string;
@@ -206,6 +207,7 @@ export class OutreachT1Service {
     const startAt = input.startAt ?? new Date().toISOString();
     const companyName = input.companyName?.trim().slice(0, 200) || null;
     const contactName = input.contactName?.trim().slice(0, 200) || null;
+    const nameDerivedPendingReview = Boolean(input.nameDerivedPendingReview);
 
     let suppressed = false;
     let dncCheckFailed = false;
@@ -247,6 +249,7 @@ export class OutreachT1Service {
     const plan = planT1FollowUpSequence({
       companyName,
       contactName,
+      nameDerivedPendingReview,
       countryCode,
       subject,
       body,
@@ -276,6 +279,7 @@ export class OutreachT1Service {
             recipientMasked,
             companyName,
             contactName,
+            nameDerivedPendingReview,
             countryCode,
             subject,
             body: body.slice(0, 4000),
@@ -341,6 +345,7 @@ export class OutreachT1Service {
         const plan = planT1FollowUpSequence({
           companyName,
           contactName: typeof detail.contactName === 'string' ? detail.contactName : null,
+          nameDerivedPendingReview: Boolean(detail.nameDerivedPendingReview),
           countryCode,
           subject,
           body,

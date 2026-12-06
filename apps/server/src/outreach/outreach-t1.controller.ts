@@ -23,6 +23,7 @@ const sequencePlanBody = z.object({
   recipientEmail: z.string().trim().email().max(320),
   companyName: z.string().trim().max(200).optional(),
   contactName: z.string().trim().max(200).optional(),
+  nameDerivedPendingReview: z.boolean().optional(),
   countryCode: z
     .string()
     .trim()

@@ -30,6 +30,7 @@ import {
   glossaryStatus,
   insertIcebreakerIntoBody,
   normalizeIcebreakerSuggestions,
+  replaceDerivedNameGreeting,
   resolveD3JurisdictionPolicy,
   statusClass,
   T1_ALLOWED_ATTACHMENT_MIMES,
@@ -44,6 +45,7 @@ import { $t } from '#/locales';
 
 import PageContainer from '#/components/gainos/page-container.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 
 import { failureText, gainosApi } from '#/api/gainos';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
@@ -100,6 +102,7 @@ interface PickerCandidate {
   contactRef: string;
   contactPointId: string;
   name: string;
+  nameDerivedPendingReview?: boolean;
   title?: string | null;
   email: string;
   emailStatus?: string;
@@ -141,6 +144,19 @@ const decisionReason = ref('');
 const preselectedLead = ref<PreselectedLeadContext | null>(null);
 const preselectLoading = ref(false);
 const autoOpenAfterCreate = ref(false);
+const contactMetaByRef = ref<
+  Record<string, { contactName: string; contactRef: string; nameDerivedPendingReview: boolean }>
+>({});
+
+const activeDraftContactMeta = computed(() => {
+  const refKey = draftForm.value.contactRef.trim();
+  return refKey ? (contactMetaByRef.value[refKey] ?? null) : null;
+});
+
+const initialT1ContactMeta = computed(() => {
+  const firstRef = detail.value?.drafts?.[0]?.contactRef?.trim() ?? '';
+  return firstRef ? (contactMetaByRef.value[firstRef] ?? null) : null;
+});
 
 function emptyDraft(): DraftForm {
   return {
@@ -419,11 +435,21 @@ async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadCon
     );
     const best = emailPoints.find((pt) => pt.status === 'VALID') ?? emailPoints[0];
     if (best?.value) seenEmails.add(best.value.toLowerCase());
+    const derivedPending = Boolean(contact.nameDerivedPendingReview);
+    contactMetaByRef.value = {
+      ...contactMetaByRef.value,
+      [contact.id]: {
+        contactName: contact.fullName,
+        contactRef: contact.id,
+        nameDerivedPendingReview: derivedPending,
+      },
+    };
     candidates.push({
       key: `contact:${contact.id}`,
       contactRef: contact.id,
       contactPointId: best?.id ?? '',
       name: contact.fullName,
+      nameDerivedPendingReview: derivedPending,
       title: contact.title,
       email: best?.value ?? '',
       emailStatus: best?.status,
@@ -538,6 +564,9 @@ function openCreateDraft(): void {
 function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
   if (!canDraftOutreach.value) return;
   const best = ctx.candidates.find((item) => item.email) ?? ctx.candidates[0] ?? null;
+  const normalizedBody = best?.nameDerivedPendingReview
+    ? replaceDerivedNameGreeting(ctx.draftBody, best.name, ctx.countryCode)
+    : ctx.draftBody;
   draftForm.value = {
     contactRef: best?.contactRef ?? ctx.leadId,
     contactPointId: best?.contactPointId ?? '',
@@ -545,7 +574,7 @@ function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
     companyName: ctx.companyName,
     countryCode: ctx.countryCode,
     subject: ctx.draftSubject,
-    body: ctx.draftBody,
+    body: normalizedBody,
     attachmentIds: [],
   };
   pickerLeadId.value = ctx.leadId;
@@ -640,6 +669,13 @@ function pickCandidate(candidate: PickerCandidate): void {
   if (candidate.email) draftForm.value.recipientEmail = candidate.email;
   if (pickerLeadName.value) draftForm.value.companyName = pickerLeadName.value;
   if (pickerLeadCountry.value) draftForm.value.countryCode = pickerLeadCountry.value;
+  if (candidate.nameDerivedPendingReview && draftForm.value.body) {
+    draftForm.value.body = replaceDerivedNameGreeting(
+      draftForm.value.body,
+      candidate.name,
+      pickerLeadCountry.value || draftForm.value.countryCode,
+    );
+  }
   pickerOpen.value = false;
 }
 
@@ -1127,6 +1163,7 @@ onMounted(async () => {
     </div>
 
     <T1OperationsPanel
+      :contact-meta="initialT1ContactMeta"
       :from-domain="readiness.fromDomain"
       :initial-draft="detail?.drafts?.[0] ?? null"
     />
@@ -1183,6 +1220,16 @@ onMounted(async () => {
       <Form layout="vertical">
         <Form.Item :label="$t('gainos.outreach.contactRef')">
           <Input v-model:value="draftForm.contactRef" :placeholder="$t('gainos.outreach.contactRefHint')" />
+          <div
+            v-if="activeDraftContactMeta?.nameDerivedPendingReview"
+            class="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[var(--gs-fg-muted)]"
+            data-gs="draft-derived-name-notice"
+          >
+            <GsTag data-gs="draft-derived-name-tag" tone="warning">
+              {{ $t('gainos.contacts.derivedNamePendingTag') }}
+            </GsTag>
+            <span>{{ $t('gainos.contacts.derivedNamePendingHint') }}</span>
+          </div>
           <Button class="ob__pick-toggle" data-gs="pick-contact-toggle" size="small" @click="togglePicker">
             {{ $t('gainos.outreach.pickContact') }}
           </Button>
@@ -1204,6 +1251,15 @@ onMounted(async () => {
               <li v-for="candidate in pickerCandidates" :key="candidate.key">
                 <span class="ob__pick-label">
                   {{ candidate.name }}
+                  <GsTag
+                    v-if="candidate.nameDerivedPendingReview"
+                    :title="$t('gainos.contacts.derivedNamePendingHint')"
+                    class="ml-1"
+                    data-gs="picker-derived-name-tag"
+                    tone="warning"
+                  >
+                    {{ $t('gainos.contacts.derivedNamePendingTag') }}
+                  </GsTag>
                   <small v-if="candidate.title"> · {{ candidate.title }}</small>
                   <small v-if="candidate.email"> · {{ candidate.email }}</small>
                   <Tag v-if="candidate.kind === 'company_channel'" :bordered="false" class="m-0 ml-1 text-xs">

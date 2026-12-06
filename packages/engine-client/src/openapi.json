@@ -4896,6 +4896,45 @@
                         "pagesAnalyzed": {
                           "type": "integer"
                         },
+                        "websiteDraft": {
+                          "type": "object",
+                          "properties": {
+                            "quotes": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "quote",
+                                  "sourceUrl"
+                                ],
+                                "properties": {
+                                  "quote": {
+                                    "type": "string"
+                                  },
+                                  "sourceUrl": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "selected": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "fetched": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "withEvidence": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "unfinished": {
+                              "type": "integer",
+                              "nullable": true
+                            }
+                          }
+                        },
                         "partial": {
                           "type": "boolean",
                           "description": "已保存可审阅的结果，部分官网页面未分析。"
@@ -10364,7 +10403,36 @@
                     "data": {
                       "type": "object",
                       "additionalProperties": true,
-                      "description": "CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）"
+                      "description": "CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）",
+                      "properties": {
+                        "company": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "properties": {
+                            "contacts": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": true,
+                                "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识）",
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "fullName": {
+                                    "type": "string"
+                                  },
+                                  "nameDerivedPendingReview": {
+                                    "type": "boolean",
+                                    "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -10437,7 +10505,30 @@
                     "data": {
                       "type": "object",
                       "additionalProperties": true,
-                      "description": "联系人发现结果（新建联系人/联系点计数）"
+                      "description": "联系人发现结果（新建联系人/联系点计数）",
+                      "properties": {
+                        "contacts": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识）",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "fullName": {
+                                "type": "string"
+                              },
+                              "nameDerivedPendingReview": {
+                                "type": "boolean",
+                                "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -15813,6 +15904,33 @@
                             "human_reject"
                           ],
                           "description": "队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决"
+                        },
+                        "company": {
+                          "type": "object",
+                          "nullable": true,
+                          "additionalProperties": true,
+                          "properties": {
+                            "contacts": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": true,
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "fullName": {
+                                    "type": "string"
+                                  },
+                                  "nameDerivedPendingReview": {
+                                    "type": "boolean",
+                                    "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                                  }
+                                }
+                              }
+                            }
+                          }
                         }
                       }
                     }

@@ -484,11 +484,13 @@ async function authorizeEmail(contact: CanonicalContact, point: CanonicalContact
   try {
     const result = await gainosApi.checkT0Outreach({
       companyName: lead.company.name,
+      contactName: contact.fullName,
       contactRef: contact.id,
       countryCode: lead.company.country,
       email: point.value.trim(),
       leadId: lead.lead_id,
       leadStatus: lead.status,
+      nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
     });
     if (result?.blockedAll === false && result.channels?.mailto?.allowed === true) {
       return isAdmin.value && hasPublicContactAccess(props.lead);
@@ -620,6 +622,7 @@ const rows = computed(() =>
     id: contact.id,
     initials: initials(contact.fullName),
     name: contact.fullName,
+    nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
     role: roleLine(contact) || $t('gainos.contacts.roleUnknown'),
     seniority: seniorityLabel(contact.seniority),
     channels: channelGroups(contact),
@@ -846,7 +849,17 @@ defineExpose({
             <header class="dm-person__identity">
               <span aria-hidden="true" class="dm-person__avatar">{{ row.initials }}</span>
               <div class="min-w-0">
-                <h2 class="dm-person__name">{{ row.name }}</h2>
+                <div class="dm-person__name-row">
+                  <h2 class="dm-person__name">{{ row.name }}</h2>
+                  <GsTag
+                    v-if="row.nameDerivedPendingReview"
+                    :title="$t('gainos.contacts.derivedNamePendingHint')"
+                    data-gs="derived-name-tag"
+                    tone="warning"
+                  >
+                    {{ $t('gainos.contacts.derivedNamePendingTag') }}
+                  </GsTag>
+                </div>
                 <p class="dm-person__role">{{ row.role }}</p>
                 <Tag v-if="row.seniority" :bordered="false" class="dm-chip mt-1">{{ row.seniority }}</Tag>
               </div>
@@ -1400,6 +1413,12 @@ defineExpose({
   color: var(--gs-accent-fg);
   font-size: 16px;
   font-weight: 600;
+}
+.dm-person__name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .dm-person__name {
   margin: 0;

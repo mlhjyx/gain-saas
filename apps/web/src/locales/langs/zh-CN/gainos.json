@@ -1286,6 +1286,8 @@
     "emptyDesc": "发现后会显示姓名、职位、部门和联系方式，并保留来源链接与证据时间。",
     "emptyCta": "发现联系人",
     "roleUnknown": "未标注职位",
+    "derivedNamePendingTag": "推测姓名·待核",
+    "derivedNamePendingHint": "该姓名由邮箱格式推测生成、尚未核实；核实前外联称呼自动改用目标语言通用问候。",
     "noPoints": "没有可用的联系方式",
     "source": "来源",
     "sourceUnknown": "未记录来源",
