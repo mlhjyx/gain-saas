@@ -49,6 +49,31 @@ export function lockRun(tx: Prisma.TransactionClient, workspaceId: string, id: s
   return tx.$queryRaw`SELECT id FROM task_run WHERE workspace_id = ${workspaceId}::uuid AND id = ${id}::uuid FOR UPDATE`;
 }
 
+export const LATE_CHECK_WINDOW = 7 * 24 * 3_600_000;
+
+/**
+ * Abandoned rows stop polling for a late admission 7 days after abandonment. A later candidate event
+ * reopens the same window from its receipt so a transient lookup failure cannot drop its binding.
+ * LATE_ACCEPTED rows are not capped. The caller holds the TaskRun row lock.
+ */
+export async function lateCheckClosed(tx: Prisma.TransactionClient, row: TaskRun, at: Date, lastError: string) {
+  if (row.dispatchState !== 'ABANDONED_UNVERIFIED') return false;
+  const review = await tx.dispatchReview.findUnique({ where: { workspaceId_taskRunId: { workspaceId: row.workspaceId, taskRunId: row.id } },
+    select: { abandonedAt: true } });
+  if (!review?.abandonedAt) return false;
+  let since = review.abandonedAt.getTime();
+  const event = row.candidateEventId ? await tx.eventInbox.findFirst({ where: { workspaceId: row.workspaceId, eventId: row.candidateEventId },
+    select: { createdAt: true } }) : null;
+  if (event) since = Math.max(since, event.createdAt.getTime());
+  if (at.getTime() - since < LATE_CHECK_WINDOW) return false;
+  Logger.log('已放弃寻源单超过迟到核对期限，停止核对 ' + row.id, 'DiscoveryAdmission');
+  await tx.auditLog.create({ data: { realm: 'service', workspaceId: row.workspaceId, actorId: 'saas-discovery-reconciler',
+    action: 'discovery.dispatch.late_check_stopped', target: row.id, at, detail: { reason: 'ABANDONED_LATE_CHECK_WINDOW_EXPIRED',
+      abandonedAt: review.abandonedAt.toISOString(), windowStartedAt: new Date(since).toISOString(), windowDays: 7,
+      lastError, checkCount: row.checkCount + 1 } } });
+  return true;
+}
+
 type Admission = components['schemas']['DiscoveryAdmissionDto'];
 export function matchesAdmission(data: Partial<Admission> | undefined, row: TaskRun, frozen: FrozenRequest): data is Admission {
   const same = (value: unknown, expected: string) => typeof value === 'string' && value.toLowerCase() === expected.toLowerCase();
@@ -81,8 +106,10 @@ export async function bindAdmission(
   if ((row.engineRunId && row.engineRunId !== runId) || other) {
     Logger.error('寻源请求已绑定不同运行 ' + row.id, 'DiscoveryAdmission');
     if (abandoned(row.dispatchState) || row.dispatchState === 'CONFIRMED') {
+      const now = new Date();
+      const stop = await lateCheckClosed(tx, row, now, 'BINDING_CONFLICT');
       return tx.taskRun.update({ where, data: { dispatchError: 'BINDING_CONFLICT', leaseUntil: null,
-        nextCheckAt: new Date(Date.now() + 300_000), dispatchVersion: { increment: 1 } } });
+        nextCheckAt: stop ? null : new Date(now.getTime() + 300_000), dispatchVersion: { increment: 1 } } });
     }
     await openReview(tx, row, 'BINDING_CONFLICT', row.dispatchState !== 'REVIEW');
     return tx.taskRun.update({ where, data: { dispatchState: 'REVIEW', dispatchError: 'BINDING_CONFLICT',

@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { components } from '@gain-saas/engine-client';
 import type { TaskRun } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service.js';
-import { abandoned, bindAdmission, frozenRequest, lockRun, matchesAdmission, openReview } from './discovery-dispatch-state.js';
+import { abandoned, bindAdmission, frozenRequest, lateCheckClosed, lockRun, matchesAdmission, openReview } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 
 const REVIEW_AFTER = 15 * 60_000;
@@ -109,10 +109,11 @@ export class DiscoveryDispatchWorker {
         const existing = await tx.dispatchReview.findFirst({ where: { workspaceId, taskRunId: id, closedAt: null } });
         if (!existing || !unseen || (review && !existing.reviewSince)) await openReview(tx, row, reason, review && !existing?.reviewSince);
       }
+      const stop = await lateCheckClosed(tx, row, at, reason);
       await tx.taskRun.update({ where: { id, workspaceId, dispatchVersion: row.dispatchVersion }, data: {
         dispatchState: settled ? row.dispatchState : review ? 'REVIEW' : 'VERIFYING',
         dispatchError: reason, checkCount: { increment: 1 }, misses: unseen ? { increment: 1 } : 0,
-        nextCheckAt: nextCheck(start, row.checkCount + 1, at), leaseUntil: null, dispatchVersion: { increment: 1 },
+        nextCheckAt: stop ? null : nextCheck(start, row.checkCount + 1, at), leaseUntil: null, dispatchVersion: { increment: 1 },
       } });
     });
   }
