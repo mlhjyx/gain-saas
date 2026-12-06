@@ -10,8 +10,8 @@ import {
 export type OutreachJurisdictionPolicy = D3JurisdictionPolicy;
 export type OutreachConsentState = T0ConsentState;
 
-const EU_ART14_DEFAULT_NOTICE =
-  'Source: publicly available corporate website (GDPR Art. 14). You may object to future emails at any time via the unsubscribe link.';
+const EU_B2B_DEFAULT_NOTICE =
+  'Source: publicly available corporate website. You may object to future emails at any time via the unsubscribe link.';
 
 /**
  * 外联法域矩阵（第 5 章 §5.3.1.1 + D3 全球法域对齐引擎 multi-channel-playbook）：
@@ -19,7 +19,7 @@ const EU_ART14_DEFAULT_NOTICE =
  * - US：CAN-SPAM opt-out 模型，可发，但页脚必须有真实物理邮政地址；
  * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，但必须告知数据来源与反对方式；
  * - GB/UK：PECR 仅对企业法人实体（Ltd / Limited / PLC / LLP 等）走 OPT_OUT，个体户/非法人必须 CONSENT_REQUIRED；
- * - 其余 EU/EEA（IT/ES/NL/BE/PL 等）与合法 ISO 3166-1 国家：OPT_OUT（EU 国家默认附 GDPR Art.14 告知页脚）；
+ * - 其余 EU/EEA（IT/ES/NL/BE/PL 等）与合法 ISO 3166-1 国家：OPT_OUT（EU 国家默认附公开来源与退订告知页脚）；
  * - 缺失/非法国家代码或禁运国（KP/IR/SY/CU）：REVIEW_REQUIRED，fail-closed。
  */
 export { isUkCorporateSubscriber };
@@ -55,7 +55,7 @@ export interface EmailJurisdictionDecision {
 /**
  * 法域同意策略的唯一判定梯（发送门与只读 eligibility API 共用，防止两份合规逻辑漂移）：
  * OPT_OUT 永久压制 → REVIEW_REQUIRED 默认不发 → CONSENT_REQUIRED 必须 OPT_IN。
- * 页脚要求（US 地址 / FR 来源告知 / EU Art.14）由发送门的 evaluateEmailJurisdiction 追加。
+ * 页脚要求（US 地址 / FR 来源告知 / EU 来源与退订告知）由发送门的 evaluateEmailJurisdiction 追加。
  */
 export function evaluateConsentPolicy(input: {
   countryCode: unknown;
@@ -142,7 +142,7 @@ export function evaluateEmailJurisdiction(input: {
     return { allowed: true, policy: decision.policy, footerLines: [notice] };
   }
   if (decision.policy === 'OPT_OUT' && EU_EEA_COUNTRIES.has(country)) {
-    return { allowed: true, policy: decision.policy, footerLines: [EU_ART14_DEFAULT_NOTICE] };
+    return { allowed: true, policy: decision.policy, footerLines: [EU_B2B_DEFAULT_NOTICE] };
   }
   return { allowed: true, policy: decision.policy, footerLines: [] };
 }

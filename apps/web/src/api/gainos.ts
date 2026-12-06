@@ -3,6 +3,10 @@
  * 字段命名跟随引擎 OpenAPI(packages/engine-client);未知字段一律防御性可选。
  */
 import type { operations } from '@gain-saas/engine-client';
+import type {
+  ChannelSuppressionStatus,
+  WorkspaceSuppressionChannelType,
+} from '@gain-saas/shared';
 
 import type { SellerDocumentParsedMeta } from './seller-documents-upload';
 
@@ -119,6 +123,33 @@ export interface LeadCompanySummary {
   employeeCount?: number | null;
 }
 
+export type {
+  ChannelSuppressionStatus,
+  WorkspaceSuppressionChannelType,
+} from '@gain-saas/shared';
+
+export interface WorkspaceSuppressionRecord {
+  id: string;
+  type: WorkspaceSuppressionChannelType;
+  value: string;
+  reason: string;
+  protectionClass: 'PREFERENCE' | 'LEGAL';
+  actorId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  suppressedAt: string;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  active: boolean;
+  revocable: boolean;
+}
+
+export interface WorkspaceChannelCheckResult extends ChannelSuppressionStatus {
+  type: WorkspaceSuppressionChannelType;
+  valueHash: string;
+  reasons: string[];
+}
+
 export interface CompanyChannelItem {
   channel: 'email' | 'phone' | 'form_url' | string;
   value: string;
@@ -126,12 +157,14 @@ export interface CompanyChannelItem {
   status: string;
   source_type?: string;
   source_url?: string | null;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
 }
 
 export interface SocialProfileItem {
   platform: 'linkedin' | 'facebook' | 'instagram' | 'x' | 'youtube' | 'whatsapp' | 'other' | string;
   url: string;
   source?: string;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
 }
 
 export interface LeadChannelSummary {
@@ -168,10 +201,11 @@ export type ContactPointStatus = 'UNVERIFIED' | 'VALID' | 'RISKY' | 'INVALID' | 
 
 export interface CanonicalContactPoint {
   id: string;
-  type: 'email' | 'phone' | 'linkedin' | 'external_id' | string;
+  type: 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'external_id' | string;
   value: string;
   status: ContactPointStatus;
   verifiedAt?: string | null;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
 }
 
 /** 决策人（具名联系人）：引擎 canonical_contact，姓名/职位/部门 + 联系方式。 */
@@ -185,6 +219,7 @@ export interface CanonicalContact {
   seniority?: string | null;
   department?: string | null;
   createdAt?: string;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
   contactPoints?: CanonicalContactPoint[];
 }
 
@@ -1766,6 +1801,8 @@ export const gainosApi = {
   planOutreachSequence: (input: {
     contactRef: string;
     recipientEmail: string;
+    phone?: string;
+    whatsappUrl?: string;
     companyName?: string;
     contactName?: string;
     nameDerivedPendingReview?: boolean;
@@ -1780,6 +1817,8 @@ export const gainosApi = {
     replyId?: string;
     sourceContactRef: string;
     referredEmail: string;
+    phone?: string;
+    whatsappUrl?: string;
     companyName?: string;
     countryCode: string;
     subject: string;
@@ -1791,6 +1830,44 @@ export const gainosApi = {
       newContactRef: string;
       jurisdictionPolicy: string;
     }>('/outreach/t1/referrals/draft', input),
+  // ── 工作空间级渠道禁联（对方要求不再联系 / 软撤回 / 查询，仅管理员）──────────
+  suppressWorkspaceChannel: (input: {
+    type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+    value: string;
+    reason?: 'recipient_request';
+  }) =>
+    requestClient.post<{ suppression: WorkspaceSuppressionRecord }>(
+      '/outreach/dnc/workspace/suppress',
+      input,
+    ),
+  revokeWorkspaceSuppression: (input: {
+    type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+    value: string;
+  }) =>
+    requestClient.post<{
+      revoked: boolean;
+      alreadyRevoked: boolean;
+      suppression: WorkspaceSuppressionRecord;
+    }>('/outreach/dnc/workspace/revoke', input),
+  listWorkspaceSuppressions: (params?: {
+    type?: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+    includeRevoked?: boolean;
+    limit?: number;
+  }) =>
+    requestClient.get<{ suppressions: WorkspaceSuppressionRecord[] }>(
+      '/outreach/dnc/workspace/suppressions',
+      { params },
+    ),
+  checkWorkspaceChannels: (
+    channels: Array<{
+      type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+      value: string;
+    }>,
+  ) =>
+    requestClient.post<{ results: WorkspaceChannelCheckResult[] }>(
+      '/outreach/dnc/workspace/check-channels',
+      { channels },
+    ),
   // ── Phase 1 T0 四通道轻外联门禁与留痕 ──────────────────────────────────────
   checkT0Outreach: (input: T0CheckPayload) =>
     requestClient.post<T0CheckResult>('/outreach/t0/check', input),
@@ -1899,6 +1976,11 @@ export interface T0CheckResult {
   recommendedSequence: Array<'mailto' | 'linkedin' | 'whatsapp' | 'form'>;
   consentStatus: 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
   suppressionReasons: string[];
+  channelSuppressions?: {
+    email: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+    phone: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+    whatsapp: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+  };
   channels: {
     mailto: { allowed: boolean; reasonCode: string | null };
     linkedin: { allowed: boolean; reasonCode: string | null; mode: 'direct' | 'search'; url: string | null };

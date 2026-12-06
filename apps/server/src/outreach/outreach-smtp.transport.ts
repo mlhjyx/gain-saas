@@ -82,9 +82,19 @@ export function smtpConfirmedNotSent(error: unknown): boolean {
 
 export interface SmtpFailureTelemetry {
   smtpStatusCode: number | null;
+  smtpEnhancedCode: string | null;
   smtpResponse: string | null;
   /** HARD=5xx 永久拒绝（地址不存在/被拒收）；SOFT=4xx、超时、网络。 */
   bounceType: 'HARD' | 'SOFT' | null;
+}
+
+const SMTP_ENHANCED_CODE_RE = /(?:^|[^\d.])([245]\.\d{1,3}\.\d{1,3})(?:$|[^\d.])/u;
+
+/** 提取 RFC 3463 增强状态码（如 5.1.1 / 5.1.10 / 5.7.1），供引擎精准区分永久无效邮箱与策略拒收。 */
+export function extractEnhancedSmtpCode(response: string | null | undefined): string | null {
+  if (!response) return null;
+  const match = SMTP_ENHANCED_CODE_RE.exec(response);
+  return match?.[1] ?? null;
 }
 
 /**
@@ -97,14 +107,17 @@ export function smtpFailureTelemetry(error: unknown): SmtpFailureTelemetry {
     const lastLine = error.response[error.response.length - 1] ?? '';
     const code = Number(lastLine.slice(0, 3));
     const valid = Number.isInteger(code) && code >= 100 && code <= 599;
+    const responseText = error.response.join(' | ').slice(0, 500);
     return {
       smtpStatusCode: valid ? code : null,
-      smtpResponse: error.response.join(' | ').slice(0, 500),
+      smtpEnhancedCode: extractEnhancedSmtpCode(responseText),
+      smtpResponse: responseText,
       bounceType: valid ? (code >= 500 ? 'HARD' : code >= 400 ? 'SOFT' : null) : null,
     };
   }
   return {
     smtpStatusCode: null,
+    smtpEnhancedCode: null,
     smtpResponse: (error instanceof Error ? error.message : String(error)).slice(0, 500),
     bounceType: 'SOFT',
   };

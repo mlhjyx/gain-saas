@@ -421,6 +421,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/outreach/dnc/workspace/suppressions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}",
       "sources": [
         "apps/server/src/bff/engine-http.ts"
@@ -935,13 +942,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/outreach/dnc/suppress",
-      "sources": [
-        "apps/server/src/outreach/outreach-global-suppression.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/outreach/contact-eligibility",
       "sources": [
         "apps/server/src/outreach/outreach-eligibility.checker.ts"
@@ -952,6 +952,35 @@
       "path": "/api/v1/outreach/dnc/check",
       "sources": [
         "apps/server/src/outreach/outreach-dnc.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/check-channels",
+      "sources": [
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/outreach-dnc.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/revoke",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/suppress",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/suppress-service",
+      "sources": [
+        "apps/server/src/outreach/outreach-global-suppression.service.ts"
       ]
     },
     {

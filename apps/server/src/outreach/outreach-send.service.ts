@@ -942,8 +942,9 @@ export class OutreachSendService {
         const notSent = smtpConfirmedNotSent(error);
         const telemetry = smtpFailureTelemetry(error);
         const message = telemetry.smtpResponse ?? '发送交接失败';
+        const { smtpEnhancedCode, ...dispatchTelemetry } = telemetry;
         await this.finishDispatch(tenant, draft, decision, {
-          ...telemetry,
+          ...dispatchTelemetry,
           deliveryState: notSent ? 'NOT_SENT' : 'UNCONFIRMED',
           status: 'FAILED',
           error: message.slice(0, 1000),
@@ -956,16 +957,21 @@ export class OutreachSendService {
           await this.recordDraftEvent(tenant, batchId, draft, 'SEND_HARD_REJECTED', {
             code: 'OUTREACH_SMTP_HARD_REJECT',
             smtpStatusCode: telemetry.smtpStatusCode,
+            ...(smtpEnhancedCode ? { smtpEnhancedCode } : {}),
             response: telemetry.smtpResponse,
           });
           if (!sandbox && draft.contactPointId) {
+            const smtpCode =
+              smtpEnhancedCode && telemetry.smtpStatusCode !== null
+                ? `${telemetry.smtpStatusCode} ${smtpEnhancedCode}`
+                : smtpEnhancedCode ?? (telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined);
             await this.writeback
               .enqueue(tenant, {
                 contactPointId: draft.contactPointId,
                 origin: { kind: 'send', id: decision.sendId },
                 event: 'hard_bounce',
                 messageId: `saas-smtp-${draft.id}-${attempt}`,
-                smtpCode: telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined,
+                smtpCode,
                 receivedAt: now,
               })
               .catch(() => undefined);

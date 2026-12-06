@@ -14,10 +14,11 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
-  appendFollowupOutcome, assertOutcomeCommand, assertOutcomeSubjectsActive, canonicalDigest, isOutcomeCalendarDate,
+  appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, isOutcomeCalendarDate,
   linkLeadOutcome, lockOutcomeCommand, outcomeCommandId,
 } from '../followup/followup-outcome.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
 
 const UUID_RE =
@@ -122,6 +123,7 @@ export class OutreachReplyService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
@@ -140,8 +142,15 @@ export class OutreachReplyService {
   }
 
   async record(tenant: OutreachTenant, input: OutreachReplyInput) {
-    const { reply } = await this.persistReply(requireOutreachUser(tenant), input);
+    const { reply, suppressionQueueId } = await this.persistReply(requireOutreachUser(tenant), input);
+    if (suppressionQueueId) {
+      await this.syncQueuedSuppression(suppressionQueueId);
+    }
     return reply;
+  }
+
+  async syncQueuedSuppression(queueId: string): Promise<void> {
+    await this.globalSuppression?.syncQueued(queueId);
   }
 
   async recordInboundReply(
@@ -223,7 +232,6 @@ export class OutreachReplyService {
         where: { id: saoId, workspaceId },
         select: { id: true, state: true, qgo: { select: { leadRef: true, canonicalCompanyRef: true, icpRef: true } } },
       }) : null;
-      await assertOutcomeSubjectsActive(tx, workspaceId, [input.contactRef, sao?.qgo?.canonicalCompanyRef]);
       if (saoId && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
       if (commandId) {
         await lockOutcomeCommand(tx, workspaceId, 'reply', commandId);
@@ -232,7 +240,7 @@ export class OutreachReplyService {
         });
         if (replay) {
           assertOutcomeCommand(replay.commandDigest, digest);
-          return { reply: replay, consentChange: null };
+          return { reply: replay, consentChange: null, suppressionQueueId: null };
         }
       }
       const storedEmail = this.crypto
@@ -260,6 +268,7 @@ export class OutreachReplyService {
         },
       });
       let consentChange: { id: string; createdAt: Date } | null = null;
+      let suppressionQueueId: string | null = null;
       if (shouldSuppress) {
         const compliance = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT';
         const previous = compliance ? await tx.outreachConsent.findFirst({
@@ -281,6 +290,19 @@ export class OutreachReplyService {
             } as Prisma.InputJsonValue,
           },
         });
+        if (compliance && recipientEmail && this.globalSuppression) {
+          suppressionQueueId = await this.globalSuppression.enqueueWorkspaceSuppressionTx(
+            tx,
+            workspaceId,
+            recipientEmail,
+            kind === 'COMPLAINT' ? 'complaint' : 'unsubscribe',
+            actor.kind === 'user'
+              ? actor.userId
+              : kind === 'COMPLAINT'
+                ? 'gain-saas:complaint'
+                : 'gain-saas:unsubscribe',
+          );
+        }
         if (compliance && previous?.status !== 'OPT_OUT') {
           consentChange = { id: consent.id, createdAt: consent.createdAt };
           if (!origin) {
@@ -486,9 +508,13 @@ export class OutreachReplyService {
           ...(eventType === 'seller_reported_reply' ? { evidence: { kind: 'seller_record', id: reply.id } } : {}),
         });
       }
-      return { reply, consentChange };
+      return { reply, consentChange, suppressionQueueId };
     });
-    return { ...result, reply: this.decryptReplyRow(workspaceId, result.reply) };
+    return {
+      reply: this.decryptReplyRow(workspaceId, result.reply),
+      consentChange: result.consentChange,
+      suppressionQueueId: result.suppressionQueueId,
+    };
   }
 
   async getCopilotDraft(tenant: OutreachTenant, replyId: string): Promise<ReplyCopilotDraft> {

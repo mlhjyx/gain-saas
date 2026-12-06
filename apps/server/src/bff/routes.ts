@@ -144,6 +144,12 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'POST', saasPath: 'canonical-companies/:id/guess-emails', enginePath: '/canonical-companies/:id/guess-emails', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   { method: 'POST', saasPath: 'contact-points/:pointId/verify', enginePath: '/contact-points/:pointId/verify', access: 'admin', timeoutMs: 120_000, complianceInject: true },
 
+  // ── 工作空间级渠道禁联（精简个人级合规；要求 compliance:manage，仅 saas-admin）──
+  { method: 'POST', saasPath: 'outreach/dnc/workspace/suppress', enginePath: '/outreach/dnc/workspace/suppress', access: 'admin' },
+  { method: 'POST', saasPath: 'outreach/dnc/workspace/revoke', enginePath: '/outreach/dnc/workspace/revoke', access: 'admin' },
+  { method: 'GET', saasPath: 'outreach/dnc/workspace/suppressions', enginePath: '/outreach/dnc/workspace/suppressions', access: 'admin' },
+  { method: 'POST', saasPath: 'outreach/dnc/workspace/check-channels', enginePath: '/outreach/dnc/workspace/check-channels', access: 'admin' },
+
   // ── 周报与多通道作战清表(D10/D11 / Batch 1.4-C；ReportController 要求 acquisition:read + acquisition:export，仅 saas-admin)──
   { method: 'GET', saasPath: 'reports/weekly', enginePath: '/reports/weekly', access: 'admin' },
   { method: 'GET', saasPath: 'reports/battle-csv', enginePath: '/reports/battle-csv', access: 'admin' },

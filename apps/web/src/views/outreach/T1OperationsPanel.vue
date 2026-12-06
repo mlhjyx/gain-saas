@@ -283,6 +283,8 @@ const seqBusy = ref(false);
 const seqForm = ref({
   contactRef: '',
   recipientEmail: '',
+  phone: '',
+  whatsappUrl: '',
   companyName: '',
   countryCode: '',
   subject: '',
@@ -303,6 +305,8 @@ watch(
     seqForm.value = {
       contactRef: draft.contactRef,
       recipientEmail: draft.recipientEmail,
+      phone: seqForm.value.phone,
+      whatsappUrl: seqForm.value.whatsappUrl,
       companyName: draft.companyName ?? '',
       countryCode: (draft.countryCode ?? '').toUpperCase(),
       subject: draft.subject,
@@ -341,6 +345,8 @@ async function createSequence(): Promise<void> {
     const created = await gainosApi.planOutreachSequence({
       contactRef: seqForm.value.contactRef.trim(),
       recipientEmail: seqForm.value.recipientEmail.trim(),
+      phone: seqForm.value.phone.trim() || undefined,
+      whatsappUrl: seqForm.value.whatsappUrl.trim() || undefined,
       companyName: seqForm.value.companyName.trim() || undefined,
       contactName: meta?.contactName || undefined,
       nameDerivedPendingReview: meta ? Boolean(meta.nameDerivedPendingReview) : undefined,
@@ -681,6 +687,18 @@ onMounted(() => {
               v-model:value="seqForm.recipientEmail"
               :placeholder="$t('gainos.outreach.recipient')"
               data-gs="t1-seq-email"
+            />
+            <Input
+              v-model:value="seqForm.phone"
+              :maxlength="64"
+              :placeholder="$t('gainos.outreach.t1.seqPhonePlaceholder')"
+              data-gs="t1-seq-phone"
+            />
+            <Input
+              v-model:value="seqForm.whatsappUrl"
+              :maxlength="500"
+              :placeholder="$t('gainos.outreach.t1.seqWhatsappPlaceholder')"
+              data-gs="t1-seq-whatsapp"
             />
             <Input
               v-model:value="seqForm.countryCode"
