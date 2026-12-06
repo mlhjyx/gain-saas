@@ -174,8 +174,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制
-         * @description 任一命中即 suppressed=true；调用方必须 fail closed。返回规范化邮箱的 SHA-256 与命中来源，不回传明文。
+         * 检查邮箱是否命中本空间有效禁联、租户制裁隔离或平台全局硬退信
+         * @description 任一命中即 suppressed=true；调用方必须 fail closed。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。
          */
         post: operations["OutreachDncController_check_v1"];
         delete?: never;
@@ -194,10 +194,110 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 写入平台级外联抑制（退订/投诉/退信）
-         * @description 服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。
+         * 写入平台级硬退信抑制（仅 hard_bounce / bounce 落平台表，兼容过渡期接受旧原因）
+         * @description 服务间端点（gain-saas 控制面，x-service-token）。仅 hard_bounce / bounce 写入平台表（只存带 pepper HMAC-SHA256，重复写入幂等）；兼容过渡期对 unsubscribe / complaint / manual / legal 返回 suppressed=true 且不写平台表，避免阻塞旧版 gain-saas 同步队列。退订与投诉请调用 /outreach/dnc/workspace/suppress-service。
          */
         post: operations["OutreachDncController_suppress_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outreach/dnc/workspace/suppress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 客户手动登记本空间渠道禁联（仅 recipient_request，可软撤回）
+         * @description 在本空间写入或重新启用 email / phone / whatsapp 的 recipient_request（「对方要求不再联系」）禁联，记录当前操作人与时间，支持误点后软撤回。退订链接与投诉只能由服务端或系统写入。只拦发信和联系，不隐藏已收录的联系人与渠道。
+         */
+        post: operations["OutreachDncController_suppressWorkspace_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outreach/dnc/workspace/suppress-service": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 服务间写入本空间退订或投诉禁联（仅退订与投诉，校验空间存在）
+         * @description 服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。
+         */
+        post: operations["OutreachDncController_suppressWorkspaceByService_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outreach/dnc/workspace/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 软撤回本空间渠道禁联（仅允许撤回 recipient_request）
+         * @description 记录 revoked_at 与 revoked_by，不物理删除行；撤回后该渠道在本空间恢复可发信/联系。对 unsubscribe_link、unsubscribe、complaint、hard_bounce、bounce 或 LEGAL 记录返回 409。
+         */
+        post: operations["OutreachDncController_revokeWorkspace_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outreach/dnc/workspace/suppressions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 查询当前空间的渠道禁联记录（email / phone / whatsapp）
+         * @description 返回当前空间的禁联状态，含原因、操作人、时间、撤回信息与是否允许撤回（revocable）。默认仅返回未撤回记录。
+         */
+        get: operations["OutreachDncController_listWorkspaceSuppressions_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outreach/dnc/workspace/check-channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 多通道外联前禁联检查（email / phone / whatsapp）
+         * @description 检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），返回禁联原因、操作人、时间与可否撤回。
+         */
+        post: operations["OutreachDncController_checkChannels_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -235,7 +335,7 @@ export interface paths {
         put?: never;
         /**
          * 回写一条投递结果（hard/soft bounce、complaint；messageId 幂等）
-         * @description 服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID 并写 suppression(email, bounce, PREFERENCE)；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、写 suppression(email, complaint, LEGAL)。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。
+         * @description 服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID、写本空间 suppression(email, hard_bounce, PREFERENCE)，仅当增强状态码属于永久邮箱不存在类（5.1.1/5.1.2/5.1.3/5.1.6/5.1.10）时同步写平台全局硬退信表，5.7.x 策略拒收、邮箱满与裸 550 仅写本空间；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、仅写本空间 suppression(email, complaint, LEGAL)（不跨空间）。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。
          */
         post: operations["ContactBounceController_record_v1"];
         delete?: never;
@@ -2172,8 +2272,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 21 列受审计多通道作战清表 CSV：含决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签、Art.14/LIA 状态与 C 级转交信，复用 DataRights EXPORT 审计、制裁与隔离闸门
-         * @description 导出 21 列受审计多通道作战清表 CSV：按 ICP 与可选 ISO 周汇总已交付线索的买方决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签、GDPR Art.14/LIA 告知状态与 C 级转交话术，支持 maskEmails 前缀脱敏；每行复用 DataRights EXPORT 审计、制裁拦截、合成隔离与抑制过滤。需要 acquisition:export。
+         * 20 列受审计多通道作战清表 CSV：含决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签与 C 级转交信，复用 DataRights EXPORT 审计、制裁与隔离闸门
+         * @description 导出 20 列受审计多通道作战清表 CSV：按 ICP 与可选 ISO 周汇总已交付线索的买方决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签与 C 级转交话术，支持 maskEmails 前缀脱敏；每行复用 DataRights EXPORT 审计、制裁拦截、合成隔离与抑制过滤。需要 acquisition:export。
          */
         get: operations["ReportController_battleCsv_v1"];
         put?: never;
@@ -2857,12 +2957,70 @@ export interface components {
             emails: string[];
         };
         SuppressOutreachDncDto: {
-            /** @description 需要平台级抑制的收件邮箱（服务端只落带 pepper HMAC-SHA256，不存明文） */
+            /** @description 需要平台级硬退信抑制的收件邮箱（服务端只落带 pepper HMAC-SHA256，不存明文） */
             email: string;
-            /** @enum {string} */
-            reason: "unsubscribe" | "bounce" | "complaint" | "manual" | "legal";
-            /** @description 抑制来源（如 gain-saas:unsubscribe） */
+            /**
+             * @description 仅 hard_bounce / bounce 写入平台全局硬退信表；兼容过渡期继续接受 unsubscribe / complaint / manual / legal 并返回已收到（不写平台表），退订与投诉请改调 /outreach/dnc/workspace/suppress-service
+             * @enum {string}
+             */
+            reason: "unsubscribe" | "bounce" | "hard_bounce" | "complaint" | "manual" | "legal";
+            /** @description 抑制来源（如 gain-saas:hard_bounce） */
             source: string;
+        };
+        SuppressWorkspaceChannelDto: {
+            /**
+             * @description 渠道类型：email / phone / whatsapp
+             * @enum {string}
+             */
+            type: "email" | "phone" | "whatsapp";
+            /** @description 渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接） */
+            value: string;
+            /**
+             * @description 原因（客户端点仅支持 recipient_request，即客户手动标记「对方要求不再联系」，支持软撤回）
+             * @default recipient_request
+             * @enum {string}
+             */
+            reason: "recipient_request";
+        };
+        SuppressWorkspaceChannelServiceDto: {
+            /**
+             * @description 渠道类型：email / phone / whatsapp
+             * @enum {string}
+             */
+            type: "email" | "phone" | "whatsapp";
+            /** @description 渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接） */
+            value: string;
+            /**
+             * @description 原因（服务端点仅支持退订与投诉：unsubscribe_link / unsubscribe / complaint，写入 LEGAL 不可撤回）
+             * @enum {string}
+             */
+            reason: "unsubscribe_link" | "unsubscribe" | "complaint";
+            /**
+             * Format: uuid
+             * @description 目标工作空间 ID（服务令牌端点显式传入并校验存在）
+             */
+            workspaceId: string;
+            /** @description 服务来源标识（服务端自动补齐 service: 前缀，缺省按原因区分 service:gain-saas:unsubscribe 或 service:gain-saas:complaint） */
+            actorId?: string;
+        };
+        RevokeWorkspaceChannelDto: {
+            /**
+             * @description 渠道类型：email / phone / whatsapp
+             * @enum {string}
+             */
+            type: "email" | "phone" | "whatsapp";
+            /** @description 待撤回的渠道值（仅允许撤回 recipient_request） */
+            value: string;
+        };
+        CheckChannelItemDto: {
+            /** @enum {string} */
+            type: "email" | "phone" | "whatsapp";
+            /** @description 邮箱地址或 E.164 电话/WhatsApp 号码 */
+            value: string;
+        };
+        CheckWorkspaceChannelsDto: {
+            /** @description 待检查的多通道联系方式（email / phone / whatsapp，≤50） */
+            channels: components["schemas"]["CheckChannelItemDto"][];
         };
         CheckContactEligibilityDto: {
             /**
@@ -2886,7 +3044,7 @@ export interface components {
             event: "hard_bounce" | "soft_bounce" | "complaint";
             /** @description SMTP 消息 ID（幂等键） */
             messageId: string;
-            /** @description SMTP 响应码（如 550） */
+            /** @description SMTP 响应码或增强状态码（如 5.1.1、550 5.1.1、5.1.10；仅邮箱不存在类 5.1.1/5.1.2/5.1.3/5.1.6/5.1.10 同步写入平台全局硬退信表） */
             smtpCode?: string;
             /** @description 事件发生时间（ISO 8601） */
             receivedAt?: string;
@@ -5192,6 +5350,243 @@ export interface operations {
                     "application/json": {
                         data: {
                             suppressed: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    OutreachDncController_suppressWorkspace_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuppressWorkspaceChannelDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            suppression: {
+                                /** Format: uuid */
+                                id: string;
+                                /** @enum {string} */
+                                type: "email" | "phone" | "whatsapp";
+                                value: string;
+                                reason: string;
+                                /** @enum {string} */
+                                protectionClass: "PREFERENCE" | "LEGAL";
+                                actorId: string | null;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                /** Format: date-time */
+                                suppressedAt: string;
+                                /** Format: date-time */
+                                revokedAt: string | null;
+                                revokedBy: string | null;
+                                active: boolean;
+                                revocable: boolean;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    OutreachDncController_suppressWorkspaceByService_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN） */
+                "x-service-token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuppressWorkspaceChannelServiceDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            suppression: {
+                                /** Format: uuid */
+                                id: string;
+                                /** @enum {string} */
+                                type: "email" | "phone" | "whatsapp";
+                                value: string;
+                                reason: string;
+                                /** @enum {string} */
+                                protectionClass: "PREFERENCE" | "LEGAL";
+                                actorId: string | null;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                /** Format: date-time */
+                                suppressedAt: string;
+                                /** Format: date-time */
+                                revokedAt: string | null;
+                                revokedBy: string | null;
+                                active: boolean;
+                                revocable: boolean;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    OutreachDncController_revokeWorkspace_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeWorkspaceChannelDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            revoked: boolean;
+                            alreadyRevoked: boolean;
+                            suppression: {
+                                /** Format: uuid */
+                                id: string;
+                                /** @enum {string} */
+                                type: "email" | "phone" | "whatsapp";
+                                value: string;
+                                reason: string;
+                                /** @enum {string} */
+                                protectionClass: "PREFERENCE" | "LEGAL";
+                                actorId: string | null;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                /** Format: date-time */
+                                suppressedAt: string;
+                                /** Format: date-time */
+                                revokedAt: string | null;
+                                revokedBy: string | null;
+                                active: boolean;
+                                revocable: boolean;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    OutreachDncController_listWorkspaceSuppressions_v1: {
+        parameters: {
+            query?: {
+                type?: "email" | "phone" | "whatsapp";
+                includeRevoked?: boolean;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            suppressions: {
+                                /** Format: uuid */
+                                id: string;
+                                /** @enum {string} */
+                                type: "email" | "phone" | "whatsapp";
+                                value: string;
+                                reason: string;
+                                /** @enum {string} */
+                                protectionClass: "PREFERENCE" | "LEGAL";
+                                actorId: string | null;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                /** Format: date-time */
+                                suppressedAt: string;
+                                /** Format: date-time */
+                                revokedAt: string | null;
+                                revokedBy: string | null;
+                                active: boolean;
+                                revocable: boolean;
+                            }[];
+                        };
+                    };
+                };
+            };
+        };
+    };
+    OutreachDncController_checkChannels_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckWorkspaceChannelsDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            results: {
+                                /** @enum {string} */
+                                type: "email" | "phone" | "whatsapp";
+                                valueHash: string;
+                                suppressed: boolean;
+                                reasons: string[];
+                                reason: string | null;
+                                actorId: string | null;
+                                /** Format: date-time */
+                                suppressedAt: string | null;
+                                revocable: boolean;
+                                /** @enum {string|null} */
+                                scope: "workspace" | "global" | null;
+                            }[];
                         };
                     };
                 };
@@ -7830,6 +8225,30 @@ export interface operations {
                                     fullName?: string;
                                     /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                     nameDerivedPendingReview?: boolean;
+                                    suppression?: {
+                                        suppressed: boolean;
+                                        reason: string | null;
+                                        actorId: string | null;
+                                        /** Format: date-time */
+                                        suppressedAt: string | null;
+                                        revocable: boolean;
+                                        /** @enum {string|null} */
+                                        scope: "workspace" | "global" | null;
+                                    };
+                                    contactPoints?: ({
+                                        suppression?: {
+                                            suppressed: boolean;
+                                            reason: string | null;
+                                            actorId: string | null;
+                                            /** Format: date-time */
+                                            suppressedAt: string | null;
+                                            revocable: boolean;
+                                            /** @enum {string|null} */
+                                            scope: "workspace" | "global" | null;
+                                        };
+                                    } & {
+                                        [key: string]: unknown;
+                                    })[];
                                 } & {
                                     [key: string]: unknown;
                                 })[];
@@ -7877,6 +8296,30 @@ export interface operations {
                                 fullName?: string;
                                 /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                 nameDerivedPendingReview?: boolean;
+                                suppression?: {
+                                    suppressed: boolean;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "workspace" | "global" | null;
+                                };
+                                contactPoints?: ({
+                                    suppression?: {
+                                        suppressed: boolean;
+                                        reason: string | null;
+                                        actorId: string | null;
+                                        /** Format: date-time */
+                                        suppressedAt: string | null;
+                                        revocable: boolean;
+                                        /** @enum {string|null} */
+                                        scope: "workspace" | "global" | null;
+                                    };
+                                } & {
+                                    [key: string]: unknown;
+                                })[];
                             } & {
                                 [key: string]: unknown;
                             })[];
@@ -9668,11 +10111,37 @@ export interface operations {
                                 source_type: string;
                                 published_on_official_site_other_domain?: boolean;
                                 source_url?: string | null;
+                                suppression?: {
+                                    suppressed: boolean;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "workspace" | "global" | null;
+                                };
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                             }[];
                             social_profiles?: {
                                 platform: string;
                                 url: string;
                                 source: string;
+                                suppression?: {
+                                    suppressed: boolean;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "workspace" | "global" | null;
+                                };
                             }[];
                             suggested_contact_path: {
                                 kind: string;
@@ -10383,7 +10852,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description UTF-8（带 BOM）21 列作战 CSV，带 CWE-1236 公式注入防护 */
+            /** @description UTF-8（带 BOM）20 列作战 CSV，带 CWE-1236 公式注入防护 */
             200: {
                 headers: {
                     /** @description 附件文件名 */

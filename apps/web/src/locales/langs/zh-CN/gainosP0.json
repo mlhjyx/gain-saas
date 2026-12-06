@@ -51,7 +51,7 @@
     "consentRequired": "{country} · 需先获同意才可冷邮",
     "reviewRequired": "{country} · 需先人工复核地区合规",
     "ukCorporate": "英国 · 法人实体可合规商务联络",
-    "gdprLi": "{country} · 欧盟 B2B 合规触达（须附隐私与退订说明）",
+    "gdprLi": "{country} · 欧盟 B2B 合规触达（须附退订说明）",
     "usCanSpam": "美国 · 商务外联须附退订与地址页脚",
     "warmWhatsapp": "{country} · 邮箱与合规人工 WhatsApp 均开放",
     "b2bFooter": "{country} · 商务外联须附退订页脚",

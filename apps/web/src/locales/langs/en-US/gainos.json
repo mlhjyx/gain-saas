@@ -1241,6 +1241,8 @@
       },
       "reason": {
         "SUPPRESSED": "This lead or e-mail is on the do-not-contact list or opted out. All four outreach actions are disabled.",
+        "EMAIL_SUPPRESSED": "This e-mail address is suppressed or unsubscribed. E-mail outreach is disabled.",
+        "WHATSAPP_SUPPRESSED": "This phone or WhatsApp number is suppressed. WhatsApp outreach is disabled.",
         "SANCTIONS_HOLD": "This lead is under sanctions screening or an embargoed country. All four outreach actions are disabled.",
         "DNC_UNAVAILABLE": "Live suppression check is temporarily unavailable. All outreach actions are paused fail-closed.",
         "NO_EMAIL": "No usable e-mail captured yet. Use LinkedIn or the website form, or enrich contacts first.",
@@ -2061,6 +2063,13 @@
       "seqTitle": "2–4 round automated follow-up planner (Day 0 / 3 / 7 / 14)",
       "seqDesc": "Schedules 2–4 follow-up rounds and hard-stops all remaining touches immediately upon any reply, opt-out, bounce, suppression, or strict country rule.",
       "seqRoundsLabel": "Rounds",
+      "seqPhonePlaceholder": "Phone number (optional, checked against suppression, e.g. +5511999998888)",
+      "seqWhatsappPlaceholder": "WhatsApp URL or number (optional, checked against suppression)",
+      "seqOtherChannelsBlocked": "Other channels for this contact are suppressed ({channels}). This email sequence remains active, but do not contact via suppressed channels.",
+      "channelName": {
+        "phone": "Phone",
+        "whatsapp": "WhatsApp"
+      },
       "seqRoundOption": "{count} rounds ({days})",
       "seqPlanBtn": "Create sequence",
       "seqCreated": "Follow-up sequence created with live compliance guardrails.",
@@ -2506,6 +2515,40 @@
       "raw_http": "Fast HTTP",
       "crawl4ai": "Browser render",
       "skipped": "Skipped"
+    }
+  },
+  "suppression": {
+    "markDoNotContact": "Recipient asked not to contact",
+    "revokeAction": "Revoke suppression",
+    "revocable": "Revocable",
+    "nonRevocable": "Non-revocable",
+    "metaActor": "Actor",
+    "metaTime": "Time",
+    "confirmSuppressTitle": "Mark as do not contact?",
+    "confirmSuppressContent": "Add \"{value}\" to this workspace's suppression list. Outreach and sending to this channel will be blocked; you can revoke this later if marked by mistake.",
+    "confirmRevokeTitle": "Revoke suppression?",
+    "confirmRevokeContent": "\"{value}\" will become selectable for outreach again, subject to regional rules and send gates.",
+    "suppressSuccess": "Marked as do not contact.",
+    "revokeSuccess": "Suppression revoked.",
+    "blockedSelectHint": "This channel is suppressed or unsubscribed and cannot be selected for sending.",
+    "actor": {
+      "platform": "Platform hard bounce",
+      "system": "System",
+      "unsubscribeLink": "System (unsubscribe link)",
+      "complaintReport": "System (complaint)",
+      "memberShort": "Member {id}"
+    },
+    "reason": {
+      "recipient_request": "Recipient requested no contact",
+      "unsubscribe_link": "Unsubscribed",
+      "unsubscribe": "Unsubscribed",
+      "complaint": "Complaint",
+      "hard_bounce": "Hard bounce",
+      "bounce": "Hard bounce",
+      "legal": "Legal suppression",
+      "manual": "Manually suppressed",
+      "sanctions_hold": "Sanctions hold",
+      "default": "Suppressed"
     }
   }
 }

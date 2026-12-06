@@ -283,6 +283,8 @@ const seqBusy = ref(false);
 const seqForm = ref({
   contactRef: '',
   recipientEmail: '',
+  phone: '',
+  whatsappUrl: '',
   companyName: '',
   countryCode: '',
   subject: '',
@@ -303,6 +305,8 @@ watch(
     seqForm.value = {
       contactRef: draft.contactRef,
       recipientEmail: draft.recipientEmail,
+      phone: seqForm.value.phone,
+      whatsappUrl: seqForm.value.whatsappUrl,
       companyName: draft.companyName ?? '',
       countryCode: (draft.countryCode ?? '').toUpperCase(),
       subject: draft.subject,
@@ -341,6 +345,8 @@ async function createSequence(): Promise<void> {
     const created = await gainosApi.planOutreachSequence({
       contactRef: seqForm.value.contactRef.trim(),
       recipientEmail: seqForm.value.recipientEmail.trim(),
+      phone: seqForm.value.phone.trim() || undefined,
+      whatsappUrl: seqForm.value.whatsappUrl.trim() || undefined,
       companyName: seqForm.value.companyName.trim() || undefined,
       contactName: meta?.contactName || undefined,
       nameDerivedPendingReview: meta ? Boolean(meta.nameDerivedPendingReview) : undefined,
@@ -683,6 +689,18 @@ onMounted(() => {
               data-gs="t1-seq-email"
             />
             <Input
+              v-model:value="seqForm.phone"
+              :maxlength="64"
+              :placeholder="$t('gainos.outreach.t1.seqPhonePlaceholder')"
+              data-gs="t1-seq-phone"
+            />
+            <Input
+              v-model:value="seqForm.whatsappUrl"
+              :maxlength="500"
+              :placeholder="$t('gainos.outreach.t1.seqWhatsappPlaceholder')"
+              data-gs="t1-seq-whatsapp"
+            />
+            <Input
               v-model:value="seqForm.countryCode"
               :maxlength="2"
               :placeholder="$t('gainos.outreach.countryCodePlaceholder')"
@@ -755,6 +773,19 @@ onMounted(() => {
                 data-gs="t1-seq-stop-alert"
                 show-icon
                 type="warning"
+              />
+              <Alert
+                v-if="seq.blockedOtherChannels?.length"
+                :message="
+                  $t('gainos.outreach.t1.seqOtherChannelsBlocked', {
+                    channels: seq.blockedOtherChannels
+                      .map((ch) => $t(`gainos.outreach.t1.channelName.${ch}`))
+                      .join(' / '),
+                  })
+                "
+                data-gs="t1-seq-other-channels-alert"
+                show-icon
+                type="info"
               />
               <div class="t1-chips">
                 <Tag

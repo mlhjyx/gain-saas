@@ -13,11 +13,13 @@ import type {
   CanonicalCompanyDetail,
   CanonicalContact,
   CanonicalContactPoint,
+  ChannelSuppressionStatus,
   ComplianceInfoView,
   ContactEnrichmentQualityFactView,
   ContactEnrichmentResultView,
   ContactEvidence,
   LeadPackage,
+  WorkspaceSuppressionChannelType,
 } from '#/api/gainos';
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
@@ -31,6 +33,8 @@ import {
 import { Alert, Button, Checkbox, Modal, Skeleton, Space, Tag } from 'ant-design-vue';
 
 import ErrorNotice from '#/components/error-notice.vue';
+import ChannelSuppressionAction from '#/components/gainos/channel-suppression-action.vue';
+import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
@@ -38,6 +42,11 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { newAttemptId } from '#/utils/attempt-id';
+import {
+  isSuppressibleChannelKind,
+  NOT_SUPPRESSED_STATUS,
+  resolveSuppressibleChannelValue,
+} from '#/utils/suppression';
 
 import { failureText, gainosApi } from '#/api/gainos';
 
@@ -69,6 +78,13 @@ const props = withDefaults(
 const emit = defineEmits<{
   'enrichment-state': [state: { active: boolean; results: ContactEnrichmentResultView[] }];
   'enrichment-updated': [];
+  'suppression-updated': [
+    payload: {
+      channelType: WorkspaceSuppressionChannelType;
+      status: ChannelSuppressionStatus;
+      value: string;
+    },
+  ];
 }>();
 
 const { isAdmin, ensureLoaded } = useWorkspaceAccess();
@@ -468,6 +484,7 @@ function visiblePoints(contact: CanonicalContact): CanonicalContactPoint[] {
 const socialChannelKinds = new Set(['facebook', 'instagram', 'linkedin', 'whatsapp', 'x', 'youtube']);
 
 function pointHref(kind: string, point: CanonicalContactPoint, evidence: ContactEvidence[]): string {
+  if (point.suppression?.suppressed) return '';
   if (!canUseContactPoint(point.status)) return '';
   if (socialChannelKinds.has(kind)) return publicSocialUrl(kind, point.value);
   if (point.status !== 'VALID' || evidence.some((row) => row.allowedActions != null && !row.allowedActions.includes('outreach'))) {
@@ -476,6 +493,39 @@ function pointHref(kind: string, point: CanonicalContactPoint, evidence: Contact
   if (kind === 'email') return contactEmailHref(props.lead, point.value);
   if (kind === 'phone') return contactPhoneHref(point.value);
   return '';
+}
+
+function contactSuppressionStatus(contact: CanonicalContact): ChannelSuppressionStatus | null {
+  const suppressedPoint = (contact.contactPoints ?? []).find((pt) => pt.suppression?.suppressed);
+  if (suppressedPoint?.suppression) return suppressedPoint.suppression;
+  return contact.suppression?.suppressed ? contact.suppression : null;
+}
+
+function applyPointSuppressionUpdate(
+  channelType: WorkspaceSuppressionChannelType,
+  rawValue: string,
+  nextStatus: ChannelSuppressionStatus,
+): void {
+  const canonicalTarget = resolveSuppressibleChannelValue(channelType, rawValue);
+  if (detail.value?.company?.contacts && canonicalTarget) {
+    for (const contact of detail.value.company.contacts) {
+      let firstSuppressed: ChannelSuppressionStatus | null = null;
+      for (const pt of contact.contactPoints ?? []) {
+        if (
+          isSuppressibleChannelKind(pt.type) &&
+          pt.type === channelType &&
+          resolveSuppressibleChannelValue(pt.type, pt.value) === canonicalTarget
+        ) {
+          pt.suppression = { ...nextStatus };
+        }
+        if (!firstSuppressed && pt.suppression?.suppressed) {
+          firstSuppressed = pt.suppression;
+        }
+      }
+      contact.suppression = firstSuppressed ?? { ...NOT_SUPPRESSED_STATUS };
+    }
+  }
+  emit('suppression-updated', { channelType, value: rawValue, status: nextStatus });
 }
 
 async function authorizeEmail(contact: CanonicalContact, point: CanonicalContactPoint): Promise<boolean> {
@@ -597,6 +647,8 @@ function channelGroups(contact: CanonicalContact) {
       const href = pointHref(kind, point, evidence);
       const visibleEvidence = evidence.filter(canDisplayEvidence);
       const source = visibleEvidence.find((row) => evidenceUrlOf(row)) ?? visibleEvidence[0];
+      const suppression = point.suppression ?? null;
+      const suppressType = isSuppressibleChannelKind(kind) ? kind : undefined;
       return {
         copyable: Boolean(href),
         href,
@@ -606,9 +658,11 @@ function channelGroups(contact: CanonicalContact) {
         sourceDate: source ? formatDate(source.fetchedAt) : undefined,
         sourceLabel: source ? layerLabel(source.license) : undefined,
         sourceUrl: source ? evidenceUrlOf(source) : undefined,
+        suppressType,
+        suppression,
         tone: pointTone(point),
         value: point.value,
-        verifiable: point.type === 'email' && point.status !== 'BLOCKED',
+        verifiable: point.type === 'email' && point.status !== 'BLOCKED' && !suppression?.suppressed,
         verifiedAt: point.verifiedAt ? formatDate(point.verifiedAt) : '',
       };
     }),
@@ -625,6 +679,7 @@ const rows = computed(() =>
     nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
     role: roleLine(contact) || $t('gainos.contacts.roleUnknown'),
     seniority: seniorityLabel(contact.seniority),
+    suppression: contactSuppressionStatus(contact),
     channels: channelGroups(contact),
     sources: contactSources(contact),
   })),
@@ -859,6 +914,12 @@ defineExpose({
                   >
                     {{ $t('gainos.contacts.derivedNamePendingTag') }}
                   </GsTag>
+                  <ChannelSuppressionBadge
+                    v-if="row.suppression?.suppressed"
+                    :status="row.suppression"
+                    compact
+                    data-gs="contact-suppression-badge"
+                  />
                 </div>
                 <p class="dm-person__role">{{ row.role }}</p>
                 <Tag v-if="row.seniority" :bordered="false" class="dm-chip mt-1">{{ row.seniority }}</Tag>
@@ -914,13 +975,20 @@ defineExpose({
                 :value="point.value"
               >
                 <template #status>
-                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <GsTag :tone="point.tone">{{ point.label }}</GsTag>
-                    <span v-if="point.verifiedAt" class="text-xs tabular-nums text-[var(--gs-fg-muted)]">{{ point.verifiedAt }}</span>
+                  <div class="grid gap-1.5">
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <GsTag :tone="point.tone">{{ point.label }}</GsTag>
+                      <span v-if="point.verifiedAt" class="text-xs tabular-nums text-[var(--gs-fg-muted)]">{{ point.verifiedAt }}</span>
+                    </div>
+                    <ChannelSuppressionBadge
+                      v-if="point.suppression?.suppressed"
+                      :status="point.suppression"
+                    />
                   </div>
                 </template>
-                <template v-if="point.verifiable" #actions>
+                <template v-if="point.verifiable || (isAdmin && point.suppressType)" #actions>
                   <Button
+                    v-if="point.verifiable"
                     :disabled="!!busy"
                     :loading="busy === 'verify'"
                     type="link"
@@ -928,6 +996,14 @@ defineExpose({
                   >
                     {{ $t('gainos.contacts.verify') }}
                   </Button>
+                  <ChannelSuppressionAction
+                    v-if="isAdmin && point.suppressType"
+                    :channel-type="point.suppressType"
+                    :disabled="!!busy"
+                    :status="point.suppression"
+                    :value="point.value"
+                    @updated="(status) => applyPointSuppressionUpdate(point.suppressType!, point.value, status)"
+                  />
                 </template>
               </ContactChannelValue>
             </ContactChannelCard>

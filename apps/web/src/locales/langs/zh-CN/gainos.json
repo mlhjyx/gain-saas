@@ -1241,6 +1241,8 @@
       },
       "reason": {
         "SUPPRESSED": "该线索或收件邮箱位于禁联名单或已退订，已禁用全部 4 条触达动作。",
+        "EMAIL_SUPPRESSED": "该收件邮箱位于禁联名单或已退订，已禁用邮箱触达。",
+        "WHATSAPP_SUPPRESSED": "该电话或 WhatsApp 号码位于禁联名单，已禁用 WhatsApp 触达。",
         "SANCTIONS_HOLD": "该线索命中制裁筛查或禁运地区，已禁用全部 4 条触达动作。",
         "DNC_UNAVAILABLE": "禁联名单实时核验暂不可用，为保证合规已暂停全部触达动作。",
         "NO_EMAIL": "暂未采集到可用邮箱，可先走领英或官网表单，或到「联系人」页补充邮箱。",
@@ -2061,6 +2063,13 @@
       "seqTitle": "2–4 轮自动跟进序列规划（Day 0 / Day 3 / Day 7 / Day 14）",
       "seqDesc": "支持规划 2–4 轮定时跟进；一旦收到任何买家回信、退订、退信、禁联命中或触发严格同意制红线，剩余轮次立即硬终止。",
       "seqRoundsLabel": "跟进轮次",
+      "seqPhonePlaceholder": "电话号码（可选，用于禁联校验，如 +5511999998888）",
+      "seqWhatsappPlaceholder": "WhatsApp 链接或号码（可选，用于禁联校验）",
+      "seqOtherChannelsBlocked": "该联系人的其他渠道已禁联（{channels}），不影响本邮件跟进，请勿通过已禁联渠道联系。",
+      "channelName": {
+        "phone": "电话",
+        "whatsapp": "WhatsApp"
+      },
       "seqRoundOption": "{count} 轮（{days}）",
       "seqPlanBtn": "生成跟进序列",
       "seqCreated": "跟进序列已生成并纳入合规实时守护。",
@@ -2506,6 +2515,40 @@
       "raw_http": "极速直连",
       "crawl4ai": "深度渲染",
       "skipped": "已跳过"
+    }
+  },
+  "suppression": {
+    "markDoNotContact": "对方要求不再联系",
+    "revokeAction": "撤回禁联",
+    "revocable": "可撤回",
+    "nonRevocable": "不可撤回",
+    "metaActor": "操作人",
+    "metaTime": "时间",
+    "confirmSuppressTitle": "确认标记为不再联系？",
+    "confirmSuppressContent": "将把「{value}」加入本工作空间禁联名单，后续外联与发信将自动拦截该渠道；如系误操作可随时撤回。",
+    "confirmRevokeTitle": "确认撤回禁联标记？",
+    "confirmRevokeContent": "撤回后「{value}」将恢复可选用状态，但仍受国家法域规则与发信安全门约束。",
+    "suppressSuccess": "已标记为对方要求不再联系。",
+    "revokeSuccess": "已撤回该渠道的禁联标记。",
+    "blockedSelectHint": "该渠道已禁联或退订，不可选作发送对象。",
+    "actor": {
+      "platform": "平台全局硬退信",
+      "system": "系统自动登记",
+      "unsubscribeLink": "系统（退订链接）",
+      "complaintReport": "系统（投诉）",
+      "memberShort": "成员 {id}"
+    },
+    "reason": {
+      "recipient_request": "对方要求不再联系",
+      "unsubscribe_link": "已退订",
+      "unsubscribe": "已退订",
+      "complaint": "投诉",
+      "hard_bounce": "硬退信",
+      "bounce": "硬退信",
+      "legal": "法定禁联",
+      "manual": "手动禁联",
+      "sanctions_hold": "制裁复核中",
+      "default": "已禁联"
     }
   }
 }

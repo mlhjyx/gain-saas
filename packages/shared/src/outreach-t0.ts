@@ -305,6 +305,77 @@ export function buildLinkedInIcebreaker(input: {
   return `${combined.slice(0, 297).trimEnd()}...`;
 }
 
+export type WorkspaceSuppressionChannelType = 'email' | 'phone' | 'whatsapp';
+
+/** 渠道级禁联状态（与引擎工作空间禁联与平台硬退信口径一致）。 */
+export interface ChannelSuppressionStatus {
+  suppressed: boolean;
+  reason: string | null;
+  actorId: string | null;
+  suppressedAt: string | null;
+  revocable: boolean;
+  scope: 'workspace' | 'global' | null;
+}
+
+const ENGINE_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const IPV4_LITERAL_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+/**
+ * 与引擎 suppression-value.ts / clean.ts / canonical-domain.ts 完全对齐的渠道值规范化：
+ * - email：严格 ASCII 邮箱正则、本地部分 1..64 且无首尾点/连续点、域名剥离前导 `www.` 与尾点、
+ *   拒绝 IP 字面量并校验每段 DNS label；
+ * - phone / whatsapp：提取 wa.me / ?phone= / tel: / 00 / + 并规范为 E.164（+ 加 7–15 位非 0 开头数字）。
+ */
+export function canonicalizeSuppressionChannel(
+  type: WorkspaceSuppressionChannelType,
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (type === 'email') {
+    if (trimmed.length > 256) return null;
+    const email = trimmed.toLowerCase();
+    if (email.length > 254 || !ENGINE_EMAIL_RE.test(email)) return null;
+    const sep = email.lastIndexOf('@');
+    const local = email.slice(0, sep);
+    if (!local || local.length > 64 || local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+      return null;
+    }
+    const domain = email
+      .slice(sep + 1)
+      .replace(/^(?:www\.)+/u, '')
+      .replace(/\.+$/u, '');
+    if (!domain || domain.length > 253 || !domain.includes('.') || IPV4_LITERAL_RE.test(domain)) {
+      return null;
+    }
+    const labels = domain.split('.');
+    if (labels.some((label) => !label || label.length > 63 || !DNS_LABEL_RE.test(label))) {
+      return null;
+    }
+    return `${local}@${domain}`;
+  }
+  if (trimmed.length > 128) return null;
+  let candidate = trimmed;
+  const waPath = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
+  if (waPath) {
+    candidate = `+${waPath[1]!.replace(/\D/gu, '')}`;
+  } else {
+    const waApi = /[?&]phone=(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
+    if (waApi) {
+      candidate = `+${waApi[1]!.replace(/\D/gu, '')}`;
+    } else {
+      candidate = candidate.replace(/^tel:/iu, '').trim();
+    }
+  }
+  const normalized = candidate.replace(/^00/u, '+').replace(/[^\d+]/gu, '');
+  if (!normalized.startsWith('+')) return null;
+  const digits = normalized.slice(1).replace(/\D/gu, '');
+  if (digits.length < 7 || digits.length > 15 || digits.startsWith('0')) return null;
+  return `+${digits}`;
+}
+
 export interface T0ChannelEvaluationInput {
   countryCode?: string | null;
   companyName?: string | null;
@@ -318,6 +389,9 @@ export interface T0ChannelEvaluationInput {
   formUrl?: string | null;
   consentStatus?: T0ConsentState;
   suppressed?: boolean;
+  emailSuppressed?: boolean;
+  phoneSuppressed?: boolean;
+  whatsappSuppressed?: boolean;
   sanctionsHold?: boolean;
   dncCheckFailed?: boolean;
 }
@@ -415,7 +489,9 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
   const cleanEmail = (input.email ?? '').trim();
   const hasValidEmail = EMAIL_SIMPLE_RE.test(cleanEmail);
   let mailto: T0ChannelVerdict;
-  if (!hasValidEmail) {
+  if (input.emailSuppressed) {
+    mailto = { allowed: false, reasonCode: 'EMAIL_SUPPRESSED' };
+  } else if (!hasValidEmail) {
     mailto = { allowed: false, reasonCode: 'NO_EMAIL' };
   } else if (policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN') {
     mailto = { allowed: false, reasonCode: 'JURISDICTION_CONSENT_REQUIRED' };
@@ -441,7 +517,13 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
       };
 
   let whatsapp: T0WhatsappVerdict;
-  if (!WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)) {
+  if (input.phoneSuppressed || input.whatsappSuppressed) {
+    whatsapp = {
+      allowed: false,
+      reasonCode: 'WHATSAPP_SUPPRESSED',
+      normalizedPhone: null,
+    };
+  } else if (!WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)) {
     whatsapp = {
       allowed: false,
       reasonCode: 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED',
@@ -466,20 +548,25 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     : { allowed: false, reasonCode: 'NO_FORM_URL', url: null };
 
   const strictDachOrConsent = policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN';
-  const recommendedSequence: T0ChannelKey[] = strictDachOrConsent
+  const baseSequence: T0ChannelKey[] = strictDachOrConsent
     ? ['linkedin', 'form']
     : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
       ? ['mailto', 'whatsapp', 'linkedin', 'form']
       : ['mailto', 'linkedin', 'form'];
+  const recommendedSequence: T0ChannelKey[] = baseSequence.filter((channel) => {
+    if (channel === 'mailto' && input.emailSuppressed) return false;
+    if (channel === 'whatsapp' && (input.phoneSuppressed || input.whatsappSuppressed)) return false;
+    return true;
+  });
 
   const complianceTag = strictDachOrConsent
     ? `${countryCode || 'UNKNOWN'}:CONSENT_REQUIRED`
     : policy === 'REVIEW_REQUIRED'
       ? `${countryCode || 'UNKNOWN'}:REVIEW_REQUIRED`
       : countryCode === 'GB' || countryCode === 'UK'
-        ? 'UK:PECR_CORPORATE_LI+ART14'
+        ? 'UK:PECR_CORPORATE_LI'
         : EU_EEA_COUNTRIES.has(countryCode)
-          ? `${countryCode}:GDPR_LI+ART14`
+          ? `${countryCode}:GDPR_LI`
           : countryCode === 'US'
             ? 'US:CAN_SPAM_FOOTER'
             : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)

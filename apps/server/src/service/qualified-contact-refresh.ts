@@ -24,8 +24,8 @@ export function isContactRefresh(value: unknown, aggregateId: string | null): va
       ['title', 'department', 'seniority'].every((key) => ref[key] === null || typeof ref[key] === 'string'));
 }
 
-/** A refresh can arrive before the acceptance, after another revision, or after an erasure.
- * Both event paths call this under the same workspace lock as the Art.17 projection. */
+/** A refresh can arrive before the acceptance or after another revision.
+ * Both event paths call this under the same workspace lock as workspace purge. */
 export async function applyQualifiedContactRefresh(
   tx: Prisma.TransactionClient, workspaceId: string, leadId: string, qualificationId: string,
 ) {
@@ -60,23 +60,4 @@ export async function applyQualifiedContactRefresh(
     contact_refs: latest.payload.contact_refs, contact_refresh_revision: latest.payload.revision,
   } as Prisma.InputJsonObject }, select: { id: true, snapshot: true } });
   return { ...updated, revision: latest.payload.revision };
-}
-
-/** Already applied Art.17 deletions relevant to a late acceptance or refresh. */
-export async function previouslyErasedRefs(
-  tx: Prisma.TransactionClient, workspaceId: string, ids: readonly string[],
-): Promise<Set<string>> {
-  if (!ids.length) return new Set();
-  const removed = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT DISTINCT ref.id FROM unnest(${ids}::text[]) AS ref(id)
-     WHERE EXISTS (SELECT 1 FROM event_inbox d WHERE d.workspace_id = ${workspaceId}::uuid
-       AND d.type = 'DeletionCompleted' AND d.projection_status = 'APPLIED'
-       AND ((COALESCE(d.payload->>'subject_type', d.payload->>'subjectType') IN ('contact','company')
-             AND lower(COALESCE(d.payload->>'subject_ref', d.payload->>'subjectRef')) = ref.id)
-         OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(
-           CASE WHEN jsonb_typeof(d.payload->'erased_contact_refs') = 'array' THEN d.payload->'erased_contact_refs'
-                WHEN jsonb_typeof(d.payload->'erasedContactRefs') = 'array' THEN d.payload->'erasedContactRefs'
-                ELSE '[]'::jsonb END
-         ) AS erased(id) WHERE lower(erased.id) = ref.id)))`;
-  return new Set(removed.map((r) => r.id));
 }

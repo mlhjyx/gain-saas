@@ -12,7 +12,7 @@ import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EventConsumerService } from './service/event-consumer.service.js';
 import { PrismaService } from './shared/prisma.service.js';
-import { expireFollowupInbox } from './followup/mail-erasure.js';
+import { expireFollowupInbox } from './followup/mail-retention.js';
 import { lockFollowupProjection } from './followup/delivery-projection.js';
 import { OutreachGlobalSuppressionService } from './outreach/outreach-global-suppression.service.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';

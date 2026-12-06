@@ -199,7 +199,19 @@ export class OutreachIngestService {
         suppress: kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
           (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
       };
-      const { reply, consentChange } = await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
+      const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
+        await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
+      if (suppressionQueueId) {
+        effects.push(() => this.replies.syncQueuedSuppression(suppressionQueueId));
+      }
+      if (manualUserSuppression) {
+        effects.push(() =>
+          this.replies.syncManualUserSuppression(
+            manualUserSuppression.tenant,
+            manualUserSuppression.email,
+          ),
+        );
+      }
       let messageId: string | undefined;
       if (keys) {
         messageId = await followup!.recordInbound(tx, workspaceId, keys,
@@ -242,10 +254,12 @@ export class OutreachIngestService {
       }
       if (kind === 'BOUNCE' && draft.contactPointId) {
         const contactPointId = draft.contactPointId;
+        const smtpCode = dsn?.status?.trim() || undefined;
         effects.push(async () => {
           await this.writeback.enqueue({ workspaceId }, {
             contactPointId, origin: { kind: 'reply', id: reply.id },
-            event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId, receivedAt: new Date(),
+            event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId,
+            ...(smtpCode ? { smtpCode } : {}), receivedAt: new Date(),
           }).catch(() => undefined);
         });
       }

@@ -1,15 +1,23 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
+  canonicalizeSuppressionChannel,
   evaluateT0Channels,
   maskEmailLocalPart,
+  normalizePhoneDigits,
+  type ChannelSuppressionStatus,
   type T0ChannelKey,
   type T0ConsentState,
   type T0EvaluationResult,
 } from '@gain-saas/shared';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OUTREACH_DNC_CHECKER, type OutreachTenant } from './outreach-consent.service.js';
-import type { OutreachDncChecker } from './outreach-dnc.checker.js';
+import {
+  dncChannelKey,
+  type DncChannelCheckInput,
+  type DncChannelCheckResult,
+  type OutreachDncChecker,
+} from './outreach-dnc.checker.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -39,6 +47,11 @@ export interface T0CheckInput {
 export interface T0CheckResponse extends T0EvaluationResult {
   consentStatus: T0ConsentState;
   suppressionReasons: string[];
+  channelSuppressions: {
+    email: ChannelSuppressionStatus | null;
+    phone: ChannelSuppressionStatus | null;
+    whatsapp: ChannelSuppressionStatus | null;
+  };
 }
 
 export interface T0TouchInput {
@@ -64,6 +77,24 @@ function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
 }
 
+function toSuppressionStatus(result: DncChannelCheckResult | undefined): ChannelSuppressionStatus | null {
+  if (!result) return null;
+  return {
+    suppressed: result.suppressed,
+    reason: result.reason,
+    actorId: result.actorId,
+    suppressedAt: result.suppressedAt,
+    revocable: result.revocable,
+    scope: result.scope,
+  };
+}
+
+function pickSuppressed(
+  ...candidates: Array<DncChannelCheckResult | undefined>
+): DncChannelCheckResult | undefined {
+  return candidates.find((item) => item?.suppressed) ?? candidates.find(Boolean);
+}
+
 function maskT0Target(target: string | null | undefined): string | null {
   const trimmed = (target ?? '').trim();
   if (!trimmed) return null;
@@ -87,8 +118,8 @@ function maskT0Target(target: string | null | undefined): string | null {
 
 /**
  * T0 四通道轻外联服务：
- * - `check`：在服务端实时结合租户/平台 DNC 禁联名单、同意台账（OPT_OUT/OPT_IN）与 D3 法域规则，
- *   对任意租户成员（含普通成员）输出确定性 4 通道合规门禁（DNC 查询异常 fail-closed）；
+ * - `check`：在服务端实时结合租户/平台多通道（email / phone / whatsapp）DNC 禁联名单、
+ *   同意台账（OPT_OUT/OPT_IN）与 D3 法域规则，输出确定性 4 通道合规门禁（DNC 查询异常 fail-closed）；
  * - `recordTouch` / `listTouches`：记录并查询轻量人工触达留痕（个人邮箱本地部分脱敏，按 workspace 隔离）。
  */
 @Injectable()
@@ -118,6 +149,9 @@ export class OutreachT0Service {
       (latestConsent?.status as T0ConsentState | undefined) ?? 'MISSING';
 
     const suppressionReasons: string[] = [];
+    const leadOrConsentSuppressed =
+      (input.leadStatus ?? '').trim().toUpperCase() === 'SUPPRESSED' ||
+      consentStatus === 'OPT_OUT';
     if ((input.leadStatus ?? '').trim().toUpperCase() === 'SUPPRESSED') {
       suppressionReasons.push('lead:suppressed');
     }
@@ -125,15 +159,67 @@ export class OutreachT0Service {
       suppressionReasons.push('consent:opt_out');
     }
 
-    let dncCheckFailed = false;
-    const cleanEmail = (input.email ?? '').trim().toLowerCase();
-    if (cleanEmail && cleanEmail.includes('@')) {
+    const rawEmail = (input.email ?? '').trim();
+    const canonicalEmail = canonicalizeSuppressionChannel('email', rawEmail);
+    const hasUncheckableEmail = Boolean(rawEmail && rawEmail.includes('@') && !canonicalEmail);
+    const phoneDigits = normalizePhoneDigits(input.phone);
+    const canonicalPhone =
+      canonicalizeSuppressionChannel('phone', input.phone) ??
+      (phoneDigits ? canonicalizeSuppressionChannel('phone', `+${phoneDigits}`) : null);
+    const waDigits = normalizePhoneDigits(input.whatsappUrl);
+    const canonicalWa =
+      canonicalizeSuppressionChannel('whatsapp', input.whatsappUrl) ??
+      (waDigits ? canonicalizeSuppressionChannel('whatsapp', `+${waDigits}`) : null);
+
+    const channelsToCheck: DncChannelCheckInput[] = [];
+    if (canonicalEmail) channelsToCheck.push({ type: 'email', value: canonicalEmail });
+    if (canonicalPhone) {
+      channelsToCheck.push({ type: 'phone', value: canonicalPhone });
+      channelsToCheck.push({ type: 'whatsapp', value: canonicalPhone });
+    }
+    if (canonicalWa) {
+      channelsToCheck.push({ type: 'whatsapp', value: canonicalWa });
+      channelsToCheck.push({ type: 'phone', value: canonicalWa });
+    }
+
+    let dncCheckFailed = hasUncheckableEmail;
+    let sanctionsHold = Boolean(input.sanctionsHold);
+    let emailHit: DncChannelCheckResult | undefined;
+    let phoneHit: DncChannelCheckResult | undefined;
+    let whatsappHit: DncChannelCheckResult | undefined;
+
+    if (channelsToCheck.length > 0) {
       try {
-        const hits = await this.dnc.check(tenant, [cleanEmail]);
-        const reasons = hits.get(cleanEmail) ?? [];
-        for (const reason of reasons) {
-          if (!suppressionReasons.includes(reason)) {
-            suppressionReasons.push(reason);
+        const hits = await this.dnc.checkChannels(tenant, channelsToCheck);
+        if (canonicalEmail) {
+          emailHit = hits.get(dncChannelKey('email', canonicalEmail));
+        }
+        if (canonicalPhone) {
+          phoneHit = pickSuppressed(
+            hits.get(dncChannelKey('phone', canonicalPhone)),
+            hits.get(dncChannelKey('whatsapp', canonicalPhone)),
+          );
+        }
+        if (canonicalWa) {
+          whatsappHit = pickSuppressed(
+            hits.get(dncChannelKey('whatsapp', canonicalWa)),
+            hits.get(dncChannelKey('phone', canonicalWa)),
+          );
+        } else if (canonicalPhone) {
+          whatsappHit = pickSuppressed(
+            hits.get(dncChannelKey('whatsapp', canonicalPhone)),
+            hits.get(dncChannelKey('phone', canonicalPhone)),
+          );
+        }
+        for (const hit of [emailHit, phoneHit, whatsappHit]) {
+          if (!hit?.suppressed) continue;
+          if (hit.reasons.includes('tenant:sanctions_hold')) {
+            sanctionsHold = true;
+          }
+          for (const reason of hit.reasons) {
+            if (!suppressionReasons.includes(reason)) {
+              suppressionReasons.push(reason);
+            }
           }
         }
       } catch {
@@ -152,8 +238,11 @@ export class OutreachT0Service {
       linkedinUrl: input.linkedinUrl,
       formUrl: input.formUrl,
       consentStatus,
-      suppressed: suppressionReasons.length > 0,
-      sanctionsHold: Boolean(input.sanctionsHold),
+      suppressed: leadOrConsentSuppressed,
+      emailSuppressed: Boolean(emailHit?.suppressed),
+      phoneSuppressed: Boolean(phoneHit?.suppressed),
+      whatsappSuppressed: Boolean(whatsappHit?.suppressed),
+      sanctionsHold,
       dncCheckFailed,
     });
 
@@ -161,6 +250,11 @@ export class OutreachT0Service {
       ...evaluation,
       consentStatus,
       suppressionReasons,
+      channelSuppressions: {
+        email: toSuppressionStatus(emailHit),
+        phone: toSuppressionStatus(phoneHit),
+        whatsapp: toSuppressionStatus(whatsappHit),
+      },
     };
   }
 

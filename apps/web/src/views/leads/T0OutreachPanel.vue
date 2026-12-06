@@ -10,6 +10,7 @@
  */
 import type {
   CanonicalContact,
+  ChannelSuppressionStatus,
   LeadPackage,
   T0CheckResult,
   T0TouchRecord,
@@ -37,12 +38,14 @@ import {
 import { preferences } from '@vben/preferences';
 import { Alert, Button, Input, Space, Tag } from 'ant-design-vue';
 
+import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { failureText, gainosApi } from '#/api/gainos';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { suppressionReasonLabel } from '#/utils/suppression';
 
 defineOptions({ name: 'T0OutreachPanel' });
 
@@ -50,6 +53,7 @@ const props = defineProps<{
   draft?: Record<string, unknown> | null;
   isAdmin?: boolean;
   pkg: LeadPackage;
+  suppressionVersion?: number;
 }>();
 
 const emit = defineEmits<{
@@ -59,12 +63,17 @@ const emit = defineEmits<{
 interface TargetOption {
   contactName: string;
   contactRef: string;
+  disabled: boolean;
   email: string;
+  emailSuppression: ChannelSuppressionStatus | null;
   key: string;
   label: string;
   linkedinUrl: string;
   nameDerivedPendingReview: boolean;
   phone: string;
+  phoneSuppression: ChannelSuppressionStatus | null;
+  whatsappSuppression: ChannelSuppressionStatus | null;
+  whatsappUrl: string;
 }
 
 const namedContacts = ref<CanonicalContact[]>([]);
@@ -120,12 +129,15 @@ const companyLinkedinUrl = computed(() => {
   return match?.url ?? '';
 });
 
-const companyWhatsappUrl = computed(() => {
-  const match = (props.pkg.social_profiles ?? []).find(
+const companyWhatsappProfile = computed(() =>
+  (props.pkg.social_profiles ?? []).find(
     (item) => item.platform?.toLowerCase() === 'whatsapp' && item.url,
-  );
-  return match?.url ?? '';
-});
+  ) ?? null,
+);
+const companyWhatsappUrl = computed(() => companyWhatsappProfile.value?.url ?? '');
+const companyWhatsappSuppression = computed(
+  () => companyWhatsappProfile.value?.suppression ?? null,
+);
 
 const primaryFormUrl = computed(() => {
   for (const ch of props.pkg.company_channels ?? []) {
@@ -142,16 +154,17 @@ const primaryFormUrl = computed(() => {
   return '';
 });
 
-const companyPhones = computed(() =>
-  (props.pkg.company_channels ?? [])
-    .filter((item) => item.channel === 'phone' && item.value)
-    .map((item) => item.value),
+const companyPhoneChannels = computed(() =>
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'phone' && item.value),
+);
+const primaryCompanyPhone = computed(() =>
+  companyPhoneChannels.value.find((item) => !item.suppression?.suppressed) ??
+  companyPhoneChannels.value[0] ??
+  null,
 );
 
-const companyEmails = computed(() =>
-  (props.pkg.company_channels ?? [])
-    .filter((item) => item.channel === 'email' && item.value)
-    .map((item) => item.value),
+const companyEmailChannels = computed(() =>
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value),
 );
 
 const targetOptions = computed<TargetOption[]>(() => {
@@ -167,42 +180,89 @@ const targetOptions = computed<TargetOption[]>(() => {
         pt.status !== 'INVALID' &&
         pt.status !== 'BLOCKED',
     );
+    const activeEmails = usableEmails.filter((pt) => !pt.suppression?.suppressed);
     const bestEmail =
-      usableEmails.find((pt) => pt.status === 'VALID') ?? usableEmails[0] ?? null;
-    const phonePt = points.find((pt) => String(pt.type ?? '').toLowerCase() === 'phone' && pt.value);
+      activeEmails.find((pt) => pt.status === 'VALID') ??
+      activeEmails[0] ??
+      usableEmails.find((pt) => pt.status === 'VALID') ??
+      usableEmails[0] ??
+      null;
+    const phonePts = points.filter((pt) => String(pt.type ?? '').toLowerCase() === 'phone' && pt.value);
+    const phonePt = phonePts.find((pt) => !pt.suppression?.suppressed) ?? phonePts[0] ?? null;
+    const waPts = points.filter((pt) => String(pt.type ?? '').toLowerCase() === 'whatsapp' && pt.value);
+    const waPt = waPts.find((pt) => !pt.suppression?.suppressed) ?? waPts[0] ?? null;
     const liPt = points.find((pt) => String(pt.type ?? '').toLowerCase() === 'linkedin' && pt.value);
     const email = bestEmail?.value ?? '';
     if (email) seenEmails.add(email.toLowerCase());
+    const emailSuppression = bestEmail?.suppression ?? null;
+    const phone = phonePt?.value ?? primaryCompanyPhone.value?.value ?? '';
+    const phoneSuppression = phonePt
+      ? (phonePt.suppression ?? null)
+      : (primaryCompanyPhone.value?.suppression ?? null);
+    const whatsappUrl = waPt?.value ?? companyWhatsappUrl.value;
+    const whatsappSuppression = waPt
+      ? (waPt.suppression ?? null)
+      : companyWhatsappSuppression.value;
     const derivedPending = Boolean(contact.nameDerivedPendingReview);
     const derivedSuffix = derivedPending
       ? ` [${$t('gainos.contacts.derivedNamePendingTag')}]`
       : '';
     const roleSuffix = contact.title ? ` · ${contact.title}` : '';
     const emailSuffix = email ? ` (${email})` : '';
+    const supLabel = emailSuppression?.suppressed
+      ? ` [${suppressionReasonLabel(emailSuppression.reason)}]`
+      : phoneSuppression?.suppressed || whatsappSuppression?.suppressed
+        ? ` [${suppressionReasonLabel((whatsappSuppression?.suppressed ? whatsappSuppression : phoneSuppression)?.reason)}]`
+        : '';
+    const hasReachableDirectChannel =
+      (Boolean(email) && !emailSuppression?.suppressed) ||
+      (Boolean(phone || whatsappUrl) && !phoneSuppression?.suppressed && !whatsappSuppression?.suppressed);
+    const onlySuppressedEmail =
+      Boolean(email) &&
+      Boolean(emailSuppression?.suppressed) &&
+      !phone &&
+      !whatsappUrl;
     options.push({
       key: `contact:${contact.id}`,
       contactRef: contact.id,
       contactName: contact.fullName,
+      disabled: onlySuppressedEmail && !hasReachableDirectChannel,
       nameDerivedPendingReview: derivedPending,
       email,
-      phone: phonePt?.value ?? companyPhones.value[0] ?? '',
+      emailSuppression,
+      phone,
+      phoneSuppression,
+      whatsappUrl,
+      whatsappSuppression,
       linkedinUrl: (liPt?.value && isSafeLinkedinUrl(liPt.value) ? liPt.value : '') || companyLinkedinUrl.value,
-      label: `${contact.fullName}${derivedSuffix}${roleSuffix}${emailSuffix}`,
+      label: `${contact.fullName}${derivedSuffix}${roleSuffix}${emailSuffix}${supLabel}`,
     });
   }
 
-  for (const email of companyEmails.value) {
+  for (const ch of companyEmailChannels.value) {
+    const email = ch.value;
     if (seenEmails.has(email.toLowerCase())) continue;
     seenEmails.add(email.toLowerCase());
+    const emailSuppression = ch.suppression ?? null;
+    const phone = primaryCompanyPhone.value?.value ?? '';
+    const phoneSuppression = primaryCompanyPhone.value?.suppression ?? null;
+    const supSuffix = emailSuppression?.suppressed
+      ? ` [${suppressionReasonLabel(emailSuppression.reason)}]`
+      : '';
     options.push({
       key: `company-email:${email}`,
       contactRef: props.pkg.lead_id,
       contactName: '',
+      disabled: Boolean(emailSuppression?.suppressed),
       nameDerivedPendingReview: false,
       email,
-      phone: companyPhones.value[0] ?? '',
+      emailSuppression,
+      phone,
+      phoneSuppression,
+      whatsappUrl: companyWhatsappUrl.value,
+      whatsappSuppression: companyWhatsappSuppression.value,
       linkedinUrl: companyLinkedinUrl.value,
-      label: `${$t('gainos.leads.t0.officialEmailPrefix')} · ${email}`,
+      label: `${$t('gainos.leads.t0.officialEmailPrefix')} · ${email}${supSuffix}`,
     });
   }
 
@@ -211,9 +271,14 @@ const targetOptions = computed<TargetOption[]>(() => {
       key: 'company-fallback',
       contactRef: props.pkg.lead_id,
       contactName: '',
+      disabled: false,
       nameDerivedPendingReview: false,
       email: '',
-      phone: companyPhones.value[0] ?? '',
+      emailSuppression: null,
+      phone: primaryCompanyPhone.value?.value ?? '',
+      phoneSuppression: primaryCompanyPhone.value?.suppression ?? null,
+      whatsappUrl: companyWhatsappUrl.value,
+      whatsappSuppression: companyWhatsappSuppression.value,
       linkedinUrl: companyLinkedinUrl.value,
       label: companyName.value || $t('gainos.leads.unknownCompany'),
     });
@@ -225,6 +290,7 @@ const targetOptions = computed<TargetOption[]>(() => {
 const activeTarget = computed<TargetOption>(() => {
   return (
     targetOptions.value.find((item) => item.key === selectedTargetKey.value) ??
+    targetOptions.value.find((item) => !item.disabled) ??
     targetOptions.value[0]!
   );
 });
@@ -237,10 +303,13 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
     nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
-    whatsappUrl: companyWhatsappUrl.value,
+    whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value,
     linkedinUrl: activeTarget.value.linkedinUrl,
     formUrl: primaryFormUrl.value,
     suppressed: leadSuppressed.value,
+    emailSuppressed: Boolean(activeTarget.value.emailSuppression?.suppressed),
+    phoneSuppressed: Boolean(activeTarget.value.phoneSuppression?.suppressed),
+    whatsappSuppressed: Boolean(activeTarget.value.whatsappSuppression?.suppressed),
     sanctionsHold: sanctionsHold.value,
   }),
 );
@@ -248,6 +317,30 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
 const evaluation = computed<T0EvaluationResult>(() => serverCheck.value ?? localEvaluation.value);
 const interactionBlocked = computed(() => checking.value || evaluation.value.blockedAll);
 const suppressionReasons = computed(() => serverCheck.value?.suppressionReasons ?? []);
+const effectiveEmailSuppression = computed<ChannelSuppressionStatus | null>(
+  () =>
+    (serverCheck.value?.channelSuppressions?.email?.suppressed
+      ? serverCheck.value.channelSuppressions.email
+      : null) ??
+    (activeTarget.value.emailSuppression?.suppressed ? activeTarget.value.emailSuppression : null),
+);
+const effectiveWhatsappSuppression = computed<ChannelSuppressionStatus | null>(() => {
+  const fromServer =
+    (serverCheck.value?.channelSuppressions?.whatsapp?.suppressed
+      ? serverCheck.value.channelSuppressions.whatsapp
+      : null) ??
+    (serverCheck.value?.channelSuppressions?.phone?.suppressed
+      ? serverCheck.value.channelSuppressions.phone
+      : null);
+  if (fromServer) return fromServer;
+  if (activeTarget.value.whatsappSuppression?.suppressed) {
+    return activeTarget.value.whatsappSuppression;
+  }
+  if (activeTarget.value.phoneSuppression?.suppressed) {
+    return activeTarget.value.phoneSuppression;
+  }
+  return null;
+});
 
 function buildFailClosedResult(): T0CheckResult {
   const evaluated = evaluateT0Channels({
@@ -257,10 +350,13 @@ function buildFailClosedResult(): T0CheckResult {
     nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
-    whatsappUrl: companyWhatsappUrl.value,
+    whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value,
     linkedinUrl: activeTarget.value.linkedinUrl,
     formUrl: primaryFormUrl.value,
     suppressed: leadSuppressed.value,
+    emailSuppressed: Boolean(activeTarget.value.emailSuppression?.suppressed),
+    phoneSuppressed: Boolean(activeTarget.value.phoneSuppression?.suppressed),
+    whatsappSuppressed: Boolean(activeTarget.value.whatsappSuppression?.suppressed),
     sanctionsHold: sanctionsHold.value,
     dncCheckFailed: true,
   });
@@ -269,6 +365,11 @@ function buildFailClosedResult(): T0CheckResult {
     recommendedSequence: [...evaluated.recommendedSequence],
     consentStatus: 'UNKNOWN',
     suppressionReasons: [],
+    channelSuppressions: {
+      email: activeTarget.value.emailSuppression,
+      phone: activeTarget.value.phoneSuppression,
+      whatsapp: activeTarget.value.whatsappSuppression,
+    },
   };
 }
 
@@ -357,10 +458,10 @@ function complianceTagLabel(tag: string | null | undefined): string {
     case 'REVIEW_REQUIRED': {
       return $t('gainosP0.t0Compliance.reviewRequired', { country });
     }
-    case 'PECR_CORPORATE_LI+ART14': {
+    case 'PECR_CORPORATE_LI': {
       return $t('gainosP0.t0Compliance.ukCorporate');
     }
-    case 'GDPR_LI+ART14': {
+    case 'GDPR_LI': {
       return $t('gainosP0.t0Compliance.gdprLi', { country });
     }
     case 'CAN_SPAM_FOOTER': {
@@ -396,6 +497,7 @@ const whatsappHref = computed(() => {
   if (!evaluation.value.channels.whatsapp.allowed) return null;
   const phone =
     evaluation.value.channels.whatsapp.normalizedPhone ??
+    activeTarget.value.whatsappUrl ??
     companyWhatsappUrl.value ??
     activeTarget.value.phone;
   if (!phone) return null;
@@ -437,7 +539,7 @@ async function runComplianceCheck(): Promise<void> {
       nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
       email: activeTarget.value.email || undefined,
       phone: activeTarget.value.phone || undefined,
-      whatsappUrl: companyWhatsappUrl.value || undefined,
+      whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value || undefined,
       linkedinUrl: activeTarget.value.linkedinUrl || undefined,
       formUrl: primaryFormUrl.value || undefined,
       leadStatus: props.pkg.status,
@@ -585,8 +687,13 @@ watch(
 watch(
   () => targetOptions.value,
   (options) => {
-    if (!options.some((item) => item.key === selectedTargetKey.value)) {
-      selectedTargetKey.value = options[0]?.key ?? '';
+    const current = options.find((item) => item.key === selectedTargetKey.value);
+    if (!current || current.disabled) {
+      const preferred =
+        options.find((item) => !item.disabled && !item.emailSuppression?.suppressed) ??
+        options.find((item) => !item.disabled) ??
+        options[0];
+      selectedTargetKey.value = preferred?.key ?? '';
     }
   },
   { immediate: true },
@@ -622,6 +729,14 @@ watch(
     } else {
       namedContacts.value = [];
     }
+  },
+);
+
+watch(
+  () => props.suppressionVersion,
+  () => {
+    if (!mountedReady) return;
+    void loadContacts().then(() => runComplianceCheck());
   },
 );
 
@@ -684,7 +799,7 @@ onMounted(async () => {
         <GsSelect
           v-model="selectedTargetKey"
           :ariaLabel="$t('gainos.leads.t0.targetLabel')"
-          :options="targetOptions.map((item) => ({ label: item.label, value: item.key }))"
+          :options="targetOptions.map((item) => ({ disabled: item.disabled, label: item.label, value: item.key }))"
           class="w-full"
           data-gs="t0-target-select"
         />
@@ -840,13 +955,18 @@ onMounted(async () => {
       <!-- 4 条合规轻外联动作 -->
       <div class="grid gap-3 @min-[680px]:grid-cols-2">
         <!-- 1. mailto -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.mailto.allowed || checking }">
+        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.mailto.allowed || checking }" data-gs="t0-tile-mailto">
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.mailto') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
               {{ activeTarget.email || $t('gainos.leads.t0.noTarget') }}
             </Tag>
           </div>
+          <ChannelSuppressionBadge
+            v-if="effectiveEmailSuppression?.suppressed"
+            :status="effectiveEmailSuppression"
+            data-gs="t0-mailto-suppression-badge"
+          />
           <p class="t0-tile__desc">
             {{
               evaluation.channels.mailto.allowed
@@ -893,13 +1013,18 @@ onMounted(async () => {
         </div>
 
         <!-- 3. Compliant wa.me -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.whatsapp.allowed || checking }">
+        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.whatsapp.allowed || checking }" data-gs="t0-tile-whatsapp">
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.whatsapp') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
-              {{ activeTarget.phone || companyWhatsappUrl || $t('gainos.leads.t0.noTarget') }}
+              {{ activeTarget.phone || activeTarget.whatsappUrl || companyWhatsappUrl || $t('gainos.leads.t0.noTarget') }}
             </Tag>
           </div>
+          <ChannelSuppressionBadge
+            v-if="effectiveWhatsappSuppression?.suppressed"
+            :status="effectiveWhatsappSuppression"
+            data-gs="t0-whatsapp-suppression-badge"
+          />
           <p class="t0-tile__desc">
             {{
               evaluation.channels.whatsapp.allowed

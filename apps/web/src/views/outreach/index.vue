@@ -9,6 +9,7 @@
 import type {
   CampaignSummary,
   CanonicalContact,
+  ChannelSuppressionStatus,
   Lead,
   OutreachBatchDetail,
   OutreachBatchSummary,
@@ -43,6 +44,7 @@ import { preferences } from '@vben/preferences';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
+import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import PageContainer from '#/components/gainos/page-container.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
@@ -106,6 +108,7 @@ interface PickerCandidate {
   title?: string | null;
   email: string;
   emailStatus?: string;
+  suppression?: ChannelSuppressionStatus | null;
   kind: 'contact' | 'company_channel';
 }
 
@@ -433,7 +436,12 @@ async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadCon
         pt.status !== 'INVALID' &&
         pt.status !== 'BLOCKED',
     );
-    const best = emailPoints.find((pt) => pt.status === 'VALID') ?? emailPoints[0];
+    const activeEmailPoints = emailPoints.filter((pt) => !pt.suppression?.suppressed);
+    const best =
+      activeEmailPoints.find((pt) => pt.status === 'VALID') ??
+      activeEmailPoints[0] ??
+      emailPoints.find((pt) => pt.status === 'VALID') ??
+      emailPoints[0];
     if (best?.value) seenEmails.add(best.value.toLowerCase());
     const derivedPending = Boolean(contact.nameDerivedPendingReview);
     contactMetaByRef.value = {
@@ -453,6 +461,7 @@ async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadCon
       title: contact.title,
       email: best?.value ?? '',
       emailStatus: best?.status,
+      suppression: best?.suppression ?? (contact.suppression?.suppressed ? contact.suppression : null),
       kind: 'contact',
     });
   }
@@ -470,6 +479,7 @@ async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadCon
       title: pkg.company?.name ?? '',
       email: ch.value.trim(),
       emailStatus: ch.status,
+      suppression: ch.suppression ?? null,
       kind: 'company_channel',
     });
   }
@@ -563,7 +573,8 @@ function openCreateDraft(): void {
 
 function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
   if (!canDraftOutreach.value) return;
-  const best = ctx.candidates.find((item) => item.email) ?? ctx.candidates[0] ?? null;
+  const selectable = ctx.candidates.filter((item) => !item.suppression?.suppressed);
+  const best = selectable.find((item) => item.email) ?? selectable[0] ?? null;
   const normalizedBody = best?.nameDerivedPendingReview
     ? replaceDerivedNameGreeting(ctx.draftBody, best.name, ctx.countryCode)
     : ctx.draftBody;
@@ -663,6 +674,7 @@ async function loadPickerContacts(): Promise<void> {
 }
 
 function pickCandidate(candidate: PickerCandidate): void {
+  if (candidate.suppression?.suppressed) return;
   draftForm.value.contactRef = candidate.contactRef;
   // 引擎 contact_point id：发送前可触达性预检与退信回写（bounce-events）的寻址键
   draftForm.value.contactPointId = candidate.contactPointId;
@@ -704,6 +716,15 @@ async function saveDraft(): Promise<void> {
   if (!canDraftOutreach.value || !detail.value || !draftDialog.value) return;
   draftError.value = null;
   const emailTrimmed = draftForm.value.recipientEmail.trim();
+  const suppressedMatch = pickerCandidates.value.find(
+    (item) =>
+      item.suppression?.suppressed &&
+      item.email.trim().toLowerCase() === emailTrimmed.toLowerCase(),
+  );
+  if (suppressedMatch) {
+    draftError.value = $t('gainos.suppression.blockedSelectHint');
+    return;
+  }
   const countryNormalized = draftForm.value.countryCode.trim().toUpperCase();
   if (countryNormalized && !/^[A-Z]{2}$/.test(countryNormalized)) {
     draftError.value = $t('gainos.outreach.countryInvalid');
@@ -1248,7 +1269,11 @@ onMounted(async () => {
               {{ $t('gainos.outreach.pickEmpty') }}
             </p>
             <ul v-else class="ob__pick-list">
-              <li v-for="candidate in pickerCandidates" :key="candidate.key">
+              <li
+                v-for="candidate in pickerCandidates"
+                :key="candidate.key"
+                :data-gs="candidate.suppression?.suppressed ? 'picker-candidate-suppressed' : 'picker-candidate'"
+              >
                 <span class="ob__pick-label">
                   {{ candidate.name }}
                   <GsTag
@@ -1260,13 +1285,26 @@ onMounted(async () => {
                   >
                     {{ $t('gainos.contacts.derivedNamePendingTag') }}
                   </GsTag>
+                  <ChannelSuppressionBadge
+                    v-if="candidate.suppression?.suppressed"
+                    :status="candidate.suppression"
+                    class="ml-1"
+                    compact
+                  />
                   <small v-if="candidate.title"> · {{ candidate.title }}</small>
                   <small v-if="candidate.email"> · {{ candidate.email }}</small>
                   <Tag v-if="candidate.kind === 'company_channel'" :bordered="false" class="m-0 ml-1 text-xs">
                     {{ $t('gainos.outreach.officialInboxTag') }}
                   </Tag>
                 </span>
-                <Button data-gs="pick-candidate-use" type="link" size="small" @click="pickCandidate(candidate)">
+                <Button
+                  :disabled="Boolean(candidate.suppression?.suppressed)"
+                  :title="candidate.suppression?.suppressed ? $t('gainos.suppression.blockedSelectHint') : undefined"
+                  data-gs="pick-candidate-use"
+                  type="link"
+                  size="small"
+                  @click="pickCandidate(candidate)"
+                >
                   {{ $t('gainos.outreach.pickUse') }}
                 </Button>
               </li>
