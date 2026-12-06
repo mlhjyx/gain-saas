@@ -229,7 +229,7 @@ watch(() => [props.workspaceId, view.value], () => {
       <p v-if="notice" class="ops__notice">{{ notice }}</p>
       <p v-if="detailError" role="alert" class="ops__error">{{ detailError }}</p>
       <template v-if="detail">
-        <div class="ops__form-grid">
+        <div class="eq-grid">
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.event') }}</span><br><code>{{ detail.eventId }}</code></div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.type') }}</span><br>{{ detail.type || $t('opsEventQuarantine.unknown') }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.schemaVersion') }}</span><br>{{ detail.schemaVersion ?? $t('opsEventQuarantine.unknown') }}</div>
@@ -242,7 +242,7 @@ watch(() => [props.workspaceId, view.value], () => {
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.quarantinedAt') }}</span><br>{{ time(detail.quarantinedAt) }}</div>
         </div>
         <h4 style="margin: 4px 0 0">{{ $t('opsEventQuarantine.detail.diagnostics') }}</h4>
-        <div class="ops__form-grid">
+        <div class="eq-grid">
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.payloadKind') }}</span><br>{{ detail.diagnostics.payloadKind }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.redacted') }}</span><br>{{ detail.diagnostics.redacted ? `${$t('opsEventQuarantine.detail.yes')} · ${detail.diagnostics.redactionReason ?? ''}` : $t('opsEventQuarantine.detail.no') }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.keyCount') }}</span><br>{{ detail.diagnostics.keyCount }}</div>
@@ -290,7 +290,7 @@ watch(() => [props.workspaceId, view.value], () => {
         </div>
         <h4 style="margin: 4px 0 0">{{ $t('opsEventQuarantine.history.auditTitle') }}</h4>
         <ul class="ops__list">
-          <li v-for="item in audits" :key="item.id">{{ time(item.at) }} · {{ label('actions', item.action) }} · <code>{{ item.actorId }}</code></li>
+          <li v-for="item in audits" :key="item.id">{{ time(item.at) }} · {{ label('actions', item.action.replaceAll('.', '_')) }} · <code>{{ item.actorId }}</code></li>
         </ul>
       </template>
     </section>
@@ -299,7 +299,7 @@ watch(() => [props.workspaceId, view.value], () => {
       :ok-button-props="{ disabled: !ticketValid }" :confirm-loading="busy" @ok="submit" @cancel="formOpen = false">
       <Alert type="warning" show-icon :message="$t('opsEventQuarantine.form.confirm')" />
       <p><code>{{ detail?.eventId }}</code> · {{ detail?.type }} · {{ $t('opsEventQuarantine.form.expectedGeneration') }} {{ detail?.generation }}</p>
-      <div class="ops__form-grid">
+      <div class="eq-form">
         <label>{{ $t('opsEventQuarantine.form.reason') }}
           <Select v-model:value="reason" style="width: 100%" :options="reasonOptions" />
         </label>
@@ -314,3 +314,10 @@ watch(() => [props.workspaceId, view.value], () => {
     </Modal>
   </article>
 </template>
+
+<style scoped>
+.eq-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px 16px; align-items: start; }
+.eq-grid > div, .eq-grid > label { min-width: 0; overflow-wrap: anywhere; }
+.eq-form { display: grid; gap: 12px; }
+.eq-form > label { display: grid; gap: 4px; }
+</style>

@@ -104,17 +104,33 @@
     "PROJECTION_FAILED": "Building the business result failed",
     "EVENT_REPLAY_DISABLED": "Replay is turned off",
     "EVENT_NOT_FOUND": "Event not found, or the workspace was purged",
-    "INVALID_CURSOR": "The page position expired. Refresh"
+    "INVALID_CURSOR": "The page position expired. Refresh",
+    "INVALID_EVENT_TYPE": "Missing event type",
+    "INVALID_OCCURRED_AT": "Invalid occurrence time",
+    "UNSUPPORTED_SCHEMA_VERSION": "Unsupported schema version",
+    "INVALID_PAYLOAD": "Payload is not an object",
+    "INVALID_DISCOVERY_COMPLETION": "Discovery completion lacks a terminal status or run ID",
+    "INVALID_QUALIFIED_CONTACT_REFRESH": "Invalid contact refresh event",
+    "INVALID_QUALIFIED_LEAD": "Invalid qualified lead event",
+    "REPLAY_ERASED": "Data was erased before the replay ran",
+    "REPLAY_ERASED_REFERENCE": "The replay found a reference to erased data",
+    "REPLAY_REDACTED": "Only a redaction placeholder remained at replay",
+    "REPLAY_DECODER_REJECTED": "The parser rejected the event at replay",
+    "REPLAY_TYPE_NOT_ENABLED": "The type was not enabled at replay",
+    "REPLAY_OCCURRED_AT_UNRECOVERABLE": "The occurrence time could not be recovered at replay",
+    "REPLAY_REPAIR_VERSION_UNKNOWN": "The repair version was not registered at replay",
+    "VALIDATION_ERROR": "Invalid request",
+    "UNTRUSTED_ORIGIN": "Untrusted request origin. Use the operations console"
   },
   "actions": {
-    "event_quarantine.list": "Viewed list",
-    "event_quarantine.view": "Viewed details",
-    "event_quarantine.replays.view": "Viewed replay history",
-    "event_quarantine.replay.queued": "Requested replay",
-    "event_quarantine.replay.rejected": "Replay rejected",
-    "event_quarantine.replay.already_applied": "Repeat request (already applied)",
-    "event_quarantine.replay.key_conflict": "Operation key conflict",
-    "event_quarantine.replay.succeeded": "Replay succeeded",
-    "event_quarantine.replay.failed": "Replay failed"
+    "event_quarantine_list": "Viewed list",
+    "event_quarantine_view": "Viewed details",
+    "event_quarantine_replays_view": "Viewed replay history",
+    "event_quarantine_replay_queued": "Requested replay",
+    "event_quarantine_replay_rejected": "Replay rejected",
+    "event_quarantine_replay_already_applied": "Repeat request (already applied)",
+    "event_quarantine_replay_key_conflict": "Operation key conflict",
+    "event_quarantine_replay_succeeded": "Replay succeeded",
+    "event_quarantine_replay_failed": "Replay failed"
   }
 }

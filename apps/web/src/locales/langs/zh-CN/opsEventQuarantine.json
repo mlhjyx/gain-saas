@@ -104,17 +104,33 @@
     "PROJECTION_FAILED": "生成业务结果失败",
     "EVENT_REPLAY_DISABLED": "重放入口未开启",
     "EVENT_NOT_FOUND": "事件不存在或工作空间已清理",
-    "INVALID_CURSOR": "翻页位置已失效，请刷新"
+    "INVALID_CURSOR": "翻页位置已失效，请刷新",
+    "INVALID_EVENT_TYPE": "缺少事件类型",
+    "INVALID_OCCURRED_AT": "发生时间无效",
+    "UNSUPPORTED_SCHEMA_VERSION": "格式版本暂不支持",
+    "INVALID_PAYLOAD": "载荷不是对象",
+    "INVALID_DISCOVERY_COMPLETION": "寻源完成事件缺少终态或运行号",
+    "INVALID_QUALIFIED_CONTACT_REFRESH": "联系人刷新事件不合法",
+    "INVALID_QUALIFIED_LEAD": "合格线索事件不合法",
+    "REPLAY_ERASED": "重放时发现相关数据已擦除",
+    "REPLAY_ERASED_REFERENCE": "重放时发现引用了已擦除的数据",
+    "REPLAY_REDACTED": "重放时只剩脱敏占位",
+    "REPLAY_DECODER_REJECTED": "重放时解析规则不接受",
+    "REPLAY_TYPE_NOT_ENABLED": "重放时类型未开放",
+    "REPLAY_OCCURRED_AT_UNRECOVERABLE": "重放时无法还原发生时间",
+    "REPLAY_REPAIR_VERSION_UNKNOWN": "重放时修复版本未登记",
+    "VALIDATION_ERROR": "请求参数不合法",
+    "UNTRUSTED_ORIGIN": "请求来源不受信任，请从运营台页面操作"
   },
   "actions": {
-    "event_quarantine.list": "查看列表",
-    "event_quarantine.view": "查看详情",
-    "event_quarantine.replays.view": "查看重放记录",
-    "event_quarantine.replay.queued": "发起重放",
-    "event_quarantine.replay.rejected": "重放被拒绝",
-    "event_quarantine.replay.already_applied": "重复申请（已处理）",
-    "event_quarantine.replay.key_conflict": "操作键冲突",
-    "event_quarantine.replay.succeeded": "重放成功",
-    "event_quarantine.replay.failed": "重放失败"
+    "event_quarantine_list": "查看列表",
+    "event_quarantine_view": "查看详情",
+    "event_quarantine_replays_view": "查看重放记录",
+    "event_quarantine_replay_queued": "发起重放",
+    "event_quarantine_replay_rejected": "重放被拒绝",
+    "event_quarantine_replay_already_applied": "重复申请（已处理）",
+    "event_quarantine_replay_key_conflict": "操作键冲突",
+    "event_quarantine_replay_succeeded": "重放成功",
+    "event_quarantine_replay_failed": "重放失败"
   }
 }
