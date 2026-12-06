@@ -46,6 +46,9 @@ const schema = z.object({
   ENGINE_MANUFACTURER_NETWORK_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   DISCOVERY_DISPATCH_ABANDON_HOURS: z.coerce.number().int().positive().default(24),
   DISCOVERY_DISPATCH_VERIFY_ENABLED: z.string().default('false').transform(v => v === 'true'),
+  // Operator replay of quarantined inbox events. Off by default. Turning it off stops new
+  // replay requests only; queued generations still drain through the generation-aware worker.
+  EVENT_QUARANTINE_REPLAY_ENABLED: z.string().default('false').transform(v => v === 'true'),
   SESSION_TTL_MINUTES: z.coerce.number().default(60),
   // 官网公开表单（合作意向）允许的跨域来源：逗号分隔；`*` 或空 = 允许任意来源。
   // 端点无 cookie/登录态，限制来源是纵深防御而不是访问控制。

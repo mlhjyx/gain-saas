@@ -383,6 +383,7 @@ export class OpsWorkspacePurgeService {
         ['acquisition_task', () => tx.acquisitionTask.deleteMany({ where })],
         ['discovery_run_link', () => tx.discoveryRunLink.deleteMany({ where })],
         ['qualified_lead', () => tx.qualifiedLead.deleteMany({ where })],
+        ['event_replay_operation', () => tx.eventReplayOperation.deleteMany({ where })],
         ['event_inbox', () => tx.eventInbox.deleteMany({ where })],
         ['notification', () => tx.notification.deleteMany({ where })],
         ['feedback_submission', () => tx.feedbackSubmission.deleteMany({ where })],

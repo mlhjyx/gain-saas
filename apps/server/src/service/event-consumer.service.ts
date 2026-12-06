@@ -2,8 +2,8 @@ import { PLANNER_CALLBACK_OVERDUE, plannerDbNow, recordLatePlannerResult } from 
 import { eraseFollowupOutcomes } from '../followup/outcome-erasure.js';
 import { eraseFollowupMail } from '../followup/mail-erasure.js';
 import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
-import { validQualifiedDelivery } from '@gain-saas/shared';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -24,6 +24,8 @@ import {
   historicalReferrals,
 } from './historical-projection-erasure.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
+import { discoveryRunId, projectionInputError, satisfiesPayloadFormatOne, TERMINAL_STATUSES } from './event-projection-input.js';
+import { REPLAY_SERVICE_ACTOR, replayInputBlock, replayWorkspaceBlock } from './event-replay.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
   mapEventInboxToRealtimeSignals,
@@ -48,15 +50,27 @@ interface EngineEventPage {
 type ProjectionEvent = Pick<
   EventInbox,
   'eventId' | 'workspaceId' | 'type' | 'payload' | 'occurredAt' | 'aggregateId' | 'projectionAttempts'
->;
+> & Partial<Pick<EventInbox, 'schemaVersion' | 'projectionGeneration'>>;
+
+const PROJECTION_SELECT = {
+  eventId: true,
+  workspaceId: true,
+  type: true,
+  payload: true,
+  occurredAt: true,
+  aggregateId: true,
+  projectionAttempts: true,
+  schemaVersion: true,
+  projectionGeneration: true,
+} satisfies Prisma.EventInboxSelect;
 
 const MAX_PAGES_PER_TICK = 10;
 const MAX_PROJECTION_ATTEMPTS = 5;
+const REPLAY_SWEEP_INTERVAL_MS = 60_000;
 const RETRY_DELAY_MS = 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 // 接受标准 UUID（含 v4/v7），避免引擎升级 UUIDv7 event_id 时被误判为毒丸跳过。
 const EVENT_ID = UUID;
-const TERMINAL_STATUSES = new Set(['DONE', 'PARTIAL', 'FAILED', 'CANCELLED']);
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -173,10 +187,6 @@ function scrubQualifiedLeadContacts(
   return changed ? { changed: true, value: next } : { changed: false, value: snapshot };
 }
 
-function discoveryRunId(payload: Record<string, unknown>, aggregateId: string | null): string {
-  return text(payload.run_id) || text(payload.runId) || aggregateId || '';
-}
-
 function inboxEvent(input: unknown, workspaceId: string) {
   if (!isObject(input) || !EVENT_ID.test(text(input.event_id)) ||
       text(input.workspace_id).toLowerCase() !== workspaceId.toLowerCase()) {
@@ -198,39 +208,41 @@ function inboxEvent(input: unknown, workspaceId: string) {
     projectionError = 'INVALID_EVENT_TYPE';
   } else if (!Number.isFinite(occurredAt.getTime())) {
     projectionError = 'INVALID_OCCURRED_AT';
-  } else if (schemaVersion !== 1 && !(type === 'LeadQualified' && schemaVersion === 2)) {
-    projectionError = 'UNSUPPORTED_SCHEMA_VERSION';
-  } else if (!isObject(input.payload)) {
-    projectionError = 'INVALID_PAYLOAD';
-  } else if (type === 'DiscoveryRunCompleted' &&
-      (!TERMINAL_STATUSES.has(text(input.payload.status)) || !UUID.test(discoveryRunId(input.payload, aggregateId)))) {
-    projectionError = 'INVALID_DISCOVERY_COMPLETION';
-  } else if (type === 'LeadQualifiedContactsRefreshed' && !isContactRefresh(input.payload, aggregateId)) {
-    projectionError = 'INVALID_QUALIFIED_CONTACT_REFRESH';
-  } else if (type === 'LeadQualified' && (!validQualifiedDelivery(input.payload) || !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId))) {
-    projectionError = 'INVALID_QUALIFIED_LEAD';
+  } else {
+    projectionError = projectionInputError(type, schemaVersion, input.payload, aggregateId);
   }
+
+  // Contact-bearing failures and payloads that did not arrive as an object (including a missing or
+  // null payload) keep only a bounded placeholder.
+  const payload = projectionError &&
+      (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified' || !isObject(input.payload))
+    ? { redacted: true, reason: projectionError }
+    : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>;
+  const projectionStatus = projectionError ? 'QUARANTINED' as const : 'PENDING' as const;
 
   return {
     eventId: text(input.event_id).toLowerCase(),
     workspaceId,
     type,
-    payload: (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') && projectionError
-      ? { redacted: true, reason: projectionError }
-      : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
+    payload,
+    // Format 1 is written only when the row satisfies the database check. Anything else keeps NULL.
+    payloadFormat: satisfiesPayloadFormatOne({ type, projectionStatus, payload, aggregateId }) ? 1 : null,
     occurredAt: Number.isFinite(occurredAt.getTime()) ? occurredAt : now,
     aggregateId,
     schemaVersion,
-    projectionStatus: projectionError ? 'QUARANTINED' as const : 'PENDING' as const,
+    projectionStatus,
     projectionAttempts: 0,
     projectionNextAttemptAt: projectionError ? null : now,
     projectionError,
+    projectionGeneration: 0,
+    projectionQuarantinedAt: projectionError ? now : null,
   };
 }
 
 @Injectable()
 export class EventConsumerService implements OnModuleInit {
   private readonly logger = new Logger(EventConsumerService.name);
+  private lastReplaySweepAt = 0;
 
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
@@ -276,6 +288,11 @@ export class EventConsumerService implements OnModuleInit {
         }
         this.logger.warn(`workspace ${workspaceId} 消费失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
       }
+    }
+    try {
+      await this.settleBlockedReplays(new Set(registry.map((row) => row.workspace_id.toLowerCase())));
+    } catch {
+      this.logger.warn('排队重放收尾本轮未完成，下轮重试');
     }
     return { workspaces: registry.length, pulled, acked };
   }
@@ -388,10 +405,7 @@ export class EventConsumerService implements OnModuleInit {
         workspaceId, eventId: { in: eventIds }, type: 'CampaignPlanJobFailed', projectionStatus: 'PENDING',
         projectionNextAttemptAt: { lte: await plannerDbNow(tx) },
       },
-      select: {
-        eventId: true, workspaceId: true, type: true, payload: true,
-        occurredAt: true, aggregateId: true, projectionAttempts: true,
-      },
+      select: PROJECTION_SELECT,
     }));
     for (const event of pending) await this.projectEvent(event);
   }
@@ -402,24 +416,20 @@ export class EventConsumerService implements OnModuleInit {
         where: { workspaceId, projectionStatus: 'PENDING', projectionNextAttemptAt: { lte: new Date() } },
         orderBy: [{ projectionNextAttemptAt: 'asc' }, { eventId: 'asc' }],
         take: this.config.EVENT_CONSUMER_PAGE_LIMIT,
-        select: {
-          eventId: true,
-          workspaceId: true,
-          type: true,
-          payload: true,
-          occurredAt: true,
-          aggregateId: true,
-          projectionAttempts: true,
-        },
+        select: PROJECTION_SELECT,
       }),
     );
     for (const event of pending) await this.projectEvent(event);
   }
 
   private async projectEvent(event: ProjectionEvent): Promise<void> {
+    const generation = event.projectionGeneration ?? 0;
+    // Generation 0 is the original intake. Higher generations were queued by an operator replay.
+    const replay = generation > 0;
     const where = {
       eventId: event.eventId,
       workspaceId: event.workspaceId,
+      projectionGeneration: generation,
       projectionStatus: 'PENDING' as const,
       projectionAttempts: event.projectionAttempts,
     };
@@ -427,7 +437,8 @@ export class EventConsumerService implements OnModuleInit {
       let applied = false;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
-        const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted', 'CampaignPlanJobFailed'].includes(event.type);
+        // Replays always take the purge and erasure fence first, the same order as delete and purge.
+        const serial = replay || ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted', 'CampaignPlanJobFailed'].includes(event.type);
         if (serial) {
           await lockFollowupProjection(tx, event.workspaceId);
           if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
@@ -438,7 +449,34 @@ export class EventConsumerService implements OnModuleInit {
         });
         if (claimed.count === 0) return;
         applied = true;
-        const current = serial ? await tx.eventInbox.findUniqueOrThrow({ where: { eventId: event.eventId }, select: { payload: true } }) : event;
+        const current = serial ? await tx.eventInbox.findUniqueOrThrow({
+          where: { eventId: event.eventId }, select: { payload: true, schemaVersion: true },
+        }) : event;
+        if (replay) {
+          const operation = await tx.eventReplayOperation.findFirst({
+            where: { workspaceId: event.workspaceId, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
+            select: { id: true, repairVersion: true },
+          });
+          if (!operation) throw new Error('REPLAY_OPERATION_MISSING');
+          // Recheck workspace state, redaction, erasures and the pinned repair version against the locked original.
+          const blocked = await replayWorkspaceBlock(tx, event.workspaceId) ?? await replayInputBlock(tx, {
+            workspaceId: event.workspaceId, type: event.type, schemaVersion: current.schemaVersion ?? null,
+            payload: current.payload, aggregateId: event.aggregateId, projectionError: null,
+          }, operation.repairVersion);
+          if (blocked) {
+            const now = new Date();
+            await tx.eventInbox.updateMany({
+              where: { ...where, projectionStatus: 'APPLIED' },
+              data: { projectionStatus: 'QUARANTINED', projectionError: `REPLAY_${blocked}`.slice(0, 64), projectionQuarantinedAt: now },
+            });
+            await this.finishReplay(tx, event, operation.id, 'FAILED', blocked, now, event.projectionAttempts + 1);
+            applied = false;
+            return;
+          }
+          await this.derive(tx, { ...event, payload: current.payload });
+          await this.finishReplay(tx, event, operation.id, 'SUCCEEDED', 'APPLIED', new Date(), event.projectionAttempts + 1);
+          return;
+        }
         if (isObject(current.payload) && current.payload.redacted === true) return;
         await this.derive(tx, { ...event, payload: current.payload });
       }, event.type === 'DeletionCompleted' ? { timeout: 30_000 } : undefined);
@@ -448,21 +486,112 @@ export class EventConsumerService implements OnModuleInit {
     } catch {
       const attempts = event.projectionAttempts + 1;
       const exhausted = attempts >= MAX_PROJECTION_ATTEMPTS;
-      const failure = await this.prisma.withWorkspace(event.workspaceId, (tx) =>
-        tx.eventInbox.updateMany({
+      const failure = await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+        const now = new Date();
+        const updated = await tx.eventInbox.updateMany({
           where,
           data: {
             projectionStatus: exhausted ? 'QUARANTINED' : 'PENDING',
             projectionAttempts: attempts,
             projectionNextAttemptAt: exhausted ? null : new Date(Date.now() + RETRY_DELAY_MS * 2 ** (attempts - 1)),
             projectionError: 'PROJECTION_FAILED',
+            ...(exhausted ? { projectionQuarantinedAt: now } : {}),
           },
-        }),
-      );
+        });
+        if (updated.count > 0 && replay) {
+          // Same-generation failure receipt, committed with the inbox write-back.
+          const operation = await tx.eventReplayOperation.findFirst({
+            where: { workspaceId: event.workspaceId, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
+            select: { id: true },
+          });
+          if (operation && exhausted) await this.finishReplay(tx, event, operation.id, 'FAILED', 'PROJECTION_FAILED', now, attempts);
+          else if (operation) {
+            await tx.eventReplayOperation.updateMany({
+              where: { id: operation.id, status: 'QUEUED' },
+              data: { attempts, resultCode: 'PROJECTION_FAILED' },
+            });
+          }
+        }
+        return updated;
+      });
       if (failure.count > 0) {
         this.logger.warn(
-          `workspace ${event.workspaceId} event ${event.eventId} 派生失败，${exhausted ? '已隔离' : '等待重试'} (attempt=${attempts})`,
+          `workspace ${event.workspaceId} event ${event.eventId} 派生失败，${exhausted ? '已隔离' : '等待重试'} (attempt=${attempts}${replay ? `, generation=${generation}` : ''})`,
         );
+      }
+    }
+  }
+
+  /** Terminal replay receipt and audit, inside the caller's transaction. */
+  private async finishReplay(
+    tx: Prisma.TransactionClient,
+    event: ProjectionEvent,
+    operationId: string,
+    status: 'SUCCEEDED' | 'FAILED',
+    resultCode: string,
+    now: Date,
+    attempts: number,
+  ): Promise<void> {
+    const done = await tx.eventReplayOperation.updateMany({
+      where: { id: operationId, workspaceId: event.workspaceId, status: 'QUEUED' },
+      data: { status, resultCode, attempts, completedAt: now },
+    });
+    if (done.count !== 1) throw new Error('REPLAY_RECEIPT_CONFLICT');
+    await tx.auditLog.create({
+      data: {
+        id: randomUUID(), realm: 'service', actorId: REPLAY_SERVICE_ACTOR, workspaceId: event.workspaceId,
+        action: `event_quarantine.replay.${status === 'SUCCEEDED' ? 'succeeded' : 'failed'}`, target: operationId, at: now,
+      },
+    });
+  }
+
+  /**
+   * Queued replays in workspaces the consumer no longer visits (not ACTIVE, or a registry row that is
+   * disabled or missing) are settled as failed, so no QUEUED receipt waits forever. Visited workspaces
+   * with a purge in progress are refused inside projectEvent by the same workspace check.
+   */
+  private async settleBlockedReplays(active: ReadonlySet<string>): Promise<void> {
+    if (Date.now() - this.lastReplaySweepAt < REPLAY_SWEEP_INTERVAL_MS) return;
+    this.lastReplaySweepAt = Date.now();
+    const spaces = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM public.app_ops_list_workspaces()
+       WHERE NOT (status = 'ARCHIVED' AND status_note IS NOT DISTINCT FROM 'PURGED') ORDER BY id`;
+    for (const { id } of spaces) {
+      if (active.has(id.toLowerCase())) continue;
+      try {
+        await this.prisma.withWorkspace(id, async (tx) => {
+          await lockFollowupProjection(tx, id);
+          if (await this.isPurgedWorkspace(tx, id)) return;
+          const queued = await tx.eventInbox.findMany({
+            where: { workspaceId: id, projectionStatus: 'PENDING', projectionGeneration: { gt: 0 } },
+            orderBy: [{ projectionNextAttemptAt: 'asc' }, { eventId: 'asc' }],
+            take: this.config.EVENT_CONSUMER_PAGE_LIMIT,
+            select: PROJECTION_SELECT,
+          });
+          if (!queued.length) return;
+          const block = await replayWorkspaceBlock(tx, id);
+          // A workspace that is back in service is projected by the regular consumer.
+          if (!block) return;
+          const now = new Date();
+          for (const event of queued) {
+            const generation = event.projectionGeneration ?? 0;
+            const moved = await tx.eventInbox.updateMany({
+              where: { eventId: event.eventId, workspaceId: id, projectionGeneration: generation,
+                projectionStatus: 'PENDING', projectionAttempts: event.projectionAttempts },
+              data: { projectionStatus: 'QUARANTINED', projectionNextAttemptAt: null,
+                projectionError: `REPLAY_${block}`.slice(0, 64), projectionQuarantinedAt: now },
+            });
+            if (moved.count === 0) continue;
+            const operation = await tx.eventReplayOperation.findFirst({
+              where: { workspaceId: id, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
+              select: { id: true },
+            });
+            if (operation) await this.finishReplay(tx, event, operation.id, 'FAILED', block, now, event.projectionAttempts);
+          }
+          this.logger.warn(`workspace ${id} 暂停服务，${queued.length} 条排队重放已按 ${block} 收尾`);
+        });
+      } catch (err) {
+        this.logger.warn(`workspace ${id} 排队重放收尾失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
       }
     }
   }
