@@ -40,6 +40,9 @@ const props = defineProps<{ workspaceId: string }>();
 const view = ref<'quarantined' | 'queued'>('quarantined');
 const typeFilter = ref<string>('');
 const errorFilter = ref('');
+const fromFilter = ref('');
+const toFilter = ref('');
+const seenTypes = ref<string[]>([]);
 const rows = ref<EventRow[]>([]);
 const cursor = ref<string | null>(null);
 const replayEnabled = ref(false);
@@ -49,8 +52,10 @@ const loading = ref(false);
 const detail = ref<Detail | null>(null);
 const history = ref<Receipt[]>([]);
 const audits = ref<AuditRow[]>([]);
+const historyTruncated = ref(false);
 const detailError = ref('');
 const formOpen = ref(false);
+const formError = ref('');
 const reason = ref<string>('DEPENDENCY_FIXED');
 const ticket = ref('');
 const repairVersion = ref<string>('passthrough-v1');
@@ -60,12 +65,17 @@ const notice = ref('');
 let listSeq = 0;
 let detailSeq = 0;
 
+// Approved types first, then any other type seen in this workspace's list.
 const typeOptions = computed(() => [{ value: '', label: $t('opsEventQuarantine.allTypes') },
-  ...replayableTypes.value.map((value) => ({ value, label: value }))]);
+  ...[...new Set([...replayableTypes.value, ...seenTypes.value])].map((value) => ({ value, label: value }))]);
 const reasonOptions = computed(() => (detail.value?.replay.reasons ?? []).map((value) => ({ value, label: label('reasons', value) })));
 const repairOptions = computed(() => (detail.value?.replay.repairVersions ?? []).map((value) => ({ value, label: label('repairVersions', value) })));
 const ticketValid = computed(() => /^[A-Za-z0-9][A-Za-z0-9._#-]{1,63}$/.test(ticket.value.trim()));
 
+function isoOf(local: string) {
+  const parsed = new Date(local);
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : '';
+}
 function base() { return '/api/ops/workspaces/' + encodeURIComponent(props.workspaceId) + '/event-quarantine'; }
 function time(value: string | null | undefined) { return value ? formatDateTime(value) : $t('opsEventQuarantine.unknown'); }
 function code(value: string | null | undefined) {
@@ -96,13 +106,18 @@ async function load(more = false) {
   const query = new URLSearchParams({ view: view.value });
   if (typeFilter.value) query.set('type', typeFilter.value);
   if (errorFilter.value.trim()) query.set('error', errorFilter.value.trim().toUpperCase());
+  if (fromFilter.value && isoOf(fromFilter.value)) query.set('from', isoOf(fromFilter.value));
+  if (toFilter.value && isoOf(toFilter.value)) query.set('to', isoOf(toFilter.value));
   if (more && cursor.value) query.set('after', cursor.value);
   loading.value = true;
   try {
     const { status, body } = await request<{ data: EventRow[]; nextCursor: string | null; replayEnabled: boolean; replayableTypes: string[] }>(base() + '?' + query);
     if (seq !== listSeq) return;
     if (status !== 200) { listError.value = failure(body, status); if (!more) rows.value = []; return; }
-    rows.value = more ? rows.value.concat(body.data) : body.data;
+    // Append by row ID so a page boundary that moved between requests never shows a row twice.
+    const known = new Set(more ? rows.value.map((row) => row.id) : []);
+    rows.value = more ? rows.value.concat(body.data.filter((row) => !known.has(row.id))) : body.data;
+    seenTypes.value = [...new Set([...seenTypes.value, ...body.data.map((row) => row.type).filter(Boolean)])].sort();
     cursor.value = body.nextCursor;
     replayEnabled.value = body.replayEnabled;
     replayableTypes.value = body.replayableTypes;
@@ -114,19 +129,23 @@ async function load(more = false) {
   }
 }
 
-async function open(row: EventRow) {
+async function open(row: EventRow, keepFeedback = false) {
   const seq = ++detailSeq;
-  detailError.value = '';
-  notice.value = '';
+  if (!keepFeedback) {
+    detailError.value = '';
+    notice.value = '';
+  }
   formOpen.value = false;
   const path = base() + '/' + encodeURIComponent(row.eventId);
   try {
-    const [one, list] = await Promise.all([request<{ data: Detail }>(path), request<{ data: Receipt[]; audits: AuditRow[] }>(path + '/replays')]);
+    const [one, list] = await Promise.all([request<{ data: Detail }>(path),
+      request<{ data: Receipt[]; audits: AuditRow[]; truncated: boolean; auditsTruncated: boolean }>(path + '/replays')]);
     if (seq !== detailSeq) return;
     if (one.status !== 200) { detail.value = null; detailError.value = failure(one.body, one.status); return; }
     detail.value = one.body.data;
     history.value = list.status === 200 ? list.body.data : [];
     audits.value = list.status === 200 ? list.body.audits : [];
+    historyTruncated.value = list.status === 200 && (list.body.truncated || list.body.auditsTruncated);
     if (list.status !== 200) detailError.value = failure(list.body, list.status);
   } catch (err) {
     if (seq === detailSeq) detailError.value = (err as Error).message;
@@ -136,6 +155,7 @@ async function open(row: EventRow) {
 function startReplay() {
   // One key per replay intent. A network retry of the same intent reuses it.
   operationKey.value = crypto.randomUUID();
+  formError.value = '';
   ticket.value = '';
   reason.value = detail.value?.replay.reasons[0] ?? 'DEPENDENCY_FIXED';
   repairVersion.value = detail.value?.replay.repairVersions[0] ?? 'passthrough-v1';
@@ -147,6 +167,7 @@ async function submit() {
   if (!current || !ticketValid.value || busy.value) return;
   const workspaceId = props.workspaceId;
   busy.value = true;
+  formError.value = '';
   try {
     const { status, body } = await request<{ data?: Receipt }>(base() + '/' + encodeURIComponent(current.eventId) + '/replays', {
       method: 'POST',
@@ -156,22 +177,29 @@ async function submit() {
       }),
     });
     if (workspaceId !== props.workspaceId) return;
+    if (status >= 500) {
+      // The outcome is unknown. Keep the form and its operation key so the same intent can be retried.
+      formError.value = `${failure(body, status)} · ${$t('opsEventQuarantine.form.retryHint')}`;
+      return;
+    }
     formOpen.value = false;
+    notice.value = '';
+    detailError.value = '';
     if (status === 202) notice.value = $t('opsEventQuarantine.form.queued');
     else if (status === 200) notice.value = body.data?.status === 'ALREADY_APPLIED' ? $t('opsEventQuarantine.form.applied') : label('statuses', body.data?.status ?? '');
-    else notice.value = '';
-    if (status >= 400) detailError.value = failure(body, status);
-    await Promise.all([open(current), load()]);
+    else detailError.value = failure(body, status);
+    // Refresh without clearing the outcome of this submission.
+    await Promise.all([open(current, true), load()]);
   } catch (err) {
-    // Keep the form and its operation key so the same intent can be retried.
-    detailError.value = (err as Error).message;
+    // Network failure: the outcome is unknown. Keep the form and its operation key for a same-key retry.
+    formError.value = `${(err as Error).message} · ${$t('opsEventQuarantine.form.retryHint')}`;
   } finally {
     busy.value = false;
   }
 }
 
 watch(() => [props.workspaceId, view.value], () => {
-  detail.value = null; rows.value = []; cursor.value = null; listError.value = ''; void load();
+  detail.value = null; rows.value = []; cursor.value = null; listError.value = ''; seenTypes.value = []; void load();
 }, { immediate: true });
 </script>
 
@@ -187,6 +215,10 @@ watch(() => [props.workspaceId, view.value], () => {
       <Select v-model:value="typeFilter" style="min-width: 220px" :options="typeOptions" :aria-label="$t('opsEventQuarantine.columns.type')" />
       <label for="event-quarantine-error">{{ $t('opsEventQuarantine.errorFilter') }}</label>
       <Input id="event-quarantine-error" v-model:value="errorFilter" style="width: 200px" :maxlength="64" :placeholder="$t('opsEventQuarantine.errorPlaceholder')" />
+      <label for="event-quarantine-from">{{ $t('opsEventQuarantine.fromFilter') }}</label>
+      <Input id="event-quarantine-from" v-model:value="fromFilter" type="datetime-local" style="width: 210px" />
+      <label for="event-quarantine-to">{{ $t('opsEventQuarantine.toFilter') }}</label>
+      <Input id="event-quarantine-to" v-model:value="toFilter" type="datetime-local" style="width: 210px" />
       <Button html-type="submit" :loading="loading">{{ $t('opsEventQuarantine.search') }}</Button>
     </form>
     <p v-if="listError" role="alert" class="ops__error">{{ listError }}</p>
@@ -233,18 +265,20 @@ watch(() => [props.workspaceId, view.value], () => {
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.event') }}</span><br><code>{{ detail.eventId }}</code></div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.type') }}</span><br>{{ detail.type || $t('opsEventQuarantine.unknown') }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.schemaVersion') }}</span><br>{{ detail.schemaVersion ?? $t('opsEventQuarantine.unknown') }}</div>
-          <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.status') }}</span><br>{{ detail.status ?? $t('opsEventQuarantine.unknown') }}</div>
+          <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.status') }}</span><br>{{ detail.status ? label('projectionStatuses', detail.status) : $t('opsEventQuarantine.unknown') }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.error') }}</span><br>{{ detail.error ? code(detail.error) : $t('opsEventQuarantine.none') }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.attempts') }} / {{ $t('opsEventQuarantine.columns.generation') }}</span><br>{{ detail.attempts }} / {{ detail.generation }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.occurredAt') }}</span><br>{{ time(detail.occurredAt) }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.receivedAt') }}</span><br>{{ time(detail.receivedAt) }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.ackedAt') }}</span><br>{{ time(detail.ackedAt) }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.columns.quarantinedAt') }}</span><br>{{ time(detail.quarantinedAt) }}</div>
+          <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.nextAttemptAt') }}</span><br>{{ detail.nextAttemptAt ? time(detail.nextAttemptAt) : $t('opsEventQuarantine.none') }}</div>
+          <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.payloadFormat') }}</span><br>{{ detail.payloadFormat ?? $t('opsEventQuarantine.detail.payloadFormatLegacy') }}</div>
         </div>
         <h4 style="margin: 4px 0 0">{{ $t('opsEventQuarantine.detail.diagnostics') }}</h4>
         <div class="eq-grid">
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.payloadKind') }}</span><br>{{ detail.diagnostics.payloadKind }}</div>
-          <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.redacted') }}</span><br>{{ detail.diagnostics.redacted ? `${$t('opsEventQuarantine.detail.yes')} · ${detail.diagnostics.redactionReason ?? ''}` : $t('opsEventQuarantine.detail.no') }}</div>
+          <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.redacted') }}</span><br>{{ detail.diagnostics.redacted ? `${$t('opsEventQuarantine.detail.yes')} · ${code(detail.diagnostics.redactionReason)}` : $t('opsEventQuarantine.detail.no') }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.keyCount') }}</span><br>{{ detail.diagnostics.keyCount }}</div>
           <div><span class="ops__muted">{{ $t('opsEventQuarantine.detail.aggregateId') }}</span><br>{{ detail.diagnostics.aggregateIdKind }}</div>
           <div style="grid-column: 1 / -1"><span class="ops__muted">{{ $t('opsEventQuarantine.detail.topLevelKeys') }}</span><br><code>{{ detail.diagnostics.topLevelKeys.join(', ') || $t('opsEventQuarantine.none') }}</code></div>
@@ -288,6 +322,7 @@ watch(() => [props.workspaceId, view.value], () => {
             </tbody>
           </table>
         </div>
+        <p v-if="historyTruncated" class="ops__muted">{{ $t('opsEventQuarantine.history.truncated') }}</p>
         <h4 style="margin: 4px 0 0">{{ $t('opsEventQuarantine.history.auditTitle') }}</h4>
         <ul class="ops__list">
           <li v-for="item in audits" :key="item.id">{{ time(item.at) }} · {{ label('actions', item.action.replaceAll('.', '_')) }} · <code>{{ item.actorId }}</code></li>
@@ -297,6 +332,7 @@ watch(() => [props.workspaceId, view.value], () => {
 
     <Modal :open="formOpen" :title="$t('opsEventQuarantine.form.title')" :ok-text="$t('opsEventQuarantine.form.submit')" :cancel-text="$t('gainos.common.cancel')"
       :ok-button-props="{ disabled: !ticketValid }" :confirm-loading="busy" @ok="submit" @cancel="formOpen = false">
+      <Alert v-if="formError" type="error" show-icon :message="formError" data-gs="ops-event-replay-form-error" />
       <Alert type="warning" show-icon :message="$t('opsEventQuarantine.form.confirm')" />
       <p><code>{{ detail?.eventId }}</code> · {{ detail?.type }} · {{ $t('opsEventQuarantine.form.expectedGeneration') }} {{ detail?.generation }}</p>
       <div class="eq-form">

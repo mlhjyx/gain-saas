@@ -7,6 +7,8 @@
   "allTypes": "全部类型",
   "errorFilter": "错误码",
   "errorPlaceholder": "如 PROJECTION_FAILED",
+  "fromFilter": "隔离时间从",
+  "toFilter": "到",
   "search": "筛选",
   "empty": "没有符合条件的事件。",
   "more": "加载更多",
@@ -43,7 +45,8 @@
     "no": "否",
     "eligible": "可以重放",
     "ineligible": "暂不能重放",
-    "queued": "已排队，等待后台处理"
+    "queued": "已排队，等待后台处理",
+    "payloadFormatLegacy": "旧格式"
   },
   "form": {
     "title": "发起重放",
@@ -56,7 +59,8 @@
     "submit": "提交重放",
     "confirm": "确认后，后台会按当前解析规则重新生成一次业务结果。同一事件已经成功的不会再生成。",
     "queued": "已排队，后台处理后会出现在重放记录里。",
-    "applied": "该事件已经处理成功，返回的是已有结果，没有再次生成。"
+    "applied": "该事件已经处理成功，返回的是已有结果，没有再次生成。",
+    "retryHint": "结果未知，可直接再次提交，会沿用同一操作键"
   },
   "reasons": {
     "DEPENDENCY_FIXED": "前置数据或依赖已修复",
@@ -77,7 +81,8 @@
     "audit": "审计号",
     "auditTitle": "查看与操作审计",
     "action": "动作",
-    "actor": "执行者"
+    "actor": "执行者",
+    "truncated": "重放记录或审计超过 100 条，只显示最近 100 条。"
   },
   "statuses": {
     "QUEUED": "排队中",
@@ -85,6 +90,11 @@
     "FAILED": "失败",
     "REJECTED": "已拒绝",
     "ALREADY_APPLIED": "已处理过"
+  },
+  "projectionStatuses": {
+    "PENDING": "待处理",
+    "APPLIED": "已生成业务结果",
+    "QUARANTINED": "隔离中"
   },
   "codes": {
     "APPLIED": "已生成业务结果",
@@ -120,7 +130,14 @@
     "REPLAY_OCCURRED_AT_UNRECOVERABLE": "重放时无法还原发生时间",
     "REPLAY_REPAIR_VERSION_UNKNOWN": "重放时修复版本未登记",
     "VALIDATION_ERROR": "请求参数不合法",
-    "UNTRUSTED_ORIGIN": "请求来源不受信任，请从运营台页面操作"
+    "UNTRUSTED_ORIGIN": "请求来源不受信任，请从运营台页面操作",
+    "WORKSPACE_PURGE_PENDING": "工作空间正在走整空间清理流程，不能重放",
+    "WORKSPACE_INACTIVE": "工作空间已停用或不在服务中，不能重放",
+    "REPLAY_WORKSPACE_PURGE_PENDING": "重放时工作空间正在走清理流程",
+    "REPLAY_WORKSPACE_INACTIVE": "重放时工作空间已停用或不在服务中",
+    "ERASURE_UNRESOLVED": "本空间有尚未落定且无法确认对象的删除请求，先处理后再重放",
+    "REPLAY_ERASURE_UNRESOLVED": "重放时发现尚未落定且无法确认对象的删除请求",
+    "GDPR_ART17": "按删除请求擦除"
   },
   "actions": {
     "event_quarantine_list": "查看列表",

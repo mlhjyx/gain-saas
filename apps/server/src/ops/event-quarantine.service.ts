@@ -6,8 +6,8 @@ import { randomUUID } from 'node:crypto';
 import type { AppConfig } from '../config/configuration.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
-  REPLAY_REASONS, REPLAY_REPAIR_VERSIONS, REPLAY_TICKET_REF, REPLAYABLE_EVENT_TYPES,
-  replayDiagnostics, replayInputBlock, replayRequestSha256,
+  isReplayableType, REPLAY_REASONS, REPLAY_REPAIR_VERSIONS, REPLAY_TICKET_REF, REPLAYABLE_EVENT_TYPES,
+  replayDiagnostics, replayInputBlock, replayRequestSha256, replayWorkspaceBlock,
 } from '../service/event-replay.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -15,6 +15,8 @@ import { PrismaService } from '../shared/prisma.service.js';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EVENT_TYPE = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+// Frozen sort key of the last row on a page: quarantine time in epoch milliseconds (or "n" when unknown) and row ID.
+const CURSOR = /^(n|\d{1,15})\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const LIST_KEYS = new Set(['view', 'type', 'error', 'from', 'to', 'limit', 'after']);
 const REPLAY_KEYS = new Set(['operationKey', 'expectedGeneration', 'reason', 'ticketRef', 'repairVersion']);
 
@@ -57,6 +59,10 @@ function statusBlock(row: Pick<Row, 'projectionStatus' | 'projectionGeneration'>
   if (row.projectionStatus === 'APPLIED') return 'ALREADY_APPLIED';
   if (row.projectionStatus === 'PENDING') return row.projectionGeneration > 0 ? 'REPLAY_IN_PROGRESS' : 'NOT_QUARANTINED';
   return null;
+}
+
+function cursorOf(row: Pick<Row, 'id' | 'projectionQuarantinedAt'>): string {
+  return `${row.projectionQuarantinedAt ? row.projectionQuarantinedAt.getTime() : 'n'}.${row.id}`;
 }
 
 function receipt(op: EventReplayOperation) {
@@ -146,20 +152,22 @@ export class EventQuarantineService {
     const to = date(single(query.to));
     const limitText = single(query.limit);
     const limit = limitText === undefined ? 50 : Number(limitText);
+    const anchor = after === undefined ? undefined : CURSOR.exec(after);
+    if (anchor === null) throw invalid('INVALID_CURSOR');
     if (!['quarantined', 'queued'].includes(view) || (type !== undefined && !EVENT_TYPE.test(type))
-      || (error !== undefined && !ERROR_CODE.test(error)) || (after !== undefined && !UUID.test(after))
+      || (error !== undefined && !ERROR_CODE.test(error))
       || !Number.isInteger(limit) || limit < 1 || limit > 100 || (from && to && from > to)) throw invalid();
 
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       await this.assertWorkspace(tx, workspaceId);
       const and: Prisma.EventInboxWhereInput[] = [];
-      if (after) {
-        const cursor = await tx.eventInbox.findFirst({ where: { workspaceId, id: after }, select: { id: true, projectionQuarantinedAt: true } });
-        if (!cursor) throw invalid('INVALID_CURSOR');
-        const at = cursor.projectionQuarantinedAt;
+      if (anchor) {
+        // Keyset on the frozen anchor, so a row re-quarantined between pages cannot pull earlier rows back.
+        const at = anchor[1] === 'n' ? null : new Date(Number(anchor[1]));
+        const id = anchor[2]!.toLowerCase();
         and.push(at
-          ? { OR: [{ projectionQuarantinedAt: { lt: at } }, { projectionQuarantinedAt: at, id: { lt: cursor.id } }, { projectionQuarantinedAt: null }] }
-          : { projectionQuarantinedAt: null, id: { lt: cursor.id } });
+          ? { OR: [{ projectionQuarantinedAt: { lt: at } }, { projectionQuarantinedAt: at, id: { lt: id } }, { projectionQuarantinedAt: null }] }
+          : { projectionQuarantinedAt: null, id: { lt: id } });
       }
       if (from || to) and.push({ projectionQuarantinedAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } });
       const rows = await tx.eventInbox.findMany({
@@ -183,7 +191,7 @@ export class EventQuarantineService {
       await this.audit(tx, actorId, workspaceId, 'event_quarantine.list', `list:${view}`);
       return {
         data: page.map((row) => this.summary(row, view === 'queued' ? since.get(row.eventId) ?? null : undefined)),
-        nextCursor: rows.length > limit ? page[page.length - 1]!.id : null,
+        nextCursor: rows.length > limit ? cursorOf(page[page.length - 1]!) : null,
         replayEnabled: this.config.EVENT_QUARANTINE_REPLAY_ENABLED,
         replayableTypes: REPLAYABLE_EVENT_TYPES,
       };
@@ -197,7 +205,10 @@ export class EventQuarantineService {
       const active = await tx.eventReplayOperation.findFirst({
         where: { workspaceId, eventId, status: 'QUEUED' }, select: { id: true, createdAt: true },
       });
-      const block = statusBlock(row) ?? await replayInputBlock(tx, row, REPLAY_REPAIR_VERSIONS[0]);
+      const block = (isReplayableType(row.type) ? null : 'TYPE_NOT_ENABLED')
+        ?? statusBlock(row)
+        ?? await replayWorkspaceBlock(tx, workspaceId)
+        ?? await replayInputBlock(tx, row, REPLAY_REPAIR_VERSIONS[0]);
       await this.audit(tx, actorId, workspaceId, 'event_quarantine.view', eventId);
       return {
         data: {
@@ -270,6 +281,14 @@ export class EventQuarantineService {
       // Same fence and order as projection, Art.17 erasure and workspace purge.
       await lockFollowupProjection(tx, workspaceId);
       await this.assertWorkspace(tx, workspaceId);
+      const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.event_inbox
+        WHERE workspace_id = ${workspaceId}::uuid AND event_id = ${eventId}
+        FOR UPDATE`;
+      if (!locked) throw notFound();
+      const row = await this.findRow(tx, workspaceId, eventId);
+      // Types outside the approved batch are refused before any receipt or audit is written.
+      if (!isReplayableType(row.type)) return { kind: 'type_not_enabled' as const };
       const prior = await tx.eventReplayOperation.findUnique({
         where: { workspaceId_operationKey: { workspaceId, operationKey: request.operationKey } },
       });
@@ -278,14 +297,14 @@ export class EventQuarantineService {
           await this.audit(tx, actorId, workspaceId, 'event_quarantine.replay.key_conflict', eventId);
           return { kind: 'key_conflict' as const };
         }
+        if (prior.status === 'ALREADY_APPLIED') {
+          const applied = await tx.eventReplayOperation.findFirst({
+            where: { workspaceId, eventId, status: 'SUCCEEDED' }, orderBy: { createdAt: 'desc' },
+          });
+          return { kind: 'applied' as const, op: prior, applied };
+        }
         return { kind: 'receipt' as const, op: prior };
       }
-      const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM public.event_inbox
-        WHERE workspace_id = ${workspaceId}::uuid AND event_id = ${eventId}
-        FOR UPDATE`;
-      if (!locked) throw notFound();
-      const row = await this.findRow(tx, workspaceId, eventId);
       const base = {
         workspaceId, eventId, operationKey: request.operationKey, requestSha256, requestedBy: actorId,
         reason: request.reason, ticketRef: request.ticketRef, repairVersion: request.repairVersion,
@@ -304,7 +323,8 @@ export class EventQuarantineService {
         } });
         return { kind: 'applied' as const, op, applied };
       }
-      const block = (row.projectionGeneration !== request.expectedGeneration ? 'GENERATION_CONFLICT' : null)
+      const block = await replayWorkspaceBlock(tx, workspaceId)
+        ?? (row.projectionGeneration !== request.expectedGeneration ? 'GENERATION_CONFLICT' : null)
         ?? statusBlock(row)
         ?? await replayInputBlock(tx, row, request.repairVersion);
       if (block) {
@@ -332,6 +352,9 @@ export class EventQuarantineService {
       if (queued.count !== 1) throw new Error('EVENT_REPLAY_ROW_CHANGED');
       return { kind: 'receipt' as const, op };
     });
+    if (outcome.kind === 'type_not_enabled') {
+      throw new ConflictException({ error: { code: 'TYPE_NOT_ENABLED', message: '该事件类型暂未开放重放' } });
+    }
     if (outcome.kind === 'key_conflict') {
       throw new ConflictException({ error: { code: 'OPERATION_KEY_REUSED', message: '操作键已用于其他参数' } });
     }

@@ -7,6 +7,8 @@
   "allTypes": "All types",
   "errorFilter": "Error code",
   "errorPlaceholder": "e.g. PROJECTION_FAILED",
+  "fromFilter": "Quarantined from",
+  "toFilter": "to",
   "search": "Filter",
   "empty": "No matching events.",
   "more": "Load more",
@@ -43,7 +45,8 @@
     "no": "No",
     "eligible": "Can be replayed",
     "ineligible": "Cannot be replayed now",
-    "queued": "Queued for the background worker"
+    "queued": "Queued for the background worker",
+    "payloadFormatLegacy": "Legacy"
   },
   "form": {
     "title": "Request a replay",
@@ -56,7 +59,8 @@
     "submit": "Request replay",
     "confirm": "The worker will rebuild the business result once with the current parser. An event that already succeeded is never rebuilt.",
     "queued": "Queued. The result appears in the replay history once the worker finishes.",
-    "applied": "This event already succeeded. The existing result was returned and nothing was rebuilt."
+    "applied": "This event already succeeded. The existing result was returned and nothing was rebuilt.",
+    "retryHint": "the outcome is unknown. Submit again to retry with the same operation key"
   },
   "reasons": {
     "DEPENDENCY_FIXED": "Upstream data or dependency fixed",
@@ -77,7 +81,8 @@
     "audit": "Audit ID",
     "auditTitle": "View and action audit",
     "action": "Action",
-    "actor": "Actor"
+    "actor": "Actor",
+    "truncated": "More than 100 replay records or audit entries. Only the latest 100 are shown."
   },
   "statuses": {
     "QUEUED": "Queued",
@@ -85,6 +90,11 @@
     "FAILED": "Failed",
     "REJECTED": "Rejected",
     "ALREADY_APPLIED": "Already applied"
+  },
+  "projectionStatuses": {
+    "PENDING": "Pending",
+    "APPLIED": "Business result built",
+    "QUARANTINED": "Quarantined"
   },
   "codes": {
     "APPLIED": "Business result created",
@@ -120,7 +130,14 @@
     "REPLAY_OCCURRED_AT_UNRECOVERABLE": "The occurrence time could not be recovered at replay",
     "REPLAY_REPAIR_VERSION_UNKNOWN": "The repair version was not registered at replay",
     "VALIDATION_ERROR": "Invalid request",
-    "UNTRUSTED_ORIGIN": "Untrusted request origin. Use the operations console"
+    "UNTRUSTED_ORIGIN": "Untrusted request origin. Use the operations console",
+    "WORKSPACE_PURGE_PENDING": "The workspace is in a purge process and cannot be replayed",
+    "WORKSPACE_INACTIVE": "The workspace is disabled or out of service and cannot be replayed",
+    "REPLAY_WORKSPACE_PURGE_PENDING": "The workspace entered a purge process before the replay ran",
+    "REPLAY_WORKSPACE_INACTIVE": "The workspace was disabled or out of service when the replay ran",
+    "ERASURE_UNRESOLVED": "A deletion request in this workspace is not applied yet and its subject cannot be read. Resolve it before replaying",
+    "REPLAY_ERASURE_UNRESOLVED": "The replay found an unapplied deletion request whose subject cannot be read",
+    "GDPR_ART17": "Erased under a deletion request"
   },
   "actions": {
     "event_quarantine_list": "Viewed list",

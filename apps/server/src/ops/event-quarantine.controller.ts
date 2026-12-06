@@ -46,10 +46,12 @@ export class EventQuarantineController {
     @Param('eventId') eventId: string,
     @Body() body: unknown,
   ) {
-    // Browser writes require a same-host origin. Proxies terminate TLS before passing a loopback HTTP request.
+    // Browser writes require a same-host origin. Proxies terminate TLS before passing a loopback HTTP request;
+    // when the trusted proxy reports HTTPS, an http: origin on the same host is refused as a downgrade.
     let origin: URL;
     try { origin = new URL(req.get('origin') ?? ''); } catch { throw new ForbiddenException({ error: { code: 'UNTRUSTED_ORIGIN', message: '来源不受信任' } }); }
-    if (!['https:', 'http:'].includes(origin.protocol) || origin.host !== req.get('host')) {
+    const protocols = req.secure ? ['https:'] : ['https:', 'http:'];
+    if (!protocols.includes(origin.protocol) || origin.host !== req.get('host')) {
       throw new ForbiddenException({ error: { code: 'UNTRUSTED_ORIGIN', message: '来源不受信任' } });
     }
     const target = ids(workspaceId, eventId);

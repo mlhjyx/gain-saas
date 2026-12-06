@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { isJsonObject, projectionInputError } from './event-projection-input.js';
-import { previouslyErasedRefs } from './qualified-contact-refresh.js';
 
 /** First batch approved for operator replay (Q5 ruling, 2026-12-06). */
 export const REPLAYABLE_EVENT_TYPES = ['DiscoveryRunCompleted', 'CandidateBatchCompleted', 'LeadQualified'] as const;
@@ -13,7 +12,13 @@ export const REPLAY_SERVICE_ACTOR = 'saas-event-consumer';
 
 const REPLAYABLE = new Set<string>(REPLAYABLE_EVENT_TYPES);
 const UUID_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const UUID_SQL = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
 const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+export function isReplayableType(type: string): boolean {
+  return REPLAYABLE.has(type);
+}
 
 export interface ReplayInput {
   workspaceId: string;
@@ -32,34 +37,83 @@ export function replayRequestSha256(input: {
   ])).digest('hex');
 }
 
-function collectRefs(value: unknown, ids: Set<string>, depth = 0): void {
-  if (depth > 8) return;
-  if (typeof value === 'string' && UUID_REF.test(value)) ids.add(value.toLowerCase());
-  else if (value && typeof value === 'object') {
-    for (const entry of Object.values(value)) collectRefs(entry, ids, depth + 1);
+/** Every UUID found anywhere in the payload (keys and string values, any depth) plus the aggregate ID. */
+export function replayRefs(payload: unknown, aggregateId: string | null): string[] {
+  const refs = new Set<string>();
+  const add = (value: string) => { for (const match of value.matchAll(UUID_ANYWHERE)) refs.add(match[0].toLowerCase()); };
+  if (aggregateId) add(aggregateId);
+  const stack: unknown[] = [payload];
+  while (stack.length) {
+    const value = stack.pop();
+    if (typeof value === 'string') add(value);
+    else if (Array.isArray(value)) for (const item of value) stack.push(item);
+    else if (value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) { add(key); stack.push(item); }
+    }
   }
+  return [...refs];
 }
 
-function containsRef(value: unknown, refs: ReadonlySet<string>, depth = 0): boolean {
-  if (depth > 8 || value === null || value === undefined) return false;
-  if (typeof value === 'string') return refs.has(value.toLowerCase());
-  if (typeof value === 'object') return Object.values(value).some((entry) => containsRef(entry, refs, depth + 1));
-  return false;
+/**
+ * Fail-closed Art.17 check for replay only. Unlike previouslyErasedRefs, which counts applied
+ * deletions for the follow-up projections, any DeletionCompleted in this workspace blocks the
+ * replay, whatever its projection state (APPLIED, PENDING, QUARANTINED or legacy NULL), when its
+ * subject or erased contacts match a reference of the event. A deletion that is not yet applied
+ * and whose subject cannot be read blocks every replay in the workspace until it is resolved.
+ */
+export async function replayErasureBlock(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  refs: readonly string[],
+): Promise<string | null> {
+  if (refs.length) {
+    const [hit] = await tx.$queryRaw<Array<{ hit: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1 FROM event_inbox d, unnest(${refs as string[]}::text[]) AS ref(id)
+         WHERE d.workspace_id = ${workspaceId}::uuid AND d.type = 'DeletionCompleted'
+           AND (lower(d.payload->>'subject_ref') = ref.id OR lower(d.payload->>'subjectRef') = ref.id
+             OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(d.payload->'erased_contact_refs') = 'array'
+                  THEN d.payload->'erased_contact_refs' ELSE '[]'::jsonb END) AS erased(id) WHERE lower(erased.id) = ref.id)
+             OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(d.payload->'erasedContactRefs') = 'array'
+                  THEN d.payload->'erasedContactRefs' ELSE '[]'::jsonb END) AS erased(id) WHERE lower(erased.id) = ref.id))
+      ) AS hit`;
+    if (hit?.hit) return 'ERASED_REFERENCE';
+  }
+  const [unresolved] = await tx.$queryRaw<Array<{ hit: boolean }>>`
+    SELECT EXISTS (
+      SELECT 1 FROM event_inbox d
+       WHERE d.workspace_id = ${workspaceId}::uuid AND d.type = 'DeletionCompleted'
+         AND d.projection_status IS DISTINCT FROM 'APPLIED'
+         AND NOT (COALESCE(d.payload->>'subject_ref', '') ~* ${UUID_SQL}
+           OR COALESCE(d.payload->>'subjectRef', '') ~* ${UUID_SQL}
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(d.payload->'erased_contact_refs') = 'array'
+                THEN d.payload->'erased_contact_refs' ELSE '[]'::jsonb END) AS erased(id) WHERE erased.id ~* ${UUID_SQL})
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(d.payload->'erasedContactRefs') = 'array'
+                THEN d.payload->'erasedContactRefs' ELSE '[]'::jsonb END) AS erased(id) WHERE erased.id ~* ${UUID_SQL}))
+    ) AS hit`;
+  return unresolved?.hit ? 'ERASURE_UNRESOLVED' : null;
 }
 
-function withoutErasedContacts(payload: Record<string, unknown>, erased: ReadonlySet<string>): Record<string, unknown> {
-  const next = { ...payload };
-  for (const key of ['contact_refs', 'contacts'] as const) {
-    const list = next[key];
-    if (Array.isArray(list)) next[key] = list.filter((item) => !containsRef(item, erased));
+/**
+ * Workspace states that refuse a replay: a purge receipt in any state, an unconsumed and unexpired
+ * purge approval, a non-ACTIVE workspace, or a registry row that is missing or disabled. The event
+ * consumer only visits ACTIVE workspaces with an enabled registry row.
+ */
+export async function replayWorkspaceBlock(tx: Prisma.TransactionClient, workspaceId: string): Promise<string | null> {
+  const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { status: true } });
+  if (await tx.workspacePurgeReceipt.count({ where: { workspaceId } })
+    || await tx.workspacePurgeApproval.count({ where: { workspaceId, consumedAt: null, expiresAt: { gt: new Date() } } })) {
+    return 'WORKSPACE_PURGE_PENDING';
   }
-  return next;
+  if (workspace?.status !== 'ACTIVE') return 'WORKSPACE_INACTIVE';
+  const registry = await tx.workspaceRegistry.findUnique({ where: { workspaceId }, select: { enabled: true } });
+  return registry?.enabled === true ? null : 'WORKSPACE_INACTIVE';
 }
 
 /**
  * Input checks for a replay. Returns a stable rejection code, or null when the stored payload
- * still carries original evidence that the current decoder accepts. The caller must hold the
- * workspace projection lock when the result gates a write.
+ * still carries original evidence that the current decoder accepts and no deletion touches it.
+ * The caller must hold the workspace projection lock when the result gates a write.
  */
 export async function replayInputBlock(
   tx: Prisma.TransactionClient,
@@ -74,17 +128,7 @@ export async function replayInputBlock(
   // The intake stored the receipt time in place of an invalid occurrence time.
   if (row.projectionError === 'INVALID_OCCURRED_AT') return 'OCCURRED_AT_UNRECOVERABLE';
   if (projectionInputError(row.type, row.schemaVersion, row.payload, row.aggregateId)) return 'DECODER_REJECTED';
-  const refs = new Set<string>();
-  collectRefs(row.payload, refs);
-  const erased = await previouslyErasedRefs(tx, row.workspaceId, [...refs]);
-  if (erased.size) {
-    // A contact-only deletion is scrubbed by the projector. Any other erased reference blocks replay.
-    const remaining = row.type === 'LeadQualified' && isJsonObject(row.payload)
-      ? withoutErasedContacts(row.payload, erased)
-      : row.payload;
-    if (containsRef(remaining, erased)) return 'ERASED_REFERENCE';
-  }
-  return null;
+  return replayErasureBlock(tx, row.workspaceId, replayRefs(row.payload, row.aggregateId));
 }
 
 /** Redacted diagnostics. Never returns payload values, contacts or free-text errors. */

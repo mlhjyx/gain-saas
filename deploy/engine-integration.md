@@ -213,8 +213,10 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 2. 换完全部 Web 和 worker。新版 worker 抢行和回写都比对工作空间、事件、代次、尝试次数和 PENDING，旧版 worker 不认识代次，不能和已排队的新一代混跑。
 3. 所有实例换完后，在 Web 开启 `EVENT_QUARANTINE_REPLAY_ENABLED=true`。默认关闭。关闭时运营台仍可查看隔离事件和重放记录，只拒绝新的重放申请。
 
-运营台在“工作空间 → 治理 → 隔离事件与重放”查看本空间的隔离事件，接口前缀为 `/api/ops/workspaces/{workspaceId}/event-quarantine`。列表、详情和重放记录只返回脱敏诊断，每次查询在同一事务写审计，审计写不进去就不返回数据。首批只开放 `DiscoveryRunCompleted`、`CandidateBatchCompleted`、`LeadQualified`。`projection_status` 为空的历史行、只剩脱敏占位、无法还原发生时间、引用了已擦除数据，以及当前解析规则仍不接受的事件，申请会被拒绝并留下回执。
+运营台在“工作空间 → 治理 → 隔离事件与重放”查看本空间的隔离事件，接口前缀为 `/api/ops/workspaces/{workspaceId}/event-quarantine`。列表、详情和重放记录只返回脱敏诊断，每次查询在同一事务写审计，审计写不进去就不返回数据。首批只开放 `DiscoveryRunCompleted`、`CandidateBatchCompleted`、`LeadQualified`，其他类型直接返回 409 `TYPE_NOT_ENABLED`，不写回执。以下情况申请会被拒绝并留下回执：`projection_status` 为空的历史行、只剩脱敏占位、无法还原发生时间、当前解析规则仍不接受；工作空间有整空间清理回执或未消费的清理审批（`WORKSPACE_PURGE_PENDING`），或不是 ACTIVE、登记表未启用（`WORKSPACE_INACTIVE`）。
+
+擦除检查对重放单独从严：同一空间里任何状态（已应用、待重试、已隔离或历史空状态）的 `DeletionCompleted`，只要主体或被擦除联系人与事件载荷中任一 UUID 或 `aggregate_id` 相同，就拒绝（`ERASED_REFERENCE`）；有尚未应用且读不出主体的删除事件时，本空间所有重放都先拒绝（`ERASURE_UNRESOLVED`），处理完该删除事件后再申请。worker 执行重放时在空间锁内按同一套规则再查一次空间状态和擦除。
 
 重放申请带操作键、`expectedGeneration`、原因、工单号和修复版本（目前只有 `passthrough-v1`，原样重读并按当前解析规则复验）。同键同参返回原回执，同键异参或代次已变化返回 409。已投影成功的事件再申请只返回已有结果。重放只在本地把事件置为新一代 PENDING，由现有 worker 投影，不重新 ACK 引擎，不回拨拉取游标，也不生成新的事件号。
 
-回退时先关闭 `EVENT_QUARANTINE_REPLAY_ENABLED`，保留表和回执，不回拨游标。已排队的代次由新版 worker 继续处理完，确认没有 `QUEUED` 回执后才能把 worker 退回不认识代次的旧版本。
+回退时先关闭 `EVENT_QUARANTINE_REPLAY_ENABLED`，保留表和回执，不回拨游标。已排队的代次由新版 worker 继续处理完，确认没有 `QUEUED` 回执后才能把 worker 退回不认识代次的旧版本。工作空间停用、登记表关闭或进入清理流程后，已排队的重放不会再被正常消费；新版 worker 每分钟扫一次这类空间，把排队中的重放收尾为失败（结果码同上），事件回到隔离中，空间恢复后可以用新操作键重新申请。
