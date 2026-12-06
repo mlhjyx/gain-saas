@@ -24,7 +24,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
-import { DiscoveryDispatchService, lockDispatchPlan } from './discovery-dispatch.service.js';
+import { DiscoveryDispatchService, lockDispatchPlan, lockIntentKey } from './discovery-dispatch.service.js';
 import { unresolved } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
@@ -83,7 +83,7 @@ function taskView(row: TaskRow, userId: string) {
     attempt: run.attempt ?? 1,
     rerunOf: run.rerunOf ?? null,
     dispatchState: run.dispatchState ?? null,
-    ...(run.dispatchState && run.requestedBy === userId ? { intentId: run.attemptKey } : {}),
+    ...(run.requestedBy === userId ? { intentId: run.attemptKey } : {}),
     historicalUnverified: !run.dispatchState && !run.engineRunId,
     trigger: run.trigger,
     status: run.status,
@@ -203,12 +203,16 @@ export class AcquisitionTasksController {
     }
 
     const { existing, updated } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM acquisition_task WHERE workspace_id=${tenant.workspaceId}::uuid AND id=${taskId}::uuid FOR UPDATE`;
       const current = await tx.acquisitionTask.findFirst({
         where: { id: taskId, workspaceId: tenant.workspaceId },
       });
       if (!current) {
         throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND', message: '任务不存在' } });
       }
+      if (nextStatus === 'archived' && await tx.taskRun.count({ where: {
+        workspaceId: tenant.workspaceId, taskId, dispatchState: { in: unresolved },
+      } })) throw new ConflictException({ error: { code: 'DISPATCH_ARCHIVE_BLOCKED' } });
       if (nextStatus !== undefined) {
         const currentStatus = current.status as AcquisitionTaskStatus;
         if (!ALLOWED_TASK_STATUS_TRANSITIONS[currentStatus]?.has(nextStatus)) {
@@ -277,6 +281,17 @@ export class AcquisitionTasksController {
       detail: { icpId: task.icpId },
     });
     return { data: taskView({ ...task, runs: [] } as unknown as TaskRow, tenant.userId) };
+  }
+
+  @Get(':taskId/dispatch-intents/:attemptId')
+  async readIntent(@Req() req: Request, @Param('taskId') taskId: string, @Param('attemptId') attemptId: string) {
+    if (!UUID.test(taskId) || !UUID.test(attemptId)) invalid('任务和操作编号必须是 UUID');
+    const { workspaceId, userId } = req.tenant!;
+    const row = await this.prisma.withWorkspace(workspaceId, tx => tx.taskRun.findFirst({
+      where: { workspaceId, taskId, requestedBy: userId, attemptKey: attemptId },
+      select: { id: true, status: true, dispatchState: true, engineRunId: true },
+    }));
+    return { data: row ? { taskRunId: row.id, status: row.status, dispatchState: row.dispatchState, runId: row.engineRunId } : null };
   }
 
   @Get(':taskId/runs/:taskRunId')
@@ -495,7 +510,12 @@ export class AcquisitionTasksController {
   ): Promise<TaskRunAllocation> {
     try {
       return await this.prisma.withWorkspace(workspaceId, async (tx) => {
+        if (attemptId) await lockIntentKey(tx, workspaceId, attemptId);
         await lockDispatchPlan(tx, workspaceId, planId);
+        if (attemptId && await tx.taskRun.findFirst({ where: { workspaceId, OR: [
+          { id: attemptId }, { attemptKey: attemptId, NOT: { taskId } },
+        ] }, select: { id: true } })) throw new ConflictException({ error: { code: 'TASK_ATTEMPT_REQUEST_CONFLICT' } });
+
         const pending = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: { in: unresolved } } });
         if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING' } });
         await tx.$queryRaw`SELECT "id" FROM "acquisition_task" WHERE "id" = ${taskId}::uuid FOR UPDATE`;

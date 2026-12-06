@@ -1297,6 +1297,10 @@ model TaskRun {
 model DispatchReview {
   workspaceId String @map("workspace_id") @db.Uuid
   taskRunId String @map("task_run_id") @db.Uuid
+  reviewSince DateTime? @map("review_since")
+  abandonedAt DateTime? @map("abandoned_at")
+  lateEngineStatus String? @map("late_engine_status")
+  lateAcceptedAt DateTime? @map("late_accepted_at")
   openedAt DateTime @default(now()) @map("opened_at")
   reason String
   claimedBy String? @map("claimed_by") @db.Uuid

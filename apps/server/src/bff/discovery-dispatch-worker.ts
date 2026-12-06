@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { components } from '@gain-saas/engine-client';
 import type { TaskRun } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service.js';
-import { bindAdmission, frozenRequest, lockRun, matchesAdmission, openReview } from './discovery-dispatch-state.js';
+import { abandoned, bindAdmission, frozenRequest, lockRun, matchesAdmission, openReview } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 
 const REVIEW_AFTER = 15 * 60_000;
@@ -11,7 +11,7 @@ const logger = new Logger('DiscoveryAdmission');
 
 export function nextCheck(start: Date, count: number, now: Date) {
   const offset = INITIAL_CHECKS[count];
-  return new Date(offset === undefined ? now.getTime() + 300_000
+  return new Date(offset === undefined ? now.getTime() + 270_000 + Math.floor(Math.random() * 30_001)
     : Math.max(now.getTime(), start.getTime() + offset));
 }
 
@@ -65,7 +65,7 @@ export class DiscoveryDispatchWorker {
       await this.prisma.withWorkspace(workspaceId, async tx => {
         const moved = await tx.taskRun.updateMany({ where: { id, workspaceId, dispatchState: 'VERIFYING',
           dispatchVersion: original.dispatchVersion }, data: { dispatchState: 'REVIEW', dispatchVersion: { increment: 1 } } });
-        if (moved.count) await openReview(tx, original, original.dispatchError ?? 'LOOKUP_UNAVAILABLE');
+        if (moved.count) await openReview(tx, original, original.dispatchError ?? 'LOOKUP_UNAVAILABLE', true);
       });
       return;
     }
@@ -103,13 +103,14 @@ export class DiscoveryDispatchWorker {
       const at = new Date();
       const alert = reason === 'AUTH_REJECTED' || reason === 'BINDING_CONFLICT';
       const review = row.dispatchState === 'REVIEW' || at.getTime() - start.getTime() >= REVIEW_AFTER;
-      if (alert || review) {
+      const settled = row.dispatchState === 'CONFIRMED' || abandoned(row.dispatchState);
+      if (alert && row.dispatchError !== reason) logger.error('寻源受理核对告警 ' + reason + ' ' + id);
+      if (!settled && (alert || review)) {
         const existing = await tx.dispatchReview.findFirst({ where: { workspaceId, taskRunId: id, closedAt: null } });
-        if (!existing || !unseen) await openReview(tx, row, reason);
-        if (alert && row.dispatchError !== reason) logger.error('寻源受理核对告警 ' + reason + ' ' + id);
+        if (!existing || !unseen || (review && !existing.reviewSince)) await openReview(tx, row, reason, review && !existing?.reviewSince);
       }
       await tx.taskRun.update({ where: { id, workspaceId, dispatchVersion: row.dispatchVersion }, data: {
-        dispatchState: row.dispatchState === 'CONFIRMED' ? 'CONFIRMED' : review ? 'REVIEW' : 'VERIFYING',
+        dispatchState: settled ? row.dispatchState : review ? 'REVIEW' : 'VERIFYING',
         dispatchError: reason, checkCount: { increment: 1 }, misses: unseen ? { increment: 1 } : 0,
         nextCheckAt: nextCheck(start, row.checkCount + 1, at), leaseUntil: null, dispatchVersion: { increment: 1 },
       } });

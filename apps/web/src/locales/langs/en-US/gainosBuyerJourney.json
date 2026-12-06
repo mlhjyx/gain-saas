@@ -80,7 +80,12 @@
     "runtimeDetail": "Sourcing details",
     "restart": "Start a new attempt",
     "startConfirm": "This starts a search using the current plan.",
-    "retryConfirm": "This starts a new run using the same search plan."
+    "retryConfirm": "This starts a new run using the same search plan.",
+    "dispatchBadge": "Awaiting confirmation",
+    "abandoned": "Abandoned, acceptance unknown",
+    "abandonExplain": "Operations unlocked the plan. The engine may still accept the original request.",
+    "lateAccepted": "Accepted after abandonment",
+    "lateExplain": "The engine later accepted this original request. A separate run may exist for the replacement request."
   },
   "results": {
     "title": "Candidate companies in this search",
@@ -111,5 +116,21 @@
       "FAILED": "This search did not finish. The candidates found so far are available.",
       "CANCELLED": "This search stopped. The candidates found so far are available."
     }
+  },
+  "dispatchOps": {
+    "title": "Discovery dispatch reviews",
+    "open": "Open reviews",
+    "history": "Abandonment history",
+    "empty": "No requests in this list.",
+    "original": "Original task run",
+    "state": "Disposition",
+    "action": "Action",
+    "memberLeft": "Original user has left the workspace",
+    "eligibleAt": "Eligible for unlock at",
+    "abandon": "Abandon and unlock",
+    "more": "Load more",
+    "confirm": "Accept risk and unlock",
+    "warning": "The engine may still accept the original request. Starting again can produce two runs. Your reason will be audited.",
+    "reason": "Reason for unlocking (required)"
   }
 }

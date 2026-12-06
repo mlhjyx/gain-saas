@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const unresolved = ['DISPATCHING', 'VERIFYING', 'REVIEW'];
+export const abandoned = (state: string | null) => state === 'ABANDONED_UNVERIFIED' || state === 'LATE_ACCEPTED';
 export const terminal = new Set(['DONE', 'PARTIAL', 'FAILED', 'CANCELLED']);
 export const validStatus = (value: unknown): value is string => typeof value === 'string'
   && (terminal.has(value) || ['RUNNING', 'QUEUED', 'QUICK', 'DEEP', 'FINALIZING'].includes(value));
@@ -59,11 +60,13 @@ export function matchesAdmission(data: Partial<Admission> | undefined, row: Task
     && (data.completedAt === null || (typeof data.completedAt === 'string' && Number.isFinite(Date.parse(data.completedAt))));
 }
 
-export async function openReview(tx: Prisma.TransactionClient, run: TaskRun, reason: string) {
+export async function openReview(tx: Prisma.TransactionClient, run: TaskRun, reason: string, enteringReview = false) {
   const key = { workspaceId: run.workspaceId, taskRunId: run.id };
+  const clock = enteringReview ? { reviewSince: new Date() } : {};
   await tx.dispatchReview.upsert({
-    where: { workspaceId_taskRunId: key }, create: { ...key, reason },
-    update: { reason, closedAt: null, authorizedAt: null },
+    where: { workspaceId_taskRunId: key }, create: { ...key, reason, ...clock },
+    update: { reason, closedAt: null, ...clock,
+      ...(['BINDING_CONFLICT', 'AUTH_REJECTED'].includes(reason) ? { authorizedAt: null } : {}) },
   });
 }
 
@@ -77,18 +80,28 @@ export async function bindAdmission(
   const other = await tx.taskRun.findFirst({ where: { workspaceId: row.workspaceId, engineRunId: runId, NOT: { id: row.id } } });
   if ((row.engineRunId && row.engineRunId !== runId) || other) {
     Logger.error('寻源请求已绑定不同运行 ' + row.id, 'DiscoveryAdmission');
-    await openReview(tx, row, 'BINDING_CONFLICT');
+    if (abandoned(row.dispatchState) || row.dispatchState === 'CONFIRMED') {
+      return tx.taskRun.update({ where, data: { dispatchError: 'BINDING_CONFLICT', leaseUntil: null,
+        nextCheckAt: new Date(Date.now() + 300_000), dispatchVersion: { increment: 1 } } });
+    }
+    await openReview(tx, row, 'BINDING_CONFLICT', row.dispatchState !== 'REVIEW');
     return tx.taskRun.update({ where, data: { dispatchState: 'REVIEW', dispatchError: 'BINDING_CONFLICT',
       leaseUntil: null, nextCheckAt: new Date(Date.now() + 300_000), dispatchVersion: { increment: 1 } } });
   }
-  let status = terminal.has(row.status) ? row.status : receipt.status;
+  const late = abandoned(row.dispatchState);
+  const receiptStatus = ['QUICK', 'DEEP', 'FINALIZING'].includes(receipt.status) ? 'RUNNING' : receipt.status;
+  let observedStatus = receiptStatus;
+  let status = terminal.has(row.status) ? row.status : receiptStatus;
   let finishedAt = row.finishedAt ?? (terminal.has(status) ? new Date(receipt.completedAt ?? Date.now()) : null);
-  if (fromLookup && row.candidateEventId && row.candidateRunId === runId && !terminal.has(row.status)) {
+  if (fromLookup && row.candidateEventId && row.candidateRunId === runId && (late || !terminal.has(row.status))) {
     const event = await tx.eventInbox.findFirst({ where: { workspaceId: row.workspaceId, eventId: row.candidateEventId, type: 'DiscoveryRunCompleted' } });
     const payload = event?.payload as { status?: string } | null;
     if (event && payload?.status && terminal.has(payload.status)) {
-      status = payload.status;
-      finishedAt = event.occurredAt;
+      observedStatus = payload.status;
+      if (!late) {
+        status = payload.status;
+        finishedAt = event.occurredAt;
+      }
     }
   }
   const task = await tx.acquisitionTask.findFirstOrThrow({ where: { workspaceId: row.workspaceId, id: row.taskId } });
@@ -101,8 +114,21 @@ export async function bindAdmission(
     OR: [{ lastRunAt: null }, { lastRunAt: { lt: row.startedAt } }] }, data: { lastRunAt: row.startedAt } });
   const needsLookup = !fromLookup && (!icpId || !!row.candidateEventId);
   await tx.dispatchReview.updateMany({ where: { workspaceId: row.workspaceId, taskRunId: row.id, closedAt: null }, data: { closedAt: new Date() } });
-  return tx.taskRun.update({ where, data: { engineRunId: runId, dispatchState: 'CONFIRMED',
-    status, finishedAt, nextCheckAt: needsLookup ? new Date() : null, leaseUntil: null,
+  if (late) {
+    // Keep the local abandonment terminal. A separate observation tracks the engine's eventual outcome.
+    await tx.dispatchReview.updateMany({ where: { workspaceId: row.workspaceId, taskRunId: row.id,
+      OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...terminal] } }] },
+      data: { lateEngineStatus: observedStatus } });
+  }
+  if (late && row.dispatchState !== 'LATE_ACCEPTED') {
+    const at = new Date();
+    await tx.dispatchReview.update({ where: { workspaceId_taskRunId: { workspaceId: row.workspaceId, taskRunId: row.id } },
+      data: { lateAcceptedAt: at } });
+    await tx.auditLog.create({ data: { realm: 'service', workspaceId: row.workspaceId, actorId: 'saas-discovery-reconciler',
+      action: 'discovery.dispatch.late_accepted', target: row.id, at, detail: { runId, source: fromLookup ? 'GET' : 'POST' } } });
+  }
+  return tx.taskRun.update({ where, data: { engineRunId: runId, dispatchState: late ? 'LATE_ACCEPTED' : 'CONFIRMED',
+    status, finishedAt, nextCheckAt: needsLookup ? new Date() : late && !terminal.has(observedStatus) ? new Date(Date.now() + 300_000) : null, leaseUntil: null,
     ...(fromLookup ? { checkCount: { increment: 1 }, misses: 0 } : {}),
     dispatchError: null, dispatchVersion: { increment: 1 } } });
 }

@@ -1,35 +1,50 @@
-import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject, NotFoundException, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { type FrozenRequest, lockRun, UUID } from '../bff/discovery-dispatch-state.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsGuard, type OpsRequest } from './ops.guard.js';
 
 @Controller('api/ops/workspaces/:workspaceId/dispatch-reviews')
 @UseGuards(OpsGuard)
 export class DispatchReviewController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, @Inject(APP_CONFIG) private readonly config: AppConfig) {}
+
+  private abandonAfter(since: Date | null) {
+    return since ? new Date(since.getTime() + this.config.DISCOVERY_DISPATCH_ABANDON_HOURS * 3_600_000) : null;
+  }
 
   @Get()
-  async list(@Param('workspaceId') workspaceId: string, @Query('after') after?: string) {
-    if (!UUID.test(workspaceId) || (after !== undefined && (typeof after !== 'string' || !UUID.test(after)))) throw new BadRequestException();
-    const rows = await this.prisma.withWorkspace(workspaceId, tx => tx.dispatchReview.findMany({
-      where: { workspaceId, closedAt: null }, orderBy: { taskRunId: 'asc' }, take: 101,
-      ...(after ? { cursor: { workspaceId_taskRunId: { workspaceId, taskRunId: after } }, skip: 1 } : {}),
-      include: { run: { select: { taskId: true, planId: true, requestedBy: true, attemptKey: true,
-        dispatchState: true, dispatchSnapshot: true, engineRequestSha256: true, engineRunId: true,
-        dispatchVersion: true, misses: true, checkCount: true, dispatchError: true } } },
-    }));
-    const data = rows.slice(0, 100).map(({ run: { dispatchSnapshot, ...run }, ...review }) => {
-      const snapshot = dispatchSnapshot as unknown as FrozenRequest;
-      return { ...review, run: { ...run, effectiveAttemptId: (snapshot.body.attemptId ?? snapshot.body.taskRef.taskRunId).toLowerCase() } };
+  async list(@Param('workspaceId') workspaceId: string, @Query('after') after?: string, @Query('view') view = 'open') {
+    if (!['open','abandoned'].includes(view) || !UUID.test(workspaceId) || (after !== undefined && (typeof after !== 'string' || !UUID.test(after)))) throw new BadRequestException();
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      const rows = await tx.dispatchReview.findMany({
+        where: { workspaceId, ...(view === 'open' ? { closedAt: null } : { abandonedAt: { not: null } }),
+          ...(after ? { taskRunId: { gt: after } } : {}) }, orderBy: { taskRunId: 'asc' }, take: 101,
+        include: { run: { select: { taskId: true, planId: true, requestedBy: true, attemptKey: true,
+          dispatchState: true, dispatchSnapshot: true, engineRequestSha256: true, engineRunId: true,
+          dispatchVersion: true, misses: true, checkCount: true, dispatchError: true } } },
+      });
+      const members = await tx.membership.findMany({ where: { workspaceId, status: 'active',
+        userId: { in: rows.map(r => r.run.requestedBy) } }, select: { userId: true } });
+      const active = new Set(members.map(m => m.userId));
+      const data = rows.slice(0, 100).map(({ run: { dispatchSnapshot, ...run }, ...review }) => {
+        const snapshot = dispatchSnapshot as unknown as FrozenRequest;
+        const after = this.abandonAfter(review.reviewSince);
+        const memberLeft = !active.has(run.requestedBy);
+        return { ...review, memberLeft, abandonAfter: after,
+          canAbandon: run.dispatchState === 'REVIEW' && !run.engineRunId && (memberLeft || (!!after && after.getTime() <= Date.now())),
+          run: { ...run, effectiveAttemptId: (snapshot.body.attemptId ?? snapshot.body.taskRef.taskRunId).toLowerCase() } };
+      });
+      return { data, nextCursor: rows.length > 100 ? rows[99]!.taskRunId : null };
     });
-    return { data, nextCursor: rows.length > 100 ? rows[99]!.taskRunId : null };
   }
 
   @Post(':id/actions')
   async act(@Req() req: OpsRequest, @Param('workspaceId') workspaceId: string, @Param('id') id: string,
-    @Body() body: { action?: string; expectedVersion?: number; originalBindingVerified?: boolean; v4KeyRetained?: boolean; noDeletionOrPurge?: boolean }) {
+    @Body() body: { action?: string; expectedVersion?: number; originalBindingVerified?: boolean; v4KeyRetained?: boolean; noDeletionOrPurge?: boolean; reason?: string }) {
     if (!UUID.test(workspaceId) || !UUID.test(id) || !body || !Number.isSafeInteger(body.expectedVersion)
-      || !['claim', 'recheck', 'authorize-resume'].includes(body.action ?? '')) throw new BadRequestException();
+      || !['claim', 'recheck', 'authorize-resume', 'abandon'].includes(body.action ?? '')) throw new BadRequestException();
     // Browser writes require a same-host origin. Proxies terminate TLS before passing a loopback HTTP request.
     let origin;
     try { origin = new URL(req.get('origin') ?? ''); } catch { throw new ForbiddenException(); }
@@ -39,8 +54,29 @@ export class DispatchReviewController {
       const row = await tx.taskRun.findFirst({ where: { workspaceId, id }, include: { review: true, task: true } });
       if (!row?.review || row.review.closedAt) throw new NotFoundException();
       const actor = req.opsUser!.id;
-      if (row.dispatchVersion !== body.expectedVersion || (row.review.claimedBy && row.review.claimedBy !== actor)) throw new ConflictException();
+      if (row.dispatchVersion !== body.expectedVersion || (body.action !== 'abandon' && row.review.claimedBy && row.review.claimedBy !== actor)) throw new ConflictException();
       const where = { workspaceId_taskRunId: { workspaceId, taskRunId: id } };
+      if (body.action === 'abandon') {
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+        if (!reason || reason.length > 500 || /[\p{Cc}\p{Cf}]/u.test(reason)) throw new BadRequestException();
+        if (row.dispatchState !== 'REVIEW' || row.engineRunId) throw new ConflictException();
+        const membership = await tx.$queryRaw<Array<{ status: string }>>`SELECT status FROM membership
+          WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${row.requestedBy}::uuid FOR SHARE`;
+        const memberLeft = membership[0]?.status !== 'active';
+        const now = new Date();
+        const after = this.abandonAfter(row.review.reviewSince);
+        if (!memberLeft && (!after || after > now)) throw new ConflictException();
+        const snapshot = row.dispatchSnapshot as unknown as FrozenRequest;
+        await tx.taskRun.update({ where: { workspaceId, id, dispatchVersion: row.dispatchVersion, dispatchState: 'REVIEW' },
+          data: { dispatchState: 'ABANDONED_UNVERIFIED', status: 'CANCELLED', finishedAt: now,
+            leaseUntil: null, nextCheckAt: now, dispatchVersion: { increment: 1 } } });
+        await tx.dispatchReview.update({ where, data: { abandonedAt: now, closedAt: now, claimedBy: actor, authorizedAt: null } });
+        await tx.auditLog.create({ data: { realm: 'ops', workspaceId, actorId: actor, target: id, at: now,
+          action: 'discovery.dispatch.abandon', detail: { reason, memberLeft, attemptKey: row.attemptKey,
+            effectiveAttemptId: (snapshot.body.attemptId ?? snapshot.body.taskRef.taskRunId).toLowerCase(),
+            requestSha256: row.engineRequestSha256, duplicateRunRiskAccepted: true, expectedVersion: row.dispatchVersion } } });
+        return { data: { taskRunId: id, dispatchVersion: row.dispatchVersion + 1 } };
+      }
       if (body.action === 'claim') {
         await tx.dispatchReview.update({ where, data: { claimedBy: actor } });
       } else if (body.action === 'authorize-resume') {

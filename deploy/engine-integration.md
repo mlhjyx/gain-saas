@@ -203,3 +203,6 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 超过 15 分钟仍未确认时，运营通过 `GET /api/ops/workspaces/{workspaceId}/dispatch-reviews` 查看待办。对指定记录的 `/{taskRunId}/actions` 提交 `action` 和当前 `expectedVersion`。认领用 `claim`。手动核对用 `recheck`，只唤醒 GET。连续读主库未见绑定后，认领人核实原主体、任务和计划、v4 唯一键仍受保留，且没有清理或删除，才能提交 `authorize-resume`，并将 `originalBindingVerified`、`v4KeyRetained`、`noDeletionOrPurge` 置为 true。原用户在状态页显式继续，租户端点用操作键和版本只允许一次续发。迟到的受理回执会关闭处置记录。
 
 通用 execute 路由每次响应记一条 `discovery.generic_execute` 计数，按日期、调用方角色和状态码汇总。退役观察从发布后起算，连续七天为零后再评估切换。
+
+
+运营台在“工作空间 → 治理 → 寻源待核处置”列出原单。进入 REVIEW 满 `DISCOVERY_DISPATCH_ABANDON_HOURS` 小时（默认 24）后，运营可填写理由，确认“放弃待核并解锁”。原用户已离开空间时可立即执行。操作保留原单及只读核对，关闭待办并释放计划。审计记录原键、有效键、冻结摘要、操作人、时间、理由及已接受的重复运行风险。新旧两笔请求都有可能被引擎受理。迟到受理绑定原单，租户任务历史和运营台放弃记录可查。

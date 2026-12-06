@@ -128,6 +128,10 @@ export const SAAS_ERROR_COPY = {
     ['实时连接数已达上限', '当前工作空间或实时推送服务没有空余连接。', '关闭多余的 GainOS 标签页，稍后重试。'],
     ['Live connection limit reached', 'The workspace or live update service has no free connections.', 'Close extra GainOS tabs and try again.'],
   ),
+  DISPATCH_ARCHIVE_BLOCKED: bilingual(
+    ['任务仍有待核请求', '归档会中断原单的处置。', '请等核对或运营处置完成后再归档。'],
+    ['This task has an unresolved request', 'Archiving would interrupt its review.', 'Archive the task after the request is resolved.'],
+  ),
   DISCOVERY_DISPATCH_PENDING: bilingual(
     ['已有请求待确认', '平台正在核对这个方案的原请求。', '打开任务查看待核进度。'],
     ['A request is awaiting confirmation', 'The original request for this plan is being checked.', 'Open the task to view its status.'],

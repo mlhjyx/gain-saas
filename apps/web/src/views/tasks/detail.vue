@@ -80,7 +80,7 @@ const latestRun = computed(() => runs.value[0] ?? null);
 const canRetry = computed(() => {
   if (loading.value || !can('acquisition.run') || isArchived.value || isPaused.value || retryWaiting.value) return false;
   const run = latestRun.value;
-  if (!run || run.historicalUnverified) return false;
+  if (!run || (run.historicalUnverified && !run.intentId)) return false;
   return (
     !runs.value.some((entry) => isDispatchPending(entry.dispatchState) || isRunInProgress(entry.status)) &&
     ['FAILED', 'PARTIAL', 'CANCELLED'].includes(run.status) &&
@@ -248,8 +248,8 @@ async function retryLatest(): Promise<void> {
       await router.push(sourcingRunLocation(result.runId, 'progress'));
       return;
     }
-    retryWaiting.value = true;
-    notice.value = $t('gainosBuyerJourney.sourcing.outcomeUnknown');
+    retryWaiting.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status);
+    notice.value = retryWaiting.value ? $t('gainosBuyerJourney.sourcing.outcomeUnknown') : null;
     await load();
   } catch (err) {
     retryError.value = failureText(err);
@@ -312,7 +312,7 @@ const runColumns = computed(() => [
           </Button>
           <Button
             v-if="task && !isArchived"
-            :disabled="updating"
+            :disabled="updating || runs.some(r => isDispatchPending(r.dispatchState))"
             danger
             data-gs="task-archive-btn"
             @click="confirmArchive"

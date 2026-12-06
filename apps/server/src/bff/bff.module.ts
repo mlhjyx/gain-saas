@@ -341,7 +341,7 @@ export function registerBffMiddleware(
       next();
       return;
     }
-    if (req.method === 'POST' && /^\/api\/query-plans\/[^/]+\/execute\/?$/.test(req.path)) {
+    if (req.method === 'POST' && /^\/api\/query-plans\/[^/]+\/execute\/?$/.test(req.path.replace(/\/{2,}/g, '/'))) {
       res.once('finish', () => Logger.log(JSON.stringify({
         metric: 'discovery.generic_execute', count: 1, date: new Date().toISOString().slice(0, 10),
         caller: req.tenant?.role ?? 'unauthenticated', status: res.statusCode,

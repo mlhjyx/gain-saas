@@ -20,6 +20,18 @@ export async function lockDispatchPlan(tx: Prisma.TransactionClient, workspaceId
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
+async function cleanupBlocksResume(tx: Prisma.TransactionClient, row: TaskRun) {
+  const workspaceId = row.workspaceId;
+  return !!(await tx.workspacePurgeReceipt.count({ where: { workspaceId } })
+    || await tx.deletionMirror.count({ where: { workspaceId, at: { gte: row.createdAt } } })
+    || await tx.workspacePurgeApproval.count({ where: { workspaceId, consumedAt: null, expiresAt: { gt: new Date() } } }));
+}
+
+export async function lockIntentKey(tx: Prisma.TransactionClient, workspaceId: string, key: string) {
+  const lock = 'discovery-intent:' + workspaceId.toLowerCase() + ':' + key.toLowerCase();
+  await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${lock}, 0))`;
+}
+
 @Injectable()
 export class DiscoveryDispatchService {
   private readonly logger = new Logger(DiscoveryDispatchService.name);
@@ -29,11 +41,12 @@ export class DiscoveryDispatchService {
   async get(tenant: Actor, taskId: string, id: string) {
     if (!UUID.test(taskId) || !UUID.test(id)) throw invalid();
     return this.prisma.withWorkspace(tenant.workspaceId, async tx => {
-      const run = await tx.taskRun.findFirst({ where: { id, taskId, workspaceId: tenant.workspaceId }, include: { review: true } });
+      const run = await tx.taskRun.findFirst({ where: { id, taskId, workspaceId: tenant.workspaceId }, include: { review: true, task: { select: { status: true } } } });
       if (!run) throw missing();
       return { ...handle(run), canResume: this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED
         && run.requestedBy === tenant.userId && run.dispatchState === 'REVIEW' && !run.resumeKey
-        && !!run.review?.authorizedAt && run.misses >= 2 && !run.candidateEventId && !run.engineRunId };
+        && !!run.review?.authorizedAt && run.misses >= 2 && !run.candidateEventId && !run.engineRunId
+        && run.task.status !== 'archived' && !await cleanupBlocksResume(tx, run) };
     });
   }
 
@@ -43,6 +56,7 @@ export class DiscoveryDispatchService {
     if (key !== undefined && (typeof key !== 'string' || !UUID.test(key))) throw invalid();
     const clientKey = typeof key === 'string' ? key : null;
     const allocated = await this.prisma.withWorkspace(workspaceId, async tx => {
+      if (clientKey) await lockIntentKey(tx, workspaceId, clientKey);
       await lockDispatchPlan(tx, workspaceId, planId);
       await tx.$queryRaw`SELECT id FROM acquisition_task WHERE workspace_id=${workspaceId}::uuid AND id=${taskId}::uuid FOR UPDATE`;
       const task = await tx.acquisitionTask.findFirst({ where: { workspaceId, id: taskId } });
@@ -78,12 +92,21 @@ export class DiscoveryDispatchService {
         if (prior.requestedBy !== userId || prior.planId !== planId.toLowerCase() || oldHash !== prior.executionRequestSha256) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         return { run: prior, send: false };
       }
+      if (!prior && clientKey && await tx.taskRun.findFirst({ where: {
+        workspaceId, OR: [{ attemptKey: clientKey }, { id: clientKey }],
+      }, select: { id: true } })) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
       const pending = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: { in: unresolved } } });
       if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING',
         details: { taskId: pending.taskId, taskRunId: pending.id } } });
       if (!this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) return null;
       if (task.status === 'archived') throw conflict('TASK_ARCHIVED');
-      const running = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: 'CONFIRMED', status: { notIn: [...terminal] } } });
+      const activeStatus = { notIn: [...terminal] };
+      const running = await tx.taskRun.findFirst({ where: { workspaceId, planId, OR: [
+        { dispatchState: 'CONFIRMED', status: activeStatus },
+        { dispatchState: 'LATE_ACCEPTED', review: { lateEngineStatus: activeStatus } },
+        { dispatchState: null, status: activeStatus, engineRunId: { not: null } },
+        { dispatchState: null, status: activeStatus, engineRunId: null, startedAt: { gte: new Date(Date.now() - 45_000) } },
+      ] }, select: { id: true } });
       if (running) throw conflict('DISCOVERY_EXECUTION_IN_PROGRESS');
       if (!clientKey && await tx.taskRun.count({ where: { ...binding, dispatchState: null } })) {
         throw conflict('DISPATCH_EXPLICIT_KEY_REQUIRED');
@@ -144,24 +167,23 @@ export class DiscoveryDispatchService {
       await lockRun(tx, workspaceId, id);
       const row = await tx.taskRun.findFirst({ where: { id, workspaceId, taskId }, include: { task: true, review: true } });
       if (!row || row.requestedBy !== userId) throw missing();
-      if (row.resumeKey === op) return { row, send: false };
+      if (row.resumeKey === op) return { row, send: false } as const;
       if (row.dispatchState !== 'REVIEW' || row.resumeKey || row.engineRunId || row.candidateEventId || row.misses < 2
         || !row.review?.authorizedAt || row.task.status === 'archived' || row.dispatchVersion !== expectedVersion) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
       const member = await tx.membership.findFirst({ where: { workspaceId, userId, status: 'active', user: { status: 'active' },
         role: { in: ['admin', 'member'] }, workspace: { status: 'ACTIVE' } } });
       if (!member) throw new ForbiddenException();
-      const purge = await tx.workspacePurgeReceipt.count({ where: { workspaceId } });
-      const erase = await tx.deletionMirror.count({ where: { workspaceId, at: { gte: row.createdAt } } });
-      const pendingPurge = await tx.workspacePurgeApproval.count({ where: { workspaceId, consumedAt: null, expiresAt: { gt: new Date() } } });
-      if (purge || pendingPurge || erase) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+      if (await cleanupBlocksResume(tx, row)) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
       frozenRequest(row);
       const until = new Date(Date.now() + 45_000);
       const claimed = await tx.taskRun.update({ where: { id, workspaceId, dispatchVersion: expectedVersion, dispatchState: 'REVIEW', resumeKey: null },
-        data: { dispatchVersion: { increment: 1 }, dispatchState: 'DISPATCHING', resumeKey: op, leaseUntil: until, nextCheckAt: until, misses: 0 } });
+        data: { dispatchVersion: { increment: 1 }, dispatchState: 'DISPATCHING', resumeKey: op, leaseUntil: until, nextCheckAt: until, misses: 0, verifySince: null, checkCount: 0, dispatchError: null } });
       await tx.auditLog.create({ data: { realm: 'tenant', workspaceId, actorId: userId, action: 'discovery.dispatch.resume', target: id } });
-      return { row: claimed, send: true };
+      await tx.dispatchReview.update({ where: { workspaceId_taskRunId: { workspaceId, taskRunId: id } },
+        data: { closedAt: new Date(), authorizedAt: null, reviewSince: null, claimedBy: null } });
+      return { row: claimed, send: true, role: member.role as Actor['role'] } as const;
     });
-    return handle(allocation.send ? await this.sendOnce(tenant, allocation.row) : allocation.row);
+    return handle(allocation.send ? await this.sendOnce({ ...tenant, role: allocation.role }, allocation.row) : allocation.row);
   }
 
   private async sendOnce(tenant: Actor, original: TaskRun) {

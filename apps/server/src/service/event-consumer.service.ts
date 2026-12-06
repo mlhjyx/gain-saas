@@ -609,7 +609,7 @@ export class EventConsumerService implements OnModuleInit {
         // A taskRef alone never binds a managed intent. The reconciler must match the original digest and runId.
         await tx.taskRun.updateMany({
           where: { workspaceId, id: taskRunId, taskId: taskRef.taskId, engineRunId: null,
-            dispatchState: { in: ['DISPATCHING','VERIFYING','REVIEW'] } },
+            dispatchState: { in: ['DISPATCHING','VERIFYING','REVIEW','ABANDONED_UNVERIFIED'] } },
           data: { candidateEventId: event.eventId, candidateRunId: runId, nextCheckAt: new Date(),
             leaseUntil: null, dispatchVersion: { increment: 1 } },
         });
@@ -619,6 +619,11 @@ export class EventConsumerService implements OnModuleInit {
           data: { status, finishedAt: event.occurredAt },
         });
       }
+      await tx.dispatchReview.updateMany({
+        where: { workspaceId, lateAcceptedAt: { not: null }, run: { engineRunId: runId, dispatchState: 'LATE_ACCEPTED' },
+          OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...TERMINAL_STATUSES] } }] },
+        data: { lateEngineStatus: status },
+      });
       const notificationType =
         status === 'PARTIAL'
           ? 'DiscoveryRunPartial'

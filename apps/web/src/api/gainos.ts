@@ -1533,6 +1533,8 @@ export const gainosApi = {
    * P1：attemptId 是前端在「用户意图」粒度生成的幂等键——双击复用同一键只算一次；
    * 同键命中既有 TaskRun 时直接返回已记录的运行（replayed）。
    */
+  taskIntent: (taskId: string, key: string) => requestClient.get<Pick<DispatchHandle, 'taskRunId' | 'status' | 'runId' | 'dispatchState'> | null>(
+    `/tasks/${taskId}/dispatch-intents/${key}`),
   taskRun: (taskId: string, id: string) => requestClient.get<DispatchHandle>(`/tasks/${taskId}/runs/${id}`),
   resumeDispatch: (taskId: string, id: string, operationKey: string, expectedVersion: number) =>
     requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion }),

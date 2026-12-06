@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
-import { dispatchLabel, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
+import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
 
 import { computed, onMounted, ref, watch } from 'vue';
@@ -120,7 +120,7 @@ async function loadTasks(): Promise<void> {
     if (!Array.isArray(data)) throw new Error('Invalid task list');
     if (sequence === historySequence) {
       tasks.value = data;
-      if (pendingLaunch.value && recentTaskRuns(data).some(({ run }) => run.id === pendingLaunch.value?.taskRunId && run.runId)) {
+      if (pendingLaunch.value && recentTaskRuns(data).some(({ run }) => run.id === pendingLaunch.value?.taskRunId && (run.runId || finishedIntent(run)))) {
         pendingLaunch.value = null;
       }
     }
@@ -274,7 +274,8 @@ async function launchPlan(): Promise<void> {
       intentKeys.delete(key);
       await router.push(sourcingRunLocation(result.runId, 'progress'));
     } else {
-      pendingLaunch.value = { planId: plan.id, taskRunId: result.taskRunId };
+      pendingLaunch.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status)
+        ? { planId: plan.id, taskRunId: result.taskRunId } : null;
       await loadTasks();
     }
   } catch (err) {
@@ -378,7 +379,7 @@ const columns = computed(() => [
   { key: 'taskStatus', dataIndex: 'status', title: $t('gainosB4.tasks.colTaskStatus'), width: 120 },
   { key: 'status', dataIndex: 'status', title: $t('gainosB4.tasks.colLatestExecution'), width: 150 },
   { key: 'lastRunAt', dataIndex: 'lastRunAt', title: $t('gainos.tasks.colLastRun'), width: 170 },
-  { key: 'actions', dataIndex: 'actions', title: $t('gainos.tasks.colActions'), width: 240 },
+  { key: 'actions', dataIndex: 'actions', title: $t('gainos.tasks.colActions'), width: 210, fixed: 'right' as const },
 ]);
 </script>
 
@@ -500,7 +501,7 @@ const columns = computed(() => [
         :data-source="tasks"
         :loading="false"
         :pagination="false"
-        :scroll="{ x: 820 }"
+        :scroll="{ x: 960 }"
         row-key="id"
         size="middle"
       >
@@ -547,7 +548,7 @@ const columns = computed(() => [
               </Button>
               <Button
                 v-if="canManage && record.status !== 'archived'"
-                :disabled="busyTaskId === record.id"
+                :disabled="busyTaskId === record.id || (record as AcquisitionTaskView).runs.some(r => isDispatchPending(r.dispatchState))"
                 danger
                 data-gs="task-row-archive"
                 size="small"
