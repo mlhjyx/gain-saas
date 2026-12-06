@@ -46,6 +46,7 @@ import {
   isStreamingL2InProgress,
   mapRejectCodeToFeedbackReason,
   POST_L2_REFRESH_GRACE_MS,
+  replaceDerivedNameGreeting,
   shouldPollQualifiedLead,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
@@ -570,6 +571,7 @@ const inspectorContactPreview = computed(() =>
       hasVerified: Boolean(validEmail),
       id: contact.id,
       name: contact.fullName || $t('gainos.leads.unknownCompany'),
+      nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
       title: contact.title || '',
       verifiablePoint,
     };
@@ -967,12 +969,26 @@ async function generateDraft(): Promise<void> {
   }
 }
 
+const derivedPendingContactNames = computed(() =>
+  inspectorContacts.value
+    .filter((c) => Boolean(c.nameDerivedPendingReview) && c.fullName?.trim())
+    .map((c) => c.fullName.trim()),
+);
+
 const draftText = computed(() => {
   const record = draft.value;
   if (!record) return '';
+  const country = pkg.value?.company?.country;
+  const pendingNames = derivedPendingContactNames.value;
+  const sanitizePart = (part: string): string =>
+    pendingNames.reduce(
+      (text, name) => replaceDerivedNameGreeting(text, name, country),
+      part,
+    );
   const parts = [record.subject, record.body, record.bodyZh, record.translation, record.body_zh, record.text]
-    .filter((part) => typeof part === 'string' && part.trim());
-  return [...new Set(parts as string[])].join('\n\n');
+    .filter((part): part is string => typeof part === 'string' && Boolean(part.trim()))
+    .map((part) => (pendingNames.length > 0 ? sanitizePart(part) : part));
+  return [...new Set(parts)].join('\n\n');
 });
 
 async function copyDraft(): Promise<void> {
@@ -2099,7 +2115,17 @@ watch(leadId, () => {
                   class="ld-dm-item"
                 >
                   <div class="ld-dm-item__top">
-                    <span class="ld-dm-item__name">{{ person.name }}</span>
+                    <div class="ld-dm-item__name-group">
+                      <span class="ld-dm-item__name">{{ person.name }}</span>
+                      <GsTag
+                        v-if="person.nameDerivedPendingReview"
+                        :title="$t('gainos.contacts.derivedNamePendingHint')"
+                        data-gs="inspector-derived-name-tag"
+                        tone="warning"
+                      >
+                        {{ $t('gainos.contacts.derivedNamePendingTag') }}
+                      </GsTag>
+                    </div>
                     <span v-if="person.hasVerified" class="ld-dm-verified">
                       {{ $t('gainosUi2.leads.verifiedEmailShort', { count: 1 }) }}
                     </span>
@@ -2471,6 +2497,14 @@ watch(leadId, () => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.ld-dm-item__name-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .ld-dm-item__name {

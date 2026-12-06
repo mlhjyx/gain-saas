@@ -5605,6 +5605,16 @@ export interface operations {
                                 code?: string;
                             } | null;
                             pagesAnalyzed: number;
+                            websiteDraft?: {
+                                quotes?: {
+                                    quote: string;
+                                    sourceUrl: string;
+                                }[];
+                                selected?: number | null;
+                                fetched?: number | null;
+                                withEvidence?: number | null;
+                                unfinished?: number | null;
+                            };
                             /** @description 已保存可审阅的结果，部分官网页面未分析。 */
                             partial?: boolean;
                             industry: {
@@ -7813,6 +7823,20 @@ export interface operations {
                     "application/json": {
                         /** @description CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence） */
                         data: {
+                            company?: {
+                                contacts?: ({
+                                    /** Format: uuid */
+                                    id?: string;
+                                    fullName?: string;
+                                    /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
+                                    nameDerivedPendingReview?: boolean;
+                                } & {
+                                    [key: string]: unknown;
+                                })[];
+                            } & {
+                                [key: string]: unknown;
+                            };
+                        } & {
                             [key: string]: unknown;
                         };
                     };
@@ -7847,6 +7871,16 @@ export interface operations {
                     "application/json": {
                         /** @description 联系人发现结果（新建联系人/联系点计数） */
                         data: {
+                            contacts?: ({
+                                /** Format: uuid */
+                                id?: string;
+                                fullName?: string;
+                                /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
+                                nameDerivedPendingReview?: boolean;
+                            } & {
+                                [key: string]: unknown;
+                            })[];
+                        } & {
                             [key: string]: unknown;
                         };
                     };
@@ -9545,6 +9579,19 @@ export interface operations {
                              * @enum {string}
                              */
                             queueBasis: "fit_gate_preset" | "score" | "human_accept" | "human_reject";
+                            company?: ({
+                                contacts?: ({
+                                    /** Format: uuid */
+                                    id?: string;
+                                    fullName?: string;
+                                    /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
+                                    nameDerivedPendingReview?: boolean;
+                                } & {
+                                    [key: string]: unknown;
+                                })[];
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
                         } & {
                             [key: string]: unknown;
                         };

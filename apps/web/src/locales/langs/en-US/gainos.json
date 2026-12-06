@@ -1286,6 +1286,8 @@
     "emptyDesc": "Discovery shows name, title, department and contact points, with source links and evidence timestamps.",
     "emptyCta": "Discover contacts",
     "roleUnknown": "No title recorded",
+    "derivedNamePendingTag": "Inferred name · unverified",
+    "derivedNamePendingHint": "This name was inferred from the e-mail format and is not verified yet; outreach greetings automatically use a generic target-language salutation.",
     "noPoints": "No contact points",
     "source": "Sources",
     "sourceUnknown": "No source recorded",

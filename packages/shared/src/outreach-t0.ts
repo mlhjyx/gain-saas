@@ -182,21 +182,123 @@ export function buildWhatsappHref(phoneOrUrl: string, message: string): string |
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 }
 
+const GENERIC_OUTREACH_GREETINGS: Readonly<Record<string, string>> = Object.freeze({
+  de: 'Guten Tag,',
+  it: 'Buongiorno,',
+  es: 'Hola,',
+  pt: 'Olá,',
+  fr: 'Bonjour,',
+  nl: 'Goedendag,',
+  en: 'Hello,',
+});
+
+const COUNTRY_TO_OUTREACH_LANG: Readonly<Record<string, string>> = Object.freeze({
+  DE: 'de',
+  AT: 'de',
+  CH: 'de',
+  IT: 'it',
+  ES: 'es',
+  MX: 'es',
+  CL: 'es',
+  CO: 'es',
+  AR: 'es',
+  PT: 'pt',
+  BR: 'pt',
+  FR: 'fr',
+  BE: 'fr',
+  LU: 'fr',
+  NL: 'nl',
+});
+
+const GENERIC_GREETING_PREFIX_RE =
+  /^(?:hi|hello|dear|hallo|guten\s+tag|bonjour|buongiorno|hola|ol[áa]|goedendag)\b/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 目标语言的通用无姓名问候（与引擎 contact-name-review 保持一致）。 */
+export function genericOutreachGreeting(language?: string | null): string {
+  const lang = (language ?? 'en').trim().toLowerCase().slice(0, 2);
+  return (Object.prototype.hasOwnProperty.call(GENERIC_OUTREACH_GREETINGS, lang)
+    ? GENERIC_OUTREACH_GREETINGS[lang]
+    : GENERIC_OUTREACH_GREETINGS.en) as string;
+}
+
+/** 按两位国家代码返回目标语言通用问候（未核实推测姓名不得当真名称呼）。 */
+export function genericOutreachGreetingForCountry(countryCode?: string | null): string {
+  const cc = normalizeCountryCode(countryCode);
+  const lang = Object.prototype.hasOwnProperty.call(COUNTRY_TO_OUTREACH_LANG, cc)
+    ? COUNTRY_TO_OUTREACH_LANG[cc]
+    : 'en';
+  return genericOutreachGreeting(lang);
+}
+
+/**
+ * 当姓名处于邮箱推测待核状态时，若正文首句仍直接用该推测姓名作称呼（如 `Hi Anna Mueller,`），
+ * 将首句称呼替换为目标语言通用问候（如 `Guten Tag,` / `Hello,`）。
+ */
+export function replaceDerivedNameGreeting(
+  body: string,
+  contactName?: string | null,
+  countryCode?: string | null,
+): string {
+  const raw = body ?? '';
+  const trimmed = raw.trimStart();
+  const fullName = (contactName ?? '').trim().replace(/\s+/g, ' ');
+  if (!trimmed || !fullName) return raw;
+  const parts = fullName.split(' ');
+  const namePatterns = [escapeRegExp(fullName)];
+  const firstToken = parts[0] ?? '';
+  if (firstToken.length >= 2 && firstToken.toLowerCase() !== fullName.toLowerCase()) {
+    namePatterns.push(escapeRegExp(firstToken));
+  }
+  const lastToken = parts.length >= 2 ? (parts[parts.length - 1] ?? '') : '';
+  if (
+    lastToken.length >= 2 &&
+    lastToken.toLowerCase() !== fullName.toLowerCase() &&
+    lastToken.toLowerCase() !== firstToken.toLowerCase()
+  ) {
+    namePatterns.push(escapeRegExp(lastToken));
+  }
+  const salutationRe = new RegExp(
+    `^(?:hi|hello|dear|hallo|guten\\s+tag|bonjour|buongiorno|hola|ol[áa]|goedendag)\\s+(?:(?:mr\\.?|ms\\.?|mrs\\.?|dr\\.?|herr|frau)\\s+)?(?:${namePatterns.join('|')})\\s*[,:!]?`,
+    'iu',
+  );
+  if (!salutationRe.test(trimmed)) return raw;
+  const leadingWs = raw.slice(0, raw.length - trimmed.length);
+  const generic = genericOutreachGreetingForCountry(countryCode);
+  return `${leadingWs}${trimmed.replace(salutationRe, generic)}`;
+}
+
 export function buildLinkedInIcebreaker(input: {
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
+  countryCode?: string | null;
   body?: string | null;
 }): string {
-  const contact = (input.contactName ?? '').trim();
+  const derivedPending = Boolean(input.nameDerivedPendingReview);
+  const rawContact = (input.contactName ?? '').trim();
+  const contact = derivedPending ? '' : rawContact;
   const company = (input.companyName ?? '').trim();
-  const rawBody = (input.body ?? '').replace(/\s+/g, ' ').trim();
-  const greeting = contact ? `Hi ${contact}, ` : company ? `Hi ${company} team, ` : 'Hi, ';
+  const normalizedBody = (input.body ?? '').replace(/\s+/g, ' ').trim();
+  const rawBody = derivedPending
+    ? replaceDerivedNameGreeting(normalizedBody, rawContact, input.countryCode)
+    : normalizedBody;
+  const greeting = derivedPending
+    ? `${genericOutreachGreetingForCountry(input.countryCode)} `
+    : contact
+      ? `Hi ${contact}, `
+      : company
+        ? `Hi ${company} team, `
+        : 'Hi, ';
   const core =
     rawBody ||
     (company
       ? `reaching out regarding B2B supply collaboration with ${company}. Happy to share specs and lead times.`
       : 'reaching out regarding B2B supply collaboration. Happy to share product specs and lead times.');
-  const combined = rawBody.toLowerCase().startsWith('hi ') || rawBody.toLowerCase().startsWith('hello')
+  const combined = rawBody && GENERIC_GREETING_PREFIX_RE.test(rawBody)
     ? rawBody
     : `${greeting}${core}`;
   if (combined.length <= 300) return combined;
@@ -207,6 +309,8 @@ export interface T0ChannelEvaluationInput {
   countryCode?: string | null;
   companyName?: string | null;
   contactName?: string | null;
+  /** 为 true 时表示 contactName 仅由邮箱推测待核，不将其拼入领英按人名搜索关键词。 */
+  nameDerivedPendingReview?: boolean;
   email?: string | null;
   phone?: string | null;
   whatsappUrl?: string | null;
@@ -267,7 +371,10 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
   const directProfileUrl = isSafeLinkedinUrl(input.linkedinUrl)
     ? input.linkedinUrl.trim()
     : null;
-  const profileSearchQuery = [input.contactName, input.companyName]
+  const searchableContactName = input.nameDerivedPendingReview
+    ? ''
+    : (input.contactName ?? '').trim();
+  const profileSearchQuery = [searchableContactName, input.companyName]
     .filter(Boolean)
     .join(' ')
     .trim();

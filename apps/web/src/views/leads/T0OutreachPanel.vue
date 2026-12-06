@@ -32,6 +32,7 @@ import {
   isSafeHttpUrl,
   isSafeLinkedinUrl,
   normalizeIcebreakerSuggestions,
+  replaceDerivedNameGreeting,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 import { Alert, Button, Input, Space, Tag } from 'ant-design-vue';
@@ -62,6 +63,7 @@ interface TargetOption {
   key: string;
   label: string;
   linkedinUrl: string;
+  nameDerivedPendingReview: boolean;
   phone: string;
 }
 
@@ -171,16 +173,21 @@ const targetOptions = computed<TargetOption[]>(() => {
     const liPt = points.find((pt) => String(pt.type ?? '').toLowerCase() === 'linkedin' && pt.value);
     const email = bestEmail?.value ?? '';
     if (email) seenEmails.add(email.toLowerCase());
+    const derivedPending = Boolean(contact.nameDerivedPendingReview);
+    const derivedSuffix = derivedPending
+      ? ` [${$t('gainos.contacts.derivedNamePendingTag')}]`
+      : '';
     const roleSuffix = contact.title ? ` · ${contact.title}` : '';
     const emailSuffix = email ? ` (${email})` : '';
     options.push({
       key: `contact:${contact.id}`,
       contactRef: contact.id,
       contactName: contact.fullName,
+      nameDerivedPendingReview: derivedPending,
       email,
       phone: phonePt?.value ?? companyPhones.value[0] ?? '',
       linkedinUrl: (liPt?.value && isSafeLinkedinUrl(liPt.value) ? liPt.value : '') || companyLinkedinUrl.value,
-      label: `${contact.fullName}${roleSuffix}${emailSuffix}`,
+      label: `${contact.fullName}${derivedSuffix}${roleSuffix}${emailSuffix}`,
     });
   }
 
@@ -191,6 +198,7 @@ const targetOptions = computed<TargetOption[]>(() => {
       key: `company-email:${email}`,
       contactRef: props.pkg.lead_id,
       contactName: '',
+      nameDerivedPendingReview: false,
       email,
       phone: companyPhones.value[0] ?? '',
       linkedinUrl: companyLinkedinUrl.value,
@@ -203,6 +211,7 @@ const targetOptions = computed<TargetOption[]>(() => {
       key: 'company-fallback',
       contactRef: props.pkg.lead_id,
       contactName: '',
+      nameDerivedPendingReview: false,
       email: '',
       phone: companyPhones.value[0] ?? '',
       linkedinUrl: companyLinkedinUrl.value,
@@ -225,6 +234,7 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
     countryCode: countryCode.value,
     companyName: companyName.value,
     contactName: activeTarget.value.contactName,
+    nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
     whatsappUrl: companyWhatsappUrl.value,
@@ -244,6 +254,7 @@ function buildFailClosedResult(): T0CheckResult {
     countryCode: countryCode.value,
     companyName: companyName.value,
     contactName: activeTarget.value.contactName,
+    nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
     whatsappUrl: companyWhatsappUrl.value,
@@ -292,11 +303,15 @@ function hydrateCopy(force = false): void {
   if (copyDirty.value && !force) return;
   const parts = extractDraftParts(props.draft);
   subject.value = parts.subject;
-  body.value = parts.body;
+  body.value = activeTarget.value.nameDerivedPendingReview
+    ? replaceDerivedNameGreeting(parts.body, activeTarget.value.contactName, countryCode.value)
+    : parts.body;
   icebreaker.value = buildLinkedInIcebreaker({
     companyName: companyName.value,
     contactName: activeTarget.value.contactName,
-    body: parts.body,
+    nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
+    countryCode: countryCode.value,
+    body: body.value,
   });
 }
 
@@ -419,6 +434,7 @@ async function runComplianceCheck(): Promise<void> {
       countryCode: countryCode.value || undefined,
       companyName: companyName.value || undefined,
       contactName: activeTarget.value.contactName || undefined,
+      nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
       email: activeTarget.value.email || undefined,
       phone: activeTarget.value.phone || undefined,
       whatsappUrl: companyWhatsappUrl.value || undefined,
@@ -577,15 +593,21 @@ watch(
 );
 
 watch(
-  () => [props.pkg.lead_id, selectedTargetKey.value],
+  () => [props.pkg.lead_id, selectedTargetKey.value, activeTarget.value.nameDerivedPendingReview],
   () => {
     if (mountedReady) {
       void runComplianceCheck();
     }
     if (!copyDirty.value) {
+      const parts = extractDraftParts(props.draft);
+      body.value = activeTarget.value.nameDerivedPendingReview
+        ? replaceDerivedNameGreeting(parts.body, activeTarget.value.contactName, countryCode.value)
+        : parts.body;
       icebreaker.value = buildLinkedInIcebreaker({
         companyName: companyName.value,
         contactName: activeTarget.value.contactName,
+        nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
+        countryCode: countryCode.value,
         body: body.value,
       });
     }
@@ -666,6 +688,17 @@ onMounted(async () => {
           class="w-full"
           data-gs="t0-target-select"
         />
+      </div>
+
+      <div
+        v-if="activeTarget.nameDerivedPendingReview"
+        class="flex flex-wrap items-center gap-2 text-xs text-[var(--gs-fg-muted)]"
+        data-gs="t0-derived-name-notice"
+      >
+        <GsTag data-gs="t0-derived-name-tag" tone="warning">
+          {{ $t('gainos.contacts.derivedNamePendingTag') }}
+        </GsTag>
+        <span>{{ $t('gainos.contacts.derivedNamePendingHint') }}</span>
       </div>
 
       <!-- Phase 3B：真实信号驱动的零捏造破冰首句 -->

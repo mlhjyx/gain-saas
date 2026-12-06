@@ -179,6 +179,8 @@ export interface CanonicalContact {
   id: string;
   companyId?: string;
   fullName: string;
+  /** 为 true 时表示 fullName 仅由邮箱推测生成、尚待核实，页面展示需标注「推测姓名·待核」，外联称呼不得当真名。 */
+  nameDerivedPendingReview?: boolean;
   title?: string | null;
   seniority?: string | null;
   department?: string | null;
@@ -1766,6 +1768,7 @@ export const gainosApi = {
     recipientEmail: string;
     companyName?: string;
     contactName?: string;
+    nameDerivedPendingReview?: boolean;
     countryCode: string;
     subject: string;
     body: string;
@@ -1877,6 +1880,7 @@ export interface T0CheckPayload {
   countryCode?: string | null;
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
   email?: string | null;
   phone?: string | null;
   whatsappUrl?: string | null;

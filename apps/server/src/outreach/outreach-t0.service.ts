@@ -26,6 +26,7 @@ export interface T0CheckInput {
   countryCode?: string | null;
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
   email?: string | null;
   phone?: string | null;
   whatsappUrl?: string | null;
@@ -144,6 +145,7 @@ export class OutreachT0Service {
       countryCode: input.countryCode,
       companyName: input.companyName,
       contactName: input.contactName,
+      nameDerivedPendingReview: Boolean(input.nameDerivedPendingReview),
       email: input.email,
       phone: input.phone,
       whatsappUrl: input.whatsappUrl,

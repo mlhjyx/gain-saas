@@ -9,7 +9,9 @@
  */
 
 import {
+  genericOutreachGreetingForCountry,
   isSafeHttpUrl,
+  replaceDerivedNameGreeting,
   resolveD3JurisdictionPolicy,
   type D3JurisdictionPolicy,
   type T0ConsentState,
@@ -50,6 +52,8 @@ export interface T1SequenceStep {
 export interface T1FollowUpSequenceInput {
   companyName?: string | null;
   contactName?: string | null;
+  /** 为 true 时表示 contactName 仅由邮箱推测待核，跟进称呼改用目标语言通用问候。 */
+  nameDerivedPendingReview?: boolean;
   countryCode?: string | null;
   subject: string;
   body: string;
@@ -75,9 +79,26 @@ export interface T1FollowUpSequencePlan {
   steps: T1SequenceStep[];
 }
 
-function buildFollowUpBody(round: number, companyName: string, contactName: string, initialBody: string): string {
-  const greeting = contactName ? `Hi ${contactName},` : companyName ? `Hello ${companyName} team,` : 'Hello,';
-  if (round === 1) return initialBody;
+function buildFollowUpBody(
+  round: number,
+  companyName: string,
+  contactName: string,
+  initialBody: string,
+  options?: { nameDerivedPendingReview?: boolean; countryCode?: string | null },
+): string {
+  const derivedPending = Boolean(options?.nameDerivedPendingReview);
+  const greeting = derivedPending
+    ? genericOutreachGreetingForCountry(options?.countryCode)
+    : contactName
+      ? `Hi ${contactName},`
+      : companyName
+        ? `Hello ${companyName} team,`
+        : 'Hello,';
+  if (round === 1) {
+    return derivedPending
+      ? replaceDerivedNameGreeting(initialBody, contactName, options?.countryCode)
+      : initialBody;
+  }
   if (round === 2) {
     return `${greeting}\n\nFollowing up briefly on my note below — happy to send our product datasheet, certifications, and indicative FOB/CIF pricing if helpful.\n\nBest regards,`;
   }
@@ -161,7 +182,11 @@ export function planT1FollowUpSequence(input: T1FollowUpSequenceInput): T1Follow
     const subject =
       custom?.subject?.trim() || normalizeFollowUpSubject(round, input.subject);
     const body =
-      custom?.body?.trim() || buildFollowUpBody(round, companyName, contactName, input.body.trim());
+      custom?.body?.trim() ||
+      buildFollowUpBody(round, companyName, contactName, input.body.trim(), {
+        nameDerivedPendingReview: input.nameDerivedPendingReview,
+        countryCode: input.countryCode,
+      });
 
     let status: T1SequenceStepStatus;
     let stepStop: T1SequenceStopReason | null = null;
