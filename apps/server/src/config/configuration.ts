@@ -121,6 +121,11 @@ const schema = z.object({
   OUTREACH_MAILBOX_DAILY_CAP: z.coerce.number().int().min(1).max(500).default(30),
   OUTREACH_MAILBOX_WEEKLY_CAP: z.coerce.number().int().min(1).max(2000).default(120),
   OUTREACH_DOMAIN_HOURLY_CAP: z.coerce.number().int().min(1).max(100).default(5),
+  // catch-all（CATCH_ALL_RISKY）全市场送达风险控量（2026-12-07 口径）：
+  // 同一收件域每日首封默认 1 封（锁定单域格式失准退信半径），单信箱每日默认 5 封（占日限 30 封约 16.7%，
+  // 按 15% 经验退信率折算整箱 ~2.5%，低于 3% 退信熔断红线）；置 0 即暂停 catch-all 发送。
+  OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP: z.coerce.number().int().min(0).max(50).default(1),
+  OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP: z.coerce.number().int().min(0).max(100).default(5),
   OUTREACH_BATCH_MAX_RECIPIENTS: z.coerce.number().int().min(1).max(500).default(50),
   OUTREACH_SEND_WINDOW_START: z
     .string()
@@ -232,7 +237,8 @@ const schema = z.object({
   // 退订链接的对外基址（M2 步 11-4）；生产必须是用户可访问的 HTTPS 域名。
   OUTREACH_UNSUBSCRIBE_BASE_URL: z.string().url().default('http://127.0.0.1:4020'),
   // 发送前可投递性预检（P1-16 接线，缺口 3）：开启后批次发送在 DNC 门后追加引擎
-  // contact-eligibility 检查（state=VALID 才放行）；引擎不可达整批 fail-closed。
+  // contact-eligibility 检查（VALID 或通过送达风控门槛的 CATCH_ALL_RISKY 且 allowedActions 含 outreach 才放行，
+  // 其中 CATCH_ALL_RISKY 再叠加收件域/信箱每日 catch-all 控量与既有退信熔断）；引擎不可达整批 fail-closed。
   // 关闭（默认）时不调用引擎，行为与历史一致。
   OUTREACH_ENGINE_ELIGIBILITY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   // M9-PR2: 外联 PII enc:v2 密钥环（与 global-backend M8 同标准）与 BYO 邮箱托管/OAuth2/审批模式配置

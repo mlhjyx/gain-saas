@@ -133,6 +133,12 @@ export interface DraftControlInput {
   recipientEmail: string;
   countryCode: unknown;
   now: Date;
+  /** 引擎判定为 CATCH_ALL_RISKY 时置 true，触发全市场统一的送达风险控量。 */
+  isCatchAll?: boolean;
+  /** 引擎建议的同收件域每日 catch-all 上限（可选，只收紧不放宽 SaaS env）。 */
+  catchAllDomainDailyCap?: number;
+  /** 引擎建议的单发件信箱每日 catch-all 上限（可选，只收紧不放宽 SaaS env）。 */
+  catchAllMailboxDailyCap?: number;
 }
 
 export type DraftControlVerdict =
@@ -152,12 +158,22 @@ export interface BatchControlState {
   domainHourlyCap: number;
   /** 本小时各收件域已发送数（含本批已成功发送）。 */
   hourlyByDomain: Map<string, number>;
+  /** 今日发件信箱已发送的 catch-all 邮件数（含本批已成功发送）。 */
+  catchAllDailySent: number;
+  /** 发件信箱每日 catch-all 上限（送达风险控量）。 */
+  catchAllMailboxDailyCap: number;
+  /** 同一收件域每日 catch-all 首封上限（送达风险控量）。 */
+  catchAllDomainDailyCap: number;
+  /** 今日各收件域已发送的 catch-all 邮件数（工作空间级，含本批已成功发送）。 */
+  catchAllDailyByDomain: Map<string, number>;
 }
 
 export interface BatchCapsOverride {
   perMailboxDaily?: number;
   perMailboxWeekly?: number;
   perDomainHourly?: number;
+  catchAllPerDomainDaily?: number;
+  catchAllPerMailboxDaily?: number;
 }
 
 export interface BeginBatchOptions {
@@ -185,7 +201,7 @@ function parseWeekdays(value: string): Set<number> {
 
 /**
  * 发送前控制面校验（第 5 章 P4-02 的服务层 v1，全部来自 env 配置的保守默认值）：
- * 信箱日/周上限、收件人当地发送窗口、同收件域每小时限速、退信/投诉熔断。
+ * 信箱日/周上限、收件人当地发送窗口、同收件域每小时限速、catch-all 送达风险每日控量、退信/投诉熔断。
  * 拒绝/顺延只返回结论，写审计与台账由发送服务统一负责。
  */
 @Injectable()
@@ -193,6 +209,8 @@ export class OutreachSendControls {
   private readonly dailyCap: number;
   private readonly weeklyCap: number;
   private readonly domainHourlyCap: number;
+  private readonly catchAllDomainDailyCap: number;
+  private readonly catchAllMailboxDailyCap: number;
   private readonly windowStart: number;
   private readonly windowEnd: number;
   private readonly weekdays: Set<number>;
@@ -213,6 +231,8 @@ export class OutreachSendControls {
     this.dailyCap = config.OUTREACH_MAILBOX_DAILY_CAP;
     this.weeklyCap = config.OUTREACH_MAILBOX_WEEKLY_CAP;
     this.domainHourlyCap = config.OUTREACH_DOMAIN_HOURLY_CAP;
+    this.catchAllDomainDailyCap = config.OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP ?? 1;
+    this.catchAllMailboxDailyCap = config.OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP ?? 5;
     this.windowStart = parseWindowMinutes(config.OUTREACH_SEND_WINDOW_START, 9 * 60);
     this.windowEnd = parseWindowMinutes(config.OUTREACH_SEND_WINDOW_END, 17 * 60);
     this.weekdays = parseWeekdays(config.OUTREACH_SEND_WEEKDAYS);
@@ -312,15 +332,22 @@ export class OutreachSendControls {
       this.domainHourlyCap,
       capsOverride.perDomainHourly ?? this.domainHourlyCap,
     );
+    const catchAllDomainDailyCap = Math.min(
+      this.catchAllDomainDailyCap,
+      capsOverride.catchAllPerDomainDaily ?? this.catchAllDomainDailyCap,
+    );
+    const catchAllMailboxDailyCap = Math.min(
+      this.catchAllMailboxDailyCap,
+      capsOverride.catchAllPerMailboxDaily ?? this.catchAllMailboxDailyCap,
+    );
     const mailboxAddress = options.mailbox?.address?.trim().toLowerCase() || this.mailboxAddress();
     const dayStart = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
     );
     const weekStart = new Date(now.getTime() - 7 * 86_400_000);
     const hourStart = new Date(now.getTime() - 3_600_000);
-    const [ledgerDaily, ledgerWeekly, hourlyRows, unconfirmed] = await this.prisma.withWorkspace(
-      tenant.workspaceId,
-      (tx) =>
+    const [ledgerDaily, ledgerWeekly, hourlyRows, unconfirmed, catchAllEvents] =
+      await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
         Promise.all([
           tx.outreachSend.count({
             where: {
@@ -357,8 +384,18 @@ export class OutreachSendControls {
             },
             select: { recipientEmail: true, createdAt: true },
           }),
+          typeof tx.outreachBatchEvent?.findMany === 'function'
+            ? tx.outreachBatchEvent.findMany({
+                where: {
+                  workspaceId: tenant.workspaceId,
+                  type: 'CATCH_ALL_SEND_RECORDED',
+                  createdAt: { gte: dayStart },
+                },
+                select: { detail: true },
+              })
+            : Promise.resolve([]),
         ]),
-    );
+      );
     // 不明交接可能已被接受。只在限额计算中占位，发送指标仍以确认回执为准。
     const dailySent = Math.max(options.usage?.dailySent ?? 0, ledgerDaily) +
       unconfirmed.filter((row) => row.createdAt >= dayStart).length;
@@ -376,11 +413,41 @@ export class OutreachSendControls {
       if (!domain) continue;
       hourlyByDomain.set(domain, (hourlyByDomain.get(domain) ?? 0) + 1);
     }
-    return { dailySent, weeklySent, dailyCap, weeklyCap, domainHourlyCap, hourlyByDomain };
+    const catchAllDailyByDomain = new Map<string, number>();
+    let catchAllDailySent = 0;
+    for (const event of catchAllEvents) {
+      const detail =
+        event.detail && typeof event.detail === 'object' && !Array.isArray(event.detail)
+          ? (event.detail as Record<string, unknown>)
+          : null;
+      if (!detail) continue;
+      const eventMailbox =
+        typeof detail.mailboxAddress === 'string' ? detail.mailboxAddress.trim().toLowerCase() : '';
+      const eventDomain =
+        typeof detail.recipientDomain === 'string' ? detail.recipientDomain.trim().toLowerCase() : '';
+      if (eventMailbox && eventMailbox === mailboxAddress) {
+        catchAllDailySent += 1;
+      }
+      if (eventDomain) {
+        catchAllDailyByDomain.set(eventDomain, (catchAllDailyByDomain.get(eventDomain) ?? 0) + 1);
+      }
+    }
+    return {
+      dailySent,
+      weeklySent,
+      dailyCap,
+      weeklyCap,
+      domainHourlyCap,
+      hourlyByDomain,
+      catchAllDailySent,
+      catchAllMailboxDailyCap,
+      catchAllDomainDailyCap,
+      catchAllDailyByDomain,
+    };
   }
 
   /**
-   * 逐封校验：信箱上限 → 发送窗口 → 同收件域限速。
+   * 逐封校验：信箱上限 → 发送窗口 → 同收件域限速 → catch-all 送达控量（收件域/信箱每日上限）。
    * 全部返回顺延（DEFER）：上限/窗口/限速都是临时的，草稿保持待发，等额度或窗口恢复；
    * 永久性拒绝（OPT_OUT/DNC/法域）在发送服务的预检里已先行判定，不经过这里。
    */
@@ -405,16 +472,48 @@ export class OutreachSendControls {
     if (domain && (state.hourlyByDomain.get(domain) ?? 0) >= state.domainHourlyCap) {
       return { action: 'DEFER', code: 'OUTREACH_DOMAIN_RATE_LIMITED' };
     }
+    if (input.isCatchAll) {
+      const effectiveMailboxCap =
+        input.catchAllMailboxDailyCap !== undefined
+          ? Math.min(state.catchAllMailboxDailyCap, Math.max(0, input.catchAllMailboxDailyCap))
+          : state.catchAllMailboxDailyCap;
+      if (state.catchAllDailySent >= effectiveMailboxCap) {
+        return { action: 'DEFER', code: 'OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP' };
+      }
+      const effectiveDomainCap =
+        input.catchAllDomainDailyCap !== undefined
+          ? Math.min(state.catchAllDomainDailyCap, Math.max(0, input.catchAllDomainDailyCap))
+          : state.catchAllDomainDailyCap;
+      if (
+        effectiveDomainCap <= 0 ||
+        (domain && (state.catchAllDailyByDomain.get(domain) ?? 0) >= effectiveDomainCap)
+      ) {
+        return { action: 'DEFER', code: 'OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP' };
+      }
+    }
     return { action: 'SEND' };
   }
 
   /** 确认接收或可能已接收时，递进本批限额计数。 */
-  recordSent(state: BatchControlState, recipientEmail: string): void {
+  recordSent(
+    state: BatchControlState,
+    recipientEmail: string,
+    opts?: { isCatchAll?: boolean },
+  ): void {
     state.dailySent += 1;
     state.weeklySent += 1;
     const domain = recipientEmail.split('@')[1]?.toLowerCase();
     if (domain) {
       state.hourlyByDomain.set(domain, (state.hourlyByDomain.get(domain) ?? 0) + 1);
+    }
+    if (opts?.isCatchAll) {
+      state.catchAllDailySent += 1;
+      if (domain) {
+        state.catchAllDailyByDomain.set(
+          domain,
+          (state.catchAllDailyByDomain.get(domain) ?? 0) + 1,
+        );
+      }
     }
   }
 

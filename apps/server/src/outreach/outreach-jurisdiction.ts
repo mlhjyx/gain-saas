@@ -18,10 +18,11 @@ const EU_B2B_DEFAULT_NOTICE =
  * - DE/AT/CH/CA/AE/SA：UWG §7(2) Nr.2 / CASL / UAE PDPL / Saudi PDPL，B2B 冷邮必须事先明示同意（OPT_IN）；
  * - US：CAN-SPAM opt-out 模型，可发，但页脚必须有真实物理邮政地址；
  * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，但必须告知数据来源与反对方式；
- * - GB/UK：PECR 仅对企业法人实体（Ltd / Limited / PLC / LLP 等）走 OPT_OUT，个体户/非法人必须 CONSENT_REQUIRED；
+ * - GB/UK：按 B2B 合法利益走 OPT_OUT，不再校验有限公司/个体户法人形态（catch-all 统一按全市场送达风险控量）；
  * - 其余 EU/EEA（IT/ES/NL/BE/PL 等）与合法 ISO 3166-1 国家：OPT_OUT（EU 国家默认附公开来源与退订告知页脚）；
  * - 缺失/非法国家代码或禁运国（KP/IR/SY/CU）：REVIEW_REQUIRED，fail-closed。
  */
+/** @deprecated 2026-12-07 起英国不再区分企业法人/个体户，保留导出以兼容既有调用方。 */
 export { isUkCorporateSubscriber };
 
 export function outreachJurisdictionPolicy(

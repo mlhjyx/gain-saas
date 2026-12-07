@@ -50,7 +50,8 @@
   "t0Compliance": {
     "consentRequired": "{country} · Prior opt-in required for cold e-mail",
     "reviewRequired": "{country} · Regional compliance review required",
-    "ukCorporate": "UK · Corporate B2B outreach allowed (PECR)",
+    "b2bLi": "{country} · B2B legitimate-interest outreach allowed (opt-out notice required)",
+    "ukCorporate": "UK · B2B legitimate-interest outreach allowed (opt-out notice required)",
     "gdprLi": "{country} · EU B2B outreach (opt-out notice required)",
     "usCanSpam": "US · Commercial e-mail footer & opt-out required",
     "warmWhatsapp": "{country} · E-mail & compliant manual WhatsApp available",
