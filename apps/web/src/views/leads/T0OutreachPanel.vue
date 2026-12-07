@@ -458,8 +458,10 @@ function complianceTagLabel(tag: string | null | undefined): string {
     case 'REVIEW_REQUIRED': {
       return $t('gainosP0.t0Compliance.reviewRequired', { country });
     }
+    case 'B2B_LI':
+    case 'B2B_LI+ART14':
     case 'PECR_CORPORATE_LI': {
-      return $t('gainosP0.t0Compliance.ukCorporate');
+      return $t('gainosP0.t0Compliance.b2bLi', { country });
     }
     case 'GDPR_LI': {
       return $t('gainosP0.t0Compliance.gdprLi', { country });

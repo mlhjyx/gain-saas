@@ -29,7 +29,13 @@ import {
   GLOBAL_SUPPRESSION_CHANGED, GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, GLOBAL_SUPPRESSION_PENDING, readGlobalSuppressionGate,
 } from './outreach-global-suppression.service.js';
 import type { OutreachDncChecker } from './outreach-dnc.checker.js';
-import { OUTREACH_ELIGIBILITY_CHECKER, type OutreachEligibilityChecker } from './outreach-eligibility.checker.js';
+import {
+  OUTREACH_ELIGIBILITY_CHECKER,
+  type EngineEligibilityCatchAllPolicy,
+  type EngineEligibilityResult,
+  type EngineEligibilityState,
+  type OutreachEligibilityChecker,
+} from './outreach-eligibility.checker.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
 import {
   OutreachAuthorizationConsumer,
@@ -115,6 +121,10 @@ interface DraftPreflight {
   };
   /** 该法域要求的页脚行（US 物理地址 / FR 来源告知），发送时拼装。 */
   footerLines: string[];
+  /** 引擎联系点核验四态（开启 OUTREACH_ENGINE_ELIGIBILITY_ENABLED 时填充，用于 catch-all 送达控量）。 */
+  emailState?: EngineEligibilityState;
+  /** 引擎返回的 catch-all 送达策略上限（可选，只收紧不放宽 SaaS env）。 */
+  catchAllPolicy?: EngineEligibilityCatchAllPolicy | null;
 }
 
 interface PreflightDraft {
@@ -815,16 +825,27 @@ export class OutreachSendService {
         continue;
       }
       // 控制面逐封评估（必须在发送循环内）：计数随本批已成功发送递进，
-      // 否则单批可以突破信箱日/周上限与同域每小时限速。
+      // 否则单批可以突破信箱日/周上限、同域每小时限速与 catch-all 送达控量。
+      const isCatchAll = plan.emailState === 'CATCH_ALL_RISKY';
       const verdict = this.controls.checkDraft(controlState, {
         recipientEmail: draft.recipientEmail,
         countryCode: draft.countryCode,
         now,
+        isCatchAll,
+        catchAllDomainDailyCap: plan.catchAllPolicy?.domainDailyCap,
+        catchAllMailboxDailyCap: plan.catchAllPolicy?.mailboxDailyCap,
       });
       if (!plan.skip && verdict.action === 'DEFER') {
+        const reason =
+          verdict.code === 'OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP'
+            ? '该收件域今日 catch-all 首封控量上限已满，顺延到次日发送'
+            : verdict.code === 'OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP'
+              ? '发件信箱今日 catch-all 控量上限已满，顺延到次日发送'
+              : '信箱额度已满、发送窗口未开或同收件域限速，顺延到下一窗口';
         await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
           code: verdict.code,
-          reason: '信箱额度已满、发送窗口未开或同收件域限速，顺延到下一窗口',
+          reason,
+          ...(isCatchAll ? { emailState: 'CATCH_ALL_RISKY' } : {}),
         });
         deferredCount += 1;
         results.push({ draftId: draft.id, status: 'DEFERRED', error: verdict.code });
@@ -985,7 +1006,15 @@ export class OutreachSendService {
         }
         if (!notSent) {
           potentiallyAccepted += 1;
-          this.controls.recordSent(controlState, draft.recipientEmail);
+          this.controls.recordSent(controlState, draft.recipientEmail, { isCatchAll });
+          if (isCatchAll) {
+            const recipientDomain = draft.recipientEmail.split('@')[1]?.toLowerCase() ?? '';
+            await this.recordDraftEvent(tenant, batchId, draft, 'CATCH_ALL_SEND_RECORDED', {
+              mailboxAddress: effectiveMailboxAddress.toLowerCase(),
+              recipientDomain,
+              emailState: 'CATCH_ALL_RISKY',
+            }).catch(() => undefined);
+          }
         }
         results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? message : HANDOFF_UNCONFIRMED });
         continue;
@@ -1000,7 +1029,15 @@ export class OutreachSendService {
         latencyMs: Date.now() - attemptStartedAt,
       });
       potentiallyAccepted += 1;
-      this.controls.recordSent(controlState, draft.recipientEmail);
+      this.controls.recordSent(controlState, draft.recipientEmail, { isCatchAll });
+      if (isCatchAll) {
+        const recipientDomain = draft.recipientEmail.split('@')[1]?.toLowerCase() ?? '';
+        await this.recordDraftEvent(tenant, batchId, draft, 'CATCH_ALL_SEND_RECORDED', {
+          mailboxAddress: effectiveMailboxAddress.toLowerCase(),
+          recipientDomain,
+          emailState: 'CATCH_ALL_RISKY',
+        }).catch(() => undefined);
+      }
       if (mailboxAsset) {
         await this.mailboxes.recordSend(mailboxAsset, draft.recipientEmail, now).catch(async () => {
           await this.recordDraftEvent(tenant, batchId, draft, 'MAILBOX_COUNTER_STALE', {
@@ -1548,13 +1585,14 @@ export class OutreachSendService {
       }
     }
     // 可投递性预检（缺口 3，P1-16 接线）：置于 DNC 合规门之后——合规优先，
-    // 且被合规门拦下的草稿不再消耗引擎调用。质量门：引擎四态里只有 state=VALID
-    // （allowedActions 含 outreach）放行；引擎不可达与合规门同语义 fail-closed
+    // 且被合规门拦下的草稿不再消耗引擎调用。质量门：引擎四态里 VALID 或通过送达风控门槛的
+    // CATCH_ALL_RISKY（allowedActions 含 outreach）放行，其中 CATCH_ALL_RISKY 透传状态给
+    // 发送控制面执行全市场统一的收件域/信箱每日控量；引擎不可达与合规门同语义 fail-closed
     // （整批拒绝），开关关闭时不调用。
     if (this.config.OUTREACH_ENGINE_ELIGIBILITY_ENABLED === true) {
       const forCheck = drafts.filter((draft) => !result.get(draft.id)?.skip);
       if (forCheck.length > 0) {
-        let outcomes: Map<string, { state: string; allowedActions: string[]; recommendedChannel?: string }>;
+        let outcomes: Map<string, EngineEligibilityResult>;
         try {
           outcomes = await this.eligibility.check(
             tenant,
@@ -1570,19 +1608,26 @@ export class OutreachSendService {
         }
         for (const draft of forCheck) {
           const outcome = outcomes.get(draft.recipientEmail.trim().toLowerCase());
+          const entry = result.get(draft.id)!;
           if (!outcome || !outcome.allowedActions.includes('outreach')) {
-            const entry = result.get(draft.id)!;
             entry.skip = {
               code: `OUTREACH_ELIGIBILITY_BLOCKED: ${outcome?.state ?? 'UNKNOWN'}`,
               message:
-                outcome?.recommendedChannel === 'linkedin_first'
-                  ? '该联系人属于 Catch-All 全收域或严格法域，建议改走领英人工首触达（不发冷邮）'
-                  : '引擎联系人核验未通过（仅核验有效 VALID 的邮箱可发送）',
+                outcome?.state === 'CATCH_ALL_RISKY'
+                  ? '该 Catch-All 邮箱当前策略未放行（评分低于送达门槛、catch-all 发送已关闭或法域需事先同意）'
+                  : outcome?.recommendedChannel === 'linkedin_first'
+                    ? '该联系人所在法域需事先同意，建议改走领英人工首触达（不发冷邮）'
+                    : '引擎联系人核验未通过（仅 VALID 或通过送达控量门槛的 CATCH_ALL_RISKY 邮箱可发送）',
               countryCode: normalizeCountry(draft.countryCode),
               jurisdictionPolicy: outreachJurisdictionPolicy(draft.countryCode, {
                 companyName: draft.companyName,
               }),
             };
+          } else {
+            entry.emailState = outcome.state;
+            if (outcome.catchAllPolicy !== undefined) {
+              entry.catchAllPolicy = outcome.catchAllPolicy;
+            }
           }
         }
       }

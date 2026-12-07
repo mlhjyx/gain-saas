@@ -785,6 +785,26 @@ export const ENGINE_ERROR_COPY = {
       next: "No action needed: this message is deferred to the next hour and the draft stays in the batch.",
     },
   },
+  OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP: {
+    title: '该收件域今日全收邮箱发送额度已满',
+    why: 'Catch-All 全收域存在异步退信风险，系统对同一收件域每天限制首封发送数量（默认 1 封/天），以保护发信域名声誉。',
+    next: '无需操作：该封已顺延，草稿保留在批次里，明天再发即可。',
+    en: {
+      title: "Daily catch-all quota reached for this recipient domain",
+      why: "Catch-all domains carry higher asynchronous bounce risk, so daily catch-all sends per recipient domain are capped (default 1/day) to protect sender reputation.",
+      next: "No action needed: this message is deferred and the draft stays in the batch for tomorrow.",
+    },
+  },
+  OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP: {
+    title: '发件信箱今日全收邮箱额度已满',
+    why: '为避免全收邮箱集中退信触发退信熔断，单个发件信箱每天限制 Catch-All 发送上限（默认 5 封/天）。',
+    next: '无需操作：该封已顺延，草稿保留在批次里，明天或切换其他发件信箱再发即可。',
+    en: {
+      title: "Today's catch-all sending quota for this mailbox is used up",
+      why: "Daily catch-all sends per mailbox are capped (default 5/day) to keep bounce rates below the circuit-breaker threshold.",
+      next: "No action needed: this message is deferred and the draft stays in the batch for tomorrow.",
+    },
+  },
   OUTREACH_MAILBOX_PAUSED: {
     title: '发送已暂停：退信率超过熔断线',
     why: '滚动 7 天的硬退信率达到 5% 熔断线，继续发送会损害域名声誉，整批已停止。',

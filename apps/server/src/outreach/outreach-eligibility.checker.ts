@@ -20,14 +20,25 @@ export interface EngineEligibilityD3Policy {
   recommendedSequence: string[];
 }
 
+export interface EngineEligibilityCatchAllPolicy {
+  mode: 'OFF' | 'SHADOW' | 'LIMITED' | 'ON';
+  minScore: number;
+  allowed: boolean;
+  tier: 'normal' | 'gray' | 'suppressed';
+  domainDailyCap?: number;
+  mailboxDailyCap?: number;
+}
+
 export interface EngineEligibilityResult {
   found: boolean;
   state: EngineEligibilityState;
   score: number | null;
-  /** 仅 state==='VALID' 且合规允许时含 'outreach'——发送门以此为唯一放行依据（fail-closed）。 */
+  /** VALID 或通过送达风控门槛的 CATCH_ALL_RISKY（且法域允许）时含 'outreach'——发送门以此为唯一放行依据（fail-closed）。 */
   allowedActions: string[];
-  /** Batch 1.4-C：Catch-All 且有领英或 D3 严格法域时引擎建议 linkedin_first。 */
+  /** Batch 1.4-C：需事先同意或被抑制的 Catch-All 且有领英时引擎建议 linkedin_first。 */
   recommendedChannel?: EngineRecommendedChannel;
+  /** 全市场 catch-all 送达控量策略（非 CATCH_ALL_RISKY 时为 null；旧镜像不返回时为 undefined）。 */
+  catchAllPolicy?: EngineEligibilityCatchAllPolicy | null;
   /** Batch 1.4-C：引擎侧 D3 法域多通道合规裁决（旧镜像不返回时为 undefined）。 */
   d3Policy?: EngineEligibilityD3Policy | null;
 }
@@ -96,6 +107,38 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
           row.recommendedChannel === 'manual_review'
             ? row.recommendedChannel
             : undefined;
+        const caRaw =
+          row.catchAllPolicy && typeof row.catchAllPolicy === 'object'
+            ? (row.catchAllPolicy as Record<string, unknown>)
+            : null;
+        const caMode =
+          caRaw?.mode === 'OFF' ||
+          caRaw?.mode === 'SHADOW' ||
+          caRaw?.mode === 'LIMITED' ||
+          caRaw?.mode === 'ON'
+            ? caRaw.mode
+            : undefined;
+        const caTier =
+          caRaw?.tier === 'normal' || caRaw?.tier === 'gray' || caRaw?.tier === 'suppressed'
+            ? caRaw.tier
+            : undefined;
+        const catchAllPolicy: EngineEligibilityCatchAllPolicy | null | undefined =
+          row.catchAllPolicy === null
+            ? null
+            : caRaw && caMode && caTier && typeof caRaw.minScore === 'number'
+              ? {
+                  mode: caMode,
+                  minScore: caRaw.minScore,
+                  allowed: caRaw.allowed === true,
+                  tier: caTier,
+                  ...(typeof caRaw.domainDailyCap === 'number'
+                    ? { domainDailyCap: caRaw.domainDailyCap }
+                    : {}),
+                  ...(typeof caRaw.mailboxDailyCap === 'number'
+                    ? { mailboxDailyCap: caRaw.mailboxDailyCap }
+                    : {}),
+                }
+              : undefined;
         const d3Raw = row.d3Policy && typeof row.d3Policy === 'object' ? (row.d3Policy as Record<string, unknown>) : null;
         const d3Policy: EngineEligibilityD3Policy | null | undefined =
           row.d3Policy === null
@@ -119,6 +162,7 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
             ? row.allowedActions.filter((a): a is string => typeof a === 'string')
             : [],
           ...(recChannel !== undefined ? { recommendedChannel: recChannel } : {}),
+          ...(catchAllPolicy !== undefined ? { catchAllPolicy } : {}),
           ...(d3Policy !== undefined ? { d3Policy } : {}),
         });
       }
