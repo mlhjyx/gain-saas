@@ -151,6 +151,7 @@ export interface WorkspaceChannelCheckResult extends ChannelSuppressionStatus {
 }
 
 export interface CompanyChannelItem {
+  phone_ext?: string | null;
   channel: 'email' | 'phone' | 'form_url' | string;
   value: string;
   email_type?: string | null;
@@ -174,7 +175,10 @@ export interface LeadChannelSummary {
   socials: Array<{ platform: string; url: string }>;
   decisionMakerCount: number;
   verifiedEmailCount: number;
+  published_number_summary?: PublishedNumberSummary;
 }
+
+export type PublishedNumberSummary = NonNullable<EngineLeadPackage['published_number_summary']>;
 
 type LeadListItem = operations['LeadController_list_v1']['responses'][200]['content']['application/json']['data'][number];
 export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'hasNamedContactEmail'> {
@@ -200,6 +204,9 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
 export type ContactPointStatus = 'UNVERIFIED' | 'VALID' | 'RISKY' | 'INVALID' | 'BLOCKED' | string;
 
 export interface CanonicalContactPoint {
+  rawLabel?: string | null;
+  pageLocation?: string | null;
+  alsoCompanyHotline?: boolean;
   id: string;
   type: 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'external_id' | string;
   value: string;
@@ -250,7 +257,15 @@ export interface CanonicalCompanyDetail {
   contactChannels?: CompanyChannelItem[];
   contactPoints?: Array<{ kind: string; value: string; status: string }>;
   socialProfiles?: SocialProfileItem[];
+  publishedNumbers?: CompanyPublishedNumber[];
+  unifiedContactMethods?: EngineCompanyDetail['unifiedContactMethods'];
 }
+
+type EngineCompanyDetail = operations['DiscoveryController_getCompany_v1']['responses'][200]['content']['application/json']['data'];
+export type CompanyPublishedNumber = NonNullable<EngineCompanyDetail['publishedNumbers']>[number];
+type AssignNumberOperation = operations['DiscoveryController_assignPublishedNumberContact_v1'];
+export type PublishedNumberAssignment = AssignNumberOperation['requestBody']['content']['application/json'];
+type PublishedNumberAssignmentResult = AssignNumberOperation['responses'][200]['content']['application/json']['data'];
 
 /** GDPR Art.6 的合法性基础；发现决策人必须显式给出，猜测/验证人名邮箱同理。 */
 export type LawfulBasisKind = 'legitimate_interest' | 'consent' | 'contract' | 'legal_obligation';
@@ -452,6 +467,7 @@ export interface LeadPackage {
   identifiers?: Record<string, string | null>;
   contact_points?: Array<{ kind: string; url: string; status: string }>;
   company_channels?: CompanyChannelItem[];
+  published_number_summary?: PublishedNumberSummary;
   social_profiles?: SocialProfileItem[];
   suggested_contact_path?: { kind: string; url: string; legal_note: string } | null;
   /** 意向信号（引擎 intent events，最多 3 条）：type 原样、at 为 ISO、url 仅 https。 */
@@ -1358,6 +1374,10 @@ export const gainosApi = {
     pagedGet<CanonicalCompanyListItem>('/canonical-companies', params),
   canonicalCompany: (companyId: string) =>
     requestClient.get<CanonicalCompanyDetail>(`/canonical-companies/${companyId}`),
+  assignPublishedNumber: (companyId: string, numberId: string, input: PublishedNumberAssignment) =>
+    requestClient.post<PublishedNumberAssignmentResult>(
+      `/canonical-companies/${encodeURIComponent(companyId)}/published-numbers/${encodeURIComponent(numberId)}/assign-contact`, input,
+    ),
   discoverContacts: (companyId: string, input: DiscoverContactsInput) =>
     requestClient.post<DiscoverContactsResult>(`/canonical-companies/${companyId}/discover-contacts`, input),
   enrichContacts: (companyId: string, input: EnrichContactsInput) =>
@@ -1965,6 +1985,7 @@ export interface T0CheckPayload {
   formUrl?: string | null;
   leadStatus?: string | null;
   sanctionsHold?: boolean;
+  publishedNumber?: import('@gain-saas/shared').PublishedNumberActionInput;
 }
 
 export interface T0CheckResult {
@@ -1976,6 +1997,7 @@ export interface T0CheckResult {
   recommendedSequence: Array<'mailto' | 'linkedin' | 'whatsapp' | 'form'>;
   consentStatus: 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
   suppressionReasons: string[];
+  publishedNumberAction?: import('@gain-saas/shared').PublishedNumberActionVerdict;
   channelSuppressions?: {
     email: import('@gain-saas/shared').ChannelSuppressionStatus | null;
     phone: import('@gain-saas/shared').ChannelSuppressionStatus | null;
@@ -1991,8 +2013,9 @@ export interface T0CheckResult {
 
 export interface T0TouchPayload {
   leadId: string;
-  channel: 'mailto' | 'linkedin' | 'whatsapp' | 'form';
+  channel: import('@gain-saas/shared').T0TouchChannel;
   target?: string | null;
+  publishedNumber?: import('@gain-saas/shared').PublishedNumberActionInput;
   note?: string | null;
   outcome?: 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';
 }
@@ -2000,7 +2023,7 @@ export interface T0TouchPayload {
 export interface T0TouchRecord {
   id: string;
   leadId: string;
-  channel: 'mailto' | 'linkedin' | 'whatsapp' | 'form';
+  channel: import('@gain-saas/shared').T0TouchChannel;
   targetMasked: string | null;
   note: string | null;
   outcome: 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';

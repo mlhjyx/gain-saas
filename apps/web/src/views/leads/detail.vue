@@ -77,6 +77,7 @@ import JudgeDimensions from './judge-dimensions.vue';
 import LeadCompanyChannels from './lead-company-channels.vue';
 import LeadContactCompany from './lead-contact-company.vue';
 import T0OutreachPanel from './T0OutreachPanel.vue';
+import { t0TouchChannelLabel } from './published-number-actions';
 import {
   displayLeadScore,
   isMachineAggregate,
@@ -164,6 +165,7 @@ const error = ref<{ next?: string; title: string } | null>(null);
 
 const ACCEPTED_LEAD_STATUSES = new Set(['QUALIFIED', 'CONTACTED', 'CONVERTED']);
 const decisionMakerRef = ref<{ refresh: (options?: { silent?: boolean }) => Promise<void> } | null>(null);
+const outreachPanel = ref<InstanceType<typeof T0OutreachPanel> | null>(null);
 const hasActiveCompanyEnrichment = ref(false);
 const trackedRunId = ref<string | null>(null);
 const runStreaming = ref<StreamingProgressDto | null>(null);
@@ -692,6 +694,7 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
           : '',
       sourceUrl: safePublicUrl(item.source_url),
       sourceLabel: item.source_type === 'homepage' ? $t('gainosContactOverview.companyWebsiteSource') : undefined,
+      phoneExt: item.phone_ext,
       suppressType: kind,
       suppression: item.suppression ?? null,
       value: item.value,
@@ -935,20 +938,20 @@ function onSuppressionUpdated(payload: {
     const nextChannels = (pkg.value.company_channels ?? []).map((ch) => {
       if (
         (ch.channel === 'email' || ch.channel === 'phone') &&
-        ch.channel === payload.channelType &&
+        (ch.channel === payload.channelType || (payload.status.suppressed && ch.channel === 'phone' && payload.channelType === 'whatsapp')) &&
         resolveSuppressibleChannelValue(ch.channel, ch.value) === canonicalTarget
       ) {
-        return { ...ch, suppression: { ...payload.status } };
+        return { ...ch, suppression: { ...payload.status, revocable: ch.channel === payload.channelType && payload.status.revocable } };
       }
       return ch;
     });
     const nextProfiles = (pkg.value.social_profiles ?? []).map((profile) => {
       if (
         profile.platform.toLowerCase() === 'whatsapp' &&
-        (payload.channelType === 'whatsapp' || payload.channelType === 'phone') &&
+        (payload.channelType === 'whatsapp' || (payload.status.suppressed && payload.channelType === 'phone')) &&
         resolveSuppressibleChannelValue('whatsapp', profile.url) === canonicalTarget
       ) {
-        return { ...profile, suppression: { ...payload.status } };
+        return { ...profile, suppression: { ...payload.status, revocable: payload.channelType === 'whatsapp' && payload.status.revocable } };
       }
       return profile;
     });
@@ -958,9 +961,14 @@ function onSuppressionUpdated(payload: {
       social_profiles: nextProfiles,
     };
   }
+  refreshContactChannels();
+}
+
+function refreshContactChannels(): void {
   suppressionVersion.value += 1;
   void load({ background: true });
-  void loadInspectorContacts({ silent: true });
+  if (tab.value === 'people') void decisionMakerRef.value?.refresh({ silent: true });
+  else void loadInspectorContacts({ silent: true });
 }
 
 async function load(options: { background?: boolean } = {}): Promise<void> {
@@ -1221,6 +1229,11 @@ function onTouchesUpdated(rows: T0TouchRecord[]): void {
   outcomeTouches.value = Array.isArray(rows) ? rows : [];
 }
 
+function refreshRecordedTouches(): void {
+  if (outreachPanel.value) void outreachPanel.value.reloadTouches();
+  else if (outcomesLoaded.value) void loadOutcomes();
+}
+
 function enrichmentTimelineStatus(status?: string): string {
   const normalized = (status ?? 'UNKNOWN').toUpperCase();
   const key = `gainosB4.leadsDetail.enrichment.status.${normalized}` as Parameters<typeof $t>[0];
@@ -1374,7 +1387,7 @@ const outcomeTimeline = computed<OutcomeTimelineItem[]>(() => {
   }
 
   for (const touch of outcomeTouches.value) {
-    const channelText = $t(`gainos.leads.t0.channel.${touch.channel}` as Parameters<typeof $t>[0]);
+    const channelText = t0TouchChannelLabel(touch.channel);
     const outcomeText = $t(`gainos.leads.t0.outcome.${touch.outcome}` as Parameters<typeof $t>[0]);
     const detailParts = [touch.targetMasked, touch.note].filter(Boolean).join(' · ');
     items.push({
@@ -1763,6 +1776,8 @@ watch(leadId, () => {
                   hide-official-channels
                   @enrichment-state="onEnrichmentState"
                   @enrichment-updated="onEnrichmentUpdated"
+                  @published-updated="refreshContactChannels"
+                  @touch-recorded="refreshRecordedTouches"
                   @suppression-updated="onSuppressionUpdated"
                 >
                   <template #company-overview="{ affiliated }">
@@ -1783,9 +1798,10 @@ watch(leadId, () => {
                       </Button>
                     </div>
                   </template>
-                  <template #company-channels>
+                  <template #company-channels="{ methods }">
                     <LeadCompanyChannels
                       :can-manage-suppression="isAdmin"
+                      :methods="methods"
                       :groups="companyChannelGroups"
                       :legal-note="pkg.suggested_contact_path?.legal_note"
                       :restricted="contactRestricted"
@@ -1811,6 +1827,12 @@ watch(leadId, () => {
                     data-gs="decision-makers-admin-only"
                   >
                     {{ $t('gainosContactOverview.adminOnly') }}
+                  </p>
+                  <p
+                    v-if="!contactRestricted && pkg.published_number_summary && (pkg.published_number_summary.hotline_count || pkg.published_number_summary.unverified_count)"
+                    class="m-0 text-sm text-[var(--gs-fg-muted)]" data-gs="published-number-summary"
+                  >
+                    {{ $t('gainosContactOverview.published.summary', { hotlines: pkg.published_number_summary.hotline_count, unverified: pkg.published_number_summary.unverified_count }) }}
                   </p>
                 </template>
               </div>
@@ -1926,6 +1948,7 @@ watch(leadId, () => {
           <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态。 -->
           <T0OutreachPanel
             v-if="outreachOpenedFor === pkg.lead_id"
+            ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
             :draft="draft"

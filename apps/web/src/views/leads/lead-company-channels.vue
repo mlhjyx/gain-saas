@@ -8,6 +8,7 @@ export interface CompanyChannelGroup {
   entries: Array<{
     copyable: boolean;
     href: string;
+    phoneExt?: string | null;
     sourceLabel?: string;
     sourceUrl?: string;
     suppressType?: WorkspaceSuppressionChannelType;
@@ -21,6 +22,8 @@ export interface CompanyChannelGroup {
 </script>
 
 <script lang="ts" setup>
+import type { CanonicalCompanyDetail } from '#/api/gainos';
+import { computed } from 'vue';
 import ChannelSuppressionAction from '#/components/gainos/channel-suppression-action.vue';
 import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import { $t } from '#/locales';
@@ -28,12 +31,21 @@ import { $t } from '#/locales';
 import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
 
-defineProps<{
+const props = defineProps<{
+  methods?: CanonicalCompanyDetail['unifiedContactMethods'];
   canManageSuppression?: boolean;
   groups: CompanyChannelGroup[];
   legalNote?: string;
   restricted: boolean;
 }>();
+
+const evidenceByChannel = computed(() => new Map(
+  (props.methods ?? []).filter(method => method.scope === 'COMPANY')
+    .map(method => [JSON.stringify([method.channel, method.value, method.phoneExt ?? null]), method]),
+));
+function evidenceFor(kind: string, entry: CompanyChannelGroup['entries'][number]) {
+  return evidenceByChannel.value.get(JSON.stringify([kind, entry.value, entry.phoneExt ?? null]));
+}
 
 const emit = defineEmits<{
   'suppression-updated': [
@@ -62,6 +74,8 @@ const emit = defineEmits<{
           :key="`${entry.value}-${index}`"
           :copyable="entry.copyable"
           :href="entry.suppression?.suppressed ? '' : entry.href"
+          :raw-label="evidenceFor(group.kind, entry)?.rawLabel"
+          :page-location="evidenceFor(group.kind, entry)?.pageLocation"
           :source-label="entry.sourceLabel"
           :source-url="entry.sourceUrl"
           :value="entry.value"

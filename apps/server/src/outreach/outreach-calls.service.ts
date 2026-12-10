@@ -293,6 +293,57 @@ export class OutreachCallsService {
     return rows.map((row) => this.decryptAttempt(tenant.workspaceId, row));
   }
 
+  async checkPublishedNumber(
+    tenant: OutreachTenant,
+    contactRef: string,
+    phoneE164: string,
+    requiresBasis: boolean,
+    unverified: boolean,
+  ): Promise<'SUPPRESSED' | 'CALL_BASIS_REQUIRED' | null> {
+    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (await this.findPhoneOptOut(tx, tenant, contactRef)) return 'SUPPRESSED';
+      if (!requiresBasis) return null;
+
+      const today = dayStart(new Date());
+      const bases = await tx.outreachCallBasis.findMany({
+        where: {
+          workspaceId: tenant.workspaceId,
+          contactRef,
+          validUntil: { gte: today },
+          reviewedAt: { lte: new Date() },
+          ...(unverified ? { triggerType: { not: 'published_buying_role' } } : {}),
+        },
+      });
+      for (const basis of bases) {
+        if (this.decryptBasis(tenant.workspaceId, basis).phoneE164 !== phoneE164) continue;
+        const maxValidUntil = new Date(basis.collectedAt);
+        maxValidUntil.setUTCDate(maxValidUntil.getUTCDate() + MAX_BASIS_VALID_DAYS);
+        if (basis.validUntil > maxValidUntil) continue;
+        const script = await tx.outreachTemplateVersion.findFirst({
+          where: {
+            id: basis.scriptTemplateId, workspaceId: tenant.workspaceId, kind: 'phone_script', state: 'ACTIVE',
+          },
+        });
+        if (!script) continue;
+        const review = await tx.legalReview.findFirst({
+          where: {
+            id: basis.legalReviewId, workspaceId: tenant.workspaceId, subjectKind: 'phone_script', verdict: 'APPROVED',
+            ...(this.config.OUTREACH_LEGAL_REQUIRE_COUNSEL ? { reviewerKind: 'LAWYER' } : {}),
+          },
+        });
+        if (review) return null;
+      }
+      return 'CALL_BASIS_REQUIRED';
+    });
+  }
+
+  private findPhoneOptOut(tx: Prisma.TransactionClient, tenant: OutreachTenant, contactRef: string) {
+    return tx.outreachConsent.findFirst({
+      where: { workspaceId: tenant.workspaceId, contactRef, channel: 'phone', status: 'OPT_OUT' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+  }
+
   async createAttempt(tenant: OutreachTenant, basisId: string, input: CallAttemptInput) {
     const outcome = typeof input.outcome === 'string' ? input.outcome : '';
     if (!(CALL_OUTCOMES as readonly string[]).includes(outcome)) {
@@ -341,15 +392,7 @@ export class OutreachCallsService {
             },
           });
         }
-        const phoneOptOut = await tx.outreachConsent.findFirst({
-          where: {
-            workspaceId: tenant.workspaceId,
-            contactRef: basis.contactRef,
-            channel: 'phone',
-            status: 'OPT_OUT',
-          },
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        });
+        const phoneOptOut = await this.findPhoneOptOut(tx, tenant, basis.contactRef);
         if (phoneOptOut) {
           throw new ConflictException({
             error: {

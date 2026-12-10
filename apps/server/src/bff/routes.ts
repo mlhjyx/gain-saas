@@ -131,6 +131,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   // 两个 scope 都只映射给 saas-admin(见 deploy/engine-integration.md 的 role map)。
   // 部署侧 scope 未就绪时这些路由按「授权对接未就绪」502 降级。
   { method: 'GET', saasPath: 'canonical-companies/:id', enginePath: '/canonical-companies/:id', access: 'admin' },
+  { method: 'POST', saasPath: 'canonical-companies/:id/published-numbers/:numberId/assign-contact', enginePath: '/canonical-companies/:id/published-numbers/:numberId/assign-contact', access: 'admin' },
   { method: 'POST', saasPath: 'canonical-companies/:id/discover-contacts', enginePath: '/canonical-companies/:id/discover-contacts', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   { method: 'POST', saasPath: 'canonical-companies/:id/enrich-contacts', enginePath: '/canonical-companies/:id/enrich-contacts', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   // 联系人补强结果与质量事实（Batch 1.6 / Track 3B）：
