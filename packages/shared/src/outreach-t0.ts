@@ -13,6 +13,88 @@ export type D3JurisdictionPolicy = 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQU
 export type T0ConsentState = 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
 export type T0ChannelKey = 'mailto' | 'linkedin' | 'whatsapp' | 'form';
 
+export const PUBLISHED_NUMBER_CHANNELS = [
+  'phone', 'whatsapp', 'wechat', 'telegram', 'line', 'zalo', 'viber', 'kakao',
+] as const;
+export type PublishedNumberChannel = (typeof PUBLISHED_NUMBER_CHANNELS)[number];
+export type T0TouchChannel = T0ChannelKey | PublishedNumberChannel;
+export type PublishedNumberAction = 'open' | 'copy';
+
+export interface PublishedNumberActionInput {
+  id: string;
+  action: PublishedNumberAction;
+  target: string;
+  confirmedSourceUrl?: string;
+}
+
+export type PublishedNumberActionVerdict =
+  | { allowed: true }
+  | { allowed: false; reasonCode:
+      | 'DNC_UNAVAILABLE'
+      | 'SUPPRESSED'
+      | 'SANCTIONS_HOLD'
+      | 'CALL_BASIS_REQUIRED'
+      | 'SOURCE_CONFIRMATION_REQUIRED' };
+
+interface PublishedNumberActionTarget {
+  channel: PublishedNumberChannel;
+  outreachPhoneE164?: string | null;
+  phoneExt?: string | null;
+  actionHref: string | null;
+  copyValue: string | null;
+}
+
+const PUBLISHED_NUMBER_E164 = /^\+[1-9]\d{6,14}$/u;
+const MESSAGING_HOSTS: Partial<Record<PublishedNumberChannel, readonly string[]>> = {
+  whatsapp: ['wa.me', 'api.whatsapp.com', 'www.whatsapp.com', 'whatsapp.com'],
+  telegram: ['t.me', 'telegram.me'],
+  line: ['line.me', 'lin.ee'],
+  zalo: ['zalo.me'],
+  viber: ['invite.viber.com', 'chats.viber.com'],
+  kakao: ['pf.kakao.com', 'open.kakao.com'],
+};
+
+export function publishedNumberActionValue(
+  row: PublishedNumberActionTarget,
+  action: PublishedNumberAction,
+): string | null {
+  const value = (action === 'open' ? row.actionHref : row.copyValue)?.trim();
+  if (!value || value.length > 500 || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+  const phone = row.outreachPhoneE164;
+  if (phone != null && !PUBLISHED_NUMBER_E164.test(phone)) return null;
+  if (row.channel === 'phone' && !phone) return null;
+  if (action === 'copy') return value;
+
+  if (row.channel === 'phone') {
+    if (!/^tel:\+?\d{5,15}(?:;ext=\d{1,8})?$/iu.test(value)) return null;
+    const ext = row.phoneExt;
+    return ext && !/^\d{1,8}$/u.test(ext) ? null : `tel:${phone}${ext ? `;ext=${ext}` : ''}`;
+  }
+  if (row.channel === 'viber' && phone &&
+    value === `viber://chat?number=${encodeURIComponent(phone)}`) {
+    return value;
+  }
+  if (!/^https:\/\//iu.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (!MESSAGING_HOSTS[row.channel]?.includes(url.hostname) || url.username || url.password ||
+      url.port || url.pathname === '/') {
+      return null;
+    }
+    if (row.channel === 'whatsapp') {
+      // Direct manual chat, with no prefilled text or other URL parameters.
+      if (phone) return `https://wa.me/${phone.slice(1)}`;
+      return url.hostname === 'wa.me' && /^\/message\/[a-z0-9_-]{4,128}\/?$/iu.test(url.pathname)
+        ? `${url.origin}${url.pathname}` : null;
+    }
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+
 export const STRICT_CONSENT_COUNTRIES: ReadonlySet<string> = new Set([
   'DE',
   'AT',

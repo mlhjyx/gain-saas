@@ -315,7 +315,7 @@ export interface paths {
         put?: never;
         /**
          * 批量查询邮箱的四态与可触达动作（服务令牌）
-         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 的 catchAllPolicy 当前恒为 mode=OFF/allowed=false（灰度策略表属 P1-13，策略不存在=一律拒发）。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
+         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
          */
         post: operations["ContactEligibilityController_check_v1"];
         delete?: never;
@@ -1552,6 +1552,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将已核实的公布号码认领到本公司具名联系人 */
+        post: operations["DiscoveryController_assignPublishedNumberContact_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/canonical-companies/{id}/discover-contacts": {
         parameters: {
             query?: never;
@@ -1603,7 +1620,7 @@ export interface paths {
         put?: never;
         /**
          * 邮箱验证（Waterfall 第7步）：状态回写 UNVERIFIED→VALID|RISKY|INVALID|BLOCKED
-         * @description 合规门：职能邮箱默认自动验证；人名邮箱（个人数据）需 lawfulBasis 或 allowPersonalWithoutBasis，否则 BLOCKED（不探测）。
+         * @description 邮箱验证门：职能邮箱默认自动验证；人名邮箱（个人数据）默认允许无单条 LIA 验证（仍先拦公司级禁联，显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时返回 BLOCKED，不探测）。
          */
         post: operations["DiscoveryController_verify_v1"];
         delete?: never;
@@ -1623,7 +1640,7 @@ export interface paths {
         put?: never;
         /**
          * 猜测缺邮箱决策人的邮箱（排列/格式学习 + SMTP RCPT 验证 → 落库）
-         * @description 合规门：猜出的都是人名邮箱（个人数据），需 lawfulBasis 或 allowPersonalWithoutBasis，否则一律 blocked（零探测）。RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；suppression 命中不落。
+         * @description 邮箱验证门：猜出的都是人名邮箱（个人数据），默认允许无单条 LIA 验证（显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时一律 blocked，零探测）。RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；公司级禁联命中不探测、不落库。
          */
         post: operations["DiscoveryController_guessEmails_v1"];
         delete?: never;
@@ -8216,13 +8233,17 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        /** @description CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence） */
+                        /** @description CanonicalCompany（归一视图 + 联系人 + 全渠道联系方式 + 统一读视图 + 字段级 Evidence） */
                         data: {
                             company?: {
                                 contacts?: ({
                                     /** Format: uuid */
                                     id?: string;
                                     fullName?: string;
+                                    title?: string | null;
+                                    buyingRole?: string | null;
+                                    affiliationStatus?: string | null;
+                                    roleStatus?: string | null;
                                     /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                     nameDerivedPendingReview?: boolean;
                                     suppression?: {
@@ -8236,6 +8257,25 @@ export interface operations {
                                         scope: "workspace" | "global" | null;
                                     };
                                     contactPoints?: ({
+                                        /** Format: uuid */
+                                        id?: string;
+                                        type?: string;
+                                        value?: string;
+                                        status?: string;
+                                        emailType?: string | null;
+                                        /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                        phoneType?: string | null;
+                                        phoneExt?: string | null;
+                                        sourceType?: string | null;
+                                        sourceUrl?: string | null;
+                                        /** Format: date-time */
+                                        firstSeenAt?: string | null;
+                                        /** Format: date-time */
+                                        lastSeenAt?: string | null;
+                                        actionHref?: string | null;
+                                        copyValue?: string | null;
+                                        /** @enum {string} */
+                                        outreachMode?: "AUTO_EMAIL_ELIGIBLE" | "MANUAL_DIRECT" | "PROFILE_VIEW_ONLY" | "BLOCKED";
                                         suppression?: {
                                             suppressed: boolean;
                                             reason: string | null;
@@ -8255,11 +8295,273 @@ export interface operations {
                             } & {
                                 [key: string]: unknown;
                             };
+                            contactChannels?: {
+                                /** @description 公司级 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk */
+                                channel: string;
+                                value: string;
+                                email_type?: string | null;
+                                /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                phone_type?: string | null;
+                                phone_ext?: string | null;
+                                /** @description 是否经官网自有源确认主体归属；false 表示第三方来源待核（D3=A） */
+                                subject_verified?: boolean;
+                                status: string;
+                                source_type: string;
+                                acquisition_method?: string | null;
+                                published_on_official_site_other_domain?: boolean;
+                                source_url?: string | null;
+                                /** Format: date-time */
+                                first_seen_at?: string | null;
+                                /** Format: date-time */
+                                last_seen_at?: string | null;
+                                action_href?: string | null;
+                                copy_value?: string | null;
+                                /** @enum {string} */
+                                outreach_mode?: "AUTO_EMAIL_ELIGIBLE" | "MANUAL_DIRECT" | "PROFILE_VIEW_ONLY" | "BLOCKED";
+                                suppression?: {
+                                    suppressed: boolean;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "workspace" | "global" | null;
+                                };
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
+                            }[];
+                            contactPoints?: {
+                                kind: string;
+                                value: string;
+                                status: string;
+                            }[];
+                            socialProfiles?: {
+                                platform: string;
+                                url: string;
+                                source: string;
+                                subject_verified?: boolean;
+                                suppression?: {
+                                    suppressed: boolean;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "workspace" | "global" | null;
+                                };
+                            }[];
+                            publishedNumbers?: {
+                                /** @enum {string} */
+                                scope: "PUBLISHED_NUMBER";
+                                /** Format: uuid */
+                                companyId: string;
+                                companyName: string;
+                                companyCountry: string | null;
+                                /** Format: uuid */
+                                contactId: string | null;
+                                personFullName: string | null;
+                                personTitle: string | null;
+                                buyingRole: string | null;
+                                affiliationStatus: string | null;
+                                /** @enum {string} */
+                                channel: "phone" | "whatsapp" | "wechat" | "telegram" | "line" | "zalo" | "viber" | "kakao";
+                                value: string;
+                                /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                phoneType: string | null;
+                                phoneExt: string | null;
+                                emailType: string | null;
+                                actionHref: string | null;
+                                copyValue: string | null;
+                                sourceUrl: string | null;
+                                sourceType: string | null;
+                                acquisitionMethod: string | null;
+                                /** Format: date-time */
+                                firstSeenAt: string | null;
+                                /** Format: date-time */
+                                lastSeenAt: string | null;
+                                /** @enum {string} */
+                                verificationState: "VALID" | "UNVERIFIED" | "RISKY" | "INVALID";
+                                subjectVerified: boolean;
+                                suppression: {
+                                    suppressed: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "channel" | "contact" | "company" | "domain" | null;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                };
+                                /** @enum {string} */
+                                outreachMode: "BLOCKED" | "MANUAL_DIRECT";
+                                /** @enum {string} */
+                                publishedCategory: "COMPANY_HOTLINE" | "UNVERIFIED";
+                                unassignedReason: string | null;
+                                roleStatus: string | null;
+                                /** @enum {string} */
+                                labelStatus: "explicit_label" | "icon_only" | "no_label_on_page";
+                                rawLabel: string | null;
+                                /** @enum {string} */
+                                pageLocation: "header" | "document_footer" | "impressum_body" | "floating_widget" | "json_ld" | "person_card" | "contact_table" | "branch_or_dept_block" | "body_text" | "image_ocr" | "structured_api_field" | "search_snippet" | "customer_import";
+                                /** @enum {string} */
+                                attributionMethod: "json_ld_structured" | "dom_explicit_label" | "dom_shared_deduction" | "model_verified" | "model_unclear_quarantine" | "whitelist_fallback_quarantine" | "image_ocr_verified" | "structured_source_api" | "social_xray" | "customer_import" | "operator_manual";
+                                /** @enum {string} */
+                                credibilityTier: "VERIFIED" | "HIGH" | "MEDIUM" | "LOW";
+                                confidence: number;
+                                alsoCompanyHotline: boolean;
+                                /** Format: uuid */
+                                id: string;
+                                /** @description 本条号码用于实时停联检查的 E.164 值，纯句柄为 null */
+                                outreachPhoneE164?: string | null;
+                            }[];
+                            /** @description 公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出 */
+                            unifiedContactMethods?: {
+                                /** @enum {string} */
+                                scope: "PERSON" | "COMPANY";
+                                /** Format: uuid */
+                                companyId: string;
+                                companyName: string;
+                                companyCountry: string | null;
+                                /** Format: uuid */
+                                contactId: string | null;
+                                personFullName: string | null;
+                                personTitle: string | null;
+                                buyingRole: string | null;
+                                affiliationStatus: string | null;
+                                /** @description 统一 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk */
+                                channel: string;
+                                value: string;
+                                /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                phoneType: string | null;
+                                phoneExt: string | null;
+                                emailType: string | null;
+                                actionHref: string | null;
+                                copyValue: string | null;
+                                sourceUrl: string | null;
+                                sourceType: string | null;
+                                acquisitionMethod: string | null;
+                                /** Format: date-time */
+                                firstSeenAt: string | null;
+                                /** Format: date-time */
+                                lastSeenAt: string | null;
+                                /** @enum {string} */
+                                verificationState: "VALID" | "UNVERIFIED" | "RISKY" | "INVALID";
+                                subjectVerified: boolean;
+                                suppression: {
+                                    suppressed: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "channel" | "contact" | "company" | "domain" | null;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                };
+                                /** @enum {string} */
+                                outreachMode: "AUTO_EMAIL_ELIGIBLE" | "MANUAL_DIRECT" | "PROFILE_VIEW_ONLY" | "BLOCKED";
+                                /** @enum {string|null} */
+                                publishedCategory?: "COMPANY_HOTLINE" | "UNVERIFIED" | null;
+                                unassignedReason?: string | null;
+                                roleStatus?: string | null;
+                                labelStatus?: string | null;
+                                rawLabel?: string | null;
+                                pageLocation?: string | null;
+                                attributionMethod?: string | null;
+                                credibilityTier?: string | null;
+                                confidence?: number | null;
+                                alsoCompanyHotline?: boolean;
+                                /**
+                                 * Format: uuid
+                                 * @description 公布号码 ID，仅 scope=PUBLISHED_NUMBER 时提供
+                                 */
+                                id?: string;
+                            }[];
                         } & {
                             [key: string]: unknown;
                         };
                     };
                 };
+            };
+        };
+    };
+    DiscoveryController_assignPublishedNumberContact_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                numberId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    contactId: string;
+                } | {
+                    fullName: string;
+                    title: string;
+                    /** @enum {string} */
+                    roleStatus: "CONFIRMED" | "CONTEXT_INFERRED";
+                } | {
+                    fullName: string;
+                    title?: string;
+                    /** @enum {string} */
+                    roleStatus: "UNKNOWN_NEEDS_ENRICH";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            numberId: string;
+                            /** Format: uuid */
+                            contactId: string;
+                            alsoCompanyHotline: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description 目标联系人资料不完整或选择冲突 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 缺少认领或联系人读取权限 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 本空间及公司下未找到记录 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 已归属其他联系人、多人共用、失效或来源受限 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -8294,6 +8596,10 @@ export interface operations {
                                 /** Format: uuid */
                                 id?: string;
                                 fullName?: string;
+                                title?: string | null;
+                                buyingRole?: string | null;
+                                affiliationStatus?: string | null;
+                                roleStatus?: string | null;
                                 /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                 nameDerivedPendingReview?: boolean;
                                 suppression?: {
@@ -8307,6 +8613,25 @@ export interface operations {
                                     scope: "workspace" | "global" | null;
                                 };
                                 contactPoints?: ({
+                                    /** Format: uuid */
+                                    id?: string;
+                                    type?: string;
+                                    value?: string;
+                                    status?: string;
+                                    emailType?: string | null;
+                                    /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                    phoneType?: string | null;
+                                    phoneExt?: string | null;
+                                    sourceType?: string | null;
+                                    sourceUrl?: string | null;
+                                    /** Format: date-time */
+                                    firstSeenAt?: string | null;
+                                    /** Format: date-time */
+                                    lastSeenAt?: string | null;
+                                    actionHref?: string | null;
+                                    copyValue?: string | null;
+                                    /** @enum {string} */
+                                    outreachMode?: "AUTO_EMAIL_ELIGIBLE" | "MANUAL_DIRECT" | "PROFILE_VIEW_ONLY" | "BLOCKED";
                                     suppression?: {
                                         suppressed: boolean;
                                         reason: string | null;
@@ -9887,6 +10212,15 @@ export interface operations {
                             hasCompanyWrittenChannel?: boolean | null;
                             /** @description 有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。 */
                             hasNamedContactEmail?: boolean | null;
+                            channelSummary?: {
+                                /** @description 本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。 */
+                                published_number_summary?: {
+                                    hotline_count: number;
+                                    unverified_count: number;
+                                };
+                            } & {
+                                [key: string]: unknown;
+                            };
                         } & {
                             [key: string]: unknown;
                         })[];
@@ -10103,14 +10437,28 @@ export interface operations {
                                 status: string;
                             }[];
                             company_channels?: {
-                                /** @enum {string} */
-                                channel: "email" | "phone" | "form_url";
+                                /** @description 公司级 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk */
+                                channel: string;
                                 value: string;
                                 email_type?: string | null;
+                                /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                phone_type?: string | null;
+                                phone_ext?: string | null;
+                                /** @description 是否经官网自有源确认主体归属；false 表示第三方来源待核（D3=A） */
+                                subject_verified?: boolean;
                                 status: string;
                                 source_type: string;
+                                acquisition_method?: string | null;
                                 published_on_official_site_other_domain?: boolean;
                                 source_url?: string | null;
+                                /** Format: date-time */
+                                first_seen_at?: string | null;
+                                /** Format: date-time */
+                                last_seen_at?: string | null;
+                                action_href?: string | null;
+                                copy_value?: string | null;
+                                /** @enum {string} */
+                                outreach_mode?: "AUTO_EMAIL_ELIGIBLE" | "MANUAL_DIRECT" | "PROFILE_VIEW_ONLY" | "BLOCKED";
                                 suppression?: {
                                     suppressed: boolean;
                                     reason: string | null;
@@ -10128,10 +10476,16 @@ export interface operations {
                                 /** @enum {string} */
                                 source?: "image_ocr";
                             }[];
+                            /** @description 本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。 */
+                            published_number_summary?: {
+                                hotline_count: number;
+                                unverified_count: number;
+                            };
                             social_profiles?: {
                                 platform: string;
                                 url: string;
                                 source: string;
+                                subject_verified?: boolean;
                                 suppression?: {
                                     suppressed: boolean;
                                     reason: string | null;
@@ -10142,6 +10496,52 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                            }[];
+                            /** @description 公司级全渠道统一读视图（仅 COMPANY 级，不含任何具名联系人 PII） */
+                            unifiedContactMethods?: {
+                                /** @enum {string} */
+                                scope: "PERSON" | "COMPANY";
+                                /** Format: uuid */
+                                companyId: string;
+                                companyName: string;
+                                companyCountry: string | null;
+                                /** Format: uuid */
+                                contactId: string | null;
+                                personFullName: string | null;
+                                personTitle: string | null;
+                                buyingRole: string | null;
+                                affiliationStatus: string | null;
+                                /** @description 统一 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk */
+                                channel: string;
+                                value: string;
+                                /** @description 电话细分类型：mobile | landline | voip | toll_free | unknown */
+                                phoneType: string | null;
+                                phoneExt: string | null;
+                                emailType: string | null;
+                                actionHref: string | null;
+                                copyValue: string | null;
+                                sourceUrl: string | null;
+                                sourceType: string | null;
+                                acquisitionMethod: string | null;
+                                /** Format: date-time */
+                                firstSeenAt: string | null;
+                                /** Format: date-time */
+                                lastSeenAt: string | null;
+                                /** @enum {string} */
+                                verificationState: "VALID" | "UNVERIFIED" | "RISKY" | "INVALID";
+                                subjectVerified: boolean;
+                                suppression: {
+                                    suppressed: boolean;
+                                    /** @enum {string|null} */
+                                    scope: "channel" | "contact" | "company" | "domain" | null;
+                                    reason: string | null;
+                                    actorId: string | null;
+                                    /** Format: date-time */
+                                    suppressedAt: string | null;
+                                    revocable: boolean;
+                                };
+                                /** @enum {string} */
+                                outreachMode: "AUTO_EMAIL_ELIGIBLE" | "MANUAL_DIRECT" | "PROFILE_VIEW_ONLY" | "BLOCKED";
                             }[];
                             suggested_contact_path: {
                                 kind: string;

@@ -9,6 +9,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { PUBLISHED_NUMBER_CHANNELS } from '@gain-saas/shared';
 import type { Request } from 'express';
 import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
@@ -32,6 +33,13 @@ const eligibilityBody = z.object({
   companyName: z.string().trim().max(200).optional(),
 });
 
+const publishedNumberActionBody = z.object({
+  id: z.string().uuid(),
+  action: z.enum(['open', 'copy']),
+  target: z.string().trim().min(1).max(500),
+  confirmedSourceUrl: z.string().trim().url().regex(/^https?:\/\//iu).max(2048).optional(),
+});
+
 const t0CheckBody = z.object({
   leadId: z.string().uuid(),
   contactRef: z.string().uuid().nullish(),
@@ -46,11 +54,13 @@ const t0CheckBody = z.object({
   formUrl: z.string().trim().max(500).nullish(),
   leadStatus: z.string().trim().max(32).nullish(),
   sanctionsHold: z.boolean().optional(),
+  publishedNumber: publishedNumberActionBody.optional(),
 });
 
 const t0TouchBody = z.object({
   leadId: z.string().uuid(),
-  channel: z.enum(['mailto', 'linkedin', 'whatsapp', 'form']),
+  channel: z.enum(['mailto', 'linkedin', 'form', ...PUBLISHED_NUMBER_CHANNELS]),
+  publishedNumber: publishedNumberActionBody.optional(),
   target: z.string().trim().max(500).nullish(),
   note: z.string().trim().max(500).nullish(),
   outcome: z.enum(['OPENED', 'COPIED', 'SENT', 'REPLIED']).optional(),

@@ -1,16 +1,24 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
   canonicalizeSuppressionChannel,
   evaluateT0Channels,
   maskEmailLocalPart,
   normalizePhoneDigits,
+  PUBLISHED_NUMBER_CHANNELS,
+  publishedNumberActionValue,
+  type PublishedNumberActionInput,
+  type PublishedNumberActionVerdict,
   type ChannelSuppressionStatus,
   type T0ChannelKey,
   type T0ConsentState,
   type T0EvaluationResult,
+  type T0TouchChannel,
 } from '@gain-saas/shared';
+import { z } from 'zod';
+import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { OutreachCallsService } from './outreach-calls.service.js';
 import { OUTREACH_DNC_CHECKER, type OutreachTenant } from './outreach-consent.service.js';
 import {
   dncChannelKey,
@@ -24,6 +32,35 @@ const UUID_RE =
 
 const T0_TOUCH_ACTION = 'outreach.t0.touch';
 const ALLOWED_CHANNELS = new Set<T0ChannelKey>(['mailto', 'linkedin', 'whatsapp', 'form']);
+const TOUCH_CHANNELS = new Set<T0TouchChannel>([...ALLOWED_CHANNELS, ...PUBLISHED_NUMBER_CHANNELS]);
+const publishedLeadResponse = z.object({
+  data: z.object({
+    lead_id: z.string().uuid(),
+    status: z.string(),
+    company: z.object({ canonical_company_id: z.string().uuid(), country: z.string().nullish() }),
+    sanctions: z.object({ status: z.string() }).nullish(),
+  }),
+});
+
+const publishedNumberRow = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  scope: z.literal('PUBLISHED_NUMBER'),
+  channel: z.enum(PUBLISHED_NUMBER_CHANNELS),
+  publishedCategory: z.enum(['COMPANY_HOTLINE', 'UNVERIFIED']),
+  outreachPhoneE164: z.string().regex(/^\+[1-9]\d{6,14}$/u).nullish(),
+  phoneExt: z.string().nullish(),
+  sourceUrl: z.string().nullable(),
+  outreachMode: z.enum(['MANUAL_DIRECT', 'BLOCKED']),
+  suppression: z.object({ suppressed: z.boolean() }),
+  actionHref: z.string().nullable(),
+  copyValue: z.string().nullable(),
+});
+
+const publishedCompanyResponse = z.object({
+  data: z.object({ publishedNumbers: z.array(publishedNumberRow) }),
+});
+
 const ALLOWED_OUTCOMES = new Set(['OPENED', 'COPIED', 'SENT', 'REPLIED'] as const);
 
 export type T0TouchOutcome = 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';
@@ -42,11 +79,13 @@ export interface T0CheckInput {
   formUrl?: string | null;
   leadStatus?: string | null;
   sanctionsHold?: boolean;
+  publishedNumber?: PublishedNumberActionInput;
 }
 
 export interface T0CheckResponse extends T0EvaluationResult {
   consentStatus: T0ConsentState;
   suppressionReasons: string[];
+  publishedNumberAction?: PublishedNumberActionVerdict;
   channelSuppressions: {
     email: ChannelSuppressionStatus | null;
     phone: ChannelSuppressionStatus | null;
@@ -56,8 +95,9 @@ export interface T0CheckResponse extends T0EvaluationResult {
 
 export interface T0TouchInput {
   leadId: string;
-  channel: T0ChannelKey;
+  channel: T0TouchChannel;
   target?: string | null;
+  publishedNumber?: PublishedNumberActionInput;
   note?: string | null;
   outcome?: T0TouchOutcome;
 }
@@ -65,7 +105,7 @@ export interface T0TouchInput {
 export interface T0TouchView {
   id: string;
   leadId: string;
-  channel: T0ChannelKey;
+  channel: T0TouchChannel;
   targetMasked: string | null;
   note: string | null;
   outcome: T0TouchOutcome;
@@ -75,6 +115,18 @@ export interface T0TouchView {
 
 function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
+}
+
+function isSanctionsHold(status: string | undefined): boolean {
+  return status === 'potential_match' || status === 'confirmed_true_hit';
+}
+
+function publishedNumberNotFound(): never {
+  throw new NotFoundException({ error: { code: 'NOT_FOUND' } });
+}
+
+function publishedNumberUnavailable(): never {
+  throw new ServiceUnavailableException({ error: { code: 'DNC_UNAVAILABLE' } });
 }
 
 function toSuppressionStatus(result: DncChannelCheckResult | undefined): ChannelSuppressionStatus | null {
@@ -104,9 +156,26 @@ function maskT0Target(target: string | null | undefined): string | null {
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
+      const path = decodeURIComponent(parsed.pathname);
+      if (/[^@\s/]+@[^@\s/.]+\.[^@\s/]+/u.test(path)) {
+        return `${parsed.origin}/***`.slice(0, 200);
+      }
+      const fields = [parsed.searchParams.get('phone') ?? '', path, ...parsed.searchParams.values()];
+      for (const field of fields) {
+        const number = field.match(/\d(?:[\s().-]*\d){5,}/u)?.[0];
+        if (number) return `${parsed.origin}/***${number.replace(/\D/g, '').slice(-4)}`.slice(0, 200);
+      }
+      const isMessagingLink = /(?:^|\.)(?:wa\.me|whatsapp\.com|zalo\.me|t\.me|telegram\.me|line\.me|lin\.ee|viber\.com|kakao\.com)$/i.test(parsed.hostname);
+      const isProfile = /(?:^|\.)linkedin\.com$/i.test(parsed.hostname) && /^\/in\//i.test(path);
+      if (isMessagingLink || isProfile || /\/@[^/]/u.test(path)) {
+        const handle = parsed.searchParams.get('username') ?? parsed.searchParams.get('id') ??
+          parsed.searchParams.get('domain') ?? path.split('/').filter(Boolean).at(-1) ?? '';
+        const suffix = /^[\p{L}\p{N}_.-]{5,}$/u.test(handle.replace(/^@/u, '')) ? handle.slice(-4) : '';
+        return `${parsed.origin}/***${suffix}`.slice(0, 200);
+      }
       return `${parsed.origin}${parsed.pathname}`.slice(0, 200);
     } catch {
-      return trimmed.slice(0, 120);
+      return '***';
     }
   }
   const digits = trimmed.replace(/\D/g, '');
@@ -127,10 +196,13 @@ export class OutreachT0Service {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
+    private readonly engine: EngineHttp,
+    private readonly calls: OutreachCallsService,
   ) {}
 
   async check(tenant: OutreachTenant, input: T0CheckInput): Promise<T0CheckResponse> {
     if (!UUID_RE.test(input.leadId)) invalid('leadId must be a UUID');
+    if (input.publishedNumber) return this.checkPublishedNumber(tenant, input.leadId, input.publishedNumber);
     const consentTarget = input.contactRef && UUID_RE.test(input.contactRef)
       ? input.contactRef
       : input.leadId;
@@ -258,17 +330,109 @@ export class OutreachT0Service {
     };
   }
 
+  private async checkPublishedNumber(
+    tenant: OutreachTenant,
+    leadId: string,
+    input: PublishedNumberActionInput,
+  ): Promise<T0CheckResponse> {
+    const { lead, row } = await this.loadPublishedNumber(tenant, leadId, input.id);
+    const sanctionsHold = isSanctionsHold(lead.sanctions?.status);
+    const suppressed = row.suppression.suppressed || row.outreachMode === 'BLOCKED';
+    const result = await this.check(tenant, {
+      leadId,
+      countryCode: lead.company.country,
+      leadStatus: suppressed ? 'SUPPRESSED' : lead.status,
+      sanctionsHold,
+      phone: row.outreachPhoneE164,
+    });
+    let reasonCode: Extract<PublishedNumberActionVerdict, { allowed: false }>['reasonCode'] | null =
+      result.blockCode;
+    if (!reasonCode && (result.channelSuppressions.phone?.suppressed || result.channelSuppressions.whatsapp?.suppressed)) {
+      reasonCode = 'SUPPRESSED';
+    }
+    if (!reasonCode) {
+      this.requirePublishedTarget(row, input);
+      const phone = row.outreachPhoneE164;
+      if (phone) {
+        const requiresBasis = row.channel === 'phone' && lead.company.country?.trim().toUpperCase() === 'DE';
+        reasonCode = await this.calls.checkPublishedNumber(
+          tenant, leadId, phone, requiresBasis, row.publishedCategory === 'UNVERIFIED',
+        );
+      }
+      if (!reasonCode && row.publishedCategory === 'UNVERIFIED' &&
+        (!row.sourceUrl || input.confirmedSourceUrl !== row.sourceUrl)) {
+        reasonCode = 'SOURCE_CONFIRMATION_REQUIRED';
+      }
+    }
+
+    return {
+      ...result,
+      publishedNumberAction: reasonCode ? { allowed: false, reasonCode } : { allowed: true },
+    };
+  }
+
+  private async loadPublishedNumber(tenant: OutreachTenant, leadId: string, numberId: string) {
+    if (tenant.role !== 'admin') {
+      throw new ForbiddenException({ error: { code: 'SCOPE_REQUIRED' } });
+    }
+    if (!UUID_RE.test(numberId)) invalid('published number ID must be a UUID');
+    const read = async (path: string): Promise<EngineCallResult> => {
+      const result = await this.engine.call(tenant, 'GET', path, { timeoutMs: 10_000 });
+      if (result.status !== 200) throw this.engine.clientException(result.status, result.body, result.headers);
+      return result;
+    };
+
+    const leadResult = publishedLeadResponse.safeParse((await read(`/leads/${leadId}/package`)).body);
+    if (!leadResult.success) publishedNumberUnavailable();
+    const { data: lead } = leadResult.data;
+    if (lead.lead_id !== leadId) publishedNumberNotFound();
+    const companyResult = publishedCompanyResponse.safeParse(
+      (await read(`/canonical-companies/${lead.company.canonical_company_id}`)).body,
+    );
+    if (!companyResult.success) publishedNumberUnavailable();
+    const row = companyResult.data.data.publishedNumbers.find((item) =>
+      item.id === numberId && item.companyId === lead.company.canonical_company_id,
+    );
+    if (!row) publishedNumberNotFound();
+    return { lead, row };
+  }
+
+  private requirePublishedTarget(row: z.infer<typeof publishedNumberRow>, input: PublishedNumberActionInput) {
+    if (publishedNumberActionValue(row, input.action) !== input.target) {
+      invalid('公布号码已变动或当前动作不可用');
+    }
+  }
+
   async recordTouch(tenant: OutreachTenant, input: T0TouchInput): Promise<T0TouchView> {
     if (!UUID_RE.test(input.leadId)) invalid('leadId must be a UUID');
-    if (!ALLOWED_CHANNELS.has(input.channel)) {
-      invalid('channel 必须是 mailto / linkedin / whatsapp / form');
+    if (!TOUCH_CHANNELS.has(input.channel)) invalid('channel 不合法');
+    if (!input.publishedNumber && !ALLOWED_CHANNELS.has(input.channel as T0ChannelKey)) {
+      invalid('该通道需要公布号码记录');
     }
     const outcome: T0TouchOutcome = input.outcome ?? 'OPENED';
     if (!ALLOWED_OUTCOMES.has(outcome)) {
       invalid('outcome 不合法');
     }
-    const note = input.note?.trim().slice(0, 500) || null;
-    const targetMasked = maskT0Target(input.target);
+    let note = input.note?.trim().slice(0, 500) || null;
+    let targetMasked = maskT0Target(input.target);
+    if (input.publishedNumber) {
+      const { row } = await this.loadPublishedNumber(tenant, input.leadId, input.publishedNumber.id);
+      const expectedOutcome = input.publishedNumber.action === 'open' ? 'OPENED' : 'COPIED';
+      if (row.channel !== input.channel || outcome !== expectedOutcome) {
+        invalid('通道或结果与公布号码动作不一致');
+      }
+      this.requirePublishedTarget(row, input.publishedNumber);
+      if (row.publishedCategory === 'UNVERIFIED' &&
+        (!row.sourceUrl || input.publishedNumber.confirmedSourceUrl !== row.sourceUrl)) {
+        invalid('公布号码来源尚未确认');
+      }
+      const suffix = row.outreachPhoneE164?.slice(-4) ?? '';
+      const target = input.publishedNumber.target;
+      targetMasked = input.publishedNumber.action === 'open' && target.startsWith('https://')
+        ? `${new URL(target).origin}/***${suffix}`
+        : `***${suffix}`;
+      note = null;
+    }
 
     const row = await this.prisma.auditLog.create({
       data: {
@@ -283,6 +447,7 @@ export class OutreachT0Service {
           targetMasked,
           note,
           outcome,
+          ...(input.publishedNumber ? { publishedNumber: true } : {}),
         } as Prisma.InputJsonValue,
       },
     });
@@ -316,8 +481,9 @@ export class OutreachT0Service {
     for (const row of rows) {
       const detail = (row.detail ?? null) as Record<string, unknown> | null;
       if (!detail || detail.workspaceId !== tenant.workspaceId) continue;
-      const channel = detail.channel as T0ChannelKey;
-      if (!ALLOWED_CHANNELS.has(channel)) continue;
+      if (detail.publishedNumber === true && tenant.role !== 'admin') continue;
+      const channel = detail.channel as T0TouchChannel;
+      if (!TOUCH_CHANNELS.has(channel)) continue;
       const outcome = (detail.outcome as T0TouchOutcome | undefined) ?? 'OPENED';
       views.push({
         id: row.id,

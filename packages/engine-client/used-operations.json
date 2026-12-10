@@ -34,7 +34,8 @@
       "path": "/api/v1/canonical-companies/{id}",
       "sources": [
         "apps/server/src/bff/routes.ts",
-        "apps/server/src/followup/draft-evidence.service.ts"
+        "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/outreach/outreach-t0.service.ts"
       ]
     },
     {
@@ -339,6 +340,7 @@
       "sources": [
         "apps/server/src/bff/routes.ts",
         "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/outreach/outreach-t0.service.ts",
         "apps/server/src/scripts/backfill-followup-deliveries.ts"
       ]
     },
@@ -577,6 +579,13 @@
     {
       "method": "POST",
       "path": "/api/v1/canonical-companies/{id}/guess-emails",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]

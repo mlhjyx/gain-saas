@@ -1,0 +1,31 @@
+{
+  "hotline": "公司热线",
+  "unverified": "未核实 · 低可信",
+  "confirmTitle": "请先核对号码来源",
+  "confirmText": "该号码的归属尚未核实。请打开来源页，核对号码后再继续。",
+  "sourceLink": "打开来源页",
+  "confirmAction": "已核对，继续",
+  "cancelAction": "取消",
+  "open": "打开联系方式",
+  "copy": "复制联系方式",
+  "popupBlocked": "浏览器拦截了新标签页，请允许弹窗后重试。",
+  "actionFailed": "无法核对或执行本次号码操作，请稍后重试。",
+  "auditFailed": "操作已执行，触达记录保存失败。",
+  "reason": {
+    "DNC_UNAVAILABLE": "暂时无法核对停联状态，请稍后重试。",
+    "SUPPRESSED": "该联系方式当前不可触达。",
+    "SANCTIONS_HOLD": "该公司处于制裁复核中，暂不能触达。",
+    "CALL_BASIS_REQUIRED": "此德国电话号码需要有效且已经审核的同号拨号依据。",
+    "SOURCE_CONFIRMATION_REQUIRED": "请核对来源页后再继续。"
+  },
+  "channel": {
+    "phone": "电话",
+    "whatsapp": "WhatsApp",
+    "wechat": "微信",
+    "telegram": "Telegram",
+    "line": "LINE",
+    "zalo": "Zalo",
+    "viber": "Viber",
+    "kakao": "KakaoTalk"
+  }
+}

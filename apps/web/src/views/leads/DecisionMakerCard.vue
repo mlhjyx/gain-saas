@@ -52,6 +52,7 @@ import { failureText, gainosApi } from '#/api/gainos';
 
 import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
+import LeadPublishedNumbers from './lead-published-numbers.vue';
 import {
   canUseContactPoint,
   contactEmailHref,
@@ -78,6 +79,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   'enrichment-state': [state: { active: boolean; results: ContactEnrichmentResultView[] }];
   'enrichment-updated': [];
+  'published-updated': [];
+  'touch-recorded': [];
   'suppression-updated': [
     payload: {
       channelType: WorkspaceSuppressionChannelType;
@@ -507,16 +510,26 @@ function applyPointSuppressionUpdate(
   nextStatus: ChannelSuppressionStatus,
 ): void {
   const canonicalTarget = resolveSuppressibleChannelValue(channelType, rawValue);
+  if (nextStatus.suppressed && canonicalTarget && channelType !== 'email') {
+    for (const row of detail.value?.publishedNumbers ?? []) {
+      if (row.outreachPhoneE164 !== canonicalTarget) continue;
+      const sameChannel = (row.channel === 'whatsapp' ? 'whatsapp' : 'phone') === channelType;
+      row.suppression = { ...nextStatus, scope: 'channel', revocable: sameChannel && nextStatus.revocable };
+      row.outreachMode = 'BLOCKED';
+      row.actionHref = null;
+      row.copyValue = null;
+    }
+  }
   if (detail.value?.company?.contacts && canonicalTarget) {
     for (const contact of detail.value.company.contacts) {
       let firstSuppressed: ChannelSuppressionStatus | null = null;
       for (const pt of contact.contactPoints ?? []) {
         if (
           isSuppressibleChannelKind(pt.type) &&
-          pt.type === channelType &&
+          (pt.type === channelType || (nextStatus.suppressed && channelType !== 'email' && pt.type !== 'email')) &&
           resolveSuppressibleChannelValue(pt.type, pt.value) === canonicalTarget
         ) {
-          pt.suppression = { ...nextStatus };
+          pt.suppression = { ...nextStatus, revocable: pt.type === channelType && nextStatus.revocable };
         }
         if (!firstSuppressed && pt.suppression?.suppressed) {
           firstSuppressed = pt.suppression;
@@ -969,6 +982,8 @@ defineExpose({
                 :authorize-open="channel.kind === 'email' ? () => authorizeEmail(row.contact, point.point) : undefined"
                 :copyable="point.copyable"
                 :href="point.href"
+                :raw-label="point.point.rawLabel"
+                :page-location="point.point.pageLocation"
                 :source-date="point.sourceDate"
                 :source-label="point.sourceLabel"
                 :source-url="point.sourceUrl"
@@ -978,6 +993,7 @@ defineExpose({
                   <div class="grid gap-1.5">
                     <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <GsTag :tone="point.tone">{{ point.label }}</GsTag>
+                      <GsTag v-if="point.point.alsoCompanyHotline" tone="info">{{ $t('gainosContactOverview.published.alsoHotline') }}</GsTag>
                       <span v-if="point.verifiedAt" class="text-xs tabular-nums text-[var(--gs-fg-muted)]">{{ point.verifiedAt }}</span>
                     </div>
                     <ChannelSuppressionBadge
@@ -1021,7 +1037,16 @@ defineExpose({
       </template>
     </section>
 
-    <slot name="company-channels" />
+    <slot name="company-channels" :methods="detail?.unifiedContactMethods" />
+    <LeadPublishedNumbers
+      v-if="isAdmin && detail?.publishedNumbers?.length && hasPublicContactAccess(lead)"
+      :numbers="detail.publishedNumbers"
+      :contacts="contacts"
+      :lead="lead"
+      @assigned="emit('published-updated')"
+      @touch-recorded="emit('touch-recorded')"
+      @suppression-updated="applyPointSuppressionUpdate"
+    />
 
     <header class="dm__head">
       <div class="dm__head-main">

@@ -11,17 +11,20 @@
 import type {
   CanonicalContact,
   ChannelSuppressionStatus,
+  CompanyPublishedNumber,
   LeadPackage,
   T0CheckResult,
   T0TouchRecord,
 } from '#/api/gainos';
 import type {
+  PublishedNumberAction,
+  PublishedNumberActionVerdict,
   SignalIcebreakerSuggestion,
   T0EvaluationResult,
   T0ChannelKey,
 } from '@gain-saas/shared';
 
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import {
   buildLinkedInIcebreaker,
@@ -47,6 +50,15 @@ import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { suppressionReasonLabel } from '#/utils/suppression';
 
+import {
+  checkPublishedNumberAction,
+  performPublishedNumberAction,
+  publishedNumberActionAvailable,
+  publishedNumberActionReason,
+  t0TouchChannelLabel as channelLabel,
+} from './published-number-actions';
+import { hasPublicContactAccess } from './public-contact-paths';
+
 defineOptions({ name: 'T0OutreachPanel' });
 
 const props = defineProps<{
@@ -71,12 +83,19 @@ interface TargetOption {
   linkedinUrl: string;
   nameDerivedPendingReview: boolean;
   phone: string;
+  publishedNumber?: CompanyPublishedNumber;
   phoneSuppression: ChannelSuppressionStatus | null;
   whatsappSuppression: ChannelSuppressionStatus | null;
   whatsappUrl: string;
 }
 
 const namedContacts = ref<CanonicalContact[]>([]);
+const publishedNumbers = ref<CompanyPublishedNumber[]>([]);
+const publishedCheck = ref<PublishedNumberActionVerdict | null>(null);
+const contactingPublishedNumber = ref(false);
+const contactsLoading = ref(false);
+let contactLoadSeq = 0;
+let touchesLoadSeq = 0;
 const selectedTargetKey = ref('');
 const subject = ref('');
 const body = ref('');
@@ -86,7 +105,7 @@ const copyDirty = ref(false);
 const serverCheck = ref<T0CheckResult | null>(null);
 const checking = ref(true);
 let complianceCheckSeq = 0;
-let mountedReady = false;
+const mountedReady = ref(false);
 
 const touches = ref<T0TouchRecord[]>([]);
 const touchesLoading = ref(false);
@@ -121,6 +140,7 @@ const sanctionsHold = computed(() => {
   return value === 'potential_match' || value === 'confirmed_true_hit';
 });
 const leadSuppressed = computed(() => props.pkg.status === 'SUPPRESSED');
+const canReadContacts = computed(() => props.isAdmin === true && hasPublicContactAccess(props.pkg));
 
 const companyLinkedinUrl = computed(() => {
   const match = (props.pkg.social_profiles ?? []).find(
@@ -266,7 +286,27 @@ const targetOptions = computed<TargetOption[]>(() => {
     });
   }
 
-  if (options.length === 0) {
+  const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.map((row) => ({
+    key: `published:${row.id}`,
+    contactRef: props.pkg.lead_id,
+    contactName: '',
+    disabled: !publishedNumberActionAvailable(props.pkg, row, 'open') &&
+      !publishedNumberActionAvailable(props.pkg, row, 'copy'),
+    nameDerivedPendingReview: false,
+    email: '',
+    emailSuppression: null,
+    phone: '',
+    phoneSuppression: null,
+    whatsappUrl: '',
+    whatsappSuppression: null,
+    linkedinUrl: '',
+    label: `${$t(row.publishedCategory === 'UNVERIFIED' ? 'gainosPublishedActions.unverified' : 'gainosPublishedActions.hotline')} · ${channelLabel(row.channel)} · ${row.value}`,
+    publishedNumber: row,
+  })) : [];
+  const hasOrdinaryTarget = options.length > 0;
+  options.push(...publishedOptions.filter((item) => item.publishedNumber?.publishedCategory === 'COMPANY_HOTLINE'));
+
+  if (!hasOrdinaryTarget) {
     options.push({
       key: 'company-fallback',
       contactRef: props.pkg.lead_id,
@@ -284,16 +324,30 @@ const targetOptions = computed<TargetOption[]>(() => {
     });
   }
 
+  options.push(...publishedOptions.filter((item) => item.publishedNumber?.publishedCategory === 'UNVERIFIED'));
   return options;
 });
 
 const activeTarget = computed<TargetOption>(() => {
-  return (
-    targetOptions.value.find((item) => item.key === selectedTargetKey.value) ??
-    targetOptions.value.find((item) => !item.disabled) ??
-    targetOptions.value[0]!
-  );
+  const options = targetOptions.value;
+  const defaultOptions = options.filter((item) => item.publishedNumber?.publishedCategory !== 'UNVERIFIED');
+  return options.find((item) => item.key === selectedTargetKey.value && !item.disabled) ??
+    defaultOptions.find((item) => !item.disabled && !item.emailSuppression?.suppressed) ??
+    defaultOptions.find((item) => !item.disabled) ??
+    defaultOptions[0]!;
 });
+const activePublishedNumber = computed(() => activeTarget.value.publishedNumber);
+const publishedActionStatus = computed(() => publishedCheck.value && !publishedCheck.value.allowed
+  ? publishedCheck.value.reasonCode
+  : null);
+const publishedActionBlocked = computed(() =>
+  checking.value || contactsLoading.value || contactingPublishedNumber.value || !publishedCheck.value ||
+  (publishedActionStatus.value !== null && publishedActionStatus.value !== 'SOURCE_CONFIRMATION_REQUIRED'),
+);
+
+function selectTarget(value: unknown): void {
+  if (typeof value === 'string') selectedTargetKey.value = value;
+}
 
 const localEvaluation = computed<T0EvaluationResult>(() =>
   evaluateT0Channels({
@@ -315,7 +369,7 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
 );
 
 const evaluation = computed<T0EvaluationResult>(() => serverCheck.value ?? localEvaluation.value);
-const interactionBlocked = computed(() => checking.value || evaluation.value.blockedAll);
+const interactionBlocked = computed(() => checking.value || contactsLoading.value || evaluation.value.blockedAll);
 const suppressionReasons = computed(() => serverCheck.value?.suppressionReasons ?? []);
 const effectiveEmailSuppression = computed<ChannelSuppressionStatus | null>(
   () =>
@@ -423,10 +477,6 @@ function reasonCopy(code: string | null): string {
   return translated === key ? $t('gainos.leads.t0.reason.DEFAULT') : translated;
 }
 
-function channelLabel(channel: T0ChannelKey): string {
-  return $t(`gainos.leads.t0.channel.${channel}`);
-}
-
 function regionDisplayName(code: string): string {
   const normalized = code.trim().toUpperCase();
   if (!normalized || normalized === 'UNKNOWN') {
@@ -531,6 +581,21 @@ async function copyText(text: string): Promise<boolean> {
 async function runComplianceCheck(): Promise<void> {
   const seq = ++complianceCheckSeq;
   checking.value = true;
+  serverCheck.value = null;
+  publishedCheck.value = null;
+  if (contactsLoading.value) return;
+
+  const publishedNumber = activePublishedNumber.value;
+  if (publishedNumber) {
+    const action = publishedNumberActionAvailable(props.pkg, publishedNumber, 'open') ? 'open' : 'copy';
+    const verdict = await checkPublishedNumberAction(props.pkg, publishedNumber, action);
+    if (seq === complianceCheckSeq) {
+      publishedCheck.value = verdict;
+      checking.value = false;
+    }
+    return;
+  }
+
   try {
     const res = await gainosApi.checkT0Outreach({
       leadId: props.pkg.lead_id,
@@ -564,25 +629,59 @@ async function runComplianceCheck(): Promise<void> {
 }
 
 async function loadContacts(): Promise<void> {
-  if (!props.isAdmin || !props.pkg.company.canonical_company_id) return;
+  const seq = ++contactLoadSeq;
+  const companyId = props.pkg.company.canonical_company_id;
+  contactsLoading.value = canReadContacts.value && Boolean(companyId);
+  if (namedContacts.value.length) namedContacts.value = [];
+  if (publishedNumbers.value.length) publishedNumbers.value = [];
+  if (!contactsLoading.value) return;
   try {
-    const detail = await gainosApi.canonicalCompany(props.pkg.company.canonical_company_id);
+    const detail = await gainosApi.canonicalCompany(companyId);
+    if (seq !== contactLoadSeq || !canReadContacts.value) return;
     namedContacts.value = detail?.company?.contacts ?? [];
+    publishedNumbers.value = (detail?.publishedNumbers ?? []).filter((row) => row.companyId === companyId);
+    if (selectedTargetKey.value && !targetOptions.value.some((item) =>
+      !item.disabled && item.key === selectedTargetKey.value,
+    )) {
+      selectedTargetKey.value = '';
+    }
   } catch {
-    namedContacts.value = [];
+    if (seq === contactLoadSeq) selectedTargetKey.value = '';
+  } finally {
+    if (seq === contactLoadSeq) contactsLoading.value = false;
   }
 }
 
 async function loadTouches(): Promise<void> {
+  const seq = ++touchesLoadSeq;
+  const leadId = props.pkg.lead_id;
   touchesLoading.value = true;
   try {
-    const rows = await gainosApi.listT0Touches(props.pkg.lead_id);
+    const rows = await gainosApi.listT0Touches(leadId);
+    if (seq !== touchesLoadSeq || leadId !== props.pkg.lead_id) return;
     touches.value = Array.isArray(rows) ? rows : [];
     emit('touches-updated', touches.value);
   } catch {
-    touches.value = [];
+    if (seq === touchesLoadSeq) touches.value = [];
   } finally {
-    touchesLoading.value = false;
+    if (seq === touchesLoadSeq) touchesLoading.value = false;
+  }
+}
+
+async function actOnPublishedNumber(action: PublishedNumberAction): Promise<void> {
+  const row = activePublishedNumber.value;
+  if (!row || publishedActionBlocked.value) return;
+  const seq = contactLoadSeq;
+  const checkSeq = complianceCheckSeq;
+  const stillCurrent = () => mountedReady.value && seq === contactLoadSeq && checkSeq === complianceCheckSeq &&
+    canReadContacts.value && row === activePublishedNumber.value;
+  contactingPublishedNumber.value = true;
+  try {
+    const performed = await performPublishedNumberAction(props.pkg, row, action, stillCurrent);
+    if (performed && stillCurrent()) await loadTouches();
+    if (!performed && stillCurrent()) await runComplianceCheck();
+  } finally {
+    contactingPublishedNumber.value = false;
   }
 }
 
@@ -599,16 +698,18 @@ async function saveTouch(
   note?: string,
   silent = false,
 ): Promise<void> {
-  if (interactionBlocked.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value) return;
+  const leadId = props.pkg.lead_id;
   recordingTouch.value = true;
   try {
     const created = await gainosApi.recordT0Touch({
-      leadId: props.pkg.lead_id,
+      leadId,
       channel,
       target: targetForChannel(channel),
       note: note?.trim() || undefined,
       outcome,
     });
+    if (!mountedReady.value || props.pkg.lead_id !== leadId) return;
     touches.value = [created, ...touches.value.filter((item) => item.id !== created.id)];
     emit('touches-updated', touches.value);
     if (props.pkg.status === 'QUALIFIED') {
@@ -632,7 +733,7 @@ async function saveTouch(
 }
 
 function openMailto(): void {
-  if (interactionBlocked.value || !mailtoHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !mailtoHref.value) return;
   touchChannel.value = 'mailto';
   window.location.href = mailtoHref.value;
   void saveTouch('mailto', 'OPENED', undefined, true);
@@ -640,9 +741,11 @@ function openMailto(): void {
 }
 
 async function openLinkedinCopilot(): Promise<void> {
-  if (interactionBlocked.value || !linkedinHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !linkedinHref.value) return;
+  const seq = complianceCheckSeq;
   touchChannel.value = 'linkedin';
   const copiedOk = await copyText(icebreaker.value);
+  if (seq !== complianceCheckSeq || !linkedinHref.value) return;
   window.open(linkedinHref.value, '_blank', 'noopener,noreferrer');
   void saveTouch('linkedin', 'OPENED', undefined, true);
   feedback.message.success(
@@ -657,7 +760,7 @@ async function copyIcebreakerOnly(): Promise<void> {
 }
 
 function openWhatsapp(): void {
-  if (interactionBlocked.value || !whatsappHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !whatsappHref.value) return;
   touchChannel.value = 'whatsapp';
   window.open(whatsappHref.value, '_blank', 'noopener,noreferrer');
   void saveTouch('whatsapp', 'OPENED', undefined, true);
@@ -665,9 +768,11 @@ function openWhatsapp(): void {
 }
 
 async function openFormWithCopy(): Promise<void> {
-  if (interactionBlocked.value || !formHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !formHref.value) return;
+  const seq = complianceCheckSeq;
   touchChannel.value = 'form';
   const copiedOk = await copyText(body.value);
+  if (seq !== complianceCheckSeq || !formHref.value) return;
   window.open(formHref.value, '_blank', 'noopener,noreferrer');
   void saveTouch('form', 'OPENED', undefined, true);
   feedback.message.success(
@@ -687,67 +792,63 @@ watch(
 );
 
 watch(
-  () => targetOptions.value,
-  (options) => {
-    const current = options.find((item) => item.key === selectedTargetKey.value);
-    if (!current || current.disabled) {
-      const preferred =
-        options.find((item) => !item.disabled && !item.emailSuppression?.suppressed) ??
-        options.find((item) => !item.disabled) ??
-        options[0];
-      selectedTargetKey.value = preferred?.key ?? '';
-    }
-  },
-  { immediate: true },
-);
-
-watch(
-  () => [props.pkg.lead_id, selectedTargetKey.value, activeTarget.value.nameDerivedPendingReview],
+  () => [props.pkg.lead_id, props.pkg.company.canonical_company_id, canReadContacts.value],
   () => {
-    if (mountedReady) {
-      void runComplianceCheck();
-    }
-    if (!copyDirty.value) {
-      const parts = extractDraftParts(props.draft);
-      body.value = activeTarget.value.nameDerivedPendingReview
-        ? replaceDerivedNameGreeting(parts.body, activeTarget.value.contactName, countryCode.value)
-        : parts.body;
-      icebreaker.value = buildLinkedInIcebreaker({
-        companyName: companyName.value,
-        contactName: activeTarget.value.contactName,
-        nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
-        countryCode: countryCode.value,
-        body: body.value,
-      });
-    }
+    selectedTargetKey.value = '';
+    if (mountedReady.value) void loadContacts();
   },
+  { flush: 'sync' },
 );
 
 watch(
-  () => props.isAdmin,
-  (admin) => {
-    if (admin) {
-      void loadContacts();
-    } else {
-      namedContacts.value = [];
+  [() => props.pkg.lead_id, () => props.isAdmin],
+  ([leadId], [previousLeadId]) => {
+    touches.value = [];
+    if (leadId !== previousLeadId) {
+      copyDirty.value = false;
+      hydrateCopy(true);
+    }
+    if (mountedReady.value) {
+      emit('touches-updated', []);
+      void loadTouches();
     }
   },
+  { flush: 'sync' },
 );
 
 watch(
   () => props.suppressionVersion,
   () => {
-    if (!mountedReady) return;
-    void loadContacts().then(() => runComplianceCheck());
+    if (mountedReady.value) void loadContacts();
   },
+  { flush: 'sync' },
 );
 
-onMounted(async () => {
+watch(
+  [() => props.pkg, () => props.suppressionVersion, activeTarget, contactsLoading],
+  () => {
+    if (!mountedReady.value) return;
+    void runComplianceCheck();
+    hydrateCopy();
+  },
+  { flush: 'sync' },
+);
+
+defineExpose({ reloadTouches: loadTouches });
+
+onMounted(() => {
+  mountedReady.value = true;
   hydrateCopy(true);
   void loadTouches();
-  await loadContacts();
-  mountedReady = true;
-  await runComplianceCheck();
+  void loadContacts();
+  if (!contactsLoading.value) void runComplianceCheck();
+});
+
+onBeforeUnmount(() => {
+  mountedReady.value = false;
+  contactLoadSeq++;
+  complianceCheckSeq++;
+  touchesLoadSeq++;
 });
 </script>
 
@@ -764,7 +865,7 @@ onMounted(async () => {
       </div>
     </template>
     <template #extra>
-      <span v-if="recommendedText && !evaluation.blockedAll" class="text-xs text-[var(--gs-fg-subtle)]">
+      <span v-if="!activePublishedNumber && recommendedText && !evaluation.blockedAll" class="text-xs text-[var(--gs-fg-subtle)]">
         {{ $t('gainos.leads.t0.recommendedPath', { path: recommendedText }) }}
       </span>
     </template>
@@ -785,7 +886,7 @@ onMounted(async () => {
       />
 
       <Alert
-        v-else-if="evaluation.channels.mailto.reasonCode === 'JURISDICTION_CONSENT_REQUIRED'"
+        v-else-if="!activePublishedNumber && evaluation.channels.mailto.reasonCode === 'JURISDICTION_CONSENT_REQUIRED'"
         :message="$t('gainos.leads.t0.strictCountryBanner', { country: countryCode || '—' })"
         data-gs="t0-jurisdiction-banner"
         role="status"
@@ -799,7 +900,8 @@ onMounted(async () => {
           {{ $t('gainos.leads.t0.targetLabel') }}
         </label>
         <GsSelect
-          v-model="selectedTargetKey"
+          :model-value="activeTarget.key"
+          @update:model-value="selectTarget"
           :ariaLabel="$t('gainos.leads.t0.targetLabel')"
           :options="targetOptions.map((item) => ({ disabled: item.disabled, label: item.label, value: item.key }))"
           class="w-full"
@@ -954,8 +1056,36 @@ onMounted(async () => {
         </div>
       </div>
 
+      <div v-if="activePublishedNumber" class="t0-tile" data-gs="t0-published-number">
+        <div class="t0-tile__head">
+          <span class="t0-tile__title">{{ channelLabel(activePublishedNumber.channel) }}</span>
+          <Tag :bordered="false" class="m-0 text-xs">{{ activePublishedNumber.value }}</Tag>
+        </div>
+        <p v-if="publishedCheck && !publishedCheck.allowed" class="t0-tile__desc" role="status">
+          {{ publishedNumberActionReason(publishedCheck) }}
+        </p>
+        <Space wrap>
+          <Button
+            v-if="publishedNumberActionAvailable(pkg, activePublishedNumber, 'open')"
+            :disabled="publishedActionBlocked"
+            data-gs="t0-published-open"
+            @click="actOnPublishedNumber('open')"
+          >
+            {{ $t('gainosPublishedActions.open') }}
+          </Button>
+          <Button
+            v-if="publishedNumberActionAvailable(pkg, activePublishedNumber, 'copy')"
+            :disabled="publishedActionBlocked"
+            data-gs="t0-published-copy"
+            @click="actOnPublishedNumber('copy')"
+          >
+            {{ $t('gainosPublishedActions.copy') }}
+          </Button>
+        </Space>
+      </div>
+
       <!-- 4 条合规轻外联动作 -->
-      <div class="grid gap-3 @min-[680px]:grid-cols-2">
+      <div v-else class="grid gap-3 @min-[680px]:grid-cols-2">
         <!-- 1. mailto -->
         <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.mailto.allowed || checking }" data-gs="t0-tile-mailto">
           <div class="t0-tile__head">
@@ -1078,7 +1208,7 @@ onMounted(async () => {
             {{ $t('gainos.leads.t0.logHint') }}
           </span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div v-if="!activePublishedNumber" class="flex flex-wrap items-center gap-2">
           <GsSelect
             v-model="touchChannel"
             :ariaLabel="$t('gainos.leads.t0.logChannel')"
