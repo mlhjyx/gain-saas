@@ -20,7 +20,7 @@ import type {
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 
-import { formatDate, formatDateTime, formatMicrosCny, formatUsdToCny, glossaryStatus } from '@gain-saas/shared';
+import { formatDate, formatDateTime, glossaryStatus } from '@gain-saas/shared';
 import { RotateCw, Search } from '@vben/icons';
 import { EchartsUI, useEcharts } from '@vben/plugins/echarts';
 import { preferences, usePreferences } from '@vben/preferences';
@@ -522,16 +522,6 @@ function sourceYieldRate(row: SourceYieldBucket): string {
   return `${((row.newQualifiedCount / row.recordCount) * 100).toFixed(1)}%`;
 }
 
-function formatCnyMicros(microusd: number): string {
-  if (!Number.isFinite(microusd)) return '—';
-  return formatMicrosCny(microusd);
-}
-
-function formatUnitCny(usd: number | null | undefined): string {
-  if (usd === null || usd === undefined || !Number.isFinite(usd)) return '—';
-  return formatUsdToCny(usd);
-}
-
 async function loadSourceYield(): Promise<void> {
   sourceYieldLoading.value = true;
   sourceYieldError.value = null;
@@ -863,8 +853,6 @@ onMounted(() => {
               <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColRecords') }}</th>
               <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColQualified') }}</th>
               <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColRate') }}</th>
-              <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColCost') }}</th>
-              <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColUnitCost') }}</th>
             </tr>
           </thead>
           <tbody>
@@ -874,8 +862,6 @@ onMounted(() => {
               <td class="an-num">{{ row.recordCount }}</td>
               <td class="an-num">{{ row.newQualifiedCount }}</td>
               <td class="an-num">{{ sourceYieldRate(row) }}</td>
-              <td class="an-num">{{ formatCnyMicros(row.costMicrousd) }}</td>
-              <td class="an-num">{{ formatUnitCny(row.costPerNewQualifiedUsd) }}</td>
             </tr>
           </tbody>
         </table>

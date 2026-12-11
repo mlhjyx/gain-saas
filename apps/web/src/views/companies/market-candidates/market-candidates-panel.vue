@@ -417,7 +417,6 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             </button>
           </div>
           <p>{{ $t("gainos.marketCandidates.prepareHint") }}</p>
-          <p>{{ $t("gainos.marketCandidates.costUnknown") }}</p>
           <p v-if="writeDenied">{{ $t("gainos.marketCandidates.blockedHint") }}</p>
         </section>
         <section

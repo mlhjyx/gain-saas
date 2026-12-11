@@ -58,7 +58,7 @@
     "planFilters": "方案采用的市场",
     "planFiltersUnknown": "此版本未记录明确的市场范围",
     "generateConfirmTitle": "制定寻源方案",
-    "generateConfirm": "生成方案会使用本次方案生成额度。你可在开始寻源前核对搜索范围和条件。",
+    "generateConfirm": "生成方案后，你可在开始寻源前核对搜索范围和条件。",
     "startTitle": "确认开始寻源",
     "retryTitle": "确认重新寻源",
     "openProfile": "查看对应画像",
