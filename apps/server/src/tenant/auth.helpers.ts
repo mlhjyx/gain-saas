@@ -8,6 +8,21 @@ export function validateEmail(email: unknown): string | null {
   return normalized.length <= 254 && EMAIL_RE.test(normalized) ? normalized : null;
 }
 
+/**
+ * 只用于限流键的邮箱归一化(不改变入库与查重用的邮箱):
+ * NFKC 兼容归一、去零宽字符、小写，并去掉本地部分 `+` 之后的子地址标签，
+ * 防止同一邮箱换 `+` 后缀或插入不可见字符绕过按邮箱限次。
+ */
+export function normalizeEmailForThrottle(email: string): string {
+  const cleaned = email.normalize('NFKC').replace(/[​-‍⁠﻿]/g, '').trim().toLowerCase();
+  const at = cleaned.lastIndexOf('@');
+  if (at <= 0) return cleaned;
+  const local = cleaned.slice(0, at);
+  const domain = cleaned.slice(at + 1);
+  const baseLocal = local.replace(/\+.*$/, '') || local;
+  return `${baseLocal}@${domain}`;
+}
+
 export function validatePassword(password: unknown): string | null {
   if (typeof password !== 'string') return null;
   // 一期策略:≥10 位,须含字母与数字;上限 128 防止 argon2 DoS

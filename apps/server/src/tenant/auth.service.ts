@@ -1,5 +1,5 @@
 import {
-  ConflictException,
+  Logger,
   ForbiddenException,
   Inject,
   Injectable,
@@ -12,14 +12,18 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
+import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import {
   invitationExpiry,
   isInvitationUsable,
+  normalizeEmailForThrottle,
   normalizeRole,
   validateEmail,
   validatePassword,
 } from './auth.helpers.js';
+import { JoinRequestsService } from './join-requests.service.js';
 import { SessionService } from './session.service.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 
 /**
  * 注册 / 登录 / 登出 / 邀请(A1–A4)。
@@ -36,18 +40,14 @@ export function normalizeCompanyName(name: string): string {
   return name.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
 }
 
-export function findEnterpriseConflict(input: string, existing: readonly string[]): string | null {
-  const a = normalizeCompanyName(input);
-  if (!a) return null;
-  for (const name of existing) {
-    const b = normalizeCompanyName(name);
-    if (!b) continue;
-    if (a === b) return name;
-    const shorter = a.length <= b.length ? a : b;
-    const longer = a.length <= b.length ? b : a;
-    if (shorter.length >= 6 && longer.includes(shorter)) return name;
-  }
-  return null;
+function matchingWorkspaces(input: string, workspaces: Array<{ id: string; name: string }>) {
+  const name = normalizeCompanyName(input);
+  const exact = workspaces.filter(w => normalizeCompanyName(w.name) === name);
+  if (exact.length) return exact;
+  return workspaces.filter(w => {
+    const other = normalizeCompanyName(w.name);
+    return Math.min(name.length, other.length) >= 6 && (other.includes(name) || name.includes(other));
+  });
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -55,11 +55,16 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 @Injectable()
 export class AuthService {
 
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly prisma: PrismaService,
+    private readonly joinRequests: JoinRequestsService,
     private readonly sessions: SessionService,
     private readonly audit: AuditService,
+    private readonly throttle: AuthThrottleService,
+    private readonly realtime: RealtimeEventsService,
   ) {}
 
   /** 注册策略（公开）：邀请码仅在部署侧配置了 INVITE_CODE 时需要。 */
@@ -67,8 +72,21 @@ export class AuthService {
     return { inviteCodeRequired: Boolean(this.config.INVITE_CODE) };
   }
 
-  async register(input: Record<string, unknown>) {
+  async register(input: Record<string, unknown>, ip: string) {
+    const windowMs = this.config.REGISTER_RATE_LIMIT_WINDOW_SECONDS * 1000;
+    // 限流键只存 HMAC 摘要，库内不落明文 IP 与邮箱。
+    await this.throttle.consume(this.throttle.keyFor('tenant-register:ip', ip), {
+      limit: this.config.REGISTER_RATE_LIMIT_IP,
+      windowMs,
+    });
     const email = validateEmail(input.email);
+    if (email) {
+      const throttleKey = this.throttle.keyFor('tenant-register:email', normalizeEmailForThrottle(email));
+      await this.throttle.consume(throttleKey, {
+        limit: this.config.REGISTER_RATE_LIMIT_EMAIL,
+        windowMs,
+      });
+    }
     const password = validatePassword(input.password);
     const companyName = typeof input.companyName === 'string' && input.companyName.trim() ? input.companyName.trim().slice(0, 128) : null;
     if (!email || !password || !companyName) {
@@ -79,53 +97,57 @@ export class AuthService {
     if (this.config.INVITE_CODE && input.inviteCode !== this.config.INVITE_CODE) {
       throw new UnauthorizedException({ error: { code: 'INVITE_CODE_INVALID', message: '邀请码无效' } });
     }
-    const existing = await this.prisma.user.findUnique({ where: { email } });
+    const existing = await this.prisma.user.findUnique({ where: { email }, select: { id: true } });
     if (existing) {
-      throw new UnauthorizedException({ error: { code: 'EMAIL_TAKEN', message: '该邮箱已注册,请直接登录' } });
+      // A retry with a new company name must also free an expired registration.
+      await this.joinRequests.applicantStatus(existing.id);
     }
-    // 一企一空间：企业查重在下方的写入事务内(fail-fast;advisory lock 防并发同名)。
     const passwordHash = await argon2.hash(password);
-    // 查重 + user + workspace 一个事务,并用 advisory lock 串行化同名企业:
-    // 否则两个并发注册都能通过 findMany,各自建出重复空间(正是本功能要消灭的形态)。
-    const { user, workspace } = await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${normalizeCompanyName(companyName)}))`;
+    const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-email'), hashtext(${email}))`;
+      if (await tx.user.findUnique({ where: { email }, select: { id: true } })) {
+        throw new UnauthorizedException({ error: { code: 'EMAIL_TAKEN', message: '该邮箱已注册,请直接登录' } });
+      }
+      // The matching rule includes substrings, so different input names can collide.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-company'))`;
       const activeWorkspaces = await tx.workspace.findMany({
-        where: { status: 'ACTIVE' },
-        select: { name: true, createdAt: true },
+        where: { status: 'ACTIVE' }, select: { id: true, name: true },
       });
-      const conflict = findEnterpriseConflict(
-        companyName,
-        activeWorkspaces.map((w) => w.name),
-      );
-      if (conflict) {
-        const hit = activeWorkspaces.find((w) => w.name === conflict)!;
-        throw new ConflictException({
-          error: { code: 'COMPANY_WORKSPACE_EXISTS', message: '该企业已开通工作空间,请通过邀请加入' },
-          meta: {
-            existingWorkspaceName: hit.name,
-            existingCreatedAt: hit.createdAt.toISOString().slice(0, 10),
-          },
-        });
+      const matches = matchingWorkspaces(companyName, activeWorkspaces);
+      if (matches.length) {
+        if (matches.length === 1) {
+          await this.joinRequests.submit(tx, matches[0]!.id, email, passwordHash, companyName);
+        } else {
+          this.logger.log('registration.ambiguous_company_match count=1');
+        }
+        return null;
       }
       const createdUser = await tx.user.create({ data: { email, passwordHash } });
       const workspaceId = randomUUID();
       await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${workspaceId}, true)`;
-      // 工作空间 + 管理员成员 + 事件消费登记,同一事务
-      const createdWorkspace = await tx.workspace.create({
-        data: {
-          id: workspaceId,
-          name: companyName,
-          memberships: { create: { userId: createdUser.id, role: 'admin' } },
-          registry: { create: {} },
-        },
+      // 一次提交工作空间、默认分类、管理员与事件消费登记。
+      await tx.$executeRaw`
+        SELECT public.app_register_followup_workspace(${companyName}, ${createdUser.id}::uuid)
+      `;
+      await tx.membership.create({ data: { workspaceId, userId: createdUser.id, role: 'admin' } });
+      await tx.workspaceRegistry.create({ data: { workspaceId } });
+      const createdWorkspace = await tx.workspace.findUniqueOrThrow({
+        where: { id: workspaceId },
         include: { memberships: true },
       });
       return { user: createdUser, workspace: createdWorkspace };
     });
+    if (!result) return { kind: 'submitted' as const };
+    const { user, workspace } = result;
     await this.audit.record({ realm: 'tenant', actorId: user.id, workspaceId: workspace.id, action: 'auth.register', target: workspace.id, detail: { email } });
     const membership = workspace.memberships[0];
     const session = await this.sessions.issue(user.id, workspace.id, 'admin');
-    return { user, workspace, membership, session };
+    return { kind: 'registered' as const, user, workspace, membership, session };
+  }
+
+  private loginMemberships(userId: string) {
+    return this.prisma.$queryRaw<Array<{ id: string; workspace_id: string; role: string; workspace_status: string }>>`
+      SELECT id, workspace_id, role, workspace_status FROM public.app_find_login_membership(${userId}::uuid)`;
   }
 
   async login(input: Record<string, unknown>) {
@@ -140,11 +162,20 @@ export class AuthService {
       // 统一文案,不区分"用户不存在/密码错"(防枚举)
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
     }
-    const memberships = await this.prisma.$queryRaw<
-      Array<{ id: string; workspace_id: string; role: string; workspace_status: string }>
-    >`SELECT id, workspace_id, role, workspace_status FROM public.app_find_login_membership(${user.id}::uuid)`;
+    let memberships = await this.loginMemberships(user.id);
     if (memberships.length === 0) {
-      throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
+      const requestStatus = await this.joinRequests.applicantStatus(user.id);
+      if (requestStatus === 'PENDING') {
+        throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_PENDING', message: '加入申请等待企业管理员确认' } });
+      }
+      if (requestStatus === 'EXPIRED') {
+        throw new ForbiddenException({ error: { code: 'JOIN_REQUEST_CLOSED', message: '加入申请已关闭，请联系企业管理员获取邀请' } });
+      }
+      // Approval may have committed between the membership and request lookups.
+      memberships = await this.loginMemberships(user.id);
+      if (memberships.length === 0) {
+        throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
+      }
     }
     if (user.status !== 'active') {
       throw new UnauthorizedException({ error: { code: 'AUTH_DISABLED', message: '账号已停用,请联系管理员' } });
@@ -178,12 +209,17 @@ export class AuthService {
     if (!user || !(await argon2.verify(user.passwordHash, currentPassword))) {
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '旧密码不正确' } });
     }
-    await this.prisma.user.update({ where: { id: userId }, data: { passwordHash: await argon2.hash(newPassword) } });
+    const passwordHash = await argon2.hash(newPassword);
     // 改密后让其他设备上的会话失效，当前会话保留，避免用户被立刻登出。
-    await this.prisma.session.updateMany({
-      where: { realm: 'tenant', subjectType: 'user', subjectId: userId, jti: { not: currentJti }, revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
+    const [, revokedSessions] = await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: userId }, data: { passwordHash } }),
+      this.prisma.session.updateManyAndReturn({
+        where: { realm: 'tenant', subjectType: 'user', subjectId: userId, jti: { not: currentJti }, revokedAt: null },
+        data: { revokedAt: new Date() },
+        select: { jti: true },
+      }),
+    ]);
+    this.realtime.disconnectSessions(revokedSessions);
     await this.audit.record({
       realm: 'tenant',
       actorId: userId,
@@ -220,8 +256,9 @@ export class AuthService {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
     await this.sessions.revoke(jti);
-    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId, action: 'auth.switch_workspace', target: workspaceId });
-    return this.sessions.issue(userId, workspaceId, membership.role as 'admin' | 'member');
+    const targetWorkspaceId = membership.workspaceId;
+    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId: targetWorkspaceId, action: 'auth.switch_workspace', target: targetWorkspaceId });
+    return this.sessions.issue(userId, targetWorkspaceId, membership.role as 'admin' | 'member');
   }
 
   async createInvitation(workspaceId: string, actorId: string, input: Record<string, unknown>) {

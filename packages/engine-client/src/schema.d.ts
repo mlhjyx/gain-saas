@@ -144,166 +144,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/execution-budget/workspace-technical-quote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 计算 Workspace operation 的平台内部执行安全包络；不构成客户价格、余额或额度
-         * @description 服务间：计算某个 workspace operation 的平台内部执行预算包络。它不是客户价格、余额或额度限制，数字不能展示给终端客户。
-         */
-        post: operations["WorkspaceTechnicalBudgetQuoteController_quote_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/execution-budget/window-usage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 窗口实扣读回（服务身份）：SUM(tool_budget_operation.charged_microusd) 按 workspace/时间窗；窗口花费的唯一权威口径
-         * @description 供 gain-saas 在签发执行预算 Grant 前判定窗口余额（ch08 C1a）。返回窗口内已结算实扣（SETTLED/RESULT_UNKNOWN）、仍在途的预留与按 purpose 的构成；只读、不写任何表。服务身份（x-service-token）且仅限回环调用；未配置令牌时返回 503（fail-closed）。
-         */
-        get: operations["ExecutionBudgetWindowUsageController_windowUsage_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/platform-authority/technical-quote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Read one pure Platform execution technical quote
-         * @description Service-only, zero-side-effect technical safety envelope; not a customer price, balance or quota.
-         */
-        post: operations["readPlatformExecutionTechnicalQuote"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/internal/platform-schedules": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 只读查询当前平台权威模式与 4 个平台调度的数据库 Kill Switch 配置
-         * @description 内部服务鉴权（x-service-token）只读查询当前 PLATFORM_AUTHORITY_MODE（r4 / internal_db）与 4 个平台定时调度（acq-sweep / raw-source-retention / sanctions-refresh / tool-budget-reconciliation）在 public.platform_schedule_config 中的实时启停配置。
-         */
-        get: operations["listInternalPlatformScheduleConfigs_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/internal/platform-schedules/{scheduleId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * 受内部服务鉴权保护的平台调度 Kill Switch 启停切换（含操作审计）
-         * @description 内部服务鉴权（x-service-token）切换单个平台定时调度的数据库 Kill Switch（enabled 置 false 后入场、活动鉴权与中途出网围栏三层立即 fail-closed），强制校验 updatedBy 并输出结构化操作审计日志。
-         */
-        patch: operations["updateInternalPlatformScheduleConfig_v1"];
-        trace?: never;
-    };
-    "/api/v1/platform-authority/target-lookup": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Read an exact committed platform authority target locator
-         * @description Service-only read. Never creates authority or fences a schedule. Returns the observation root without a data wrapper; all responses are no-store.
-         */
-        post: operations["platformAuthorityTargetLookup_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/platform-authority/revocations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Apply signed revocation or replay its exact committed ACK
-         * @description 服务间：应用一条已签名的撤销，或重放它已提交的 ACK。重复投递返回首次提交的 ACK（幂等），签名不合法直接拒绝。
-         */
-        post: operations["receivePlatformAuthorityRevocation_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/platform-authority/fence-ack-jwks": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Read only the independently admitted public fence-ACK key family
-         * @description 服务间：只读返回 fence-ACK 的公钥族（JWKS），供对端验证确认签名；只含公钥。
-         */
-        get: operations["getPlatformFenceAckJwks_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/internal/campaign-plans/draft": {
         parameters: {
             query?: never;
@@ -315,7 +155,7 @@ export interface paths {
         put?: never;
         /**
          * 服务身份触发一次受限 Campaign 规划（异步 job，gain-saas 控制面专用）
-         * @description 供 gain-saas 控制面调用：校验并消费一次性 execution-budget Grant（purpose campaign.plan），启动 campaignPlanningWorkflow 后在回调中把原始计划 JSON 交付 gain-saas 落 DRAFT revision。本端点不执行任何外部动作，也不在本侧计算 plan_hash。
+         * @description 供 gain-saas 控制面调用：创建与工作区和 job 绑定的执行凭据，启动 campaignPlanningWorkflow 后在回调中把原始计划 JSON 交付 gain-saas 落 DRAFT revision。本端点不执行任何外部动作，也不在本侧计算 plan_hash。
          */
         post: operations["requestCampaignPlanDraft"];
         delete?: never;
@@ -334,7 +174,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 检查邮箱是否被租户禁联名单或平台全局抑制命中
+         * 检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制
          * @description 任一命中即 suppressed=true；调用方必须 fail closed。返回规范化邮箱的 SHA-256 与命中来源，不回传明文。
          */
         post: operations["OutreachDncController_check_v1"];
@@ -355,7 +195,7 @@ export interface paths {
         put?: never;
         /**
          * 写入平台级外联抑制（退订/投诉/退信）
-         * @description 规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。
+         * @description 服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。
          */
         post: operations["OutreachDncController_suppress_v1"];
         delete?: never;
@@ -398,6 +238,26 @@ export interface paths {
          * @description 服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID 并写 suppression(email, bounce, PREFERENCE)；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、写 suppression(email, complaint, LEGAL)。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。
          */
         post: operations["ContactBounceController_record_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outreach/channel-dnc/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 按 workspace + whatsapp + E.164 查询适用禁联
+         * @description 服务间只读端点，使用工作空间专用身份签发的短时令牌。channel 仅 whatsapp，peerE164 必须为规范化 E.164。命中租户 phone/whatsapp 抑制即 suppressed=true；邮箱/域名/公司名及平台级邮箱抑制不参与本判断（仅邮件硬退信不会命中 WhatsApp）。返回 suppressed、reasonCodes、checkedAt 与规范化对端的 SHA-256；不返回明文号码。请求空间与令牌不符返回 403。不存在的工作空间返回 404。
+         */
+        post: operations["ChannelDncController_check_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -491,7 +351,7 @@ export interface paths {
         head?: never;
         /**
          * 编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）
-         * @description 补填官网后，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant 来启动理解；本接口不消费 Grant。
+         * @description 本接口只保存档案，不触发理解或消费 Grant。如需启动理解，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant。
          */
         patch: operations["CompanyController_update_v1"];
         trace?: never;
@@ -505,7 +365,7 @@ export interface paths {
         };
         /**
          * 理解预览（注册即建档）：状态、已分析页数、行业/产品/市场候选（只读）
-         * @description 复用一次真实 understanding run 的已落库结果：不新增模型调用、不出网、不消费预算。industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；markets 只收官网文本里明确提到的国家并附原句；受控行业词表随响应下发。
+         * @description 返回官网理解状态和已落库结果，不新增模型调用、不出网、不消费预算。industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；markets 只收有出口或海外销售证据的国家；marketRegions 保留站点明确的大区表述。
          */
         get: operations["CompanyController_preview_v1"];
         put?: never;
@@ -527,7 +387,7 @@ export interface paths {
         put?: never;
         /**
          * 注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）
-         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。ENRICHING 期间返回 409，避免理解回填稍后覆盖客户选择。
+         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -567,7 +427,7 @@ export interface paths {
         put?: never;
         /**
          * 人工确认企业可用（REVIEW → ACTIVE，显式 Gate 出口）
-         * @description 人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 acquisition:review。
+         * @description 人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 profile:write:formal。
          */
         post: operations["CompanyController_confirm_v1"];
         delete?: never;
@@ -630,6 +490,58 @@ export interface paths {
         get: operations["MarketRecommendationsController_recommend_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/profile-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看待审档案建议（按提交时间取最早 50 条） */
+        get: operations["CompanyProfileSuggestionsController_list_v1"];
+        put?: never;
+        /** 提交 DRAFT 档案修改建议，待管理员审批 */
+        post: operations["CompanyProfileSuggestionsController_submit_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 批准档案建议，在同一事务正式写入档案 */
+        post: operations["CompanyProfileSuggestionsController_approve_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 驳回档案建议，保留正式档案 */
+        post: operations["CompanyProfileSuggestionsController_reject_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -812,7 +724,7 @@ export interface paths {
         post?: never;
         /**
          * 软删资料（恢复窗口内可由运营恢复；物理清理见 DSR/清理管线）
-         * @description 软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 acquisition:review。
+         * @description 软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。
          */
         delete: operations["SellerDocumentsController_remove_v1"];
         options?: never;
@@ -975,7 +887,7 @@ export interface paths {
         put?: never;
         /**
          * 审批通过（NEEDS_REVIEW → APPROVED），发 ClaimApproved 事件
-         * @description 审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 acquisition:review。
+         * @description 审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 claims:review:formal。
          */
         post: operations["ClaimController_approve_v1"];
         delete?: never;
@@ -995,7 +907,7 @@ export interface paths {
         put?: never;
         /**
          * 驳回（NEEDS_REVIEW → REVOKED）
-         * @description 驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 acquisition:review。
+         * @description 驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 claims:review:formal。
          */
         post: operations["ClaimController_reject_v1"];
         delete?: never;
@@ -1095,7 +1007,7 @@ export interface paths {
         put?: never;
         /**
          * 基于企业已确认事实，AI 生成理想客户画像(ICP) + 买家委员会（状态 HYPOTHESIS）
-         * @description 模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码；此时预算授权已消耗，重试需要新的授权。
+         * @description 模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码。
          */
         post: operations["IcpController_generate_v1"];
         delete?: never;
@@ -1251,7 +1163,7 @@ export interface paths {
         put?: never;
         /**
          * 从 ACTIVE ICP 生成多源查询计划（AI，DRAFT 状态，需人工确认）
-         * @description 只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划；此时预算授权已消耗，重试需要新的授权。
+         * @description 只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划。
          */
         post: operations["IcpController_generateQueryPlan_v1"];
         delete?: never;
@@ -1270,8 +1182,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 触发审计合规的存量 Lead 重判（走 WORKSPACE_GRANT + Outbox + rejudgeWorkflow，保护人工决策）
-         * @description 要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先对 Grant 验签并做候选与预算预检（无候选返回 409 NO_REJUDGE_CANDIDATES、超帽返回 409 REJUDGE_COST_CAP_EXCEEDED，均不消耗 Grant），通过后在单事务内原子核销 Grant 并投递 LeadRejudgeRequested。
+         * 触发审计合规的存量 Lead 重判（经 Outbox 和 rejudgeWorkflow，保护人工决策）
+         * @description 要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先校验候选（无候选返回 409 NO_REJUDGE_CANDIDATES），通过后在同一事务内建立执行绑定并投递 LeadRejudgeRequested。
          */
         post: operations["IcpController_rejudgeLeads_v1"];
         delete?: never;
@@ -1330,8 +1242,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 记录线索真实驳回或外联结果反馈，自动沉淀 ICP 排除规则与反例
-         * @description 接收人工驳回（同行/行业不符/失效站点等）、退订、退信或正向回复反馈，自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。
+         * 记录线索审核驳回并更新 ICP 排除规则与反例
+         * @description 接收人工驳回（同行/行业不符/失效站点等），自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。
          */
         post: operations["IcpController_recordFeedbackLearning_v1"];
         delete?: never;
@@ -1360,7 +1272,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/icps/outcomes/outreach": {
+    "/api/v1/icps/outcomes/outreach/v2": {
         parameters: {
             query?: never;
             header?: never;
@@ -1370,10 +1282,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重
-         * @description 由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。
+         * 持久签收外联业务事实
+         * @description 仅当前空间的 SaaS 外联派送服务可调用，需要 outreach:outcome:write。首次与同文重投均返回 HTTP 200 和首个回执，来源为测试时标 excluded_test，其余标 held。输入时间统一为六位小数的 UTC 时间，UUID 小写，证据按 kind、id 排序，意图按代码排序，对递归排序后的 JSON 用 SHA-256。该操作只持久签收，不参与学习。异文返回 409 EVENT_ID_CONFLICT，当前空间尚无前件返回 409 PARENT_PENDING，首次迟到及原事件重投命中已擦除联系人、联系点、消息或事件时均返回 410 OUTCOME_ERASED。
          */
-        post: operations["IcpController_recordOutreachOutcome_v1"];
+        post: operations["recordOutreachOutcomeV2"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1408,8 +1320,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 读取租户计划归属与寻源受理状态
-         * @description 只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。
+         * 读取租户计划归属与计划状态
+         * @description 只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。受理结果另由 execution-attempts 接口按原有效键和摘要查询。
          */
         get: operations["DiscoveryController_v3PlanContext_v1"];
         put?: never;
@@ -1430,8 +1342,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 执行查询计划（READY 首跑；EXECUTED 重跑须携带新 attemptId）：多源发现 → Raw → Canonical（异步，Temporal 编排）
-         * @description 异步受理寻源，返回 202 与 runId。READY 计划可以首跑，重跑使用新的 attemptId。v3 依据已认证的租户和调用者受理，同一 attemptId 与同一请求摘要返回原运行，admissionReadOnly 可用来恢复已受理的尝试。旧合同要求执行预算 Grant，并按旧合同核对 Grant 重放。
+         * 执行查询计划（READY 首跑；EXECUTED 重跑须提供新有效键）：多源发现 → Raw → Canonical（异步，Temporal 编排）
+         * @description v4 将寻源 run 和启动事件同事务写入，返回 202 与 runId。有效键按顺序取小写 attemptId、taskRef.taskRunId。READY 首跑两者都省略时会分配随机键，EXECUTED 重跑须提供新的有效键。同一空间、计划、有效键与请求摘要返回原运行。回执丢失时用 execution-attempts 接口查询。
          */
         post: operations["DiscoveryController_execute_v1"];
         delete?: never;
@@ -1640,75 +1552,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/suppressions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 本 workspace 的禁联名单（workspace 隔离；租户 admin 可管理自己的禁联记录）
-         * @description 只返回调用方 workspace 的 suppression 记录。展示的是租户自己提交的合规登记，不是引擎采集的招揽联系人；个人数据面（事件流）仍要求 personal-data:read，联系人面走 contact-discovery:read，都不在此端点开放。
-         */
-        get: operations["DiscoveryController_listSuppressions_v1"];
-        put?: never;
-        /**
-         * 加入禁联名单（email/domain/company_name）；命中的公司立即 SUPPRESSED
-         * @description 加入禁联名单（email / domain / company_name）；命中的公司立即转 SUPPRESSED。需要 compliance:manage。
-         */
-        post: operations["DiscoveryController_addSuppression_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/suppressions/{id}/decisions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 列出 suppression 的 append-only release/correction 决策
-         * @description 列出该条禁联的 append-only 解除/更正决策记录（请求本身不解除禁联）。
-         */
-        get: operations["DiscoveryController_listSuppressionDecisions_v1"];
-        put?: never;
-        /**
-         * 追加 suppression release/correction 请求；请求本身不解除禁联
-         * @description 法定 suppression 的 release 请求会持久化拒绝审计并返回 409。
-         */
-        post: operations["DiscoveryController_requestSuppressionDecision_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/suppressions/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * 已弃用：提交 preference release request，永不物理删除
-         * @deprecated
-         * @description 已弃用：不会物理删除，而是提交一条解除请求（append-only 决策）。法定禁联不可解除，返回 409。
-         */
-        delete: operations["DiscoveryController_removeSuppression_v1"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/data-providers": {
         parameters: {
             query?: never;
@@ -1721,6 +1564,26 @@ export interface paths {
          * @description 平台级数据源注册表（状态与成本）。DISABLED 相当于该数据源的 Kill Switch。需要 ops:read。
          */
         get: operations["DiscoveryController_listProviders_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按原有效键和摘要读取 v4 寻源受理结果
+         * @description 供 SaaS 核对已提交的 v4 寻源请求，需要 acquisition:admission:read。使用原请求的实际有效键和 SHA-256，读取签发空间内可绑定任务的受理记录。404 只反映查询时未见可用记录，可能与尚未提交的 POST 交错。查询不会受理或启动新寻源。
+         */
+        get: operations["DiscoveryAdmissionController_getExecutionAttempt_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1978,7 +1841,7 @@ export interface paths {
         };
         /**
          * 渠道列表（状态/模式/类别/最近运行；平台渠道对所有租户可见）
-         * @description 渠道列表（状态/模式/类别/最近运行与失败率）。平台级渠道注册表，运营台读取（ops:read）；租户侧只看 /available。
+         * @description 渠道列表（状态/模式/类别/最近运行与失败率）。平台级渠道注册表，运营台读取（ops:read）。
          */
         get: operations["ChannelsController_list_v1"];
         put?: never;
@@ -1987,46 +1850,6 @@ export interface paths {
          * @description 新建平台渠道（默认停用 DISABLED）。仅运营身份（ops:write）；配置按形态校验：crawl 需 https 列表页与选择器；api 需适配器名；import 直接可用。启用前必须登记许可、条款与 robots 结论。
          */
         post: operations["ChannelsController_create_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/source-channels/available": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 租户可用渠道（已批准 ENABLED）+ 本工作空间是否已启用
-         * @description 租户可用的已批准渠道（status=ENABLED），并标注本工作空间是否已启用。
-         */
-        get: operations["ChannelsController_available_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/source-channels/import-template": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 导入通道示例 CSV（10 行，列映射与导入验收用；附建议 mapping 与可用列）
-         * @description 导入通道的示例 CSV（10 行，列：company/website/country/industry），附 columns 与建议 mapping；预览/提交缺少或错配 mapping 时，错误信息会列出可用列并给出示例。
-         */
-        get: operations["ChannelsController_importTemplate_v1"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2057,30 +1880,6 @@ export interface paths {
         patch: operations["ChannelsController_patch_v1"];
         trace?: never;
     };
-    "/api/v1/source-channels/{channelId}/enable": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 租户启用一个已批准渠道
-         * @description 租户启用一个已批准（ENABLED）渠道；只能启用，不能新建平台渠道。
-         */
-        post: operations["ChannelsController_enable_v1"];
-        /**
-         * 租户停用渠道（平台渠道本身不受影响）
-         * @description 租户停用渠道（平台渠道本身不受影响）。
-         */
-        delete: operations["ChannelsController_disable_v1"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/source-channels/{channelId}/test": {
         parameters: {
             query?: never;
@@ -2095,46 +1894,6 @@ export interface paths {
          * @description 保存即测试（probe）：按已保存 manifest 试跑 1 页，落 source_channel_probe 与健康事件；产出 >0 且无错误才解除 probe_required。仅运营身份（ops:write）。平台出网围栏绑定未接入本进程时 fail-closed 503 CHANNEL_TEST_EGRESS_UNAVAILABLE。
          */
         post: operations["ChannelsController_test_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/source-channels/{channelId}/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 试跑抓取通道（抓 1 页/前 20 条）——平台抓取预算权威获批前 fail-closed 409
-         * @description 试跑抓取通道（抓 1 页/前 20 条）。仅运营身份（ops:write）。抓取出网需要平台级抓取预算权威（platform.channel_crawl purpose），授权链落地前该端点 fail-closed 返回 409 CHANNEL_CRAWL_REQUIRES_PLATFORM_AUTHORITY。
-         */
-        post: operations["ChannelsController_preview_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/source-channels/{channelId}/run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 立即运行抓取通道——平台抓取预算权威获批前 fail-closed 409
-         * @description 立即运行抓取通道（同 preview 的门槛与限额，仅运营身份 ops:write；失败率连续 3 轮 >30% 自动停用）。
-         */
-        post: operations["ChannelsController_run_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2175,66 +1934,6 @@ export interface paths {
          * @description 观察名单抽检（CH-7）：提交 recordIds 和 verdict 批量审查本渠道的 1–200 条记录并记录审核人和时间。可选 expectedContentHashes 是按记录 ID 对应 GET 返回的 contentHash 的对象，提交时须覆盖整批。任一版本不匹配返回 409 CHANNEL_RECORD_VERSION_CONFLICT，整批不变。仅有版本证明的 APPROVED 才可投影共享事实。仅提交 recordIds 和 verdict 仍会登记审核。已抽检 ≥20 条且 REJECTED 率 >20% 时渠道自动回 DISABLED（原因 RECORD_REJECTION_RATE，写健康事件）。仅运营身份（ops:write）。
          */
         post: operations["ChannelsController_reviewRecords_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/imported-buyers/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 导入预览：解析 CSV、校验列映射、去重与抑制命中（不写库）
-         * @description 导入预览：解析 CSV、校验列映射（至少公司名列）、给出前 10 行样例与去重/抑制命中计数，不写库。
-         */
-        post: operations["ChannelsController_previewImport_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/imported-buyers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 导入提交：原始行落 imported_buyer，去重/抑制后物化进公司池（私有）
-         * @description 导入提交：原始行落 imported_buyer，按域名/名称+国家去重并过抑制门后物化进本租户的公司池（私有），并写渠道 sighting。
-         */
-        post: operations["ChannelsController_importBuyers_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/imported-buyers/{batchId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 导入批次明细（每行状态：MATERIALIZED/DUPLICATE/SUPPRESSED）
-         * @description 导入批次明细（每行状态 MATERIALIZED/DUPLICATE/SUPPRESSED 与去重键）。
-         */
-        get: operations["ChannelsController_batch_v1"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2625,26 +2324,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/metrics/billing-reconciliation": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 人民币（¥）三方对账与 new-api 网关实耗核对视图：ai_trace ↔ usage_ledger ↔ tool_budget_operation ↔ tool_budget_account ↔ 可选网关实耗偏差（>15% 漂移告警）及预充值积分钱包切换就绪状态
-         * @description 人民币（¥）三方对账与网关实耗核对视图（获客 vNext W3 + Wave 4）：同一窗口内 ai_trace ↔ usage_ledger ↔ tool_budget_operation（剔除自托管免费工具虚扣）↔ tool_budget_account 执行包络，并在保留微美元列向后兼容的同时补充全量人民币（¥）汇总（默认汇率 CNY_PER_USD=7.3）、可选 new-api 只读实耗对账（偏差超 15% 触发 driftAlert）与预充值积分钱包切换就绪状态（walletReadiness，只读观测）。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。
-         */
-        get: operations["MeasurementController_billingReconciliation_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/evaluation/sets": {
         parameters: {
             query?: never;
@@ -2845,334 +2524,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/deletion-requests": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 分页列出数据主体删除请求（仅 contact/company，不含内部清理单）
-         * @description 游标分页列出本 workspace 的数据主体删除请求（仅 contact/company，严格排除内部 seller_document 清理单）：支持 ?limit=（默认 20，最大 100）、?cursor=（UUID）与 ?status= 过滤，返回 { data, page: { next_cursor, has_more } }；非法 cursor/status 返回 400 VALIDATION_ERROR。需要 compliance:manage。
-         */
-        get: operations["DeletionController_list_v1"];
-        put?: never;
-        /**
-         * 受理数据主体删除请求（GDPR Art.17）——异步编排，返回 202 + 请求 id
-         * @description 受理数据主体删除请求（GDPR Art.17），异步编排，返回 202 与请求 id。需要 compliance:manage。
-         */
-        post: operations["DeletionController_create_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/deletion-requests/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 查询删除请求状态与擦除回执
-         * @description 查询删除请求的状态与擦除回执；COMPLETED 后回执才有值，且只给计数、不含 PII。
-         */
-        get: operations["DeletionController_get_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/intake": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 注册引导提交：无条件建站档案并秒级触发 demo v0
-         * @description 注册引导提交：无条件创建建站档案并立即触发 demo v0。需 acquisition:write；支持 idempotency-key，同 key 重放返回首个结果。
-         */
-        post: operations["IntakeController_create_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 列出本 workspace 站点（含预览地址）
-         * @description 列出本 workspace 的站点，含预览地址。
-         */
-        get: operations["SitesController_list_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 站点详情
-         * @description 站点详情：状态、模式、语言、当前生效版本与预览地址；demo 就绪前 previewUrl 为空。
-         */
-        get: operations["SitesController_get_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}/profile": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 建站向导档案（五组）
-         * @description 建站向导档案，含 companyProfile / trustAssets / onlineAssets / brand / contact 五组。需要 personal-data:read。
-         */
-        get: operations["SitesController_getProfile_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * 向导分步保存：组级替换（companyProfile/trustAssets/onlineAssets/brand/contact），可跳过
-         * @description 向导分步保存：按组整体替换（五组任选，可跳过）。并发用强 ETag 控制：If-Match 头与 body.baseVersionId 至少给一个，两者矛盾返回 400。
-         */
-        patch: operations["SitesController_patchProfile_v1"];
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}/assets/presign": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 素材上传第 1 步：校验并签发直传 URL（15 分钟有效）
-         * @description 素材上传第 1 步：校验请求并签发 15 分钟有效的直传 URL，客户端拿它直接传对象存储。
-         */
-        post: operations["AssetsController_presign_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/assets/{id}/commit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 素材上传第 3 步：魔数/大小/去重校验 → 归位；doc 类进 KB 队列
-         * @description 素材上传第 3 步：魔数、大小、去重校验后归位；doc 类素材进入知识库队列。
-         */
-        post: operations["AssetsController_commit_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}/assets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 站点素材列表
-         * @description 站点素材列表：每条的 kind、文件名、MIME、字节数、处理状态与内容哈希；数组响应，不分页。
-         */
-        get: operations["AssetsController_list_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/assets/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * 引用守卫通过后软删除素材；对象由异步清理回收
-         * @description 引用守卫通过后软删除素材；对象由异步清理回收。成功返回 204。
-         */
-        delete: operations["AssetsController_remove_v1"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}/kb/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 知识库状态：文档/块计数 + 待补资料缺口（gaps 随 M1 brandProfile）
-         * @description 知识库状态：文档数与块计数，以及仍待补充的资料缺口。
-         */
-        get: operations["KbController_status_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}/builds": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 触发精装修构建（07 §5；409=进行中，429=当日配额）
-         * @description 触发精装修构建。已有构建在跑返回 409，当日配额用尽返回 429；支持 idempotency-key，同 key 异请求返回 409。
-         */
-        post: operations["BuildsController_create_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/builds/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 构建进度（轮询；SSE 事件流按 07 §5 后置）
-         * @description 构建进度，前端轮询用（SSE 事件流按设计后置，尚未提供）。
-         */
-        get: operations["BuildsController_get_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/builds/{id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 取消构建（终态 409）
-         * @description 取消构建；已处于终态返回 409。
-         */
-        post: operations["BuildsController_cancel_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/intake-budget-quote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 计算 intake 的内部技术预算包络；零模型、零工作流、零持久写入
-         * @description 计算 intake 的内部技术预算包络：零模型调用、零工作流、零持久写入，纯计算。
-         */
-        post: operations["SiteBuildTechnicalBudgetQuoteController_quoteIntake_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/site-builder/sites/{id}/build-budget-quote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 计算 refurbish 的内部技术预算包络；不构成客户报价或余额限制
-         * @description 计算 refurbish 的内部技术预算包络；不构成客户报价，也不限制余额。
-         */
-        post: operations["SiteBuildTechnicalBudgetQuoteController_quoteRefurbish_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/companies/{companyId}/market-candidate-sets/latest": {
         parameters: {
             query?: never;
@@ -3284,7 +2635,7 @@ export interface paths {
         put?: never;
         /**
          * 准备一次明确的市场候选生成意图
-         * @description 持久化严格的结构化依据描述与摘要，按用户/公司/意图幂等。只准备，不消费 Grant，不调用模型、搜索或下游执行。默认来源溢出明确拒绝，不截断。
+         * @description 持久化严格的结构化依据描述与摘要，按用户/公司/意图幂等。准备阶段不调用模型、搜索或下游执行。默认来源溢出明确拒绝，不截断。
          */
         post: operations["MarketCandidateGenerationsController_prepare_v1"];
         delete?: never;
@@ -3302,7 +2653,7 @@ export interface paths {
         };
         /**
          * 读取已持久化的生成状态
-         * @description 普通租户只读入口，不调用模型或消费新授权。PERSISTED 的集合引用必须经 B1 初始修订权威冷读；NOT_APPLIED 只读既有域决定，永不返回可用集合。
+         * @description 普通租户只读入口，不调用模型。PERSISTED 的集合引用必须经 B1 初始修订权威冷读；NOT_APPLIED 只读既有域决定，永不返回可用集合。
          */
         get: operations["MarketCandidateGenerationsController_get_v1"];
         put?: never;
@@ -3323,8 +2674,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 在精确预算授权下执行一次市场候选生成
-         * @description 先重建完整输入与实际模型上下文，再消费绑定当前意图的 market.candidates.generate 授权。整个逻辑意图全部账户和 attempts 共80美分上界，单任务40美分与原结构化修复倍率2不变。重复调用恢复原结果，UNKNOWN 不重发。
+         * 按已确认的依据执行一次市场候选生成
+         * @description 先按意图摘要重建完整输入，再登记持久操作。重复调用读取原结果，结果未知时不会重发模型。
          */
         post: operations["MarketCandidateGenerationsController_execute_v1"];
         delete?: never;
@@ -3348,382 +2699,6 @@ export interface paths {
          */
         post: operations["MarketCandidateGenerationsController_recover_v1"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/skills": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 技能列表（平台目录 + 当前版本 + 启停状态）
-         * @description 列出平台技能目录：技能键、pack_type、启停状态与当前版本；仅运营身份（ops:read）可读，租户调用返回 403。
-         */
-        get: operations["SkillsController_list_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/skills/{skillKey}/workspaces/{workspaceId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 目标 workspace 的技能生效状态（平台状态 + 覆盖行）
-         * @description 查看目标 workspace 的技能生效状态：平台状态、覆盖行与合成后的 enabled；需要 ops:read。
-         */
-        get: operations["SkillsController_workspaceEnablement_v1"];
-        /**
-         * 设置 workspace 级启停覆盖（缺行 = 跟随平台默认）
-         * @description 设置 workspace 级启停覆盖（幂等 upsert）；删除覆盖行则跟随平台默认；需要 ops:write。
-         */
-        put: operations["SkillsController_setWorkspaceEnablement_v1"];
-        post?: never;
-        /**
-         * 删除 workspace 覆盖（回到跟随平台默认）
-         * @description 删除 workspace 启停覆盖，回到跟随平台默认；重复删除幂等返回 removed=false；需要 ops:write。
-         */
-        delete: operations["SkillsController_clearWorkspaceEnablement_v1"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/skills/{skillKey}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 技能详情（manifest、正文与版本历史）
-         * @description 返回单个技能的 manifest、SKILL.md 正文与全部版本历史；未登记返回 404；需要 ops:read。
-         */
-        get: operations["SkillsController_detail_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/skills/{skillKey}/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * 平台级启停（kill switch，所有 workspace 生效）
-         * @description 平台级启停（kill switch）：DISABLED 后该技能对所有 workspace 停止执行（fail-closed），worker 最迟 30 秒生效；需要 ops:write。
-         */
-        patch: operations["SkillsController_setStatus_v1"];
-        trace?: never;
-    };
-    "/api/v1/packs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Pack 目录（含当前激活版本）
-         * @description 列出 Pack 目录：pack_key、类型、启停状态与当前激活版本；仅运营身份（ops:read）可读。
-         */
-        get: operations["PacksController_list_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/markets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 全球声明式 Market Pack 目录（Tier 0 195 国基线 + Tier 1 Top 30 出口国）
-         * @description 查询全球 195 国声明式 Market Pack（Tier 0 基线 + Tier 1 Top-30 出口国语种/法定后缀/公示页/税号/D3 法域规则）；可按 tier 或 country 过滤，需要 ops:read。
-         */
-        get: operations["PacksController_listMarkets_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/industries/synthesized": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 列出冷门行业自动合成与已转正行业包（DRAFT / VERIFIED）
-         * @description 列出冷门行业自动合成与已转正的行业包（DRAFT / VERIFIED）及其父行业继承和评测结果；可按 lifecycle 过滤，需要 ops:read。
-         */
-        get: operations["PacksController_listSynthesizedIndustries_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/industries/synthesize": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 冷门行业 DRAFT 知识包自动合成（继承父行业 + 目标市场 + 零 PII 校验）
-         * @description 针对未入库细分行业自动继承父行业、目标市场与玩法规则合成 DRAFT 行业包，强制通过零 PII 与 pack-manifest 校验；需要 ops:write。
-         */
-        post: operations["PacksController_synthesizeIndustryDraft_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/industries/{packKey}/promote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 将冷门行业 DRAFT 包经确定性评测闸门转正为 VERIFIED
-         * @description 对冷门行业 DRAFT 包执行 5 项确定性评测闸门并升级为 VERIFIED，评测未全绿或存在 PII 时 fail-closed 拦截；需要 ops:write。
-         */
-        post: operations["PacksController_promoteSynthesizedIndustry_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Pack 详情（版本/草稿/激活/回执）
-         * @description 返回单个 Pack 的版本历史、草稿、激活日志与最近评测回执；未登记返回 404；需要 ops:read。
-         */
-        get: operations["PacksController_detail_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/drafts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 新建草稿（可从已发布版本派生）
-         * @description 新建 Pack 草稿（可从已发布版本派生）；草稿可反复编辑，发布后才生成不可变版本；需要 ops:write。
-         */
-        post: operations["PacksController_createDraft_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/drafts/{draftId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * 编辑草稿（manifest/content）
-         * @description 编辑草稿的 manifest 或内容正文；编辑会使既有校验/评测失效，需重新 validate 与 eval；需要 ops:write。
-         */
-        patch: operations["PacksController_updateDraft_v1"];
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/drafts/{draftId}/validate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 校验草稿（schema + 语义 + 冲突模拟）
-         * @description 校验草稿：四类 Schema、平台语义与单包冲突模拟；结果写入草稿的 validation 报告；需要 ops:write。
-         */
-        post: operations["PacksController_validateDraft_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/drafts/{draftId}/dry-run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 试跑：在样本上下文解析并渲染策略简报（与当前版本差异）
-         * @description 零成本试跑：在给定行业/市场/动作选择器下解析策略，返回策略简报与相对当前版本的差异；需要 ops:write。
-         */
-        post: operations["PacksController_dryRun_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/drafts/{draftId}/eval": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 运行确定性评测并写回执（发布门前置）
-         * @description 运行确定性 Golden Set 评测（零模型）并写入不可变回执；发布门只认与草稿摘要匹配的回执；需要 ops:write。
-         */
-        post: operations["PacksController_eval_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/drafts/{draftId}/publish": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 发布草稿为不可变版本（需匹配的有效评测回执）
-         * @description 发布草稿为不可变版本：要求当前摘要已通过校验且存在匹配、未过期（30 天）的通过回执；需要 ops:write。
-         */
-        post: operations["PacksController_publish_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/activate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * 激活已发布版本（platform 默认或 workspace 白名单灰度；回滚=激活旧版本）
-         * @description 激活已发布版本：scope=platform 设为平台默认，scope=workspace 仅对白名单空间灰度；回滚=激活旧版本；需要 ops:write。
-         */
-        post: operations["PacksController_activate_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/packs/{packKey}/workspaces/{workspaceId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 目标 workspace 的 Pack 生效状态（平台状态 + 覆盖行）
-         * @description 查看目标 workspace 的 Pack 生效状态（平台状态 + 覆盖行）；需要 ops:read。
-         */
-        get: operations["PacksController_workspaceEnablement_v1"];
-        /**
-         * 设置 workspace 级 Pack 启停覆盖
-         * @description 设置 workspace 级 Pack 启停覆盖（幂等 upsert）；删除覆盖则跟随平台默认；需要 ops:write。
-         */
-        put: operations["PacksController_setWorkspaceEnablement_v1"];
-        post?: never;
-        /**
-         * 删除 workspace 启停覆盖（回到跟随平台默认）
-         * @description 删除 workspace 启停覆盖，回到跟随平台默认；重复删除幂等返回 removed=false；需要 ops:write。
-         */
-        delete: operations["PacksController_clearWorkspaceEnablement_v1"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3853,70 +2828,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/data-exports": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 游标分页列出当前工作空间的异步数据导出任务
-         * @description 游标分页列出当前工作空间的异步数据导出任务：支持 ?limit=（1–100，默认 20）、?cursor=（UUID）与 ?status= 过滤，按创建时间倒序返回。需要 acquisition:read 与 acquisition:export。
-         */
-        get: operations["DataExportsController_list_v1"];
-        put?: never;
-        /**
-         * 提交异步租户数据导出任务（返回 202 + 任务 ID）
-         * @description 提交异步租户数据导出任务（leads / companies / contacts / outreach / full_archive × csv / jsonl）：受每空间最多 2 个活跃任务（409 DATA_EXPORT_IN_PROGRESS）与 24 小时最多 10 次（429 DATA_EXPORT_RATE_LIMITED）限制，返回 202 与任务 ID。需要 acquisition:read 与 acquisition:export。
-         */
-        post: operations["DataExportsController_create_v1"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/data-exports/{exportId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 查询单个异步数据导出任务状态与元数据
-         * @description 查询单个异步数据导出任务状态、文件名、字节数、行数与过期时间；跨租户不可见（RLS）。需要 acquisition:read 与 acquisition:export。
-         */
-        get: operations["DataExportsController_get_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/data-exports/{exportId}/download": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 流式下载已就绪的数据导出文件（不暴露内网对象存储签名）
-         * @description 经服务端鉴权代理流式下载已就绪的数据导出文件（CSV / JSONL / ZIP）：未就绪返回 409 DATA_EXPORT_NOT_READY，已过期返回 410 DATA_EXPORT_EXPIRED，绝不暴露内网对象存储签名 URL。需要 acquisition:read 与 acquisition:export。
-         */
-        get: operations["DataExportsController_download_v1"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/ops/provider-health": {
         parameters: {
             query?: never;
@@ -3961,72 +2872,6 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        WorkspaceTechnicalBudgetQuoteResponseDto: {
-            /** @enum {string} */
-            schemaVersion: "execution-budget-technical-quote/v1";
-            /** @enum {string} */
-            authorityKind: "WORKSPACE_GRANT";
-            /** @enum {string} */
-            operation: "POST /companies" | "POST /companies/:companyId/icps" | "POST /icps/:icpId/query-plans" | "POST /icps/:icpId/rejudge" | "POST /query-plans/:planId/execute" | "POST /canonical-companies/:id/discover-contacts" | "POST /canonical-companies/:id/enrich-contacts" | "POST /canonical-companies/:id/guess-emails" | "POST /contact-points/:pointId/verify" | "POST /leads/:leadId/outreach-drafts" | "POST /companies/:companyId/understanding/retry" | "POST /site-builder/intake" | "POST /campaigns/:campaignId/plan-drafts" | "POST /market-candidate-generations/:generationId/execute";
-            /** Format: uuid */
-            workspaceId: string;
-            /** @enum {string} */
-            purpose: "understanding.run" | "icp.design" | "icp.query_plan" | "icp.rejudge" | "discovery.run" | "contact.verify" | "contact.enrich" | "outreach.draft" | "campaign.plan" | "market.candidates.generate";
-            /** @enum {string} */
-            subjectType: "company" | "icp" | "discovery_run" | "contact_point" | "lead" | "campaign" | "market_candidate_generation";
-            subjectId: string;
-            requestSha256: string;
-            /** @enum {string} */
-            currency: "USD";
-            /** @enum {string} */
-            unit: "microusd";
-            requiredCapMicrousd: string;
-            policyRevision: string;
-            /** Format: date-time */
-            expiresAt: string;
-        };
-        ExecutionBudgetWindowUsageResponseDto: {
-            /** @enum {string} */
-            schemaVersion: "execution-budget-window-usage/v1";
-            /** Format: uuid */
-            workspaceId: string;
-            /** Format: date-time */
-            since: string;
-            /**
-             * @description 窗口内实扣合计（µUSD，字符串承载 bigint）
-             * @example 2410250
-             */
-            chargedMicrousd: string;
-            /**
-             * @description 窗口内仍在途（RESERVED）的预留合计（µUSD）
-             * @example 500000
-             */
-            reservedMicrousd: string;
-            /**
-             * @description 按 purpose 的实扣构成（µUSD 字符串）
-             * @example {
-             *       "discovery.run": "2100000",
-             *       "understanding.run": "310250"
-             *     }
-             */
-            byPurpose: {
-                [key: string]: string;
-            };
-        };
-        UpdatePlatformScheduleConfigDto: {
-            /** @description 是否启用该平台定时调度（false 表示立即触发 Kill Switch 停用） */
-            enabled: boolean;
-            /**
-             * @description 操作者身份标识（写入数据库与审计日志）
-             * @example ops-admin@example.com
-             */
-            updatedBy: string;
-            /**
-             * @description 本次启停原因说明（写入操作审计日志）
-             * @example enable daily sanctions refresh after smoke verification
-             */
-            reason?: string;
-        };
         CheckOutreachDncDto: {
             /** @description 待检查的收件邮箱（≤50，调用方必须是已审批的 outreach 批次） */
             emails: string[];
@@ -4066,6 +2911,23 @@ export interface components {
             /** @description 事件发生时间（ISO 8601） */
             receivedAt?: string;
         };
+        CheckChannelDncDto: {
+            /**
+             * Format: uuid
+             * @description 本次查询所属 workspace，必须与专用服务令牌中的 workspace 一致。
+             */
+            workspaceId: string;
+            /**
+             * @description 渠道标识；当前只支持 whatsapp（个人 WhatsApp）。
+             * @enum {string}
+             */
+            channel: "whatsapp";
+            /**
+             * @description 规范化 E.164 对端号码（以 + 开头，7–15 位数字）；非 E.164 直接 400。
+             * @example +8613800138000
+             */
+            peerE164: string;
+        };
         PublicContactDto: {
             /** @enum {string} */
             type: "email" | "phone" | "social";
@@ -4086,6 +2948,8 @@ export interface components {
              * @enum {string|null}
              */
             websiteChannel?: "official_website" | "alibaba_1688" | "alibaba_intl" | null;
+            /** @description 档案修订版本，用于提交修改建议时检测过期表单 */
+            version: number;
             /** @enum {string} */
             status: "DRAFT" | "ENRICHING" | "REVIEW" | "ACTIVE";
             /** @description 行业（注册引导填写或理解工作流回填） */
@@ -4247,6 +3111,40 @@ export interface components {
             confidence: number | null;
             /** Format: date-time */
             createdAt: string;
+        };
+        CompanyProfileSuggestionDto: {
+            /** Format: uuid */
+            id: string;
+            baseVersion: number;
+            patch: components["schemas"]["UpdateCompanyDto"];
+            /** @enum {string} */
+            status: "PENDING" | "APPROVED" | "REJECTED";
+            /** Format: date-time */
+            createdAt: string;
+        };
+        SubmitCompanyProfileSuggestionDto: {
+            /** @description 企业名称 */
+            name?: string;
+            /**
+             * Format: uri
+             * @description 企业官网（http/https）；补填后将可启动理解
+             */
+            website?: string;
+            /** @description 所属行业 */
+            industry?: string;
+            /** @description 受控行业码；不随 industry 一起给出时，改为自由文本会清空受控码。 */
+            industryCode?: string;
+            /** @description 目标市场（ISO 3166-1 alpha-2），最多 30 个 */
+            targetMarkets?: string[];
+            /**
+             * Format: email
+             * @description 业务邮箱
+             */
+            businessEmail?: string;
+            /** @description 简短产品与工厂描述（1~2000 字；写回企业简介） */
+            productDescription?: string;
+            /** @description 正在编辑的档案版本 */
+            expectedVersion: number;
         };
         PresignSellerDocumentResponseDto: {
             /** Format: uuid */
@@ -4739,10 +3637,10 @@ export interface components {
             /** @description 公司所属行业（可选，用于反例上下文与排除沉淀） */
             industry?: string;
             /**
-             * @description 真实外联或人工审核结果类型
+             * @description 人工获客审核驳回；外联结果通过 v2 签收
              * @enum {string}
              */
-            outcome: "rejected" | "replied_positive" | "booked_meeting" | "opt_out" | "wrong_contact" | "bounced";
+            outcome: "rejected";
             /**
              * @description 当 outcome 为 rejected 时的结构化驳回原因
              * @enum {string}
@@ -4753,48 +3651,6 @@ export interface components {
             /** @description 可选人工备注（写入反例前会自动脱敏去除个人邮箱与电话） */
             note?: string;
         };
-        RecordOutreachOutcomeDto: {
-            /** @description 幂等事件键（如外联回复或商机记录 UUID，不得含个人邮箱） */
-            eventId: string;
-            /**
-             * @description 外联正向回复、商机推进或硬退信信号类型
-             * @enum {string}
-             */
-            eventType: "outreach_reply_positive" | "opportunity_created" | "opportunity_won" | "outreach_hard_bounce";
-            /**
-             * Format: uuid
-             * @description 关联的线索 ID（icpId 与 leadId 至少提供其一）
-             */
-            leadId?: string;
-            /**
-             * Format: uuid
-             * @description 关联的 ICP ID（省略时按 leadId 自动反查）
-             */
-            icpId?: string;
-            /**
-             * Format: uuid
-             * @description 关联的规范公司 ID（可选，省略时按 lead 自动补齐）
-             */
-            canonicalCompanyId?: string;
-            /** @description 公司域名（非 PII，严禁包含 @） */
-            companyDomain?: string;
-            /**
-             * Format: uuid
-             * @description 匿名联系人引用 ID（仅 UUID，严禁明文邮箱/姓名）
-             */
-            contactRef?: string;
-            /**
-             * Format: date-time
-             * @description 事件发生时间（ISO-8601，省略时使用服务端当前时间）
-             */
-            occurredAt?: string;
-            /** @description 非 PII 回复意图标签（如 interested / quote_request） */
-            intent?: string;
-            /** @description 非 PII 商机阶段（如 QGO / SAO / WON） */
-            stage?: string;
-            /** @description 可选简短备注（服务端强制去除邮箱/电话/个人领英） */
-            note?: string;
-        };
         ExecuteTaskRefDto: {
             /** Format: uuid */
             taskId: string;
@@ -4802,13 +3658,6 @@ export interface components {
             taskRunId: string;
         };
         ExecuteQueryPlanDto: {
-            /** @description Retrieves only a previously admitted v3 attempt using the same request identity. */
-            admissionReadOnly?: boolean;
-            /**
-             * @description Selects the native discovery execution contract when the Worker is available.
-             * @enum {number}
-             */
-            executionContractVersion?: 3;
             /**
              * @description Explicit frozen manufacturer evidence execution revision.
              * @enum {string}
@@ -4818,7 +3667,7 @@ export interface components {
             taskRef?: components["schemas"]["ExecuteTaskRefDto"];
             /**
              * Format: uuid
-             * @description P1 attempt 维度：「重试」的幂等键；同一 attempt 重放被拒（GRANT_REUSED），新 attempt 放行。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。
+             * @description 执行幂等键（优先取本字段，省略时取 taskRef.taskRunId）。同一有效键与相同请求返回原 run，绑定不同时返回 409。READY 首跑可省略两者；EXECUTED 重跑须给出新的有效键。
              */
             attemptId?: string;
         };
@@ -4890,24 +3739,64 @@ export interface components {
             /** @description 每人最多探测几个候选（有界护栏，默认 8） */
             maxProbe?: number;
         };
-        CreateSuppressionDto: {
-            /** @enum {string} */
-            type: "email" | "domain" | "company_name";
-            /** @example noreply@example.com */
-            value: string;
-            /** @enum {string} */
-            reason?: "unsubscribe" | "bounce" | "complaint" | "manual" | "legal";
-        };
-        SuppressionDecisionDto: {
+        DiscoveryAdmissionTaskRefDto: {
             /**
              * Format: uuid
-             * @description 调用方生成的幂等请求 ID
+             * @example d0000000-0000-4000-8000-000000000004
              */
-            requestId: string;
-            /** @enum {string} */
-            decision: "RELEASE_REQUESTED" | "IDENTITY_CORRECTION_REQUESTED";
-            /** @enum {string} */
-            reasonCode: "USER_PREFERENCE_CHANGED" | "BOUNCE_CLASSIFICATION_ERROR" | "IDENTITY_MISASSOCIATION" | "DUPLICATE_RECORD" | "OTHER";
+            taskId: string;
+            /**
+             * Format: uuid
+             * @example e0000000-0000-4000-8000-000000000005
+             */
+            taskRunId: string;
+        };
+        DiscoveryAdmissionDto: {
+            /**
+             * @example 4
+             * @enum {integer}
+             */
+            executionContractVersion: 4;
+            /**
+             * Format: uuid
+             * @example b0000000-0000-4000-8000-000000000002
+             */
+            planId: string;
+            /**
+             * Format: uuid
+             * @example c0000000-0000-4000-8000-000000000003
+             */
+            attemptId: string;
+            taskRef: components["schemas"]["DiscoveryAdmissionTaskRefDto"];
+            /** @example 35f87447037f0207d5d5a889a334aa0ea195bbc98ec85a96012defdc32236c21 */
+            requestSha256: string;
+            /**
+             * Format: uuid
+             * @example f0000000-0000-4000-8000-000000000006
+             */
+            runId: string;
+            /**
+             * Format: uuid
+             * @example a0000000-0000-4000-8000-000000000007
+             */
+            icpId: string;
+            /** @example RUNNING */
+            status: string;
+            /**
+             * Format: date-time
+             * @example null
+             */
+            completedAt: string | null;
+        };
+        DiscoveryAdmissionErrorBodyDto: {
+            code: string;
+            message: string;
+            details?: {
+                [key: string]: unknown;
+            };
+        };
+        DiscoveryAdmissionErrorDto: {
+            error: components["schemas"]["DiscoveryAdmissionErrorBodyDto"];
         };
         CriterionOverrideDto: {
             /** @enum {string} */
@@ -5010,252 +3899,6 @@ export interface components {
         AckEventsDto: {
             /** @description 要 ACK 的 event_id 列表（envelope.event_id，uuid） */
             event_ids: string[];
-        };
-        CreateDeletionRequestDto: {
-            /**
-             * @description 删除主体类型
-             * @enum {string}
-             */
-            subjectType: "contact" | "company";
-            /**
-             * Format: uuid
-             * @description 主体行 id（canonical_contact.id 或 canonical_company.id）
-             */
-            subjectId: string;
-            /**
-             * @description 删除依据（默认 erasure）
-             * @enum {string}
-             */
-            reason?: "erasure" | "objection" | "legal" | "manual";
-            /** @description 工单/LIA/请求来源引用（审计用，🔴 非明文 PII） */
-            requestRef?: string;
-        };
-        IntakeResultDto: {
-            /** Format: uuid */
-            siteId: string;
-            /**
-             * Format: uuid
-             * @description 本次 demo v0 构建记录
-             */
-            buildId: string;
-            /**
-             * @description demo v0 已确认进入编排
-             * @enum {string}
-             */
-            status: "generating_demo";
-            /**
-             * @description 公司理解是否已随 intake 触发；缺执行授权时为 not_started
-             * @enum {string}
-             */
-            understanding?: "started" | "not_started";
-        };
-        IntakeCompanyDto: {
-            /** @description 公司中文名 */
-            nameZh: string;
-            /** @description 公司英文名（缺省时系统转写并让用户确认，M1） */
-            nameEn?: string | null;
-        };
-        IntakeDto: {
-            company: components["schemas"]["IntakeCompanyDto"];
-            /**
-             * @description 所属行业（taxonomy id，级联细分）
-             * @example isic-2813
-             */
-            industry: string;
-            /** @description 主营产品关键词 1~5 个 */
-            products: string[];
-            /**
-             * @description 目标市场（ISO 3166-1 alpha-2，大写）
-             * @example [
-             *       "DE",
-             *       "US"
-             *     ]
-             */
-            targetMarkets: string[];
-            /** @description 海外是否已有独立站（仅作品牌理解背景，不控制流程或栏目） */
-            hasWebsite: boolean;
-            /**
-             * Format: uri
-             * @description hasWebsite=true 时必填
-             */
-            websiteUrl?: string | null;
-            /** @description 业务邮箱（兼作询盘接收缺省值） */
-            businessEmail: string;
-        };
-        SiteDto: {
-            /** Format: uuid */
-            id: string;
-            name: string;
-            /** @description 预览子域 slug */
-            slug: string;
-            /** @enum {string} */
-            mode: "builder" | "diagnosis";
-            /** @enum {string} */
-            status: "draft" | "building" | "ready" | "published" | "setup_failed";
-            stylePreset?: Record<string, never> | null;
-            locales: string[];
-            /** Format: uuid */
-            activeVersionId?: Record<string, never> | null;
-            /** @description 预览地址（demo 就绪后非空） */
-            previewUrl?: Record<string, never> | null;
-            /** Format: date-time */
-            createdAt: string;
-            /** Format: date-time */
-            updatedAt: string;
-        };
-        PresignAssetResponseDto: {
-            /** Format: uuid */
-            assetId: string;
-            /** Format: uri */
-            uploadUrl: string;
-            /** Format: date-time */
-            expiresAt: string;
-        };
-        PresignDto: {
-            /** @enum {string} */
-            kind: "logo" | "product_image" | "factory_image" | "cert" | "doc" | "video";
-            filename: string;
-            /** @description 字节数 */
-            size: number;
-            /** @example image/jpeg */
-            mime: string;
-        };
-        CommitAssetResponseDto: {
-            /** Format: uuid */
-            assetId: string;
-            /** @enum {string} */
-            processingStatus: "queued" | "ready";
-        };
-        AssetListItemDto: {
-            /** Format: uuid */
-            id: string;
-            /** @enum {string} */
-            kind: "logo" | "product_image" | "factory_image" | "cert" | "doc" | "video";
-            filename: string;
-            mime: string;
-            sizeBytes: number;
-            processingStatus: string;
-            contentHash?: Record<string, never> | null;
-            processingErrorCode?: Record<string, never> | null;
-            /** @description 泛化错误；不含内部依赖诊断 */
-            error?: Record<string, never> | null;
-            /** Format: date-time */
-            createdAt: string;
-        };
-        BuildActionResponseDto: {
-            /** Format: uuid */
-            buildId: string;
-            status: string;
-        };
-        BuildStatusResponseDto: {
-            /** Format: uuid */
-            buildId: string;
-            kind: string;
-            status: string;
-            /** @enum {string|null} */
-            phase: "P1_understanding" | "P2_assets" | "P3_assembly" | "P4_quality" | "P5_publish" | null;
-            progress: number;
-            steps: ({
-                key: string;
-                status: string;
-                attempt?: number;
-                progress?: number;
-                degraded?: boolean;
-                itemCount?: number;
-                /** Format: date-time */
-                startedAt?: string | null;
-                /** Format: date-time */
-                finishedAt?: string | null;
-                errorCode?: string | null;
-                error?: string | null;
-            } & {
-                [key: string]: unknown;
-            })[] | null;
-            costSummary: {
-                /** @enum {string} */
-                schemaVersion: "site-builder-cost-summary/v2";
-                /** @enum {string} */
-                currency: "USD";
-                /** @enum {string} */
-                unit: "microusd";
-                budget: {
-                    authorizedCapMicrousd: string;
-                    conservativeChargedMicrousd: string;
-                    capMicrousd: string;
-                    reservedMicrousd: string;
-                    chargedMicrousd: string;
-                    remainingMicrousd: string;
-                    paidCallsEnabled: boolean;
-                    disabledReason: string | null;
-                    /** Format: date-time */
-                    exhaustedAt: string | null;
-                };
-                totals: {
-                    reportedCostMicrousd: string;
-                    calculatedCostMicrousd: string;
-                    estimatedCostMicrousd: string;
-                    unknownOperations: number;
-                    exactCostMicrousd: string;
-                    upperBoundCostMicrousd: string;
-                };
-                usage: {
-                    inputTokens: number;
-                    outputTokens: number;
-                    modelCalls: number;
-                    toolCalls: number;
-                };
-                operations: {
-                    succeeded: number;
-                    failed: number;
-                    unknown: number;
-                    released: number;
-                };
-                reconciliation: {
-                    pendingOperations: number;
-                    resolvedOperations: number;
-                    conflictOperations: number;
-                    /** Format: date-time */
-                    asOf: string | null;
-                    revision: number;
-                };
-            } | null;
-            /** @description 泛化错误；不含 worker/provider 诊断 */
-            error: string | null;
-            errorCode: string | null;
-            /** Format: date-time */
-            startedAt: string | null;
-            /** Format: date-time */
-            finishedAt: string | null;
-        };
-        SiteBuildTechnicalBudgetQuoteResponseDto: {
-            /** @enum {string} */
-            schemaVersion: "site-builder-technical-budget-quote/v1";
-            /** @enum {string} */
-            operation: "intake" | "refurbish";
-            /** Format: uuid */
-            siteId: string | null;
-            requestSha256: string;
-            /** @enum {string} */
-            currency: "USD";
-            /** @enum {string} */
-            unit: "microusd";
-            requiredCapMicrousd: string;
-            policyRevision: string;
-            /** Format: date-time */
-            expiresAt: string;
-        };
-        BuildOptionsDto: {
-            /** @enum {string} */
-            stylePreset?: "modern-industrial" | "precision-light" | "local-trust" | "editorial-press" | "warm-kitchen" | "farmhouse" | "dispatch" | "precision-instrument" | "saas-cream" | "industrial-power" | "biotech-minimal";
-            pages?: string[];
-            locales?: string[];
-        };
-        CreateBuildDto: {
-            /** @enum {string} */
-            scope: "site" | "page" | "section";
-            /** @description SiteSpec page/block identifier；局部构建要求目标存在于 active version */
-            targetId?: string;
-            options?: components["schemas"]["BuildOptionsDto"];
         };
         MarketCandidateCompanyBasisDto: {
             /** Format: uuid */
@@ -5592,45 +4235,6 @@ export interface components {
             requestedBy?: string;
             campaignPlanJobIds?: string[];
         };
-        DataExportJobDto: {
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            workspaceId: string;
-            /** Format: uuid */
-            requestedBy: string;
-            /** @enum {string} */
-            scope: "leads" | "companies" | "contacts" | "outreach" | "full_archive";
-            /** @enum {string} */
-            format: "csv" | "jsonl";
-            /** @enum {string} */
-            status: "pending" | "processing" | "ready" | "failed" | "expired";
-            contentType: string | null;
-            filename: string | null;
-            byteSize: number | null;
-            rowCount: number | null;
-            errorCode: string | null;
-            /** Format: date-time */
-            expiresAt: string | null;
-            /** Format: date-time */
-            completedAt: string | null;
-            /** Format: date-time */
-            createdAt: string;
-            /** Format: date-time */
-            updatedAt: string;
-        };
-        CreateDataExportDto: {
-            /**
-             * @example leads
-             * @enum {string}
-             */
-            scope: "leads" | "companies" | "contacts" | "outreach" | "full_archive";
-            /**
-             * @example csv
-             * @enum {string}
-             */
-            format: "csv" | "jsonl";
-        };
     };
     responses: never;
     parameters: never;
@@ -5737,7 +4341,7 @@ export interface operations {
                             /** @enum {boolean} */
                             attested: true;
                             /** @enum {string} */
-                            schema_version: "global-runtime-release-identity/v1";
+                            schema_version: "global-runtime-release-identity/v2";
                             build_sha: string;
                             /** Format: date-time */
                             built_at: string;
@@ -5745,7 +4349,6 @@ export interface operations {
                             artifact_manifest_digest: string;
                             sbom_digest: string;
                             source_tree_digest: string;
-                            renderer_digest: string;
                             image_digest: string;
                             migration_revision: string;
                             schema_digest: string;
@@ -5753,7 +4356,7 @@ export interface operations {
                             /** @enum {boolean} */
                             attested: false;
                             /** @enum {string} */
-                            schema_version: "global-runtime-release-identity/v1";
+                            schema_version: "global-runtime-release-identity/v2";
                             code: string;
                         };
                     };
@@ -5843,6 +4446,10 @@ export interface operations {
                                     code: string;
                                 }[];
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             site_builder_model_settlement_readback: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5977,6 +4584,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             storage: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6025,6 +4636,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             renderer: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6037,6 +4652,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             browser: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6049,6 +4668,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             budget_grant_verification: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6162,6 +4785,10 @@ export interface operations {
                                     code: string;
                                 }[];
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             site_builder_model_settlement_readback: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6296,6 +4923,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             storage: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6344,6 +4975,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             renderer: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6356,6 +4991,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             browser: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6368,6 +5007,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             budget_grant_verification: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6481,703 +5124,12 @@ export interface operations {
             };
         };
     };
-    WorkspaceTechnicalBudgetQuoteController_quote_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    /** @enum {string} */
-                    operation: "POST /companies";
-                    body: {
-                        website?: string;
-                        name?: string;
-                        industry?: string;
-                        targetMarkets?: string[];
-                        products?: string[];
-                        businessEmail?: string;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /companies/:companyId/icps";
-                    /** Format: uuid */
-                    companyId: string;
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /companies/:companyId/understanding/retry";
-                    /** Format: uuid */
-                    companyId: string;
-                    body: {
-                        /** Format: uuid */
-                        attemptId: string;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /icps/:icpId/query-plans";
-                    /** Format: uuid */
-                    icpId: string;
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /icps/:icpId/rejudge";
-                    /** Format: uuid */
-                    icpId: string;
-                    body: {
-                        attemptId: string;
-                        maxCompanies?: number;
-                        batchSize?: number;
-                        refreshCorroboration?: boolean;
-                        refreshWebsiteProfile?: boolean;
-                        includeFresh?: boolean;
-                        companyIds?: string[];
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /query-plans/:planId/execute";
-                    /** Format: uuid */
-                    planId: string;
-                    body?: {
-                        /** Format: uuid */
-                        attemptId?: string;
-                        /** @enum {string} */
-                        manufacturerNetworkRevision?: "manufacturer-network/v1" | "manufacturer-network/v2";
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /canonical-companies/:id/discover-contacts";
-                    /** Format: uuid */
-                    companyId: string;
-                    body?: {
-                        /** Format: uuid */
-                        attemptId: string;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /canonical-companies/:id/enrich-contacts";
-                    /** Format: uuid */
-                    companyId: string;
-                    body?: {
-                        /** Format: uuid */
-                        attemptId: string;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /canonical-companies/:id/guess-emails";
-                    /** Format: uuid */
-                    companyId: string;
-                    body?: {
-                        /** @enum {string} */
-                        lawfulBasis?: "legitimate_interest" | "consent" | "contract" | "legal_obligation";
-                        lawfulBasisRef?: string;
-                        lawfulBasisNote?: string;
-                        allowPersonalWithoutBasis?: boolean;
-                        maxContacts?: number;
-                        maxProbe?: number;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /contact-points/:pointId/verify";
-                    /** Format: uuid */
-                    pointId: string;
-                    body?: {
-                        /** @enum {string} */
-                        lawfulBasis?: "legitimate_interest" | "consent" | "contract" | "legal_obligation";
-                        lawfulBasisRef?: string;
-                        lawfulBasisNote?: string;
-                        allowPersonalWithoutBasis?: boolean;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /leads/:leadId/outreach-drafts";
-                    /** Format: uuid */
-                    leadId: string;
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /site-builder/intake";
-                    body: {
-                        requestHash: string;
-                    };
-                } | {
-                    /** @enum {string} */
-                    operation: "POST /market-candidate-generations/:generationId/execute";
-                    /** Format: uuid */
-                    generationId: string;
-                    body: {
-                        intentDigest: string;
-                    };
-                };
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["WorkspaceTechnicalBudgetQuoteResponseDto"];
-                    };
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "EXECUTION_BUDGET_QUOTE_INVALID";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "EXECUTION_BUDGET_QUOTE_UNAVAILABLE" | "EXECUTION_BUDGET_POLICY_DRIFT";
-                            message: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ExecutionBudgetWindowUsageController_windowUsage_v1: {
-        parameters: {
-            query: {
-                /** @description ISO8601（UTC） */
-                since: unknown;
-                workspaceId: unknown;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["ExecutionBudgetWindowUsageResponseDto"];
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_WINDOW_USAGE_INVALID */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description SERVICE_TOKEN_REQUIRED / SERVICE_TOKEN_INVALID */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description BUDGET_READBACK_LOOPBACK_ONLY */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description BUDGET_READBACK_NOT_CONFIGURED */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    readPlatformExecutionTechnicalQuote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    /** @enum {string} */
-                    schema_version: "platform-execution-technical-quote-request/v1";
-                    purpose: string;
-                    /** @enum {string} */
-                    temporal_namespace: "platform-automation";
-                    schedule_id: string;
-                    workflow_type: string;
-                    workflow_id: string;
-                    /** Format: uuid */
-                    workflow_run_id: string;
-                    schedule_request_sha256: string;
-                };
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** @enum {string} */
-                            execution_envelope_schema_version: "platform-execution-envelope/v1";
-                            execution_envelope_sha256: string;
-                            expires_at: string;
-                            hard_bounds_sha256: string;
-                            issued_at: string;
-                            maximum_activity_attempts: string;
-                            maximum_bytes_per_patent_anchor: string;
-                            maximum_due_sources: string;
-                            maximum_fallback_wires: string;
-                            maximum_input_tokens: string;
-                            maximum_costed_invocations: string;
-                            maximum_durable_result_bytes: string;
-                            maximum_output_items_per_wire: string;
-                            maximum_output_tokens: string;
-                            maximum_pages_per_source: string;
-                            maximum_patent_anchors: string;
-                            maximum_physical_invocations: string;
-                            maximum_redirects_per_operation: string;
-                            maximum_repair_wires: string;
-                            maximum_sanctions_sources: string;
-                            maximum_source_fetch_items: string;
-                            maximum_transport_response_bytes_per_wire: string;
-                            physical_wire_contracts_sha256: string;
-                            physical_wire_selection: string;
-                            policy_artifact_id: string;
-                            policy_artifact_sha256: string;
-                            policy_matrix_revision: string;
-                            policy_revision: string;
-                            price_catalog_revision: string;
-                            provider_snapshot_sha256: string;
-                            purpose: string;
-                            /** Format: uuid */
-                            quote_id: string;
-                            /** @enum {string} */
-                            request_contract_version: "platform-schedule-authority-v1";
-                            required_campaign_cap_microusd: string;
-                            required_cap_per_run_microusd: string;
-                            /** @enum {string} */
-                            required_max_runs: "1";
-                            schedule_id: string;
-                            schedule_request_sha256: string;
-                            /** @enum {string} */
-                            schema_version: "platform-execution-technical-quote/v1";
-                            /** @enum {string} */
-                            temporal_namespace: "platform-automation";
-                            tool_contracts_sha256: string;
-                            workflow_id: string;
-                            /** Format: uuid */
-                            workflow_run_id: string;
-                            workflow_type: string;
-                            quote_sha256: string;
-                        };
-                    };
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_EXECUTION_BUDGET_QUOTE_INVALID";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_TECHNICAL_QUOTE_AUTHENTICATION_DENIED";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_TECHNICAL_QUOTE_RATE_LIMITED";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_TECHNICAL_QUOTE_AUTHENTICATION_UNAVAILABLE" | "PLATFORM_EXECUTION_BUDGET_QUOTE_UNAVAILABLE" | "PLATFORM_EXECUTION_BUDGET_POLICY_DRIFT";
-                            message: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    listInternalPlatformScheduleConfigs_v1: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description 内部服务令牌（env PLATFORM_SCHEDULE_CONFIG_INTERNAL_SERVICE_TOKEN） */
-                "x-service-token": string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 返回当前模式及 4 个平台调度配置 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 缺少或无效的内部服务令牌 */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 服务令牌未配置或数据库不可用 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    updateInternalPlatformScheduleConfig_v1: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description 内部服务令牌（env PLATFORM_SCHEDULE_CONFIG_INTERNAL_SERVICE_TOKEN） */
-                "x-service-token": string;
-            };
-            path: {
-                /** @description 4 个平台标准调度 ID 之一 */
-                scheduleId: "acq-sweep" | "patents-cache-refresh" | "intent-sweep" | "sanctions-refresh";
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UpdatePlatformScheduleConfigDto"];
-            };
-        };
-        responses: {
-            /** @description 更新成功并返回配置与审计回执 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description scheduleId 或请求体参数非法 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 缺少或无效的内部服务令牌 */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 服务令牌未配置、platform_writer 未连接或数据库不可用 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    platformAuthorityTargetLookup_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    /**
-                     * Format: uri
-                     * @description Exact configured Grant issuer mapping; not a caller-selected URL to fetch.
-                     */
-                    target_issuer: string;
-                    /** Format: uuid */
-                    target_jti: string;
-                    /** @enum {string} */
-                    schedule_id: "acq-sweep" | "intent-sweep" | "sanctions-refresh" | "patents-cache-refresh";
-                    /** Format: uuid */
-                    workflow_run_id: string;
-                    /** @description Fresh 128-bit request nonce, echoed only for this observation. */
-                    nonce: string;
-                };
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        schema_version: "platform-authority-target-observation/v1";
-                        /**
-                         * Format: uri
-                         * @description Exact configured Grant issuer mapping; not a caller-selected URL to fetch.
-                         */
-                        target_issuer: string;
-                        /** Format: uuid */
-                        target_jti: string;
-                        /** @enum {string} */
-                        schedule_id: "acq-sweep" | "intent-sweep" | "sanctions-refresh" | "patents-cache-refresh";
-                        /** Format: uuid */
-                        workflow_run_id: string;
-                        /** @description Fresh 128-bit request nonce, echoed only for this observation. */
-                        nonce: string;
-                        /** @enum {boolean} */
-                        found: true;
-                        observed_at: number;
-                    };
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_AUTHORITY_TARGET_LOOKUP_INVALID";
-                            /** @enum {string} */
-                            message: "platform target lookup request is invalid";
-                        };
-                    };
-                };
-            };
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_TARGET_READER_DENIED";
-                            /** @enum {string} */
-                            message: "platform target reader authentication failed";
-                        };
-                    };
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_AUTHORITY_TARGET_LOOKUP_SCOPE_MISMATCH";
-                            /** @enum {string} */
-                            message: "platform target lookup scope is forbidden";
-                        };
-                    };
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_AUTHORITY_TARGET_LOOKUP_NOT_FOUND";
-                            /** @enum {string} */
-                            message: "platform authority target was not found";
-                        };
-                    };
-                };
-            };
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_AUTHORITY_TARGET_LOOKUP_RATE_LIMITED";
-                            /** @enum {string} */
-                            message: "platform target lookup rate limit exceeded";
-                        };
-                    };
-                };
-            };
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "PLATFORM_AUTHORITY_TARGET_LOOKUP_UNAVAILABLE";
-                            /** @enum {string} */
-                            message: "platform target lookup is unavailable";
-                        };
-                    };
-                };
-            };
-        };
-    };
-    receivePlatformAuthorityRevocation_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/jose": string;
-            };
-        };
-        responses: {
-            /** @description Original durable ACK JWS; expired exact ACKs are not re-signed or refreshed */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/jose": string;
-                };
-            };
-            /** @description Invalid bounded representation */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Invalid signature or token family */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Target/schedule scope mismatch */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Expired new command, reused identity or sequence conflict; not an ACK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Authenticated issuer rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unavailable or ambiguous; exact replay may recover committed state */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    getPlatformFenceAckJwks_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Public RSA ACK keys only; no signing action or private material */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Own admission, key provenance or cross-family independence unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
     requestCampaignPlanDraft: {
         parameters: {
             query?: never;
             header: {
-                /** @description SaaS 签发的一次性 workspace 执行预算 Grant（purpose campaign.plan） */
-                "x-execution-budget-grant": string;
+                /** @description 旧版 SaaS 执行预算请求头，用于兼容已有调用方。 */
+                "x-execution-budget-grant"?: string;
                 /** @description gain-saas 控制面服务令牌（env CAMPAIGN_PLAN_INTERNAL_SERVICE_TOKEN） */
                 "x-service-token": string;
             };
@@ -7256,7 +5208,10 @@ export interface operations {
     OutreachDncController_suppress_v1: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN） */
+                "x-service-token": string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -7340,6 +5295,39 @@ export interface operations {
                             status: string;
                             action: string;
                             duplicate: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ChannelDncController_check_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckChannelDncDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            channel: "whatsapp";
+                            suppressed: boolean;
+                            reasonCodes: string[];
+                            /** Format: date-time */
+                            checkedAt: string;
+                            peerHash: string;
                         };
                     };
                 };
@@ -7677,13 +5665,28 @@ export interface operations {
                             summary?: string | null;
                             /** @enum {string} */
                             status?: "DRAFT" | "ENRICHING" | "REVIEW" | "ACTIVE";
-                            /** @enum {string} */
+                            /**
+                             * @description not_started 表示档案尚无已受理的理解请求，档案可以有官网。queued 表示请求已受理且尚未写入运行状态。
+                             * @enum {string}
+                             */
                             state: "not_started" | "queued" | "running" | "ready" | "failed";
                             failure?: {
                                 stage?: string;
                                 code?: string;
                             } | null;
                             pagesAnalyzed: number;
+                            websiteDraft?: {
+                                quotes?: {
+                                    quote: string;
+                                    sourceUrl: string;
+                                }[];
+                                selected?: number | null;
+                                fetched?: number | null;
+                                withEvidence?: number | null;
+                                unfinished?: number | null;
+                            };
+                            /** @description 已保存可审阅的结果，部分官网页面未分析。 */
+                            partial?: boolean;
                             industry: {
                                 raw?: string | null;
                                 suggested?: {
@@ -7719,6 +5722,11 @@ export interface operations {
                                 };
                                 evidence?: string;
                                 sourceUrl?: string | null;
+                            }[];
+                            marketRegions?: {
+                                region: string;
+                                evidence: string;
+                                sourceUrl: string | null;
                             }[];
                             documents?: {
                                 total: number;
@@ -7952,6 +5960,104 @@ export interface operations {
                             /** Format: date-time */
                             generatedAt: string;
                         };
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_list_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"][];
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_submit_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitCompanyProfileSuggestionDto"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"];
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_approve_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+                suggestionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"];
+                    };
+                };
+            };
+        };
+    };
+    CompanyProfileSuggestionsController_reject_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+                suggestionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["CompanyProfileSuggestionDto"];
                     };
                 };
             };
@@ -8630,10 +6736,7 @@ export interface operations {
     IcpController_generate_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 companyId: string;
             };
@@ -8655,48 +6758,6 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
             /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
             502: {
                 headers: {
@@ -8712,20 +6773,6 @@ export interface operations {
                                 /** @description 模型网关的原因码，例如 CHAT_COMPLETIONS_CONTENT_FILTERED、STRUCTURED_OUTPUT_TRUNCATED、CHAT_COMPLETIONS_STREAM_TRUNCATED；不含模型文本 */
                                 reasonCode: string;
                             };
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
                         };
                     };
                 };
@@ -8987,10 +7034,7 @@ export interface operations {
     IcpController_generateQueryPlan_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 icpId: string;
             };
@@ -9012,35 +7056,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED, INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE or NO_RUNNABLE_QUERIES */
+            /** @description INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE, DISCOVERY_KEYWORDS_LANGUAGE_MISMATCH 或 NO_RUNNABLE_QUERIES */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9073,29 +7089,12 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
         };
     };
     IcpController_rejudgeLeads_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 icpId: string;
             };
@@ -9117,50 +7116,8 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED, INVALID_STATE, NO_REJUDGE_CANDIDATES or REJUDGE_COST_CAP_EXCEEDED */
+            /** @description INVALID_STATE 或 NO_REJUDGE_CANDIDATES */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9378,7 +7335,7 @@ export interface operations {
             };
         };
     };
-    IcpController_recordOutreachOutcome_v1: {
+    recordOutreachOutcomeV2: {
         parameters: {
             query?: never;
             header?: never;
@@ -9387,7 +7344,121 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RecordOutreachOutcomeDto"];
+                "application/json": {
+                    /** @enum {integer} */
+                    schemaVersion: 2;
+                    /** Format: uuid */
+                    workspaceId: string;
+                    /** Format: uuid */
+                    eventId: string;
+                    /** @enum {string} */
+                    eventType: "engagement_created" | "contact_plan_available" | "touch_attempted" | "smtp_accepted" | "bounce_invalid_address" | "bounce_temporary" | "bounce_policy" | "out_of_office" | "unsubscribed" | "complaint" | "human_reply" | "positive_reply" | "manual_touch_completed" | "seller_reported_reply" | "inquiry_drafted" | "inquiry_rejected" | "opportunity_confirmed" | "meeting_booked" | "meeting_held" | "sample_sent" | "sample_received" | "quote_issued" | "negotiation_started" | "trial_order" | "won" | "repeat_order" | "deferred" | "lost" | "legacy_opportunity_created";
+                    /**
+                     * @description 机器观察、卖家确认与测试来源分别保留。粘贴原信和卖家复核使用 seller_confirmed，复核的前件仍保留原来源。
+                     * @enum {string}
+                     */
+                    sourceCategory: "system_observed" | "seller_confirmed" | "test_or_demo";
+                    /** @enum {string} */
+                    actorKind: "user" | "service";
+                    workspaceClassVersion: number;
+                    /** @enum {string} */
+                    producerCode: "followup_delivery" | "contact_plan" | "followup_scheduler" | "outreach_sender" | "imap_ingest" | "outreach_compliance" | "seller_record" | "opportunity" | "legacy_opportunity";
+                    /**
+                     * Format: date-time
+                     * @description RFC3339，带时区，精度最多六位小数。摘要统一使用 UTC。
+                     */
+                    occurredAt: string;
+                    /**
+                     * Format: date-time
+                     * @description RFC3339，带时区，精度最多六位小数。摘要统一使用 UTC。
+                     */
+                    recordedAt: string;
+                    context: {
+                        /** Format: uuid */
+                        engagementId: string;
+                        /** Format: uuid */
+                        deliveryId: string;
+                        /** Format: uuid */
+                        qualificationEventId: string;
+                        /** Format: uuid */
+                        leadId: string;
+                        /** Format: uuid */
+                        icpId: string;
+                        /** Format: uuid */
+                        buyerCompanyId: string;
+                        /** Format: uuid */
+                        productLineId: string;
+                        icpVersion: number | null;
+                        /** Format: uuid */
+                        contactId?: string;
+                        /** Format: uuid */
+                        contactPointId?: string;
+                        /** Format: uuid */
+                        companyChannelRef?: string;
+                        /** Format: uuid */
+                        touchId?: string;
+                        /** Format: uuid */
+                        stepId?: string;
+                        /** Format: uuid */
+                        threadId?: string;
+                        /** Format: uuid */
+                        opportunityId?: string;
+                        /** Format: uuid */
+                        campaignId?: string;
+                        /** @enum {string} */
+                        channel?: "email" | "phone" | "linkedin" | "whatsapp" | "website_form" | "in_person";
+                        attribution?: {
+                            discovery?: {
+                                /** Format: uuid */
+                                sourceId?: string;
+                                /** @enum {string} */
+                                unknownReason?: "not_provided" | "ambiguous" | "erased";
+                            };
+                            contactPoint?: {
+                                /** Format: uuid */
+                                sourceId?: string;
+                                /** @enum {string} */
+                                unknownReason?: "not_provided" | "ambiguous" | "erased";
+                            };
+                            conversion?: {
+                                /** Format: uuid */
+                                touchId?: string;
+                                /** @enum {string} */
+                                unknownReason?: "not_provided" | "ambiguous" | "erased";
+                            };
+                        };
+                    };
+                    evidenceRefs: {
+                        /** @enum {string} */
+                        kind: "delivery" | "contact_plan" | "send_attempt" | "inbound_message" | "reply_insight" | "seller_record" | "stage_fact" | "quote_version" | "call_attempt" | "task_completion" | "consent_record";
+                        /** Format: uuid */
+                        id: string;
+                        version?: number;
+                    }[];
+                    details: {
+                        intents?: ("price_inquiry" | "sample_request" | "quote_request" | "meeting_request" | "referral" | "later" | "not_interested" | "wrong_person" | "other")[];
+                        /** @enum {string} */
+                        replyClass?: "human" | "out_of_office";
+                        /** @enum {string} */
+                        bounceClass?: "invalid_address" | "temporary" | "policy";
+                        /** @enum {string} */
+                        lostReason?: "price" | "minimum_order_quantity" | "certification" | "lead_time_or_capacity" | "technical_or_sample_failure" | "payment_terms" | "purchase_cancelled_or_delayed" | "unresponsive_after_quote_or_sample" | "not_a_buyer" | "competitor_price_check";
+                        /** @enum {string} */
+                        stage?: "pending_verification" | "requirements_confirmed" | "sampling" | "quotation" | "negotiation" | "trial_order" | "won" | "repeat_order";
+                        revision?: number;
+                    };
+                    /** @enum {string} */
+                    changeKind: "original" | "replace" | "retract";
+                    /**
+                     * Format: uuid
+                     * @description 同业务事实的前件。版本化证据可在同一业务对象上换成更高版本，invalid_evidence 可更换错误引用。
+                     */
+                    correctsEventId?: string;
+                    /** @enum {string} */
+                    correctionReason?: "classification_error" | "attribution_error" | "entry_error" | "duplicate_fact" | "invalid_evidence";
+                    /** Format: uuid */
+                    causalEventId?: string;
+                };
             };
         };
         responses: {
@@ -9398,34 +7469,80 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: {
+                            /** @enum {integer} */
+                            schemaVersion: 2;
                             /** Format: uuid */
-                            icpId: string;
-                            icpVersion: number;
+                            workspaceId: string;
                             /** Format: uuid */
-                            leadId: string | null;
-                            /** Format: uuid */
-                            canonicalCompanyId: string | null;
                             eventId: string;
-                            /** @enum {string} */
-                            eventType: "outreach_reply_positive" | "opportunity_created" | "opportunity_won" | "outreach_hard_bounce";
-                            deduplicated: boolean;
                             /** Format: uuid */
-                            leadOutcomeId: string | null;
-                            memoryRecorded: boolean;
-                            calibration: {
-                                positiveSignals: number;
-                                negativeSignals: number;
-                                replyPositiveCount: number;
-                                opportunityCreatedCount: number;
-                                opportunityWonCount: number;
-                                hardBounceCount: number;
-                                scoreDeltaApplied: number;
-                            };
+                            receiptId: string;
                             /** Format: date-time */
-                            recordedAt: string;
+                            receivedAt: string;
+                            /** @enum {string} */
+                            status: "accepted" | "duplicate";
+                            sourceDigest: string;
+                            /** @enum {string} */
+                            learningState: "held" | "excluded_test";
                         };
                     };
                 };
+            };
+            /** @description 事实类型、日期、证据或其他字段不符合合同 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 服务令牌缺失或无效 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 服务 scope 或工作空间不匹配 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 当前工作空间没有指定业务引用 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 事件异文、关联冲突或等待前件 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 事件或关联主体已擦除，或空间已进入清理 */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 请求频率超限，可用同一事件重试 */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 暂时无法收件 */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -9484,10 +7601,7 @@ export interface operations {
     DiscoveryController_execute_v1: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description SaaS signed authority for legacy requests. Discovery execution contract v3 uses the authenticated tenant identity. */
-                "X-Execution-Budget-Grant"?: string;
-            };
+            header?: never;
             path: {
                 planId: string;
             };
@@ -9509,49 +7623,11 @@ export interface operations {
                             /** Format: uuid */
                             runId: string;
                             status: string;
-                            /** @enum {integer} */
-                            executionContractVersion?: 3;
-                            /** Format: uuid */
-                            planId?: string;
-                            /** Format: uuid */
-                            icpId?: string;
-                            /** Format: uuid */
-                            attemptId?: string;
-                            requestSha256?: string;
-                            replayed?: boolean;
                         };
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED, INVALID_STATE, RERUN_REQUIRES_ATTEMPT, DISCOVERY_ATTEMPT_REQUEST_CONFLICT, DISCOVERY_EXECUTION_IN_PROGRESS, DISCOVERY_LEGACY_EXECUTION_UNRESOLVED, DISCOVERY_LEGACY_ADMISSION_CLOSED or DISCOVERY_V3_DISPATCH_AUTHORIZATION_EXPIRED */
+            /** @description 当前计划或寻源状态不允许受理。画像和当前工作空间均无可用卖方企业档案时返回 DISCOVERY_CRAWL_SUBJECT_MISSING。 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9559,20 +7635,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
+                            /** @example DISCOVERY_CRAWL_SUBJECT_MISSING */
                             code: string;
                             message: string;
                         };
@@ -9714,6 +7777,52 @@ export interface operations {
                             icpId: string;
                             status: string;
                             stats: {
+                                finderAvailability?: {
+                                    /** Format: date-time */
+                                    observedAt?: string;
+                                    enabledFinders?: string[] | null;
+                                    skippedFinderContacts?: number | null;
+                                    stops?: {
+                                        provider?: string;
+                                        /** @enum {string} */
+                                        reason?: "insufficient_credits" | "temporarily_unavailable" | "plan_restricted" | "unknown";
+                                        /** Format: date-time */
+                                        until?: string | null;
+                                    }[];
+                                };
+                                /** @description L0 已写入的损失计数；历史运行可缺省。 */
+                                queryLoss?: {
+                                    abandonedQueries: number;
+                                    /** @description 已完成或放弃的冻结查询序号与买家分段。 */
+                                    querySegments?: {
+                                        [key: string]: "product_channel" | "application_channel" | "oem_integrator" | "end_user";
+                                    };
+                                    bySource: {
+                                        sourceClass: string;
+                                        /** @description 查询级计数为 null。 */
+                                        providerKey: string | null;
+                                        skipped: {
+                                            [key: string]: number;
+                                        };
+                                        zeroYield: {
+                                            [key: string]: number;
+                                        };
+                                        abandoned: {
+                                            [key: string]: number;
+                                        };
+                                        rateLimitDeferrals: {
+                                            requeued: {
+                                                global?: number;
+                                                workspace?: number;
+                                                domain?: number;
+                                                unknown?: number;
+                                            };
+                                            recovered: number;
+                                            dropped: number;
+                                        };
+                                    }[];
+                                };
+                            } & {
                                 [key: string]: unknown;
                             };
                             taskRef?: {
@@ -10158,344 +8267,6 @@ export interface operations {
             };
         };
     };
-    DiscoveryController_listSuppressions_v1: {
-        parameters: {
-            query?: {
-                /** @description 上一页最后一条记录的 id */
-                cursor?: string;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                        page: {
-                            /** @description 下一页游标；null = 没有更多 */
-                            next_cursor: string | null;
-                            has_more: boolean;
-                        };
-                    };
-                };
-            };
-            /** @description 分页参数校验失败 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DiscoveryController_addSuppression_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateSuppressionDto"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @description Suppression 记录 */
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            /** @description 请求校验失败或 suppression value 非法 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_SUPPRESSION_VALUE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DiscoveryController_listSuppressionDecisions_v1: {
-        parameters: {
-            query?: {
-                /** @description 上一页最后一条记录的 id */
-                cursor?: string;
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                        page: {
-                            /** @description 下一页游标；null = 没有更多 */
-                            next_cursor: string | null;
-                            has_more: boolean;
-                        };
-                    };
-                };
-            };
-            /** @description 路径或分页参数校验失败 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description suppression 不存在 */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "NOT_FOUND";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DiscoveryController_requestSuppressionDecision_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SuppressionDecisionDto"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @description append-only SuppressionDecision */
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            /** @description 路径或请求体校验失败 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_REASON";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description suppression 不存在 */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "NOT_FOUND";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 法定 suppression 不可释放，或幂等 requestId 与首个事实冲突 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "LEGAL_SUPPRESSION_IMMUTABLE" | "IDEMPOTENCY_CONFLICT" | "DECISION_NOT_PERSISTED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                            /** Format: uuid */
-                            decisionId?: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DiscoveryController_removeSuppression_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** @enum {boolean} */
-                            deleted: false;
-                            /** @enum {boolean} */
-                            releaseRequested: true;
-                            /** Format: uuid */
-                            decisionId: string;
-                        };
-                    };
-                };
-            };
-            /** @description 路径参数校验失败 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description suppression 不存在 */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "NOT_FOUND";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 法定 suppression 不可释放；拒绝决策已 append-only 持久化 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "LEGAL_SUPPRESSION_IMMUTABLE" | "IDEMPOTENCY_CONFLICT" | "DECISION_NOT_PERSISTED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                            /** Format: uuid */
-                            decisionId?: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
     DiscoveryController_listProviders_v1: {
         parameters: {
             query?: never;
@@ -10515,6 +8286,136 @@ export interface operations {
                             [key: string]: unknown;
                         }[];
                     };
+                };
+            };
+        };
+    };
+    DiscoveryAdmissionController_getExecutionAttempt_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description 原发起人和实际 POST 参数生成的 v4 请求摘要 */
+                "X-Execution-Request-SHA256": string;
+            };
+            path: {
+                planId: string;
+                /** @description 原 POST 的实际有效键 */
+                attemptId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 找到已提交的受理记录，摘要和任务引用可核对 */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["DiscoveryAdmissionDto"];
+                    };
+                };
+            };
+            /** @description 计划、有效键或请求摘要不合法 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "VALIDATION_ERROR",
+                     *         "message": "X-Execution-Request-SHA256 must be 64 lowercase hexadecimal characters"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 缺少令牌或机器身份无效 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "TOKEN_MISSING",
+                     *         "message": "missing bearer token"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 没有受理查询权限 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "SCOPE_REQUIRED",
+                     *         "message": "required authorization scope is missing"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 当前空间未见可绑定记录。外空间和不可见记录返回相同结果 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "NOT_FOUND",
+                     *         "message": "execution attempt not found"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 当前空间已占用该键，原请求摘要不匹配 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "DISCOVERY_ATTEMPT_REQUEST_CONFLICT",
+                     *         "message": "attempt already binds a different request"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 暂时无法可靠验签或读取受理记录 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
                 };
             };
         };
@@ -10584,6 +8485,10 @@ export interface operations {
                                     selected: number;
                                     enriched: number;
                                     contactsFound: number;
+                                    /** @description 整轮 L2 实际读取的联系人截至阶段结束时的 VALID 邮箱地址去重数，含当时已有存量。回执不齐或状态不可重建为 null。 */
+                                    validEmailCount?: number | null;
+                                    /** @description 其中归类为 personal 的非占位联系人邮箱地址去重数。无个人数据读取权限或未统计为 null。 */
+                                    validNamedEmailCount?: number | null;
                                     watchesRegistered: number;
                                     failed: number;
                                     /** Format: date-time */
@@ -11221,6 +9126,14 @@ export interface operations {
                                 costBasis: "estimated_upper_bound";
                             };
                             unavailableMetrics: ("eligibleUniqueContacts" | "stockValidPersonalContacts" | "organizationChannelContacts" | "unknownEmailTypeContacts" | "physicallyAttemptedUniqueContacts" | "newValidPersonalContacts" | "unresolvedUniqueContacts" | "skippedByReason")[];
+                            /** @description 流式操作可归因的尝试，未捕获冻结目标或完整质量事实。 */
+                            streamingAttempts?: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** @enum {string} */
+                                reasonCode: "PENDING" | "GOVERNANCE_PENDING" | "RESULT_UNKNOWN" | "INPUT_CONFLICT" | "SAVE_PENDING" | "NO_MATCH" | "STORED" | "REUSED" | "REDACTED" | "NO_DOMAIN" | "NO_CONTACTS" | "SUPPRESSED" | "INVALID_ALL" | "UNAVAILABLE" | "DEADLINE" | "BUDGET_CAP";
+                                attemptRefs: string[];
+                            }[];
                         }[];
                         page: {
                             /** @description 下一页游标；null = 没有更多 */
@@ -11327,6 +9240,14 @@ export interface operations {
                                 costBasis: "estimated_upper_bound";
                             };
                             unavailableMetrics: ("eligibleUniqueContacts" | "stockValidPersonalContacts" | "organizationChannelContacts" | "unknownEmailTypeContacts" | "physicallyAttemptedUniqueContacts" | "newValidPersonalContacts" | "unresolvedUniqueContacts" | "skippedByReason")[];
+                            /** @description 流式操作可归因的尝试，未捕获冻结目标或完整质量事实。 */
+                            streamingAttempts?: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** @enum {string} */
+                                reasonCode: "PENDING" | "GOVERNANCE_PENDING" | "RESULT_UNKNOWN" | "INPUT_CONFLICT" | "SAVE_PENDING" | "NO_MATCH" | "STORED" | "REUSED" | "REDACTED" | "NO_DOMAIN" | "NO_CONTACTS" | "SUPPRESSED" | "INVALID_ALL" | "UNAVAILABLE" | "DEADLINE" | "BUDGET_CAP";
+                                attemptRefs: string[];
+                            }[];
                         };
                     };
                 };
@@ -11373,56 +9294,6 @@ export interface operations {
                     "application/json": {
                         data: {
                             [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_available_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_importTemplate_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            csv: string;
-                            columns: string[];
-                            mapping: {
-                                [key: string]: string;
-                            };
                         };
                     };
                 };
@@ -11479,111 +9350,7 @@ export interface operations {
             };
         };
     };
-    ChannelsController_enable_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                channelId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** Format: uuid */
-                            channelId: string;
-                            enabled: boolean;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_disable_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                channelId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** Format: uuid */
-                            channelId: string;
-                            enabled: boolean;
-                        };
-                    };
-                };
-            };
-        };
-    };
     ChannelsController_test_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                channelId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_preview_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                channelId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_run_v1: {
         parameters: {
             query?: never;
             header?: never;
@@ -11661,77 +9428,6 @@ export interface operations {
             };
         };
     };
-    ChannelsController_previewImport_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_importBuyers_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    ChannelsController_batch_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                batchId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                    };
-                };
-            };
-        };
-    };
     LeadController_qualify_v1: {
         parameters: {
             query?: never;
@@ -11790,6 +9486,10 @@ export interface operations {
                              * @enum {string}
                              */
                             queueBasis: "fit_gate_preset" | "score" | "human_accept" | "human_reject";
+                            /** @description 至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。 */
+                            hasCompanyWrittenChannel?: boolean | null;
+                            /** @description 有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。 */
+                            hasNamedContactEmail?: boolean | null;
                         } & {
                             [key: string]: unknown;
                         })[];
@@ -11999,6 +9699,7 @@ export interface operations {
                                 email_type?: string | null;
                                 status: string;
                                 source_type: string;
+                                published_on_official_site_other_domain?: boolean;
                                 source_url?: string | null;
                             }[];
                             social_profiles?: {
@@ -12030,10 +9731,38 @@ export interface operations {
                             };
                             evidence: Record<string, never>[];
                             sanctions: {
-                                /** @enum {string} */
+                                /**
+                                 * @description Current verification. not_screened also covers missing or expired current evidence. The decision at delivery is reported separately.
+                                 * @enum {string}
+                                 */
                                 status: "clear" | "cleared_false_positive" | "not_screened" | "potential_match" | "confirmed_true_hit";
                                 /** Format: date-time */
                                 screened_at: string | null;
+                                list_versions?: {
+                                    [key: string]: string;
+                                };
+                                rule_version?: string;
+                                /** @description The company screening found no match at delivery, independent of current verification. */
+                                historical_clear?: {
+                                    /** Format: date-time */
+                                    screened_at: string;
+                                    list_versions: {
+                                        [key: string]: string;
+                                    };
+                                };
+                                /** @description A human cleared the company matches at delivery. These list entries are independent of current verification. */
+                                historical_false_positive?: {
+                                    /** Format: date-time */
+                                    screened_at: string;
+                                    list_versions: {
+                                        [key: string]: string;
+                                    };
+                                    rule_version: string;
+                                    matches: {
+                                        source_key: string;
+                                        external_id: string;
+                                    }[];
+                                };
                             };
                             /** Format: date-time */
                             valid_until: string | null;
@@ -13052,46 +10781,6 @@ export interface operations {
             };
         };
     };
-    MeasurementController_billingReconciliation_v1: {
-        parameters: {
-            query?: {
-                /** @description 起始日（含），YYYY-MM-DD（UTC） */
-                from?: string;
-                /** @description 结束日（含），YYYY-MM-DD（UTC） */
-                to?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description { data: {...} } */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 参数不合法 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                        } & {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
     EvaluationController_createSet_v1: {
         parameters: {
             query?: never;
@@ -13599,1713 +11288,6 @@ export interface operations {
                     "application/json": {
                         data: {
                             acked: number;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DeletionController_list_v1: {
-        parameters: {
-            query?: {
-                limit?: number;
-                /** @description 游标（上一页 page.next_cursor，UUID） */
-                cursor?: string;
-                /** @description 按删除状态过滤 */
-                status?: "RECEIVED" | "FROZEN" | "ERASING" | "COMPLETED" | "FAILED";
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** Format: uuid */
-                            id: string;
-                            /** @enum {string} */
-                            status: "RECEIVED" | "FROZEN" | "ERASING" | "COMPLETED" | "FAILED";
-                            /** @enum {string} */
-                            subjectType: "contact" | "company";
-                            /** Format: uuid */
-                            subjectId: string;
-                            reason?: string | null;
-                            requestRef?: string | null;
-                            /** Format: date-time */
-                            createdAt: string;
-                            /** Format: date-time */
-                            completedAt?: string | null;
-                            /** @description 擦除回执（COMPLETED 后有值）——🔴 只计数，无 PII */
-                            receipt?: {
-                                contactsErased?: number;
-                                contactPointsErased?: number;
-                                fieldEvidenceErased?: number;
-                                signalsRevoked?: number;
-                                companiesSuppressed?: number;
-                                leadsRescoreRequested?: number;
-                                patentCacheErased?: number;
-                                ruleVersion?: string;
-                                /** Format: date-time */
-                                createdAt?: string;
-                            } | null;
-                        }[];
-                        page: {
-                            /** @description 下一页游标；null = 没有更多 */
-                            next_cursor: string | null;
-                            has_more: boolean;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DeletionController_create_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateDeletionRequestDto"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** Format: uuid */
-                            id: string;
-                            /** @enum {string} */
-                            status: "RECEIVED" | "FROZEN" | "ERASING" | "COMPLETED" | "FAILED";
-                            /** @enum {string} */
-                            subjectType: "contact" | "company";
-                            /** Format: uuid */
-                            subjectId: string;
-                            reason?: string | null;
-                            requestRef?: string | null;
-                            /** Format: date-time */
-                            createdAt: string;
-                            /** Format: date-time */
-                            completedAt?: string | null;
-                            /** @description 擦除回执（COMPLETED 后有值）——🔴 只计数，无 PII */
-                            receipt?: {
-                                contactsErased?: number;
-                                contactPointsErased?: number;
-                                fieldEvidenceErased?: number;
-                                signalsRevoked?: number;
-                                companiesSuppressed?: number;
-                                leadsRescoreRequested?: number;
-                                patentCacheErased?: number;
-                                ruleVersion?: string;
-                                /** Format: date-time */
-                                createdAt?: string;
-                            } | null;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DeletionController_get_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            /** Format: uuid */
-                            id: string;
-                            /** @enum {string} */
-                            status: "RECEIVED" | "FROZEN" | "ERASING" | "COMPLETED" | "FAILED";
-                            /** @enum {string} */
-                            subjectType: "contact" | "company";
-                            /** Format: uuid */
-                            subjectId: string;
-                            reason?: string | null;
-                            requestRef?: string | null;
-                            /** Format: date-time */
-                            createdAt: string;
-                            /** Format: date-time */
-                            completedAt?: string | null;
-                            /** @description 擦除回执（COMPLETED 后有值）——🔴 只计数，无 PII */
-                            receipt?: {
-                                contactsErased?: number;
-                                contactPointsErased?: number;
-                                fieldEvidenceErased?: number;
-                                signalsRevoked?: number;
-                                companiesSuppressed?: number;
-                                leadsRescoreRequested?: number;
-                                patentCacheErased?: number;
-                                ruleVersion?: string;
-                                /** Format: date-time */
-                                createdAt?: string;
-                            } | null;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    IntakeController_create_v1: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description 幂等键（1–128 位字母、数字、点、下划线、冒号或连字符） */
-                "idempotency-key"?: string;
-                /** @description SaaS 签发、绑定本次 intake 请求的一次性费用授权 JWS */
-                "X-Site-Build-Budget-Grant": string;
-                /** @description 可选：SaaS 签发的 understanding.run 授权；缺失时公司理解不触发，响应 understanding=not_started */
-                "X-Execution-Budget-Grant"?: string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["IntakeDto"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["IntakeResultDto"];
-                    };
-                };
-            };
-            /** @description 请求字段或 idempotency-key 非法 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "INVALID_IDEMPOTENCY_KEY" | "VALIDATION_ERROR";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 费用授权缺失、非法或过期 */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 费用授权与 workspace/intake 请求不匹配 */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "BUDGET_GRANT_SCOPE_MISMATCH";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 幂等键复用冲突或 workspace 已有站点 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "IDEMPOTENCY_KEY_REUSED" | "BUDGET_GRANT_REUSED" | "SITE_LIMIT_REACHED";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description demo workflow 启动 ACK 不可用；有 key 时应同 key 重试 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "DEMO_LAUNCH_UNAVAILABLE";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 费用授权验签或 Site Builder runtime 暂不可用 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY";
-                            message: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SitesController_list_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["SiteDto"][];
-                    };
-                };
-            };
-        };
-    };
-    SitesController_get_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["SiteDto"];
-                    };
-                };
-            };
-        };
-    };
-    SitesController_getProfile_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    /** @description Profile 强校验器，格式为 "profile:<versionId>" */
-                    ETag?: string;
-                    /** @description Profile 为租户私有且每次使用前须重新验证 */
-                    "Cache-Control"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            versionId: string;
-                            companyProfile?: {
-                                foundedYear?: number;
-                                employeeCountRange?: {
-                                    min?: number;
-                                    max?: number;
-                                };
-                                /** @enum {unknown} */
-                                businessType?: "manufacturer" | "trading_company" | "manufacturer_and_trader";
-                                city?: string;
-                                annualExportRevenue?: {
-                                    currency: string;
-                                    min?: number;
-                                    max?: number;
-                                };
-                                exportMarkets?: string[];
-                                capacityDescription?: string;
-                                productionLines?: string[];
-                                moq?: string;
-                                leadTime?: string;
-                            };
-                            trustAssets?: {
-                                certifications?: {
-                                    name: string;
-                                    certificateAssetIds?: string[];
-                                }[];
-                                patents?: ({
-                                    title?: string;
-                                    number?: string;
-                                    jurisdiction?: string;
-                                } | unknown | unknown)[];
-                                customerCases?: ({
-                                    displayLabel?: string;
-                                    industry?: string;
-                                    country?: string;
-                                    summary?: string;
-                                    anonymized?: boolean;
-                                    assetIds?: string[];
-                                } | unknown | unknown | unknown)[];
-                                exhibitions?: {
-                                    name: string;
-                                    year: number;
-                                    country?: string;
-                                }[];
-                            };
-                            onlineAssets?: {
-                                storefronts?: {
-                                    /** @enum {unknown} */
-                                    platform: "alibaba" | "made_in_china" | "global_sources" | "other";
-                                    /** Format: uri */
-                                    url: string;
-                                    importAuthorized: boolean;
-                                }[];
-                                socialProfiles?: {
-                                    /** @enum {unknown} */
-                                    platform: "linkedin" | "facebook" | "youtube" | "other";
-                                    /** Format: uri */
-                                    url: string;
-                                }[];
-                                googleBusinessProfiles?: string[];
-                            };
-                            brand?: {
-                                logoAssetId?: string;
-                                colors?: string[];
-                                referenceSites?: string[];
-                                slogan?: string;
-                            };
-                            contact?: {
-                                publicEmails?: string[];
-                                whatsappNumbers?: string[];
-                                phoneNumbers?: string[];
-                                inquiryRecipientEmails?: string[];
-                                displaySocialLinks?: {
-                                    /** @enum {unknown} */
-                                    platform: "linkedin" | "facebook" | "youtube" | "instagram" | "x" | "other";
-                                    /** Format: uri */
-                                    url: string;
-                                    label?: string;
-                                }[];
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 历史 Profile 不符合当前严格 schema，须显式替换无效组 */
-            409: {
-                headers: {
-                    /** @description Profile 强校验器，格式为 "profile:<versionId>" */
-                    ETag?: string;
-                    /** @description Profile 为租户私有且每次使用前须重新验证 */
-                    "Cache-Control"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SitesController_patchProfile_v1: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Profile 强 ETag；与 body.baseVersionId 至少提供一个 */
-                "if-match"?: string;
-            };
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    baseVersionId?: string;
-                    companyProfile?: {
-                        foundedYear?: number;
-                        employeeCountRange?: {
-                            min?: number;
-                            max?: number;
-                        };
-                        /** @enum {unknown} */
-                        businessType?: "manufacturer" | "trading_company" | "manufacturer_and_trader";
-                        city?: string;
-                        annualExportRevenue?: {
-                            currency: string;
-                            min?: number;
-                            max?: number;
-                        };
-                        exportMarkets?: string[];
-                        capacityDescription?: string;
-                        productionLines?: string[];
-                        moq?: string;
-                        leadTime?: string;
-                    } | null;
-                    trustAssets?: {
-                        certifications?: {
-                            name: string;
-                            certificateAssetIds?: string[];
-                        }[];
-                        patents?: ({
-                            title?: string;
-                            number?: string;
-                            jurisdiction?: string;
-                        } | unknown | unknown)[];
-                        customerCases?: ({
-                            displayLabel?: string;
-                            industry?: string;
-                            country?: string;
-                            summary?: string;
-                            anonymized?: boolean;
-                            assetIds?: string[];
-                        } | unknown | unknown | unknown)[];
-                        exhibitions?: {
-                            name: string;
-                            year: number;
-                            country?: string;
-                        }[];
-                    } | null;
-                    onlineAssets?: {
-                        storefronts?: {
-                            /** @enum {unknown} */
-                            platform: "alibaba" | "made_in_china" | "global_sources" | "other";
-                            /** Format: uri */
-                            url: string;
-                            importAuthorized: boolean;
-                        }[];
-                        socialProfiles?: {
-                            /** @enum {unknown} */
-                            platform: "linkedin" | "facebook" | "youtube" | "other";
-                            /** Format: uri */
-                            url: string;
-                        }[];
-                        googleBusinessProfiles?: string[];
-                    } | null;
-                    brand?: {
-                        logoAssetId?: string;
-                        colors?: string[];
-                        referenceSites?: string[];
-                        slogan?: string;
-                    } | null;
-                    contact?: {
-                        publicEmails?: string[];
-                        whatsappNumbers?: string[];
-                        phoneNumbers?: string[];
-                        inquiryRecipientEmails?: string[];
-                        displaySocialLinks?: {
-                            /** @enum {unknown} */
-                            platform: "linkedin" | "facebook" | "youtube" | "instagram" | "x" | "other";
-                            /** Format: uri */
-                            url: string;
-                            label?: string;
-                        }[];
-                    } | null;
-                } | unknown | unknown | unknown | unknown | unknown;
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    /** @description Profile 强校验器，格式为 "profile:<versionId>" */
-                    ETag?: string;
-                    /** @description Profile 为租户私有且每次使用前须重新验证 */
-                    "Cache-Control"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            versionId: string;
-                            companyProfile?: {
-                                foundedYear?: number;
-                                employeeCountRange?: {
-                                    min?: number;
-                                    max?: number;
-                                };
-                                /** @enum {unknown} */
-                                businessType?: "manufacturer" | "trading_company" | "manufacturer_and_trader";
-                                city?: string;
-                                annualExportRevenue?: {
-                                    currency: string;
-                                    min?: number;
-                                    max?: number;
-                                };
-                                exportMarkets?: string[];
-                                capacityDescription?: string;
-                                productionLines?: string[];
-                                moq?: string;
-                                leadTime?: string;
-                            };
-                            trustAssets?: {
-                                certifications?: {
-                                    name: string;
-                                    certificateAssetIds?: string[];
-                                }[];
-                                patents?: ({
-                                    title?: string;
-                                    number?: string;
-                                    jurisdiction?: string;
-                                } | unknown | unknown)[];
-                                customerCases?: ({
-                                    displayLabel?: string;
-                                    industry?: string;
-                                    country?: string;
-                                    summary?: string;
-                                    anonymized?: boolean;
-                                    assetIds?: string[];
-                                } | unknown | unknown | unknown)[];
-                                exhibitions?: {
-                                    name: string;
-                                    year: number;
-                                    country?: string;
-                                }[];
-                            };
-                            onlineAssets?: {
-                                storefronts?: {
-                                    /** @enum {unknown} */
-                                    platform: "alibaba" | "made_in_china" | "global_sources" | "other";
-                                    /** Format: uri */
-                                    url: string;
-                                    importAuthorized: boolean;
-                                }[];
-                                socialProfiles?: {
-                                    /** @enum {unknown} */
-                                    platform: "linkedin" | "facebook" | "youtube" | "other";
-                                    /** Format: uri */
-                                    url: string;
-                                }[];
-                                googleBusinessProfiles?: string[];
-                            };
-                            brand?: {
-                                logoAssetId?: string;
-                                colors?: string[];
-                                referenceSites?: string[];
-                                slogan?: string;
-                            };
-                            contact?: {
-                                publicEmails?: string[];
-                                whatsappNumbers?: string[];
-                                phoneNumbers?: string[];
-                                inquiryRecipientEmails?: string[];
-                                displaySocialLinks?: {
-                                    /** @enum {unknown} */
-                                    platform: "linkedin" | "facebook" | "youtube" | "instagram" | "x" | "other";
-                                    /** Format: uri */
-                                    url: string;
-                                    label?: string;
-                                }[];
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description If-Match 非法或双判据矛盾 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Site */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description baseVersionId 已过期 */
-            409: {
-                headers: {
-                    /** @description Profile 强校验器，格式为 "profile:<versionId>" */
-                    ETag?: string;
-                    /** @description Profile 为租户私有且每次使用前须重新验证 */
-                    "Cache-Control"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description If-Match 已过期 */
-            412: {
-                headers: {
-                    /** @description Profile 强校验器，格式为 "profile:<versionId>" */
-                    ETag?: string;
-                    /** @description Profile 为租户私有且每次使用前须重新验证 */
-                    "Cache-Control"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description Profile schema、数量、URL、引用或大小不合格 */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 缺少 If-Match/baseVersionId */
-            428: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    AssetsController_presign_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PresignDto"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["PresignAssetResponseDto"];
-                    };
-                };
-            };
-            /** @description UUID 或请求体格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Site */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 素材类型、MIME 或大小不合格 */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 对象存储暂不可用 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    AssetsController_commit_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["CommitAssetResponseDto"];
-                    };
-                };
-            };
-            /** @description Asset UUID 格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Asset */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 未上传、重复、忙或状态冲突 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 素材内容校验失败 */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 对象存储暂不可用 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 提交持久化暂不可用 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    AssetsController_list_v1: {
-        parameters: {
-            query?: {
-                kind?: "logo" | "product_image" | "factory_image" | "cert" | "doc" | "video";
-            };
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["AssetListItemDto"][];
-                    };
-                };
-            };
-            /** @description Site UUID 格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Site */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 未知素材 kind */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    AssetsController_remove_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Asset 已 tombstone */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Asset UUID 格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Asset */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description Asset 正被 Profile/active SiteSpec 引用，或由 commit/KB/Variant worker 持有 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "NOT_FOUND" | "ASSET_VALIDATION_FAILED" | "ASSET_UPLOAD_INCOMPLETE" | "ASSET_DUPLICATE" | "ASSET_STATE_CONFLICT" | "ASSET_BUSY" | "ASSET_STORAGE_UNAVAILABLE" | "ASSET_COMMIT_UNAVAILABLE" | "ASSET_IN_USE";
-                            message: string;
-                            /** @description ASSET_IN_USE 时包含稳定、有界的 usages 引用样本清单。 */
-                            details?: {
-                                usages?: {
-                                    /** @enum {string} */
-                                    source: "profile" | "site_spec" | "claim_evidence";
-                                    /** Format: uuid */
-                                    siteVersionId?: string;
-                                    page: string;
-                                    component: string;
-                                    fieldPath: string;
-                                }[];
-                            } & {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    KbController_status_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            documents: number;
-                            chunks: number;
-                            gaps: {
-                                field: string;
-                                reason: string;
-                                hint: string;
-                            }[];
-                        };
-                    };
-                };
-            };
-            /** @description Site UUID 格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Site */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "NOT_FOUND";
-                            message: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    BuildsController_create_v1: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description 幂等键；同 key 异请求返回 409 */
-                "idempotency-key"?: string;
-                /** @description SaaS 签发、绑定本次构建请求的一次性费用授权 JWS */
-                "X-Site-Build-Budget-Grant": string;
-            };
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        /** @description R3-B2/M1-d：整站或 active SiteSpec 的 page/section/pages 局部构建；文案生成仅支持 en 与 de-DE */
-        requestBody: {
-            content: {
-                "application/json": {
-                    /** @enum {string} */
-                    scope: "site" | "page" | "section";
-                    /** @description page/section 必填；site 禁止 */
-                    targetId?: string;
-                    options?: {
-                        /** @enum {string} */
-                        stylePreset?: "modern-industrial" | "precision-light";
-                        locales?: ("en" | "de-DE")[];
-                        pages?: string[];
-                    };
-                };
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["BuildActionResponseDto"];
-                    };
-                };
-            };
-            /** @description UUID 或 build scope 校验失败 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUDGET_GRANT_REQUIRED、BUDGET_GRANT_INVALID 或 BUDGET_GRANT_EXPIRED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUDGET_GRANT_SCOPE_MISMATCH */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Site，或 BUILD_TARGET_NOT_FOUND */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUILD_IN_PROGRESS 或 IDEMPOTENCY_KEY_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUILD_OPTION_UNAVAILABLE、BUILD_TARGET_AMBIGUOUS 或 BUILD_ACTIVE_SPEC_INVALID；未实现能力 fail-closed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description QUOTA_EXCEEDED；details.remaining 为剩余额度 */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUILD_LAUNCH_UNAVAILABLE；仅同一合法 Idempotency-Key 可安全重放 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUDGET_GRANT_VERIFICATION_UNAVAILABLE 或 SITE_BUILD_RUNTIME_NOT_READY */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    BuildsController_get_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["BuildStatusResponseDto"];
-                    };
-                };
-            };
-            /** @description Build UUID 格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Build */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    BuildsController_cancel_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["BuildActionResponseDto"];
-                    };
-                };
-            };
-            /** @description Build UUID 格式错误 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description 当前 workspace 不可见该 Build */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUILD_NOT_CANCELLABLE 或 BUILD_ALREADY_TERMINAL */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-            /** @description BUILD_CANCEL_UNAVAILABLE；Temporal 未确认取消，run 保持 active，可按同 buildId 重试 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR" | "INVALID_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_REUSED" | "NOT_FOUND" | "BUILD_IN_PROGRESS" | "BUILD_SCOPE_UNAVAILABLE" | "BUILD_OPTION_UNAVAILABLE" | "BUILD_TARGET_NOT_FOUND" | "BUILD_TARGET_AMBIGUOUS" | "BUILD_ACTIVE_SPEC_INVALID" | "BUILD_NOT_CANCELLABLE" | "BUILD_ALREADY_TERMINAL" | "BUILD_LAUNCH_UNAVAILABLE" | "BUDGET_GRANT_REQUIRED" | "BUDGET_GRANT_INVALID" | "BUDGET_GRANT_EXPIRED" | "BUDGET_GRANT_SCOPE_MISMATCH" | "BUDGET_GRANT_REUSED" | "BUDGET_GRANT_VERIFICATION_UNAVAILABLE" | "SITE_BUILD_RUNTIME_NOT_READY" | "BUILD_CANCEL_UNAVAILABLE" | "QUOTA_EXCEEDED";
-                            message: string;
-                            details?: {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SiteBuildTechnicalBudgetQuoteController_quoteIntake_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["IntakeDto"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["SiteBuildTechnicalBudgetQuoteResponseDto"];
-                    };
-                };
-            };
-            /** @description intake 请求未通过 DTO 校验 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 正式 execution envelope 无法证明 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "SITE_BUILD_BUDGET_QUOTE_UNAVAILABLE" | "SITE_BUILD_BUDGET_POLICY_DRIFT";
-                            message: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SiteBuildTechnicalBudgetQuoteController_quoteRefurbish_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateBuildDto"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["SiteBuildTechnicalBudgetQuoteResponseDto"];
-                    };
-                };
-            };
-            /** @description site id 或 refurbish 请求未通过边界校验 */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "VALIDATION_ERROR";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 请求包含当前构建路径不支持的 option 组合 */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "BUILD_OPTION_UNAVAILABLE";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description 正式 execution envelope 无法证明 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "SITE_BUILD_BUDGET_QUOTE_UNAVAILABLE" | "SITE_BUILD_BUDGET_POLICY_DRIFT";
-                            message: string;
                         };
                     };
                 };
@@ -16017,10 +11999,7 @@ export interface operations {
     MarketCandidateGenerationsController_execute_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 generationId: string;
             };
@@ -16081,21 +12060,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
+            /** @description 缺少当前 workspace 读取/写入权限或不是本意图请求者。 */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -16123,7 +12088,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
+            /** @description VERSION_CONFLICT 或 IDEMPOTENCY_CONFLICT；保留原账，不覆盖后发意图或反馈。 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -16137,7 +12102,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
+            /** @description 运行准入关闭或执行/存储验证暂不可用，不能据此重发模型。 */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -16265,562 +12230,6 @@ export interface operations {
                         error: {
                             code: string;
                             message: string;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SkillsController_list_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                    };
-                };
-            };
-        };
-    };
-    SkillsController_workspaceEnablement_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                skillKey: string;
-                workspaceId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SkillsController_setWorkspaceEnablement_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                skillKey: string;
-                workspaceId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SkillsController_clearWorkspaceEnablement_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                skillKey: string;
-                workspaceId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SkillsController_detail_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                skillKey: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    SkillsController_setStatus_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                skillKey: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_list_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                    };
-                };
-            };
-        };
-    };
-    PacksController_listMarkets_v1: {
-        parameters: {
-            query: {
-                tier: string;
-                country: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                    };
-                };
-            };
-        };
-    };
-    PacksController_listSynthesizedIndustries_v1: {
-        parameters: {
-            query: {
-                lifecycle: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        }[];
-                    };
-                };
-            };
-        };
-    };
-    PacksController_synthesizeIndustryDraft_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_promoteSynthesizedIndustry_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_detail_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_createDraft_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_updateDraft_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                draftId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_validateDraft_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                draftId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_dryRun_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                draftId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_eval_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                draftId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_publish_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                draftId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_activate_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_workspaceEnablement_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                workspaceId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_setWorkspaceEnablement_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                workspaceId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    PacksController_clearWorkspaceEnablement_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                packKey: string;
-                workspaceId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: {
-                            [key: string]: unknown;
                         };
                     };
                 };
@@ -17051,161 +12460,6 @@ export interface operations {
                 content?: never;
             };
             /** @description 服务令牌未配置或 Temporal 暂不可用 */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    DataExportsController_list_v1: {
-        parameters: {
-            query?: {
-                limit?: number;
-                cursor?: string;
-                status?: "pending" | "processing" | "ready" | "failed" | "expired";
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["DataExportJobDto"][];
-                        page: {
-                            /** @description 下一页游标；null = 没有更多 */
-                            next_cursor: string | null;
-                            has_more: boolean;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    DataExportsController_create_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateDataExportDto"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["DataExportJobDto"];
-                    };
-                };
-            };
-            /** @description 并发导出任务数达到上限（DATA_EXPORT_IN_PROGRESS） */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 24 小时导出配额超限（DATA_EXPORT_RATE_LIMITED） */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    DataExportsController_get_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                exportId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        data: components["schemas"]["DataExportJobDto"];
-                    };
-                };
-            };
-            /** @description 导出任务不存在或属其他 workspace */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    DataExportsController_download_v1: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                exportId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 导出文件字节流 */
-            200: {
-                headers: {
-                    /** @description 导出文件 MIME 类型 */
-                    "Content-Type"?: string;
-                    /** @description 安全转义的附件文件名 */
-                    "Content-Disposition"?: string;
-                    /** @description 文件字节数 */
-                    "Content-Length"?: number;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/octet-stream": string;
-                };
-            };
-            /** @description 导出任务不存在或对象缺失 */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 导出任务尚未就绪（DATA_EXPORT_NOT_READY） */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 导出文件已过期（DATA_EXPORT_EXPIRED） */
-            410: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description 导出存储暂时不可用（DATA_EXPORT_STORAGE_UNAVAILABLE） */
             503: {
                 headers: {
                     [name: string]: unknown;

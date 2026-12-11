@@ -3,8 +3,11 @@ import {
   Body,
   Controller,
   Get,
+  Header,
+  HttpCode,
   Param,
   Patch,
+  Post,
   Query,
   Req,
   UseGuards,
@@ -14,7 +17,7 @@ import { CooperationIntentService } from './cooperation.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** 运营台「合作意向」：只读列表 + 跟进状态/备注；独立于租户域。 */
+/** 运营台「合作意向」列表、跟进及联系人擦除，独立于租户域。 */
 @Controller('api/ops/cooperation-intents')
 @UseGuards(OpsGuard)
 export class CooperationIntentOpsController {
@@ -35,6 +38,24 @@ export class CooperationIntentOpsController {
       limit,
       offset,
     });
+  }
+
+  @Post('erase/preview')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  async previewErasure(@Body('email') email: unknown, @Req() req: OpsRequest) {
+    return { data: await this.intents.previewErasure(email, req.opsUser!.id) };
+  }
+
+  @Post('erase')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  async erase(
+    @Body('email') email: unknown,
+    @Body('previewToken') previewToken: unknown,
+    @Req() req: OpsRequest,
+  ) {
+    return { data: await this.intents.erase(email, previewToken, req.opsUser!.id) };
   }
 
   @Patch(':id')

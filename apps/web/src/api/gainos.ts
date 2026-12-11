@@ -17,6 +17,7 @@ const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
 
 export interface CompanyProfile {
   id?: string;
+  version?: number;
   name?: string | null;
   website?: string | null;
   domain?: string | null;
@@ -90,6 +91,13 @@ export interface CompanyClaim {
   createdAt?: string;
 }
 
+export interface WorkspaceJoinRequest {
+  id: string;
+  email: string;
+  companyName: string;
+  createdAt: string;
+}
+
 export interface MembersResponse {
   members: Array<{ id: string; email: string; role: 'admin' | 'member'; joinedAt: string }>;
   invitations: Array<{ id: string; email: string; role: string; expiresAt: string }>;
@@ -135,7 +143,8 @@ export interface LeadChannelSummary {
   verifiedEmailCount: number;
 }
 
-export interface Lead {
+type LeadListItem = operations['LeadController_list_v1']['responses'][200]['content']['application/json']['data'][number];
+export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'hasNamedContactEmail'> {
   id: string;
   icpId?: string;
   canonicalCompanyId?: string;
@@ -389,6 +398,8 @@ type EngineLeadPackage =
 export type LeadCompanyOverview = NonNullable<EngineLeadPackage['company_overview']>;
 
 export interface LeadPackage {
+  qualifiedDelivery?: import('@gain-saas/shared').QualifiedDelivery;
+  qualifiedProjection?: import('@gain-saas/shared').QualifiedProjectionState;
   company_overview?: LeadCompanyOverview | null;
   lead_id: string;
   status: string;
@@ -554,7 +565,7 @@ export interface CampaignDetail {
 export interface CampaignPlanJobView {
   id: string;
   campaignId: string;
-  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  state: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'NEEDS_HUMAN';
   objective: string;
   error: string | null;
   issues: Array<{ path: string; message: string }> | null;
@@ -562,6 +573,12 @@ export interface CampaignPlanJobView {
   revisionId: string | null;
   createdAt: string;
   updatedAt: string;
+  recovery?: {
+    disposedAt: string;
+    queuedForOps: boolean;
+    lateSuccessAt: string | null;
+    lateFailureAt: string | null;
+  } | null;
 }
 
 export interface Icp {
@@ -619,7 +636,19 @@ export interface Backtest {
 }
 
 /** Run 2.0（M0②）：任务对象（AcquisitionTask / TaskRun）。 */
+export interface DispatchHandle {
+  taskId: string;
+  taskRunId: string;
+  runId: string | null;
+  status: string;
+  dispatchState: string | null;
+  dispatchVersion: number;
+  canResume: boolean;
+}
 export interface TaskRunView {
+  intentId?: string | null;
+  dispatchState?: string | null;
+  historicalUnverified?: boolean;
   id: string;
   runId: string | null;
   /** P1 attempt 维度：本次尝试对应的计划、任务内第 N 次尝试、重试来源（同任务同 plan 的上一 TaskRun）。 */
@@ -642,6 +671,11 @@ export interface OutreachReplyView {
   snippet: string | null;
   referredEmails?: string[];
   receivedAt: string;
+}
+
+export interface OutreachReplyBodyView {
+  format: 'text' | 'html' | 'excerpt' | 'unavailable';
+  body: string | null;
 }
 
 export interface OutreachReplyCopilotView {
@@ -720,12 +754,17 @@ export interface QueryPlan {
   createdAt: string;
 }
 
+type DiscoveryRunStats =
+  operations['DiscoveryController_getRun_v1']['responses'][200]['content']['application/json']['data']['stats'];
+
+export type DiscoveryQueryLoss = NonNullable<DiscoveryRunStats['queryLoss']>;
+
 export interface DiscoveryRun {
   id: string;
   planId: string;
   icpId: string;
   status: string;
-  stats: Record<string, unknown>;
+  stats: DiscoveryRunStats;
   /** Run 2.0（M0）：任务归因 {taskId, taskRunId}；旧 run 为 null。 */
   taskRef?: { taskId: string; taskRunId: string } | null;
   phases?: Record<string, unknown> | null;
@@ -911,6 +950,8 @@ export interface OnboardingPreview {
   status: string;
   state: 'not_started' | 'queued' | 'running' | 'ready' | 'failed';
   failure: { stage: string; code: string } | null;
+  /** state=ready 且只分析了部分官网页面时为 true（引擎 2ed00d16 起）。 */
+  partial?: boolean;
   pagesAnalyzed: number;
   industry: {
     raw: string | null;
@@ -945,8 +986,17 @@ export interface UpdateCompanyInput {
   name?: string;
   website?: string;
   industry?: string;
+  industryCode?: string;
   targetMarkets?: string[];
   businessEmail?: string;
+}
+
+export interface CompanyProfileSuggestion {
+  id: string;
+  baseVersion: number;
+  patch: UpdateCompanyInput & { productDescription?: string };
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  createdAt: string;
 }
 
 export interface SellerDocument {
@@ -1079,6 +1129,9 @@ export const gainosApi = {
   /** 2026-11-04 取消租户声明：平台统一合法依据 + 本工作空间只读历史。requestClient 已解包 {data}。 */
   complianceInfo: () => requestClient.get<ComplianceInfoView>('/settings/compliance'),
   members: () => requestClient.get<MembersResponse>('/members'),
+  joinRequests: () => requestClient.get<WorkspaceJoinRequest[]>('/members/join-requests'),
+  decideJoinRequest: (id: string, action: 'approve' | 'reject') =>
+    requestClient.post<{ ok: boolean }>(`/members/join-requests/${id}/${action}`),
   inviteMember: (email: string, role: 'admin' | 'member') =>
     requestClient.post<{
       id: string;
@@ -1094,7 +1147,11 @@ export const gainosApi = {
       method: 'PATCH',
     }),
   removeMember: (membershipId: string) => requestClient.delete(`/members/${membershipId}`),
-  companies: () => requestClient.get<CompanyProfile[] | { data?: CompanyProfile[] }>('/companies'),
+  companies: (options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<CompanyProfile[] | { data?: CompanyProfile[] }>(
+      '/companies',
+      options as Record<string, unknown> | undefined,
+    ),
   createCompany: (input: CreateCompanyInput) =>
     requestClient.post<CompanyProfile>('/companies', input),
   retryCompanyUnderstanding: (companyId: string, attemptId: string) =>
@@ -1119,6 +1176,22 @@ export const gainosApi = {
     ),
   updateCompany: (companyId: string, input: UpdateCompanyInput) =>
     requestClient.patch<CompanyProfile>(`/companies/${companyId}`, input),
+  submitCompanyProfileSuggestion: (companyId: string, input: UpdateCompanyInput & { expectedVersion: number }) =>
+    requestClient.post<CompanyProfileSuggestion>(`/companies/${companyId}/profile-suggestions`, input, { silentErrorToast: true } as Record<string, unknown>),
+  companyProfileSuggestions: (companyId: string) =>
+    requestClient.get<CompanyProfileSuggestion[]>(`/companies/${companyId}/profile-suggestions`, { silentErrorToast: true } as Record<string, unknown>),
+  reviewCompanyProfileSuggestion: (companyId: string, suggestionId: string, decision: 'approve' | 'reject') =>
+    requestClient.post<CompanyProfileSuggestion>(
+      `/companies/${companyId}/profile-suggestions/${suggestionId}/${decision}`,
+      {},
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  /** 只读获取企业官网理解预览（含受控行业词表与 partial 标记；不触发模型调用）。 */
+  companyUnderstandingPreview: (companyId: string) =>
+    requestClient.get<OnboardingPreview>(
+      `/companies/${encodeURIComponent(companyId)}/understanding-preview`,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
   deleteCompany: (companyId: string) =>
     requestClient.delete<{ id: string }>(`/companies/${companyId}`),
   companyWebsiteCandidates: (companyId: string) =>
@@ -1201,7 +1274,7 @@ export const gainosApi = {
       input,
     ),
   confirmCompany: (companyId: string) =>
-    requestClient.post<CompanyProfile>(`/companies/${companyId}/confirm`, {}),
+    requestClient.post<CompanyProfile>(`/companies/${companyId}/confirm`, {}, { silentErrorToast: true } as Record<string, unknown>),
   companyDetail: (companyId: string) => requestClient.get<CompanyProfile>(`/companies/${companyId}`),
   companyCompleteness: (companyId: string) =>
     requestClient.get<CompanyCompleteness>(`/companies/${companyId}/completeness`),
@@ -1251,8 +1324,11 @@ export const gainosApi = {
   // ── 决策人（联系人挖掘 M4；引擎只对管理员身份的 compliance:manage 放行）──
   canonicalCompanies: (params: { cursor?: string; limit?: number; status?: string } = {}) =>
     pagedGet<CanonicalCompanyListItem>('/canonical-companies', params),
-  canonicalCompany: (companyId: string) =>
-    requestClient.get<CanonicalCompanyDetail>(`/canonical-companies/${companyId}`),
+  canonicalCompany: (companyId: string, options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<CanonicalCompanyDetail>(
+      `/canonical-companies/${companyId}`,
+      options as Record<string, unknown> | undefined,
+    ),
   discoverContacts: (companyId: string, input: DiscoverContactsInput) =>
     requestClient.post<DiscoverContactsResult>(`/canonical-companies/${companyId}/discover-contacts`, input),
   enrichContacts: (companyId: string, input: EnrichContactsInput) =>
@@ -1293,7 +1369,13 @@ export const gainosApi = {
     requestClient.post<VerifyContactPointResult>(`/contact-points/${pointId}/verify`, input ?? {}),
   leads: (params: { icpId?: string; queue?: string; status?: string; limit?: number } = {}) =>
     requestClient.get<Lead[]>('/leads', { params }),
-  leadPackage: (leadId: string) => requestClient.get<LeadPackage>(`/leads/${leadId}/package`),
+  pagedLeads: (params: { queue: string; limit: number; cursor?: string }) =>
+    pagedGet<Lead>('/leads', params),
+  leadPackage: (leadId: string, options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<LeadPackage>(
+      `/leads/${leadId}/package`,
+      options as Record<string, unknown> | undefined,
+    ),
   leadOutcome: (leadId: string, input: LeadOutcomeInput) =>
     requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outcomes`, input),
   leadQueues: (icpId: string) =>
@@ -1465,8 +1547,14 @@ export const gainosApi = {
    * P1：attemptId 是前端在「用户意图」粒度生成的幂等键——双击复用同一键只算一次；
    * 同键命中既有 TaskRun 时直接返回已记录的运行（replayed）。
    */
+  taskIntent: (taskId: string, key: string) => requestClient.get<Pick<DispatchHandle, 'taskRunId' | 'status' | 'runId' | 'dispatchState'> | null>(
+    `/tasks/${taskId}/dispatch-intents/${key}`),
+  taskRun: (taskId: string, id: string) => requestClient.get<DispatchHandle>(`/tasks/${taskId}/runs/${id}`),
+  resumeDispatch: (taskId: string, id: string, operationKey: string, expectedVersion: number) =>
+    requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion }),
   startAcquisitionTaskRun: (taskId: string, planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<{
+      dispatchState?: string | null;
       taskRunId: string;
       runId: string | null;
       status: string;
@@ -1477,7 +1565,9 @@ export const gainosApi = {
   /** 回复收件箱：任何回复/退信/退订（append-only）。 */
   outreachReplies: () =>
     requestClient.get<{ data: OutreachReplyView[] }>('/outreach/replies'),
-  /** 回复副驾建议与合规草稿（只读）。 */
+  outreachReplyBody: (replyId: string) =>
+    requestClient.get<OutreachReplyBodyView>(`/outreach/replies/${encodeURIComponent(replyId)}/body`),
+  /** 回复建议与可复制的草稿。 */
   outreachReplyCopilot: (replyId: string) =>
     requestClient.get<{ data: OutreachReplyCopilotView }>(
       `/outreach/replies/${encodeURIComponent(replyId)}/copilot`,
@@ -1498,9 +1588,9 @@ export const gainosApi = {
     requestClient.get<DiscoveryRunEventsPage>(`/discovery-runs/${runId}/events`, {
       params: { after, limit },
     }),
-  /** M0⑤：run 的公司级队列（默认取第一页 200 家）。 */
-  runJobs: (runId: string, limit = 200) =>
-    requestClient.get<DiscoveryRunJob[]>(`/discovery-runs/${runId}/jobs`, { params: { limit } }),
+  /** run 的公司级队列（不传 cursor 即第一页）。 */
+  runJobs: (runId: string, params: { cursor?: string; limit?: number } = {}) =>
+    pagedGet<DiscoveryRunJob>(`/discovery-runs/${runId}/jobs`, params),
   /** M2 步 9b-4：run 的「过程」时间线（键集分页；不传 cursor 即第一页）。 */
   runTrace: (runId: string, params: { limit?: number; cursor?: string } = {}) =>
     requestClient.get<{
@@ -1533,11 +1623,15 @@ export const gainosApi = {
   /** 注册引导：状态查询与一次性建档（引擎 POST /companies）。 */
   completeOnboarding: (input: OnboardingCompanyInput) =>
     requestClient.post<CompanyProfile>('/onboarding/company', input),
-  /** 注册即建档：先官网/店铺/产品描述建草稿档案并触发理解，返回可轮询的预览。 */
-  startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string }) =>
+  /** 注册即建档：保存或读取官网，返回草稿档案和当前理解状态。 */
+  startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string; manual?: boolean }) =>
     requestClient.post<{ started: true; preview: OnboardingPreview }>('/onboarding/preview', input),
   /** 恢复进行中的理解预览；未开始时返回 { started: false }。 */
-  onboardingPreview: () => requestClient.get<OnboardingPreviewState>('/onboarding/preview'),
+  onboardingPreview: (options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<OnboardingPreviewState>(
+      '/onboarding/preview',
+      options?.silentErrorToast ? ({ silentErrorToast: true } as Record<string, unknown>) : undefined,
+    ),
   // ── M2.1 Campaign 控制面（docs/superpowers/plans/2026-11-08-campaign-planner-m2-1.md）──
   campaigns: () => requestClient.get<CampaignSummary[]>('/campaigns'),
   campaign: (campaignId: string) => requestClient.get<CampaignDetail>(`/campaigns/${campaignId}`),
@@ -1553,8 +1647,10 @@ export const gainosApi = {
     } = {},
   ) =>
     requestClient.post<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts`, input),
+  latestCampaignPlanDraft: (campaignId: string) =>
+    requestClient.get<CampaignPlanJobView | null>(`/campaigns/${campaignId}/plan-drafts/latest`),
   campaignPlanDraft: (campaignId: string, jobId: string) =>
-    requestClient.get<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts/${jobId}`),
+    requestClient.get<CampaignPlanJobView>(`/campaigns/${campaignId}/plan-drafts/${encodeURIComponent(jobId)}`),
   createCampaignRevision: (campaignId: string, plan: ManualCampaignRevisionInput) =>
     requestClient.post<CampaignRevisionView>(
       `/campaigns/${encodeURIComponent(campaignId)}/revisions`,
@@ -1593,12 +1689,22 @@ export const gainosApi = {
     requestClient.get<OutreachBatchDetail>(`/outreach/batches/${batchId}`),
   createOutreachBatch: (input: { name: string; campaignId?: string }) =>
     requestClient.post<OutreachBatchSummary>('/outreach/batches', input),
-  addOutreachDraft: (batchId: string, input: OutreachDraftInput) =>
-    requestClient.post<OutreachDraftView>(`/outreach/batches/${batchId}/drafts`, input),
-  updateOutreachDraft: (batchId: string, draftId: string, input: OutreachDraftInput) =>
+  addOutreachDraft: (
+    batchId: string,
+    input: OutreachDraftInput,
+    options?: { silentErrorToast?: boolean },
+  ) =>
+    requestClient.post<OutreachDraftView>(`/outreach/batches/${batchId}/drafts`, input, options as Record<string, unknown> | undefined),
+  updateOutreachDraft: (
+    batchId: string,
+    draftId: string,
+    input: OutreachDraftInput,
+    options?: { silentErrorToast?: boolean },
+  ) =>
     requestClient.patch<OutreachDraftView>(
       `/outreach/batches/${batchId}/drafts/${draftId}`,
       input,
+      options as Record<string, unknown> | undefined,
     ),
   removeOutreachDraft: (batchId: string, draftId: string) =>
     requestClient.delete<{ removed: boolean }>(
@@ -1609,7 +1715,7 @@ export const gainosApi = {
   decideOutreachBatch: (
     batchId: string,
     approvalId: string,
-    input: { decision: 'approve' | 'decline'; reason?: string },
+    input: { decision: 'approve' | 'decline'; reason?: string; approvedDraftIds?: string[] },
   ) =>
     requestClient.post<OutreachBatchDetail>(
       `/outreach/batches/${batchId}/approvals/${approvalId}/decide`,
@@ -1617,13 +1723,8 @@ export const gainosApi = {
     ),
   reopenOutreachBatch: (batchId: string) =>
     requestClient.post<OutreachBatchDetail>(`/outreach/batches/${batchId}/reopen`, {}),
-  /** Phase 3 T1：批次执行授权、发送执行与审计包。 */
-  authorizeOutreachBatch: (batchId: string) =>
-    requestClient.post<OutreachBatchAuthorizationView>(`/outreach/batches/${batchId}/authorize`, {}),
   sendOutreachBatch: (batchId: string) =>
     requestClient.post<OutreachSendSummaryView>(`/outreach/batches/${batchId}/send`, {}),
-  outreachAuditPackage: (batchId: string) =>
-    requestClient.get<Record<string, unknown>>(`/outreach/batches/${batchId}/audit-package`),
   /** Phase 3 T1：发信健康与退信熔断。 */
   outreachHealth: () => requestClient.get<OutreachHealthPanelView>('/outreach/health'),
   evaluateOutreachHealth: () => requestClient.post<{ opened: number }>('/outreach/health/evaluate', {}),
@@ -1845,7 +1946,7 @@ export interface T0TouchRecord {
 export interface OutreachDraftInput {
   contactRef: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用。 */
-  contactPointId?: string;
+  contactPointId?: string | null;
   recipientEmail: string;
   companyName?: string;
   countryCode?: string;
@@ -2457,6 +2558,7 @@ async function pagedGet<T>(
     !('page' in raw) &&
     'data' in raw &&
     (raw as { data?: unknown }).data &&
+    !Array.isArray((raw as { data?: unknown }).data) &&
     typeof (raw as { data?: unknown }).data === 'object'
       ? (raw as { data: PagedResult<T> }).data
       : raw
@@ -2491,8 +2593,9 @@ export function failureText(error: unknown): {
   next: string | undefined;
   code?: string;
 } {
-  const detail = (error as { response?: { data?: { error?: { code?: string; userCopy?: { title?: string; why?: string; next?: string }; message?: string }; meta?: { engineCode?: string } } } })?.response?.data?.error;
-  const code = detail?.code ?? (detail as { meta?: { engineCode?: string } } | undefined)?.meta?.engineCode;
+  const payload = (error as { response?: { data?: { error?: { code?: string; userCopy?: { title?: string; why?: string; next?: string } }; meta?: { engineCode?: string } } } })?.response?.data;
+  const detail = payload?.error;
+  const code = detail?.code ?? payload?.meta?.engineCode;
   if (detail?.userCopy?.title) {
     return { title: detail.userCopy.title, why: detail.userCopy.why, next: detail.userCopy.next, code };
   }

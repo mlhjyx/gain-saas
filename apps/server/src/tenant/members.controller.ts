@@ -1,9 +1,11 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuthService } from './auth.service.js';
+import { JoinRequestsService } from './join-requests.service.js';
 import { AdminGuard } from './admin.guard.js';
 import { TenantGuard } from './tenant.guard.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -13,7 +15,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export class MembersController {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly joinRequests: JoinRequestsService,
     private readonly auth: AuthService,
+    private readonly realtime: RealtimeEventsService,
   ) {}
 
   @Get()
@@ -37,6 +41,28 @@ export class MembersController {
         invitations,
       },
     };
+  }
+
+  @Get('join-requests')
+  @UseGuards(AdminGuard)
+  async requests(@Req() req: Request) {
+    return { data: await this.joinRequests.list(req.tenant!.workspaceId) };
+  }
+
+  @Post('join-requests/:id/approve')
+  @UseGuards(AdminGuard)
+  async approve(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
+    const { workspaceId, userId } = req.tenant!;
+    await this.joinRequests.decide(workspaceId, userId, id, true);
+    return { data: { ok: true } };
+  }
+
+  @Post('join-requests/:id/reject')
+  @UseGuards(AdminGuard)
+  async reject(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
+    const { workspaceId, userId } = req.tenant!;
+    await this.joinRequests.decide(workspaceId, userId, id, false);
+    return { data: { ok: true } };
   }
 
   @Post('invite')
@@ -107,7 +133,7 @@ export class MembersController {
     if (!UUID_RE.test(membershipId)) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '成员不存在' } });
     }
-    await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const { userId, revokedSessions } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-membership'), hashtext(${tenant.workspaceId}))`;
       const membership = await tx.membership.findFirst({
         where: { id: membershipId, workspaceId: tenant.workspaceId, status: 'active' },
@@ -125,7 +151,7 @@ export class MembersController {
         }
       }
       await tx.membership.update({ where: { id: membershipId }, data: { status: 'removed' } });
-      await tx.session.updateMany({
+      const revoked = await tx.session.updateManyAndReturn({
         where: {
           realm: 'tenant',
           subjectType: 'user',
@@ -134,6 +160,7 @@ export class MembersController {
           OR: [{ workspaceId: tenant.workspaceId }, { workspaceId: null }],
         },
         data: { revokedAt: new Date() },
+        select: { jti: true },
       });
       await tx.auditLog.create({
         data: {
@@ -144,7 +171,10 @@ export class MembersController {
           target: membershipId,
         },
       });
+      return { userId: membership.userId, revokedSessions: revoked };
     });
+    this.realtime.disconnectWorkspaceAccess(tenant.workspaceId, userId);
+    this.realtime.disconnectSessions(revokedSessions);
     return { data: { ok: true } };
   }
 }

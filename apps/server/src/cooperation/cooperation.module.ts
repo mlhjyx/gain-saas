@@ -10,5 +10,6 @@ import { CooperationIntentService } from './cooperation.service.js';
   imports: [ConfigModule],
   controllers: [CooperationIntentController],
   providers: [CooperationIntentService, PrismaService, AuthThrottleService, AuditService],
+  exports: [CooperationIntentService],
 })
 export class CooperationModule {}

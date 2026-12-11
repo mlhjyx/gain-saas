@@ -21,6 +21,10 @@ import { refreshTokenApi } from './core';
 import { httpFailureCopy } from './failure-copy';
 
 const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
+// Some deployments build the SPA without a generated app-config. The BFF is
+// always same-origin under /api, so never fall back to the site root (which
+// would send login and every API call to an unknown route).
+const apiBaseURL = apiURL || '/api';
 
 function createRequestClient(baseURL: string, options?: RequestClientOptions) {
   const client = new RequestClient({
@@ -136,13 +140,6 @@ function createRequestClient(baseURL: string, options?: RequestClientOptions) {
         return;
       }
       const userCopy = error?.response?.data?.error?.userCopy;
-      // 引擎对接未就绪(502 降级)由各页面就地说明;市场候选请求不靠中文标题子串判断通知归属。
-      if (
-        !isMarketRequest &&
-        (userCopy?.title?.includes('服务授权') || userCopy?.title?.includes('Service authorization'))
-      ) {
-        return;
-      }
       if (userCopy?.title) {
         feedback.message.error(
           userCopy.next ? `${userCopy.title}——${userCopy.next}` : userCopy.title,
@@ -165,8 +162,8 @@ function createRequestClient(baseURL: string, options?: RequestClientOptions) {
   return client;
 }
 
-export const requestClient = createRequestClient(apiURL, {
+export const requestClient = createRequestClient(apiBaseURL, {
   responseReturn: 'data',
 });
 
-export const baseRequestClient = new RequestClient({ baseURL: apiURL });
+export const baseRequestClient = new RequestClient({ baseURL: apiBaseURL });

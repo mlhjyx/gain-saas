@@ -26,10 +26,14 @@ export interface BffRoute {
 
 export const BFF_ROUTES: readonly BffRoute[] = [
   // ── 模块 02 卖家知识中心 ──
-  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'member' },
+  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'admin' },
   { method: 'POST', saasPath: 'companies/:companyId/understanding/recompute', enginePath: '/companies/:companyId/understanding/recompute', access: 'member' },
-  { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'member' },
+  { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'member' },
+  { method: 'GET', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/approve', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/approve', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/reject', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/reject', access: 'admin' },
   { method: 'DELETE', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
   { method: 'POST', saasPath: 'companies/:companyId/website-candidates', enginePath: '/companies/:companyId/website-candidates', access: 'member' },
   // ── 模块 02 卖家资料库（Phase 2c）：浏览器直传经 BFF→引擎（binary:true 透传原始字节）──
@@ -55,6 +59,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'companies', enginePath: '/companies', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/completeness', enginePath: '/companies/:companyId/completeness', access: 'member' },
+  { method: 'GET', saasPath: 'companies/:companyId/understanding-preview', enginePath: '/companies/:companyId/understanding-preview', access: 'member' },
   { method: 'POST', saasPath: 'companies/:companyId/confirm', enginePath: '/companies/:companyId/confirm', access: 'admin' },
   { method: 'GET', saasPath: 'companies/:companyId/market-recommendations', enginePath: '/companies/:companyId/market-recommendations', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/offerings', enginePath: '/companies/:companyId/offerings', access: 'member' },
@@ -251,6 +256,14 @@ export function engineRequestBody(
   body: unknown,
   options: EngineRequestOptions = {},
 ): unknown {
+  // The tenant lead workbench uses this entry point for acquisition rejections.
+  // Outreach results must carry provenance through the outreach relay.
+  if (route.enginePath === '/icps/:icpId/feedback/record') {
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !Object.hasOwn(body, 'outcome') || (body as { outcome: unknown }).outcome !== 'rejected') {
+      throw new Error('ICP_FEEDBACK_REJECTION_ONLY');
+    }
+  }
   const explicitManufacturer = route.enginePath === '/query-plans/:planId/execute'
     && canonicalExecuteBody(body, options).manufacturerNetworkRevision !== undefined;
   // 旧引擎镜像不认识 attemptId：未升级前从转发体里剥离，保持 requestSha256 与 DTO 校验兼容。

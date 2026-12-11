@@ -7,6 +7,7 @@ export const REALTIME_EVENT_TYPES = [
   'document.status',
   'notification.created',
   'enrichment.ready',
+  'channel.resource.updated',
   'heartbeat',
 ] as const;
 
@@ -110,7 +111,8 @@ function defaultDocumentRef(): DocumentVisibilityLike | null {
 
 function computeReconnectDelayMs(attempt: number, baseMs: number, maxMs: number): number {
   const exp = Math.min(Math.max(attempt - 1, 0), 10);
-  return Math.min(maxMs, baseMs * 2 ** exp);
+  const cappedDelay = Math.min(maxMs, baseMs * 2 ** exp);
+  return Math.round(cappedDelay * (0.5 + Math.random() * 0.5));
 }
 
 function parseEnvelope(fallbackType: RealtimeEventType, raw: unknown): RealtimeEventPayload {

@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import DispatchStatus from '#/views/tasks/dispatch-status.vue';
+import { dispatchLabel, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
 /**
  * 任务详情（v3.0 ch07 P5b-06 + Wave B4）：/tasks/:taskId
  * 接入 B1 单任务查询 GET /api/tasks/:taskId 与 PATCH /api/tasks/:taskId（改名 / 暂停 / 恢复 / 归档）。
@@ -29,7 +31,6 @@ import { feedback } from '#/feedback';
 
 import {
   isRunInProgress,
-  mintAttemptId,
   sourcingPlansLocation,
   sourcingRunLocation,
   taskStatusLabelKey,
@@ -38,6 +39,7 @@ import {
 defineOptions({ name: 'TaskDetail' });
 
 const route = useRoute();
+const dispatch = useDiscoveryIntent();
 const router = useRouter();
 const taskId = computed(() => String(route.params.taskId ?? ''));
 const { can, ensureLoaded } = useWorkspaceAccess();
@@ -49,7 +51,6 @@ const error = ref<{ next?: string; title: string } | null>(null);
 const notice = ref<string | null>(null);
 const retrying = ref(false);
 const retryDialog = ref(false);
-const retryAttemptId = ref<string | null>(null);
 const retryError = ref<ReturnType<typeof failureText> | null>(null);
 const retryWaiting = ref(false);
 
@@ -79,9 +80,9 @@ const latestRun = computed(() => runs.value[0] ?? null);
 const canRetry = computed(() => {
   if (loading.value || !can('acquisition.run') || isArchived.value || isPaused.value || retryWaiting.value) return false;
   const run = latestRun.value;
-  if (!run) return false;
+  if (!run || (run.historicalUnverified && !run.intentId)) return false;
   return (
-    !runs.value.some((entry) => isRunInProgress(entry.status)) &&
+    !runs.value.some((entry) => isDispatchPending(entry.dispatchState) || isRunInProgress(entry.status)) &&
     ['FAILED', 'PARTIAL', 'CANCELLED'].includes(run.status) &&
     Boolean(run.planId)
   );
@@ -240,25 +241,17 @@ async function retryLatest(): Promise<void> {
       retryError.value = { title: $t('gainos.runs.retryUnavailable'), why: undefined, next: undefined };
       return;
     }
-    retryAttemptId.value ??= mintAttemptId();
-    const result = await gainosApi.startAcquisitionTaskRun(
-      id,
-      run.planId,
-      retryAttemptId.value,
-    );
+    const result = await dispatch.start(id, run.planId);
     retryDialog.value = false;
     notifyChainChanged();
     if (result.runId) {
-      retryAttemptId.value = null;
       await router.push(sourcingRunLocation(result.runId, 'progress'));
       return;
     }
-    retryWaiting.value = true;
-    notice.value = $t('gainosBuyerJourney.sourcing.outcomeUnknown');
+    retryWaiting.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status);
+    notice.value = retryWaiting.value ? $t('gainosBuyerJourney.sourcing.outcomeUnknown') : null;
     await load();
   } catch (err) {
-    const status = (err as { response?: { status?: number } })?.response?.status;
-    if (status && status >= 400 && status < 500 && status !== 408) retryAttemptId.value = null;
     retryError.value = failureText(err);
   } finally {
     retrying.value = false;
@@ -273,7 +266,6 @@ watch(taskId, () => {
   editingName.value = false;
   retryDialog.value = false;
   retryError.value = null;
-  retryAttemptId.value = null;
   retryWaiting.value = false;
   void load();
 });
@@ -290,6 +282,7 @@ const runColumns = computed(() => [
 
 <template>
   <PageContainer>
+    <DispatchStatus v-if="task" :task-id="task.id" :tasks="[task]" @settled="retryWaiting = false; notice = null; load()" />
     <PageHeader
       :title="task?.name ?? $t('gainosBuyerJourney.sourcing.taskManagement')"
     >
@@ -319,7 +312,7 @@ const runColumns = computed(() => [
           </Button>
           <Button
             v-if="task && !isArchived"
-            :disabled="updating"
+            :disabled="updating || runs.some(r => isDispatchPending(r.dispatchState))"
             danger
             data-gs="task-archive-btn"
             @click="confirmArchive"
@@ -425,7 +418,7 @@ const runColumns = computed(() => [
               <template v-if="column.key === 'attempt'">#{{ record.attempt ?? 1 }}</template>
               <template v-else-if="column.key === 'status'">
                 <span class="gs-badge" :class="runBadgeClass(record.status)">
-                  {{ runStatusLabel(record.status) }}
+                  {{ dispatchLabel(record as TaskRunView, runStatusLabel) }}
                 </span>
               </template>
               <template v-else-if="column.key === 'trigger'">{{ triggerLabel(record.trigger) }}</template>

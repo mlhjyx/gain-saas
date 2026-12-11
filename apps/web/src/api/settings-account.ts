@@ -68,7 +68,10 @@ export interface WorkspaceUsageSummaryView {
 }
 
 export async function fetchWorkspaceUsageSummary(): Promise<WorkspaceUsageSummaryView | null> {
-  const res = await requestClient.get<WorkspaceUsageSummaryView | null>('/workspace/usage-summary');
+  const res = await requestClient.get<WorkspaceUsageSummaryView | null>(
+    '/workspace/usage-summary',
+    { silentErrorToast: true } as Record<string, unknown>,
+  );
   if (!res || typeof res !== 'object' || Array.isArray(res)) return null;
   return res;
 }

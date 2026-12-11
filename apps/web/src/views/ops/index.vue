@@ -2,11 +2,14 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { formatMicrosCny } from '@gain-saas/shared';
+import { formatMicrosCny, glossaryStatus, glossaryTerm } from '@gain-saas/shared';
 import { loadLocaleMessages, type SupportedLanguagesType } from '@vben/locales';
 import { preferences, updatePreferences } from '@vben/preferences';
 
+import type { DiscoveryRun } from '#/api/gainos';
+import DiscoveryQueryLossDetails from '#/components/gainos/discovery-query-loss-details.vue';
 import { feedback } from '#/feedback';
+import { opsErrorText } from '#/api/ops-error';
 import { $t } from '#/locales';
 
 import OpsAgentsPanel from './components/ops-agents-panel.vue';
@@ -18,8 +21,19 @@ defineOptions({ name: 'OpsConsole' });
 
 type Row = Record<string, any>;
 
+interface DiagnosticRun {
+  id: string;
+  status: string;
+  stats?: DiscoveryRun['stats'] | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
 const route = useRoute();
 const router = useRouter();
+const retiredLabel = computed(() =>
+  glossaryStatus('platformAutomation', 'RETIRED', preferences.app.locale)?.label,
+);
 
 const authed = ref(false);
 const checking = ref(true);
@@ -33,7 +47,7 @@ const TABS = computed(() => [
   { key: 'overview', label: '概览' },
   { key: 'users', label: '用户' },
   { key: 'workspaces', label: '工作空间' },
-  { key: 'cooperation-intents', label: '合作意向' },
+  { key: 'cooperation-intents', label: $t('opsCooperation.tab') },
   { key: 'providers', label: '数据源' },
   { key: 'provider-health', label: $t('opsWave3.tabs.providerHealth') },
   { key: 'ops-agents', label: $t('opsWave3.tabs.opsAgents') },
@@ -81,6 +95,8 @@ function confirmOpsAction(options: {
   title: string;
   content: string;
   okText?: string;
+  cancelText?: string;
+  autoFocusButton?: 'cancel';
   danger?: boolean;
 }): Promise<boolean> {
   return new Promise((resolve) => {
@@ -88,7 +104,8 @@ function confirmOpsAction(options: {
       title: options.title,
       content: options.content,
       okText: options.okText ?? '确认',
-      cancelText: '取消',
+      cancelText: options.cancelText ?? '取消',
+      autoFocusButton: options.autoFocusButton ?? 'ok',
       okType: options.danger ? 'danger' : 'primary',
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
@@ -131,12 +148,21 @@ const userBusy = ref('');
 const workspaceId = ref('');
 const cooperationIntents = ref<Row[]>([]);
 const cooperationTotal = ref(0);
-const cooperationCounts = ref<{ NEW: number; CONTACTED: number; CLOSED: number }>({ NEW: 0, CONTACTED: 0, CLOSED: 0 });
+const EMPTY_COOPERATION_COUNTS = { NEW: 0, CONTACTED: 0, CLOSED: 0, ERASED: 0 };
+const cooperationCounts = ref(EMPTY_COOPERATION_COUNTS);
 const cooperationStatus = ref('');
 const cooperationOffset = ref(0);
 const COOPERATION_PAGE_SIZE = 50;
 const cooperationBusy = ref('');
 const cooperationNoteDrafts = ref<Record<string, string>>({});
+let cooperationLoadRequest = 0;
+const cooperationEraseOpen = ref(false);
+const cooperationEraseEmail = ref('');
+type CooperationErasePreview = { count: number; previewToken: string | null };
+const cooperationErasePreview = ref<CooperationErasePreview | null>(null);
+const cooperationEraseResult = ref<number | null>(null);
+const cooperationEraseBusy = ref<'' | 'preview' | 'confirm' | 'erase'>('');
+const cooperationEraseError = ref('');
 const attributionRows = ref<Row[]>([]);
 const campaignAttribution = ref<{
   funnel: Row;
@@ -153,7 +179,7 @@ const campaignMetrics = ref<{
   window: { from: string; to: string };
 } | null>(null);
 const batchRows = ref<Row[]>([]);
-const runs = ref<Row[]>([]);
+const runs = ref<DiagnosticRun[]>([]);
 const leads = ref<Row[]>([]);
 const outbox = ref<Row[]>([]);
 const auditEntries = ref<Row[]>([]);
@@ -211,14 +237,15 @@ const CHANNEL_STATUSES = ['DISABLED', 'ENABLED', 'AUTO_DISABLED'] as const;
 const activeLabel = computed(() => TABS.value.find((tab) => tab.key === active.value)?.label ?? '');
 
 async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    ...init,
-  });
+  const headers = new Headers({ 'content-type': 'application/json', 'Accept-Language': preferences.app.locale });
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);
+    throw Object.assign(
+      new Error(opsErrorText(body, response.status)),
+      { code: body?.error?.code },
+    );
   }
   return body as T;
 }
@@ -229,6 +256,7 @@ function fmt(value: unknown): string {
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);
 }
+
 function badgeClass(status: unknown): string {
   const value = String(status ?? '').toUpperCase();
   if (['ENABLED', 'ACTIVE', 'READY', 'SUCCEEDED', 'QUALIFIED', 'DONE', 'OK'].includes(value)) return 'is-ok';
@@ -672,7 +700,7 @@ async function loadDiagnostics(): Promise<void> {
     const traceQuery = new URLSearchParams({ limit: '100' });
     if (traceStatus.value) traceQuery.set('status', traceStatus.value);
     const [runRes, leadRes, outboxRes, traceRes] = await Promise.all([
-      api<{ runs: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/runs`),
+      api<{ runs: DiagnosticRun[] }>(`/api/ops/workspaces/${workspaceId.value}/runs`),
       api<{ leads: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/leads`),
       api<{ outbox: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/outbox`),
       api<{ traces: Row[] }>(`/api/ops/workspaces/${workspaceId.value}/traces?${traceQuery.toString()}`),
@@ -745,6 +773,7 @@ async function toggleUser(user: Row): Promise<void> {
 }
 
 async function loadCooperationIntents(): Promise<void> {
+  const request = ++cooperationLoadRequest;
   loading.value = true;
   error.value = '';
   try {
@@ -756,20 +785,23 @@ async function loadCooperationIntents(): Promise<void> {
     const body = await api<{
       intents: Row[];
       total: number;
-      counts: { NEW: number; CONTACTED: number; CLOSED: number };
+      counts: typeof EMPTY_COOPERATION_COUNTS;
     }>(`/api/ops/cooperation-intents${query}`);
+    if (request !== cooperationLoadRequest) return;
     cooperationIntents.value = body.intents ?? [];
     cooperationTotal.value = body.total ?? 0;
-    cooperationCounts.value = body.counts ?? { NEW: 0, CONTACTED: 0, CLOSED: 0 };
+    cooperationCounts.value = body.counts ?? EMPTY_COOPERATION_COUNTS;
     for (const intent of cooperationIntents.value) {
-      if (cooperationNoteDrafts.value[intent.id] === undefined) {
+      if (intent.status === 'ERASED') {
+        delete cooperationNoteDrafts.value[intent.id];
+      } else if (cooperationNoteDrafts.value[intent.id] === undefined) {
         cooperationNoteDrafts.value[intent.id] = intent.note ?? '';
       }
     }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
+    if (request === cooperationLoadRequest) error.value = err instanceof Error ? err.message : String(err);
   } finally {
-    loading.value = false;
+    if (request === cooperationLoadRequest) loading.value = false;
   }
 }
 
@@ -792,9 +824,12 @@ async function updateCooperationIntent(row: Row, patch: { status?: string; note?
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
-    notice.value = `已更新 ${row.name} 的合作意向`;
+    notice.value = $t('opsCooperation.updated');
     await loadCooperationIntents();
   } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'COOPERATION_INTENT_ERASED') {
+      await loadCooperationIntents();
+    }
     error.value = err instanceof Error ? err.message : String(err);
   } finally {
     cooperationBusy.value = '';
@@ -808,15 +843,97 @@ function saveCooperationNote(row: Row): void {
 }
 
 function cooperationStatusLabel(status: unknown): string {
-  if (status === 'CONTACTED') return '已联系';
-  if (status === 'CLOSED') return '已关闭';
-  return '新提交';
+  if (status === 'ERASED') return $t('opsCooperation.erased');
+  if (status === 'CONTACTED') return $t('opsCooperation.contacted');
+  if (status === 'CLOSED') return $t('opsCooperation.closed');
+  return $t('opsCooperation.new');
 }
 
 function cooperationStatusClass(status: unknown): string {
   if (status === 'CONTACTED') return 'is-ok';
-  if (status === 'CLOSED') return 'is-muted';
+  if (status === 'CLOSED' || status === 'ERASED') return 'is-muted';
   return 'is-warn';
+}
+
+function resetCooperationEraseFeedback(): void {
+  cooperationErasePreview.value = null;
+  cooperationEraseResult.value = null;
+  cooperationEraseError.value = '';
+}
+
+function toggleCooperationErase(): void {
+  cooperationEraseOpen.value = !cooperationEraseOpen.value;
+  cooperationEraseEmail.value = '';
+  resetCooperationEraseFeedback();
+}
+
+function showCooperationEraseError(err: unknown, fallback: 'previewFailed' | 'eraseFailed'): void {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  if (code === 'COOPERATION_ERASE_PREVIEW_REQUIRED') {
+    cooperationErasePreview.value = null;
+    cooperationEraseError.value = 'previewRequired';
+  } else if (code === 'COOPERATION_ERASE_INVALID_EMAIL') {
+    cooperationEraseError.value = 'invalidEmail';
+  } else if (code === 'OPS_AUTH_REQUIRED') {
+    cooperationEraseError.value = 'authRequired';
+  } else {
+    cooperationEraseError.value = fallback;
+  }
+}
+
+async function previewCooperationErase(): Promise<void> {
+  if (cooperationEraseBusy.value || !cooperationEraseEmail.value.trim()) return;
+  resetCooperationEraseFeedback();
+  cooperationEraseBusy.value = 'preview';
+  try {
+    const { data } = await api<{ data: CooperationErasePreview }>(
+      '/api/ops/cooperation-intents/erase/preview',
+      { method: 'POST', body: JSON.stringify({ email: cooperationEraseEmail.value }) },
+    );
+    cooperationErasePreview.value = data;
+  } catch (err) {
+    showCooperationEraseError(err, 'previewFailed');
+  } finally {
+    cooperationEraseBusy.value = '';
+  }
+}
+
+async function confirmCooperationErase(): Promise<void> {
+  const preview = cooperationErasePreview.value;
+  if (!preview?.previewToken || cooperationEraseBusy.value) return;
+  const email = cooperationEraseEmail.value;
+  cooperationEraseBusy.value = 'confirm';
+  cooperationEraseError.value = '';
+  try {
+    const confirmed = await confirmOpsAction({
+      title: $t('opsCooperation.eraseTitle'),
+      content: $t('opsCooperation.confirmMessage', {
+        email: email.normalize('NFKC').trim().toLowerCase(),
+        count: preview.count,
+      }),
+      okText: $t('opsCooperation.confirmErase'),
+      cancelText: $t('opsCooperation.cancel'),
+      autoFocusButton: 'cancel',
+      danger: true,
+    });
+    if (!confirmed) return;
+    cooperationEraseBusy.value = 'erase';
+    const { data } = await api<{ data: { count: number } }>('/api/ops/cooperation-intents/erase', {
+      method: 'POST',
+      body: JSON.stringify({ email, previewToken: preview.previewToken }),
+    });
+    cooperationEraseEmail.value = '';
+    cooperationErasePreview.value = null;
+    cooperationEraseResult.value = data.count;
+    cooperationIntents.value = [];
+    cooperationNoteDrafts.value = {};
+    cooperationOffset.value = 0;
+    await loadCooperationIntents();
+  } catch (err) {
+    showCooperationEraseError(err, 'eraseFailed');
+  } finally {
+    cooperationEraseBusy.value = '';
+  }
 }
 
 async function loadAudit(): Promise<void> {
@@ -988,6 +1105,11 @@ async function login(): Promise<void> {
 
 async function logout(): Promise<void> {
   await fetch('/api/ops/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => undefined);
+  cooperationEraseOpen.value = false;
+  cooperationEraseEmail.value = '';
+  resetCooperationEraseFeedback();
+  cooperationIntents.value = [];
+  cooperationNoteDrafts.value = {};
   authed.value = false;
   operator.value = null;
   overview.value = null;
@@ -1323,79 +1445,142 @@ onMounted(checkSession);
           <section v-else-if="active === 'cooperation-intents'" class="ops__stack">
             <div class="ops__toolbar">
               <h3>
-                官网合作意向
-                <span class="ops__muted">共 {{ cooperationTotal }} 条 · 新提交 {{ cooperationCounts.NEW }}</span>
+                {{ $t('opsCooperation.title') }}
+                <span class="ops__muted">{{ $t('opsCooperation.totals', { total: cooperationTotal, newCount: cooperationCounts.NEW }) }}</span>
               </h3>
-              <select v-model="cooperationStatus" @change="changeCooperationFilter">
-                <option value="">全部状态</option>
-                <option value="NEW">新提交</option>
-                <option value="CONTACTED">已联系</option>
-                <option value="CLOSED">已关闭</option>
+              <select v-model="cooperationStatus" :aria-label="$t('opsCooperation.status')" @change="changeCooperationFilter">
+                <option value="">{{ $t('opsCooperation.allStatuses') }}</option>
+                <option value="NEW">{{ cooperationStatusLabel('NEW') }}</option>
+                <option value="CONTACTED">{{ cooperationStatusLabel('CONTACTED') }}</option>
+                <option value="CLOSED">{{ cooperationStatusLabel('CLOSED') }}</option>
+                <option value="ERASED">{{ cooperationStatusLabel('ERASED') }}</option>
               </select>
-              <button type="button" class="ops__btn" @click="loadCooperationIntents">刷新</button>
+              <button type="button" class="ops__btn" @click="loadCooperationIntents">{{ $t('opsCooperation.refresh') }}</button>
               <span class="ops__muted">
-                第 {{ cooperationTotal ? cooperationOffset + 1 : 0 }}–{{ Math.min(cooperationOffset + cooperationIntents.length, cooperationTotal) }} 条 / 共 {{ cooperationTotal }} 条
+                {{ $t('opsCooperation.pagination', {
+                  from: cooperationTotal ? cooperationOffset + 1 : 0,
+                  to: Math.min(cooperationOffset + cooperationIntents.length, cooperationTotal),
+                  total: cooperationTotal,
+                }) }}
               </span>
-              <button type="button" class="ops__btn" :disabled="cooperationOffset === 0" @click="cooperationPage(-1)">上一页</button>
-              <button type="button" class="ops__btn" :disabled="cooperationOffset + cooperationIntents.length >= cooperationTotal" @click="cooperationPage(1)">下一页</button>
+              <button type="button" class="ops__btn" :disabled="cooperationOffset === 0" @click="cooperationPage(-1)">{{ $t('opsCooperation.previous') }}</button>
+              <button type="button" class="ops__btn" :disabled="cooperationOffset + cooperationIntents.length >= cooperationTotal" @click="cooperationPage(1)">{{ $t('opsCooperation.next') }}</button>
+              <button
+                type="button"
+                class="ops__btn ops__btn--danger"
+                :aria-expanded="cooperationEraseOpen"
+                :disabled="!!cooperationEraseBusy"
+                @click="toggleCooperationErase"
+              >{{ $t(cooperationEraseOpen ? 'opsCooperation.closeErase' : 'opsCooperation.eraseTitle') }}</button>
+            </div>
+            <div v-if="cooperationEraseOpen" class="ops__card">
+              <form class="ops__inline-form ops__cooperation-erase" @submit.prevent="previewCooperationErase">
+                <label class="ops__field">
+                  <span>{{ $t('opsCooperation.contactEmail') }}</span>
+                  <input
+                    v-model="cooperationEraseEmail"
+                    inputmode="email"
+                    autocapitalize="none"
+                    :spellcheck="false"
+                    maxlength="254"
+                    autocomplete="off"
+                    required
+                    :disabled="!!cooperationEraseBusy"
+                    @input="resetCooperationEraseFeedback"
+                  />
+                </label>
+                <button type="submit" class="ops__btn" :disabled="!!cooperationEraseBusy || !cooperationEraseEmail.trim()">
+                  {{ $t(cooperationEraseBusy === 'preview' ? 'opsCooperation.previewing' : 'opsCooperation.preview') }}
+                </button>
+                <button
+                  v-if="cooperationErasePreview?.previewToken"
+                  type="button"
+                  class="ops__btn ops__btn--danger"
+                  :disabled="!!cooperationEraseBusy"
+                  @click="confirmCooperationErase"
+                >{{ $t(cooperationEraseBusy === 'erase' ? 'opsCooperation.erasing' : 'opsCooperation.reviewErase') }}</button>
+              </form>
+              <p v-if="cooperationErasePreview" role="status">
+                {{ $t('opsCooperation.previewCount', { count: cooperationErasePreview.count }) }}
+              </p>
+              <p v-if="cooperationEraseResult !== null" class="ops__ok" role="status">
+                {{ $t(cooperationEraseResult === 0 ? 'opsCooperation.noChange' : 'opsCooperation.result', { count: cooperationEraseResult }) }}
+              </p>
+              <p v-if="cooperationEraseError" class="ops__error" role="alert">
+                {{ $t(`opsCooperation.${cooperationEraseError}`) }}
+              </p>
             </div>
             <div class="ops__table-wrap">
               <table class="ops__table">
                 <thead>
                   <tr>
-                    <th>提交时间</th><th>姓名 / 公司</th><th>邮箱 / 联系</th><th>行业 / 区域</th>
-                    <th>合作意向</th><th>状态</th><th>跟进备注</th><th>操作</th>
+                    <th>{{ $t('opsCooperation.submittedAt') }}</th><th>{{ $t('opsCooperation.nameCompany') }}</th>
+                    <th>{{ $t('opsCooperation.emailContact') }}</th><th>{{ $t('opsCooperation.industryRegion') }}</th>
+                    <th>{{ $t('opsCooperation.message') }}</th><th>{{ $t('opsCooperation.status') }}</th>
+                    <th>{{ $t('opsCooperation.note') }}</th><th>{{ $t('opsCooperation.actions') }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="intent in cooperationIntents" :key="intent.id">
-                    <td>{{ fmt(intent.createdAt) }}</td>
-                    <td><strong>{{ intent.name }}</strong><br /><span class="ops__muted">{{ intent.company || '—' }}</span></td>
-                    <td>
-                      <a :href="`mailto:${intent.email}`">{{ intent.email }}</a><br />
-                      <span class="ops__muted">{{ intent.contact || '—' }}</span>
-                    </td>
-                    <td>{{ intent.industry || '—' }}<br /><span class="ops__muted">{{ intent.region || '—' }}</span></td>
-                    <td class="ops__message">{{ intent.message || '—' }}</td>
-                    <td>
-                      <span class="ops__badge" :class="cooperationStatusClass(intent.status)">{{ cooperationStatusLabel(intent.status) }}</span>
-                      <br /><span class="ops__muted">{{ intent.handledAt ? fmt(intent.handledAt) : '' }}</span>
-                    </td>
-                    <td>
-                      <input
-                        v-model="cooperationNoteDrafts[intent.id]"
-                        class="ops__note-input"
-                        placeholder="备注"
-                        maxlength="200"
-                        @keyup.enter="saveCooperationNote(intent)"
-                      />
-                      <button type="button" class="ops__btn" :disabled="cooperationBusy === intent.id" @click="saveCooperationNote(intent)">保存</button>
-                    </td>
-                    <td class="ops__row-actions">
-                      <button
-                        v-if="intent.status === 'NEW'"
-                        type="button"
-                        class="ops__btn ops__btn--primary"
-                        :disabled="cooperationBusy === intent.id"
-                        @click="updateCooperationIntent(intent, { status: 'CONTACTED' })"
-                      >标记已联系</button>
-                      <button
-                        v-if="intent.status !== 'CLOSED'"
-                        type="button"
-                        class="ops__btn ops__btn--danger"
-                        :disabled="cooperationBusy === intent.id"
-                        @click="updateCooperationIntent(intent, { status: 'CLOSED' })"
-                      >关闭</button>
-                      <button
-                        v-if="intent.status !== 'NEW'"
-                        type="button"
-                        class="ops__btn"
-                        :disabled="cooperationBusy === intent.id"
-                        @click="updateCooperationIntent(intent, { status: 'NEW' })"
-                      >重新打开</button>
-                    </td>
+                    <template v-if="intent.status === 'ERASED'">
+                      <td>{{ fmt(intent.createdAt) }}</td>
+                      <td colspan="4">—</td>
+                      <td>
+                        <span class="ops__badge is-muted">{{ cooperationStatusLabel(intent.status) }}</span>
+                        <br /><span class="ops__muted">{{ fmt(intent.erasedAt) }}</span>
+                      </td>
+                      <td colspan="2">—</td>
+                    </template>
+                    <template v-else>
+                      <td>{{ fmt(intent.createdAt) }}</td>
+                      <td><strong>{{ intent.name }}</strong><br /><span class="ops__muted">{{ intent.company || '—' }}</span></td>
+                      <td>
+                        <a :href="`mailto:${intent.email}`">{{ intent.email }}</a><br />
+                        <span class="ops__muted">{{ intent.contact || '—' }}</span>
+                      </td>
+                      <td>{{ intent.industry || '—' }}<br /><span class="ops__muted">{{ intent.region || '—' }}</span></td>
+                      <td class="ops__message">{{ intent.message || '—' }}</td>
+                      <td>
+                        <span class="ops__badge" :class="cooperationStatusClass(intent.status)">{{ cooperationStatusLabel(intent.status) }}</span>
+                        <br /><span class="ops__muted">{{ intent.handledAt ? fmt(intent.handledAt) : '' }}</span>
+                      </td>
+                      <td>
+                        <input
+                          v-model="cooperationNoteDrafts[intent.id]"
+                          class="ops__note-input"
+                          :placeholder="$t('opsCooperation.note')"
+                          :aria-label="$t('opsCooperation.note')"
+                          maxlength="200"
+                          @keyup.enter="saveCooperationNote(intent)"
+                        />
+                        <button type="button" class="ops__btn" :disabled="cooperationBusy === intent.id" @click="saveCooperationNote(intent)">{{ $t('opsCooperation.save') }}</button>
+                      </td>
+                      <td class="ops__row-actions">
+                        <button
+                          v-if="intent.status === 'NEW'"
+                          type="button"
+                          class="ops__btn ops__btn--primary"
+                          :disabled="cooperationBusy === intent.id"
+                          @click="updateCooperationIntent(intent, { status: 'CONTACTED' })"
+                        >{{ $t('opsCooperation.markContacted') }}</button>
+                        <button
+                          v-if="intent.status !== 'CLOSED'"
+                          type="button"
+                          class="ops__btn ops__btn--danger"
+                          :disabled="cooperationBusy === intent.id"
+                          @click="updateCooperationIntent(intent, { status: 'CLOSED' })"
+                        >{{ $t('opsCooperation.close') }}</button>
+                        <button
+                          v-if="intent.status !== 'NEW'"
+                          type="button"
+                          class="ops__btn"
+                          :disabled="cooperationBusy === intent.id"
+                          @click="updateCooperationIntent(intent, { status: 'NEW' })"
+                        >{{ $t('opsCooperation.reopen') }}</button>
+                      </td>
+                    </template>
                   </tr>
-                  <tr v-if="!cooperationIntents.length"><td colspan="8" class="ops__muted">还没有收到合作意向</td></tr>
+                  <tr v-if="!cooperationIntents.length"><td colspan="8" class="ops__muted">{{ $t('opsCooperation.empty') }}</td></tr>
                 </tbody>
               </table>
             </div>
@@ -1435,6 +1620,7 @@ onMounted(checkSession);
             </div>
             <OpsWorkspaceGovernance
               :selected-workspace-id="selectedGovWorkspaceId"
+              :status-updated-at="workspaces.find((workspace) => workspace.id === selectedGovWorkspaceId)?.status_updated_at"
               @error="error = $event"
               @notice="notice = $event"
               @purged="loadWorkspaceAdmin"
@@ -1496,7 +1682,13 @@ onMounted(checkSession);
                 <tr v-for="provider in providers" :key="provider.key">
                   <td>{{ provider.key }}</td>
                   <td>{{ fmt(provider.class) }}</td>
-                  <td><span class="ops__badge" :class="badgeClass(provider.status)">{{ provider.status }}</span></td>
+                  <td>
+                    <span class="ops__badge" :class="badgeClass(provider.status)">{{ provider.status }}</span>
+                    <div v-if="provider.automation_status === 'RETIRED'" class="ops__muted">
+                      {{ glossaryTerm(provider.key === 'web_watch' ? 'websiteMonitoring' : 'patentLookupQueue', preferences.app.locale) }}
+                      · {{ retiredLabel }}
+                    </div>
+                  </td>
                   <td>{{ fmt(provider.cost_per_call_cents) }}</td>
                   <td class="ops__json">{{ fmt(provider.config) }}</td>
                   <td><button type="button" class="ops__btn" @click="toggleProvider(provider)">{{ provider.status === 'ENABLED' ? '停用' : '启用' }}</button></td>
@@ -1686,13 +1878,13 @@ onMounted(checkSession);
               <tbody>
                 <tr v-for="source in sources" :key="source.id">
                   <td><strong>{{ source.source_key }}</strong><br /><small class="ops__muted">{{ source.label }}</small></td>
-                  <td><span class="ops__badge" :class="badgeClass(source.status)">{{ source.status }}</span></td>
+                  <td><span class="ops__badge" :class="badgeClass(source.status)">{{ source.status === 'RETIRED' ? retiredLabel : source.status }}</span></td>
                   <td>{{ fmt(source.last_fetch_at) }}<br /><small class="ops__muted">{{ source.last_fetch_status }}</small></td>
                   <td>{{ source.fetch_count }} / {{ source.entity_count }}</td>
                   <td class="ops__row-actions">
                     <button type="button" class="ops__btn" @click="openSource(source)">详情</button>
                     <button type="button" class="ops__btn" @click="openEditSource(source)">编辑</button>
-                    <select :value="source.status" @change="handleSourceStatus(source, $event)">
+                    <select v-if="source.status !== 'RETIRED'" :value="source.status" @change="handleSourceStatus(source, $event)">
                       <option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option><option value="ARCHIVED">ARCHIVED</option>
                     </select>
                     <button type="button" class="ops__btn ops__btn--danger" @click="deleteSource(source)">删除</button>
@@ -1703,6 +1895,9 @@ onMounted(checkSession);
             </table>
             <section v-if="sourceDetail" class="ops__detail">
               <header><strong>{{ sourceDetail.source.source_key }}</strong><button type="button" class="ops__btn" @click="closeSourceDetail">关闭</button></header>
+              <p v-if="sourceDetail.source.status === 'RETIRED'" class="ops__muted">
+                {{ glossaryTerm('websiteMonitoring', preferences.app.locale) }} · {{ retiredLabel }}
+              </p>
               <p class="ops__muted">最近抓取</p>
               <table class="ops__table">
                 <thead><tr><th>状态</th><th>总数</th><th>新增</th><th>失败原因</th><th>开始</th><th>结束</th></tr></thead>
@@ -1784,8 +1979,23 @@ onMounted(checkSession);
             <article class="ops__card ops__card--wide">
               <h3>寻源任务</h3>
               <table class="ops__table"><thead><tr><th>ID</th><th>状态</th><th>统计</th><th>创建</th><th>完成</th></tr></thead>
-                <tbody><tr v-for="run in runs" :key="run.id"><td>{{ run.id }}</td><td><span class="ops__badge" :class="badgeClass(run.status)">{{ run.status }}</span></td><td class="ops__json">{{ fmt(run.stats) }}</td><td>{{ fmt(run.created_at) }}</td><td>{{ fmt(run.completed_at) }}</td></tr>
-                  <tr v-if="runs.length === 0"><td colspan="5" class="ops__muted">无</td></tr></tbody>
+                <tbody>
+                  <tr v-for="run in runs" :key="run.id">
+                    <td>{{ run.id }}</td>
+                    <td><span class="ops__badge" :class="badgeClass(run.status)">{{ run.status }}</span></td>
+                    <td>
+                      <DiscoveryQueryLossDetails :query-loss="run.stats?.queryLoss" />
+                      <details v-if="run.stats?.queryLoss" class="ops__raw-run-stats">
+                        <summary>{{ $t('gainos.runs.queryLoss.rawStats') }}</summary>
+                        <div class="ops__json">{{ fmt(run.stats) }}</div>
+                      </details>
+                      <div v-else class="ops__json">{{ fmt(run.stats) }}</div>
+                    </td>
+                    <td>{{ fmt(run.created_at) }}</td>
+                    <td>{{ fmt(run.completed_at) }}</td>
+                  </tr>
+                  <tr v-if="runs.length === 0"><td colspan="5" class="ops__muted">无</td></tr>
+                </tbody>
               </table>
             </article>
             <article class="ops__card ops__card--wide">
@@ -2119,6 +2329,8 @@ onMounted(checkSession);
 .ops__message { max-width: 320px; white-space: pre-wrap; word-break: break-word; }
 .ops__note-input { width: 150px; border: 1px solid var(--gs-border-strong); border-radius: 6px; padding: 4px 6px; font-size: 12px; margin-right: 4px; background: var(--gs-surface); color: var(--gs-fg); }
 .ops__json { max-width: 320px; word-break: break-all; color: var(--gs-fg-muted); }
+.ops__raw-run-stats:not(:first-child) { margin-top: 8px; }
+.ops__raw-run-stats > summary { color: var(--gs-fg-muted); cursor: pointer; }
 .ops__badge, .ops :deep(.ops__badge) { font-size: 11px; font-weight: 650; border-radius: 999px; padding: 2px 8px; background: var(--gs-surface-2); color: var(--gs-fg-2); }
 .ops__badge.is-ok, .ops :deep(.ops__badge.is-ok) { background: var(--gs-success-bg); color: var(--gs-success-fg); }
 .ops__badge.is-warn, .ops :deep(.ops__badge.is-warn) { background: var(--gs-warn-bg); color: var(--gs-warn-fg); }
@@ -2132,6 +2344,8 @@ onMounted(checkSession);
 .ops__detail header { display: flex; justify-content: space-between; align-items: center; }
 .ops__inline-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .ops__inline-form .ops__field { min-width: 160px; }
+.ops__cooperation-erase .ops__field { width: min(100%, 320px); }
+.ops__cooperation-erase .ops__btn { min-height: 40px; }
 .ops__toolbar, .ops :deep(.ops__toolbar) { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .ops__toolbar h3, .ops :deep(.ops__toolbar h3) { margin: 0; margin-right: auto; }
 .ops__toolbar select, .ops__toolbar input, .ops :deep(.ops__toolbar select), .ops :deep(.ops__toolbar input) { border: 1px solid var(--gs-border-strong); border-radius: 8px; padding: 6px 9px; font-size: 12.5px; background: var(--gs-surface); color: var(--gs-fg); }

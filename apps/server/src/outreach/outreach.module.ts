@@ -1,7 +1,9 @@
 import { Module } from '@nestjs/common';
+import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { CampaignModule } from '../campaign/campaign.module.js';
 import { ConfigModule } from '../shared/config.module.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
+import { ServiceModule } from '../service/service.module.js';
 import { TenantModule } from '../tenant/tenant.module.js';
 import { OutreachBatchController } from './outreach-batch.controller.js';
 import { OutreachBatchService } from './outreach-batch.service.js';
@@ -62,7 +64,6 @@ import {
 } from './outreach-smtp.transport.js';
 import {
   EngineOutreachDncChecker,
-  OUTREACH_DNC_SUPPRESSOR,
 } from './outreach-dnc.checker.js';
 import {
   EngineContactEligibilityChecker,
@@ -82,6 +83,7 @@ import {
   OUTREACH_DNS_RESOLVER,
   OutreachT1Service,
 } from './outreach-t1.service.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 
 /**
@@ -89,7 +91,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
  * 11-2/11-3 复用 OutreachConsentService；审批链仍走 M2.0 CampaignModule。
  */
 @Module({
-  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule],
+  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule],
   controllers: [
     OutreachController,
     OutreachBatchController,
@@ -111,12 +113,14 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachT1Controller,
   ],
   providers: [
+    FollowupDraftEvidenceService,
     OutreachConsentService,
     OutreachT0Service,
     { provide: OUTREACH_DNS_RESOLVER, useValue: NODE_DNS_RESOLVER },
     { provide: OUTREACH_MAILBOX_DNS_RESOLVER, useExisting: OUTREACH_DNS_RESOLVER },
     OutreachT1Service,
     OutreachOAuthService,
+    OutreachGlobalSuppressionService,
     OutreachUnsubscribeService,
     OutreachBatchService,
     OutreachSendGate,
@@ -151,7 +155,6 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_ELIGIBILITY_CHECKER, useExisting: EngineContactEligibilityChecker },
     OutreachBounceWritebackService,
     OutreachBounceWritebackWorker,
-    { provide: OUTREACH_DNC_SUPPRESSOR, useExisting: EngineOutreachDncChecker },
     { provide: OUTREACH_TRANSPORT, useClass: SmtpOutreachTransport },
   ],
   exports: [

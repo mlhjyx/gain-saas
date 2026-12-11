@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import DispatchStatus from '#/views/tasks/dispatch-status.vue';
+import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
 
 import { computed, onMounted, ref, watch } from 'vue';
@@ -40,6 +42,7 @@ import QueryPlanSummary from './query-plan-summary.vue';
  */
 defineOptions({ name: 'Tasks' });
 
+const dispatch = useDiscoveryIntent();
 const router = useRouter();
 const route = useRoute();
 const { can, ensureLoaded, loaded: accessLoaded } = useWorkspaceAccess();
@@ -75,7 +78,7 @@ const scopedTasks = computed(() => {
   return id ? tasks.value.filter((task) => task.icpId === id) : [];
 });
 const taskInProgress = computed(() => scopedTasks.value.some((task) =>
-  (task.runs ?? []).some((run) => isRunInProgress(run.status)),
+  (task.runs ?? []).some((run) => isDispatchPending(run.dispatchState) || isRunInProgress(run.status)),
 ));
 const planTask = computed(() => scopedTasks.value.find((task) => task.status === 'active') ??
   scopedTasks.value.find((task) => task.status === 'paused'));
@@ -117,7 +120,7 @@ async function loadTasks(): Promise<void> {
     if (!Array.isArray(data)) throw new Error('Invalid task list');
     if (sequence === historySequence) {
       tasks.value = data;
-      if (pendingLaunch.value && recentTaskRuns(data).some(({ run }) => run.id === pendingLaunch.value?.taskRunId && run.runId)) {
+      if (pendingLaunch.value && recentTaskRuns(data).some(({ run }) => run.id === pendingLaunch.value?.taskRunId && (run.runId || finishedIntent(run)))) {
         pendingLaunch.value = null;
       }
     }
@@ -249,7 +252,7 @@ async function launchPlan(): Promise<void> {
     const latest = await gainosApi.acquisitionTasks(profile.id);
     if (!Array.isArray(latest)) throw new Error('Invalid task list');
     const scoped = latest.filter((task) => task.icpId === profile.id);
-    if (scoped.some((task) => (task.runs ?? []).some((run) => isRunInProgress(run.status)))) {
+    if (scoped.some((task) => (task.runs ?? []).some((run) => isDispatchPending(run.dispatchState) || isRunInProgress(run.status)))) {
       operationError.value = { title: $t('gainosBuyerJourney.sourcing.progressBlocked'), why: undefined, next: undefined };
       await loadTasks();
       return;
@@ -264,14 +267,15 @@ async function launchPlan(): Promise<void> {
       icpId: profile.id,
       name: Array.from(profile.name).slice(0, 120).join(''),
     });
-    const result = await gainosApi.startAcquisitionTaskRun(task.id, plan.id, attempt(key));
+    const result = await dispatch.start(task.id, plan.id);
     dialog.value = null;
     notifyChainChanged();
     if (result.runId) {
       intentKeys.delete(key);
       await router.push(sourcingRunLocation(result.runId, 'progress'));
     } else {
-      pendingLaunch.value = { planId: plan.id, taskRunId: result.taskRunId };
+      pendingLaunch.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status)
+        ? { planId: plan.id, taskRunId: result.taskRunId } : null;
       await loadTasks();
     }
   } catch (err) {
@@ -375,7 +379,7 @@ const columns = computed(() => [
   { key: 'taskStatus', dataIndex: 'status', title: $t('gainosB4.tasks.colTaskStatus'), width: 120 },
   { key: 'status', dataIndex: 'status', title: $t('gainosB4.tasks.colLatestExecution'), width: 150 },
   { key: 'lastRunAt', dataIndex: 'lastRunAt', title: $t('gainos.tasks.colLastRun'), width: 170 },
-  { key: 'actions', dataIndex: 'actions', title: $t('gainos.tasks.colActions'), width: 240 },
+  { key: 'actions', dataIndex: 'actions', title: $t('gainos.tasks.colActions'), width: 210, fixed: 'right' as const },
 ]);
 </script>
 
@@ -393,6 +397,7 @@ const columns = computed(() => [
       </nav>
     </template>
 
+    <DispatchStatus :tasks="tasks" @settled="loadTasks" />
     <section v-if="activeTab === 'plan'" class="tasks-body" data-gs="icp-plans">
       <header class="tasks-header">
         <h2>{{ $t('gainosBuyerJourney.sourcing.plans') }}</h2>
@@ -496,7 +501,7 @@ const columns = computed(() => [
         :data-source="tasks"
         :loading="false"
         :pagination="false"
-        :scroll="{ x: 820 }"
+        :scroll="{ x: 960 }"
         row-key="id"
         size="middle"
       >
@@ -516,7 +521,7 @@ const columns = computed(() => [
           </template>
           <template v-else-if="column.key === 'status'">
             <span v-if="latestRun(record as AcquisitionTaskView)" class="gs-badge" :class="runBadgeClass(latestRun(record as AcquisitionTaskView)!.status)">
-              {{ runLabel(latestRun(record as AcquisitionTaskView)!.status) }}
+              {{ dispatchLabel(latestRun(record as AcquisitionTaskView)!, runLabel) }}
             </span>
             <span v-else class="tk__muted">{{ $t('gainos.tasks.noRun') }}</span>
           </template>
@@ -543,7 +548,7 @@ const columns = computed(() => [
               </Button>
               <Button
                 v-if="canManage && record.status !== 'archived'"
-                :disabled="busyTaskId === record.id"
+                :disabled="busyTaskId === record.id || (record as AcquisitionTaskView).runs.some(r => isDispatchPending(r.dispatchState))"
                 danger
                 data-gs="task-row-archive"
                 size="small"
@@ -560,7 +565,7 @@ const columns = computed(() => [
     <section v-else class="tasks-body">
       <template v-if="newestRun && !error && !loading">
         <h2>{{ newestRun.task.name }}</h2>
-        <p class="tk__muted">{{ runLabel(newestRun.run.status) }} · {{ fmtTime(newestRun.run.startedAt) }}</p>
+        <p class="tk__muted">{{ dispatchLabel(newestRun.run, runLabel) }} · {{ fmtTime(newestRun.run.startedAt) }}</p>
         <RouterLink class="tk__link" :to="taskRunLocation(newestRun.task, newestRun.run)">{{ $t('gainosBuyerJourney.profile.seeLast') }}</RouterLink>
       </template>
       <template v-else-if="!error && !loading">
@@ -592,7 +597,8 @@ const columns = computed(() => [
 </template>
 
 <style scoped>
-.tasks-body { display: grid; align-content: start; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.tasks-body { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.tasks-body :deep(.gas) { grid-template-columns: minmax(0, 1fr); }
 .tasks-body h2 { margin: 0; color: var(--gs-fg); font-size: 19px; font-weight: 600; }
 .tasks-body p { margin: 0; }
 .tasks-header, .tasks-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }

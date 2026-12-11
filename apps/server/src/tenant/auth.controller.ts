@@ -33,10 +33,11 @@ export class AuthController {
   @Post('register')
   @HttpCode(200)
   async register(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const throttleKey = `tenant-register:${req.ip ?? 'unknown'}`;
-    await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantRegister);
-    await this.throttle.hit(throttleKey, THROTTLE_POLICIES.tenantRegister);
-    const result = await this.auth.register(body);
+    const result = await this.auth.register(body ?? {}, req.ip ?? 'unknown');
+    if (result.kind === 'submitted') {
+      res.status(202);
+      return { data: { code: 'JOIN_REQUEST_SUBMITTED', message: '已提交，等待企业管理员确认' } };
+    }
     this.setSession(res, result.session);
     return {
       data: {
@@ -54,8 +55,9 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
+    // 与登录查库口径一致（只 trim + 小写），不折叠 + 子地址：否则可借变体账号的成功登录清零目标账号的失败计数。
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const throttleKey = `tenant-login:${req.ip ?? 'unknown'}:${email}`;
+    const throttleKey = this.throttle.keyFor('tenant-login', [req.ip ?? 'unknown', email]);
     await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantLogin);
     try {
       const result = await this.auth.login(body);
@@ -128,7 +130,7 @@ export class AuthController {
   @Post('accept-invite')
   @HttpCode(200)
   async acceptInvite(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const throttleKey = `tenant-accept-invite:${req.ip ?? 'unknown'}`;
+    const throttleKey = this.throttle.keyFor('tenant-accept-invite', req.ip ?? 'unknown');
     await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantAcceptInvite);
     await this.throttle.hit(throttleKey, THROTTLE_POLICIES.tenantAcceptInvite);
     const result = await this.auth.acceptInvitation(body);

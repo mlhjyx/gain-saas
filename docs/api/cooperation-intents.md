@@ -122,16 +122,15 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 
 提交内容在写库前统一清洗，任一字段不通过则整条请求 `400 INVALID_CONTENT`，**不会落库**：
 
-1. Unicode NFKC 归一化；去掉零宽字符与除 `\n`/`\t` 外的控制字符；
+1. 存储使用 Unicode NFC 归一化（保留中文全角标点），去掉零宽/双向控制字符与除 `\n`/`\t` 外的控制字符；
 2. 单行字段把换行/制表折叠为空格并 `trim`；`message` 保留换行；
-3. 拒绝以下载荷：
-   - HTML 标签（`<script>`、`<img>`、`<svg>`、闭合标签等任何 `<tag` / `</tag` 形态）；
+3. 在 NFKC 归一化、双次 HTML 实体解码与去空白三份视图上检查，拒绝以下载荷：
+   - HTML 标签（`<script>`、`<img>`、`<svg>`、闭合标签及 `<!`/`</` 等 `<tag` 形态）；
    - `javascript:`、`vbscript:`、`data:text/html`、`data:image/svg` 协议；
-   - 事件处理器（`onerror=`、`onload=` 等 `on<xxx>=`）；
-   - CSS `expression(`；
-   - HTML 实体编码形式（`&lt;`、`&gt;`、`&colon;`、`&#60;`、`&#x3c;` 及无分号的数字实体）；
+   - 属性边界处的事件处理器（`onerror=`、`onload=` 等 `on<3+字母>=`，避免误伤 URL 查询参数）；
+   - HTML 实体编码尖括号/引号及冒号（`&lt;`、`&gt;`、`&colon;`、`&#60;`、`&#x3c;` 及无分号数字实体）；
    - 用空白/换行拆分协议名（`java\nscript:`、`data : text/html`）；
-4. 邮箱额外校验格式（`local@domain.tld`）并转小写。
+4. 邮箱额外校验格式（`local@domain.tld`）并转小写（转小写后再次校验 254 码点上限）。
 
 普通文本中的裸 `<`（如「营收 < 500 万」）允许；只有构成标签/协议的形态才会被拒绝。
 运营台展示同样是 Vue 文本插值（自动转义），存储层不保留 HTML。
@@ -142,7 +141,20 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 
 | 方法 / 路径 | 说明 |
 | --- | --- |
-| `GET /api/ops/cooperation-intents?status=NEW&limit=50&offset=0` | 列表；返回 `intents`、`total`、`counts`（NEW/CONTACTED/CLOSED） |
-| `PATCH /api/ops/cooperation-intents/:id` | body `{ "status": "CONTACTED", "note": "已电话联系" }`；`status` 变更会记录处理人与时间，备注同样做 XSS 清洗 |
+| `GET /api/ops/cooperation-intents?status=NEW&limit=50&offset=0` | 列表，返回 `intents`、`total`、`counts`，状态支持 `NEW`、`CONTACTED`、`CLOSED`、`ERASED`。已擦除的对象只含 `id`、`status`、`source`、`createdAt`、`updatedAt`、`erasedAt` |
+| `PATCH /api/ops/cooperation-intents/:id` | 请求体示例 `{ "status": "CONTACTED", "note": "已电话联系" }`。状态变更记录处理人与时间，备注做 XSS 清洗。已擦除记录返回 `409` |
+| `POST /api/ops/cooperation-intents/erase/preview` | 请求体 `{ "email": "contact@example.com" }`，返回 `data.count` 和有效期为 10 分钟的 `data.previewToken`。无匹配时 `previewToken` 为 `null` |
+| `POST /api/ops/cooperation-intents/erase` | 确认后提交同一邮箱与 `previewToken`，返回实际擦除条数 `data.count`。凭据失效或仍有匹配记录且集合已变化时，返回 `409` 并要求重新预览。有效期内重试已完成的擦除返回 `0`，限流和审计无新写入 |
 
-运营台页面：`/ops` → 左侧「合作意向」。
+在 `/ops` 的「合作意向」页选择「按联系人擦除」。匹配邮箱字段的完整地址及联系方式
+里的同一地址，匹配时将全角字符归一化为对应的半角字符。执行后保留记录 ID 和提交时间，
+状态为 `ERASED`，并写入 `erasedAt`。擦除和对应邮箱的限流清理一并提交，
+审计保留操作人、实际擦除的记录 ID 与条数。
+
+### 关闭后的保留期限
+
+进入 `CLOSED` 时记录关闭时间，重新打开时清空。迁移以最后更新时间近似回填存量关闭记录。
+SaaS worker 启动时执行一次，此后每 24 小时检查一次，分批擦除已满保留期的关闭记录。
+环境变量 `COOPERATION_INTENT_RETENTION_MONTHS` 接受 1 至 12 的整数，默认 12 个日历月。
+配置无效时告警并使用 12 个月。每批最多 100 条，每轮最多 1,000 条。
+到期擦除同时清除对应邮箱的合作意向限流记录。系统审计保留动作、记录 ID 和条数。

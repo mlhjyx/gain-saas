@@ -1,0 +1,20 @@
+# Channel work runs in its own process without a listening port.
+[Unit]
+Description=gain-saas channel worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xin
+WorkingDirectory=/global/gain-saas/apps/server
+EnvironmentFile=/global/gain-saas/.env
+ExecStart=/usr/bin/env node dist/channel-worker.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

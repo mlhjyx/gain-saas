@@ -63,6 +63,11 @@
     "retryTitle": "确认重新寻源",
     "openProfile": "查看对应画像",
     "refreshStatus": "刷新任务状态",
+    "dispatchPending": "已受理待核",
+    "dispatchExplain": "平台已收到请求，正在与引擎核对。",
+    "dispatchReview": "运营人员正在核对这笔请求。",
+    "dispatchResume": "继续原请求",
+    "dispatchHistory": "历史待人工核对",
     "outcomeUnknown": "启动回执暂未同步。请更新任务状态后再操作。",
     "pausedBlocked": "任务已暂停。请先恢复任务再开始寻源。",
     "progressBlocked": "该画像已有寻源正在进行。",
@@ -75,7 +80,12 @@
     "runtimeDetail": "寻源详情",
     "restart": "重新寻源",
     "startConfirm": "将按当前方案发起寻源。",
-    "retryConfirm": "将按原寻源方案发起一次新运行。"
+    "retryConfirm": "将按原寻源方案发起一次新运行。",
+    "dispatchBadge": "已受理待核",
+    "abandoned": "已放弃待核",
+    "abandonExplain": "运营已解锁计划，引擎仍可能受理这笔原请求。",
+    "lateAccepted": "迟到受理",
+    "lateExplain": "引擎在放弃后受理了原请求。若已重新寻源，可能有两次运行。"
   },
   "results": {
     "title": "本轮候选企业",
@@ -106,5 +116,21 @@
       "FAILED": "本轮未完成。可查看已找到的候选企业。",
       "CANCELLED": "本轮已停止。可查看已找到的候选企业。"
     }
+  },
+  "dispatchOps": {
+    "title": "寻源待核处置",
+    "open": "待处置",
+    "history": "放弃记录",
+    "empty": "当前没有记录。",
+    "original": "原任务运行编号",
+    "state": "处置情况",
+    "action": "操作",
+    "memberLeft": "原用户已离开工作空间",
+    "eligibleAt": "允许解锁时间",
+    "abandon": "放弃待核并解锁",
+    "more": "加载更多",
+    "confirm": "接受风险并解锁",
+    "warning": "引擎仍可能受理原请求。重新发起可能产生两次运行，操作理由将写入审计。",
+    "reason": "解锁理由（必填）"
   }
 }

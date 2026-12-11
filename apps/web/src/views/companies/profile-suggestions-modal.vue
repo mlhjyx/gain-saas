@@ -1,0 +1,127 @@
+<script lang="ts" setup>
+import { onMounted, ref } from 'vue';
+import { Button, Modal, Skeleton, Space } from 'ant-design-vue';
+
+import { type CompanyProfileSuggestion, failureText, gainosApi } from '#/api/gainos';
+import ErrorNotice from '#/components/error-notice.vue';
+import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
+import { $t } from '#/locales';
+
+const props = defineProps<{
+  companyId: string;
+  companyName: string;
+  companyStatus?: string;
+  companyVersion?: number;
+  companyWebsite?: string | null;
+}>();
+const emit = defineEmits<{
+  close: [];
+  reviewed: [decision: 'approve' | 'reject', companyId: string, websiteAdded: boolean];
+}>();
+
+const suggestions = ref<CompanyProfileSuggestion[]>([]);
+const loading = ref(false);
+const error = ref<ReturnType<typeof failureText> | null>(null);
+const reviewing = ref<string | null>(null);
+const staleSuggestions = ref(new Set<string>());
+
+const fields = {
+  name: 'gainos.companies.name',
+  website: 'gainos.companies.website',
+  industry: 'gainos.companies.industryLabel',
+  industryCode: 'gainos.companies.profileIndustryCode',
+  businessEmail: 'gainos.companies.businessEmailLabel',
+  targetMarkets: 'gainos.companies.profileTargetMarkets',
+  productDescription: 'gainos.companies.profileProductDescription',
+} satisfies Record<keyof CompanyProfileSuggestion['patch'], string>;
+
+function proposedValues(patch: CompanyProfileSuggestion['patch']) {
+  return Object.entries(fields).flatMap(([key, label]) => {
+    const value = patch[key as keyof typeof fields];
+    if (value === undefined || (key === 'industryCode' && patch.industry)) return [];
+    return [{ key, label, value: Array.isArray(value) ? value.join(', ') || $t('gainos.companies.profileCleared') : value }];
+  });
+}
+
+function isStale(suggestion: CompanyProfileSuggestion): boolean {
+  return staleSuggestions.value.has(suggestion.id)
+    || (props.companyStatus !== undefined && props.companyStatus !== 'DRAFT')
+    || (props.companyVersion !== undefined && props.companyVersion !== suggestion.baseVersion);
+}
+
+async function load(): Promise<void> {
+  loading.value = true;
+  error.value = null;
+  try {
+    suggestions.value = await gainosApi.companyProfileSuggestions(props.companyId);
+  } catch (cause) {
+    error.value = failureText(cause);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function review(suggestion: CompanyProfileSuggestion, decision: 'approve' | 'reject'): Promise<void> {
+  if (reviewing.value) return;
+  reviewing.value = suggestion.id;
+  error.value = null;
+  const { companyId, companyWebsite } = props;
+  try {
+    const reviewed = await gainosApi.reviewCompanyProfileSuggestion(companyId, suggestion.id, decision);
+    if (decision === 'approve') {
+      for (const row of suggestions.value) staleSuggestions.value.add(row.id);
+    }
+    emit('reviewed', decision, companyId, decision === 'approve' && !companyWebsite && Boolean(reviewed.patch.website));
+    await load();
+  } catch (cause) {
+    const failure = failureText(cause);
+    error.value = failure;
+    if (failure.code === 'PROFILE_SUGGESTION_STALE' || failure.code === 'COMPANY_NOT_EDITABLE') {
+      staleSuggestions.value.add(suggestion.id);
+    }
+  } finally {
+    reviewing.value = null;
+  }
+}
+onMounted(() => void load());
+</script>
+
+<template>
+  <Modal
+    :open="true"
+    :title="$t('gainos.companies.reviewProfileSuggestions')"
+    :footer="null"
+    :width="640"
+    data-gs="profile-suggestions-dialog"
+    @cancel="emit('close')"
+  >
+    <div class="grid gap-3">
+      <p v-if="companyName" class="font-medium">{{ companyName }}</p>
+      <ErrorNotice v-if="error" :title="error.title" :why="error.why" :next="error.next" :code="error.code" />
+      <Skeleton v-if="loading" active :paragraph="{ rows: 3 }" />
+      <GsEmpty v-else-if="!suggestions.length && !error" :title="$t('gainos.companies.profileSuggestionsEmpty')" simple />
+      <Button v-else-if="!suggestions.length" class="justify-self-start" @click="load">
+        {{ $t('gainos.common.retry') }}
+      </Button>
+      <ul v-else class="m-0 grid max-h-[55vh] list-none gap-4 overflow-y-auto p-0">
+        <li v-for="suggestion in suggestions" :key="suggestion.id" class="grid gap-2 border-b pb-3">
+          <dl class="m-0 grid gap-2">
+            <div v-for="field in proposedValues(suggestion.patch)" :key="field.key" class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2">
+              <dt class="text-muted-foreground">{{ $t(field.label) }}</dt>
+              <dd class="m-0 break-words">{{ field.value }}</dd>
+            </div>
+          </dl>
+          <p v-if="isStale(suggestion)" class="text-muted-foreground">{{ $t('gainos.companies.profileSuggestionStale') }}</p>
+          <Space class="justify-self-end">
+            <Button :disabled="Boolean(reviewing)" @click="review(suggestion, 'reject')">
+              {{ $t('gainos.companies.profileSuggestionReject') }}
+            </Button>
+            <Button type="primary" :disabled="Boolean(reviewing) || isStale(suggestion)" @click="review(suggestion, 'approve')">
+              {{ $t('gainos.companies.profileSuggestionApprove') }}
+            </Button>
+          </Space>
+        </li>
+      </ul>
+    </div>
+  </Modal>
+</template>

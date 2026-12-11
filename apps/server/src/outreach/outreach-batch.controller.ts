@@ -32,6 +32,10 @@ const attachmentRefBody = z.object({
 });
 
 const draftBody = z.object({
+  deliveryId: z.string().uuid().optional(),
+  engagementId: z.string().uuid().optional(),
+  contactId: z.string().uuid().optional(),
+  companyChannelRef: z.string().trim().min(1).max(180).optional(),
   contactRef: z.string().uuid(),
   contactPointId: z.string().uuid().nullish(),
   recipientEmail: z.string().trim().email().max(320),
@@ -52,6 +56,7 @@ const draftBody = z.object({
 const decideBody = z.object({
   decision: z.enum(['approve', 'decline']),
   reason: z.string().trim().max(500).optional(),
+  approvedDraftIds: z.array(z.string().uuid()).optional(),
 });
 
 function invalid(message: string): never {
@@ -157,7 +162,7 @@ export class OutreachBatchController {
     @Body() body: unknown,
   ) {
     const parsed = decideBody.safeParse(body);
-    if (!parsed.success) invalid('decision 必须是 approve 或 decline');
+    if (!parsed.success) invalid('审批决定、所选邮件或原因格式不正确');
     return {
       data: await this.batches.decideApproval(
         req.tenant!,

@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import type {
   OutreachBatchSummary,
+  OutreachReplyBodyView,
   OutreachReplyCopilotView,
   OutreachReplyView,
 } from '#/api/gainos';
@@ -141,13 +142,62 @@ async function submitReferralDraft(): Promise<void> {
   }
 }
 
-// 回复副驾弹窗
+const previewReply = ref<OutreachReplyView | null>(null);
+const previewBody = ref<OutreachReplyBodyView | null>(null);
+const previewError = ref<string | null>(null);
+
+async function openReply(row: OutreachReplyView): Promise<void> {
+  previewReply.value = row;
+  const opened = previewReply.value;
+  previewBody.value = null;
+  previewError.value = null;
+  try {
+    const body = await gainosApi.outreachReplyBody(row.id);
+    if (previewReply.value === opened) previewBody.value = body;
+  } catch (err) {
+    if (previewReply.value === opened) previewError.value = failureText(err).title;
+  }
+}
+
+function isolatedEmailDocument(html: string): string {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  for (const element of template.content.querySelectorAll(
+    'script, iframe, frame, frameset, object, embed, link, meta, base, form, input, button, select, textarea, svg, math, video, audio, source, template',
+  )) element.remove();
+
+  for (const element of template.content.querySelectorAll('*')) {
+    for (const attribute of [...element.attributes]) {
+      const name = attribute.name.toLowerCase();
+      const inlineImage = element.tagName === 'IMG' && name === 'src' &&
+        /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(attribute.value);
+      if (!inlineImage && (/^on/.test(name) || /(^|:)(href|src)$/.test(name) ||
+        ['srcdoc', 'srcset', 'ping', 'poster', 'background', 'action', 'formaction'].includes(name))) {
+        element.removeAttribute(attribute.name);
+      }
+    }
+  }
+  const csp = "default-src 'none'; form-action 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src data:";
+  return '<!doctype html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="' +
+    csp + '"></head><body>' + template.innerHTML + '</body></html>';
+}
+
+const emailDocument = computed(() =>
+  previewBody.value?.format === 'html' && previewBody.value.body
+    ? isolatedEmailDocument(previewBody.value.body)
+    : '',
+);
+
 const copilotOpen = ref(false);
 const copilotLoading = ref(false);
 const copilotError = ref<string | null>(null);
+const copilotKind = ref('REPLY');
+let copilotRequest = 0;
 const copilotDraft = ref<OutreachReplyCopilotView | null>(null);
 
 async function openCopilot(row: OutreachReplyView): Promise<void> {
+  const request = ++copilotRequest;
+  copilotKind.value = row.kind;
   copilotOpen.value = true;
   copilotLoading.value = true;
   copilotError.value = null;
@@ -157,14 +207,15 @@ async function openCopilot(row: OutreachReplyView): Promise<void> {
     const payload =
       (res as { data?: OutreachReplyCopilotView })?.data ??
       (res as unknown as OutreachReplyCopilotView);
+    if (request !== copilotRequest || !copilotOpen.value) return;
     copilotDraft.value =
       payload && typeof payload.summary === 'string' && Array.isArray(payload.checklist)
         ? payload
         : null;
   } catch (err) {
-    copilotError.value = failureText(err).title;
+    if (request === copilotRequest) copilotError.value = failureText(err).title;
   } finally {
-    copilotLoading.value = false;
+    if (request === copilotRequest) copilotLoading.value = false;
   }
 }
 
@@ -313,12 +364,13 @@ const columns = [
             <span class="rpl__kind">{{ kindLabel(record.kind) }}</span>
           </template>
           <template v-else-if="column.key === 'subject'">
-            <span>{{ record.subject ?? '—' }}</span>
-            <small v-if="record.snippet" class="rpl__snippet">{{ record.snippet }}</small>
+            <Button class="rpl__subject" type="link" @click="openReply(record as OutreachReplyView)">
+              {{ record.subject || $t('gainos.replies.noSubject') }}
+            </Button>
           </template>
           <template v-else-if="column.key === 'action'">
             <Button data-gs="reply-copilot-btn" size="small" @click="openCopilot(record as OutreachReplyView)">
-              {{ $t('gainos.replies.copilotAction') }}
+              {{ $t(record.kind === 'REPLY' ? 'gainos.replies.copilotAction' : 'gainos.replies.handlingAdvice') }}
             </Button>
           </template>
         </template>
@@ -327,8 +379,41 @@ const columns = [
 
     <Modal
       :footer="null"
+      :open="Boolean(previewReply)"
+      :title="previewReply?.subject || $t('gainos.replies.noSubject')"
+      :width="800"
+      destroy-on-close
+      @cancel="previewReply = null"
+    >
+      <Alert v-if="previewError" :message="previewError" role="alert" show-icon type="error" />
+      <p v-else-if="!previewBody" role="status">{{ $t('gainos.common.loading') }}</p>
+      <template v-else>
+        <Alert
+          v-if="previewBody.format === 'excerpt'"
+          :message="$t('gainos.replies.originalUnavailableExcerpt')"
+          class="mb-3"
+          show-icon
+          type="info"
+        />
+        <p v-if="previewBody.format === 'unavailable'" class="rpl__sub">
+          {{ $t('gainos.replies.originalUnavailable') }}
+        </p>
+        <iframe
+          v-else-if="emailDocument"
+          :srcdoc="emailDocument"
+          :title="$t('gainos.replies.originalBody')"
+          class="rpl__email-frame"
+          referrerpolicy="no-referrer"
+          sandbox=""
+        />
+        <div v-else class="rpl__email-text">{{ previewBody.body }}</div>
+      </template>
+    </Modal>
+
+    <Modal
+      :footer="null"
       :open="copilotOpen"
-      :title="$t('gainos.replies.copilotTitle')"
+      :title="$t(copilotKind === 'REPLY' ? 'gainos.replies.copilotTitle' : 'gainos.replies.handlingAdvice')"
       :width="640"
       data-gs="reply-copilot-modal"
       @cancel="copilotOpen = false"
@@ -436,6 +521,9 @@ const columns = [
 .rpl__embedded-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .rpl__sub { margin: 0; font-size: 13px; color: var(--gs-fg-muted); }
 .rpl__kind { margin-left: 8px; font-size: 12px; color: var(--gs-fg-subtle); }
+.rpl__subject { padding-inline: 0; max-width: 100%; height: auto; white-space: normal; text-align: left; }
+.rpl__email-text { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 65vh; }
+.rpl__email-frame { display: block; width: 100%; height: 65vh; border: 1px solid var(--gs-divider); background: white; }
 .rpl__snippet { display: block; margin-top: 4px; color: var(--gs-fg-subtle); font-size: 12.5px; }
 .rpl__ref-desc { margin: 0 0 10px; font-size: 12.5px; color: var(--gs-fg-muted); }
 .rpl__ref-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }

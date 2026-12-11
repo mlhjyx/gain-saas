@@ -37,9 +37,8 @@ const form = reactive({
 });
 const errors = reactive<Record<string, string | undefined>>({});
 const submitting = ref(false);
+const submitted = ref(false);
 const failure = ref<string | null>(null);
-/** 一企一空间：企业已开通时给出加入引导，而不是泛泛的失败文案。 */
-const enterpriseExists = ref<{ name: string; date: string } | null>(null);
 
 /** 邀请码只在部署侧配置了 INVITE_CODE 时显示（SD6，2026-11-03）。 */
 const inviteCodeRequired = ref(false);
@@ -102,7 +101,6 @@ function errText(error: unknown): string {
 
 async function onSubmit() {
   failure.value = null;
-  enterpriseExists.value = null;
   if (!validate()) return;
   submitting.value = true;
   try {
@@ -117,12 +115,17 @@ async function onSubmit() {
         session.workspace.role === 'admin' ? ['ADMIN'] : [],
       );
     } else {
-      await registerApi({
+      const result = await registerApi({
         companyName: form.companyName.trim(),
         email: form.email.trim(),
         password: form.password,
         inviteCode: form.inviteCode.trim() || undefined,
       });
+      if (result.code === 'JOIN_REQUEST_SUBMITTED') {
+        submitted.value = true;
+        form.password = '';
+        return;
+      }
       await authStore.authLogin({
         username: form.email.trim(),
         password: form.password,
@@ -130,25 +133,7 @@ async function onSubmit() {
     }
     await router.push('/workspace');
   } catch (error) {
-    // 一企一空间：企业已开通（409 COMPANY_WORKSPACE_EXISTS）→ 专属加入引导
-    const detail = (
-      error as {
-        response?: {
-          data?: {
-            error?: { code?: string };
-            meta?: { existingWorkspaceName?: string; existingCreatedAt?: string };
-          };
-        };
-      }
-    )?.response?.data;
-    if (detail?.error?.code === 'COMPANY_WORKSPACE_EXISTS') {
-      enterpriseExists.value = {
-        name: detail.meta?.existingWorkspaceName ?? form.companyName.trim(),
-        date: detail.meta?.existingCreatedAt ?? '',
-      };
-    } else {
-      failure.value = errText(error);
-    }
+    failure.value = errText(error);
   } finally {
     submitting.value = false;
   }
@@ -196,12 +181,16 @@ async function onSubmit() {
     <!-- 表单面板 -->
     <section class="g-panel">
       <div class="g-panel__box">
-        <div class="g-panel__head">
+        <div v-if="submitted" class="g-panel__head" role="status">
+          <h2>{{ $t('gainos.register.joinSubmitted') }}</h2>
+          <p>{{ $t('gainos.register.joinCheckLater') }}</p>
+        </div>
+        <div v-else class="g-panel__head">
           <h2>{{ inviteToken ? $t('gainos.register.inviteTitle') : $t('gainos.register.title') }}</h2>
           <p>{{ inviteToken ? $t('gainos.register.inviteSubtitle') : $t('gainos.register.subtitle') }}</p>
         </div>
 
-        <form class="g-form" novalidate @submit.prevent="onSubmit">
+        <form v-if="!submitted" class="g-form" novalidate @submit.prevent="onSubmit">
           <template v-if="!inviteToken">
             <label class="g-field" :class="{ 'g-field--err': errors.companyName }">
               <span class="g-field__label">
@@ -246,19 +235,6 @@ async function onSubmit() {
           </label>
 
           <Transition name="g-fade">
-            <div v-if="enterpriseExists" class="g-enterprise-exists" role="alert">
-              <p class="g-enterprise-exists__title">{{ $t('gainos.register.enterpriseExists.title') }}</p>
-              <p class="g-enterprise-exists__why">
-                {{ $t('gainos.register.enterpriseExists.why', { name: enterpriseExists.name, date: enterpriseExists.date }) }}
-              </p>
-              <p class="g-enterprise-exists__next">
-                {{ $t('gainos.register.enterpriseExists.next') }}
-                <RouterLink to="/auth/login">{{ $t('gainos.register.enterpriseExists.goLogin') }}</RouterLink>
-              </p>
-            </div>
-          </Transition>
-
-          <Transition name="g-fade">
             <p v-if="failure" class="g-failure" role="alert">{{ failure }}</p>
           </Transition>
 
@@ -269,7 +245,7 @@ async function onSubmit() {
         </form>
 
         <div class="g-panel__alt">
-          <span>{{ $t('gainos.register.haveAccount') }}</span>
+          <span v-if="!submitted">{{ $t('gainos.register.haveAccount') }}</span>
           <RouterLink to="/auth/login">{{ $t('gainos.register.goLogin') }}</RouterLink>
         </div>
       </div>

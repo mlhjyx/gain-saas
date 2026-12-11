@@ -3,7 +3,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 
@@ -30,10 +34,16 @@ export class OutreachUnsubscribeService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly globalSuppression: OutreachGlobalSuppressionService,
     @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
-  async issue(tenant: OutreachTenant, contactRef: string, recipientEmail?: string | null) {
+  async issue(
+    tenant: OutreachTenant,
+    contactRef: string,
+    recipientEmail?: string | null,
+    localOnly = false,
+  ) {
     if (!UUID_RE.test(contactRef)) invalidToken();
     const email =
       typeof recipientEmail === 'string' && recipientEmail.includes('@')
@@ -55,6 +65,7 @@ export class OutreachUnsubscribeService {
           workspaceId: tenant.workspaceId,
           contactRef,
           recipientEmail: storedEmail,
+          localOnly,
           tokenHash,
           expiresAt,
         },
@@ -71,91 +82,80 @@ export class OutreachUnsubscribeService {
     return { token, expiresAt, tokenId: row.id };
   }
 
-  async consume(token: unknown): Promise<{
-    contactRef: string;
-    workspaceId: string;
-    recipientEmail: string | null;
-    alreadyUsed: boolean;
-  }> {
-    if (typeof token !== 'string' || token.length < 16 || token.length > 128) {
-      invalidToken();
-    }
+  async consume(token: unknown): Promise<{ alreadyUsed: boolean }> {
+    if (typeof token !== 'string' || token.length < 16 || token.length > 128) invalidToken();
     const tokenHash = createHash('sha256').update(token).digest('hex');
-    const lookupRows = await this.prisma.$queryRaw<
-      Array<{
-        id: string;
-        workspace_id: string;
-        contact_ref: string;
-        recipient_email: string | null;
-        expires_at: Date;
-        used_at: Date | null;
-      }>
-    >`SELECT id, workspace_id, contact_ref, recipient_email, expires_at, used_at FROM public.app_lookup_unsubscribe_token(${tokenHash}::char(64))`;
-    const found = lookupRows[0];
+    const [found] = await this.prisma.$queryRaw<Array<{
+      id: string;
+      workspace_id: string;
+      contact_ref: string;
+      expires_at: Date;
+      used_at: Date | null;
+    }>>`SELECT id, workspace_id, contact_ref, expires_at, used_at FROM public.app_lookup_unsubscribe_token(${tokenHash}::char(64))`;
     if (!found || found.expires_at.getTime() <= Date.now()) invalidToken();
-    const decryptedEmail = this.crypto
-      ? this.crypto.decryptNullableField(
-          found.workspace_id,
-          found.recipient_email,
-          OUTREACH_PII_PURPOSE.UNSUBSCRIBE_RECIPIENT_EMAIL,
-        )
-      : found.recipient_email;
-    const row = {
-      id: found.id,
-      workspaceId: found.workspace_id,
-      contactRef: found.contact_ref,
-      recipientEmail: decryptedEmail,
-      usedAt: found.used_at,
-    };
-    if (row.usedAt) {
-      return {
-        contactRef: row.contactRef,
-        workspaceId: row.workspaceId,
-        recipientEmail: row.recipientEmail,
-        alreadyUsed: true,
-      };
-    }
-    const used = await this.prisma.withWorkspace(row.workspaceId, async (tx) => {
-      await lockOutreachContact(tx, row.workspaceId, row.contactRef);
+    if (found.used_at) return { alreadyUsed: true };
+
+    const workspaceId = found.workspace_id;
+    const result = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
+      await lockFollowupClass(tx, workspaceId, 'shared');
+      await lockOutreachContact(tx, workspaceId, found.contact_ref);
       const claimed = await tx.outreachUnsubscribeToken.updateMany({
-        where: { id: row.id, usedAt: null },
-        data: { usedAt: new Date() },
+        where: { workspaceId, id: found.id, usedAt: null }, data: { usedAt: new Date() },
       });
-      if (claimed.count === 0) return false;
-      await tx.outreachConsent.create({
+      if (!claimed.count) return { alreadyUsed: true, queueId: null };
+
+      const [saved] = await tx.$queryRaw<Array<{ localOnly: boolean; hasRecipient: boolean }>>`
+        SELECT local_only AS "localOnly", recipient_email IS NOT NULL AS "hasRecipient"
+        FROM public.outreach_unsubscribe_token WHERE workspace_id = ${workspaceId}::uuid AND id = ${found.id}::uuid
+      `;
+      const classification = await tx.followupWorkspaceClass.findUnique({
+        where: { workspaceId }, select: { dataClass: true },
+      });
+      const localOnly = saved.localOnly || classification?.dataClass === 'test' || classification?.dataClass === 'demo';
+      const previous = await tx.outreachConsent.findFirst({
+        where: { workspaceId, contactRef: found.contact_ref, channel: 'email' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
+      });
+      const consent = await tx.outreachConsent.create({
         data: {
-          workspaceId: row.workspaceId,
-          contactRef: row.contactRef,
-          channel: 'email',
-          status: 'OPT_OUT',
-          source: 'unsubscribe',
-          lawfulBasis: 'consent_withdrawal',
-          evidence: { tokenId: row.id },
+          workspaceId, contactRef: found.contact_ref, channel: 'email', status: 'OPT_OUT',
+          source: 'unsubscribe', lawfulBasis: 'consent_withdrawal',
+          evidence: { tokenId: found.id, ...(localOnly ? { localOnly: true } : {}) },
         },
       });
-      return true;
+      const audit = { workspaceId, realm: 'service', actorId: found.id, target: found.id };
+      await tx.auditLog.create({ data: {
+        ...audit, action: 'outreach.consent.opted_out', detail: { reason: 'public_unsubscribe_token' },
+      } });
+      if (previous?.status !== 'OPT_OUT') {
+        const send = await tx.outreachSend.findUnique({
+          where: { workspaceId_unsubscribeTokenId: { workspaceId, unsubscribeTokenId: found.id } },
+          select: { id: true },
+        });
+        const message = send && await tx.followupMessage.findUnique({
+          where: { workspaceId_sendId: { workspaceId, sendId: send.id } },
+          include: { thread: { include: { touch: outcomeTouch } } },
+        });
+        const link = linkOutcomeTouch(message?.thread?.touch, message?.threadId ?? undefined);
+        await appendFollowupOutcome(tx, {
+          workspaceId, origin: { kind: 'consent', id: consent.id }, eventType: 'unsubscribed',
+          producerCode: 'outreach_compliance', actorKind: 'service', observed: 'system_observed',
+          occurredAt: consent.createdAt, link: { ...link, subjectRef: link.subjectRef ?? found.contact_ref },
+          evidence: { kind: 'consent_record', id: consent.id }, localOnly,
+        });
+      }
+      if (localOnly || !saved.hasRecipient) return { alreadyUsed: false, queueId: null };
+      const [queued] = await tx.$queryRaw<Array<{ id: string | null }>>`
+        SELECT public.app_enqueue_global_unsubscribe(${found.id}::uuid) AS id
+      `;
+      if (!queued?.id) throw new Error('OUTREACH_GLOBAL_SUPPRESSION_ENQUEUE_FAILED');
+      await tx.auditLog.create({ data: {
+        ...audit, action: 'outreach.unsubscribe.global_pending', detail: { reason: 'queued_for_engine' },
+      } });
+      return { alreadyUsed: false, queueId: queued.id };
     });
-    if (!used) {
-      return {
-        contactRef: row.contactRef,
-        workspaceId: row.workspaceId,
-        recipientEmail: row.recipientEmail,
-        alreadyUsed: true,
-      };
-    }
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: 'public:unsubscribe',
-      workspaceId: row.workspaceId,
-      action: 'outreach.consent.opted_out',
-      target: row.contactRef,
-      detail: { tokenId: row.id, source: 'unsubscribe' },
-    });
-    return {
-      contactRef: row.contactRef,
-      workspaceId: row.workspaceId,
-      recipientEmail: row.recipientEmail,
-      alreadyUsed: false,
-    };
+    if (result.queueId) await this.globalSuppression.syncQueued(result.queueId);
+    return { alreadyUsed: result.alreadyUsed };
   }
 }

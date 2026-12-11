@@ -3,7 +3,7 @@ import type { ComtradeRecommendationBundle } from '@gain-saas/shared';
 
 import type { OnboardingPreview } from '#/api/gainos';
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { normalizeComtradeBundle, parseSellerIntakeSource } from '@gain-saas/shared';
 import { usePreferences } from '@vben/preferences';
@@ -39,6 +39,7 @@ const uploadQueue = useUploadQueueStore();
 const preview = ref<OnboardingPreview | null>(null);
 const initialLoading = ref(Boolean(props.companyId));
 const editingSource = ref(false);
+const uploadingAfterWebsiteFailure = ref(false);
 const starting = ref(false);
 const saving = ref(false);
 const sessionExpired = ref(false);
@@ -50,6 +51,7 @@ const url = ref('');
 const productBrief = ref('');
 const businessEmail = ref('');
 const fileInput = ref<HTMLInputElement | null>(null);
+const uploadSection = ref<HTMLDivElement | null>(null);
 const files = ref<File[]>([]);
 const dragging = ref(false);
 const fileHint = ref('');
@@ -107,9 +109,20 @@ const pending = computed(() =>
   preview.value?.state === 'queued' || preview.value?.state === 'running',
 );
 const sourceOpen = computed(() => !preview.value || editingSource.value);
+const websiteUnreadable = computed(() => {
+  const current = preview.value;
+  if (current?.state !== 'failed' || !current.website) return false;
+  const isStore = current.websiteChannel
+    ? current.websiteChannel !== 'official_website'
+    : parseSellerIntakeSource(current.website).kind === 'alibaba_store';
+  if (isStore) return false;
+  const { code, stage } = current.failure ?? {};
+  return stage === 'crawlWebsite' || stage === 'crawlPages' ||
+    code === 'ROBOTS_DISALLOWED' || code === 'EMPTY_HOMEPAGE_CONTENT';
+});
 const canStart = computed(() => Boolean(
   name.value.trim() && !starting.value && !saving.value && !sessionExpired.value &&
-  (pending.value
+  (pending.value || uploadingAfterWebsiteFailure.value
     ? files.value.length > 0
     : sourceValid.value && (url.value.trim() || productBrief.value.trim() || files.value.length)),
 ));
@@ -275,6 +288,18 @@ function queueFiles(id: string): boolean {
   return rejected.size === 0;
 }
 
+async function openRecoveryUpload(): Promise<void> {
+  uploadingAfterWebsiteFailure.value = true;
+  editingSource.value = true;
+  await nextTick();
+  uploadSection.value?.focus();
+}
+
+function closeSource(): void {
+  editingSource.value = false;
+  uploadingAfterWebsiteFailure.value = false;
+}
+
 async function start(manual = false): Promise<void> {
   if (!currentSession() || !name.value.trim() || starting.value || saving.value || (!manual && !canStart.value)) return;
   error.value = '';
@@ -282,16 +307,17 @@ async function start(manual = false): Promise<void> {
   ++request;
   clearTimeout(timer);
   try {
-    if (pending.value && preview.value) {
-      if (queueFiles(preview.value.companyId)) editingSource.value = false;
+    if ((pending.value || uploadingAfterWebsiteFailure.value) && preview.value) {
+      if (queueFiles(preview.value.companyId)) closeSource();
       return;
     }
-    const source = !manual && url.value.trim() ? normalizedSource.value.normalizedUrl : '';
+    const source = sourceValid.value ? normalizedSource.value.normalizedUrl : '';
     const brief = productBrief.value.trim();
     const response = await gainosApi.startOnboardingPreview({
       name: name.value.trim(),
       ...(source ? { website: source } : {}),
       ...(brief ? { productDescription: brief } : {}),
+      ...(manual ? { manual: true } : {}),
     });
     if (!currentSession()) return;
     if (!response?.preview?.companyId) {
@@ -394,8 +420,8 @@ async function save(): Promise<void> {
     <Alert v-if="error" class="setup-intake__error" data-gs="setup-error" type="error" show-icon :message="error" />
 
     <form v-if="!initialLoading && sourceOpen" class="setup-intake__block" data-gs="setup-source" @submit.prevent="start()">
-      <div class="setup-intake__columns">
-        <div class="setup-intake__fields">
+      <div :class="{ 'setup-intake__columns': !uploadingAfterWebsiteFailure }">
+        <div v-if="!uploadingAfterWebsiteFailure" class="setup-intake__fields">
           <h3>{{ $t('gainosOb.setup.sourceTitle') }}</h3>
           <label>
             <span>{{ $t('gainos.onboarding.companyName') }}</span>
@@ -419,7 +445,7 @@ async function save(): Promise<void> {
             <Input.TextArea v-model:value="productBrief" :maxlength="2000" :disabled="pending" :rows="2" data-gs="product-brief-input" />
           </label>
         </div>
-        <div class="setup-intake__upload" :class="{ 'is-dragging': dragging }"
+        <div ref="uploadSection" class="setup-intake__upload" :class="{ 'is-dragging': dragging }" tabindex="-1"
           @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="selectFiles($event.dataTransfer?.files ?? null)">
           <div>
             <h3>{{ $t('gainosOb.setup.brochureTitle') }}</h3>
@@ -446,12 +472,12 @@ async function save(): Promise<void> {
       </div>
       <div class="setup-intake__actions">
         <Button type="primary" html-type="submit" :loading="starting" :disabled="!canStart && !starting" data-gs="setup-start">
-          {{ $t(pending ? 'gainosOb.setup.uploadMore' : 'gainosOb.setup.start') }}
+          {{ $t(uploadingAfterWebsiteFailure ? 'gainosOb.setup.uploadMaterials' : pending ? 'gainosOb.setup.uploadMore' : 'gainosOb.setup.start') }}
         </Button>
         <Button v-if="!pending && !preview" type="text" :disabled="!name.trim() || starting || sessionExpired" data-gs="setup-manual" @click="start(true)">
           {{ $t('gainos.onboarding.noWebsite') }}
         </Button>
-        <Button v-if="preview" type="text" @click="editingSource = false">{{ $t('gainosOb.setup.backToFacts') }}</Button>
+        <Button v-if="preview" type="text" @click="closeSource">{{ $t('gainosOb.setup.backToFacts') }}</Button>
       </div>
     </form>
 
@@ -461,10 +487,19 @@ async function save(): Promise<void> {
         <Button type="text" data-gs="back-to-start-btn" @click="editingSource = true">{{ $t(pending ? 'gainosOb.setup.uploadMore' : 'gainos.onboarding.backToStart') }}</Button>
       </div>
       <p v-if="pending" class="setup-intake__status" role="status">{{ $t('gainosOb.setup.pending') }}</p>
+      <Alert v-else-if="preview.state === 'ready' && preview.partial" type="warning" show-icon
+        data-gs="setup-understanding-partial" :message="$t('gainosOb.setup.partialTitle')" />
       <p v-else-if="preview.state === 'ready'" class="setup-intake__status">{{ $t('gainos.onboarding.previewTitle') }}</p>
-      <Alert v-else-if="preview.state === 'failed'" type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')" :description="$t('gainosOb.setup.failedHint')">
+      <Alert v-else-if="preview.state === 'failed'" type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')"
+        :description="$t(websiteUnreadable ? 'gainosOb.setup.websiteUnreadableHint' : 'gainosOb.setup.failedHint')">
         <template #action>
-          <Button size="small" :loading="starting" @click="start()">{{ $t('gainos.onboarding.retry') }}</Button>
+          <div class="flex flex-wrap gap-2">
+            <Button v-if="websiteUnreadable" size="small" :disabled="starting || saving || sessionExpired"
+              data-gs="setup-recover-upload" @click="openRecoveryUpload">
+              {{ $t('gainosOb.setup.uploadMaterials') }}
+            </Button>
+            <Button size="small" :loading="starting" @click="start()">{{ $t('gainos.onboarding.retry') }}</Button>
+          </div>
         </template>
       </Alert>
       <p v-if="queuedNames.length" class="setup-intake__muted" role="status" data-gs="setup-brochure-summary">

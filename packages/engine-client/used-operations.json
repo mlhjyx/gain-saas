@@ -33,7 +33,8 @@
       "method": "GET",
       "path": "/api/v1/canonical-companies/{id}",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts"
       ]
     },
     {
@@ -130,6 +131,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/companies/{companyId}/seller-documents",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -160,7 +168,8 @@
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/understanding-preview",
       "sources": [
-        "apps/server/src/bff/onboarding.controller.ts"
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts"
       ]
     },
     {
@@ -328,7 +337,9 @@
       "method": "GET",
       "path": "/api/v1/leads/{leadId}/package",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/scripts/backfill-followup-deliveries.ts"
       ]
     },
     {
@@ -406,6 +417,20 @@
       "path": "/api/v1/ops/provider-health",
       "sources": [
         "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/query-plans/{planId}/execution-context",
+      "sources": [
+        "apps/server/src/bff/discovery-dispatch.service.ts"
       ]
     },
     {
@@ -622,6 +647,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/approve",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/reject",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/companies/{companyId}/seller-documents/presign",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -735,9 +781,9 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/icps/outcomes/outreach",
+      "path": "/api/v1/icps/outcomes/outreach/v2",
       "sources": [
-        "apps/server/src/outreach/outreach-feedback-relay.service.ts"
+        "apps/server/src/followup/followup-outcome.dispatcher.ts"
       ]
     },
     {
@@ -889,6 +935,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/outreach/dnc/suppress",
+      "sources": [
+        "apps/server/src/outreach/outreach-global-suppression.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/outreach/contact-eligibility",
       "sources": [
         "apps/server/src/outreach/outreach-eligibility.checker.ts"
@@ -897,13 +950,6 @@
     {
       "method": "POST",
       "path": "/api/v1/outreach/dnc/check",
-      "sources": [
-        "apps/server/src/outreach/outreach-dnc.checker.ts"
-      ]
-    },
-    {
-      "method": "POST",
-      "path": "/api/v1/outreach/dnc/suppress",
       "sources": [
         "apps/server/src/outreach/outreach-dnc.checker.ts"
       ]
@@ -920,7 +966,8 @@
       "path": "/api/v1/query-plans/{planId}/execute",
       "sources": [
         "apps/server/src/bff/acquisition-tasks.controller.ts",
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/bff/discovery-dispatch.service.ts"
       ]
     },
     {

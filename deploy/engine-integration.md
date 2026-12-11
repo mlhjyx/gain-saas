@@ -86,11 +86,12 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
   "saas-admin": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:event:ack",
     "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
-    "contact-discovery:read"
+    "contact-discovery:read", "profile:write:formal", "claims:review:formal"
   ],
   "saas-member": [
     "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
   ],
+  "saas-discovery-reconciler": ["acquisition:admission:read"],
   "saas-event-consumer": [
     "acquisition:read", "personal-data:read", "acquisition:event:ack"
   ],
@@ -102,8 +103,16 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 说明：
 - `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
-- `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、猜测与验证面。
+- `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。改映射前先保存原 `backend-runtime.env`。先在同一窗口换引擎镜像、执行档案建议迁移并启用新映射，再更新 SaaS 的引擎合同并上线建议入口。旧引擎遇到新 scope 会拒绝启动。
+- `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
+- `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 查询。
+- `acquisition:export` 只授予 `saas-admin`，当前用于管理员周报（`/api/reports/weekly`）与多通道作战清表（`/api/reports/battle-csv`）。
 - `ops:read` / `ops:write` 只授予运营台专用的 `saas-ops`（由服务端在 ops 会话下现铸，workspace claim 用哨兵 UUID `00000000-0000-4000-8000-000000000000`）。[对接脚本](engine-integration-apply.py) 维护管理员、成员与事件消费三种角色，合并映射时保留已存在的 `saas-ops`。
+
+如果只有 SaaS 需要回退，恢复上一 SaaS 版本即可。若还要回退引擎，先撤回依赖新接口的 SaaS 版本，再按工作区 RUNBOOK §2.4 暂停新 run 准入。档案建议迁移 `20261206120000_company_profile_suggestions` 已入库时，直接接回旧镜像会触发 `MIGRATION_REVISION_MISMATCH`。
+
+- 优先用保留已应用迁移、建议表及记录的前向修复，恢复受影响接口的原授权。构建、验证并换到与库内迁移匹配且不再要求新 scope 的引擎镜像后，再移除管理员映射中的两项授权。
+- 必须切回迁移前镜像时，按 RUNBOOK 停止引擎 API 和 Worker，校验并恢复本次切换归档的 `global_dev-before-migrate.dump`。核对最新完成迁移及角色授权，用变更前备份还原 `backend-runtime.env` 和 `runtime.compose.env`，再启动并核验旧版本就绪。恢复备份会丢失备份后的写入。本次映射用变更前备份恢复，`engine-integration-apply.py --rollback` 筛选的是旧 JWKS 切换归档。
 
 ## 3. 存量工作空间登记回填
 
@@ -131,3 +140,69 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
    - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、三角色调用 200、`saas-member` 拉事件 403）。
    - `curl http://127.0.0.1:4020/health/ready` 确认 `status=ok`、`checks.db.ok=true`、`checks.engine.ok=true`，另核对引擎 `/api/v1/health/ready`。
 3. 核对事件链路：选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。
+
+### 跟进档案历史回填
+
+SaaS 迁移部署并构建完成后，在获准的换版窗口用部署环境执行以下命令。它使用低权限 `APP_DATABASE_URL`、现有 `saas-event-consumer` 身份和同一档案派生逻辑。命令默认扫描活跃空间，也可通过 `--workspace <UUID>` 限定空间，`--page-size` 接受 1–200。
+
+```bash
+pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
+```
+
+以存在的 LeadQualified 投影为输入，接受 APPLIED 收据，以及在投影状态列启用前已写入投影的旧收据。命令按空间、UTC 创建时间和 ID 分页，分别统计两种投影来源。重复执行时，已关联交付沿用原关系并补齐较新的联系修订，无需再次请求引擎。
+
+过期的交付可以保留冻结档案。已被明确撤回或归属冲突的未关联交付不补写。命令仅输出聚合数，包含擦除、缺键、无效日期、冲突和失效，以及本轮因实时查验未获确认而新建的冻结关系。发件前仍须使用实时合格包与交付快照重验。
+
+跟进派生和查询需要回退时，在 Web 和 Worker 都设置 `FOLLOWUP_ENGAGEMENTS_ENABLED=false`。旧线索投影与擦除继续运作。恢复时开启开关，再用同一命令补齐差额。
+
+### 跟进邮件关联与回退
+
+建稿可同时提交 `deliveryId` 和 `engagementId`。具名邮箱需要声明 `contactId` 和 `contactPointId`，由服务端核对交付、联系人、联系点和地址。公司邮箱以交付快照和实时合格包的相同邮箱为准，由服务端生成 `companyChannelRef`。使用旧参数建稿时保留原手工流程。
+
+已有档案查询支持 `afterTouch` 和 `afterThread`，分别使用触达和线程页的游标。只列出已经归属该档案的线程和邮件摘要。独立邮箱归属不明的邮件最多保留七天加密摘录，共享箱归属不明时保留未读。擦除会清除可定位的密文和主体引用，保留带钥收件凭据以拒绝重放。待核范围随该次擦除锁定。解绑邮箱删除凭据，历史线程、原邮箱命名空间和擦除凭据继续保留。
+
+需要逻辑回退时，在 Web 和 Worker 设置 `FOLLOWUP_MESSAGE_LINKS_ENABLED=false`，暂停新关联和 IMAP 取件。已有关联草稿暂停发送，旧手工流程和数据擦除继续。保留迁移及收件凭据以便复查与恢复。
+
+### 外联后台服务身份
+
+迁移后，活跃空间为每个白名单作业预置独立 UUID。新空间首次启用作业时由受限函数创建。服务主体没有用户、成员、会话或用户角色。IMAP 回信、停发、系统商机结果及服务审计一起提交，结果意图用 `outcome_pending` 保留，供后续出箱转换。
+
+引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订用原 `x-service-token` 调平台抑制。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。队列积压时 live 外发暂停，test/demo 的隔离传输不受影响。引擎 DNC 查询还需要用户的 `compliance:manage`，后台自动发信保留待发作业和原因。实际管理员操作仍走既有鉴权和审批。
+
+回退前暂停 IMAP、发送 Worker 和 live 真实发信，保留已提交的回信、未读投递、服务主体及待同步队列。人工登记仍可通过原入口。恢复具备全局退订检查的版本并确认队列清空后，再启用真实发信。
+
+## 6. SaaS 发布包构建与单元说明
+
+- **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL`，导致浏览器请求 `/auth/session` 拿到 SPA HTML 无法登录。构建前必须从根 checkout 复制这两个文件：
+  ```bash
+  cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
+  ```
+  构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。
+- **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
+- **实时推送撤权**：当前由一个 `gain-saas-web` 进程持有浏览器 SSE 连接，独立的 worker 写入数据库，Web 轮询读取业务事件。Web 在撤权事务提交后立即关闭本进程的受影响连接，并每约 30 秒按活动工作空间批量检查成员和会话。若扩成多 Web 实例，其他实例由数据库复核发现撤权。要在多实例下保持立即断开，需要在扩容前增加跨实例撤权通知。
+
+
+## 战役规划回执超时
+
+先部署迁移和支持定向通知的新版本 Web、worker，再在 worker 设置 `CAMPAIGN_PLAN_RECOVERY_ENABLED=true`。旧 Web 会将新类型的通知视为空间共读，所有旧 Web 退出后才能开启巡检。
+
+worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记录的作业最近一次可信写入为起点，默认 75 分钟。`CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES` 接受 1 到 10080 的整数，非法配置告警并使用默认值。待投影的失败事件最多获得一个扫描周期补投影，仍无终态时关联该回执后转人工。
+
+达到阈值的活跃作业转为 `NEEDS_HUMAN / PLANNER_CALLBACK_OVERDUE` 并释放活跃名额。处置、定向通知与审计同时提交。作业发起人和战役创建人按此顺序承担责任，且必须仍是有效的空间成员。两人都无法接手时，作业进入运营台空间治理的处置队列，并通知仍有效的空间管理员。管理员也可用通知链接打开指定作业。迟到成功只保存摘要并以 409 回复引擎。引擎因这个 409 回写的拒绝码归并为同一次成功回执，首次归并留一条审计。真实迟到失败的回调与事件仍可登记，作业继续等待人工核对。
+
+暂停新处置时将 `CAMPAIGN_PLAN_RECOVERY_ENABLED` 设为 `false`。已提交的处置及定向通知继续由新版 Web 读取，迟到回执继续由新版 Web 和 worker 保护。
+
+## 寻源原请求核对
+
+1. 先部署兼容的 `task_run` 和 `dispatch_review` 迁移。旧行的 `dispatch_state` 为空。
+2. 部署支持原请求快照的 Web 和 worker。引擎须支持 v4 的 execution-attempts GET，验签配置为角色 `saas-discovery-reconciler` 独占 `acquisition:admission:read`。该 GET 的令牌只含本次空间和这个角色，签发后 60 秒过期。
+3. 所有实例换完后开启 `DISCOVERY_DISPATCH_VERIFY_ENABLED=true`。默认关闭。回退先关闭新发单格式和原单续发，保留新版状态页、事件消费者和只读核对 worker，直到待核单处置完成。
+
+租户按 `GET /api/tasks/{taskId}/runs/{taskRunId}` 查看原单。收到 202 时保留已有意图键。缺键请求会回读同一用户、任务、计划与参数的原记录。要再次执行已终结的请求，调用方须主动生成新键。
+
+超过 15 分钟仍未确认时，运营通过 `GET /api/ops/workspaces/{workspaceId}/dispatch-reviews` 查看待办。对指定记录的 `/{taskRunId}/actions` 提交 `action` 和当前 `expectedVersion`。认领用 `claim`。手动核对用 `recheck`，只唤醒 GET。连续读主库未见绑定后，认领人核实原主体、任务和计划、v4 唯一键仍受保留，且没有清理或删除，才能提交 `authorize-resume`，并将 `originalBindingVerified`、`v4KeyRetained`、`noDeletionOrPurge` 置为 true。原用户在状态页显式继续，租户端点用操作键和版本只允许一次续发。迟到的受理回执会关闭处置记录。
+
+通用 execute 路由每次响应记一条 `discovery.generic_execute` 计数，按日期、调用方角色和状态码汇总。退役观察从发布后起算，连续七天为零后再评估切换。
+
+
+运营台在“工作空间 → 治理 → 寻源待核处置”列出原单。进入 REVIEW 满 `DISCOVERY_DISPATCH_ABANDON_HOURS` 小时（默认 24）后，运营可填写理由，确认“放弃待核并解锁”。原用户已离开空间时可立即执行。操作保留原单及只读核对，关闭待办并释放计划。审计记录原键、有效键、冻结摘要、操作人、时间、理由及已接受的重复运行风险。新旧两笔请求都有可能被引擎受理。迟到受理绑定原单，租户任务历史和运营台放弃记录可查。

@@ -23,7 +23,7 @@ import type { GsKeyValueItem } from '#/components/gainos/ui/gs-key-value.vue';
 import type { JudgeSummary, ScoreGrade } from './judge';
 import type { CompanyChannelGroup } from './lead-company-channels.vue';
 
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import {
@@ -42,7 +42,12 @@ import { $t } from '#/locales';
 import {
   formatDate,
   formatDateTime,
+  isQualifiedRefreshAppliedForLatestRun,
+  isStreamingL2InProgress,
   mapRejectCodeToFeedbackReason,
+  POST_L2_REFRESH_GRACE_MS,
+  shouldPollQualifiedLead,
+  type StreamingProgressDto,
 } from '@gain-saas/shared';
 
 import ErrorNotice from '#/components/error-notice.vue';
@@ -56,9 +61,11 @@ import GsTag from '#/components/gainos/ui/gs-tag.vue';
 
 import { failureText, gainosApi } from '#/api/gainos';
 import { usePendingAction } from '#/composables/use-pending-action';
+import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { GROWTH_PAGE_HIDDEN } from '#/feature-flags';
+import { isRunInProgress } from '../runs/sourcing-navigation';
 
 import DecisionMakerCard from './DecisionMakerCard.vue';
 import JudgeDimensions from './judge-dimensions.vue';
@@ -78,6 +85,7 @@ import {
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import {
   canUseContactPoint,
+  deliveredCompanyPackage,
   companyContactPaths,
   companyPublicProfiles,
   contactEmailHref,
@@ -141,11 +149,26 @@ function selectTab(next: number | string): void {
 }
 
 const pkg = ref<LeadPackage | null>(null);
+const channelPackage = computed(() => pkg.value && deliveredCompanyPackage(pkg.value));
 const contactRestricted = computed(() => pkg.value ? !hasPublicContactAccess(pkg.value) : false);
 const canReadNamedContacts = computed(() => isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
 const loading = ref(true);
 let packageLoadSequence = 0;
 const error = ref<{ next?: string; title: string } | null>(null);
+
+const ACCEPTED_LEAD_STATUSES = new Set(['QUALIFIED', 'CONTACTED', 'CONVERTED']);
+const decisionMakerRef = ref<{ refresh: (options?: { silent?: boolean }) => Promise<void> } | null>(null);
+const hasActiveCompanyEnrichment = ref(false);
+const trackedRunId = ref<string | null>(null);
+const runStreaming = ref<StreamingProgressDto | null>(null);
+const acceptedAtMs = ref<number | null>(null);
+let openedAtMs = Date.now();
+let disposed = false;
+let leadSseUnsub: (() => void) | null = null;
+let leadPollTask: VisibilityTaskHandle | null = null;
+let leadSyncInFlight = false;
+let runProbeSeq = 0;
+let inspectorContactsLoaded = false;
 
 const draft = ref<Record<string, unknown> | null>(null);
 const draftLoading = ref(false);
@@ -501,7 +524,7 @@ function isSwitchboardContact(contact: CanonicalContact): boolean {
   );
 }
 
-async function loadInspectorContacts(): Promise<void> {
+async function loadInspectorContacts(options: { silent?: boolean } = {}): Promise<void> {
   await ensureLoaded();
   const seq = ++inspectorContactsSeq;
   const companyId = pkg.value?.company?.canonical_company_id;
@@ -510,16 +533,18 @@ async function loadInspectorContacts(): Promise<void> {
     inspectorContactsLoading.value = false;
     return;
   }
-  inspectorContactsLoading.value = true;
+  const silent = Boolean(options.silent && inspectorContactsLoaded);
+  if (!silent) inspectorContactsLoading.value = true;
   try {
     const detail = await gainosApi.canonicalCompany(companyId);
-    if (seq !== inspectorContactsSeq) return;
+    if (seq !== inspectorContactsSeq || disposed) return;
     const raw = detail?.company?.contacts ?? [];
     inspectorContacts.value = raw.filter((c) => !isSwitchboardContact(c));
+    inspectorContactsLoaded = true;
   } catch {
-    if (seq === inspectorContactsSeq) inspectorContacts.value = [];
+    if (seq === inspectorContactsSeq && !silent) inspectorContacts.value = [];
   } finally {
-    if (seq === inspectorContactsSeq) inspectorContactsLoading.value = false;
+    if (seq === inspectorContactsSeq && !silent) inspectorContactsLoading.value = false;
   }
 }
 
@@ -638,7 +663,7 @@ const companyPhones = computed(() =>
 );
 
 function publicCompanyContactPoints(kind: 'email' | 'phone') {
-  const lead = pkg.value;
+  const lead = channelPackage.value;
   if (!lead || contactRestricted.value) return [];
   return (lead.company_channels ?? [])
     .filter((item) => item.channel === kind && item.value)
@@ -653,7 +678,7 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
 }
 
 const companySocials = computed(() =>
-  pkg.value ? companyPublicProfiles(pkg.value).map((item) => ({
+  channelPackage.value ? companyPublicProfiles(channelPackage.value).map((item) => ({
     ...item,
     label: socialPlatformLabel(item.platform),
   })) : [],
@@ -667,7 +692,7 @@ const companySocialGroups = computed(() => {
   }
   return [...groups].map(([platform, entries]) => ({ platform, entries }));
 });
-const contactPaths = computed(() => pkg.value ? companyContactPaths(pkg.value) : []);
+const contactPaths = computed(() => channelPackage.value ? companyContactPaths(channelPackage.value) : []);
 const hasAnyContactPath = computed(
   () =>
     companyEmails.value.length > 0 ||
@@ -721,29 +746,194 @@ const decisionOkText = computed(() =>
   decision.value === 'accept' ? $t('gainos.leads.confirmAccept') : $t('gainos.leads.confirmReject'),
 );
 
-async function load(): Promise<void> {
+function isRunStreamingSettled(sp: StreamingProgressDto | null, runId: string): boolean {
+  if (!sp || sp.runId !== runId) return false;
+  if (isRunInProgress(sp.runStatus) || isStreamingL2InProgress(sp)) return false;
+  const l2Status = String(sp.stages?.l2TopKEnrich?.status ?? '').trim().toLowerCase();
+  if (l2Status !== 'done') return true;
+  const completedMs = sp.stages?.l2TopKEnrich?.completedAt ? Date.parse(sp.stages.l2TopKEnrich.completedAt) : Number.NaN;
+  if (!Number.isFinite(completedMs)) return true;
+  return Date.now() - completedMs >= POST_L2_REFRESH_GRACE_MS;
+}
+
+async function resolveLatestRunIdForLead(currentPkg: LeadPackage): Promise<string | null> {
+  const fromProjection = currentPkg.qualifiedProjection?.latestRunId;
+  if (fromProjection) return fromProjection;
+  const rawRun = Array.isArray(route.query.run) ? route.query.run[0] : route.query.run;
+  if (typeof rawRun === 'string' && rawRun.trim()) return rawRun.trim();
+  if (currentPkg.qualifiedProjection?.applied) return null;
+  const icpId = await resolveTargetIcpId();
+  if (!icpId) return null;
+  try {
+    const tasks = await gainosApi.acquisitionTasks(icpId);
+    const runs = (Array.isArray(tasks) ? tasks : [])
+      .flatMap((task) => task.runs ?? [])
+      .filter((item) => Boolean(item.runId))
+      .sort((a, b) => String(b.startedAt ?? '').localeCompare(String(a.startedAt ?? '')));
+    return runs[0]?.runId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function probeRunStreaming(currentPkg: LeadPackage): Promise<void> {
+  const seq = ++runProbeSeq;
+  if (!ACCEPTED_LEAD_STATUSES.has(currentPkg.status) || !hasPublicContactAccess(currentPkg)) {
+    trackedRunId.value = null;
+    runStreaming.value = null;
+    return;
+  }
+  if (isQualifiedRefreshAppliedForLatestRun(currentPkg.qualifiedProjection)) {
+    runStreaming.value = null;
+    return;
+  }
+  if (currentPkg.qualifiedProjection && !currentPkg.qualifiedProjection.applied) {
+    return;
+  }
+  const projectionRunId = currentPkg.qualifiedProjection?.latestRunId ?? null;
+  const runId = projectionRunId ?? trackedRunId.value ?? await resolveLatestRunIdForLead(currentPkg);
+  if (seq !== runProbeSeq || disposed) return;
+  trackedRunId.value = runId;
+  if (!runId) {
+    runStreaming.value = null;
+    return;
+  }
+  if (isRunStreamingSettled(runStreaming.value, runId)) {
+    return;
+  }
+  try {
+    const sp = await gainosApi.streamingProgress(runId);
+    if (seq !== runProbeSeq || disposed) return;
+    runStreaming.value = sp?.runId === runId ? sp : null;
+  } catch {
+    // 瞬时错误保留上一帧状态，下一轮继续校验
+  }
+}
+
+function computeShouldSyncLead(): boolean {
+  if (disposed || !pkg.value) return false;
+  return shouldPollQualifiedLead({
+    leadStatus: pkg.value.status,
+    contactRestricted: contactRestricted.value,
+    hasActiveCompanyEnrichment: hasActiveCompanyEnrichment.value,
+    projection: pkg.value.qualifiedProjection ?? null,
+    runStreaming: runStreaming.value,
+    screenedAt: pkg.value.sanctions?.screened_at ?? null,
+    acceptedAtMs: acceptedAtMs.value,
+    openedAtMs,
+  });
+}
+
+function stopLeadSync(): void {
+  leadSseUnsub?.();
+  leadSseUnsub = null;
+  leadPollTask?.stop();
+  leadPollTask = null;
+}
+
+function matchesLeadRealtimeEvent(data: Record<string, unknown>): boolean {
+  const currentId = leadId.value;
+  const currentCompanyId = pkg.value?.company?.canonical_company_id ?? '';
+  const currentRunId = trackedRunId.value ?? '';
+  const eventLeadId = typeof data.leadId === 'string' ? data.leadId : '';
+  const eventRefId = typeof data.refId === 'string' ? data.refId : '';
+  const eventCompanyId = typeof data.companyId === 'string' ? data.companyId : '';
+  const eventRunId = typeof data.runId === 'string' ? data.runId : '';
+  if (eventLeadId) return eventLeadId === currentId;
+  if (eventCompanyId && currentCompanyId) return eventCompanyId === currentCompanyId;
+  if (eventRunId && currentRunId) return eventRunId === currentRunId;
+  if (eventRefId) return eventRefId === currentId || eventRefId === currentCompanyId;
+  return true;
+}
+
+async function refreshLeadSync(): Promise<void> {
+  if (disposed || leadSyncInFlight || !pkg.value) return;
+  leadSyncInFlight = true;
+  try {
+    const tasks: Array<Promise<unknown>> = [load({ background: true })];
+    if ((tab.value === 'people' || hasActiveCompanyEnrichment.value) && decisionMakerRef.value) {
+      tasks.push(decisionMakerRef.value.refresh({ silent: true }));
+    }
+    await Promise.all(tasks);
+  } finally {
+    leadSyncInFlight = false;
+    scheduleLeadSync();
+  }
+}
+
+function scheduleLeadSync(): void {
+  if (!computeShouldSyncLead()) {
+    stopLeadSync();
+    return;
+  }
+  if (!leadSseUnsub) {
+    leadSseUnsub = realtimeEventBus.subscribe(
+      ['enrichment.ready', 'discovery.progress'],
+      (event) => {
+        if (matchesLeadRealtimeEvent(event.data)) {
+          void refreshLeadSync();
+        }
+      },
+    );
+  }
+  if (!leadPollTask) {
+    leadPollTask = realtimeEventBus.registerVisibilityTask({
+      name: `lead-detail:${leadId.value}`,
+      intervalMs: 10_000,
+      disconnectedIntervalMs: 5_000,
+      enabled: () => computeShouldSyncLead(),
+      syncOnVisible: true,
+      tick: () => refreshLeadSync(),
+    });
+  } else {
+    leadPollTask.refreshSchedule();
+  }
+}
+
+function onEnrichmentState(state: { active: boolean; results: ContactEnrichmentResultView[] }): void {
+  hasActiveCompanyEnrichment.value = state.active;
+  scheduleLeadSync();
+}
+
+function onEnrichmentUpdated(): void {
+  void load({ background: true });
+  if (tab.value === 'outcomes' || outcomesLoaded.value) void loadOutcomes();
+}
+
+async function load(options: { background?: boolean } = {}): Promise<void> {
   const sequence = ++packageLoadSequence;
   const requestedLeadId = leadId.value;
-  loading.value = true;
-  error.value = null;
+  const background = Boolean(options.background && pkg.value);
+  if (!background) {
+    loading.value = true;
+    error.value = null;
+  }
   try {
     const leadPackage = await gainosApi.leadPackage(requestedLeadId);
-    if (sequence !== packageLoadSequence || requestedLeadId !== leadId.value) return;
+    if (sequence !== packageLoadSequence || requestedLeadId !== leadId.value || disposed) return;
     pkg.value = leadPackage;
-    draftError.value = null;
-    draft.value = null;
-    if (outreachVisible.value) void loadDraft();
-    void loadInspectorContacts();
-    void loadCompanyIntel(leadPackage?.company?.canonical_company_id);
+    if (!background) {
+      draftError.value = null;
+      draft.value = null;
+      if (outreachVisible.value) void loadDraft();
+      void loadCompanyIntel(leadPackage?.company?.canonical_company_id);
+    }
+    void loadInspectorContacts({ silent: background });
+    await probeRunStreaming(leadPackage);
   } catch (err) {
-    if (sequence !== packageLoadSequence || requestedLeadId !== leadId.value) return;
-    error.value = failureText(err);
-    pkg.value = null;
-    inspectorContacts.value = [];
-    companySignals.value = [];
-    companyLegalLinks.value = [];
+    if (sequence !== packageLoadSequence || requestedLeadId !== leadId.value || disposed) return;
+    if (!background) {
+      error.value = failureText(err);
+      pkg.value = null;
+      inspectorContacts.value = [];
+      companySignals.value = [];
+      companyLegalLinks.value = [];
+    }
   } finally {
-    if (sequence === packageLoadSequence) loading.value = false;
+    if (sequence === packageLoadSequence) {
+      if (!background) loading.value = false;
+      scheduleLeadSync();
+    }
   }
 }
 
@@ -866,6 +1056,10 @@ async function submitDecision(): Promise<void> {
       }
     });
     decision.value = null;
+    if (kind === 'accept') {
+      acceptedAtMs.value = Date.now();
+      runStreaming.value = null;
+    }
     await load();
   } catch (err) {
     actionError.value = failureText(err);
@@ -1166,19 +1360,41 @@ const outcomeTimeline = computed<OutcomeTimelineItem[]>(() => {
 });
 
 onMounted(async () => {
+  openedAtMs = Date.now();
   await Promise.all([ensureLoaded(), load()]);
   if (tab.value === 'outcomes') {
     void loadOutcomes();
   }
 });
 
-watch(tab, (next, previous) => {
+onUnmounted(() => {
+  disposed = true;
+  packageLoadSequence += 1;
+  runProbeSeq += 1;
+  inspectorContactsSeq += 1;
+  stopLeadSync();
+});
+
+watch(tab, (next) => {
   if (outreachVisible.value && !draft.value) void loadDraft();
-  if (next === 'outcomes' && pkg.value) void loadOutcomes();
-  if (previous === 'people') void loadInspectorContacts();
+  if (!pkg.value) return;
+  void load({ background: true });
+  if (next === 'people') {
+    void decisionMakerRef.value?.refresh({ silent: true });
+  } else if (next === 'outcomes') {
+    void loadOutcomes();
+  }
 });
 
 watch(leadId, () => {
+  stopLeadSync();
+  openedAtMs = Date.now();
+  acceptedAtMs.value = null;
+  trackedRunId.value = null;
+  runStreaming.value = null;
+  hasActiveCompanyEnrichment.value = false;
+  runProbeSeq += 1;
+  inspectorContactsLoaded = false;
   outcomesLoaded.value = false;
   outcomeTouches.value = [];
   outcomeEnrichments.value = [];
@@ -1216,7 +1432,7 @@ watch(leadId, () => {
       :loading="loading"
       :loading-text="$t('gainos.common.loading')"
       :retry-text="$t('gainos.common.retry')"
-      @retry="load"
+      @retry="() => load()"
     >
       <!-- Attio 68:32 双栏对象页（≥960px 左右分栏；窄屏优雅堆叠为单栏） -->
       <div v-if="pkg" :class="{ 'ld-split--people': tab === 'people' }" class="ld-split" data-gs="lead-detail-split">
@@ -1463,11 +1679,13 @@ watch(leadId, () => {
               <div class="grid gap-5">
                 <DecisionMakerCard
                   v-if="canReadNamedContacts"
+                  ref="decisionMakerRef"
                   :key="pkg.lead_id"
                   :company-id="pkg.company.canonical_company_id"
                   :lead="pkg"
                   hide-official-channels
-                  @enrichment-updated="loadOutcomes"
+                  @enrichment-state="onEnrichmentState"
+                  @enrichment-updated="onEnrichmentUpdated"
                 >
                   <template #company-overview="{ affiliated }">
                     <LeadContactCompany :affiliated="affiliated" :lead="pkg" />
@@ -1630,7 +1848,7 @@ watch(leadId, () => {
             :key="pkg.lead_id"
             :draft="draft"
             :is-admin="isAdmin"
-            :pkg="pkg"
+            :pkg="channelPackage ?? pkg"
             @touches-updated="onTouchesUpdated"
           />
         </div>
@@ -1773,7 +1991,7 @@ watch(leadId, () => {
 
           <!-- 全员可见的公司公开渠道摘要 -->
           <section class="ld-insp__sec" data-gs="contact-paths">
-            <h2 class="ld-insp__title">{{ $t('gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
+            <h2 class="ld-insp__title">{{ $t(pkg.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
             <div v-if="hasAnyContactPath" class="grid gap-2.5">
               <div v-if="companyEmails.length > 0" class="grid gap-1">
                 <p class="m-0 text-[11.5px] font-medium text-[var(--gs-fg-muted)]">

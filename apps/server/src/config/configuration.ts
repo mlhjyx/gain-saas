@@ -4,6 +4,10 @@ import { z } from 'zod';
  * 启动即校验(仿引擎 config 模式):非法配置拒绝启动。
  * 密钥与会话签名钥走环境注入,不入库不入仓。
  */
+const opsUserIds = z.string().default('')
+  .transform((value) => value.split(',').map((id) => id.trim().toLowerCase()).filter(Boolean))
+  .pipe(z.array(z.string().uuid()));
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: z.string().default('127.0.0.1'),
@@ -40,19 +44,32 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   // 只在已部署厂家证明合同的引擎上启用；不向旧请求自动添加版本。
   ENGINE_MANUFACTURER_NETWORK_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  DISCOVERY_DISPATCH_ABANDON_HOURS: z.coerce.number().int().positive().default(24),
+  DISCOVERY_DISPATCH_VERIFY_ENABLED: z.string().default('false').transform(v => v === 'true'),
   SESSION_TTL_MINUTES: z.coerce.number().default(60),
   // 官网公开表单（合作意向）允许的跨域来源：逗号分隔；`*` 或空 = 允许任意来源。
   // 端点无 cookie/登录态，限制来源是纵深防御而不是访问控制。
   PUBLIC_COOPERATION_ALLOWED_ORIGINS: z.string().default('*'),
+  // 合作意向保留期由 worker 校验，非法值告警后回退默认期限。
+  COOPERATION_INTENT_RETENTION_MONTHS: z.string().optional(),
+  COOPERATION_INTENT_RETENTION_ENABLED: z.string().optional(),
   // SD6:design partner 阶段的注册邀请码;不配置 = 不校验(开发期)
   INVITE_CODE: z.string().optional(),
+  JOIN_REQUEST_PENDING_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),
+  REGISTER_RATE_LIMIT_IP: z.coerce.number().int().min(1).max(1000).default(5),
+  REGISTER_RATE_LIMIT_EMAIL: z.coerce.number().int().min(1).max(1000).default(3),
+  REGISTER_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86_400).default(3600),
   // 事件消费(SD4):M0 默认关闭,待引擎侧角色映射配置后打开
   EVENT_CONSUMER_ENABLED: z
     .string()
     .default('false')
     .transform((v) => v === 'true'),
+  FOLLOWUP_OUTCOME_DISPATCH_ENABLED: z.string().default('false').transform(v => v === 'true'),
   EVENT_CONSUMER_INTERVAL_MS: z.coerce.number().default(120_000),
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
+  // 逻辑回退可暂停跟进派生和查询，继续执行擦除与旧投影。
+  FOLLOWUP_ENGAGEMENTS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
+  FOLLOWUP_MESSAGE_LINKS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
   // 触达批次审批 TTL（M2 步 11-2）：超时=拒绝，默认 72h。
@@ -92,6 +109,8 @@ const schema = z.object({
     .string()
     .default('true')
     .transform((v) => v === 'true'),
+  // Optional Mailpit capture port, always on 127.0.0.1. Test/demo never uses the live SMTP route.
+  OUTREACH_SANDBOX_SMTP_PORT: z.coerce.number().int().min(1024).max(65535).optional(),
   OUTREACH_SMTP_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
   // 单次发送调用的草稿上限（防止一次请求无限期占用连接）；超出部分留待下次。
   OUTREACH_SEND_BATCH_LIMIT: z.coerce.number().int().min(1).max(500).default(50),
@@ -270,6 +289,8 @@ const schema = z.object({
     .string()
     .default('true')
     .transform((v) => v === 'true'),
+  CAMPAIGN_PLAN_RECOVERY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES: z.string().optional(),
   // 运营域(SD9):未配置时运营域整体 503,不影响租户域
   OPS_APP_DATABASE_URL: z.string().optional(),
   OPS_OWNER_DATABASE_URL: z.string().optional(),
@@ -281,6 +302,9 @@ const schema = z.object({
   OPS_SESSION_TTL_MINUTES: z.coerce.number().min(5).max(24 * 60).default(480),
   /** 运营台批量导出：每个操作员每小时的导出次数上限（进程内滑动窗口）。 */
   OPS_EXPORT_HOURLY_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),
+  OPS_WORKSPACE_PURGE_COOLDOWN_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
+  OPS_WORKSPACE_PURGE_EXECUTOR_IDS: opsUserIds,
+  OPS_WORKSPACE_PURGE_APPROVER_IDS: opsUserIds,
   // 运营触发整空间物理清理调用引擎 POST /api/v1/internal/workspaces/:id/purge 的内部服务令牌（缺省 fail-closed 503）
   WORKSPACE_PURGE_INTERNAL_SERVICE_TOKEN: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),

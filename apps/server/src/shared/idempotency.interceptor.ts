@@ -3,9 +3,12 @@ import {
   CallHandler,
   ConflictException,
   ExecutionContext,
+  HttpException,
   Injectable,
   NestInterceptor,
+  SetMetadata,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { Observable, from, of } from 'rxjs';
 import { mergeMap } from 'rxjs/operators';
@@ -15,6 +18,16 @@ import {
 } from './idempotency.service.js';
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const OWNS_REQUEST_IDEMPOTENCY = Symbol('OWNS_REQUEST_IDEMPOTENCY');
+
+export const OwnsRequestIdempotency = () => SetMetadata(OWNS_REQUEST_IDEMPOTENCY, true);
+
+function rejectStoredFailure(status: number, response: unknown): void {
+  if (status < 400) return;
+  // 旧版引导建档曾把上游错误写入幂等记录。重放时也要通过统一的错误出口。
+  const body = response && typeof response === 'object' ? response : {};
+  throw new HttpException(body, status);
+}
 
 /**
  * BFF 幂等拦截器（P5b-05）：请求带 `Idempotency-Key` 时
@@ -27,9 +40,11 @@ const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
-  constructor(private readonly idempotency: IdempotencyService) {}
+  constructor(private readonly idempotency: IdempotencyService, private readonly reflector: Reflector) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    // Route-owned ledgers perform their own transaction and identity checks on every replay.
+    if (this.reflector.get<boolean>(OWNS_REQUEST_IDEMPOTENCY, context.getHandler())) return next.handle();
     const http = context.switchToHttp();
     const req = http.getRequest<Request>();
     const res = http.getResponse<Response>();
@@ -59,7 +74,8 @@ export class IdempotencyInterceptor implements NestInterceptor {
     // 响应重放给资源 B(B 永远不会执行)。req.params 在拦截器阶段已由控制器路由填充。
     const params = (req as Request & { params?: Record<string, string> }).params ?? {};
     const paramSuffix = Object.keys(params).sort().map((k) => `/${params[k]}`).join('');
-    const scope = `${method} ${req.baseUrl ?? ''}${routePath}${paramSuffix}`;
+    const actor = /^\/api\/tasks\/[^/]+\/runs(?:\/[^/]+\/resume)?\/?$/.test(req.path.replace(/\/{2,}/g, '/')) ? '/' + req.tenant!.userId : '';
+    const scope = `${method} ${req.baseUrl ?? ''}${routePath}${paramSuffix}${actor}`;
     const requestHash = this.idempotency.requestHash(req.body);
     const workspaceId = tenant.workspaceId;
 
@@ -77,6 +93,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
               },
             });
           }
+          rejectStoredFailure(existing.responseStatus, existing.responseBody);
           res.status(existing.responseStatus);
           return of(existing.responseBody);
         }
@@ -103,6 +120,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
                       },
                     });
                   }
+                  rejectStoredFailure(stored.responseStatus, stored.responseBody);
                   return stored.responseBody;
                 }),
             ),

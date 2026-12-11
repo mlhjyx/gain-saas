@@ -175,10 +175,10 @@ export class TenantGuard implements CanActivate {
       else res.clearCookie(SESSION_COOKIE);
       throw new UnauthorizedException({ error: { code: 'AUTH_REQUIRED', message: '会话已过期,请重新登录' } });
     }
-    // 先核验成员资格与工作空间 ACTIVE 状态，再决定是否滑动续期——绝不允许停用空间或被移出成员续签新 cookie。
+    // 先核验账号、成员资格与工作空间状态，再决定是否滑动续期。
     const membership = await this.prisma.withWorkspace(claims.workspaceId, (tx) =>
       tx.membership.findFirst({
-        where: { userId: claims.userId, workspaceId: claims.workspaceId, status: 'active' },
+        where: { userId: claims.userId, workspaceId: claims.workspaceId, status: 'active', user: { status: 'active' } },
         include: {
           workspace: {
             select: { status: true, onboardingCompletedAt: true, onboardingCompanyId: true },
@@ -201,16 +201,10 @@ export class TenantGuard implements CanActivate {
     const onboardingCompleted = membership.workspace.onboardingCompletedAt !== null;
     const onboardingCompanyId = membership.workspace.onboardingCompanyId ?? null;
     const role = membership.role as 'admin' | 'member';
-    let activeClaims = claims;
-    // 滑动续期：先签新会话写 cookie 再吊销旧 jti（捕获并发续期竞态），避免同页并发请求互相踢下线。
-    if (this.sessions.needsRefresh(claims.exp)) {
-      const renewed = await this.sessions.issue(claims.userId, claims.workspaceId, role);
-      res.cookie(SESSION_COOKIE, renewed.token, this.sessions.cookieOptions(this.sessions.ttl));
-      await this.sessions.revoke(claims.jti).catch(() => undefined);
-      activeClaims = renewed.claims;
-    }
+    const renewed = this.sessions.needsRefresh(claims.exp) ? await this.sessions.refresh(claims, role) : null;
+    if (renewed) res.cookie(SESSION_COOKIE, renewed.token, this.sessions.cookieOptions(this.sessions.ttl));
     req.tenant = {
-      ...activeClaims,
+      ...(renewed?.claims ?? claims),
       role,
       onboardingCompleted,
       onboardingCompanyId,

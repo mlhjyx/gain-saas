@@ -1,4 +1,7 @@
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Inject, Injectable } from '@nestjs/common';
+import { createHmac } from 'node:crypto';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from './config.module.js';
 import { PrismaService } from './prisma.service.js';
 
 export interface ThrottlePolicy {
@@ -8,7 +11,6 @@ export interface ThrottlePolicy {
 
 export const THROTTLE_POLICIES = {
   tenantLogin: { limit: 5, windowMs: 15 * 60 * 1000 },
-  tenantRegister: { limit: 5, windowMs: 60 * 60 * 1000 },
   tenantAcceptInvite: { limit: 10, windowMs: 15 * 60 * 1000 },
   opsLogin: { limit: 5, windowMs: 15 * 60 * 1000 },
   // 官网合作意向（公开端点，无登录态）：IP 短窗防连点/脚本刷，IP 日窗防批量；
@@ -24,7 +26,17 @@ export const THROTTLE_POLICIES = {
  */
 @Injectable()
 export class AuthThrottleService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
+  ) {}
+
+  keyFor(purpose: string, value: string | readonly string[]): string {
+    // 单字段保留注册键的原有摘要格式，多字段用 JSON 数组保留字段边界。
+    const identity = typeof value === 'string' ? value : JSON.stringify(value);
+    const digest = createHmac('sha256', this.config.SESSION_SECRET).update(`${purpose}:${identity}`).digest('hex');
+    return `${purpose}:${digest}`;
+  }
 
   async check(key: string, policy: ThrottlePolicy): Promise<void> {
     const entry = await this.prisma.authThrottle.findUnique({ where: { key } });
@@ -52,6 +64,7 @@ export class AuthThrottleService {
         update: { count: { increment: 1 } },
       });
     });
+    this.pruneExpired(now);
   }
 
   /**
@@ -76,8 +89,9 @@ export class AuthThrottleService {
         END,
         "updated_at" = ${now}
       RETURNING "count",
-        GREATEST(1, CEIL(EXTRACT(EPOCH FROM ("reset_at" - LOCALTIMESTAMP))))::int AS "retry_after_seconds"
+        GREATEST(1, CEIL(EXTRACT(EPOCH FROM ("reset_at" - ${now}))))::int AS "retry_after_seconds"
     `;
+    this.pruneExpired(now);
     const row = rows[0];
     if (row && row.count > policy.limit) {
       const retryAfterSeconds = row.retry_after_seconds > 0 ? row.retry_after_seconds : 600;
@@ -86,6 +100,21 @@ export class AuthThrottleService {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
+  }
+
+  /**
+   * 轻量清理过期计数行：每进程最多每 10 分钟异步触发一次，每次至多 1000 行，
+   * 失败忽略（不影响限流判定）；防止一次性邮箱/IP 的计数行无限增长。
+   */
+  private lastPruneAt = 0;
+  private pruneExpired(now: Date): void {
+    if (now.getTime() - this.lastPruneAt < 10 * 60 * 1000) return;
+    this.lastPruneAt = now.getTime();
+    void this.prisma.$executeRaw`
+      DELETE FROM "auth_throttle" WHERE "key" IN (
+        SELECT "key" FROM "auth_throttle" WHERE "reset_at" <= ${now} LIMIT 1000
+      )
+    `.catch(() => undefined);
   }
 
   async success(key: string): Promise<void> {

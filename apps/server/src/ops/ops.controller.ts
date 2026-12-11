@@ -17,11 +17,13 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import { PrismaService } from '../shared/prisma.service.js';
 import { OpsGuard, type OpsRequest } from './ops.guard.js';
 import { OpsChannelsService } from './ops-channels.service.js';
 import { OpsAlertsService } from './ops-alerts.service.js';
 import { OpsCampaignMetricsService } from './ops-campaign-metrics.service.js';
 import { OpsWorkspacePurgeService } from './ops-workspace-purge.service.js';
+import { OpsWorkspacePurgePolicy } from './ops-workspace-purge-policy.service.js';
 import { OpsService } from './ops.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -35,6 +37,8 @@ export class OpsController {
     private readonly ops: OpsService,
     private readonly opsChannels: OpsChannelsService,
     private readonly campaignMetrics: OpsCampaignMetricsService,
+    private readonly purgePolicy: OpsWorkspacePurgePolicy,
+    private readonly prisma: PrismaService,
     @Optional() private readonly workspacePurge?: OpsWorkspacePurgeService,
     @Optional() private readonly opsAlerts?: OpsAlertsService,
   ) {}
@@ -55,6 +59,46 @@ export class OpsController {
     return this.opsAlerts.evaluate();
   }
 
+  @Get('workspaces/:workspaceId/campaign-plan-recoveries')
+  async plannerRecoveryQueue(
+    @Param('workspaceId') workspaceId: string,
+    @Query('jobId') jobId?: string,
+    @Query('after') after?: string,
+  ) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    if (!uuid.test(workspaceId) ||
+        (jobId !== undefined && (typeof jobId !== 'string' || !uuid.test(jobId))) ||
+        (after !== undefined && (typeof after !== 'string' || !uuid.test(after) || jobId !== undefined))) {
+      throw new BadRequestException({ error: { code: 'PLANNER_RECOVERY_INVALID_FILTER' } });
+    }
+    const pageSize = 25;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const anchor = after ? await tx.campaignPlanJobRecovery.findFirst({
+        where: { workspaceId, jobId: after, responsibleUserId: null },
+        select: { disposedAt: true, jobId: true },
+      }) : null;
+      if (after && !anchor) {
+        throw new BadRequestException({ error: { code: 'PLANNER_RECOVERY_INVALID_FILTER' } });
+      }
+      const rows = await tx.campaignPlanJobRecovery.findMany({
+        where: {
+          workspaceId,
+          ...(jobId ? { jobId } : { responsibleUserId: null }),
+          ...(anchor ? {
+            OR: [
+              { disposedAt: { lt: anchor.disposedAt } },
+              { disposedAt: anchor.disposedAt, jobId: { lt: anchor.jobId } },
+            ],
+          } : {}),
+        },
+        orderBy: [{ disposedAt: 'desc' }, { jobId: 'desc' }],
+        take: pageSize + 1,
+      });
+      const items = rows.slice(0, pageSize);
+      return { items, next: rows.length > pageSize ? items.at(-1)?.jobId ?? null : null };
+    });
+  }
+
   /**
    * M2.2 Campaign 指标（设计 §5）：审批通过率 / 每通过计划成本 / 人工修改距离 / 重规划轮次分布。
    * 只读、ops 专属（OpsGuard 之后），租户接口不可达。窗口缺省近 28 天，最长 365 天。
@@ -64,14 +108,14 @@ export class OpsController {
     const to = typeof query.to === 'string' ? new Date(query.to) : new Date();
     const from = typeof query.from === 'string' ? new Date(query.from) : new Date(to.getTime() - 28 * DAY_MS);
     if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to) {
-      throw new BadRequestException('from/to 必须是 ISO 时间且 from < to');
+      throw new BadRequestException({ error: { code: 'OPS_CAMPAIGN_METRICS_INVALID_FILTERS' } });
     }
     if (to.getTime() - from.getTime() > 365 * DAY_MS) {
-      throw new BadRequestException('窗口最长 365 天');
+      throw new BadRequestException({ error: { code: 'OPS_CAMPAIGN_METRICS_INVALID_FILTERS' } });
     }
     const workspaceId = typeof query.workspaceId === 'string' ? query.workspaceId : undefined;
     if (workspaceId !== undefined && !UUID_RE.test(workspaceId)) {
-      throw new BadRequestException('workspaceId 必须是 UUID');
+      throw new BadRequestException({ error: { code: 'OPS_CAMPAIGN_METRICS_INVALID_FILTERS' } });
     }
     return {
       metrics: await this.campaignMetrics.campaignMetrics({
@@ -206,6 +250,20 @@ export class OpsController {
     return { data: await this.ops.workspaceDetail(id) };
   }
 
+  @Get('workspaces/:id/followup-class')
+  async getWorkspaceFollowupClass(@Param('id') id: string) {
+    return { data: await this.ops.getWorkspaceFollowupClass(id) };
+  }
+
+  @Put('workspaces/:id/followup-class')
+  async updateWorkspaceFollowupClass(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: OpsRequest,
+  ) {
+    return { data: await this.ops.updateWorkspaceFollowupClass(id, body, req.opsUser!.id) };
+  }
+
   @Get('workspaces/:id/storage-quota')
   async getWorkspaceStorageQuota(@Param('id') id: string) {
     return { data: await this.ops.getWorkspaceStorageQuota(id) };
@@ -228,6 +286,22 @@ export class OpsController {
       });
     }
     return { data: await this.workspacePurge.getPurgeReceipt(id) };
+  }
+
+  @Get('workspaces/:id/purge/eligibility')
+  async getPurgeEligibility(@Param('id') id: string, @Req() req: OpsRequest) {
+    return { data: await this.purgePolicy.eligibility(id, req.opsUser!.id) };
+  }
+
+  @Post('workspaces/:id/purge/approvals')
+  async requestPurgeApproval(@Param('id') id: string, @Body() body: unknown, @Req() req: OpsRequest) {
+    return { data: await this.purgePolicy.requestApproval(id, req.opsUser!.id, body) };
+  }
+
+  @Post('workspaces/:id/purge/approvals/:approvalId/approve')
+  @HttpCode(200)
+  async approvePurgeException(@Param('id') id: string, @Param('approvalId') approvalId: string, @Req() req: OpsRequest) {
+    return { data: await this.purgePolicy.approve(id, approvalId, req.opsUser!.id) };
   }
 
   @Post('workspaces/:id/purge')

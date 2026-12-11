@@ -1,3 +1,5 @@
+import { SAAS_ERROR_COPY } from './saas-error-copy.js';
+
 /**
  * 引擎错误码 → 用户三层文案(PRD §14.4:「发生了什么 / 为什么 / 怎么办」)。
  *
@@ -18,6 +20,157 @@ export interface ErrorCopy {
 }
 
 export const ENGINE_ERROR_COPY = {
+  ...SAAS_ERROR_COPY,
+  UNKNOWN: {
+    title: '操作没有成功',
+    why: '系统暂时无法完成请求。',
+    next: '请稍后重试。若问题持续，请提供错误码并联系平台支持。',
+    en: {
+      title: 'The operation could not be completed',
+      why: 'The system could not complete the request.',
+      next: 'Try again later. If the problem persists, share the error code with support.',
+    },
+  },
+  UPSTREAM_AUTH_REJECTED: {
+    title: '服务授权校验暂未通过',
+    why: '获客引擎拒绝了平台的服务凭据。',
+    next: '请联系平台运营检查服务授权。已有执行结果未确认时，先查询原操作。',
+    en: {
+      title: 'Service authorization could not be verified',
+      why: 'The acquisition engine rejected the platform’s service credentials.',
+      next: 'Ask platform support to check service authorization. Check the original operation if its result is still unconfirmed.',
+    },
+  },
+  SCOPE_REQUIRED: {
+    title: '此操作需要额外的引擎权限',
+    why: '获客引擎拒绝了当前请求的权限范围。',
+    next: '请联系平台运营检查当前角色的引擎权限。',
+    en: {
+      title: 'This action requires additional engine permissions',
+      why: 'The acquisition engine denied the current permission scope.',
+      next: 'Ask platform support to review the engine permissions for your role.',
+    },
+  },
+  COMPLIANCE_DECLARATION_RETIRED: {
+    title: '工作空间合规声明已改为只读',
+    why: '平台统一提供数据处理的合法依据。',
+    next: '可在合规设置中查看平台依据和历史声明。',
+    en: {
+      title: 'Workspace compliance declarations are now read-only',
+      why: 'The platform provides the lawful basis for data processing.',
+      next: 'Open compliance settings to view the platform’s lawful basis and past declarations.',
+    },
+  },
+  GONE: {
+    title: '此功能已停用',
+    why: '当前请求使用的入口已退役。',
+    next: '刷新页面，使用当前可用的入口。',
+    en: {
+      title: 'This feature has been retired',
+      why: 'The requested endpoint is no longer available.',
+      next: 'Refresh the page and use the current entry point.',
+    },
+  },
+  SERVICE_UNAVAILABLE: {
+    title: '服务暂不可用',
+    why: '服务现在无法完成请求。',
+    next: '请稍后重试。若问题持续，请联系平台支持。',
+    en: {
+      title: 'Service temporarily unavailable',
+      why: 'The service cannot complete the request right now.',
+      next: 'Try again later. Contact support if the problem persists.',
+    },
+  },
+  INVALID_BODY: {
+    title: '请求体不是合法 JSON',
+    why: '系统无法解析提交的内容。',
+    next: '检查请求体格式后再提交。',
+    en: {
+      title: 'The request body is not valid JSON',
+      why: 'The submitted content could not be parsed.',
+      next: 'Check the request body format and submit it again.',
+    },
+  },
+  OPS_CAMPAIGN_METRICS_INVALID_FILTERS: {
+    title: '运营指标查询条件有误',
+    why: '开始和结束时间必须使用 ISO 格式，开始时间须早于结束时间，查询跨度最长为 365 天。工作空间 ID 必须为 UUID。',
+    next: '修正查询条件后重试。',
+    en: {
+      title: 'Invalid operations metrics filters',
+      why: 'Use ISO timestamps with a start before the end, a range of at most 365 days, and a UUID for the workspace ID.',
+      next: 'Correct the filters and try again.',
+    },
+  },
+  AUTH_FAILED: {
+    title: '邮箱或密码不正确',
+    why: '平台无法验证提交的登录凭据。',
+    next: '检查邮箱和密码后重试。',
+    en: {
+      title: 'Incorrect email or password',
+      why: 'The platform could not verify the credentials.',
+      next: 'Check your email and password and try again.',
+    },
+  },
+  OPS_AUTH_REQUIRED: {
+    title: '请登录运营台',
+    why: '运营台需要有效的运营会话。',
+    next: '登录运营台后重试。',
+    en: {
+      title: 'Sign in to the operations console',
+      why: 'The operations console requires a valid operator session.',
+      next: 'Sign in to the operations console and try again.',
+    },
+  },
+  OPS_BAD_CREDENTIALS: {
+    title: '运营账号的邮箱或密码不正确',
+    why: '平台无法验证提交的运营账号凭据。',
+    next: '检查运营账号的邮箱和密码后重试。',
+    en: {
+      title: 'Incorrect operator email or password',
+      why: 'The platform could not verify the operator credentials.',
+      next: 'Check your operator email and password and try again.',
+    },
+  },
+  CAMPAIGN_PLAN_INVALID: {
+    title: '计划未通过校验',
+    why: '部分计划字段不符合要求。',
+    next: '检查计划中的字段后再次提交。',
+    en: {
+      title: 'The plan did not pass validation',
+      why: 'Some plan fields do not meet the requirements.',
+      next: 'Check the plan fields and submit it again.',
+    },
+  },
+  PROFILE_SUGGESTION_STALE: {
+    title: '档案已变更',
+    why: '这条建议基于较早的档案版本。',
+    next: '刷新档案后重新提交。审核时可以驳回旧建议。',
+    en: {
+      title: 'The profile has changed',
+      why: 'This suggestion uses an earlier profile version.',
+      next: 'Refresh the profile and submit again. Reviewers can reject the earlier suggestion.',
+    },
+  },
+  PROFILE_SUGGESTION_ALREADY_REVIEWED: {
+    title: '这条建议已处理',
+    why: '这条建议已被批准或驳回。',
+    next: '刷新待审列表。',
+    en: {
+      title: 'This suggestion has been reviewed',
+      why: 'It has already been approved or rejected.',
+      next: 'Refresh the list of pending suggestions.',
+    },
+  },
+  COMPANY_NOT_EDITABLE: {
+    title: '当前档案无法编辑',
+    why: '只有草稿档案支持编辑和应用修改建议。',
+    next: '刷新后查看档案状态。管理员可以驳回待审建议。',
+    en: {
+      title: 'This profile cannot be edited',
+      why: 'Only draft profiles support edits and suggested changes.',
+      next: 'Refresh to check the profile status. Administrators can reject pending suggestions.',
+    },
+  },
   SUPPRESSED: {
     title: '该对象在禁联名单中,不能继续操作',
     why: '退订、投诉或删除请求过的对象,任何对外动作前都会被拦下,这是合规红线。',
@@ -358,6 +511,16 @@ export const ENGINE_ERROR_COPY = {
       title: "Your account lacks permission for this step",
       why: "This action is limited to workspace admins.",
       next: "Ask an admin to perform it, or to adjust your role.",
+    },
+  },
+  WRITE_NOT_ALLOWED: {
+    title: '该运营写入已被拒绝',
+    why: '写入操作未登记，或操作员身份无效。',
+    next: '请联系平台运营核对写入权限。',
+    en: {
+      title: 'This operations write was denied',
+      why: 'The write is not registered, or the operator identity is invalid.',
+      next: 'Contact platform operations to verify write access.',
     },
   },
   NOT_A_MEMBER: {
@@ -1072,6 +1235,46 @@ export const ENGINE_ERROR_COPY = {
       title: 'Workspace confirmation name does not match',
       why: 'Purging the workspace requires entering its exact current name.',
       next: 'Verify the displayed workspace name, type it exactly, and submit again.',
+    },
+  },
+  WORKSPACE_ALREADY_PURGED: {
+    title: '已开始物理清理的工作空间不能恢复',
+    why: '该空间已有清理标记或回执，不能重新启用。',
+    next: '需要继续业务时，请创建新的工作空间。',
+    en: {
+      title: 'Workspace purge has already started',
+      why: 'A workspace with a purge marker or receipt cannot be reactivated.',
+      next: 'Create a new workspace if you need to continue working.',
+    },
+  },
+  OUTREACH_GLOBAL_SUPPRESSION_PENDING: {
+    title: '全局退订待同步，真实发信暂停',
+    why: '还有全局退订未收到确认，系统暂时停止真实投递。',
+    next: '等待后台同步完成后重试。',
+    en: {
+      title: 'Sending paused while unsubscribe requests sync',
+      why: 'At least one global unsubscribe is waiting for confirmation.',
+      next: 'Try again after synchronization completes.',
+    },
+  },
+  OUTREACH_GLOBAL_SUPPRESSION_CHANGED: {
+    title: '退订状态已更新，需要重新检查',
+    why: '发信检查期间有新的退订，原检查结果已失效。',
+    next: '重新发起发送，让系统检查最新状态。',
+    en: {
+      title: 'Unsubscribe status changed during send checks',
+      why: 'A new unsubscribe made the earlier send checks stale.',
+      next: 'Start the send again to check the current status.',
+    },
+  },
+  OUTREACH_GLOBAL_SUPPRESSION_GATE_UNAVAILABLE: {
+    title: '暂时无法确认全局退订状态',
+    why: '发信前必须确认已同步的退订信息。',
+    next: '请稍后重试，持续发生时联系平台运营。',
+    en: {
+      title: 'Global unsubscribe status is temporarily unavailable',
+      why: 'Sending requires a successful unsubscribe status check.',
+      next: 'Try again later. Contact support if the issue persists.',
     },
   },
   WORKSPACE_PURGE_NOT_CONFIGURED: {

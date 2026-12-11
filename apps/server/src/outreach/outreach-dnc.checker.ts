@@ -1,11 +1,7 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { EngineHttp } from '../bff/engine-http.js';
-import type { AppConfig } from '../config/configuration.js';
-import { APP_CONFIG } from '../shared/config.module.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
-
-export const OUTREACH_DNC_SUPPRESSOR = Symbol('OUTREACH_DNC_SUPPRESSOR');
 
 export interface OutreachDncChecker {
   /** Returns canonical email → suppression reasons; absent = not suppressed. */
@@ -13,14 +9,6 @@ export interface OutreachDncChecker {
     tenant: OutreachTenant,
     emails: readonly string[],
   ): Promise<Map<string, string[]>>;
-}
-
-export interface OutreachDncSuppressor {
-  /** 平台级抑制（跨租户）：只传邮箱与原因，引擎只落 SHA-256。 */
-  suppressGlobal(
-    tenant: OutreachTenant,
-    input: { email: string; reason: 'unsubscribe' | 'bounce' | 'complaint'; source: string },
-  ): Promise<void>;
 }
 
 /**
@@ -31,11 +19,8 @@ export interface OutreachDncSuppressor {
 const DNC_CHECK_CHUNK_SIZE = 50;
 
 @Injectable()
-export class EngineOutreachDncChecker implements OutreachDncChecker, OutreachDncSuppressor {
-  constructor(
-    private readonly engine: EngineHttp,
-    @Inject(APP_CONFIG) private readonly config: AppConfig,
-  ) {}
+export class EngineOutreachDncChecker implements OutreachDncChecker {
+  constructor(private readonly engine: EngineHttp) {}
 
   async check(
     tenant: OutreachTenant,
@@ -83,23 +68,4 @@ export class EngineOutreachDncChecker implements OutreachDncChecker, OutreachDnc
     return out;
   }
 
-  async suppressGlobal(
-    tenant: OutreachTenant,
-    input: { email: string; reason: 'unsubscribe' | 'bounce' | 'complaint'; source: string },
-  ): Promise<void> {
-    const serviceToken = this.config.OUTREACH_ENGINE_SERVICE_TOKEN;
-    if (!serviceToken) {
-      throw new Error(
-        'OUTREACH_ENGINE_SERVICE_TOKEN 未配置，平台级抑制未写入（租户内退订已生效）',
-      );
-    }
-    const result = await this.engine.call(tenant, 'POST', '/outreach/dnc/suppress', {
-      body: input,
-      headers: { 'x-service-token': serviceToken },
-      timeoutMs: 10_000,
-    });
-    if (result.status >= 400) {
-      throw new Error(`平台抑制写入失败（HTTP ${result.status}）`);
-    }
-  }
 }

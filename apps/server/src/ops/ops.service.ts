@@ -5,6 +5,7 @@ import {
   HttpException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -13,16 +14,27 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { FOLLOWUP_WORKSPACE_CLASSES, lockFollowupClass } from '../shared/followup-classification.js';
 import { csvFilename, toCsv, type CsvColumn } from './ops-csv.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { fetchEngineReadiness } from './ops-engine-readiness.js';
 import { OpsExportThrottle } from './ops-export-throttle.js';
+import { sanitizeSensitiveFields } from './ops-sensitive-fields.js';
 import { OpsTemporalService, SCHEDULE_WORKFLOW_WHITELIST } from './ops-temporal.service.js';
 import { DEFAULT_STORAGE_QUOTA } from '../tenant/workspace-context.controller.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 
 type Row = Record<string, unknown>;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const updateFollowupClassSchema = z.strictObject({
+  class: z.enum(FOLLOWUP_WORKSPACE_CLASSES),
+  expectedVersion: z.number().int().min(0).max(2_147_483_646),
+  reasonCode: z.enum([
+    'verified_business', 'verified_test', 'verified_demo', 'insufficient_evidence', 'correction',
+  ]),
+});
 
 const positiveIntField = (min: number, max: number, label: string) =>
   z.union([z.number().int(), z.string().regex(/^\d+$/)]).transform((value, ctx) => {
@@ -63,6 +75,9 @@ const updateStorageQuotaSchema = z
 
 const PROVIDER_STATUSES = new Set(['ENABLED', 'DISABLED']);
 const SOURCE_STATUSES = new Set(['ACTIVE', 'PAUSED', 'ARCHIVED']);
+const WEB_WATCH_PROVIDER = 'web_watch';
+// 调度已退役。读接口显示运行状态，表内登记状态仍保留。
+const SOURCE_OPERATING_STATUS = `CASE WHEN s.provider_key = '${WEB_WATCH_PROVIDER}' THEN 'RETIRED' ELSE s.status END`;
 /** workspace 生命周期：ACTIVE 正常 / DISABLED 停用（可恢复）/ ARCHIVED 归档（仅运营可还原）。 */
 const WORKSPACE_STATUSES = new Set(['ACTIVE', 'DISABLED', 'ARCHIVED']);
 /** 导出单次行数上限（与各导出 SQL 的 LIMIT 一致），命中即视为截断。 */
@@ -100,6 +115,10 @@ function validationError(error: z.ZodError): BadRequestException {
   return new BadRequestException({
     error: { code: 'VALIDATION', message: error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join('; ') },
   });
+}
+
+function sourceAuditSnapshot(row: Row): Row {
+  return { ...row, config: sanitizeSensitiveFields(row.config, 'redact') };
 }
 
 const SOURCE_EXPORT_COLUMNS: CsvColumn[] = [
@@ -155,6 +174,8 @@ const LEAD_EXPORT_COLUMNS: CsvColumn[] = [
 
 @Injectable()
 export class OpsService {
+  private readonly logger = new Logger(OpsService.name);
+
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly database: OpsDatabase,
@@ -162,6 +183,7 @@ export class OpsService {
     private readonly audit: AuditService,
     private readonly prisma: PrismaService,
     private readonly exportThrottle: OpsExportThrottle,
+    private readonly realtime: RealtimeEventsService,
   ) {}
 
   /** 导出入闸：每个操作员每小时最多 N 次（OPS_EXPORT_HOURLY_LIMIT）。 */
@@ -198,8 +220,8 @@ export class OpsService {
     });
   }
 
-  private requireOwnerPool(db: { ownerPool: unknown }, actionLabel: string): void {
-    if (!db.ownerPool) {
+  private requireOwnerPool(db: { hasOwnerPool: boolean }, actionLabel: string): void {
+    if (!db.hasOwnerPool) {
       throw new BadRequestException({
         error: { code: 'OWNER_REQUIRED', message: `${actionLabel}需要 OWNER_DATABASE_URL` },
       });
@@ -221,7 +243,7 @@ export class OpsService {
     const [providersByStatus, sourcesByStatus, fetchStats24h, failedFetches, sanctions, leases] =
       await Promise.all([
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM data_provider GROUP BY status`)),
-        this.safe(() => db.query(`SELECT status, count(*)::text n FROM monitored_source GROUP BY status`)),
+        this.safe(() => db.query(`SELECT ${SOURCE_OPERATING_STATUS} AS status, count(*)::text n FROM monitored_source s GROUP BY 1`)),
         this.safe(() => db.query(`SELECT status, count(*)::text n FROM source_fetch WHERE started_at > now() - interval '24 hours' GROUP BY status`)),
         this.safe(() => db.query(
           `SELECT f.id::text, s.source_key, s.label, left(f.error, 300) AS error, f.started_at
@@ -233,9 +255,12 @@ export class OpsService {
           `SELECT DISTINCT ON (role) role, state, last_seen_at FROM runtime_process_lease ORDER BY role, last_seen_at DESC`,
         )),
       ]);
-    const deadDeliveries = db.ownerPool
-      ? await this.safe(() => db.ownerQuery(`SELECT count(*)::text n FROM outbox_delivery WHERE status = 'DEAD'`), [{ n: '-1' }])
-      : [{ n: '-1' }];
+    const deadDeliveries = db.hasOwnerPool
+      ? await db.ownerRead('outbox.dead_overview').catch(() => {
+          this.logger.warn('运营概览无法读取引擎 Outbox 死信数（outbox.dead_overview）');
+          return [];
+        })
+      : [];
     return {
       engine,
       db: health,
@@ -269,7 +294,9 @@ export class OpsService {
 
   async providers(): Promise<Row[]> {
     return this.database.db.query(
-      `SELECT id::text, key, class, status, cost_per_call_cents, config, created_at FROM data_provider ORDER BY key`,
+      `SELECT id::text, key, class, status, cost_per_call_cents, config, created_at,
+              CASE WHEN key IN ('${WEB_WATCH_PROVIDER}', 'google_patents') THEN 'RETIRED' END AS automation_status
+       FROM data_provider ORDER BY key`,
     );
   }
 
@@ -279,10 +306,7 @@ export class OpsService {
     const before = await db.query(`SELECT key, status FROM data_provider WHERE key = $1`, [key]);
     if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: `provider ${key} 不存在` } });
     this.requireOwnerPool(db, '切换数据源状态');
-    const after = await db.ownerQuery(
-      `UPDATE data_provider SET status = $2 WHERE key = $1 RETURNING key, status`,
-      [key, status],
-    );
+    const after = await db.ownerWrite('data_provider.status', [key, status], actorId);
     await this.audit.record({ realm: 'ops', actorId, action: 'provider.status', target: key, detail: { before: before[0], after: after[0] } });
     return {
       provider: after[0],
@@ -293,13 +317,13 @@ export class OpsService {
   async sources(query: { status?: string; q?: string; limit?: number }): Promise<Row[]> {
     const limit = Math.min(query.limit ?? 100, 500);
     return this.database.db.query(
-      `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.region, s.series_key, s.status,
+      `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.region, s.series_key, ${SOURCE_OPERATING_STATUS} AS status,
               s.cadence, s.sector_tags, s.last_fetch_at, s.next_fetch_at, s.created_at,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*)::text FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count,
               (SELECT f.status FROM source_fetch f WHERE f.source_id = s.id ORDER BY f.started_at DESC LIMIT 1) AS last_fetch_status
        FROM monitored_source s
-       WHERE ($1::text IS NULL OR s.status = $1)
+       WHERE ($1::text IS NULL OR ${SOURCE_OPERATING_STATUS} = $1)
          AND ($2::text IS NULL OR s.source_key ILIKE '%' || $2 || '%' OR s.label ILIKE '%' || $2 || '%')
        ORDER BY s.created_at DESC LIMIT $3`,
       [query.status ?? null, query.q ?? null, limit],
@@ -310,7 +334,7 @@ export class OpsService {
     const db = this.database.db;
     const rows = await db.query(
       `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.config, s.sector_tags, s.region, s.series_key,
-              s.status, s.cadence, s.last_fetch_at, s.next_fetch_at, s.created_at, s.updated_at,
+              ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.last_fetch_at, s.next_fetch_at, s.created_at, s.updated_at,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id AND f.status = 'FAILED') AS failed_fetch_count,
               (SELECT count(*)::text FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count
@@ -333,10 +357,7 @@ export class OpsService {
     const before = await db.query(`SELECT id::text, source_key, status FROM monitored_source WHERE id = $1`, [id]);
     if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
     this.requireOwnerPool(db, '修改源状态');
-    const rows = await db.ownerQuery(
-      `UPDATE monitored_source SET status = $2, updated_at = now() WHERE id = $1 RETURNING id::text, source_key, status`,
-      [id, status],
-    );
+    const rows = await db.ownerWrite('monitored_source.status', [id, status], actorId);
     await this.audit.record({ realm: 'ops', actorId, action: 'source.status', target: String(before[0].source_key), detail: { before: before[0], after: rows[0] } });
     return { source: rows[0] };
   }
@@ -348,13 +369,25 @@ export class OpsService {
     if (!WORKSPACE_STATUSES.has(status)) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'status 需要 ACTIVE|DISABLED|ARCHIVED' } });
     }
+    if (note === 'PURGED') {
+      throw new BadRequestException({ error: { code: 'VALIDATION', message: 'PURGED 为系统保留的清理标记' } });
+    }
     const now = new Date();
     const { before, after, revokedAuthorizations, revokedSessions } = await this.prisma.withWorkspace(id, async (tx) => {
+      await lockFollowupClass(tx, id, 'exclusive');
       const current = await tx.workspace.findUnique({
         where: { id },
-        select: { id: true, name: true, status: true },
+        select: { id: true, name: true, status: true, statusNote: true },
       });
       if (!current) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      const purgeReceipt = await tx.workspacePurgeReceipt.findFirst({
+        where: { workspaceId: id }, select: { id: true },
+      });
+      if (current.statusNote === 'PURGED' || purgeReceipt) {
+        throw new ConflictException({ error: {
+          code: 'WORKSPACE_ALREADY_PURGED', message: '已进入物理清理的工作空间不能再修改状态',
+        } });
+      }
       const updated = await tx.workspace.update({
         where: { id },
         data: {
@@ -370,7 +403,7 @@ export class OpsService {
         data: { enabled: status === 'ACTIVE' },
       });
       if (status === 'ACTIVE') {
-        return { before: current, after: updated, revokedAuthorizations: 0, revokedSessions: 0 };
+        return { before: current, after: updated, revokedAuthorizations: 0, revokedSessions: [] };
       }
       // M2.0：停用/归档联动撤销该空间全部未过期执行授权（campaign 控制面 §8）与活跃租户会话。
       const authResult = await tx.campaignExecutionAuthorization.updateMany({
@@ -382,7 +415,7 @@ export class OpsService {
         select: { userId: true },
       });
       const memberIds = members.map((member) => member.userId);
-      const sessionResult = await tx.session.updateMany({
+      const sessions = await tx.session.updateManyAndReturn({
         where: {
           realm: 'tenant',
           subjectType: 'user',
@@ -393,46 +426,64 @@ export class OpsService {
           ],
         },
         data: { revokedAt: now },
+        select: { jti: true },
       });
       return {
         before: current,
         after: updated,
         revokedAuthorizations: authResult.count,
-        revokedSessions: sessionResult.count,
+        revokedSessions: sessions,
       };
     });
+    if (after.status !== 'ACTIVE') {
+      this.realtime.disconnectWorkspaceAccess(after.id);
+      this.realtime.disconnectSessions(revokedSessions);
+    }
     await this.audit.record({
       realm: 'ops',
       actorId,
       workspaceId: id,
       action: 'workspace.status',
       target: String(before.name),
-      detail: { before, after, revokedAuthorizations, revokedSessions },
+      detail: { before, after, revokedAuthorizations, revokedSessions: revokedSessions.length },
     });
     return { workspace: after };
   }
 
   async deleteSource(id: string, actorId: string): Promise<Row> {
     const db = await this.database.writable();
-    const before = await db.query(`SELECT id::text, source_key, status FROM monitored_source WHERE id = $1`, [id]);
-    if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
-    const used = await db.query(
-      `SELECT (SELECT count(*) FROM source_fetch WHERE source_id = $1) + (SELECT count(*) FROM source_entity WHERE source_id = $1) AS n`,
-      [id],
-    );
-    if (Number(used[0]?.n ?? 0) > 0) {
-      throw new ConflictException({ error: { code: 'HAS_DATA', message: '该源已有抓取/实体数据,不能删除;请改用 ARCHIVED' } });
-    }
     this.requireOwnerPool(db, '删除');
-    const rows = await db.ownerQuery<{ source_key: string }>(`DELETE FROM monitored_source WHERE id = $1 RETURNING source_key`, [id]);
-    await this.audit.record({ realm: 'ops', actorId, action: 'source.delete', target: String(rows[0]?.source_key ?? id), detail: { before: before[0] } });
-    return { deleted: rows[0]?.source_key };
+    const [deleted] = await db.ownerWrite<{ id: string; source_key: string; status: string }>(
+      'monitored_source.delete',
+      [id],
+      actorId,
+    );
+    if (!deleted) {
+      const [source] = await db.query('SELECT 1 FROM monitored_source WHERE id = $1', [id]);
+      if (!source) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
+      throw new ConflictException({
+        error: { code: 'HAS_DATA', message: '该源已有抓取、实体或变更记录，不能删除，请改用 ARCHIVED' },
+      });
+    }
+    await this.audit.record({
+      realm: 'ops',
+      actorId,
+      action: 'source.delete',
+      target: deleted.source_key,
+      detail: { before: deleted },
+    });
+    return { deleted: deleted.source_key };
   }
 
   async createSource(input: unknown, actorId: string): Promise<Row> {
     const parsed = createSourceSchema.safeParse(input);
     if (!parsed.success) throw validationError(parsed.error);
     const b = parsed.data;
+    if (b.providerKey === WEB_WATCH_PROVIDER) {
+      throw new ConflictException({
+        error: { code: 'WEBSITE_WATCH_RETIRED', message: '官网监测已停运，无法新建登记' },
+      });
+    }
     if (b.nextFetchAt && Number.isNaN(Date.parse(b.nextFetchAt))) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'nextFetchAt 需要 ISO 时间' } });
     }
@@ -441,11 +492,8 @@ export class OpsService {
     if (dup.length > 0) throw new ConflictException({ error: { code: 'DUPLICATE', message: `source_key 已存在:${b.sourceKey}` } });
     this.requireOwnerPool(db, '新建源');
     const id = randomUUID();
-    const rows = await db.ownerQuery(
-      `INSERT INTO monitored_source
-         (id, provider_key, source_key, label, config, sector_tags, region, series_key, status, cadence, next_fetch_at, created_at, updated_at)
-       VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, 'ACTIVE', $9::jsonb, $10, now(), now())
-       RETURNING id::text, provider_key, source_key, label, config, sector_tags, region, series_key, status, cadence, next_fetch_at, created_at, updated_at`,
+    const rows = await db.ownerWrite(
+      'monitored_source.create',
       [
         id,
         b.providerKey,
@@ -458,13 +506,14 @@ export class OpsService {
         b.cadence ? JSON.stringify(b.cadence) : null,
         b.nextFetchAt ? new Date(b.nextFetchAt).toISOString() : null,
       ],
+      actorId,
     );
     await this.audit.record({
       realm: 'ops',
       actorId,
       action: 'source.create',
       target: b.sourceKey,
-      detail: { after: rows[0] },
+      detail: { after: sourceAuditSnapshot(rows[0]) },
     });
     return { source: rows[0] };
   }
@@ -479,38 +528,29 @@ export class OpsService {
     );
     if (before.length === 0) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
     this.requireOwnerPool(db, '更新源');
-    const sets: string[] = [];
-    const params: unknown[] = [];
-    const add = (column: string, value: unknown, cast = ''): void => {
-      params.push(value);
-      sets.push(`${column} = $${params.length}${cast}`);
-    };
     const b = parsed.data;
-    if (b.label !== undefined) add('label', b.label);
-    if (b.config !== undefined) add('config', JSON.stringify(b.config), '::jsonb');
-    if (b.sectorTags !== undefined) add('sector_tags', b.sectorTags === null ? null : JSON.stringify(b.sectorTags), '::jsonb');
-    if (b.region !== undefined) add('region', b.region);
-    if (b.seriesKey !== undefined) add('series_key', b.seriesKey);
-    if (b.cadence !== undefined) add('cadence', b.cadence === null ? null : JSON.stringify(b.cadence), '::jsonb');
-    sets.push('updated_at = now()');
-    params.push(id);
-    const rows = await db.ownerQuery(
-      `UPDATE monitored_source SET ${sets.join(', ')} WHERE id = $${params.length}
-       RETURNING id::text, provider_key, source_key, label, config, sector_tags, region, series_key, status, cadence, next_fetch_at, created_at, updated_at`,
-      params,
-    );
+    const changes = JSON.stringify({
+      label: b.label,
+      config: b.config,
+      sector_tags: b.sectorTags,
+      region: b.region,
+      series_key: b.seriesKey,
+      cadence: b.cadence,
+    });
+    const [updated] = await db.ownerWrite('monitored_source.update', [id, changes], actorId);
+    if (!updated) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
     await this.audit.record({
       realm: 'ops',
       actorId,
       action: 'source.update',
       target: String(before[0].source_key),
-      detail: { before: before[0], after: rows[0] },
+      detail: { before: sourceAuditSnapshot(before[0]), after: sourceAuditSnapshot(updated) },
     });
-    return { source: rows[0] };
+    return { source: updated };
   }
 
   async workspaces(): Promise<Row[]> {
-    // workspace 是 SaaS 自有库（5433）的表；member_count 经 SECURITY DEFINER RPC 跨空间聚合（FORCE RLS 下不泄漏行）。
+    // workspace 是 SaaS 自有库的表；member_count 经 SECURITY DEFINER RPC 跨空间聚合（FORCE RLS 下不泄漏行）。
     const rows = await this.prisma.$queryRaw<
       Array<{
         id: string;
@@ -568,9 +608,9 @@ export class OpsService {
     let warning: string | undefined;
     const engineMap = new Map<string, { id: string; name: string; createdAt: string | null }>();
 
-    if (db.ownerPool) {
-      const engineRows = await db.ownerQuery<{ id: string; name: string; created_at: Date | string }>(
-        `SELECT id::text, name, created_at FROM workspace ORDER BY created_at ASC`,
+    if (db.hasOwnerPool) {
+      const engineRows = await db.ownerRead<{ id: string; name: string; created_at: Date | string }>(
+        'workspace.reconcile',
       );
       for (const row of engineRows) {
         engineMap.set(row.id, {
@@ -809,6 +849,55 @@ export class OpsService {
     };
   }
 
+  async getWorkspaceFollowupClass(workspaceId: string) {
+    this.assertUuid(workspaceId);
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { id: true } });
+      if (!workspace) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      }
+      const classification = await tx.followupWorkspaceClass.findUnique({ where: { workspaceId } });
+      return classification ?? { workspaceId, dataClass: 'unclassified', version: 0 };
+    });
+  }
+
+  async updateWorkspaceFollowupClass(workspaceId: string, input: unknown, actorId: string) {
+    this.assertUuid(workspaceId);
+    const parsed = updateFollowupClassSchema.safeParse(input);
+    if (!parsed.success) throw validationError(parsed.error);
+    const data = parsed.data;
+    const saved = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const workspace = await tx.workspace.findUnique({
+        where: { id: workspaceId },
+        select: { id: true },
+      });
+      if (!workspace) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      }
+      const [saved] = await tx.$queryRaw<Array<{ version: number; classifiedAt: Date }>>`
+        SELECT version, classified_at AS "classifiedAt"
+        FROM public.app_update_followup_class(
+          ${data.expectedVersion}::integer, ${data.class}, ${data.reasonCode}, ${actorId}::uuid
+        )
+      `;
+      if (!saved) {
+        throw new ConflictException({
+          error: { code: 'FOLLOWUP_CLASS_CONFLICT', message: '空间已归档或分类版本已变化，请刷新' },
+        });
+      }
+      return { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
+    });
+    await this.audit.record({
+      realm: 'ops',
+      actorId,
+      workspaceId,
+      action: 'workspace.followup-class.update',
+      target: workspaceId,
+      detail: { class: saved.dataClass, version: saved.version, reasonCode: saved.reasonCode },
+    });
+    return saved;
+  }
+
   async getWorkspaceStorageQuota(workspaceId: string) {
     this.assertUuid(workspaceId);
     const quota = await this.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -956,19 +1045,23 @@ export class OpsService {
     }
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
-    const updated = await this.prisma.user.update({ where: { id: userId }, data: { status } });
-    if (status === 'disabled') {
-      await this.prisma.session.updateMany({
-        where: { realm: 'tenant', subjectType: 'user', subjectId: userId, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const next = await tx.user.update({ where: { id: user.id }, data: { status } });
+      if (status === 'disabled') {
+        await tx.session.updateMany({
+          where: { realm: 'tenant', subjectType: 'user', subjectId: next.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return next;
+    });
+    if (status === 'disabled') this.realtime.disconnectUser(updated.id);
     await this.audit.record({
       realm: 'ops',
       actorId,
       action: 'ops.user.status',
       target: userId,
-      detail: { status, email: user.email },
+      detail: { status },
     });
     return { id: updated.id, email: updated.email, status: updated.status };
   }
@@ -1145,12 +1238,12 @@ export class OpsService {
   async exportSources(actorId: string, status?: string): Promise<{ csv: string; filename: string }> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
-      `SELECT s.source_key, s.label, s.provider_key, s.status, s.cadence, s.region, s.series_key,
+      `SELECT s.source_key, s.label, s.provider_key, ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.region, s.series_key,
               s.last_fetch_at, s.next_fetch_at, s.created_at,
               (SELECT count(*) FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*) FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count
        FROM monitored_source s
-       WHERE ($1::text IS NULL OR s.status = $1)
+       WHERE ($1::text IS NULL OR ${SOURCE_OPERATING_STATUS} = $1)
        ORDER BY s.created_at DESC LIMIT 5000`,
       [status ?? null],
     );
@@ -1216,9 +1309,9 @@ export class OpsService {
   async schedules() {
     try {
       return { schedules: await this.temporal.listSchedules(), workflowWhitelist: SCHEDULE_WORKFLOW_WHITELIST };
-    } catch (error) {
+    } catch {
       throw new ServiceUnavailableException({
-        error: { code: 'TEMPORAL_UNAVAILABLE', message: `Temporal 不可达:${error instanceof Error ? error.message : String(error)}` },
+        error: { code: 'TEMPORAL_UNAVAILABLE', message: '读取 Temporal 调度列表失败' },
       });
     }
   }
@@ -1259,9 +1352,9 @@ export class OpsService {
   async workflows(status?: string, limit?: number): Promise<Row[]> {
     try {
       return await this.temporal.listWorkflows(status, Math.min(limit ?? 50, 200));
-    } catch (error) {
+    } catch {
       throw new ServiceUnavailableException({
-        error: { code: 'TEMPORAL_UNAVAILABLE', message: `Temporal 不可达:${error instanceof Error ? error.message : String(error)}` },
+        error: { code: 'TEMPORAL_UNAVAILABLE', message: '读取 Temporal 工作流列表失败' },
       });
     }
   }

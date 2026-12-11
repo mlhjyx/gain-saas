@@ -3,7 +3,7 @@
  * 触达批次（M2 步 11-2 + Phase 1 断点修复）：
  * - 修复联系人选择器：拉取线索档案 + canonicalCompany 具名联系人与公司官方职能邮箱（不再读恒空的 pkg.contacts）；
  * - 草稿新增/编辑支持 countryCode（自动从线索国家带入）并在模态框提示 D3 法域合规；
- * - 编辑草稿保留 contactPointId（仅当收件邮箱被手工修改且未重选联系人时清空，避免退信错挂）；
+ * - 编辑草稿带出原收件人，手工改邮箱时仅保留与收件邮箱匹配的 contactPointId；
  * - 支持读取 route.query.lead 预选线索，一键预填到当前草稿批次或引导先建批次。
  */
 import type {
@@ -18,11 +18,12 @@ import type {
   SellerDocument,
 } from '#/api/gainos';
 import type { SignalIcebreakerSuggestion, T1AttachmentRef } from '@gain-saas/shared';
+import type { FormInstance, Rule } from 'ant-design-vue/es/form';
 
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 
-import { Alert, Button, Form, Input, Modal, Select, Table, Tag } from 'ant-design-vue';
+import { Alert, Button, Checkbox, Form, Input, Modal, Select, Table, Tag } from 'ant-design-vue';
 
 import {
   deriveOutreachActions,
@@ -85,8 +86,8 @@ const campaignOptions = computed(() =>
 );
 
 interface DraftForm {
-  contactRef: string;
-  contactPointId: string;
+  leadId?: string;
+  recipientKey?: string;
   recipientEmail: string;
   companyName: string;
   countryCode: string;
@@ -102,8 +103,7 @@ interface PickerCandidate {
   name: string;
   title?: string | null;
   email: string;
-  emailStatus?: string;
-  kind: 'contact' | 'company_channel';
+  kind: 'contact' | 'company_channel' | 'saved';
 }
 
 interface PreselectedLeadContext {
@@ -123,18 +123,85 @@ const readiness = ref<OutreachT1ReadinessView>({
   fromDomain: null,
 });
 const readyBrochures = ref<T1AttachmentRef[]>([]);
-const auditModalOpen = ref(false);
-const auditPackageData = ref<Record<string, unknown> | null>(null);
-const pickerIcebreakers = ref<SignalIcebreakerSuggestion[]>([]);
+const pickerContext = ref<PreselectedLeadContext | null>(null);
+const pickerIcebreakers = computed(() => pickerContext.value?.icebreakers ?? []);
 
-const draftDialog = ref<{
-  mode: 'create' | 'edit';
-  draftId?: string;
-  originalRecipientEmail?: string;
-  originalContactPointId?: string;
-} | null>(null);
+type DraftDialog =
+  | { mode: 'create' }
+  | {
+      mode: 'edit';
+      draftId: string;
+      savedRecipient: PickerCandidate;
+      companyName: string;
+      countryCode: string;
+    };
+
+const draftDialog = ref<DraftDialog | null>(null);
+const savedDraft = computed(() => draftDialog.value?.mode === 'edit' ? draftDialog.value : null);
 const draftForm = ref<DraftForm>(emptyDraft());
+const draftFormName = 'outreach-draft';
+const draftFormRef = ref<FormInstance>();
 const draftError = ref<string | null>(null);
+
+const trimField = (value: string) => value.trim();
+const draftRules = computed<Record<string, Rule[]>>(() => ({
+  leadId: [{
+    required: draftDialog.value?.mode === 'create',
+    message: $t('gainos.outreach.pickLeadRequired'),
+  }],
+  recipientKey: [{
+    required: Boolean(draftForm.value.leadId || savedDraft.value),
+    message: $t('gainos.outreach.draftContactInvalid'),
+  }],
+  recipientEmail: [{
+    type: 'email',
+    required: true,
+    transform: trimField,
+    max: 320,
+    message: $t('gainos.outreach.draftEmailInvalid'),
+  }],
+  countryCode: [
+    {
+      required: Boolean(
+        savedDraft.value?.countryCode &&
+        draftForm.value.recipientKey &&
+        draftForm.value.recipientKey !== savedDraft.value.savedRecipient.key
+      ),
+      transform: trimField,
+      message: $t('gainos.outreach.countryRequiredForNewRecipient'),
+    },
+    {
+      transform: trimField,
+      pattern: /^[a-z]{2}$/i,
+      message: $t('gainos.outreach.countryInvalid'),
+    },
+  ],
+  companyName: [{
+    transform: trimField,
+    max: 200,
+    message: $t('gainos.outreach.draftCompanyTooLong'),
+  }],
+  subject: [{
+    required: true,
+    transform: trimField,
+    max: 300,
+    message: $t('gainos.outreach.draftSubjectInvalid'),
+  }],
+  body: [{
+    required: true,
+    transform: trimField,
+    max: 20_000,
+    message: $t('gainos.outreach.draftBodyInvalid'),
+  }],
+  attachmentIds: [{
+    async validator() {
+      const result = validateT1Attachments(selectedDraftAttachments());
+      if (!result.ok) {
+        throw new Error(result.errors[0]?.message ?? $t('gainos.outreach.draftAttachmentsInvalid'));
+      }
+    },
+  }],
+}));
 
 const decisionReason = ref('');
 
@@ -144,8 +211,6 @@ const autoOpenAfterCreate = ref(false);
 
 function emptyDraft(): DraftForm {
   return {
-    contactRef: '',
-    contactPointId: '',
     recipientEmail: '',
     companyName: '',
     countryCode: '',
@@ -167,6 +232,23 @@ function when(value: string | null | undefined): string {
 }
 
 const latestApproval = computed(() => detail.value?.approvals[0] ?? null);
+const excludedDraftIds = ref(new Set<string>());
+const previewDraft = ref<OutreachDraftView | null>(null);
+const pendingDrafts = computed(() =>
+  detail.value?.drafts.filter((draft) => draft.status === 'PENDING_APPROVAL') ?? [],
+);
+const approvedDraftIds = computed(() =>
+  pendingDrafts.value.filter((draft) => !excludedDraftIds.value.has(draft.id)).map((draft) => draft.id),
+);
+watch(() => latestApproval.value?.id, () => {
+  excludedDraftIds.value.clear();
+  decisionReason.value = '';
+}, { flush: 'sync' });
+
+function setDraftApproval(draftId: string, checked: boolean): void {
+  if (checked) excludedDraftIds.value.delete(draftId);
+  else excludedDraftIds.value.add(draftId);
+}
 // 按钮可用性统一由共享状态机派生（v3.0 ch07），页面不再自己判断状态。
 const flowActions = computed(() =>
   deriveOutreachActions({ status: detail.value?.status, draftCount: detail.value?.drafts.length ?? 0 }),
@@ -184,13 +266,10 @@ const canReopen = computed(
     canDraftOutreach.value &&
     (detail.value?.status === 'DECLINED' || detail.value?.status === 'EXPIRED'),
 );
-const canViewAuditPackage = computed(
-  () => detail.value?.status === 'APPROVED' || detail.value?.status === 'QUEUED',
+const canExecuteBatch = computed(
+  () => canSendOutreach.value && (detail.value?.status === 'APPROVED' || detail.value?.status === 'QUEUED'),
 );
-const canAuthorize = computed(() => isAdmin.value && canViewAuditPackage.value);
-const canSendBatch = computed(
-  () => canSendOutreach.value && readiness.value.sendEnabled && canViewAuditPackage.value,
-);
+const canSendBatch = computed(() => canExecuteBatch.value && readiness.value.sendEnabled);
 
 const brochureOptions = computed(() =>
   readyBrochures.value.map((doc) => ({
@@ -246,21 +325,6 @@ async function loadReadinessAndBrochures(): Promise<void> {
   }
 }
 
-async function authorizeBatch(): Promise<void> {
-  if (!isAdmin.value || !detail.value || busy.value) return;
-  busy.value = 'authorize';
-  error.value = null;
-  try {
-    await gainosApi.authorizeOutreachBatch(detail.value.id);
-    notice.value = $t('gainos.outreach.authorizedNotice');
-    await selectBatch(detail.value.id);
-  } catch (err) {
-    error.value = failureText(err);
-  } finally {
-    busy.value = null;
-  }
-}
-
 async function executeSendBatch(): Promise<void> {
   if (!canSendBatch.value || !detail.value || busy.value) return;
   busy.value = 'send';
@@ -282,86 +346,6 @@ async function executeSendBatch(): Promise<void> {
   }
 }
 
-const auditSummary = computed(() => {
-  const raw = auditPackageData.value;
-  if (!raw || typeof raw !== 'object') return null;
-  const nested =
-    raw.package && typeof raw.package === 'object'
-      ? (raw.package as Record<string, unknown>)
-      : null;
-  const batchObj =
-    nested?.batch && typeof nested.batch === 'object'
-      ? (nested.batch as Record<string, unknown>)
-      : null;
-  const approvalObj =
-    nested?.approval && typeof nested.approval === 'object'
-      ? (nested.approval as Record<string, unknown>)
-      : null;
-  const authObj =
-    nested?.authorization && typeof nested.authorization === 'object'
-      ? (nested.authorization as Record<string, unknown>)
-      : null;
-  const draftsList = Array.isArray(nested?.drafts)
-    ? (nested.drafts as Array<Record<string, unknown>>)
-    : null;
-
-  const statusCounts = new Map<string, number>();
-  if (draftsList) {
-    for (const item of draftsList) {
-      const st = typeof item.status === 'string' && item.status ? item.status : 'DRAFT';
-      statusCounts.set(st, (statusCounts.get(st) ?? 0) + 1);
-    }
-  }
-  const statusBreakdown = [...statusCounts.entries()]
-    .map(([st, count]) => `${label('outreachDraft', st)} ${count}`)
-    .join(' · ');
-
-  const batchStatusRaw =
-    (typeof batchObj?.status === 'string' && batchObj.status) || detail.value?.status || null;
-  const approvalStateRaw =
-    typeof approvalObj?.state === 'string' && approvalObj.state ? approvalObj.state : null;
-  const approvalStateText = approvalStateRaw
-    ? (glossaryStatus('approval', approvalStateRaw, preferences.app.locale)?.label ??
-        approvalStateRaw)
-    : null;
-  const approvalAt =
-    typeof approvalObj?.decidedAt === 'string' && approvalObj.decidedAt
-      ? when(approvalObj.decidedAt)
-      : '';
-  const approvalText = approvalStateText
-    ? approvalAt
-      ? `${approvalStateText} · ${approvalAt}`
-      : approvalStateText
-    : $t('gainosP0.outreach.auditSummaryApprovalNone');
-
-  const draftTotal = draftsList
-    ? draftsList.length
-    : typeof raw.draftsCount === 'number'
-      ? raw.draftsCount
-      : (detail.value?.drafts.length ?? 0);
-
-  const digest =
-    (typeof raw.contentHash === 'string' && raw.contentHash) ||
-    (typeof batchObj?.contentHash === 'string' && batchObj.contentHash) ||
-    (typeof raw.packageHash === 'string' && raw.packageHash) ||
-    '—';
-
-  return {
-    batchName:
-      (typeof batchObj?.name === 'string' && batchObj.name) || detail.value?.name || '—',
-    batchStatus: batchStatusRaw ? label('outreachBatch', batchStatusRaw) : '—',
-    approvalText,
-    draftTotal,
-    statusBreakdown,
-    consumedUses: typeof authObj?.consumedUses === 'number' ? authObj.consumedUses : null,
-    generatedAt:
-      typeof nested?.generatedAt === 'string' && nested.generatedAt
-        ? when(nested.generatedAt)
-        : '—',
-    digest,
-  };
-});
-
 async function loadCampaigns(): Promise<void> {
   try {
     const rows = await gainosApi.campaigns();
@@ -371,36 +355,23 @@ async function loadCampaigns(): Promise<void> {
   }
 }
 
-async function openAuditPackage(): Promise<void> {
-  if (!detail.value || busy.value) return;
-  busy.value = 'audit';
-  error.value = null;
-  try {
-    auditPackageData.value = await gainosApi.outreachAuditPackage(detail.value.id);
-    auditModalOpen.value = true;
-  } catch (err) {
-    error.value = failureText(err);
-  } finally {
-    busy.value = null;
-  }
-}
-
 const draftJurisdictionPolicy = computed(() => {
   const cc = draftForm.value.countryCode.trim().toUpperCase();
   if (!cc) return 'REVIEW_REQUIRED';
   return resolveD3JurisdictionPolicy(cc, { companyName: draftForm.value.companyName });
 });
 
-async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadContext> {
-  const pkg = await gainosApi.leadPackage(leadId);
+async function resolveLeadCandidates(leadId: string, includeDraft = false): Promise<PreselectedLeadContext> {
+  const options = { silentErrorToast: true };
+  const pkg = await gainosApi.leadPackage(leadId, options);
   const canonicalId = pkg.company?.canonical_company_id;
-  const [canonicalDetail, existingDraft] = await Promise.all([
-    canonicalId ? gainosApi.canonicalCompany(canonicalId).catch(() => null) : Promise.resolve(null),
-    gainosApi.outreachDrafts(leadId).catch(() => null),
+  const [canonical, existingDraft] = await Promise.allSettled([
+    canonicalId && isAdmin.value ? gainosApi.canonicalCompany(canonicalId, options) : null,
+    includeDraft ? gainosApi.outreachDrafts(leadId) : null,
   ]);
 
   const contacts: CanonicalContact[] = [
-    ...(canonicalDetail?.company?.contacts ?? []),
+    ...(canonical.status === 'fulfilled' ? canonical.value?.company?.contacts ?? [] : []),
     ...((pkg as unknown as { contacts?: CanonicalContact[] }).contacts ?? []),
   ];
   const seenContactIds = new Set<string>();
@@ -426,7 +397,6 @@ async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadCon
       name: contact.fullName,
       title: contact.title,
       email: best?.value ?? '',
-      emailStatus: best?.status,
       kind: 'contact',
     });
   }
@@ -440,18 +410,18 @@ async function resolveLeadCandidates(leadId: string): Promise<PreselectedLeadCon
       key: `channel:${normalized}`,
       contactRef: pkg.lead_id,
       contactPointId: '',
-      name: ch.email_type || $t('gainos.outreach.officialInbox'),
-      title: pkg.company?.name ?? '',
+      name: '',
       email: ch.value.trim(),
-      emailStatus: ch.status,
       kind: 'company_channel',
     });
   }
 
-  const draftObj =
-    existingDraft && typeof existingDraft === 'object'
-      ? (existingDraft as Record<string, unknown>)
-      : null;
+  if (candidates.length === 0 && canonical.status === 'rejected') throw canonical.reason;
+
+  const storedDraft = existingDraft.status === 'fulfilled' ? existingDraft.value : null;
+  const draftObj = storedDraft && typeof storedDraft === 'object'
+    ? storedDraft as Record<string, unknown>
+    : null;
   const draftSubject =
     typeof draftObj?.subject === 'string' && draftObj.subject.trim()
       ? draftObj.subject.trim()
@@ -530,31 +500,22 @@ async function createBatch(): Promise<void> {
 
 function openCreateDraft(): void {
   if (!canDraftOutreach.value) return;
-  draftForm.value = emptyDraft();
-  draftError.value = null;
-  draftDialog.value = { mode: 'create' };
+  openDraft({ mode: 'create' }, emptyDraft());
 }
 
 function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
   if (!canDraftOutreach.value) return;
-  const best = ctx.candidates.find((item) => item.email) ?? ctx.candidates[0] ?? null;
-  draftForm.value = {
-    contactRef: best?.contactRef ?? ctx.leadId,
-    contactPointId: best?.contactPointId ?? '',
+  const best = ctx.candidates.find((item) => item.email) ?? ctx.candidates[0];
+  openDraft({ mode: 'create' }, {
+    ...emptyDraft(),
+    leadId: ctx.leadId,
+    recipientKey: best?.key,
     recipientEmail: best?.email ?? '',
     companyName: ctx.companyName,
     countryCode: ctx.countryCode,
     subject: ctx.draftSubject,
     body: ctx.draftBody,
-    attachmentIds: [],
-  };
-  pickerLeadId.value = ctx.leadId;
-  pickerLeadName.value = ctx.companyName;
-  pickerLeadCountry.value = ctx.countryCode;
-  pickerCandidates.value = ctx.candidates;
-  pickerIcebreakers.value = ctx.icebreakers;
-  draftError.value = null;
-  draftDialog.value = { mode: 'create' };
+  }, ctx);
 }
 
 function applyPreselectedLead(): void {
@@ -577,152 +538,215 @@ function applyPreselectedLead(): void {
   autoOpenAfterCreate.value = true;
 }
 
-// 从线索选择联系人（同时拉具名联系人与公司官方职能邮箱，并自动带入国家代码）。
-const pickerOpen = ref(false);
-const pickerLeads = ref<Lead[]>([]);
-const pickerLeadId = ref('');
-const pickerLeadName = ref('');
-const pickerLeadCountry = ref('');
-const pickerCandidates = ref<PickerCandidate[]>([]);
-const pickerBusy = ref(false);
-const pickerError = ref<string | null>(null);
+const pickerQueues = ['recommended', 'needs_review'] as const;
+type PickerQueue = (typeof pickerQueues)[number];
 
-async function togglePicker(): Promise<void> {
-  pickerOpen.value = !pickerOpen.value;
-  pickerError.value = null;
-  if (!pickerOpen.value || pickerLeads.value.length > 0) return;
-  try {
-    const [recommended, review] = await Promise.all([
-      gainosApi.leads({ queue: 'recommended', limit: 50 }).catch(() => []),
-      gainosApi.leads({ queue: 'needs_review', limit: 30 }).catch(() => []),
-    ]);
-    const listA = Array.isArray(recommended) ? recommended : ((recommended as { data?: Lead[] })?.data ?? []);
-    const listB = Array.isArray(review) ? review : ((review as { data?: Lead[] })?.data ?? []);
-    const seen = new Set<string>();
-    const merged: Lead[] = [];
-    for (const item of [...listA, ...listB]) {
-      if (!item?.id || seen.has(item.id)) continue;
-      seen.add(item.id);
-      merged.push(item);
+const pickerLeads = ref<Lead[]>([]);
+const pickerLeadCursors = ref<Partial<Record<PickerQueue, string | null>>>({});
+const pickerLeadsLoading = ref(false);
+const pickerLeadsFailed = ref(false);
+const pickerContactsLoading = ref(false);
+const pickerContactsFailed = ref(false);
+let pickerContactRequest = 0;
+const pickerHasMoreLeads = computed(() => pickerQueues.some((queue) => Boolean(pickerLeadCursors.value[queue])));
+const pickerCandidates = computed(() => {
+  if (draftForm.value.leadId) return pickerContext.value?.candidates ?? [];
+  return savedDraft.value ? [savedDraft.value.savedRecipient] : [];
+});
+const contactOptions = computed(() =>
+  pickerCandidates.value.map((candidate) => ({
+    value: candidate.key,
+    label: candidate.kind === 'saved'
+      ? candidate.email
+      : [
+          candidate.kind === 'company_channel'
+            ? $t('gainos.outreach.officialInboxTag')
+            : candidate.name || $t('gainos.outreach.unnamedContact'),
+          candidate.email || candidate.title,
+        ].filter(Boolean).join(' · '),
+  })),
+);
+
+function openDraft(dialog: DraftDialog, form: DraftForm, context: PreselectedLeadContext | null = null): void {
+  draftForm.value = form;
+  pickerContext.value = context;
+  pickerLeads.value = context
+    ? [{ id: context.leadId, company: { name: context.companyName, country: context.countryCode } }]
+    : [];
+  pickerLeadCursors.value = {};
+  pickerLeadsLoading.value = false;
+  pickerLeadsFailed.value = false;
+  pickerContactsLoading.value = false;
+  pickerContactsFailed.value = false;
+  draftError.value = null;
+  draftDialog.value = dialog;
+  void loadPickerLeads();
+}
+
+async function loadPickerLeads(): Promise<void> {
+  const dialog = draftDialog.value;
+  if (!dialog || pickerLeadsLoading.value) return;
+  const queues = pickerQueues.filter((queue) => pickerLeadCursors.value[queue] !== null);
+  if (queues.length === 0) return;
+
+  pickerLeadsLoading.value = true;
+  pickerLeadsFailed.value = false;
+  const pages = await Promise.allSettled(queues.map((queue) => gainosApi.pagedLeads({
+    queue,
+    limit: 50,
+    cursor: pickerLeadCursors.value[queue] ?? undefined,
+  })));
+  if (draftDialog.value !== dialog) return;
+
+  const leads = new Map(pickerLeads.value.map((item) => [item.id, item]));
+  for (const [index, queue] of queues.entries()) {
+    const result = pages[index];
+    if (result?.status !== 'fulfilled') {
+      pickerLeadsFailed.value = true;
+      continue;
     }
-    pickerLeads.value = merged;
-  } catch (err) {
-    pickerError.value = failureText(err).title;
+    for (const lead of result.value.data) {
+      if (lead?.id) leads.set(lead.id, lead);
+    }
+    pickerLeadCursors.value[queue] = result.value.page?.next_cursor ?? null;
   }
+  pickerLeads.value = [...leads.values()];
+  pickerLeadsLoading.value = false;
+}
+
+function keepDraftOpenOnPickerEscape(event: KeyboardEvent): void {
+  if (event.target instanceof HTMLElement && event.target.getAttribute('aria-expanded') === 'true') {
+    event.stopPropagation();
+  }
+}
+
+function selectPickerLead(value: unknown): void {
+  const leadId = typeof value === 'string' ? value : undefined;
+  draftForm.value.leadId = leadId;
+  pickerContext.value = null;
+  selectDraftRecipient(leadId ? undefined : savedDraft.value?.savedRecipient.key);
+  draftFormRef.value?.clearValidate(['leadId']);
+  void loadPickerContacts();
 }
 
 async function loadPickerContacts(): Promise<void> {
-  if (!pickerLeadId.value) {
-    pickerCandidates.value = [];
-    return;
-  }
-  pickerBusy.value = true;
-  pickerError.value = null;
+  const dialog = draftDialog.value;
+  const leadId = draftForm.value.leadId;
+  const request = ++pickerContactRequest;
+  pickerContactsFailed.value = false;
+  pickerContactsLoading.value = Boolean(dialog && leadId);
+  if (!dialog || !leadId) return;
+
+  const isCurrent = () => draftDialog.value === dialog && request === pickerContactRequest;
   try {
-    const ctx = await resolveLeadCandidates(pickerLeadId.value);
-    pickerCandidates.value = ctx.candidates;
-    pickerIcebreakers.value = ctx.icebreakers;
-    pickerLeadName.value = ctx.companyName;
-    pickerLeadCountry.value = ctx.countryCode;
-  } catch (err) {
-    pickerError.value = failureText(err).title;
-    pickerCandidates.value = [];
-    pickerIcebreakers.value = [];
+    const context = await resolveLeadCandidates(leadId);
+    if (isCurrent()) pickerContext.value = context;
+  } catch {
+    if (isCurrent()) pickerContactsFailed.value = true;
   } finally {
-    pickerBusy.value = false;
+    if (isCurrent()) pickerContactsLoading.value = false;
   }
 }
 
-function pickCandidate(candidate: PickerCandidate): void {
-  draftForm.value.contactRef = candidate.contactRef;
-  // 引擎 contact_point id：发送前可触达性预检与退信回写（bounce-events）的寻址键
-  draftForm.value.contactPointId = candidate.contactPointId;
-  if (candidate.email) draftForm.value.recipientEmail = candidate.email;
-  if (pickerLeadName.value) draftForm.value.companyName = pickerLeadName.value;
-  if (pickerLeadCountry.value) draftForm.value.countryCode = pickerLeadCountry.value;
-  pickerOpen.value = false;
+function selectDraftRecipient(key?: unknown): void {
+  const candidate = pickerCandidates.value.find((item) => item.key === key);
+  const source = draftForm.value.leadId ? pickerContext.value : savedDraft.value;
+  draftForm.value.recipientKey = candidate?.key;
+  draftForm.value.recipientEmail = candidate?.email ?? '';
+  draftForm.value.companyName = source?.companyName ?? '';
+  draftForm.value.countryCode = source?.countryCode ?? '';
+  draftFormRef.value?.clearValidate(['recipientKey', 'recipientEmail', 'companyName', 'countryCode']);
 }
 
 function openEditDraft(draft: OutreachDraftView): void {
   if (!canDraftOutreach.value) return;
-  draftForm.value = {
+  const savedRecipient: PickerCandidate = {
+    key: 'saved',
     contactRef: draft.contactRef,
     contactPointId: draft.contactPointId ?? '',
+    name: '',
+    email: draft.recipientEmail,
+    kind: 'saved',
+  };
+  const companyName = draft.companyName ?? '';
+  const countryCode = (draft.countryCode ?? '').trim().toUpperCase();
+  openDraft({
+    mode: 'edit',
+    draftId: draft.id,
+    savedRecipient,
+    companyName,
+    countryCode,
+  }, {
+    recipientKey: savedRecipient.key,
     recipientEmail: draft.recipientEmail,
-    companyName: draft.companyName ?? '',
-    countryCode: (draft.countryCode ?? '').trim().toUpperCase(),
+    companyName,
+    countryCode,
     subject: draft.subject,
     body: draft.body,
     attachmentIds: (draft.attachments ?? []).map((item) => item.documentId),
-  };
-  draftError.value = null;
-  draftDialog.value = {
-    mode: 'edit',
-    draftId: draft.id,
-    originalRecipientEmail: draft.recipientEmail,
-    originalContactPointId: draft.contactPointId ?? '',
-  };
+  });
+}
+
+function selectedDraftAttachments(): T1AttachmentRef[] {
+  return draftForm.value.attachmentIds
+    .map((id) => readyBrochures.value.find((doc) => doc.documentId === id))
+    .filter((doc): doc is T1AttachmentRef => Boolean(doc));
 }
 
 async function saveDraft(): Promise<void> {
-  if (!canDraftOutreach.value || !detail.value || !draftDialog.value) return;
+  const form = draftFormRef.value;
+  const dialog = draftDialog.value;
+  const batchId = detail.value?.id;
+  if (!canDraftOutreach.value || !form || !dialog || !batchId || busy.value === 'draft') return;
+
   draftError.value = null;
-  const emailTrimmed = draftForm.value.recipientEmail.trim();
-  const countryNormalized = draftForm.value.countryCode.trim().toUpperCase();
-  if (countryNormalized && !/^[A-Z]{2}$/.test(countryNormalized)) {
-    draftError.value = $t('gainos.outreach.countryInvalid');
+  try {
+    await form.validate();
+  } catch (error) {
+    const name = (error as { errorFields?: { name: (number | string)[] }[] }).errorFields?.[0]?.name;
+    if (name && draftDialog.value === dialog) {
+      await nextTick();
+      form.scrollToField(name, { block: 'center' });
+      document.getElementById(`${draftFormName}_${name.join('_')}`)?.focus({ preventScroll: true });
+    }
     return;
   }
+  if (draftDialog.value !== dialog || busy.value) return;
 
-  let effectivePointId = draftForm.value.contactPointId.trim();
-  if (
-    draftDialog.value.mode === 'edit' &&
-    draftDialog.value.originalRecipientEmail &&
-    emailTrimmed.toLowerCase() !== draftDialog.value.originalRecipientEmail.trim().toLowerCase() &&
-    effectivePointId === (draftDialog.value.originalContactPointId ?? '')
-  ) {
-    // 人工改了收件邮箱且未重选新联系人，清空旧 contactPointId 避免退信错挂。
-    effectivePointId = '';
-  }
+  const recipient = pickerCandidates.value.find((item) => item.key === draftForm.value.recipientKey);
+  if (!recipient) return;
+  const email = draftForm.value.recipientEmail.trim();
+  const country = draftForm.value.countryCode.trim().toUpperCase();
+  const contactPointId = email.toLowerCase() === recipient.email.trim().toLowerCase()
+    ? recipient.contactPointId || null
+    : null;
 
-  const selectedAttachments = draftForm.value.attachmentIds
-    .map((id) => readyBrochures.value.find((doc) => doc.documentId === id))
-    .filter((doc): doc is T1AttachmentRef => Boolean(doc));
-  if (selectedAttachments.length > 0) {
-    const check = validateT1Attachments(selectedAttachments);
-    if (!check.ok) {
-      draftError.value = check.errors[0]?.message ?? $t('gainos.outreach.draftRequired');
-      return;
-    }
-  }
-
+  const attachments = selectedDraftAttachments();
   const input: OutreachDraftInput = {
-    contactRef: draftForm.value.contactRef.trim(),
-    ...(effectivePointId ? { contactPointId: effectivePointId } : {}),
-    recipientEmail: emailTrimmed,
+    contactRef: recipient.contactRef,
+    contactPointId,
+    recipientEmail: email,
     ...(draftForm.value.companyName.trim() ? { companyName: draftForm.value.companyName.trim() } : {}),
-    ...(countryNormalized ? { countryCode: countryNormalized } : {}),
+    ...(country ? { countryCode: country } : {}),
     subject: draftForm.value.subject.trim(),
     body: draftForm.value.body.trim(),
-    ...(selectedAttachments.length > 0 || draftDialog.value.mode === 'edit'
-      ? { attachments: selectedAttachments }
-      : {}),
+    ...(attachments.length > 0 || dialog.mode === 'edit' ? { attachments } : {}),
   };
-  if (!input.contactRef || !input.recipientEmail || !input.subject || !input.body) {
-    draftError.value = $t('gainos.outreach.draftRequired');
-    return;
-  }
   busy.value = 'draft';
   try {
-    if (draftDialog.value.mode === 'create') {
-      await gainosApi.addOutreachDraft(detail.value.id, input);
+    const options = { silentErrorToast: true };
+    if (dialog.mode === 'create') {
+      await gainosApi.addOutreachDraft(batchId, input, options);
     } else {
-      await gainosApi.updateOutreachDraft(detail.value.id, draftDialog.value.draftId!, input);
+      await gainosApi.updateOutreachDraft(batchId, dialog.draftId, input, options);
     }
     draftDialog.value = null;
-    await selectBatch(detail.value.id);
-  } catch (err) {
-    draftError.value = failureText(err).title;
+    await selectBatch(batchId);
+  } catch (error) {
+    const failure = failureText(error);
+    draftError.value = failure.code === 'VALIDATION_ERROR'
+      ? $t('gainos.outreach.draftValidationFallback')
+      : [failure.title, failure.next].filter(Boolean).join(' ');
   } finally {
     busy.value = null;
   }
@@ -769,19 +793,26 @@ async function submitBatch(): Promise<void> {
 }
 
 async function decide(decision: 'approve' | 'decline'): Promise<void> {
-  if (!canApproveOutreach.value || !detail.value || !latestApproval.value) return;
+  const current = detail.value;
+  const approval = latestApproval.value;
+  const selected = approvedDraftIds.value;
+  if (!canDecide.value || !current || !approval || busy.value || detailLoading.value ||
+    (decision === 'approve' && selected.length === 0)) return;
+
   busy.value = decision;
+  error.value = null;
   try {
-    detail.value = await gainosApi.decideOutreachBatch(
-      detail.value.id,
-      latestApproval.value.id,
-      {
-        decision,
-        ...(decisionReason.value.trim() ? { reason: decisionReason.value.trim() } : {}),
-      },
-    );
-    decisionReason.value = '';
-    notice.value = decision === 'approve' ? $t('gainos.outreach.approved') : $t('gainos.outreach.declined');
+    const updated = await gainosApi.decideOutreachBatch(current.id, approval.id, {
+      decision,
+      ...(decision === 'approve' ? { approvedDraftIds: selected } : {}),
+      ...(decisionReason.value.trim() ? { reason: decisionReason.value.trim() } : {}),
+    });
+    if (detail.value?.id === current.id) {
+      detail.value = updated;
+      notice.value = decision === 'approve'
+        ? $t('gainos.outreach.approvedSelection', { count: selected.length })
+        : $t('gainos.outreach.declined');
+    }
     await loadBatches();
   } catch (err) {
     error.value = failureText(err);
@@ -811,6 +842,7 @@ function eventLabel(type: string): string {
 }
 
 const draftColumns = computed(() => [
+  ...(canDecide.value ? [{ key: 'review', title: $t('gainos.outreach.reviewColumn'), width: 64 }] : []),
   { key: 'recipient', dataIndex: 'recipientEmail', title: $t('gainos.outreach.recipient') },
   { key: 'company', dataIndex: 'companyName', title: $t('gainos.outreach.company'), width: 170 },
   { key: 'country', dataIndex: 'countryCode', title: $t('gainos.outreach.countryCode'), width: 88 },
@@ -822,9 +854,11 @@ const draftColumns = computed(() => [
 const leadOptions = computed(() =>
   pickerLeads.value.map((lead) => ({
     value: lead.id,
-    label: [lead.company?.name ?? lead.id.slice(0, 8), lead.company?.country]
-      .filter(Boolean)
-      .join(' · '),
+    label: [
+      lead.company?.name || lead.company?.domain || $t('gainos.outreach.unnamedLead'),
+      lead.company?.name ? lead.company.domain : undefined,
+      lead.company?.country,
+    ].filter(Boolean).join(' · '),
   })),
 );
 
@@ -836,29 +870,18 @@ function routeLeadId(): string {
 
 async function hydrateLeadFromRoute(): Promise<void> {
   const id = routeLeadId();
-  if (!id) {
-    preselectedLead.value = null;
-    return;
-  }
-  preselectLoading.value = true;
+  preselectedLead.value = null;
+  preselectLoading.value = Boolean(id);
+  if (!id) return;
+
   try {
-    const ctx = await resolveLeadCandidates(id);
-    preselectedLead.value = ctx;
-    if (!pickerLeads.value.some((lead) => lead.id === id)) {
-      pickerLeads.value = [
-        { id, company: { name: ctx.companyName, country: ctx.countryCode } },
-        ...pickerLeads.value,
-      ];
-    }
-    pickerLeadId.value = id;
-    pickerLeadName.value = ctx.companyName;
-    pickerLeadCountry.value = ctx.countryCode;
-    pickerCandidates.value = ctx.candidates;
-    pickerIcebreakers.value = ctx.icebreakers;
+    await ensureLoaded();
+    const context = await resolveLeadCandidates(id, true);
+    if (routeLeadId() === id) preselectedLead.value = context;
   } catch {
-    preselectedLead.value = null;
+    if (routeLeadId() === id) preselectedLead.value = null;
   } finally {
-    preselectLoading.value = false;
+    if (routeLeadId() === id) preselectLoading.value = false;
   }
 }
 
@@ -1011,23 +1034,8 @@ onMounted(async () => {
               {{ $t('gainos.outreach.reopen') }}
             </Button>
             <Button
-              v-if="canAuthorize"
-              :loading="busy === 'authorize'"
-              data-gs="authorize-batch"
-              @click="authorizeBatch"
-            >
-              {{ $t('gainos.outreach.authorizeBtn') }}
-            </Button>
-            <Button
-              v-if="canViewAuditPackage"
-              :loading="busy === 'audit'"
-              data-gs="audit-package-btn"
-              @click="openAuditPackage"
-            >
-              {{ $t('gainos.outreach.auditPackageBtn') }}
-            </Button>
-            <Button
-              v-if="canSendBatch"
+              v-if="canExecuteBatch"
+              :disabled="!canSendBatch || !!busy || detailLoading"
               :loading="busy === 'send'"
               data-gs="send-batch"
               type="primary"
@@ -1039,7 +1047,7 @@ onMounted(async () => {
         </header>
 
         <Alert
-          v-if="canAuthorize && !readiness.sendEnabled"
+          v-if="canExecuteBatch && !readiness.sendEnabled"
           :message="$t('gainos.outreach.readinessClosedHint')"
           show-icon
           type="info"
@@ -1059,13 +1067,16 @@ onMounted(async () => {
             {{ $t('gainos.outreach.approvalExpires', { at: when(latestApproval.expiresAt) }) }}
           </p>
           <template v-if="canApproveOutreach">
+            <p class="ob__muted" aria-live="polite">
+              {{ $t('gainos.outreach.reviewSelection', { selected: approvedDraftIds.length, total: pendingDrafts.length }) }}
+            </p>
             <Input v-model:value="decisionReason" :maxlength="500" :placeholder="$t('gainos.outreach.decisionReasonHint')" />
             <div class="ob__actions">
-              <Button type="primary" :disabled="!canDecide || busy === 'approve'" :loading="busy === 'approve'" @click="decide('approve')">
-                {{ $t('gainos.outreach.approve') }}
+              <Button type="primary" :disabled="!canDecide || !!busy || detailLoading || approvedDraftIds.length === 0" :loading="busy === 'approve'" @click="decide('approve')">
+                {{ $t('gainos.outreach.approveSelected') }}
               </Button>
-              <Button danger :disabled="!canDecide || busy === 'decline'" :loading="busy === 'decline'" @click="decide('decline')">
-                {{ $t('gainos.outreach.decline') }}
+              <Button danger :disabled="!canDecide || !!busy || detailLoading" :loading="busy === 'decline'" @click="decide('decline')">
+                {{ $t('gainos.outreach.declineAll') }}
               </Button>
             </div>
           </template>
@@ -1083,10 +1094,25 @@ onMounted(async () => {
           size="small"
         >
           <template #bodyCell="{ column, record }">
-            <template v-if="column.key === 'company'">{{ record.companyName || '—' }}</template>
+            <template v-if="column.key === 'review'">
+              <Checkbox
+                v-if="record.status === 'PENDING_APPROVAL'"
+                :aria-label="$t('gainos.outreach.reviewMail', { subject: record.subject, recipient: record.recipientEmail })"
+                :checked="!excludedDraftIds.has(record.id)"
+                :disabled="!!busy || detailLoading"
+                @change="setDraftApproval(record.id, $event.target?.checked === true)"
+              />
+            </template>
+            <template v-else-if="column.key === 'company'">{{ record.companyName || '—' }}</template>
             <template v-else-if="column.key === 'country'">{{ record.countryCode || '—' }}</template>
             <template v-else-if="column.key === 'subject'">
-              <span>{{ record.subject }}</span>
+              <Button
+                class="ob__subject"
+                type="link"
+                size="small"
+                :aria-label="$t('gainos.outreach.previewMail', { subject: record.subject })"
+                @click="previewDraft = record as OutreachDraftView"
+              >{{ record.subject }}</Button>
               <Tag
                 v-if="Array.isArray(record.attachments) && record.attachments.length > 0"
                 :bordered="false"
@@ -1132,40 +1158,20 @@ onMounted(async () => {
     />
 
     <Modal
+      :open="Boolean(previewDraft)"
+      :title="previewDraft?.subject || $t('gainos.outreach.body')"
       :footer="null"
-      :open="auditModalOpen"
-      :title="$t('gainos.outreach.auditPackageTitle')"
       :width="640"
-      data-gs="audit-package-modal"
-      @cancel="auditModalOpen = false"
+      @cancel="previewDraft = null"
     >
-      <dl v-if="auditSummary" class="ob__audit-summary" data-gs="audit-package-summary">
-        <dt>{{ $t('gainosP0.outreach.auditSummaryBatch') }}</dt>
-        <dd>{{ auditSummary.batchName }}</dd>
-        <dt>{{ $t('gainosP0.outreach.auditSummaryStatus') }}</dt>
-        <dd>{{ auditSummary.batchStatus }}</dd>
-        <dt>{{ $t('gainosP0.outreach.auditSummaryApproval') }}</dt>
-        <dd>{{ auditSummary.approvalText }}</dd>
-        <dt>{{ $t('gainosP0.outreach.auditSummaryDrafts') }}</dt>
-        <dd>
-          {{ $t('gainosP0.outreach.auditSummaryDraftTotal', { count: auditSummary.draftTotal }) }}
-          <span v-if="auditSummary.statusBreakdown" class="ob__muted">
-            · {{ auditSummary.statusBreakdown }}
-          </span>
-        </dd>
-        <template v-if="auditSummary.consumedUses !== null">
-          <dt>{{ $t('gainosP0.outreach.auditSummaryAuth') }}</dt>
-          <dd class="tabular-nums">{{ auditSummary.consumedUses }}</dd>
-        </template>
-        <dt>{{ $t('gainosP0.outreach.auditSummaryExportedAt') }}</dt>
-        <dd>{{ auditSummary.generatedAt }}</dd>
-        <dt>{{ $t('gainosP0.outreach.auditSummaryDigest') }}</dt>
-        <dd><code class="ob__audit-digest">{{ auditSummary.digest }}</code></dd>
-      </dl>
-      <details class="error-notice__details ob__audit-raw">
-        <summary>{{ $t('gainosP0.outreach.auditRawToggle') }}</summary>
-        <pre class="ob__audit-pre">{{ JSON.stringify(auditPackageData, null, 2) }}</pre>
-      </details>
+      <template v-if="previewDraft">
+        <p>{{ $t('gainos.outreach.recipient') }} · {{ previewDraft.recipientEmail }}</p>
+        <div class="ob__mail-body">{{ previewDraft.body }}</div>
+        <p v-if="previewDraft.attachments?.length" class="mt-3">
+          {{ $t('gainos.outreach.previewAttachments') }} ·
+          {{ previewDraft.attachments.map((item) => item.filename).join('、') }}
+        </p>
+      </template>
     </Modal>
 
     <Modal
@@ -1173,55 +1179,82 @@ onMounted(async () => {
       :open="Boolean(draftDialog)"
       :cancel-text="$t('gainos.outreach.cancel')"
       :confirm-loading="busy === 'draft'"
+      :ok-button-props="{ disabled: pickerContactsLoading }"
       :ok-text="$t('gainos.outreach.save')"
       :title="draftDialog?.mode === 'create' ? $t('gainos.outreach.addDraft') : $t('gainos.outreach.edit')"
       :width="600"
+      destroy-on-close
       data-gs="draft-modal"
       @cancel="draftDialog = null"
       @ok="saveDraft"
     >
-      <Form layout="vertical">
-        <Form.Item :label="$t('gainos.outreach.contactRef')">
-          <Input v-model:value="draftForm.contactRef" :placeholder="$t('gainos.outreach.contactRefHint')" />
-          <Button class="ob__pick-toggle" data-gs="pick-contact-toggle" size="small" @click="togglePicker">
-            {{ $t('gainos.outreach.pickContact') }}
-          </Button>
-          <div v-if="pickerOpen" class="ob__pick" data-gs="contact-picker">
-            <Select
-              v-model:value="pickerLeadId"
-              :options="leadOptions"
-              :placeholder="$t('gainos.outreach.pickLeadPlaceholder')"
-              allow-clear
-              style="width: 100%"
-              @change="loadPickerContacts"
-            />
-            <p v-if="pickerBusy" class="ob__muted">{{ $t('gainos.common.loading') }}</p>
-            <p v-else-if="pickerError" class="ob__error">{{ pickerError }}</p>
-            <p v-else-if="pickerLeadId && pickerCandidates.length === 0" class="ob__muted">
-              {{ $t('gainos.outreach.pickEmpty') }}
-            </p>
-            <ul v-else class="ob__pick-list">
-              <li v-for="candidate in pickerCandidates" :key="candidate.key">
-                <span class="ob__pick-label">
-                  {{ candidate.name }}
-                  <small v-if="candidate.title"> · {{ candidate.title }}</small>
-                  <small v-if="candidate.email"> · {{ candidate.email }}</small>
-                  <Tag v-if="candidate.kind === 'company_channel'" :bordered="false" class="m-0 ml-1 text-xs">
-                    {{ $t('gainos.outreach.officialInboxTag') }}
-                  </Tag>
-                </span>
-                <Button data-gs="pick-candidate-use" type="link" size="small" @click="pickCandidate(candidate)">
-                  {{ $t('gainos.outreach.pickUse') }}
-                </Button>
-              </li>
-            </ul>
-          </div>
+      <Form ref="draftFormRef" :model="draftForm" :name="draftFormName" :rules="draftRules" layout="vertical" validate-trigger="blur">
+        <Form.Item :label="$t('gainos.outreach.pickLead')" name="leadId">
+          <Select
+            :value="draftForm.leadId"
+            :loading="pickerLeadsLoading"
+            :options="leadOptions"
+            :placeholder="$t('gainos.outreach.pickLeadPlaceholder')"
+            allow-clear
+            data-gs="draft-lead"
+            option-filter-prop="label"
+            show-search
+            style="width: 100%"
+            @change="selectPickerLead"
+            @keydown.esc="keepDraftOpenOnPickerEscape"
+          >
+            <template #notFoundContent>
+              {{ $t(pickerLeadsLoading ? 'gainos.common.loading' : 'gainos.outreach.pickLeadNoMatch') }}
+            </template>
+          </Select>
+          <template v-if="pickerLeadsFailed || pickerHasMoreLeads || (!pickerLeadsLoading && leadOptions.length === 0)" #extra>
+            <span v-if="pickerLeadsFailed" role="status">{{ $t('gainos.outreach.pickLeadsFailed') }}</span>
+            <span v-else-if="leadOptions.length === 0 && !pickerHasMoreLeads">
+              {{ $t('gainos.outreach.pickNoLeads') }}
+            </span>
+            <Button
+              v-if="pickerLeadsFailed || pickerHasMoreLeads"
+              :loading="pickerLeadsLoading"
+              size="small"
+              type="link"
+              @click="loadPickerLeads"
+            >
+              {{ $t(pickerLeadsFailed ? 'gainos.common.retry' : 'gainos.outreach.pickMoreLeads') }}
+            </Button>
+          </template>
+        </Form.Item>
+        <Form.Item :label="$t('gainos.outreach.draftContact')" name="recipientKey">
+          <Select
+            :disabled="pickerContactsLoading || (!draftForm.leadId && !savedDraft)"
+            :value="draftForm.recipientKey"
+            :loading="pickerContactsLoading"
+            :options="contactOptions"
+            :placeholder="$t('gainos.outreach.pickContactPlaceholder')"
+            data-gs="draft-contact"
+            option-filter-prop="label"
+            show-search
+            style="width: 100%"
+            @change="selectDraftRecipient"
+            @keydown.esc="keepDraftOpenOnPickerEscape"
+          >
+            <template #notFoundContent>
+              {{ $t(contactOptions.length ? 'gainos.outreach.pickContactNoMatch' : 'gainos.outreach.pickEmpty') }}
+            </template>
+          </Select>
+          <template v-if="draftForm.leadId && !pickerContactsLoading && contactOptions.length === 0" #extra>
+            <span role="status">
+              {{ $t(pickerContactsFailed ? 'gainos.outreach.pickContactsFailed' : 'gainos.outreach.pickEmpty') }}
+            </span>
+            <Button v-if="pickerContactsFailed" size="small" type="link" @click="loadPickerContacts">
+              {{ $t('gainos.common.retry') }}
+            </Button>
+          </template>
         </Form.Item>
         <div class="ob__row-2">
-          <Form.Item :label="$t('gainos.outreach.recipient')">
+          <Form.Item :label="$t('gainos.outreach.recipient')" name="recipientEmail">
             <Input v-model:value="draftForm.recipientEmail" :maxlength="320" data-gs="draft-email" type="email" />
           </Form.Item>
-          <Form.Item :label="$t('gainos.outreach.countryCode')">
+          <Form.Item :label="$t('gainos.outreach.countryCode')" name="countryCode">
             <Input
               v-model:value="draftForm.countryCode"
               :maxlength="2"
@@ -1244,10 +1277,10 @@ onMounted(async () => {
           show-icon
           type="info"
         />
-        <Form.Item :label="$t('gainos.outreach.company')">
+        <Form.Item :label="$t('gainos.outreach.company')" name="companyName">
           <Input v-model:value="draftForm.companyName" :maxlength="200" data-gs="draft-company" />
         </Form.Item>
-        <Form.Item :label="$t('gainos.outreach.subject')">
+        <Form.Item :label="$t('gainos.outreach.subject')" name="subject">
           <Input v-model:value="draftForm.subject" :maxlength="300" data-gs="draft-subject" />
         </Form.Item>
         <div
@@ -1270,10 +1303,10 @@ onMounted(async () => {
             </Button>
           </div>
         </div>
-        <Form.Item :label="$t('gainos.outreach.body')">
+        <Form.Item :label="$t('gainos.outreach.body')" name="body">
           <Input.TextArea v-model:value="draftForm.body" :maxlength="20000" :rows="6" data-gs="draft-body" />
         </Form.Item>
-        <Form.Item :label="$t('gainos.outreach.attachmentsLabel')">
+        <Form.Item :label="$t('gainos.outreach.attachmentsLabel')" name="attachmentIds">
           <Select
             v-if="brochureOptions.length > 0"
             v-model:value="draftForm.attachmentIds"
@@ -1307,13 +1340,9 @@ onMounted(async () => {
 .ob__detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .ob__detail-head h3 { margin: 0 0 6px; }
 .ob__actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.ob__pick-toggle { margin-top: 6px; }
-.ob__pick { margin-top: 8px; display: grid; gap: 8px; border: 1px dashed var(--gs-border-dashed); border-radius: 10px; padding: 10px 12px; }
-.ob__pick-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
-.ob__pick-list li { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
-.ob__pick-label { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
-.ob__pick-list small { color: var(--gs-fg-subtle); }
 .ob__row-2 { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: 12px; }
+.ob__subject { padding-inline: 0; max-width: 100%; height: auto; white-space: normal; text-align: left; }
+.ob__mail-body { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }
 .ob__approval { border: 1px solid var(--gs-warn); background: var(--gs-warn-bg); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
 .ob__timeline h4 { margin: 0 0 6px; font-size: 13.5px; }
 .ob__timeline ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
@@ -1328,13 +1357,6 @@ onMounted(async () => {
 }
 .ob__secondary:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
 .ob__error { color: var(--gs-danger); margin: 0; }
-.ob__audit-summary { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 8px 14px; margin: 0 0 14px; font-size: 13px; }
-.ob__audit-summary dt { color: var(--gs-fg-muted); }
-.ob__audit-summary dd { margin: 0; color: var(--gs-fg); overflow-wrap: anywhere; }
-.ob__audit-digest { font-family: var(--gs-font-mono); font-size: 12px; color: var(--gs-fg-2); }
-.ob__audit-raw { margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--gs-divider); font-size: 12.5px; color: var(--gs-fg-muted); }
-.ob__audit-raw summary { cursor: pointer; }
-.ob__audit-pre { margin: 8px 0 0; max-height: 360px; overflow: auto; font-size: 12px; white-space: pre-wrap; color: var(--gs-fg-2); background: var(--gs-surface-2); padding: 10px; border-radius: 8px; }
 .ob__icebreakers { border: 1px solid var(--gs-divider); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; display: grid; gap: 6px; background: var(--gs-surface-2); }
 .ob__icebreakers-title { margin: 0; font-size: 12px; font-weight: 600; color: var(--gs-fg); }
 .ob__icebreaker-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; font-size: 12.5px; }

@@ -6,12 +6,14 @@
  * AUTH_ROLE_SCOPE_MAP_JSON 配置(SD 表见 PRD §2.2)。
  */
 import { Inject, Injectable } from '@nestjs/common';
+import { followupUuid } from '../followup/delivery-projection.js';
+import type { FollowupServiceActor } from '../followup/service-principals.service.js';
 import { createPublicKey } from 'node:crypto';
 import { SignJWT, exportJWK, importPKCS8 } from 'jose';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
-export type SaasRole = 'saas-admin' | 'saas-member' | 'saas-event-consumer' | 'saas-ops';
+export type SaasRole = 'saas-admin' | 'saas-member' | 'saas-event-consumer' | 'saas-ops' | 'saas-discovery-reconciler';
 
 /**
  * 运营身份（saas-ops）调用引擎时的 workspace claim 哨兵值。
@@ -24,7 +26,7 @@ export const OPS_ENGINE_WORKSPACE = '00000000-0000-4000-8000-000000000000';
 export interface MintInput {
   readonly subjectId: string;
   readonly workspaceId: string;
-  readonly roles: readonly SaasRole[];
+  readonly roles: readonly Exclude<SaasRole, 'saas-discovery-reconciler'>[];
 }
 
 @Injectable()
@@ -53,16 +55,33 @@ export class EngineTokenSigner {
   }
 
   async mint(input: MintInput, ttlSeconds = 60): Promise<string> {
+    return this.sign(input.subjectId, { workspace: input.workspaceId, roles: [...input.roles] }, ttlSeconds);
+  }
+
+  async mintDiscoveryReconciler(workspaceId: string): Promise<string> {
+    if (!followupUuid(workspaceId)) throw new Error('DISPATCH_WORKSPACE_INVALID');
+    const role: SaasRole = 'saas-discovery-reconciler';
+    return this.sign(role, { workspace: workspaceId.toLowerCase(), roles: [role] }, 60);
+  }
+
+  async mintOutcomeWriter(actor: FollowupServiceActor<'outcome_dispatch'>): Promise<string> {
+    if (actor.kind !== 'service' || actor.jobCode !== 'outcome_dispatch' ||
+        !followupUuid(actor.principalId) || !followupUuid(actor.workspaceId)) {
+      throw new Error('FOLLOWUP_OUTCOME_WRITER_REQUIRED');
+    }
+    return this.sign(actor.principalId, {
+      workspace: actor.workspaceId, roles: ['saas-outcome-writer'], service_kind: 'outcome_dispatch',
+    }, 60);
+  }
+
+  private async sign(subjectId: string, claims: Record<string, unknown>, ttlSeconds: number): Promise<string> {
     if (!this.privateKey) throw new Error('签名钥未初始化');
     const now = Math.floor(Date.now() / 1000);
-    return new SignJWT({
-      workspace: input.workspaceId,
-      roles: [...input.roles],
-    })
+    return new SignJWT(claims)
       .setProtectedHeader({ alg: 'RS256', kid: this.config.ENGINE_JWT_KEY_ID })
       .setIssuer(this.config.ENGINE_JWT_ISSUER)
       .setAudience(this.config.ENGINE_JWT_AUDIENCE)
-      .setSubject(input.subjectId)
+      .setSubject(subjectId)
       .setJti(crypto.randomUUID())
       .setIssuedAt(now)
       .setExpirationTime(now + ttlSeconds)

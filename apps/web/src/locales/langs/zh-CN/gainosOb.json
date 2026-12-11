@@ -29,6 +29,7 @@
     "removeFile": "移除",
     "uploadRejected": "部分画册未能加入队列，请检查文件后重试。",
     "start": "开始后台分析",
+    "partialTitle": "官网部分页面没有分析完，已展示读到的内容供确认；你也可以返回补充上传产品资料。",
     "uploadMore": "继续上传画册",
     "backToFacts": "返回确认资料",
     "factsTitle": "确认企业资料",
@@ -37,6 +38,8 @@
     "pending": "正在后台分析网站。你可以先编辑行业、产品和目标市场，结果就绪后即可保存。",
     "queueHint": "已送入后台传输：{names}",
     "failedHint": "可重试网站分析，也可以直接填写并保存行业与产品。",
+    "websiteUnreadableHint": "官网未能读取。上传 PDF 产品目录或资料后，系统会用其中的内容生成公司画像。也可以直接填写行业和产品。",
+    "uploadMaterials": "上传产品目录或资料",
     "previewFailed": "未能读取最新的企业资料，请重试。",
     "sessionChanged": "登录状态已变化。请刷新页面后再继续配置企业资料。",
     "profileNeedCompany": "建立买家画像前，请先补充企业名称和至少一个主营产品。",
@@ -66,7 +69,8 @@
     "assetUpdatedNotice": "资料识别进度已更新，已刷新企业资料与待审事实。",
     "activeTransfersTitle": "后台传输与识别中",
     "priorityReadyBadge": "前 {parsed} / {total} 页已识别",
-    "visionBadge": "图文识别"
+    "visionBadge": "图文识别",
+    "understandingPartial": "官网部分页面没有分析完，当前展示已读到的结果；可在「企业资料库」补充上传资料后重算企业画像。"
   },
   "uploadQueue": {
     "trayTitle": "后台传输与识别",

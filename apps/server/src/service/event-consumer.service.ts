@@ -1,7 +1,29 @@
+import { PLANNER_CALLBACK_OVERDUE, plannerDbNow, recordLatePlannerResult } from '../campaign/campaign-plan-recovery.js';
+import { enqueueChannelCleanup, subjectCleanupRequestId } from '../channels/cleanup/channel-cleanup-intent.js';
+import { eraseFollowupOutcomes } from '../followup/outcome-erasure.js';
+import { eraseFollowupMail } from '../followup/mail-erasure.js';
+import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
+import { validQualifiedDelivery } from '@gain-saas/shared';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
+import { applyQualifiedContactRefresh, previouslyErasedRefs, isContactRefresh } from './qualified-contact-refresh.js';
+import {
+  advanceDeliveryContactRevision,
+  eraseFollowupCompany,
+  lockFollowupProjection,
+  projectFollowupDelivery,
+} from '../followup/delivery-projection.js';
+import {
+  eraseHistoricalNotificationsAndAudit,
+  eraseHistoricalPurgeReasons,
+  erasurePages,
+  historicalAuditSubjects,
+  historicalContactAddresses,
+  historicalProjectionRedactor,
+  historicalReferrals,
+} from './historical-projection-erasure.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
@@ -125,6 +147,14 @@ function scrubAuditPackage(
   return changed ? { changed: true, value: nextPkg } : { changed: false, value: pkg };
 }
 
+function collectUuidRefs(value: unknown, ids: Set<string>, depth = 0): void {
+  if (depth > 8) return;
+  if (typeof value === 'string' && UUID.test(value)) ids.add(value.toLowerCase());
+  else if (value && typeof value === 'object') {
+    for (const entry of Object.values(value)) collectUuidRefs(entry, ids, depth + 1);
+  }
+}
+
 function scrubQualifiedLeadContacts(
   snapshot: unknown,
   contactRefs: ReadonlySet<string>,
@@ -176,7 +206,9 @@ function inboxEvent(input: unknown, workspaceId: string) {
   } else if (type === 'DiscoveryRunCompleted' &&
       (!TERMINAL_STATUSES.has(text(input.payload.status)) || !UUID.test(discoveryRunId(input.payload, aggregateId)))) {
     projectionError = 'INVALID_DISCOVERY_COMPLETION';
-  } else if (type === 'LeadQualified' && !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId)) {
+  } else if (type === 'LeadQualifiedContactsRefreshed' && !isContactRefresh(input.payload, aggregateId)) {
+    projectionError = 'INVALID_QUALIFIED_CONTACT_REFRESH';
+  } else if (type === 'LeadQualified' && (!validQualifiedDelivery(input.payload) || !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId))) {
     projectionError = 'INVALID_QUALIFIED_LEAD';
   }
 
@@ -184,7 +216,9 @@ function inboxEvent(input: unknown, workspaceId: string) {
     eventId: text(input.event_id).toLowerCase(),
     workspaceId,
     type,
-    payload: (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
+    payload: (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') && projectionError
+      ? { redacted: true, reason: projectionError }
+      : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
     occurredAt: Number.isFinite(occurredAt.getTime()) ? occurredAt : now,
     aggregateId,
     schemaVersion,
@@ -204,6 +238,7 @@ export class EventConsumerService implements OnModuleInit {
     private readonly signer: EngineTokenSigner,
     private readonly prisma: PrismaService,
     @Optional() private readonly realtime?: RealtimeEventsService,
+    @Optional() private readonly followupMail?: FollowupMailLinksService,
   ) {}
 
   onModuleInit(): void {
@@ -280,6 +315,9 @@ export class EventConsumerService implements OnModuleInit {
         if (seenIds.has(event.eventId)) continue;
 
         const inboxOutcome = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+          // An event response may arrive after purge acquired its workspace fence.
+          await lockFollowupProjection(tx, workspaceId);
+          if (await this.isPurgedWorkspace(tx, workspaceId)) return 'purged' as const;
           const inserted = await tx.eventInbox.createMany({ data: event, skipDuplicates: true });
           if (inserted.count === 0) {
             const known = await tx.eventInbox.findUnique({
@@ -290,6 +328,7 @@ export class EventConsumerService implements OnModuleInit {
           }
           return 'inserted' as const;
         });
+        if (inboxOutcome === 'purged') return { pulled, acked };
         if (inboxOutcome === 'foreign') {
           this.logger.warn(`workspace ${workspaceId} event ${event.eventId} 收件箱归属无法确认，未 ACK`);
           continue;
@@ -344,6 +383,20 @@ export class EventConsumerService implements OnModuleInit {
     return { pulled, acked };
   }
 
+  async retryPlannerFailureReceipts(workspaceId: string, eventIds: string[]): Promise<void> {
+    const pending = await this.prisma.withWorkspace(workspaceId, async (tx) => tx.eventInbox.findMany({
+      where: {
+        workspaceId, eventId: { in: eventIds }, type: 'CampaignPlanJobFailed', projectionStatus: 'PENDING',
+        projectionNextAttemptAt: { lte: await plannerDbNow(tx) },
+      },
+      select: {
+        eventId: true, workspaceId: true, type: true, payload: true,
+        occurredAt: true, aggregateId: true, projectionAttempts: true,
+      },
+    }));
+    for (const event of pending) await this.projectEvent(event);
+  }
+
   private async retryPendingProjections(workspaceId: string): Promise<void> {
     const pending = await this.prisma.withWorkspace(workspaceId, (tx) =>
       tx.eventInbox.findMany({
@@ -375,14 +428,21 @@ export class EventConsumerService implements OnModuleInit {
       let applied = false;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
+        const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted', 'CampaignPlanJobFailed'].includes(event.type);
+        if (serial) {
+          await lockFollowupProjection(tx, event.workspaceId);
+          if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
+        }
         const claimed = await tx.eventInbox.updateMany({
           where,
           data: { projectionStatus: 'APPLIED', projectionNextAttemptAt: null, projectionError: null },
         });
         if (claimed.count === 0) return;
         applied = true;
-        await this.derive(tx, event);
-      });
+        const current = serial ? await tx.eventInbox.findUniqueOrThrow({ where: { eventId: event.eventId }, select: { payload: true } }) : event;
+        if (isObject(current.payload) && current.payload.redacted === true) return;
+        await this.derive(tx, { ...event, payload: current.payload });
+      }, event.type === 'DeletionCompleted' ? { timeout: 30_000 } : undefined);
       if (applied) {
         this.emitRealtimeEvent(event);
       }
@@ -422,10 +482,17 @@ export class EventConsumerService implements OnModuleInit {
     }
   }
 
+  private async isPurgedWorkspace(tx: Prisma.TransactionClient, workspaceId: string): Promise<boolean> {
+    const workspace = await tx.workspace.findUnique({
+      where: { id: workspaceId }, select: { status: true, statusNote: true },
+    });
+    return !workspace || (workspace.status === 'ARCHIVED' && workspace.statusNote === 'PURGED');
+  }
+
   private async touchRegistry(workspaceId: string, cursor: string | null): Promise<void> {
     await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.workspaceRegistry.update({
-        where: { workspaceId },
+      tx.workspaceRegistry.updateMany({
+        where: { workspaceId, enabled: true },
         data: { cursor, lastPulledAt: new Date() },
       }),
     );
@@ -434,15 +501,37 @@ export class EventConsumerService implements OnModuleInit {
   /** 派生:LeadQualified→qualified_lead;终态/关键事件→notification。 */
   private async derive(tx: Prisma.TransactionClient, event: ProjectionEvent): Promise<void> {
     const { type, workspaceId } = event;
-    const payload = (event.payload ?? {}) as Record<string, unknown>;
+    let payload = (event.payload ?? {}) as Record<string, unknown>;
     const aggregateId = event.aggregateId ?? '';
+
+    if (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') {
+      const ids = new Set<string>();
+      collectUuidRefs(payload, ids);
+      const erased = await previouslyErasedRefs(tx, workspaceId, [...ids]);
+      if (erased.size) {
+        const scrubbed = scrubQualifiedLeadContacts(payload, erased).value as Record<string, unknown>;
+        // A company deletion (or an erased reference outside the contact list)
+        // invalidates the entire handoff. A contact-only deletion retains the revision.
+        payload = jsonContainsUuidRef(scrubbed, erased) ? { redacted: true, reason: 'GDPR_ART17' } : scrubbed;
+        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: payload as Prisma.InputJsonValue } });
+        if (payload.redacted === true) return;
+      }
+    }
+    if (type === 'LeadQualifiedContactsRefreshed') {
+      if (!isContactRefresh(payload, aggregateId)) throw new Error('INVALID_QUALIFIED_CONTACT_REFRESH');
+      const refreshed = await applyQualifiedContactRefresh(tx, workspaceId, payload.lead_id, payload.qualification_event_id);
+      if (refreshed && this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) {
+        await advanceDeliveryContactRevision(tx, workspaceId, refreshed.id, refreshed.revision);
+      }
+      return;
+    }
 
     if (type === 'LeadQualified') {
       const leadId =
         (typeof payload.lead_id === 'string' && payload.lead_id) ||
         (typeof payload.leadId === 'string' && payload.leadId) ||
         aggregateId;
-      await tx.qualifiedLead.create({
+      const qualified = await tx.qualifiedLead.create({
         data: {
           eventId: event.eventId,
           workspaceId,
@@ -451,6 +540,15 @@ export class EventConsumerService implements OnModuleInit {
           snapshot: payload as Prisma.InputJsonValue,
         },
       });
+      const refreshed = await applyQualifiedContactRefresh(tx, workspaceId, leadId, event.eventId);
+      if (this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) {
+        const effective = refreshed ? { ...qualified, snapshot: refreshed.snapshot } : qualified;
+        const result = await projectFollowupDelivery(tx, effective);
+        if (result !== 'created' && result !== 'linked' && result !== 'erased') {
+          // Retain the legacy projection. This delivery remains unlinked pending investigation.
+          this.logger.warn(`跟进交付暂未关联 (${result})`);
+        }
+      }
       await this.notify(
         tx,
         workspaceId,
@@ -491,7 +589,7 @@ export class EventConsumerService implements OnModuleInit {
       if (!UUID.test(runId) || !TERMINAL_STATUSES.has(status)) {
         throw new Error('INVALID_DISCOVERY_COMPLETION');
       }
-      const taskRef = payload.taskRef as { taskRunId?: unknown } | undefined;
+      const taskRef = payload.taskRef as { taskRunId?: unknown; taskId?: unknown } | undefined;
       const taskRunId =
         taskRef && typeof taskRef.taskRunId === 'string' && UUID.test(taskRef.taskRunId)
           ? taskRef.taskRunId
@@ -502,11 +600,30 @@ export class EventConsumerService implements OnModuleInit {
         where: {
           workspaceId,
           OR: [
-            { engineRunId: runId, status: { in: ['QUEUED', 'RUNNING'] } },
-            ...(taskRunId ? [{ id: taskRunId, engineRunId: null }] : []),
+            { engineRunId: runId, status: { notIn: [...TERMINAL_STATUSES] } },
+            ...(taskRunId ? [{ id: taskRunId, engineRunId: null, dispatchState: null }] : []),
           ],
         },
-        data: { engineRunId: runId, status, finishedAt: new Date() },
+        data: { engineRunId: runId, status, finishedAt: event.occurredAt },
+      });
+      if (taskRunId && typeof taskRef?.taskId === 'string' && UUID.test(taskRef.taskId)) {
+        // A taskRef alone never binds a managed intent. The reconciler must match the original digest and runId.
+        await tx.taskRun.updateMany({
+          where: { workspaceId, id: taskRunId, taskId: taskRef.taskId, engineRunId: null,
+            dispatchState: { in: ['DISPATCHING','VERIFYING','REVIEW','ABANDONED_UNVERIFIED'] } },
+          data: { candidateEventId: event.eventId, candidateRunId: runId, nextCheckAt: new Date(),
+            leaseUntil: null, dispatchVersion: { increment: 1 } },
+        });
+        // If a receipt won between the two writes, complete the now-bound row.
+        await tx.taskRun.updateMany({
+          where: { workspaceId, id: taskRunId, engineRunId: runId, status: { notIn: [...TERMINAL_STATUSES] } },
+          data: { status, finishedAt: event.occurredAt },
+        });
+      }
+      await tx.dispatchReview.updateMany({
+        where: { workspaceId, lateAcceptedAt: { not: null }, run: { engineRunId: runId, dispatchState: 'LATE_ACCEPTED' },
+          OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...TERMINAL_STATUSES] } }] },
+        data: { lateEngineStatus: status },
       });
       const notificationType =
         status === 'PARTIAL'
@@ -577,14 +694,15 @@ export class EventConsumerService implements OnModuleInit {
         (typeof payload.deletion_request_id === 'string' && payload.deletion_request_id) ||
         (typeof payload.deletionRequestId === 'string' && payload.deletionRequestId) ||
         aggregateId;
-      await this.cascadeDeletionCompleted(tx, event, refId);
+      const erasurePending = await this.cascadeDeletionCompleted(tx, event, refId);
       await this.notify(
         tx,
         workspaceId,
         'DeletionCompleted',
         refId,
-        '数据删除请求（GDPR Art.17）已完成，相关个人数据已擦除',
-        'Data erasure request (GDPR Art.17) completed — personal data has been removed',
+        erasurePending ? '已删除可确认的个人数据，待认领来信仍在受限核对' : '数据删除请求（GDPR Art.17）已完成，相关个人数据已擦除',
+        erasurePending ? 'Known personal data was erased. Restricted inbound messages are pending verification.'
+          : 'Data erasure request (GDPR Art.17) completed — personal data has been removed',
       );
       return;
     }
@@ -615,7 +733,14 @@ export class EventConsumerService implements OnModuleInit {
         where: { id: jobId, workspaceId, state: { in: ['PENDING', 'RUNNING'] } },
         data: { state: 'FAILED', error, ...(issues !== undefined ? { issues } : {}) },
       });
-      if (updated.count !== 1) return; // 已被主通道(PATCH)终结 → 幂等
+      if (updated.count !== 1) {
+        const overdue = await tx.campaignPlanJob.findFirst({
+          where: { id: jobId, workspaceId, state: 'NEEDS_HUMAN', error: PLANNER_CALLBACK_OVERDUE, recovery: { isNot: null } },
+          select: { id: true },
+        });
+        if (overdue) await recordLatePlannerResult(tx, workspaceId, jobId, { kind: 'failure_event', eventId: event.eventId, error });
+        return;
+      }
       const campaignId = typeof payload.campaignId === 'string' ? payload.campaignId : jobId;
       await this.notify(
         tx,
@@ -636,7 +761,7 @@ export class EventConsumerService implements OnModuleInit {
     tx: Prisma.TransactionClient,
     event: ProjectionEvent,
     refId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const workspaceId = event.workspaceId;
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const rawSubjectType = text(payload.subject_type) || text(payload.subjectType);
@@ -663,46 +788,81 @@ export class EventConsumerService implements OnModuleInit {
         : null;
 
     if (!companyRef && contactRefs.length === 0) {
-      return;
+      return false;
     }
 
-    let saasDeleted = 0;
     const deletionRequestId = refId || event.eventId;
-    const targetRefs = new Set<string>([...contactRefs, ...(companyRef ? [companyRef] : [])]);
-    const matchedDraftIds = new Set<string>();
+    const [auditSubjects, qualifiedLeads] = await Promise.all([
+      historicalAuditSubjects(tx, workspaceId),
+      tx.qualifiedLead.findMany({
+        where: { workspaceId },
+        select: { id: true, leadId: true, eventId: true, snapshot: true },
+      }),
+    ]);
+    const mailErase = await eraseFollowupMail(tx, workspaceId, {
+      buyerCompanyId: companyRef, contactIds: contactRefs, referrals: historicalReferrals(auditSubjects),
+      historicalAddresses: historicalContactAddresses(qualifiedLeads, auditSubjects),
+    }, this.followupMail);
+    const { outreachRefs, contactPointIds, draftIds } = mailErase;
+    const targetRefs = new Set<string>(outreachRefs);
+    const erasedContactIds = new Set(mailErase.contactIds);
+    const companyNames: { contactRef: string; companyName: string | null }[] = [];
+    if (companyRef) {
+      for await (const row of erasurePages((after, take) => tx.outreachDraft.findMany({
+        where: { workspaceId, companyName: { not: null }, ...(after ? { id: { gt: after } } : {}) },
+        orderBy: { id: 'asc' }, take,
+        select: { id: true, contactRef: true, companyName: true },
+      }))) companyNames.push(row);
+      for await (const row of erasurePages((after, take) => tx.outreachCallBasis.findMany({
+        where: { workspaceId, ...(after ? { id: { gt: after } } : {}) },
+        orderBy: { id: 'asc' }, take,
+        select: { id: true, contactRef: true, companyName: true },
+      }))) companyNames.push(row);
+    }
+    const erasedTokens = outreachRefs.length ? await tx.outreachUnsubscribeToken.findMany({
+      where: { workspaceId, contactRef: { in: outreachRefs } }, select: { id: true },
+    }) : [];
+    const tokenIds = erasedTokens.map(token => token.id);
+    const consents = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM public.outreach_consent
+      WHERE workspace_id = ${workspaceId}::uuid AND (
+        contact_ref = ANY(${outreachRefs}::uuid[])
+        OR lower(evidence->>'replyId') = ANY(${mailErase.replyIds}::text[])
+        OR lower(evidence->>'tokenId') = ANY(${tokenIds}::text[])
+      )
+    `;
+    const consentIds = consents.map(consent => consent.id);
+    let saasDeleted = mailErase.deleted + await eraseFollowupOutcomes(tx, workspaceId, {
+      companyId: companyRef, contacts: outreachRefs, contactPoints: contactPointIds,
+      messageIds: mailErase.messageIds, replyIds: mailErase.replyIds, sendIds: mailErase.sendIds, consentIds,
+    });
+    if (consentIds.length) {
+      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, id: { in: consentIds } } })).count;
+    }
+    if (companyRef) saasDeleted += await eraseFollowupCompany(tx, workspaceId, companyRef);
 
-    if (contactRefs.length > 0) {
-      const matchedDrafts = await tx.outreachDraft.findMany({
-        where: { workspaceId, contactRef: { in: contactRefs } },
-        select: { id: true, batchId: true, contactPointId: true },
-      });
-      const draftIds = matchedDrafts.map((d) => d.id);
-      for (const draftId of draftIds) matchedDraftIds.add(draftId.toLowerCase());
-      const contactPointIds = [
-        ...new Set(matchedDrafts.map((d) => d.contactPointId).filter((id): id is string => typeof id === 'string' && id.length > 0)),
-      ];
-
-      if (draftIds.length > 0) {
-        saasDeleted += (await tx.outreachSendJob.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
-        saasDeleted += (await tx.outreachSend.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
-      }
-      if (contactPointIds.length > 0) {
-        saasDeleted += (
-          await tx.outreachBounceWriteback.deleteMany({
-            where: { workspaceId, contactPointId: { in: contactPointIds } },
-          })
-        ).count;
-      }
-
-      saasDeleted += (await tx.outreachDraft.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
-      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
+    const matchedDraftIds = new Set(draftIds);
+    if (draftIds.length) {
+      saasDeleted += (await tx.outreachSendJob.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
+      saasDeleted += (await tx.outreachSend.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
+      saasDeleted += (await tx.outreachDraft.deleteMany({ where: { workspaceId, id: { in: draftIds } } })).count;
+    }
+    if (contactPointIds.length) {
+      saasDeleted += (await tx.outreachBounceWriteback.deleteMany({ where: { workspaceId, contactPointId: { in: contactPointIds } } })).count;
+    }
+    if (mailErase.replyIds.length) {
+      saasDeleted += (await tx.opportunityOutcome.deleteMany({
+        where: { workspaceId, source: 'SYSTEM', sourceEventId: { in: mailErase.replyIds } },
+      })).count;
+      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, id: { in: mailErase.replyIds } } })).count;
+    }
+    if (outreachRefs.length > 0) {
       saasDeleted += (
-        await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })
+        await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })
       ).count;
-      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
 
       const matchedBases = await tx.outreachCallBasis.findMany({
-        where: { workspaceId, contactRef: { in: contactRefs } },
+        where: { workspaceId, contactRef: { in: outreachRefs } },
         select: { id: true },
       });
       const basisIds = matchedBases.map((b) => b.id);
@@ -711,51 +871,20 @@ export class EventConsumerService implements OnModuleInit {
           await tx.outreachCallAttempt.deleteMany({ where: { workspaceId, basisId: { in: basisIds } } })
         ).count;
       }
-      saasDeleted += (await tx.outreachCallBasis.deleteMany({ where: { workspaceId, contactRef: { in: contactRefs } } })).count;
+      saasDeleted += (await tx.outreachCallBasis.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })).count;
       saasDeleted += (
         await tx.outreachExperimentAssignment.deleteMany({
-          where: { workspaceId, subjectType: 'contact', subjectRef: { in: contactRefs } },
+          where: { workspaceId, subjectType: 'contact', subjectRef: { in: mailErase.contactIds } },
         })
       ).count;
     }
 
-    const matchedRefs = new Set<string>([...targetRefs, ...matchedDraftIds]);
-
-    const batchEvents = await tx.outreachBatchEvent.findMany({
-      where: { workspaceId },
-      select: { id: true, detail: true },
-    });
-    for (const batchEvent of batchEvents) {
-      if (jsonContainsUuidRef(batchEvent.detail, matchedRefs)) {
-        await tx.outreachBatchEvent.update({
-          where: { id: batchEvent.id },
-          data: {
-            detail: {
-              redacted: true,
-              reason: 'GDPR_ART17',
-              deletionRequestId,
-            },
-          },
-        });
-        saasDeleted += 1;
-      }
-    }
-
-    const auditPackages = await tx.outreachAuditPackage.findMany({
-      where: { workspaceId },
-      select: { id: true, package: true },
-    });
-    for (const pkgRow of auditPackages) {
-      const scrubbed = scrubAuditPackage(pkgRow.package, contactRefSet, matchedRefs, deletionRequestId);
-      if (scrubbed.changed) {
-        await tx.outreachAuditPackage.update({
-          where: { id: pkgRow.id },
-          data: { package: scrubbed.value as Prisma.InputJsonValue },
-        });
-        saasDeleted += 1;
-      }
-    }
-
+    const matchedRefs = new Set<string>([
+      ...targetRefs, ...matchedDraftIds, ...contactPointIds, ...mailErase.replyIds,
+      ...mailErase.messageIds, ...mailErase.sendIds, ...tokenIds, ...consentIds,
+    ]);
+    const contactLeadRefs = new Set<string>();
+    const erasedLeadRefs = new Set<string>();
     if (companyRef) {
       const matchedQgos = await tx.qgo.findMany({
         where: { workspaceId, canonicalCompanyRef: companyRef },
@@ -782,17 +911,15 @@ export class EventConsumerService implements OnModuleInit {
         })
       ).count;
 
-      const qualifiedLeads = await tx.qualifiedLead.findMany({
-        where: { workspaceId },
-        select: { id: true, leadId: true, snapshot: true },
-      });
-      const matchedQualifiedIds = qualifiedLeads
-        .filter(
-          (row) =>
-            matchedLeadRefs.has(row.leadId.toLowerCase()) ||
-            jsonContainsUuidRef(row.snapshot, targetRefs),
-        )
-        .map((row) => row.id);
+      const matchedQualified = qualifiedLeads.filter(row =>
+        matchedLeadRefs.has(row.leadId.toLowerCase()) || jsonContainsUuidRef(row.snapshot, targetRefs),
+      );
+      const matchedQualifiedIds = matchedQualified.map(row => row.id);
+      for (const ref of [...matchedLeadRefs, ...matchedQualified.flatMap(({ id, leadId }) => [id, leadId])]) {
+        if (UUID.test(ref)) erasedLeadRefs.add(ref.toLowerCase());
+      }
+      for (const ref of [...qgoIds, ...saoIds, ...matchedLeadRefs, ...matchedQualified.flatMap(row =>
+        [row.id, row.leadId, row.eventId])]) matchedRefs.add(ref.toLowerCase());
       if (matchedQualifiedIds.length > 0) {
         saasDeleted += (
           await tx.qualifiedLead.deleteMany({
@@ -800,14 +927,11 @@ export class EventConsumerService implements OnModuleInit {
           })
         ).count;
       }
-    } else if (contactRefs.length > 0) {
-      const qualifiedLeads = await tx.qualifiedLead.findMany({
-        where: { workspaceId },
-        select: { id: true, leadId: true, snapshot: true },
-      });
+    } else {
       for (const row of qualifiedLeads) {
-        const scrubbed = scrubQualifiedLeadContacts(row.snapshot, contactRefSet);
+        const scrubbed = scrubQualifiedLeadContacts(row.snapshot, erasedContactIds);
         if (scrubbed.changed) {
+          contactLeadRefs.add(row.leadId.toLowerCase());
           await tx.qualifiedLead.update({
             where: { id: row.id },
             data: { snapshot: scrubbed.value as Prisma.InputJsonValue },
@@ -817,46 +941,109 @@ export class EventConsumerService implements OnModuleInit {
       }
     }
 
-    const inboxRows = await tx.eventInbox.findMany({
-      where: {
-        workspaceId,
-        eventId: { not: event.eventId },
-        type: { not: 'DeletionCompleted' },
-      },
-      select: { id: true, eventId: true, type: true, payload: true },
+    const redact = historicalProjectionRedactor({
+      companyRef, subjectRefs: targetRefs, recordRefs: matchedRefs, snapshots: qualifiedLeads,
+      addresses: mailErase.addresses, companyNames, auditSubjects,
     });
-    for (const row of inboxRows) {
-      if (jsonContainsUuidRef(row.payload, targetRefs)) {
-        await tx.eventInbox.update({
-          where: { id: row.id },
-          data: {
-            payload: {
-              redacted: true,
-              reason: 'GDPR_ART17',
-              deletionRequestId,
-            },
-          },
+
+    const batchEvents = erasurePages((after, take) => tx.outreachBatchEvent.findMany({
+      where: { workspaceId, ...(after ? { id: { gt: after } } : {}) },
+      orderBy: { id: 'asc' }, take,
+      select: { id: true, detail: true },
+    }));
+    for await (const batchEvent of batchEvents) {
+      if (redact.belongsToOtherSubject(batchEvent.detail)) continue;
+      const detail = jsonContainsUuidRef(batchEvent.detail, matchedRefs)
+        ? { redacted: true, reason: 'GDPR_ART17', deletionRequestId }
+        : redact.json(batchEvent.detail);
+      if (detail !== batchEvent.detail) {
+        await tx.outreachBatchEvent.update({
+          where: { id: batchEvent.id },
+          data: { detail: detail as Prisma.InputJsonValue },
         });
         saasDeleted += 1;
       }
     }
 
-    if (refId) {
+    const auditPackages = erasurePages((after, take) => tx.outreachAuditPackage.findMany({
+      where: { workspaceId, ...(after ? { id: { gt: after } } : {}) },
+      orderBy: { id: 'asc' }, take,
+      select: { id: true, package: true },
+    }));
+    for await (const pkgRow of auditPackages) {
+      const scrubbed = scrubAuditPackage(pkgRow.package, targetRefs, matchedRefs, deletionRequestId);
+      const sanitized = redact.json(scrubbed.value as Prisma.JsonValue);
+      if (sanitized !== pkgRow.package) {
+        await tx.outreachAuditPackage.update({
+          where: { id: pkgRow.id },
+          data: { package: sanitized as Prisma.InputJsonValue },
+        });
+        saasDeleted += 1;
+      }
+    }
+
+    saasDeleted += await eraseHistoricalNotificationsAndAudit(
+      tx, workspaceId, matchedRefs, companyRef ? null : contactLeadRefs, redact,
+    );
+    saasDeleted += await eraseHistoricalPurgeReasons(tx, workspaceId, redact);
+    const inboxRows = erasurePages((after, take) => tx.eventInbox.findMany({
+      where: {
+        workspaceId,
+        eventId: { not: event.eventId },
+        type: { not: 'DeletionCompleted' },
+        ...(after ? { id: { gt: after } } : {}),
+      },
+      orderBy: { id: 'asc' }, take,
+      select: { id: true, type: true, aggregateId: true, payload: true, projectionStatus: true },
+    }));
+    for await (const row of inboxRows) {
+      if (redact.belongsToOtherSubject(row.payload)) continue;
+      if (jsonContainsUuidRef(row.payload, targetRefs)) {
+        let retained: unknown = null;
+        if (!companyRef && (row.type === 'LeadQualified' ||
+            (row.type === 'LeadQualifiedContactsRefreshed' && isContactRefresh(row.payload, row.aggregateId)))) {
+          retained = scrubQualifiedLeadContacts(row.payload, erasedContactIds).value;
+        }
+        const payload = retained && !jsonContainsUuidRef(retained, targetRefs)
+          ? retained : { redacted: true, reason: 'GDPR_ART17', deletionRequestId };
+        await tx.eventInbox.update({ where: { id: row.id }, data: { payload: payload as Prisma.InputJsonValue } });
+        saasDeleted += 1;
+      } else if (row.projectionStatus !== 'PENDING') {
+        const payload = redact.json(row.payload);
+        if (payload !== row.payload) {
+          await tx.eventInbox.update({ where: { id: row.id }, data: { payload: payload as Prisma.InputJsonValue } });
+          saasDeleted += 1;
+        }
+      }
+    }
+
+    await enqueueChannelCleanup(tx, {
+      workspaceId,
+      requestId: subjectCleanupRequestId(deletionRequestId),
+      kind: 'subject',
+      approvedScope: { companyRef, contactRefs, leadRefs: [...erasedLeadRefs] },
+      requestedBy: 'engine.deletion',
+    });
+
+    if (refId || mailErase.pendingReview) {
+      const status = mailErase.pendingReview ? PENDING_FOLLOWUP_ERASURE : 'COMPLETED';
       await tx.deletionMirror.upsert({
-        where: { engineRequestId: refId },
+        where: { engineRequestId: deletionRequestId },
         create: {
           workspaceId,
-          engineRequestId: refId,
-          status: 'COMPLETED',
+          engineRequestId: deletionRequestId,
+          status,
           saasDeleted,
+          at: mailErase.at,
         },
         update: {
-          status: 'COMPLETED',
+          status,
           saasDeleted,
-          at: new Date(),
+          at: mailErase.at,
         },
       });
     }
+    return mailErase.pendingReview;
   }
 
   private async notify(

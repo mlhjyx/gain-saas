@@ -1,36 +1,51 @@
-# gain-saas 文档目录
+# gain-saas 文档索引
 
-本页列出 `gain-saas` 仓内保留的现行说明书与工程规范。
+本页列出 `gain-saas` 仓内全部现行文档（不含第三方框架 `packages/vben/**` 与 `apps/web/CHANGELOG.md`）。
 
-## 仓内说明书
+## 仓级入口与开发
 
-| 主题 | 文档 | 说明 |
-| --- | --- | --- |
-| 仓库概览与本地运行 | [README.md](../README.md) | 仓结构、独立开发环境启动与常用命令 |
-| 工程执行规则 | [AGENTS.md](../AGENTS.md) | 仓边界、工作区约定、开发与 PR 规则 |
-| 文档维护 | [文档目录与维护规则](documentation-rules.md) | 文档放置、归属、更新和清理 |
-| 模块产品设计 | [模块产品总设计模板](shared/templates/product.md) | 职责、流程、外部协作和可验证的验收标准 |
-| 渠道迁入需求 | [Channel Hub 迁入 GainOS 产品需求](product/channel-hub-integration.md) | 内容分发、客户沟通与邮件边界，分阶段验收标准（待验收） |
-| 现役 Web 产品说明 | [apps/web/PRODUCT.md](../apps/web/PRODUCT.md) | 现役 Vue 3 / Vben 5 / Ant Design Vue 角色、导航与功能边界 |
-| 引擎对接与部署 | [deploy/engine-integration.md](../deploy/engine-integration.md) | 身份验签、角色映射、客户 Temporal 机器身份与事件消费 |
-| 引擎 OpenAPI 固定合同 | [packages/engine-client/README.md](../packages/engine-client/README.md) | 离线 pin 校验、`schema.d.ts` 生成与合同升级步骤 |
-
-## `docs/api/` — 公开接口说明
-
-| 文档 | 说明 |
+| 文档 | 用途 |
 | --- | --- |
-| [api/cooperation-intents.md](api/cooperation-intents.md) | 官网合作意向公开端点：字段、CORS、限流、XSS 校验与运营台查询接口 |
+| [README.md](../README.md) | 面向开发者的仓库简介、本地启动步骤、检查命令与发布包构建提示 |
+| [AGENTS.md](../AGENTS.md) | 现行仓内工程规则、目录地图、实测检查命令与不能破坏的约束 |
+| [CLAUDE.md](../CLAUDE.md) | Claude Code 启动入口，指向工作区规则、仓内 `AGENTS.md` 与本索引 |
+| [.github/pull_request_template.md](../.github/pull_request_template.md) | PR 三节中文正文模板 |
+| [文档目录与维护规则](documentation-rules.md) | 文档放置、归属、更新和清理 |
+| [模块产品总设计模板](shared/templates/product.md) | 职责、流程、外部协作和验收标准 |
+| [apps/web/PRODUCT.md](../apps/web/PRODUCT.md) | 现役 Web 产品定位、角色权限、信息架构与品牌文案约束 |
 
-## `docs/engineering/` — 前端发布与界面规范
+## 引擎对接与合同
 
-| 文档 | 说明 |
+| 文档 | 用途 |
 | --- | --- |
-| [engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 本机预览、发布形态、页面级回退与历史深链重定向 |
-| [engineering/ui-design-guidelines.md](engineering/ui-design-guidelines.md) | 运营台与业务流程界面准则及 UX-01 至 UX-16 执行要求 |
-| [engineering/ui-design-system.md](engineering/ui-design-system.md) | Ant Design Vue 企业级组件、token、布局、反馈与判定展示契约 |
+| [deploy/engine-integration.md](../deploy/engine-integration.md) | 引擎 JWT 验签、JWKS TLS、角色 scope 映射、Temporal 机器身份、事件消费与发布包构建前置 |
+| [packages/engine-client/README.md](../packages/engine-client/README.md) | 引擎 OpenAPI 离线 pin 校验、`schema.d.ts` 生成、`used-operations.json` 维护与合同升级步骤 |
 
-## `docs/technical/` — 核心子系统与运行配置
+## 公开接口
 
-| 文档 | 说明 |
+| 文档 | 用途 |
 | --- | --- |
-| [technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录、暖场阶梯与信箱开通清单 |
+| [docs/api/cooperation-intents.md](api/cooperation-intents.md) | 官网合作意向公开接口的请求字段、CORS、限流、XSS 清洗规则与运营台接口 |
+| [整空间物理清理](engineering/workspace-purge.md) | 停用冷却期、临时审批、回执和失败重试 |
+
+## 前端发布与界面规范
+
+| 文档 | 用途 |
+| --- | --- |
+| [docs/engineering/frontend-release-rollback.md](engineering/frontend-release-rollback.md) | 本地预览、发布包 `.env*` 准备、页面级回退步骤与历史深链重定向 |
+| [docs/engineering/ui-design-guidelines.md](engineering/ui-design-guidelines.md) | 运营台与业务流程界面准则及 UX-01 至 UX-16 执行要求 |
+| [docs/engineering/ui-design-system.md](engineering/ui-design-system.md) | Ant Design Vue 4 企业级组件封装、令牌、布局断点与核心业务页展示契约 |
+
+## 外联设施运维
+
+- [跟进空间分类与历史标注](engineering/followup-workspace-class.md)
+
+| 文档 | 用途 |
+| --- | --- |
+| [docs/technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录与自检、暖场阶梯、BYO 信箱接入与上线检查清单 |
+
+## 渠道迁入
+
+| 文档 | 用途 |
+| --- | --- |
+| [Channel Hub 迁入 GainOS 产品需求](product/channel-hub-integration.md) | 内容分发、客户沟通与邮件迁入范围 |

@@ -6,7 +6,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Prisma } from '@prisma/client';
+import { Prisma, type CampaignExecutionAuthorization } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -17,6 +17,7 @@ import {
   hashOutreachDraftSet,
   hashOutreachDrafts,
 } from '../outreach/outreach-content.js';
+import { requireOutreachUser } from '../outreach/outreach-actor.js';
 import { lockOutreachBatch } from '../outreach/outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { CampaignTokenSigner } from './campaign-token.signer.js';
@@ -33,6 +34,18 @@ export interface OutreachIssuerTenant {
 function conflict(code: string, message: string): never {
   throw new ConflictException({ error: { code, message } });
 }
+function assertAuthorizationCanRenewForSend(authorization: CampaignExecutionAuthorization | null): void {
+  if (!authorization) {
+    conflict('CAMPAIGN_AUTHORIZATION_INVALID', '批次关联的发信授权已不存在');
+  }
+  if (authorization.state === 'REVOKED' || authorization.revokedAt) {
+    conflict('CAMPAIGN_AUTHORIZATION_REVOKED', '这批邮件的发信授权已被撤销');
+  }
+  if (authorization.state === 'CONSUMED' || authorization.uses >= authorization.maxUses) {
+    conflict('CAMPAIGN_AUTHORIZATION_USES_EXHAUSTED', '这批邮件的发信授权次数已用完');
+  }
+}
+
 function notFound(): never {
   throw new NotFoundException({
     error: { code: 'OUTREACH_BATCH_NOT_FOUND', message: '触达批次不存在' },
@@ -46,7 +59,7 @@ function notFound(): never {
  * batchId / 收件人集合哈希 / 草稿集哈希 / caps（env 上界）/ schedule / budget / jurisdiction。
  * 哈希函数与消费端（outreach-authorization.consumer）共用 outreach-content.ts 的同一实现。
  * 幂等：批次已绑定「未过期的 ISSUED 授权」时直接返回；REVOKED/过期则签发新授权并改绑。
- * 默认不自动签发（OUTREACH_AUTHORIZATION_AUTO_ISSUE=false）；可经管理员端点在批次批准后手动签发。
+ * 管理员点批次发送时可按需签发，有效授权复用，撤销和用尽的授权不会在发送时自动重签。
  */
 @Injectable()
 export class OutreachAuthorizationIssuer {
@@ -58,13 +71,18 @@ export class OutreachAuthorizationIssuer {
     @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
-  async issue(tenant: OutreachIssuerTenant, batchId: string) {
+  async issue(
+    tenant: OutreachIssuerTenant,
+    batchId: string,
+    options: { forSend?: boolean } = {},
+  ) {
+    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     const { batch, existing } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const foundBatch = await tx.outreachBatch.findFirst({
         where: { id: batchId, workspaceId: tenant.workspaceId },
         include: {
-          drafts: { orderBy: { createdAt: 'asc' } },
+          drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
           approvals: {
             where: { state: 'APPROVED' },
             orderBy: { decidedAt: 'desc' },
@@ -108,6 +126,7 @@ export class OutreachAuthorizationIssuer {
     }
 
     const now = new Date();
+    if (options.forSend && batch.authorizationId) assertAuthorizationCanRenewForSend(existing);
     if (existing && existing.state === 'ISSUED' && existing.expiresAt.getTime() > now.getTime()) {
       return { authorization: existing, created: false };
     }
@@ -184,6 +203,17 @@ export class OutreachAuthorizationIssuer {
       if (current?.status !== 'QUEUED' || current.authorizationId !== batch.authorizationId ||
         current.contentHash !== batch.contentHash || approval.expiresAt.getTime() <= Date.now()) {
         conflict('OUTREACH_APPROVAL_CHANGED', '批次的状态、批准或授权已变化，请重新读取后签发');
+      }
+      if (options.forSend && current.authorizationId) {
+        await tx.$executeRaw(Prisma.sql`
+          SELECT id FROM public.campaign_execution_authorization
+          WHERE id = ${current.authorizationId}::uuid AND workspace_id = ${tenant.workspaceId}::uuid
+          FOR UPDATE
+        `);
+        const previous = await tx.campaignExecutionAuthorization.findFirst({
+          where: { id: current.authorizationId, workspaceId: tenant.workspaceId },
+        });
+        assertAuthorizationCanRenewForSend(previous);
       }
       const row = await tx.campaignExecutionAuthorization.create({
         data: {

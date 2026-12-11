@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
 
+import { preferences } from '@vben/preferences';
 import { Alert, Button, Form, Input, Modal, RadioGroup, RadioButton, Skeleton } from 'ant-design-vue';
 
 import { feedback } from '#/feedback';
@@ -9,7 +10,7 @@ import { $t } from '#/locales';
 import EmptyState from '#/components/gainos/empty-state.vue';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
 
-import { failureText, gainosApi, type MembersResponse } from '#/api/gainos';
+import { failureText, gainosApi, type MembersResponse, type WorkspaceJoinRequest } from '#/api/gainos';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { copyText } from '#/utils/clipboard';
 
@@ -21,6 +22,8 @@ const loading = ref(true);
 const error = ref<string | null>(null);
 const data = ref<MembersResponse>({ members: [], invitations: [] });
 
+const requests = ref<WorkspaceJoinRequest[]>([]);
+const deciding = ref<string | null>(null);
 const inviteOpen = ref(false);
 const inviteForm = reactive({ email: '', role: 'member' as 'admin' | 'member' });
 const inviteError = ref<string | null>(null);
@@ -32,11 +35,28 @@ async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    data.value = (await gainosApi.members()) ?? { members: [], invitations: [] };
+    await Promise.all([
+      ensureLoaded(),
+      gainosApi.members().then(result => { data.value = result ?? { members: [], invitations: [] }; }),
+    ]);
+    requests.value = isAdmin.value ? await gainosApi.joinRequests() : [];
   } catch (err) {
     error.value = failureText(err).title;
   } finally {
     loading.value = false;
+  }
+}
+
+async function decide(id: string, action: 'approve' | 'reject') {
+  if (!isAdmin.value || deciding.value) return;
+  deciding.value = id;
+  try {
+    await gainosApi.decideJoinRequest(id, action);
+    await load();
+  } catch (err) {
+    error.value = failureText(err).title;
+  } finally {
+    deciding.value = null;
   }
 }
 
@@ -111,7 +131,7 @@ function remove(id: string): void {
 }
 
 onMounted(() => {
-  void Promise.all([ensureLoaded(), load()]);
+  void load();
 });
 </script>
 
@@ -186,6 +206,23 @@ onMounted(() => {
                 @click="m.role === 'member' && changeRole(m.id, 'admin')"
               >{{ $t('gainos.members.roleAdmin') }}</Button>
               <Button danger size="small" @click="remove(m.id)">{{ $t('gainos.members.remove') }}</Button>
+            </div>
+          </li>
+        </ul>
+      </section>
+
+      <section v-if="isAdmin" class="mb__card">
+        <h2>{{ $t('gainos.members.joinRequests') }}</h2>
+        <p v-if="!requests.length">{{ $t('gainos.members.noJoinRequests') }}</p>
+        <ul v-else class="mb__list">
+          <li v-for="request in requests" :key="request.id" class="mb__row">
+            <div class="mb__who">
+              <strong>{{ request.email }}</strong>
+              <small>{{ request.companyName }} · <time :datetime="request.createdAt">{{ new Date(request.createdAt).toLocaleString(preferences.app.locale) }}</time></small>
+            </div>
+            <div class="mb__acts">
+              <Button size="small" type="primary" :disabled="!!deciding" @click="decide(request.id, 'approve')">{{ $t('gainos.members.approveJoin') }}</Button>
+              <Button danger size="small" :disabled="!!deciding" @click="decide(request.id, 'reject')">{{ $t('gainos.members.rejectJoin') }}</Button>
             </div>
           </li>
         </ul>

@@ -193,6 +193,9 @@ const headerStatusLabel = computed(() => {
           <span>
             {{ $t('gainos.streaming.l1Excluded', { count: progress.l1.excluded }) }}
           </span>
+          <span v-if="progress.l1.webEmailsFound !== null">
+            {{ $t('gainos.streaming.l1WebEmails', { count: progress.l1.webEmailsFound }) }}
+          </span>
           <span v-if="progress.httpFirstRatioPct !== null" class="spb-metric--accent">
             {{ $t('gainos.streaming.httpFirstRatio', { pct: progress.httpFirstRatioPct }) }}
           </span>
@@ -225,9 +228,8 @@ const headerStatusLabel = computed(() => {
           <span>
             {{ $t('gainos.streaming.l2Contacts', { count: progress.l2.contactsFound }) }}
           </span>
-          <span class="spb-metric--strong">
-            {{ $t('gainos.streaming.l2VerifiedEmails', { count: progress.l2.verifiedEmails }) }}
-          </span>
+          <span>{{ $t('gainos.streaming.validEmails', { count: progress.l2.validEmailCount ?? $t('gainos.streaming.unmeasured') }) }}</span>
+          <span>{{ $t('gainos.streaming.validNamedEmails', { count: progress.l2.validNamedEmailCount ?? $t('gainos.streaming.unmeasured') }) }}</span>
         </div>
       </div>
     </div>

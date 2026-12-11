@@ -4,6 +4,8 @@
  * - DSN 退信（multipart/report; report-type=delivery-status）：解析 Status/Action/收件人/原邮件 id，
  *   5.x.x=硬退（永久压制），4.x.x=软退（计数，不压制）；
  * - ARF 投诉（report-type=feedback-report）：Feedback-Type + 原收件人/原邮件 id。
+ * - 文本按 Content-Type 声明的 charset 解码（UTF-8 / GBK·GB2312·GB18030 / Big5 等），
+ *   头部按 RFC 2047 声明的 charset 解码；全程保留原始字节，不再一律按 UTF-8 解码。
  * 只覆盖产品会收到的邮件形态（纯文本 / multipart / base64 / quoted-printable），不做完整 MIME。
  */
 
@@ -29,10 +31,11 @@ export interface ParsedEmail {
   reportType: string | null;
   parts: EmailPart[];
   textBody: string;
+  htmlBody?: string;
 }
 
 function splitHeaderBlock(block: string): EmailHeaders {
-  const headers: EmailHeaders = {};
+  const headers: EmailHeaders = Object.create(null) as EmailHeaders;
   let lastName: string | null = null;
   for (const line of block.split('\n')) {
     if (!line.trim()) continue;
@@ -88,8 +91,8 @@ function parseContentType(value: string | null): {
   return { mediaType: typePart.trim().toLowerCase(), params };
 }
 
-function decodeQuotedPrintable(input: string): string {
-  const withoutSoftBreaks = input.replace(/=\n/g, '');
+function decodeQuotedPrintable(input: string): Buffer {
+  const withoutSoftBreaks = input.replace(/=\r?\n/g, '');
   const bytes: number[] = [];
   for (let index = 0; index < withoutSoftBreaks.length; index += 1) {
     const char = withoutSoftBreaks[index];
@@ -103,16 +106,77 @@ function decodeQuotedPrintable(input: string): string {
     }
     bytes.push(char.charCodeAt(0) & 0xff);
   }
-  return Buffer.from(bytes).toString('utf8');
+  return Buffer.from(bytes);
 }
 
-function decodeBody(body: string, encoding: string | null): string {
-  const cte = (encoding ?? '').toLowerCase();
-  if (cte === 'base64') {
-    return Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8');
-  }
+/**
+ * 传输编码 → 原始字节。入参是 latin1 保字节字符串（每字符对应 1 字节），
+ * base64 / quoted-printable 先还原字节，7bit/8bit/binary 直接按字节还原；
+ * 文本 charset 解码在拿到 Content-Type 的 charset 之后进行。
+ */
+function decodeTransferEncoding(body: string, encoding: string | null): Buffer {
+  const cte = (encoding ?? '').trim().toLowerCase();
+  if (cte === 'base64') return Buffer.from(body.replace(/\s+/g, ''), 'base64');
   if (cte === 'quoted-printable') return decodeQuotedPrintable(body);
-  return body;
+  return Buffer.from(body, 'latin1');
+}
+
+const CHARSET_ALIASES: Readonly<Record<string, string>> = {
+  utf8: 'utf-8',
+  'utf-8': 'utf-8',
+  gb2312: 'gb18030',
+  gb2312_80: 'gb18030',
+  gbk: 'gb18030',
+  'x-gbk': 'gb18030',
+  gb18030: 'gb18030',
+  big5: 'big5',
+  'big5-hkscs': 'big5',
+  shift_jis: 'shift_jis',
+  'shift-jis': 'shift_jis',
+  sjis: 'shift_jis',
+  'windows-31j': 'shift_jis',
+  'euc-jp': 'euc-jp',
+  euc_jp: 'euc-jp',
+  'iso-2022-jp': 'iso-2022-jp',
+  'euc-kr': 'euc-kr',
+  euc_kr: 'euc-kr',
+  'windows-1252': 'latin1',
+  latin1: 'latin1',
+  'iso-8859-1': 'latin1',
+};
+
+function normalizeCharset(raw: string | null | undefined): string | null {
+  const charset = raw?.trim().toLowerCase().replace(/^["']|["']$/g, '') ?? '';
+  if (!charset) return null;
+  return CHARSET_ALIASES[charset] ?? charset;
+}
+
+function tryDecodeStrict(bytes: Buffer, encoding: string): string | null {
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 按声明 charset 解码文本；未声明或声明不可用时依次尝试 UTF-8、GB18030（兼容 GBK/GB2312），
+ * 仍失败则 UTF-8 宽松解码。修复中文/日文/繁体邮件乱码（旧实现一律按 UTF-8 解码）。
+ */
+function decodeTextBytes(bytes: Buffer, charset?: string | null): string {
+  const declared = normalizeCharset(charset);
+  // latin1 系与旧实现保持一致（逐字节映射），不做 windows-1252 曲线转换。
+  if (declared === 'latin1') return bytes.toString('latin1');
+  const candidates = new Set<string>();
+  if (declared) candidates.add(declared);
+  candidates.add('utf-8');
+  candidates.add('gb18030');
+  for (const encoding of candidates) {
+    if (encoding === 'latin1') continue;
+    const decoded = tryDecodeStrict(bytes, encoding);
+    if (decoded !== null) return decoded;
+  }
+  return bytes.toString('utf8');
 }
 
 function splitMultipart(body: string, boundary: string): string[] {
@@ -133,7 +197,7 @@ export function normalizeMessageId(value: string | null | undefined): string | n
   return id || null;
 }
 
-const MAX_RAW_EMAIL_BYTES = 256 * 1024;
+export const MAX_RAW_EMAIL_BYTES = 256 * 1024;
 const MAX_MIME_DEPTH = 6;
 
 function decodeRfc2047Word(charset: string, encoding: string, encoded: string): string {
@@ -156,22 +220,31 @@ function decodeRfc2047Word(charset: string, encoding: string, encoded: string): 
   } else {
     return encoded;
   }
-  const lower = charset.toLowerCase();
-  if (lower === 'iso-8859-1' || lower === 'latin1' || lower === 'windows-1252') {
+  const lower = normalizeCharset(charset);
+  if (lower === 'latin1') {
     return bytes.toString('latin1');
   }
-  return bytes.toString('utf8');
+  return decodeTextBytes(bytes, charset);
 }
 
-/** 解码 RFC 2047 邮件头（=?UTF-8?B?...?= / =?ISO-8859-1?Q?...?=）。 */
+/** 解码 RFC 2047 邮件头（=?UTF-8?B?...?= / =?GBK?Q?...?= 等，按声明 charset 解码）。 */
 export function decodeRfc2047Header(value: string | null): string | null {
   if (!value) return null;
   // RFC 2047 §6.2：相邻编码词之间的空白应折叠消除。
   const collapsed = value.replace(/\?=\s+=\?/g, '?==?');
-  return collapsed.replace(
+  let decodedWord = false;
+  const decoded = collapsed.replace(
     /=\?([^?\s]+)\?([bBqQ])\?([^?\s]+)\?=/g,
-    (_full, charset: string, enc: string, payload: string) => decodeRfc2047Word(charset, enc, payload),
+    (_full, charset: string, enc: string, payload: string) => {
+      decodedWord = true;
+      return decodeRfc2047Word(charset, enc, payload);
+    },
   );
+  // 少数老客户端直接发 8bit 头字节（非 RFC2047）：整段按字节做 UTF-8/GB18030 兜底。
+  if (!decodedWord && /[\u0080-\u00ff]/u.test(decoded)) {
+    return decodeTextBytes(Buffer.from(decoded, 'latin1'), null);
+  }
+  return decoded;
 }
 
 function collectMultipartParts(body: string, boundary: string, depth: number, acc: EmailPart[]): void {
@@ -183,35 +256,45 @@ function collectMultipartParts(body: string, boundary: string, depth: number, ac
       collectMultipartParts(parsed.body, partType.params.boundary, depth + 1, acc);
       continue;
     }
+    const bytes = decodeTransferEncoding(
+      parsed.body,
+      headerValue(parsed.headers, 'content-transfer-encoding'),
+    );
     acc.push({
       contentType: partType.mediaType,
       reportType: partType.params['report-type'] ?? null,
       headers: parsed.headers,
-      body: decodeBody(
-        parsed.body,
-        headerValue(parsed.headers, 'content-transfer-encoding'),
-      ),
+      body: decodeTextBytes(bytes, partType.params.charset ?? null),
     });
   }
 }
 
-export function parseEmail(raw: string): ParsedEmail {
-  const safeRaw =
-    Buffer.byteLength(raw, 'utf8') > MAX_RAW_EMAIL_BYTES
-      ? Buffer.from(raw, 'utf8').subarray(0, MAX_RAW_EMAIL_BYTES).toString('utf8')
-      : raw;
+export function parseEmail(raw: string | Buffer): ParsedEmail {
+  // 入站字节：IMAP 直接传 Buffer；HTTP 粘贴登记入口传 UTF-8 字符串。统一收敛为字节后，
+  // 用 latin1 字符串做 MIME 结构解析（每字符 1 字节），文本再按 Content-Type 的 charset 解码。
+  const input = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8');
+  const safeBytes =
+    input.length > MAX_RAW_EMAIL_BYTES ? input.subarray(0, MAX_RAW_EMAIL_BYTES) : input;
+  const safeRaw = safeBytes.toString('latin1');
   const top = splitHeadersAndBody(safeRaw);
   const contentType = parseContentType(headerValue(top.headers, 'content-type'));
   const parts: EmailPart[] = [];
   if (contentType.mediaType.startsWith('multipart/') && contentType.params.boundary) {
     collectMultipartParts(top.body, contentType.params.boundary, 0, parts);
   }
-  const directText =
-    contentType.mediaType === 'text/plain'
-      ? decodeBody(top.body, headerValue(top.headers, 'content-transfer-encoding'))
-      : null;
-  const textBody =
-    directText ?? parts.find((part) => part.contentType === 'text/plain')?.body ?? '';
+  const displayParts = parts.filter((part) =>
+    !/^attachment\b/i.test(headerValue(part.headers, 'content-disposition') ?? ''),
+  );
+  const directBody = contentType.mediaType === 'text/plain' || contentType.mediaType === 'text/html'
+    ? decodeTextBytes(
+        decodeTransferEncoding(top.body, headerValue(top.headers, 'content-transfer-encoding')),
+        contentType.params.charset ?? null,
+      )
+    : undefined;
+  const textBody = (contentType.mediaType === 'text/plain' ? directBody : undefined)
+    ?? displayParts.find((part) => part.contentType === 'text/plain')?.body ?? '';
+  const htmlBody = (contentType.mediaType === 'text/html' ? directBody : undefined)
+    ?? displayParts.find((part) => part.contentType === 'text/html')?.body;
   const references = (headerValue(top.headers, 'references') ?? '')
     .split(/\s+/)
     .map((value) => normalizeMessageId(value))
@@ -227,6 +310,7 @@ export function parseEmail(raw: string): ParsedEmail {
     reportType: contentType.params['report-type'] ?? null,
     parts,
     textBody,
+    ...(htmlBody !== undefined ? { htmlBody } : {}),
   };
 }
 

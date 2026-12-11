@@ -1,16 +1,53 @@
 <script lang="ts" setup>
+import DispatchReviews from './dispatch-reviews.vue';
 import { computed, ref, watch } from 'vue';
 
 import { formatDateTime } from '@gain-saas/shared';
 
 import { feedback } from '#/feedback';
+import { preferences } from '@vben/preferences';
+
+import { opsErrorText } from '#/api/ops-error';
+import { $t } from '#/locales';
 
 defineOptions({ name: 'OpsWorkspaceGovernance' });
 
 type Row = Record<string, any>;
 
+interface PlannerRecovery {
+  jobId: string;
+  campaignId: string;
+  disposedAt: string;
+  responsibleUserId: string | null;
+  lateSuccessAt: string | null;
+  lateFailureAt: string | null;
+  lateFailureEventAt: string | null;
+}
+
+interface PurgeEligibility {
+  inactiveSince: string | null;
+  cooldownDays: number;
+  remainingDays: number | null;
+  blockedBy: 'active' | 'cooldown' | 'purged' | 'unknown' | null;
+  configured: boolean;
+  canExecute: boolean;
+  canRequestApproval: boolean;
+  canApproveRequest: boolean;
+  approvalPendingForOtherExecutor: boolean;
+  approvalReady: boolean;
+  approval: {
+    id: string;
+    reason: string;
+    requestedBy: string;
+    approvedBy: string | null;
+    approvedAt: string | null;
+    expiresAt: string;
+  } | null;
+}
+
 const props = defineProps<{
   selectedWorkspaceId: string;
+  statusUpdatedAt?: string;
 }>();
 
 const emit = defineEmits<{
@@ -19,12 +56,23 @@ const emit = defineEmits<{
   (e: 'purged'): void;
 }>();
 
+const plannerRecovery = ref<PlannerRecovery[]>([]);
+const plannerJobFilter = ref('');
+const plannerNext = ref<string | null>(null);
+const plannerLoading = ref(false);
+const plannerError = ref<string | null>(null);
+let plannerRequest = 0;
+
 const reconcileData = ref<Row | null>(null);
 const reconcileLoading = ref(false);
 const detailLoading = ref(false);
 const detail = ref<Row | null>(null);
 const storageQuotaData = ref<Row | null>(null);
 const purgeReceipt = ref<Row | null>(null);
+const purgeEligibility = ref<PurgeEligibility | null>(null);
+const approvalReason = ref('');
+const approvalSaving = ref(false);
+let detailRequest = 0;
 const quotaSaving = ref(false);
 const purging = ref(false);
 
@@ -45,12 +93,38 @@ const isPurgeRetry = computed(
   () => purgeReceipt.value?.status === 'FAILED' && detail.value?.workspace?.statusNote === 'PURGED',
 );
 
+const expiry = computed(() => purgeEligibility.value?.approval?.expiresAt);
+watch(expiry, (expiresAt, _, onCleanup) => {
+  if (!expiresAt) return;
+  const timer = window.setTimeout(
+    () => void loadDetail(props.selectedWorkspaceId),
+    Math.max(1000, Date.parse(expiresAt) - Date.now()),
+  );
+  onCleanup(() => window.clearTimeout(timer));
+});
+
+const purgeBlock = computed(() => {
+  const eligibility = purgeEligibility.value;
+  if (!eligibility) return $t('opsWave3.purge.unavailable');
+  if (!eligibility.canExecute) return $t('opsWave3.purge.forbidden');
+  if (!eligibility.configured) return $t('opsWave3.purge.unavailable');
+  if (isPurgeRetry.value) return '';
+  if (purgeReceipt.value?.status === 'IN_PROGRESS') return $t('opsWave3.purge.inProgress');
+  if (eligibility.blockedBy === 'active') return $t('opsWave3.purge.active');
+  if (eligibility.blockedBy === 'purged') return $t('opsWave3.purge.purged');
+  if (eligibility.approvalReady) return '';
+  if (eligibility.blockedBy === 'unknown') return $t('opsWave3.purge.unknown');
+  if (eligibility.blockedBy === 'cooldown') return $t('opsWave3.purge.cooldown', { days: eligibility.cooldownDays });
+  return '';
+});
+
 const canPurge = computed(() => {
   const workspace = detail.value?.workspace;
   const name = workspace?.name;
   const status = purgeReceipt.value?.status;
   return Boolean(
     !detailLoading.value &&
+    !purgeBlock.value &&
     workspace?.id === props.selectedWorkspaceId &&
     typeof name === 'string' &&
     name.length > 0 &&
@@ -70,8 +144,8 @@ function confirmDanger(options: {
     feedback.confirm({
       title: options.title,
       content: options.content,
-      okText: options.okText ?? '确认执行',
-      cancelText: '取消',
+      okText: options.okText ?? $t('opsWave3.common.confirm'),
+      cancelText: $t('opsWave3.common.cancel'),
       okType: 'danger',
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
@@ -80,16 +154,52 @@ function confirmDanger(options: {
 }
 
 async function api<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    ...init,
-  });
+  const headers = new Headers({ 'content-type': 'application/json', 'Accept-Language': preferences.app.locale });
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  const response = await fetch(path, { credentials: 'include', ...init, headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(body?.error?.message ?? body?.message ?? `HTTP ${response.status}`);
+    let fallback: string | undefined;
+    if (/\/purge(?:\/|$)/.test(path)) {
+      fallback = response.status === 502
+        ? $t('opsWave3.purge.errors.ENGINE_PURGE_FAILED')
+        : $t('opsWave3.purge.errors.unexpected', { status: response.status });
+      const code = body?.error?.code;
+      if (typeof code === 'string') {
+        const key = `opsWave3.purge.errors.${code}`;
+        const translated = $t(key);
+        if (translated !== key) fallback = translated;
+      }
+    }
+    throw new Error(opsErrorText(body, response.status, fallback));
   }
   return body as T;
+}
+
+async function loadPlannerRecovery(after?: string) {
+  const request = ++plannerRequest;
+  const workspaceId = props.selectedWorkspaceId;
+  if (!after) plannerRecovery.value = [];
+  plannerNext.value = null;
+  plannerError.value = null;
+  plannerLoading.value = Boolean(workspaceId);
+  if (!workspaceId) return;
+  const query = new URLSearchParams();
+  const jobId = plannerJobFilter.value.trim();
+  if (jobId) query.set('jobId', jobId);
+  if (after) query.set('after', after);
+  try {
+    const page = await api<{ items: PlannerRecovery[]; next: string | null }>(
+      `/api/ops/workspaces/${encodeURIComponent(workspaceId)}/campaign-plan-recoveries?${query}`,
+    );
+    if (request !== plannerRequest) return;
+    plannerRecovery.value.push(...page.items);
+    plannerNext.value = page.next;
+  } catch (err) {
+    if (request === plannerRequest) plannerError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (request === plannerRequest) plannerLoading.value = false;
+  }
 }
 
 function fmtTime(value?: string | null): string {
@@ -174,16 +284,19 @@ async function loadReconcile(): Promise<void> {
 }
 
 async function loadDetail(workspaceId: string): Promise<void> {
+  const request = ++detailRequest;
   if (!workspaceId) {
     detailLoading.value = false;
     detail.value = null;
     storageQuotaData.value = null;
     purgeReceipt.value = null;
+    purgeEligibility.value = null;
     return;
   }
   detailLoading.value = true;
+  purgeEligibility.value = null;
   try {
-    const [detailRes, quotaRes, purgeRes] = await Promise.all([
+    const [detailRes, quotaRes, purgeRes, eligibilityRes] = await Promise.all([
       api<{ data: Row }>(`/api/ops/workspaces/${encodeURIComponent(workspaceId)}/detail`),
       api<{ data: Row | null }>(`/api/ops/workspaces/${encodeURIComponent(workspaceId)}/storage-quota`).catch(
         () => ({ data: null }),
@@ -191,11 +304,15 @@ async function loadDetail(workspaceId: string): Promise<void> {
       api<{ data: Row | null }>(`/api/ops/workspaces/${encodeURIComponent(workspaceId)}/purge`).catch(() => ({
         data: null,
       })),
+      api<{ data: PurgeEligibility }>(`/api/ops/workspaces/${encodeURIComponent(workspaceId)}/purge/eligibility`).catch(
+        () => ({ data: null }),
+      ),
     ]);
-    if (workspaceId !== props.selectedWorkspaceId) return;
+    if (request !== detailRequest) return;
     detail.value = detailRes.data ?? null;
     storageQuotaData.value = quotaRes.data ?? null;
     purgeReceipt.value = purgeRes.data ?? null;
+    purgeEligibility.value = eligibilityRes.data;
     const quota = storageQuotaData.value ?? detail.value?.storageQuota;
     if (quota) {
       quotaForm.value = {
@@ -210,9 +327,9 @@ async function loadDetail(workspaceId: string): Promise<void> {
       confirmName: '',
     };
   } catch (err) {
-    emit('error', err instanceof Error ? err.message : String(err));
+    if (request === detailRequest) emit('error', err instanceof Error ? err.message : String(err));
   } finally {
-    if (workspaceId === props.selectedWorkspaceId) detailLoading.value = false;
+    if (request === detailRequest) detailLoading.value = false;
   }
 }
 
@@ -243,20 +360,52 @@ async function saveStorageQuota(): Promise<void> {
   }
 }
 
+async function changeApproval(approve: boolean): Promise<void> {
+  const wsId = props.selectedWorkspaceId;
+  const eligibility = purgeEligibility.value;
+  const request = eligibility?.approval;
+  if (!wsId || approvalSaving.value) return;
+  if (approve && (!eligibility?.canApproveRequest || !request)) return;
+  const reason = approvalReason.value.trim();
+  if (!approve && (!eligibility?.canRequestApproval || !reason)) return;
+  const path = `/api/ops/workspaces/${encodeURIComponent(wsId)}/purge/approvals`;
+  approvalSaving.value = true;
+  try {
+    if (approve && request) {
+      const confirmed = await confirmDanger({
+        title: $t('opsWave3.purge.approve'),
+        content: $t('opsWave3.purge.approveConfirm', { name: detail.value?.workspace?.name, id: wsId, reason: request.reason }),
+        okText: $t('opsWave3.purge.approve'),
+      });
+      if (!confirmed || props.selectedWorkspaceId !== wsId) return;
+      await api(`${path}/${encodeURIComponent(request.id)}/approve`, { method: 'POST' });
+    } else {
+      await api(path, { method: 'POST', body: JSON.stringify({ reason }) });
+    }
+    emit('notice', $t(approve ? 'opsWave3.purge.approvedNotice' : 'opsWave3.purge.requestedNotice'));
+    if (props.selectedWorkspaceId === wsId) approvalReason.value = '';
+  } catch (err) {
+    emit('error', err instanceof Error ? err.message : String(err));
+  } finally {
+    approvalSaving.value = false;
+    if (props.selectedWorkspaceId === wsId) await loadDetail(wsId);
+  }
+}
+
 async function executePurge(): Promise<void> {
   const wsId = props.selectedWorkspaceId;
   if (!wsId || !canPurge.value || purging.value) return;
   const { confirmName, idempotencyKey } = purgeForm.value;
   const retry = isPurgeRetry.value;
+  const approvalId = !retry && purgeEligibility.value?.approvalReady ? purgeEligibility.value.approval?.id : undefined;
   purging.value = true;
   try {
     const confirmed = await confirmDanger({
-      title: retry ? '重试引擎侧清理' : '高危操作：确认整空间物理清理',
+      title: $t(retry ? 'opsWave3.purge.retry' : 'opsWave3.purge.confirmTitle'),
       content: retry
-        ? `工作空间（ID: ${wsId}）本地数据已清理，上次引擎侧清理失败。确认用原幂等键重试引擎侧清理？`
-        : `确认对工作空间「${confirmName}」（ID: ${wsId}）执行整空间物理清理？` +
-          '清理会立即吊销全部会话、停用事件游标、清空 gain_saas 租户数据并通知引擎清理数据库与对象存储。此操作不可撤销，没有撤回期，执行前请核实客户授权与空间 ID。',
-      okText: retry ? '确认重试' : '确认清理',
+        ? $t('opsWave3.purge.retryConfirm', { id: wsId })
+        : $t('opsWave3.purge.confirmBody', { name: confirmName, id: wsId }),
+      okText: $t(retry ? 'opsWave3.purge.confirmRetry' : 'opsWave3.purge.confirmAction'),
     });
     if (!confirmed || props.selectedWorkspaceId !== wsId) return;
     const res = await api<{ data: Row }>(`/api/ops/workspaces/${encodeURIComponent(wsId)}/purge`, {
@@ -264,6 +413,7 @@ async function executePurge(): Promise<void> {
       body: JSON.stringify({
         idempotencyKey: idempotencyKey.trim() || `purge-${wsId}`,
         ...(retry ? {} : { confirmName }),
+        ...(approvalId ? { approvalId } : {}),
       }),
     });
     if (props.selectedWorkspaceId !== wsId) {
@@ -271,7 +421,7 @@ async function executePurge(): Promise<void> {
       return;
     }
     purgeReceipt.value = res.data ?? null;
-    emit('notice', `工作空间 ${wsId} 物理清理已提交（回执状态：${purgeReceipt.value?.status ?? 'COMPLETED'}）`);
+    emit('notice', $t('opsWave3.purge.submitted', { id: wsId, status: purgeReceipt.value?.status ?? 'COMPLETED' }));
     emit('purged');
     await loadDetail(wsId);
   } catch (err) {
@@ -285,15 +435,72 @@ async function executePurge(): Promise<void> {
 watch(
   () => props.selectedWorkspaceId,
   (id) => {
+    approvalReason.value = '';
+    plannerJobFilter.value = '';
+    void loadPlannerRecovery();
     void loadDetail(id);
   },
   { immediate: true },
 );
+watch(() => props.statusUpdatedAt, () => {
+  void loadDetail(props.selectedWorkspaceId);
+});
 </script>
 
 <template>
   <!-- terms-lint-disable-file: 运营台租户治理面板，供平台运营核对跨库对账、配额与整空间物理清理 -->
   <div class="ops__stack" data-gs="ops-workspace-governance">
+    <DispatchReviews v-if="selectedWorkspaceId" :workspace-id="selectedWorkspaceId" :api="api" />
+    <article v-if="selectedWorkspaceId" class="ops__card ops__card--wide" data-gs="ops-planner-recovery">
+      <h3>{{ $t('gainosP0.campaigns.plannerOpsTitle') }}</h3>
+      <form class="ops__toolbar" @submit.prevent="loadPlannerRecovery()">
+        <label for="planner-job-filter">{{ $t('gainosP0.campaigns.plannerOpsJob') }}</label>
+        <input
+          id="planner-job-filter"
+          v-model="plannerJobFilter"
+          maxlength="36"
+          :placeholder="$t('gainosP0.campaigns.plannerOpsJobPlaceholder')"
+          @input="plannerNext = null"
+        />
+        <button type="submit" class="ops__btn" :disabled="plannerLoading">
+          {{ $t('gainosP0.campaigns.plannerOpsSearch') }}
+        </button>
+      </form>
+      <p v-if="plannerError" role="alert">{{ plannerError }}</p>
+      <p v-else-if="!plannerLoading && !plannerRecovery.length">{{ $t('gainosP0.campaigns.plannerOpsEmpty') }}</p>
+      <div v-if="plannerRecovery.length" class="ops__table-wrap">
+        <table class="ops__table">
+          <thead>
+            <tr>
+              <th>{{ $t('gainosP0.campaigns.plannerOpsJob') }}</th>
+              <th>{{ $t('gainos.menu.campaigns') }}</th>
+              <th>{{ $t('gainosP0.campaigns.plannerOpsDisposition') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in plannerRecovery" :key="row.jobId">
+              <td><code>{{ row.jobId }}</code></td>
+              <td><code>{{ row.campaignId }}</code></td>
+              <td>
+                {{ $t(row.responsibleUserId
+                  ? 'gainosP0.campaigns.plannerOwnerNotified'
+                  : 'gainosP0.campaigns.plannerQueuedForOps', { at: fmtTime(row.disposedAt) }) }}
+                <p v-if="row.lateSuccessAt">
+                  {{ $t('gainosP0.campaigns.plannerLateSuccess', { at: fmtTime(row.lateSuccessAt) }) }}
+                </p>
+                <p v-if="row.lateFailureAt || row.lateFailureEventAt">
+                  {{ $t('gainosP0.campaigns.plannerLateFailure', { at: fmtTime(row.lateFailureAt ?? row.lateFailureEventAt) }) }}
+                </p>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <button v-if="plannerNext" type="button" class="ops__btn" @click="loadPlannerRecovery(plannerNext)">
+          {{ $t('gainosP0.campaigns.plannerOpsMore') }}
+        </button>
+      </div>
+    </article>
+
     <article class="ops__card ops__card--wide">
       <div class="ops__toolbar">
         <h3>跨库工作空间对账（gain_saas ↔ 引擎）</h3>
@@ -418,17 +625,58 @@ watch(
         <hr class="ops__divider" />
 
         <div class="ops__stack" data-gs="ops-workspace-purge-section">
-          <h4 class="ops__subhead">整空间物理清理（无 PII 回执）</h4>
           <div class="ops__toolbar">
-            <label class="ops__gov-label">
-              <span>幂等键</span>
-              <input v-model="purgeForm.idempotencyKey" type="text" data-gs="ops-purge-key" />
+            <h4 class="ops__subhead">{{ $t('opsWave3.purge.title') }}</h4>
+            <button type="button" class="ops__btn" :disabled="purging || approvalSaving" @click="loadDetail(selectedWorkspaceId)">
+              {{ $t('opsWave3.common.refresh') }}
+            </button>
+          </div>
+          <div class="ops__muted" data-gs="ops-purge-cooldown">
+            {{ $t('opsWave3.purge.inactiveSince') }} {{ fmtTime(purgeEligibility?.inactiveSince) }}
+            <template v-if="purgeEligibility?.blockedBy !== 'purged'">
+              · {{ $t('opsWave3.purge.remaining') }}
+              {{ purgeEligibility?.remainingDays == null ? '—' : $t('opsWave3.purge.days', { days: purgeEligibility.remainingDays }) }}
+            </template>
+          </div>
+          <p v-if="purgeBlock" class="ops__warn-note" data-gs="ops-purge-blocked">{{ purgeBlock }}</p>
+          <div v-if="purgeEligibility?.approval || purgeEligibility?.canRequestApproval || purgeEligibility?.approvalPendingForOtherExecutor" class="ops__stack">
+            <label v-if="purgeEligibility.canRequestApproval" class="ops__gov-label">
+              <span>{{ $t('opsWave3.purge.reason') }}</span>
+              <textarea v-model="approvalReason" maxlength="500" rows="2" :placeholder="$t('opsWave3.purge.reasonHint')" />
+            </label>
+            <div v-if="purgeEligibility.approval" class="ops__muted" data-gs="ops-purge-approval">
+              <div>{{ $t(purgeEligibility.approval.approvedAt ? 'opsWave3.purge.approved' : 'opsWave3.purge.pending') }}</div>
+              <div>{{ $t('opsWave3.purge.reason') }} {{ purgeEligibility.approval.reason }}</div>
+              <div>{{ $t('opsWave3.purge.requestedBy') }} {{ purgeEligibility.approval.requestedBy }}</div>
+              <div v-if="purgeEligibility.approval.approvedAt">
+                {{ $t('opsWave3.purge.approvedBy') }} {{ purgeEligibility.approval.approvedBy }} · {{ fmtTime(purgeEligibility.approval.approvedAt) }}
+              </div>
+              <div>{{ $t('opsWave3.purge.expiresAt') }} {{ fmtTime(purgeEligibility.approval.expiresAt) }}</div>
+            </div>
+            <p v-if="purgeEligibility.approvalPendingForOtherExecutor" class="ops__muted">{{ $t('opsWave3.purge.otherExecutor') }}</p>
+            <div class="ops__toolbar">
+              <button
+                v-if="purgeEligibility.canRequestApproval"
+                type="button" class="ops__btn" data-gs="ops-purge-request-approval"
+                :disabled="approvalSaving || !approvalReason.trim()" @click="changeApproval(false)"
+              >{{ $t('opsWave3.purge.request') }}</button>
+              <button
+                v-if="purgeEligibility.canApproveRequest"
+                type="button" class="ops__btn ops__btn--danger" data-gs="ops-purge-approve"
+                :disabled="approvalSaving" @click="changeApproval(true)"
+              >{{ $t('opsWave3.purge.approve') }}</button>
+            </div>
+          </div>
+          <div class="ops__toolbar">
+            <label v-if="isPurgeRetry || !purgeBlock" class="ops__gov-label">
+              <span>{{ $t('opsWave3.purge.idempotencyKey') }}</span>
+              <input v-model="purgeForm.idempotencyKey" type="text" maxlength="128" :readonly="isPurgeRetry" data-gs="ops-purge-key" />
             </label>
             <span v-if="isPurgeRetry" class="ops__muted" data-gs="ops-purge-retry-hint">
-              本地已清理，上次引擎侧清理失败；确认后用原幂等键重试。
+              {{ $t('opsWave3.purge.retryHint') }}
             </span>
-            <label v-else class="ops__gov-label">
-              <span>输入空间全名「{{ detail.workspace?.name }}」确认（ID: {{ detail.workspace?.id }}）</span>
+            <label v-else-if="!purgeBlock" class="ops__gov-label">
+              <span>{{ $t('opsWave3.purge.confirmName', { name: detail.workspace?.name, id: detail.workspace?.id }) }}</span>
               <input v-model="purgeForm.confirmName" type="text" autocomplete="off" data-gs="ops-purge-confirm-name" />
             </label>
             <button
@@ -438,14 +686,22 @@ watch(
               data-gs="ops-purge-btn"
               @click="executePurge"
             >
-              {{ purging ? '清理中…' : '执行整空间物理清理' }}
+              {{ $t(purging ? 'opsWave3.purge.processing' : isPurgeRetry ? 'opsWave3.purge.retry' : 'opsWave3.purge.execute') }}
             </button>
           </div>
 
           <div v-if="purgeReceipt" class="ops__muted" data-gs="ops-purge-receipt">
-            回执状态：<strong>{{ purgeReceipt.status }}</strong> · 吊销会话：{{ purgeReceipt.revokedSessions }} · 引擎状态：
-            {{ purgeReceipt.enginePurgeStatus || '—' }} · 错误码：{{ purgeReceipt.errorCode || '无' }} · 完成时间：
+            {{ $t('opsWave3.purge.receiptStatus') }} <strong>{{ purgeReceipt.status }}</strong> ·
+            {{ $t('opsWave3.purge.revoked') }} {{ purgeReceipt.revokedSessions }} ·
+            {{ $t('opsWave3.purge.engineStatus') }} {{ purgeReceipt.enginePurgeStatus || '—' }} ·
+            {{ $t('opsWave3.purge.errorCode') }} {{ purgeReceipt.errorCode || '—' }} ·
+            {{ $t('opsWave3.purge.completedAt') }}
             {{ fmtTime(purgeReceipt.completedAt) }}
+            <div v-if="purgeReceipt.forced && purgeReceipt.approvedAt">
+              {{ $t('opsWave3.purge.requestedBy') }} {{ purgeReceipt.requestedBy }} ·
+              {{ $t('opsWave3.purge.approvedBy') }} {{ purgeReceipt.approvedBy }} · {{ fmtTime(purgeReceipt.approvedAt) }} ·
+              {{ $t('opsWave3.purge.reason') }} {{ purgeReceipt.exceptionReason }}
+            </div>
           </div>
         </div>
       </template>

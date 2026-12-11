@@ -1,3 +1,4 @@
+import { purgeJoinRequests } from '../tenant/join-requests.service.js';
 import {
   BadRequestException,
   ConflictException,
@@ -7,11 +8,16 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { z } from 'zod';
+import { enqueueChannelCleanup } from '../channels/cleanup/channel-cleanup-intent.js';
 import type { AppConfig } from '../config/configuration.js';
-import { AuditService } from '../shared/audit.service.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { WORKSPACE_PURGE_AUDIT_REFERENCES } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
+import { OpsWorkspacePurgePolicy } from './ops-workspace-purge-policy.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // eslint-disable-next-line no-control-regex -- 拒绝幂等键中的控制字符。
@@ -27,6 +33,7 @@ const PurgeWorkspaceBodySchema = z
       .optional(),
     // 首次清理必填；同幂等键重试 FAILED 回执时空间名已匿名为 PURGED，不再校验。
     confirmName: z.string().min(1).optional(),
+    approvalId: z.string().uuid().transform((value) => value.toLowerCase()).optional(),
   })
   .strict();
 
@@ -38,6 +45,10 @@ export interface WorkspacePurgeReceiptDto {
   readonly requestedBy: string;
   readonly offboardingRequestId: string | null;
   readonly forced: boolean;
+  readonly exceptionApprovalId: string | null;
+  readonly exceptionReason: string | null;
+  readonly approvedBy: string | null;
+  readonly approvedAt: string | null;
   readonly revokedSessions: number;
   readonly deletedCounts: Record<string, number>;
   readonly enginePurgeReceiptId: string | null;
@@ -55,6 +66,10 @@ interface PurgeReceiptRow {
   readonly requestedBy: string;
   readonly offboardingRequestId: string | null;
   readonly forced: boolean;
+  readonly exceptionApprovalId: string | null;
+  readonly exceptionReason: string | null;
+  readonly approvedBy: string | null;
+  readonly approvedAt: Date | null;
   readonly revokedSessions: number;
   readonly deletedCounts: unknown;
   readonly campaignPlanJobIds?: unknown;
@@ -119,6 +134,10 @@ function serializeReceipt(row: PurgeReceiptRow): WorkspacePurgeReceiptDto {
     requestedBy: row.requestedBy,
     offboardingRequestId: row.offboardingRequestId,
     forced: row.forced,
+    exceptionApprovalId: row.exceptionApprovalId,
+    exceptionReason: row.exceptionReason,
+    approvedBy: row.approvedBy,
+    approvedAt: row.approvedAt?.toISOString() ?? null,
     revokedSessions: row.revokedSessions,
     deletedCounts: parseDeletedCounts(row.deletedCounts),
     enginePurgeReceiptId: row.enginePurgeReceiptId,
@@ -131,9 +150,9 @@ function serializeReceipt(row: PurgeReceiptRow): WorkspacePurgeReceiptDto {
 
 /**
  * 运营整空间物理清理服务（MT-P1）：
- * 1. 缺内部服务令牌 fail-closed 503；idempotencyKey 拒绝控制字符；运营须输入当前工作空间名称。
+ * 1. 检查专门清理权限和内部服务令牌。首次执行复核空间名称、停用周期及例外批准。
  * 2. 在 gain_saas 租户上下文事务（含 workspace 级事务咨询锁）内完成：吊销并清除全部会话、停用 workspace_registry、
- *    归档匿名化 workspace、按外键安全顺序清空全部 50 张租户业务/PII 表、脱敏租户审计日志、落 IN_PROGRESS 回执
+ *    归档匿名化 workspace、按外键安全顺序清空租户业务与个人数据表、脱敏租户审计日志、落 IN_PROGRESS 回执
  *    （同时持久化无 PII 的 campaignPlanJobIds，确保 FAILED 重试不丢失且累计保留首次真实计数）。
  * 3. 事务外调用引擎 POST /api/v1/internal/workspaces/:id/purge（x-service-token）清理引擎数据与 MinIO。
  * 4. 引擎成功后将回执标 COMPLETED 并记 ops 审计；引擎失败标 FAILED 并抛 502（可同幂等键重试）。
@@ -143,7 +162,8 @@ export class OpsWorkspacePurgeService {
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly prisma: PrismaService,
-    private readonly audit: AuditService,
+    private readonly realtime: RealtimeEventsService,
+    private readonly policy: OpsWorkspacePurgePolicy,
   ) {}
 
   async getPurgeReceipt(workspaceId: string): Promise<WorkspacePurgeReceiptDto | null> {
@@ -183,9 +203,9 @@ export class OpsWorkspacePurgeService {
     workspaceId: string,
     body: unknown,
     opsActorId: string,
-    now: Date = new Date(),
   ): Promise<WorkspacePurgeReceiptDto> {
     this.assertUuid(workspaceId);
+    this.policy.assertExecutor(opsActorId);
     const token = this.config.WORKSPACE_PURGE_INTERNAL_SERVICE_TOKEN?.trim();
     if (!token) {
       throw new ServiceUnavailableException({
@@ -203,17 +223,24 @@ export class OpsWorkspacePurgeService {
       });
     }
 
-    const { confirmName } = parsed.data;
+    const { confirmName, approvalId } = parsed.data;
     const idempotencyKey = parsed.data.idempotencyKey ?? `purge-${workspaceId}`;
+    const lockWorkspaceId = workspaceId.toLowerCase();
 
     const phase1 = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       // 串行化同一工作空间的物理清理请求，防止并发击穿唯一索引产生 500
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-purge'), hashtext(${workspaceId}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-purge'), hashtext(${lockWorkspaceId}))`;
+
+      // 跟进投影先持投影锁，创建事实时才读取空间分类。
+      await lockFollowupProjection(tx, workspaceId);
+      await lockFollowupClass(tx, workspaceId, 'exclusive');
+      const now = new Date();
 
       const existing = await tx.workspacePurgeReceipt.findFirst({
         where: { workspaceId, idempotencyKey },
       });
       if (existing) {
+        if (approvalId) throw this.policy.invalidApproval();
         if (existing.status === 'COMPLETED') {
           return { replay: true as const, receipt: serializeReceipt(existing) };
         }
@@ -232,6 +259,7 @@ export class OpsWorkspacePurgeService {
       }
 
       if (!isFailedRetry && workspace.status === 'ARCHIVED' && workspace.statusNote === 'PURGED') {
+        if (approvalId) throw this.policy.invalidApproval();
         throw new ConflictException({
           error: {
             code: 'WORKSPACE_PURGE_ALREADY_STARTED',
@@ -240,18 +268,21 @@ export class OpsWorkspacePurgeService {
         });
       }
 
-      if (!isFailedRetry && !confirmName) {
+      if (!isFailedRetry && (!confirmName || confirmName !== workspace.name)) {
         throw new BadRequestException({
           error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
         });
       }
+      const exception = isFailedRetry
+        ? null
+        : await this.policy.authorizeStart(tx, workspaceId, workspace, opsActorId, now, approvalId);
 
       // 首次清理：名称校验与归档合在同一条写入中，避免并发改名后按旧名称清理。
       // 同幂等键重试 FAILED：首次已通过名称校验且本地已匿名归档，只认已清理状态，不再比对名称。
       const archived = await tx.workspace.updateMany({
         where: isFailedRetry
           ? { id: workspaceId, status: 'ARCHIVED', statusNote: 'PURGED' }
-          : { id: workspaceId, name: confirmName },
+          : { id: workspaceId, name: confirmName, status: workspace.status, inactiveSince: workspace.inactiveSince },
         data: {
           status: 'ARCHIVED',
           name: 'PURGED',
@@ -267,8 +298,8 @@ export class OpsWorkspacePurgeService {
             error: { code: 'WORKSPACE_PURGE_STATE_MISMATCH', message: '回执为失败但工作空间不处于已清理状态，请人工核对' },
           });
         }
-        throw new BadRequestException({
-          error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
+        throw new ConflictException({
+          error: { code: 'WORKSPACE_PURGE_STATE_MISMATCH', message: '工作空间名称或停用状态已变更，请重新核对' },
         });
       }
 
@@ -297,9 +328,23 @@ export class OpsWorkspacePurgeService {
         data: { enabled: false, cursor: null },
       });
 
-      // 3. 按外键子表先于父表顺序清空全部 50 张租户业务与 PII 表
+      // 3. 按外键子表先于父表清理租户业务与个人数据表
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
+        ['workspace_join_request', () => purgeJoinRequests(tx, workspaceId)],
+        ['followup_outbox', async () => ({ count: await tx.$executeRaw`
+          DELETE FROM public.followup_outbox WHERE workspace_id = ${workspaceId}::uuid
+        ` })],
+        ['followup_outcome_event', async () => ({ count: await tx.$executeRaw`
+          DELETE FROM public.followup_outcome_event WHERE workspace_id = ${workspaceId}::uuid
+        ` })],
+        ['followup_message_subject', () => tx.followupMessageSubject.deleteMany({ where })],
+        ['followup_message', () => tx.followupMessage.deleteMany({ where })],
+        ['followup_thread', () => tx.followupThread.deleteMany({ where })],
+        ['followup_touch', () => tx.followupTouch.deleteMany({ where })],
+        ['followup_contact_plan_ref', () => tx.followupContactPlanRef.deleteMany({ where })],
+        ['followup_delivery', () => tx.followupDelivery.deleteMany({ where })],
+        ['followup_engagement', () => tx.followupEngagement.deleteMany({ where })],
         ['outreach_send_job', () => tx.outreachSendJob.deleteMany({ where })],
         ['outreach_send', () => tx.outreachSend.deleteMany({ where })],
         ['outreach_bounce_writeback', () => tx.outreachBounceWriteback.deleteMany({ where })],
@@ -353,16 +398,30 @@ export class OpsWorkspacePurgeService {
       const freshDeletedCounts: Record<string, number> = {
         session: deletedSessions.count,
       };
+      const followupDeletions = await tx.$queryRaw<Array<{ table_name: string; deleted: number }>>`
+        SELECT table_name, deleted FROM public.app_purge_followup_data()
+      `;
+      for (const { table_name, deleted } of followupDeletions) {
+        if (deleted > 0) freshDeletedCounts[table_name] = deleted;
+      }
       for (const [tableName, runDelete] of tableDeletions) {
         const res = await runDelete();
         if (res.count > 0) {
           freshDeletedCounts[tableName] = res.count;
         }
       }
+      const [removedPrincipals] = await tx.$queryRaw<Array<{ count: number }>>`
+        SELECT public.app_purge_followup_service_principals() AS count
+      `;
+      if (removedPrincipals.count) freshDeletedCounts.followup_service_principal = removedPrincipals.count;
 
-      // 4. 脱敏该工作空间的租户域审计日志（抹除明文 detail 与 target，保留无 PII 审计骨架）
+      // 4. 各域审计清除主体副本，清理操作只存审批或回执 ID 的审计可保留。
       const redactedAudit = await tx.auditLog.updateMany({
-        where: { workspaceId, realm: 'tenant' },
+        where: {
+          workspaceId,
+          OR: [{ target: { not: null } }, { detail: { not: { redacted: true } } }],
+          NOT: WORKSPACE_PURGE_AUDIT_REFERENCES,
+        },
         data: { detail: { redacted: true }, target: null },
       });
       if (redactedAudit.count > 0) {
@@ -374,14 +433,13 @@ export class OpsWorkspacePurgeService {
         ? mergeDeletedCounts(existing?.deletedCounts, freshDeletedCounts)
         : freshDeletedCounts;
 
-      // 5. 写入或复用（重试 FAILED）无 PII 清理回执（累加保留首次真实清理计数与 campaignPlanJobIds）
+      // 5. 重试保留首次执行人与审批信息，并累加清理计数。
       let receiptRow: PurgeReceiptRow;
       if (existing) {
         receiptRow = await tx.workspacePurgeReceipt.update({
           where: { id: existing.id },
           data: {
             status: 'IN_PROGRESS',
-            requestedBy: opsActorId,
             revokedSessions: totalRevokedSessions,
             deletedCounts: mergedDeletedCounts,
             campaignPlanJobIds,
@@ -397,6 +455,8 @@ export class OpsWorkspacePurgeService {
               idempotencyKey,
               status: 'IN_PROGRESS',
               requestedBy: opsActorId,
+              forced: Boolean(exception),
+              ...exception,
               revokedSessions: totalRevokedSessions,
               deletedCounts: mergedDeletedCounts,
               campaignPlanJobIds,
@@ -412,12 +472,21 @@ export class OpsWorkspacePurgeService {
         }
       }
 
+      await enqueueChannelCleanup(tx, {
+        workspaceId, requestId: receiptRow.id, kind: 'workspace', approvedScope: {},
+        requestedBy: receiptRow.requestedBy,
+      });
+      await tx.auditLog.create({ data: {
+        realm: 'ops',
+        actorId: opsActorId,
+        workspaceId,
+        action: isFailedRetry ? 'workspace.purge.retried' : 'workspace.purge.started',
+        target: receiptRow.id,
+      } });
       return {
         replay: false as const,
         receiptId: receiptRow.id,
-        forced: receiptRow.forced,
-        revokedSessions: totalRevokedSessions,
-        deletedCounts: mergedDeletedCounts,
+        requestedBy: receiptRow.requestedBy,
         campaignPlanJobIds,
       };
     });
@@ -425,35 +494,27 @@ export class OpsWorkspacePurgeService {
     if (phase1.replay) {
       return phase1.receipt;
     }
+    this.realtime.disconnectWorkspaceAccess(workspaceId);
 
     // Phase 2（事务外）：调用引擎内部整空间物理清理接口
     const engineResult = await this.invokeEnginePurge(workspaceId, token, {
       idempotencyKey,
-      requestedBy: opsActorId,
+      requestedBy: phase1.requestedBy,
       campaignPlanJobIds: phase1.campaignPlanJobIds,
     });
 
     if (!engineResult.ok) {
-      await this.prisma.withWorkspace(workspaceId, (tx) =>
-        tx.workspacePurgeReceipt.update({
+      await this.prisma.withWorkspace(workspaceId, async (tx) => {
+        await tx.workspacePurgeReceipt.update({
           where: { id: phase1.receiptId },
           data: {
             status: 'FAILED',
             errorCode: engineResult.errorCode,
           },
-        }),
-      );
-      await this.audit.record({
-        realm: 'ops',
-        actorId: opsActorId,
-        workspaceId,
-        action: 'workspace.purge.failed',
-        target: phase1.receiptId,
-        detail: {
-          idempotencyKey,
-          forced: phase1.forced,
-          errorCode: engineResult.errorCode,
-        },
+        });
+        await tx.auditLog.create({ data: {
+          realm: 'ops', actorId: opsActorId, workspaceId, action: 'workspace.purge.failed', target: phase1.receiptId,
+        } });
       });
       throw new HttpException(
         {
@@ -467,8 +528,8 @@ export class OpsWorkspacePurgeService {
     }
 
     const completedAt = new Date();
-    const completed = await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.workspacePurgeReceipt.update({
+    const completed = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const receipt = await tx.workspacePurgeReceipt.update({
         where: { id: phase1.receiptId },
         data: {
           status: 'COMPLETED',
@@ -477,22 +538,11 @@ export class OpsWorkspacePurgeService {
           errorCode: null,
           completedAt,
         },
-      }),
-    );
-
-    await this.audit.record({
-      realm: 'ops',
-      actorId: opsActorId,
-      workspaceId,
-      action: 'workspace.purge',
-      target: completed.id,
-      detail: {
-        idempotencyKey,
-        forced: phase1.forced,
-        revokedSessions: phase1.revokedSessions,
-        enginePurgeReceiptId: engineResult.receiptId,
-        enginePurgeStatus: engineResult.status,
-      },
+      });
+      await tx.auditLog.create({ data: {
+        realm: 'ops', actorId: opsActorId, workspaceId, action: 'workspace.purge', target: receipt.id,
+      } });
+      return receipt;
     });
 
     return serializeReceipt(completed);

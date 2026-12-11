@@ -492,6 +492,8 @@ export interface StreamingProgressDto {
       selected?: number;
       enriched?: number;
       contactsFound?: number;
+      validEmailCount?: number | null;
+      validNamedEmailCount?: number | null;
       watchesRegistered?: number;
       failed?: number;
       startedAt?: string | null;
@@ -525,6 +527,7 @@ export interface StreamingFunnelProgress {
     matched: number;
     weak: number;
     excluded: number;
+    webEmailsFound: number | null;
     percent: number;
   };
   l2: {
@@ -532,7 +535,8 @@ export interface StreamingFunnelProgress {
     queued: number;
     enriched: number;
     contactsFound: number;
-    verifiedEmails: number;
+    validEmailCount: number | null;
+    validNamedEmailCount: number | null;
     signalsCount: number;
     percent: number;
   };
@@ -545,6 +549,52 @@ export interface StreamingFunnelProgress {
 
 const TERMINAL_STATUSES = new Set(['DONE', 'COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED']);
 const STOPPED_STATUSES = new Set(['FAILED', 'CANCELLED']);
+const RUNNING_STAGE_STATUSES = new Set(['running', 'in_progress', 'active']);
+
+function isStageRunningStatus(raw: unknown): boolean {
+  return RUNNING_STAGE_STATUSES.has(String(raw ?? '').trim().toLowerCase());
+}
+
+/**
+ * 判断流式寻源的异步 L2 联系人补强阶段是否仍在进行中。
+ * 即使主 run（L1）已进入 DONE / COMPLETED / PARTIAL，只要流式快照的 l2TopKEnrich.status
+ * 仍为 running/in_progress/active 且主 run 未 FAILED/CANCELLED，页面仍需继续自动刷新。
+ * 非流式（legacy）run 始终返回 false。
+ */
+export function isStreamingL2InProgress(
+  streamingProgress?: StreamingProgressDto | null,
+  run?: {
+    status?: string | null;
+    mode?: string | null;
+    stats?: Record<string, unknown> | null;
+    phases?: Record<string, unknown> | null;
+  } | null,
+): boolean {
+  const statusUpper = String(streamingProgress?.runStatus ?? run?.status ?? '').trim().toUpperCase();
+  if (STOPPED_STATUSES.has(statusUpper)) return false;
+
+  if (streamingProgress && streamingProgress.stages) {
+    return (
+      streamingProgress.pipelineMode === 'streaming' &&
+      isStageRunningStatus(streamingProgress.stages.l2TopKEnrich?.status)
+    );
+  }
+
+  const stats = asRecord(run?.stats);
+  const phases = asRecord(run?.phases);
+  const streamObj = asRecord(
+    stats['streaming'] ?? phases['streaming'] ?? stats['funnel'] ?? phases['funnel'],
+  );
+  if (streamObj['pipelineMode'] === 'legacy') return false;
+  const streamStages = asRecord(streamObj['stages']);
+  const isStreaming =
+    String(run?.mode ?? '').toLowerCase() === 'streaming' ||
+    streamObj['pipelineMode'] === 'streaming' ||
+    Boolean(streamStages['l2TopKEnrich'] || streamObj['l2TopKEnrich'] || streamObj['l2'] || streamObj['L2']);
+  if (!isStreaming) return false;
+  const l2Raw = asRecord(streamStages['l2TopKEnrich'] ?? streamObj['l2TopKEnrich'] ?? streamObj['l2'] ?? streamObj['L2']);
+  return isStageRunningStatus(l2Raw['status']);
+}
 
 function nonNegInt(value: unknown, fallback = 0): number {
   const n = finiteNumber(value);
@@ -614,6 +664,11 @@ function normalizeRecentCandidates(rawList: unknown): StreamingRecentCandidate[]
   return out;
 }
 
+function countRecentWebEmails(candidates: StreamingRecentCandidate[]): number | null {
+  if (!candidates.length) return null;
+  return candidates.reduce((sum, candidate) => sum + candidate.channelsFound.emails, 0);
+}
+
 export function deriveStreamingFunnelProgress(input: {
   streamingProgress?: StreamingProgressDto | null;
   run?: {
@@ -636,19 +691,22 @@ export function deriveStreamingFunnelProgress(input: {
   const jobs = input.jobs ?? [];
 
   const statusUpper = String(sp?.runStatus ?? run?.status ?? '').trim().toUpperCase();
-  const isTerminal = TERMINAL_STATUSES.has(statusUpper);
+  const isRunTerminal = TERMINAL_STATUSES.has(statusUpper);
   const isStopped = STOPPED_STATUSES.has(statusUpper);
-  const isRunning = Boolean(sp || run) && !isTerminal;
+  const isRunRunning = Boolean(sp || run) && !isRunTerminal;
 
-  let elapsedSec: number | null = null;
-  const startIso = run?.createdAt ?? sp?.stages?.l0Recall?.startedAt ?? null;
-  if (startIso) {
+  function computeElapsedSec(stillActive: boolean): number | null {
+    const startIso = run?.createdAt ?? sp?.stages?.l0Recall?.startedAt ?? null;
+    if (!startIso) return null;
     const startMs = Date.parse(startIso);
-    const endIso = run?.completedAt ?? (isTerminal ? sp?.updatedAt : null);
+    const endIso = stillActive
+      ? null
+      : (run?.completedAt ?? (isRunTerminal ? sp?.updatedAt : null));
     const endMs = endIso ? Date.parse(endIso) : (input.nowMs ?? Date.now());
     if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
-      elapsedSec = Math.round((endMs - startMs) / 1000);
+      return Math.round((endMs - startMs) / 1000);
     }
+    return null;
   }
 
   // 优先消费 2A #51 `GET /discovery-runs/:runId/streaming-progress` 专属只读投影
@@ -679,37 +737,40 @@ export function deriveStreamingFunnelProgress(input: {
     const signalsCount = nonNegInt(l2Dto.watchesRegistered);
 
     const recentCandidates = normalizeRecentCandidates(sp.recentCandidates);
-    const verifiedEmails = recentCandidates.reduce(
-      (sum, item) => sum + (item.channelsFound.emails > 0 ? item.channelsFound.emails : 0),
-      0,
-    );
 
     const l0Status = mapDtoStageStatus(
       l0Dto.status,
-      isTerminal || (sourcesTotal > 0 && sourcesDone >= sourcesTotal) ? 'done' : isRunning ? 'running' : 'idle',
+      isRunTerminal || (sourcesTotal > 0 && sourcesDone >= sourcesTotal) ? 'done' : isRunRunning ? 'running' : 'idle',
       isStopped,
     );
     const l1Status = mapDtoStageStatus(
       l1Dto.status,
-      isTerminal ? 'done' : isRunning && (processed > 0 || persisted > 0) ? 'running' : 'idle',
+      isRunTerminal ? 'done' : isRunRunning && (processed > 0 || persisted > 0) ? 'running' : 'idle',
       isStopped,
     );
     const l2Status = mapDtoStageStatus(
       l2Dto.status,
-      isTerminal ? 'done' : isRunning && (queued > 0 || enriched > 0 || matched > 0) ? 'running' : 'idle',
+      isRunTerminal ? 'done' : isRunRunning && (queued > 0 || enriched > 0 || matched > 0) ? 'running' : 'idle',
       isStopped,
     );
+
+    const isL2Active = sp.pipelineMode === 'streaming' && !isStopped && l2Status === 'running';
+    const isRunning = isRunRunning || isL2Active;
+    const isTerminal = isRunTerminal && !isL2Active;
+    const elapsedSec = computeElapsedSec(isRunning);
 
     const stageKey = String(sp.currentStage ?? '').toLowerCase();
     const activeStage: StreamingFunnelProgress['activeStage'] = isStopped || stageKey === 'cancelled' || stageKey === 'failed'
       ? 'STOPPED'
-      : isTerminal || stageKey === 'done'
-        ? 'DONE'
-        : stageKey === 'l2_topk_enrich' || stageKey === 'finalizing' || l2Status === 'running'
-          ? 'L2'
-          : stageKey === 'l1_extract_fit' || l1Status === 'running'
-            ? 'L1'
-            : 'L0';
+      : isL2Active
+        ? 'L2'
+        : isRunTerminal || stageKey === 'done'
+          ? 'DONE'
+          : stageKey === 'l2_topk_enrich' || stageKey === 'finalizing' || l2Status === 'running'
+            ? 'L2'
+            : stageKey === 'l1_extract_fit' || l1Status === 'running'
+              ? 'L1'
+              : 'L0';
 
     const renderTotal = httpFirstCount + fallbackRenderCount;
     const httpFirstRatioPct = renderTotal > 0 ? clampPct(httpFirstCount, renderTotal) : null;
@@ -734,14 +795,16 @@ export function deriveStreamingFunnelProgress(input: {
         matched,
         weak,
         excluded,
+        webEmailsFound: countRecentWebEmails(recentCandidates),
         percent: l1Pct,
       },
       l2: {
+        validEmailCount: l2Dto.validEmailCount ?? null,
+        validNamedEmailCount: l2Dto.validNamedEmailCount ?? null,
         status: l2Status,
         queued,
         enriched,
         contactsFound,
-        verifiedEmails,
         signalsCount,
         percent: l2Pct,
       },
@@ -761,21 +824,27 @@ export function deriveStreamingFunnelProgress(input: {
   const streamObj = asRecord(
     stats['streaming'] ?? phases['streaming'] ?? stats['funnel'] ?? phases['funnel'],
   );
+  const streamStages = asRecord(streamObj['stages']);
   const hasStreamPayload =
-    String(run?.mode ?? '').toLowerCase() === 'streaming' ||
-    Boolean(
-      streamObj['l0'] ||
-        streamObj['l1'] ||
-        streamObj['l2'] ||
-        streamObj['l0Recall'] ||
-        streamObj['l1ExtractFit'] ||
-        streamObj['l2TopKEnrich'],
-    );
+    streamObj['pipelineMode'] !== 'legacy' &&
+    (String(run?.mode ?? '').toLowerCase() === 'streaming' ||
+      streamObj['pipelineMode'] === 'streaming' ||
+      Boolean(
+        streamStages['l0Recall'] ||
+          streamStages['l1ExtractFit'] ||
+          streamStages['l2TopKEnrich'] ||
+          streamObj['l0'] ||
+          streamObj['l1'] ||
+          streamObj['l2'] ||
+          streamObj['l0Recall'] ||
+          streamObj['l1ExtractFit'] ||
+          streamObj['l2TopKEnrich'],
+      ));
 
   if (hasStreamPayload) {
-    const l0Raw = asRecord(streamObj['l0Recall'] ?? streamObj['l0'] ?? streamObj['L0']);
-    const l1Raw = asRecord(streamObj['l1ExtractFit'] ?? streamObj['l1'] ?? streamObj['L1']);
-    const l2Raw = asRecord(streamObj['l2TopKEnrich'] ?? streamObj['l2'] ?? streamObj['L2']);
+    const l0Raw = asRecord(streamStages['l0Recall'] ?? streamObj['l0Recall'] ?? streamObj['l0'] ?? streamObj['L0']);
+    const l1Raw = asRecord(streamStages['l1ExtractFit'] ?? streamObj['l1ExtractFit'] ?? streamObj['l1'] ?? streamObj['L1']);
+    const l2Raw = asRecord(streamStages['l2TopKEnrich'] ?? streamObj['l2TopKEnrich'] ?? streamObj['l2'] ?? streamObj['L2']);
 
     const recalled = nonNegInt(l0Raw['candidatesRecalled'] ?? l0Raw['recalled'] ?? l0Raw['candidates']);
     const persisted = nonNegInt(l0Raw['canonicalUpserted'] ?? l0Raw['persisted'], recalled);
@@ -795,52 +864,66 @@ export function deriveStreamingFunnelProgress(input: {
     const queued = nonNegInt(l2Raw['selected'] ?? l2Raw['queued'] ?? l2Raw['topKCap'], matched);
     const enriched = nonNegInt(l2Raw['enriched'] ?? l2Raw['completed']);
     const contactsFound = nonNegInt(l2Raw['contactsFound'] ?? l2Raw['contacts']);
-    const verifiedEmails = nonNegInt(l2Raw['verifiedEmails'] ?? l2Raw['validEmails']);
     const signalsCount = nonNegInt(l2Raw['watchesRegistered'] ?? l2Raw['signalsCount']);
+    const recentCandidates = normalizeRecentCandidates(streamObj['recentCandidates']);
 
-    const l0Pct = isTerminal && !isStopped
+    const l1Denom = Math.max(nonNegInt(l1Raw['total']), persisted, recalled, fetched, judged);
+    const l2Denom = Math.max(queued, matched, enriched);
+
+    const l0Status = mapDtoStageStatus(
+      l0Raw['status'],
+      isRunTerminal || (sourcesTotal > 0 && sourcesDone >= sourcesTotal) || (l1Denom > 0 && judged > 0)
+        ? 'done'
+        : isRunRunning
+          ? 'running'
+          : 'idle',
+      isStopped,
+    );
+    const l1Status = mapDtoStageStatus(
+      l1Raw['status'],
+      isRunTerminal || (l1Denom > 0 && judged >= l1Denom && l0Status === 'done')
+        ? 'done'
+        : isRunRunning && (fetched > 0 || judged > 0 || persisted > 0)
+          ? 'running'
+          : 'idle',
+      isStopped,
+    );
+    const l2Status = mapDtoStageStatus(
+      l2Raw['status'],
+      isRunTerminal
+        ? 'done'
+        : isRunRunning && (queued > 0 || enriched > 0 || matched > 0)
+          ? 'running'
+          : 'idle',
+      isStopped,
+    );
+
+    const isL2Active = !isStopped && l2Status === 'running';
+    const isRunning = isRunRunning || isL2Active;
+    const isTerminal = isRunTerminal && !isL2Active;
+    const elapsedSec = computeElapsedSec(isRunning);
+
+    const l0Pct = l0Status === 'done'
       ? 100
       : sourcesTotal > 0
         ? clampPct(sourcesDone, sourcesTotal)
         : recalled > 0
           ? clampPct(persisted, recalled)
           : 0;
-    const l1Denom = Math.max(nonNegInt(l1Raw['total']), persisted, recalled, fetched, judged);
-    const l1Pct = isTerminal && !isStopped ? 100 : clampPct(judged, l1Denom);
-    const l2Denom = Math.max(queued, matched, enriched);
-    const l2Pct = isTerminal && !isStopped ? 100 : clampPct(enriched, l2Denom);
-
-    const l0Status: FunnelStageStatus = isStopped
-      ? 'stopped'
-      : isTerminal || (sourcesTotal > 0 && sourcesDone >= sourcesTotal) || (l1Denom > 0 && judged > 0)
-        ? 'done'
-        : isRunning
-          ? 'running'
-          : 'idle';
-    const l1Status: FunnelStageStatus = isStopped
-      ? 'stopped'
-      : isTerminal || (l1Denom > 0 && judged >= l1Denom && l0Status === 'done')
-        ? 'done'
-        : isRunning && (fetched > 0 || judged > 0 || persisted > 0)
-          ? 'running'
-          : 'idle';
-    const l2Status: FunnelStageStatus = isStopped
-      ? 'stopped'
-      : isTerminal
-        ? 'done'
-        : isRunning && (queued > 0 || enriched > 0 || matched > 0)
-          ? 'running'
-          : 'idle';
+    const l1Pct = l1Status === 'done' ? 100 : clampPct(judged, l1Denom);
+    const l2Pct = l2Status === 'done' ? 100 : clampPct(enriched, l2Denom);
 
     const activeStage: StreamingFunnelProgress['activeStage'] = isStopped
       ? 'STOPPED'
-      : isTerminal
-        ? 'DONE'
-        : l2Status === 'running'
-          ? 'L2'
-          : l1Status === 'running'
-            ? 'L1'
-            : 'L0';
+      : isL2Active
+        ? 'L2'
+        : isRunTerminal
+          ? 'DONE'
+          : l2Status === 'running'
+            ? 'L2'
+            : l1Status === 'running'
+              ? 'L1'
+              : 'L0';
 
     const renderTotal = httpFirstCount + fallbackRenderCount;
     const httpFirstRatioPct = renderTotal > 0 ? clampPct(httpFirstCount, renderTotal) : null;
@@ -865,19 +948,21 @@ export function deriveStreamingFunnelProgress(input: {
         matched,
         weak,
         excluded,
+        webEmailsFound: countRecentWebEmails(recentCandidates),
         percent: l1Pct,
       },
       l2: {
+        validEmailCount: finiteNumber(l2Raw['validEmailCount']),
+        validNamedEmailCount: finiteNumber(l2Raw['validNamedEmailCount']),
         status: l2Status,
         queued,
         enriched,
         contactsFound,
-        verifiedEmails,
         signalsCount,
         percent: l2Pct,
       },
       readyCandidates: Math.max(matched, nonNegInt(stats['leads'])),
-      recentCandidates: normalizeRecentCandidates(streamObj['recentCandidates']),
+      recentCandidates,
       elapsedSec,
       firstBuyerSeconds,
       httpFirstRatioPct,
@@ -885,6 +970,9 @@ export function deriveStreamingFunnelProgress(input: {
   }
 
   // Fallback to Run 2.0 quickScan/deep stats + company jobs
+  const isRunning = isRunRunning;
+  const isTerminal = isRunTerminal;
+  const elapsedSec = computeElapsedSec(isRunning);
   const quick = asRecord(stats['quickScan']);
   const deep = asRecord(stats['deep']);
   const fit = asRecord(stats['fit']);
@@ -964,14 +1052,16 @@ export function deriveStreamingFunnelProgress(input: {
       matched,
       weak,
       excluded,
+      webEmailsFound: null,
       percent: isTerminal && !isStopped ? 100 : clampPct(judged, recalled),
     },
     l2: {
+      validEmailCount: null,
+      validNamedEmailCount: null,
       status: l2Status,
       queued,
       enriched,
       contactsFound: nonNegInt(stats['contacts']),
-      verifiedEmails: nonNegInt(stats['verifiedEmails']),
       signalsCount: nonNegInt(stats['signals']),
       percent: isTerminal && !isStopped ? 100 : clampPct(enriched, queued),
     },

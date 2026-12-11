@@ -1,4 +1,7 @@
 import { Controller, Get, Module } from '@nestjs/common';
+import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
+import { FollowupMailLinksService } from '../followup/mail-links.service.js';
+import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
 import { ConfigModule } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
@@ -26,9 +29,9 @@ export function rolesForMembership(role: string): 'saas-admin' | 'saas-member' {
 }
 
 @Module({
-  imports: [ConfigModule, RealtimeEventsModule],
+  imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule],
   controllers: [JwksController],
-  providers: [EngineTokenSigner, EventConsumerService, PrismaService],
-  exports: [EngineTokenSigner, EventConsumerService, PrismaService],
+  providers: [EngineTokenSigner, EventConsumerService, PrismaService, FollowupMailLinksService, FollowupServicePrincipals],
+  exports: [EngineTokenSigner, EventConsumerService, PrismaService, FollowupMailLinksService, FollowupServicePrincipals],
 })
 export class ServiceModule {}

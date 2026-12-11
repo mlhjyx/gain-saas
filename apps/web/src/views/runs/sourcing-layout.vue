@@ -13,6 +13,7 @@ import ErrorNotice from '#/components/error-notice.vue';
 import GsPage from '#/components/gainos/ui/gs-page.vue';
 import { $t } from '#/locales';
 
+import { dispatchLabel } from '#/composables/discovery-intent';
 import { recentTaskRuns, taskRunLocation } from './sourcing-navigation';
 
 const props = defineProps<{
@@ -59,7 +60,7 @@ function runLabel(status: string): string {
               <span class="sourcing-run-icon"><Search :size="17" aria-hidden="true" /></span>
               <span class="sourcing-run-label">
                 <strong>{{ (task.icpId && profiles?.get(task.icpId)) || task.name }}</strong>
-                <small>{{ runLabel(run.status) }}<template v-if="run.startedAt"> · {{ formatDateTime(run.startedAt) }}</template></small>
+                <small>{{ dispatchLabel(run, runLabel) }}<template v-if="run.startedAt"> · {{ formatDateTime(run.startedAt) }}</template></small>
               </span>
               <ChevronRight :size="15" aria-hidden="true" />
             </RouterLink>
