@@ -66,6 +66,14 @@ function selectTab(key: string | number): void {
 }
 
 const run = ref<DiscoveryRun | null>(null);
+const runAmountKeys = new Set([
+  'costCents', 'costMicrousd', 'costUsd', 'estimatedMicrousd',
+  'estimatedOfficialUsd', 'estimatedGatewayUsd', 'estimatedUsd',
+  'paidToolMicrousd', 'paidToolUsd', 'maxCostUsd', 'maxPaidToolCostUsd',
+]);
+const runDiagnostics = computed(() =>
+  JSON.stringify(run.value, (key, value) => runAmountKeys.has(key) ? undefined : value, 2),
+);
 const finder = computed(() => run.value?.stats?.finderAvailability);
 const availableFinders = computed(() => {
   const data = finder.value;
@@ -1527,7 +1535,7 @@ onUnmounted(() => {
 
       <details class="run__details">
         <summary>{{ $t('gainos.runs.detailsTitle') }}</summary>
-        <pre>{{ JSON.stringify(run, null, 2) }}</pre>
+        <pre>{{ runDiagnostics }}</pre>
       </details>
 
                 </div>

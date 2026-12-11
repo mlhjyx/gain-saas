@@ -1525,7 +1525,7 @@
     "taxonomy": "行业分类降级",
     "taxonomyValue": "规则兜底 {fallback} · 模型跳过 {modelSkipped}",
     "outputsTitle": "阶段产出",
-    "detailsTitle": "技术详情：完整数据",
+    "detailsTitle": "技术详情",
     "stopDeep": "停止深挖",
     "stopConfirm": "停止深挖后：已完成公司的名单与结果保留，未完成的公司下次挖掘时会重新排队。确定停止？",
     "stopRequested": "已请求停止深挖，正在收尾；已完成的结果会保留。",

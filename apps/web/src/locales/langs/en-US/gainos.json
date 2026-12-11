@@ -1525,7 +1525,7 @@
     "taxonomy": "Taxonomy fallback",
     "taxonomyValue": "Rule fallback {fallback} · model skipped {modelSkipped}",
     "outputsTitle": "Stage outputs",
-    "detailsTitle": "Technical details: full data",
+    "detailsTitle": "Technical details",
     "stopDeep": "Stop deep dive",
     "stopConfirm": "Stopping keeps the results of finished companies; unfinished companies are re-queued on the next task. Stop now?",
     "stopRequested": "Stop requested; finishing up. Results already produced are kept.",
