@@ -10,17 +10,21 @@
  */
 import type {
   CanonicalContact,
+  ChannelSuppressionStatus,
+  CompanyPublishedNumber,
   LeadPackage,
   T0CheckResult,
   T0TouchRecord,
 } from '#/api/gainos';
 import type {
+  PublishedNumberAction,
+  PublishedNumberActionVerdict,
   SignalIcebreakerSuggestion,
   T0EvaluationResult,
   T0ChannelKey,
 } from '@gain-saas/shared';
 
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import {
   buildLinkedInIcebreaker,
@@ -32,16 +36,28 @@ import {
   isSafeHttpUrl,
   isSafeLinkedinUrl,
   normalizeIcebreakerSuggestions,
+  replaceDerivedNameGreeting,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 import { Alert, Button, Input, Space, Tag } from 'ant-design-vue';
 
+import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { failureText, gainosApi } from '#/api/gainos';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { suppressionReasonLabel } from '#/utils/suppression';
+
+import {
+  checkPublishedNumberAction,
+  performPublishedNumberAction,
+  publishedNumberActionAvailable,
+  publishedNumberActionReason,
+  t0TouchChannelLabel as channelLabel,
+} from './published-number-actions';
+import { hasPublicContactAccess } from './public-contact-paths';
 
 defineOptions({ name: 'T0OutreachPanel' });
 
@@ -49,6 +65,7 @@ const props = defineProps<{
   draft?: Record<string, unknown> | null;
   isAdmin?: boolean;
   pkg: LeadPackage;
+  suppressionVersion?: number;
 }>();
 
 const emit = defineEmits<{
@@ -58,14 +75,27 @@ const emit = defineEmits<{
 interface TargetOption {
   contactName: string;
   contactRef: string;
+  disabled: boolean;
   email: string;
+  emailSuppression: ChannelSuppressionStatus | null;
   key: string;
   label: string;
   linkedinUrl: string;
+  nameDerivedPendingReview: boolean;
   phone: string;
+  publishedNumber?: CompanyPublishedNumber;
+  phoneSuppression: ChannelSuppressionStatus | null;
+  whatsappSuppression: ChannelSuppressionStatus | null;
+  whatsappUrl: string;
 }
 
 const namedContacts = ref<CanonicalContact[]>([]);
+const publishedNumbers = ref<CompanyPublishedNumber[]>([]);
+const publishedCheck = ref<PublishedNumberActionVerdict | null>(null);
+const contactingPublishedNumber = ref(false);
+const contactsLoading = ref(false);
+let contactLoadSeq = 0;
+let touchesLoadSeq = 0;
 const selectedTargetKey = ref('');
 const subject = ref('');
 const body = ref('');
@@ -75,7 +105,7 @@ const copyDirty = ref(false);
 const serverCheck = ref<T0CheckResult | null>(null);
 const checking = ref(true);
 let complianceCheckSeq = 0;
-let mountedReady = false;
+const mountedReady = ref(false);
 
 const touches = ref<T0TouchRecord[]>([]);
 const touchesLoading = ref(false);
@@ -110,6 +140,7 @@ const sanctionsHold = computed(() => {
   return value === 'potential_match' || value === 'confirmed_true_hit';
 });
 const leadSuppressed = computed(() => props.pkg.status === 'SUPPRESSED');
+const canReadContacts = computed(() => props.isAdmin === true && hasPublicContactAccess(props.pkg));
 
 const companyLinkedinUrl = computed(() => {
   const match = (props.pkg.social_profiles ?? []).find(
@@ -118,12 +149,15 @@ const companyLinkedinUrl = computed(() => {
   return match?.url ?? '';
 });
 
-const companyWhatsappUrl = computed(() => {
-  const match = (props.pkg.social_profiles ?? []).find(
+const companyWhatsappProfile = computed(() =>
+  (props.pkg.social_profiles ?? []).find(
     (item) => item.platform?.toLowerCase() === 'whatsapp' && item.url,
-  );
-  return match?.url ?? '';
-});
+  ) ?? null,
+);
+const companyWhatsappUrl = computed(() => companyWhatsappProfile.value?.url ?? '');
+const companyWhatsappSuppression = computed(
+  () => companyWhatsappProfile.value?.suppression ?? null,
+);
 
 const primaryFormUrl = computed(() => {
   for (const ch of props.pkg.company_channels ?? []) {
@@ -140,16 +174,17 @@ const primaryFormUrl = computed(() => {
   return '';
 });
 
-const companyPhones = computed(() =>
-  (props.pkg.company_channels ?? [])
-    .filter((item) => item.channel === 'phone' && item.value)
-    .map((item) => item.value),
+const companyPhoneChannels = computed(() =>
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'phone' && item.value),
+);
+const primaryCompanyPhone = computed(() =>
+  companyPhoneChannels.value.find((item) => !item.suppression?.suppressed) ??
+  companyPhoneChannels.value[0] ??
+  null,
 );
 
-const companyEmails = computed(() =>
-  (props.pkg.company_channels ?? [])
-    .filter((item) => item.channel === 'email' && item.value)
-    .map((item) => item.value),
+const companyEmailChannels = computed(() =>
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value),
 );
 
 const targetOptions = computed<TargetOption[]>(() => {
@@ -165,91 +200,217 @@ const targetOptions = computed<TargetOption[]>(() => {
         pt.status !== 'INVALID' &&
         pt.status !== 'BLOCKED',
     );
+    const activeEmails = usableEmails.filter((pt) => !pt.suppression?.suppressed);
     const bestEmail =
-      usableEmails.find((pt) => pt.status === 'VALID') ?? usableEmails[0] ?? null;
-    const phonePt = points.find((pt) => String(pt.type ?? '').toLowerCase() === 'phone' && pt.value);
+      activeEmails.find((pt) => pt.status === 'VALID') ??
+      activeEmails[0] ??
+      usableEmails.find((pt) => pt.status === 'VALID') ??
+      usableEmails[0] ??
+      null;
+    const phonePts = points.filter((pt) => String(pt.type ?? '').toLowerCase() === 'phone' && pt.value);
+    const phonePt = phonePts.find((pt) => !pt.suppression?.suppressed) ?? phonePts[0] ?? null;
+    const waPts = points.filter((pt) => String(pt.type ?? '').toLowerCase() === 'whatsapp' && pt.value);
+    const waPt = waPts.find((pt) => !pt.suppression?.suppressed) ?? waPts[0] ?? null;
     const liPt = points.find((pt) => String(pt.type ?? '').toLowerCase() === 'linkedin' && pt.value);
     const email = bestEmail?.value ?? '';
     if (email) seenEmails.add(email.toLowerCase());
+    const emailSuppression = bestEmail?.suppression ?? null;
+    const phone = phonePt?.value ?? primaryCompanyPhone.value?.value ?? '';
+    const phoneSuppression = phonePt
+      ? (phonePt.suppression ?? null)
+      : (primaryCompanyPhone.value?.suppression ?? null);
+    const whatsappUrl = waPt?.value ?? companyWhatsappUrl.value;
+    const whatsappSuppression = waPt
+      ? (waPt.suppression ?? null)
+      : companyWhatsappSuppression.value;
+    const derivedPending = Boolean(contact.nameDerivedPendingReview);
+    const derivedSuffix = derivedPending
+      ? ` [${$t('gainos.contacts.derivedNamePendingTag')}]`
+      : '';
     const roleSuffix = contact.title ? ` · ${contact.title}` : '';
     const emailSuffix = email ? ` (${email})` : '';
+    const supLabel = emailSuppression?.suppressed
+      ? ` [${suppressionReasonLabel(emailSuppression.reason)}]`
+      : phoneSuppression?.suppressed || whatsappSuppression?.suppressed
+        ? ` [${suppressionReasonLabel((whatsappSuppression?.suppressed ? whatsappSuppression : phoneSuppression)?.reason)}]`
+        : '';
+    const hasReachableDirectChannel =
+      (Boolean(email) && !emailSuppression?.suppressed) ||
+      (Boolean(phone || whatsappUrl) && !phoneSuppression?.suppressed && !whatsappSuppression?.suppressed);
+    const onlySuppressedEmail =
+      Boolean(email) &&
+      Boolean(emailSuppression?.suppressed) &&
+      !phone &&
+      !whatsappUrl;
     options.push({
       key: `contact:${contact.id}`,
       contactRef: contact.id,
       contactName: contact.fullName,
+      disabled: onlySuppressedEmail && !hasReachableDirectChannel,
+      nameDerivedPendingReview: derivedPending,
       email,
-      phone: phonePt?.value ?? companyPhones.value[0] ?? '',
+      emailSuppression,
+      phone,
+      phoneSuppression,
+      whatsappUrl,
+      whatsappSuppression,
       linkedinUrl: (liPt?.value && isSafeLinkedinUrl(liPt.value) ? liPt.value : '') || companyLinkedinUrl.value,
-      label: `${contact.fullName}${roleSuffix}${emailSuffix}`,
+      label: `${contact.fullName}${derivedSuffix}${roleSuffix}${emailSuffix}${supLabel}`,
     });
   }
 
-  for (const email of companyEmails.value) {
+  for (const ch of companyEmailChannels.value) {
+    const email = ch.value;
     if (seenEmails.has(email.toLowerCase())) continue;
     seenEmails.add(email.toLowerCase());
+    const emailSuppression = ch.suppression ?? null;
+    const phone = primaryCompanyPhone.value?.value ?? '';
+    const phoneSuppression = primaryCompanyPhone.value?.suppression ?? null;
+    const supSuffix = emailSuppression?.suppressed
+      ? ` [${suppressionReasonLabel(emailSuppression.reason)}]`
+      : '';
     options.push({
       key: `company-email:${email}`,
       contactRef: props.pkg.lead_id,
       contactName: '',
+      disabled: Boolean(emailSuppression?.suppressed),
+      nameDerivedPendingReview: false,
       email,
-      phone: companyPhones.value[0] ?? '',
+      emailSuppression,
+      phone,
+      phoneSuppression,
+      whatsappUrl: companyWhatsappUrl.value,
+      whatsappSuppression: companyWhatsappSuppression.value,
       linkedinUrl: companyLinkedinUrl.value,
-      label: `${$t('gainos.leads.t0.officialEmailPrefix')} · ${email}`,
+      label: `${$t('gainos.leads.t0.officialEmailPrefix')} · ${email}${supSuffix}`,
     });
   }
 
-  if (options.length === 0) {
+  const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.map((row) => ({
+    key: `published:${row.id}`,
+    contactRef: props.pkg.lead_id,
+    contactName: '',
+    disabled: !publishedNumberActionAvailable(props.pkg, row, 'open') &&
+      !publishedNumberActionAvailable(props.pkg, row, 'copy'),
+    nameDerivedPendingReview: false,
+    email: '',
+    emailSuppression: null,
+    phone: '',
+    phoneSuppression: null,
+    whatsappUrl: '',
+    whatsappSuppression: null,
+    linkedinUrl: '',
+    label: `${$t(row.publishedCategory === 'UNVERIFIED' ? 'gainosPublishedActions.unverified' : 'gainosPublishedActions.hotline')} · ${channelLabel(row.channel)} · ${row.value}`,
+    publishedNumber: row,
+  })) : [];
+  const hasOrdinaryTarget = options.length > 0;
+  options.push(...publishedOptions.filter((item) => item.publishedNumber?.publishedCategory === 'COMPANY_HOTLINE'));
+
+  if (!hasOrdinaryTarget) {
     options.push({
       key: 'company-fallback',
       contactRef: props.pkg.lead_id,
       contactName: '',
+      disabled: false,
+      nameDerivedPendingReview: false,
       email: '',
-      phone: companyPhones.value[0] ?? '',
+      emailSuppression: null,
+      phone: primaryCompanyPhone.value?.value ?? '',
+      phoneSuppression: primaryCompanyPhone.value?.suppression ?? null,
+      whatsappUrl: companyWhatsappUrl.value,
+      whatsappSuppression: companyWhatsappSuppression.value,
       linkedinUrl: companyLinkedinUrl.value,
       label: companyName.value || $t('gainos.leads.unknownCompany'),
     });
   }
 
+  options.push(...publishedOptions.filter((item) => item.publishedNumber?.publishedCategory === 'UNVERIFIED'));
   return options;
 });
 
 const activeTarget = computed<TargetOption>(() => {
-  return (
-    targetOptions.value.find((item) => item.key === selectedTargetKey.value) ??
-    targetOptions.value[0]!
-  );
+  const options = targetOptions.value;
+  const defaultOptions = options.filter((item) => item.publishedNumber?.publishedCategory !== 'UNVERIFIED');
+  return options.find((item) => item.key === selectedTargetKey.value && !item.disabled) ??
+    defaultOptions.find((item) => !item.disabled && !item.emailSuppression?.suppressed) ??
+    defaultOptions.find((item) => !item.disabled) ??
+    defaultOptions[0]!;
 });
+const activePublishedNumber = computed(() => activeTarget.value.publishedNumber);
+const publishedActionStatus = computed(() => publishedCheck.value && !publishedCheck.value.allowed
+  ? publishedCheck.value.reasonCode
+  : null);
+const publishedActionBlocked = computed(() =>
+  checking.value || contactsLoading.value || contactingPublishedNumber.value || !publishedCheck.value ||
+  (publishedActionStatus.value !== null && publishedActionStatus.value !== 'SOURCE_CONFIRMATION_REQUIRED'),
+);
+
+function selectTarget(value: unknown): void {
+  if (typeof value === 'string') selectedTargetKey.value = value;
+}
 
 const localEvaluation = computed<T0EvaluationResult>(() =>
   evaluateT0Channels({
     countryCode: countryCode.value,
     companyName: companyName.value,
     contactName: activeTarget.value.contactName,
+    nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
-    whatsappUrl: companyWhatsappUrl.value,
+    whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value,
     linkedinUrl: activeTarget.value.linkedinUrl,
     formUrl: primaryFormUrl.value,
     suppressed: leadSuppressed.value,
+    emailSuppressed: Boolean(activeTarget.value.emailSuppression?.suppressed),
+    phoneSuppressed: Boolean(activeTarget.value.phoneSuppression?.suppressed),
+    whatsappSuppressed: Boolean(activeTarget.value.whatsappSuppression?.suppressed),
     sanctionsHold: sanctionsHold.value,
   }),
 );
 
 const evaluation = computed<T0EvaluationResult>(() => serverCheck.value ?? localEvaluation.value);
-const interactionBlocked = computed(() => checking.value || evaluation.value.blockedAll);
+const interactionBlocked = computed(() => checking.value || contactsLoading.value || evaluation.value.blockedAll);
 const suppressionReasons = computed(() => serverCheck.value?.suppressionReasons ?? []);
+const effectiveEmailSuppression = computed<ChannelSuppressionStatus | null>(
+  () =>
+    (serverCheck.value?.channelSuppressions?.email?.suppressed
+      ? serverCheck.value.channelSuppressions.email
+      : null) ??
+    (activeTarget.value.emailSuppression?.suppressed ? activeTarget.value.emailSuppression : null),
+);
+const effectiveWhatsappSuppression = computed<ChannelSuppressionStatus | null>(() => {
+  const fromServer =
+    (serverCheck.value?.channelSuppressions?.whatsapp?.suppressed
+      ? serverCheck.value.channelSuppressions.whatsapp
+      : null) ??
+    (serverCheck.value?.channelSuppressions?.phone?.suppressed
+      ? serverCheck.value.channelSuppressions.phone
+      : null);
+  if (fromServer) return fromServer;
+  if (activeTarget.value.whatsappSuppression?.suppressed) {
+    return activeTarget.value.whatsappSuppression;
+  }
+  if (activeTarget.value.phoneSuppression?.suppressed) {
+    return activeTarget.value.phoneSuppression;
+  }
+  return null;
+});
 
 function buildFailClosedResult(): T0CheckResult {
   const evaluated = evaluateT0Channels({
     countryCode: countryCode.value,
     companyName: companyName.value,
     contactName: activeTarget.value.contactName,
+    nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
-    whatsappUrl: companyWhatsappUrl.value,
+    whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value,
     linkedinUrl: activeTarget.value.linkedinUrl,
     formUrl: primaryFormUrl.value,
     suppressed: leadSuppressed.value,
+    emailSuppressed: Boolean(activeTarget.value.emailSuppression?.suppressed),
+    phoneSuppressed: Boolean(activeTarget.value.phoneSuppression?.suppressed),
+    whatsappSuppressed: Boolean(activeTarget.value.whatsappSuppression?.suppressed),
     sanctionsHold: sanctionsHold.value,
     dncCheckFailed: true,
   });
@@ -258,6 +419,11 @@ function buildFailClosedResult(): T0CheckResult {
     recommendedSequence: [...evaluated.recommendedSequence],
     consentStatus: 'UNKNOWN',
     suppressionReasons: [],
+    channelSuppressions: {
+      email: activeTarget.value.emailSuppression,
+      phone: activeTarget.value.phoneSuppression,
+      whatsapp: activeTarget.value.whatsappSuppression,
+    },
   };
 }
 
@@ -292,11 +458,15 @@ function hydrateCopy(force = false): void {
   if (copyDirty.value && !force) return;
   const parts = extractDraftParts(props.draft);
   subject.value = parts.subject;
-  body.value = parts.body;
+  body.value = activeTarget.value.nameDerivedPendingReview
+    ? replaceDerivedNameGreeting(parts.body, activeTarget.value.contactName, countryCode.value)
+    : parts.body;
   icebreaker.value = buildLinkedInIcebreaker({
     companyName: companyName.value,
     contactName: activeTarget.value.contactName,
-    body: parts.body,
+    nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
+    countryCode: countryCode.value,
+    body: body.value,
   });
 }
 
@@ -305,10 +475,6 @@ function reasonCopy(code: string | null): string {
   const key = `gainos.leads.t0.reason.${code}` as Parameters<typeof $t>[0];
   const translated = $t(key);
   return translated === key ? $t('gainos.leads.t0.reason.DEFAULT') : translated;
-}
-
-function channelLabel(channel: T0ChannelKey): string {
-  return $t(`gainos.leads.t0.channel.${channel}`);
 }
 
 function regionDisplayName(code: string): string {
@@ -342,10 +508,12 @@ function complianceTagLabel(tag: string | null | undefined): string {
     case 'REVIEW_REQUIRED': {
       return $t('gainosP0.t0Compliance.reviewRequired', { country });
     }
-    case 'PECR_CORPORATE_LI+ART14': {
-      return $t('gainosP0.t0Compliance.ukCorporate');
+    case 'B2B_LI':
+    case 'B2B_LI+ART14':
+    case 'PECR_CORPORATE_LI': {
+      return $t('gainosP0.t0Compliance.b2bLi', { country });
     }
-    case 'GDPR_LI+ART14': {
+    case 'GDPR_LI': {
       return $t('gainosP0.t0Compliance.gdprLi', { country });
     }
     case 'CAN_SPAM_FOOTER': {
@@ -381,6 +549,7 @@ const whatsappHref = computed(() => {
   if (!evaluation.value.channels.whatsapp.allowed) return null;
   const phone =
     evaluation.value.channels.whatsapp.normalizedPhone ??
+    activeTarget.value.whatsappUrl ??
     companyWhatsappUrl.value ??
     activeTarget.value.phone;
   if (!phone) return null;
@@ -412,6 +581,21 @@ async function copyText(text: string): Promise<boolean> {
 async function runComplianceCheck(): Promise<void> {
   const seq = ++complianceCheckSeq;
   checking.value = true;
+  serverCheck.value = null;
+  publishedCheck.value = null;
+  if (contactsLoading.value) return;
+
+  const publishedNumber = activePublishedNumber.value;
+  if (publishedNumber) {
+    const action = publishedNumberActionAvailable(props.pkg, publishedNumber, 'open') ? 'open' : 'copy';
+    const verdict = await checkPublishedNumberAction(props.pkg, publishedNumber, action);
+    if (seq === complianceCheckSeq) {
+      publishedCheck.value = verdict;
+      checking.value = false;
+    }
+    return;
+  }
+
   try {
     const res = await gainosApi.checkT0Outreach({
       leadId: props.pkg.lead_id,
@@ -419,9 +603,10 @@ async function runComplianceCheck(): Promise<void> {
       countryCode: countryCode.value || undefined,
       companyName: companyName.value || undefined,
       contactName: activeTarget.value.contactName || undefined,
+      nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
       email: activeTarget.value.email || undefined,
       phone: activeTarget.value.phone || undefined,
-      whatsappUrl: companyWhatsappUrl.value || undefined,
+      whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value || undefined,
       linkedinUrl: activeTarget.value.linkedinUrl || undefined,
       formUrl: primaryFormUrl.value || undefined,
       leadStatus: props.pkg.status,
@@ -444,25 +629,59 @@ async function runComplianceCheck(): Promise<void> {
 }
 
 async function loadContacts(): Promise<void> {
-  if (!props.isAdmin || !props.pkg.company.canonical_company_id) return;
+  const seq = ++contactLoadSeq;
+  const companyId = props.pkg.company.canonical_company_id;
+  contactsLoading.value = canReadContacts.value && Boolean(companyId);
+  if (namedContacts.value.length) namedContacts.value = [];
+  if (publishedNumbers.value.length) publishedNumbers.value = [];
+  if (!contactsLoading.value) return;
   try {
-    const detail = await gainosApi.canonicalCompany(props.pkg.company.canonical_company_id);
+    const detail = await gainosApi.canonicalCompany(companyId);
+    if (seq !== contactLoadSeq || !canReadContacts.value) return;
     namedContacts.value = detail?.company?.contacts ?? [];
+    publishedNumbers.value = (detail?.publishedNumbers ?? []).filter((row) => row.companyId === companyId);
+    if (selectedTargetKey.value && !targetOptions.value.some((item) =>
+      !item.disabled && item.key === selectedTargetKey.value,
+    )) {
+      selectedTargetKey.value = '';
+    }
   } catch {
-    namedContacts.value = [];
+    if (seq === contactLoadSeq) selectedTargetKey.value = '';
+  } finally {
+    if (seq === contactLoadSeq) contactsLoading.value = false;
   }
 }
 
 async function loadTouches(): Promise<void> {
+  const seq = ++touchesLoadSeq;
+  const leadId = props.pkg.lead_id;
   touchesLoading.value = true;
   try {
-    const rows = await gainosApi.listT0Touches(props.pkg.lead_id);
+    const rows = await gainosApi.listT0Touches(leadId);
+    if (seq !== touchesLoadSeq || leadId !== props.pkg.lead_id) return;
     touches.value = Array.isArray(rows) ? rows : [];
     emit('touches-updated', touches.value);
   } catch {
-    touches.value = [];
+    if (seq === touchesLoadSeq) touches.value = [];
   } finally {
-    touchesLoading.value = false;
+    if (seq === touchesLoadSeq) touchesLoading.value = false;
+  }
+}
+
+async function actOnPublishedNumber(action: PublishedNumberAction): Promise<void> {
+  const row = activePublishedNumber.value;
+  if (!row || publishedActionBlocked.value) return;
+  const seq = contactLoadSeq;
+  const checkSeq = complianceCheckSeq;
+  const stillCurrent = () => mountedReady.value && seq === contactLoadSeq && checkSeq === complianceCheckSeq &&
+    canReadContacts.value && row === activePublishedNumber.value;
+  contactingPublishedNumber.value = true;
+  try {
+    const performed = await performPublishedNumberAction(props.pkg, row, action, stillCurrent);
+    if (performed && stillCurrent()) await loadTouches();
+    if (!performed && stillCurrent()) await runComplianceCheck();
+  } finally {
+    contactingPublishedNumber.value = false;
   }
 }
 
@@ -479,16 +698,18 @@ async function saveTouch(
   note?: string,
   silent = false,
 ): Promise<void> {
-  if (interactionBlocked.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value) return;
+  const leadId = props.pkg.lead_id;
   recordingTouch.value = true;
   try {
     const created = await gainosApi.recordT0Touch({
-      leadId: props.pkg.lead_id,
+      leadId,
       channel,
       target: targetForChannel(channel),
       note: note?.trim() || undefined,
       outcome,
     });
+    if (!mountedReady.value || props.pkg.lead_id !== leadId) return;
     touches.value = [created, ...touches.value.filter((item) => item.id !== created.id)];
     emit('touches-updated', touches.value);
     if (props.pkg.status === 'QUALIFIED') {
@@ -512,7 +733,7 @@ async function saveTouch(
 }
 
 function openMailto(): void {
-  if (interactionBlocked.value || !mailtoHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !mailtoHref.value) return;
   touchChannel.value = 'mailto';
   window.location.href = mailtoHref.value;
   void saveTouch('mailto', 'OPENED', undefined, true);
@@ -520,9 +741,11 @@ function openMailto(): void {
 }
 
 async function openLinkedinCopilot(): Promise<void> {
-  if (interactionBlocked.value || !linkedinHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !linkedinHref.value) return;
+  const seq = complianceCheckSeq;
   touchChannel.value = 'linkedin';
   const copiedOk = await copyText(icebreaker.value);
+  if (seq !== complianceCheckSeq || !linkedinHref.value) return;
   window.open(linkedinHref.value, '_blank', 'noopener,noreferrer');
   void saveTouch('linkedin', 'OPENED', undefined, true);
   feedback.message.success(
@@ -537,7 +760,7 @@ async function copyIcebreakerOnly(): Promise<void> {
 }
 
 function openWhatsapp(): void {
-  if (interactionBlocked.value || !whatsappHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !whatsappHref.value) return;
   touchChannel.value = 'whatsapp';
   window.open(whatsappHref.value, '_blank', 'noopener,noreferrer');
   void saveTouch('whatsapp', 'OPENED', undefined, true);
@@ -545,9 +768,11 @@ function openWhatsapp(): void {
 }
 
 async function openFormWithCopy(): Promise<void> {
-  if (interactionBlocked.value || !formHref.value) return;
+  if (interactionBlocked.value || activePublishedNumber.value || !formHref.value) return;
+  const seq = complianceCheckSeq;
   touchChannel.value = 'form';
   const copiedOk = await copyText(body.value);
+  if (seq !== complianceCheckSeq || !formHref.value) return;
   window.open(formHref.value, '_blank', 'noopener,noreferrer');
   void saveTouch('form', 'OPENED', undefined, true);
   feedback.message.success(
@@ -567,48 +792,63 @@ watch(
 );
 
 watch(
-  () => targetOptions.value,
-  (options) => {
-    if (!options.some((item) => item.key === selectedTargetKey.value)) {
-      selectedTargetKey.value = options[0]?.key ?? '';
-    }
-  },
-  { immediate: true },
-);
-
-watch(
-  () => [props.pkg.lead_id, selectedTargetKey.value],
+  () => [props.pkg.lead_id, props.pkg.company.canonical_company_id, canReadContacts.value],
   () => {
-    if (mountedReady) {
-      void runComplianceCheck();
-    }
-    if (!copyDirty.value) {
-      icebreaker.value = buildLinkedInIcebreaker({
-        companyName: companyName.value,
-        contactName: activeTarget.value.contactName,
-        body: body.value,
-      });
-    }
+    selectedTargetKey.value = '';
+    if (mountedReady.value) void loadContacts();
   },
+  { flush: 'sync' },
 );
 
 watch(
-  () => props.isAdmin,
-  (admin) => {
-    if (admin) {
-      void loadContacts();
-    } else {
-      namedContacts.value = [];
+  [() => props.pkg.lead_id, () => props.isAdmin],
+  ([leadId], [previousLeadId]) => {
+    touches.value = [];
+    if (leadId !== previousLeadId) {
+      copyDirty.value = false;
+      hydrateCopy(true);
+    }
+    if (mountedReady.value) {
+      emit('touches-updated', []);
+      void loadTouches();
     }
   },
+  { flush: 'sync' },
 );
 
-onMounted(async () => {
+watch(
+  () => props.suppressionVersion,
+  () => {
+    if (mountedReady.value) void loadContacts();
+  },
+  { flush: 'sync' },
+);
+
+watch(
+  [() => props.pkg, () => props.suppressionVersion, activeTarget, contactsLoading],
+  () => {
+    if (!mountedReady.value) return;
+    void runComplianceCheck();
+    hydrateCopy();
+  },
+  { flush: 'sync' },
+);
+
+defineExpose({ reloadTouches: loadTouches });
+
+onMounted(() => {
+  mountedReady.value = true;
   hydrateCopy(true);
   void loadTouches();
-  await loadContacts();
-  mountedReady = true;
-  await runComplianceCheck();
+  void loadContacts();
+  if (!contactsLoading.value) void runComplianceCheck();
+});
+
+onBeforeUnmount(() => {
+  mountedReady.value = false;
+  contactLoadSeq++;
+  complianceCheckSeq++;
+  touchesLoadSeq++;
 });
 </script>
 
@@ -625,7 +865,7 @@ onMounted(async () => {
       </div>
     </template>
     <template #extra>
-      <span v-if="recommendedText && !evaluation.blockedAll" class="text-xs text-[var(--gs-fg-subtle)]">
+      <span v-if="!activePublishedNumber && recommendedText && !evaluation.blockedAll" class="text-xs text-[var(--gs-fg-subtle)]">
         {{ $t('gainos.leads.t0.recommendedPath', { path: recommendedText }) }}
       </span>
     </template>
@@ -646,7 +886,7 @@ onMounted(async () => {
       />
 
       <Alert
-        v-else-if="evaluation.channels.mailto.reasonCode === 'JURISDICTION_CONSENT_REQUIRED'"
+        v-else-if="!activePublishedNumber && evaluation.channels.mailto.reasonCode === 'JURISDICTION_CONSENT_REQUIRED'"
         :message="$t('gainos.leads.t0.strictCountryBanner', { country: countryCode || '—' })"
         data-gs="t0-jurisdiction-banner"
         role="status"
@@ -660,12 +900,24 @@ onMounted(async () => {
           {{ $t('gainos.leads.t0.targetLabel') }}
         </label>
         <GsSelect
-          v-model="selectedTargetKey"
+          :model-value="activeTarget.key"
+          @update:model-value="selectTarget"
           :ariaLabel="$t('gainos.leads.t0.targetLabel')"
-          :options="targetOptions.map((item) => ({ label: item.label, value: item.key }))"
+          :options="targetOptions.map((item) => ({ disabled: item.disabled, label: item.label, value: item.key }))"
           class="w-full"
           data-gs="t0-target-select"
         />
+      </div>
+
+      <div
+        v-if="activeTarget.nameDerivedPendingReview"
+        class="flex flex-wrap items-center gap-2 text-xs text-[var(--gs-fg-muted)]"
+        data-gs="t0-derived-name-notice"
+      >
+        <GsTag data-gs="t0-derived-name-tag" tone="warning">
+          {{ $t('gainos.contacts.derivedNamePendingTag') }}
+        </GsTag>
+        <span>{{ $t('gainos.contacts.derivedNamePendingHint') }}</span>
       </div>
 
       <!-- Phase 3B：真实信号驱动的零捏造破冰首句 -->
@@ -804,16 +1056,49 @@ onMounted(async () => {
         </div>
       </div>
 
+      <div v-if="activePublishedNumber" class="t0-tile" data-gs="t0-published-number">
+        <div class="t0-tile__head">
+          <span class="t0-tile__title">{{ channelLabel(activePublishedNumber.channel) }}</span>
+          <Tag :bordered="false" class="m-0 text-xs">{{ activePublishedNumber.value }}</Tag>
+        </div>
+        <p v-if="publishedCheck && !publishedCheck.allowed" class="t0-tile__desc" role="status">
+          {{ publishedNumberActionReason(publishedCheck) }}
+        </p>
+        <Space wrap>
+          <Button
+            v-if="publishedNumberActionAvailable(pkg, activePublishedNumber, 'open')"
+            :disabled="publishedActionBlocked"
+            data-gs="t0-published-open"
+            @click="actOnPublishedNumber('open')"
+          >
+            {{ $t('gainosPublishedActions.open') }}
+          </Button>
+          <Button
+            v-if="publishedNumberActionAvailable(pkg, activePublishedNumber, 'copy')"
+            :disabled="publishedActionBlocked"
+            data-gs="t0-published-copy"
+            @click="actOnPublishedNumber('copy')"
+          >
+            {{ $t('gainosPublishedActions.copy') }}
+          </Button>
+        </Space>
+      </div>
+
       <!-- 4 条合规轻外联动作 -->
-      <div class="grid gap-3 @min-[680px]:grid-cols-2">
+      <div v-else class="grid gap-3 @min-[680px]:grid-cols-2">
         <!-- 1. mailto -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.mailto.allowed || checking }">
+        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.mailto.allowed || checking }" data-gs="t0-tile-mailto">
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.mailto') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
               {{ activeTarget.email || $t('gainos.leads.t0.noTarget') }}
             </Tag>
           </div>
+          <ChannelSuppressionBadge
+            v-if="effectiveEmailSuppression?.suppressed"
+            :status="effectiveEmailSuppression"
+            data-gs="t0-mailto-suppression-badge"
+          />
           <p class="t0-tile__desc">
             {{
               evaluation.channels.mailto.allowed
@@ -860,13 +1145,18 @@ onMounted(async () => {
         </div>
 
         <!-- 3. Compliant wa.me -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.whatsapp.allowed || checking }">
+        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.whatsapp.allowed || checking }" data-gs="t0-tile-whatsapp">
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.whatsapp') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
-              {{ activeTarget.phone || companyWhatsappUrl || $t('gainos.leads.t0.noTarget') }}
+              {{ activeTarget.phone || activeTarget.whatsappUrl || companyWhatsappUrl || $t('gainos.leads.t0.noTarget') }}
             </Tag>
           </div>
+          <ChannelSuppressionBadge
+            v-if="effectiveWhatsappSuppression?.suppressed"
+            :status="effectiveWhatsappSuppression"
+            data-gs="t0-whatsapp-suppression-badge"
+          />
           <p class="t0-tile__desc">
             {{
               evaluation.channels.whatsapp.allowed
@@ -918,7 +1208,7 @@ onMounted(async () => {
             {{ $t('gainos.leads.t0.logHint') }}
           </span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div v-if="!activePublishedNumber" class="flex flex-wrap items-center gap-2">
           <GsSelect
             v-model="touchChannel"
             :ariaLabel="$t('gainos.leads.t0.logChannel')"

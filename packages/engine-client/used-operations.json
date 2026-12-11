@@ -34,7 +34,8 @@
       "path": "/api/v1/canonical-companies/{id}",
       "sources": [
         "apps/server/src/bff/routes.ts",
-        "apps/server/src/followup/draft-evidence.service.ts"
+        "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/outreach/outreach-t0.service.ts"
       ]
     },
     {
@@ -339,6 +340,7 @@
       "sources": [
         "apps/server/src/bff/routes.ts",
         "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/outreach/outreach-t0.service.ts",
         "apps/server/src/scripts/backfill-followup-deliveries.ts"
       ]
     },
@@ -417,6 +419,13 @@
       "path": "/api/v1/ops/provider-health",
       "sources": [
         "apps/server/src/ops/ops-platform-capabilities.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/outreach/dnc/workspace/suppressions",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
       ]
     },
     {
@@ -570,6 +579,13 @@
     {
       "method": "POST",
       "path": "/api/v1/canonical-companies/{id}/guess-emails",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
@@ -935,13 +951,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/outreach/dnc/suppress",
-      "sources": [
-        "apps/server/src/outreach/outreach-global-suppression.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/outreach/contact-eligibility",
       "sources": [
         "apps/server/src/outreach/outreach-eligibility.checker.ts"
@@ -952,6 +961,35 @@
       "path": "/api/v1/outreach/dnc/check",
       "sources": [
         "apps/server/src/outreach/outreach-dnc.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/check-channels",
+      "sources": [
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/outreach-dnc.checker.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/revoke",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/suppress",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/suppress-service",
+      "sources": [
+        "apps/server/src/outreach/outreach-global-suppression.service.ts"
       ]
     },
     {

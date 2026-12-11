@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | D1 US/FR 生产主域 | `try-gainos.com` | 不用主域；从零 warmup |
 | D2 第二生产域 | `gainos-outreach.com` | 独立 SPF/DKIM/DMARC |
-| D3 catch-all 灰度域 | `gainos-test-mail.com` | 每域 ≤5 封/天、50–100 条小批 |
+| D3 catch-all 灰度域 | `gainos-test-mail.com` | 配合全市场 catch-all 控量（默认同收件域 1 封/天、单信箱 5 封/天）与 3% 退信熔断 |
 | D4/D5 备用 | `gainos-mail.com` / `trygainos.com` / `get-gainos.com` | 扩容或声誉受损时启用 |
 
 ## 2. DNS 记录（每域一份，精确值）
@@ -91,3 +91,14 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 2. `OUTREACH_SEND_ENABLED=true` 且 `CAMPAIGN_EXECUTION_SHADOW=false` 前，先用影子模式演练一轮（核对 `SEND_SHADOWED` 事件）；
 3. `OUTREACH_SENDER_ENABLED=true` 打开 job worker（批次队列自动消费）；
 4. IMAP：安装凭据后 `OUTREACH_IMAP_ENABLED=true`，验证「取未读 → ingest → 标记已读」后关闭手工兜底。
+
+## 6. Catch-All（`CATCH_ALL_RISKY`）送达风险控量默认值
+
+自 2026-12-07 起，英国（`GB`/`UK`）不再区分有限公司与个体户/法人未知形态；所有非强制同意市场的 `CATCH_ALL_RISKY` 邮箱统一按送达风险控量（德国/奥地利/瑞士/加拿大/阿联酋/沙特等需事先同意的国家、退订与禁联保持原样）：
+
+| 环境变量 | 默认值 | 说明与理由 |
+| --- | --- | --- |
+| `OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP` | `1` | 同一收件域名每日最多发 1 封 catch-all 首封探路（超限顺延 `OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP`），把单个全收域邮箱格式失准导致的异步硬退信半径锁定在 1 封/天；置 `0` 可紧急暂停。 |
+| `OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP` | `5` | 单发件信箱每日最多发 5 封 catch-all（超限顺延 `OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP`）。按默认信箱日限 30 封、catch-all 15% 经验退信率估算，折算整箱退信率约 2.5%，低于既有 3% 退信熔断红线（`OUTREACH_BOUNCE_RATE_HALT=0.03`）；置 `0` 可紧急暂停。 |
+
+两项控量与既有退信/投诉熔断（滚动 7 天退信率 ≥3% 或投诉率 ≥0.25% 整批停发）、信箱日/周上限、收件人当地发送窗口及同域每小时上限叠加生效。

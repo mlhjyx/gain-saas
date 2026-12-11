@@ -13,11 +13,13 @@ import type {
   CanonicalCompanyDetail,
   CanonicalContact,
   CanonicalContactPoint,
+  ChannelSuppressionStatus,
   ComplianceInfoView,
   ContactEnrichmentQualityFactView,
   ContactEnrichmentResultView,
   ContactEvidence,
   LeadPackage,
+  WorkspaceSuppressionChannelType,
 } from '#/api/gainos';
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
@@ -31,6 +33,8 @@ import {
 import { Alert, Button, Checkbox, Modal, Skeleton, Space, Tag } from 'ant-design-vue';
 
 import ErrorNotice from '#/components/error-notice.vue';
+import ChannelSuppressionAction from '#/components/gainos/channel-suppression-action.vue';
+import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
@@ -38,11 +42,17 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { newAttemptId } from '#/utils/attempt-id';
+import {
+  isSuppressibleChannelKind,
+  NOT_SUPPRESSED_STATUS,
+  resolveSuppressibleChannelValue,
+} from '#/utils/suppression';
 
 import { failureText, gainosApi } from '#/api/gainos';
 
 import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
+import LeadPublishedNumbers from './lead-published-numbers.vue';
 import {
   canUseContactPoint,
   contactEmailHref,
@@ -69,6 +79,15 @@ const props = withDefaults(
 const emit = defineEmits<{
   'enrichment-state': [state: { active: boolean; results: ContactEnrichmentResultView[] }];
   'enrichment-updated': [];
+  'published-updated': [];
+  'touch-recorded': [];
+  'suppression-updated': [
+    payload: {
+      channelType: WorkspaceSuppressionChannelType;
+      status: ChannelSuppressionStatus;
+      value: string;
+    },
+  ];
 }>();
 
 const { isAdmin, ensureLoaded } = useWorkspaceAccess();
@@ -468,6 +487,7 @@ function visiblePoints(contact: CanonicalContact): CanonicalContactPoint[] {
 const socialChannelKinds = new Set(['facebook', 'instagram', 'linkedin', 'whatsapp', 'x', 'youtube']);
 
 function pointHref(kind: string, point: CanonicalContactPoint, evidence: ContactEvidence[]): string {
+  if (point.suppression?.suppressed) return '';
   if (!canUseContactPoint(point.status)) return '';
   if (socialChannelKinds.has(kind)) return publicSocialUrl(kind, point.value);
   if (point.status !== 'VALID' || evidence.some((row) => row.allowedActions != null && !row.allowedActions.includes('outreach'))) {
@@ -478,17 +498,62 @@ function pointHref(kind: string, point: CanonicalContactPoint, evidence: Contact
   return '';
 }
 
+function contactSuppressionStatus(contact: CanonicalContact): ChannelSuppressionStatus | null {
+  const suppressedPoint = (contact.contactPoints ?? []).find((pt) => pt.suppression?.suppressed);
+  if (suppressedPoint?.suppression) return suppressedPoint.suppression;
+  return contact.suppression?.suppressed ? contact.suppression : null;
+}
+
+function applyPointSuppressionUpdate(
+  channelType: WorkspaceSuppressionChannelType,
+  rawValue: string,
+  nextStatus: ChannelSuppressionStatus,
+): void {
+  const canonicalTarget = resolveSuppressibleChannelValue(channelType, rawValue);
+  if (nextStatus.suppressed && canonicalTarget && channelType !== 'email') {
+    for (const row of detail.value?.publishedNumbers ?? []) {
+      if (row.outreachPhoneE164 !== canonicalTarget) continue;
+      const sameChannel = (row.channel === 'whatsapp' ? 'whatsapp' : 'phone') === channelType;
+      row.suppression = { ...nextStatus, scope: 'channel', revocable: sameChannel && nextStatus.revocable };
+      row.outreachMode = 'BLOCKED';
+      row.actionHref = null;
+      row.copyValue = null;
+    }
+  }
+  if (detail.value?.company?.contacts && canonicalTarget) {
+    for (const contact of detail.value.company.contacts) {
+      let firstSuppressed: ChannelSuppressionStatus | null = null;
+      for (const pt of contact.contactPoints ?? []) {
+        if (
+          isSuppressibleChannelKind(pt.type) &&
+          (pt.type === channelType || (nextStatus.suppressed && channelType !== 'email' && pt.type !== 'email')) &&
+          resolveSuppressibleChannelValue(pt.type, pt.value) === canonicalTarget
+        ) {
+          pt.suppression = { ...nextStatus, revocable: pt.type === channelType && nextStatus.revocable };
+        }
+        if (!firstSuppressed && pt.suppression?.suppressed) {
+          firstSuppressed = pt.suppression;
+        }
+      }
+      contact.suppression = firstSuppressed ?? { ...NOT_SUPPRESSED_STATUS };
+    }
+  }
+  emit('suppression-updated', { channelType, value: rawValue, status: nextStatus });
+}
+
 async function authorizeEmail(contact: CanonicalContact, point: CanonicalContactPoint): Promise<boolean> {
   const lead = props.lead;
   if (!isAdmin.value || !hasPublicContactAccess(lead)) return false;
   try {
     const result = await gainosApi.checkT0Outreach({
       companyName: lead.company.name,
+      contactName: contact.fullName,
       contactRef: contact.id,
       countryCode: lead.company.country,
       email: point.value.trim(),
       leadId: lead.lead_id,
       leadStatus: lead.status,
+      nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
     });
     if (result?.blockedAll === false && result.channels?.mailto?.allowed === true) {
       return isAdmin.value && hasPublicContactAccess(props.lead);
@@ -595,6 +660,8 @@ function channelGroups(contact: CanonicalContact) {
       const href = pointHref(kind, point, evidence);
       const visibleEvidence = evidence.filter(canDisplayEvidence);
       const source = visibleEvidence.find((row) => evidenceUrlOf(row)) ?? visibleEvidence[0];
+      const suppression = point.suppression ?? null;
+      const suppressType = isSuppressibleChannelKind(kind) ? kind : undefined;
       return {
         copyable: Boolean(href),
         href,
@@ -604,9 +671,11 @@ function channelGroups(contact: CanonicalContact) {
         sourceDate: source ? formatDate(source.fetchedAt) : undefined,
         sourceLabel: source ? layerLabel(source.license) : undefined,
         sourceUrl: source ? evidenceUrlOf(source) : undefined,
+        suppressType,
+        suppression,
         tone: pointTone(point),
         value: point.value,
-        verifiable: point.type === 'email' && point.status !== 'BLOCKED',
+        verifiable: point.type === 'email' && point.status !== 'BLOCKED' && !suppression?.suppressed,
         verifiedAt: point.verifiedAt ? formatDate(point.verifiedAt) : '',
       };
     }),
@@ -620,8 +689,10 @@ const rows = computed(() =>
     id: contact.id,
     initials: initials(contact.fullName),
     name: contact.fullName,
+    nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
     role: roleLine(contact) || $t('gainos.contacts.roleUnknown'),
     seniority: seniorityLabel(contact.seniority),
+    suppression: contactSuppressionStatus(contact),
     channels: channelGroups(contact),
     sources: contactSources(contact),
   })),
@@ -846,7 +917,23 @@ defineExpose({
             <header class="dm-person__identity">
               <span aria-hidden="true" class="dm-person__avatar">{{ row.initials }}</span>
               <div class="min-w-0">
-                <h2 class="dm-person__name">{{ row.name }}</h2>
+                <div class="dm-person__name-row">
+                  <h2 class="dm-person__name">{{ row.name }}</h2>
+                  <GsTag
+                    v-if="row.nameDerivedPendingReview"
+                    :title="$t('gainos.contacts.derivedNamePendingHint')"
+                    data-gs="derived-name-tag"
+                    tone="warning"
+                  >
+                    {{ $t('gainos.contacts.derivedNamePendingTag') }}
+                  </GsTag>
+                  <ChannelSuppressionBadge
+                    v-if="row.suppression?.suppressed"
+                    :status="row.suppression"
+                    compact
+                    data-gs="contact-suppression-badge"
+                  />
+                </div>
                 <p class="dm-person__role">{{ row.role }}</p>
                 <Tag v-if="row.seniority" :bordered="false" class="dm-chip mt-1">{{ row.seniority }}</Tag>
               </div>
@@ -895,19 +982,29 @@ defineExpose({
                 :authorize-open="channel.kind === 'email' ? () => authorizeEmail(row.contact, point.point) : undefined"
                 :copyable="point.copyable"
                 :href="point.href"
+                :raw-label="point.point.rawLabel"
+                :page-location="point.point.pageLocation"
                 :source-date="point.sourceDate"
                 :source-label="point.sourceLabel"
                 :source-url="point.sourceUrl"
                 :value="point.value"
               >
                 <template #status>
-                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <GsTag :tone="point.tone">{{ point.label }}</GsTag>
-                    <span v-if="point.verifiedAt" class="text-xs tabular-nums text-[var(--gs-fg-muted)]">{{ point.verifiedAt }}</span>
+                  <div class="grid gap-1.5">
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <GsTag :tone="point.tone">{{ point.label }}</GsTag>
+                      <GsTag v-if="point.point.alsoCompanyHotline" tone="info">{{ $t('gainosContactOverview.published.alsoHotline') }}</GsTag>
+                      <span v-if="point.verifiedAt" class="text-xs tabular-nums text-[var(--gs-fg-muted)]">{{ point.verifiedAt }}</span>
+                    </div>
+                    <ChannelSuppressionBadge
+                      v-if="point.suppression?.suppressed"
+                      :status="point.suppression"
+                    />
                   </div>
                 </template>
-                <template v-if="point.verifiable" #actions>
+                <template v-if="point.verifiable || (isAdmin && point.suppressType)" #actions>
                   <Button
+                    v-if="point.verifiable"
                     :disabled="!!busy"
                     :loading="busy === 'verify'"
                     type="link"
@@ -915,6 +1012,14 @@ defineExpose({
                   >
                     {{ $t('gainos.contacts.verify') }}
                   </Button>
+                  <ChannelSuppressionAction
+                    v-if="isAdmin && point.suppressType"
+                    :channel-type="point.suppressType"
+                    :disabled="!!busy"
+                    :status="point.suppression"
+                    :value="point.value"
+                    @updated="(status) => applyPointSuppressionUpdate(point.suppressType!, point.value, status)"
+                  />
                 </template>
               </ContactChannelValue>
             </ContactChannelCard>
@@ -932,7 +1037,16 @@ defineExpose({
       </template>
     </section>
 
-    <slot name="company-channels" />
+    <slot name="company-channels" :methods="detail?.unifiedContactMethods" />
+    <LeadPublishedNumbers
+      v-if="isAdmin && detail?.publishedNumbers?.length && hasPublicContactAccess(lead)"
+      :numbers="detail.publishedNumbers"
+      :contacts="contacts"
+      :lead="lead"
+      @assigned="emit('published-updated')"
+      @touch-recorded="emit('touch-recorded')"
+      @suppression-updated="applyPointSuppressionUpdate"
+    />
 
     <header class="dm__head">
       <div class="dm__head-main">
@@ -1400,6 +1514,12 @@ defineExpose({
   color: var(--gs-accent-fg);
   font-size: 16px;
   font-weight: 600;
+}
+.dm-person__name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 .dm-person__name {
   margin: 0;

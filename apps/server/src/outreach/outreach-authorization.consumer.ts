@@ -43,6 +43,8 @@ const actionSchema = z.object({
       perMailboxDaily: z.number().int().positive().optional(),
       perMailboxWeekly: z.number().int().positive().optional(),
       perDomainHourly: z.number().int().positive().optional(),
+      catchAllPerDomainDaily: z.number().int().min(0).optional(),
+      catchAllPerMailboxDaily: z.number().int().min(0).optional(),
       batchMax: z.number().int().positive().optional(),
     })
     .optional(),

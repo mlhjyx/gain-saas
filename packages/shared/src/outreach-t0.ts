@@ -2,7 +2,7 @@
  * D3 法域合规多通道外联规则与 T0 轻外联纯函数（server 与 web 共用，零漂移）。
  * 与引擎 multi-channel-playbook.ts 对齐：
  * - DE / AT / CH / CA / AE / SA：严格同意制（CONSENT_REQUIRED），无显式 OPT_IN 禁止冷邮；
- * - GB / UK：PECR 法人实体（Ltd / Limited / PLC / LLP 等）走 OPT_OUT，个体户/非法人走 CONSENT_REQUIRED；
+ * - GB / UK：统一按 B2B 合法利益走 OPT_OUT，不再校验有限公司/个体户法人形态（catch-all 统一按全市场送达风险控量）；
  * - US / FR / 其余 EU / 合法 ISO 国家：OPT_OUT（SMTP 发送门仍按 US 地址 / FR 来源告知校验页脚）；
  * - 缺失/非法国家代码或禁运国（KP / IR / SY / CU）：REVIEW_REQUIRED（fail-closed）；
  * - 主动外呼 WhatsApp（wa.me）：仅拉美/亚非拉温热白名单市场 + 有效号码 + 非禁联 + 带退订提示时放行；
@@ -12,6 +12,88 @@
 export type D3JurisdictionPolicy = 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQUIRED';
 export type T0ConsentState = 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
 export type T0ChannelKey = 'mailto' | 'linkedin' | 'whatsapp' | 'form';
+
+export const PUBLISHED_NUMBER_CHANNELS = [
+  'phone', 'whatsapp', 'wechat', 'telegram', 'line', 'zalo', 'viber', 'kakao',
+] as const;
+export type PublishedNumberChannel = (typeof PUBLISHED_NUMBER_CHANNELS)[number];
+export type T0TouchChannel = T0ChannelKey | PublishedNumberChannel;
+export type PublishedNumberAction = 'open' | 'copy';
+
+export interface PublishedNumberActionInput {
+  id: string;
+  action: PublishedNumberAction;
+  target: string;
+  confirmedSourceUrl?: string;
+}
+
+export type PublishedNumberActionVerdict =
+  | { allowed: true }
+  | { allowed: false; reasonCode:
+      | 'DNC_UNAVAILABLE'
+      | 'SUPPRESSED'
+      | 'SANCTIONS_HOLD'
+      | 'CALL_BASIS_REQUIRED'
+      | 'SOURCE_CONFIRMATION_REQUIRED' };
+
+interface PublishedNumberActionTarget {
+  channel: PublishedNumberChannel;
+  outreachPhoneE164?: string | null;
+  phoneExt?: string | null;
+  actionHref: string | null;
+  copyValue: string | null;
+}
+
+const PUBLISHED_NUMBER_E164 = /^\+[1-9]\d{6,14}$/u;
+const MESSAGING_HOSTS: Partial<Record<PublishedNumberChannel, readonly string[]>> = {
+  whatsapp: ['wa.me', 'api.whatsapp.com', 'www.whatsapp.com', 'whatsapp.com'],
+  telegram: ['t.me', 'telegram.me'],
+  line: ['line.me', 'lin.ee'],
+  zalo: ['zalo.me'],
+  viber: ['invite.viber.com', 'chats.viber.com'],
+  kakao: ['pf.kakao.com', 'open.kakao.com'],
+};
+
+export function publishedNumberActionValue(
+  row: PublishedNumberActionTarget,
+  action: PublishedNumberAction,
+): string | null {
+  const value = (action === 'open' ? row.actionHref : row.copyValue)?.trim();
+  if (!value || value.length > 500 || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+  const phone = row.outreachPhoneE164;
+  if (phone != null && !PUBLISHED_NUMBER_E164.test(phone)) return null;
+  if (row.channel === 'phone' && !phone) return null;
+  if (action === 'copy') return value;
+
+  if (row.channel === 'phone') {
+    if (!/^tel:\+?\d{5,15}(?:;ext=\d{1,8})?$/iu.test(value)) return null;
+    const ext = row.phoneExt;
+    return ext && !/^\d{1,8}$/u.test(ext) ? null : `tel:${phone}${ext ? `;ext=${ext}` : ''}`;
+  }
+  if (row.channel === 'viber' && phone &&
+    value === `viber://chat?number=${encodeURIComponent(phone)}`) {
+    return value;
+  }
+  if (!/^https:\/\//iu.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (!MESSAGING_HOSTS[row.channel]?.includes(url.hostname) || url.username || url.password ||
+      url.port || url.pathname === '/') {
+      return null;
+    }
+    if (row.channel === 'whatsapp') {
+      // Direct manual chat, with no prefilled text or other URL parameters.
+      if (phone) return `https://wa.me/${phone.slice(1)}`;
+      return url.hostname === 'wa.me' && /^\/message\/[a-z0-9_-]{4,128}\/?$/iu.test(url.pathname)
+        ? `${url.origin}${url.pathname}` : null;
+    }
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
 
 export const STRICT_CONSENT_COUNTRIES: ReadonlySet<string> = new Set([
   'DE',
@@ -77,13 +159,17 @@ export function isKnownIsoCountry(countryCode: unknown): boolean {
   return cc.length === 2 && KNOWN_ISO_COUNTRIES.has(cc);
 }
 
+/**
+ * @deprecated 2026-12-07 起发信端不再校验英国企业法人形态（Ltd / Limited / PLC / LLP）或阻断个体户。
+ * 保留导出函数避免调用方断口，新代码勿再用于发信门禁。
+ */
 export function isUkCorporateSubscriber(companyName?: string | null): boolean {
   return typeof companyName === 'string' && UK_CORPORATE_SUFFIX_RE.test(companyName.trim());
 }
 
 export function resolveD3JurisdictionPolicy(
   countryCode: unknown,
-  opts?: { companyName?: string | null },
+  _opts?: { companyName?: string | null },
 ): D3JurisdictionPolicy {
   const country = normalizeCountryCode(countryCode);
   if (!country || country.length !== 2 || EMBARGOED_COUNTRIES.has(country)) {
@@ -91,12 +177,6 @@ export function resolveD3JurisdictionPolicy(
   }
   if (STRICT_CONSENT_COUNTRIES.has(country)) {
     return 'CONSENT_REQUIRED';
-  }
-  if (country === 'GB' || country === 'UK') {
-    if (opts?.companyName !== undefined) {
-      return isUkCorporateSubscriber(opts.companyName) ? 'OPT_OUT' : 'CONSENT_REQUIRED';
-    }
-    return 'REVIEW_REQUIRED';
   }
   if (KNOWN_ISO_COUNTRIES.has(country)) {
     return 'OPT_OUT';
@@ -182,31 +262,206 @@ export function buildWhatsappHref(phoneOrUrl: string, message: string): string |
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
 }
 
+const GENERIC_OUTREACH_GREETINGS: Readonly<Record<string, string>> = Object.freeze({
+  de: 'Guten Tag,',
+  it: 'Buongiorno,',
+  es: 'Hola,',
+  pt: 'Olá,',
+  fr: 'Bonjour,',
+  nl: 'Goedendag,',
+  en: 'Hello,',
+});
+
+const COUNTRY_TO_OUTREACH_LANG: Readonly<Record<string, string>> = Object.freeze({
+  DE: 'de',
+  AT: 'de',
+  CH: 'de',
+  IT: 'it',
+  ES: 'es',
+  MX: 'es',
+  CL: 'es',
+  CO: 'es',
+  AR: 'es',
+  PT: 'pt',
+  BR: 'pt',
+  FR: 'fr',
+  BE: 'fr',
+  LU: 'fr',
+  NL: 'nl',
+});
+
+const GENERIC_GREETING_PREFIX_RE =
+  /^(?:hi|hello|dear|hallo|guten\s+tag|bonjour|buongiorno|hola|ol[áa]|goedendag)\b/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 目标语言的通用无姓名问候（与引擎 contact-name-review 保持一致）。 */
+export function genericOutreachGreeting(language?: string | null): string {
+  const lang = (language ?? 'en').trim().toLowerCase().slice(0, 2);
+  return (Object.prototype.hasOwnProperty.call(GENERIC_OUTREACH_GREETINGS, lang)
+    ? GENERIC_OUTREACH_GREETINGS[lang]
+    : GENERIC_OUTREACH_GREETINGS.en) as string;
+}
+
+/** 按两位国家代码返回目标语言通用问候（未核实推测姓名不得当真名称呼）。 */
+export function genericOutreachGreetingForCountry(countryCode?: string | null): string {
+  const cc = normalizeCountryCode(countryCode);
+  const lang = Object.prototype.hasOwnProperty.call(COUNTRY_TO_OUTREACH_LANG, cc)
+    ? COUNTRY_TO_OUTREACH_LANG[cc]
+    : 'en';
+  return genericOutreachGreeting(lang);
+}
+
+/**
+ * 当姓名处于邮箱推测待核状态时，若正文首句仍直接用该推测姓名作称呼（如 `Hi Anna Mueller,`），
+ * 将首句称呼替换为目标语言通用问候（如 `Guten Tag,` / `Hello,`）。
+ */
+export function replaceDerivedNameGreeting(
+  body: string,
+  contactName?: string | null,
+  countryCode?: string | null,
+): string {
+  const raw = body ?? '';
+  const trimmed = raw.trimStart();
+  const fullName = (contactName ?? '').trim().replace(/\s+/g, ' ');
+  if (!trimmed || !fullName) return raw;
+  const parts = fullName.split(' ');
+  const namePatterns = [escapeRegExp(fullName)];
+  const firstToken = parts[0] ?? '';
+  if (firstToken.length >= 2 && firstToken.toLowerCase() !== fullName.toLowerCase()) {
+    namePatterns.push(escapeRegExp(firstToken));
+  }
+  const lastToken = parts.length >= 2 ? (parts[parts.length - 1] ?? '') : '';
+  if (
+    lastToken.length >= 2 &&
+    lastToken.toLowerCase() !== fullName.toLowerCase() &&
+    lastToken.toLowerCase() !== firstToken.toLowerCase()
+  ) {
+    namePatterns.push(escapeRegExp(lastToken));
+  }
+  const salutationRe = new RegExp(
+    `^(?:hi|hello|dear|hallo|guten\\s+tag|bonjour|buongiorno|hola|ol[áa]|goedendag)\\s+(?:(?:mr\\.?|ms\\.?|mrs\\.?|dr\\.?|herr|frau)\\s+)?(?:${namePatterns.join('|')})\\s*[,:!]?`,
+    'iu',
+  );
+  if (!salutationRe.test(trimmed)) return raw;
+  const leadingWs = raw.slice(0, raw.length - trimmed.length);
+  const generic = genericOutreachGreetingForCountry(countryCode);
+  return `${leadingWs}${trimmed.replace(salutationRe, generic)}`;
+}
+
 export function buildLinkedInIcebreaker(input: {
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
+  countryCode?: string | null;
   body?: string | null;
 }): string {
-  const contact = (input.contactName ?? '').trim();
+  const derivedPending = Boolean(input.nameDerivedPendingReview);
+  const rawContact = (input.contactName ?? '').trim();
+  const contact = derivedPending ? '' : rawContact;
   const company = (input.companyName ?? '').trim();
-  const rawBody = (input.body ?? '').replace(/\s+/g, ' ').trim();
-  const greeting = contact ? `Hi ${contact}, ` : company ? `Hi ${company} team, ` : 'Hi, ';
+  const normalizedBody = (input.body ?? '').replace(/\s+/g, ' ').trim();
+  const rawBody = derivedPending
+    ? replaceDerivedNameGreeting(normalizedBody, rawContact, input.countryCode)
+    : normalizedBody;
+  const greeting = derivedPending
+    ? `${genericOutreachGreetingForCountry(input.countryCode)} `
+    : contact
+      ? `Hi ${contact}, `
+      : company
+        ? `Hi ${company} team, `
+        : 'Hi, ';
   const core =
     rawBody ||
     (company
       ? `reaching out regarding B2B supply collaboration with ${company}. Happy to share specs and lead times.`
       : 'reaching out regarding B2B supply collaboration. Happy to share product specs and lead times.');
-  const combined = rawBody.toLowerCase().startsWith('hi ') || rawBody.toLowerCase().startsWith('hello')
+  const combined = rawBody && GENERIC_GREETING_PREFIX_RE.test(rawBody)
     ? rawBody
     : `${greeting}${core}`;
   if (combined.length <= 300) return combined;
   return `${combined.slice(0, 297).trimEnd()}...`;
 }
 
+export type WorkspaceSuppressionChannelType = 'email' | 'phone' | 'whatsapp';
+
+/** 渠道级禁联状态（与引擎工作空间禁联与平台硬退信口径一致）。 */
+export interface ChannelSuppressionStatus {
+  suppressed: boolean;
+  reason: string | null;
+  actorId: string | null;
+  suppressedAt: string | null;
+  revocable: boolean;
+  scope: 'workspace' | 'global' | null;
+}
+
+const ENGINE_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const IPV4_LITERAL_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+/**
+ * 与引擎 suppression-value.ts / clean.ts / canonical-domain.ts 完全对齐的渠道值规范化：
+ * - email：严格 ASCII 邮箱正则、本地部分 1..64 且无首尾点/连续点、域名剥离前导 `www.` 与尾点、
+ *   拒绝 IP 字面量并校验每段 DNS label；
+ * - phone / whatsapp：提取 wa.me / ?phone= / tel: / 00 / + 并规范为 E.164（+ 加 7–15 位非 0 开头数字）。
+ */
+export function canonicalizeSuppressionChannel(
+  type: WorkspaceSuppressionChannelType,
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (type === 'email') {
+    if (trimmed.length > 256) return null;
+    const email = trimmed.toLowerCase();
+    if (email.length > 254 || !ENGINE_EMAIL_RE.test(email)) return null;
+    const sep = email.lastIndexOf('@');
+    const local = email.slice(0, sep);
+    if (!local || local.length > 64 || local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+      return null;
+    }
+    const domain = email
+      .slice(sep + 1)
+      .replace(/^(?:www\.)+/u, '')
+      .replace(/\.+$/u, '');
+    if (!domain || domain.length > 253 || !domain.includes('.') || IPV4_LITERAL_RE.test(domain)) {
+      return null;
+    }
+    const labels = domain.split('.');
+    if (labels.some((label) => !label || label.length > 63 || !DNS_LABEL_RE.test(label))) {
+      return null;
+    }
+    return `${local}@${domain}`;
+  }
+  if (trimmed.length > 128) return null;
+  let candidate = trimmed;
+  const waPath = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
+  if (waPath) {
+    candidate = `+${waPath[1]!.replace(/\D/gu, '')}`;
+  } else {
+    const waApi = /[?&]phone=(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
+    if (waApi) {
+      candidate = `+${waApi[1]!.replace(/\D/gu, '')}`;
+    } else {
+      candidate = candidate.replace(/^tel:/iu, '').trim();
+    }
+  }
+  const normalized = candidate.replace(/^00/u, '+').replace(/[^\d+]/gu, '');
+  if (!normalized.startsWith('+')) return null;
+  const digits = normalized.slice(1).replace(/\D/gu, '');
+  if (digits.length < 7 || digits.length > 15 || digits.startsWith('0')) return null;
+  return `+${digits}`;
+}
+
 export interface T0ChannelEvaluationInput {
   countryCode?: string | null;
   companyName?: string | null;
   contactName?: string | null;
+  /** 为 true 时表示 contactName 仅由邮箱推测待核，不将其拼入领英按人名搜索关键词。 */
+  nameDerivedPendingReview?: boolean;
   email?: string | null;
   phone?: string | null;
   whatsappUrl?: string | null;
@@ -214,6 +469,9 @@ export interface T0ChannelEvaluationInput {
   formUrl?: string | null;
   consentStatus?: T0ConsentState;
   suppressed?: boolean;
+  emailSuppressed?: boolean;
+  phoneSuppressed?: boolean;
+  whatsappSuppressed?: boolean;
   sanctionsHold?: boolean;
   dncCheckFailed?: boolean;
 }
@@ -267,7 +525,10 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
   const directProfileUrl = isSafeLinkedinUrl(input.linkedinUrl)
     ? input.linkedinUrl.trim()
     : null;
-  const profileSearchQuery = [input.contactName, input.companyName]
+  const searchableContactName = input.nameDerivedPendingReview
+    ? ''
+    : (input.contactName ?? '').trim();
+  const profileSearchQuery = [searchableContactName, input.companyName]
     .filter(Boolean)
     .join(' ')
     .trim();
@@ -308,7 +569,9 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
   const cleanEmail = (input.email ?? '').trim();
   const hasValidEmail = EMAIL_SIMPLE_RE.test(cleanEmail);
   let mailto: T0ChannelVerdict;
-  if (!hasValidEmail) {
+  if (input.emailSuppressed) {
+    mailto = { allowed: false, reasonCode: 'EMAIL_SUPPRESSED' };
+  } else if (!hasValidEmail) {
     mailto = { allowed: false, reasonCode: 'NO_EMAIL' };
   } else if (policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN') {
     mailto = { allowed: false, reasonCode: 'JURISDICTION_CONSENT_REQUIRED' };
@@ -334,7 +597,13 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
       };
 
   let whatsapp: T0WhatsappVerdict;
-  if (!WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)) {
+  if (input.phoneSuppressed || input.whatsappSuppressed) {
+    whatsapp = {
+      allowed: false,
+      reasonCode: 'WHATSAPP_SUPPRESSED',
+      normalizedPhone: null,
+    };
+  } else if (!WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)) {
     whatsapp = {
       allowed: false,
       reasonCode: 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED',
@@ -359,20 +628,25 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     : { allowed: false, reasonCode: 'NO_FORM_URL', url: null };
 
   const strictDachOrConsent = policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN';
-  const recommendedSequence: T0ChannelKey[] = strictDachOrConsent
+  const baseSequence: T0ChannelKey[] = strictDachOrConsent
     ? ['linkedin', 'form']
     : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
       ? ['mailto', 'whatsapp', 'linkedin', 'form']
       : ['mailto', 'linkedin', 'form'];
+  const recommendedSequence: T0ChannelKey[] = baseSequence.filter((channel) => {
+    if (channel === 'mailto' && input.emailSuppressed) return false;
+    if (channel === 'whatsapp' && (input.phoneSuppressed || input.whatsappSuppressed)) return false;
+    return true;
+  });
 
   const complianceTag = strictDachOrConsent
     ? `${countryCode || 'UNKNOWN'}:CONSENT_REQUIRED`
     : policy === 'REVIEW_REQUIRED'
       ? `${countryCode || 'UNKNOWN'}:REVIEW_REQUIRED`
       : countryCode === 'GB' || countryCode === 'UK'
-        ? 'UK:PECR_CORPORATE_LI+ART14'
+        ? 'GB:B2B_LI'
         : EU_EEA_COUNTRIES.has(countryCode)
-          ? `${countryCode}:GDPR_LI+ART14`
+          ? `${countryCode}:GDPR_LI`
           : countryCode === 'US'
             ? 'US:CAN_SPAM_FOOTER'
             : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)

@@ -9,7 +9,6 @@ const MESSAGE_PURPOSE = 'followup.message_id';
 const ADDRESS_PURPOSE = 'followup.participant_email';
 const CONTENT_PURPOSE = 'followup.pending_excerpt';
 const PENDING_RETENTION_MS = 7 * 24 * 60 * 60_000;
-export const PENDING_FOLLOWUP_ERASURE = 'PENDING_FOLLOWUP_ERASURE';
 
 export interface FollowupImapSource {
   mailboxId: string | null;

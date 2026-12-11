@@ -95,7 +95,6 @@ const NOTIFICATION_PRODUCING_EVENTS = new Set([
   'LeadsScored',
   'DiscoveryRunCompleted',
   'SanctionsListStale',
-  'DeletionCompleted',
   'ClaimRevoked',
   // CampaignPlanJobFailed is signalled by its persisted notification. Late events have no notification.
 ]);

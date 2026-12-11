@@ -96,7 +96,7 @@ async function bootstrap(): Promise<void> {
     // SPA fallback:非 /api /health /ops /.well-known /v1 的 GET 回 index.html
     express.use((req: Request, res: Response, next: NextFunction) => {
       if (req.method === 'GET' && !/^\/(api|health|\.well-known|v1)(\/|$)/.test(req.path)) {
-        return res.sendFile(join(distDir, 'index.html'));
+        return res.sendFile('index.html', { root: distDir });
       }
       next();
     });

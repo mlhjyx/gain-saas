@@ -131,6 +131,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   // 两个 scope 都只映射给 saas-admin(见 deploy/engine-integration.md 的 role map)。
   // 部署侧 scope 未就绪时这些路由按「授权对接未就绪」502 降级。
   { method: 'GET', saasPath: 'canonical-companies/:id', enginePath: '/canonical-companies/:id', access: 'admin' },
+  { method: 'POST', saasPath: 'canonical-companies/:id/published-numbers/:numberId/assign-contact', enginePath: '/canonical-companies/:id/published-numbers/:numberId/assign-contact', access: 'admin' },
   { method: 'POST', saasPath: 'canonical-companies/:id/discover-contacts', enginePath: '/canonical-companies/:id/discover-contacts', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   { method: 'POST', saasPath: 'canonical-companies/:id/enrich-contacts', enginePath: '/canonical-companies/:id/enrich-contacts', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   // 联系人补强结果与质量事实（Batch 1.6 / Track 3B）：
@@ -143,6 +144,12 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'canonical-companies/:id/contact-enrichment-quality-facts/:operationRef', enginePath: '/canonical-companies/:id/contact-enrichment-quality-facts/:operationRef', access: 'admin' },
   { method: 'POST', saasPath: 'canonical-companies/:id/guess-emails', enginePath: '/canonical-companies/:id/guess-emails', access: 'admin', timeoutMs: 240_000, complianceInject: true },
   { method: 'POST', saasPath: 'contact-points/:pointId/verify', enginePath: '/contact-points/:pointId/verify', access: 'admin', timeoutMs: 120_000, complianceInject: true },
+
+  // ── 工作空间级渠道禁联（精简个人级合规；要求 compliance:manage，仅 saas-admin）──
+  { method: 'POST', saasPath: 'outreach/dnc/workspace/suppress', enginePath: '/outreach/dnc/workspace/suppress', access: 'admin' },
+  { method: 'POST', saasPath: 'outreach/dnc/workspace/revoke', enginePath: '/outreach/dnc/workspace/revoke', access: 'admin' },
+  { method: 'GET', saasPath: 'outreach/dnc/workspace/suppressions', enginePath: '/outreach/dnc/workspace/suppressions', access: 'admin' },
+  { method: 'POST', saasPath: 'outreach/dnc/workspace/check-channels', enginePath: '/outreach/dnc/workspace/check-channels', access: 'admin' },
 
   // ── 周报与多通道作战清表(D10/D11 / Batch 1.4-C；ReportController 要求 acquisition:read + acquisition:export，仅 saas-admin)──
   { method: 'GET', saasPath: 'reports/weekly', enginePath: '/reports/weekly', access: 'admin' },

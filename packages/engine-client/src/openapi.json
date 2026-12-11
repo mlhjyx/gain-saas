@@ -3856,7 +3856,7 @@
     },
     "/api/v1/outreach/dnc/check": {
       "post": {
-        "description": "任一命中即 suppressed=true；调用方必须 fail closed。返回规范化邮箱的 SHA-256 与命中来源，不回传明文。",
+        "description": "任一命中即 suppressed=true；调用方必须 fail closed。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。",
         "operationId": "OutreachDncController_check_v1",
         "parameters": [],
         "requestBody": {
@@ -3906,7 +3906,7 @@
             "bearer": []
           }
         ],
-        "summary": "检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制",
+        "summary": "检查邮箱是否命中本空间有效禁联、租户制裁隔离或平台全局硬退信",
         "tags": [
           "Outreach"
         ],
@@ -3917,7 +3917,7 @@
     },
     "/api/v1/outreach/dnc/suppress": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）。仅 hard_bounce / bounce 写入平台表（只存带 pepper HMAC-SHA256，重复写入幂等）；兼容过渡期对 unsubscribe / complaint / manual / legal 返回 suppressed=true 且不写平台表，避免阻塞旧版 gain-saas 同步队列。退订与投诉请调用 /outreach/dnc/workspace/suppress-service。",
         "operationId": "OutreachDncController_suppress_v1",
         "parameters": [
           {
@@ -3968,15 +3968,688 @@
             }
           }
         },
-        "summary": "写入平台级外联抑制（退订/投诉/退信）",
+        "summary": "写入平台级硬退信抑制（仅 hard_bounce / bounce 落平台表，兼容过渡期接受旧原因）",
         "tags": [
           "Outreach"
         ]
       }
     },
+    "/api/v1/outreach/dnc/workspace/suppress": {
+      "post": {
+        "description": "在本空间写入或重新启用 email / phone / whatsapp 的 recipient_request（「对方要求不再联系」）禁联，记录当前操作人与时间，支持误点后软撤回。退订链接与投诉只能由服务端或系统写入。只拦发信和联系，不隐藏已收录的联系人与渠道。",
+        "operationId": "OutreachDncController_suppressWorkspace_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressWorkspaceChannelDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppression"
+                      ],
+                      "properties": {
+                        "suppression": {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "type",
+                            "value",
+                            "reason",
+                            "protectionClass",
+                            "actorId",
+                            "createdAt",
+                            "updatedAt",
+                            "suppressedAt",
+                            "revokedAt",
+                            "revokedBy",
+                            "active",
+                            "revocable"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "email",
+                                "phone",
+                                "whatsapp"
+                              ]
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "protectionClass": {
+                              "type": "string",
+                              "enum": [
+                                "PREFERENCE",
+                                "LEGAL"
+                              ]
+                            },
+                            "actorId": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "createdAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updatedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "suppressedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "revokedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "revokedBy": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "active": {
+                              "type": "boolean"
+                            },
+                            "revocable": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "客户手动登记本空间渠道禁联（仅 recipient_request，可软撤回）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/suppress-service": {
+      "post": {
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。",
+        "operationId": "OutreachDncController_suppressWorkspaceByService_v1",
+        "parameters": [
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "description": "gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressWorkspaceChannelServiceDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppression"
+                      ],
+                      "properties": {
+                        "suppression": {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "type",
+                            "value",
+                            "reason",
+                            "protectionClass",
+                            "actorId",
+                            "createdAt",
+                            "updatedAt",
+                            "suppressedAt",
+                            "revokedAt",
+                            "revokedBy",
+                            "active",
+                            "revocable"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "email",
+                                "phone",
+                                "whatsapp"
+                              ]
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "protectionClass": {
+                              "type": "string",
+                              "enum": [
+                                "PREFERENCE",
+                                "LEGAL"
+                              ]
+                            },
+                            "actorId": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "createdAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updatedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "suppressedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "revokedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "revokedBy": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "active": {
+                              "type": "boolean"
+                            },
+                            "revocable": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "服务间写入本空间退订或投诉禁联（仅退订与投诉，校验空间存在）",
+        "tags": [
+          "Outreach"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/revoke": {
+      "post": {
+        "description": "记录 revoked_at 与 revoked_by，不物理删除行；撤回后该渠道在本空间恢复可发信/联系。对 unsubscribe_link、unsubscribe、complaint、hard_bounce、bounce 或 LEGAL 记录返回 409。",
+        "operationId": "OutreachDncController_revokeWorkspace_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeWorkspaceChannelDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "revoked",
+                        "alreadyRevoked",
+                        "suppression"
+                      ],
+                      "properties": {
+                        "revoked": {
+                          "type": "boolean"
+                        },
+                        "alreadyRevoked": {
+                          "type": "boolean"
+                        },
+                        "suppression": {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "type",
+                            "value",
+                            "reason",
+                            "protectionClass",
+                            "actorId",
+                            "createdAt",
+                            "updatedAt",
+                            "suppressedAt",
+                            "revokedAt",
+                            "revokedBy",
+                            "active",
+                            "revocable"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "email",
+                                "phone",
+                                "whatsapp"
+                              ]
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "protectionClass": {
+                              "type": "string",
+                              "enum": [
+                                "PREFERENCE",
+                                "LEGAL"
+                              ]
+                            },
+                            "actorId": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "createdAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updatedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "suppressedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "revokedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "revokedBy": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "active": {
+                              "type": "boolean"
+                            },
+                            "revocable": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "软撤回本空间渠道禁联（仅允许撤回 recipient_request）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/suppressions": {
+      "get": {
+        "description": "返回当前空间的禁联状态，含原因、操作人、时间、撤回信息与是否允许撤回（revocable）。默认仅返回未撤回记录。",
+        "operationId": "OutreachDncController_listWorkspaceSuppressions_v1",
+        "parameters": [
+          {
+            "name": "type",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "email",
+                "phone",
+                "whatsapp"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeRevoked",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "maximum": 500
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppressions"
+                      ],
+                      "properties": {
+                        "suppressions": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "type",
+                              "value",
+                              "reason",
+                              "protectionClass",
+                              "actorId",
+                              "createdAt",
+                              "updatedAt",
+                              "suppressedAt",
+                              "revokedAt",
+                              "revokedBy",
+                              "active",
+                              "revocable"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "whatsapp"
+                                ]
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              },
+                              "protectionClass": {
+                                "type": "string",
+                                "enum": [
+                                  "PREFERENCE",
+                                  "LEGAL"
+                                ]
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "createdAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "updatedAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "suppressedAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "revokedAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "revokedBy": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "active": {
+                                "type": "boolean"
+                              },
+                              "revocable": {
+                                "type": "boolean"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "查询当前空间的渠道禁联记录（email / phone / whatsapp）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/check-channels": {
+      "post": {
+        "description": "检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），返回禁联原因、操作人、时间与可否撤回。",
+        "operationId": "OutreachDncController_checkChannels_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckWorkspaceChannelsDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "results"
+                      ],
+                      "properties": {
+                        "results": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "type",
+                              "valueHash",
+                              "suppressed",
+                              "reasons",
+                              "reason",
+                              "actorId",
+                              "suppressedAt",
+                              "revocable",
+                              "scope"
+                            ],
+                            "properties": {
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "whatsapp"
+                                ]
+                              },
+                              "valueHash": {
+                                "type": "string"
+                              },
+                              "suppressed": {
+                                "type": "boolean"
+                              },
+                              "reasons": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "reason": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "suppressedAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "revocable": {
+                                "type": "boolean"
+                              },
+                              "scope": {
+                                "type": "string",
+                                "enum": [
+                                  "workspace",
+                                  "global"
+                                ],
+                                "nullable": true
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "多通道外联前禁联检查（email / phone / whatsapp）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
     "/api/v1/outreach/contact-eligibility": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 的 catchAllPolicy 当前恒为 mode=OFF/allowed=false（灰度策略表属 P1-13，策略不存在=一律拒发）。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
         "operationId": "ContactEligibilityController_check_v1",
         "parameters": [
           {
@@ -4039,7 +4712,7 @@
     },
     "/api/v1/contact-points/{pointId}/bounce-events": {
       "post": {
-        "description": "服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID 并写 suppression(email, bounce, PREFERENCE)；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、写 suppression(email, complaint, LEGAL)。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。",
+        "description": "服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID、写本空间 suppression(email, hard_bounce, PREFERENCE)，仅当增强状态码属于永久邮箱不存在类（5.1.1/5.1.2/5.1.3/5.1.6/5.1.10）时同步写平台全局硬退信表，5.7.x 策略拒收、邮箱满与裸 550 仅写本空间；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、仅写本空间 suppression(email, complaint, LEGAL)（不跨空间）。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。",
         "operationId": "ContactBounceController_record_v1",
         "parameters": [
           {
@@ -4107,84 +4780,6 @@
           }
         },
         "summary": "回写一条投递结果（hard/soft bounce、complaint；messageId 幂等）",
-        "tags": [
-          "Outreach"
-        ]
-      }
-    },
-    "/api/v1/outreach/channel-dnc/check": {
-      "post": {
-        "description": "服务间只读端点，使用工作空间专用身份签发的短时令牌。channel 仅 whatsapp，peerE164 必须为规范化 E.164。命中租户 phone/whatsapp 抑制即 suppressed=true；邮箱/域名/公司名及平台级邮箱抑制不参与本判断（仅邮件硬退信不会命中 WhatsApp）。返回 suppressed、reasonCodes、checkedAt 与规范化对端的 SHA-256；不返回明文号码。请求空间与令牌不符返回 403。不存在的工作空间返回 404。",
-        "operationId": "ChannelDncController_check_v1",
-        "parameters": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CheckChannelDncDto"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "data"
-                  ],
-                  "properties": {
-                    "data": {
-                      "type": "object",
-                      "required": [
-                        "channel",
-                        "suppressed",
-                        "reasonCodes",
-                        "checkedAt",
-                        "peerHash"
-                      ],
-                      "properties": {
-                        "channel": {
-                          "type": "string",
-                          "enum": [
-                            "whatsapp"
-                          ]
-                        },
-                        "suppressed": {
-                          "type": "boolean"
-                        },
-                        "reasonCodes": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          }
-                        },
-                        "checkedAt": {
-                          "type": "string",
-                          "format": "date-time"
-                        },
-                        "peerHash": {
-                          "type": "string",
-                          "pattern": "^[0-9a-f]{64}$"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
-        "summary": "按 workspace + whatsapp + E.164 查询适用禁联",
         "tags": [
           "Outreach"
         ]
@@ -10481,7 +11076,959 @@
                     "data": {
                       "type": "object",
                       "additionalProperties": true,
-                      "description": "CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）"
+                      "description": "CanonicalCompany（归一视图 + 联系人 + 全渠道联系方式 + 统一读视图 + 字段级 Evidence）",
+                      "properties": {
+                        "company": {
+                          "type": "object",
+                          "additionalProperties": true,
+                          "properties": {
+                            "contacts": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": true,
+                                "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识 + 当前空间禁联状态）",
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "fullName": {
+                                    "type": "string"
+                                  },
+                                  "title": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "buyingRole": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "affiliationStatus": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "roleStatus": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "nameDerivedPendingReview": {
+                                    "type": "boolean",
+                                    "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                                  },
+                                  "suppression": {
+                                    "type": "object",
+                                    "required": [
+                                      "suppressed",
+                                      "reason",
+                                      "actorId",
+                                      "suppressedAt",
+                                      "revocable",
+                                      "scope"
+                                    ],
+                                    "properties": {
+                                      "suppressed": {
+                                        "type": "boolean"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "actorId": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "suppressedAt": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "nullable": true
+                                      },
+                                      "revocable": {
+                                        "type": "boolean"
+                                      },
+                                      "scope": {
+                                        "type": "string",
+                                        "enum": [
+                                          "workspace",
+                                          "global"
+                                        ],
+                                        "nullable": true
+                                      }
+                                    }
+                                  },
+                                  "contactPoints": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": true,
+                                      "properties": {
+                                        "id": {
+                                          "type": "string",
+                                          "format": "uuid"
+                                        },
+                                        "type": {
+                                          "type": "string"
+                                        },
+                                        "value": {
+                                          "type": "string"
+                                        },
+                                        "status": {
+                                          "type": "string"
+                                        },
+                                        "emailType": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "phoneType": {
+                                          "type": "string",
+                                          "nullable": true,
+                                          "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                                        },
+                                        "phoneExt": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "sourceType": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "sourceUrl": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "firstSeenAt": {
+                                          "type": "string",
+                                          "format": "date-time",
+                                          "nullable": true
+                                        },
+                                        "lastSeenAt": {
+                                          "type": "string",
+                                          "format": "date-time",
+                                          "nullable": true
+                                        },
+                                        "actionHref": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "copyValue": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "outreachMode": {
+                                          "type": "string",
+                                          "enum": [
+                                            "AUTO_EMAIL_ELIGIBLE",
+                                            "MANUAL_DIRECT",
+                                            "PROFILE_VIEW_ONLY",
+                                            "BLOCKED"
+                                          ]
+                                        },
+                                        "suppression": {
+                                          "type": "object",
+                                          "required": [
+                                            "suppressed",
+                                            "reason",
+                                            "actorId",
+                                            "suppressedAt",
+                                            "revocable",
+                                            "scope"
+                                          ],
+                                          "properties": {
+                                            "suppressed": {
+                                              "type": "boolean"
+                                            },
+                                            "reason": {
+                                              "type": "string",
+                                              "nullable": true
+                                            },
+                                            "actorId": {
+                                              "type": "string",
+                                              "nullable": true
+                                            },
+                                            "suppressedAt": {
+                                              "type": "string",
+                                              "format": "date-time",
+                                              "nullable": true
+                                            },
+                                            "revocable": {
+                                              "type": "boolean"
+                                            },
+                                            "scope": {
+                                              "type": "string",
+                                              "enum": [
+                                                "workspace",
+                                                "global"
+                                              ],
+                                              "nullable": true
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "contactChannels": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "channel",
+                              "value",
+                              "status",
+                              "source_type"
+                            ],
+                            "properties": {
+                              "channel": {
+                                "type": "string",
+                                "description": "公司级 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "email_type": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "phone_type": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                              },
+                              "phone_ext": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "subject_verified": {
+                                "type": "boolean",
+                                "description": "是否经官网自有源确认主体归属；false 表示第三方来源待核（D3=A）"
+                              },
+                              "status": {
+                                "type": "string"
+                              },
+                              "source_type": {
+                                "type": "string"
+                              },
+                              "acquisition_method": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "published_on_official_site_other_domain": {
+                                "type": "boolean"
+                              },
+                              "source_url": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "first_seen_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "last_seen_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "action_href": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "copy_value": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "outreach_mode": {
+                                "type": "string",
+                                "enum": [
+                                  "AUTO_EMAIL_ELIGIBLE",
+                                  "MANUAL_DIRECT",
+                                  "PROFILE_VIEW_ONLY",
+                                  "BLOCKED"
+                                ]
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
+                              },
+                              "review": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING"
+                                ]
+                              },
+                              "review_reason": {
+                                "type": "string",
+                                "enum": [
+                                  "IMAGE_OCR"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "image_ocr"
+                                ]
+                              }
+                            }
+                          }
+                        },
+                        "contactPoints": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind",
+                              "value",
+                              "status"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "socialProfiles": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "platform",
+                              "url",
+                              "source"
+                            ],
+                            "properties": {
+                              "platform": {
+                                "type": "string"
+                              },
+                              "url": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "type": "string"
+                              },
+                              "subject_verified": {
+                                "type": "boolean"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "publishedNumbers": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "scope",
+                              "companyId",
+                              "companyName",
+                              "companyCountry",
+                              "contactId",
+                              "personFullName",
+                              "personTitle",
+                              "buyingRole",
+                              "affiliationStatus",
+                              "channel",
+                              "value",
+                              "phoneType",
+                              "phoneExt",
+                              "emailType",
+                              "actionHref",
+                              "copyValue",
+                              "sourceUrl",
+                              "sourceType",
+                              "acquisitionMethod",
+                              "firstSeenAt",
+                              "lastSeenAt",
+                              "verificationState",
+                              "subjectVerified",
+                              "suppression",
+                              "outreachMode",
+                              "publishedCategory",
+                              "unassignedReason",
+                              "roleStatus",
+                              "labelStatus",
+                              "rawLabel",
+                              "pageLocation",
+                              "attributionMethod",
+                              "credibilityTier",
+                              "confidence",
+                              "alsoCompanyHotline",
+                              "id"
+                            ],
+                            "properties": {
+                              "scope": {
+                                "type": "string",
+                                "enum": [
+                                  "PUBLISHED_NUMBER"
+                                ]
+                              },
+                              "companyId": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "companyName": {
+                                "type": "string"
+                              },
+                              "companyCountry": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "contactId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true
+                              },
+                              "personFullName": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "personTitle": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "buyingRole": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "affiliationStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "channel": {
+                                "type": "string",
+                                "enum": [
+                                  "phone",
+                                  "whatsapp",
+                                  "wechat",
+                                  "telegram",
+                                  "line",
+                                  "zalo",
+                                  "viber",
+                                  "kakao"
+                                ]
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "phoneType": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                              },
+                              "phoneExt": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "emailType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "actionHref": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "copyValue": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceUrl": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "acquisitionMethod": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "firstSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "lastSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "verificationState": {
+                                "type": "string",
+                                "enum": [
+                                  "VALID",
+                                  "UNVERIFIED",
+                                  "RISKY",
+                                  "INVALID"
+                                ]
+                              },
+                              "subjectVerified": {
+                                "type": "boolean"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "scope",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "channel",
+                                      "contact",
+                                      "company",
+                                      "domain"
+                                    ],
+                                    "nullable": true
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              "outreachMode": {
+                                "type": "string",
+                                "enum": [
+                                  "BLOCKED",
+                                  "MANUAL_DIRECT"
+                                ]
+                              },
+                              "publishedCategory": {
+                                "type": "string",
+                                "enum": [
+                                  "COMPANY_HOTLINE",
+                                  "UNVERIFIED"
+                                ]
+                              },
+                              "unassignedReason": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "roleStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "labelStatus": {
+                                "type": "string",
+                                "enum": [
+                                  "explicit_label",
+                                  "icon_only",
+                                  "no_label_on_page"
+                                ]
+                              },
+                              "rawLabel": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "pageLocation": {
+                                "type": "string",
+                                "enum": [
+                                  "header",
+                                  "document_footer",
+                                  "impressum_body",
+                                  "floating_widget",
+                                  "json_ld",
+                                  "person_card",
+                                  "contact_table",
+                                  "branch_or_dept_block",
+                                  "body_text",
+                                  "image_ocr",
+                                  "structured_api_field",
+                                  "search_snippet",
+                                  "customer_import"
+                                ]
+                              },
+                              "attributionMethod": {
+                                "type": "string",
+                                "enum": [
+                                  "json_ld_structured",
+                                  "dom_explicit_label",
+                                  "dom_shared_deduction",
+                                  "model_verified",
+                                  "model_unclear_quarantine",
+                                  "whitelist_fallback_quarantine",
+                                  "image_ocr_verified",
+                                  "structured_source_api",
+                                  "social_xray",
+                                  "customer_import",
+                                  "operator_manual"
+                                ]
+                              },
+                              "credibilityTier": {
+                                "type": "string",
+                                "enum": [
+                                  "VERIFIED",
+                                  "HIGH",
+                                  "MEDIUM",
+                                  "LOW"
+                                ]
+                              },
+                              "confidence": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 100
+                              },
+                              "alsoCompanyHotline": {
+                                "type": "boolean"
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "outreachPhoneE164": {
+                                "type": "string",
+                                "nullable": true,
+                                "pattern": "^\\+[1-9][0-9]{6,14}$",
+                                "description": "本条号码用于实时停联检查的 E.164 值，纯句柄为 null"
+                              }
+                            }
+                          }
+                        },
+                        "unifiedContactMethods": {
+                          "type": "array",
+                          "description": "公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "scope",
+                              "companyId",
+                              "companyName",
+                              "companyCountry",
+                              "contactId",
+                              "personFullName",
+                              "personTitle",
+                              "buyingRole",
+                              "affiliationStatus",
+                              "channel",
+                              "value",
+                              "phoneType",
+                              "phoneExt",
+                              "emailType",
+                              "actionHref",
+                              "copyValue",
+                              "sourceUrl",
+                              "sourceType",
+                              "acquisitionMethod",
+                              "firstSeenAt",
+                              "lastSeenAt",
+                              "verificationState",
+                              "subjectVerified",
+                              "suppression",
+                              "outreachMode"
+                            ],
+                            "properties": {
+                              "scope": {
+                                "type": "string",
+                                "enum": [
+                                  "PERSON",
+                                  "COMPANY"
+                                ]
+                              },
+                              "companyId": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "companyName": {
+                                "type": "string"
+                              },
+                              "companyCountry": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "contactId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true
+                              },
+                              "personFullName": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "personTitle": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "buyingRole": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "affiliationStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "channel": {
+                                "type": "string",
+                                "description": "统一 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "phoneType": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                              },
+                              "phoneExt": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "emailType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "actionHref": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "copyValue": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceUrl": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "acquisitionMethod": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "firstSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "lastSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "verificationState": {
+                                "type": "string",
+                                "enum": [
+                                  "VALID",
+                                  "UNVERIFIED",
+                                  "RISKY",
+                                  "INVALID"
+                                ]
+                              },
+                              "subjectVerified": {
+                                "type": "boolean"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "scope",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "channel",
+                                      "contact",
+                                      "company",
+                                      "domain"
+                                    ],
+                                    "nullable": true
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              "outreachMode": {
+                                "type": "string",
+                                "enum": [
+                                  "AUTO_EMAIL_ELIGIBLE",
+                                  "MANUAL_DIRECT",
+                                  "PROFILE_VIEW_ONLY",
+                                  "BLOCKED"
+                                ]
+                              },
+                              "publishedCategory": {
+                                "type": "string",
+                                "enum": [
+                                  "COMPANY_HOTLINE",
+                                  "UNVERIFIED"
+                                ],
+                                "nullable": true
+                              },
+                              "unassignedReason": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "roleStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "labelStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "rawLabel": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "pageLocation": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "attributionMethod": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "credibilityTier": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "confidence": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 100,
+                                "nullable": true
+                              },
+                              "alsoCompanyHotline": {
+                                "type": "boolean"
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "公布号码 ID，仅 scope=PUBLISHED_NUMBER 时提供"
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -10503,6 +12050,171 @@
           "contact-discovery:read"
         ],
         "description": "公司详情：canonical 视图 + 联系人 + 字段级 Evidence（每个字段值来自哪一页、哪段原文）。需要 contact-discovery:read（只覆盖联系人数据面，不等于 personal-data:read）。"
+      }
+    },
+    "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact": {
+      "post": {
+        "operationId": "DiscoveryController_assignPublishedNumberContact_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "numberId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "contactId"
+                    ],
+                    "properties": {
+                      "contactId": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "fullName",
+                      "roleStatus",
+                      "title"
+                    ],
+                    "properties": {
+                      "fullName": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "roleStatus": {
+                        "type": "string",
+                        "enum": [
+                          "CONFIRMED",
+                          "CONTEXT_INFERRED"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "fullName",
+                      "roleStatus"
+                    ],
+                    "properties": {
+                      "fullName": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "roleStatus": {
+                        "type": "string",
+                        "enum": [
+                          "UNKNOWN_NEEDS_ENRICH"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "numberId",
+                        "contactId",
+                        "alsoCompanyHotline"
+                      ],
+                      "properties": {
+                        "numberId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "contactId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "alsoCompanyHotline": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "目标联系人资料不完整或选择冲突"
+          },
+          "403": {
+            "description": "缺少认领或联系人读取权限"
+          },
+          "404": {
+            "description": "本空间及公司下未找到记录"
+          },
+          "409": {
+            "description": "已归属其他联系人、多人共用、失效或来源受限"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "将已核实的公布号码认领到本公司具名联系人",
+        "tags": [
+          "Discovery"
+        ],
+        "x-required-scopes": [
+          "acquisition:write",
+          "contact-discovery:read"
+        ]
       }
     },
     "/api/v1/canonical-companies/{id}/discover-contacts": {
@@ -10554,7 +12266,196 @@
                     "data": {
                       "type": "object",
                       "additionalProperties": true,
-                      "description": "联系人发现结果（新建联系人/联系点计数）"
+                      "description": "联系人发现结果（新建联系人/联系点计数）",
+                      "properties": {
+                        "contacts": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识 + 当前空间禁联状态）",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "fullName": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "buyingRole": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "affiliationStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "roleStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "nameDerivedPendingReview": {
+                                "type": "boolean",
+                                "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
+                              },
+                              "contactPoints": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": true,
+                                  "properties": {
+                                    "id": {
+                                      "type": "string",
+                                      "format": "uuid"
+                                    },
+                                    "type": {
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "type": "string"
+                                    },
+                                    "status": {
+                                      "type": "string"
+                                    },
+                                    "emailType": {
+                                      "type": "string",
+                                      "nullable": true
+                                    },
+                                    "phoneType": {
+                                      "type": "string",
+                                      "nullable": true,
+                                      "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                                    },
+                                    "phoneExt": {
+                                      "type": "string",
+                                      "nullable": true
+                                    },
+                                    "sourceType": {
+                                      "type": "string",
+                                      "nullable": true
+                                    },
+                                    "sourceUrl": {
+                                      "type": "string",
+                                      "nullable": true
+                                    },
+                                    "firstSeenAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "nullable": true
+                                    },
+                                    "lastSeenAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "nullable": true
+                                    },
+                                    "actionHref": {
+                                      "type": "string",
+                                      "nullable": true
+                                    },
+                                    "copyValue": {
+                                      "type": "string",
+                                      "nullable": true
+                                    },
+                                    "outreachMode": {
+                                      "type": "string",
+                                      "enum": [
+                                        "AUTO_EMAIL_ELIGIBLE",
+                                        "MANUAL_DIRECT",
+                                        "PROFILE_VIEW_ONLY",
+                                        "BLOCKED"
+                                      ]
+                                    },
+                                    "suppression": {
+                                      "type": "object",
+                                      "required": [
+                                        "suppressed",
+                                        "reason",
+                                        "actorId",
+                                        "suppressedAt",
+                                        "revocable",
+                                        "scope"
+                                      ],
+                                      "properties": {
+                                        "suppressed": {
+                                          "type": "boolean"
+                                        },
+                                        "reason": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "actorId": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "suppressedAt": {
+                                          "type": "string",
+                                          "format": "date-time",
+                                          "nullable": true
+                                        },
+                                        "revocable": {
+                                          "type": "boolean"
+                                        },
+                                        "scope": {
+                                          "type": "string",
+                                          "enum": [
+                                            "workspace",
+                                            "global"
+                                          ],
+                                          "nullable": true
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -10924,7 +12825,7 @@
     },
     "/api/v1/contact-points/{pointId}/verify": {
       "post": {
-        "description": "合规门：职能邮箱默认自动验证；人名邮箱（个人数据）需 lawfulBasis 或 allowPersonalWithoutBasis，否则 BLOCKED（不探测）。",
+        "description": "邮箱验证门：职能邮箱默认自动验证；人名邮箱（个人数据）默认允许无单条 LIA 验证（仍先拦公司级禁联，显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时返回 BLOCKED，不探测）。",
         "operationId": "DiscoveryController_verify_v1",
         "parameters": [
           {
@@ -11125,7 +13026,7 @@
     },
     "/api/v1/canonical-companies/{id}/guess-emails": {
       "post": {
-        "description": "合规门：猜出的都是人名邮箱（个人数据），需 lawfulBasis 或 allowPersonalWithoutBasis，否则一律 blocked（零探测）。RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；suppression 命中不落。",
+        "description": "邮箱验证门：猜出的都是人名邮箱（个人数据），默认允许无单条 LIA 验证（显式设 EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off 或传 allowPersonalWithoutBasis=false 且无 lawfulBasis 时一律 blocked，零探测）。RISKY 未证实猜测落库但 allowedActions 不含 outreach（不可群发）；公司级禁联命中不探测、不落库。",
         "operationId": "DiscoveryController_guessEmails_v1",
         "parameters": [
           {
@@ -15558,6 +17459,31 @@
                             "type": "boolean",
                             "nullable": true,
                             "description": "有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。"
+                          },
+                          "channelSummary": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "properties": {
+                              "published_number_summary": {
+                                "type": "object",
+                                "description": "本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。",
+                                "additionalProperties": false,
+                                "required": [
+                                  "hotline_count",
+                                  "unverified_count"
+                                ],
+                                "properties": {
+                                  "hotline_count": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "unverified_count": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  }
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -15930,6 +17856,33 @@
                             "human_reject"
                           ],
                           "description": "队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决"
+                        },
+                        "company": {
+                          "type": "object",
+                          "nullable": true,
+                          "additionalProperties": true,
+                          "properties": {
+                            "contacts": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": true,
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "fullName": {
+                                    "type": "string"
+                                  },
+                                  "nameDerivedPendingReview": {
+                                    "type": "boolean",
+                                    "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                                  }
+                                }
+                              }
+                            }
+                          }
                         }
                       }
                     }
@@ -16169,11 +18122,7 @@
                             "properties": {
                               "channel": {
                                 "type": "string",
-                                "enum": [
-                                  "email",
-                                  "phone",
-                                  "form_url"
-                                ]
+                                "description": "公司级 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk"
                               },
                               "value": {
                                 "type": "string"
@@ -16182,11 +18131,28 @@
                                 "type": "string",
                                 "nullable": true
                               },
+                              "phone_type": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                              },
+                              "phone_ext": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "subject_verified": {
+                                "type": "boolean",
+                                "description": "是否经官网自有源确认主体归属；false 表示第三方来源待核（D3=A）"
+                              },
                               "status": {
                                 "type": "string"
                               },
                               "source_type": {
                                 "type": "string"
+                              },
+                              "acquisition_method": {
+                                "type": "string",
+                                "nullable": true
                               },
                               "published_on_official_site_other_domain": {
                                 "type": "boolean"
@@ -16194,7 +18160,111 @@
                               "source_url": {
                                 "type": "string",
                                 "nullable": true
+                              },
+                              "first_seen_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "last_seen_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "action_href": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "copy_value": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "outreach_mode": {
+                                "type": "string",
+                                "enum": [
+                                  "AUTO_EMAIL_ELIGIBLE",
+                                  "MANUAL_DIRECT",
+                                  "PROFILE_VIEW_ONLY",
+                                  "BLOCKED"
+                                ]
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
+                              },
+                              "review": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING"
+                                ]
+                              },
+                              "review_reason": {
+                                "type": "string",
+                                "enum": [
+                                  "IMAGE_OCR"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "image_ocr"
+                                ]
                               }
+                            }
+                          }
+                        },
+                        "published_number_summary": {
+                          "type": "object",
+                          "description": "本工作空间仍可触达的官网公布号码数量，分公司热线与未核实两类。",
+                          "additionalProperties": false,
+                          "required": [
+                            "hotline_count",
+                            "unverified_count"
+                          ],
+                          "properties": {
+                            "hotline_count": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "unverified_count": {
+                              "type": "integer",
+                              "minimum": 0
                             }
                           }
                         },
@@ -16216,6 +18286,237 @@
                               },
                               "source": {
                                 "type": "string"
+                              },
+                              "subject_verified": {
+                                "type": "boolean"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "unifiedContactMethods": {
+                          "type": "array",
+                          "description": "公司级全渠道统一读视图（仅 COMPANY 级，不含任何具名联系人 PII）",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "scope",
+                              "companyId",
+                              "companyName",
+                              "companyCountry",
+                              "contactId",
+                              "personFullName",
+                              "personTitle",
+                              "buyingRole",
+                              "affiliationStatus",
+                              "channel",
+                              "value",
+                              "phoneType",
+                              "phoneExt",
+                              "emailType",
+                              "actionHref",
+                              "copyValue",
+                              "sourceUrl",
+                              "sourceType",
+                              "acquisitionMethod",
+                              "firstSeenAt",
+                              "lastSeenAt",
+                              "verificationState",
+                              "subjectVerified",
+                              "suppression",
+                              "outreachMode"
+                            ],
+                            "properties": {
+                              "scope": {
+                                "type": "string",
+                                "enum": [
+                                  "PERSON",
+                                  "COMPANY"
+                                ]
+                              },
+                              "companyId": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "companyName": {
+                                "type": "string"
+                              },
+                              "companyCountry": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "contactId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true
+                              },
+                              "personFullName": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "personTitle": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "buyingRole": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "affiliationStatus": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "channel": {
+                                "type": "string",
+                                "description": "统一 19 类联系方式枚举：email | phone | whatsapp | form_url | supplier_portal | linkedin | xing | wechat | telegram | line | zalo | viber | kakao | instagram | facebook | x | tiktok | youtube | vk"
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "phoneType": {
+                                "type": "string",
+                                "nullable": true,
+                                "description": "电话细分类型：mobile | landline | voip | toll_free | unknown"
+                              },
+                              "phoneExt": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "emailType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "actionHref": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "copyValue": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceUrl": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "sourceType": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "acquisitionMethod": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "firstSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "lastSeenAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "verificationState": {
+                                "type": "string",
+                                "enum": [
+                                  "VALID",
+                                  "UNVERIFIED",
+                                  "RISKY",
+                                  "INVALID"
+                                ]
+                              },
+                              "subjectVerified": {
+                                "type": "boolean"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "scope",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "channel",
+                                      "contact",
+                                      "company",
+                                      "domain"
+                                    ],
+                                    "nullable": true
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  }
+                                }
+                              },
+                              "outreachMode": {
+                                "type": "string",
+                                "enum": [
+                                  "AUTO_EMAIL_ELIGIBLE",
+                                  "MANUAL_DIRECT",
+                                  "PROFILE_VIEW_ONLY",
+                                  "BLOCKED"
+                                ]
                               }
                             }
                           }
@@ -17865,7 +20166,7 @@
         ],
         "responses": {
           "200": {
-            "description": "UTF-8（带 BOM）21 列作战 CSV，带 CWE-1236 公式注入防护",
+            "description": "UTF-8（带 BOM）20 列作战 CSV，带 CWE-1236 公式注入防护",
             "content": {
               "text/csv": {
                 "schema": {
@@ -18034,7 +20335,7 @@
             "bearer": []
           }
         ],
-        "summary": "21 列受审计多通道作战清表 CSV：含决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签、Art.14/LIA 状态与 C 级转交信，复用 DataRights EXPORT 审计、制裁与隔离闸门",
+        "summary": "20 列受审计多通道作战清表 CSV：含决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签与 C 级转交信，复用 DataRights EXPORT 审计、制裁与隔离闸门",
         "tags": [
           "Reports"
         ],
@@ -18042,7 +20343,7 @@
           "acquisition:read",
           "acquisition:export"
         ],
-        "description": "导出 21 列受审计多通道作战清表 CSV：按 ICP 与可选 ISO 周汇总已交付线索的买方决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签、GDPR Art.14/LIA 告知状态与 C 级转交话术，支持 maskEmails 前缀脱敏；每行复用 DataRights EXPORT 审计、制裁拦截、合成隔离与抑制过滤。需要 acquisition:export。"
+        "description": "导出 20 列受审计多通道作战清表 CSV：按 ICP 与可选 ISO 周汇总已交付线索的买方决策委员会轨道、S/A/B/C 通道分层、真实 Trigger 破冰钩子、60 词同事内推转介包、当地工作时区与拨号提示、D3 法域合规标签与 C 级转交话术，支持 maskEmails 前缀脱敏；每行复用 DataRights EXPORT 审计、制裁拦截、合成隔离与抑制过滤。需要 acquisition:export。"
       }
     },
     "/api/v1/reports/weekly/feedback": {
@@ -22941,7 +25242,7 @@
         "properties": {
           "email": {
             "type": "string",
-            "description": "需要平台级抑制的收件邮箱（服务端只落带 pepper HMAC-SHA256，不存明文）",
+            "description": "需要平台级硬退信抑制的收件邮箱（服务端只落带 pepper HMAC-SHA256，不存明文）",
             "maxLength": 320
           },
           "reason": {
@@ -22949,14 +25250,16 @@
             "enum": [
               "unsubscribe",
               "bounce",
+              "hard_bounce",
               "complaint",
               "manual",
               "legal"
-            ]
+            ],
+            "description": "仅 hard_bounce / bounce 写入平台全局硬退信表；兼容过渡期继续接受 unsubscribe / complaint / manual / legal 并返回已收到（不写平台表），退订与投诉请改调 /outreach/dnc/workspace/suppress-service"
           },
           "source": {
             "type": "string",
-            "description": "抑制来源（如 gain-saas:unsubscribe）",
+            "description": "抑制来源（如 gain-saas:hard_bounce）",
             "maxLength": 64
           }
         },
@@ -22964,6 +25267,142 @@
           "email",
           "reason",
           "source"
+        ]
+      },
+      "SuppressWorkspaceChannelDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ],
+            "description": "渠道类型：email / phone / whatsapp"
+          },
+          "value": {
+            "type": "string",
+            "description": "渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接）",
+            "maxLength": 320
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "recipient_request"
+            ],
+            "default": "recipient_request",
+            "description": "原因（客户端点仅支持 recipient_request，即客户手动标记「对方要求不再联系」，支持软撤回）"
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ]
+      },
+      "SuppressWorkspaceChannelServiceDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ],
+            "description": "渠道类型：email / phone / whatsapp"
+          },
+          "value": {
+            "type": "string",
+            "description": "渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接）",
+            "maxLength": 320
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "unsubscribe_link",
+              "unsubscribe",
+              "complaint"
+            ],
+            "description": "原因（服务端点仅支持退订与投诉：unsubscribe_link / unsubscribe / complaint，写入 LEGAL 不可撤回）"
+          },
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "目标工作空间 ID（服务令牌端点显式传入并校验存在）"
+          },
+          "actorId": {
+            "type": "string",
+            "description": "服务来源标识（服务端自动补齐 service: 前缀，缺省按原因区分 service:gain-saas:unsubscribe 或 service:gain-saas:complaint）",
+            "maxLength": 248
+          }
+        },
+        "required": [
+          "type",
+          "value",
+          "reason",
+          "workspaceId"
+        ]
+      },
+      "RevokeWorkspaceChannelDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ],
+            "description": "渠道类型：email / phone / whatsapp"
+          },
+          "value": {
+            "type": "string",
+            "description": "待撤回的渠道值（仅允许撤回 recipient_request）",
+            "maxLength": 320
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ]
+      },
+      "CheckChannelItemDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ]
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 320,
+            "description": "邮箱地址或 E.164 电话/WhatsApp 号码"
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ]
+      },
+      "CheckWorkspaceChannelsDto": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "maxItems": 50,
+            "description": "待检查的多通道联系方式（email / phone / whatsapp，≤50）",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CheckChannelItemDto"
+            }
+          }
+        },
+        "required": [
+          "channels"
         ]
       },
       "CheckContactEligibilityDto": {
@@ -23012,7 +25451,7 @@
           },
           "smtpCode": {
             "type": "string",
-            "description": "SMTP 响应码（如 550）",
+            "description": "SMTP 响应码或增强状态码（如 5.1.1、550 5.1.1、5.1.10；仅邮箱不存在类 5.1.1/5.1.2/5.1.3/5.1.6/5.1.10 同步写入平台全局硬退信表）",
             "maxLength": 64
           },
           "receivedAt": {
@@ -23024,34 +25463,6 @@
           "workspaceId",
           "event",
           "messageId"
-        ]
-      },
-      "CheckChannelDncDto": {
-        "type": "object",
-        "properties": {
-          "workspaceId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "本次查询所属 workspace，必须与专用服务令牌中的 workspace 一致。"
-          },
-          "channel": {
-            "type": "string",
-            "enum": [
-              "whatsapp"
-            ],
-            "description": "渠道标识；当前只支持 whatsapp（个人 WhatsApp）。"
-          },
-          "peerE164": {
-            "type": "string",
-            "example": "+8613800138000",
-            "description": "规范化 E.164 对端号码（以 + 开头，7–15 位数字）；非 E.164 直接 400。",
-            "maxLength": 16
-          }
-        },
-        "required": [
-          "workspaceId",
-          "channel",
-          "peerE164"
         ]
       },
       "PublicContactDto": {

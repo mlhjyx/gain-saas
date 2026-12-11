@@ -9,6 +9,7 @@
 import type {
   CampaignSummary,
   CanonicalContact,
+  ChannelSuppressionStatus,
   Lead,
   OutreachBatchDetail,
   OutreachBatchSummary,
@@ -31,6 +32,7 @@ import {
   glossaryStatus,
   insertIcebreakerIntoBody,
   normalizeIcebreakerSuggestions,
+  replaceDerivedNameGreeting,
   resolveD3JurisdictionPolicy,
   statusClass,
   T1_ALLOWED_ATTACHMENT_MIMES,
@@ -101,8 +103,10 @@ interface PickerCandidate {
   contactRef: string;
   contactPointId: string;
   name: string;
+  nameDerivedPendingReview?: boolean;
   title?: string | null;
   email: string;
+  suppression?: ChannelSuppressionStatus | null;
   kind: 'contact' | 'company_channel' | 'saved';
 }
 
@@ -208,6 +212,14 @@ const decisionReason = ref('');
 const preselectedLead = ref<PreselectedLeadContext | null>(null);
 const preselectLoading = ref(false);
 const autoOpenAfterCreate = ref(false);
+const contactMetaByRef = ref<
+  Record<string, { contactName: string; contactRef: string; nameDerivedPendingReview: boolean }>
+>({});
+
+const initialT1ContactMeta = computed(() => {
+  const firstRef = detail.value?.drafts?.[0]?.contactRef?.trim() ?? '';
+  return firstRef ? (contactMetaByRef.value[firstRef] ?? null) : null;
+});
 
 function emptyDraft(): DraftForm {
   return {
@@ -388,15 +400,31 @@ async function resolveLeadCandidates(leadId: string, includeDraft = false): Prom
         pt.status !== 'INVALID' &&
         pt.status !== 'BLOCKED',
     );
-    const best = emailPoints.find((pt) => pt.status === 'VALID') ?? emailPoints[0];
+    const activeEmailPoints = emailPoints.filter((pt) => !pt.suppression?.suppressed);
+    const best =
+      activeEmailPoints.find((pt) => pt.status === 'VALID') ??
+      activeEmailPoints[0] ??
+      emailPoints.find((pt) => pt.status === 'VALID') ??
+      emailPoints[0];
     if (best?.value) seenEmails.add(best.value.toLowerCase());
+    const derivedPending = Boolean(contact.nameDerivedPendingReview);
+    contactMetaByRef.value = {
+      ...contactMetaByRef.value,
+      [contact.id]: {
+        contactName: contact.fullName,
+        contactRef: contact.id,
+        nameDerivedPendingReview: derivedPending,
+      },
+    };
     candidates.push({
       key: `contact:${contact.id}`,
       contactRef: contact.id,
       contactPointId: best?.id ?? '',
       name: contact.fullName,
+      nameDerivedPendingReview: derivedPending,
       title: contact.title,
       email: best?.value ?? '',
+      suppression: best?.suppression ?? (contact.suppression?.suppressed ? contact.suppression : null),
       kind: 'contact',
     });
   }
@@ -412,6 +440,7 @@ async function resolveLeadCandidates(leadId: string, includeDraft = false): Prom
       contactPointId: '',
       name: '',
       email: ch.value.trim(),
+      suppression: ch.suppression ?? null,
       kind: 'company_channel',
     });
   }
@@ -505,7 +534,8 @@ function openCreateDraft(): void {
 
 function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
   if (!canDraftOutreach.value) return;
-  const best = ctx.candidates.find((item) => item.email) ?? ctx.candidates[0];
+  const selectable = ctx.candidates.filter((item) => !item.suppression?.suppressed);
+  const best = selectable.find((item) => item.email) ?? selectable[0];
   openDraft({ mode: 'create' }, {
     ...emptyDraft(),
     leadId: ctx.leadId,
@@ -514,7 +544,9 @@ function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
     companyName: ctx.companyName,
     countryCode: ctx.countryCode,
     subject: ctx.draftSubject,
-    body: ctx.draftBody,
+    body: best?.nameDerivedPendingReview
+      ? replaceDerivedNameGreeting(ctx.draftBody, best.name, ctx.countryCode)
+      : ctx.draftBody,
   }, ctx);
 }
 
@@ -556,6 +588,7 @@ const pickerCandidates = computed(() => {
 const contactOptions = computed(() =>
   pickerCandidates.value.map((candidate) => ({
     value: candidate.key,
+    disabled: Boolean(candidate.suppression?.suppressed),
     label: candidate.kind === 'saved'
       ? candidate.email
       : [
@@ -563,6 +596,7 @@ const contactOptions = computed(() =>
             ? $t('gainos.outreach.officialInboxTag')
             : candidate.name || $t('gainos.outreach.unnamedContact'),
           candidate.email || candidate.title,
+          candidate.suppression?.suppressed ? $t('gainos.suppression.blockedSelectHint') : undefined,
         ].filter(Boolean).join(' · '),
   })),
 );
@@ -650,11 +684,17 @@ async function loadPickerContacts(): Promise<void> {
 
 function selectDraftRecipient(key?: unknown): void {
   const candidate = pickerCandidates.value.find((item) => item.key === key);
+  if (candidate?.suppression?.suppressed) return;
   const source = draftForm.value.leadId ? pickerContext.value : savedDraft.value;
   draftForm.value.recipientKey = candidate?.key;
   draftForm.value.recipientEmail = candidate?.email ?? '';
   draftForm.value.companyName = source?.companyName ?? '';
   draftForm.value.countryCode = source?.countryCode ?? '';
+  if (candidate?.nameDerivedPendingReview && draftForm.value.body) {
+    draftForm.value.body = replaceDerivedNameGreeting(
+      draftForm.value.body, candidate.name, draftForm.value.countryCode,
+    );
+  }
   draftFormRef.value?.clearValidate(['recipientKey', 'recipientEmail', 'companyName', 'countryCode']);
 }
 
@@ -716,6 +756,12 @@ async function saveDraft(): Promise<void> {
   const recipient = pickerCandidates.value.find((item) => item.key === draftForm.value.recipientKey);
   if (!recipient) return;
   const email = draftForm.value.recipientEmail.trim();
+  if (recipient.suppression?.suppressed || pickerCandidates.value.some(
+    (item) => item.suppression?.suppressed && item.email.trim().toLowerCase() === email.toLowerCase(),
+  )) {
+    draftError.value = $t('gainos.suppression.blockedSelectHint');
+    return;
+  }
   const country = draftForm.value.countryCode.trim().toUpperCase();
   const contactPointId = email.toLowerCase() === recipient.email.trim().toLowerCase()
     ? recipient.contactPointId || null
@@ -1153,6 +1199,7 @@ onMounted(async () => {
     </div>
 
     <T1OperationsPanel
+      :contact-meta="initialT1ContactMeta"
       :from-domain="readiness.fromDomain"
       :initial-draft="detail?.drafts?.[0] ?? null"
     />

@@ -3,6 +3,10 @@
  * 字段命名跟随引擎 OpenAPI(packages/engine-client);未知字段一律防御性可选。
  */
 import type { operations } from '@gain-saas/engine-client';
+import type {
+  ChannelSuppressionStatus,
+  WorkspaceSuppressionChannelType,
+} from '@gain-saas/shared';
 
 import type { SellerDocumentParsedMeta } from './seller-documents-upload';
 
@@ -119,19 +123,49 @@ export interface LeadCompanySummary {
   employeeCount?: number | null;
 }
 
+export type {
+  ChannelSuppressionStatus,
+  WorkspaceSuppressionChannelType,
+} from '@gain-saas/shared';
+
+export interface WorkspaceSuppressionRecord {
+  id: string;
+  type: WorkspaceSuppressionChannelType;
+  value: string;
+  reason: string;
+  protectionClass: 'PREFERENCE' | 'LEGAL';
+  actorId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  suppressedAt: string;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  active: boolean;
+  revocable: boolean;
+}
+
+export interface WorkspaceChannelCheckResult extends ChannelSuppressionStatus {
+  type: WorkspaceSuppressionChannelType;
+  valueHash: string;
+  reasons: string[];
+}
+
 export interface CompanyChannelItem {
+  phone_ext?: string | null;
   channel: 'email' | 'phone' | 'form_url' | string;
   value: string;
   email_type?: string | null;
   status: string;
   source_type?: string;
   source_url?: string | null;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
 }
 
 export interface SocialProfileItem {
   platform: 'linkedin' | 'facebook' | 'instagram' | 'x' | 'youtube' | 'whatsapp' | 'other' | string;
   url: string;
   source?: string;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
 }
 
 export interface LeadChannelSummary {
@@ -141,7 +175,10 @@ export interface LeadChannelSummary {
   socials: Array<{ platform: string; url: string }>;
   decisionMakerCount: number;
   verifiedEmailCount: number;
+  published_number_summary?: PublishedNumberSummary;
 }
+
+export type PublishedNumberSummary = NonNullable<EngineLeadPackage['published_number_summary']>;
 
 type LeadListItem = operations['LeadController_list_v1']['responses'][200]['content']['application/json']['data'][number];
 export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'hasNamedContactEmail'> {
@@ -167,11 +204,15 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
 export type ContactPointStatus = 'UNVERIFIED' | 'VALID' | 'RISKY' | 'INVALID' | 'BLOCKED' | string;
 
 export interface CanonicalContactPoint {
+  rawLabel?: string | null;
+  pageLocation?: string | null;
+  alsoCompanyHotline?: boolean;
   id: string;
-  type: 'email' | 'phone' | 'linkedin' | 'external_id' | string;
+  type: 'email' | 'phone' | 'whatsapp' | 'linkedin' | 'external_id' | string;
   value: string;
   status: ContactPointStatus;
   verifiedAt?: string | null;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
 }
 
 /** 决策人（具名联系人）：引擎 canonical_contact，姓名/职位/部门 + 联系方式。 */
@@ -179,10 +220,13 @@ export interface CanonicalContact {
   id: string;
   companyId?: string;
   fullName: string;
+  /** 为 true 时表示 fullName 仅由邮箱推测生成、尚待核实，页面展示需标注「推测姓名·待核」，外联称呼不得当真名。 */
+  nameDerivedPendingReview?: boolean;
   title?: string | null;
   seniority?: string | null;
   department?: string | null;
   createdAt?: string;
+  suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
   contactPoints?: CanonicalContactPoint[];
 }
 
@@ -213,7 +257,15 @@ export interface CanonicalCompanyDetail {
   contactChannels?: CompanyChannelItem[];
   contactPoints?: Array<{ kind: string; value: string; status: string }>;
   socialProfiles?: SocialProfileItem[];
+  publishedNumbers?: CompanyPublishedNumber[];
+  unifiedContactMethods?: EngineCompanyDetail['unifiedContactMethods'];
 }
+
+type EngineCompanyDetail = operations['DiscoveryController_getCompany_v1']['responses'][200]['content']['application/json']['data'];
+export type CompanyPublishedNumber = NonNullable<EngineCompanyDetail['publishedNumbers']>[number];
+type AssignNumberOperation = operations['DiscoveryController_assignPublishedNumberContact_v1'];
+export type PublishedNumberAssignment = AssignNumberOperation['requestBody']['content']['application/json'];
+type PublishedNumberAssignmentResult = AssignNumberOperation['responses'][200]['content']['application/json']['data'];
 
 /** GDPR Art.6 的合法性基础；发现决策人必须显式给出，猜测/验证人名邮箱同理。 */
 export type LawfulBasisKind = 'legitimate_interest' | 'consent' | 'contract' | 'legal_obligation';
@@ -415,6 +467,7 @@ export interface LeadPackage {
   identifiers?: Record<string, string | null>;
   contact_points?: Array<{ kind: string; url: string; status: string }>;
   company_channels?: CompanyChannelItem[];
+  published_number_summary?: PublishedNumberSummary;
   social_profiles?: SocialProfileItem[];
   suggested_contact_path?: { kind: string; url: string; legal_note: string } | null;
   /** 意向信号（引擎 intent events，最多 3 条）：type 原样、at 为 ISO、url 仅 https。 */
@@ -1329,6 +1382,10 @@ export const gainosApi = {
       `/canonical-companies/${companyId}`,
       options as Record<string, unknown> | undefined,
     ),
+  assignPublishedNumber: (companyId: string, numberId: string, input: PublishedNumberAssignment) =>
+    requestClient.post<PublishedNumberAssignmentResult>(
+      `/canonical-companies/${encodeURIComponent(companyId)}/published-numbers/${encodeURIComponent(numberId)}/assign-contact`, input,
+    ),
   discoverContacts: (companyId: string, input: DiscoverContactsInput) =>
     requestClient.post<DiscoverContactsResult>(`/canonical-companies/${companyId}/discover-contacts`, input),
   enrichContacts: (companyId: string, input: EnrichContactsInput) =>
@@ -1785,8 +1842,11 @@ export const gainosApi = {
   planOutreachSequence: (input: {
     contactRef: string;
     recipientEmail: string;
+    phone?: string;
+    whatsappUrl?: string;
     companyName?: string;
     contactName?: string;
+    nameDerivedPendingReview?: boolean;
     countryCode: string;
     subject: string;
     body: string;
@@ -1798,6 +1858,8 @@ export const gainosApi = {
     replyId?: string;
     sourceContactRef: string;
     referredEmail: string;
+    phone?: string;
+    whatsappUrl?: string;
     companyName?: string;
     countryCode: string;
     subject: string;
@@ -1809,6 +1871,44 @@ export const gainosApi = {
       newContactRef: string;
       jurisdictionPolicy: string;
     }>('/outreach/t1/referrals/draft', input),
+  // ── 工作空间级渠道禁联（对方要求不再联系 / 软撤回 / 查询，仅管理员）──────────
+  suppressWorkspaceChannel: (input: {
+    type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+    value: string;
+    reason?: 'recipient_request';
+  }) =>
+    requestClient.post<{ suppression: WorkspaceSuppressionRecord }>(
+      '/outreach/dnc/workspace/suppress',
+      input,
+    ),
+  revokeWorkspaceSuppression: (input: {
+    type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+    value: string;
+  }) =>
+    requestClient.post<{
+      revoked: boolean;
+      alreadyRevoked: boolean;
+      suppression: WorkspaceSuppressionRecord;
+    }>('/outreach/dnc/workspace/revoke', input),
+  listWorkspaceSuppressions: (params?: {
+    type?: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+    includeRevoked?: boolean;
+    limit?: number;
+  }) =>
+    requestClient.get<{ suppressions: WorkspaceSuppressionRecord[] }>(
+      '/outreach/dnc/workspace/suppressions',
+      { params },
+    ),
+  checkWorkspaceChannels: (
+    channels: Array<{
+      type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
+      value: string;
+    }>,
+  ) =>
+    requestClient.post<{ results: WorkspaceChannelCheckResult[] }>(
+      '/outreach/dnc/workspace/check-channels',
+      { channels },
+    ),
   // ── Phase 1 T0 四通道轻外联门禁与留痕 ──────────────────────────────────────
   checkT0Outreach: (input: T0CheckPayload) =>
     requestClient.post<T0CheckResult>('/outreach/t0/check', input),
@@ -1898,6 +1998,7 @@ export interface T0CheckPayload {
   countryCode?: string | null;
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
   email?: string | null;
   phone?: string | null;
   whatsappUrl?: string | null;
@@ -1905,6 +2006,7 @@ export interface T0CheckPayload {
   formUrl?: string | null;
   leadStatus?: string | null;
   sanctionsHold?: boolean;
+  publishedNumber?: import('@gain-saas/shared').PublishedNumberActionInput;
 }
 
 export interface T0CheckResult {
@@ -1916,6 +2018,12 @@ export interface T0CheckResult {
   recommendedSequence: Array<'mailto' | 'linkedin' | 'whatsapp' | 'form'>;
   consentStatus: 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
   suppressionReasons: string[];
+  publishedNumberAction?: import('@gain-saas/shared').PublishedNumberActionVerdict;
+  channelSuppressions?: {
+    email: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+    phone: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+    whatsapp: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+  };
   channels: {
     mailto: { allowed: boolean; reasonCode: string | null };
     linkedin: { allowed: boolean; reasonCode: string | null; mode: 'direct' | 'search'; url: string | null };
@@ -1926,8 +2034,9 @@ export interface T0CheckResult {
 
 export interface T0TouchPayload {
   leadId: string;
-  channel: 'mailto' | 'linkedin' | 'whatsapp' | 'form';
+  channel: import('@gain-saas/shared').T0TouchChannel;
   target?: string | null;
+  publishedNumber?: import('@gain-saas/shared').PublishedNumberActionInput;
   note?: string | null;
   outcome?: 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';
 }
@@ -1935,7 +2044,7 @@ export interface T0TouchPayload {
 export interface T0TouchRecord {
   id: string;
   leadId: string;
-  channel: 'mailto' | 'linkedin' | 'whatsapp' | 'form';
+  channel: import('@gain-saas/shared').T0TouchChannel;
   targetMasked: string | null;
   note: string | null;
   outcome: 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';
@@ -2122,6 +2231,12 @@ export interface OutreachT1SequenceView {
   subject: string;
   createdAt: string;
   plan: import('@gain-saas/shared').T1FollowUpSequencePlan;
+  blockedOtherChannels?: Array<'phone' | 'whatsapp'>;
+  channelSuppressions?: {
+    email: ChannelSuppressionStatus | null;
+    phone: ChannelSuppressionStatus | null;
+    whatsapp: ChannelSuppressionStatus | null;
+  };
 }
 
 export interface OutreachApprovalView {

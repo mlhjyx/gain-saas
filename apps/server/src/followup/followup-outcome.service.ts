@@ -1,8 +1,7 @@
-import { BadRequestException, ConflictException, GoneException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma, type FollowupDelivery, type FollowupEngagement, type FollowupTouch } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import type { operations } from '@gain-saas/engine-client';
-import { previouslyErasedRefs } from '../service/qualified-contact-refresh.js';
 import { followupUuid } from './delivery-projection.js';
 
 export type OutcomeWire = operations['recordOutreachOutcomeV2']['requestBody']['content']['application/json'];
@@ -106,15 +105,6 @@ export function isOutcomeCalendarDate(date: Date): boolean {
   return year >= 1 && year <= 9999;
 }
 
-export async function assertOutcomeSubjectsActive(
-  tx: Prisma.TransactionClient, workspaceId: string, refs: (string | null | undefined)[],
-) {
-  const ids = [...new Set(refs.flatMap(ref => ref ? [ref.toLowerCase()] : []))];
-  if ((await previouslyErasedRefs(tx, workspaceId, ids)).size) {
-    throw new GoneException({ error: { code: 'OUTCOME_ERASED', message: '关联联系人或公司已擦除' } });
-  }
-}
-
 function lowercaseWireStrings(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(lowercaseWireStrings);
   if (value && typeof value === 'object') {
@@ -166,9 +156,6 @@ export function packOutcome(row: FrozenEvent): OutcomeWire | null {
 export async function appendFollowupOutcome(tx: Prisma.TransactionClient, fact: Fact): Promise<string> {
   const { workspaceId, origin, observed, occurredAt, producerCode, actorKind, eventType, link } = fact;
   // Producers hold the workspace projection lock through the business write and append.
-  await assertOutcomeSubjectsActive(tx, workspaceId, [
-    link.buyerCompanyId, link.context?.buyerCompanyId, link.subjectRef, link.context?.contactId,
-  ]);
   const revision = origin.revision ?? 1;
   const sourceFingerprint = canonicalDigest([workspaceId, origin.kind, origin.id, revision, eventType]);
   const stamp = fact.stamp ? await tx.followupSourceStamp.findUnique({

@@ -12,6 +12,8 @@ import type { AppConfig } from '../config/configuration.js';
 import { OpsDatabase } from './ops-database.service.js';
 import { OpsExportThrottle } from './ops-export-throttle.js';
 import { DispatchReviewController } from './dispatch-review.controller.js';
+import { EventQuarantineController } from './event-quarantine.controller.js';
+import { EventQuarantineService } from './event-quarantine.service.js';
 import { OpsGuard } from './ops.guard.js';
 import { OpsService } from './ops.service.js';
 import { OpsSessionService } from './ops-session.service.js';
@@ -41,6 +43,7 @@ import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.modu
     OpsAuthController,
     ChannelOpsDiagnosticsController,
     DispatchReviewController,
+    EventQuarantineController,
     OpsController,
     OpsPlatformCapabilitiesController,
     OpsAttributionController,
@@ -49,6 +52,7 @@ import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.modu
   providers: [
     OpsDatabase,
     OpsService,
+    EventQuarantineService,
     OpsAttributionService,
     OpsSessionService,
     OpsGuard,

@@ -21,8 +21,11 @@ const dnsCheckBody = z.object({
 const sequencePlanBody = z.object({
   contactRef: z.string().uuid(),
   recipientEmail: z.string().trim().email().max(320),
+  phone: z.string().trim().max(64).nullish(),
+  whatsappUrl: z.string().trim().max(500).nullish(),
   companyName: z.string().trim().max(200).optional(),
   contactName: z.string().trim().max(200).optional(),
+  nameDerivedPendingReview: z.boolean().optional(),
   countryCode: z
     .string()
     .trim()
@@ -47,6 +50,8 @@ const referralDraftBody = z.object({
   replyId: z.string().uuid().optional(),
   sourceContactRef: z.string().uuid(),
   referredEmail: z.string().trim().email().max(320),
+  phone: z.string().trim().max(64).nullish(),
+  whatsappUrl: z.string().trim().max(500).nullish(),
   companyName: z.string().trim().max(200).optional(),
   countryCode: z
     .string()

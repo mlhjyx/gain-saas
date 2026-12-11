@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import DispatchReviews from './dispatch-reviews.vue';
+import EventQuarantine from './event-quarantine.vue';
 import { computed, ref, watch } from 'vue';
 
 import { formatDateTime } from '@gain-saas/shared';
@@ -451,6 +452,7 @@ watch(() => props.statusUpdatedAt, () => {
   <!-- terms-lint-disable-file: 运营台租户治理面板，供平台运营核对跨库对账、配额与整空间物理清理 -->
   <div class="ops__stack" data-gs="ops-workspace-governance">
     <DispatchReviews v-if="selectedWorkspaceId" :workspace-id="selectedWorkspaceId" :api="api" />
+    <EventQuarantine v-if="selectedWorkspaceId" :workspace-id="selectedWorkspaceId" />
     <article v-if="selectedWorkspaceId" class="ops__card ops__card--wide" data-gs="ops-planner-recovery">
       <h3>{{ $t('gainosP0.campaigns.plannerOpsTitle') }}</h3>
       <form class="ops__toolbar" @submit.prevent="loadPlannerRecovery()">

@@ -10,9 +10,12 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { resolveMx, resolveTxt } from 'node:dns/promises';
 import {
+  canonicalizeSuppressionChannel,
   evaluateDomainDnsAdvice,
   maskEmailLocalPart,
+  normalizePhoneDigits,
   planT1FollowUpSequence,
+  type ChannelSuppressionStatus,
   type DomainDnsAdviceResult,
   type T0ConsentState,
   type T1AttachmentRef,
@@ -27,7 +30,12 @@ import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
 } from './outreach-consent.service.js';
-import type { OutreachDncChecker } from './outreach-dnc.checker.js';
+import {
+  dncChannelKey,
+  type DncChannelCheckInput,
+  type DncChannelCheckResult,
+  type OutreachDncChecker,
+} from './outreach-dnc.checker.js';
 import {
   dnsRecordTemplate,
   inspectSenderDomain,
@@ -96,8 +104,11 @@ export interface OutreachDomainDnsCheckResult {
 export interface PlanT1SequenceInput {
   contactRef: string;
   recipientEmail: string;
+  phone?: string | null;
+  whatsappUrl?: string | null;
   companyName?: string | null;
   contactName?: string | null;
+  nameDerivedPendingReview?: boolean;
   countryCode: string;
   subject: string;
   body: string;
@@ -114,6 +125,12 @@ export interface SavedT1SequenceView {
   subject: string;
   createdAt: string;
   plan: T1FollowUpSequencePlan;
+  blockedOtherChannels?: Array<'phone' | 'whatsapp'>;
+  channelSuppressions?: {
+    email: ChannelSuppressionStatus | null;
+    phone: ChannelSuppressionStatus | null;
+    whatsapp: ChannelSuppressionStatus | null;
+  };
 }
 
 export interface CreateReferralDraftInput {
@@ -121,6 +138,8 @@ export interface CreateReferralDraftInput {
   replyId?: string;
   sourceContactRef: string;
   referredEmail: string;
+  phone?: string | null;
+  whatsappUrl?: string | null;
   companyName?: string | null;
   countryCode: string;
   subject: string;
@@ -206,12 +225,68 @@ export class OutreachT1Service {
     const startAt = input.startAt ?? new Date().toISOString();
     const companyName = input.companyName?.trim().slice(0, 200) || null;
     const contactName = input.contactName?.trim().slice(0, 200) || null;
+    const nameDerivedPendingReview = Boolean(input.nameDerivedPendingReview);
 
-    let suppressed = false;
+    const canonicalEmail = canonicalizeSuppressionChannel('email', recipientEmail);
+    const channelsToCheck: DncChannelCheckInput[] = [{ type: 'email', value: recipientEmail }];
+    const phoneDigits = normalizePhoneDigits(input.phone);
+    const canonicalPhone =
+      canonicalizeSuppressionChannel('phone', input.phone) ??
+      (phoneDigits ? canonicalizeSuppressionChannel('phone', `+${phoneDigits}`) : null);
+    if (canonicalPhone) {
+      channelsToCheck.push({ type: 'phone', value: canonicalPhone });
+      channelsToCheck.push({ type: 'whatsapp', value: canonicalPhone });
+    }
+    const waDigits = normalizePhoneDigits(input.whatsappUrl);
+    const canonicalWa =
+      canonicalizeSuppressionChannel('whatsapp', input.whatsappUrl) ??
+      (waDigits ? canonicalizeSuppressionChannel('whatsapp', `+${waDigits}`) : null);
+    if (canonicalWa) {
+      channelsToCheck.push({ type: 'whatsapp', value: canonicalWa });
+      channelsToCheck.push({ type: 'phone', value: canonicalWa });
+    }
+
+    const toStatus = (hit: DncChannelCheckResult | undefined): ChannelSuppressionStatus | null =>
+      hit
+        ? {
+            suppressed: hit.suppressed,
+            reason: hit.reason,
+            actorId: hit.actorId,
+            suppressedAt: hit.suppressedAt,
+            revocable: hit.revocable,
+            scope: hit.scope,
+          }
+        : null;
+    const pickSuppressed = (...items: Array<DncChannelCheckResult | undefined>) =>
+      items.find((item) => item?.suppressed) ?? items.find(Boolean);
+
+    let emailSuppressed = false;
     let dncCheckFailed = false;
+    let emailHit: DncChannelCheckResult | undefined;
+    let phoneHit: DncChannelCheckResult | undefined;
+    let whatsappHit: DncChannelCheckResult | undefined;
+    const blockedOtherChannels: Array<'phone' | 'whatsapp'> = [];
     try {
-      const hits = await this.dnc.check(tenant, [recipientEmail]);
-      suppressed = (hits.get(recipientEmail)?.length ?? 0) > 0;
+      const hits = await this.dnc.checkChannels(tenant, channelsToCheck);
+      if (canonicalEmail) {
+        emailHit = hits.get(dncChannelKey('email', canonicalEmail));
+      }
+      if (canonicalPhone) {
+        phoneHit = pickSuppressed(
+          hits.get(dncChannelKey('phone', canonicalPhone)),
+          hits.get(dncChannelKey('whatsapp', canonicalPhone)),
+        );
+      }
+      if (canonicalWa) {
+        whatsappHit = pickSuppressed(
+          hits.get(dncChannelKey('whatsapp', canonicalWa)),
+          hits.get(dncChannelKey('phone', canonicalWa)),
+        );
+      }
+      // S1: T1 跟进序列仅发邮件，只有邮箱禁联才停止本邮件序列；电话/WhatsApp 禁联作为其他渠道提示返回。
+      emailSuppressed = Boolean(emailHit?.suppressed);
+      if (phoneHit?.suppressed) blockedOtherChannels.push('phone');
+      if (whatsappHit?.suppressed) blockedOtherChannels.push('whatsapp');
     } catch {
       dncCheckFailed = true;
     }
@@ -247,13 +322,14 @@ export class OutreachT1Service {
     const plan = planT1FollowUpSequence({
       companyName,
       contactName,
+      nameDerivedPendingReview,
       countryCode,
       subject,
       body,
       rounds,
       startAt,
       consentStatus,
-      suppressed,
+      suppressed: emailSuppressed,
       dncCheckFailed,
       events: replies.map((r) => ({
         kind: r.kind,
@@ -276,13 +352,15 @@ export class OutreachT1Service {
             recipientMasked,
             companyName,
             contactName,
+            nameDerivedPendingReview,
             countryCode,
             subject,
             body: body.slice(0, 4000),
             rounds,
             startAt,
-            suppressedAtCreate: suppressed,
+            suppressedAtCreate: emailSuppressed,
             dncFailedAtCreate: dncCheckFailed,
+            blockedOtherChannels,
           } as Prisma.InputJsonValue,
         },
       }),
@@ -297,6 +375,12 @@ export class OutreachT1Service {
       subject,
       createdAt: saved.at instanceof Date ? saved.at.toISOString() : String(saved.at),
       plan,
+      ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
+      channelSuppressions: {
+        email: toStatus(emailHit),
+        phone: toStatus(phoneHit),
+        whatsapp: toStatus(whatsappHit),
+      },
     };
   }
 
@@ -341,6 +425,7 @@ export class OutreachT1Service {
         const plan = planT1FollowUpSequence({
           companyName,
           contactName: typeof detail.contactName === 'string' ? detail.contactName : null,
+          nameDerivedPendingReview: Boolean(detail.nameDerivedPendingReview),
           countryCode,
           subject,
           body,
@@ -356,6 +441,11 @@ export class OutreachT1Service {
               r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
           })),
         });
+        const blockedOtherChannels = Array.isArray(detail.blockedOtherChannels)
+          ? detail.blockedOtherChannels.filter(
+              (ch): ch is 'phone' | 'whatsapp' => ch === 'phone' || ch === 'whatsapp',
+            )
+          : [];
         out.push({
           id: row.id,
           contactRef,
@@ -365,6 +455,7 @@ export class OutreachT1Service {
           subject,
           createdAt: row.at instanceof Date ? row.at.toISOString() : String(row.at),
           plan,
+          ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
         });
       }
       return out;
@@ -388,11 +479,60 @@ export class OutreachT1Service {
       invalid('VALIDATION_ERROR', 'countryCode 必须是 ISO 3166-1 两位国家代码');
     }
 
-    // 1) DNC 禁联预检（严格 fail-closed）
-    let dncReasons: string[] = [];
+    // 1) DNC 多通道禁联预检（email / phone / whatsapp，严格 fail-closed；
+    //    转交草稿仅发邮件，只有邮箱禁联阻断建稿，电话/WhatsApp 禁联作为提示随响应返回）
+    const canonicalRefEmail = canonicalizeSuppressionChannel('email', referredEmail);
+    const referralChannels: DncChannelCheckInput[] = [{ type: 'email', value: referredEmail }];
+    const refPhoneDigits = normalizePhoneDigits(input.phone);
+    const canonicalRefPhone =
+      canonicalizeSuppressionChannel('phone', input.phone) ??
+      (refPhoneDigits ? canonicalizeSuppressionChannel('phone', `+${refPhoneDigits}`) : null);
+    if (canonicalRefPhone) {
+      referralChannels.push({ type: 'phone', value: canonicalRefPhone });
+      referralChannels.push({ type: 'whatsapp', value: canonicalRefPhone });
+    }
+    const refWaDigits = normalizePhoneDigits(input.whatsappUrl);
+    const canonicalRefWa =
+      canonicalizeSuppressionChannel('whatsapp', input.whatsappUrl) ??
+      (refWaDigits ? canonicalizeSuppressionChannel('whatsapp', `+${refWaDigits}`) : null);
+    if (canonicalRefWa) {
+      referralChannels.push({ type: 'whatsapp', value: canonicalRefWa });
+      referralChannels.push({ type: 'phone', value: canonicalRefWa });
+    }
+    const emailDncReasons: string[] = [];
+    const blockedOtherChannels: Array<'phone' | 'whatsapp'> = [];
+    let refEmailHit: DncChannelCheckResult | undefined;
+    let refPhoneHit: DncChannelCheckResult | undefined;
+    let refWaHit: DncChannelCheckResult | undefined;
+    const pickSuppressed = (...items: Array<DncChannelCheckResult | undefined>) =>
+      items.find((item) => item?.suppressed) ?? items.find(Boolean);
     try {
-      const hits = await this.dnc.check(tenant, [referredEmail]);
-      dncReasons = hits.get(referredEmail) ?? [];
+      const hits = await this.dnc.checkChannels(tenant, referralChannels);
+      if (canonicalRefEmail) {
+        refEmailHit = hits.get(dncChannelKey('email', canonicalRefEmail));
+      }
+      if (canonicalRefPhone) {
+        refPhoneHit = pickSuppressed(
+          hits.get(dncChannelKey('phone', canonicalRefPhone)),
+          hits.get(dncChannelKey('whatsapp', canonicalRefPhone)),
+        );
+      }
+      if (canonicalRefWa) {
+        refWaHit = pickSuppressed(
+          hits.get(dncChannelKey('whatsapp', canonicalRefWa)),
+          hits.get(dncChannelKey('phone', canonicalRefWa)),
+        );
+      }
+      if (refEmailHit?.suppressed) {
+        for (const reason of refEmailHit.reasons) {
+          if (!emailDncReasons.includes(reason)) emailDncReasons.push(reason);
+        }
+        if (emailDncReasons.length === 0) {
+          emailDncReasons.push(refEmailHit.reason ?? 'suppressed');
+        }
+      }
+      if (refPhoneHit?.suppressed) blockedOtherChannels.push('phone');
+      if (refWaHit?.suppressed) blockedOtherChannels.push('whatsapp');
     } catch {
       throw new ServiceUnavailableException({
         error: {
@@ -401,10 +541,10 @@ export class OutreachT1Service {
         },
       });
     }
-    if (dncReasons.length > 0) {
+    if (emailDncReasons.length > 0) {
       conflict(
         'OUTREACH_REFERRED_SUPPRESSED',
-        `该转交邮箱命中禁联名单（${dncReasons.join(' / ')}），不可创建外联草稿`,
+        `该转交邮箱命中禁联名单（${emailDncReasons.join(' / ')}），不可创建外联草稿`,
       );
     }
 
@@ -450,6 +590,7 @@ export class OutreachT1Service {
       draft,
       newContactRef,
       jurisdictionPolicy,
+      ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
     };
   }
 }

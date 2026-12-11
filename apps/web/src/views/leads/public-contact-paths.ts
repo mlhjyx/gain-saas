@@ -91,14 +91,30 @@ export function companyPublicProfiles(pkg: LeadPackage) {
       source.push({ platform: 'linkedin', url: point.url });
     }
   }
-  const profiles = new Map<string, { platform: string; source?: string; url: string }>();
+  const profiles = new Map<
+    string,
+    {
+      platform: string;
+      source?: string;
+      suppression?: import('@gain-saas/shared').ChannelSuppressionStatus | null;
+      url: string;
+    }
+  >();
   for (const item of source) {
     const name = item.platform.trim().toLowerCase();
     const platform = name === 'twitter' ? 'x' : name;
     const url = publicSocialUrl(platform, item.url);
     if (!platform || !url) continue;
     const key = `${platform}:${url}`;
-    if (item.source || !profiles.has(key)) profiles.set(key, { platform, source: item.source, url });
+    const existing = profiles.get(key);
+    if (!existing || item.source || item.suppression?.suppressed) {
+      profiles.set(key, {
+        platform,
+        source: item.source ?? existing?.source,
+        suppression: item.suppression ?? existing?.suppression,
+        url,
+      });
+    }
   }
   return [...profiles.values()];
 }
@@ -126,14 +142,43 @@ export function hasCompanyWrittenContact(pkg: LeadPackage): boolean {
 export function deliveredCompanyPackage(pkg: LeadPackage): LeadPackage {
   const delivery = pkg.qualifiedDelivery;
   if (!delivery) return pkg;
+  const liveChannelSuppressions = new Map<string, import('@gain-saas/shared').ChannelSuppressionStatus>();
+  for (const ch of pkg.company_channels ?? []) {
+    if (ch.suppression?.suppressed) {
+      liveChannelSuppressions.set(`${ch.channel.toLowerCase()}\n${ch.value.trim().toLowerCase()}`, ch.suppression);
+    }
+  }
+  const liveProfileSuppressions = new Map<string, import('@gain-saas/shared').ChannelSuppressionStatus>();
+  for (const profile of pkg.social_profiles ?? []) {
+    if (profile.suppression?.suppressed) {
+      liveProfileSuppressions.set(`${profile.platform.toLowerCase()}\n${profile.url.trim().toLowerCase()}`, profile.suppression);
+    }
+  }
   const channels = delivery.company_channels;
   const profiles = delivery.social_profiles;
+  const mergedCompanyChannels = channels
+    ?.filter((c) => c.channel !== 'whatsapp')
+    .map((c) => {
+      const mappedChannel = c.channel === 'form' ? 'form_url' : c.channel;
+      const liveSup = liveChannelSuppressions.get(`${mappedChannel.toLowerCase()}\n${c.value.trim().toLowerCase()}`);
+      return { ...c, channel: mappedChannel, ...(liveSup ? { suppression: liveSup } : {}) };
+    }) ?? pkg.company_channels;
+  const mergedProfiles = [
+    ...(profiles ?? pkg.social_profiles ?? []).map((p) => {
+      const liveSup = liveProfileSuppressions.get(`${p.platform.toLowerCase()}\n${p.url.trim().toLowerCase()}`);
+      return liveSup ? { ...p, suppression: liveSup } : p;
+    }),
+    ...(channels ?? [])
+      .filter((c) => c.channel === 'whatsapp')
+      .map((c) => {
+        const liveSup = liveProfileSuppressions.get(`whatsapp\n${c.value.trim().toLowerCase()}`);
+        return { platform: 'whatsapp', url: c.value, ...(liveSup ? { suppression: liveSup } : {}) };
+      }),
+  ];
   return {
     ...pkg,
-    company_channels: channels?.filter(c => c.channel !== 'whatsapp')
-      .map(c => ({ ...c, channel: c.channel === 'form' ? 'form_url' : c.channel })) ?? pkg.company_channels,
-    social_profiles: [...(profiles ?? pkg.social_profiles ?? []),
-      ...(channels ?? []).filter(c => c.channel === 'whatsapp').map(c => ({ platform: 'whatsapp', url: c.value }))],
+    company_channels: mergedCompanyChannels,
+    social_profiles: mergedProfiles,
     contact_points: pkg.contact_points?.filter(p => !(channels && p.kind === 'contact_form') &&
       !(profiles && ['linkedin_company_page','x_company_account'].includes(p.kind))),
   };

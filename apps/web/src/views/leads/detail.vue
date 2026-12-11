@@ -10,6 +10,7 @@
 import type {
   CanonicalContact,
   CanonicalContactPoint,
+  ChannelSuppressionStatus,
   CompanyLegalLink,
   CompanySignalItem,
   ContactEnrichmentResultView,
@@ -18,6 +19,7 @@ import type {
   PromoteQgoInput,
   QgoView,
   T0TouchRecord,
+  WorkspaceSuppressionChannelType,
 } from '#/api/gainos';
 import type { GsKeyValueItem } from '#/components/gainos/ui/gs-key-value.vue';
 import type { JudgeSummary, ScoreGrade } from './judge';
@@ -46,12 +48,14 @@ import {
   isStreamingL2InProgress,
   mapRejectCodeToFeedbackReason,
   POST_L2_REFRESH_GRACE_MS,
+  replaceDerivedNameGreeting,
   shouldPollQualifiedLead,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
 
 import ErrorNotice from '#/components/error-notice.vue';
 import AsyncSection from '#/components/gainos/async-section.vue';
+import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsKeyValue from '#/components/gainos/ui/gs-key-value.vue';
 import GsPage from '#/components/gainos/ui/gs-page.vue';
@@ -65,6 +69,7 @@ import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-r
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { GROWTH_PAGE_HIDDEN } from '#/feature-flags';
+import { resolveSuppressibleChannelValue } from '#/utils/suppression';
 import { isRunInProgress } from '../runs/sourcing-navigation';
 
 import DecisionMakerCard from './DecisionMakerCard.vue';
@@ -72,6 +77,7 @@ import JudgeDimensions from './judge-dimensions.vue';
 import LeadCompanyChannels from './lead-company-channels.vue';
 import LeadContactCompany from './lead-contact-company.vue';
 import T0OutreachPanel from './T0OutreachPanel.vue';
+import { t0TouchChannelLabel } from './published-number-actions';
 import {
   displayLeadScore,
   isMachineAggregate,
@@ -149,6 +155,7 @@ function selectTab(next: number | string): void {
 }
 
 const pkg = ref<LeadPackage | null>(null);
+const suppressionVersion = ref(0);
 const channelPackage = computed(() => pkg.value && deliveredCompanyPackage(pkg.value));
 const contactRestricted = computed(() => pkg.value ? !hasPublicContactAccess(pkg.value) : false);
 const canReadNamedContacts = computed(() => isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
@@ -158,6 +165,7 @@ const error = ref<{ next?: string; title: string } | null>(null);
 
 const ACCEPTED_LEAD_STATUSES = new Set(['QUALIFIED', 'CONTACTED', 'CONVERTED']);
 const decisionMakerRef = ref<{ refresh: (options?: { silent?: boolean }) => Promise<void> } | null>(null);
+const outreachPanel = ref<InstanceType<typeof T0OutreachPanel> | null>(null);
 const hasActiveCompanyEnrichment = ref(false);
 const trackedRunId = ref<string | null>(null);
 const runStreaming = ref<StreamingProgressDto | null>(null);
@@ -551,7 +559,9 @@ async function loadInspectorContacts(options: { silent?: boolean } = {}): Promis
 const inspectorContactPreview = computed(() =>
   inspectorContacts.value.slice(0, 3).map((contact) => {
     const points = contact.contactPoints ?? [];
-    const validEmail = points.find((pt) => pt.type === 'email' && pt.status === 'VALID');
+    const validEmail = points.find(
+      (pt) => pt.type === 'email' && pt.status === 'VALID' && !pt.suppression?.suppressed,
+    );
     const candidateEmail =
       validEmail ??
       points.find(
@@ -561,8 +571,16 @@ const inspectorContactPreview = computed(() =>
           pt.status !== 'INVALID' &&
           pt.status !== 'BLOCKED',
       );
+    const suppression =
+      candidateEmail?.suppression?.suppressed
+        ? candidateEmail.suppression
+        : points.find((pt) => pt.suppression?.suppressed)?.suppression ??
+          (contact.suppression?.suppressed ? contact.suppression : null);
     const verifiablePoint =
-      !validEmail && candidateEmail && candidateEmail.status !== 'BLOCKED'
+      !validEmail &&
+      candidateEmail &&
+      candidateEmail.status !== 'BLOCKED' &&
+      !candidateEmail.suppression?.suppressed
         ? candidateEmail
         : null;
     return {
@@ -570,6 +588,8 @@ const inspectorContactPreview = computed(() =>
       hasVerified: Boolean(validEmail),
       id: contact.id,
       name: contact.fullName || $t('gainos.leads.unknownCompany'),
+      nameDerivedPendingReview: Boolean(contact.nameDerivedPendingReview),
+      suppression,
       title: contact.title || '',
       verifiablePoint,
     };
@@ -668,11 +688,15 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
   return (lead.company_channels ?? [])
     .filter((item) => item.channel === kind && item.value)
     .map((item) => ({
-      href: canUseContactPoint(item.status)
-        ? (kind === 'email' ? contactEmailHref(lead, item.value) : contactPhoneHref(item.value))
-        : '',
+      href:
+        !item.suppression?.suppressed && canUseContactPoint(item.status)
+          ? (kind === 'email' ? contactEmailHref(lead, item.value) : contactPhoneHref(item.value))
+          : '',
       sourceUrl: safePublicUrl(item.source_url),
       sourceLabel: item.source_type === 'homepage' ? $t('gainosContactOverview.companyWebsiteSource') : undefined,
+      phoneExt: item.phone_ext,
+      suppressType: kind,
+      suppression: item.suppression ?? null,
       value: item.value,
     }));
 }
@@ -714,9 +738,13 @@ const companyChannelGroups = computed(() => {
   add('email', $t('gainos.leads.channelEmailsTitle'), companyEmails.value);
   add('phone', $t('gainos.leads.channelPhonesTitle'), companyPhones.value);
   for (const group of companySocialGroups.value) {
+    const suppressType: WorkspaceSuppressionChannelType | undefined =
+      group.platform === 'whatsapp' ? 'whatsapp' : undefined;
     add(group.platform, group.entries[0]?.label ?? group.platform, group.entries.map((social) => ({
-      href: social.url,
+      href: social.suppression?.suppressed ? '' : social.url,
       sourceLabel: social.source === 'structured_org' ? $t('gainosContactOverview.companyWebsiteSource') : undefined,
+      suppressType,
+      suppression: social.suppression ?? null,
       value: social.url,
     })));
   }
@@ -900,6 +928,49 @@ function onEnrichmentUpdated(): void {
   if (tab.value === 'outcomes' || outcomesLoaded.value) void loadOutcomes();
 }
 
+function onSuppressionUpdated(payload: {
+  channelType: WorkspaceSuppressionChannelType;
+  status: ChannelSuppressionStatus;
+  value: string;
+}): void {
+  const canonicalTarget = resolveSuppressibleChannelValue(payload.channelType, payload.value);
+  if (pkg.value && canonicalTarget) {
+    const nextChannels = (pkg.value.company_channels ?? []).map((ch) => {
+      if (
+        (ch.channel === 'email' || ch.channel === 'phone') &&
+        (ch.channel === payload.channelType || (payload.status.suppressed && ch.channel === 'phone' && payload.channelType === 'whatsapp')) &&
+        resolveSuppressibleChannelValue(ch.channel, ch.value) === canonicalTarget
+      ) {
+        return { ...ch, suppression: { ...payload.status, revocable: ch.channel === payload.channelType && payload.status.revocable } };
+      }
+      return ch;
+    });
+    const nextProfiles = (pkg.value.social_profiles ?? []).map((profile) => {
+      if (
+        profile.platform.toLowerCase() === 'whatsapp' &&
+        (payload.channelType === 'whatsapp' || (payload.status.suppressed && payload.channelType === 'phone')) &&
+        resolveSuppressibleChannelValue('whatsapp', profile.url) === canonicalTarget
+      ) {
+        return { ...profile, suppression: { ...payload.status, revocable: payload.channelType === 'whatsapp' && payload.status.revocable } };
+      }
+      return profile;
+    });
+    pkg.value = {
+      ...pkg.value,
+      company_channels: nextChannels,
+      social_profiles: nextProfiles,
+    };
+  }
+  refreshContactChannels();
+}
+
+function refreshContactChannels(): void {
+  suppressionVersion.value += 1;
+  void load({ background: true });
+  if (tab.value === 'people') void decisionMakerRef.value?.refresh({ silent: true });
+  else void loadInspectorContacts({ silent: true });
+}
+
 async function load(options: { background?: boolean } = {}): Promise<void> {
   const sequence = ++packageLoadSequence;
   const requestedLeadId = leadId.value;
@@ -967,12 +1038,26 @@ async function generateDraft(): Promise<void> {
   }
 }
 
+const derivedPendingContactNames = computed(() =>
+  inspectorContacts.value
+    .filter((c) => Boolean(c.nameDerivedPendingReview) && c.fullName?.trim())
+    .map((c) => c.fullName.trim()),
+);
+
 const draftText = computed(() => {
   const record = draft.value;
   if (!record) return '';
+  const country = pkg.value?.company?.country;
+  const pendingNames = derivedPendingContactNames.value;
+  const sanitizePart = (part: string): string =>
+    pendingNames.reduce(
+      (text, name) => replaceDerivedNameGreeting(text, name, country),
+      part,
+    );
   const parts = [record.subject, record.body, record.bodyZh, record.translation, record.body_zh, record.text]
-    .filter((part) => typeof part === 'string' && part.trim());
-  return [...new Set(parts as string[])].join('\n\n');
+    .filter((part): part is string => typeof part === 'string' && Boolean(part.trim()))
+    .map((part) => (pendingNames.length > 0 ? sanitizePart(part) : part));
+  return [...new Set(parts)].join('\n\n');
 });
 
 async function copyDraft(): Promise<void> {
@@ -1144,6 +1229,11 @@ function onTouchesUpdated(rows: T0TouchRecord[]): void {
   outcomeTouches.value = Array.isArray(rows) ? rows : [];
 }
 
+function refreshRecordedTouches(): void {
+  if (outreachPanel.value) void outreachPanel.value.reloadTouches();
+  else if (outcomesLoaded.value) void loadOutcomes();
+}
+
 function enrichmentTimelineStatus(status?: string): string {
   const normalized = (status ?? 'UNKNOWN').toUpperCase();
   const key = `gainosB4.leadsDetail.enrichment.status.${normalized}` as Parameters<typeof $t>[0];
@@ -1297,7 +1387,7 @@ const outcomeTimeline = computed<OutcomeTimelineItem[]>(() => {
   }
 
   for (const touch of outcomeTouches.value) {
-    const channelText = $t(`gainos.leads.t0.channel.${touch.channel}` as Parameters<typeof $t>[0]);
+    const channelText = t0TouchChannelLabel(touch.channel);
     const outcomeText = $t(`gainos.leads.t0.outcome.${touch.outcome}` as Parameters<typeof $t>[0]);
     const detailParts = [touch.targetMasked, touch.note].filter(Boolean).join(' · ');
     items.push({
@@ -1686,6 +1776,9 @@ watch(leadId, () => {
                   hide-official-channels
                   @enrichment-state="onEnrichmentState"
                   @enrichment-updated="onEnrichmentUpdated"
+                  @published-updated="refreshContactChannels"
+                  @touch-recorded="refreshRecordedTouches"
+                  @suppression-updated="onSuppressionUpdated"
                 >
                   <template #company-overview="{ affiliated }">
                     <LeadContactCompany :affiliated="affiliated" :lead="pkg" />
@@ -1705,11 +1798,14 @@ watch(leadId, () => {
                       </Button>
                     </div>
                   </template>
-                  <template #company-channels>
+                  <template #company-channels="{ methods }">
                     <LeadCompanyChannels
+                      :can-manage-suppression="isAdmin"
+                      :methods="methods"
                       :groups="companyChannelGroups"
                       :legal-note="pkg.suggested_contact_path?.legal_note"
                       :restricted="contactRestricted"
+                      @suppression-updated="onSuppressionUpdated"
                     />
                   </template>
                 </DecisionMakerCard>
@@ -1719,9 +1815,11 @@ watch(leadId, () => {
                     <LeadContactCompany :key="pkg.lead_id" :lead="pkg" />
                   </GsCard>
                   <LeadCompanyChannels
+                    :can-manage-suppression="isAdmin"
                     :groups="companyChannelGroups"
                     :legal-note="pkg.suggested_contact_path?.legal_note"
                     :restricted="contactRestricted"
+                    @suppression-updated="onSuppressionUpdated"
                   />
                   <p
                     v-if="accessLoaded && !isAdmin && !contactRestricted"
@@ -1729,6 +1827,12 @@ watch(leadId, () => {
                     data-gs="decision-makers-admin-only"
                   >
                     {{ $t('gainosContactOverview.adminOnly') }}
+                  </p>
+                  <p
+                    v-if="!contactRestricted && pkg.published_number_summary && (pkg.published_number_summary.hotline_count || pkg.published_number_summary.unverified_count)"
+                    class="m-0 text-sm text-[var(--gs-fg-muted)]" data-gs="published-number-summary"
+                  >
+                    {{ $t('gainosContactOverview.published.summary', { hotlines: pkg.published_number_summary.hotline_count, unverified: pkg.published_number_summary.unverified_count }) }}
                   </p>
                 </template>
               </div>
@@ -1844,11 +1948,13 @@ watch(leadId, () => {
           <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态。 -->
           <T0OutreachPanel
             v-if="outreachOpenedFor === pkg.lead_id"
+            ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
             :draft="draft"
             :is-admin="isAdmin"
             :pkg="channelPackage ?? pkg"
+            :suppression-version="suppressionVersion"
             @touches-updated="onTouchesUpdated"
           />
         </div>
@@ -2003,7 +2109,7 @@ watch(leadId, () => {
                   class="m-0 flex flex-wrap items-center gap-1.5 text-[12.5px]"
                 >
                   <a
-                    v-if="item.href"
+                    v-if="item.href && !item.suppression?.suppressed"
                     class="break-all text-[var(--gs-accent-fg)]"
                     :href="item.href"
                   >
@@ -2012,6 +2118,11 @@ watch(leadId, () => {
                   <span v-else class="break-all text-[var(--gs-fg-muted)]">
                     {{ item.value }}
                   </span>
+                  <ChannelSuppressionBadge
+                    v-if="item.suppression?.suppressed"
+                    :status="item.suppression"
+                    compact
+                  />
                 </p>
               </div>
 
@@ -2022,27 +2133,40 @@ watch(leadId, () => {
                 <p
                   v-for="(item, index) in companyPhones.slice(0, 2)"
                   :key="`insp-ph-${index}`"
-                  class="m-0 text-[12.5px]"
+                  class="m-0 flex flex-wrap items-center gap-1.5 text-[12.5px]"
                 >
-                  <a v-if="item.href" class="text-[var(--gs-fg)]" :href="item.href">
+                  <a v-if="item.href && !item.suppression?.suppressed" class="text-[var(--gs-fg)]" :href="item.href">
                     {{ item.value }}
                   </a>
-                  <span v-else>{{ item.value }}</span>
+                  <span v-else class="text-[var(--gs-fg-muted)]">{{ item.value }}</span>
+                  <ChannelSuppressionBadge
+                    v-if="item.suppression?.suppressed"
+                    :status="item.suppression"
+                    compact
+                  />
                 </p>
               </div>
 
               <div v-if="companySocials.length > 0" class="flex flex-wrap gap-1.5">
-                <a
-                  v-for="(social, index) in companySocials"
-                  :key="`insp-soc-${index}`"
-                  class="inline-flex items-center rounded-md bg-[var(--gs-accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--gs-accent-fg)] no-underline hover:underline"
-                  :href="social.url"
-                  rel="noreferrer"
-                  target="_blank"
-                  :title="social.url"
-                >
-                  {{ social.label }}
-                </a>
+                <template v-for="(social, index) in companySocials" :key="`insp-soc-${index}`">
+                  <span
+                    v-if="social.suppression?.suppressed"
+                    class="inline-flex items-center gap-1 rounded-md border border-[var(--gs-border)] px-2 py-0.5 text-xs text-[var(--gs-fg-muted)]"
+                  >
+                    <span>{{ social.label }}</span>
+                    <ChannelSuppressionBadge :status="social.suppression" compact />
+                  </span>
+                  <a
+                    v-else
+                    class="inline-flex items-center rounded-md bg-[var(--gs-accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--gs-accent-fg)] no-underline hover:underline"
+                    :href="social.url"
+                    rel="noreferrer"
+                    target="_blank"
+                    :title="social.url"
+                  >
+                    {{ social.label }}
+                  </a>
+                </template>
               </div>
 
               <div v-if="contactPaths.length > 0" class="grid gap-1">
@@ -2099,7 +2223,22 @@ watch(leadId, () => {
                   class="ld-dm-item"
                 >
                   <div class="ld-dm-item__top">
-                    <span class="ld-dm-item__name">{{ person.name }}</span>
+                    <div class="ld-dm-item__name-group">
+                      <span class="ld-dm-item__name">{{ person.name }}</span>
+                      <GsTag
+                        v-if="person.nameDerivedPendingReview"
+                        :title="$t('gainos.contacts.derivedNamePendingHint')"
+                        data-gs="inspector-derived-name-tag"
+                        tone="warning"
+                      >
+                        {{ $t('gainos.contacts.derivedNamePendingTag') }}
+                      </GsTag>
+                      <ChannelSuppressionBadge
+                        v-if="person.suppression?.suppressed"
+                        :status="person.suppression"
+                        compact
+                      />
+                    </div>
                     <span v-if="person.hasVerified" class="ld-dm-verified">
                       {{ $t('gainosUi2.leads.verifiedEmailShort', { count: 1 }) }}
                     </span>
@@ -2471,6 +2610,14 @@ watch(leadId, () => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.ld-dm-item__name-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .ld-dm-item__name {

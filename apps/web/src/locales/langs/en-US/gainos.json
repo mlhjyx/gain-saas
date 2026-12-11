@@ -1194,18 +1194,18 @@
     "exportBattleCsvDone": "Battle CSV download started.",
     "exportBattleCsvDoneCount": "Exported {count} leads to Battle CSV.",
     "t0": {
-      "title": "Four-channel light outreach",
-      "subtitle": "Reach buyers immediately without enterprise mailbox setup: local email client, LinkedIn Co-Pilot, compliant WhatsApp, and website contact forms — gated by suppression and jurisdiction rules.",
+      "title": "Manual outreach",
+      "subtitle": "Choose a contact, company inbox or number published by the company. Each action checks current access and contact preferences.",
       "recommendedPath": "Recommended order: {path}",
       "strictCountryBanner": "{country} requires prior explicit opt-in before B2B cold email. Use LinkedIn Co-Pilot or the website contact form instead.",
-      "targetLabel": "Recipient (contact / official inbox)",
+      "targetLabel": "Outreach target",
       "officialEmailPrefix": "Official inbox",
       "subjectLabel": "Subject",
       "bodyLabel": "Outreach copy (used for email, contact form copy, and WhatsApp)",
       "icebreakerLabel": "LinkedIn icebreaker (up to 300 chars)",
       "copyIcebreaker": "Copy icebreaker",
       "noTarget": "No target available",
-      "quickEntry": "Quick outreach",
+      "quickEntry": "Manual outreach",
       "cardBlocked": "Suppressed / Do not contact",
       "cardMailtoRestricted": "Cold email restricted in this country — open light outreach for LinkedIn or form",
       "channel": {
@@ -1246,6 +1246,8 @@
       },
       "reason": {
         "SUPPRESSED": "This lead or e-mail is on the do-not-contact list or opted out. All four outreach actions are disabled.",
+        "EMAIL_SUPPRESSED": "This e-mail address is suppressed or unsubscribed. E-mail outreach is disabled.",
+        "WHATSAPP_SUPPRESSED": "This phone or WhatsApp number is suppressed. WhatsApp outreach is disabled.",
         "SANCTIONS_HOLD": "This lead is under sanctions screening or an embargoed country. All four outreach actions are disabled.",
         "DNC_UNAVAILABLE": "Live suppression check is temporarily unavailable. All outreach actions are paused fail-closed.",
         "NO_EMAIL": "No usable e-mail captured yet. Use LinkedIn or the website form, or enrich contacts first.",
@@ -1291,6 +1293,8 @@
     "emptyDesc": "Discovery shows name, title, department and contact points, with source links and evidence timestamps.",
     "emptyCta": "Discover contacts",
     "roleUnknown": "No title recorded",
+    "derivedNamePendingTag": "Inferred name · unverified",
+    "derivedNamePendingHint": "This name was inferred from the e-mail format and is not verified yet; outreach greetings automatically use a generic target-language salutation.",
     "noPoints": "No contact points",
     "source": "Sources",
     "sourceUnknown": "No source recorded",
@@ -1501,7 +1505,6 @@
     "source": "Source",
     "sourceRaw": "Raw records",
     "sourceGovernance": "Governance",
-    "sourceCost": "Cost (cents)",
     "sourceError": "Error",
     "emptySources": "No source records",
     "fitTitle": "Fit verdicts",
@@ -1527,7 +1530,7 @@
     "taxonomy": "Taxonomy fallback",
     "taxonomyValue": "Rule fallback {fallback} · model skipped {modelSkipped}",
     "outputsTitle": "Stage outputs",
-    "detailsTitle": "Technical details: full data",
+    "detailsTitle": "Technical details",
     "stopDeep": "Stop deep dive",
     "stopConfirm": "Stopping keeps the results of finished companies; unfinished companies are re-queued on the next task. Stop now?",
     "stopRequested": "Stop requested; finishing up. Results already produced are kept.",
@@ -1640,7 +1643,7 @@
       "SOURCE_LINEAGE_UNAVAILABLE": "no governed lineage",
       "SOURCE_HINT_INVALID": "invalid source hint",
       "SOURCE_HINT_EXCLUDED": "not targeted by this query",
-      "LEASE_STOP": "time budget exhausted",
+      "LEASE_STOP": "run time limit reached",
       "SOURCE_UNKNOWN": "unregistered source"
     },
     "traceJudged": "Judged {judged}/{total}",
@@ -2082,6 +2085,13 @@
       "seqTitle": "2–4 round automated follow-up planner (Day 0 / 3 / 7 / 14)",
       "seqDesc": "Schedules 2–4 follow-up rounds and hard-stops all remaining touches immediately upon any reply, opt-out, bounce, suppression, or strict country rule.",
       "seqRoundsLabel": "Rounds",
+      "seqPhonePlaceholder": "Phone number (optional, checked against suppression, e.g. +5511999998888)",
+      "seqWhatsappPlaceholder": "WhatsApp URL or number (optional, checked against suppression)",
+      "seqOtherChannelsBlocked": "Other channels for this contact are suppressed ({channels}). This email sequence remains active, but do not contact via suppressed channels.",
+      "channelName": {
+        "phone": "Phone",
+        "whatsapp": "WhatsApp"
+      },
       "seqRoundOption": "{count} rounds ({days})",
       "seqPlanBtn": "Create sequence",
       "seqCreated": "Follow-up sequence created with live compliance guardrails.",
@@ -2357,7 +2367,6 @@
     "backToCurrent": "Back to current",
     "b4Title": "Finding buyers next",
     "b4Boundary": "Finding buyers is a separate action. This panel creates no task, contact or message.",
-    "costUnknown": "Cost unknown. Rely on actual records.",
     "refreshPending": "The result is pending. Query the original operation.",
     "volatileNotice": "Context storage is unavailable. References are volatile and cannot be recovered after reload.",
     "readOnly": "Read only",
@@ -2421,7 +2430,7 @@
       "nextVerification": "To verify (one per line)"
     },
     "newIntent": "Prepare a new intent",
-    "newIntentConfirm": "Prepare a new generation intent? This is not a free retry of the original operation; cost follows actual records.",
+    "newIntentConfirm": "Generate market candidates again? This starts a new request.",
     "knownRefusalHint": "The request was explicitly refused. Check the current revision, then decide again. No identity or submission changes automatically.",
     "checkCurrent": "Check current content",
     "redecide": "Edit against the current revision",
@@ -2527,6 +2536,40 @@
       "raw_http": "Fast HTTP",
       "crawl4ai": "Browser render",
       "skipped": "Skipped"
+    }
+  },
+  "suppression": {
+    "markDoNotContact": "Recipient asked not to contact",
+    "revokeAction": "Revoke suppression",
+    "revocable": "Revocable",
+    "nonRevocable": "Non-revocable",
+    "metaActor": "Actor",
+    "metaTime": "Time",
+    "confirmSuppressTitle": "Mark as do not contact?",
+    "confirmSuppressContent": "Add \"{value}\" to this workspace's suppression list. Outreach and sending to this channel will be blocked; you can revoke this later if marked by mistake.",
+    "confirmRevokeTitle": "Revoke suppression?",
+    "confirmRevokeContent": "\"{value}\" will become selectable for outreach again, subject to regional rules and send gates.",
+    "suppressSuccess": "Marked as do not contact.",
+    "revokeSuccess": "Suppression revoked.",
+    "blockedSelectHint": "This channel is suppressed or unsubscribed and cannot be selected for sending.",
+    "actor": {
+      "platform": "Platform hard bounce",
+      "system": "System",
+      "unsubscribeLink": "System (unsubscribe link)",
+      "complaintReport": "System (complaint)",
+      "memberShort": "Member {id}"
+    },
+    "reason": {
+      "recipient_request": "Recipient requested no contact",
+      "unsubscribe_link": "Unsubscribed",
+      "unsubscribe": "Unsubscribed",
+      "complaint": "Complaint",
+      "hard_bounce": "Hard bounce",
+      "bounce": "Hard bounce",
+      "legal": "Legal suppression",
+      "manual": "Manually suppressed",
+      "sanctions_hold": "Sanctions hold",
+      "default": "Suppressed"
     }
   }
 }

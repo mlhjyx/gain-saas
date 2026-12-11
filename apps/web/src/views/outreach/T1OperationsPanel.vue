@@ -40,6 +40,7 @@ import { $t } from '#/locales';
 defineOptions({ name: 'T1OperationsPanel' });
 
 const props = defineProps<{
+  contactMeta?: { contactName?: string; contactRef: string; nameDerivedPendingReview?: boolean } | null;
   fromDomain?: string | null;
   initialDraft?: OutreachDraftView | null;
 }>();
@@ -282,6 +283,8 @@ const seqBusy = ref(false);
 const seqForm = ref({
   contactRef: '',
   recipientEmail: '',
+  phone: '',
+  whatsappUrl: '',
   companyName: '',
   countryCode: '',
   subject: '',
@@ -302,6 +305,8 @@ watch(
     seqForm.value = {
       contactRef: draft.contactRef,
       recipientEmail: draft.recipientEmail,
+      phone: seqForm.value.phone,
+      whatsappUrl: seqForm.value.whatsappUrl,
       companyName: draft.companyName ?? '',
       countryCode: (draft.countryCode ?? '').toUpperCase(),
       subject: draft.subject,
@@ -325,15 +330,26 @@ async function loadSequences(): Promise<void> {
   }
 }
 
+const activeSeqContactMeta = computed(() => {
+  const refKey = seqForm.value.contactRef.trim();
+  if (!refKey || !props.contactMeta || props.contactMeta.contactRef !== refKey) return null;
+  return props.contactMeta;
+});
+
 async function createSequence(): Promise<void> {
   if (!canDraftOutreach.value || seqBusy.value) return;
   seqBusy.value = true;
   seqError.value = null;
   try {
+    const meta = activeSeqContactMeta.value;
     const created = await gainosApi.planOutreachSequence({
       contactRef: seqForm.value.contactRef.trim(),
       recipientEmail: seqForm.value.recipientEmail.trim(),
+      phone: seqForm.value.phone.trim() || undefined,
+      whatsappUrl: seqForm.value.whatsappUrl.trim() || undefined,
       companyName: seqForm.value.companyName.trim() || undefined,
+      contactName: meta?.contactName || undefined,
+      nameDerivedPendingReview: meta ? Boolean(meta.nameDerivedPendingReview) : undefined,
       countryCode: seqForm.value.countryCode.trim().toUpperCase(),
       subject: seqForm.value.subject.trim(),
       body: seqForm.value.body.trim(),
@@ -673,6 +689,18 @@ onMounted(() => {
               data-gs="t1-seq-email"
             />
             <Input
+              v-model:value="seqForm.phone"
+              :maxlength="64"
+              :placeholder="$t('gainos.outreach.t1.seqPhonePlaceholder')"
+              data-gs="t1-seq-phone"
+            />
+            <Input
+              v-model:value="seqForm.whatsappUrl"
+              :maxlength="500"
+              :placeholder="$t('gainos.outreach.t1.seqWhatsappPlaceholder')"
+              data-gs="t1-seq-whatsapp"
+            />
+            <Input
               v-model:value="seqForm.countryCode"
               :maxlength="2"
               :placeholder="$t('gainos.outreach.countryCodePlaceholder')"
@@ -697,6 +725,16 @@ onMounted(() => {
               class="t1-seq-span2"
               data-gs="t1-seq-body"
             />
+            <div
+              v-if="activeSeqContactMeta?.nameDerivedPendingReview"
+              class="t1-seq-span2 flex flex-wrap items-center gap-2 text-xs text-[var(--gs-fg-muted)]"
+              data-gs="t1-seq-derived-name-notice"
+            >
+              <GsTag data-gs="t1-seq-derived-name-tag" tone="warning">
+                {{ $t('gainos.contacts.derivedNamePendingTag') }}
+              </GsTag>
+              <span>{{ $t('gainos.contacts.derivedNamePendingHint') }}</span>
+            </div>
             <div class="t1-seq-span2">
               <Button
                 :disabled="!seqForm.contactRef.trim() || !seqForm.recipientEmail.trim() || !seqForm.countryCode.trim() || !seqForm.subject.trim() || !seqForm.body.trim()"
@@ -735,6 +773,19 @@ onMounted(() => {
                 data-gs="t1-seq-stop-alert"
                 show-icon
                 type="warning"
+              />
+              <Alert
+                v-if="seq.blockedOtherChannels?.length"
+                :message="
+                  $t('gainos.outreach.t1.seqOtherChannelsBlocked', {
+                    channels: seq.blockedOtherChannels
+                      .map((ch) => $t(`gainos.outreach.t1.channelName.${ch}`))
+                      .join(' / '),
+                  })
+                "
+                data-gs="t1-seq-other-channels-alert"
+                show-icon
+                type="info"
               />
               <div class="t1-chips">
                 <Tag

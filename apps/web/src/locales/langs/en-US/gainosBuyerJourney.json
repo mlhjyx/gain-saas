@@ -58,7 +58,7 @@
     "planFilters": "Markets in this plan",
     "planFiltersUnknown": "No specific markets were recorded for this version",
     "generateConfirmTitle": "Create sourcing plan",
-    "generateConfirm": "Generating the plan uses an execution allowance. You can review its search scope and criteria before starting sourcing.",
+    "generateConfirm": "After generating the plan, you can review its search scope and criteria before starting sourcing.",
     "startTitle": "Confirm sourcing search",
     "retryTitle": "Confirm sourcing retry",
     "openProfile": "View buyer profile",

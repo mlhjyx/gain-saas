@@ -1,6 +1,5 @@
 import type { Prisma, QualifiedLead } from '@prisma/client';
 import { z } from 'zod';
-import { previouslyErasedRefs } from '../service/qualified-contact-refresh.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -26,7 +25,7 @@ export function qualificationExpiry(value: unknown): Date | null {
   return parsed.success ? new Date(parsed.data) : null;
 }
 
-/** The same fence is used by qualification, refresh, Art.17, purge and backfill. */
+/** The same fence is used by qualification, refresh, purge and backfill. */
 export async function lockFollowupProjection(tx: Prisma.TransactionClient, workspaceId: string) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'), hashtext(${workspaceId.toLowerCase()}))`;
 }
@@ -90,8 +89,6 @@ export async function projectFollowupDelivery(
   if (typeof input === 'string') return input;
   const { buyerCompanyId, suppressed, ...delivery } = input;
   const workspaceId = row.workspaceId;
-  const erased = await previouslyErasedRefs(tx, workspaceId, [buyerCompanyId]);
-  if (erased.size) return 'erased';
 
   const existing = await tx.followupDelivery.findUnique({
     where: { workspaceId_qualificationEventId: { workspaceId, qualificationEventId: row.eventId } },
@@ -134,14 +131,4 @@ export async function projectFollowupDelivery(
     },
   });
   return 'created';
-}
-
-export async function eraseFollowupCompany(
-  tx: Prisma.TransactionClient, workspaceId: string, buyerCompanyId: string,
-): Promise<number> {
-  const engagement = { workspaceId, buyerCompanyId };
-  const plans = await tx.followupContactPlanRef.deleteMany({ where: { workspaceId, delivery: { engagement } } });
-  const deliveries = await tx.followupDelivery.deleteMany({ where: { workspaceId, engagement } });
-  const engagements = await tx.followupEngagement.deleteMany({ where: engagement });
-  return plans.count + deliveries.count + engagements.count;
 }

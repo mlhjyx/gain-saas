@@ -1,0 +1,31 @@
+{
+  "hotline": "Company hotline",
+  "unverified": "Unverified · low confidence",
+  "confirmTitle": "Check the number's source",
+  "confirmText": "This number's ownership is unverified. Open the source page and check the number before continuing.",
+  "sourceLink": "Open source page",
+  "confirmAction": "Checked, continue",
+  "cancelAction": "Cancel",
+  "open": "Open contact method",
+  "copy": "Copy contact method",
+  "popupBlocked": "Your browser blocked the new tab. Allow pop-ups and try again.",
+  "actionFailed": "The number could not be checked or the action could not be completed. Please try again.",
+  "auditFailed": "The action was completed, but the activity record could not be saved.",
+  "reason": {
+    "DNC_UNAVAILABLE": "The contact restrictions could not be checked. Please try again.",
+    "SUPPRESSED": "This contact method is currently unavailable for outreach.",
+    "SANCTIONS_HOLD": "Outreach is paused while this company is under sanctions review.",
+    "CALL_BASIS_REQUIRED": "This German number requires a current, reviewed calling basis for the same number.",
+    "SOURCE_CONFIRMATION_REQUIRED": "Check the source page before continuing."
+  },
+  "channel": {
+    "phone": "Phone",
+    "whatsapp": "WhatsApp",
+    "wechat": "WeChat",
+    "telegram": "Telegram",
+    "line": "LINE",
+    "zalo": "Zalo",
+    "viber": "Viber",
+    "kakao": "KakaoTalk"
+  }
+}

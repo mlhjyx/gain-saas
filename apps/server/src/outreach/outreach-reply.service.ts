@@ -1,10 +1,12 @@
 import { lockFollowupClass } from '../shared/followup-classification.js';
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import {
   OutreachReplyClassification,
   OutreachReplyKind,
   Prisma,
 } from '@prisma/client';
+import { EngineHttp } from '../bff/engine-http.js';
 import { recordServiceAudit, requireServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -14,10 +16,11 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
-  appendFollowupOutcome, assertOutcomeCommand, assertOutcomeSubjectsActive, canonicalDigest, isOutcomeCalendarDate,
+  appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, isOutcomeCalendarDate,
   linkLeadOutcome, lockOutcomeCommand, outcomeCommandId,
 } from '../followup/followup-outcome.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
 
 const UUID_RE =
@@ -118,10 +121,14 @@ function shouldSuppressByDefault(
  */
 @Injectable()
 export class OutreachReplyService {
+  private readonly logger = new Logger(OutreachReplyService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
+    @Optional() private readonly engine?: EngineHttp,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
@@ -140,8 +147,55 @@ export class OutreachReplyService {
   }
 
   async record(tenant: OutreachTenant, input: OutreachReplyInput) {
-    const { reply } = await this.persistReply(requireOutreachUser(tenant), input);
+    const { reply, manualUserSuppression } = await this.persistReply(
+      requireOutreachUser(tenant),
+      input,
+    );
+    if (manualUserSuppression) {
+      await this.syncManualUserSuppression(
+        manualUserSuppression.tenant,
+        manualUserSuppression.email,
+      );
+    }
     return reply;
+  }
+
+  async syncQueuedSuppression(queueId: string): Promise<void> {
+    await this.globalSuppression?.syncQueued(queueId);
+  }
+
+  /**
+   * 管理员手工录入退订或投诉时，仅通过当前用户 JWT 端点写入可撤回的 `recipient_request`（PREFERENCE），
+   * 不通过服务令牌写入不可撤回的 LEGAL 记录；若该地址已有更严的 LEGAL 退订或投诉，引擎幂等保留原记录。
+   */
+  async syncManualUserSuppression(tenant: OutreachTenant, email: string): Promise<void> {
+    if (!this.engine) return;
+    const canonical = canonicalizeSuppressionChannel('email', email);
+    if (!canonical) {
+      this.logger.warn(
+        `OUTREACH_MANUAL_USER_SUPPRESSION_SKIPPED_INVALID_EMAIL workspaceId=${tenant.workspaceId}`,
+      );
+      return;
+    }
+    try {
+      const res = await this.engine.call(tenant, 'POST', '/outreach/dnc/workspace/suppress', {
+        body: {
+          type: 'email',
+          value: canonical,
+          reason: 'recipient_request',
+        },
+        timeoutMs: 5000,
+      });
+      if (res.status >= 400) {
+        this.logger.warn(
+          `OUTREACH_MANUAL_USER_SUPPRESSION_REJECTED workspaceId=${tenant.workspaceId} status=${res.status}`,
+        );
+      }
+    } catch {
+      this.logger.warn(
+        `OUTREACH_MANUAL_USER_SUPPRESSION_UNREACHABLE workspaceId=${tenant.workspaceId}`,
+      );
+    }
   }
 
   async recordInboundReply(
@@ -223,7 +277,6 @@ export class OutreachReplyService {
         where: { id: saoId, workspaceId },
         select: { id: true, state: true, qgo: { select: { leadRef: true, canonicalCompanyRef: true, icpRef: true } } },
       }) : null;
-      await assertOutcomeSubjectsActive(tx, workspaceId, [input.contactRef, sao?.qgo?.canonicalCompanyRef]);
       if (saoId && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
       if (commandId) {
         await lockOutcomeCommand(tx, workspaceId, 'reply', commandId);
@@ -232,7 +285,12 @@ export class OutreachReplyService {
         });
         if (replay) {
           assertOutcomeCommand(replay.commandDigest, digest);
-          return { reply: replay, consentChange: null };
+          return {
+            reply: replay,
+            consentChange: null,
+            suppressionQueueId: null,
+            manualUserSuppression: null,
+          };
         }
       }
       const storedEmail = this.crypto
@@ -260,6 +318,8 @@ export class OutreachReplyService {
         },
       });
       let consentChange: { id: string; createdAt: Date } | null = null;
+      let suppressionQueueId: string | null = null;
+      let manualUserSuppression: { tenant: OutreachTenant; email: string } | null = null;
       if (shouldSuppress) {
         const compliance = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT';
         const previous = compliance ? await tx.outreachConsent.findFirst({
@@ -281,6 +341,28 @@ export class OutreachReplyService {
             } as Prisma.InputJsonValue,
           },
         });
+        if (compliance && recipientEmail) {
+          if (actor.kind === 'service' && this.globalSuppression) {
+            // 仅服务身份（自动 IMAP 收信 / ARF 投诉回执）走不可撤回的 LEGAL 同步队列。
+            suppressionQueueId = await this.globalSuppression.enqueueWorkspaceSuppressionTx(
+              tx,
+              workspaceId,
+              recipientEmail,
+              kind === 'COMPLAINT' ? 'complaint' : 'unsubscribe',
+              kind === 'COMPLAINT' ? 'gain-saas:complaint' : 'gain-saas:unsubscribe',
+            );
+          } else if (actor.kind === 'user') {
+            // 管理员手工录入 / 粘贴原文：只走当前用户 JWT 写入可撤回的 recipient_request。
+            manualUserSuppression = {
+              tenant: {
+                workspaceId: actor.workspaceId,
+                userId: actor.userId,
+                role: actor.role,
+              },
+              email: recipientEmail,
+            };
+          }
+        }
         if (compliance && previous?.status !== 'OPT_OUT') {
           consentChange = { id: consent.id, createdAt: consent.createdAt };
           if (!origin) {
@@ -486,9 +568,14 @@ export class OutreachReplyService {
           ...(eventType === 'seller_reported_reply' ? { evidence: { kind: 'seller_record', id: reply.id } } : {}),
         });
       }
-      return { reply, consentChange };
+      return { reply, consentChange, suppressionQueueId, manualUserSuppression };
     });
-    return { ...result, reply: this.decryptReplyRow(workspaceId, result.reply) };
+    return {
+      reply: this.decryptReplyRow(workspaceId, result.reply),
+      consentChange: result.consentChange,
+      suppressionQueueId: result.suppressionQueueId,
+      manualUserSuppression: result.manualUserSuppression,
+    };
   }
 
   async getCopilotDraft(tenant: OutreachTenant, replyId: string): Promise<ReplyCopilotDraft> {

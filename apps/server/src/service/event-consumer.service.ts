@@ -1,30 +1,18 @@
 import { PLANNER_CALLBACK_OVERDUE, plannerDbNow, recordLatePlannerResult } from '../campaign/campaign-plan-recovery.js';
-import { enqueueChannelCleanup, subjectCleanupRequestId } from '../channels/cleanup/channel-cleanup-intent.js';
-import { eraseFollowupOutcomes } from '../followup/outcome-erasure.js';
-import { eraseFollowupMail } from '../followup/mail-erasure.js';
-import { FollowupMailLinksService, PENDING_FOLLOWUP_ERASURE } from '../followup/mail-links.service.js';
-import { validQualifiedDelivery } from '@gain-saas/shared';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { Prisma, type EventInbox } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
-import { applyQualifiedContactRefresh, previouslyErasedRefs, isContactRefresh } from './qualified-contact-refresh.js';
+import { applyQualifiedContactRefresh, isContactRefresh } from './qualified-contact-refresh.js';
 import {
   advanceDeliveryContactRevision,
-  eraseFollowupCompany,
   lockFollowupProjection,
   projectFollowupDelivery,
 } from '../followup/delivery-projection.js';
-import {
-  eraseHistoricalNotificationsAndAudit,
-  eraseHistoricalPurgeReasons,
-  erasurePages,
-  historicalAuditSubjects,
-  historicalContactAddresses,
-  historicalProjectionRedactor,
-  historicalReferrals,
-} from './historical-projection-erasure.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
+import { discoveryRunId, projectionInputError, satisfiesPayloadFormatOne, TERMINAL_STATUSES } from './event-projection-input.js';
+import { REPLAY_SERVICE_ACTOR, replayInputBlock, replayWorkspaceBlock } from './event-replay.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
   mapEventInboxToRealtimeSignals,
@@ -49,15 +37,27 @@ interface EngineEventPage {
 type ProjectionEvent = Pick<
   EventInbox,
   'eventId' | 'workspaceId' | 'type' | 'payload' | 'occurredAt' | 'aggregateId' | 'projectionAttempts'
->;
+> & Partial<Pick<EventInbox, 'schemaVersion' | 'projectionGeneration'>>;
+
+const PROJECTION_SELECT = {
+  eventId: true,
+  workspaceId: true,
+  type: true,
+  payload: true,
+  occurredAt: true,
+  aggregateId: true,
+  projectionAttempts: true,
+  schemaVersion: true,
+  projectionGeneration: true,
+} satisfies Prisma.EventInboxSelect;
 
 const MAX_PAGES_PER_TICK = 10;
 const MAX_PROJECTION_ATTEMPTS = 5;
+const REPLAY_SWEEP_INTERVAL_MS = 60_000;
 const RETRY_DELAY_MS = 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 // 接受标准 UUID（含 v4/v7），避免引擎升级 UUIDv7 event_id 时被误判为毒丸跳过。
 const EVENT_ID = UUID;
-const TERMINAL_STATUSES = new Set(['DONE', 'PARTIAL', 'FAILED', 'CANCELLED']);
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -65,117 +65,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function jsonContainsUuidRef(value: unknown, refs: ReadonlySet<string>, depth = 0): boolean {
-  if (depth > 8 || value === null || value === undefined) return false;
-  if (typeof value === 'string') {
-    return refs.has(value.toLowerCase());
-  }
-  if (Array.isArray(value)) {
-    return value.some((item) => jsonContainsUuidRef(item, refs, depth + 1));
-  }
-  if (typeof value === 'object') {
-    return Object.values(value as Record<string, unknown>).some((entry) =>
-      jsonContainsUuidRef(entry, refs, depth + 1),
-    );
-  }
-  return false;
-}
-
-function scrubAuditPackage(
-  pkg: unknown,
-  contactRefs: ReadonlySet<string>,
-  matchedRefs: ReadonlySet<string>,
-  deletionRequestId: string,
-): { changed: boolean; value: unknown } {
-  if (!isObject(pkg)) {
-    return { changed: false, value: pkg };
-  }
-  let changed = false;
-  let nextPkg: Record<string, unknown> = pkg;
-
-  if (Array.isArray(pkg.drafts)) {
-    const drafts = pkg.drafts.map((entry) => {
-      if (!isObject(entry)) return entry;
-      const ref = typeof entry.contactRef === 'string' ? entry.contactRef.toLowerCase() : '';
-      const draftId = typeof entry.draftId === 'string' ? entry.draftId.toLowerCase() : '';
-      const matched = (ref && contactRefs.has(ref)) || (draftId && matchedRefs.has(draftId));
-      if (!matched) return entry;
-      changed = true;
-      const sends = Array.isArray(entry.sends)
-        ? entry.sends.map((send) => {
-            if (!isObject(send) || typeof send.error !== 'string') return send;
-            return { ...send, error: '[ERASED]' };
-          })
-        : entry.sends;
-      return {
-        ...entry,
-        recipientEmail: '[ERASED]',
-        companyName: '[ERASED]',
-        subject: '[ERASED]',
-        body: '[ERASED]',
-        ...(entry.sends !== undefined ? { sends } : {}),
-      };
-    });
-    if (changed) {
-      nextPkg = { ...nextPkg, drafts };
-    }
-  }
-
-  if (Array.isArray(pkg.events)) {
-    let eventsChanged = false;
-    const events = pkg.events.map((entry) => {
-      if (!isObject(entry)) return entry;
-      if (!jsonContainsUuidRef(entry, matchedRefs)) return entry;
-      eventsChanged = true;
-      return {
-        ...entry,
-        detail: {
-          redacted: true,
-          reason: 'GDPR_ART17',
-          deletionRequestId,
-        },
-      };
-    });
-    if (eventsChanged) {
-      changed = true;
-      nextPkg = { ...nextPkg, events };
-    }
-  }
-
-  return changed ? { changed: true, value: nextPkg } : { changed: false, value: pkg };
-}
-
-function collectUuidRefs(value: unknown, ids: Set<string>, depth = 0): void {
-  if (depth > 8) return;
-  if (typeof value === 'string' && UUID.test(value)) ids.add(value.toLowerCase());
-  else if (value && typeof value === 'object') {
-    for (const entry of Object.values(value)) collectUuidRefs(entry, ids, depth + 1);
-  }
-}
-
-function scrubQualifiedLeadContacts(
-  snapshot: unknown,
-  contactRefs: ReadonlySet<string>,
-): { changed: boolean; value: unknown } {
-  if (!isObject(snapshot)) return { changed: false, value: snapshot };
-  let changed = false;
-  const next: Record<string, unknown> = { ...snapshot };
-  for (const key of ['contact_refs', 'contacts'] as const) {
-    const list = next[key];
-    if (!Array.isArray(list)) continue;
-    const filtered = list.filter((item) => !jsonContainsUuidRef(item, contactRefs));
-    if (filtered.length !== list.length) {
-      changed = true;
-      next[key] = filtered;
-    }
-  }
-  return changed ? { changed: true, value: next } : { changed: false, value: snapshot };
-}
-
-function discoveryRunId(payload: Record<string, unknown>, aggregateId: string | null): string {
-  return text(payload.run_id) || text(payload.runId) || aggregateId || '';
 }
 
 function inboxEvent(input: unknown, workspaceId: string) {
@@ -199,46 +88,47 @@ function inboxEvent(input: unknown, workspaceId: string) {
     projectionError = 'INVALID_EVENT_TYPE';
   } else if (!Number.isFinite(occurredAt.getTime())) {
     projectionError = 'INVALID_OCCURRED_AT';
-  } else if (schemaVersion !== 1 && !(type === 'LeadQualified' && schemaVersion === 2)) {
-    projectionError = 'UNSUPPORTED_SCHEMA_VERSION';
-  } else if (!isObject(input.payload)) {
-    projectionError = 'INVALID_PAYLOAD';
-  } else if (type === 'DiscoveryRunCompleted' &&
-      (!TERMINAL_STATUSES.has(text(input.payload.status)) || !UUID.test(discoveryRunId(input.payload, aggregateId)))) {
-    projectionError = 'INVALID_DISCOVERY_COMPLETION';
-  } else if (type === 'LeadQualifiedContactsRefreshed' && !isContactRefresh(input.payload, aggregateId)) {
-    projectionError = 'INVALID_QUALIFIED_CONTACT_REFRESH';
-  } else if (type === 'LeadQualified' && (!validQualifiedDelivery(input.payload) || !(text(input.payload.lead_id) || text(input.payload.leadId) || aggregateId))) {
-    projectionError = 'INVALID_QUALIFIED_LEAD';
+  } else {
+    projectionError = projectionInputError(type, schemaVersion, input.payload, aggregateId);
   }
+
+  // Contact-bearing failures and payloads that did not arrive as an object (including a missing or
+  // null payload) keep only a bounded placeholder.
+  const payload = projectionError &&
+      (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified' || !isObject(input.payload))
+    ? { redacted: true, reason: projectionError }
+    : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>;
+  const projectionStatus = projectionError ? 'QUARANTINED' as const : 'PENDING' as const;
 
   return {
     eventId: text(input.event_id).toLowerCase(),
     workspaceId,
     type,
-    payload: (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') && projectionError
-      ? { redacted: true, reason: projectionError }
-      : (input.payload ?? {}) as Exclude<Prisma.JsonValue, null>,
+    payload,
+    // Format 1 is written only when the row satisfies the database check. Anything else keeps NULL.
+    payloadFormat: satisfiesPayloadFormatOne({ type, projectionStatus, payload, aggregateId }) ? 1 : null,
     occurredAt: Number.isFinite(occurredAt.getTime()) ? occurredAt : now,
     aggregateId,
     schemaVersion,
-    projectionStatus: projectionError ? 'QUARANTINED' as const : 'PENDING' as const,
+    projectionStatus,
     projectionAttempts: 0,
     projectionNextAttemptAt: projectionError ? null : now,
     projectionError,
+    projectionGeneration: 0,
+    projectionQuarantinedAt: projectionError ? now : null,
   };
 }
 
 @Injectable()
 export class EventConsumerService implements OnModuleInit {
   private readonly logger = new Logger(EventConsumerService.name);
+  private lastReplaySweepAt = 0;
 
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly signer: EngineTokenSigner,
     private readonly prisma: PrismaService,
     @Optional() private readonly realtime?: RealtimeEventsService,
-    @Optional() private readonly followupMail?: FollowupMailLinksService,
   ) {}
 
   onModuleInit(): void {
@@ -277,6 +167,11 @@ export class EventConsumerService implements OnModuleInit {
         }
         this.logger.warn(`workspace ${workspaceId} 消费失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
       }
+    }
+    try {
+      await this.settleBlockedReplays(new Set(registry.map((row) => row.workspace_id.toLowerCase())));
+    } catch {
+      this.logger.warn('排队重放收尾本轮未完成，下轮重试');
     }
     return { workspaces: registry.length, pulled, acked };
   }
@@ -389,10 +284,7 @@ export class EventConsumerService implements OnModuleInit {
         workspaceId, eventId: { in: eventIds }, type: 'CampaignPlanJobFailed', projectionStatus: 'PENDING',
         projectionNextAttemptAt: { lte: await plannerDbNow(tx) },
       },
-      select: {
-        eventId: true, workspaceId: true, type: true, payload: true,
-        occurredAt: true, aggregateId: true, projectionAttempts: true,
-      },
+      select: PROJECTION_SELECT,
     }));
     for (const event of pending) await this.projectEvent(event);
   }
@@ -403,24 +295,20 @@ export class EventConsumerService implements OnModuleInit {
         where: { workspaceId, projectionStatus: 'PENDING', projectionNextAttemptAt: { lte: new Date() } },
         orderBy: [{ projectionNextAttemptAt: 'asc' }, { eventId: 'asc' }],
         take: this.config.EVENT_CONSUMER_PAGE_LIMIT,
-        select: {
-          eventId: true,
-          workspaceId: true,
-          type: true,
-          payload: true,
-          occurredAt: true,
-          aggregateId: true,
-          projectionAttempts: true,
-        },
+        select: PROJECTION_SELECT,
       }),
     );
     for (const event of pending) await this.projectEvent(event);
   }
 
   private async projectEvent(event: ProjectionEvent): Promise<void> {
+    const generation = event.projectionGeneration ?? 0;
+    // Generation 0 is the original intake. Higher generations were queued by an operator replay.
+    const replay = generation > 0;
     const where = {
       eventId: event.eventId,
       workspaceId: event.workspaceId,
+      projectionGeneration: generation,
       projectionStatus: 'PENDING' as const,
       projectionAttempts: event.projectionAttempts,
     };
@@ -428,7 +316,8 @@ export class EventConsumerService implements OnModuleInit {
       let applied = false;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
-        const serial = ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'DeletionCompleted', 'CampaignPlanJobFailed'].includes(event.type);
+        // Replays always take the workspace purge fence first.
+        const serial = replay || ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'CampaignPlanJobFailed'].includes(event.type);
         if (serial) {
           await lockFollowupProjection(tx, event.workspaceId);
           if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
@@ -439,31 +328,149 @@ export class EventConsumerService implements OnModuleInit {
         });
         if (claimed.count === 0) return;
         applied = true;
-        const current = serial ? await tx.eventInbox.findUniqueOrThrow({ where: { eventId: event.eventId }, select: { payload: true } }) : event;
+        const current = serial ? await tx.eventInbox.findUniqueOrThrow({
+          where: { eventId: event.eventId }, select: { payload: true, schemaVersion: true },
+        }) : event;
+        if (replay) {
+          const operation = await tx.eventReplayOperation.findFirst({
+            where: { workspaceId: event.workspaceId, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
+            select: { id: true, repairVersion: true },
+          });
+          if (!operation) throw new Error('REPLAY_OPERATION_MISSING');
+          // Recheck workspace state, redaction, erasures and the pinned repair version against the locked original.
+          const blocked = await replayWorkspaceBlock(tx, event.workspaceId) ?? await replayInputBlock(tx, {
+            workspaceId: event.workspaceId, type: event.type, schemaVersion: current.schemaVersion ?? null,
+            payload: current.payload, aggregateId: event.aggregateId, projectionError: null,
+          }, operation.repairVersion);
+          if (blocked) {
+            const now = new Date();
+            await tx.eventInbox.updateMany({
+              where: { ...where, projectionStatus: 'APPLIED' },
+              data: { projectionStatus: 'QUARANTINED', projectionError: `REPLAY_${blocked}`.slice(0, 64), projectionQuarantinedAt: now },
+            });
+            await this.finishReplay(tx, event, operation.id, 'FAILED', blocked, now, event.projectionAttempts + 1);
+            applied = false;
+            return;
+          }
+          await this.derive(tx, { ...event, payload: current.payload });
+          await this.finishReplay(tx, event, operation.id, 'SUCCEEDED', 'APPLIED', new Date(), event.projectionAttempts + 1);
+          return;
+        }
         if (isObject(current.payload) && current.payload.redacted === true) return;
         await this.derive(tx, { ...event, payload: current.payload });
-      }, event.type === 'DeletionCompleted' ? { timeout: 30_000 } : undefined);
+      });
       if (applied) {
         this.emitRealtimeEvent(event);
       }
     } catch {
       const attempts = event.projectionAttempts + 1;
       const exhausted = attempts >= MAX_PROJECTION_ATTEMPTS;
-      const failure = await this.prisma.withWorkspace(event.workspaceId, (tx) =>
-        tx.eventInbox.updateMany({
+      const failure = await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+        const now = new Date();
+        const updated = await tx.eventInbox.updateMany({
           where,
           data: {
             projectionStatus: exhausted ? 'QUARANTINED' : 'PENDING',
             projectionAttempts: attempts,
             projectionNextAttemptAt: exhausted ? null : new Date(Date.now() + RETRY_DELAY_MS * 2 ** (attempts - 1)),
             projectionError: 'PROJECTION_FAILED',
+            ...(exhausted ? { projectionQuarantinedAt: now } : {}),
           },
-        }),
-      );
+        });
+        if (updated.count > 0 && replay) {
+          // Same-generation failure receipt, committed with the inbox write-back.
+          const operation = await tx.eventReplayOperation.findFirst({
+            where: { workspaceId: event.workspaceId, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
+            select: { id: true },
+          });
+          if (operation && exhausted) await this.finishReplay(tx, event, operation.id, 'FAILED', 'PROJECTION_FAILED', now, attempts);
+          else if (operation) {
+            await tx.eventReplayOperation.updateMany({
+              where: { id: operation.id, status: 'QUEUED' },
+              data: { attempts, resultCode: 'PROJECTION_FAILED' },
+            });
+          }
+        }
+        return updated;
+      });
       if (failure.count > 0) {
         this.logger.warn(
-          `workspace ${event.workspaceId} event ${event.eventId} 派生失败，${exhausted ? '已隔离' : '等待重试'} (attempt=${attempts})`,
+          `workspace ${event.workspaceId} event ${event.eventId} 派生失败，${exhausted ? '已隔离' : '等待重试'} (attempt=${attempts}${replay ? `, generation=${generation}` : ''})`,
         );
+      }
+    }
+  }
+
+  /** Terminal replay receipt and audit, inside the caller's transaction. */
+  private async finishReplay(
+    tx: Prisma.TransactionClient,
+    event: ProjectionEvent,
+    operationId: string,
+    status: 'SUCCEEDED' | 'FAILED',
+    resultCode: string,
+    now: Date,
+    attempts: number,
+  ): Promise<void> {
+    const done = await tx.eventReplayOperation.updateMany({
+      where: { id: operationId, workspaceId: event.workspaceId, status: 'QUEUED' },
+      data: { status, resultCode, attempts, completedAt: now },
+    });
+    if (done.count !== 1) throw new Error('REPLAY_RECEIPT_CONFLICT');
+    await tx.auditLog.create({
+      data: {
+        id: randomUUID(), realm: 'service', actorId: REPLAY_SERVICE_ACTOR, workspaceId: event.workspaceId,
+        action: `event_quarantine.replay.${status === 'SUCCEEDED' ? 'succeeded' : 'failed'}`, target: operationId, at: now,
+      },
+    });
+  }
+
+  /**
+   * Queued replays in workspaces the consumer no longer visits (not ACTIVE, or a registry row that is
+   * disabled or missing) are settled as failed, so no QUEUED receipt waits forever. Visited workspaces
+   * with a purge in progress are refused inside projectEvent by the same workspace check.
+   */
+  private async settleBlockedReplays(active: ReadonlySet<string>): Promise<void> {
+    if (Date.now() - this.lastReplaySweepAt < REPLAY_SWEEP_INTERVAL_MS) return;
+    this.lastReplaySweepAt = Date.now();
+    const spaces = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM public.app_ops_list_workspaces()
+       WHERE NOT (status = 'ARCHIVED' AND status_note IS NOT DISTINCT FROM 'PURGED') ORDER BY id`;
+    for (const { id } of spaces) {
+      if (active.has(id.toLowerCase())) continue;
+      try {
+        await this.prisma.withWorkspace(id, async (tx) => {
+          await lockFollowupProjection(tx, id);
+          if (await this.isPurgedWorkspace(tx, id)) return;
+          const queued = await tx.eventInbox.findMany({
+            where: { workspaceId: id, projectionStatus: 'PENDING', projectionGeneration: { gt: 0 } },
+            orderBy: [{ projectionNextAttemptAt: 'asc' }, { eventId: 'asc' }],
+            take: this.config.EVENT_CONSUMER_PAGE_LIMIT,
+            select: PROJECTION_SELECT,
+          });
+          if (!queued.length) return;
+          const block = await replayWorkspaceBlock(tx, id);
+          // A workspace that is back in service is projected by the regular consumer.
+          if (!block) return;
+          const now = new Date();
+          for (const event of queued) {
+            const generation = event.projectionGeneration ?? 0;
+            const moved = await tx.eventInbox.updateMany({
+              where: { eventId: event.eventId, workspaceId: id, projectionGeneration: generation,
+                projectionStatus: 'PENDING', projectionAttempts: event.projectionAttempts },
+              data: { projectionStatus: 'QUARANTINED', projectionNextAttemptAt: null,
+                projectionError: `REPLAY_${block}`.slice(0, 64), projectionQuarantinedAt: now },
+            });
+            if (moved.count === 0) continue;
+            const operation = await tx.eventReplayOperation.findFirst({
+              where: { workspaceId: id, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
+              select: { id: true },
+            });
+            if (operation) await this.finishReplay(tx, event, operation.id, 'FAILED', block, now, event.projectionAttempts);
+          }
+          this.logger.warn(`workspace ${id} 暂停服务，${queued.length} 条排队重放已按 ${block} 收尾`);
+        });
+      } catch (err) {
+        this.logger.warn(`workspace ${id} 排队重放收尾失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
       }
     }
   }
@@ -501,22 +508,9 @@ export class EventConsumerService implements OnModuleInit {
   /** 派生:LeadQualified→qualified_lead;终态/关键事件→notification。 */
   private async derive(tx: Prisma.TransactionClient, event: ProjectionEvent): Promise<void> {
     const { type, workspaceId } = event;
-    let payload = (event.payload ?? {}) as Record<string, unknown>;
+    const payload = (event.payload ?? {}) as Record<string, unknown>;
     const aggregateId = event.aggregateId ?? '';
 
-    if (type === 'LeadQualifiedContactsRefreshed' || type === 'LeadQualified') {
-      const ids = new Set<string>();
-      collectUuidRefs(payload, ids);
-      const erased = await previouslyErasedRefs(tx, workspaceId, [...ids]);
-      if (erased.size) {
-        const scrubbed = scrubQualifiedLeadContacts(payload, erased).value as Record<string, unknown>;
-        // A company deletion (or an erased reference outside the contact list)
-        // invalidates the entire handoff. A contact-only deletion retains the revision.
-        payload = jsonContainsUuidRef(scrubbed, erased) ? { redacted: true, reason: 'GDPR_ART17' } : scrubbed;
-        await tx.eventInbox.update({ where: { eventId: event.eventId }, data: { payload: payload as Prisma.InputJsonValue } });
-        if (payload.redacted === true) return;
-      }
-    }
     if (type === 'LeadQualifiedContactsRefreshed') {
       if (!isContactRefresh(payload, aggregateId)) throw new Error('INVALID_QUALIFIED_CONTACT_REFRESH');
       const refreshed = await applyQualifiedContactRefresh(tx, workspaceId, payload.lead_id, payload.qualification_event_id);
@@ -689,24 +683,6 @@ export class EventConsumerService implements OnModuleInit {
       return;
     }
 
-    if (type === 'DeletionCompleted') {
-      const refId =
-        (typeof payload.deletion_request_id === 'string' && payload.deletion_request_id) ||
-        (typeof payload.deletionRequestId === 'string' && payload.deletionRequestId) ||
-        aggregateId;
-      const erasurePending = await this.cascadeDeletionCompleted(tx, event, refId);
-      await this.notify(
-        tx,
-        workspaceId,
-        'DeletionCompleted',
-        refId,
-        erasurePending ? '已删除可确认的个人数据，待认领来信仍在受限核对' : '数据删除请求（GDPR Art.17）已完成，相关个人数据已擦除',
-        erasurePending ? 'Known personal data was erased. Restricted inbound messages are pending verification.'
-          : 'Data erasure request (GDPR Art.17) completed — personal data has been removed',
-      );
-      return;
-    }
-
     if (type === 'ClaimRevoked') {
       const claimId =
         (typeof payload.claimId === 'string' && payload.claimId) || aggregateId;
@@ -755,295 +731,6 @@ export class EventConsumerService implements OnModuleInit {
 
     // 单条事实审批不生成站内通知：一次理解会产生上百条 Claim，逐条通知会把铃铛淹没。
     // 审批结果仍在企业事实页与审计中可见。
-  }
-
-  private async cascadeDeletionCompleted(
-    tx: Prisma.TransactionClient,
-    event: ProjectionEvent,
-    refId: string,
-  ): Promise<boolean> {
-    const workspaceId = event.workspaceId;
-    const payload = (event.payload ?? {}) as Record<string, unknown>;
-    const rawSubjectType = text(payload.subject_type) || text(payload.subjectType);
-    const rawSubjectRef = text(payload.subject_ref) || text(payload.subjectRef);
-    const rawErasedContacts = Array.isArray(payload.erased_contact_refs)
-      ? payload.erased_contact_refs
-      : Array.isArray(payload.erasedContactRefs)
-        ? payload.erasedContactRefs
-        : [];
-
-    const contactRefSet = new Set<string>();
-    if (rawSubjectType === 'contact' && UUID.test(rawSubjectRef)) {
-      contactRefSet.add(rawSubjectRef.toLowerCase());
-    }
-    for (const item of rawErasedContacts) {
-      if (typeof item === 'string' && UUID.test(item)) {
-        contactRefSet.add(item.toLowerCase());
-      }
-    }
-    const contactRefs = [...contactRefSet];
-    const companyRef =
-      rawSubjectType === 'company' && UUID.test(rawSubjectRef)
-        ? rawSubjectRef.toLowerCase()
-        : null;
-
-    if (!companyRef && contactRefs.length === 0) {
-      return false;
-    }
-
-    const deletionRequestId = refId || event.eventId;
-    const [auditSubjects, qualifiedLeads] = await Promise.all([
-      historicalAuditSubjects(tx, workspaceId),
-      tx.qualifiedLead.findMany({
-        where: { workspaceId },
-        select: { id: true, leadId: true, eventId: true, snapshot: true },
-      }),
-    ]);
-    const mailErase = await eraseFollowupMail(tx, workspaceId, {
-      buyerCompanyId: companyRef, contactIds: contactRefs, referrals: historicalReferrals(auditSubjects),
-      historicalAddresses: historicalContactAddresses(qualifiedLeads, auditSubjects),
-    }, this.followupMail);
-    const { outreachRefs, contactPointIds, draftIds } = mailErase;
-    const targetRefs = new Set<string>(outreachRefs);
-    const erasedContactIds = new Set(mailErase.contactIds);
-    const companyNames: { contactRef: string; companyName: string | null }[] = [];
-    if (companyRef) {
-      for await (const row of erasurePages((after, take) => tx.outreachDraft.findMany({
-        where: { workspaceId, companyName: { not: null }, ...(after ? { id: { gt: after } } : {}) },
-        orderBy: { id: 'asc' }, take,
-        select: { id: true, contactRef: true, companyName: true },
-      }))) companyNames.push(row);
-      for await (const row of erasurePages((after, take) => tx.outreachCallBasis.findMany({
-        where: { workspaceId, ...(after ? { id: { gt: after } } : {}) },
-        orderBy: { id: 'asc' }, take,
-        select: { id: true, contactRef: true, companyName: true },
-      }))) companyNames.push(row);
-    }
-    const erasedTokens = outreachRefs.length ? await tx.outreachUnsubscribeToken.findMany({
-      where: { workspaceId, contactRef: { in: outreachRefs } }, select: { id: true },
-    }) : [];
-    const tokenIds = erasedTokens.map(token => token.id);
-    const consents = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM public.outreach_consent
-      WHERE workspace_id = ${workspaceId}::uuid AND (
-        contact_ref = ANY(${outreachRefs}::uuid[])
-        OR lower(evidence->>'replyId') = ANY(${mailErase.replyIds}::text[])
-        OR lower(evidence->>'tokenId') = ANY(${tokenIds}::text[])
-      )
-    `;
-    const consentIds = consents.map(consent => consent.id);
-    let saasDeleted = mailErase.deleted + await eraseFollowupOutcomes(tx, workspaceId, {
-      companyId: companyRef, contacts: outreachRefs, contactPoints: contactPointIds,
-      messageIds: mailErase.messageIds, replyIds: mailErase.replyIds, sendIds: mailErase.sendIds, consentIds,
-    });
-    if (consentIds.length) {
-      saasDeleted += (await tx.outreachConsent.deleteMany({ where: { workspaceId, id: { in: consentIds } } })).count;
-    }
-    if (companyRef) saasDeleted += await eraseFollowupCompany(tx, workspaceId, companyRef);
-
-    const matchedDraftIds = new Set(draftIds);
-    if (draftIds.length) {
-      saasDeleted += (await tx.outreachSendJob.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
-      saasDeleted += (await tx.outreachSend.deleteMany({ where: { workspaceId, draftId: { in: draftIds } } })).count;
-      saasDeleted += (await tx.outreachDraft.deleteMany({ where: { workspaceId, id: { in: draftIds } } })).count;
-    }
-    if (contactPointIds.length) {
-      saasDeleted += (await tx.outreachBounceWriteback.deleteMany({ where: { workspaceId, contactPointId: { in: contactPointIds } } })).count;
-    }
-    if (mailErase.replyIds.length) {
-      saasDeleted += (await tx.opportunityOutcome.deleteMany({
-        where: { workspaceId, source: 'SYSTEM', sourceEventId: { in: mailErase.replyIds } },
-      })).count;
-      saasDeleted += (await tx.outreachReply.deleteMany({ where: { workspaceId, id: { in: mailErase.replyIds } } })).count;
-    }
-    if (outreachRefs.length > 0) {
-      saasDeleted += (
-        await tx.outreachUnsubscribeToken.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })
-      ).count;
-
-      const matchedBases = await tx.outreachCallBasis.findMany({
-        where: { workspaceId, contactRef: { in: outreachRefs } },
-        select: { id: true },
-      });
-      const basisIds = matchedBases.map((b) => b.id);
-      if (basisIds.length > 0) {
-        saasDeleted += (
-          await tx.outreachCallAttempt.deleteMany({ where: { workspaceId, basisId: { in: basisIds } } })
-        ).count;
-      }
-      saasDeleted += (await tx.outreachCallBasis.deleteMany({ where: { workspaceId, contactRef: { in: outreachRefs } } })).count;
-      saasDeleted += (
-        await tx.outreachExperimentAssignment.deleteMany({
-          where: { workspaceId, subjectType: 'contact', subjectRef: { in: mailErase.contactIds } },
-        })
-      ).count;
-    }
-
-    const matchedRefs = new Set<string>([
-      ...targetRefs, ...matchedDraftIds, ...contactPointIds, ...mailErase.replyIds,
-      ...mailErase.messageIds, ...mailErase.sendIds, ...tokenIds, ...consentIds,
-    ]);
-    const contactLeadRefs = new Set<string>();
-    const erasedLeadRefs = new Set<string>();
-    if (companyRef) {
-      const matchedQgos = await tx.qgo.findMany({
-        where: { workspaceId, canonicalCompanyRef: companyRef },
-        select: { id: true, leadRef: true, sao: { select: { id: true } } },
-      });
-      const qgoIds = matchedQgos.map((q) => q.id);
-      const saoIds = matchedQgos
-        .map((q) => q.sao?.id)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0);
-      const matchedLeadRefs = new Set(matchedQgos.map((q) => q.leadRef.toLowerCase()));
-
-      if (saoIds.length > 0) {
-        saasDeleted += (
-          await tx.opportunityOutcome.deleteMany({ where: { workspaceId, saoId: { in: saoIds } } })
-        ).count;
-      }
-      if (qgoIds.length > 0) {
-        saasDeleted += (await tx.sao.deleteMany({ where: { workspaceId, qgoId: { in: qgoIds } } })).count;
-      }
-      saasDeleted += (await tx.qgo.deleteMany({ where: { workspaceId, canonicalCompanyRef: companyRef } })).count;
-      saasDeleted += (
-        await tx.outreachExperimentAssignment.deleteMany({
-          where: { workspaceId, subjectType: 'account', subjectRef: companyRef },
-        })
-      ).count;
-
-      const matchedQualified = qualifiedLeads.filter(row =>
-        matchedLeadRefs.has(row.leadId.toLowerCase()) || jsonContainsUuidRef(row.snapshot, targetRefs),
-      );
-      const matchedQualifiedIds = matchedQualified.map(row => row.id);
-      for (const ref of [...matchedLeadRefs, ...matchedQualified.flatMap(({ id, leadId }) => [id, leadId])]) {
-        if (UUID.test(ref)) erasedLeadRefs.add(ref.toLowerCase());
-      }
-      for (const ref of [...qgoIds, ...saoIds, ...matchedLeadRefs, ...matchedQualified.flatMap(row =>
-        [row.id, row.leadId, row.eventId])]) matchedRefs.add(ref.toLowerCase());
-      if (matchedQualifiedIds.length > 0) {
-        saasDeleted += (
-          await tx.qualifiedLead.deleteMany({
-            where: { workspaceId, id: { in: matchedQualifiedIds } },
-          })
-        ).count;
-      }
-    } else {
-      for (const row of qualifiedLeads) {
-        const scrubbed = scrubQualifiedLeadContacts(row.snapshot, erasedContactIds);
-        if (scrubbed.changed) {
-          contactLeadRefs.add(row.leadId.toLowerCase());
-          await tx.qualifiedLead.update({
-            where: { id: row.id },
-            data: { snapshot: scrubbed.value as Prisma.InputJsonValue },
-          });
-          saasDeleted += 1;
-        }
-      }
-    }
-
-    const redact = historicalProjectionRedactor({
-      companyRef, subjectRefs: targetRefs, recordRefs: matchedRefs, snapshots: qualifiedLeads,
-      addresses: mailErase.addresses, companyNames, auditSubjects,
-    });
-
-    const batchEvents = erasurePages((after, take) => tx.outreachBatchEvent.findMany({
-      where: { workspaceId, ...(after ? { id: { gt: after } } : {}) },
-      orderBy: { id: 'asc' }, take,
-      select: { id: true, detail: true },
-    }));
-    for await (const batchEvent of batchEvents) {
-      if (redact.belongsToOtherSubject(batchEvent.detail)) continue;
-      const detail = jsonContainsUuidRef(batchEvent.detail, matchedRefs)
-        ? { redacted: true, reason: 'GDPR_ART17', deletionRequestId }
-        : redact.json(batchEvent.detail);
-      if (detail !== batchEvent.detail) {
-        await tx.outreachBatchEvent.update({
-          where: { id: batchEvent.id },
-          data: { detail: detail as Prisma.InputJsonValue },
-        });
-        saasDeleted += 1;
-      }
-    }
-
-    const auditPackages = erasurePages((after, take) => tx.outreachAuditPackage.findMany({
-      where: { workspaceId, ...(after ? { id: { gt: after } } : {}) },
-      orderBy: { id: 'asc' }, take,
-      select: { id: true, package: true },
-    }));
-    for await (const pkgRow of auditPackages) {
-      const scrubbed = scrubAuditPackage(pkgRow.package, targetRefs, matchedRefs, deletionRequestId);
-      const sanitized = redact.json(scrubbed.value as Prisma.JsonValue);
-      if (sanitized !== pkgRow.package) {
-        await tx.outreachAuditPackage.update({
-          where: { id: pkgRow.id },
-          data: { package: sanitized as Prisma.InputJsonValue },
-        });
-        saasDeleted += 1;
-      }
-    }
-
-    saasDeleted += await eraseHistoricalNotificationsAndAudit(
-      tx, workspaceId, matchedRefs, companyRef ? null : contactLeadRefs, redact,
-    );
-    saasDeleted += await eraseHistoricalPurgeReasons(tx, workspaceId, redact);
-    const inboxRows = erasurePages((after, take) => tx.eventInbox.findMany({
-      where: {
-        workspaceId,
-        eventId: { not: event.eventId },
-        type: { not: 'DeletionCompleted' },
-        ...(after ? { id: { gt: after } } : {}),
-      },
-      orderBy: { id: 'asc' }, take,
-      select: { id: true, type: true, aggregateId: true, payload: true, projectionStatus: true },
-    }));
-    for await (const row of inboxRows) {
-      if (redact.belongsToOtherSubject(row.payload)) continue;
-      if (jsonContainsUuidRef(row.payload, targetRefs)) {
-        let retained: unknown = null;
-        if (!companyRef && (row.type === 'LeadQualified' ||
-            (row.type === 'LeadQualifiedContactsRefreshed' && isContactRefresh(row.payload, row.aggregateId)))) {
-          retained = scrubQualifiedLeadContacts(row.payload, erasedContactIds).value;
-        }
-        const payload = retained && !jsonContainsUuidRef(retained, targetRefs)
-          ? retained : { redacted: true, reason: 'GDPR_ART17', deletionRequestId };
-        await tx.eventInbox.update({ where: { id: row.id }, data: { payload: payload as Prisma.InputJsonValue } });
-        saasDeleted += 1;
-      } else if (row.projectionStatus !== 'PENDING') {
-        const payload = redact.json(row.payload);
-        if (payload !== row.payload) {
-          await tx.eventInbox.update({ where: { id: row.id }, data: { payload: payload as Prisma.InputJsonValue } });
-          saasDeleted += 1;
-        }
-      }
-    }
-
-    await enqueueChannelCleanup(tx, {
-      workspaceId,
-      requestId: subjectCleanupRequestId(deletionRequestId),
-      kind: 'subject',
-      approvedScope: { companyRef, contactRefs, leadRefs: [...erasedLeadRefs] },
-      requestedBy: 'engine.deletion',
-    });
-
-    if (refId || mailErase.pendingReview) {
-      const status = mailErase.pendingReview ? PENDING_FOLLOWUP_ERASURE : 'COMPLETED';
-      await tx.deletionMirror.upsert({
-        where: { engineRequestId: deletionRequestId },
-        create: {
-          workspaceId,
-          engineRequestId: deletionRequestId,
-          status,
-          saasDeleted,
-          at: mailErase.at,
-        },
-        update: {
-          status,
-          saasDeleted,
-          at: mailErase.at,
-        },
-      });
-    }
-    return mailErase.pendingReview;
   }
 
   private async notify(

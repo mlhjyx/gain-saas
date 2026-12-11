@@ -9,6 +9,8 @@ import { $t } from '#/locales';
 import { copyText } from '#/utils/clipboard';
 
 const props = defineProps<{
+  rawLabel?: string | null;
+  pageLocation?: string | null;
   authorizeOpen?: () => Promise<boolean>;
   copyable?: boolean;
   href?: string;
@@ -21,6 +23,14 @@ const props = defineProps<{
 const opening = ref(false);
 let disposed = false;
 onBeforeUnmount(() => { disposed = true; });
+
+const pageLocationLabel = computed(() => {
+  const location = props.pageLocation;
+  if (!location || location === 'legacy_backfill') return '';
+  const key = 'gainosContactOverview.published.codes.' + location;
+  const translated = $t(key);
+  return translated === key ? location.replaceAll('_', ' ') : translated;
+});
 
 const action = computed(() => {
   if (props.href?.startsWith('mailto:')) return { icon: Mail, label: 'gainosContactOverview.compose', external: false };
@@ -54,6 +64,11 @@ async function openChecked(): Promise<void> {
   <div class="grid min-w-0 gap-2">
     <span class="text-sm font-medium text-[var(--gs-fg)] [overflow-wrap:anywhere]">{{ value }}</span>
     <slot name="status" />
+    <div v-if="rawLabel || pageLocationLabel" class="text-xs text-[var(--gs-fg-muted)]" data-gs="channel-page-evidence">
+      <span v-if="rawLabel">{{ rawLabel }}</span>
+      <span v-if="rawLabel && pageLocationLabel"> · </span>
+      <span v-if="pageLocationLabel">{{ pageLocationLabel }}</span>
+    </div>
     <div v-if="sourceLabel || sourceUrl" class="flex flex-wrap items-baseline gap-x-2 text-xs text-[var(--gs-fg-muted)]">
       <span>{{ $t('gainos.contacts.source') }}</span>
       <a
