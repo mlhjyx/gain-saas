@@ -135,7 +135,7 @@
     "weeklyColCountry": "Country",
     "weeklyColScore": "Score",
     "sourceYieldTitle": "Source Yield Breakdown",
-    "sourceYieldSubtitle": "Compare discovery volume, newly qualified buyers, and unit cost across data sources.",
+    "sourceYieldSubtitle": "Compare discovery volume and newly qualified buyers across data sources.",
     "sourceYieldGranularity": "Yield Period",
     "sourceYieldByWeek": "Weekly",
     "sourceYieldByDay": "Daily",
@@ -144,9 +144,7 @@
     "sourceYieldColRecords": "Records",
     "sourceYieldColQualified": "Newly Qualified",
     "sourceYieldColRate": "Qualification Rate",
-    "sourceYieldColCost": "Actual Spend (¥)",
-    "sourceYieldColUnitCost": "Cost per Qualified (¥)",
     "sourceYieldEmptyTitle": "No source yield records yet",
-    "sourceYieldEmptyDesc": "Complete a sourcing task to see yield and cost breakdown by data source."
+    "sourceYieldEmptyDesc": "Complete a sourcing task to see yield by data source."
   }
 }

@@ -135,7 +135,7 @@
     "weeklyColCountry": "国家 / 地区",
     "weeklyColScore": "匹配分",
     "sourceYieldTitle": "各数据源产出率",
-    "sourceYieldSubtitle": "按发现来源统计采集规模、新增合格买家与单条合格成本，辅助渠道效能复盘。",
+    "sourceYieldSubtitle": "按发现来源比较采集规模和新增合格买家。",
     "sourceYieldGranularity": "产出汇总周期",
     "sourceYieldByWeek": "按周",
     "sourceYieldByDay": "按日",
@@ -144,9 +144,7 @@
     "sourceYieldColRecords": "采集记录",
     "sourceYieldColQualified": "新增合格",
     "sourceYieldColRate": "合格转化率",
-    "sourceYieldColCost": "实扣成本（¥）",
-    "sourceYieldColUnitCost": "单条合格成本（¥）",
     "sourceYieldEmptyTitle": "暂无各数据源产出记录",
-    "sourceYieldEmptyDesc": "完成寻源任务后，系统将自动统计各数据源的产出与成本表现。"
+    "sourceYieldEmptyDesc": "完成寻源任务后，可查看各数据源的产出。"
   }
 }

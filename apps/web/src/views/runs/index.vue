@@ -66,6 +66,14 @@ function selectTab(key: string | number): void {
 }
 
 const run = ref<DiscoveryRun | null>(null);
+const runAmountKeys = new Set([
+  'costCents', 'costMicrousd', 'costUsd', 'estimatedMicrousd',
+  'estimatedOfficialUsd', 'estimatedGatewayUsd', 'estimatedUsd',
+  'paidToolMicrousd', 'paidToolUsd', 'maxCostUsd', 'maxPaidToolCostUsd',
+]);
+const runDiagnostics = computed(() =>
+  JSON.stringify(run.value, (key, value) => runAmountKeys.has(key) ? undefined : value, 2),
+);
 const finder = computed(() => run.value?.stats?.finderAvailability);
 const availableFinders = computed(() => {
   const data = finder.value;
@@ -1422,7 +1430,7 @@ onUnmounted(() => {
           <h2>{{ $t('gainos.runs.sourcesTitle') }}</h2>
           <table class="run__table">
             <thead>
-              <tr><th>{{ $t('gainos.runs.source') }}</th><th>{{ $t('gainos.runs.sourceRaw') }}</th><th>{{ $t('gainos.runs.sourceGovernance') }}</th><th>{{ $t('gainos.runs.sourceCost') }}</th><th>{{ $t('gainos.runs.sourceError') }}</th></tr>
+              <tr><th>{{ $t('gainos.runs.source') }}</th><th>{{ $t('gainos.runs.sourceRaw') }}</th><th>{{ $t('gainos.runs.sourceGovernance') }}</th><th>{{ $t('gainos.runs.sourceError') }}</th></tr>
             </thead>
             <tbody>
               <tr v-for="source in perSource" :key="source.source">
@@ -1435,10 +1443,9 @@ onUnmounted(() => {
                   <span v-if="num(source.duplicateCount)" class="run__chip">dup {{ source.duplicateCount }}</span>
                   <span v-if="!source.governanceDenied && !source.quarantinedCount && !source.rejectedCount && !source.duplicateCount">—</span>
                 </td>
-                <td>{{ textOf(source.costCents) }}</td>
                 <td class="run__error-text">{{ textOf(source.error) }}</td>
               </tr>
-              <tr v-if="perSource.length === 0"><td colspan="5" class="run__muted">{{ $t('gainos.runs.emptySources') }}</td></tr>
+              <tr v-if="perSource.length === 0"><td colspan="4" class="run__muted">{{ $t('gainos.runs.emptySources') }}</td></tr>
             </tbody>
           </table>
         </article>
@@ -1528,7 +1535,7 @@ onUnmounted(() => {
 
       <details class="run__details">
         <summary>{{ $t('gainos.runs.detailsTitle') }}</summary>
-        <pre>{{ JSON.stringify(run, null, 2) }}</pre>
+        <pre>{{ runDiagnostics }}</pre>
       </details>
 
                 </div>
