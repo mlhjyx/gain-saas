@@ -1,7 +1,11 @@
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import {
   BadRequestException,
   Inject,
+  Optional,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -61,6 +65,7 @@ export class OutreachConsentService {
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
     @Inject(OUTREACH_ELIGIBILITY_CHECKER) private readonly checker: OutreachEligibilityChecker,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
   async record(
@@ -167,6 +172,15 @@ export class OutreachConsentService {
         message: '缺少可检查的收件邮箱，无法通过 DNC 门',
         jurisdictionPolicy,
         consentStatus,
+      };
+    }
+    const held = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+      heldRecipientAddresses(tx, tenant.workspaceId, [input.email], this.crypto));
+    if (held.size) {
+      return {
+        allowed: false, code: RECIPIENT_REVIEW_HOLD,
+        message: '该地址有待核或已确认的拒联记录，暂停营销邮件',
+        jurisdictionPolicy, consentStatus,
       };
     }
     const suppressed = await this.dnc.check(tenant, [input.email]);

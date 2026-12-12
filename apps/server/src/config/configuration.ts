@@ -241,6 +241,9 @@ const schema = z.object({
   // 其中 CATCH_ALL_RISKY 再叠加收件域/信箱每日 catch-all 控量与既有退信熔断）；引擎不可达整批 fail-closed。
   // 关闭（默认）时已绑定个人联系点缺实时资格，保持待核。独立手工与公司渠道仍须分别满足各自条件。
   OUTREACH_ENGINE_ELIGIBILITY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // 疑似拒联待核试点：逗号分隔的工作空间 UUID，默认空。只有名单内空间会产生新的待核；
+  // 已有待核不受本开关影响，始终保护收件人。
+  OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS: opsUserIds,
   // M9-PR2: 外联 PII enc:v2 密钥环（与 global-backend M8 同标准）与 BYO 邮箱托管/OAuth2/审批模式配置
   PII_KEYRING_JSON: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),

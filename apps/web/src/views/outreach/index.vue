@@ -303,6 +303,9 @@ async function loadBrochures(sellerId?: string) {
 function translateErrorCode(code: string | undefined): string {
   if (!code) return '';
   const cleanCode = code.split(':')[0]?.trim() || code;
+  if (cleanCode === 'OUTREACH_RECIPIENT_REVIEW_HOLD') {
+    return $t('gainos.recipientReview.errors.hold');
+  }
   const copy = copyForError(cleanCode, preferences.app.locale === 'en-US' ? 'en-US' : 'zh-CN');
   if (copy) {
     return [copy.title, copy.why].filter(Boolean).join('：');

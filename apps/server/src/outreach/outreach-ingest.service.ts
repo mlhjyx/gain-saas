@@ -22,6 +22,11 @@ import {
   MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
+import {
+  assessRecipientReview, isRecipientReviewPilot, normalizeReviewAddress, routeRecipientReview,
+} from './outreach-recipient-review.js';
+import { createRecipientReviewTx } from './outreach-recipient-review.store.js';
+import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
 
 const EMAIL = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,63}/gi;
@@ -35,6 +40,8 @@ export type OutreachIngestOutcome =
       saoId?: string;
       replyIntent?: OutreachReplyIntent;
       referredEmails?: readonly string[];
+      /** 试点空间里疑似拒联进入待核时返回。 */
+      recipientReviewId?: string;
     }
   | { outcome: 'DUPLICATE'; externalId: string; messageId?: string; replyId?: string }
   | { outcome: 'UNMATCHED'; reason: string; messageId?: string };
@@ -143,7 +150,7 @@ export class OutreachIngestService {
       const send = await this.matchSend(tx, workspaceId, candidates, opts.imap);
       const draft = send && await tx.outreachDraft.findFirst({
         where: { id: send.draftId, workspaceId },
-        select: { contactRef: true, contactPointId: true, companyName: true },
+        select: { contactRef: true, contactPointId: true, companyName: true, subject: true, body: true },
       });
       const outbound = keys && send && await tx.followupMessage.findUnique({
         where: { workspaceId_sendId: { workspaceId, sendId: send.id } },
@@ -178,8 +185,28 @@ export class OutreachIngestService {
       const sender = senders[0] ?? null;
       const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
       const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
-      const kind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : replyComplianceKind(email);
-      const intent = kind === 'REPLY' ? classifyReplyIntent(email, [recipientEmail, sendRecipientEmail, sender]) : null;
+      const excluded = [recipientEmail, sendRecipientEmail, sender];
+      const baseKind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : replyComplianceKind(email);
+      const baseIntent = baseKind === 'REPLY' ? classifyReplyIntent(email, excluded) : null;
+      const baseClassification = baseKind === 'REPLY' && isAutoReplyOrOoo(email)
+        ? 'OUT_OF_OFFICE' : baseIntent?.classification ?? 'UNKNOWN';
+      // 试点空间：疑似拒联改为待核，目标只取原发送地址；明确退订、投诉与退信照旧。
+      const pilot = isRecipientReviewPilot(this.config?.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, workspaceId);
+      const reviewTarget = pilot ? normalizeReviewAddress(sendRecipientEmail) : null;
+      // 试点空间：来信发件人未核实时，同企业停发只按原发送地址的域名匹配，
+      // 不按未证实的来信 From 域名连带停掉其他公司的在途跟进。
+      const companyStopEmail = pilot && !dsn && !arf && !verifiedSender ? sendRecipientEmail : undefined;
+      const assessment = reviewTarget && !dsn && !arf ? assessRecipientReview(email, {
+        outbound: { subject: draft.subject, body: draft.body }, automatic: isAutoReplyOrOoo(email),
+      }) : null;
+      const route = reviewTarget ? routeRecipientReview({
+        pilot: true, arf: Boolean(arf), dsn: Boolean(dsn), kind: baseKind,
+        bodyKind: !arf && !dsn && baseKind !== 'REPLY' ? replyComplianceKind({ ...email, subject: null }) : baseKind,
+        classification: baseClassification, senderVerified: verifiedSender, assessment,
+      }) : null;
+      const review = route?.review ? route.review : null;
+      const kind = review ? route!.kind : baseKind;
+      const intent = kind === 'REPLY' ? baseIntent ?? classifyReplyIntent(email, excluded) : null;
       const automatic = kind === 'REPLY' && isAutoReplyOrOoo(email);
       const classification = automatic ? 'OUT_OF_OFFICE' : intent?.classification ?? 'UNKNOWN';
       const leadId = thread?.touch?.delivery.leadId;
@@ -198,11 +225,14 @@ export class OutreachIngestService {
         contactRef: draft.contactRef, recipientEmail, kind, classification,
         subject: email.subject, snippet: email.textBody.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
+        ...(companyStopEmail ? { companyStopEmail } : {}),
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
         ...(replyIntent ? { replyIntent } : {}),
-        suppress: kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
+        suppress: review ? false : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
           (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
       };
+      // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
+      if (review) await lockOutreachReplyStop(tx, workspaceId);
       const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
         await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
       if (suppressionQueueId) {
@@ -223,6 +253,28 @@ export class OutreachIngestService {
             { subjectKind: 'contact', subjectId: draft.contactRef, role: 'context' },
             ...(draft.contactPointId ? [{ subjectKind: 'contact_point', subjectId: draft.contactPointId, role: 'context' }] : []),
           ]);
+      }
+      let recipientReviewId: string | undefined;
+      if (review && reviewTarget) {
+        const created = await createRecipientReviewTx(tx, this.crypto, {
+          workspaceId, recipientEmail: reviewTarget, contactRef: draft.contactRef, contactPointId: draft.contactPointId,
+          batchId: send.batchId, draftId: send.draftId, sendId: send.id, replyId: reply.id,
+          inboundMessageId: messageId ?? null, mailboxId: opts.imap?.mailboxId ?? null, messageIdentity: externalId,
+          source: opts.imap?.mailboxId ? 'imap' : 'manual', senderVerified: verifiedSender,
+          review, assessment, receivedAt: reply.receivedAt,
+        });
+        recipientReviewId = created?.id;
+        if (created?.created) {
+          const detail = { kind: review.kind, legacyAction: review.legacyAction, signals: review.signals.map(s => s.id).join(',') };
+          if (actor.kind === 'service') {
+            await recordServiceAudit(tx, actor, 'outreach.recipient_review.created', created.id, 'mailbox_ingest', detail);
+          } else {
+            await tx.auditLog.create({ data: {
+              realm: 'tenant', actorId: actor.userId, workspaceId, action: 'outreach.recipient_review.created',
+              target: created.id, detail,
+            } });
+          }
+        }
       }
       if (consentChange) {
         const link = verifiedSender ? linkOutcomeTouch(thread?.touch, thread?.id) : { context: null };
@@ -279,6 +331,7 @@ export class OutreachIngestService {
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
         ...(saoId ? { saoId } : {}), ...(replyIntent ? { replyIntent } : {}),
         ...(referredEmails.length ? { referredEmails } : {}),
+        ...(recipientReviewId ? { recipientReviewId } : {}),
       };
     });
 
@@ -294,7 +347,7 @@ export class OutreachIngestService {
         OR: [{ deliveryState: { in: ['ACCEPTED', 'UNCONFIRMED'] } }, { status: 'SENT', deliveryState: null }],
         ...(source ? { mailboxAddress: { equals: source.accountAddress, mode: 'insensitive' } } : {}),
       },
-      select: { id: true, draftId: true, messageId: true, recipientEmail: true },
+      select: { id: true, batchId: true, draftId: true, messageId: true, recipientEmail: true },
     });
     for (const candidate of candidates) {
       const matches = rows.filter(row => row.messageId === candidate);

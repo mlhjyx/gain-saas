@@ -24,6 +24,8 @@ import { hashOutreachDrafts } from './outreach-content.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
+import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
+import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
 
 function authorizationErrorCode(error: unknown): string {
   const code = (error as { response?: { error?: { code?: unknown } } })?.response?.error?.code;
@@ -612,6 +614,13 @@ export class OutreachBatchService {
     }
     if (send.deliveryState !== 'NOT_SENT' || !send.approvalId || batch.legacyHandoffUnconfirmed) {
       conflict('OUTREACH_SEND_RETRY_NOT_CONFIRMED', '只有明确未发送的记录可以申请重新审批');
+    }
+    // 调用方已持有 reply-stop 锁。受限地址不能借重试审批重新获得外发。
+    const recipient = this.crypto
+      ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
+      : send.recipientEmail;
+    if ((await heldRecipientAddresses(tx, workspaceId, [recipient], this.crypto)).size) {
+      conflict(RECIPIENT_REVIEW_HOLD, '该收件人有待核或已确认的拒联，不能重新审批');
     }
     const previousApproval = await tx.outreachBatchApproval.findFirst({
       where: { id: send.approvalId, workspaceId, batchId, state: 'APPROVED' },

@@ -113,7 +113,7 @@ export class FollowupDraftEvidenceService {
         !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
     const keyring = this.crypto.requireKeyring();
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
-      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED);
+      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto);
     const source = current.source;
     if (!source || !current.selected || !current.liveValidUntil || current.issue ||
         current.selected.deliveryId !== deliveryId || current.selected.engagementId !== engagementId ||

@@ -5,6 +5,7 @@ import {
   Header,
   Inject,
   NotFoundException,
+  Optional,
   Param,
   Query,
   Req,
@@ -16,6 +17,7 @@ import { EngineHttp } from '../bff/engine-http.js';
 import { readDraftHandoff } from './draft-source.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { followupUuid } from './delivery-projection.js';
@@ -69,6 +71,7 @@ export class FollowupEngagementsController {
     private readonly prisma: PrismaService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly engine: EngineHttp,
+    @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
   @Get('by-lead/:leadId')
@@ -81,6 +84,7 @@ export class FollowupEngagementsController {
     const qualifiedLeadId = requested === undefined ? null : followupUuid(requested) ?? invalid();
     return { data: await readDraftHandoff(
       this.prisma, this.engine, req.tenant!, leadId, qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED,
+      this.crypto,
     ) };
   }
 

@@ -409,7 +409,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     return row.id ? `id:${row.id}` : `${row.workspace_id}:${row.address.toLowerCase()}`;
   }
 
-  async readReplyBody(workspaceId: string, replyId: string): Promise<{
+  async readReplyBody(workspaceId: string, replyId: string, options?: { includeEmptyBodySubject?: boolean }): Promise<{
     format: 'text' | 'html' | 'excerpt' | 'unavailable';
     body: string | null;
   }> {
@@ -477,6 +477,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       if (!retained) return unavailable;
       if (parsed.htmlBody?.trim()) return { format: 'html', body: parsed.htmlBody };
       if (parsed.textBody.trim()) return { format: 'text', body: parsed.textBody };
+      if (options?.includeEmptyBodySubject && parsed.subject?.trim()) return { format: 'text', body: parsed.subject };
       return fallback;
     } catch {
       return fallback;

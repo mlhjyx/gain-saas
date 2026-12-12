@@ -23,6 +23,7 @@ import {
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
+import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -84,6 +85,11 @@ export interface OutreachReplyInput {
   referredEmails?: readonly string[];
   /** 可选：触发回信的企业名称（用于收到回信后自动刹停同公司其他待发队列）。 */
   companyName?: string | null;
+  /**
+   * 可选：同企业按邮箱域名刹停时依据的地址，未给出时用 recipientEmail。
+   * 收信入口在发件人未核实时传原发送地址，避免按未证实的来信域名停掉其他公司的在途跟进。
+   */
+  companyStopEmail?: string | null;
   /** 可选：入站退信是否为 5.x.x 硬退信（供反馈中继区分硬/软退信）。 */
   hardBounce?: boolean;
   /** 可选：非 PII 回复意图标签（如 POSITIVE_INTEREST / REQUEST_QUOTE / REFERRAL）。 */
@@ -411,7 +417,9 @@ export class OutreachReplyService {
           });
           targetCompanyKey = normalizeCompanyKey(histDraft?.companyName);
         }
-        const targetCorpDomain = corporateEmailDomain(recipientEmail);
+        const targetCorpDomain = corporateEmailDomain(
+          input.companyStopEmail !== undefined ? input.companyStopEmail : recipientEmail,
+        );
 
         let after: string | undefined;
         for (;;) {
@@ -603,13 +611,13 @@ export class OutreachReplyService {
     if (!UUID_RE.test(replyId)) {
       invalid('VALIDATION_ERROR', 'replyId must be a UUID');
     }
-    const { reply, draft, workspace } = await this.prisma.withWorkspace(
+    const { reply, draft, workspace, recipientReview, addressHeld } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
         const foundReply = await tx.outreachReply.findFirst({
           where: { id: replyId, workspaceId: tenant.workspaceId },
         });
-        if (!foundReply) return { reply: null, draft: null, workspace: null };
+        if (!foundReply) return { reply: null, draft: null, workspace: null, addressHeld: false };
         const [foundDraft, foundWorkspace] = await Promise.all([
           tx.outreachDraft?.findFirst
             ? tx.outreachDraft.findFirst({
@@ -625,7 +633,19 @@ export class OutreachReplyService {
               })
             : Promise.resolve(null),
         ]);
-        return { reply: foundReply, draft: foundDraft, workspace: foundWorkspace };
+        const review = await tx.outreachRecipientReview.findFirst({
+          where: { workspaceId: tenant.workspaceId, replyId: foundReply.id, status: { in: ['PENDING', 'CONFIRMED'] } },
+          select: { id: true },
+        });
+        // 同一回信地址另有待核或已确认拒联时，较早的回信也不出销售草稿。只按地址精确匹配：
+        // 同公司其他收件人、其他空间都不连带；判为误报的只关闭那一条。
+        const replyEmail = review ? null : this.decryptReplyRow(tenant.workspaceId, foundReply).recipientEmail;
+        const held = replyEmail
+          ? (await heldRecipientAddresses(tx, tenant.workspaceId, [replyEmail], this.crypto)).size > 0
+          : false;
+        return {
+          reply: foundReply, draft: foundDraft, workspace: foundWorkspace, recipientReview: !!review, addressHeld: held,
+        };
       },
     );
     if (!reply) {
@@ -633,6 +653,9 @@ export class OutreachReplyService {
     }
     const decrypted = this.decryptReplyRow(tenant.workspaceId, reply);
     return buildReplyCopilotDraft({
+      // 退订、投诉、退信与明确拒绝的回信保留原有提示，地址受限只拦本来会出销售草稿的回信。
+      recipientReview: !!recipientReview ||
+        (addressHeld && decrypted.kind === 'REPLY' && decrypted.classification !== 'NEGATIVE'),
       replyId: decrypted.id,
       kind: decrypted.kind,
       classification: decrypted.classification,

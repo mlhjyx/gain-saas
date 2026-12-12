@@ -35,6 +35,8 @@ import {
 } from './outreach-templates.controller.js';
 import { OutreachTemplatesService } from './outreach-templates.service.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
+import { OutreachRecipientReviewController } from './outreach-recipient-review.controller.js';
+import { OutreachRecipientReviewService } from './outreach-recipient-review.service.js';
 import { OutreachSendJobsService } from './outreach-send-jobs.service.js';
 import { OutreachSenderWorker } from './outreach-sender.worker.js';
 import {
@@ -97,6 +99,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachBatchController,
     OutreachSendController,
     OutreachReplyController,
+    OutreachRecipientReviewController,
     OutreachPublicController,
     OutreachMailboxController,
     OutreachDomainController,
@@ -130,6 +133,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachSeedTestService,
     OutreachWarmupService,
     OutreachIngestService,
+    OutreachRecipientReviewService,
     ImapFlowClient,
     { provide: OUTREACH_IMAP_CLIENT, useExisting: ImapFlowClient },
     OutreachImapPoller,

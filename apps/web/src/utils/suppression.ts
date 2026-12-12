@@ -47,6 +47,7 @@ export function resolveSuppressibleChannelValue(
 
 const KNOWN_REASON_KEYS = new Set([
   'recipient_request',
+  'recipient_review',
   'unsubscribe_link',
   'unsubscribe',
   'complaint',
@@ -58,7 +59,8 @@ const KNOWN_REASON_KEYS = new Set([
 ]);
 
 export function suppressionReasonLabel(reason: string | null | undefined): string {
-  const normalized = (reason ?? '').trim().toLowerCase();
+  const raw = (reason ?? '').trim().toLowerCase();
+  const normalized = raw === 'tenant:recipient_review' ? 'recipient_review' : raw;
   if (KNOWN_REASON_KEYS.has(normalized)) {
     const key = `gainos.suppression.reason.${normalized}` as Parameters<typeof $t>[0];
     const translated = $t(key);

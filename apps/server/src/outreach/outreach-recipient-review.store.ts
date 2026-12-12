@@ -1,0 +1,133 @@
+import type { Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
+import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
+import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
+import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import {
+  normalizeReviewAddress, type RecipientReviewAssessment, type RecipientReviewRoute,
+} from './outreach-recipient-review.js';
+
+/** 待核与已确认拒联都阻断原发送地址；判为误报的只关闭本条。 */
+export const RECIPIENT_REVIEW_BLOCKING = ['PENDING', 'CONFIRMED'] as const;
+const ADDRESS_PURPOSE = OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_ADDRESS_INDEX;
+
+function fallbackKey(workspaceId: string, email: string): string {
+  return 'sha256:' + createHash('sha256').update(`${ADDRESS_PURPOSE}\0${workspaceId}\0${email}`).digest('hex');
+}
+
+/** 写入用：当前密钥的盲索引；未配置密钥环时退回按空间加盐的摘要。 */
+export function reviewAddressKey(crypto: PiiCryptoService | undefined, workspaceId: string, email: string): string {
+  const ws = workspaceId.toLowerCase();
+  return crypto?.enabled ? crypto.blindIndex(ws, email, ADDRESS_PURPOSE)! : fallbackKey(ws, email);
+}
+
+/** 查询用：所有历史密钥的盲索引加退回摘要，换钥或后补密钥环后旧记录仍能命中。 */
+export function reviewAddressKeys(crypto: PiiCryptoService | undefined, workspaceId: string, email: string): string[] {
+  const ws = workspaceId.toLowerCase();
+  const keys = crypto?.enabled ? computeAllPiiBlindIndexes(crypto.requireKeyring(), ws, email, ADDRESS_PURPOSE) : [];
+  return [...keys, fallbackKey(ws, email)];
+}
+
+/**
+ * 返回本空间内受限的地址（已规范化）。只做精确地址匹配：同企业其他收件人、其他空间都不连带。
+ * 调用方须在 withWorkspace 事务内；与发送交接共用 reply-stop 锁时可保证读到已提交的待核。
+ */
+export async function heldRecipientAddresses(
+  tx: Prisma.TransactionClient, workspaceId: string, emails: readonly (string | null | undefined)[],
+  crypto?: PiiCryptoService,
+): Promise<Set<string>> {
+  const byKey = new Map<string, string>();
+  for (const raw of emails) {
+    const email = normalizeReviewAddress(raw);
+    if (!email) continue;
+    for (const key of reviewAddressKeys(crypto, workspaceId, email)) byKey.set(key, email);
+  }
+  const held = new Set<string>();
+  const keys = [...byKey.keys()];
+  for (let i = 0; i < keys.length; i += 500) {
+    const rows = await tx.outreachRecipientReview.findMany({
+      where: { workspaceId, status: { in: [...RECIPIENT_REVIEW_BLOCKING] }, addressKey: { in: keys.slice(i, i + 500) } },
+      select: { addressKey: true },
+    });
+    for (const row of rows) held.add(byKey.get(row.addressKey)!);
+  }
+  return held;
+}
+
+export function recipientReviewMessageDigest(workspaceId: string, messageIdentity: string): string {
+  return createHash('sha256').update(`recipient-review:v1\0${workspaceId.toLowerCase()}\0${messageIdentity}`).digest('hex');
+}
+
+export interface RecipientReviewInput {
+  readonly workspaceId: string;
+  /** 原发送的收件地址。来信 From 与正文中的其他地址一律不作为目标。 */
+  readonly recipientEmail: string;
+  readonly contactRef: string;
+  readonly contactPointId: string | null;
+  readonly batchId: string;
+  readonly draftId: string;
+  readonly sendId: string;
+  readonly replyId: string;
+  readonly inboundMessageId: string | null;
+  readonly mailboxId: string | null;
+  /** 来信 Message-ID 或原文摘要，用于重复投递去重。 */
+  readonly messageIdentity: string;
+  readonly source: 'imap' | 'manual';
+  readonly senderVerified: boolean;
+  readonly review: NonNullable<RecipientReviewRoute['review']>;
+  readonly assessment: RecipientReviewAssessment | null;
+  readonly receivedAt: Date;
+}
+
+/**
+ * 在调用方事务内建一条待核。同一封邮件（任何状态）已有待核时不新建、不重开。
+ * 持有 reply-stop 锁，与发送交接前复查串行。
+ */
+export async function createRecipientReviewTx(
+  tx: Prisma.TransactionClient, crypto: PiiCryptoService | undefined, input: RecipientReviewInput,
+): Promise<{ id: string; created: boolean } | null> {
+  const { workspaceId } = input;
+  const email = normalizeReviewAddress(input.recipientEmail);
+  if (!email) return null;
+  await lockOutreachReplyStop(tx, workspaceId);
+  const messageDigest = recipientReviewMessageDigest(workspaceId, input.messageIdentity);
+  const existing = await tx.outreachRecipientReview.findFirst({
+    where: { workspaceId, OR: [{ messageDigest }, { replyId: input.replyId }] },
+    select: { id: true },
+  });
+  if (existing) return { id: existing.id, created: false };
+  const seal = (value: string, purpose: string) => crypto ? crypto.encryptField(workspaceId, value, purpose) : value;
+  const excerpt = input.assessment?.excerpt?.trim() || null;
+  const row = await tx.outreachRecipientReview.create({
+    data: {
+      workspaceId, status: 'PENDING', kind: input.review.kind,
+      addressKey: reviewAddressKey(crypto, workspaceId, email),
+      recipientEmail: seal(email, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
+      contactRef: input.contactRef, contactPointId: input.contactPointId,
+      batchId: input.batchId, draftId: input.draftId, sendId: input.sendId, replyId: input.replyId,
+      inboundMessageId: input.inboundMessageId, mailboxId: input.mailboxId, messageDigest,
+      source: input.source, senderVerified: input.senderVerified,
+      signals: input.review.signals.map(({ id, source, at }) => ({ id, source, at })) as Prisma.InputJsonValue,
+      longReply: input.assessment?.longReply ?? false,
+      subjectOnly: input.assessment?.subjectOnly ?? false,
+      automatic: input.assessment?.automatic ?? false,
+      legacyAction: input.review.legacyAction,
+      // 手工导入无可回读的邮箱。仅在有加密能力时临时保留待核原文，裁决或擦除即清空。
+      reviewOriginal: input.source === 'manual' && crypto?.enabled && input.assessment?.original
+        ? seal(JSON.stringify(input.assessment.original), OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_ORIGINAL) : null,
+      excerpt: excerpt ? seal(excerpt, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EXCERPT) : null,
+      excerptTruncated: Boolean(excerpt && input.assessment?.excerptTruncated),
+      receivedAt: input.receivedAt,
+    },
+    select: { id: true },
+  });
+  await tx.notification.create({
+    data: {
+      workspaceId, type: 'outreach.recipient_review.pending', refId: row.id,
+      title: '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
+      titleEn: 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
+    },
+  });
+  return { id: row.id, created: true };
+}

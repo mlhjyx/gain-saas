@@ -19,7 +19,10 @@ import {
 } from '@gain-saas/shared';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { isRecipientReviewPilot } from './outreach-recipient-review.js';
+import { heldRecipientAddresses, reviewAddressKey, RECIPIENT_REVIEW_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -78,6 +81,28 @@ function invalid(code: string, message: string): never {
   throw new BadRequestException({ error: { code, message } });
 }
 
+/** 待核或已确认拒联的地址在本空间受限；与 T0 检查的 `tenant:recipient_review` 同源。 */
+const RECIPIENT_REVIEW_EMAIL_STATUS: ChannelSuppressionStatus = {
+  suppressed: true,
+  reason: 'recipient_review',
+  actorId: null,
+  suppressedAt: null,
+  revocable: false,
+  scope: 'workspace',
+};
+
+/**
+ * 地址受限时停止全部轮次。已有停止原因（禁联、退订、回信、法域等）照原样显示，
+ * 只有原本会排期的序列才以禁联类原因停止，避免待核覆盖既有停联提示。
+ */
+function planWithRecipientReview(
+  input: Parameters<typeof planT1FollowUpSequence>[0],
+  held: boolean,
+): T1FollowUpSequencePlan {
+  const plan = planT1FollowUpSequence(input);
+  return held && !plan.stopped ? planT1FollowUpSequence({ ...input, suppressed: true }) : plan;
+}
+
 export interface OutreachT1Readiness {
   sendEnabled: boolean;
   shadowMode: boolean;
@@ -110,6 +135,7 @@ export interface SavedT1SequenceView {
   id: string;
   contactRef: string;
   recipientMasked: string;
+  recipientReviewStopped?: boolean;
   companyName: string | null;
   countryCode: string;
   subject: string;
@@ -140,6 +166,7 @@ export class OutreachT1Service {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
     @Optional() @Inject(OUTREACH_DNS_RESOLVER) dnsResolver?: DnsResolver,
+    @Optional() private readonly crypto?: PiiCryptoService,
   ) {
     this.dns = dnsResolver ?? NODE_DNS_RESOLVER;
   }
@@ -264,7 +291,7 @@ export class OutreachT1Service {
       dncCheckFailed = true;
     }
 
-    const { latestConsent, replies } = await this.prisma.withWorkspace(
+    const { latestConsent, replies, recipientReviewHeld } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
         const [consentRow, replyRows] = await Promise.all([
@@ -285,14 +312,16 @@ export class OutreachT1Service {
             take: 20,
           }),
         ]);
-        return { latestConsent: consentRow, replies: replyRows };
+        // 疑似拒联待核或已确认拒联按地址受限：换联系人编号也不能为该地址排期跟进（开关关闭后仍生效）。
+        const held = await heldRecipientAddresses(tx, tenant.workspaceId, [recipientEmail], this.crypto);
+        return { latestConsent: consentRow, replies: replyRows, recipientReviewHeld: held.size > 0 };
       },
     );
 
     const consentStatus: T0ConsentState =
       (latestConsent?.status as T0ConsentState | undefined) ?? 'MISSING';
 
-    const plan = planT1FollowUpSequence({
+    const plan = planWithRecipientReview({
       companyName,
       contactName,
       nameDerivedPendingReview,
@@ -309,7 +338,7 @@ export class OutreachT1Service {
         classification: r.classification,
         receivedAt: r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
       })),
-    });
+    }, recipientReviewHeld);
 
     const recipientMasked = maskEmailLocalPart(recipientEmail);
     const saved = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
@@ -333,6 +362,9 @@ export class OutreachT1Service {
             startAt,
             suppressedAtCreate: emailSuppressed,
             dncFailedAtCreate: dncCheckFailed,
+            recipientReviewHeldAtCreate: recipientReviewHeld,
+            ...(isRecipientReviewPilot(this.config.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, tenant.workspaceId)
+              ? { reviewKey: reviewAddressKey(this.crypto, tenant.workspaceId, recipientEmail) } : {}),
             blockedOtherChannels,
           } as Prisma.InputJsonValue,
         },
@@ -341,6 +373,7 @@ export class OutreachT1Service {
 
     return {
       id: saved.id,
+      recipientReviewStopped: recipientReviewHeld && !emailSuppressed && plan.stopReason === 'SUPPRESSED',
       contactRef: input.contactRef,
       recipientMasked,
       companyName,
@@ -350,7 +383,8 @@ export class OutreachT1Service {
       plan,
       ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
       channelSuppressions: {
-        email: toStatus(emailHit),
+        // 引擎禁联记录优先；只有未命中禁联时才标为待核受限。
+        email: !emailHit?.suppressed && recipientReviewHeld ? RECIPIENT_REVIEW_EMAIL_STATUS : toStatus(emailHit),
         phone: toStatus(phoneHit),
         whatsapp: toStatus(whatsappHit),
       },
@@ -369,6 +403,13 @@ export class OutreachT1Service {
         take: 30,
       });
 
+      // 只按试点创建时保存的空间内索引核对。旧记录只有掩码，不能靠掩码猜收件人。
+      const keys = rows.map(row => (row.detail as Record<string, unknown> | null)?.reviewKey)
+        .filter((key): key is string => typeof key === 'string');
+      const holds = new Set(keys.length ? (await tx.outreachRecipientReview.findMany({
+        where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, status: { in: [...RECIPIENT_REVIEW_BLOCKING] } },
+        select: { addressKey: true },
+      })).map(row => row.addressKey) : []);
       const out: SavedT1SequenceView[] = [];
       for (const row of rows) {
         const detail = (row.detail ?? null) as Record<string, unknown> | null;
@@ -395,7 +436,9 @@ export class OutreachT1Service {
         const body = String(detail.body ?? '');
         const rounds = Number(detail.rounds ?? 3);
         const startAt = typeof detail.startAt === 'string' ? detail.startAt : undefined;
-        const plan = planT1FollowUpSequence({
+        const held = detail.recipientReviewHeldAtCreate === true ||
+          (typeof detail.reviewKey === 'string' && holds.has(detail.reviewKey));
+        const plan = planWithRecipientReview({
           companyName,
           contactName: typeof detail.contactName === 'string' ? detail.contactName : null,
           nameDerivedPendingReview: Boolean(detail.nameDerivedPendingReview),
@@ -413,7 +456,7 @@ export class OutreachT1Service {
             receivedAt:
               r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
           })),
-        });
+        }, held);
         const blockedOtherChannels = Array.isArray(detail.blockedOtherChannels)
           ? detail.blockedOtherChannels.filter(
               (ch): ch is 'phone' | 'whatsapp' => ch === 'phone' || ch === 'whatsapp',
@@ -422,6 +465,7 @@ export class OutreachT1Service {
         out.push({
           id: row.id,
           contactRef,
+          recipientReviewStopped: held && !detail.suppressedAtCreate && plan.stopReason === 'SUPPRESSED',
           recipientMasked: String(detail.recipientMasked ?? '***'),
           companyName,
           countryCode,

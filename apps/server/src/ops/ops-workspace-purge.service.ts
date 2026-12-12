@@ -332,6 +332,7 @@ export class OpsWorkspacePurgeService {
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
         ['workspace_join_request', () => purgeJoinRequests(tx, workspaceId)],
+        ['outreach_recipient_review', () => tx.outreachRecipientReview.deleteMany({ where })],
         ['purchase_event', () => tx.purchaseEvent.deleteMany({ where })],
         ['purchase_link', () => tx.purchaseLink.deleteMany({ where })],
         ['purchase_source', () => tx.purchaseSource.deleteMany({ where })],

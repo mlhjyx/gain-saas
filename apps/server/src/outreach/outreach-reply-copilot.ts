@@ -34,6 +34,7 @@ export interface ReplyCopilotDraft {
 }
 
 export interface ReplyCopilotInput {
+  readonly recipientReview?: boolean;
   readonly replyId: string;
   readonly kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT';
   readonly classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN';
@@ -215,6 +216,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
 
   // 合规优先：退订/投诉/硬退/明确拒联绝不输出销售回复草稿。
   if (
+    input.recipientReview ||
     input.kind === 'UNSUBSCRIBE' ||
     input.kind === 'COMPLAINT' ||
     input.kind === 'BOUNCE' ||
@@ -232,9 +234,11 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
       summary:
         input.kind === 'BOUNCE'
           ? '该邮箱退信，已自动停止当前跟进；请核验新决策人邮箱后再联系。'
-          : '买家明确退订/投诉或拒绝联系，已写入 OPT_OUT 并刹停同公司待发队列，严禁再发推广邮件。',
+          : input.recipientReview
+            ? '该地址有待核或已确认的拒联记录，暂停营销邮件。请由管理员核对原信和当前状态。'
+            : '买家退订、投诉或表达拒绝，请核对当前停联状态，勿继续发送推广邮件。',
       checklist: [
-        '确认 OPT_OUT 压制记录已生效，切勿手工绕过重发',
+        '核对待核、退订和禁联记录，切勿手工绕过重发',
         '检查同公司其他在途任务是否已全部自动取消',
       ],
       suggestedSubject: null,

@@ -18,6 +18,7 @@ import { TenantModule } from '../tenant/tenant.module.js';
 import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 import { ServiceModule } from '../service/service.module.js';
 import { APP_CONFIG, ConfigModule } from '../shared/config.module.js';
+import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { ComplianceDeclarationService } from '../service/compliance-declaration.service.js';
@@ -371,7 +372,7 @@ export function registerBffMiddleware(
 }
 
 @Module({
-  imports: [ConfigModule, TenantModule, ServiceModule],
+  imports: [ConfigModule, PiiCryptoModule, TenantModule, ServiceModule],
   controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController],
   providers: [
     EngineHttp,
