@@ -3,6 +3,8 @@ import {
   Body,
   Controller,
   Get,
+  Header,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -12,6 +14,9 @@ import {
 import { PUBLISHED_NUMBER_CHANNELS } from '@gain-saas/shared';
 import type { Request } from 'express';
 import { z } from 'zod';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { handoffInput } from './outreach-handoff.js';
+import { OutreachSendService } from './outreach-send.service.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachConsentService } from './outreach-consent.service.js';
@@ -81,7 +86,26 @@ export class OutreachController {
     private readonly consents: OutreachConsentService,
     private readonly unsubscribe: OutreachUnsubscribeService,
     private readonly t0: OutreachT0Service,
+    private readonly sender: OutreachSendService,
   ) {}
+
+  @Get('batches/:batchId/handoffs')
+  @UseGuards(AdminGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async pendingHandoffs(@Req() req: Request, @Param('batchId') batchId: string) {
+    return { data: await this.sender.listHandoffs(req.tenant!, batchId) };
+  }
+
+  @Post('batches/:batchId/handoffs')
+  @UseGuards(AdminGuard)
+  @OwnsRequestIdempotency()
+  @Header('Cache-Control', 'private, no-store')
+  @HttpCode(200)
+  async reviewHandoff(@Req() req: Request, @Param('batchId') batchId: string, @Body() body: unknown) {
+    const parsed = handoffInput.safeParse(body);
+    if (!parsed.success) invalid('请填写原发件信箱、完整 Message-ID 和核对方式。');
+    return { data: await this.sender.reviewHandoff(req.tenant!, batchId, parsed.data) };
+  }
 
   @Post('consents')
   @UseGuards(AdminGuard)
