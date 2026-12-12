@@ -1,0 +1,102 @@
+# Load with compose.postgres.yml first to keep its PostgreSQL service and volume.
+x-chatwoot-environment: &chatwoot-environment
+  RAILS_ENV: production
+  NODE_ENV: production
+  INSTALLATION_ENV: docker
+  SECRET_KEY_BASE: ${CHATWOOT_SECRET_KEY_BASE:?Set CHATWOOT_SECRET_KEY_BASE}
+  FRONTEND_URL: ${CHATWOOT_FRONTEND_URL:-http://127.0.0.1:13000}
+  ENABLE_ACCOUNT_SIGNUP: ${CHATWOOT_ENABLE_ACCOUNT_SIGNUP:-false}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DATABASE: gainos_chatwoot
+  POSTGRES_USERNAME: gainos_chatwoot_app
+  POSTGRES_PASSWORD: ${CHATWOOT_POSTGRES_PASSWORD:?Set CHATWOOT_POSTGRES_PASSWORD}
+  REDIS_URL: ${CHATWOOT_REDIS_URL:-redis://redis:6379/1}
+  ACTIVE_STORAGE_SERVICE: local
+  ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY: ${CHATWOOT_ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY:-}
+  ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY: ${CHATWOOT_ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY:-}
+  ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT: ${CHATWOOT_ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT:-}
+
+x-chatwoot-service: &chatwoot-service
+  image: chatwoot/chatwoot:v4.16.2
+  environment: *chatwoot-environment
+  volumes:
+    - chatwoot_storage:/app/storage
+
+services:
+  postgres:
+    image: gain-saas-postgres:16-pgvector0.8.5
+    build:
+      context: ./postgres
+    pull_policy: build
+
+  redis:
+    image: redis:7.4.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${CHANNEL_REDIS_HOST_PORT:-6380}:6379"
+    volumes:
+      - shared_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  chatwoot-db-init:
+    image: postgres:16-alpine
+    restart: "no"
+    entrypoint: ["sh", "/setup/init-chatwoot.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: gain_saas
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      CHATWOOT_POSTGRES_PASSWORD: ${CHATWOOT_POSTGRES_PASSWORD:?Set CHATWOOT_POSTGRES_PASSWORD}
+      CHATWOOT_DATABASE_MODE: ${CHATWOOT_DATABASE_MODE:-new}
+    volumes:
+      - ./postgres/init-chatwoot.sh:/setup/init-chatwoot.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  chatwoot-prepare:
+    <<: *chatwoot-service
+    restart: "no"
+    environment:
+      <<: *chatwoot-environment
+      CHATWOOT_DATABASE_MODE: ${CHATWOOT_DATABASE_MODE:-new}
+    entrypoint: ["sh", "/setup/prepare-chatwoot.sh"]
+    volumes:
+      - chatwoot_storage:/app/storage
+      - ./postgres/prepare-chatwoot.sh:/setup/prepare-chatwoot.sh:ro
+    depends_on:
+      chatwoot-db-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  chatwoot-web:
+    <<: *chatwoot-service
+    restart: unless-stopped
+    entrypoint: ["docker/entrypoints/rails.sh"]
+    command: ["bundle", "exec", "rails", "s", "-p", "3000", "-b", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:${CHATWOOT_HOST_PORT:-13000}:3000"
+    depends_on:
+      chatwoot-prepare:
+        condition: service_completed_successfully
+
+  chatwoot-worker:
+    <<: *chatwoot-service
+    restart: unless-stopped
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+    depends_on:
+      chatwoot-prepare:
+        condition: service_completed_successfully
+
+volumes:
+  chatwoot_storage:
+    name: ${CHATWOOT_STORAGE_VOLUME:-${COMPOSE_PROJECT_NAME}_chatwoot_storage}
+  shared_redis_data:
+    name: ${SHARED_REDIS_VOLUME:-${COMPOSE_PROJECT_NAME}_shared_redis_data}
