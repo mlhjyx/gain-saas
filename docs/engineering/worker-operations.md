@@ -1,0 +1,42 @@
+# SaaS 作业排查与交接
+
+[Worker 入口](../../apps/server/src/worker.ts)和 Web 都载入 AppModule。先分清进程、实例、版本、有效开关和启动时间。[外联定时器](../../apps/server/src/outreach/outreach.module.ts)在模块初始化后按间隔触发，重启会重置等待时间。就绪探针无法证明昨天已对账。默认值见[配置](../../apps/server/src/config/configuration.ts)，不能代替现场开关。
+
+[ScheduledJob](../../apps/server/src/shared/job-observation.ts) 的低频日志用 job 和 attemptedAt 定位一次尝试。started 表示开始，returned 仅表示调用返回，含零工作量、缺服务身份而跳过、内部已处理错误等情况。failed 为外层异常，原因限定为 timeout、aborted 或 exception。同进程同定时器每分钟最多警告一次，previousFailures 表示返回前连续抛错次数，重启归零。高频轮询只在异常和异常后返回时记录这类日志。没有返回时先查在途执行和重启记录，不并发补跑。
+
+对账、指标、熔断三类巡检按空间计数。只有取得本轮空间清单后才有以下数据。
+
+- `succeeded` 分别表示对账无差异、写入至少一条快照、完成评估的空间数。`failing` 是已对账且有差异的空间数。
+- `pending` 是本轮未拿到结果的空间数，包含缺服务身份的 `skipped`、空快照和中途抛错后未完成的空间。历史缺口、最早等待时间需另查业务记录。
+- `lastBusinessSuccessAt` 记录本进程该定时器最近一次观察到业务成功的时间。任一空间成功就会更新，空跑不更新。退信回写、来信清理、规划巡检分别在 `done`、`expired`、`disposed` 大于零时更新，含义仅限已回写、已清理或已处置。退信的 `skipped` 还包括重试等情况，不能据此推算队列长度。
+- `lastFailure` 记录最近一次外层异常、对账差异或退信终结失败的时间与原因，后续正常返回仍保留。成功与失败可在同一轮出现。两个时间都只在该定时器内保留，重启后从未知开始。内部自行处理的错误仍需核查对应日志。
+
+## 值班核对
+
+按授权范围逐空间、逐任务、逐时间窗对照。记录最后尝试、最后有业务凭证的时间、到期未处理数、最早到期时间和最近错误码。缺字段记未知。只交接汇总，不导出收件人、正文、异常原文或凭据。运行负责人排调度与依赖，业务负责人核对缺口后决定是否补办。
+
+| 作业 | 业务凭证与恢复入口 |
+| --- | --- |
+| reconciliation | 查服务身份的 `audit_log` 中 `outreach.reconciliation.checked`，按 UTC 昨日 target 和空间去重，核对 ok 和 discrepancies。缺日期、执行有差异、零差异分列。默认关闭，启用后默认每 24 小时只查昨天，漏日需按缺失日单独复核。 |
+| metrics | 对 `outreach.metrics.snapshot` 和 `outreach_metric_snapshot` 的窗口、指标和口径版本。默认关闭，启用后默认每周采集滚动窗口。缺窗口不能用今天的值补零。 |
+| health | 对 `outreach.health.evaluated` 与熔断记录，opened 为零仍可能完成评估。默认关闭，启用后默认每小时评估。三类定时审计都限定 realm 为 service，缺审计先查[服务身份](../../apps/server/src/followup/service-principals.service.ts)与应处理空间，再查作业。 |
+| bounce-writeback | 未配置服务凭据不启动。每分钟查一轮，按 `outreach_bounce_writeback` 的 PENDING 数和最早 created_at 核积压，FAILED 单列，DONE 核引擎回执。看 attempts 和受控错误码，先核来源和幂等键。 |
+| event-consumer | 按空间和事件查 `event_inbox`，PENDING 和 QUARANTINED 分组查数量与最早 created_at，另查下次重试、错误码与世代。ACK 只证入箱进度。历史空状态未知。由运营在[隔离事件入口](../../apps/server/src/ops/event-quarantine.controller.ts)核实原因及重放记录。 |
+| workspace-suppression、outcome-dispatch、sender | 分别核对同步队列到期时间与终止错误、`followup_outbox` 的 acked 回执与 dead 项、发送作业与投递事实。先核未决动作，不能因超时直接重发。平台私有同步队列只走获准的运维入口。 |
+| discovery-dispatch、planner-recovery、inbox-expiry | 分别核对寻源受理回执与未决租约、逾期规划作业与失败回执、过期未认领邮件是否仍在。检查 Worker 对应入口与内部告警。规划巡检默认间隔 5 分钟，来信清理 15 分钟，单轮返回不能证明全部空间处理完。 |
+
+例如昨天应对账一个空间，定时器返回 `workspaces=1`、`failing=0`，同时看到 `succeeded=0`、`skipped=1`、`pending=1`。这表示缺服务身份，未执行该空间对账，所以应记为缺一日凭证，不能记作对账通过。
+
+## 交付与换人
+
+- 买家列表先查 [BFF 路由](../../apps/server/src/bff/routes.ts)对应的引擎运行结果。采纳后查[事件消费](../../apps/server/src/service/event-consumer.service.ts)、合格线索和[跟进挂接](../../apps/server/src/followup/delivery-projection.ts)。APPLIED 后还要核对挂接键和页面可见性。
+- 换人先看[联系人修订](../../apps/server/src/service/qualified-contact-refresh.ts)，核对绑定、未绑定和过期版本，再查[当前草稿依据](../../apps/server/src/followup/draft-evidence.service.ts)。[退订与投诉同步](../../apps/server/src/outreach/outreach-global-suppression.service.ts)沿用 global 旧名，实际写本空间。平台硬退信另算。[沙箱退订](followup-workspace-class.md)保持租户内有效。旧包和历史放行不能替代发送前复查。
+- 换版先查[引擎对接](../../deploy/engine-integration.md)、[前端回退](frontend-release-rollback.md)和引擎仓 `docs/backend/recovery-checks.md`。对照实际服务与页面制品，逐项记录未验证部分。
+
+## 从交付到动作回执
+
+- 查同一线索时，按本空间内的交付、画像和产品版本核对建稿来源。业务人员应能辨认本次产品、责任人和缺项。来源草稿在审批和发出前再次核对原关联、现有联系点和当前资格。历史事件缺少新字段时只能凭原建稿记录和现有交付核对，不能把后来查询的证据回填为过去事实。上游计划缺失时保留原因，独立手工草稿仍走独立入口。
+- 邮件主动推广缺少必要依据就待核。英国公司名后缀、普通同意标记和回复主题不能证明本次用途。个人邮箱必须核对引擎中同一联系点。关闭 `OUTREACH_ENGINE_ELIGIBILITY_ENABLED` 会令这类草稿待核。公司职能邮箱按当前交付核对，手工地址不得覆盖已知的个人风险。停联、退订或明确投诉优先。
+- 按信箱、收件域、空间和 UTC 日期核对准发占位。明确未交接才释放占位。未决发送保留原批次、日期和消息标识，在同空间换批、跨日或换联系人编号均不得重发到同一地址。普通来信不能证明此前的交接结果。无法核实的记录留待核对，禁止靠重发确认。
+- 号码复制或打开与写入系统分开。已经完成动作但回执失败时，保留本页的原目标并用同一动作 ID 仅补记。账号切换或刷新可能清掉页面记录，先查已有回执。相同 ID 和不同内容的冲突需要核对原动作。复制不能计作对方收到消息。
+- 统计商机按工作空间和商机 ID 去重，再单列采纳、商机受理与结果。测试、演示和未分类空间分别汇总。[分类说明](followup-workspace-class.md)写明了学习可用范围。

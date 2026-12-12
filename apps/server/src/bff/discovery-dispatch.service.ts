@@ -15,6 +15,13 @@ const missing = () => new NotFoundException({ error: { code: 'NOT_FOUND' } });
 const invalid = () => new BadRequestException({ error: { code: 'VALIDATION_ERROR' } });
 type Actor = Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>;
 
+// A locked allocation is the dispatch boundary. Pausing blocks new allocations, while
+// readbacks and receipts for already claimed attempts must remain available.
+export function requireActiveTask(status: string) {
+  if (status === 'active') return;
+  throw conflict(status === 'paused' ? 'TASK_PAUSED' : 'TASK_ARCHIVED');
+}
+
 export async function lockDispatchPlan(tx: Prisma.TransactionClient, workspaceId: string, planId: string) {
   const key = 'discovery-dispatch:' + workspaceId.toLowerCase() + ':' + planId.toLowerCase();
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
@@ -46,7 +53,7 @@ export class DiscoveryDispatchService {
       return { ...handle(run), canResume: this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED
         && run.requestedBy === tenant.userId && run.dispatchState === 'REVIEW' && !run.resumeKey
         && !!run.review?.authorizedAt && run.misses >= 2 && !run.candidateEventId && !run.engineRunId
-        && run.task.status !== 'archived' && !await cleanupBlocksResume(tx, run) };
+        && run.task.status === 'active' && !await cleanupBlocksResume(tx, run) };
     });
   }
 
@@ -99,7 +106,7 @@ export class DiscoveryDispatchService {
       if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING',
         details: { taskId: pending.taskId, taskRunId: pending.id } } });
       if (!this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) return null;
-      if (task.status === 'archived') throw conflict('TASK_ARCHIVED');
+      requireActiveTask(task.status);
       const activeStatus = { notIn: [...terminal] };
       const running = await tx.taskRun.findFirst({ where: { workspaceId, planId, OR: [
         { dispatchState: 'CONFIRMED', status: activeStatus },
@@ -145,10 +152,11 @@ export class DiscoveryDispatchService {
     const { workspaceId, userId } = tenant;
     // Check the live plan under the original user's current engine permissions before claiming the one allowed POST.
     const preview = await this.prisma.withWorkspace(workspaceId, tx => tx.taskRun.findFirst({
-      where: { id, workspaceId, taskId, requestedBy: userId }, include: { review: true },
+      where: { id, workspaceId, taskId, requestedBy: userId }, include: { review: true, task: { select: { status: true } } },
     }));
     if (!preview) throw missing();
     if (preview.resumeKey === op) return handle(preview);
+    requireActiveTask(preview.task.status);
     if (!preview.review?.authorizedAt || preview.dispatchVersion !== expectedVersion || preview.dispatchState !== 'REVIEW'
       || preview.engineRunId || preview.candidateEventId || preview.resumeKey || preview.misses < 2) {
       throw conflict('DISPATCH_RESUME_UNAVAILABLE');
@@ -168,8 +176,9 @@ export class DiscoveryDispatchService {
       const row = await tx.taskRun.findFirst({ where: { id, workspaceId, taskId }, include: { task: true, review: true } });
       if (!row || row.requestedBy !== userId) throw missing();
       if (row.resumeKey === op) return { row, send: false } as const;
+      requireActiveTask(row.task.status);
       if (row.dispatchState !== 'REVIEW' || row.resumeKey || row.engineRunId || row.candidateEventId || row.misses < 2
-        || !row.review?.authorizedAt || row.task.status === 'archived' || row.dispatchVersion !== expectedVersion) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+        || !row.review?.authorizedAt || row.dispatchVersion !== expectedVersion) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
       const member = await tx.membership.findFirst({ where: { workspaceId, userId, status: 'active', user: { status: 'active' },
         role: { in: ['admin', 'member'] }, workspace: { status: 'ACTIVE' } } });
       if (!member) throw new ForbiddenException();

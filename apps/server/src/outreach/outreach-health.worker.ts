@@ -1,3 +1,4 @@
+import { observeJob, WorkspaceProgress } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -24,8 +25,9 @@ export class OutreachHealthWorker implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     if (!this.config.OUTREACH_HEALTH_EVAL_ENABLED) return;
+    const tick = observeJob('health', (progress) => this.runOnce(undefined, progress), true);
     this.timer = setInterval(() => {
-      void this.runOnce().catch(() => undefined);
+      if (!this.running) void tick();
     }, this.config.OUTREACH_HEALTH_EVAL_INTERVAL_MS);
     this.timer.unref?.();
   }
@@ -34,7 +36,10 @@ export class OutreachHealthWorker implements OnModuleInit, OnModuleDestroy {
     if (this.timer) clearInterval(this.timer);
   }
 
-  async runOnce(now: Date = new Date()): Promise<{ workspaces: number; opened: number }> {
+  async runOnce(
+    now: Date = new Date(),
+    progress = new WorkspaceProgress(),
+  ): Promise<{ workspaces: number; opened: number }> {
     if (this.running) return { workspaces: 0, opened: 0 };
     this.running = true;
     try {
@@ -42,11 +47,16 @@ export class OutreachHealthWorker implements OnModuleInit, OnModuleDestroy {
         SELECT workspace_id FROM public.app_list_active_outreach_workspaces()
       `;
       let opened = 0;
+      progress.workspaces = rows.length;
       for (const row of rows) {
         const actor = await this.principals.resolve(row.workspace_id, 'outreach_health');
-        if (!actor) continue;
+        if (!actor) {
+          progress.skipped++;
+          continue;
+        }
         const result = await this.health.evaluateForWorker(actor, now);
         opened += result.opened;
+        progress.recordSuccess();
       }
       return { workspaces: rows.length, opened };
     } finally {
