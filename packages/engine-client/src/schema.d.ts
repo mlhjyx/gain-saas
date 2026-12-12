@@ -224,6 +224,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/outreach/dnc/workspace/check-whatsapp-service": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 服务端复查同一空间的 WhatsApp 和电话禁联，仅返回布尔值 */
+        post: operations["OutreachDncController_checkWhatsAppByService_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/outreach/dnc/workspace/suppress-service": {
         parameters: {
             query?: never;
@@ -315,7 +332,7 @@ export interface paths {
         put?: never;
         /**
          * 批量查询邮箱的四态与可触达动作（服务令牌）
-         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
+         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
          */
         post: operations["ContactEligibilityController_check_v1"];
         delete?: never;
@@ -378,8 +395,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 重试最近一次失败的企业官网理解（需要新的 Execution Budget Grant）
-         * @description 只允许对最近一次理解失败、仍为 DRAFT 的档案重试；成功时重新入队理解工作流。原创建请求的 Grant 已消费，调用方必须先为 `POST /companies/:companyId/understanding/retry` 取新 quote 并签发 Grant。
+         * 重试最近一次失败的企业官网理解
+         * @description 只允许对最近一次理解失败、仍为 DRAFT 的档案重试。成功后重新入队理解工作流。
          */
         post: operations["CompanyController_retryUnderstanding_v1"];
         delete?: never;
@@ -431,7 +448,7 @@ export interface paths {
         head?: never;
         /**
          * 编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）
-         * @description 本接口只保存档案，不触发理解或消费 Grant。如需启动理解，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant。
+         * @description 本接口只保存档案，不触发理解或消费 Grant。如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。
          */
         patch: operations["CompanyController_update_v1"];
         trace?: never;
@@ -1600,7 +1617,7 @@ export interface paths {
         put?: never;
         /**
          * 公司级邮箱富集（付费 finder 瀑布：Hunter → Findymail → Prospeo，A 档追加 Apollo/PDL）
-         * @description 对该公司缺 email 的具名联系人按瀑布补全邮箱：finder 命中先过验证（双正规则），验证 INVALID 继续下一家；每公司 ≤10 次 finder 调用、每地址 ≤6 次验证、软截止 10 分钟；本地尝试账保证同一输入 90 天不重复购买。需要 purpose contact.enrich 的 ExecutionBudget Grant；lawfulBasis 必填（把具名联系人 + 域名送给第三方处理器）。供应商未启用（data_provider DISABLED）时逐家跳过并如实记账，不伪造命中。
+         * @description 对该公司缺 email 的具名联系人按瀑布补全邮箱：finder 命中先过验证（双正规则），验证 INVALID 继续下一家；每公司 ≤10 次 finder 调用、每地址 ≤6 次验证、软截止 10 分钟；本地尝试账保证同一输入 90 天不重复购买。lawfulBasis 必填（把具名联系人 + 域名送给第三方处理器）。供应商未启用（data_provider DISABLED）时逐家跳过并如实记账，不伪造命中。
          */
         post: operations["DiscoveryController_enrichContacts_v1"];
         delete?: never;
@@ -2389,7 +2406,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * VRIC 成对序列（T0-001 STRICT + T0-002 PLUS，本 workspace 可见行）：按桶升序返回最近 limit 个桶；某侧缺数据时为 null，不得以 0 冒充缺失
+         * VRIC 每千家公司可达人数及覆盖公司数。区分版本，缺少独立公司口径时 coveredCompanyCount 为 null。
          * @description VRIC 成对序列（ch01 PR-04 后续切片）：同一 bucket + stratum 下 T0-001 STRICT 与 T0-002 PLUS 并排返回，桶按时间升序、默认最近 30 个（limit 上限 180）；某侧无数据为 null，不以 0 冒充。只含本 workspace 可见行（平台级 ALL 行不可见）。需要 acquisition:read。
          */
         get: operations["MeasurementController_vric_v1"];
@@ -2409,7 +2426,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 源边际产出账本（source_yield_ledger，本 workspace）：按日/周×发现源聚合记录数、新增合格数、实扣成本 microusd 与每新增合格公司的美元成本；季度砍源报表消费它
+         * 按日或周、发现来源统计记录、新增匹配与人工采纳。缺少可靠来源归属时 manualAdoptedCount 为 null。
          * @description 源边际产出账本（获客 vNext W3）：按日/周（granularity=day|week，默认 week，周桶=ISO 周一）× 发现源聚合 source_yield_ledger——记录数、新增合格公司数、实扣成本 microusd、每新增合格公司的美元成本（新增为 0 时为 null，不以 0 冒充）。账本行由 run 终结时写入、历史 run 可回填；可按 providerKey 过滤，limit 默认 100、最大 500。只含本 workspace 行（RLS）。需要 acquisition:read。
          */
         get: operations["MeasurementController_sourceYieldByPeriod_v1"];
@@ -2999,6 +3016,12 @@ export interface components {
              */
             reason: "recipient_request";
         };
+        CheckWhatsAppServiceDto: {
+            /** Format: uuid */
+            workspaceId: string;
+            /** @description 经会话映射核实的 E.164 对端号码 */
+            phoneE164: string;
+        };
         SuppressWorkspaceChannelServiceDto: {
             /**
              * @description 渠道类型：email / phone / whatsapp
@@ -3047,6 +3070,13 @@ export interface components {
             workspaceId: string;
             /** @description 待检查的收件邮箱（≤50；引擎按规范化后的确定性密文等值匹配） */
             emails: string[];
+            /**
+             * Format: uuid
+             * @description 仅限一个地址，严格匹配已选联系点
+             */
+            contactPointId?: string;
+            /** @description 仅供控制面针对已核实的当前联系点传递本空间最新邮件同意判断 */
+            hasExplicitConsent?: boolean;
         };
         RecordContactBounceDto: {
             /**
@@ -3810,6 +3840,11 @@ export interface components {
             attemptId?: string;
         };
         DiscoverContactsDto: {
+            /**
+             * Format: uuid
+             * @description 从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。
+             */
+            leadId?: string;
             /**
              * @description 发现并持久化具名联系人的合法性基础（GDPR Art.6）。缺失时不在这里返回 400，而是交给服务层在消耗预算前以 CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED 拒绝（与 OpenAPI 合同一致）。
              * @enum {string}
@@ -5421,6 +5456,35 @@ export interface operations {
             };
         };
     };
+    OutreachDncController_checkWhatsAppByService_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-service-token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckWhatsAppServiceDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            suppressed: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
     OutreachDncController_suppressWorkspaceByService_v1: {
         parameters: {
             query?: never;
@@ -5708,11 +5772,9 @@ export interface operations {
     CompanyController_create_v1: {
         parameters: {
             query?: never;
-            header: {
+            header?: {
                 /** @description 幂等键（客户端生成，如 uuid） */
                 "idempotency-key"?: string;
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
             };
             path?: never;
             cookie?: never;
@@ -5733,71 +5795,12 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
         };
     };
     CompanyController_retryUnderstanding_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 companyId: string;
             };
@@ -5816,62 +5819,6 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["CompanyDto"];
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
                     };
                 };
             };
@@ -8568,16 +8515,13 @@ export interface operations {
     DiscoveryController_discoverContacts_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 id: string;
             };
             cookie?: never;
         };
-        /** @description Required for execution. An absent body is rejected before authority consumption with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED. */
+        /** @description Required for execution. An absent body is rejected with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED. */
         requestBody?: {
             content: {
                 "application/json": components["schemas"]["DiscoverContactsDto"];
@@ -8590,8 +8534,22 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        /** @description 联系人发现结果（新建联系人/联系点计数） */
+                        /** @description 当前可见联系人与本次实际写入的差异 */
                         data: {
+                            writeDelta?: {
+                                /** @description 本次新增的可见人员 */
+                                created: number;
+                                /** @description 按身份归并且资料发生变化的已有人员 */
+                                merged: number;
+                                /** @description 其他发生变化的已有人员 */
+                                modified: number;
+                                /** @description 已有人员新增加的渠道数，不能与人数相加 */
+                                newChannels: number;
+                                /** @description 重复观测到且业务资料不变的人员 */
+                                existingOnly: number;
+                                /** @description 当前可读人数，包含未在本轮观测到的存量 */
+                                visible: number;
+                            };
                             contacts?: ({
                                 /** Format: uuid */
                                 id?: string;
@@ -8654,51 +8612,8 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED or CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED */
+            /** @description CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED */
             403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            /** @enum {string} */
-                            code: "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH" | "EXECUTION_BUDGET_AUTHORITY_REVOKED" | "CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8716,16 +8631,13 @@ export interface operations {
     DiscoveryController_enrichContacts_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 id: string;
             };
             cookie?: never;
         };
-        /** @description Body is required. An absent lawfulBasis is rejected before authority consumption with CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED. */
+        /** @description Body is required. An absent lawfulBasis is rejected with CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED. */
         requestBody: {
             content: {
                 "application/json": components["schemas"]["EnrichContactsDto"];
@@ -8752,21 +8664,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED or CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED */
+            /** @description CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -8774,29 +8672,14 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: {
-                            /** @enum {string} */
-                            code: "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH" | "EXECUTION_BUDGET_AUTHORITY_REVOKED" | "CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED";
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED, ENRICHMENT_HOLD, ENRICHMENT_INPUT_CONFLICT, ENRICHMENT_REDACTED or ENRICHMENT_CONTROL_MISMATCH */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
                             code: string;
                             message: string;
                         };
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
+            /** @description ENRICHMENT_HOLD, ENRICHMENT_INPUT_CONFLICT, ENRICHMENT_REDACTED or ENRICHMENT_CONTROL_MISMATCH */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8814,10 +8697,7 @@ export interface operations {
     DiscoveryController_verify_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 pointId: string;
             };
@@ -8842,71 +8722,12 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
         };
     };
     DiscoveryController_guessEmails_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 id: string;
             };
@@ -8927,62 +8748,6 @@ export interface operations {
                         /** @description 邮箱猜测结果（补全计数 + 逐决策人状态/落库态） */
                         data: {
                             [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
-                        };
-                    };
-                };
-            };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        error: {
-                            code: string;
-                            message: string;
                         };
                     };
                 };
