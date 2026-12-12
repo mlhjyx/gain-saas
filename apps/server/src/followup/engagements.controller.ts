@@ -12,6 +12,8 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
+import { EngineHttp } from '../bff/engine-http.js';
+import { readDraftHandoff } from './draft-source.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -66,7 +68,21 @@ export class FollowupEngagementsController {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly engine: EngineHttp,
   ) {}
+
+  @Get('by-lead/:leadId')
+  @Header('Cache-Control', 'no-store')
+  async byLead(
+    @Req() req: Request, @Param('leadId') id: string, @Query('qualifiedLeadId') requested?: string,
+  ) {
+    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+    const leadId = followupUuid(id) ?? invalid();
+    const qualifiedLeadId = requested === undefined ? null : followupUuid(requested) ?? invalid();
+    return { data: await readDraftHandoff(
+      this.prisma, this.engine, req.tenant!, leadId, qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED,
+    ) };
+  }
 
   @Get('by-qualified-lead/:qualifiedLeadId')
   @Header('Cache-Control', 'no-store')

@@ -50,8 +50,10 @@ import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { suppressionReasonLabel } from '#/utils/suppression';
 
+import NumberReceiptRetry from './number-receipt-retry.vue';
 import {
   checkPublishedNumberAction,
+  pendingNumberReceipt,
   performPublishedNumberAction,
   publishedNumberActionAvailable,
   publishedNumberActionReason,
@@ -341,6 +343,7 @@ const publishedActionStatus = computed(() => publishedCheck.value && !publishedC
   ? publishedCheck.value.reasonCode
   : null);
 const publishedActionBlocked = computed(() =>
+  !!(activePublishedNumber.value && pendingNumberReceipt(props.pkg.lead_id, activePublishedNumber.value.id)) ||
   checking.value || contactsLoading.value || contactingPublishedNumber.value || !publishedCheck.value ||
   (publishedActionStatus.value !== null && publishedActionStatus.value !== 'SOURCE_CONFIRMATION_REQUIRED'),
 );
@@ -677,9 +680,9 @@ async function actOnPublishedNumber(action: PublishedNumberAction): Promise<void
     canReadContacts.value && row === activePublishedNumber.value;
   contactingPublishedNumber.value = true;
   try {
-    const performed = await performPublishedNumberAction(props.pkg, row, action, stillCurrent);
-    if (performed && stillCurrent()) await loadTouches();
-    if (!performed && stillCurrent()) await runComplianceCheck();
+    const result = await performPublishedNumberAction(props.pkg, row, action, stillCurrent);
+    if (result.recorded && stillCurrent()) await loadTouches();
+    if (!result.performed && stillCurrent()) await runComplianceCheck();
   } finally {
     contactingPublishedNumber.value = false;
   }
@@ -1057,6 +1060,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="activePublishedNumber" class="t0-tile" data-gs="t0-published-number">
+        <NumberReceiptRetry :lead-id="pkg.lead_id" :number-id="activePublishedNumber.id" @recorded="loadTouches()" />
         <div class="t0-tile__head">
           <span class="t0-tile__title">{{ channelLabel(activePublishedNumber.channel) }}</span>
           <Tag :bordered="false" class="m-0 text-xs">{{ activePublishedNumber.value }}</Tag>

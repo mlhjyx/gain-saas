@@ -1,4 +1,5 @@
 import {
+  EMBARGOED_COUNTRIES,
   EU_EEA_COUNTRIES,
   isUkCorporateSubscriber,
   normalizeCountryCode,
@@ -18,11 +19,11 @@ const EU_B2B_DEFAULT_NOTICE =
  * - DE/AT/CH/CA/AE/SA：UWG §7(2) Nr.2 / CASL / UAE PDPL / Saudi PDPL，B2B 冷邮必须事先明示同意（OPT_IN）；
  * - US：CAN-SPAM opt-out 模型，可发，但页脚必须有真实物理邮政地址；
  * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，但必须告知数据来源与反对方式；
- * - GB/UK：按 B2B 合法利益走 OPT_OUT，不再校验有限公司/个体户法人形态（catch-all 统一按全市场送达风险控量）；
+ * - GB/UK：营销用途和收件人依据待核，送达风险另判；
  * - 其余 EU/EEA（IT/ES/NL/BE/PL 等）与合法 ISO 3166-1 国家：OPT_OUT（EU 国家默认附公开来源与退订告知页脚）；
  * - 缺失/非法国家代码或禁运国（KP/IR/SY/CU）：REVIEW_REQUIRED，fail-closed。
  */
-/** @deprecated 2026-12-07 起英国不再区分企业法人/个体户，保留导出以兼容既有调用方。 */
+/** @deprecated 名称匹配不能证明订阅者身份或许可。 */
 export { isUkCorporateSubscriber };
 
 export function outreachJurisdictionPolicy(
@@ -81,11 +82,14 @@ export function evaluateConsentPolicy(input: {
     };
   }
   if (policy === 'REVIEW_REQUIRED') {
+    const country = normalizeCountry(input.countryCode);
     return {
       allowed: false,
       policy,
-      code: 'JURISDICTION_REVIEW_REQUIRED',
-      message: '该法域缺少合法国家代码或属于禁运/人工复核区，默认不发送',
+      code: EMBARGOED_COUNTRIES.has(country) ? 'JURISDICTION_EMBARGOED' : 'JURISDICTION_REVIEW_REQUIRED',
+      message: country === 'GB' || country === 'UK'
+        ? '英国收件人及本次营销用途的依据待核，暂不发送。来询仅涉及所请求的答复，不能授权额外推广'
+        : '该法域缺少合法国家代码或属于禁运/人工复核区，默认不发送',
     };
   }
   if (policy === 'CONSENT_REQUIRED' && input.consentStatus !== 'OPT_IN') {

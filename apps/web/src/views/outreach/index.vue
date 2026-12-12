@@ -1,15 +1,13 @@
 <script lang="ts" setup>
 /**
  * 触达批次（M2 步 11-2 + Phase 1 断点修复）：
- * - 修复联系人选择器：拉取线索档案 + canonicalCompany 具名联系人与公司官方职能邮箱（不再读恒空的 pkg.contacts）；
+ * - 线索建稿只使用服务端核对过的交付与收件人，独立手工建稿单独进入；
  * - 草稿新增/编辑支持 countryCode（自动从线索国家带入）并在模态框提示 D3 法域合规；
  * - 编辑草稿带出原收件人，手工改邮箱时仅保留与收件邮箱匹配的 contactPointId；
  * - 支持读取 route.query.lead 预选线索，一键预填到当前草稿批次或引导先建批次。
  */
 import type {
   CampaignSummary,
-  CanonicalContact,
-  ChannelSuppressionStatus,
   Lead,
   OutreachBatchDetail,
   OutreachBatchSummary,
@@ -45,6 +43,8 @@ import { preferences } from '@vben/preferences';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
+import DeliverySelector from '../leads/DeliverySelector.vue';
+import { sourceDraftFields, sourceDraftFailure, type DraftChoice } from '../leads/draft-handoff';
 import PageContainer from '#/components/gainos/page-container.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
 
@@ -60,7 +60,7 @@ defineProps<{ embedded?: boolean }>();
 
 const route = useRoute();
 const { isAdmin, can, loaded: accessLoaded, ensureLoaded } = useWorkspaceAccess();
-const canDraftOutreach = computed(() => isAdmin.value || can('outreach.draft'));
+const canDraftOutreach = computed(() => isAdmin.value);
 const canApproveOutreach = computed(() => isAdmin.value || can('outreach.approve'));
 const canSendOutreach = computed(() => isAdmin.value || can('outreach.send'));
 const showReadOnlyHint = computed(
@@ -89,7 +89,7 @@ const campaignOptions = computed(() =>
 
 interface DraftForm {
   leadId?: string;
-  recipientKey?: string;
+  contactRef: string;
   recipientEmail: string;
   companyName: string;
   countryCode: string;
@@ -98,23 +98,11 @@ interface DraftForm {
   attachmentIds: string[];
 }
 
-interface PickerCandidate {
-  key: string;
-  contactRef: string;
-  contactPointId: string;
-  name: string;
-  nameDerivedPendingReview?: boolean;
-  title?: string | null;
-  email: string;
-  suppression?: ChannelSuppressionStatus | null;
-  kind: 'contact' | 'company_channel' | 'saved';
-}
-
 interface PreselectedLeadContext {
   leadId: string;
   companyName: string;
   countryCode: string;
-  candidates: PickerCandidate[];
+  qualifiedLeadId?: string;
   icebreakers: SignalIcebreakerSuggestion[];
   draftSubject: string;
   draftBody: string;
@@ -127,21 +115,14 @@ const readiness = ref<OutreachT1ReadinessView>({
   fromDomain: null,
 });
 const readyBrochures = ref<T1AttachmentRef[]>([]);
-const pickerContext = ref<PreselectedLeadContext | null>(null);
-const pickerIcebreakers = computed(() => pickerContext.value?.icebreakers ?? []);
 
 type DraftDialog =
-  | { mode: 'create' }
-  | {
-      mode: 'edit';
-      draftId: string;
-      savedRecipient: PickerCandidate;
-      companyName: string;
-      countryCode: string;
-    };
-
+  | { mode: 'create'; manual: boolean; draft?: never }
+  | { mode: 'edit'; manual: boolean; draft: OutreachDraftView };
 const draftDialog = ref<DraftDialog | null>(null);
-const savedDraft = computed(() => draftDialog.value?.mode === 'edit' ? draftDialog.value : null);
+const pickerQualification = ref<string>();
+const sourceChoice = ref<DraftChoice | null>(null);
+const pickerIcebreakers = ref<SignalIcebreakerSuggestion[]>([]);
 const draftForm = ref<DraftForm>(emptyDraft());
 const draftFormName = 'outreach-draft';
 const draftFormRef = ref<FormInstance>();
@@ -150,12 +131,14 @@ const draftError = ref<string | null>(null);
 const trimField = (value: string) => value.trim();
 const draftRules = computed<Record<string, Rule[]>>(() => ({
   leadId: [{
-    required: draftDialog.value?.mode === 'create',
+    required: !draftDialog.value?.manual,
     message: $t('gainos.outreach.pickLeadRequired'),
   }],
-  recipientKey: [{
-    required: Boolean(draftForm.value.leadId || savedDraft.value),
-    message: $t('gainos.outreach.draftContactInvalid'),
+  contactRef: [{
+    required: true,
+    transform: trimField,
+    pattern: /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i,
+    message: $t('followup.contactRefHint'),
   }],
   recipientEmail: [{
     type: 'email',
@@ -165,15 +148,6 @@ const draftRules = computed<Record<string, Rule[]>>(() => ({
     message: $t('gainos.outreach.draftEmailInvalid'),
   }],
   countryCode: [
-    {
-      required: Boolean(
-        savedDraft.value?.countryCode &&
-        draftForm.value.recipientKey &&
-        draftForm.value.recipientKey !== savedDraft.value.savedRecipient.key
-      ),
-      transform: trimField,
-      message: $t('gainos.outreach.countryRequiredForNewRecipient'),
-    },
     {
       transform: trimField,
       pattern: /^[a-z]{2}$/i,
@@ -223,6 +197,7 @@ const initialT1ContactMeta = computed(() => {
 
 function emptyDraft(): DraftForm {
   return {
+    contactRef: '',
     recipientEmail: '',
     companyName: '',
     countryCode: '',
@@ -296,7 +271,7 @@ function insertIcebreakerOption(item: SignalIcebreakerSuggestion): void {
   draftForm.value.body = insertIcebreakerIntoBody(opener, draftForm.value.body);
 }
 
-async function loadReadinessAndBrochures(): Promise<void> {
+async function loadReadiness(): Promise<void> {
   try {
     const r = await gainosApi.outreachT1Readiness();
     if (r && typeof r === 'object' && typeof r.sendEnabled === 'boolean') {
@@ -305,11 +280,18 @@ async function loadReadinessAndBrochures(): Promise<void> {
   } catch {
     readiness.value = { sendEnabled: false, shadowMode: true, smtpConfigured: false, fromDomain: null };
   }
+}
+
+let brochureSequence = 0;
+async function loadBrochures(sellerId?: string) {
+  const sequence = ++brochureSequence;
+  readyBrochures.value = [];
   try {
-    const companies = await gainosApi.companies();
-    const companyId = Array.isArray(companies) ? companies[0]?.id : undefined;
+    const companies = sellerId ? [] : await gainosApi.companies();
+    const companyId = sellerId ?? (Array.isArray(companies) ? companies[0]?.id : undefined);
     if (!companyId) return;
     const docs = await gainosApi.sellerDocuments(companyId);
+    if (sequence !== brochureSequence) return;
     const list: SellerDocument[] = Array.isArray(docs) ? docs : [];
     readyBrochures.value = list
       .filter((doc) => {
@@ -333,7 +315,7 @@ async function loadReadinessAndBrochures(): Promise<void> {
         status: 'ready',
       }));
   } catch {
-    readyBrochures.value = [];
+    if (sequence === brochureSequence) readyBrochures.value = [];
   }
 }
 
@@ -373,84 +355,15 @@ const draftJurisdictionPolicy = computed(() => {
   return resolveD3JurisdictionPolicy(cc, { companyName: draftForm.value.companyName });
 });
 
-async function resolveLeadCandidates(leadId: string, includeDraft = false): Promise<PreselectedLeadContext> {
-  const options = { silentErrorToast: true };
-  const pkg = await gainosApi.leadPackage(leadId, options);
-  const canonicalId = pkg.company?.canonical_company_id;
-  const [canonical, existingDraft] = await Promise.allSettled([
-    canonicalId && isAdmin.value ? gainosApi.canonicalCompany(canonicalId, options) : null,
-    includeDraft ? gainosApi.outreachDrafts(leadId) : null,
+async function resolveLeadContext(leadId: string, qualifiedLeadId?: string): Promise<PreselectedLeadContext> {
+  const [pkg, existingDraft] = await Promise.all([
+    gainosApi.leadPackage(leadId).catch(() => null),
+    gainosApi.outreachDrafts(leadId).catch(() => null),
   ]);
-
-  const contacts: CanonicalContact[] = [
-    ...(canonical.status === 'fulfilled' ? canonical.value?.company?.contacts ?? [] : []),
-    ...((pkg as unknown as { contacts?: CanonicalContact[] }).contacts ?? []),
-  ];
-  const seenContactIds = new Set<string>();
-  const seenEmails = new Set<string>();
-  const candidates: PickerCandidate[] = [];
-
-  for (const contact of contacts) {
-    if (!contact?.id || seenContactIds.has(contact.id)) continue;
-    seenContactIds.add(contact.id);
-    const emailPoints = (contact.contactPoints ?? []).filter(
-      (pt) =>
-        String(pt.type ?? '').toLowerCase() === 'email' &&
-        pt.value &&
-        pt.status !== 'INVALID' &&
-        pt.status !== 'BLOCKED',
-    );
-    const activeEmailPoints = emailPoints.filter((pt) => !pt.suppression?.suppressed);
-    const best =
-      activeEmailPoints.find((pt) => pt.status === 'VALID') ??
-      activeEmailPoints[0] ??
-      emailPoints.find((pt) => pt.status === 'VALID') ??
-      emailPoints[0];
-    if (best?.value) seenEmails.add(best.value.toLowerCase());
-    const derivedPending = Boolean(contact.nameDerivedPendingReview);
-    contactMetaByRef.value = {
-      ...contactMetaByRef.value,
-      [contact.id]: {
-        contactName: contact.fullName,
-        contactRef: contact.id,
-        nameDerivedPendingReview: derivedPending,
-      },
-    };
-    candidates.push({
-      key: `contact:${contact.id}`,
-      contactRef: contact.id,
-      contactPointId: best?.id ?? '',
-      name: contact.fullName,
-      nameDerivedPendingReview: derivedPending,
-      title: contact.title,
-      email: best?.value ?? '',
-      suppression: best?.suppression ?? (contact.suppression?.suppressed ? contact.suppression : null),
-      kind: 'contact',
-    });
-  }
-
-  for (const ch of pkg.company_channels ?? []) {
-    if (ch.channel !== 'email' || !ch.value) continue;
-    const normalized = ch.value.trim().toLowerCase();
-    if (seenEmails.has(normalized)) continue;
-    seenEmails.add(normalized);
-    candidates.push({
-      key: `channel:${normalized}`,
-      contactRef: pkg.lead_id,
-      contactPointId: '',
-      name: '',
-      email: ch.value.trim(),
-      suppression: ch.suppression ?? null,
-      kind: 'company_channel',
-    });
-  }
-
-  if (candidates.length === 0 && canonical.status === 'rejected') throw canonical.reason;
-
-  const storedDraft = existingDraft.status === 'fulfilled' ? existingDraft.value : null;
-  const draftObj = storedDraft && typeof storedDraft === 'object'
-    ? storedDraft as Record<string, unknown>
-    : null;
+  const draftObj =
+    existingDraft && typeof existingDraft === 'object'
+      ? (existingDraft as Record<string, unknown>)
+      : null;
   const draftSubject =
     typeof draftObj?.subject === 'string' && draftObj.subject.trim()
       ? draftObj.subject.trim()
@@ -461,11 +374,10 @@ async function resolveLeadCandidates(leadId: string, includeDraft = false): Prom
     '';
 
   return {
-    leadId: pkg.lead_id,
-    companyName: pkg.company?.name ?? '',
-    countryCode: (pkg.company?.country ?? '').trim().toUpperCase(),
-    candidates,
-    icebreakers: normalizeIcebreakerSuggestions(pkg),
+    leadId, qualifiedLeadId,
+    companyName: pkg?.company?.name ?? '',
+    countryCode: (pkg?.company?.country ?? '').trim().toUpperCase(),
+    icebreakers: pkg ? normalizeIcebreakerSuggestions(pkg) : [],
     draftSubject,
     draftBody,
   };
@@ -477,8 +389,8 @@ async function loadBatches(): Promise<void> {
   try {
     batches.value = await gainosApi.outreachBatches();
     if (!detail.value && batches.value[0]) {
-      const preferred =
-        batches.value.find((item) => item.status === 'DRAFT') ?? batches.value[0];
+      const preferred = batches.value.find(item => item.id === route.query.batch)
+        ?? batches.value.find(item => item.status === 'DRAFT') ?? batches.value[0];
       await selectBatch(preferred.id);
     }
   } catch (err) {
@@ -516,7 +428,7 @@ async function createBatch(): Promise<void> {
     selectedCampaignId.value = undefined;
     await loadBatches();
     await selectBatch(created.id);
-    if (autoOpenAfterCreate.value && preselectedLead.value) {
+    if (autoOpenAfterCreate.value && preselectedLead.value && detail.value?.id === created.id) {
       autoOpenAfterCreate.value = false;
       openPrefilledDraftFromLead(preselectedLead.value);
     }
@@ -527,26 +439,20 @@ async function createBatch(): Promise<void> {
   }
 }
 
-function openCreateDraft(): void {
+function openCreateDraft(manual: boolean): void {
   if (!canDraftOutreach.value) return;
-  openDraft({ mode: 'create' }, emptyDraft());
+  openDraft({ mode: 'create', manual }, emptyDraft());
 }
 
 function openPrefilledDraftFromLead(ctx: PreselectedLeadContext): void {
-  if (!canDraftOutreach.value) return;
-  const selectable = ctx.candidates.filter((item) => !item.suppression?.suppressed);
-  const best = selectable.find((item) => item.email) ?? selectable[0];
-  openDraft({ mode: 'create' }, {
+  if (!canDraftOutreach.value || ctx !== preselectedLead.value) return;
+  openDraft({ mode: 'create', manual: false }, {
     ...emptyDraft(),
     leadId: ctx.leadId,
-    recipientKey: best?.key,
-    recipientEmail: best?.email ?? '',
     companyName: ctx.companyName,
     countryCode: ctx.countryCode,
     subject: ctx.draftSubject,
-    body: best?.nameDerivedPendingReview
-      ? replaceDerivedNameGreeting(ctx.draftBody, best.name, ctx.countryCode)
-      : ctx.draftBody,
+    body: ctx.draftBody,
   }, ctx);
 }
 
@@ -561,7 +467,7 @@ function applyPreselectedLead(): void {
   const editableBatch = batches.value.find((item) => item.status === 'DRAFT');
   if (editableBatch) {
     void selectBatch(editableBatch.id).then(() => {
-      if (canEdit.value) openPrefilledDraftFromLead(ctx);
+      if (detail.value?.id === editableBatch.id && canEdit.value) openPrefilledDraftFromLead(ctx);
     });
     return;
   }
@@ -577,44 +483,25 @@ const pickerLeads = ref<Lead[]>([]);
 const pickerLeadCursors = ref<Partial<Record<PickerQueue, string | null>>>({});
 const pickerLeadsLoading = ref(false);
 const pickerLeadsFailed = ref(false);
-const pickerContactsLoading = ref(false);
-const pickerContactsFailed = ref(false);
-let pickerContactRequest = 0;
 const pickerHasMoreLeads = computed(() => pickerQueues.some((queue) => Boolean(pickerLeadCursors.value[queue])));
-const pickerCandidates = computed(() => {
-  if (draftForm.value.leadId) return pickerContext.value?.candidates ?? [];
-  return savedDraft.value ? [savedDraft.value.savedRecipient] : [];
-});
-const contactOptions = computed(() =>
-  pickerCandidates.value.map((candidate) => ({
-    value: candidate.key,
-    disabled: Boolean(candidate.suppression?.suppressed),
-    label: candidate.kind === 'saved'
-      ? candidate.email
-      : [
-          candidate.kind === 'company_channel'
-            ? $t('gainos.outreach.officialInboxTag')
-            : candidate.name || $t('gainos.outreach.unnamedContact'),
-          candidate.email || candidate.title,
-          candidate.suppression?.suppressed ? $t('gainos.suppression.blockedSelectHint') : undefined,
-        ].filter(Boolean).join(' · '),
-  })),
-);
 
 function openDraft(dialog: DraftDialog, form: DraftForm, context: PreselectedLeadContext | null = null): void {
   draftForm.value = form;
-  pickerContext.value = context;
+  pickerQualification.value = context?.qualifiedLeadId ?? dialog.draft?.followupTouch?.delivery.qualifiedLeadId;
+  pickerIcebreakers.value = context?.icebreakers ?? [];
+  sourceChoice.value = null;
+  brochureSequence++;
+  readyBrochures.value = [];
   pickerLeads.value = context
     ? [{ id: context.leadId, company: { name: context.companyName, country: context.countryCode } }]
     : [];
   pickerLeadCursors.value = {};
   pickerLeadsLoading.value = false;
   pickerLeadsFailed.value = false;
-  pickerContactsLoading.value = false;
-  pickerContactsFailed.value = false;
   draftError.value = null;
   draftDialog.value = dialog;
-  void loadPickerLeads();
+  if (dialog.manual) void loadBrochures();
+  else if (!dialog.draft?.followupTouch) void loadPickerLeads();
 }
 
 async function loadPickerLeads(): Promise<void> {
@@ -657,70 +544,62 @@ function keepDraftOpenOnPickerEscape(event: KeyboardEvent): void {
 function selectPickerLead(value: unknown): void {
   const leadId = typeof value === 'string' ? value : undefined;
   draftForm.value.leadId = leadId;
-  pickerContext.value = null;
-  selectDraftRecipient(leadId ? undefined : savedDraft.value?.savedRecipient.key);
+  pickerQualification.value = undefined;
+  pickerIcebreakers.value = [];
+  pickSource(null);
   draftFormRef.value?.clearValidate(['leadId']);
-  void loadPickerContacts();
 }
 
-async function loadPickerContacts(): Promise<void> {
+function bindManualDraft(): void {
   const dialog = draftDialog.value;
-  const leadId = draftForm.value.leadId;
-  const request = ++pickerContactRequest;
-  pickerContactsFailed.value = false;
-  pickerContactsLoading.value = Boolean(dialog && leadId);
-  if (!dialog || !leadId) return;
-
-  const isCurrent = () => draftDialog.value === dialog && request === pickerContactRequest;
-  try {
-    const context = await resolveLeadCandidates(leadId);
-    if (isCurrent()) pickerContext.value = context;
-  } catch {
-    if (isCurrent()) pickerContactsFailed.value = true;
-  } finally {
-    if (isCurrent()) pickerContactsLoading.value = false;
-  }
+  if (!dialog?.manual || dialog.draft?.followupTouch || busy.value) return;
+  const { subject, body, attachmentIds } = draftForm.value;
+  openDraft({ ...dialog, manual: false }, { ...emptyDraft(), subject, body, attachmentIds });
 }
 
-function selectDraftRecipient(key?: unknown): void {
-  const candidate = pickerCandidates.value.find((item) => item.key === key);
-  if (candidate?.suppression?.suppressed) return;
-  const source = draftForm.value.leadId ? pickerContext.value : savedDraft.value;
-  draftForm.value.recipientKey = candidate?.key;
-  draftForm.value.recipientEmail = candidate?.email ?? '';
-  draftForm.value.companyName = source?.companyName ?? '';
-  draftForm.value.countryCode = source?.countryCode ?? '';
-  if (candidate?.nameDerivedPendingReview && draftForm.value.body) {
-    draftForm.value.body = replaceDerivedNameGreeting(
-      draftForm.value.body, candidate.name, draftForm.value.countryCode,
-    );
+function pickSource(choice: DraftChoice | null) {
+  draftError.value = null;
+  sourceChoice.value = null;
+  brochureSequence++;
+  readyBrochures.value = [];
+  draftFormRef.value?.clearValidate(['recipientEmail', 'companyName', 'countryCode', 'attachmentIds']);
+  if (!choice || choice.handoff.leadId !== draftForm.value.leadId || !choice.handoff.source) {
+    if (!draftDialog.value?.draft?.followupTouch) {
+      draftForm.value.contactRef = '';
+      draftForm.value.recipientEmail = '';
+      draftForm.value.companyName = '';
+      draftForm.value.countryCode = '';
+    }
+    return;
   }
-  draftFormRef.value?.clearValidate(['recipientKey', 'recipientEmail', 'companyName', 'countryCode']);
+  sourceChoice.value = choice;
+  const { handoff, recipient } = choice;
+  draftForm.value.contactRef = recipient.contactRef;
+  draftForm.value.recipientEmail = recipient.email;
+  draftForm.value.companyName = handoff.companyName;
+  draftForm.value.countryCode = handoff.countryCode;
+  void loadBrochures(choice.handoff.source.sellerCompanyId);
+  if (recipient.kind === 'contact') {
+    contactMetaByRef.value[recipient.contactRef] = {
+      contactName: recipient.name, contactRef: recipient.contactRef,
+      nameDerivedPendingReview: recipient.nameDerivedPendingReview,
+    };
+    if (recipient.nameDerivedPendingReview && !draftDialog.value?.draft &&
+        handoff.leadId === preselectedLead.value?.leadId && draftForm.value.body === preselectedLead.value.draftBody) {
+      draftForm.value.body = replaceDerivedNameGreeting(draftForm.value.body, recipient.name, handoff.countryCode);
+    }
+  }
 }
 
 function openEditDraft(draft: OutreachDraftView): void {
   if (!canDraftOutreach.value) return;
-  const savedRecipient: PickerCandidate = {
-    key: 'saved',
+  const touch = draft.followupTouch;
+  openDraft({ mode: 'edit', manual: !touch, draft }, {
+    leadId: touch?.delivery.leadId,
     contactRef: draft.contactRef,
-    contactPointId: draft.contactPointId ?? '',
-    name: '',
-    email: draft.recipientEmail,
-    kind: 'saved',
-  };
-  const companyName = draft.companyName ?? '';
-  const countryCode = (draft.countryCode ?? '').trim().toUpperCase();
-  openDraft({
-    mode: 'edit',
-    draftId: draft.id,
-    savedRecipient,
-    companyName,
-    countryCode,
-  }, {
-    recipientKey: savedRecipient.key,
     recipientEmail: draft.recipientEmail,
-    companyName,
-    countryCode,
+    companyName: draft.companyName ?? '',
+    countryCode: (draft.countryCode ?? '').trim().toUpperCase(),
     subject: draft.subject,
     body: draft.body,
     attachmentIds: (draft.attachments ?? []).map((item) => item.documentId),
@@ -753,25 +632,29 @@ async function saveDraft(): Promise<void> {
   }
   if (draftDialog.value !== dialog || busy.value) return;
 
-  const recipient = pickerCandidates.value.find((item) => item.key === draftForm.value.recipientKey);
-  if (!recipient) return;
   const email = draftForm.value.recipientEmail.trim();
-  if (recipient.suppression?.suppressed || pickerCandidates.value.some(
-    (item) => item.suppression?.suppressed && item.email.trim().toLowerCase() === email.toLowerCase(),
-  )) {
-    draftError.value = $t('gainos.suppression.blockedSelectHint');
+  const country = draftForm.value.countryCode.trim().toUpperCase();
+  const sourceFields = !dialog.manual && sourceChoice.value ? sourceDraftFields(sourceChoice.value) : null;
+  if (!dialog.manual && (!sourceFields || sourceFields.source.leadId !== draftForm.value.leadId ||
+      sourceFields.contactRef !== draftForm.value.contactRef || sourceFields.recipientEmail !== email ||
+      (dialog.draft?.followupTouch && dialog.draft.followupTouch.deliveryId !== sourceFields.deliveryId))) {
+    draftError.value = $t('followup.recheck');
     return;
   }
-  const country = draftForm.value.countryCode.trim().toUpperCase();
-  const contactPointId = email.toLowerCase() === recipient.email.trim().toLowerCase()
-    ? recipient.contactPointId || null
-    : null;
-
   const attachments = selectedDraftAttachments();
+  if (attachments.length !== draftForm.value.attachmentIds.length) {
+    draftError.value = $t('followup.attachment');
+    return;
+  }
   const input: OutreachDraftInput = {
-    contactRef: recipient.contactRef,
-    contactPointId,
-    recipientEmail: email,
+    ...(dialog.draft && sourceFields && !sourceFields.contactPointId ? { contactPointId: null } : {}),
+    ...(sourceFields ?? {
+      origin: 'manual',
+      contactRef: draftForm.value.contactRef.trim(),
+      recipientEmail: email,
+      ...(dialog.draft && email.toLowerCase() !== dialog.draft.recipientEmail.trim().toLowerCase()
+        ? { contactPointId: null } : {}),
+    }),
     ...(draftForm.value.companyName.trim() ? { companyName: draftForm.value.companyName.trim() } : {}),
     ...(country ? { countryCode: country } : {}),
     subject: draftForm.value.subject.trim(),
@@ -784,7 +667,7 @@ async function saveDraft(): Promise<void> {
     if (dialog.mode === 'create') {
       await gainosApi.addOutreachDraft(batchId, input, options);
     } else {
-      await gainosApi.updateOutreachDraft(batchId, dialog.draftId, input, options);
+      await gainosApi.updateOutreachDraft(batchId, dialog.draft.id, input, options);
     }
     draftDialog.value = null;
     await selectBatch(batchId);
@@ -792,7 +675,7 @@ async function saveDraft(): Promise<void> {
     const failure = failureText(error);
     draftError.value = failure.code === 'VALIDATION_ERROR'
       ? $t('gainos.outreach.draftValidationFallback')
-      : [failure.title, failure.next].filter(Boolean).join(' ');
+      : sourceDraftFailure(error);
   } finally {
     busy.value = null;
   }
@@ -914,34 +797,36 @@ function routeLeadId(): string {
   return typeof val === 'string' ? val.trim() : '';
 }
 
+let hydrationSequence = 0;
 async function hydrateLeadFromRoute(): Promise<void> {
+  const request = ++hydrationSequence;
   const id = routeLeadId();
   preselectedLead.value = null;
-  preselectLoading.value = Boolean(id);
+  preselectLoading.value = false;
+  autoOpenAfterCreate.value = false;
+  const raw = route.query.qualifiedLeadId;
   if (!id) return;
-
+  if (Array.isArray(route.query.lead) || (raw !== undefined && (typeof raw !== 'string' || !raw.trim()))) {
+    error.value = { title: $t('followup.conflict') };
+    return;
+  }
+  preselectLoading.value = true;
   try {
-    await ensureLoaded();
-    const context = await resolveLeadCandidates(id, true);
-    if (routeLeadId() === id) preselectedLead.value = context;
-  } catch {
-    if (routeLeadId() === id) preselectedLead.value = null;
+    const ctx = await resolveLeadContext(id, typeof raw === 'string' ? raw : undefined);
+    if (request === hydrationSequence) preselectedLead.value = ctx;
   } finally {
-    if (routeLeadId() === id) preselectLoading.value = false;
+    if (request === hydrationSequence) preselectLoading.value = false;
   }
 }
 
-watch(
-  () => route.query.lead,
-  () => void hydrateLeadFromRoute(),
-);
+watch(() => [route.query.lead, route.query.qualifiedLeadId], () => void hydrateLeadFromRoute());
 
 onMounted(async () => {
   await Promise.all([
     ensureLoaded(),
     loadBatches(),
     hydrateLeadFromRoute(),
-    loadReadinessAndBrochures(),
+    loadReadiness(),
     loadCampaigns(),
   ]);
 });
@@ -978,13 +863,7 @@ onMounted(async () => {
 
     <Alert
       v-if="preselectedLead"
-      :message="
-        $t('gainos.outreach.preselectedLeadBanner', {
-          company: preselectedLead.companyName || preselectedLead.leadId.slice(0, 8),
-          country: preselectedLead.countryCode || '—',
-          count: preselectedLead.candidates.length,
-        })
-      "
+      :message="$t('followup.preselected', { company: preselectedLead.companyName || preselectedLead.leadId.slice(0, 8) })"
       data-gs="preselected-lead-banner"
       show-icon
       type="info"
@@ -1064,8 +943,11 @@ onMounted(async () => {
             </span>
           </div>
           <div class="ob__actions">
-            <Button v-if="canEdit" data-gs="add-draft" @click="openCreateDraft">
-              {{ $t('gainos.outreach.addDraft') }}
+            <Button v-if="canEdit" data-gs="add-lead-draft" @click="openCreateDraft(false)">
+              {{ $t('followup.fromLead') }}
+            </Button>
+            <Button v-if="canEdit" data-gs="add-draft" @click="openCreateDraft(true)">
+              {{ $t('followup.manual') }}
             </Button>
             <Button
               v-if="canSubmit"
@@ -1159,6 +1041,9 @@ onMounted(async () => {
                 :aria-label="$t('gainos.outreach.previewMail', { subject: record.subject })"
                 @click="previewDraft = record as OutreachDraftView"
               >{{ record.subject }}</Button>
+              <Tag v-if="record.followupTouch" class="ml-1">
+                {{ $t('followup.bound', { id: record.followupTouch.deliveryId.slice(0, 8) }) }}
+              </Tag>
               <Tag
                 v-if="Array.isArray(record.attachments) && record.attachments.length > 0"
                 :bordered="false"
@@ -1226,7 +1111,11 @@ onMounted(async () => {
       :open="Boolean(draftDialog)"
       :cancel-text="$t('gainos.outreach.cancel')"
       :confirm-loading="busy === 'draft'"
-      :ok-button-props="{ disabled: pickerContactsLoading }"
+      :ok-button-props="{ disabled: Boolean(!draftDialog?.manual && !sourceChoice) }"
+      :mask-closable="false"
+      :closable="busy !== 'draft'"
+      :keyboard="busy !== 'draft'"
+      :cancel-button-props="{ disabled: busy === 'draft' }"
       :ok-text="$t('gainos.outreach.save')"
       :title="draftDialog?.mode === 'create' ? $t('gainos.outreach.addDraft') : $t('gainos.outreach.edit')"
       :width="600"
@@ -1236,12 +1125,19 @@ onMounted(async () => {
       @ok="saveDraft"
     >
       <Form ref="draftFormRef" :model="draftForm" :name="draftFormName" :rules="draftRules" layout="vertical" validate-trigger="blur">
-        <Form.Item :label="$t('gainos.outreach.pickLead')" name="leadId">
+        <Form.Item v-if="draftDialog?.manual" :label="$t('followup.contactRef')" name="contactRef">
+          <Input v-model:value="draftForm.contactRef" :disabled="Boolean(draftDialog.draft)" :placeholder="$t('followup.contactRefHint')" data-gs="manual-contact" />
+          <Button type="link" size="small" data-gs="bind-delivery" :disabled="!!busy" @click="bindManualDraft">
+            {{ $t('followup.bindDelivery') }}
+          </Button>
+        </Form.Item>
+        <Form.Item v-else-if="!draftDialog?.draft?.followupTouch" :label="$t('gainos.outreach.pickLead')" name="leadId">
           <Select
             :value="draftForm.leadId"
             :loading="pickerLeadsLoading"
             :options="leadOptions"
             :placeholder="$t('gainos.outreach.pickLeadPlaceholder')"
+            :disabled="busy === 'draft'"
             allow-clear
             data-gs="draft-lead"
             option-filter-prop="label"
@@ -1270,40 +1166,27 @@ onMounted(async () => {
             </Button>
           </template>
         </Form.Item>
-        <Form.Item :label="$t('gainos.outreach.draftContact')" name="recipientKey">
-          <Select
-            :disabled="pickerContactsLoading || (!draftForm.leadId && !savedDraft)"
-            :value="draftForm.recipientKey"
-            :loading="pickerContactsLoading"
-            :options="contactOptions"
-            :placeholder="$t('gainos.outreach.pickContactPlaceholder')"
-            data-gs="draft-contact"
-            option-filter-prop="label"
-            show-search
-            style="width: 100%"
-            @change="selectDraftRecipient"
-            @keydown.esc="keepDraftOpenOnPickerEscape"
-          >
-            <template #notFoundContent>
-              {{ $t(contactOptions.length ? 'gainos.outreach.pickContactNoMatch' : 'gainos.outreach.pickEmpty') }}
-            </template>
-          </Select>
-          <template v-if="draftForm.leadId && !pickerContactsLoading && contactOptions.length === 0" #extra>
-            <span role="status">
-              {{ $t(pickerContactsFailed ? 'gainos.outreach.pickContactsFailed' : 'gainos.outreach.pickEmpty') }}
-            </span>
-            <Button v-if="pickerContactsFailed" size="small" type="link" @click="loadPickerContacts">
-              {{ $t('gainos.common.retry') }}
-            </Button>
-          </template>
-        </Form.Item>
+        <div v-if="draftDialog && !draftDialog.manual && draftForm.leadId" @keydown.esc="keepDraftOpenOnPickerEscape">
+          <DeliverySelector
+            :lead-id="draftForm.leadId"
+            :qualified-lead-id="pickerQualification"
+            :fixed-draft="draftDialog.draft?.followupTouch ? draftDialog.draft : undefined"
+            :locked="busy === 'draft'"
+            pick-recipient
+            @change="pickSource"
+          />
+          <span v-if="sourceChoice?.recipient.nameDerivedPendingReview" data-gs="draft-derived-name-notice" class="ob__muted">
+            {{ $t('gainos.contacts.derivedNamePendingHint') }}
+          </span>
+        </div>
         <div class="ob__row-2">
           <Form.Item :label="$t('gainos.outreach.recipient')" name="recipientEmail">
-            <Input v-model:value="draftForm.recipientEmail" :maxlength="320" data-gs="draft-email" type="email" />
+            <Input v-model:value="draftForm.recipientEmail" :disabled="!draftDialog?.manual" :maxlength="320" data-gs="draft-email" type="email" />
           </Form.Item>
           <Form.Item :label="$t('gainos.outreach.countryCode')" name="countryCode">
             <Input
               v-model:value="draftForm.countryCode"
+              :disabled="!draftDialog?.manual"
               :maxlength="2"
               :placeholder="$t('gainos.outreach.countryCodePlaceholder')"
               data-gs="draft-country"
@@ -1325,7 +1208,7 @@ onMounted(async () => {
           type="info"
         />
         <Form.Item :label="$t('gainos.outreach.company')" name="companyName">
-          <Input v-model:value="draftForm.companyName" :maxlength="200" data-gs="draft-company" />
+          <Input v-model:value="draftForm.companyName" :disabled="!draftDialog?.manual" :maxlength="200" data-gs="draft-company" />
         </Form.Item>
         <Form.Item :label="$t('gainos.outreach.subject')" name="subject">
           <Input v-model:value="draftForm.subject" :maxlength="300" data-gs="draft-subject" />
@@ -1355,8 +1238,9 @@ onMounted(async () => {
         </Form.Item>
         <Form.Item :label="$t('gainos.outreach.attachmentsLabel')" name="attachmentIds">
           <Select
-            v-if="brochureOptions.length > 0"
+            v-if="brochureOptions.length > 0 || draftForm.attachmentIds.length > 0"
             v-model:value="draftForm.attachmentIds"
+            allow-clear
             :max-tag-count="T1_MAX_ATTACHMENTS"
             :options="brochureOptions"
             :placeholder="$t('gainos.outreach.attachmentsPlaceholder')"

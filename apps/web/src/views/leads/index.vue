@@ -41,6 +41,8 @@ import {
   type PromoteQgoInput,
 } from '#/api/gainos';
 
+import DeliverySelector from './DeliverySelector.vue';
+import { outreachRoute, sourceDraftFailure, sourceDraftFields, type DraftChoice } from './draft-handoff';
 import LeadCard from './lead-card.vue';
 import LeadCompactTable from './lead-compact-table.vue';
 import LeadQuickDrawer from './lead-quick-drawer.vue';
@@ -145,9 +147,9 @@ function statusFromRoute(): string {
   return typeof value === 'string' && (STATUS_KEYS as readonly string[]).includes(value) ? value : '';
 }
 
-const { isAdmin: accessIsAdmin, can: accessCan, ensureLoaded: ensureWorkspaceAccess } = useWorkspaceAccess();
+const { isAdmin: accessIsAdmin, ensureLoaded: ensureWorkspaceAccess } = useWorkspaceAccess();
 const isAdmin = ref(false);
-const canDraftOutreach = computed(() => isAdmin.value || accessIsAdmin.value || accessCan('outreach.draft'));
+const canDraftOutreach = computed(() => isAdmin.value || accessIsAdmin.value);
 
 // 队列名称与状态色取自 @gain-saas/shared 的 glossary（P6 §4）；描述文案留在 i18n。
 const QUEUE_META = [
@@ -302,6 +304,15 @@ const bulkOutreachLoading = ref(false);
 const bulkOutreachBatches = ref<OutreachBatchSummary[]>([]);
 const bulkOutreachBatchId = ref('');
 const bulkOutreachError = ref('');
+interface BulkDraftRow {
+  lead: Lead;
+  choice: DraftChoice | null;
+  qualifiedLeadId?: string;
+  saved: boolean;
+  error: string;
+}
+const bulkDraftRows = ref<BulkDraftRow[]>([]);
+const hasDraftTargets = computed(() => bulkDraftRows.value.some(row => !row.saved && row.choice));
 
 const bulkActionableLeads = computed(() => selectedLeads.value.filter((lead) => canAct(lead)));
 
@@ -420,6 +431,7 @@ async function openBulkOutreach(): Promise<void> {
   if (selectedLeads.value.length === 0) return;
   bulkOutreachError.value = '';
   bulkOutreachBatchId.value = '';
+  bulkDraftRows.value = selectedLeads.value.map(lead => ({ lead, saved: false, choice: null, error: '' }));
   bulkOutreachOpen.value = true;
   bulkOutreachLoading.value = true;
   try {
@@ -437,54 +449,43 @@ async function openBulkOutreach(): Promise<void> {
 }
 
 function goBulkOutreachPage(): void {
-  const firstLead = selectedLeads.value[0];
+  const row = bulkDraftRows.value.find(item => !item.saved);
   bulkOutreachOpen.value = false;
-  void router.push({
-    path: '/outreach',
-    query: {
-      tab: 'batches',
-      ...(firstLead ? { lead: firstLead.id } : {}),
-    },
-  });
+  void router.push(row ? outreachRoute(row.lead.id, row.qualifiedLeadId) : { path: '/outreach', query: { tab: 'batches' } });
 }
 
 async function submitBulkOutreach(): Promise<void> {
-  if (bulkBusy.value || !bulkOutreachBatchId.value || !canDraftOutreach.value) return;
-  const targets = selectedLeads.value;
-  const withEmail = targets.filter((lead) => Boolean(lead.channelSummary?.emails?.[0]));
-  if (withEmail.length === 0) {
-    bulkOutreachError.value = $t('gainosB4.leadsBulk.bulkOutreachNoEmail');
-    return;
-  }
+  if (bulkBusy.value || !bulkOutreachBatchId.value || !canDraftOutreach.value || !hasDraftTargets.value) return;
+  const batchId = bulkOutreachBatchId.value;
+  const rows = bulkDraftRows.value;
+  const targets = rows.filter(row => !row.saved && row.choice);
   bulkBusy.value = true;
   bulkOutreachError.value = '';
-  let added = 0;
-  let skipped = targets.length - withEmail.length;
   try {
-    for (const lead of withEmail) {
-      const email = lead.channelSummary?.emails?.[0];
-      if (!email) {
-        skipped += 1;
+    for (const row of targets) {
+      const fields = row.choice && sourceDraftFields(row.choice);
+      if (!fields || fields.source.leadId !== row.lead.id) {
+        row.error = $t('followup.recheck');
         continue;
       }
-      const companyName = lead.company?.name || $t('gainos.leads.unknownCompany');
+      const company = fields.companyName || $t('gainos.leads.unknownCompany');
       try {
-        await gainosApi.addOutreachDraft(bulkOutreachBatchId.value, {
-          contactRef: lead.id,
-          recipientEmail: email,
-          companyName,
-          ...(lead.company?.country ? { countryCode: lead.company.country } : {}),
-          subject: `B2B Supply Inquiry — ${companyName}`,
-          body: `Hello ${companyName} team,\n\nWe would be glad to share product specifications and supply details for your review.\n\nBest regards,`,
+        await gainosApi.addOutreachDraft(batchId, {
+          ...fields,
+          subject: 'B2B Supply Inquiry — ' + company,
+          body: 'Hello ' + company + ' team,\n\nWe would be glad to share product specifications and supply details for your review.\n\nBest regards,',
         });
-        added += 1;
-      } catch {
-        skipped += 1;
+        row.saved = true;
+        row.error = '';
+        selectedLeadIds.value.delete(row.lead.id);
+      } catch (err) {
+        row.error = sourceDraftFailure(err);
       }
     }
-    bulkOutreachOpen.value = false;
-    clearSelection();
-    feedback.message.success($t('gainosB4.leadsBulk.bulkOutreachDone', { added, skipped }));
+    const saved = rows.filter(row => row.saved).length;
+    const summary = $t('gainosB4.leadsBulk.bulkOutreachDone', { added: saved, skipped: rows.length - saved });
+    if (saved === rows.length) feedback.message.success(summary);
+    else feedback.message.warning(summary);
   } finally {
     bulkBusy.value = false;
   }
@@ -1580,7 +1581,7 @@ onUnmounted(() => {
       :cancel-text="$t('gainos.common.cancel')"
       :confirm-loading="bulkBusy"
       :ok-text="$t('gainosB4.leadsBulk.bulkOutreachSubmit')"
-      :subtitle="$t('gainosB4.leadsBulk.bulkOutreachSubtitle')"
+      :subtitle="$t('followup.bulkIntro')"
       :title="$t('gainosB4.leadsBulk.bulkOutreachTitle')"
       size="md"
       @ok="submitBulkOutreach"
@@ -1606,20 +1607,36 @@ onUnmounted(() => {
           <span>{{ $t('gainosB4.leadsBulk.bulkOutreachBatchLabel') }}</span>
           <GsSelect
             v-model="bulkOutreachBatchId"
+            :disabled="bulkBusy || bulkDraftRows.some(row => row.saved)"
             :ariaLabel="$t('gainosB4.leadsBulk.bulkOutreachBatchLabel')"
             :options="bulkOutreachBatches.map((b) => ({ label: b.name, value: b.id }))"
             :placeholder="$t('gainosB4.leadsBulk.bulkOutreachBatchPlaceholder')"
           />
         </label>
+        <div v-if="bulkOutreachOpen" class="grid max-h-[50vh] gap-4 overflow-y-auto">
+          <div v-for="row in bulkDraftRows" :key="row.lead.id" class="grid min-w-0 gap-2" data-gs="bulk-delivery-row">
+            <strong>{{ row.lead.company?.name || row.lead.id.slice(0, 8) }}</strong>
+            <Alert v-if="row.saved" :message="$t('followup.saved')" type="success" show-icon />
+            <DeliverySelector
+              v-else
+              :lead-id="row.lead.id"
+              :locked="bulkBusy"
+              pick-recipient
+              @delivery="row.qualifiedLeadId = $event"
+              @change="row.choice = $event"
+            />
+            <Alert v-if="row.error" :message="row.error" show-icon type="error" role="alert" />
+          </div>
+        </div>
       </div>
       <template #footer>
-        <Button @click="bulkOutreachOpen = false">{{ $t('gainos.common.cancel') }}</Button>
-        <Button data-gs="bulk-outreach-open-page" @click="goBulkOutreachPage">
+        <Button :disabled="bulkBusy" @click="bulkOutreachOpen = false">{{ $t('gainos.common.cancel') }}</Button>
+        <Button :disabled="bulkBusy" data-gs="bulk-outreach-open-page" @click="goBulkOutreachPage">
           {{ $t('gainosB4.leadsBulk.bulkOutreachOpenPage') }}
         </Button>
         <Button
           v-if="canDraftOutreach && bulkOutreachBatches.length > 0"
-          :disabled="!bulkOutreachBatchId || bulkBusy"
+          :disabled="!bulkOutreachBatchId || bulkBusy || !hasDraftTargets"
           :loading="bulkBusy"
           data-gs="bulk-outreach-confirm"
           type="primary"

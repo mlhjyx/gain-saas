@@ -73,6 +73,8 @@ import { resolveSuppressibleChannelValue } from '#/utils/suppression';
 import { isRunInProgress } from '../runs/sourcing-navigation';
 
 import DecisionMakerCard from './DecisionMakerCard.vue';
+import DeliverySelector from './DeliverySelector.vue';
+import { outreachRoute } from './draft-handoff';
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadCompanyChannels from './lead-company-channels.vue';
 import LeadContactCompany from './lead-contact-company.vue';
@@ -1203,8 +1205,9 @@ async function reviewSanctions(kind: 'cleared_false_positive' | 'confirmed_true_
   }
 }
 
+const selectedQualification = ref<string>();
 function goOutreach(): void {
-  void router.push({ path: '/outreach', query: { tab: 'batches', lead: leadId.value } });
+  void router.push(outreachRoute(leadId.value, selectedQualification.value));
 }
 
 // ── ?tab=outcomes 真实聚合时间线（研判 + 制裁 + 联系人补强[管理员] + T0 轻触达 + QGO/SAO/Outcome）──
@@ -1477,6 +1480,7 @@ watch(tab, (next) => {
 });
 
 watch(leadId, () => {
+  selectedQualification.value = undefined;
   stopLeadSync();
   openedAtMs = Date.now();
   acceptedAtMs.value = null;
@@ -1983,10 +1987,15 @@ watch(leadId, () => {
               <Button class="flex-1" type="primary" @click="promoteOpen = true">
                 {{ $t('gainos.leads.promoteQgo') }}
               </Button>
-              <Button v-if="!GROWTH_PAGE_HIDDEN" class="flex-1" @click="goOutreach">
-                {{ $t('gainos.leads.goOutreach') }}
-              </Button>
             </div>
+            <DeliverySelector
+              v-if="ACCEPTED_LEAD_STATUSES.has(status) && pkg.lead_id === leadId"
+              :key="pkg.lead_id"
+              :lead-id="pkg.lead_id"
+              :refresh-key="[pkg.qualifiedProjection?.applied, pkg.qualifiedProjection?.contactRefreshRevision, suppressionVersion].join('/')"
+              class="mt-3"
+              @delivery="selectedQualification = $event"
+            />
 
             <!-- 制裁合规状态 -->
             <div

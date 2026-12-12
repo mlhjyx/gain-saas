@@ -6,13 +6,15 @@ import type {
   T0TouchChannel,
 } from '@gain-saas/shared';
 
-import { h, watch } from 'vue';
+import { h, shallowReactive, watch } from 'vue';
+import { useUserStore } from '@vben/stores';
 import { publishedNumberActionValue } from '@gain-saas/shared';
 import { Modal } from 'ant-design-vue';
 
 import { gainosApi } from '#/api/gainos';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { newAttemptId } from '#/utils/attempt-id';
 import { copyText } from '#/utils/clipboard';
 
 import { hasPublicContactAccess, safePublicUrl } from './public-contact-paths';
@@ -33,7 +35,7 @@ export function publishedNumberActionAvailable(
   row: CompanyPublishedNumber,
   action: PublishedNumberAction,
 ): boolean {
-  return hasPublicContactAccess(lead) && row.companyId === lead.company.canonical_company_id &&
+  return hasPublicContactAccess(lead) && row.companyId.toLowerCase() === lead.company.canonical_company_id.toLowerCase() &&
     row.outreachMode === 'MANUAL_DIRECT' && !row.suppression.suppressed &&
     (row.publishedCategory !== 'UNVERIFIED' || Boolean(safePublicUrl(row.sourceUrl))) &&
     publishedNumberActionValue(row, action) !== null;
@@ -94,73 +96,151 @@ function confirmSource(sourceUrl: string, rawLabel: string | null, isCurrent: ()
   });
 }
 
+type PendingReceipt = {
+  performed: true;
+  recorded: false;
+  action: PublishedNumberAction;
+  terminal?: 400 | 403 | 404 | 409;
+  dismiss: () => void;
+  retry: () => Promise<boolean>;
+};
+
+type NumberResult =
+  | { performed: false; recorded: false; reason: 'blocked' | 'cancelled' | 'failed' | 'stale' }
+  | { performed: true; recorded: true }
+  | PendingReceipt;
+
+// Keep the original payload in memory only, scoped to this signed-in user.
+const queues = new WeakMap<object, { pending: Map<string, PendingReceipt>; active: Set<string> }>();
+function queueFor(owner: object) {
+  let queue = queues.get(owner);
+  if (!queue) {
+    queue = { pending: shallowReactive(new Map<string, PendingReceipt>()), active: new Set<string>() };
+    queues.set(owner, queue);
+  }
+  return queue;
+}
+
+export function pendingNumberReceipt(leadId: string, numberId: string) {
+  const owner = useUserStore().userInfo;
+  return owner ? queueFor(owner).pending.get(leadId.toLowerCase() + '/' + numberId.toLowerCase()) : undefined;
+}
+
+function stopped(reason: 'blocked' | 'cancelled' | 'failed' | 'stale'): NumberResult {
+  return { performed: false, recorded: false, reason };
+}
+
 export async function performPublishedNumberAction(
   lead: LeadPackage,
   row: CompanyPublishedNumber,
   action: PublishedNumberAction,
   isCurrent: () => boolean = () => true,
-): Promise<boolean> {
+): Promise<NumberResult> {
+  const store = useUserStore();
+  const owner = store.userInfo;
+  if (!owner) return stopped('stale');
   const location = window.location.href;
   const leadId = lead.lead_id;
   const { channel, id, rawLabel, sourceUrl } = row;
   const target = publishedNumberActionValue(row, action);
-  const stillCurrent = () => isCurrent() && window.location.href === location &&
+  const { pending: queue, active } = queueFor(owner);
+  const key = leadId.toLowerCase() + '/' + id.toLowerCase();
+  const stillCurrent = () => store.userInfo === owner && lead.lead_id === leadId &&
+    row.id === id && row.channel === channel && row.sourceUrl === sourceUrl && isCurrent() && window.location.href === location &&
     publishedNumberActionAvailable(lead, row, action) && publishedNumberActionValue(row, action) === target;
-  if (!target || !stillCurrent()) return false;
+  if (!target || !stillCurrent()) return stopped('stale');
+  const pending = queue.get(key);
+  if (pending) return pending;
 
-  let confirmedSourceUrl: string | undefined;
-  if (row.publishedCategory === 'UNVERIFIED') {
-    if (!sourceUrl || !await confirmSource(sourceUrl, rawLabel, stillCurrent) || !stillCurrent()) return false;
-    confirmedSourceUrl = sourceUrl;
-  }
+  if (active.has(key)) return stopped('blocked');
+  active.add(key);
 
   // Reserve a blank tab during the user gesture so async checks cannot turn
   // a valid HTTPS action into a blocked popup. It stays blank until approval.
   let popup: Window | null = null;
   let performed = false;
   try {
+    let confirmedSourceUrl: string | undefined;
+    if (row.publishedCategory === 'UNVERIFIED') {
+      if (!sourceUrl || !await confirmSource(sourceUrl, rawLabel, stillCurrent)) return stopped('cancelled');
+      if (!stillCurrent()) return stopped('stale');
+      confirmedSourceUrl = sourceUrl;
+    }
+
     if (action === 'open' && target.startsWith('https://')) {
       popup = window.open('', '_blank');
       if (!popup) {
         feedback.message.error($t('gainosPublishedActions.popupBlocked'));
-        return false;
+        return stopped('blocked');
       }
       popup.opener = null;
     }
     const publishedNumber = { id, action, target, confirmedSourceUrl };
     const verdict = await checkCurrentAction(leadId, publishedNumber);
-    if (!stillCurrent()) return false;
+    if (!stillCurrent()) return stopped('stale');
     if (!verdict.allowed) {
       feedback.message.warning(publishedNumberActionReason(verdict));
-      return false;
+      return stopped('blocked');
     }
 
+    const payload = Object.freeze({
+      actionId: newAttemptId(),
+      leadId,
+      channel,
+      publishedNumber: Object.freeze(publishedNumber),
+      outcome: action === 'open' ? 'OPENED' as const : 'COPIED' as const,
+    });
     if (action === 'copy') {
       await copyText(target);
-      feedback.message.success($t('gainos.leads.copied'));
+      if (stillCurrent()) feedback.message.success($t('gainosUi2.numberReceipt.copied'));
     } else if (popup) {
-      if (popup.closed) return false;
+      if (popup.closed) return stopped('cancelled');
       popup.location.replace(target);
     } else {
       window.location.href = target;
     }
     performed = true;
 
-    try {
-      await gainosApi.recordT0Touch({
-        leadId,
-        channel,
-        publishedNumber,
-        outcome: action === 'open' ? 'OPENED' : 'COPIED',
-      });
-    } catch {
-      feedback.message.error($t('gainosPublishedActions.auditFailed'));
+    let saving: Promise<boolean> | undefined;
+    let saved = false;
+    let dismissed = false;
+    const result = shallowReactive<PendingReceipt>({
+      performed: true, recorded: false, action, retry,
+      dismiss() {
+        if (store.userInfo !== owner || !result.terminal || queue.get(key) !== result) return;
+        dismissed = true;
+        queue.delete(key);
+      },
+    });
+    async function save(): Promise<boolean> {
+      if (store.userInfo !== owner || dismissed || result.terminal) return false;
+      try {
+        const receipt = await gainosApi.recordT0Touch(payload);
+        saved = Boolean(receipt?.id) && receipt.leadId?.toLowerCase() === leadId.toLowerCase() &&
+          receipt.channel === channel && receipt.outcome === payload.outcome;
+        if (saved) queue.delete(key);
+      } catch (error) {
+        // A lost response may already have committed. Only replay this payload.
+        const status = (error as { response?: { status?: number } } | null)?.response?.status;
+        if (status === 400 || status === 403 || status === 404 || status === 409) {
+          result.terminal = status;
+        }
+      }
+      return saved;
     }
-    return true;
+    function retry(): Promise<boolean> {
+      if (saved) return Promise.resolve(true);
+      return saving ??= save().finally(() => { saving = undefined; });
+    }
+    if (await retry()) return { performed: true, recorded: true };
+    queue.set(key, result);
+    if (stillCurrent()) feedback.message.error($t('gainosPublishedActions.auditFailed'));
+    return result;
   } catch {
     if (stillCurrent()) feedback.message.error($t('gainosPublishedActions.actionFailed'));
-    return false;
+    return stopped('failed');
   } finally {
+    active.delete(key);
     if (!performed) popup?.close();
   }
 }

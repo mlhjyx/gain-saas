@@ -808,9 +808,12 @@ async function submit(): Promise<void> {
     if (current.kind === 'discover') {
       // 合法依据由 BFF 按租户声明自动注入（D6），请求体只带业务参数。
       const result = await gainosApi.discoverContacts(props.companyId, {
+        leadId: props.lead.lead_id,
         attemptId: newAttemptId(),
       });
-      setNotice($t('gainos.contacts.discoverDone', { count: result.contacts?.length ?? 0 }));
+      setNotice(result.writeDelta
+        ? $t('gainos.contacts.discoverDelta', { ...result.writeDelta })
+        : $t('gainos.contacts.discoverDone', { count: result.contacts?.length ?? 0 }));
     } else if (current.kind === 'enrich') {
       const result = await gainosApi.enrichContacts(props.companyId, {
         attemptId: newAttemptId(),

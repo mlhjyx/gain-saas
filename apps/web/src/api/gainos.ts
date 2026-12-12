@@ -278,11 +278,13 @@ export interface ContactComplianceInput {
 }
 
 export interface DiscoverContactsInput extends ContactComplianceInput {
+  leadId?: string;
   /** 每次点击生成的幂等键；引擎支持后用于区分重复发现的每次请求。 */
   attemptId?: string;
 }
 
 export interface DiscoverContactsResult {
+  writeDelta?: { created: number; merged: number; modified: number; newChannels: number; existingOnly: number; visible: number };
   contacts: CanonicalContact[];
   skippedSuppressed?: number;
   skippedInvalid?: number;
@@ -1433,6 +1435,10 @@ export const gainosApi = {
       `/leads/${leadId}/package`,
       options as Record<string, unknown> | undefined,
     ),
+  draftHandoff: (leadId: string, qualifiedLeadId?: string) =>
+    requestClient.get<DraftHandoff>('/followup/engagements/by-lead/' + encodeURIComponent(leadId), {
+      params: qualifiedLeadId ? { qualifiedLeadId } : {},
+    }),
   leadOutcome: (leadId: string, input: LeadOutcomeInput) =>
     requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outcomes`, input),
   leadQueues: (icpId: string) =>
@@ -2033,6 +2039,7 @@ export interface T0CheckResult {
 }
 
 export interface T0TouchPayload {
+  actionId?: string;
   leadId: string;
   channel: import('@gain-saas/shared').T0TouchChannel;
   target?: string | null;
@@ -2052,7 +2059,73 @@ export interface T0TouchRecord {
   createdAt: string;
 }
 
+export interface DraftSource {
+  workspaceId: string;
+  leadId: string;
+  qualifiedLeadId: string;
+  qualificationEventId: string;
+  buyerCompanyId: string;
+  sellerCompanyId: string;
+  icpId: string;
+  icpVersion: number;
+  productDigest: string;
+  productRefs: { offeringId: string; coreDigest: string }[];
+  targetMarkets: string[];
+  buyerRoles: string[];
+  snapshotVersion: number;
+  contactRevision: number | null;
+  evidenceDigest: string | null;
+  ownerMembershipId: string | null;
+  validUntil: string;
+}
+
+export interface HandoffRecipient {
+  kind: 'contact' | 'company_channel';
+  contactRef: string;
+  contactPointId: string | null;
+  email: string;
+  name: string;
+  title: string;
+  nameDerivedPendingReview: boolean;
+}
+
+export interface DraftHandoff {
+  leadId: string;
+  options: { id: string; createdAt: string; icpId: string | null }[];
+  selected: {
+    deliveryId: string;
+    engagementId: string;
+    qualifiedLeadId: string;
+    icpId: string;
+    icpVersion: number | null;
+    buyerCompanyId: string;
+    contactRevision: number | null;
+    validUntil: string | null;
+    createdAt: string;
+    ownerMembershipId: string | null;
+    ownerState: 'mine' | 'assigned' | 'unassigned' | 'inactive';
+    planStatus: string | null;
+    recentDrafts: { id: string; batchId: string; status: string }[];
+    missingReason: string | null;
+    roles: string[];
+  } | null;
+  issue: string | null;
+  checks: string[];
+  candidates: HandoffRecipient[];
+  companyName: string;
+  countryCode: string;
+  sellerCompanyId: string | null;
+  products: string[];
+  source: DraftSource | null;
+  liveValidUntil: string | null;
+}
+
 export interface OutreachDraftInput {
+  origin?: 'delivery' | 'manual';
+  source?: DraftSource;
+  deliveryId?: string;
+  engagementId?: string;
+  contactId?: string;
   contactRef: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用。 */
   contactPointId?: string | null;
@@ -2065,6 +2138,11 @@ export interface OutreachDraftInput {
 }
 
 export interface OutreachDraftView {
+  followupTouch?: {
+    deliveryId: string;
+    engagementId: string;
+    delivery: { leadId: string; qualifiedLeadId: string };
+  } | null;
   id: string;
   batchId: string;
   contactRef: string;
@@ -2391,11 +2469,12 @@ export interface VricValue {
   metricVersion: number;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
   refreshedAt: string;
+  coveredCompanyCount?: null | number;
 }
 
 /** VRIC 成对桶：同一 bucket + stratum 下 STRICT/PLUS 并排；缺哪侧哪侧为 null。 */
@@ -2427,7 +2506,7 @@ export interface MetricObservation {
   windowEnd: string;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
@@ -2442,7 +2521,7 @@ export interface MetricRollup {
   stratumKey: string;
   numerator: number;
   denominator: number | null;
-  value: number;
+  value: number | null;
   ciLow: number | null;
   ciHigh: number | null;
   sampleN: number | null;
@@ -2523,6 +2602,7 @@ export interface SourceYieldBucket {
   newQualifiedCount: number;
   costMicrousd: number;
   costPerNewQualifiedUsd: number | null;
+  manualAdoptedCount?: null | number;
 }
 
 export interface WeeklyReportPreviewRow {

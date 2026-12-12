@@ -174,7 +174,7 @@ export class OutreachAuthorizationIssuer {
             notAfter: notAfter.toISOString(),
           },
           jurisdiction: {
-            policyVersion: 'outreach-jurisdiction/v0',
+            policyVersion: 'outreach-jurisdiction/v1',
             allowedCountries: countries,
             deniedCountries: [] as string[],
           },

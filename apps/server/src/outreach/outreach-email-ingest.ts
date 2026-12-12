@@ -396,12 +396,14 @@ export function parseArf(email: ParsedEmail): ParsedComplaint | null {
   };
 }
 
-const UNSUBSCRIBE_RE = /unsubscribe|abmelden|d[ée]sinscri(?:re|ption)/i;
-
 const QUOTE_SEPARATOR_PATTERNS: readonly RegExp[] = [
+  /^-{2,}\s*(?:原始邮件|转发邮件|Forwarded message)\s*-{2,}/i,
+  /^(?:发件人|寄件者)[:：]\s*.+@.+$/,
+  /^在.+写道[:：]$/,
   /^-{2,}\s*Original Message\s*-{2,}/i,
   /^-{2,}\s*Ursprüngliche Nachricht\s*-{2,}/i,
   /^-{2,}\s*Messaggio originale\s*-{2,}/i,
+  /^(?:begin forwarded message|forwarded message|original message|message transféré|mensaje reenviado|转发邮件|原始邮件)\s*[:：]$/i,
   /^On .+ wrote:\s*$/i,
   /^Am .+ schrieb .+:\s*$/i,
   /^Le .+ a écrit\s*:\s*$/i,
@@ -442,14 +444,95 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   if (headerValue(email.headers, 'x-auto-response-suppress')) return true;
   const precedence = (headerValue(email.headers, 'precedence') ?? '').trim().toLowerCase();
   if (precedence === 'auto_reply' || precedence === 'junk') return true;
-  return OOO_SUBJECT_RE.test(email.subject ?? '');
+  if (OOO_SUBJECT_RE.test(email.subject ?? '') || /^(?:自动回复|外出自动回复|休假通知)/u.test(email.subject ?? '')) return true;
+  return /^(?:i(?: am|['’]m) (?:currently )?out of (?:the )?office\b|我(?:目前|正在)?(?:休假中?|外出办公)(?:[，。！\s]|$))/imu.test(stripQuotedReplyText(email.textBody));
 }
 
-/** 保守的退订识别：剥离引用块后只匹配买家亲写的明确退订关键词，绝不因引用我方原邮件页脚误杀正常回复。 */
+// 仅识别本人对本次来信的断言或举报动作。单独的 spam、投诉、产品质量异议均不足以停联。
+const COMPLAINT_STATEMENTS = [
+  /^(?:this|that|(?:this|your) (?:message|email|e-mail)) is (?:unsolicited )?(?:spam|junk mail|unsolicited (?:commercial |marketing )?e-?mail)$/,
+  /^i(?: have|'ve| will|'ll| am|'m)? (?:already )?(?:report(?:ed|ing)?|mark(?:ed|ing)?) (?:this|you|(?:this|your) (?:message|e-?mails?)) (?:as|for) spam(?: to (?:(?:my|our|your) )?(?:isp|e-?mail provider|gmail|outlook|yahoo|postmaster))?$/,
+  /^(?:please |kindly )?(?:stop sending|do not send|don't send)(?: me| us)? (?:your )?(?:spam|junk(?: mail| e-?mails?)?|unsolicited (?:marketing |commercial )?e-?mails?)$/,
+  /^(?:请)?(?:不要再|别再|停止)(?:给我(?:们)?)?发送(?:垃圾|骚扰)邮件(?:了)?$/,
+  /^(?:bitte )?hören sie auf, (?:mir|uns) spam zu schicken$/,
+  /^je signale (?:ce|votre) (?:message|courriel|e-?mail) comme spam$/,
+  /^(?:voy a denunciar|denuncio) (?:este|su) (?:correo|mensaje) como spam$/,
+  /^(?:これは)?迷惑メールです$/,
+  /^your (?:e-?mails|messages) are spam$/,
+  /^i (?:am filing|will file|have filed) a spam complaint(?: against you)?$/,
+  /^i(?: will|'ll| have) report(?:ed)? you for spamming (?:me|us)$/,
+  /^(?:这(?:封邮件)?(?:是|就是)|你们?的邮件是)(?:封|一封)?垃圾邮件(?:,我已举报)?$/,
+  /^(?:我(?:要|将|已|已经|会|正在)?|已)(?:举报|投诉)你们?(?:发送|发的|的)?(?:垃圾邮件|骚扰邮件)$/,
+  /^(?:das ist spam|esto es (?:spam|correo no deseado)|ceci est (?:un )?spam|c'est (?:du|un) spam|questa è spam|isto é spam)$/,
+];
+
+// 整句匹配，避免把链接说明、否定、转述、临时暂停或其他业务对象当成营销退订。
+const OPT_OUT_REQUESTS = [
+  /^i (?:no longer (?:wish|want)|do not (?:wish|want)|don't want) to receive (?:any |any more |your )?(?:marketing |promotional |sales )?(?:e-?mails?|messages?|newsletters?)$/,
+  /^(?:bitte )?melden sie (?:mich|uns) ab$/,
+  /^(?:please |kindly )?remove (?:me|us)$/,
+  /^i (?:want|would like) to (?:unsubscribe|opt out)(?: from (?:all |your )?marketing e-?mails)?$/,
+  /^no more (?:marketing |promotional |sales )?e-?mails$/,
+  /^(?:请)?(?:将|把)我(?:们)?从(?:你们的)?邮件列表中?(?:移除|删除)$/,
+  /^(?:bitte )?nehmen sie (?:mich|uns) aus ihrem verteiler$/,
+  /^no (?:me|nos) envíen más correos(?: comerciales)?$/,
+  /^(?:please |kindly )?(?:stop|unsubscribe(?: (?:me|us))?|opt out)(?: from (?:all |your |this )?(?:(?:mailing |e-?mail |marketing |distribution )?lists?|marketing emails|newsletter))?(?: please)?$/,
+  /^(?:please |kindly )?(?:do not|don't|never) (?:contact|e-?mail|write to)(?: me| us)?(?: again| anymore| any more)?$/,
+  /^(?:please |kindly )?stop (?:e-?mailing|contacting|writing(?: to)?)(?: me| us)?$/,
+  /^(?:please |kindly )?(?:stop sending|do not send|don't send)(?: me| us)? (?:any |any more |more |your )?(?:marketing |promotional |sales |commercial )?(?:e-?mails?|messages?|newsletters?)(?: again| anymore| any more)?$/,
+  /^(?:please |kindly )?(?:take (?:me|us) off|remove (?:me|us|my (?:e-?mail(?: address)?|address)) from) (?:your |the |this |all |all your )?(?:mailing |e-?mail |marketing |contact |distribution )?lists?$/,
+  /^(?:请|麻烦)?(?:帮我|给我|立即)?(?:退订|取消订阅)(?:所有)?(?:营销邮件|推广邮件|邮件)?$/,
+  /^(?:请)?(?:勿再|不要再|不用再|别再|停止|不要|勿)(?:(?:给|向)我(?:们)?)?(?:联系(?:我(?:们)?)?|(?:发|发送|发来)(?:任何)?(?:营销|推广|广告|促销)?邮件)(?:了)?$/,
+  /^(?:bitte )?(?:abmelden|nicht mehr (?:kontaktieren|schreiben)|senden sie (?:mir|uns) keine (?:werbung|e-mails) mehr)$/,
+  /^(?:veuillez |merci de )?(?:me désinscrire|désinscription|désinscrivez-moi)(?: de votre liste)?$/,
+  /^(?:por favor )?(?:darme|denme|dame) de baja(?: de su lista de correo)?$/,
+  /^non inviatemi più e-?mail(?: promozionali)?$/,
+  /^não me envie mais e-?mails(?: de marketing)?$/,
+  /^(?:bitte )?(?:löschen|entfernen) sie (?:mich|uns) aus ihrem (?:e-?mail-?)?verteiler$/,
+  /^(?:veuillez )?ne (?:me|nous) contactez plus$/,
+  /^(?:por favor,? )?(?:elimínenme|elimíneme|elimíname|bórrame) de (?:su|tu) lista(?: de (?:correo|distribución))?$/,
+  /^(?:por favor,? )?remova-me da sua lista de e-?mails$/,
+  /^cancellatemi dalla vostra (?:mailing list|lista di distribuzione)$/,
+  /^(?:メールの)?配信を停止してください$/,
+  /^配信停止(?:してください)?$/,
+];
+
+function complianceClauses(email: ParsedEmail): string[] {
+  const subject = email.subject ?? '';
+  const ownSubject = /^(?:re|fw|fwd|aw|wg|sv|tr|rv|回复|转发)\s*[:：]/i.test(subject.trim()) ? '' : subject;
+  return [ownSubject, stripQuotedReplyText(email.textBody)].flatMap((text) =>
+    text.normalize('NFKC').toLowerCase().replaceAll('’', "'")
+      // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
+      .replace(/\b(to|not|never|don't|nicht|pas|no|reply|send|sending|sending me|sending us|please|from)\s*\n[ \t]*/gu, '$1 ')
+      .replace(/(不要|不用|不必|无需|不需要|不是)[ \t]*\n[ \t]*/gu, '$1')
+      // A quoted footer can span several sentences before its opt-out link.
+      .split(/(?:写道|原文|引用|示例|\b(?:wrote|reads|says|example|quoted text|footer))[ \t]*:[ \t]*\r?\n/u, 1)[0]
+      .split(/[.!。！;；\n]+/u)
+      .flatMap((line) => {
+        const parts = /^(this is spam|not interested|stop contacting (?:me|us))(?:,\s*| and )(.+)$/u.exec(line.trim());
+        return parts ? [parts[1], parts[2]] : [line];
+      })
+      .map((line) => line.trim().replace(/\s+/gu, ' ')
+        .replace(/^(?:hi|hello|thanks|no thanks|thank you|please|您好|谢谢|你好),\s*/u, '')
+        .replace(/,\s*(?:please|thanks|thank you|谢谢)$/u, '')
+        .replace(/,\s*(?:i|we) (?:never|didn't|did not) (?:sign(?:ed)? up|subscribed?|opt(?:ed)? in)(?: for (?:this|these e-?mails))?$/u, '')
+        .replace(/(?:,? (?:immediately|asap|right now|right away))$/u, ''))
+      .filter(Boolean),
+  );
+}
+
+export function replyComplianceKind(email: ParsedEmail): 'COMPLAINT' | 'UNSUBSCRIBE' | 'REPLY' {
+  if (isAutoReplyOrOoo(email)) return 'REPLY';
+  const clauses = complianceClauses(email);
+  if (clauses.some((line) => COMPLAINT_STATEMENTS.some((pattern) => pattern.test(line)))) {
+    return 'COMPLAINT';
+  }
+  return clauses.some((line) => OPT_OUT_REQUESTS.some((pattern) => pattern.test(line)))
+    ? 'UNSUBSCRIBE' : 'REPLY';
+}
+
 export function looksLikeUnsubscribe(email: ParsedEmail): boolean {
-  if (isAutoReplyOrOoo(email)) return false;
-  const stripped = stripQuotedReplyText(email.textBody);
-  return UNSUBSCRIBE_RE.test(email.subject ?? '') || UNSUBSCRIBE_RE.test(stripped);
+  return replyComplianceKind(email) === 'UNSUBSCRIBE';
 }
 
 export type OutreachReplyIntent =
@@ -470,7 +553,7 @@ export interface ReplyIntentAnalysis {
 }
 
 const NEGATIVE_DECLINE_RE =
-  /\b(?:not\s+interested|no\s+interest|no\s+thanks|do\s+not\s+contact|don'?t\s+contact|stop\s+(?:emailing|contacting|writing)|remove\s+(?:me|us)|kein\s+interesse|nicht\s+interessiert|bitte\s+nicht\s+mehr\s+(?:kontaktieren|schreiben)|non\s+interessat[oi]|pas\s+int[ée]ress[ée]|no\s+(?:nos\s+)?interesa|n[ãa]o\s+temos\s+interesse)\b|(?:不需要|暂无需求|不用再联系|请勿再(?:联系|发邮件)|退订)/iu;
+  /\b(?:not\s+interested|no\s+interest|no\s+thanks|kein\s+interesse|nicht\s+interessiert|bitte\s+nicht\s+mehr\s+(?:kontaktieren|schreiben)|non\s+interessat[oi]|pas\s+int[ée]ress[ée]|no\s+(?:nos\s+)?interesa|n[ãa]o\s+temos\s+interesse)\b|(?:不需要(?!退订|取消订阅)|暂无需求|不用再联系|请勿再(?:联系|发邮件))/iu;
 
 const REFERRAL_RE =
   /\b(?:please\s+(?:contact|reach\s+out\s+to|write\s+to|email)|right\s+person|person\s+in\s+charge|forward(?:ed|ing)?\s+(?:this|your)|loop(?:ed|ing)?\s+in|in\s+cc|cc'?d|copied|wenden\s+sie\s+sich\s+an|weitergeleitet|zust[äa]ndig|ansprechpartner|contattare|inoltrato|responsabile\s+acquisti|contactar\s+(?:con|a)|encaminh(?:ei|ando)|respons[áa]vel\s+de\s+compras|contacter|transmis\s+[àa])\b|(?:请联系|转交(?:给|了)|负责采购|抄送给)/iu;

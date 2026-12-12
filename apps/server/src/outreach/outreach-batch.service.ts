@@ -1,3 +1,4 @@
+import { requireIndependentRecipient } from '../followup/draft-source.js';
 import {
   BadRequestException,
   ConflictException,
@@ -10,7 +11,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { validateT1Attachments, type T1AttachmentRef } from '@gain-saas/shared';
 import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.issuer.js';
-import { FollowupDraftEvidenceService, type FollowupDraftChoice } from '../followup/draft-evidence.service.js';
+import { FollowupDraftEvidenceService, isSourcedDraft, type FollowupDraftChoice } from '../followup/draft-evidence.service.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -242,7 +243,13 @@ export class OutreachBatchService {
       tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
         include: {
-          drafts: { orderBy: { createdAt: 'asc' } },
+          drafts: {
+            orderBy: { createdAt: 'asc' },
+            include: { followupTouch: { select: {
+              deliveryId: true, engagementId: true,
+              delivery: { select: { leadId: true, qualifiedLeadId: true } },
+            } } },
+          },
           approvals: { orderBy: { createdAt: 'desc' } },
           events: { orderBy: { createdAt: 'asc' } },
         },
@@ -294,8 +301,7 @@ export class OutreachBatchService {
   }
 
   private async selectFollowup(tenant: OutreachTenant, input: OutreachDraftInput, email: string) {
-    if (input.deliveryId === undefined && input.engagementId === undefined &&
-        input.contactId === undefined && input.companyChannelRef === undefined) return null;
+    if (!isSourcedDraft(input)) return null;
     if (!this.followup) conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
     return this.followup.select(tenant, input, input.contactRef, email);
   }
@@ -307,7 +313,11 @@ export class OutreachBatchService {
     const selection = await this.selectFollowup(tenant, input, normalized.recipientEmail);
     try {
       const draft = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-        if (selection) await lockFollowupProjection(tx, tenant.workspaceId);
+        await lockFollowupProjection(tx, tenant.workspaceId);
+        if (!selection) {
+          if (input.contactPointId != null) conflict('FOLLOWUP_SOURCE_REQUIRED', '请从线索选择原交付');
+          await requireIndependentRecipient(tx, tenant.workspaceId, normalized.contactRef);
+        }
         await lockOutreachBatch(tx, tenant.workspaceId, batchId);
         await this.requireDraftableBatchTx(tx, tenant, batchId);
         await lockOutreachContact(tx, tenant.workspaceId, normalized.contactRef);
@@ -327,11 +337,16 @@ export class OutreachBatchService {
           },
         });
         if (selection) {
-          await this.followup!.bindDraft(tx, tenant.workspaceId, created.id, selection, normalized.recipientEmail);
+          await this.followup!.bindDraft(tx, tenant.workspaceId, created.id, selection);
+          await tx.outreachBatchEvent.create({ data: {
+            workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ADDED',
+            detail: { draftId: created.id, contactRef: normalized.contactRef,
+              deliveryId: selection.deliveryId, engagementId: selection.engagementId, source: selection.source },
+          } });
         }
         return this.decryptDraft(tenant.workspaceId, created);
       });
-      await this.event(tenant, batchId, 'DRAFT_ADDED', {
+      if (!selection) await this.event(tenant, batchId, 'DRAFT_ADDED', {
         draftId: draft.id,
         contactRef: normalized.contactRef,
       });
@@ -363,7 +378,7 @@ export class OutreachBatchService {
     if (!UUID_RE.test(batchId)) notFound();
     const selection = await this.selectFollowup(tenant, input, normalized.recipientEmail);
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      if (selection) await lockFollowupProjection(tx, tenant.workspaceId);
+      await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.requireDraftableBatchTx(tx, tenant, batchId);
       await lockOutreachContact(tx, tenant.workspaceId, normalized.contactRef);
@@ -385,9 +400,15 @@ export class OutreachBatchService {
       if (normalized.recipientEmail !== existingEmail && input.contactPointId === undefined) {
         data.contactPointId = null;
       }
-      const touch = this.followup && await tx.followupTouch.findUnique({
+      const touch = await tx.followupTouch.findUnique({
         where: { workspaceId_draftId: { workspaceId: tenant.workspaceId, draftId } },
       });
+      if (touch && !selection) conflict('FOLLOWUP_SOURCE_REQUIRED', '请重新核对原交付后保存');
+      if (!touch && !selection && (normalized.contactRef !== draft.contactRef ||
+          normalized.recipientEmail !== existingEmail || (data.contactPointId !== undefined && data.contactPointId !== draft.contactPointId))) {
+        if (data.contactPointId != null) conflict('FOLLOWUP_SOURCE_REQUIRED', '请从线索选择原交付');
+        await requireIndependentRecipient(tx, tenant.workspaceId, normalized.contactRef);
+      }
       if (touch && (
         normalized.recipientEmail !== existingEmail || normalized.contactRef.toLowerCase() !== draft.contactRef ||
         (data.contactPointId !== undefined && data.contactPointId !== draft.contactPointId) ||
@@ -401,7 +422,16 @@ export class OutreachBatchService {
           where: { workspaceId: tenant.workspaceId, draftId }, select: { id: true },
         });
         if (attempted) conflict('FOLLOWUP_DRAFT_ALREADY_ATTEMPTED', '不能为已登记发送尝试的草稿补挂交付');
-        await this.followup!.bindDraft(tx, tenant.workspaceId, draftId, selection, normalized.recipientEmail);
+        await this.followup!.bindDraft(tx, tenant.workspaceId, draftId, selection);
+      } else if (selection) {
+        await this.followup!.recheckDraft(tx, tenant.workspaceId, selection);
+      }
+      if (selection) {
+        await tx.outreachBatchEvent.create({ data: {
+          workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_EDITED',
+          detail: { draftId, contactRef: normalized.contactRef,
+            deliveryId: selection.deliveryId, engagementId: selection.engagementId, source: selection.source },
+        } });
       }
       data.recipientEmail = this.encryptDraftEmail(tenant.workspaceId, normalized.recipientEmail);
       const saved = await tx.outreachDraft.update({
@@ -413,7 +443,7 @@ export class OutreachBatchService {
       });
       return this.decryptDraft(tenant.workspaceId, saved);
     });
-    await this.event(tenant, batchId, 'DRAFT_EDITED', {
+    if (!selection) await this.event(tenant, batchId, 'DRAFT_EDITED', {
       draftId,
       contactRef: normalized.contactRef,
     });

@@ -1380,6 +1380,7 @@
     "submit": "Continue",
     "submitting": "Working…",
     "closeDialog": "Close dialog",
+    "discoverDelta": "Found {created} new contacts and {newChannels} new channels for existing contacts. {visible} contacts are now visible.",
     "discoverDone": "Discovery finished; {count} contacts are now available.",
     "guessDone": "E-mail guessing finished: {attempted} attempted, {persisted} stored, {verified} verified.",
     "verifyDone": "Verification finished: {status}.",

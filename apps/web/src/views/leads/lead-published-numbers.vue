@@ -11,7 +11,8 @@ import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { safePublicUrl } from './public-contact-paths';
-import { performPublishedNumberAction, publishedNumberActionAvailable } from './published-number-actions';
+import NumberReceiptRetry from './number-receipt-retry.vue';
+import { pendingNumberReceipt, performPublishedNumberAction, publishedNumberActionAvailable } from './published-number-actions';
 
 const props = defineProps<{
   contacts: CanonicalContact[];
@@ -106,7 +107,8 @@ async function act(row: CompanyPublishedNumber, action: 'open' | 'copy') {
     props.numbers.includes(row) && publishedNumberActionAvailable(props.lead, row, action);
   performing.value = row.id;
   try {
-    if (await performPublishedNumberAction(props.lead, row, action, isCurrent) && isCurrent()) emit('touch-recorded');
+    const result = await performPublishedNumberAction(props.lead, row, action, isCurrent);
+    if (result.recorded && isCurrent()) emit('touch-recorded');
   }
   finally { performing.value = ''; }
 }
@@ -124,6 +126,7 @@ watch(() => props.numbers, numbers => {
       </h3>
       <div v-for="[key, line] in group.lines" :key="key" class="pn-line">
         <article v-for="row in line" :key="row.id" class="pn-row" :data-number-id="row.id">
+          <NumberReceiptRetry :lead-id="lead.lead_id" :number-id="row.id" @recorded="emit('touch-recorded')" />
           <div class="pn-value"><span>{{ label(row.channel) }}</span> <strong>{{ row.value }}</strong>
             <span v-if="row.phoneExt">{{ $t('gainosContactOverview.published.extension', { value: row.phoneExt }) }}</span>
             <ChannelSuppressionBadge v-if="row.suppression.suppressed" :status="dncStatus(row)" />
@@ -147,8 +150,8 @@ watch(() => props.numbers, numbers => {
             </dl>
           </details>
           <div class="pn-actions">
-            <Button v-if="publishedNumberActionAvailable(lead, row, 'copy')" size="small" :loading="performing === row.id" @click="act(row, 'copy')">{{ $t('gainosContactOverview.copy') }}</Button>
-            <Button v-if="publishedNumberActionAvailable(lead, row, 'open')" size="small" :loading="performing === row.id" @click="act(row, 'open')">{{ $t(row.channel === 'phone' ? 'gainosContactOverview.call' : 'gainosContactOverview.open') }}</Button>
+            <Button :disabled="!!pendingNumberReceipt(lead.lead_id, row.id)" v-if="publishedNumberActionAvailable(lead, row, 'copy')" size="small" :loading="performing === row.id" @click="act(row, 'copy')">{{ $t('gainosContactOverview.copy') }}</Button>
+            <Button :disabled="!!pendingNumberReceipt(lead.lead_id, row.id)" v-if="publishedNumberActionAvailable(lead, row, 'open')" size="small" :loading="performing === row.id" @click="act(row, 'open')">{{ $t(row.channel === 'phone' ? 'gainosContactOverview.call' : 'gainosContactOverview.open') }}</Button>
             <ChannelSuppressionAction v-if="row.outreachPhoneE164 && (!row.suppression.suppressed || row.suppression.scope === 'channel')"
               :channel-type="dncChannel(row)" :value="row.outreachPhoneE164" :status="dncStatus(row)"
               @updated="(status) => emit('suppression-updated', dncChannel(row), row.outreachPhoneE164!, status)" />

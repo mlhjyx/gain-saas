@@ -17,7 +17,7 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, headerValues, isAutoReplyOrOoo, looksLikeUnsubscribe, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, headerValues, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
   MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
@@ -177,7 +177,7 @@ export class OutreachIngestService {
       const sender = senders[0] ?? null;
       const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
       const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
-      const kind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : looksLikeUnsubscribe(email) ? 'UNSUBSCRIBE' : 'REPLY';
+      const kind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : replyComplianceKind(email);
       const intent = kind === 'REPLY' ? classifyReplyIntent(email, [recipientEmail, sendRecipientEmail, sender]) : null;
       const automatic = kind === 'REPLY' && isAutoReplyOrOoo(email);
       const classification = automatic ? 'OUT_OF_OFFICE' : intent?.classification ?? 'UNKNOWN';

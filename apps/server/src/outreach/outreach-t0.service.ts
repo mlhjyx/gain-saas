@@ -1,4 +1,5 @@
-import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
   canonicalizeSuppressionChannel,
@@ -94,6 +95,7 @@ export interface T0CheckResponse extends T0EvaluationResult {
 }
 
 export interface T0TouchInput {
+  actionId?: string;
   leadId: string;
   channel: T0TouchChannel;
   target?: string | null;
@@ -202,7 +204,7 @@ export class OutreachT0Service {
 
   async check(tenant: OutreachTenant, input: T0CheckInput): Promise<T0CheckResponse> {
     if (!UUID_RE.test(input.leadId)) invalid('leadId must be a UUID');
-    if (input.publishedNumber) return this.checkPublishedNumber(tenant, input.leadId, input.publishedNumber);
+    if (input.publishedNumber) return (await this.checkPublishedNumber(tenant, input.leadId.toLowerCase(), input.publishedNumber)).result;
     const consentTarget = input.contactRef && UUID_RE.test(input.contactRef)
       ? input.contactRef
       : input.leadId;
@@ -334,10 +336,10 @@ export class OutreachT0Service {
     tenant: OutreachTenant,
     leadId: string,
     input: PublishedNumberActionInput,
-  ): Promise<T0CheckResponse> {
+  ): Promise<{ result: T0CheckResponse; row: z.infer<typeof publishedNumberRow> }> {
     const { lead, row } = await this.loadPublishedNumber(tenant, leadId, input.id);
     const sanctionsHold = isSanctionsHold(lead.sanctions?.status);
-    const suppressed = row.suppression.suppressed || row.outreachMode === 'BLOCKED';
+    const suppressed = row.suppression.suppressed || row.outreachMode !== 'MANUAL_DIRECT';
     const result = await this.check(tenant, {
       leadId,
       countryCode: lead.company.country,
@@ -366,8 +368,11 @@ export class OutreachT0Service {
     }
 
     return {
-      ...result,
-      publishedNumberAction: reasonCode ? { allowed: false, reasonCode } : { allowed: true },
+      row,
+      result: {
+        ...result,
+        publishedNumberAction: reasonCode ? { allowed: false, reasonCode } : { allowed: true },
+      },
     };
   }
 
@@ -385,13 +390,14 @@ export class OutreachT0Service {
     const leadResult = publishedLeadResponse.safeParse((await read(`/leads/${leadId}/package`)).body);
     if (!leadResult.success) publishedNumberUnavailable();
     const { data: lead } = leadResult.data;
-    if (lead.lead_id !== leadId) publishedNumberNotFound();
+    if (lead.lead_id.toLowerCase() !== leadId) publishedNumberNotFound();
     const companyResult = publishedCompanyResponse.safeParse(
       (await read(`/canonical-companies/${lead.company.canonical_company_id}`)).body,
     );
     if (!companyResult.success) publishedNumberUnavailable();
     const row = companyResult.data.data.publishedNumbers.find((item) =>
-      item.id === numberId && item.companyId === lead.company.canonical_company_id,
+      item.id.toLowerCase() === numberId.toLowerCase() &&
+      item.companyId.toLowerCase() === lead.company.canonical_company_id.toLowerCase(),
     );
     if (!row) publishedNumberNotFound();
     return { lead, row };
@@ -413,54 +419,109 @@ export class OutreachT0Service {
     if (!ALLOWED_OUTCOMES.has(outcome)) {
       invalid('outcome 不合法');
     }
+    if (input.actionId && !input.publishedNumber) invalid('动作标识仅用于公布号码');
+    let receipt: { id: string; digest: string } | undefined;
     let note = input.note?.trim().slice(0, 500) || null;
     let targetMasked = maskT0Target(input.target);
     if (input.publishedNumber) {
-      const { row } = await this.loadPublishedNumber(tenant, input.leadId, input.publishedNumber.id);
-      const expectedOutcome = input.publishedNumber.action === 'open' ? 'OPENED' : 'COPIED';
+      if (tenant.role !== 'admin') throw new ForbiddenException({ error: { code: 'SCOPE_REQUIRED' } });
+      tenant = { ...tenant, workspaceId: tenant.workspaceId.toLowerCase(), userId: tenant.userId.toLowerCase() };
+      const number = { ...input.publishedNumber, id: input.publishedNumber.id.toLowerCase() };
+      input = { ...input, leadId: input.leadId.toLowerCase(), publishedNumber: number };
+      // Legacy clients lack an attempt ID. Validate and mask their records too,
+      // but never merge two potentially distinct actions based on the target.
+      if (input.actionId !== undefined) {
+        if (!UUID_RE.test(input.actionId)) invalid('公布号码动作标识无效');
+        // Scope a deterministic UUIDv8 to the actor and workspace. The audit PK also
+        // prevents duplicate writes if a client loses the first response.
+        const hash = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+        const key = hash([T0_TOUCH_ACTION, tenant.workspaceId, tenant.userId, input.actionId.toLowerCase()]);
+        receipt = {
+          id: [key.slice(0, 8), key.slice(8, 12), '8' + key.slice(13, 16), 'a' + key.slice(17, 20), key.slice(20, 32)].join('-'),
+          digest: hash([key, input.leadId, input.channel, outcome, number.id, number.action,
+            number.target, number.confirmedSourceUrl, input.target, input.note]),
+        };
+        const existing = await this.findNumberReceipt(this.prisma, tenant, input, outcome, receipt);
+        if (existing) return existing;
+      }
+      const { row, result } = await this.checkPublishedNumber(tenant, input.leadId, number);
+      const verdict = result.publishedNumberAction;
+      if (verdict?.allowed !== true || result.blockedAll) {
+        if (!verdict || verdict.allowed || verdict.reasonCode === 'DNC_UNAVAILABLE') publishedNumberUnavailable();
+        throw new ForbiddenException({ error: { code: verdict.reasonCode } });
+      }
+      const expectedOutcome = number.action === 'open' ? 'OPENED' : 'COPIED';
       if (row.channel !== input.channel || outcome !== expectedOutcome) {
         invalid('通道或结果与公布号码动作不一致');
       }
-      this.requirePublishedTarget(row, input.publishedNumber);
-      if (row.publishedCategory === 'UNVERIFIED' &&
-        (!row.sourceUrl || input.publishedNumber.confirmedSourceUrl !== row.sourceUrl)) {
-        invalid('公布号码来源尚未确认');
-      }
       const suffix = row.outreachPhoneE164?.slice(-4) ?? '';
-      const target = input.publishedNumber.target;
-      targetMasked = input.publishedNumber.action === 'open' && target.startsWith('https://')
+      const target = number.target;
+      targetMasked = number.action === 'open' && target.startsWith('https://')
         ? `${new URL(target).origin}/***${suffix}`
         : `***${suffix}`;
       note = null;
     }
 
-    const row = await this.prisma.auditLog.create({
-      data: {
-        realm: 'tenant',
-        actorId: tenant.userId,
-        workspaceId: tenant.workspaceId,
-        action: T0_TOUCH_ACTION,
-        target: input.leadId,
-        detail: {
+    const write = async (tx: Pick<Prisma.TransactionClient, 'auditLog'>): Promise<T0TouchView> => {
+      const row = await tx.auditLog.create({
+        data: {
+          ...(receipt ? { id: receipt.id } : {}),
+          realm: 'tenant',
+          actorId: tenant.userId,
           workspaceId: tenant.workspaceId,
-          channel: input.channel,
-          targetMasked,
-          note,
-          outcome,
-          ...(input.publishedNumber ? { publishedNumber: true } : {}),
-        } as Prisma.InputJsonValue,
-      },
-    });
+          action: T0_TOUCH_ACTION,
+          target: input.leadId,
+          detail: {
+            workspaceId: tenant.workspaceId,
+            channel: input.channel,
+            targetMasked,
+            note,
+            outcome,
+            ...(input.publishedNumber ? { publishedNumber: true } : {}),
+            ...(receipt ? { actionDigest: receipt.digest } : {}),
+          } as Prisma.InputJsonValue,
+        },
+      });
 
+      return {
+        id: row.id,
+        leadId: input.leadId,
+        channel: input.channel,
+        targetMasked,
+        note,
+        outcome,
+        actorId: row.actorId,
+        createdAt: row.at instanceof Date ? row.at.toISOString() : String(row.at),
+      };
+    };
+    if (!receipt) return write(this.prisma);
+    const frozen = receipt;
+    // Keep engine reads outside the transaction. Recheck after acquiring the lock.
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${frozen.id}, 0))`);
+      return (await this.findNumberReceipt(tx, tenant, input, outcome, frozen)) ?? write(tx);
+    });
+  }
+
+  private async findNumberReceipt(
+    tx: Pick<Prisma.TransactionClient, 'auditLog'>,
+    tenant: OutreachTenant,
+    input: T0TouchInput,
+    outcome: T0TouchOutcome,
+    receipt: { id: string; digest: string },
+  ): Promise<T0TouchView | null> {
+    const row = await tx.auditLog.findFirst({
+      where: { id: receipt.id, realm: 'tenant', workspaceId: tenant.workspaceId, actorId: tenant.userId, action: T0_TOUCH_ACTION },
+    });
+    if (!row) return null;
+    const detail = row.detail as Record<string, unknown> | null;
+    if (detail?.actionDigest !== receipt.digest || row.target !== input.leadId) {
+      throw new ConflictException({ error: { code: 'NUMBER_ACTION_CONFLICT', message: '动作标识已用于其他内容' } });
+    }
     return {
-      id: row.id,
-      leadId: input.leadId,
-      channel: input.channel,
-      targetMasked,
-      note,
-      outcome,
-      actorId: row.actorId,
-      createdAt: row.at instanceof Date ? row.at.toISOString() : String(row.at),
+      id: row.id, leadId: input.leadId, channel: input.channel, outcome, actorId: row.actorId,
+      targetMasked: typeof detail.targetMasked === 'string' ? detail.targetMasked : null,
+      note: null, createdAt: row.at.toISOString(),
     };
   }
 

@@ -1,0 +1,474 @@
+import { ConflictException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type { Prisma } from '@prisma/client';
+import { z } from 'zod';
+import type { EngineHttp } from '../bff/engine-http.js';
+import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
+import { EngineOutreachDncChecker } from '../outreach/outreach-dnc.checker.js';
+import type { PrismaService } from '../shared/prisma.service.js';
+import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
+
+// Old lead screens used a lead UUID as the recipient, or a contact UUID
+// without the delivery. A manual flag cannot erase a known workspace source.
+export async function requireIndependentRecipient(tx: Prisma.TransactionClient, workspaceId: string, contactRef: string) {
+  const known = await tx.qualifiedLead.findFirst({
+    where: { workspaceId, OR: [
+      { leadId: contactRef },
+      { snapshot: { path: ['company_ref', 'canonical_company_id'], equals: contactRef } },
+      { snapshot: { path: ['contact_refs'], array_contains: [{ contact_id: contactRef }] } },
+    ] },
+    select: { id: true },
+  }) ?? await tx.eventInbox.findFirst({
+    where: { workspaceId, type: 'LeadQualified', aggregateId: contactRef }, select: { id: true },
+  });
+  if (known) throw new ConflictException({ error: {
+    code: 'FOLLOWUP_SOURCE_REQUIRED', message: '此收件人已有采纳记录，请从线索选择原交付',
+  } });
+}
+
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+export const draftSourceSchema = z.strictObject({
+  workspaceId: z.uuid(),
+  leadId: z.uuid(),
+  qualifiedLeadId: z.uuid(),
+  qualificationEventId: z.uuid(),
+  buyerCompanyId: z.uuid(),
+  sellerCompanyId: z.uuid(),
+  icpId: z.uuid(),
+  icpVersion: z.int().positive(),
+  productDigest: digest,
+  productRefs: z.array(z.strictObject({ offeringId: z.uuid(), coreDigest: digest })),
+  targetMarkets: z.array(z.string().min(1).max(120)),
+  buyerRoles: z.array(z.string().min(1).max(120)),
+  snapshotVersion: z.int().positive(),
+  contactRevision: z.int().positive().nullable(),
+  evidenceDigest: digest.nullable(),
+  ownerMembershipId: z.uuid().nullable(),
+  validUntil: z.iso.datetime(),
+});
+export type DraftSource = z.infer<typeof draftSourceSchema>;
+
+const includeDelivery = {
+  engagement: { select: {
+    id: true, workspaceId: true, productLineId: true, buyerCompanyId: true, sellerCompanyId: true,
+    ownerMembershipId: true, state: true, holdReason: true,
+    ownerMembership: { select: {
+      id: true, workspaceId: true, status: true, userId: true, user: { select: { status: true } },
+    } },
+  } },
+  qualifiedLead: true,
+  touches: {
+    orderBy: { createdAt: 'desc' }, take: 5,
+    select: { draftId: true, draft: { select: { batchId: true, status: true } } },
+  },
+  contactPlans: {
+    orderBy: { revision: 'desc' }, take: 1,
+    select: { status: true, missingReason: true, upstreamPlanRef: true, validUntil: true },
+  },
+} satisfies Prisma.FollowupDeliveryInclude;
+type Delivery = Prisma.FollowupDeliveryGetPayload<{ include: typeof includeDelivery }>;
+type Row = Record<string, unknown>;
+function rows(input: unknown): Row[] {
+  return Array.isArray(input) ? input.map(followupRecord).filter((row): row is Row => row !== null) : [];
+}
+function text(input: unknown) {
+  return typeof input === 'string' ? input.trim() : '';
+}
+
+type ProductFacts = Pick<DraftSource, 'productDigest' | 'productRefs' | 'targetMarkets' | 'buyerRoles'>;
+
+function normalized(value: unknown) {
+  return text(value).normalize('NFC').replace(/\s+/gu, ' ');
+}
+
+function strings(value: unknown) {
+  return Array.isArray(value) ? value.map(text).filter(Boolean) : [];
+}
+
+function activeOffering(offering: Row) {
+  const attributes = followupRecord(offering.attributes);
+  return attributes?.selectedByUser !== false && attributes?.verifiedSupply !== false &&
+    attributes?.selectionStatus !== 'exploratory';
+}
+
+function sha(value: object) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+/** The versioned engine scope takes precedence. An unknown or incomplete scope
+ * must never fall through to names from a previous profile. */
+export function sourceProducts(icp: Row, live: Row[]) {
+  const attrs = followupRecord(icp.companyAttributes);
+  if (!attrs || attrs.inputBasis === 'selection_canceled_all') return null;
+  const productRefs: ProductFacts['productRefs'] = [];
+  const frozen = followupRecord(attrs.product_scope);
+  let products: string[] = [];
+  if (attrs.product_scope !== undefined) {
+    if (frozen?.schemaVersion !== 'icp-product-scope/v1' || frozen.sellerCompanyId !== icp.companyId ||
+        !['explicit_override', 'profile_selected', 'legacy_unscoped'].includes(String(frozen.selectionMode)) ||
+        frozen.offeringBasis === 'selection_canceled_all' || !Array.isArray(frozen.confirmedOfferingIds) ||
+        !Array.isArray(frozen.items) || !frozen.items.length) return null;
+    const entries = rows(frozen.items);
+    if (entries.length !== frozen.items.length) return null;
+    const legacy = frozen.selectionMode === 'legacy_unscoped';
+    if (legacy && (frozen.offeringBasis !== 'legacy_all_offerings' || frozen.rawInputs !== null ||
+        frozen.confirmedOfferingIds.length !== 0)) return null;
+    for (const item of entries) {
+      // An unbound exploration is never evidence of a product we sell.
+      if (!legacy && item.status === 'exploratory' && item.bindingState === 'unbound' &&
+          item.matchKind === 'unverified_text' && item.offeringId === null && item.coreDigest === null) continue;
+      if (legacy ? item.status !== 'suggested' || item.bindingState !== 'suggested' ||
+          item.matchKind !== 'legacy_profile_suggestion'
+        : item.status !== 'confirmed' || item.bindingState !== 'confirmed') return null;
+      const offeringId = followupUuid(item.offeringId);
+      if (!offeringId) return null;
+      const matches = live.filter(row => row.id === offeringId);
+      const offering = matches[0];
+      if (matches.length !== 1 || (offering.companyId != null && offering.companyId !== icp.companyId) ||
+          !activeOffering(offering) || !text(item.name) ||
+          normalized(offering.name) !== normalized(item.name)) return null;
+      // offering-core/v1 canonical key order from the engine. Do not trust the
+      // display name alone when a seller changes the model or description.
+      const coreDigest = sha({
+        companyId: icp.companyId, contract: 'offering-core/v1',
+        description: normalized(offering.description), name: normalized(offering.name),
+      });
+      if (coreDigest !== item.coreDigest) return null;
+      if (!productRefs.some(ref => ref.offeringId === offeringId)) {
+        productRefs.push({ offeringId, coreDigest });
+        products.push(text(item.name));
+      }
+    }
+    if (!productRefs.length || (!legacy && !isDeepStrictEqual(
+      productRefs.map(ref => ref.offeringId).sort(), [...frozen.confirmedOfferingIds].sort(),
+    ))) return null;
+  } else {
+    // Historical profiles have no stable IDs. Carry only the recorded inputs,
+    // never a best match against another seller or today's full catalogue.
+    const names = attrs.inputProducts ?? attrs.confirmed_products ?? followupRecord(attrs.buyer_spec)?.confirmed_products;
+    if (!Array.isArray(names) || !names.length || names.some(name => !text(name))) return null;
+    products = names.map(text);
+    for (const name of products) {
+      const matches = live.filter(item => normalized(item.name) === normalized(name));
+      if (matches.length !== 1 || !activeOffering(matches[0])) return null;
+    }
+  }
+  const targetMarkets = strings(frozen?.targetMarkets ?? icp.targetMarkets);
+  const buyerRoles = strings(frozen?.selectedBuyerRoles);
+  const productDigest = sha({
+    seller: icp.companyId, profile: icp.id, version: icp.version, basis: attrs.inputBasis ?? null,
+    products, productRefs, targetMarkets, buyerRoles,
+  });
+  return { products, facts: { productDigest, productRefs, targetMarkets, buyerRoles } };
+}
+
+function ownerState(delivery: Delivery, userId: string) {
+  const { ownerMembershipId, ownerMembership } = delivery.engagement;
+  if (!ownerMembershipId) return 'unassigned';
+  if (ownerMembership?.id !== ownerMembershipId || ownerMembership.workspaceId !== delivery.workspaceId ||
+      ownerMembership.status !== 'active' || ownerMembership.user.status !== 'active') return 'inactive';
+  return ownerMembership.userId === userId ? 'mine' : 'assigned';
+}
+
+function localIssue(delivery: Delivery) {
+  const qualified = delivery.qualifiedLead;
+  const input = followupDeliveryInput(qualified);
+  const engagement = delivery.engagement;
+  if (typeof input === 'string' || qualified.workspaceId !== delivery.workspaceId ||
+      qualified.id !== delivery.qualifiedLeadId || qualified.eventId !== delivery.qualificationEventId ||
+      engagement.workspaceId !== delivery.workspaceId || engagement.id !== delivery.engagementId ||
+      input.buyerCompanyId !== engagement.buyerCompanyId || input.leadId !== delivery.leadId ||
+      input.icpId !== delivery.icpId || engagement.productLineId !== delivery.icpId ||
+      input.icpVersion !== delivery.icpVersion || input.snapshotVersion !== delivery.snapshotVersion ||
+      input.contactRevision !== delivery.contactRevision || input.evidenceDigest !== delivery.evidenceDigest ||
+      input.validUntil?.getTime() !== delivery.validUntil?.getTime()) return 'conflict';
+  if (input.suppressed || ['paused', 'closed'].includes(engagement.state) ||
+      (engagement.holdReason && engagement.holdReason !== 'live_qualification_required')) return 'paused';
+  if (!delivery.validUntil) return 'missingExpiry';
+  if (delivery.validUntil.getTime() <= Date.now()) return 'expired';
+  if (!delivery.icpVersion) return 'missingProfile';
+  return null;
+}
+
+function sourceIdentity(delivery: Delivery, sellerCompanyId: string, facts: ProductFacts): DraftSource {
+  return {
+    workspaceId: delivery.workspaceId, leadId: delivery.leadId,
+    qualifiedLeadId: delivery.qualifiedLeadId, qualificationEventId: delivery.qualificationEventId,
+    buyerCompanyId: delivery.engagement.buyerCompanyId, sellerCompanyId,
+    icpId: delivery.icpId, icpVersion: delivery.icpVersion!,
+    productDigest: facts.productDigest, productRefs: facts.productRefs,
+    targetMarkets: facts.targetMarkets, buyerRoles: facts.buyerRoles,
+    snapshotVersion: delivery.snapshotVersion, contactRevision: delivery.contactRevision,
+    evidenceDigest: delivery.evidenceDigest, ownerMembershipId: delivery.engagement.ownerMembershipId,
+    validUntil: delivery.validUntil!.toISOString(),
+  };
+}
+
+async function readEngine(engine: EngineHttp, tenant: OutreachTenant, path: string) {
+  try {
+    const result = await engine.call(tenant, 'GET', path, { timeoutMs: 5000, redirect: 'error' });
+    return result.status === 200 ? followupRecord(followupRecord(result.body)?.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface Candidate {
+  kind: 'contact' | 'company_channel';
+  contactRef: string;
+  contactPointId: string | null;
+  email: string;
+  name: string;
+  title: string;
+  nameDerivedPendingReview: boolean;
+}
+
+function usable(row: Row) {
+  return row.status === 'VALID' && row.subject_verified !== false && !row.review &&
+    followupRecord(row.suppression)?.suppressed !== true;
+}
+
+// The engine copies the first suppressed point onto the person. Ignore that
+// aggregate only when it is attributable to a workspace number and we have
+// explicit evidence that the email itself is clear.
+function blocksEmail(contact: Row, email: Row) {
+  const summary = followupRecord(contact.suppression);
+  if (summary?.suppressed !== true) return false;
+  if (summary.scope !== 'workspace' || followupRecord(email.suppression)?.suppressed !== false ||
+      ['company_suppressed', 'domain_suppressed', 'sanctions_hold'].includes(text(summary.reason))) return true;
+  return !rows(contact.contactPoints).some(point => (point.type === 'phone' || point.type === 'whatsapp') &&
+    isDeepStrictEqual(point.suppression, summary));
+}
+
+function collectTargets(delivery: Delivery, pkg: Row, company: Row | null) {
+  const snapshot = followupRecord(delivery.qualifiedLead.snapshot)!;
+  const buyerId = delivery.engagement.buyerCompanyId;
+  const candidates: Candidate[] = [];
+  const checks = new Set<string>();
+  const channels = rows(pkg.company_channels);
+  const contacts = rows(company?.contacts);
+  const delivered = rows(snapshot.company_channels);
+  const forms = [
+    ...channels.filter(item => item.channel === 'form_url'),
+    ...rows(pkg.contact_points).filter(item => item.kind === 'contact_form').map(item => ({ ...item, value: item.url })),
+  ];
+  const sameUrl = (left: unknown, right: unknown) =>
+    /^https?:\/\//i.test(text(left)) && text(left).replace(/\/$/, '') === text(right).replace(/\/$/, '');
+  if (forms.length) {
+    checks.add(forms.some(form => usable(form) && delivered.some(item =>
+      item.channel === 'form' && usable(item) && sameUrl(item.value, form.value))) ? 'form' : 'verifyForm');
+  } else if (followupRecord(pkg.company)?.domain || rows(pkg.contact_points).length) checks.add('website');
+  if (channels.some(item => item.channel === 'phone' && item.review) ||
+      Number(followupRecord(pkg.published_number_summary)?.unverified_count) > 0) checks.add('verifyNumber');
+  if (channels.some(item => item.channel === 'phone' && usable(item) &&
+      delivered.some(previous => previous.channel === 'phone' && usable(previous) && previous.value === item.value))) {
+    checks.add('phone');
+  }
+  for (const ref of rows(snapshot.contact_refs)) {
+    const contactId = followupUuid(ref.contact_id);
+    const contact = contacts.find(item => followupUuid(item.id) === contactId);
+    if (!contactId || !contact || (contact.companyId != null && followupUuid(contact.companyId) !== buyerId) ||
+        (text(ref.title) && normalized(ref.title) !== normalized(contact.title)) ||
+        (text(ref.department) && normalized(ref.department) !== normalized(contact.department)) ||
+        ref.has_verified_contact_point !== true) {
+      checks.add('verifyPerson');
+      continue;
+    }
+    const emails = rows(contact.contactPoints).filter(point => point.type === 'email');
+    if (!emails.length) checks.add('verifyPerson');
+    for (const point of emails) {
+      const email = text(point.value).toLowerCase();
+      const contactPointId = followupUuid(point.id);
+      if (blocksEmail(contact, point) || !usable(point) || !contactPointId || !z.email().safeParse(email).success ||
+          (point.contactId != null && followupUuid(point.contactId) !== contactId)) {
+        checks.add('verifyEmail');
+        continue;
+      }
+      candidates.push({
+        kind: 'contact', contactRef: contactId, contactPointId, email, name: text(contact.fullName),
+        title: text(contact.title) || text(ref.title), nameDerivedPendingReview: contact.nameDerivedPendingReview === true,
+      });
+    }
+  }
+  for (const channel of channels.filter(item => item.channel === 'email')) {
+    const email = text(channel.value).toLowerCase();
+    if (!usable(channel) || channel.email_type === 'personal' || !z.email().safeParse(email).success ||
+        !delivered.some(item => item.channel === 'email' && usable(item) && text(item.value).toLowerCase() === email)) {
+      checks.add('verifyEmail');
+      continue;
+    }
+    candidates.push({
+      kind: 'company_channel', contactRef: buyerId, contactPointId: null,
+      email, name: '', title: '', nameDerivedPendingReview: false,
+    });
+  }
+  return { candidates, checks };
+}
+
+async function pendingProjection(tx: Prisma.TransactionClient, delivery: Delivery) {
+  const { workspaceId, qualificationEventId, leadId, contactRevision } = delivery;
+  const outstanding = await tx.eventInbox.findMany({
+    where: {
+      workspaceId, aggregateId: leadId, projectionStatus: { in: ['PENDING', 'QUARANTINED'] },
+      OR: [
+        { type: 'LeadQualified', eventId: qualificationEventId },
+        { type: 'LeadQualifiedContactsRefreshed' },
+      ],
+    },
+    select: { projectionStatus: true, type: true, payload: true },
+  });
+  const relevant = outstanding.filter(event => {
+    const payload = followupRecord(event.payload);
+    if (event.type === 'LeadQualified' || !payload?.qualification_event_id) return true;
+    return payload.qualification_event_id === qualificationEventId &&
+      (typeof payload.revision !== 'number' || payload.revision > (contactRevision ?? 0));
+  });
+  if (relevant.some(event => event.projectionStatus === 'QUARANTINED')) return 'projectionFailed';
+  return relevant.length ? 'received' : null;
+}
+
+export async function localDraftSource(tx: Prisma.TransactionClient, workspaceId: string, leadId: string, qualifiedLeadId: string) {
+  const delivery = await tx.followupDelivery.findFirst({
+    where: { workspaceId, leadId, qualifiedLeadId }, include: includeDelivery,
+  });
+  if (!delivery) return null;
+  const issue = await pendingProjection(tx, delivery) ?? localIssue(delivery);
+  return { delivery, issue };
+}
+
+export async function readDraftHandoff(
+  prisma: PrismaService, engine: EngineHttp, tenant: OutreachTenant, leadId: string,
+  requested: string | null, linksEnabled: boolean,
+) {
+  const { workspaceId, userId, role } = tenant;
+  const { options, selected, issue } = await prisma.withWorkspace(workspaceId, async tx => {
+    const options = await tx.qualifiedLead.findMany({
+      where: { workspaceId, leadId }, select: { id: true, createdAt: true, icpId: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const qualifiedLeadId = requested ?? (options.length === 1 ? options[0].id : null);
+    if (!options.length) {
+      const received = await tx.eventInbox.findMany({
+        where: { workspaceId, aggregateId: leadId, type: { in: ['LeadQualified', 'LeadQualifiedContactsRefreshed'] } },
+        select: { projectionStatus: true }, distinct: ['projectionStatus'],
+      });
+      const issue = received.some(event => event.projectionStatus === 'QUARANTINED')
+        ? 'projectionFailed' : received.some(event => event.projectionStatus === 'APPLIED')
+          ? 'unlinked' : received.length ? 'received' : 'unreceived';
+      return { options, selected: null, issue };
+    }
+    if (!qualifiedLeadId) return { options, selected: null, issue: 'choose' };
+    if (!options.some(row => row.id === qualifiedLeadId)) return { options, selected: null, issue: 'conflict' };
+    const selected = await localDraftSource(tx, workspaceId, leadId, qualifiedLeadId);
+    return { options, selected, issue: selected ? selected.issue : 'unlinked' };
+  }, { isolationLevel: 'RepeatableRead' });
+
+  const delivery = selected?.delivery;
+  const plan = delivery?.contactPlans[0];
+  const result = {
+    leadId, options, issue: issue as string | null, candidates: [] as Candidate[], checks: [] as string[],
+    selected: delivery ? {
+      deliveryId: delivery.id, engagementId: delivery.engagementId, qualifiedLeadId: delivery.qualifiedLeadId,
+      icpId: delivery.icpId, icpVersion: delivery.icpVersion, buyerCompanyId: delivery.engagement.buyerCompanyId,
+      contactRevision: delivery.contactRevision, validUntil: delivery.validUntil, createdAt: delivery.createdAt,
+      ownerMembershipId: delivery.engagement.ownerMembershipId, ownerState: ownerState(delivery, userId),
+      planStatus: plan?.status === 'available' && plan.validUntil && plan.validUntil.getTime() <= Date.now()
+        ? 'expired' : plan?.status ?? null,
+      missingReason: plan?.missingReason ?? null,
+      recentDrafts: linksEnabled ? delivery.touches.map(touch => ({
+        id: touch.draftId, batchId: touch.draft.batchId, status: touch.draft.status,
+      })) : [],
+      roles: role !== 'admin' ? [] : [...new Set(rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
+        .map(item => text(item.title) || text(item.department)).filter(Boolean))],
+    } : null,
+    companyName: '', countryCode: '', sellerCompanyId: null as string | null, products: [] as string[],
+    source: null as DraftSource | null, liveValidUntil: null as Date | null,
+  };
+  if (!delivery || issue === 'conflict') return result;
+  const [icp, pkg] = await Promise.all([
+    readEngine(engine, tenant, '/icps/' + delivery.icpId),
+    readEngine(engine, tenant, '/leads/' + delivery.leadId + '/package'),
+  ]);
+  const buyer = followupRecord(pkg?.company);
+  const seller = followupUuid(icp?.companyId);
+  if (!icp || !pkg) return { ...result, issue: issue ?? 'unavailable' };
+  if (followupUuid(pkg.lead_id) !== delivery.leadId ||
+      followupUuid(buyer?.canonical_company_id) !== delivery.engagement.buyerCompanyId ||
+      followupUuid(icp.id) !== delivery.icpId || !seller ||
+      (delivery.engagement.sellerCompanyId && delivery.engagement.sellerCompanyId !== seller)) {
+    return { ...result, issue: 'conflict' };
+  }
+  result.companyName = text(buyer?.name);
+  const country = text(buyer?.country).toUpperCase();
+  result.countryCode = /^[A-Z]{2}$/.test(country) ? country : '';
+  result.sellerCompanyId = seller;
+  result.liveValidUntil = qualificationExpiry(pkg.valid_until);
+  if (icp.version !== delivery.icpVersion) return { ...result, issue: issue ?? 'changedProfile' };
+  const response = await engine.call(tenant, 'GET', '/companies/' + seller + '/offerings',
+    { timeoutMs: 5000, redirect: 'error' }).catch(() => null);
+  if (response?.status !== 200) return { ...result, issue: issue ?? 'unavailable' };
+  const scope = sourceProducts(icp, rows(followupRecord(response.body)?.data));
+  result.products = scope?.products ?? [];
+  if (issue) return result;
+  if (!scope) return { ...result, issue: 'missingProducts' };
+  if (!['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(String(pkg.status))) return { ...result, issue: 'notQualified' };
+  if (!['clear', 'cleared_false_positive'].includes(String(followupRecord(pkg.sanctions)?.status))) {
+    return { ...result, issue: 'screening' };
+  }
+  if (!result.liveValidUntil) return { ...result, issue: 'missingExpiry' };
+  if (result.liveValidUntil.getTime() <= Date.now()) return { ...result, issue: 'expired' };
+  const hasPeople = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs).length > 0;
+  const company = hasPeople && role === 'admin' ? followupRecord((await readEngine(
+    engine, tenant, '/canonical-companies/' + delivery.engagement.buyerCompanyId,
+  ))?.company) : null;
+  if (company && (followupUuid(company.id) !== delivery.engagement.buyerCompanyId || company.status === 'SUPPRESSED')) {
+    return { ...result, issue: 'conflict' };
+  }
+  const { candidates, checks } = collectTargets(delivery, pkg, company);
+  result.checks = [...checks];
+  if (!linksEnabled) return { ...result, issue: 'disabled' };
+  if (role !== 'admin') return { ...result, issue: 'admin' };
+  if (result.selected?.ownerState === 'inactive') return { ...result, issue: 'inactiveOwner' };
+  if (!candidates.length) return { ...result, issue: hasPeople && !company ? 'unavailable' : 'noEmail' };
+  try {
+    const blocked = await new EngineOutreachDncChecker(engine).check(tenant, candidates.map(item => item.email));
+    const consents = await prisma.withWorkspace(workspaceId, tx => tx.outreachConsent.findMany({
+      where: { workspaceId, channel: 'email', contactRef: { in: candidates.map(item => item.contactRef) } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], distinct: ['contactRef'],
+      select: { contactRef: true, status: true },
+    }));
+    const optedOut = new Set(consents.filter(row => row.status === 'OPT_OUT').map(row => row.contactRef));
+    result.candidates = candidates.filter(item => !blocked.has(item.email) && !optedOut.has(item.contactRef));
+    if (result.candidates.length < candidates.length) result.checks.push('suppressed');
+    if (!result.candidates.length) return { ...result, issue: 'suppressed' };
+  } catch {
+    return { ...result, issue: 'checkFailed' };
+  }
+  result.source = sourceIdentity(delivery, seller, scope.facts);
+  return result;
+}
+
+// Re-read under the projection and recipient locks before committing the touch.
+export async function currentDraftDelivery(
+  tx: Prisma.TransactionClient, source: DraftSource, deliveryId: string, engagementId: string, contactRef: string,
+) {
+  const { workspaceId, leadId, qualifiedLeadId, sellerCompanyId } = source;
+  const local = await localDraftSource(tx, workspaceId, leadId, qualifiedLeadId);
+  if (!local || local.issue) return null;
+  const delivery = local.delivery;
+  if (delivery.id !== deliveryId || delivery.engagementId !== engagementId ||
+      (delivery.engagement.sellerCompanyId && delivery.engagement.sellerCompanyId !== sellerCompanyId) ||
+      ownerState(delivery, '') === 'inactive') return null;
+  const expected = sourceIdentity(delivery, sellerCompanyId, source);
+  if (!sameDraftSource(expected, source)) return null;
+  const consent = await tx.outreachConsent.findFirst({
+    where: { workspaceId, contactRef, channel: 'email' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
+  });
+  return consent?.status === 'OPT_OUT' ? null : delivery;
+}
+
+export function sameDraftSource(expected: DraftSource, supplied: DraftSource) {
+  return isDeepStrictEqual(expected, supplied);
+}

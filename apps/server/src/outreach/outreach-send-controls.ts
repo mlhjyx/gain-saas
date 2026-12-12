@@ -146,9 +146,8 @@ export type DraftControlVerdict =
   | { action: 'DEFER'; code: string };
 
 /**
- * 单批发送期间的控制面状态：开始前从台账恢复计数，发送成功后递进。
+ * 准发事务持有工作空间锁时从已提交的台账恢复用量，快照只用于本次判定。
  * 生效上限 = min(env 配置, 授权 scope caps)——授权可以收紧、不能放宽 env。
- * v1 为进程内状态 + 台账回读（无 outreach_mailbox_counter 表；表驱动版在 P4-02 完整落地）。
  */
 export interface BatchControlState {
   dailySent: number;
@@ -156,15 +155,15 @@ export interface BatchControlState {
   dailyCap: number;
   weeklyCap: number;
   domainHourlyCap: number;
-  /** 本小时各收件域已发送数（含本批已成功发送）。 */
+  /** 本小时各收件域用量（含交接待核）。 */
   hourlyByDomain: Map<string, number>;
-  /** 今日发件信箱已发送的 catch-all 邮件数（含本批已成功发送）。 */
+  /** 今日发件信箱的 catch-all 用量（含交接待核）。 */
   catchAllDailySent: number;
   /** 发件信箱每日 catch-all 上限（送达风险控量）。 */
   catchAllMailboxDailyCap: number;
   /** 同一收件域每日 catch-all 首封上限（送达风险控量）。 */
   catchAllDomainDailyCap: number;
-  /** 今日各收件域已发送的 catch-all 邮件数（工作空间级，含本批已成功发送）。 */
+  /** 今日各收件域的 catch-all 用量（工作空间级，含交接待核）。 */
   catchAllDailyByDomain: Map<string, number>;
 }
 
@@ -227,7 +226,7 @@ export class OutreachSendControls {
     @Inject(APP_CONFIG) config: AppConfig,
     @Optional() private readonly crypto?: PiiCryptoService,
   ) {
-    this.mailbox = config.OUTREACH_SMTP_FROM_ADDRESS ?? 'unconfigured';
+    this.mailbox = config.OUTREACH_SMTP_FROM_ADDRESS?.trim().toLowerCase() || 'unconfigured';
     this.dailyCap = config.OUTREACH_MAILBOX_DAILY_CAP;
     this.weeklyCap = config.OUTREACH_MAILBOX_WEEKLY_CAP;
     this.domainHourlyCap = config.OUTREACH_DOMAIN_HOURLY_CAP;
@@ -307,7 +306,7 @@ export class OutreachSendControls {
   }
 
   /**
-   * 恢复本批开始时的计数器（日/周按发件信箱，小时按收件域）。
+   * 恢复本次准发时的计数器（日/周按发件信箱，小时按收件域）。
    * 上限取 min(env, 信箱资产, 授权 caps)；用量优先读资产计数表（P4-02），
    * 无资产/无计数时回退台账计数（单信箱降级模式）。
    */
@@ -346,54 +345,43 @@ export class OutreachSendControls {
     );
     const weekStart = new Date(now.getTime() - 7 * 86_400_000);
     const hourStart = new Date(now.getTime() - 3_600_000);
-    const [ledgerDaily, ledgerWeekly, hourlyRows, unconfirmed, catchAllEvents] =
-      await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+    const workspaceId = tenant.workspaceId;
+    // 按准发时间归属，迟到的确认不会把昨日动作挪到今日。旧版无交接状态时沿用 sentAt。
+    const acceptedSince = (since: Date) => ({
+      workspaceId, mailboxAddress: { equals: mailboxAddress, mode: 'insensitive' as const },
+      status: 'SENT' as const,
+      OR: [
+        { deliveryState: 'ACCEPTED' as const, createdAt: { gte: since } },
+        { deliveryState: null, sentAt: { gte: since } },
+      ],
+    });
+    const [ledgerDaily, ledgerWeekly, hourlyRows, unconfirmed, catchAllEvents, released] =
+      await this.prisma.withWorkspace(workspaceId, (tx) =>
         Promise.all([
-          tx.outreachSend.count({
-            where: {
-              workspaceId: tenant.workspaceId,
-              mailboxAddress,
-              status: 'SENT',
-              sentAt: { gte: dayStart },
-            },
-          }),
-          tx.outreachSend.count({
-            where: {
-              workspaceId: tenant.workspaceId,
-              mailboxAddress,
-              status: 'SENT',
-              sentAt: { gte: weekStart },
-            },
-          }),
+          tx.outreachSend.count({ where: acceptedSince(dayStart) }),
+          tx.outreachSend.count({ where: acceptedSince(weekStart) }),
           tx.outreachSend.findMany({
-            where: {
-              workspaceId: tenant.workspaceId,
-              mailboxAddress,
-              status: 'SENT',
-              sentAt: { gte: hourStart },
-            },
+            where: acceptedSince(hourStart),
             select: { recipientEmail: true },
           }),
           tx.outreachSend.findMany({
             where: {
-              workspaceId: tenant.workspaceId,
-              mailboxAddress,
+              workspaceId,
+              mailboxAddress: { equals: mailboxAddress, mode: 'insensitive' },
               status: 'FAILED',
-              deliveryState: 'UNCONFIRMED',
+              OR: [{ deliveryState: 'UNCONFIRMED' }, { deliveryState: null }],
               createdAt: { gte: weekStart },
             },
             select: { recipientEmail: true, createdAt: true },
           }),
-          typeof tx.outreachBatchEvent?.findMany === 'function'
-            ? tx.outreachBatchEvent.findMany({
-                where: {
-                  workspaceId: tenant.workspaceId,
-                  type: 'CATCH_ALL_SEND_RECORDED',
-                  createdAt: { gte: dayStart },
-                },
-                select: { detail: true },
-              })
-            : Promise.resolve([]),
+          tx.outreachBatchEvent.findMany({
+            where: { workspaceId, type: 'CATCH_ALL_SEND_RECORDED', createdAt: { gte: dayStart } },
+            select: { detail: true },
+          }),
+          tx.outreachSend.findMany({
+            where: { workspaceId, deliveryState: 'NOT_SENT', createdAt: { gte: dayStart } },
+            select: { id: true },
+          }),
         ]),
       );
     // 不明交接可能已被接受。只在限额计算中占位，发送指标仍以确认回执为准。
@@ -409,18 +397,25 @@ export class OutreachSendControls {
             OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL,
           )
         : row.recipientEmail;
-      const domain = email.split('@')[1]?.toLowerCase();
+      const domain = email.split('@')[1]?.trim().toLowerCase();
       if (!domain) continue;
       hourlyByDomain.set(domain, (hourlyByDomain.get(domain) ?? 0) + 1);
     }
     const catchAllDailyByDomain = new Map<string, number>();
     let catchAllDailySent = 0;
+    // 新事件与准发同事务写入，同一次尝试只占一次。未确认一直占位，只有明确未发才释放。
+    // 旧事件没有 sendId，保留其原有用量，不能靠猜测释放。
+    const excluded = new Set(released.map((row) => row.id));
     for (const event of catchAllEvents) {
       const detail =
         event.detail && typeof event.detail === 'object' && !Array.isArray(event.detail)
           ? (event.detail as Record<string, unknown>)
           : null;
       if (!detail) continue;
+      if (typeof detail.sendId === 'string') {
+        if (excluded.has(detail.sendId)) continue;
+        excluded.add(detail.sendId);
+      }
       const eventMailbox =
         typeof detail.mailboxAddress === 'string' ? detail.mailboxAddress.trim().toLowerCase() : '';
       const eventDomain =
@@ -468,7 +463,7 @@ export class OutreachSendControls {
     if (local.minutes < this.windowStart || local.minutes >= this.windowEnd) {
       return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
     }
-    const domain = input.recipientEmail.split('@')[1]?.toLowerCase() ?? '';
+    const domain = input.recipientEmail.split('@')[1]?.trim().toLowerCase() ?? '';
     if (domain && (state.hourlyByDomain.get(domain) ?? 0) >= state.domainHourlyCap) {
       return { action: 'DEFER', code: 'OUTREACH_DOMAIN_RATE_LIMITED' };
     }
@@ -492,29 +487,6 @@ export class OutreachSendControls {
       }
     }
     return { action: 'SEND' };
-  }
-
-  /** 确认接收或可能已接收时，递进本批限额计数。 */
-  recordSent(
-    state: BatchControlState,
-    recipientEmail: string,
-    opts?: { isCatchAll?: boolean },
-  ): void {
-    state.dailySent += 1;
-    state.weeklySent += 1;
-    const domain = recipientEmail.split('@')[1]?.toLowerCase();
-    if (domain) {
-      state.hourlyByDomain.set(domain, (state.hourlyByDomain.get(domain) ?? 0) + 1);
-    }
-    if (opts?.isCatchAll) {
-      state.catchAllDailySent += 1;
-      if (domain) {
-        state.catchAllDailyByDomain.set(
-          domain,
-          (state.catchAllDailyByDomain.get(domain) ?? 0) + 1,
-        );
-      }
-    }
   }
 
   mailboxAddress(): string {

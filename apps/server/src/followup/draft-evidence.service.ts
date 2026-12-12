@@ -1,5 +1,5 @@
 import { ConflictException, Inject, Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { EngineHttp } from '../bff/engine-http.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -7,16 +7,25 @@ import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
 import { followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
+import { draftSourceSchema, readDraftHandoff, sameDraftSource, currentDraftDelivery, type DraftSource } from './draft-source.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
 export interface FollowupDraftChoice {
+  origin?: 'manual' | 'delivery';
+  source?: DraftSource;
   engagementId?: string;
   deliveryId?: string;
   contactId?: string;
   contactPointId?: string | null;
   companyChannelRef?: string;
 }
+
+type DraftChoice = FollowupDraftChoice & {
+  companyName?: string | null;
+  countryCode?: string | null;
+  attachments?: readonly { documentId: string }[];
+};
 
 type Selection = {
   engagementId: string;
@@ -25,6 +34,18 @@ type Selection = {
   contactPointId: string | null;
   companyChannelRef: string | null;
 };
+
+export type VerifiedSelection = Selection & {
+  source: DraftSource;
+  liveValidUntil: Date;
+  email: string;
+};
+
+export function isSourcedDraft(choice: FollowupDraftChoice) {
+  return choice.origin === 'delivery' || choice.source !== undefined ||
+    choice.deliveryId !== undefined || choice.engagementId !== undefined ||
+    choice.contactId !== undefined || choice.companyChannelRef !== undefined;
+}
 
 type ProjectedDelivery = Prisma.FollowupDeliveryGetPayload<{
   include: { engagement: { select: { buyerCompanyId: true } }; qualifiedLead: { select: { snapshot: true } } };
@@ -77,43 +98,54 @@ export class FollowupDraftEvidenceService {
   ) {}
 
   async select(
-    tenant: OutreachTenant, choice: FollowupDraftChoice, contactRef: string, email: string,
-  ): Promise<Selection | null> {
-    if (choice.deliveryId === undefined && choice.engagementId === undefined &&
-        choice.contactId === undefined && choice.companyChannelRef === undefined) return null;
+    tenant: OutreachTenant, choice: DraftChoice, contactRef: string, email: string,
+  ): Promise<VerifiedSelection> {
+    if (!choice.source) rejectLink();
+    return this.verifySelection(tenant, choice, contactRef, email);
+  }
+
+  private async verifySelection(
+    tenant: OutreachTenant, choice: DraftChoice, contactRef: string, email: string,
+    legacyDelivery?: ProjectedDelivery,
+  ): Promise<VerifiedSelection> {
+    const original = choice.source ?? legacyDelivery;
     const deliveryId = followupUuid(choice.deliveryId);
     const engagementId = followupUuid(choice.engagementId);
-    if (!deliveryId || !engagementId || tenant.role !== 'admin' || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
+    if (!original || !deliveryId || !engagementId || choice.origin !== 'delivery' ||
+        original.workspaceId !== tenant.workspaceId || tenant.role !== 'admin' ||
+        !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
     const keyring = this.crypto.requireKeyring();
-    const delivery = await this.prisma.withWorkspace(tenant.workspaceId, tx => tx.followupDelivery.findFirst({
-      where: { workspaceId: tenant.workspaceId, id: deliveryId, engagementId }, include: deliveryRelations,
-    }));
-    if (!delivery) rejectLink();
-    const snapshot = checkedSnapshot(delivery);
-    const pkg = await this.readPackage(delivery);
-    if (choice.contactId === undefined) {
-      const buyerId = delivery.engagement.buyerCompanyId;
-      const value = `${buyerId}:email:${email}`;
+    const current = await readDraftHandoff(this.prisma, this.engine, tenant,
+      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED);
+    const source = current.source;
+    if (!source || !current.selected || !current.liveValidUntil || current.issue ||
+        current.selected.deliveryId !== deliveryId || current.selected.engagementId !== engagementId ||
+        (choice.source && !sameDraftSource(source, choice.source)) ||
+        (choice.countryCode?.trim().toUpperCase() ?? '') !== current.countryCode ||
+        (choice.companyName?.trim() ?? '') !== current.companyName) rejectLink();
+    const target = current.candidates.find(item => item.contactRef === followupUuid(contactRef) &&
+      item.contactPointId === (choice.contactPointId ?? null) && item.email === email);
+    if (!target) rejectLink();
+    if (choice.attachments?.length) {
+      const result = await this.engine.call(tenant, 'GET', '/companies/' + source.sellerCompanyId + '/seller-documents',
+        { timeoutMs: 5000, redirect: 'error' }).catch(() => null);
+      const docs = records(followupRecord(result?.body)?.data);
+      if (result?.status !== 200 || !choice.attachments.every(attachment =>
+        docs.some(doc => doc.id === attachment.documentId && String(doc.status).toLowerCase() === 'ready'))) rejectLink();
+    }
+    const verified = { deliveryId, engagementId, source, liveValidUntil: current.liveValidUntil, email };
+    if (target.kind === 'company_channel') {
+      if (choice.contactId !== undefined || choice.contactPointId != null) rejectLink();
+      const value = source.buyerCompanyId + ':email:' + email;
       const purpose = 'followup.company_email';
       const allowed = computeAllPiiBlindIndexes(keyring, tenant.workspaceId, value, purpose);
       const companyChannelRef = choice.companyChannelRef ?? this.crypto.blindIndex(tenant.workspaceId, value, purpose);
-      if (followupUuid(contactRef) !== buyerId || choice.contactPointId != null || !companyChannelRef ||
-          !allowed.includes(companyChannelRef) ||
-          !containsCompanyEmail(snapshot.company_channels, email) || !containsCompanyEmail(pkg.company_channels, email)) rejectLink();
-      return { deliveryId, engagementId, contactId: null, contactPointId: null, companyChannelRef };
+      if (!companyChannelRef || !allowed.includes(companyChannelRef)) rejectLink();
+      return { ...verified, contactId: null, contactPointId: null, companyChannelRef };
     }
-
-    const contactId = followupUuid(choice.contactId);
-    const contactPointId = followupUuid(choice.contactPointId);
-    if (!contactId || !contactPointId || followupUuid(contactRef) !== contactId ||
-        choice.companyChannelRef !== undefined || !hasDeliveredContact(snapshot, contactId)) rejectLink();
-    const result = await this.engine.call(tenant, 'GET', `/canonical-companies/${delivery.engagement.buyerCompanyId}`, { timeoutMs: 5000 });
-    const company = followupRecord(followupRecord(followupRecord(result.body)?.data)?.company);
-    const contact = records(company?.contacts).find(row => followupUuid(row.id) === contactId);
-    if (result.status !== 200 || followupUuid(company?.id) !== delivery.engagement.buyerCompanyId ||
-        !records(contact?.contactPoints).some(point => followupUuid(point.id) === contactPointId &&
-          point.type === 'email' && point.status === 'VALID' && emailValue(point.value) === email)) rejectLink();
-    return { deliveryId, engagementId, contactId, contactPointId, companyChannelRef: null };
+    if (!target.contactPointId || followupUuid(choice.contactId) !== target.contactRef ||
+        choice.companyChannelRef !== undefined) rejectLink();
+    return { ...verified, contactId: target.contactRef, contactPointId: target.contactPointId, companyChannelRef: null };
   }
 
   /** Package read uses the existing scoped service identity, including in the sender worker. */
@@ -141,17 +173,69 @@ export class FollowupDraftEvidenceService {
     return rejectLink();
   }
 
-  async verifySend(workspaceId: string, draftId: string, email: string): Promise<string | null> {
-    const touch = await this.prisma.withWorkspace(workspaceId, tx => tx.followupTouch.findUnique({
-      where: { workspaceId_draftId: { workspaceId, draftId } },
-      include: { delivery: { include: deliveryRelations } },
-    }));
-    if (!touch) return null;
-    if (!this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
+  async verifySend(
+    workspaceId: string,
+    draftId: string,
+    email: string,
+    context: {
+      tenant: OutreachTenant;
+      batchId: string;
+      draft: { contactRef: string; contactPointId?: string | null; companyName?: string | null; countryCode?: string | null };
+    },
+  ): Promise<(VerifiedSelection & { touchId: string }) | null> {
+    const { tenant, batchId, draft } = context;
+    if (tenant.workspaceId !== workspaceId) rejectLink();
+    const { touch, proof, legacy } = await this.prisma.withWorkspace(workspaceId, async tx => {
+      const touch = await tx.followupTouch.findUnique({
+        where: { workspaceId_draftId: { workspaceId, draftId } },
+        include: { delivery: { include: deliveryRelations } },
+      });
+      // A deleted delivery can cascade to its touch. The immutable draft event
+      // keeps this from silently turning a sourced message into a manual one.
+      const proof = await tx.outreachBatchEvent.findFirst({
+        where: {
+          workspaceId, batchId, type: { in: ['DRAFT_ADDED', 'DRAFT_EDITED'] },
+          AND: [
+            { detail: { path: ['draftId'], equals: draftId } },
+            { detail: { path: ['source'], not: Prisma.AnyNull } },
+          ],
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { detail: true },
+      });
+      // Before source snapshots were recorded, DRAFT_ADDED contained exactly
+      // these two identifiers. Missing events and partial proofs cannot qualify.
+      const legacy = touch && !proof ? await tx.outreachBatchEvent.findFirst({
+        where: { workspaceId, batchId, type: 'DRAFT_ADDED', detail: { path: ['draftId'], equals: draftId } },
+        select: { detail: true },
+      }) : null;
+      return { touch, proof, legacy };
+    });
+    if (!touch && !proof) return null;
+    const detail = followupRecord(proof?.detail ?? legacy?.detail);
+    if (!touch || !detail || detail.draftId !== draftId || detail.contactRef !== draft.contactRef ||
+        (!touch.contactId && !touch.companyChannelRef) ||
+        touch.contactPointId !== (draft.contactPointId ?? null) ||
+        touch.delivery.id !== touch.deliveryId || touch.delivery.engagementId !== touch.engagementId) rejectLink();
+    let source: DraftSource | undefined;
+    if (proof) {
+      const parsed = draftSourceSchema.safeParse(detail.source);
+      if (!parsed.success || detail.deliveryId !== touch.deliveryId || detail.engagementId !== touch.engagementId) rejectLink();
+      source = parsed.data;
+    } else if (Object.keys(detail).length !== 2 || touch.operationKey !== draftId ||
+        touch.origin !== 'seller_draft' || touch.channel !== 'email') rejectLink();
     this.requireCurrentLink(touch, email);
+    // Reuse the creation-time validation against the current seller, product
+    // revision, buyer, person, point and address. Never auto-substitute a target.
+    const verified = await this.verifySelection(tenant, {
+      origin: 'delivery', source, deliveryId: touch.deliveryId,
+      engagementId: touch.engagementId, contactPointId: touch.contactPointId,
+      contactId: touch.contactId ?? undefined, companyChannelRef: touch.companyChannelRef ?? undefined,
+      companyName: draft.companyName, countryCode: draft.countryCode,
+    }, draft.contactRef, email, touch.delivery);
     const pkg = await this.readPackage(touch.delivery);
     if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, email)) rejectLink();
-    return touch.id;
+    return { ...verified, touchId: touch.id };
   }
 
   requireCurrentLink(selection: Selection & { delivery: ProjectedDelivery }, email: string) {
@@ -160,12 +244,19 @@ export class FollowupDraftEvidenceService {
       : !containsCompanyEmail(snapshot.company_channels, email)) rejectLink();
   }
 
-  async bindDraft(tx: Prisma.TransactionClient, workspaceId: string, draftId: string, selection: Selection, email: string) {
-    const delivery = await tx.followupDelivery.findFirst({
-      where: { workspaceId, id: selection.deliveryId, engagementId: selection.engagementId }, include: deliveryRelations,
-    });
+  async recheckDraft(tx: Prisma.TransactionClient, workspaceId: string, selection: VerifiedSelection) {
+    const { source, deliveryId, engagementId, contactId, liveValidUntil } = selection;
+    if (source.workspaceId !== workspaceId || liveValidUntil.getTime() <= Date.now()) rejectLink();
+    const delivery = await currentDraftDelivery(tx, source, deliveryId, engagementId, contactId ?? source.buyerCompanyId);
     if (!delivery) rejectLink();
-    this.requireCurrentLink({ ...selection, delivery }, email);
-    await tx.followupTouch.create({ data: { workspaceId, draftId, ...selection, operationKey: draftId } });
+    this.requireCurrentLink({ ...selection, delivery }, selection.email);
+  }
+
+  async bindDraft(tx: Prisma.TransactionClient, workspaceId: string, draftId: string, selection: VerifiedSelection) {
+    await this.recheckDraft(tx, workspaceId, selection);
+    const { deliveryId, engagementId, contactId, contactPointId, companyChannelRef } = selection;
+    await tx.followupTouch.create({ data: {
+      workspaceId, draftId, deliveryId, engagementId, contactId, contactPointId, companyChannelRef, operationKey: draftId,
+    } });
   }
 }
