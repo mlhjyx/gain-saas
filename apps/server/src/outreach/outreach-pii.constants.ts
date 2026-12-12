@@ -119,7 +119,10 @@ export function sanitizeMailboxRow(row: {
     oauthTokenExpiresAt: row.oauthTokenExpiresAt ?? null,
     lastVerifiedAt: row.lastVerifiedAt ?? null,
     lastVerifyStatus: row.lastVerifyStatus ?? null,
-    lastVerifyError: row.lastVerifyError ?? null,
+    // 历史记录可能含第三方响应原文。仅向客户端提供自检生成的固定分类。
+    lastVerifyError: row.lastVerifyError
+      && /^(?:SMTP|IMAP): (?:AUTH|BLOCKED|DNS|NETWORK|TIMEOUT|TLS|UNAVAILABLE|FAILED)(?: \| IMAP: (?:AUTH|BLOCKED|DNS|NETWORK|TIMEOUT|TLS|UNAVAILABLE|FAILED))?$/.test(row.lastVerifyError)
+      ? row.lastVerifyError : null,
     dailyCap: row.dailyCap,
     weeklyCap: row.weeklyCap,
     warmupStage: row.warmupStage,

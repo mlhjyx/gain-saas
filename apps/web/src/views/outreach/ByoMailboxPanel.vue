@@ -9,7 +9,6 @@ import { failureText } from '#/api/gainos';
 import {
   outreachByoApi,
   type ByoMailboxView,
-  type MailboxConnectionTestResult,
   type OAuthStartResult,
   type SenderDomainView,
   type VerifyDomainDnsResult,
@@ -38,7 +37,6 @@ const mailboxes = ref<ByoMailboxView[]>([]);
 const domains = ref<SenderDomainView[]>([]);
 const errorMessage = ref<string | null>(null);
 const oauthLinkResult = ref<OAuthStartResult | null>(null);
-const lastConnResult = ref<MailboxConnectionTestResult | null>(null);
 const latestDnsResult = ref<VerifyDomainDnsResult | null>(null);
 
 const creating = ref(false);
@@ -176,7 +174,6 @@ async function testConnection(mb: ByoMailboxView): Promise<void> {
   errorMessage.value = null;
   try {
     const result = await outreachByoApi.testConnection(mb.id);
-    lastConnResult.value = result;
     if (result.ready) {
       feedback.message.success(
         $t('outreach-byo.testConnSuccess', { smtpMs: result.smtp.latencyMs ?? 0 }),
@@ -265,6 +262,25 @@ function verifyLabel(status?: string | null): string {
   if (status === 'OK') return $t('outreach-byo.verifyOk');
   if (status) return $t('outreach-byo.verifyNotPassed');
   return $t('outreach-byo.verifyPending');
+}
+
+// 旧记录可能含未脱敏的服务器原文，只显示已知分类。
+function connectionErrors(mailbox: ByoMailboxView): string[] {
+  if (mailbox.lastVerifyStatus !== 'FAILED') return [];
+  const messages: Record<string, string> = {
+    AUTH: $t('outreach-byo.connAuth'),
+    BLOCKED: $t('outreach-byo.connBlocked'),
+    DNS: $t('outreach-byo.connDns'),
+    NETWORK: $t('outreach-byo.connNetwork'),
+    TIMEOUT: $t('outreach-byo.connTimeout'),
+    TLS: $t('outreach-byo.connTls'),
+    UNAVAILABLE: $t('outreach-byo.connUnavailable'),
+  };
+  return (mailbox.lastVerifyError ?? '').split(' | ').flatMap((entry) => {
+    const [, protocol, code] = /^(SMTP|IMAP): ([A-Z]+)$/.exec(entry) ?? [];
+    if (!protocol || !code) return [];
+    return [protocol + ' · ' + (messages[code] ?? $t('outreach-byo.connFailed'))];
+  });
 }
 
 function fmtTime(val?: string | null): string {
@@ -451,6 +467,11 @@ onMounted(() => {
               <GsTag :tone="verifyTone(record.lastVerifyStatus)">
                 {{ verifyLabel(record.lastVerifyStatus) }}
               </GsTag>
+              <span
+                v-for="reason in connectionErrors(record as ByoMailboxView)"
+                :key="reason"
+                class="whitespace-normal text-xs"
+              >{{ reason }}</span>
               <span v-if="record.lastVerifiedAt" class="text-xs text-[var(--gs-fg-subtle)]">
                 {{ fmtTime(record.lastVerifiedAt) }}
               </span>

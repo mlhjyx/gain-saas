@@ -14,7 +14,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { resolveAndAssertSafeMailHost } from './outreach-host-guard.js';
+import { resolveAndAssertSafeMailHost, retryableMailConnectError } from './outreach-host-guard.js';
 import { MAX_RAW_EMAIL_BYTES, parseEmail } from './outreach-email-ingest.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
@@ -30,6 +30,7 @@ import {
   DEFAULT_OUTREACH_CONCURRENCY,
   DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
   MailboxBackoffTracker,
+  OutreachOperationTimeoutError,
   clampConcurrency,
   resolveRuntimeTimeoutMs,
   runBoundedPool,
@@ -112,7 +113,23 @@ export class ImapFlowClient implements OutreachImapClient {
       DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
     );
 
-    let host: string;
+    const deadline = Date.now() + timeoutMs;
+    return runWithHardTimeout(timeoutMs, (timeoutSignal) => {
+      const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
+      return this.runClient(credentials, fn, options, signal, deadline, timeoutMs);
+    }, { label: 'IMAP' });
+  }
+
+  private async runClient<T>(
+    credentials: OutreachImapCredentials | undefined,
+    fn: (client: ImapFlow, signal: AbortSignal) => Promise<T>,
+    options: OutreachImapCallOptions,
+    signal: AbortSignal,
+    deadline: number,
+    timeoutMs: number,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    let hosts: string[];
     let port: number;
     let secure: boolean;
     let mailboxName: string;
@@ -123,9 +140,13 @@ export class ImapFlowClient implements OutreachImapClient {
         credentials.host,
         credentials.port,
         'imap',
-        { allowPrivate: this.config.OUTREACH_BYO_ALLOW_PRIVATE_HOSTS === true },
+        {
+          allowPrivate: this.config.OUTREACH_BYO_ALLOW_PRIVATE_HOSTS === true,
+          dohProvider: this.config.OUTREACH_BYO_DOH_PROVIDER,
+          signal,
+        },
       );
-      host = checked.resolvedAddress ?? checked.host;
+      hosts = checked.addresses;
       port = checked.port;
       secure = credentials.secure;
       mailboxName = credentials.mailbox || 'INBOX';
@@ -137,7 +158,7 @@ export class ImapFlowClient implements OutreachImapClient {
       if (!this.config.OUTREACH_IMAP_HOST || !this.config.OUTREACH_IMAP_USER) {
         throw new Error('IMAP 未配置（OUTREACH_IMAP_HOST/OUTREACH_IMAP_USER）');
       }
-      host = this.config.OUTREACH_IMAP_HOST;
+      hosts = [this.config.OUTREACH_IMAP_HOST];
       port = this.config.OUTREACH_IMAP_PORT;
       secure = true;
       mailboxName = this.config.OUTREACH_IMAP_MAILBOX;
@@ -147,14 +168,14 @@ export class ImapFlowClient implements OutreachImapClient {
       };
     }
 
-    const client = new ImapFlow({
+    const createClient = (host: string, connectionTimeout: number) => new ImapFlow({
       host,
       port,
       secure,
       // 143 端口非直连 TLS 模式强制要求 STARTTLS 升级，拒绝明文传输凭据（防降级攻击）
       ...(!secure ? { doSTARTTLS: true } : {}),
       auth,
-      connectionTimeout: timeoutMs,
+      connectionTimeout,
       greetingTimeout: timeoutMs,
       socketTimeout: timeoutMs,
       tls: {
@@ -164,57 +185,46 @@ export class ImapFlowClient implements OutreachImapClient {
       logger: false,
     });
 
+    let client: ImapFlow | undefined;
     const forceClose = () => {
       try {
-        client.close();
+        client?.close();
       } catch {
-        // 销毁挂死 socket 时忽略二次关闭异常
+        // 已销毁的连接不需要重复清理。
       }
     };
-
-    const parentSignal = options.signal;
-    if (parentSignal?.aborted) {
-      forceClose();
-      throw parentSignal.reason instanceof Error
-        ? parentSignal.reason
-        : new Error('IMAP operation aborted');
-    }
-    const onParentAbort = () => forceClose();
-    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
-
+    signal.addEventListener('abort', forceClose, { once: true });
     try {
-      return await runWithHardTimeout(
-        timeoutMs,
-        async (timeoutSignal) => {
-          const onTimeoutAbort = () => forceClose();
-          timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
-          try {
-            await client.connect();
-            if (!client.secureConnection) {
-              throw new Error('IMAP 服务器未启用 TLS/STARTTLS 加密通道，已拒绝拉取');
-            }
-            const lock = await client.getMailboxLock(mailboxName, { readOnly: options.readOnly });
-            try {
-              return await fn(client, timeoutSignal);
-            } finally {
-              lock.release();
-            }
-          } finally {
-            timeoutSignal.removeEventListener('abort', onTimeoutAbort);
-            if (timeoutSignal.aborted || parentSignal?.aborted) {
-              forceClose();
-            } else {
-              await client.logout().catch(() => forceClose());
-            }
-          }
-        },
-        {
-          label: `IMAP ${credentials?.host ?? host}`,
-          onTimeoutCleanup: forceClose,
-        },
-      );
+      for (let i = 0; ; i++) {
+        signal.throwIfAborted();
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new OutreachOperationTimeoutError(timeoutMs, 'IMAP');
+        client = createClient(hosts[i]!, Math.ceil(remaining / (hosts.length - i)));
+        try {
+          await client.connect();
+          break;
+        } catch (error) {
+          // ImapFlow 在传输层接通时设置 connectedAt，此后不可重放认证。
+          const connected = client.connectedAt !== null;
+          forceClose();
+          client = undefined;
+          if (connected || i + 1 >= hosts.length || !retryableMailConnectError(error)) throw error;
+        }
+      }
+      signal.throwIfAborted();
+      if (!client.secureConnection) {
+        throw new Error('IMAP 服务器未启用 TLS/STARTTLS 加密通道，已拒绝拉取');
+      }
+      const lock = await client.getMailboxLock(mailboxName, { readOnly: options.readOnly });
+      try {
+        signal.throwIfAborted();
+        return await fn(client, signal);
+      } finally {
+        lock.release();
+      }
     } finally {
-      parentSignal?.removeEventListener('abort', onParentAbort);
+      if (client && !signal.aborted) await client.logout().catch(forceClose);
+      signal.removeEventListener('abort', forceClose);
     }
   }
 
