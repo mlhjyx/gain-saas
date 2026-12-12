@@ -4104,6 +4104,64 @@
         ]
       }
     },
+    "/api/v1/outreach/dnc/workspace/check-whatsapp-service": {
+      "post": {
+        "operationId": "OutreachDncController_checkWhatsAppByService_v1",
+        "parameters": [
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckWhatsAppServiceDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppressed"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "suppressed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "服务端复查同一空间的 WhatsApp 和电话禁联，仅返回布尔值",
+        "tags": [
+          "Outreach"
+        ]
+      }
+    },
     "/api/v1/outreach/dnc/workspace/suppress-service": {
       "post": {
         "description": "服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。",
@@ -4649,7 +4707,7 @@
     },
     "/api/v1/outreach/contact-eligibility": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions；未找到按 UNKNOWN 处理（found=false，调用方必须 fail closed）。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
         "operationId": "ContactEligibilityController_check_v1",
         "parameters": [
           {
@@ -4798,17 +4856,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-Execution-Budget-Grant",
-            "in": "header",
-            "description": "SaaS signed authority bound to this exact workspace mutation",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
-            }
           }
         ],
         "requestBody": {
@@ -4834,134 +4881,6 @@
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/CompanyDto"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "402": {
-            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "EXECUTION_BUDGET_GRANT_REUSED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
                     }
                   }
                 }
@@ -5062,7 +4981,7 @@
     },
     "/api/v1/companies/{companyId}/understanding/retry": {
       "post": {
-        "description": "只允许对最近一次理解失败、仍为 DRAFT 的档案重试；成功时重新入队理解工作流。原创建请求的 Grant 已消费，调用方必须先为 `POST /companies/:companyId/understanding/retry` 取新 quote 并签发 Grant。",
+        "description": "只允许对最近一次理解失败、仍为 DRAFT 的档案重试。成功后重新入队理解工作流。",
         "operationId": "CompanyController_retryUnderstanding_v1",
         "parameters": [
           {
@@ -5071,17 +4990,6 @@
             "in": "path",
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "X-Execution-Budget-Grant",
-            "in": "header",
-            "description": "SaaS signed authority bound to this exact workspace mutation",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
             }
           }
         ],
@@ -5113,134 +5021,6 @@
                 }
               }
             }
-          },
-          "402": {
-            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "EXECUTION_BUDGET_GRANT_REUSED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
           }
         },
         "security": [
@@ -5248,7 +5028,7 @@
             "bearer": []
           }
         ],
-        "summary": "重试最近一次失败的企业官网理解（需要新的 Execution Budget Grant）",
+        "summary": "重试最近一次失败的企业官网理解",
         "tags": [
           "Companies"
         ],
@@ -5363,7 +5143,7 @@
         "description": "按 id 取单个企业画像。资源属于其他 workspace 时返回 404，而不是 403——不泄露存在性。"
       },
       "patch": {
-        "description": "本接口只保存档案，不触发理解或消费 Grant。如需启动理解，调用方需为 `POST /companies/:companyId/understanding/retry` 另取 quote 与 Grant。",
+        "description": "本接口只保存档案，不触发理解或消费 Grant。如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。",
         "operationId": "CompanyController_update_v1",
         "parameters": [
           {
@@ -12228,22 +12008,11 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-Execution-Budget-Grant",
-            "in": "header",
-            "description": "SaaS signed authority bound to this exact workspace mutation",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
-            }
           }
         ],
         "requestBody": {
           "required": false,
-          "description": "Required for execution. An absent body is rejected before authority consumption with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED.",
+          "description": "Required for execution. An absent body is rejected with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED.",
           "content": {
             "application/json": {
               "schema": {
@@ -12266,8 +12035,52 @@
                     "data": {
                       "type": "object",
                       "additionalProperties": true,
-                      "description": "联系人发现结果（新建联系人/联系点计数）",
+                      "description": "当前可见联系人与本次实际写入的差异",
                       "properties": {
+                        "writeDelta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "created",
+                            "merged",
+                            "modified",
+                            "newChannels",
+                            "existingOnly",
+                            "visible"
+                          ],
+                          "properties": {
+                            "created": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "本次新增的可见人员"
+                            },
+                            "merged": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "按身份归并且资料发生变化的已有人员"
+                            },
+                            "modified": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "其他发生变化的已有人员"
+                            },
+                            "newChannels": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "已有人员新增加的渠道数，不能与人数相加"
+                            },
+                            "existingOnly": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "重复观测到且业务资料不变的人员"
+                            },
+                            "visible": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "当前可读人数，包含未在本轮观测到的存量"
+                            }
+                          }
+                        },
                         "contacts": {
                           "type": "array",
                           "items": {
@@ -12462,109 +12275,8 @@
               }
             }
           },
-          "402": {
-            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
           "403": {
-            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED or CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string",
-                          "enum": [
-                            "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH",
-                            "EXECUTION_BUDGET_AUTHORITY_REVOKED",
-                            "CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED"
-                          ]
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "EXECUTION_BUDGET_GRANT_REUSED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
+            "description": "CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED",
             "content": {
               "application/json": {
                 "schema": {
@@ -12615,7 +12327,7 @@
     },
     "/api/v1/canonical-companies/{id}/enrich-contacts": {
       "post": {
-        "description": "对该公司缺 email 的具名联系人按瀑布补全邮箱：finder 命中先过验证（双正规则），验证 INVALID 继续下一家；每公司 ≤10 次 finder 调用、每地址 ≤6 次验证、软截止 10 分钟；本地尝试账保证同一输入 90 天不重复购买。需要 purpose contact.enrich 的 ExecutionBudget Grant；lawfulBasis 必填（把具名联系人 + 域名送给第三方处理器）。供应商未启用（data_provider DISABLED）时逐家跳过并如实记账，不伪造命中。",
+        "description": "对该公司缺 email 的具名联系人按瀑布补全邮箱：finder 命中先过验证（双正规则），验证 INVALID 继续下一家；每公司 ≤10 次 finder 调用、每地址 ≤6 次验证、软截止 10 分钟；本地尝试账保证同一输入 90 天不重复购买。lawfulBasis 必填（把具名联系人 + 域名送给第三方处理器）。供应商未启用（data_provider DISABLED）时逐家跳过并如实记账，不伪造命中。",
         "operationId": "DiscoveryController_enrichContacts_v1",
         "parameters": [
           {
@@ -12625,22 +12337,11 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-Execution-Budget-Grant",
-            "in": "header",
-            "description": "SaaS signed authority bound to this exact workspace mutation",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
-            }
           }
         ],
         "requestBody": {
           "required": true,
-          "description": "Body is required. An absent lawfulBasis is rejected before authority consumption with CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED.",
+          "description": "Body is required. An absent lawfulBasis is rejected with CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED.",
           "content": {
             "application/json": {
               "schema": {
@@ -12673,40 +12374,8 @@
           "400": {
             "description": "VALIDATION_ERROR or ENRICHMENT_INVALID_PLAN"
           },
-          "402": {
-            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
           "403": {
-            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED or CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED",
+            "description": "CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED",
             "content": {
               "application/json": {
                 "schema": {
@@ -12725,12 +12394,7 @@
                       ],
                       "properties": {
                         "code": {
-                          "type": "string",
-                          "enum": [
-                            "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH",
-                            "EXECUTION_BUDGET_AUTHORITY_REVOKED",
-                            "CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED"
-                          ]
+                          "type": "string"
                         },
                         "message": {
                           "type": "string"
@@ -12743,39 +12407,7 @@
             }
           },
           "409": {
-            "description": "EXECUTION_BUDGET_GRANT_REUSED, ENRICHMENT_HOLD, ENRICHMENT_INPUT_CONFLICT, ENRICHMENT_REDACTED or ENRICHMENT_CONTROL_MISMATCH",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
+            "description": "ENRICHMENT_HOLD, ENRICHMENT_INPUT_CONFLICT, ENRICHMENT_REDACTED or ENRICHMENT_CONTROL_MISMATCH",
             "content": {
               "application/json": {
                 "schema": {
@@ -12835,17 +12467,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-Execution-Budget-Grant",
-            "in": "header",
-            "description": "SaaS signed authority bound to this exact workspace mutation",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
-            }
           }
         ],
         "requestBody": {
@@ -12873,134 +12494,6 @@
                       "type": "object",
                       "additionalProperties": true,
                       "description": "验证结果（status + 探测细节留痕）"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "402": {
-            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "EXECUTION_BUDGET_GRANT_REUSED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
                     }
                   }
                 }
@@ -13036,17 +12529,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "X-Execution-Budget-Grant",
-            "in": "header",
-            "description": "SaaS signed authority bound to this exact workspace mutation",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
-            }
           }
         ],
         "requestBody": {
@@ -13074,134 +12556,6 @@
                       "type": "object",
                       "additionalProperties": true,
                       "description": "邮箱猜测结果（补全计数 + 逐决策人状态/落库态）"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "402": {
-            "description": "EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "EXECUTION_BUDGET_GRANT_REUSED",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "code",
-                        "message"
-                      ],
-                      "properties": {
-                        "code": {
-                          "type": "string"
-                        },
-                        "message": {
-                          "type": "string"
-                        }
-                      }
                     }
                   }
                 }
@@ -20932,7 +20286,7 @@
             "bearer": []
           }
         ],
-        "summary": "VRIC 成对序列（T0-001 STRICT + T0-002 PLUS，本 workspace 可见行）：按桶升序返回最近 limit 个桶；某侧缺数据时为 null，不得以 0 冒充缺失",
+        "summary": "VRIC 每千家公司可达人数及覆盖公司数。区分版本，缺少独立公司口径时 coveredCompanyCount 为 null。",
         "tags": [
           "Metrics"
         ],
@@ -21047,7 +20401,7 @@
             "bearer": []
           }
         ],
-        "summary": "源边际产出账本（source_yield_ledger，本 workspace）：按日/周×发现源聚合记录数、新增合格数、实扣成本 microusd 与每新增合格公司的美元成本；季度砍源报表消费它",
+        "summary": "按日或周、发现来源统计记录、新增匹配与人工采纳。缺少可靠来源归属时 manualAdoptedCount 为 null。",
         "tags": [
           "Metrics"
         ],
@@ -25300,6 +24654,23 @@
           "value"
         ]
       },
+      "CheckWhatsAppServiceDto": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "phoneE164": {
+            "type": "string",
+            "description": "经会话映射核实的 E.164 对端号码"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "phoneE164"
+        ]
+      },
       "SuppressWorkspaceChannelServiceDto": {
         "type": "object",
         "properties": {
@@ -25420,6 +24791,15 @@
             "items": {
               "type": "string"
             }
+          },
+          "contactPointId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "仅限一个地址，严格匹配已选联系点"
+          },
+          "hasExplicitConsent": {
+            "type": "boolean",
+            "description": "仅供控制面针对已核实的当前联系点传递本空间最新邮件同意判断"
           }
         },
         "required": [
@@ -27477,6 +26857,11 @@
       "DiscoverContactsDto": {
         "type": "object",
         "properties": {
+          "leadId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。"
+          },
           "lawfulBasis": {
             "type": "string",
             "enum": [

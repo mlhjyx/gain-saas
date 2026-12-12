@@ -973,6 +973,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/outreach/dnc/workspace/check-whatsapp-service",
+      "sources": [
+        "apps/server/src/channels/chat/chat-peer-resolver.service.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/outreach/dnc/workspace/revoke",
       "sources": [
         "apps/server/src/bff/routes.ts"
