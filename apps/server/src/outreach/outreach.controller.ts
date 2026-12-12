@@ -58,6 +58,7 @@ const t0CheckBody = z.object({
 });
 
 const t0TouchBody = z.object({
+  actionId: z.string().uuid().optional(),
   leadId: z.string().uuid(),
   channel: z.enum(['mailto', 'linkedin', 'form', ...PUBLISHED_NUMBER_CHANNELS]),
   publishedNumber: publishedNumberActionBody.optional(),

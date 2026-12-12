@@ -57,7 +57,7 @@ function cssVar(name: string, fallback: string): string {
 }
 
 function num(value: null | number | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return '—';
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return Number.isInteger(value) ? String(value) : value.toFixed(3);
 }
 
@@ -166,8 +166,42 @@ const latestBucket = computed(() => chartBuckets.value[chartBuckets.value.length
 const strictLabel = computed(() => $t('gainosUi2.analytics.strictShort'));
 const plusLabel = computed(() => $t('gainosUi2.analytics.plusShort'));
 
+type ReachCounts = Pick<MetricObservation, 'numerator' | 'denominator' | 'value'> & {
+  coveredCompanyCount?: number | null;
+};
+
+function density(row?: ReachCounts | null): number | null {
+  if (!row || !Number.isFinite(row.value) || !row.denominator || row.denominator <= 0 ||
+    !Number.isFinite(row.denominator) || !Number.isFinite(row.numerator) || row.numerator < 0) return null;
+  return (row.numerator / row.denominator) * 1000;
+}
+
+function companyCoverage(row?: ReachCounts | null): string {
+  const covered = row?.coveredCompanyCount;
+  if (!row?.denominator || row.denominator <= 0 || !Number.isFinite(row.denominator) ||
+    covered == null || !Number.isFinite(covered) || covered < 0 || covered > row.denominator) return '—';
+  return `${covered} / ${row.denominator} (${(100 * covered / row.denominator).toFixed(1)}%)`;
+}
+
+function isDensity(metricId: string) {
+  return metricId === 'T0-001' || metricId === 'T0-002';
+}
+
+function metricValue(row: MetricObservation | MetricRollup): string {
+  if (isDensity(row.metricId)) {
+    const value = density(row);
+    return value === null ? '—' : $t('gainosUi2.analytics.densityUnit', { value: num(value) });
+  }
+  if (!row.denominator || row.denominator < 0 || row.value === null || !Number.isFinite(row.value)) return '—';
+  if (['T1-008', 'T1-009', 'T1-011'].includes(row.metricId) && (row.value < 0 || row.value > 1)) return '—';
+  if (['T2-001', 'T2-005', 'T2-007'].includes(row.metricId)) {
+    return companyCoverage({ ...row, coveredCompanyCount: row.numerator });
+  }
+  return num(row.value);
+}
+
 function seriesValues(side: 'plus' | 'strict'): Array<null | number> {
-  return chartBuckets.value.map((bucket) => bucket[side]?.value ?? null);
+  return chartBuckets.value.map((bucket) => density(bucket[side]));
 }
 
 const chartRef = ref();
@@ -259,8 +293,8 @@ const vricChartLabel = computed(() => {
   return latest
     ? $t('gainos.metrics.chartAriaLatest', {
         bucket: latest.bucket,
-        plus: num(latest.plus?.value),
-        strict: num(latest.strict?.value),
+        plus: num(density(latest.plus)),
+        strict: num(density(latest.strict)),
       })
     : $t('gainosUi2.analytics.trendTitle');
 });
@@ -518,7 +552,8 @@ const sourceYieldGranularityOptions = computed(() => [
 ]);
 
 function sourceYieldRate(row: SourceYieldBucket): string {
-  if (!row.recordCount || row.recordCount <= 0) return '—';
+  if (!Number.isFinite(row.recordCount) || row.recordCount <= 0 || !Number.isFinite(row.newQualifiedCount) ||
+    row.newQualifiedCount < 0 || row.newQualifiedCount > row.recordCount) return '—';
   return `${((row.newQualifiedCount / row.recordCount) * 100).toFixed(1)}%`;
 }
 
@@ -666,17 +701,21 @@ onMounted(() => {
           <span class="an-summary__item">
             <span aria-hidden="true" class="an-dot an-dot--brand" />
             <span class="an-summary__label">{{ strictLabel }}</span>
-            <strong class="an-summary__val">{{ num(latestBucket?.strict?.value) }}</strong>
+            <strong class="an-summary__val">{{ num(density(latestBucket?.strict)) }}</strong>
           </span>
           <span aria-hidden="true" class="an-summary__sep" />
           <span class="an-summary__item">
             <span aria-hidden="true" class="an-dot an-dot--success" />
             <span class="an-summary__label">{{ plusLabel }}</span>
-            <strong class="an-summary__val">{{ num(latestBucket?.plus?.value) }}</strong>
+            <strong class="an-summary__val">{{ num(density(latestBucket?.plus)) }}</strong>
           </span>
           <span v-if="vricHasMore" class="text-xs text-[var(--gs-fg-muted)]">
             {{ $t('gainos.metrics.windowTruncated') }}
           </span>
+        </div>
+        <div class="an-summary">
+          <span>{{ $t('gainosUi2.analytics.strictCoverage') }} {{ companyCoverage(latestBucket?.strict) }}</span>
+          <span>{{ $t('gainosUi2.analytics.plusCoverage') }} {{ companyCoverage(latestBucket?.plus) }}</span>
         </div>
         <EchartsUI
           ref="chartRef"
@@ -853,15 +892,17 @@ onMounted(() => {
               <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColRecords') }}</th>
               <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColQualified') }}</th>
               <th scope="col">{{ $t('gainosUi2.analytics.sourceYieldColRate') }}</th>
+              <th scope="col">{{ $t('gainosUi2.analytics.manualAdopted') }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="row in sourceYieldRows" :key="`${row.bucket}-${row.providerKey}`">
               <td class="an-num">{{ row.bucket }}</td>
               <td class="an-mono">{{ row.providerKey }}</td>
-              <td class="an-num">{{ row.recordCount }}</td>
-              <td class="an-num">{{ row.newQualifiedCount }}</td>
+              <td class="an-num">{{ num(row.recordCount) }}</td>
+              <td class="an-num">{{ num(row.newQualifiedCount) }}</td>
               <td class="an-num">{{ sourceYieldRate(row) }}</td>
+              <td class="an-num">{{ num(row.manualAdoptedCount) }}</td>
             </tr>
           </tbody>
         </table>
@@ -1027,12 +1068,12 @@ onMounted(() => {
                 </thead>
                 <tbody>
                   <tr v-for="row in observations" :key="row.id">
-                    <td class="an-mono">{{ row.metricId }}</td>
+                    <td class="an-mono">{{ row.metricId }} v{{ row.metricVersion }}</td>
                     <td class="an-num">{{ formatDate(row.windowStart) }} – {{ formatDate(row.windowEnd) }}</td>
-                    <td class="an-num">{{ num(row.value) }}</td>
+                    <td class="an-num">{{ metricValue(row) }}</td>
                     <td class="an-num">{{ num(row.numerator) }} / {{ num(row.denominator) }}</td>
                     <td class="an-num">
-                      {{ row.ciLow === null && row.ciHigh === null ? '—' : `${num(row.ciLow)} – ${num(row.ciHigh)}` }}
+                      {{ isDensity(row.metricId) || !row.denominator || (row.ciLow === null && row.ciHigh === null) ? '—' : `${num(row.ciLow)} – ${num(row.ciHigh)}` }}
                     </td>
                     <td class="an-num">{{ num(row.sampleN) }}</td>
                     <td class="an-num">{{ formatDateTime(row.computedAt) }}</td>
@@ -1128,9 +1169,9 @@ onMounted(() => {
                     :key="`${row.bucket}-${row.metricId}-${row.metricVersion}-${row.stratumKey}`"
                   >
                     <td class="an-num">{{ row.bucket }}</td>
-                    <td class="an-mono">{{ row.metricId }}</td>
+                    <td class="an-mono">{{ row.metricId }} v{{ row.metricVersion }}</td>
                     <td>{{ stratumLabel(row.stratumKey) }}</td>
-                    <td class="an-num">{{ num(row.value) }}</td>
+                    <td class="an-num">{{ metricValue(row) }}</td>
                     <td class="an-num">{{ num(row.numerator) }} / {{ num(row.denominator) }}</td>
                     <td class="an-num">{{ num(row.sampleN) }}</td>
                     <td class="an-num">{{ formatDateTime(row.refreshedAt) }}</td>

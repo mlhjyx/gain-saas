@@ -7,6 +7,12 @@ import {
 } from '@nestjs/common';
 import { Prisma, OutreachConsentStatus } from '@prisma/client';
 import { AuditService } from '../shared/audit.service.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
+import {
+  allowsEmailOutreach, ELIGIBILITY_DISABLED, OUTREACH_ELIGIBILITY_CHECKER, requiresEngineReview,
+  type OutreachEligibilityChecker,
+} from './outreach-eligibility.checker.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachDncChecker } from './outreach-dnc.checker.js';
 import {
@@ -53,6 +59,8 @@ export class OutreachConsentService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
+    @Inject(OUTREACH_ELIGIBILITY_CHECKER) private readonly checker: OutreachEligibilityChecker,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   async record(
@@ -170,6 +178,29 @@ export class OutreachConsentService {
         message: '收件邮箱在禁联名单或全局抑制中',
         jurisdictionPolicy,
         consentStatus,
+      };
+    }
+    if (!this.config.OUTREACH_ENGINE_ELIGIBILITY_ENABLED) {
+      // 独立查询没有草稿及交付证据，无法认定是公司职能箱或独立手工收件人。
+      return {
+        allowed: false, code: ELIGIBILITY_DISABLED.code, jurisdictionPolicy, consentStatus,
+        message: '个人联系点资格查询未开启。独立手工收件人和公司邮箱请在草稿批次中核验来源与发信条件',
+      };
+    }
+    const checked = await this.checker.check(tenant, [input.email]).catch(() => null);
+    const result = checked?.get(input.email.trim().toLowerCase());
+    if (requiresEngineReview(result)) {
+      return {
+        allowed: false, jurisdictionPolicy: 'REVIEW_REQUIRED', consentStatus,
+        code: 'JURISDICTION_REVIEW_REQUIRED', message: '当前联系点的收件人及本次用途依据待核，暂不发送',
+      };
+    }
+    if (!allowsEmailOutreach(result)) {
+      return {
+        allowed: false,
+        code: checked ? 'OUTREACH_ELIGIBILITY_BLOCKED' : 'OUTREACH_ELIGIBILITY_UNAVAILABLE',
+        message: '未能确认当前联系点可发，暂不发送',
+        jurisdictionPolicy, consentStatus,
       };
     }
     return { allowed: true, jurisdictionPolicy, consentStatus };

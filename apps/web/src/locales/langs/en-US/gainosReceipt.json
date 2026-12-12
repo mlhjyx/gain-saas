@@ -1,0 +1,7 @@
+{
+  "status400": "Action completed. The number or source details have changed. The record could not be saved.",
+  "status403": "Action completed. You no longer have permission to save this record or contact is restricted.",
+  "status404": "Action completed. The lead or number could not be found. The record could not be saved.",
+  "status409": "Action completed. Another record already uses this action ID. The record could not be saved.",
+  "dismiss": "Discard pending record"
+}

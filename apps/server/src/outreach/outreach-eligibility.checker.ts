@@ -6,6 +6,10 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 export const OUTREACH_ELIGIBILITY_CHECKER = Symbol('OUTREACH_ELIGIBILITY_CHECKER');
+export const ELIGIBILITY_DISABLED = {
+  code: 'OUTREACH_ELIGIBILITY_DISABLED',
+  message: '联系资格查询未开启，无法确认当前联系点及送达风险，暂不发送',
+} as const;
 
 /** 引擎四态（discovery/contact-point-verification-state.ts）。 */
 export type EngineEligibilityState = 'VALID' | 'INVALID' | 'CATCH_ALL_RISKY' | 'UNKNOWN';
@@ -31,9 +35,10 @@ export interface EngineEligibilityCatchAllPolicy {
 
 export interface EngineEligibilityResult {
   found: boolean;
+  contactPointId?: string | null;
   state: EngineEligibilityState;
   score: number | null;
-  /** VALID 或通过送达风控门槛的 CATCH_ALL_RISKY（且法域允许）时含 'outreach'——发送门以此为唯一放行依据（fail-closed）。 */
+  /** 仅在当前联系点、核验状态、法域及送达风险策略均一致时接受 outreach。 */
   allowedActions: string[];
   /** Batch 1.4-C：需事先同意或被抑制的 Catch-All 且有领英时引擎建议 linkedin_first。 */
   recommendedChannel?: EngineRecommendedChannel;
@@ -43,14 +48,41 @@ export interface EngineEligibilityResult {
   d3Policy?: EngineEligibilityD3Policy | null;
 }
 
+/** 引擎仍返回旧英国标签时，草稿上的其他国家也不能把它覆盖成可发。 */
+export function requiresEngineReview(result: EngineEligibilityResult | undefined): boolean {
+  const d3 = result?.d3Policy;
+  return !!d3 && (d3.emailPolicy === 'REVIEW_REQUIRED' || /^(GB|UK):/iu.test(d3.complianceTag));
+}
+
+/** 预检、资格查询与发送共用。已绑定的草稿不能借用同邮箱另一联系点的资格。 */
+export function allowsEmailOutreach(
+  result: EngineEligibilityResult | undefined,
+  contactPointId?: string | null,
+): boolean {
+  if (!result?.found || !result.allowedActions.includes('outreach')) return false;
+  if (contactPointId && result.contactPointId !== contactPointId) return false;
+  if (requiresEngineReview(result) || result.d3Policy?.emailAllowedNow === false) return false;
+  if (result.state === 'VALID') return !result.catchAllPolicy;
+  const risk = result.catchAllPolicy;
+  return result.state === 'CATCH_ALL_RISKY' && !!risk?.allowed &&
+    (risk.mode === 'LIMITED' || risk.mode === 'ON') && risk.tier !== 'suppressed';
+}
+
+// 仅允许发送服务在核实当前交付及本空间邮件同意后补查，不能透传客户端输入。
+interface ExactContact {
+  contactPointId: string;
+  hasExplicitConsent?: boolean;
+}
+
 export interface OutreachEligibilityChecker {
   /**
-   * 引擎联系人可触达性预检（P1-16）：canonical email → 结果；缺失条目视为
+   * 引擎联系人可触达性预检（P1-16）：canonical email → 结果；查无此点必须明确返回
    * found=false（引擎不可达/畸形响应由实现抛错，调用方整批 fail-closed）。
    */
   check(
     tenant: OutreachTenant,
     emails: readonly string[],
+    exact?: ExactContact,
   ): Promise<Map<string, EngineEligibilityResult>>;
 }
 
@@ -74,18 +106,20 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
   async check(
     tenant: OutreachTenant,
     emails: readonly string[],
+    exact?: ExactContact,
   ): Promise<Map<string, EngineEligibilityResult>> {
     if (emails.length === 0) return new Map();
     const canonical = [...new Set(emails.map((email) => email.trim().toLowerCase()))].filter(
       (email) => EMAIL_RE.test(email),
     );
+    if (exact && canonical.length !== 1) throw new Error('精确联系点核验仅支持单个邮箱');
     const out = new Map<string, EngineEligibilityResult>();
     // 引擎单批 ≤50：分块串行（批内几十封，最多两三块）
     for (let i = 0; i < canonical.length; i += ELIGIBILITY_MAX_EMAILS) {
       const chunk = canonical.slice(i, i + ELIGIBILITY_MAX_EMAILS);
       const result = await this.engine.call(tenant, 'POST', '/outreach/contact-eligibility', {
         // 引擎 DTO 必填 workspaceId(ValidationPipe whitelist → 缺失即 400)
-        body: { workspaceId: tenant.workspaceId, emails: chunk },
+        body: { workspaceId: tenant.workspaceId, emails: chunk, ...exact },
         headers: { 'x-service-token': this.config.OUTREACH_ENGINE_SERVICE_TOKEN ?? '' },
         timeoutMs: 10_000,
       });
@@ -98,8 +132,14 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
       }
       const byHash = new Map<string, EngineEligibilityResult>();
       for (const row of body.data.results as Array<Record<string, unknown>>) {
-        if (typeof row.emailHash !== 'string') {
-          throw new Error('可触达性响应格式不合法：条目缺少 emailHash');
+        if (typeof row.emailHash !== 'string' || byHash.has(row.emailHash)) {
+          throw new Error('可触达性响应格式不合法：条目缺少或重复 emailHash');
+        }
+        if (typeof row.found !== 'boolean' || !Array.isArray(row.allowedActions) ||
+            !['VALID', 'INVALID', 'UNKNOWN', 'CATCH_ALL_RISKY'].includes(String(row.state)) ||
+            (!row.found && (row.state !== 'UNKNOWN' || row.contactPointId != null ||
+              row.allowedActions.length > 0 || row.d3Policy != null || row.catchAllPolicy != null))) {
+          throw new Error('可触达性响应格式不合法：联系点结果不一致');
         }
         const recChannel =
           row.recommendedChannel === 'email' ||
@@ -154,8 +194,15 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
                     : [],
                 }
               : undefined;
+        if ((row.d3Policy != null && !d3Policy) || (row.catchAllPolicy != null && !catchAllPolicy) ||
+          [caRaw?.domainDailyCap, caRaw?.mailboxDailyCap].some(
+            (cap) => cap !== undefined && (typeof cap !== 'number' || !Number.isSafeInteger(cap) || cap < 0),
+          )) {
+          throw new Error('可触达性响应格式不合法：法域或送达风险策略无效');
+        }
         byHash.set(row.emailHash, {
           found: row.found === true,
+          contactPointId: typeof row.contactPointId === 'string' ? row.contactPointId : null,
           state: (row.state as EngineEligibilityState) ?? 'UNKNOWN',
           score: typeof row.score === 'number' ? row.score : null,
           allowedActions: Array.isArray(row.allowedActions)
@@ -167,11 +214,11 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
         });
       }
       for (const email of chunk) {
-        // 与引擎同口径：trim+lowercase 后 sha256（IDN 域名的 punycode 差异会导致
-        // 未命中 → found=false → 拒发，fail-closed 方向，安全）
+        // 明确查无此点与缺失响应不同，后者不能给手工或公司邮箱提供放行依据。
         const hash = createHash('sha256').update(email).digest('hex');
-        // 未命中条目 = 引擎里没有这个联系点 → found=false（调用方按拒发处理）
-        out.set(email, byHash.get(hash) ?? { found: false, state: 'UNKNOWN', score: null, allowedActions: [] });
+        const row = byHash.get(hash);
+        if (!row) throw new Error('可触达性响应缺失联系点结果');
+        out.set(email, row);
       }
     }
     return out;

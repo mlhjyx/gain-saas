@@ -239,7 +239,7 @@ const schema = z.object({
   // 发送前可投递性预检（P1-16 接线，缺口 3）：开启后批次发送在 DNC 门后追加引擎
   // contact-eligibility 检查（VALID 或通过送达风控门槛的 CATCH_ALL_RISKY 且 allowedActions 含 outreach 才放行，
   // 其中 CATCH_ALL_RISKY 再叠加收件域/信箱每日 catch-all 控量与既有退信熔断）；引擎不可达整批 fail-closed。
-  // 关闭（默认）时不调用引擎，行为与历史一致。
+  // 关闭（默认）时已绑定个人联系点缺实时资格，保持待核。独立手工与公司渠道仍须分别满足各自条件。
   OUTREACH_ENGINE_ELIGIBILITY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   // M9-PR2: 外联 PII enc:v2 密钥环（与 global-backend M8 同标准）与 BYO 邮箱托管/OAuth2/审批模式配置
   PII_KEYRING_JSON: z.preprocess(

@@ -13,6 +13,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
+import { requireIndependentRecipient } from '../followup/draft-source.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import type { FollowupServiceActor } from '../followup/service-principals.service.js';
@@ -31,7 +32,10 @@ import {
 } from './outreach-global-suppression.service.js';
 import type { OutreachDncChecker } from './outreach-dnc.checker.js';
 import {
+  allowsEmailOutreach,
+  ELIGIBILITY_DISABLED,
   OUTREACH_ELIGIBILITY_CHECKER,
+  requiresEngineReview,
   type EngineEligibilityCatchAllPolicy,
   type EngineEligibilityResult,
   type EngineEligibilityState,
@@ -119,7 +123,11 @@ export interface OutreachSendSummary {
   }>;
 }
 
+type SendEvidence = Awaited<ReturnType<FollowupDraftEvidenceService['verifySend']>>;
+
 interface DraftPreflight {
+  // 只有经精确查询转交了同意依据，才需要在准发锁内再次核实它。
+  requiresOptIn?: boolean;
   skip?: {
     code: string;
     message: string;
@@ -135,7 +143,9 @@ interface DraftPreflight {
 }
 
 interface PreflightDraft {
+  batchId: string;
   id: string;
+  contactPointId: string | null;
   contactRef: string;
   recipientEmail: string;
   countryCode: string | null;
@@ -190,6 +200,16 @@ const BATCH_SEND_LOCK_TTL_MS = 10 * 60_000;
 const HANDOFF_UNCONFIRMED = 'OUTREACH_HANDOFF_UNCONFIRMED';
 const REAPPROVAL_REQUIRED = 'OUTREACH_REAPPROVAL_REQUIRED';
 
+const CAPACITY_REASONS: Readonly<Record<string, string>> = {
+  OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP: '该收件域今日通配邮箱名额已满，顺延到次日',
+  OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP: '该发件信箱今日通配邮箱名额已满，顺延到次日',
+  OUTREACH_MAILBOX_DAILY_CAP: '该发件信箱今日名额已满',
+  OUTREACH_MAILBOX_WEEKLY_CAP: '该发件信箱本周名额已满',
+  OUTREACH_MAILBOX_CHANGED: '发件信箱已变更或停用，请核对',
+  OUTREACH_WINDOW_CLOSED: '当前不在收件人的当地发送时段',
+  OUTREACH_DOMAIN_RATE_LIMITED: '该收件域已达到每小时上限',
+};
+
 type BatchSendLock = { token: string; mode: 'db' | 'memory' };
 
 interface DraftDispatch {
@@ -201,7 +221,7 @@ interface DraftDispatch {
 
 type DispatchDecision =
   | { status: 'SKIPPED' | 'DEFERRED'; code: string }
-  | { status: 'PERMITTED'; sendId: string; jobId?: string };
+  | { status: 'PERMITTED'; sendId: string; jobId?: string; reservedAt: Date; message: OutreachMailMessage };
 
 function needsHandoffReview(send: OutreachSend): boolean {
   return send.deliveryState === 'UNCONFIRMED' || (send.status === 'FAILED' && !send.deliveryState);
@@ -422,7 +442,7 @@ export class OutreachSendService {
 
     const preflightMap = await this.preflightDrafts(tenant, decryptedDrafts, holdout);
     const draftVerdicts = decryptedDrafts.map((draft) => {
-      const plan = preflightMap.get(draft.id) ?? { footerLines: [] };
+      const plan = preflightMap.get(draft.id)!;
       const policy = outreachJurisdictionPolicy(draft.countryCode, {
         companyName: draft.companyName,
       });
@@ -630,7 +650,7 @@ export class OutreachSendService {
     // 优先加载租户自有 BYO 加密凭据发信箱；未配置时兼容回退旧 env 出口。
     const preferredMailboxId = (batch as { mailboxId?: string | null }).mailboxId ?? null;
     const byoMailbox = !sandbox && this.mailboxes.findActiveByoMailbox
-      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId).catch(() => null)
+      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId)
       : null;
     let smtpCredentials: OutreachSmtpCredentials | undefined;
     if (byoMailbox) {
@@ -752,14 +772,15 @@ export class OutreachSendService {
     }
     // 发件信箱资产（P4-02 + M9 BYO）：状态非 ACTIVE 整批停发；日/周上限取 min(env, 信箱, 授权)；
     // 用量优先读落库计数（跨进程/重启一致），无资产时回退台账回读。
-    const mailboxAsset = sandbox ? null :
-      byoMailbox ??
-      (await this.mailboxes
-        .ensureDefaultMailbox(tenant.workspaceId, this.config.OUTREACH_SMTP_FROM_ADDRESS, {
+    const mailboxAsset = sandbox ? null : byoMailbox ??
+      await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        // 首次发信也可能有多个批次并发建默认信箱，不能因唯一键竞争而绕过信箱上限。
+        await lockOutreachReplyStop(tx, tenant.workspaceId);
+        return this.mailboxes.ensureDefaultMailbox(tenant.workspaceId, this.config.OUTREACH_SMTP_FROM_ADDRESS, {
           dailyCap: this.config.OUTREACH_MAILBOX_DAILY_CAP,
           weeklyCap: this.config.OUTREACH_MAILBOX_WEEKLY_CAP,
-        })
-        .catch(() => null));
+        });
+      });
     if (mailboxAsset && mailboxAsset.state !== 'ACTIVE') {
       await this.rejectBatch(
         tenant,
@@ -768,15 +789,19 @@ export class OutreachSendService {
         `发件信箱 ${mailboxAsset.address} 处于 ${mailboxAsset.state}，整批停发`,
       );
     }
-    const effectiveHealthAddress = sandbox ? OUTREACH_SANDBOX_MAILBOX :
-      smtpCredentials?.fromAddress ?? mailboxAsset?.address ?? this.config.OUTREACH_SMTP_FROM_ADDRESS;
-    const effectiveMailboxAddress = effectiveHealthAddress ?? this.controls.mailboxAddress();
+    // 与实际传输的 MAIL FROM 一致。绑定信箱失效时不能偷偷换成另一条出口。
+    const effectiveMailboxAddress = sandbox ? OUTREACH_SANDBOX_MAILBOX :
+      (smtpCredentials?.fromAddress ?? this.controls.mailboxAddress()).trim().toLowerCase();
+    if (!sandbox && ((preferredMailboxId && mailboxAsset?.id !== preferredMailboxId) ||
+      (mailboxAsset && mailboxAsset.address.trim().toLowerCase() !== effectiveMailboxAddress))) {
+      return this.rejectBatch(tenant, batchId, 'OUTREACH_MAILBOX_CHANGED', '发件信箱与实际发送地址不一致，暂停发送');
+    }
     // P4-08：持久化熔断器（OPEN 整批停发；HALF_OPEN 限制小批复核），先于逐封循环检查。
     let halfOpenCap: number | undefined;
     try {
       const verdict = await this.health.assertBatchAllowed(tenant, {
-        mailboxAddress: effectiveHealthAddress,
-        domain: effectiveHealthAddress?.split('@')[1],
+        mailboxAddress: effectiveMailboxAddress,
+        domain: effectiveMailboxAddress.split('@')[1],
       });
       halfOpenCap = verdict.maxSend;
     } catch (error) {
@@ -787,21 +812,6 @@ export class OutreachSendService {
         errorMessageOf(error, '发送已熔断，等待运营复核'),
       );
     }
-    const mailboxUsage = mailboxAsset
-      ? await this.mailboxes.usage(mailboxAsset.workspaceId, mailboxAsset.id, now).catch(() => undefined)
-      : undefined;
-    const controlState = await this.controls.beginBatch(tenant, now, {
-      capsOverride: grant.action.caps,
-      mailbox: mailboxAsset
-        ? {
-            dailyCap: mailboxAsset.dailyCap,
-            weeklyCap: mailboxAsset.weeklyCap,
-            address: mailboxAsset.address,
-          }
-        : undefined,
-      usage: mailboxUsage,
-    });
-
     // 逐封预检：法域同意 → DNC（控制面在发送循环内逐封评估，见下方 checkDraft）。
     // P4-09：运行中实验的 holdout 联系人在实验窗口内不得触达（含手工发送路径）。
     const holdout =
@@ -832,243 +842,220 @@ export class OutreachSendService {
     let deferredCount = 0;
     let shadowedCount = 0;
     let potentiallyAccepted = 0;
-    for (const candidate of pending) {
-      signal?.throwIfAborted();
-      const { draft, previous } = candidate;
-      const attempt = (previous?.attempt ?? 0) + 1;
-      const plan = preflight.get(draft.id) ?? { footerLines: [] };
-      if (plan.skip && shadow) {
-        await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
-          wouldSkip: plan.skip.code,
-          reason: plan.skip.message,
-        });
-        shadowedCount += 1;
-        results.push({ draftId: draft.id, status: 'SHADOWED', error: plan.skip.code });
-        continue;
-      }
-      // 控制面逐封评估（必须在发送循环内）：计数随本批已成功发送递进，
-      // 否则单批可以突破信箱日/周上限、同域每小时限速与 catch-all 送达控量。
-      const isCatchAll = plan.emailState === 'CATCH_ALL_RISKY';
-      const verdict = this.controls.checkDraft(controlState, {
-        recipientEmail: draft.recipientEmail,
-        countryCode: draft.countryCode,
-        now,
-        isCatchAll,
-        catchAllDomainDailyCap: plan.catchAllPolicy?.domainDailyCap,
-        catchAllMailboxDailyCap: plan.catchAllPolicy?.mailboxDailyCap,
-      });
-      if (!plan.skip && verdict.action === 'DEFER') {
-        const reason =
-          verdict.code === 'OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP'
-            ? '该收件域今日 catch-all 首封控量上限已满，顺延到次日发送'
-            : verdict.code === 'OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP'
-              ? '发件信箱今日 catch-all 控量上限已满，顺延到次日发送'
-              : '信箱额度已满、发送窗口未开或同收件域限速，顺延到下一窗口';
-        await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
-          code: verdict.code,
-          reason,
-          ...(isCatchAll ? { emailState: 'CATCH_ALL_RISKY' } : {}),
-        });
-        deferredCount += 1;
-        results.push({ draftId: draft.id, status: 'DEFERRED', error: verdict.code });
-        continue;
-      }
-      if (shadow) {
-        await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
-          authorizationId: grant.authorizationId,
-          jurisdictionPolicy: outreachJurisdictionPolicy(draft.countryCode, {
-            companyName: draft.companyName,
-          }),
-          footerLines: plan.footerLines.length,
-        });
-        shadowedCount += 1;
-        results.push({ draftId: draft.id, status: 'SHADOWED' });
-        continue;
-      }
-      if (
-        !plan.skip && halfOpenCap !== undefined &&
-        potentiallyAccepted >= halfOpenCap
-      ) {
-        // 熔断 HALF_OPEN 复核期：只允许小批（默认 ≤10 封），其余顺延到复核通过之后。
-        await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
-          code: 'OUTREACH_HALF_OPEN_CAP',
-          reason: '熔断半开复核期限制小批发送，顺延到复核通过后',
-        });
-        deferredCount += 1;
-        results.push({ draftId: draft.id, status: 'DEFERRED', error: 'OUTREACH_HALF_OPEN_CAP' });
-        continue;
-      }
-
-      let verifiedTouchId: string | null = null;
-      if (!plan.skip && this.followupDraft) {
-        try {
-          verifiedTouchId = await this.followupDraft.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail);
-        } catch {
-          deferredCount += 1;
-          results.push({ draftId: draft.id, status: 'DEFERRED', error: 'FOLLOWUP_DELIVERY_NOT_VERIFIED' });
+    let interrupted: { error: unknown } | undefined;
+    try {
+      for (const [index, candidate] of pending.entries()) {
+        signal?.throwIfAborted();
+        const { draft, previous } = candidate;
+        const attempt = (previous?.attempt ?? 0) + 1;
+        let plan = preflight.get(draft.id)!;
+        if (plan.skip && shadow) {
+          await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
+            wouldSkip: plan.skip.code,
+            reason: plan.skip.message,
+          });
+          shadowedCount += 1;
+          results.push({ draftId: draft.id, status: 'SHADOWED', error: plan.skip.code });
           continue;
         }
-      }
-      const domain = effectiveMailboxAddress.split('@')[1];
-      const messageId = `${randomUUID()}@${domain && /^[a-zA-Z0-9.-]{1,219}$/.test(domain) ? domain : 'localhost'}`;
-      let mailPayload: OutreachMailMessage | undefined;
-      let unsubscribeTokenId: string | undefined;
-      if (!plan.skip) {
-        const unsubscribe = await this.unsubscribe.issue(
-          tenant, draft.contactRef, sandbox ? OUTREACH_SANDBOX_MAILBOX : draft.recipientEmail, sandbox,
-        );
-        unsubscribeTokenId = unsubscribe.tokenId;
-        const unsubscribeUrl = this.unsubscribeUrl(unsubscribe.token);
-        const footer = ['---', ...plan.footerLines, `Abmelden / Unsubscribe: ${unsubscribeUrl}`].join(
-          '\r\n',
-        );
-        mailPayload = {
-          to: draft.recipientEmail,
-          subject: draft.subject,
-          body: `${draft.body}\r\n\r\n${footer}`,
-          messageId,
-          headers: {
-            'List-Unsubscribe': `<${unsubscribeUrl}>`,
-            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-          },
-        };
-      }
-
-      signal?.throwIfAborted();
-      const decision = await this.prepareDispatch(
-        tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version, suppressionGate?.revision ?? null, plan.skip, signal,
-        { verifiedTouchId, unsubscribeTokenId, mailboxId: mailboxAsset?.address.toLowerCase() === effectiveMailboxAddress.toLowerCase()
-          ? mailboxAsset.id : null },
-      ).catch((error) => {
-        signal?.throwIfAborted();
-        return this.rejectBatch(
-          tenant,
-          batchId,
-          errorCodeOf(error, 'OUTREACH_DISPATCH_UNAVAILABLE'),
-          errorMessageOf(error, '逐封发送判定失败'),
-        );
-      });
-      if (decision.status === 'SKIPPED') skippedDraftIds.add(draft.id);
-      if (decision.status === 'DEFERRED') deferredCount += 1;
-      if (decision.status !== 'PERMITTED') {
-        results.push({ draftId: draft.id, status: decision.status, error: decision.code });
-        if (decision.code === 'OUTREACH_WORKSPACE_CLASS_CHANGED' ||
-            decision.code === GLOBAL_SUPPRESSION_PENDING || decision.code === GLOBAL_SUPPRESSION_CHANGED) break;
-        continue;
-      }
-
-      if (suppressionGate) {
-        const latest = await this.prisma
-          .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
-          .catch(() => null);
-        const block = !latest ? GLOBAL_SUPPRESSION_GATE_UNAVAILABLE
-          : latest.pending_count > 0n ? GLOBAL_SUPPRESSION_PENDING
-          : latest.revision !== suppressionGate.revision ? GLOBAL_SUPPRESSION_CHANGED : null;
-        if (block) {
-          await this.finishDispatch(tenant, draft, decision, { deliveryState: 'NOT_SENT', status: 'FAILED', error: block });
-          results.push({ draftId: draft.id, status: 'FAILED', error: block });
-          break;
+        if (shadow) {
+          const verdict = await this.checkCapacity(
+            tenant, grant, draft, plan, effectiveMailboxAddress, mailboxAsset?.id ?? null, new Date(),
+          );
+          if (verdict.action === 'DEFER') {
+            await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
+              code: verdict.code, reason: CAPACITY_REASONS[verdict.code],
+            });
+            deferredCount += 1;
+            results.push({ draftId: draft.id, status: 'DEFERRED', error: verdict.code });
+            continue;
+          }
+          await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
+            authorizationId: grant.authorizationId,
+            jurisdictionPolicy: outreachJurisdictionPolicy(draft.countryCode, {
+              companyName: draft.companyName,
+            }),
+            footerLines: plan.footerLines.length,
+          });
+          shadowedCount += 1;
+          results.push({ draftId: draft.id, status: 'SHADOWED' });
+          continue;
         }
-      }
+        if (
+          !plan.skip && halfOpenCap !== undefined &&
+          potentiallyAccepted >= halfOpenCap
+        ) {
+          // 熔断 HALF_OPEN 复核期：只允许小批（默认 ≤10 封），其余顺延到复核通过之后。
+          await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
+            code: 'OUTREACH_HALF_OPEN_CAP',
+            reason: '熔断半开复核期限制小批发送，顺延到复核通过后',
+          });
+          deferredCount += 1;
+          results.push({ draftId: draft.id, status: 'DEFERRED', error: 'OUTREACH_HALF_OPEN_CAP' });
+          continue;
+        }
 
-      // 超时可能发生在准发提交期间。尚未调用传输时可以确认本封未发。
-      if (signal?.aborted) {
-        await this.finishDispatch(tenant, draft, decision, {
-          deliveryState: 'NOT_SENT',
-          status: 'FAILED',
-          error: 'OUTREACH_MAILBOX_TIMEOUT',
+        let verified: SendEvidence = null;
+        if (!plan.skip && this.followupDraft) {
+          try {
+            verified = await this.followupDraft.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail,
+              { tenant, batchId, draft });
+          } catch {
+            deferredCount += 1;
+            results.push({ draftId: draft.id, status: 'DEFERRED', error: 'FOLLOWUP_DELIVERY_NOT_VERIFIED' });
+            continue;
+          }
+        }
+        const verifiedTouchId = verified?.touchId ?? null;
+        // 前一封等待交接或读取来源包期间可能退订或变更联系点。只复查原本拟发送的草稿。
+        if ((index > 0 || verifiedTouchId || !draft.contactPointId || plan.requiresOptIn) && !plan.skip) {
+          try {
+            const refreshed = (await this.preflightDrafts(tenant, [draft], holdout, verified)).get(draft.id)!;
+            // 本轮已识别的个人点消失后，不得以查无此点改走手工或公司渠道。
+            if (plan.emailState && !refreshed.emailState && !refreshed.skip) {
+              refreshed.skip = {
+                code: 'OUTREACH_CONTACT_POINT_CHANGED', message: '复查时原联系点已失效，暂不发送',
+                countryCode: normalizeCountry(draft.countryCode),
+                jurisdictionPolicy: outreachJurisdictionPolicy(draft.countryCode),
+              };
+            }
+            plan = refreshed;
+          } catch (error) {
+            const code = errorCodeOf(error, 'OUTREACH_DISPATCH_UNAVAILABLE');
+            if (!results.length) return this.rejectBatch(tenant, batchId, code, '发送前复查失败', 'unavailable');
+            deferredCount += 1;
+            results.push({ draftId: draft.id, status: 'DEFERRED', error: code });
+            await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', { code });
+            break;
+          }
+        }
+        const domain = effectiveMailboxAddress.split('@')[1];
+        const messageId = `${randomUUID()}@${domain && /^[a-zA-Z0-9.-]{1,219}$/.test(domain) ? domain : 'localhost'}`;
+        signal?.throwIfAborted();
+        const decision = await this.prepareDispatch(
+          tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version,
+          suppressionGate?.revision ?? null, plan, sandbox,
+          { verifiedTouchId, verified, mailboxId: mailboxAsset?.id ?? null, preferredMailboxId }, signal,
+        ).catch((error) => {
+          signal?.throwIfAborted();
+          const code = errorCodeOf(error, 'OUTREACH_DISPATCH_UNAVAILABLE');
+          if (code === 'FOLLOWUP_DELIVERY_NOT_VERIFIED' || code === 'FOLLOWUP_SOURCE_REQUIRED') {
+            return { status: 'DEFERRED', code } as const;
+          }
+          if (results.length) return { status: 'DEFERRED', code, stopBatch: true } as const;
+          return this.rejectBatch(
+            tenant,
+            batchId,
+            code,
+            errorMessageOf(error, '逐封发送判定失败'),
+          );
         });
-        signal.throwIfAborted();
-      }
+        if (decision.status === 'SKIPPED') skippedDraftIds.add(draft.id);
+        if (decision.status === 'DEFERRED') {
+          deferredCount += 1;
+          await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
+            code: decision.code, emailState: plan.emailState,
+            reason: plan.skip?.message ?? CAPACITY_REASONS[decision.code],
+            ...(plan.skip && { jurisdictionPolicy: plan.skip.jurisdictionPolicy }),
+          });
+        }
+        if (decision.status !== 'PERMITTED') {
+          results.push({ draftId: draft.id, status: decision.status, error: decision.code });
+          if ('stopBatch' in decision || decision.code === 'OUTREACH_WORKSPACE_CLASS_CHANGED' ||
+              decision.code === GLOBAL_SUPPRESSION_PENDING || decision.code === GLOBAL_SUPPRESSION_CHANGED) break;
+          continue;
+        }
 
-      // 此时准发和消费序号已经提交。任何结果写回失败都保留待核对记录。
-      const attemptStartedAt = Date.now();
-      let receipt: { messageId: string };
-      try {
-        receipt = await this.transport.send(mailPayload!, smtpCredentials, sandbox);
-      } catch (error) {
-        const notSent = smtpConfirmedNotSent(error);
-        const telemetry = smtpFailureTelemetry(error);
-        const message = telemetry.smtpResponse ?? '发送交接失败';
-        const { smtpEnhancedCode, smtpStep, ...dispatchTelemetry } = telemetry;
+        if (suppressionGate) {
+          const latest = await this.prisma
+            .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
+            .catch(() => null);
+          const block = !latest ? GLOBAL_SUPPRESSION_GATE_UNAVAILABLE
+            : latest.pending_count > 0n ? GLOBAL_SUPPRESSION_PENDING
+            : latest.revision !== suppressionGate.revision ? GLOBAL_SUPPRESSION_CHANGED : null;
+          if (block) {
+            await this.finishDispatch(tenant, draft, decision, { deliveryState: 'NOT_SENT', status: 'FAILED', error: block });
+            results.push({ draftId: draft.id, status: 'FAILED', error: block });
+            break;
+          }
+        }
+
+        // 超时可能发生在准发提交期间。尚未调用传输时可以确认本封未发。
+        if (signal?.aborted) {
+          await this.finishDispatch(tenant, draft, decision, {
+            deliveryState: 'NOT_SENT',
+            status: 'FAILED',
+            error: 'OUTREACH_MAILBOX_TIMEOUT',
+          });
+          signal.throwIfAborted();
+        }
+
+        // 此时准发和消费序号已经提交。任何结果写回失败都保留待核对记录。
+        const attemptStartedAt = Date.now();
+        let receipt: { messageId: string };
+        try {
+          receipt = await this.transport.send(decision.message, smtpCredentials, sandbox);
+        } catch (error) {
+          const notSent = smtpConfirmedNotSent(error);
+          const telemetry = smtpFailureTelemetry(error);
+          const message = telemetry.smtpResponse ?? '发送交接失败';
+          const { smtpEnhancedCode, smtpStep, ...dispatchTelemetry } = telemetry;
+          await this.finishDispatch(tenant, draft, decision, {
+            ...dispatchTelemetry,
+            deliveryState: notSent ? 'NOT_SENT' : 'UNCONFIRMED',
+            status: 'FAILED',
+            error: message.slice(0, 1000),
+            latencyMs: Date.now() - attemptStartedAt,
+          });
+          if (notSent && telemetry.bounceType === 'HARD') {
+            if (mailboxAsset) {
+              await this.mailboxes.recordHardBounce(mailboxAsset.workspaceId, mailboxAsset.id, decision.reservedAt).catch(() => undefined);
+            }
+            await this.recordDraftEvent(tenant, batchId, draft, 'SEND_HARD_REJECTED', {
+              code: 'OUTREACH_SMTP_HARD_REJECT',
+              smtpStatusCode: telemetry.smtpStatusCode,
+              ...(smtpEnhancedCode ? { smtpEnhancedCode } : {}),
+              ...(smtpStep ? { smtpStep } : {}),
+              response: telemetry.smtpResponse,
+            });
+            if (!sandbox && draft.contactPointId && isSmtpBounceWritebackStep(smtpStep)) {
+              const smtpCode =
+                smtpEnhancedCode && telemetry.smtpStatusCode !== null
+                  ? `${telemetry.smtpStatusCode} ${smtpEnhancedCode}`
+                  : smtpEnhancedCode ?? (telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined);
+              await this.writeback
+                .enqueue(tenant, {
+                  contactPointId: draft.contactPointId,
+                  origin: { kind: 'send', id: decision.sendId },
+                  event: 'hard_bounce',
+                  messageId: `saas-smtp-${draft.id}-${attempt}`,
+                  smtpCode,
+                  receivedAt: decision.reservedAt,
+                })
+                .catch(() => undefined);
+            }
+          }
+          if (!notSent) potentiallyAccepted += 1;
+          results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? message : HANDOFF_UNCONFIRMED });
+          continue;
+        }
+
         await this.finishDispatch(tenant, draft, decision, {
-          ...dispatchTelemetry,
-          deliveryState: notSent ? 'NOT_SENT' : 'UNCONFIRMED',
-          status: 'FAILED',
-          error: message.slice(0, 1000),
+          deliveryState: 'ACCEPTED',
+          status: 'SENT',
+          messageId: receipt.messageId,
+          smtpStatusCode: 250,
+          sentAt: new Date(),
           latencyMs: Date.now() - attemptStartedAt,
         });
-        if (notSent && telemetry.bounceType === 'HARD') {
-          if (mailboxAsset) {
-            await this.mailboxes.recordHardBounce(mailboxAsset.workspaceId, mailboxAsset.id, now).catch(() => undefined);
-          }
-          await this.recordDraftEvent(tenant, batchId, draft, 'SEND_HARD_REJECTED', {
-            code: 'OUTREACH_SMTP_HARD_REJECT',
-            smtpStatusCode: telemetry.smtpStatusCode,
-            ...(smtpEnhancedCode ? { smtpEnhancedCode } : {}),
-            ...(smtpStep ? { smtpStep } : {}),
-            response: telemetry.smtpResponse,
-          });
-          if (!sandbox && draft.contactPointId && isSmtpBounceWritebackStep(smtpStep)) {
-            const smtpCode =
-              smtpEnhancedCode && telemetry.smtpStatusCode !== null
-                ? `${telemetry.smtpStatusCode} ${smtpEnhancedCode}`
-                : smtpEnhancedCode ?? (telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined);
-            await this.writeback
-              .enqueue(tenant, {
-                contactPointId: draft.contactPointId,
-                origin: { kind: 'send', id: decision.sendId },
-                event: 'hard_bounce',
-                messageId: `saas-smtp-${draft.id}-${attempt}`,
-                smtpCode,
-                receivedAt: now,
-              })
-              .catch(() => undefined);
-          }
-        }
-        if (!notSent) {
-          potentiallyAccepted += 1;
-          this.controls.recordSent(controlState, draft.recipientEmail, { isCatchAll });
-          if (isCatchAll) {
-            const recipientDomain = draft.recipientEmail.split('@')[1]?.toLowerCase() ?? '';
-            await this.recordDraftEvent(tenant, batchId, draft, 'CATCH_ALL_SEND_RECORDED', {
-              mailboxAddress: effectiveMailboxAddress.toLowerCase(),
-              recipientDomain,
-              emailState: 'CATCH_ALL_RISKY',
-            }).catch(() => undefined);
-          }
-        }
-        results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? message : HANDOFF_UNCONFIRMED });
-        continue;
+        potentiallyAccepted += 1;
+        sentDraftIds.add(draft.id);
+        results.push({ draftId: draft.id, status: 'SENT', messageId: receipt.messageId });
       }
-
-      await this.finishDispatch(tenant, draft, decision, {
-        deliveryState: 'ACCEPTED',
-        status: 'SENT',
-        messageId: receipt.messageId,
-        smtpStatusCode: 250,
-        sentAt: new Date(),
-        latencyMs: Date.now() - attemptStartedAt,
-      });
-      potentiallyAccepted += 1;
-      this.controls.recordSent(controlState, draft.recipientEmail, { isCatchAll });
-      if (isCatchAll) {
-        const recipientDomain = draft.recipientEmail.split('@')[1]?.toLowerCase() ?? '';
-        await this.recordDraftEvent(tenant, batchId, draft, 'CATCH_ALL_SEND_RECORDED', {
-          mailboxAddress: effectiveMailboxAddress.toLowerCase(),
-          recipientDomain,
-          emailState: 'CATCH_ALL_RISKY',
-        }).catch(() => undefined);
-      }
-      if (mailboxAsset) {
-        await this.mailboxes.recordSend(mailboxAsset, draft.recipientEmail, now).catch(async () => {
-          await this.recordDraftEvent(tenant, batchId, draft, 'MAILBOX_COUNTER_STALE', {
-            reason: '发送成功但信箱计数落库失败，需人工核对配额',
-          });
-        });
-      }
-      sentDraftIds.add(draft.id);
-      results.push({ draftId: draft.id, status: 'SENT', messageId: receipt.messageId });
+    } catch (error) {
+      // 例如后续回执写入失败或发送被取消。先保存前序动作审计，再让调用方处理原异常。
+      if (!results.length) throw error;
+      interrupted = { error };
     }
 
     const allSent = batch.drafts.every((draft) => sentDraftIds.has(draft.id));
@@ -1167,6 +1154,7 @@ export class OutreachSendService {
     });
 
     await this.persistAuditPackage(tenant, batchId, tenant.userId);
+    if (interrupted) throw interrupted.error;
 
     return {
       batchId,
@@ -1180,6 +1168,37 @@ export class OutreachSendService {
     };
   }
 
+  private async checkCapacity(
+    tenant: OutreachTenant,
+    grant: OutreachAuthorizationGrant,
+    draft: OutreachDraft,
+    plan: DraftPreflight,
+    address: string,
+    mailboxId: string | null,
+    now: Date,
+  ) {
+    const { workspaceId } = tenant;
+    const mailbox = mailboxId ? await this.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.outreachMailbox.findFirst({
+        where: { workspaceId, id: mailboxId },
+        select: { address: true, state: true, dailyCap: true, weeklyCap: true },
+      })) : null;
+    if (mailboxId && (mailbox?.state !== 'ACTIVE' || mailbox.address.trim().toLowerCase() !== address)) {
+      return { action: 'DEFER', code: 'OUTREACH_MAILBOX_CHANGED' } as const;
+    }
+    const state = await this.controls.beginBatch(tenant, now, {
+      capsOverride: grant.action.caps,
+      mailbox: { ...mailbox, address },
+      usage: mailboxId ? await this.mailboxes.usage(workspaceId, mailboxId, now) : undefined,
+    });
+    return this.controls.checkDraft(state, {
+      now, recipientEmail: draft.recipientEmail, countryCode: draft.countryCode,
+      isCatchAll: plan.emailState === 'CATCH_ALL_RISKY',
+      catchAllDomainDailyCap: plan.catchAllPolicy?.domainDailyCap,
+      catchAllMailboxDailyCap: plan.catchAllPolicy?.mailboxDailyCap,
+    });
+  }
+
   private async prepareDispatch(
     tenant: OutreachTenant,
     grant: OutreachAuthorizationGrant,
@@ -1189,18 +1208,20 @@ export class OutreachSendService {
     messageId: string,
     expectedClassVersion: number,
     expectedSuppressionRevision: bigint | null,
-    skip?: DraftPreflight['skip'],
+    plan: DraftPreflight,
+    sandbox: boolean,
+    followup: { verifiedTouchId: string | null; verified: SendEvidence; mailboxId: string | null; preferredMailboxId: string | null },
     signal?: AbortSignal,
-    followup?: { verifiedTouchId: string | null; mailboxId: string | null; unsubscribeTokenId?: string },
   ): Promise<DispatchDecision> {
     const { workspaceId } = tenant;
     const { batchId, authorizationId } = grant;
     const { draft, approval, previous, claim } = candidate;
+    const { skip } = plan;
     const attempt = (previous?.attempt ?? 0) + 1;
     const idempotencyKey = sendJobKey(batchId, draft.id, attempt);
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       // 与空间清理、派生和回信保持相同锁序。
-      if (this.followupDraft) await lockFollowupProjection(tx, workspaceId);
+      await lockFollowupProjection(tx, workspaceId);
       // 排序为投影、分类、批次、空间停发、联系人、作业、草稿、授权。
       await lockFollowupClass(tx, workspaceId, 'shared');
       const workspace = await tx.workspace.findUnique({
@@ -1241,6 +1262,9 @@ export class OutreachSendService {
       if (!batch || batch.status !== 'QUEUED' || batch.authorizationId !== authorizationId ||
         batch.contentHash !== approval.contentHash || batch.legacyHandoffUnconfirmed) {
         conflict('OUTREACH_APPROVAL_CHANGED', '批次内容、状态或授权已变化，请重新读取批次');
+      }
+      if (!sandbox && batch.mailboxId !== followup.preferredMailboxId) {
+        return { status: 'DEFERRED', code: 'OUTREACH_MAILBOX_CHANGED' };
       }
       const currentApproval = batch.approvals.find((row) => previous
         ? row.retryOfSendId === previous.id
@@ -1304,7 +1328,12 @@ export class OutreachSendService {
       });
       const skipCode = replyId ? 'AUTO_STOPPED_CONTACT_REPLIED'
         : stoppedByReply ? job!.lastError
-          : skip?.code ?? (!localDecision.allowed ? localDecision.code ?? 'JURISDICTION_REVIEW_REQUIRED' : null);
+          : !localDecision.allowed ? localDecision.code ?? 'JURISDICTION_REVIEW_REQUIRED' : skip?.code;
+      if (skipCode === 'JURISDICTION_REVIEW_REQUIRED' || skipCode === ELIGIBILITY_DISABLED.code ||
+        skipCode === 'FOLLOWUP_DELIVERY_NOT_VERIFIED' || skipCode === 'OUTREACH_CONSENT_NOT_VERIFIED' ||
+        skipCode === 'OUTREACH_CONTACT_POINT_CHANGED') {
+        return { status: 'DEFERRED', code: skipCode };
+      }
       const sendData = {
         workspaceId, batchId, draftId: draft.id, attempt, authorizationId, approvalId: approval.id,
         recipientEmail: this.encryptSendEmail(workspaceId, draft.recipientEmail),
@@ -1330,17 +1359,47 @@ export class OutreachSendService {
         return { status: 'SKIPPED', code: skipCode };
       }
 
-      if (this.followupDraft) {
-        const touch = await tx.followupTouch.findUnique({
-          where: { workspaceId_draftId: { workspaceId, draftId: draft.id } },
-          include: { delivery: { include: {
-            engagement: { select: { buyerCompanyId: true } }, qualifiedLead: { select: { snapshot: true } },
-          } } },
+      if (plan.requiresOptIn && consent?.status !== 'OPT_IN') {
+        return { status: 'DEFERRED', code: 'OUTREACH_CONSENT_NOT_VERIFIED' };
+      }
+      if (!this.followupDraft) return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_NOT_VERIFIED' };
+      const touch = await tx.followupTouch.findUnique({
+        where: { workspaceId_draftId: { workspaceId, draftId: draft.id } },
+        include: { delivery: { include: {
+          engagement: { select: { buyerCompanyId: true } }, qualifiedLead: { select: { snapshot: true } },
+        } } },
+      });
+      if ((touch?.id ?? null) !== (followup?.verifiedTouchId ?? null)) {
+        return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
+      }
+      if (touch) {
+        if (!followup.verified) return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
+        this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
+        await this.followupDraft.recheckDraft(tx, workspaceId, followup.verified);
+      } else {
+        // 旧交付的关联若被级联删除，仍须排除已采纳收件人。
+        await requireIndependentRecipient(tx, workspaceId, draft.contactRef);
+      }
+      // 空间级 reply-stop 锁覆盖查询及准发写入。跨批次、换联系人编号或 UTC
+      // 跨日都不能证明上一次未发。台账使用随机密文，只在本空间内解密比较。
+      const address = draft.recipientEmail.trim().toLowerCase();
+      let after: string | undefined;
+      for (;;) {
+        const unresolved: { id: string; recipientEmail: string }[] = await tx.outreachSend.findMany({
+          where: {
+            workspaceId, ...(after && { id: { gt: after } }),
+            OR: [{ deliveryState: 'UNCONFIRMED' }, { status: 'FAILED', deliveryState: null }],
+          },
+          select: { id: true, recipientEmail: true }, orderBy: { id: 'asc' }, take: 128,
         });
-        if ((touch?.id ?? null) !== (followup?.verifiedTouchId ?? null)) {
-          return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
-        }
-        if (touch) this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
+        if (unresolved.some((row) => {
+          const email = this.crypto
+            ? this.crypto.decryptField(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
+            : row.recipientEmail;
+          return email.trim().toLowerCase() === address;
+        })) return { status: 'DEFERRED', code: HANDOFF_UNCONFIRMED };
+        if (unresolved.length < 128) break;
+        after = unresolved[unresolved.length - 1]!.id;
       }
       if (expectedSuppressionRevision !== null) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('outreach-global-dnc'), 0)`;
@@ -1350,19 +1409,49 @@ export class OutreachSendService {
           return { status: 'DEFERRED', code: GLOBAL_SUPPRESSION_CHANGED };
         }
       }
+      // lockOutreachReplyStop 已在本事务内串行化同空间的各批次。嵌套 withWorkspace
+      // 共用该事务，复查用量、消费授权和写准发占位一同提交，传输在提交后进行。
+      const reservedAt = new Date();
+      const verdict = await this.checkCapacity(
+        tenant, grant, draft, plan, mailboxAddress, followup.mailboxId, reservedAt,
+      );
+      if (verdict.action === 'DEFER') return { status: 'DEFERRED', code: verdict.code };
       signal?.throwIfAborted();
       const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);
       signal?.throwIfAborted();
       if (currentApproval.expiresAt <= new Date()) {
         conflict('OUTREACH_APPROVAL_EXPIRED', '批准在逐封判定过程中过期');
       }
+      const unsubscribe = await this.unsubscribe.issue(
+        tenant, draft.contactRef, sandbox ? OUTREACH_SANDBOX_MAILBOX : draft.recipientEmail, sandbox,
+      );
+      const unsubscribeUrl = this.unsubscribeUrl(unsubscribe.token);
+      const footer = ['---', ...plan.footerLines, `Abmelden / Unsubscribe: ${unsubscribeUrl}`].join(
+        '\r\n',
+      );
+      const message: OutreachMailMessage = {
+        to: draft.recipientEmail,
+        subject: draft.subject,
+        body: `${draft.body}\r\n\r\n${footer}`,
+        messageId,
+        headers: {
+          'List-Unsubscribe': `<${unsubscribeUrl}>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        },
+      };
       const row = await tx.outreachSend.create({
         data: {
-          ...sendData, authorizationUse, messageId, unsubscribeTokenId: followup?.unsubscribeTokenId, status: 'FAILED',
+          ...sendData, createdAt: reservedAt, authorizationUse, messageId, unsubscribeTokenId: unsubscribe.tokenId, status: 'FAILED',
           deliveryState: 'UNCONFIRMED', error: HANDOFF_UNCONFIRMED,
         },
       });
-      if (followup?.verifiedTouchId) {
+      if (plan.emailState === 'CATCH_ALL_RISKY') {
+        await this.recordDraftEvent(tenant, batchId, draft, 'CATCH_ALL_SEND_RECORDED', {
+          stage: 'RESERVED', sendId: row.id, mailboxAddress, emailState: plan.emailState,
+          recipientDomain: draft.recipientEmail.split('@')[1]?.trim().toLowerCase(),
+        }, reservedAt);
+      }
+      if (followup.verifiedTouchId) {
         if (!this.followupMail) throw new Error('FOLLOWUP_MAIL_LINKS_UNAVAILABLE');
         await this.followupMail.recordOutbound(tx, workspaceId, followup.verifiedTouchId,
           row.id, messageId, draft.recipientEmail, followup.mailboxId);
@@ -1377,7 +1466,7 @@ export class OutreachSendService {
         sendId: row.id, approvalId: approval.id, authorizationId, authorizationUse, attempt,
         ...(job ? { jobId: job.id } : {}),
       });
-      return { status: 'PERMITTED', sendId: row.id, jobId: job?.id };
+      return { status: 'PERMITTED', sendId: row.id, jobId: job?.id, reservedAt, message };
     });
   }
 
@@ -1391,14 +1480,31 @@ export class OutreachSendService {
       const { workspaceId } = tenant;
       await lockFollowupProjection(tx, workspaceId);
       await lockFollowupClass(tx, workspaceId, 'shared');
-      // 与回复对原作业、草稿的写入保持相同顺序。UNKNOWN 不会掩盖后来成功回写的 250。
+      // 重复确认不再写作业、计数或业务事件。迟到的未知结果不能覆盖终态。
+      const current = await tx.outreachSend.findFirst({
+        where: { id: dispatch.sendId, workspaceId, batchId: draft.batchId, draftId: draft.id },
+        select: { deliveryState: true, messageId: true },
+      });
+      if (!current || (receipt.messageId && current.messageId !== receipt.messageId)) {
+        conflict('OUTREACH_RECEIPT_MISMATCH', '回执与原发送尝试不一致');
+      }
+      if (current.deliveryState !== 'UNCONFIRMED') {
+        if (current.deliveryState === receipt.deliveryState || receipt.deliveryState === 'UNCONFIRMED') return;
+        conflict('OUTREACH_RECEIPT_CONFLICT', '回执与已确认的交接结果冲突，需核对');
+      }
       const saved = await tx.outreachSend.update({
         where: { id: dispatch.sendId, workspaceId: tenant.workspaceId, deliveryState: 'UNCONFIRMED' },
-        data: receipt,
+        data: receipt.deliveryState === 'ACCEPTED'
+          ? { ...receipt, error: null, bounceType: null, smtpResponse: null }
+          : receipt,
       });
       if (dispatch.jobId) {
-        await tx.outreachSendJob.update({
-          where: { id: dispatch.jobId },
+        await tx.outreachSendJob.updateMany({
+          where: {
+            id: dispatch.jobId, workspaceId, batchId: saved.batchId, draftId: saved.draftId,
+            idempotencyKey: sendJobKey(saved.batchId, saved.draftId, saved.attempt),
+            state: { not: 'CANCELLED' },
+          },
           data: {
             state: receipt.status === 'SENT' ? 'DONE' : 'FAILED',
             lastError: receipt.status === 'SENT' ? null
@@ -1414,6 +1520,21 @@ export class OutreachSendService {
         data: { status: receipt.status },
       });
       if (saved.deliveryState === 'ACCEPTED' && saved.sentAt && saved.smtpStatusCode === 250) {
+        // 只有第一次确认能递进资产计数，迟到确认也归属原准发日。写回失败时整笔仍待核。
+        if (saved.mailboxAddress !== OUTREACH_SANDBOX_MAILBOX) {
+          const mailbox = await tx.outreachMailbox.findUnique({
+            where: { workspaceId_address: { workspaceId, address: saved.mailboxAddress } },
+            select: { id: true, workspaceId: true, domainId: true, lastSendAt: true },
+          });
+          if (mailbox) {
+            await this.mailboxes.recordSend(mailbox, draft.recipientEmail, saved.createdAt);
+            if (mailbox.lastSendAt && mailbox.lastSendAt > saved.createdAt) {
+              await tx.outreachMailbox.update({
+                where: { id: mailbox.id, workspaceId }, data: { lastSendAt: mailbox.lastSendAt },
+              });
+            }
+          }
+        }
         const message = await tx.followupMessage.findUnique({
           where: { workspaceId_sendId: { workspaceId, sendId: saved.id } },
           include: { thread: { include: { touch: outcomeTouch } } },
@@ -1440,6 +1561,7 @@ export class OutreachSendService {
     draft: PreflightDraft,
     type: string,
     detail: Record<string, unknown>,
+    createdAt?: Date,
   ): Promise<void> {
     // 不顺延吞错：影子/顺延事件是这两种运行状态的唯一证据，写失败必须暴露。
     await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
@@ -1448,6 +1570,7 @@ export class OutreachSendService {
           workspaceId: tenant.workspaceId,
           batchId,
           type,
+          createdAt,
           actor: tenant.userId,
           detail: {
             draftId: draft.id,
@@ -1519,6 +1642,7 @@ export class OutreachSendService {
     tenant: OutreachTenant,
     drafts: ReadonlyArray<PreflightDraft>,
     holdout: ReadonlySet<string> = new Set(),
+    currentEvidence?: SendEvidence,
   ): Promise<Map<string, DraftPreflight>> {
     const result = new Map<string, DraftPreflight>();
     if (drafts.length === 0) return result;
@@ -1606,52 +1730,90 @@ export class OutreachSendService {
         }
       }
     }
-    // 可投递性预检（缺口 3，P1-16 接线）：置于 DNC 合规门之后——合规优先，
-    // 且被合规门拦下的草稿不再消耗引擎调用。质量门：引擎四态里 VALID 或通过送达风控门槛的
-    // CATCH_ALL_RISKY（allowedActions 含 outreach）放行，其中 CATCH_ALL_RISKY 透传状态给
-    // 发送控制面执行全市场统一的收件域/信箱每日控量；引擎不可达与合规门同语义 fail-closed
-    // （整批拒绝），开关关闭时不调用。
-    if (this.config.OUTREACH_ENGINE_ELIGIBILITY_ENABLED === true) {
-      const forCheck = drafts.filter((draft) => !result.get(draft.id)?.skip);
-      if (forCheck.length > 0) {
-        let outcomes: Map<string, EngineEligibilityResult>;
+    const forCheck = drafts.filter((draft) => !result.get(draft.id)?.skip);
+    const enabled = this.config.OUTREACH_ENGINE_ELIGIBILITY_ENABLED === true;
+    const check = async (emails: string[], exact?: { contactPointId: string; hasExplicitConsent?: boolean }) => {
+      try {
+        return await this.eligibility.check(tenant, emails, exact);
+      } catch {
+        throw new ServiceUnavailableException({
+          error: { code: 'OUTREACH_ELIGIBILITY_UNAVAILABLE', message: '联系人可触达性检查失败，拒绝发送' },
+        });
+      }
+    };
+    const outcomes = enabled && forCheck.length
+      ? await check(forCheck.map((draft) => draft.recipientEmail)) : undefined;
+    for (const draft of forCheck) {
+      const entry = result.get(draft.id)!;
+      const countryCode = normalizeCountry(draft.countryCode);
+      const jurisdictionPolicy = outreachJurisdictionPolicy(draft.countryCode, { companyName: draft.companyName });
+      const email = draft.recipientEmail.trim().toLowerCase();
+      let outcome = outcomes?.get(email);
+      const stop = (code: string, message: string) => {
+        entry.skip = { code, message, countryCode, jurisdictionPolicy };
+      };
+      if (draft.contactPointId && !enabled) {
+        stop(ELIGIBILITY_DISABLED.code, ELIGIBILITY_DISABLED.message);
+        continue;
+      }
+      // 同一地址可能属于多个联系点。禁止把另一人的资格或同意套到本次交付。
+      const optedIn = latest.get(draft.contactRef)?.status === 'OPT_IN';
+      const needsConsent = jurisdictionPolicy === 'CONSENT_REQUIRED' ||
+        outcome?.d3Policy?.emailPolicy === 'CONSENT_REQUIRED';
+      let verifiedPoint = false;
+      if (!draft.contactPointId || (needsConsent && optedIn)) {
         try {
-          outcomes = await this.eligibility.check(
-            tenant,
-            forCheck.map((draft) => draft.recipientEmail),
-          );
-        } catch {
-          throw new ServiceUnavailableException({
-            error: {
-              code: 'OUTREACH_ELIGIBILITY_UNAVAILABLE',
-              message: '联系人可触达性检查失败，拒绝发送',
-            },
-          });
-        }
-        for (const draft of forCheck) {
-          const outcome = outcomes.get(draft.recipientEmail.trim().toLowerCase());
-          const entry = result.get(draft.id)!;
-          if (!outcome || !outcome.allowedActions.includes('outreach')) {
-            entry.skip = {
-              code: `OUTREACH_ELIGIBILITY_BLOCKED: ${outcome?.state ?? 'UNKNOWN'}`,
-              message:
-                outcome?.state === 'CATCH_ALL_RISKY'
-                  ? '该 Catch-All 邮箱当前策略未放行（评分低于送达门槛、catch-all 发送已关闭或法域需事先同意）'
-                  : outcome?.recommendedChannel === 'linkedin_first'
-                    ? '该联系人所在法域需事先同意，建议改走领英人工首触达（不发冷邮）'
-                    : '引擎联系人核验未通过（仅 VALID 或通过送达控量门槛的 CATCH_ALL_RISKY 邮箱可发送）',
-              countryCode: normalizeCountry(draft.countryCode),
-              jurisdictionPolicy: outreachJurisdictionPolicy(draft.countryCode, {
-                companyName: draft.companyName,
-              }),
-            };
-          } else {
-            entry.emailState = outcome.state;
-            if (outcome.catchAllPolicy !== undefined) {
-              entry.catchAllPolicy = outcome.catchAllPolicy;
+          if (!this.followupDraft) throw new Error('缺少来源核验服务');
+          const verified = currentEvidence !== undefined ? currentEvidence :
+            await this.followupDraft.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail,
+              { tenant, batchId: draft.batchId, draft });
+          if (verified) {
+            if (verified.email !== draft.recipientEmail ||
+                (draft.contactPointId
+                  ? verified.contactId !== draft.contactRef || verified.contactPointId !== draft.contactPointId
+                  : !verified.companyChannelRef || verified.contactPointId !== null)) {
+              throw new Error('交付与草稿不匹配');
             }
+          } else if (!draft.contactPointId) {
+            await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+              requireIndependentRecipient(tx, tenant.workspaceId, draft.contactRef));
           }
+          verifiedPoint = !!verified && !!draft.contactPointId;
+        } catch {
+          stop('FOLLOWUP_DELIVERY_NOT_VERIFIED', '无法核实当前交付或独立收件人，请核对后再发');
+          continue;
         }
+      }
+      // 手工地址及公司职能箱不要求存在个人联系点。未查询不能写为 VALID，
+      // 查询已开启时也只有明确查无此点才可单用上述依据。
+      if (!draft.contactPointId && (!enabled || outcome?.found === false)) continue;
+      if (draft.contactPointId && outcome?.found) {
+        const explicit = needsConsent && optedIn && verifiedPoint;
+        if (outcome.contactPointId !== draft.contactPointId || explicit) {
+          outcome = (await check([email], {
+            contactPointId: draft.contactPointId, ...(explicit && { hasExplicitConsent: true }),
+          })).get(email);
+          entry.requiresOptIn = explicit;
+        }
+      }
+      if (requiresEngineReview(outcome)) {
+        entry.skip = { code: 'JURISDICTION_REVIEW_REQUIRED', message: '当前联系点的收件人及本次用途依据待核，暂不发送',
+          countryCode, jurisdictionPolicy: 'REVIEW_REQUIRED' };
+      } else if (draft.contactPointId && (!outcome?.found || outcome.contactPointId !== draft.contactPointId)) {
+        stop('OUTREACH_CONTACT_POINT_CHANGED', '当前核验的联系点与草稿绑定不一致，暂不发送');
+      } else if ((outcome?.state === 'VALID' || outcome?.state === 'CATCH_ALL_RISKY') &&
+          ((draft.contactPointId && needsConsent && !verifiedPoint) ||
+            (outcome.d3Policy?.emailPolicy === 'CONSENT_REQUIRED' &&
+              (!outcome.d3Policy.emailAllowedNow || !entry.requiresOptIn)))) {
+        stop('OUTREACH_CONSENT_NOT_VERIFIED', '未能核实此联系点的邮件同意，暂不发送');
+      } else if (!outcome || !allowsEmailOutreach(outcome, draft.contactPointId)) {
+        stop(`OUTREACH_ELIGIBILITY_BLOCKED: ${outcome?.state ?? 'UNKNOWN'}`,
+          outcome?.state === 'CATCH_ALL_RISKY'
+            ? '该通配邮箱当前未通过送达风险或法域检查'
+            : '引擎联系人核验未通过，暂不发送');
+      } else {
+        entry.emailState = outcome.state;
+        if (outcome.catchAllPolicy !== undefined) entry.catchAllPolicy = outcome.catchAllPolicy;
       }
     }
 
@@ -1838,7 +2000,7 @@ export class OutreachSendService {
             reportRef: latestSeed.reportRef,
           }
         : null,
-      jurisdictionPolicyVersion: 'outreach-jurisdiction/v0',
+      jurisdictionPolicyVersion: 'outreach-jurisdiction/v1',
       health: {
         breakers: breakers.map((breaker) => ({
           scope: breaker.scope,

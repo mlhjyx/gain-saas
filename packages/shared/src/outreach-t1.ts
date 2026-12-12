@@ -143,8 +143,8 @@ export function evaluateT1SequenceStopReason(input: {
     if (kind === 'REPLY') return { jurisdictionPolicy, stopReason: 'REPLY_RECEIVED' };
   }
   if (
-    (jurisdictionPolicy === 'CONSENT_REQUIRED' || jurisdictionPolicy === 'REVIEW_REQUIRED') &&
-    input.consentStatus !== 'OPT_IN'
+    jurisdictionPolicy === 'REVIEW_REQUIRED' ||
+    (jurisdictionPolicy === 'CONSENT_REQUIRED' && input.consentStatus !== 'OPT_IN')
   ) {
     return { jurisdictionPolicy, stopReason: 'JURISDICTION_BLOCKED' };
   }

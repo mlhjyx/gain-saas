@@ -191,6 +191,16 @@ export const ENGINE_ERROR_COPY = {
       next: "Judge other leads first; this company re-enters scoring once a contact path is found.",
     },
   },
+  CONTACT_DISCOVERY_SCOPE_MISMATCH: {
+    title: '本次找人的产品或画像已变更',
+    why: '当前买家、画像或已确认的产品与这份任务不一致，无法确定应找哪个岗位。',
+    next: '刷新买家详情，核对产品和画像，再从对应任务发起找人。',
+    en: {
+      title: 'The product or buyer profile has changed',
+      why: 'The buyer, profile or confirmed product no longer matches this task.',
+      next: 'Refresh the buyer details, check the product and profile, then retry from the matching task.',
+    },
+  },
   CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED: {
     title: '发现决策人前需要先声明合法性依据',
     why: '具名联系人属于个人数据,引擎要求每次发现都带上明确的合法性基础(GDPR Art.6),并留下可审计的依据引用。',

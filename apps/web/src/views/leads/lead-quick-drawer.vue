@@ -19,6 +19,7 @@ import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
 
+import DeliverySelector from './DeliverySelector.vue';
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadReviewPane from './lead-review-pane.vue';
 import {
@@ -318,14 +319,21 @@ const hasChannels = computed(
         <p v-else class="qd-muted">{{ $t('gainosUi2.leads.quickReviewNoEvidence') }}</p>
       </section>
 
+      <DeliverySelector
+        v-if="open && pkg && pkg.lead_id === lead?.id && ['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(pkg.status)"
+        :key="pkg.lead_id"
+        :lead-id="pkg.lead_id"
+        class="qd-section"
+      />
+
       <!-- 公开渠道摘要 -->
       <section v-if="contactSummaryAllowed" class="qd-section qd-channel-section" data-gs="quick-public-channels">
         <h3 class="qd-sec-title">{{ $t(pkg?.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leads.quickReviewChannels') }}</h3>
         <div class="qd-channels" data-gs="quick-contact-coverage">
-          <GsTag :tone="companyWrittenContact ? 'success' : 'neutral'" :title="$t('gainos.leads.companyWrittenContactHint')">
-            {{ $t(companyWrittenContact === null ? 'gainos.leads.contactUnknown' : companyWrittenContact ? 'gainos.leads.companyWrittenContact' : 'gainos.leads.companyWrittenContactMissing') }}
+          <GsTag tone="neutral" :title="$t('gainos.leads.companyWrittenContactHint')">
+            {{ $t(companyWrittenContact === null ? 'gainos.leads.contactUnknown' : companyWrittenContact ? 'followup.channelRecorded' : 'gainos.leads.companyWrittenContactMissing') }}
           </GsTag>
-          <GsTag :tone="namedEmail ? 'success' : 'neutral'">
+          <GsTag tone="neutral">
             {{ $t('gainos.leads.namedContactEmailStatus', { status: namedEmailStatus }) }}
           </GsTag>
         </div>

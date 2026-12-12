@@ -1,0 +1,175 @@
+<script setup lang="ts">
+import type { DraftHandoff, OutreachDraftView } from '#/api/gainos';
+import type { DraftChoice } from './draft-handoff';
+
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
+import { formatDateTime } from '@gain-saas/shared';
+import { Alert, Button, Select, Skeleton } from 'ant-design-vue';
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
+import { GROWTH_PAGE_HIDDEN } from '#/feature-flags';
+import { $t } from '#/locales';
+import { loadDraftHandoff, outreachRoute } from './draft-handoff';
+
+const props = defineProps<{
+  leadId: string;
+  qualifiedLeadId?: string;
+  fixedDraft?: OutreachDraftView;
+  pickRecipient?: boolean;
+  locked?: boolean;
+  refreshKey?: string | number;
+}>();
+const emit = defineEmits<{
+  change: [choice: DraftChoice | null];
+  delivery: [qualifiedLeadId: string | undefined];
+}>();
+const router = useRouter();
+const handoff = ref<DraftHandoff | null>(null);
+const requested = ref<string>();
+const recipientIndex = ref<number>();
+const loading = ref(false);
+const error = ref('');
+const selected = computed(() => handoff.value?.selected);
+const issue = computed(() => error.value || handoff.value?.issue);
+const options = computed(() => handoff.value?.options.map(item => ({
+  value: item.id, label: [formatDateTime(item.createdAt), item.icpId?.slice(0, 8), item.id.slice(0, 8)].filter(Boolean).join(' · '),
+})) ?? []);
+const recipients = computed(() => handoff.value?.candidates.map((item, index) => ({
+  value: index,
+  label: [item.kind === 'company_channel' ? $t('gainos.outreach.officialInboxTag') :
+    item.nameDerivedPendingReview ? $t('gainos.contacts.derivedNamePendingTag') : item.name,
+    item.title, item.email].filter(Boolean).join(' · '),
+})) ?? []);
+let sequence = 0;
+
+function choose(index?: number) {
+  recipientIndex.value = index;
+  const data = handoff.value;
+  const recipient = index === undefined ? null : data?.candidates[index];
+  emit('change', data && recipient && !issue.value ? { handoff: data, recipient } : null);
+}
+
+async function load(qualifiedLeadId?: string, first = false) {
+  const request = ++sequence;
+  const id = props.leadId;
+  requested.value = qualifiedLeadId;
+  choose();
+  emit('delivery', qualifiedLeadId);
+  loading.value = true;
+  error.value = '';
+  handoff.value = null;
+  try {
+    const data = await loadDraftHandoff(id, qualifiedLeadId, () => request === sequence);
+    if (request !== sequence) return;
+    if (data?.leadId !== id || !Array.isArray(data.options) || !Array.isArray(data.candidates) ||
+        !Array.isArray(data.checks) || !Array.isArray(data.products) ||
+        (data.selected && (!Array.isArray(data.selected.roles) || !data.selected.deliveryId || !data.selected.icpId ||
+          (qualifiedLeadId && data.selected.qualifiedLeadId !== qualifiedLeadId))) ||
+        (!data.issue && (!data.selected || !data.source || !data.source.productDigest ||
+          !Array.isArray(data.source.productRefs) || data.source.contactRevision === undefined ||
+          data.source.leadId !== id || data.source.qualifiedLeadId !== data.selected.qualifiedLeadId))) {
+      error.value = 'unavailable';
+      return;
+    }
+    handoff.value = data;
+    requested.value = data.selected?.qualifiedLeadId ?? qualifiedLeadId ?? (data.options.length === 1 ? data.options[0]?.id : undefined);
+    emit('delivery', requested.value);
+    if (!props.pickRecipient || data.issue || !data.source) return;
+    const draft = props.fixedDraft;
+    if (draft?.followupTouch) {
+      const index = data.candidates.findIndex(item => item.contactRef === draft.contactRef &&
+        item.contactPointId === (draft.contactPointId ?? null) &&
+        item.email === draft.recipientEmail.trim().toLowerCase());
+      if (index < 0 || data.selected?.deliveryId !== draft.followupTouch.deliveryId) error.value = 'changedRecipient';
+      else choose(index);
+    } else if (first && data.candidates.length === 1) {
+      choose(0);
+    }
+  } catch {
+    if (request === sequence) error.value = 'unavailable';
+  } finally {
+    if (request === sequence) loading.value = false;
+  }
+}
+
+watch(() => [props.leadId, props.qualifiedLeadId, props.refreshKey] as const,
+  (_, prior) => void load(prior && prior[0] === props.leadId && prior[1] === props.qualifiedLeadId
+    ? requested.value : props.qualifiedLeadId, !prior), { immediate: true });
+onBeforeUnmount(() => { sequence++; });
+</script>
+
+<template>
+  <section class="grid min-w-0 gap-2 text-xs" data-gs="delivery-selector" :aria-label="$t('followup.title')">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <strong>{{ $t('followup.title') }}</strong>
+      <Button size="small" :disabled="locked || loading" data-gs="refresh-delivery" @click="load(requested)">
+        {{ $t('followup.refresh') }}
+      </Button>
+    </div>
+    <Skeleton v-if="loading" active :paragraph="{ rows: 2 }" :title="false" />
+    <template v-else>
+      <Select
+        v-if="options.length > 1" :value="requested" :options="options"
+        :disabled="locked || Boolean(fixedDraft?.followupTouch)" :placeholder="$t('followup.choose')"
+        :aria-label="$t('followup.choose')" data-gs="choose-delivery" option-filter-prop="label" show-search
+        @change="value => load(String(value))"
+      />
+      <div v-if="selected && handoff" class="grid min-w-0 gap-1 break-words text-[var(--gs-fg-muted)]">
+        <div class="flex flex-wrap items-center gap-1">
+          <GsTag :tone="issue ? 'warning' : 'success'">{{ $t('followup.delivered') }}</GsTag>
+          <span>{{ formatDateTime(selected.createdAt) }} · {{ selected.deliveryId.slice(0, 8) }}</span>
+        </div>
+        <span class="font-medium text-[var(--gs-fg)]">{{ handoff.products.join(' · ') || $t('followup.productsUnknown') }}</span>
+        <span>{{ $t('followup.seller', { seller: handoff.sellerCompanyId?.slice(0, 8) ?? '—', profile: selected.icpId.slice(0, 8), version: selected.icpVersion ?? '—' }) }}</span>
+        <span v-if="handoff.source?.targetMarkets?.length">{{ $t('followup.markets', { markets: handoff.source.targetMarkets.join(' · ') }) }}</span>
+        <span v-if="handoff.source?.buyerRoles?.length">{{ $t('followup.targetRoles', { roles: handoff.source.buyerRoles.join(' · ') }) }}</span>
+        <span v-if="handoff.source?.productRefs?.length === 0">{{ $t('followup.historical') }}</span>
+        <span v-if="selected.roles.length">{{ $t('followup.roles', { roles: selected.roles.join(' · ') }) }}</span>
+        <span>{{ $t('followup.owner.' + selected.ownerState, { member: selected.ownerMembershipId?.slice(0, 8) }) }}</span>
+        <span>{{ $t('followup.expiry', { date: formatDateTime(selected.validUntil) || '—', revision: selected.contactRevision ?? $t('followup.original') }) }}</span>
+        <span v-if="handoff.liveValidUntil && handoff.liveValidUntil !== selected.validUntil">
+          {{ $t('followup.liveExpiry', { date: formatDateTime(handoff.liveValidUntil) }) }}
+        </span>
+        <span v-if="selected.planStatus === 'pending_upstream'">
+          {{ $t(selected.missingReason === 'upstream_contract_unavailable' ? 'followup.pendingPlan' : 'followup.noPlan') }}
+        </span>
+        <span v-else-if="!selected.planStatus">{{ $t('followup.noPlan') }}</span>
+        <span v-else>{{ $t('followup.plan.' + selected.planStatus) }}</span>
+        <div v-if="!pickRecipient && !GROWTH_PAGE_HIDDEN && selected.recentDrafts?.length" class="flex flex-wrap gap-2">
+          <Button
+            v-for="draft in selected.recentDrafts" :key="draft.id" size="small" data-gs="linked-draft"
+            @click="router.push({ path: '/outreach', query: { tab: 'batches', batch: draft.batchId } })"
+          >
+            {{ $t('followup.openDraft', { id: draft.id.slice(0, 8) }) }}
+          </Button>
+        </div>
+      </div>
+      <span v-else-if="requested" class="text-[var(--gs-fg-muted)]">
+        {{ $t('followup.requested', { id: requested.slice(0, 8) }) }}
+      </span>
+      <Alert v-if="issue" :message="$t('followup.' + issue)" type="warning" role="status" show-icon data-gs="delivery-reason" />
+      <template v-if="!issue && handoff?.source && recipients.length">
+        <Select
+          v-if="pickRecipient" :value="recipientIndex" :options="recipients" :placeholder="$t('followup.recipient')"
+          :aria-label="$t('followup.recipient')" :disabled="locked || Boolean(fixedDraft?.followupTouch)"
+          show-search option-filter-prop="label" data-gs="choose-recipient" @change="value => choose(Number(value))"
+        />
+        <div v-else class="flex flex-wrap items-center gap-2">
+          <GsTag tone="success">{{ $t('followup.ready', { count: recipients.length }) }}</GsTag>
+          <Button v-if="!GROWTH_PAGE_HIDDEN" data-gs="open-delivery-draft" @click="router.push(outreachRoute(leadId, requested))">
+            {{ $t('gainos.leads.goOutreach') }}
+          </Button>
+        </div>
+      </template>
+      <span v-for="note in handoff?.checks.filter(note => note !== issue)" :key="note" class="text-[var(--gs-fg-muted)]">
+        {{ $t('followup.' + note) }}
+      </span>
+      <Button
+        v-if="!pickRecipient && (issue || handoff?.checks.length)" size="small" data-gs="review-handoff-contacts"
+        @click="router.push({ path: '/leads/' + leadId, query: { tab: 'people' } })"
+      >
+        {{ $t('followup.review') }}
+      </Button>
+    </template>
+  </section>
+</template>

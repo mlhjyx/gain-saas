@@ -2,7 +2,7 @@
  * D3 法域合规多通道外联规则与 T0 轻外联纯函数（server 与 web 共用，零漂移）。
  * 与引擎 multi-channel-playbook.ts 对齐：
  * - DE / AT / CH / CA / AE / SA：严格同意制（CONSENT_REQUIRED），无显式 OPT_IN 禁止冷邮；
- * - GB / UK：统一按 B2B 合法利益走 OPT_OUT，不再校验有限公司/个体户法人形态（catch-all 统一按全市场送达风险控量）；
+ * - GB / UK：缺少可核验的订阅者和本次用途依据，营销邮件待核，送达风险另判；
  * - US / FR / 其余 EU / 合法 ISO 国家：OPT_OUT（SMTP 发送门仍按 US 地址 / FR 来源告知校验页脚）；
  * - 缺失/非法国家代码或禁运国（KP / IR / SY / CU）：REVIEW_REQUIRED（fail-closed）；
  * - 主动外呼 WhatsApp（wa.me）：仅拉美/亚非拉温热白名单市场 + 有效号码 + 非禁联 + 带退订提示时放行；
@@ -160,8 +160,7 @@ export function isKnownIsoCountry(countryCode: unknown): boolean {
 }
 
 /**
- * @deprecated 2026-12-07 起发信端不再校验英国企业法人形态（Ltd / Limited / PLC / LLP）或阻断个体户。
- * 保留导出函数避免调用方断口，新代码勿再用于发信门禁。
+ * @deprecated 仅兼容旧的名称匹配调用。名称后缀不能证明订阅者身份或许可。
  */
 export function isUkCorporateSubscriber(companyName?: string | null): boolean {
   return typeof companyName === 'string' && UK_CORPORATE_SUFFIX_RE.test(companyName.trim());
@@ -175,6 +174,9 @@ export function resolveD3JurisdictionPolicy(
   if (!country || country.length !== 2 || EMBARGOED_COUNTRIES.has(country)) {
     return 'REVIEW_REQUIRED';
   }
+  // 现有营销入口没有绑定收件目标、来源、时间和本次用途的独立证据。
+  // OPT_IN、公司名或曾有来询均不能证明这封邮件是对所请求内容的答复。
+  if (country === 'GB' || country === 'UK') return 'REVIEW_REQUIRED';
   if (STRICT_CONSENT_COUNTRIES.has(country)) {
     return 'CONSENT_REQUIRED';
   }
@@ -634,7 +636,7 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
       ? ['mailto', 'whatsapp', 'linkedin', 'form']
       : ['mailto', 'linkedin', 'form'];
   const recommendedSequence: T0ChannelKey[] = baseSequence.filter((channel) => {
-    if (channel === 'mailto' && input.emailSuppressed) return false;
+    if (channel === 'mailto' && (input.emailSuppressed || policy === 'REVIEW_REQUIRED')) return false;
     if (channel === 'whatsapp' && (input.phoneSuppressed || input.whatsappSuppressed)) return false;
     return true;
   });
@@ -643,15 +645,13 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     ? `${countryCode || 'UNKNOWN'}:CONSENT_REQUIRED`
     : policy === 'REVIEW_REQUIRED'
       ? `${countryCode || 'UNKNOWN'}:REVIEW_REQUIRED`
-      : countryCode === 'GB' || countryCode === 'UK'
-        ? 'GB:B2B_LI'
-        : EU_EEA_COUNTRIES.has(countryCode)
-          ? `${countryCode}:GDPR_LI`
-          : countryCode === 'US'
-            ? 'US:CAN_SPAM_FOOTER'
-            : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
-              ? `${countryCode}:B2B_FOOTER+WA_MANUAL_4GUARD`
-              : `${countryCode}:B2B_FOOTER`;
+      : EU_EEA_COUNTRIES.has(countryCode)
+        ? `${countryCode}:GDPR_LI`
+        : countryCode === 'US'
+          ? 'US:CAN_SPAM_FOOTER'
+          : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
+            ? `${countryCode}:B2B_FOOTER+WA_MANUAL_4GUARD`
+            : `${countryCode}:B2B_FOOTER`;
 
   return {
     countryCode,
