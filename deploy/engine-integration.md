@@ -167,17 +167,17 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
 
 迁移后，活跃空间为每个白名单作业预置独立 UUID。新空间首次启用作业时由受限函数创建。服务主体没有用户、成员、会话或用户角色。IMAP 回信、停发、系统商机结果及服务审计一起提交，结果意图用 `outcome_pending` 保留，供后续出箱转换。
 
-引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订用原 `x-service-token` 调平台抑制。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。队列积压时 live 外发暂停，test/demo 的隔离传输不受影响。引擎 DNC 查询还需要用户的 `compliance:manage`，后台自动发信保留待发作业和原因。实际管理员操作仍走既有鉴权和审批。
+引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订先在本空间停联。需要同步的记录用服务凭据调用 `/api/v1/outreach/dnc/workspace/suppress-service`。旧名称 global 沿用至今，平台级硬退信另行处理。测试、演示及缺少可同步地址的处置见[后台作业](../docs/engineering/worker-operations.md)。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。发送前在本空间事务内核对未结数，积压时暂停该空间 live 外发。平台汇总仅供排查，test/demo 的隔离传输不受影响。引擎 DNC 查询还需要用户的 `compliance:manage`，后台自动发信保留待发作业和原因。实际管理员操作仍走既有鉴权和审批。
 
-回退前暂停 IMAP、发送 Worker 和 live 真实发信，保留已提交的回信、未读投递、服务主体及待同步队列。人工登记仍可通过原入口。恢复具备全局退订检查的版本并确认队列清空后，再启用真实发信。
+回退前暂停 IMAP、发送 Worker 和 live 真实发信，保留已提交的回信、未读投递、服务主体及待同步队列。人工登记仍可通过原入口。恢复具备工作空间退订检查的版本并确认队列清空后，再启用真实发信。
 
 ## 6. SaaS 发布包构建与单元说明
 
-- **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建会缺失 `VITE_GLOB_API_URL`，导致浏览器请求 `/auth/session` 拿到 SPA HTML 无法登录。构建前必须从根 checkout 复制这两个文件：
+- **构建发布包前复制前端环境变量**：用 `git archive <sha>` 构建发布目录（如 `/global/releases/gain-saas-<sha7>-<日期>/`）时，被 `.gitignore` 忽略的 `apps/web/.env` 与 `apps/web/.env.production` 不会打进归档，直接构建可能缺失 `VITE_GLOB_API_URL`。客户端设有 `/api` 回退，仍需核对实际请求地址和响应。构建前必须从根 checkout 复制这两个文件：
   ```bash
   cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
   ```
-  构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。
+  构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。切换时核对进程工作目录和 SPA_DIST_DIR 解析到同一发布包，再比对公网首页及入口脚本摘要，确认浏览器访问 `/api/auth/session` 得到 JSON。
 - **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
 - **实时推送撤权**：当前由一个 `gain-saas-web` 进程持有浏览器 SSE 连接，独立的 worker 写入数据库，Web 轮询读取业务事件。Web 在撤权事务提交后立即关闭本进程的受影响连接，并每约 30 秒按活动工作空间批量检查成员和会话。若扩成多 Web 实例，其他实例由数据库复核发现撤权。要在多实例下保持立即断开，需要在扩容前增加跨实例撤权通知。
 

@@ -44,7 +44,9 @@ saas_remote_main=$(git -C /global/gain-saas ls-remote --exit-code origin refs/he
 
 ## 独立开发环境运行
 
-在新克隆或隔离的本机环境里独立启动前后端：
+以下步骤仅适用于独立开发机。受管宿主请先核对工作区 RUNBOOK 第 13 节、[引擎接入](deploy/engine-integration.md)和[数据库部署说明](deploy/shared-postgres.md)，不要重复启动容器或占用受管端口。
+
+在仓根准备环境。服务启动时会加载根目录环境文件，Prisma CLI 则需要在命令进程里取得 DATABASE_URL。确认它指向本机隔离开发库，应用运行时另用低权限 APP_DATABASE_URL。
 
 ```bash
 corepack enable            # packageManager 固定本仓 pnpm 11
@@ -52,12 +54,16 @@ pnpm install --frozen-lockfile
 cp .env.example .env       # 填写 SESSION_SECRET、ENGINE_JWT_PRIVATE_KEY 等；起 Compose 库另需 POSTGRES_PASSWORD
 
 docker compose -f deploy/compose.postgres.yml up -d   # 宿主端口 5433；无 Docker 可用 pnpm --filter @gain-saas/server dev:db
-pnpm db:generate && pnpm db:migrate
+pnpm --filter @gain-saas/shared --filter @gain-saas/ops-pg run build
+# 检查目标为独立开发库后再迁移，先确认终端没有旧的 DATABASE_URL 覆盖文件配置
+node --env-file=.env --run db:generate
+node --env-file=.env --run db:migrate
+# 以下两个常驻进程分终端启动
 pnpm dev:server            # API http://127.0.0.1:4020
 pnpm dev:web               # Vite 开发服务，将 /api 代理到 4020
 ```
 
-如需在本机跑事件消费进程，再启动 `pnpm --filter @gain-saas/server dev:worker`。
+如需在本机跑事件消费进程，核对 EVENT_CONSUMER_ENABLED 和引擎连接，再在独立终端启动 `pnpm --filter @gain-saas/server dev:worker`。
 
 ## 检查与合同
 

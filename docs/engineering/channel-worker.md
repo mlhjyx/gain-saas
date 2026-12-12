@@ -137,7 +137,7 @@ npx tsx src/scripts/check-channel-runtime.ts --require-ready
    - 渠道库在主库状态检查前加密保存第一份已验签回调。主库不可用时记录 `failed`，保留密文，按尝试次数退避 30 至 180 秒。重复回调不得覆盖待恢复的原件。权威确认停用或处理完成后，`ignored`、`projected` 终态清除载荷。
 2. **提交标记之后（严禁自动重发）**：
    - 发布任务一旦经 `PublishingSubmissionService.markStarted()` 写入 `submission_started_at` 与不可变 `upstream_request_id`（由数据库唯一索引 `publish_attempts_submission_once_idx` 和触发器 `publish_attempts_marker_immutable` 兜底），若上游调用超时、断连或 Worker 宕机，恢复流程只会把任务转为 `result_unknown`（`PUBLISH_RESULT_UNKNOWN`）。
-   - 重启 Worker、重新启用空间或停库恢复后，系统绝不会对 `result_unknown` 任务重新发起 POST 提交。运营或管理员须核对 `publish-tasks/:taskId` 后通过原提交对账接口（`POST /api/channels/publish/tasks/:taskId/reconcile`）只读查询原 `request_id` 状态。
+   - 重启 Worker、重新启用空间或停库恢复后，系统绝不会对 `result_unknown` 任务重新发起 POST 提交。运营身份仅能查看诊断。当前空间管理员从同源页面调用 `POST /api/channels/content/publish-tasks/:taskId/reconcile`，向上游查询原 `request_id`。确认成功后可更新本地结果和审计。仍未知或缺少合同返回 409，上游查询不可用返回 503。
    - 聊天命令与个人 WhatsApp 设备投递在跨库交接中已写入 `submission_started_at` 后，失联或结果无法确认只转 `result_unknown`（`DELIVERY_RESULT_UNKNOWN`），需人工核对上游消息后再决定后续动作，不靠重发确认。
 
 ## 5. 分步启停、回退与恢复流程
@@ -181,7 +181,7 @@ npx tsx src/scripts/check-channel-runtime.ts --require-ready
 | `CHANNEL_WORKER_STOPPED` / `CHANNEL_WORKER_STALE` / `CHANNEL_WORKER_MISSING` | 查 `systemctl status gain-saas-channel-worker`、日志与 `worker.workers` 列表 | 确认无残留僵尸进程后启动单一 Worker 实例 |
 | `CHANNEL_EXECUTION_CONTRACT_MISSING` | 查 `channel_worker.started` 的 `manifest.dependencies` 与 `publishExecutionRoutes` | 补齐 `APP_DATABASE_URL`、`CHANNEL_PUBLISH_S3_*`、`CHANNEL_UPLOAD_POST_API_KEY`、`PII_KEYRING_JSON` |
 | `CHANNEL_MAIN_DATABASE_UNAVAILABLE` / `CHANNEL_MAIN_DATABASE_PRINCIPAL_INVALID` | 查主库连通性与 `APP_DATABASE_URL` 是否为低权限 `gain_saas_app` | 修复主库连接与角色权限；不可用期间渠道 Worker 保持零交接 |
-| `submittedResultUnknown > 0` | 调 `GET /api/ops/channel-runtime/publish-tasks/:taskId` 查 `submissionStartedAt` | 只走原提交对账接口核对供应商结果，禁止重发或手工改队列 |
+| `submittedResultUnknown > 0` | 调 `GET /api/ops/channel-runtime/publish-tasks/:taskId?workspaceId=<uuid>` 查 `submissionStartedAt` | 只走原提交对账接口核对供应商结果，禁止重发或手工改队列 |
 
 ## 7. 三段独立验收签字口径
 
