@@ -9,6 +9,10 @@ function interval(raw: string | undefined, fallback: number): number {
 
 export function loadChannelConfig(env: NodeJS.ProcessEnv = process.env) {
   return {
+    dnc: {
+      origin: env.ENGINE_ORIGIN?.trim() || 'http://127.0.0.1:3000',
+      token: env.OUTREACH_ENGINE_SERVICE_TOKEN?.trim() || undefined,
+    },
     CHANNEL_DATABASE_URL: env.CHANNEL_DATABASE_URL?.trim(),
     redisUrl: env.CHANNEL_REDIS_URL?.trim(),
     submissionDatabaseConfigured: Boolean(env.APP_DATABASE_URL?.trim()),

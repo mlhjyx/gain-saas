@@ -78,13 +78,25 @@ export class ChatReadRepository {
     return row ?? null;
   }
 
-  async findAccountInbox(workspaceId: string, channelAccountId: string): Promise<ChatInboxMapping | null> {
+  async findAccountInbox(workspaceId: string, channelAccountId: string, generation: number): Promise<ChatInboxMapping | null> {
     const { rows: [row] } = await this.database.query<ChatInboxMapping>(`
       SELECT account.workspace_id, account.id AS channel_account_id, account.display_name,
              account.status AS connection_status, account.chatwoot_inbox_id::text
         FROM channels.channel_accounts AS account
        WHERE account.workspace_id = $1 AND account.id = $2
-    `, [workspaceId, channelAccountId]);
+         AND account.provider = 'whatsapp' AND account.connection_generation = $3
+         AND account.status = 'connected' AND account.account_fingerprint IS NOT NULL
+         AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+         AND EXISTS (
+           SELECT 1 FROM channels.channel_device_sessions
+            WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
+              AND status = 'connected' AND revoked_at IS NULL
+         )
+         AND EXISTS (
+           SELECT 1 FROM channels.workspace_bindings
+            WHERE workspace_id = $1 AND status = 'active' AND personal_whatsapp_enabled
+         )
+    `, [workspaceId, channelAccountId, generation]);
     return row ?? null;
   }
 
@@ -400,32 +412,6 @@ export class ChatReadRepository {
             updated_at = now()
     `, [input.workspaceId, input.channelId, input.sender,
       input.chatwootContactId, input.chatwootConversationId]);
-  }
-
-  async recordBridgeStatus(
-    workspaceId: string, channelAccountId: string, generation: number,
-    status: 'connected' | 'disconnected' | 'error',
-  ): Promise<{ id: string; status: string; resource_version: string } | null> {
-    const mapped = status === 'connected' ? 'connected' : status === 'error' ? 'action_required' : 'disconnected';
-    const health = status === 'connected' ? 'healthy' : status === 'error' ? 'unavailable' : 'degraded';
-    const { rows: [session] } = await this.database.query<{ generation: string }>(`
-      UPDATE channels.channel_device_sessions
-         SET status = $4, connected_at = CASE WHEN $4 = 'connected' THEN COALESCE(connected_at, now()) END,
-             disconnected_at = CASE WHEN $4 = 'disconnected' THEN now() END, updated_at = now()
-       WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3 AND revoked_at IS NULL
-       RETURNING generation::text
-    `, [workspaceId, channelAccountId, generation, status === 'error' ? 'error' : status]);
-    if (!session) return null;
-    const { rows: [account] } = await this.database.query<{
-      id: string; status: string; resource_version: string;
-    }>(`
-      UPDATE channels.channel_accounts
-         SET status = $4, health_status = $5,
-             resource_version = resource_version + 1, updated_at = now()
-       WHERE workspace_id = $1 AND id = $2 AND connection_generation = $3 AND unbound_at IS NULL
-       RETURNING id, status, resource_version::text
-    `, [workspaceId, channelAccountId, generation, mapped, health]);
-    return account ?? null;
   }
 
   async getConversationStatus(workspaceId: string, conversationId: string): Promise<string | null> {

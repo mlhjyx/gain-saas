@@ -23,8 +23,8 @@ const dependentWorkspaceTables = [
   'chat_context_revisions', 'chat_context_links', 'chat_buyer_leads', 'conversation_links',
   'chat_command_attachments', 'chat_platform_deliveries', 'chat_commands',
   'chat_attachments', 'chat_messages', 'personal_conversations', 'channel_device_sessions',
-  'chat_conversations', 'chat_staging_orphans', 'webhook_receipts',
-  'idempotency_records', 'publish_task_assets', 'publish_attempts', 'publish_tasks',
+  'chat_conversations', 'chat_participants', 'chat_staging_orphans', 'webhook_receipts',
+  'idempotency_records', 'publish_attempts', 'publish_tasks',
   'publish_batches', 'publish_assets', 'account_runtime_leases', 'platform_account_destination_mappings',
   'platform_account_upstream_mappings', 'platform_authorization_destination_candidates',
   'platform_account_connection_attempts', 'channel_accounts', 'platform_authorization_upstream_mappings',
@@ -217,6 +217,10 @@ export class ChannelCleanupRepository {
        WHERE workspace_id = $1 AND request_id = $2 AND kind = $3
     `, this.key(work));
     const counts: Record<string, number> = {};
+    const { rows: [{ bindings }] } = await client.query<{ bindings: number }>(`
+      SELECT channels.purge_workspace_task_assets($1, $2) AS bindings
+    `, [workspaceId, work.request_id]);
+    if (bindings) counts.publish_task_assets = bindings;
     for (const table of dependentWorkspaceTables) {
       // Table identifiers come from the fixed deletion order above.
       const rows = await client.query('DELETE FROM channels.' + table + ' WHERE workspace_id = $1', [workspaceId]);

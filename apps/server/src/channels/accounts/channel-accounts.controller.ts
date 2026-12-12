@@ -21,6 +21,7 @@ export class ChannelAccountsController {
 
   /** TikTok 发布设置只读：任意空间成员可查（发布页视频配置需要），仅限本空间已连接 TikTok 账号。 */
   @Get(':id/tiktok-settings')
+  @UseGuards(AdminGuard)
   @Header('Cache-Control', 'private, no-store')
   async tiktokSettings(@Req() req: Request, @Param('id') id: string) {
     return { data: await this.accounts.tiktokSettings(req.tenant!, id) };

@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Get, Header, HttpCode, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
+import { AdminGuard } from '../../tenant/admin.guard.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { ChannelAssetService } from './channel-asset.service.js';
@@ -17,6 +18,7 @@ export class ChannelAssetsController {
   constructor(private readonly assets: ChannelAssetService) {}
 
   @Post()
+  @UseGuards(AdminGuard)
   @Header('Cache-Control', 'private, no-store')
   async declare(@Req() req: Request, @Body() body?: {
     kind?: unknown; mimeType?: unknown; byteLength?: unknown; sha256Hex?: unknown;
@@ -32,6 +34,7 @@ export class ChannelAssetsController {
   }
 
   @Put(':assetId/content')
+  @UseGuards(AdminGuard)
   @OwnsRequestIdempotency()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
@@ -58,6 +61,7 @@ export class ChannelAssetsController {
   }
 
   @Delete(':assetId')
+  @UseGuards(AdminGuard)
   @OwnsRequestIdempotency()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')

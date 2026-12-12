@@ -8,6 +8,7 @@ import {
   CHANNEL_WHATSAPP_BRIDGE_CLIENT,
   PersonalWhatsappBridgeClient,
   PersonalWhatsappBridgeError,
+  type PersonalWhatsappSessionStatus,
 } from './personal-whatsapp-bridge.client.js';
 import {
   PersonalWhatsappRepository,
@@ -61,9 +62,7 @@ export class PersonalWhatsappService {
       const status = priorGeneration === 0
         ? await bridge.startSession({ workspaceId: actor.workspaceId, channelId: account.id, generation })
         : await bridge.rescan({ workspaceId: actor.workspaceId, channelId: account.id, generation });
-      await this.repository.recordSessionStatus(actor.workspaceId, account.id, generation, {
-        status: qrStatus(status.status, false),
-      });
+      await this.recordStart(actor, account, generation, status);
       return {
         accountId: account.id,
         status: status.status,
@@ -71,7 +70,7 @@ export class PersonalWhatsappService {
         ...(status.qrExpiresAt ? { expiresAt: status.qrExpiresAt } : {}),
       };
     } catch (error) {
-      await this.failSession(actor.workspaceId, account.id, generation, 'connect_failed');
+      await this.failSession(actor.workspaceId, account, generation, 'connect_failed');
       throw bridgeError(error);
     }
   }
@@ -85,6 +84,7 @@ export class PersonalWhatsappService {
     } catch (error) {
       throw bridgeError(error);
     }
+    assertGeneration(status, Number(account.connection_generation));
     if (status.status === 'connected') {
       const connected = await this.syncConnected(actor, account, Number(account.connection_generation), status.accountProfile);
       return { status: 'connected' as const, generation: Number(connected.connection_generation) };
@@ -116,38 +116,47 @@ export class PersonalWhatsappService {
 
   async deviceStatus(actor: WhatsappAccountActor, accountId: string) {
     const account = await this.requireAccount(actor.workspaceId, accountId);
-    const bridge = this.requireBridge();
-    let status;
+    const { updated, status } = await this.observe(actor, account);
+    return {
+      ...deviceView(updated),
+      status: status.status,
+      ...(status.qrExpiresAt ? { qrExpiresAt: status.qrExpiresAt } : {}),
+    };
+  }
+
+  /** 回调只触发查证。实时投影与回执重放都以同代 Bridge 现状为准。 */
+  async reconcileBridgeStatus(workspaceId: string, accountId: string, generation: number) {
+    const account = await this.requireAccount(workspaceId, accountId);
+    if (Number(account.connection_generation) !== generation) return null;
+    const { updated } = await this.observe({ workspaceId, userId: 'channel_chat_provisioning' }, account);
+    return updated;
+  }
+
+  private async observe(actor: WhatsappAccountActor, account: WhatsappAccountRow) {
+    const generation = Number(account.connection_generation);
+    const expected = { generation, resourceVersion: account.resource_version };
+    let status: PersonalWhatsappSessionStatus;
     try {
-      status = await bridge.health(actor.workspaceId, account.id);
+      status = await this.requireBridge().health(actor.workspaceId, account.id);
     } catch (error) {
       await this.repository.markStatus(actor.workspaceId, account.id, actor.userId, {
-        status: 'pending', health: 'unavailable', action: 'personal_whatsapp.bridge_unavailable',
+        ...expected, status: 'pending', health: 'unavailable', action: 'personal_whatsapp.bridge_unavailable',
       }).catch(() => undefined);
       throw bridgeError(error);
     }
+    if (status.status !== 'disconnected' || status.generation !== undefined) assertGeneration(status, generation);
     if (status.status === 'connected') {
-      const connected = await this.syncConnected(actor, account, Number(account.connection_generation), status.accountProfile);
-      return deviceView(connected);
+      const updated = await this.syncConnected(actor, account, generation, status.accountProfile);
+      return { updated, status };
     }
-    const mapped = status.status === 'disconnected'
-      ? 'disconnected' as const : status.status === 'error' ? 'error' as const : 'pending' as const;
-    if (account.status !== mapped) {
-      await this.repository.markStatus(actor.workspaceId, account.id, actor.userId, {
-        status: mapped === 'pending' ? 'pending' : mapped === 'disconnected' ? 'disconnected' : 'action_required',
-        health: mapped === 'pending' ? 'unavailable' : 'degraded',
+    const mapped = status.status === 'disconnected' ? 'disconnected'
+      : status.status === 'error' ? 'action_required' : 'pending';
+    const updated = account.status === mapped ? account
+      : await this.repository.markStatus(actor.workspaceId, account.id, actor.userId, {
+        ...expected, status: mapped, health: mapped === 'pending' ? 'unavailable' : 'degraded',
         action: 'personal_whatsapp.status_observed',
-      }).catch(() => undefined);
-    }
-    return {
-      accountId: account.id,
-      provider: 'whatsapp',
-      status: status.status,
-      generation: Number(account.connection_generation),
-      displayName: account.display_name,
-      externalIdentifier: account.external_identifier,
-      ...(status.qrExpiresAt ? { qrExpiresAt: status.qrExpiresAt } : {}),
-    };
+      });
+    return { updated, status };
   }
 
   async rescan(actor: WhatsappAccountActor, accountId: string) {
@@ -157,12 +166,10 @@ export class PersonalWhatsappService {
       const status = await bridge.rescan({
         workspaceId: actor.workspaceId, channelId: account.id, generation,
       });
-      await this.repository.recordSessionStatus(actor.workspaceId, account.id, generation, {
-        status: qrStatus(status.status, false),
-      });
+      await this.recordStart(actor, account, generation, status);
       return { accountId: account.id, status: status.status, generation };
     } catch (error) {
-      await this.failSession(actor.workspaceId, account.id, generation, 'rescan_failed');
+      await this.failSession(actor.workspaceId, account, generation, 'rescan_failed');
       throw bridgeError(error);
     }
   }
@@ -176,7 +183,8 @@ export class PersonalWhatsappService {
       throw bridgeError(error);
     }
     const updated = await this.repository.markStatus(actor.workspaceId, account.id, actor.userId, {
-      status: 'disconnected', health: 'degraded', action: 'personal_whatsapp.logged_out', closeReason: 'logout',
+      generation: Number(account.connection_generation), status: 'disconnected', health: 'degraded',
+      action: 'personal_whatsapp.logged_out', closeReason: 'logout',
     });
     return deviceView(updated);
   }
@@ -190,7 +198,8 @@ export class PersonalWhatsappService {
       throw bridgeError(error);
     }
     const updated = await this.repository.markStatus(actor.workspaceId, account.id, actor.userId, {
-      status: 'disconnected', health: 'degraded', action: 'personal_whatsapp.disconnected', closeReason: 'platform_disable',
+      generation: Number(account.connection_generation), status: 'disconnected', health: 'degraded',
+      action: 'personal_whatsapp.disconnected', closeReason: 'platform_disable',
     });
     return deviceView(updated);
   }
@@ -228,9 +237,21 @@ export class PersonalWhatsappService {
     return { account: result.account, generation: result.generation, priorGeneration: result.priorGeneration };
   }
 
-  private async failSession(workspaceId: string, accountId: string, generation: number, action: string) {
-    await this.repository.recordSessionStatus(workspaceId, accountId, generation, { status: 'error' }).catch(() => undefined);
-    await this.repository.markStatus(workspaceId, accountId, 'channel_chat_provisioning', {
+  private async recordStart(
+    actor: WhatsappAccountActor, account: WhatsappAccountRow, generation: number, status: PersonalWhatsappSessionStatus,
+  ) {
+    assertGeneration(status, generation);
+    if (status.status === 'connected') {
+      const observed = await this.observe(actor, account);
+      if (observed.status.status !== 'connected') throw whatsappError(409, 'SESSION_CHANGED', '设备状态已变化，请重新获取');
+      return;
+    }
+    await this.repository.recordSessionStatus(actor.workspaceId, account.id, generation, { status: status.status });
+  }
+
+  private async failSession(workspaceId: string, account: WhatsappAccountRow, generation: number, action: string) {
+    await this.repository.markStatus(workspaceId, account.id, 'channel_chat_provisioning', {
+      generation, resourceVersion: account.resource_version,
       status: 'action_required', health: 'unavailable', action: `personal_whatsapp.${action}`,
     }).catch(() => undefined);
   }
@@ -245,18 +266,29 @@ export class PersonalWhatsappService {
     generation: number,
     profile?: { name?: string; phoneLast4?: string; phoneE164?: string },
   ) {
-    if (!profile?.phoneE164 || !/^[1-9]\d{6,14}$/.test(profile.phoneE164)) {
-      // Bridge 未提供可信设备身份时保持待核对，不伪造绑定。
+    if (typeof profile?.phoneE164 !== 'string' || !/^[1-9]\d{6,14}$/.test(profile.phoneE164)) {
+      if (account.status === 'connected') {
+        await this.repository.markStatus(actor.workspaceId, account.id, actor.userId, {
+          generation, resourceVersion: account.resource_version,
+          status: 'pending', health: 'unavailable', action: 'personal_whatsapp.identity_unavailable',
+        });
+      }
       throw whatsappError(409, 'DEVICE_IDENTITY_UNAVAILABLE', '桥接未返回可核验的设备身份，请稍后重试');
     }
     if (!this.fingerprintKey) throw whatsappError(503, 'PERSONAL_WHATSAPP_NOT_CONFIGURED', '个人 WhatsApp 指纹密钥未配置');
     const fingerprint = createHmac('sha256', this.fingerprintKey)
       .update('personal_whatsapp:' + profile.phoneE164).digest('hex');
-    const last4 = profile.phoneLast4 ?? profile.phoneE164.slice(-4);
+    const last4 = profile.phoneE164.slice(-4);
     const displayName = (profile.name?.trim().slice(0, 100) || '个人 WhatsApp') + ' ****' + last4;
     const outcome = await this.repository.connect(actor.workspaceId, account.id, generation, actor.userId, {
-      fingerprint, keyVersion: 1, masked: '****' + last4, displayName,
+      resourceVersion: account.resource_version, fingerprint, keyVersion: 1, masked: '****' + last4, displayName,
     });
+    if (outcome.kind === 'stale') {
+      throw whatsappError(409, 'SESSION_CHANGED', '设备会话已变化，请重新获取');
+    }
+    if (outcome.kind === 'mismatch') {
+      throw whatsappError(409, 'DEVICE_IDENTITY_MISMATCH', '重扫请使用原号码，换号请新建渠道账号');
+    }
     if (outcome.kind === 'occupied') {
       try {
         await this.requireBridge().disconnect(actor.workspaceId, account.id);
@@ -273,14 +305,17 @@ export class PersonalWhatsappService {
         existingInboxId,
       });
       if (!existingInboxId || inbox.inboxId !== existingInboxId) {
-        await this.repository.recordInbox(actor.workspaceId, connected.id, inbox.inboxId);
+        await this.repository.recordInbox(actor.workspaceId, connected.id, inbox.inboxId, generation);
       }
     } catch (error) {
       // 邮箱创建失败不撤销连接；后续轮询/重试按稳定名称收编。
       this.logger.warn('个人 WhatsApp API Inbox 未就绪 ' + errorName(error));
-      return connected;
     }
-    return (await this.repository.get(actor.workspaceId, connected.id)) ?? connected;
+    const current = await this.requireAccount(actor.workspaceId, connected.id);
+    if (Number(current.connection_generation) !== generation || current.status !== 'connected') {
+      throw whatsappError(409, 'SESSION_CHANGED', '设备会话已变化，请重新获取');
+    }
+    return current;
   }
 
   private async requireContext(workspaceId: string): Promise<WhatsappWorkspaceContext> {
@@ -336,11 +371,10 @@ function deviceView(row: WhatsappAccountRow) {
   };
 }
 
-function qrStatus(status: string, connected: boolean): string {
-  if (connected || status === 'connected') return 'connected';
-  if (status === 'error') return 'error';
-  if (status === 'disconnected') return 'disconnected';
-  return status === 'awaiting_qr' ? 'awaiting_qr' : 'starting';
+function assertGeneration(status: PersonalWhatsappSessionStatus, generation: number) {
+  if (generation <= 0 || !Number.isSafeInteger(generation) || status.generation !== generation) {
+    throw whatsappError(409, 'SESSION_CHANGED', '设备会话已变化，请重新获取');
+  }
 }
 
 function decodeKey(value: string | undefined): Buffer | null {

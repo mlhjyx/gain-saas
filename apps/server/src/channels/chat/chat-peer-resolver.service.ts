@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChatReadRepository } from './chat-read.repository.js';
 import {
   CHANNEL_WHATSAPP_BRIDGE_CLIENT,
@@ -15,6 +16,8 @@ export type ResolvedWhatsappPeer = {
 };
 
 export type PeerResolutionFailure =
+  | 'CHANNEL_DNC_SUPPRESSED'
+  | 'CHANNEL_DNC_UNAVAILABLE'
   | 'CHANNEL_PEER_MAPPING_MISSING'
   | 'CHANNEL_PEER_INVALID'
   | 'CHANNEL_PEER_UNCONFIRMED'
@@ -42,9 +45,34 @@ export class ChatPeerResolverService {
     private readonly repository: ChatReadRepository,
     @Inject(CHANNEL_WHATSAPP_BRIDGE_CLIENT)
     private readonly bridge: PersonalWhatsappBridgeClient | null,
+    @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
   ) {}
 
   async resolve(workspaceId: string, conversationId: string): Promise<ResolvedWhatsappPeer> {
+    const peer = await this.resolveMapping(workspaceId, conversationId);
+    // No user role escalation, no client-supplied telephone number. Resolve
+    // again at each handoff so a queued command observes intervening opt-outs.
+    const { origin, token } = this.config.dnc;
+    if (!token) throw new ChatPeerResolutionError('CHANNEL_DNC_UNAVAILABLE');
+    let suppressed: unknown;
+    try {
+      const response = await fetch(new URL('/api/v1/outreach/dnc/workspace/check-whatsapp-service', origin), {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+        headers: { 'content-type': 'application/json', 'x-service-token': token },
+        body: JSON.stringify({ workspaceId, phoneE164: peer.phoneE164 }),
+      });
+      if (response.status !== 200) throw new Error('DNC_CHECK_FAILED');
+      const envelope = await response.json() as { data?: { suppressed?: unknown } };
+      suppressed = envelope?.data?.suppressed;
+    } catch {
+      throw new ChatPeerResolutionError('CHANNEL_DNC_UNAVAILABLE');
+    }
+    if (suppressed === true) throw new ChatPeerResolutionError('CHANNEL_DNC_SUPPRESSED');
+    if (suppressed !== false) throw new ChatPeerResolutionError('CHANNEL_DNC_UNAVAILABLE');
+    return peer;
+  }
+
+  private async resolveMapping(workspaceId: string, conversationId: string): Promise<ResolvedWhatsappPeer> {
     const mapping = await this.repository.conversationPeerMapping(workspaceId, conversationId);
     if (!mapping || !mapping.peer_identifier) throw new ChatPeerResolutionError('CHANNEL_PEER_MAPPING_MISSING');
     if (mapping.account_status !== 'connected' || mapping.session_status !== 'connected') {

@@ -267,9 +267,18 @@ export class ChatDeliveryRepository {
   async claimDelivery(workerId: string, leaseSeconds = 90): Promise<ClaimedDelivery | null> {
     const { rows: [row] } = await this.database.query<ClaimedDelivery>(`
       WITH candidate AS (
-        SELECT id FROM channels.chat_platform_deliveries
+        SELECT id FROM channels.chat_platform_deliveries AS queued
          WHERE (status = 'queued'
                 OR (status = 'preparing' AND submission_started_at IS NULL AND lease_expires_at < now()))
+           -- A Chatwoot event may beat the command acceptance transaction.
+           -- Give it the normal lease window; never guess an unbound target.
+           AND (queued.command_id IS NOT NULL OR queued.created_at <= now() - ($2 || ' seconds')::interval OR EXISTS (
+             SELECT 1 FROM channels.chat_messages AS message
+             JOIN channels.chat_commands AS command
+               ON command.workspace_id = message.workspace_id AND command.conversation_id = queued.conversation_id
+              AND command.upstream_message_id = message.chatwoot_message_id AND command.status = 'accepted'
+             WHERE message.workspace_id = queued.workspace_id AND message.id = queued.message_id
+           ))
          ORDER BY created_at
          LIMIT 1
          FOR UPDATE SKIP LOCKED
@@ -364,20 +373,30 @@ export class ChatDeliveryRepository {
 
   async deliveryUpstream(workspaceId: string, deliveryId: string): Promise<{
     conversation_id: string; message_id: string; chatwoot_conversation_id: string; chatwoot_message_id: string;
+      verified_command_id: string; verified_content_cipher: string;
   } | null> {
-    const { rows: [row] } = await this.database.query<{
+    const { rows } = await this.database.query<{
       conversation_id: string; message_id: string; chatwoot_conversation_id: string; chatwoot_message_id: string;
+      verified_command_id: string; verified_content_cipher: string;
     }>(`
       SELECT delivery.conversation_id, delivery.message_id,
-             conversation.chatwoot_conversation_id::text, message.chatwoot_message_id::text
+             conversation.chatwoot_conversation_id::text, message.chatwoot_message_id::text,
+             command.id AS verified_command_id, command.content_cipher AS verified_content_cipher
         FROM channels.chat_platform_deliveries AS delivery
         JOIN channels.chat_conversations AS conversation
           ON conversation.workspace_id = delivery.workspace_id AND conversation.id = delivery.conversation_id
         JOIN channels.chat_messages AS message
           ON message.workspace_id = delivery.workspace_id AND message.id = delivery.message_id
+        JOIN channels.chat_commands AS command
+          ON command.workspace_id = delivery.workspace_id AND command.conversation_id = delivery.conversation_id
+         AND command.upstream_message_id = message.chatwoot_message_id AND command.status = 'accepted'
+         AND (delivery.command_id IS NULL OR delivery.command_id = command.id)
        WHERE delivery.workspace_id = $1 AND delivery.id = $2
+         AND conversation.channel_account_id = delivery.channel_account_id
+         AND message.conversation_id = delivery.conversation_id
+       LIMIT 2
     `, [workspaceId, deliveryId]);
-    return row ?? null;
+    return rows.length === 1 ? rows[0]! : null;
   }
 
   async messageConversationPeer(workspaceId: string, conversationId: string): Promise<string | null> {

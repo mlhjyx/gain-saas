@@ -1,6 +1,6 @@
 import type { MenuRecordRaw } from '@vben/types';
 
-import { watch } from 'vue';
+import { toRaw, watch } from 'vue';
 
 import { i18n } from '@vben/locales';
 import { preferences } from '@vben/preferences';
@@ -18,7 +18,7 @@ import { useChannelCapabilities } from './use-channel-capabilities';
  * 将菜单收进新版目录结构：
  * - 总览（core）：/workspace、/analytics、/notifications
  * - 获客与筛选（acquisition）：/companies、/find-buyers、/tasks、/leads
- * - 触达与转化（engagement）：/outreach、/publishing、/opportunities（无可见子项时整组自动隐藏）
+ * - 触达与转化（engagement）：/outreach、/inbox、/publishing、/opportunities（无可见子项时整组自动隐藏）
  * - 设置（settings）：/settings（主侧栏过滤，由底部「设置」直达 /settings/account）
  *
  * 组节点使用第一个子项的真实 path，避免全局搜索把用户带到不存在的路径。
@@ -50,7 +50,7 @@ export const MENU_GROUPS: MenuGroup[] = [
     icon: 'lucide:send',
     key: 'engagement',
     labelKey: 'gainosUi1.nav.groupEngagement',
-    paths: ['/outreach', '/publishing', '/opportunities'],
+    paths: ['/outreach', '/inbox', '/publishing', '/opportunities'],
   },
   {
     icon: 'lucide:settings',
@@ -117,9 +117,15 @@ export function groupMenus(
   menus: MenuRecordRaw[],
   locale: string = preferences.app.locale,
   showPublishing = false,
+  showInbox = false,
 ): MenuRecordRaw[] {
   const normalized = alreadyGrouped(menus) ? ungroupMenus(menus) : menus;
   const remaining = new Map(normalized.map((menu) => [menu.path, menu]));
+  // Vben 用路由模板生成菜单，入口只跳转到列表，详情继续使用同一条可选参数路由。
+  const inbox = remaining.get('/inbox/:conversationId?');
+  remaining.delete('/inbox/:conversationId?');
+  if (inbox && showInbox) remaining.set('/inbox', { ...inbox, path: '/inbox' });
+  if (!showInbox) remaining.delete('/inbox');
   if (!showPublishing) remaining.delete('/publishing');
   const grouped: MenuRecordRaw[] = [];
   let order = 1;
@@ -183,54 +189,43 @@ export function groupMenus(
   return grouped;
 }
 
+// 布局重挂载时，Pinia 可能只剩过滤后的菜单。保留它对应的原始授权列表。
+const menuSources = new WeakMap<MenuRecordRaw[], MenuRecordRaw[]>();
+
 export function useMenuGroups(): void {
   const accessStore = useAccessStore();
   const channels = useChannelCapabilities();
-  let sourceMenus: MenuRecordRaw[] = [];
-  let appliedLocale: string | null = null;
-  let rebuilding = false;
-
   const rebuild = (menus: MenuRecordRaw[], locale: string): void => {
-    if (!menus.length || rebuilding) return;
-    rebuilding = true;
-    try {
-      appliedLocale = locale;
-      accessStore.setAccessMenus(groupMenus(menus, locale, channels.publishing.value));
-    } finally {
-      rebuilding = false;
-    }
+    if (!menus.length) return;
+    const source = menuSources.get(toRaw(menus)) ?? menus;
+    const grouped = groupMenus(
+      source,
+      locale,
+      channels.publishing.value,
+      channels.personalWhatsApp.value.enabled === true,
+    );
+    menuSources.set(grouped, source);
+    accessStore.setAccessMenus(grouped);
   };
 
   watch(
     () => accessStore.accessMenus,
-    (menus) => {
-      if (rebuilding) return;
-      if (!menus.length) {
-        sourceMenus = [];
-        appliedLocale = null;
-        return;
-      }
-      const locale = preferences.app.locale;
-      if (!alreadyGrouped(menus)) {
-        sourceMenus = menus;
-        rebuild(sourceMenus, locale);
-        return;
-      }
-      if (appliedLocale !== locale) {
-        rebuild(sourceMenus.length ? sourceMenus : menus, locale);
-      }
+    (menus, previous) => {
+      if (previous && menuSources.has(toRaw(menus))) return;
+      rebuild(menus, preferences.app.locale);
     },
-    { deep: false, immediate: true },
+    { immediate: true },
   );
 
   watch(channels.identity, () => { void channels.refresh(); }, { immediate: true });
 
   watch(
-    [() => preferences.app.locale, () => i18n.global.locale.value, channels.publishing],
-    ([prefLocale]) => {
-      const menus = sourceMenus.length ? sourceMenus : accessStore.accessMenus;
-      if (!menus.length) return;
-      rebuild(menus, prefLocale);
-    },
+    [
+      () => preferences.app.locale,
+      () => i18n.global.locale.value,
+      channels.publishing,
+      () => channels.personalWhatsApp.value.enabled,
+    ],
+    ([prefLocale]) => rebuild(accessStore.accessMenus, prefLocale),
   );
 }

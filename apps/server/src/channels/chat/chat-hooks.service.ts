@@ -3,6 +3,7 @@ import { Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs
 import { PrismaService } from '../../shared/prisma.service.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
+import { PersonalWhatsappService } from '../whatsapp/personal-whatsapp.service.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import { ChatProvisioningRepository } from './chat-provisioning.repository.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
@@ -43,6 +44,7 @@ export class ChatHooksService {
     private readonly crypto: PiiCryptoService,
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
+    private readonly whatsapp: PersonalWhatsappService,
   ) {}
 
   async handleChatwoot(raw: Buffer, headers: RawHeaders): Promise<HookResult> {
@@ -133,9 +135,8 @@ export class ChatHooksService {
         return { status: 'ignored', eventId };
       }
       if (event === 'connected' || event === 'disconnected' || event === 'error') {
-        const account = await this.repository.recordBridgeStatus(
+        const account = await this.whatsapp.reconcileBridgeStatus(
           workspaceId, channelAccountId, generation,
-          event === 'connected' ? 'connected' : event === 'error' ? 'error' : 'disconnected',
         );
         if (account) {
           this.changes.account(workspaceId, {
@@ -207,9 +208,8 @@ export class ChatHooksService {
             continue;
           }
           if (event === 'connected' || event === 'disconnected' || event === 'error') {
-            const account = await this.repository.recordBridgeStatus(
+            const account = await this.whatsapp.reconcileBridgeStatus(
               row.workspace_id, channelAccountId, generation,
-              event === 'connected' ? 'connected' : event === 'error' ? 'error' : 'disconnected',
             );
             if (account) {
               this.changes.account(row.workspace_id, {
@@ -355,7 +355,7 @@ export class ChatHooksService {
     idempotencyKey: string,
   ): Promise<void> {
     const client = this.requireChatwoot();
-    const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId);
+    const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId, generation);
     const inboxId = mapping?.chatwoot_inbox_id ? Number(mapping.chatwoot_inbox_id) : 0;
     if (!mapping || !inboxId) throw new Error('CHAT_INBOX_NOT_READY');
     const context = await this.chat.accountChatContext(workspaceId);

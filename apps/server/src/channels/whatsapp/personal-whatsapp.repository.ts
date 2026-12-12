@@ -49,7 +49,9 @@ const sessionColumns = `workspace_id, channel_account_id, generation::text, stat
 
 export type ConnectOutcome =
   | { kind: 'connected'; account: WhatsappAccountRow }
-  | { kind: 'occupied' };
+  | { kind: 'occupied' }
+  | { kind: 'mismatch' }
+  | { kind: 'stale' };
 
 @Injectable()
 export class PersonalWhatsappRepository {
@@ -123,6 +125,9 @@ export class PersonalWhatsappRepository {
     return this.database.transaction(async (client) => {
       await this.lockBinding(client, workspaceId);
       const account = await this.lockAccount(client, workspaceId, accountId);
+      if (account.unbound_at || account.unbind_requested_at || account.status === 'disabled') {
+        throw new Error('PERSONAL_WHATSAPP_ACCOUNT_UNBOUND');
+      }
       const priorGeneration = Number(account.connection_generation);
       const generation = priorGeneration + 1;
       await client.query(`
@@ -151,18 +156,16 @@ export class PersonalWhatsappRepository {
     workspaceId: string,
     accountId: string,
     generation: number,
-    patch: { status: string; qrExpiresAt?: Date | null; connected?: boolean; disconnected?: boolean },
+    patch: { status: 'starting' | 'awaiting_qr' | 'error' | 'disconnected'; qrExpiresAt?: Date | null },
   ): Promise<void> {
     await this.database.query(`
       UPDATE channels.channel_device_sessions
          SET status = $4,
              qr_expires_at = COALESCE($5, qr_expires_at),
-             connected_at = CASE WHEN $6 THEN now() ELSE connected_at END,
-             disconnected_at = CASE WHEN $7 THEN now() ELSE disconnected_at END,
              updated_at = now()
        WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
-    `, [workspaceId, accountId, generation, patch.status, patch.qrExpiresAt ?? null,
-      patch.connected === true, patch.disconnected === true]);
+         AND revoked_at IS NULL AND status IN ('starting', 'awaiting_qr')
+    `, [workspaceId, accountId, generation, patch.status, patch.qrExpiresAt ?? null]);
   }
 
   /**
@@ -174,12 +177,37 @@ export class PersonalWhatsappRepository {
     accountId: string,
     generation: number,
     actorId: string,
-    identity: { fingerprint: string; keyVersion: number; masked: string; displayName: string },
+    identity: { resourceVersion: string; fingerprint: string; keyVersion: number; masked: string; displayName: string },
   ): Promise<ConnectOutcome> {
     return this.database.transaction(async (client) => {
       await this.lockBinding(client, workspaceId);
       const account = await this.lockAccount(client, workspaceId, accountId);
-      if (account.unbound_at) throw new Error('PERSONAL_WHATSAPP_ACCOUNT_UNBOUND');
+      if (account.unbound_at || account.unbind_requested_at || account.status === 'disabled'
+        || Number(account.connection_generation) !== generation || account.resource_version !== identity.resourceVersion) {
+        return { kind: 'stale' };
+      }
+      const { rows: [session] } = await client.query(`
+        SELECT generation FROM channels.channel_device_sessions
+         WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
+           AND revoked_at IS NULL AND status <> 'closed' FOR UPDATE
+      `, [workspaceId, accountId, generation]);
+      if (!session) return { kind: 'stale' };
+      // 重扫只恢复原号码。禁止把另一个号码接到原账号的收件箱和历史会话。
+      if (account.account_fingerprint ? account.account_fingerprint !== identity.fingerprint : account.chatwoot_inbox_id) {
+        await client.query(`
+          UPDATE channels.channel_device_sessions
+             SET status = 'closed', revoked_at = now(), close_reason = 'rescan', updated_at = now()
+           WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
+        `, [workspaceId, accountId, generation]);
+        await client.query(`
+          UPDATE channels.channel_accounts
+             SET status = 'action_required', health_status = 'unavailable',
+                 resource_version = resource_version + 1, updated_at = now()
+           WHERE workspace_id = $1 AND id = $2
+        `, [workspaceId, accountId]);
+        await this.audit(client, workspaceId, actorId, 'personal_whatsapp.identity_rejected', accountId, 'DEVICE_IDENTITY_MISMATCH');
+        return { kind: 'mismatch' };
+      }
       const { rows: [conflict] } = await client.query<{ id: string }>(`
         SELECT id FROM channels.channel_accounts
          WHERE provider = 'whatsapp' AND account_fingerprint = $1 AND unbound_at IS NULL
@@ -227,12 +255,26 @@ export class PersonalWhatsappRepository {
     workspaceId: string,
     accountId: string,
     actorId: string,
-    input: { status: 'pending' | 'connected' | 'disconnected' | 'action_required' | 'disabled'; health: 'healthy' | 'degraded' | 'unavailable'; action: string; closeReason?: string },
+    input: { generation: number; resourceVersion?: string; status: 'pending' | 'disconnected' | 'action_required' | 'disabled'; health: 'healthy' | 'degraded' | 'unavailable'; action: string; closeReason?: string },
   ): Promise<WhatsappAccountRow> {
     return this.database.transaction(async (client) => {
       await this.lockBinding(client, workspaceId);
       const account = await this.lockAccount(client, workspaceId, accountId);
-      if (input.closeReason) {
+      if (account.unbound_at || account.unbind_requested_at || account.status === 'disabled'
+        || Number(account.connection_generation) !== input.generation
+        || (input.resourceVersion !== undefined && account.resource_version !== input.resourceVersion)) {
+        throw new Error('PERSONAL_WHATSAPP_STALE_STATUS');
+      }
+      if (!input.closeReason) {
+        const session = await client.query(`
+          UPDATE channels.channel_device_sessions
+             SET status = $4, disconnected_at = CASE WHEN $4 = 'disconnected' THEN now() ELSE disconnected_at END,
+                 updated_at = now()
+           WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3 AND revoked_at IS NULL
+        `, [workspaceId, accountId, input.generation,
+          input.status === 'disconnected' ? 'disconnected' : input.status === 'pending' ? 'awaiting_qr' : 'error']);
+        if (!session.rowCount) throw new Error('PERSONAL_WHATSAPP_STALE_STATUS');
+      } else {
         await client.query(`
           UPDATE channels.channel_device_sessions
              SET status = 'closed', revoked_at = now(), close_reason = $3, updated_at = now()
@@ -282,12 +324,13 @@ export class PersonalWhatsappRepository {
     `, [workspaceId, accountId]);
   }
 
-  async recordInbox(workspaceId: string, accountId: string, inboxId: number): Promise<void> {
+  async recordInbox(workspaceId: string, accountId: string, inboxId: number, generation: number): Promise<void> {
     await this.database.query(`
       UPDATE channels.channel_accounts
          SET chatwoot_inbox_id = $3, resource_version = resource_version + 1, updated_at = now()
        WHERE workspace_id = $1 AND id = $2 AND chatwoot_inbox_id IS NULL
-    `, [workspaceId, accountId, inboxId]);
+         AND connection_generation = $4 AND unbound_at IS NULL AND status = 'connected'
+    `, [workspaceId, accountId, inboxId, generation]);
   }
 
   private async lockBinding(client: PoolClient, workspaceId: string): Promise<void> {
@@ -300,9 +343,9 @@ export class PersonalWhatsappRepository {
     }
   }
 
-  private async lockAccount(client: PoolClient, workspaceId: string, accountId: string): Promise<WhatsappAccountRow> {
-    const { rows: [row] } = await client.query<WhatsappAccountRow>(`
-      SELECT ${accountColumns} FROM channels.channel_accounts
+  private async lockAccount(client: PoolClient, workspaceId: string, accountId: string): Promise<WhatsappAccountRow & { account_fingerprint: string | null }> {
+    const { rows: [row] } = await client.query<WhatsappAccountRow & { account_fingerprint: string | null }>(`
+      SELECT ${accountColumns}, account_fingerprint FROM channels.channel_accounts
        WHERE workspace_id = $1 AND id = $2 AND provider = 'whatsapp' FOR UPDATE
     `, [workspaceId, accountId]);
     if (!row) throw new Error('PERSONAL_WHATSAPP_ACCOUNT_NOT_FOUND');

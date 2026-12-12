@@ -426,6 +426,7 @@ function channelHttpStatus(error: unknown): number | undefined {
 }
 
 async function loadTikTokSettings(accountId: string, force = false) {
+  if (!isAdmin.value) return;
   const current = tiktokState.value;
   if (!force && current?.accountId === accountId && current.mode !== 'blocked') return;
   const request = ++tiktokRequest;
@@ -449,7 +450,7 @@ async function loadTikTokSettings(accountId: string, force = false) {
     const code = channelErrorCode(error);
     const status = channelHttpStatus(error);
     // 接口不存在/路由未部署时降级为手动选择：不默认任何可见范围，必须显式选择。
-    const fallback = code === 'ADMIN_REQUIRED' || code === 'CHANNEL_RESOURCE_NOT_FOUND'
+    const fallback = code === 'CHANNEL_RESOURCE_NOT_FOUND'
       || code === 'CHANNEL_TIKTOK_SETTINGS_UNSUPPORTED'
       || (code === undefined && (status === 404 || status === 405));
     if (fallback) {
@@ -478,6 +479,7 @@ async function loadTikTokSettings(accountId: string, force = false) {
 }
 
 const tiktokVideoAccount = computed(() => {
+  if (!isAdmin.value) return null;
   const capability = capabilityOf('tiktok');
   if (!capability) return null;
   const forms = enabledForms(capability);

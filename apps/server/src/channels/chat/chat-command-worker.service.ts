@@ -1,3 +1,4 @@
+import { commandContentPurpose } from './chat-command-recipient.js';
 import { createHash } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
@@ -10,7 +11,7 @@ import { ChatwootClient, CHANNEL_CHATWOOT_CLIENT } from './chatwoot-client.js';
 import { ChatDeliveryRepository, type CommandAttachment } from './chat-delivery.repository.js';
 import { Inject } from '@nestjs/common';
 
-const COMMAND_CONTENT_PURPOSE = (commandId: string) => `channels:chat:command:${commandId}:content`;
+
 
 type ProcessResult = 'handled' | 'idle';
 
@@ -86,20 +87,26 @@ export class ChatCommandWorkerService {
         return 'handled';
       }
       const context = await this.chat.accountChatContext(workspaceId);
-      const content = this.crypto.decryptSecret(
-        workspaceId, command.content_cipher, COMMAND_CONTENT_PURPOSE(command.id),
-      );
       const attachments = await this.loadAttachments(workspaceId, command.id);
       // CH-R03：正文/附件加载完成后、写提交标记前复核最新对端、空间/聊天/账号/世代。
       let latest;
       try {
         latest = await this.peers.resolve(workspaceId, command.conversation_id);
-      } catch {
-        await this.fail(command, workerId, 'CHANNEL_PEER_UNRESOLVED');
+      } catch (failure) {
+        await this.fail(command, workerId, failure instanceof ChatPeerResolutionError ? failure.code : 'CHANNEL_PEER_UNRESOLVED');
         return 'handled';
       }
-      if (command.connection_generation !== null
-        && Number(command.connection_generation) !== latest.generation) {
+      if (latest.channelAccountId !== conversation.channel_account_id ||
+          latest.generation !== Number(eligible.value) ||
+          (command.connection_generation !== null && Number(command.connection_generation) !== latest.generation)) {
+        await this.fail(command, workerId, 'CHANNEL_PEER_UNCONFIRMED');
+        return 'handled';
+      }
+      let content: string;
+      try {
+        content = this.crypto.decryptSecret(workspaceId, command.content_cipher,
+          commandContentPurpose(command.id, command.conversation_id, latest));
+      } catch {
         await this.fail(command, workerId, 'CHANNEL_PEER_UNCONFIRMED');
         return 'handled';
       }
@@ -126,8 +133,8 @@ export class ChatCommandWorkerService {
           || state.account_status !== 'connected' || state.session_status !== 'connected') {
           return { status: 'denied' as const, reason: 'account_unavailable' as const };
         }
-        if (command.connection_generation !== null
-          && String(command.connection_generation) !== state.generation) {
+        if (Number(state.generation) !== latest.generation || (command.connection_generation !== null
+          && String(command.connection_generation) !== state.generation)) {
           return { status: 'denied' as const, reason: 'account_unavailable' as const };
         }
         const marked = await this.repository.markCommandSubmissionStartedInTransaction(

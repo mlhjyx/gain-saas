@@ -23,6 +23,7 @@ import { instagramProviderConstraintMigration } from './instagram-provider-const
 import { personalWhatsappMigration } from './personal-whatsapp-migration.js';
 import { tiktokPlatformMigration } from './tiktok-platform-migration.js';
 import { xPlatformMigration } from './x-platform-migration.js';
+import { workspaceAssetPurgeMigration } from './workspace-asset-purge-migration.js';
 
 export const channelMigrations = [
   {
@@ -139,6 +140,11 @@ export const channelMigrations = [
     version: 23,
     sql: instagramProviderConstraintMigration,
     checksum: createHash('sha256').update(instagramProviderConstraintMigration).digest('hex'),
+  },
+  {
+    version: 24,
+    sql: workspaceAssetPurgeMigration,
+    checksum: createHash('sha256').update(workspaceAssetPurgeMigration).digest('hex'),
   },
 ] as const;
 

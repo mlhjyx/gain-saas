@@ -1,3 +1,4 @@
+import { commandContentPurpose } from './chat-command-recipient.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
@@ -46,15 +47,6 @@ export class ChatCommandService {
     if (!conversation) throw error(404, 'CHAT_CONVERSATION_NOT_FOUND', '会话不存在或不可发送');
     if (conversation.account_status !== 'connected') throw error(409, 'CHAT_NOT_CONNECTED', '个人 WhatsApp 设备未连接');
 
-    let resolved;
-    try {
-      resolved = await this.peers.resolve(actor.workspaceId, conversationId);
-    } catch (resolutionError) {
-      if (resolutionError instanceof ChatPeerResolutionError) {
-        throw error(409, 'CHANNEL_PEER_UNRESOLVED', '无法确认会话接收号码，禁止发送');
-      }
-      throw error(409, 'CHANNEL_PEER_UNRESOLVED', '无法确认会话接收号码，禁止发送');
-    }
     const { content, attachments } = parsePayload(rawBody);
     const requestHash = hashRequest(content, attachments);
     const existing = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
@@ -63,11 +55,25 @@ export class ChatCommandService {
       if (existing.conversationId !== conversationId) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同会话');
       return { commandId: existing.id, replayed: true };
     }
+    let resolved;
+    try {
+      resolved = await this.peers.resolve(actor.workspaceId, conversationId);
+    } catch (failure) {
+      if (failure instanceof ChatPeerResolutionError) {
+        if (failure.code === 'CHANNEL_DNC_UNAVAILABLE') throw error(503, failure.code, '禁联状态无法确认');
+        if (failure.code === 'CHANNEL_DNC_SUPPRESSED') throw error(409, failure.code, '该对端已禁联');
+      }
+      throw error(409, 'CHANNEL_PEER_UNRESOLVED', '无法确认会话接收号码，禁止发送');
+    }
+    if (conversation.channel_account_id !== resolved.channelAccountId ||
+        Number(conversation.connection_generation) !== resolved.generation) {
+      throw error(409, 'CHANNEL_PEER_UNRESOLVED', '会话连接已改变');
+    }
     if (attachments.length && !this.staging.configured) throw error(503, 'CHAT_STAGING_UNAVAILABLE', '附件暂存暂不可用');
 
     const commandId = randomUUID();
     const contentCipher = this.crypto.encryptSecret(
-      actor.workspaceId, content, `channels:chat:command:${commandId}:content`,
+      actor.workspaceId, content, commandContentPurpose(commandId, conversationId, resolved),
     ).ciphertext;
     const uploaded: Array<{ attachment: ChatCommandAttachmentInput; objectKey: string }> = [];
     try {

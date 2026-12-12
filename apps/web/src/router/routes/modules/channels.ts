@@ -6,6 +6,7 @@ const routes: RouteRecordRaw[] = [
   {
     component: () => import('#/views/channels/inbox.vue'),
     meta: {
+      activePath: '/inbox',
       fullPathKey: false,
       icon: 'lucide:inbox',
       keepAlive: false,

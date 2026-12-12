@@ -8,7 +8,7 @@ const runtimeDataTables = [
   'workspace_bindings', 'platform_flags', 'platform_authorizations', 'platform_authorization_upstream_mappings',
   'platform_account_connection_attempts', 'platform_authorization_destination_candidates', 'channel_accounts',
   'platform_account_upstream_mappings', 'platform_account_destination_mappings', 'publish_assets', 'publish_batches',
-  'publish_tasks', 'publish_task_assets', 'publish_attempts', 'account_runtime_leases', 'idempotency_records',
+  'publish_tasks', 'publish_attempts', 'account_runtime_leases', 'idempotency_records',
   'webhook_receipts', 'worker_heartbeats',
   'chat_conversations', 'chat_messages', 'chat_attachments', 'chat_participants', 'chat_commands',
   'chat_command_attachments', 'chat_platform_deliveries', 'conversation_links', 'personal_conversations',
@@ -27,6 +27,9 @@ async function configureRuntimeGrants(client: PoolClient, runtimeRole: string): 
   await client.query('REVOKE ALL PRIVILEGES ON TABLE ' + readOnly + ' FROM ' + identifier);
   await client.query('GRANT SELECT ON TABLE ' + readOnly + ' TO ' + identifier);
   await client.query('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ' + writable + ' TO ' + identifier);
+  await client.query('REVOKE UPDATE, DELETE, TRUNCATE ON TABLE channels.publish_task_assets FROM ' + identifier);
+  await client.query('GRANT SELECT, INSERT ON TABLE channels.publish_task_assets TO ' + identifier);
+  await client.query('GRANT EXECUTE ON FUNCTION channels.purge_workspace_task_assets(text, uuid) TO ' + identifier);
   await client.query('REVOKE UPDATE, DELETE, TRUNCATE ON TABLE channels.audit_log FROM ' + identifier);
   await client.query('GRANT SELECT, INSERT ON TABLE channels.audit_log TO ' + identifier);
   await client.query('REVOKE ALL PRIVILEGES ON TABLE channels.cleanup_requests FROM ' + identifier);

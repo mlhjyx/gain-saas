@@ -1,3 +1,5 @@
+import { commandContentPurpose } from './chat-command-recipient.js';
+import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { Injectable, Logger } from '@nestjs/common';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { Inject } from '@nestjs/common';
@@ -31,6 +33,7 @@ export class ChatPlatformDeliveryWorkerService {
     @Inject(CHANNEL_WHATSAPP_BRIDGE_CLIENT) private readonly bridge: PersonalWhatsappBridgeClient | null,
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
     @Inject(CHANNEL_CONFIG) config: ChannelConfig,
+    private readonly crypto: PiiCryptoService,
   ) {
     this.allowedOrigins = new Set();
     this.chatwootBaseOrigin = config.chatwoot.baseUrl ? new URL(config.chatwoot.baseUrl).origin : null;
@@ -102,8 +105,17 @@ export class ChatPlatformDeliveryWorkerService {
         return true;
       }
       const upstream = await this.repository.deliveryUpstream(delivery.workspace_id, delivery.id);
-      if (!upstream) {
-        await this.terminal(delivery, workerId, 'failed', 'DELIVERY_INPUT_UNAVAILABLE');
+      if (!upstream?.verified_command_id || !upstream.verified_content_cipher ||
+          (delivery.command_id && delivery.command_id !== upstream.verified_command_id)) {
+        await this.terminal(delivery, workerId, 'action_required', 'CHANNEL_PEER_UNCONFIRMED');
+        return true;
+      }
+      delivery.command_id = upstream.verified_command_id;
+      try {
+        this.crypto.decryptSecret(delivery.workspace_id, upstream.verified_content_cipher,
+          commandContentPurpose(upstream.verified_command_id, delivery.conversation_id, resolved));
+      } catch {
+        await this.terminal(delivery, workerId, 'action_required', 'CHANNEL_PEER_UNCONFIRMED');
         return true;
       }
       const context = await this.chat.accountChatContext(delivery.workspace_id);
@@ -134,8 +146,10 @@ export class ChatPlatformDeliveryWorkerService {
         await this.terminal(delivery, workerId, 'action_required', code);
         return true;
       }
-      if (delivery.connection_generation !== null
-        && Number(delivery.connection_generation) !== latestPeer.generation) {
+      if (delivery.channel_account_id !== latestPeer.channelAccountId ||
+          latestPeer.channelAccountId !== resolved.channelAccountId || latestPeer.generation !== resolved.generation ||
+          latestPeer.phoneE164 !== resolved.phoneE164 || latestPeer.sendAddress !== resolved.sendAddress ||
+          (delivery.connection_generation !== null && Number(delivery.connection_generation) !== latestPeer.generation)) {
         await this.terminal(delivery, workerId, 'action_required', 'CHANNEL_PEER_UNCONFIRMED');
         return true;
       }
@@ -162,8 +176,8 @@ export class ChatPlatformDeliveryWorkerService {
           || state.account_status !== 'connected' || state.session_status !== 'connected') {
           return { status: 'denied' as const, reason: 'account_unavailable' as const };
         }
-        if (delivery.connection_generation !== null
-          && delivery.connection_generation !== state.generation) {
+        if (Number(state.generation) !== latestPeer.generation || (delivery.connection_generation !== null
+          && delivery.connection_generation !== state.generation)) {
           return { status: 'denied' as const, reason: 'account_unavailable' as const };
         }
         const marked = await this.repository.markDeliverySubmittingInTransaction(
@@ -186,7 +200,7 @@ export class ChatPlatformDeliveryWorkerService {
           workspaceId: delivery.workspace_id,
           channelId: delivery.channel_account_id,
           generation,
-          recipient: resolved.sendAddress,
+          recipient: latestPeer.sendAddress,
           content,
           attachments,
         });

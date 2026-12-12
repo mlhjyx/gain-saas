@@ -1,25 +1,34 @@
 import type { ChannelCapabilities } from '#/api/channels';
+import type { GainosUserInfo } from '#/api/core/user';
 
-import { computed, shallowRef } from 'vue';
+import { computed, shallowRef, watch } from 'vue';
 import { useUserStore } from '@vben/stores';
 import { defineStore } from 'pinia';
 
 import { channelsApi } from '#/api/channels';
 
 const useChannelCapabilityStore = defineStore('gainos-channel-capabilities', () => {
-  const scope = shallowRef('');
+  const userStore = useUserStore();
+  const identity = computed(() => {
+    const info = userStore.userInfo as GainosUserInfo | null;
+    return info?.userId && info.workspaceId
+      ? JSON.stringify([info.userId, info.workspaceId, [...(info.roles ?? [])].sort()])
+      : '';
+  });
   const data = shallowRef<ChannelCapabilities | null>(null);
   let pending: Promise<ChannelCapabilities | null> | undefined;
   let sequence = 0;
 
-  function load(key: string, force: boolean): Promise<ChannelCapabilities | null> {
-    if (key !== scope.value) {
-      scope.value = key;
-      data.value = null;
-      pending = undefined;
-      sequence += 1;
-    }
-    if (!key) return Promise.resolve(null);
+  function $reset() {
+    sequence += 1;
+    pending = undefined;
+    data.value = null;
+  }
+
+  watch(identity, $reset, { flush: 'sync' });
+
+  function load(force: boolean): Promise<ChannelCapabilities | null> {
+    if (!identity.value) return Promise.resolve(null);
     if (pending) return pending;
     if (!force && data.value) return Promise.resolve(data.value);
 
@@ -34,17 +43,13 @@ const useChannelCapabilityStore = defineStore('gainos-channel-capabilities', () 
     return pending;
   }
 
-  return { data, load, scope };
+  return { $reset, data, identity, load };
 });
 
 export function useChannelCapabilities() {
-  const userStore = useUserStore();
   const store = useChannelCapabilityStore();
-  const identity = computed(() => {
-    const info = userStore.userInfo;
-    return info?.userId ? [info.userId, ...(info.roles ?? []).slice().sort()].join(':') : '';
-  });
-  const capabilities = computed(() => store.scope === identity.value ? store.data : null);
+  const identity = computed(() => store.identity);
+  const capabilities = computed(() => store.data);
   const providers = computed(() => capabilities.value?.publishing.providers ?? []);
   const publishing = computed(() => capabilities.value?.publishing.enabled === true);
   const personalWhatsApp = computed(() => capabilities.value?.personalWhatsApp ?? { enabled: false, state: '' });
@@ -53,6 +58,6 @@ export function useChannelCapabilities() {
     const maxTargets = providers.value.find((item) => item.provider === provider)?.limits.maxTargets;
     return typeof maxTargets === 'number' && Number.isSafeInteger(maxTargets) && maxTargets > 1 ? maxTargets : 1;
   };
-  const refresh = (force = false) => store.load(identity.value, force);
+  const refresh = (force = false) => store.load(force);
   return { capabilities, identity, maxTargetsOf, personalWhatsApp, providers, publishing, refresh, settings };
 }
