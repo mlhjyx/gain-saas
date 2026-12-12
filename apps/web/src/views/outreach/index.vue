@@ -10,6 +10,7 @@ import type {
   CampaignSummary,
   Lead,
   OutreachBatchDetail,
+  OutreachBatchEventView,
   OutreachBatchSummary,
   OutreachDraftInput,
   OutreachDraftView,
@@ -28,6 +29,7 @@ import HandoffReview from './handoff-review.vue';
 import { Alert, Button, Checkbox, Form, Input, Modal, Select, Table, Tag } from 'ant-design-vue';
 
 import {
+  copyForError,
   deriveOutreachActions,
   formatDateTime,
   glossaryStatus,
@@ -76,6 +78,7 @@ const loading = ref(true);
 const detailLoading = ref(false);
 const error = ref<{ title: string; why?: string; next?: string } | null>(null);
 const notice = ref<string | null>(null);
+const noticeTone = ref<'success' | 'warning'>('success');
 const busy = ref<string | null>(null);
 
 const showCreate = ref(false);
@@ -297,20 +300,41 @@ async function loadBrochures(sellerId?: string) {
   }
 }
 
+function translateErrorCode(code: string | undefined): string {
+  if (!code) return '';
+  const cleanCode = code.split(':')[0]?.trim() || code;
+  const copy = copyForError(cleanCode, preferences.app.locale === 'en-US' ? 'en-US' : 'zh-CN');
+  if (copy) {
+    return [copy.title, copy.why].filter(Boolean).join('：');
+  }
+  return code;
+}
+
 async function executeSendBatch(): Promise<void> {
   if (!canSendBatch.value || !detail.value || busy.value) return;
+  const batchId = detail.value.id;
   busy.value = 'send';
   error.value = null;
   try {
-    const summary = await gainosApi.sendOutreachBatch(detail.value.id);
-    notice.value = $t('gainos.outreach.sendResultNotice', {
+    const summary = await gainosApi.sendOutreachBatch(batchId);
+    const base = $t('gainos.outreach.sendResultNotice', {
       sent: summary.sent,
       skipped: summary.skipped,
       deferred: summary.deferred,
       shadowed: summary.shadowed,
       failed: summary.failed,
     });
-    await Promise.all([selectBatch(detail.value.id), loadBatches()]);
+    const firstIssue = summary.results.find(
+      (item) => item.status !== 'SENT' && item.status !== 'SHADOWED' && item.error,
+    );
+    const reasonText = firstIssue?.error ? translateErrorCode(firstIssue.error) : '';
+    const hasBlockedOnly =
+      summary.sent === 0 &&
+      summary.shadowed === 0 &&
+      (summary.deferred > 0 || summary.skipped > 0 || summary.failed > 0);
+    await Promise.all([selectBatch(batchId, { preserveNotice: true }), loadBatches()]);
+    noticeTone.value = hasBlockedOnly || summary.failed > 0 ? 'warning' : 'success';
+    notice.value = reasonText ? `${base} · ${reasonText}` : base;
   } catch (err) {
     error.value = failureText(err);
   } finally {
@@ -379,10 +403,16 @@ async function loadBatches(): Promise<void> {
   }
 }
 
-async function selectBatch(batchId: string): Promise<void> {
+async function selectBatch(
+  batchId: string,
+  options: { preserveNotice?: boolean } = {},
+): Promise<void> {
   detailLoading.value = true;
   error.value = null;
-  notice.value = null;
+  if (!options.preserveNotice) {
+    notice.value = null;
+    noticeTone.value = 'success';
+  }
   try {
     detail.value = await gainosApi.outreachBatch(batchId);
   } catch (err) {
@@ -661,11 +691,13 @@ function removeDraft(draft: OutreachDraftView): void {
 
 async function submitBatch(): Promise<void> {
   if (!canDraftOutreach.value || !detail.value) return;
+  const batchId = detail.value.id;
   busy.value = 'submit';
   try {
-    await gainosApi.submitOutreachBatch(detail.value.id);
+    await gainosApi.submitOutreachBatch(batchId);
+    await Promise.all([selectBatch(batchId, { preserveNotice: true }), loadBatches()]);
+    noticeTone.value = 'success';
     notice.value = $t('gainos.outreach.submitted');
-    await Promise.all([selectBatch(detail.value.id), loadBatches()]);
   } catch (err) {
     error.value = failureText(err);
   } finally {
@@ -720,6 +752,36 @@ function eventLabel(type: string): string {
   const key = `gainos.outreach.event${type}`;
   const text = $t(key);
   return text === key ? $t('gainos.outreach.eventOther') : text;
+}
+
+function eventDetailText(event: OutreachBatchEventView): string {
+  const d =
+    event.detail && typeof event.detail === 'object' && !Array.isArray(event.detail)
+      ? (event.detail as Record<string, unknown>)
+      : null;
+  if (!d) return '';
+  if (
+    event.type === 'BATCH_SEND_PARTIAL' ||
+    event.type === 'BATCH_SENT' ||
+    event.type === 'BATCH_COMPLETED'
+  ) {
+    const num = (k: string) => (typeof d[k] === 'number' ? d[k] : 0);
+    return $t('gainos.outreach.sendResultNotice', {
+      sent: num('sent'),
+      skipped: num('skipped'),
+      deferred: num('deferred'),
+      shadowed: num('shadowed'),
+      failed: num('failed'),
+    });
+  }
+  const code = typeof d.code === 'string' && d.code.trim() ? d.code.trim() : '';
+  const reason =
+    (typeof d.reason === 'string' && d.reason.trim()) ||
+    (typeof d.message === 'string' && d.message.trim()) ||
+    '';
+  if (reason) return reason;
+  if (code) return translateErrorCode(code);
+  return '';
 }
 
 const draftColumns = computed(() => [
@@ -858,7 +920,7 @@ onMounted(async () => {
     </Form>
 
     <Alert v-if="error" :message="`${error.title}${error.why ? ' · ' + error.why : ''}${error.next ? ' · ' + error.next : ''}`" role="alert" show-icon type="error" />
-    <Alert v-if="notice" :message="notice" role="status" show-icon type="success" />
+    <Alert v-if="notice" :message="notice" :type="noticeTone" data-gs="outreach-notice" role="status" show-icon />
     <p v-if="loading" class="ob__muted">{{ $t('gainos.outreach.loading') }}</p>
 
     <div v-else-if="!error" class="ob__grid">
@@ -1026,8 +1088,11 @@ onMounted(async () => {
           <h4>{{ $t('gainos.outreach.timeline') }}</h4>
           <ul>
             <li v-for="event in detail.events" :key="event.id">
-              <span>{{ eventLabel(event.type) }}</span>
-              <span class="ob__muted">{{ when(event.createdAt) }}</span>
+              <span class="ob__timeline-main">
+                <span>{{ eventLabel(event.type) }}</span>
+                <span v-if="eventDetailText(event)" class="ob__muted">· {{ eventDetailText(event) }}</span>
+              </span>
+              <span class="ob__muted ob__timeline-time">{{ when(event.createdAt) }}</span>
             </li>
           </ul>
         </section>
@@ -1209,7 +1274,9 @@ onMounted(async () => {
 .ob__approval { border: 1px solid var(--gs-warn); background: var(--gs-warn-bg); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
 .ob__timeline h4 { margin: 0 0 6px; font-size: 13.5px; }
 .ob__timeline ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.ob__timeline li { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+.ob__timeline li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13px; }
+.ob__timeline-main { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.ob__timeline-time { flex-shrink: 0; }
 .ob__muted { color: var(--gs-fg-muted); font-size: 12.5px; }
 .ob__empty { display: grid; gap: 10px; }
 .ob__empty-actions { display: flex; flex-wrap: wrap; gap: 8px; }

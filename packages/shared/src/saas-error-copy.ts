@@ -548,6 +548,10 @@ export const SAAS_ERROR_COPY = {
     ['邮件发送未完成', '发送任务记录了失败结果。', '先核对单封邮件的发送记录和发件信箱状态，再决定是否重试。'],
     ['Mail send did not complete', 'The send job recorded a failure.', 'Check the message history and mailbox state before deciding whether to retry.'],
   ),
+  OUTREACH_ELIGIBILITY_DISABLED: bilingual(
+    ['联系人可触达性检查未开启', '当前服务未开启引擎联系资格查询，无法核实联系点状态与送达风险，已暂停发送。', '请联系平台运营开启 OUTREACH_ENGINE_ELIGIBILITY_ENABLED 后重试。'],
+    ['Contact eligibility check is disabled', 'Engine contact eligibility verification is turned off, so this send was deferred before delivery.', 'Ask operations to enable OUTREACH_ENGINE_ELIGIBILITY_ENABLED and try again.'],
+  ),
   OUTREACH_SANDBOX_SMTP_NOT_CONFIGURED: bilingual(
     ['测试空间未启用本地沙盒收件箱', '当前工作空间属于测试或演示分类，发送走本地沙盒路径（不会使用租户自配 SMTP），但服务未启用本地测试收件箱。', '请平台运营启用本地测试收件箱，或将该工作空间核准为正式空间后再发送。'],
     ['Sandbox test inbox is not enabled', 'This workspace is classified as test or demo, so sends route to the local sandbox instead of a tenant SMTP mailbox, but no local test inbox is configured.', 'Ask operations to enable the local sandbox inbox or reclassify this workspace as live before sending.'],
