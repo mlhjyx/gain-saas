@@ -696,8 +696,12 @@ export class OutreachSendService {
       await this.rejectBatch(
         tenant,
         batchId,
-        'OUTREACH_SMTP_NOT_CONFIGURED',
-        error instanceof Error ? error.message : 'SMTP 出口未配置，拒绝发送',
+        sandbox ? 'OUTREACH_SANDBOX_SMTP_NOT_CONFIGURED' : 'OUTREACH_SMTP_NOT_CONFIGURED',
+        error instanceof Error
+          ? error.message
+          : sandbox
+            ? '未启用本地测试收件箱，拒绝发送'
+            : 'SMTP 出口未配置，拒绝发送',
         'unavailable',
       );
     }
