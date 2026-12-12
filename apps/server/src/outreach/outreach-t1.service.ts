@@ -1,13 +1,10 @@
 import {
   BadRequestException,
-  ConflictException,
   Inject,
   Injectable,
   Optional,
-  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { randomUUID } from 'node:crypto';
 import { resolveMx, resolveTxt } from 'node:dns/promises';
 import {
   canonicalizeSuppressionChannel,
@@ -18,14 +15,11 @@ import {
   type ChannelSuppressionStatus,
   type DomainDnsAdviceResult,
   type T0ConsentState,
-  type T1AttachmentRef,
   type T1FollowUpSequencePlan,
 } from '@gain-saas/shared';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
-import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { OutreachBatchService } from './outreach-batch.service.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -42,7 +36,7 @@ import {
   type DnsResolver,
   type DomainDnsReport,
 } from './outreach-domain-dns.js';
-import { normalizeCountry, outreachJurisdictionPolicy } from './outreach-jurisdiction.js';
+import { normalizeCountry } from './outreach-jurisdiction.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendService } from './outreach-send.service.js';
 
@@ -82,10 +76,6 @@ function isValidPublicDomain(domain: string): boolean {
 
 function invalid(code: string, message: string): never {
   throw new BadRequestException({ error: { code, message } });
-}
-
-function conflict(code: string, message: string): never {
-  throw new ConflictException({ error: { code, message } });
 }
 
 export interface OutreachT1Readiness {
@@ -133,26 +123,11 @@ export interface SavedT1SequenceView {
   };
 }
 
-export interface CreateReferralDraftInput {
-  batchId: string;
-  replyId?: string;
-  sourceContactRef: string;
-  referredEmail: string;
-  phone?: string | null;
-  whatsappUrl?: string | null;
-  companyName?: string | null;
-  countryCode: string;
-  subject: string;
-  body: string;
-  attachments?: readonly T1AttachmentRef[];
-}
-
 /**
  * Phase 3 Track 3C — T1 完整外联服务层（零 schema 迁移，全部读写经 withWorkspace 守卫）：
  * 1. 发信通道就绪态只读检查（绝不回传 SMTP 凭据）；
  * 2. 发信域 SPF / DKIM / DMARC / MX 实时 DNS 体检（注入 Node dns/promises，单测 mock）；
  * 3. 2–4 轮自动跟进序列规划与实时硬终止重算（任何回信 / OPT_OUT / BOUNCE / SUPPRESSED / D3 立即停）；
- * 4. 转交联系人（REFERRAL）合规建稿（先走 fail-closed DNC + D3 法域校验，再写入草稿批次）。
  */
 @Injectable()
 export class OutreachT1Service {
@@ -160,9 +135,7 @@ export class OutreachT1Service {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly audit: AuditService,
     private readonly gate: OutreachSendGate,
-    private readonly batches: OutreachBatchService,
     private readonly sends: OutreachSendService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
@@ -460,137 +433,5 @@ export class OutreachT1Service {
       }
       return out;
     });
-  }
-
-  async createReferralDraft(tenant: OutreachTenant, input: CreateReferralDraftInput) {
-    if (!UUID_RE.test(input.batchId)) invalid('VALIDATION_ERROR', 'batchId must be a UUID');
-    if (!UUID_RE.test(input.sourceContactRef)) {
-      invalid('VALIDATION_ERROR', 'sourceContactRef must be a UUID');
-    }
-    if (input.replyId !== undefined && !UUID_RE.test(input.replyId)) {
-      invalid('VALIDATION_ERROR', 'replyId must be a UUID');
-    }
-    const referredEmail = input.referredEmail.trim().toLowerCase();
-    if (!isValidEmailAddress(referredEmail)) {
-      invalid('VALIDATION_ERROR', '转交联系人邮箱不合法');
-    }
-    const countryCode = normalizeCountry(input.countryCode);
-    if (!countryCode) {
-      invalid('VALIDATION_ERROR', 'countryCode 必须是 ISO 3166-1 两位国家代码');
-    }
-
-    // 1) DNC 多通道禁联预检（email / phone / whatsapp，严格 fail-closed；
-    //    转交草稿仅发邮件，只有邮箱禁联阻断建稿，电话/WhatsApp 禁联作为提示随响应返回）
-    const canonicalRefEmail = canonicalizeSuppressionChannel('email', referredEmail);
-    const referralChannels: DncChannelCheckInput[] = [{ type: 'email', value: referredEmail }];
-    const refPhoneDigits = normalizePhoneDigits(input.phone);
-    const canonicalRefPhone =
-      canonicalizeSuppressionChannel('phone', input.phone) ??
-      (refPhoneDigits ? canonicalizeSuppressionChannel('phone', `+${refPhoneDigits}`) : null);
-    if (canonicalRefPhone) {
-      referralChannels.push({ type: 'phone', value: canonicalRefPhone });
-      referralChannels.push({ type: 'whatsapp', value: canonicalRefPhone });
-    }
-    const refWaDigits = normalizePhoneDigits(input.whatsappUrl);
-    const canonicalRefWa =
-      canonicalizeSuppressionChannel('whatsapp', input.whatsappUrl) ??
-      (refWaDigits ? canonicalizeSuppressionChannel('whatsapp', `+${refWaDigits}`) : null);
-    if (canonicalRefWa) {
-      referralChannels.push({ type: 'whatsapp', value: canonicalRefWa });
-      referralChannels.push({ type: 'phone', value: canonicalRefWa });
-    }
-    const emailDncReasons: string[] = [];
-    const blockedOtherChannels: Array<'phone' | 'whatsapp'> = [];
-    let refEmailHit: DncChannelCheckResult | undefined;
-    let refPhoneHit: DncChannelCheckResult | undefined;
-    let refWaHit: DncChannelCheckResult | undefined;
-    const pickSuppressed = (...items: Array<DncChannelCheckResult | undefined>) =>
-      items.find((item) => item?.suppressed) ?? items.find(Boolean);
-    try {
-      const hits = await this.dnc.checkChannels(tenant, referralChannels);
-      if (canonicalRefEmail) {
-        refEmailHit = hits.get(dncChannelKey('email', canonicalRefEmail));
-      }
-      if (canonicalRefPhone) {
-        refPhoneHit = pickSuppressed(
-          hits.get(dncChannelKey('phone', canonicalRefPhone)),
-          hits.get(dncChannelKey('whatsapp', canonicalRefPhone)),
-        );
-      }
-      if (canonicalRefWa) {
-        refWaHit = pickSuppressed(
-          hits.get(dncChannelKey('whatsapp', canonicalRefWa)),
-          hits.get(dncChannelKey('phone', canonicalRefWa)),
-        );
-      }
-      if (refEmailHit?.suppressed) {
-        for (const reason of refEmailHit.reasons) {
-          if (!emailDncReasons.includes(reason)) emailDncReasons.push(reason);
-        }
-        if (emailDncReasons.length === 0) {
-          emailDncReasons.push(refEmailHit.reason ?? 'suppressed');
-        }
-      }
-      if (refPhoneHit?.suppressed) blockedOtherChannels.push('phone');
-      if (refWaHit?.suppressed) blockedOtherChannels.push('whatsapp');
-    } catch {
-      throw new ServiceUnavailableException({
-        error: {
-          code: 'DNC_CHECK_FAILED',
-          message: '禁联名单校验暂不可用，已阻断转交联系人建稿（fail-closed）',
-        },
-      });
-    }
-    if (emailDncReasons.length > 0) {
-      conflict(
-        'OUTREACH_REFERRED_SUPPRESSED',
-        `该转交邮箱命中禁联名单（${emailDncReasons.join(' / ')}），不可创建外联草稿`,
-      );
-    }
-
-    // 2) D3 法域合规门禁：新转交联系人尚无 OPT_IN 同意记录，严格同意国阻断直发冷邮
-    const jurisdictionPolicy = outreachJurisdictionPolicy(countryCode, {
-      companyName: input.companyName,
-    });
-    if (jurisdictionPolicy !== 'OPT_OUT') {
-      conflict(
-        'OUTREACH_JURISDICTION_CONSENT_REQUIRED',
-        `${countryCode} 属于严格同意法域（${jurisdictionPolicy}），转交联系人尚未登记明确同意，请优先改走领英或官网表单触达`,
-      );
-    }
-
-    const newContactRef = randomUUID();
-    const draft = await this.batches.addDraft(tenant, input.batchId, {
-      contactRef: newContactRef,
-      recipientEmail: referredEmail,
-      companyName: input.companyName?.trim() || undefined,
-      countryCode,
-      subject: input.subject.trim(),
-      body: input.body.trim(),
-      attachments: input.attachments,
-    });
-
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.t1.referral_draft_created',
-      target: input.batchId,
-      detail: {
-        draftId: draft.id,
-        sourceContactRef: input.sourceContactRef,
-        newContactRef,
-        replyId: input.replyId ?? null,
-        referredEmailMasked: maskEmailLocalPart(referredEmail),
-        countryCode,
-      },
-    });
-
-    return {
-      draft,
-      newContactRef,
-      jurisdictionPolicy,
-      ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
-    };
   }
 }

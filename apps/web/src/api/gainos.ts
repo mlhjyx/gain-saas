@@ -745,11 +745,6 @@ export interface OutreachReplyCopilotView {
   suggestedSubject: string | null;
   suggestedBody: string | null;
   referredEmails: string[];
-  referralIntroDraft: {
-    to: string;
-    subject: string;
-    body: string;
-  } | null;
 }
 
 export interface AcquisitionTaskView {
@@ -1840,7 +1835,7 @@ export const gainosApi = {
     conditions?: string;
     documentRef: string;
   }) => requestClient.post<OutreachLegalReviewView>('/outreach/legal-reviews', input),
-  /** Phase 3 T1：就绪态、SPF/DKIM/DMARC 体检、2–4 轮跟进序列与转交联系人建稿。 */
+  /** Phase 3 T1：就绪态、SPF/DKIM/DMARC 体检、2–4 轮跟进序列。 */
   outreachT1Readiness: () => requestClient.get<OutreachT1ReadinessView>('/outreach/t1/readiness'),
   checkOutreachDomainDns: (input: { domain: string; dkimSelector?: string }) =>
     requestClient.post<OutreachDomainDnsCheckView>('/outreach/t1/dns-check', input),
@@ -1859,24 +1854,6 @@ export const gainosApi = {
     rounds?: number;
     startAt?: string;
   }) => requestClient.post<OutreachT1SequenceView>('/outreach/t1/sequences', input),
-  createReferralFollowUpDraft: (input: {
-    batchId: string;
-    replyId?: string;
-    sourceContactRef: string;
-    referredEmail: string;
-    phone?: string;
-    whatsappUrl?: string;
-    companyName?: string;
-    countryCode: string;
-    subject: string;
-    body: string;
-    attachments?: import('@gain-saas/shared').T1AttachmentRef[];
-  }) =>
-    requestClient.post<{
-      draft: OutreachDraftView;
-      newContactRef: string;
-      jurisdictionPolicy: string;
-    }>('/outreach/t1/referrals/draft', input),
   // ── 工作空间级渠道禁联（对方要求不再联系 / 软撤回 / 查询，仅管理员）──────────
   suppressWorkspaceChannel: (input: {
     type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
@@ -2068,6 +2045,7 @@ export interface DraftSource {
   sellerCompanyId: string;
   icpId: string;
   icpVersion: number;
+  productIcpVersion?: number;
   productDigest: string;
   productRefs: { offeringId: string; coreDigest: string }[];
   targetMarkets: string[];
@@ -2122,10 +2100,11 @@ export interface DraftHandoff {
 
 export interface OutreachDraftInput {
   evidenceDraftId?: string;
-  origin?: 'delivery' | 'manual';
-  source?: DraftSource;
-  deliveryId?: string;
-  engagementId?: string;
+  origin: 'delivery';
+  confirmedProductDigest?: string;
+  source: DraftSource;
+  deliveryId: string;
+  engagementId: string;
   contactId?: string;
   contactRef: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用。 */

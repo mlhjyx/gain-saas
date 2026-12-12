@@ -1,6 +1,5 @@
 <script lang="ts" setup>
 import type {
-  OutreachBatchSummary,
   OutreachReplyBodyView,
   OutreachReplyCopilotView,
   OutreachReplyView,
@@ -9,14 +8,13 @@ import type { ReferredContactLead } from '@gain-saas/shared';
 
 import { computed, onMounted, ref } from 'vue';
 
-import { Alert, Button, Form, Input, Modal, Select, Space, Table, Tag } from 'ant-design-vue';
+import { Alert, Button, Input, Modal, Space, Table, Tag } from 'ant-design-vue';
 
 import { $t } from '#/locales';
 
 import {
   extractReferredContacts,
   formatDateTime,
-  resolveD3JurisdictionPolicy,
 } from '@gain-saas/shared';
 
 import AsyncSection from '#/components/gainos/async-section.vue';
@@ -30,9 +28,9 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 
 /**
- * 回复收件箱（v3.0 第 7 章 + Phase 3 转交联系人一键建稿）：
+ * 回复收件箱：
  * - 任何回复/退信/退订/投诉都会在此出现；回复即停与退订由后端保证；
- * - 自动从回信中提取被转交的新联系人邮箱（REFERRAL），支持过 DNC + D3 预检后一键创建跟进草稿。
+ * - 自动从回信中提取被转交的新联系人邮箱（REFERRAL），仅供查看。
  */
 defineOptions({ name: 'OutreachReplies' });
 
@@ -50,25 +48,6 @@ const error = ref<{ title: string; next?: string } | null>(null);
 
 const referredLeads = computed<ReferredContactLead[]>(() => extractReferredContacts(rows.value));
 
-// 转交联系人建稿弹窗
-const referralModal = ref<ReferredContactLead | null>(null);
-const draftBatches = ref<OutreachBatchSummary[]>([]);
-const referralBusy = ref(false);
-const referralError = ref<string | null>(null);
-const referralForm = ref({
-  batchId: '',
-  countryCode: 'IT',
-  companyName: '',
-  subject: '',
-  body: '',
-});
-
-const referralJurisdictionPolicy = computed(() => {
-  const cc = referralForm.value.countryCode.trim().toUpperCase();
-  if (!cc) return 'REVIEW_REQUIRED';
-  return resolveD3JurisdictionPolicy(cc, { companyName: referralForm.value.companyName });
-});
-
 async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
@@ -80,65 +59,6 @@ async function load(): Promise<void> {
     rows.value = [];
   } finally {
     loading.value = false;
-  }
-}
-
-async function openReferralDraft(lead: ReferredContactLead): Promise<void> {
-  if (!canDraftOutreach.value) return;
-  referralModal.value = lead;
-  referralError.value = null;
-  referralForm.value = {
-    batchId: '',
-    countryCode: 'IT',
-    companyName: '',
-    subject: lead.subject
-      ? `Re: ${lead.subject.toLowerCase().startsWith('re:') ? lead.subject.slice(3).trimStart() : lead.subject}`
-      : 'Following up on your colleague referral',
-    body: `Hello,\n\nYour colleague (${lead.sourceEmail ?? 'your team'}) kindly suggested I reach out regarding our product supply and technical specifications.\n\nWould you be open to a quick review this week?\n\nBest regards,`,
-  };
-  try {
-    const allBatches = await gainosApi.outreachBatches();
-    draftBatches.value = (Array.isArray(allBatches) ? allBatches : []).filter(
-      (item) => item.status === 'DRAFT',
-    );
-    referralForm.value.batchId = draftBatches.value[0]?.id ?? '';
-  } catch {
-    draftBatches.value = [];
-  }
-}
-
-async function submitReferralDraft(): Promise<void> {
-  if (!canDraftOutreach.value) return;
-  const lead = referralModal.value;
-  if (!lead || referralBusy.value) return;
-  if (!referralForm.value.batchId) {
-    referralError.value = $t('gainos.replies.referralNoDraftBatch');
-    return;
-  }
-  const cc = referralForm.value.countryCode.trim().toUpperCase();
-  if (!/^[A-Z]{2}$/.test(cc)) {
-    referralError.value = $t('gainos.outreach.countryInvalid');
-    return;
-  }
-  referralBusy.value = true;
-  referralError.value = null;
-  try {
-    await gainosApi.createReferralFollowUpDraft({
-      batchId: referralForm.value.batchId,
-      replyId: lead.replyId,
-      sourceContactRef: lead.contactRef,
-      referredEmail: lead.referredEmail,
-      companyName: referralForm.value.companyName.trim() || undefined,
-      countryCode: cc,
-      subject: referralForm.value.subject.trim(),
-      body: referralForm.value.body.trim(),
-    });
-    referralModal.value = null;
-    feedback.message.success($t('gainos.replies.referralCreated'));
-  } catch (err) {
-    referralError.value = failureText(err).title;
-  } finally {
-    referralBusy.value = false;
   }
 }
 
@@ -315,15 +235,6 @@ const columns = [
             </Space>
             <small v-if="item.subject" class="rpl__snippet">{{ item.subject }}</small>
           </div>
-          <Button
-            v-if="canDraftOutreach"
-            data-gs="referral-create-draft"
-            size="small"
-            type="primary"
-            @click="openReferralDraft(item)"
-          >
-            {{ $t('gainos.replies.referralCreateDraft') }}
-          </Button>
         </li>
       </ul>
     </GsCard>
@@ -450,68 +361,7 @@ const columns = [
         <p v-else-if="!copilotDraft.sendBlocked" class="rpl__sub">
           {{ $t('gainos.replies.copilotNoDraft') }}
         </p>
-        <div v-if="copilotDraft.referralIntroDraft" class="rpl__copilot-block">
-          <div class="rpl__copilot-head">
-            <span class="rpl__copilot-label">
-              {{ $t('gainos.replies.copilotReferralIntro') }}（{{ $t('gainos.replies.copilotReferralTo') }}: {{ copilotDraft.referralIntroDraft.to }}）
-            </span>
-            <Button size="small" @click="copyCopilotText(copilotDraft.referralIntroDraft.body)">
-              {{ $t('gainos.replies.copilotCopy') }}
-            </Button>
-          </div>
-          <Input :value="copilotDraft.referralIntroDraft.subject" class="mb-2" readonly />
-          <Input.TextArea :rows="5" :value="copilotDraft.referralIntroDraft.body" readonly />
-        </div>
       </div>
-    </Modal>
-
-    <Modal
-      v-if="canDraftOutreach"
-      :confirm-loading="referralBusy"
-      :open="Boolean(referralModal)"
-      :title="$t('gainos.replies.referralModalTitle')"
-      :width="560"
-      data-gs="referral-draft-modal"
-      @cancel="referralModal = null"
-      @ok="submitReferralDraft"
-    >
-      <Form layout="vertical">
-        <Form.Item :label="$t('gainos.replies.referralEmailLabel')">
-          <Input :value="referralModal?.referredEmail ?? ''" disabled />
-        </Form.Item>
-        <Form.Item :label="$t('gainos.replies.referralBatchLabel')">
-          <Select
-            v-if="draftBatches.length > 0"
-            v-model:value="referralForm.batchId"
-            :options="draftBatches.map((b) => ({ label: b.name, value: b.id }))"
-            data-gs="referral-batch-select"
-            style="width: 100%"
-          />
-          <Alert v-else :message="$t('gainos.replies.referralNoDraftBatch')" show-icon type="warning" />
-        </Form.Item>
-        <div class="rpl__row-2">
-          <Form.Item :label="$t('gainos.replies.referralCompanyLabel')">
-            <Input v-model:value="referralForm.companyName" :maxlength="200" data-gs="referral-company" />
-          </Form.Item>
-          <Form.Item :label="$t('gainos.replies.referralCountryLabel')">
-            <Input v-model:value="referralForm.countryCode" :maxlength="2" data-gs="referral-country" />
-          </Form.Item>
-        </div>
-        <Alert
-          v-if="referralJurisdictionPolicy !== 'OPT_OUT'"
-          :message="$t('gainos.outreach.countryConsentWarning')"
-          class="mb-3"
-          show-icon
-          type="warning"
-        />
-        <Form.Item :label="$t('gainos.replies.referralSubjectLabel')">
-          <Input v-model:value="referralForm.subject" :maxlength="300" data-gs="referral-subject" />
-        </Form.Item>
-        <Form.Item :label="$t('gainos.replies.referralBodyLabel')">
-          <Input.TextArea v-model:value="referralForm.body" :maxlength="20000" :rows="5" data-gs="referral-body" />
-        </Form.Item>
-      </Form>
-      <Alert v-if="referralError" :message="referralError" role="alert" show-icon type="error" />
     </Modal>
   </PageContainer>
 </template>

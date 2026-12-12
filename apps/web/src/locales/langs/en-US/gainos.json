@@ -78,18 +78,8 @@
       "COMPLAINT": "Complaint"
     },
     "referralTitle": "Referred contacts awaiting follow-up",
-    "referralDesc": "Automatically extracted from buyer replies. Every follow-up draft is checked against suppression and country rules before creation.",
+    "referralDesc": "These addresses were mentioned in buyer replies. To draft a message, select a verified recipient from an accepted buyer lead.",
     "referralSource": "From reply",
-    "referralCreateDraft": "Create follow-up draft",
-    "referralModalTitle": "Create follow-up draft for referred contact",
-    "referralBatchLabel": "Target draft batch",
-    "referralNoDraftBatch": "No editable draft batch available. Create a draft batch under Outreach first.",
-    "referralEmailLabel": "Referred contact e-mail",
-    "referralCountryLabel": "Recipient country (2-letter code)",
-    "referralCompanyLabel": "Company name (optional)",
-    "referralSubjectLabel": "Subject",
-    "referralBodyLabel": "Follow-up message",
-    "referralCreated": "Compliance check passed and referral follow-up draft created.",
     "colAction": "Action",
     "copilotAction": "View reply suggestions",
     "handlingAdvice": "View handling suggestions",
@@ -103,8 +93,6 @@
     "copilotBody": "Suggested text (copy to your email client, edit, and send)",
     "copilotCopy": "Copy body",
     "copilotCopied": "Copied to clipboard",
-    "copilotReferralIntro": "Intro draft for referred contact",
-    "copilotReferralTo": "Referred email",
     "copilotNoDraft": "No outbound reply is needed for this message. Follow the guidance above."
   },
   "growth": {

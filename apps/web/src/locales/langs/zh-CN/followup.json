@@ -1,8 +1,5 @@
 {
-  "bindDelivery": "改为关联线索交付",
   "fromLead": "从线索建稿",
-  "contactRef": "联系人编号",
-  "contactRefHint": "请输入联系人编号（UUID）",
   "title": "本次交付",
   "refresh": "重新核对",
   "delivered": "已关联",
@@ -29,7 +26,6 @@
   "requested": "已选采纳记录 {id}",
   "ready": "可写草稿 · {count} 个邮箱",
   "review": "查看联系人及核验入口",
-  "manual": "独立手工建稿",
   "unreceived": "尚未收到交付。请核对引擎是否已投递，或是否因错误停靠。",
   "received": "已入箱，等待处理完成后再核对。",
   "projectionFailed": "投影失败，已隔离。请联系管理员检查事件。",
@@ -40,7 +36,7 @@
   "missingExpiry": "缺少有效期，请先核验线索证据。",
   "expired": "证据已过期，请更新后重新核验。",
   "missingProfile": "缺少采纳时的画像版本，请核对原记录。",
-  "changedProfile": "画像版本已变化，请核对本次产品选择。",
+  "changedProfile": "当前画像不可用或版本异常，请核对买家画像。",
   "missingProducts": "缺少本次产品依据，请核对采纳时的选择。",
   "productsUnknown": "产品范围待核对",
   "notQualified": "当前线索未满足跟进条件。请先核对资格。",
@@ -59,7 +55,7 @@
   "verifyPerson": "请核对岗位和联系人归属，或补全联系方式。",
   "verifyEmail": "有邮箱尚待核实或未随本次交付提供。",
   "changedRecipient": "已绑定的收件人或渠道已变化，请重新建稿。",
-  "requiresSource": "已知来源的收件人须从采纳记录选择。",
+  "requiresSource": "请从已采纳的买家线索选择交付和收件人。",
   "recheck": "交付、产品或渠道可能已变化。请重新核对并选择收件人，已填内容会保留。",
   "duplicate": "此批次已有该收件人的草稿，请回到批次查看。",
   "bulkIntro": "逐条核对交付与邮箱。仅添加已选定收件人的草稿。",
@@ -73,5 +69,10 @@
   "liveExpiry": "当前证据有效至 {date}",
   "openDraft": "查看关联草稿所在批次 · {id}",
   "noAccepted": "没有可选的已采纳线索，请从线索详情打开原交付。",
-  "channelRecorded": "已发现公司书面渠道，使用前需核验"
+  "channelRecorded": "已发现公司书面渠道，使用前需核验",
+  "unbound": "未关联买家线索",
+  "unboundHint": "未关联的草稿不能提交审批。请编辑草稿选择已采纳的买家线索，或将其移出批次。",
+  "confirmProducts": "画像已更新。我确认本次按版本 {version} 的产品范围建稿（{products}）。",
+  "reviewCountry": "该线索缺少收件国家，补全前无法发送。",
+  "reviewPolicy": "收件人所在地区的联系条件需要进一步核实，暂不能发送。"
 }

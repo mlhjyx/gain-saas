@@ -33,10 +33,11 @@ const attachmentRefBody = z.object({
 });
 
 const draftBody = z.strictObject({
-  origin: z.enum(['manual', 'delivery']).optional(),
-  source: draftSourceSchema.optional(),
-  deliveryId: z.string().uuid().optional(),
-  engagementId: z.string().uuid().optional(),
+  origin: z.literal('delivery'),
+  source: draftSourceSchema,
+  deliveryId: z.uuid(),
+  engagementId: z.uuid(),
+  confirmedProductDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   contactId: z.string().uuid().optional(),
   companyChannelRef: z.string().trim().min(1).max(180).optional(),
   contactRef: z.string().uuid(),
@@ -55,10 +56,7 @@ const draftBody = z.strictObject({
     .optional(),
   /** Phase 3 T1：关联的公司已就绪 PDF / HTML 产品画册引用（最多 3 份，每份 ≤10MB）。 */
   attachments: z.array(attachmentRefBody).max(5).optional(),
-}).refine(input => input.origin === 'delivery'
-  ? Boolean(input.source && input.deliveryId && input.engagementId)
-  : input.source === undefined && input.deliveryId === undefined && input.engagementId === undefined &&
-    input.companyChannelRef === undefined && input.contactId === undefined);
+});
 
 const decideBody = z.object({
   decision: z.enum(['approve', 'decline']),
@@ -116,9 +114,6 @@ export class OutreachBatchController {
   ) {
     const parsed = draftBody.safeParse(body);
     if (!parsed.success) invalid('草稿字段不合法');
-    if (parsed.data.origin !== 'delivery' && parsed.data.contactPointId != null) {
-      invalid('请重新从采纳记录选择交付和收件人');
-    }
     return { data: await this.batches.addDraft(req.tenant!, batchId, parsed.data) };
   }
 

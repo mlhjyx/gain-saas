@@ -18,7 +18,6 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
-import { requireIndependentRecipient } from '../followup/draft-source.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import type { FollowupServiceActor } from '../followup/service-principals.service.js';
@@ -128,7 +127,7 @@ export interface OutreachSendSummary {
   }>;
 }
 
-type SendEvidence = Awaited<ReturnType<FollowupDraftEvidenceService['verifySend']>>;
+type SendEvidence = Awaited<ReturnType<FollowupDraftEvidenceService['verifySend']>> | null;
 
 interface DraftPreflight {
   // 只有经精确查询转交了同意依据，才需要在准发锁内再次核实它。
@@ -930,7 +929,7 @@ export class OutreachSendService {
         if ((index > 0 || verifiedTouchId || !draft.contactPointId || plan.requiresOptIn) && !plan.skip) {
           try {
             const refreshed = (await this.preflightDrafts(tenant, [draft], holdout, verified)).get(draft.id)!;
-            // 本轮已识别的个人点消失后，不得以查无此点改走手工或公司渠道。
+            // 本轮已识别的个人点消失后，不得以查无此点改走公司渠道。
             if (plan.emailState && !refreshed.emailState && !refreshed.skip) {
               refreshed.skip = {
                 code: 'OUTREACH_CONTACT_POINT_CHANGED', message: '复查时原联系点已失效，暂不发送',
@@ -1415,17 +1414,11 @@ export class OutreachSendService {
           engagement: { select: { buyerCompanyId: true } }, qualifiedLead: { select: { snapshot: true } },
         } } },
       });
-      if ((touch?.id ?? null) !== (followup?.verifiedTouchId ?? null)) {
+      if (!touch || touch.id !== followup.verifiedTouchId || !followup.verified) {
         return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
       }
-      if (touch) {
-        if (!followup.verified) return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
-        this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
-        await this.followupDraft.recheckDraft(tx, workspaceId, followup.verified);
-      } else {
-        // 旧交付的关联若被级联删除，仍须排除已采纳收件人。
-        await requireIndependentRecipient(tx, workspaceId, draft.contactRef);
-      }
+      this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
+      await this.followupDraft.recheckDraft(tx, workspaceId, followup.verified);
       // 空间级 reply-stop 锁覆盖查询及准发写入。跨批次、换联系人编号或 UTC
       // 跨日都不能证明上一次未发。台账使用随机密文，只在本空间内解密比较。
       const address = draft.recipientEmail.trim().toLowerCase();
@@ -1959,24 +1952,19 @@ export class OutreachSendService {
           const verified = currentEvidence !== undefined ? currentEvidence :
             await this.followupDraft.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail,
               { tenant, batchId: draft.batchId, draft });
-          if (verified) {
-            if (verified.email !== draft.recipientEmail ||
-                (draft.contactPointId
-                  ? verified.contactId !== draft.contactRef || verified.contactPointId !== draft.contactPointId
-                  : !verified.companyChannelRef || verified.contactPointId !== null)) {
-              throw new Error('交付与草稿不匹配');
-            }
-          } else if (!draft.contactPointId) {
-            await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-              requireIndependentRecipient(tx, tenant.workspaceId, draft.contactRef));
+          if (!verified || verified.email !== draft.recipientEmail ||
+              (draft.contactPointId
+                ? verified.contactId !== draft.contactRef || verified.contactPointId !== draft.contactPointId
+                : !verified.companyChannelRef || verified.contactPointId !== null)) {
+            throw new Error('交付与草稿不匹配');
           }
-          verifiedPoint = !!verified && !!draft.contactPointId;
+          verifiedPoint = !!draft.contactPointId;
         } catch {
-          stop('FOLLOWUP_DELIVERY_NOT_VERIFIED', '无法核实当前交付或独立收件人，请核对后再发');
+          stop('FOLLOWUP_DELIVERY_NOT_VERIFIED', '无法核实当前交付与收件人，请核对后再发');
           continue;
         }
       }
-      // 手工地址及公司职能箱不要求存在个人联系点。未查询不能写为 VALID，
+      // 已核实的公司职能箱不要求存在个人联系点。未查询不能写为 VALID，
       // 查询已开启时也只有明确查无此点才可单用上述依据。
       if (!draft.contactPointId && (!enabled || outcome?.found === false)) continue;
       if (draft.contactPointId && outcome?.found) {
