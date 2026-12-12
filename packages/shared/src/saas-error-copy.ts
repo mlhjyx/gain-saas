@@ -548,6 +548,10 @@ export const SAAS_ERROR_COPY = {
     ['邮件发送未完成', '发送任务记录了失败结果。', '先核对单封邮件的发送记录和发件信箱状态，再决定是否重试。'],
     ['Mail send did not complete', 'The send job recorded a failure.', 'Check the message history and mailbox state before deciding whether to retry.'],
   ),
+  OUTREACH_SANDBOX_SMTP_NOT_CONFIGURED: bilingual(
+    ['测试空间未启用本地沙盒收件箱', '当前工作空间属于测试或演示分类，发送走本地沙盒路径（不会使用租户自配 SMTP），但服务未启用本地测试收件箱。', '请平台运营启用本地测试收件箱，或将该工作空间核准为正式空间后再发送。'],
+    ['Sandbox test inbox is not enabled', 'This workspace is classified as test or demo, so sends route to the local sandbox instead of a tenant SMTP mailbox, but no local test inbox is configured.', 'Ask operations to enable the local sandbox inbox or reclassify this workspace as live before sending.'],
+  ),
   OUTREACH_SMTP_NOT_CONFIGURED: bilingual(
     ['发信 SMTP 尚未配置', '当前路径缺少可用的 SMTP 服务或发件地址。', '检查所选发件信箱，或请平台运营核对 SMTP 配置。'],
     ['Outbound SMTP is not configured', 'The send path lacks a usable SMTP service or sender address.', 'Check the selected mailbox or ask operations to review SMTP settings.'],
