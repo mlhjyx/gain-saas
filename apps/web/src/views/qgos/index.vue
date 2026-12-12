@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import PurchasePanel from '#/views/purchases/PurchasePanel.vue';
+import { tr } from '#/views/purchases/labels';
 import { computed, onMounted, ref } from 'vue';
 
 import { Alert, Button, Drawer, Input, Select, Tabs } from 'ant-design-vue';
@@ -38,6 +40,7 @@ const OUTCOME_VALUES: QgoOutcomeValue[] = [
 
 const STATE_TABS = ['', 'OPEN', 'CONVERTED', 'DROPPED'] as const;
 
+const legacy = ref(false);
 const rows = ref<QgoView[]>([]);
 const limit = ref(100);
 const hasMore = computed(() => rows.value.length >= limit.value);
@@ -108,7 +111,7 @@ async function refreshDetail(): Promise<void> {
 }
 
 async function accept(): Promise<void> {
-  if (!selected.value || actionBusy.value) return;
+  if (!legacy.value || !selected.value || actionBusy.value) return;
   actionBusy.value = true;
   actionError.value = null;
   try {
@@ -123,7 +126,7 @@ async function accept(): Promise<void> {
 }
 
 async function decline(): Promise<void> {
-  if (!selected.value || actionBusy.value) return;
+  if (!legacy.value || !selected.value || actionBusy.value) return;
   if (!declineArmed.value) {
     declineArmed.value = true;
     return;
@@ -144,7 +147,7 @@ async function decline(): Promise<void> {
 
 async function submitOutcome(): Promise<void> {
   const sao = selected.value?.sao;
-  if (!sao || sao.state !== 'ACCEPTED' || actionBusy.value) return;
+  if (!legacy.value || !sao || sao.state !== 'ACCEPTED' || actionBusy.value) return;
   actionBusy.value = true;
   actionError.value = null;
   try {
@@ -218,6 +221,9 @@ onMounted(load);
         {{ loading ? $t('gainos.common.refreshing') : $t('gainos.common.refresh') }}
       </Button>
     </div>
+
+    <PurchasePanel @legacy="legacy = $event" />
+    <h2 v-if="!legacy" class="mt-4 text-base font-semibold">{{ tr('历史商机（只读）','Legacy opportunities (read-only)') }}</h2>
 
     <Tabs
       :active-key="stateFilter || 'ALL'"
@@ -295,6 +301,7 @@ onMounted(load);
 
           <div class="qg__block">
             <h3>{{ $t('gainos.qgos.saoTitle') }}</h3>
+            <p class="qg__muted">QGO · {{ selected.id }} <span v-if="selected.sao"> · SAO · {{ selected.sao.id }}</span></p>
             <p v-if="!selected.sao" class="qg__muted">{{ $t('gainos.qgos.saoPending') }}</p>
             <template v-else>
               <p>
@@ -307,7 +314,7 @@ onMounted(load);
             </template>
           </div>
 
-          <div v-if="selected.state === 'OPEN'" class="qg__block">
+          <div v-if="legacy && selected.state === 'OPEN'" class="qg__block">
             <h3>{{ $t('gainos.qgos.decideTitle') }}</h3>
             <div v-if="declineArmed" class="qg__decline">
               <Input v-model:value="declineReason" :maxlength="1000" :placeholder="$t('gainos.qgos.declineReasonHint')" />
@@ -326,9 +333,9 @@ onMounted(load);
             </div>
           </div>
 
-          <div v-if="hasSaoAccepted" class="qg__block">
+          <div v-if="hasSaoAccepted || selected.outcomes?.length" class="qg__block">
             <h3>{{ $t('gainos.qgos.outcomeTitle') }}</h3>
-            <div class="qg__outcome-form">
+            <div v-if="legacy && hasSaoAccepted" class="qg__outcome-form">
               <Select v-model:value="outcomeValue" :aria-label="$t('gainos.qgos.outcomeTitle')" :options="outcomeOptions" />
               <Input v-model:value="outcomeOccurredAt" type="datetime-local" :aria-label="$t('gainos.qgos.occurredAt')" />
               <Input v-model:value="outcomeNote" :maxlength="2000" :placeholder="$t('gainos.qgos.outcomeNoteHint')" />

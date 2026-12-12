@@ -23,6 +23,8 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { $t } from '#/locales';
 import { preferences } from '@vben/preferences';
 
+import { useReviewedComposer } from '#/api/reviewed-drafts';
+import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
 import { usePublishHistory } from './use-publish-history';
 
 defineOptions({ name: 'ChannelPublishing' });
@@ -90,6 +92,7 @@ interface PlatformIntent {
   uploads?: Array<{ file: File; id: string; verified: boolean }>;
 }
 interface Intent {
+  evidenceDraftId?: string;
   commonText: string;
   key: string;
   platforms: PlatformIntent[];
@@ -701,7 +704,13 @@ function panelViews(): PanelView[] {
 }
 
 const panels = computed(() => panelViews());
-const canReview = computed(() => isAdmin.value && publishing.value && selectedAccounts.value.length > 0
+const reviewed = useReviewedComposer('social', text, () => JSON.stringify(selected.value));
+watch(customText, () => reviewed.invalidate(), { deep: true, flush: 'sync' });
+watch([reviewed.identity, reviewed.evidenceDraftId, () => JSON.stringify(selected.value)], () => {
+  intent.value = null;
+  confirming.value = false;
+}, { flush: 'sync' });
+const canReview = computed(() => !reviewed.edited.value && isAdmin.value && publishing.value && selectedAccounts.value.length > 0
   && selectedAccounts.value.length <= selectionLimit && panels.value.length > 0
   && panels.value.every((panel) => !panel.problem && !panel.requirement
     && !panel.probing && panel.currentForm !== null) && !busy.value);
@@ -1031,7 +1040,7 @@ function mediaHint(panel: PanelView) {
 }
 
 function sameIntent(previous: Intent, platforms: PlatformIntent[]) {
-  return previous.commonText === content.value && previous.platforms.length === platforms.length
+  return previous.evidenceDraftId === reviewed.evidenceDraftId.value && previous.commonText === content.value && previous.platforms.length === platforms.length
     && platforms.every((platform, index) => {
       const before = previous.platforms[index]!;
       return before.provider === platform.provider && before.text === platform.text
@@ -1043,9 +1052,8 @@ function sameIntent(previous: Intent, platforms: PlatformIntent[]) {
     });
 }
 
-function review() {
-  if (!canReview.value) return;
-  const platforms: PlatformIntent[] = panels.value.map((panel) => ({
+function currentPlatforms(): PlatformIntent[] {
+  return panels.value.map((panel) => ({
     accountIds: [...panel.accountIds],
     contentType: panel.contentType,
     formLabel: formLabel(panel.provider, panel.currentForm),
@@ -1054,9 +1062,14 @@ function review() {
     provider: panel.provider,
     text: panel.text,
   }));
+}
+
+function review() {
+  if (!canReview.value) return;
+  const platforms = currentPlatforms();
   const previous = intent.value;
   if (!previous || !sameIntent(previous, platforms)) {
-    intent.value = { commonText: content.value, key: crypto.randomUUID(), platforms };
+    intent.value = { evidenceDraftId: reviewed.evidenceDraftId.value, commonText: content.value, key: crypto.randomUUID(), platforms };
   }
   actionError.value = '';
   notice.value = '';
@@ -1117,7 +1130,7 @@ async function uploadPlatformAssets(platform: PlatformIntent) {
 async function confirm() {
   const value = intent.value;
   if (!value || busy.value) return;
-  if (!canReview.value) {
+  if (!canReview.value || !sameIntent(value, currentPlatforms())) {
     confirming.value = false;
     actionError.value = $t('gainosChannels.publishing.reviewInvalid');
     return;
@@ -1132,7 +1145,10 @@ async function confirm() {
       platformOptions[platform.provider] = platform.options;
     }
     const accountIds = value.platforms.flatMap((platform) => platform.accountIds);
-    const receipt = await channelsApi.publish(accountIds, value.commonText, platformAssetIds, platformOptions, value.key);
+    if (intent.value !== value || !sameIntent(value, currentPlatforms())) {
+      throw localError($t('gainosChannels.publishing.reviewInvalid'));
+    }
+    const receipt = await channelsApi.publish(accountIds, value.commonText, platformAssetIds, platformOptions, value.key, value.evidenceDraftId);
     confirming.value = false;
     resetAfterPublish();
     notice.value = $t('gainosChannels.publishing.accepted');
@@ -1213,6 +1229,12 @@ onUnmounted(() => {
             </label>
           </fieldset>
 
+          <ReviewedDraftPicker purpose="social" :options="reviewed.options.value" :active="reviewed.active.value"
+            :edited="reviewed.edited.value" :disabled="busy || !selectedAccounts.length || panels.some(panel => panel.customText)"
+            @choose="reviewed.choose" @clear="reviewed.clear" />
+          <p v-if="reviewed.options.value.length && panels.some(panel => panel.customText)" class="channel-muted">
+            请先关闭平台单独文案，再填入已复核的共同正文。
+          </p>
           <div class="grid min-w-0 gap-1.5">
             <label for="channel-publish-text" class="text-sm font-medium">{{ $t('gainosChannels.publishing.sharedText') }}</label>
             <textarea id="channel-publish-text" v-model="text" :disabled="busy" rows="5" class="channel-field"
@@ -1247,7 +1269,7 @@ onUnmounted(() => {
               </fieldset>
 
               <div class="grid gap-2">
-                <Checkbox :checked="panel.customText" :disabled="busy"
+                <Checkbox :checked="panel.customText" :disabled="busy || !!reviewed.active.value || reviewed.edited.value"
                   @change="toggleCustomText(panel.provider, $event.target?.checked === true)">
                   {{ $t('gainosChannels.publishing.customText', { platform: platformLabel(panel.provider) }) }}
                 </Checkbox>

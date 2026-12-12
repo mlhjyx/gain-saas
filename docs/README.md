@@ -36,6 +36,10 @@
 | [docs/engineering/ui-design-guidelines.md](engineering/ui-design-guidelines.md) | 运营台与业务流程界面准则及 UX-01 至 UX-16 执行要求 |
 | [docs/engineering/ui-design-system.md](engineering/ui-design-system.md) | Ant Design Vue 4 企业级组件封装、令牌、布局断点与核心业务页展示契约 |
 
+## 采购与跟进
+
+- [采购项目、来源和接手](product/purchase-projects.md)记录一条线索多笔采购、历史切换、按空间回退、站点接入和产品证据核对。
+
 ## 外联设施运维
 
 - [跟进空间分类与历史标注](engineering/followup-workspace-class.md)
@@ -46,6 +50,8 @@
 | [docs/technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录与自检、暖场阶梯、BYO 信箱接入与上线检查清单 |
 
 ## 渠道迁入
+
+- [独立渠道进程](engineering/channel-worker.md)说明渠道库、心跳、积压、未决提交和故障恢复。
 
 | 文档 | 用途 |
 | --- | --- |

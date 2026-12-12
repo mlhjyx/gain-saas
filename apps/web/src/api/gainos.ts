@@ -2121,6 +2121,7 @@ export interface DraftHandoff {
 }
 
 export interface OutreachDraftInput {
+  evidenceDraftId?: string;
   origin?: 'delivery' | 'manual';
   source?: DraftSource;
   deliveryId?: string;

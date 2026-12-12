@@ -10,6 +10,9 @@ import {
   type ChatMessageView,
 } from '#/api/channels';
 
+import { useReviewedComposer } from '#/api/reviewed-drafts';
+import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
+import PurchasePanel from '#/views/purchases/PurchasePanel.vue';
 import InboxBuyerLead from './inbox-buyer-lead.vue';
 
 const route = useRoute();
@@ -60,7 +63,18 @@ function isImageAttachment(attachment: { mimeType: null | string }): boolean {
 const sortedMessages = computed(() => [...messages.value].sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime()));
 const selectedId = computed(() => selected.value?.id ?? null);
 const disconnected = computed(() => selected.value !== null && selected.value.connectionStatus !== 'connected');
-const draftKey = computed(() => selectedId.value ? `gainos:inbox:draft:${selectedId.value}` : null);
+const drafts = new Map<string, string>();
+const conversationKey = () => JSON.stringify([selectedId.value, selected.value?.channelAccountId]);
+const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
+watch(reviewed.identity, () => {
+  drafts.clear();
+  replyText.value = '';
+  selectedFiles.value = [];
+  selected.value = null;
+  conversations.value = [];
+  messages.value = [];
+  messageRequestVersion++;
+}, { flush: 'sync' });
 const commandDeliveryStatus = computed(() => {
   if (!command.value) return null;
   const since = new Date(command.value.createdAt).getTime() - 2000;
@@ -85,18 +99,14 @@ const commandLabel = computed(() => {
   return '处理中';
 });
 
-watch(replyText, (value) => {
-  if (!draftKey.value) return;
-  if (value) localStorage.setItem(draftKey.value, value);
-  else localStorage.removeItem(draftKey.value);
-});
-
 async function loadConversations(loadMore = false) {
   if (loading.value) return;
+  const owner = reviewed.identity.value;
   loading.value = true;
   error.value = null;
   try {
     const page = await chatApi.conversations(loadMore ? nextCursor.value : null);
+    if (owner !== reviewed.identity.value) return;
     const rows = page.conversations ?? [];
     if (loadMore) {
       const existingIds = new Set(conversations.value.map(({ id }) => id));
@@ -118,16 +128,27 @@ async function loadConversations(loadMore = false) {
 }
 
 async function selectConversation(conversationId: string, navigate = true) {
+  const owner = reviewed.identity.value;
   const conversation = conversations.value.find((item) => item.id === conversationId)
     ?? (await chatApi.conversations()).conversations.find((item) => item.id === conversationId);
+  if (owner !== reviewed.identity.value) return;
   if (!conversation) {
     error.value = '会话不存在或无权访问';
     return;
   }
-  selected.value = conversation;
+  if (selectedId.value !== conversationId || selected.value?.channelAccountId !== conversation.channelAccountId) {
+    if (selectedId.value && !reviewed.active.value && !reviewed.edited.value) drafts.set(conversationKey(), replyText.value);
+    selected.value = conversation;
+    selectedFiles.value = [];
+    replyText.value = drafts.get(conversationKey()) ?? '';
+    if (!drafts.has(conversationKey())) {
+      // Legacy manual replies can still be recovered. New text stays in memory.
+      try { replyText.value = localStorage.getItem(`gainos:inbox:draft:${conversationId}`) ?? ''; } catch { /* storage disabled */ }
+    }
+  }
   command.value = null;
   await loadMessages(conversationId);
-  replyText.value = localStorage.getItem(`gainos:inbox:draft:${conversationId}`) ?? '';
+  if (selectedId.value !== conversationId) return;
   if (navigate && route.params.conversationId !== conversationId) {
     void router.replace(`/inbox/${conversationId}`);
   }
@@ -171,6 +192,7 @@ async function loadMessages(conversationId = selectedId.value, append = false) {
 async function onFilesSelected(event: Event) {
   fileError.value = null;
   const input = event.target as HTMLInputElement;
+  const key = conversationKey();
   const files = Array.from(input.files ?? []).slice(0, 3);
   const allowed = ['image/jpeg','image/png','image/webp','image/gif','application/pdf','text/plain','text/csv','application/zip','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
   const next: Array<{ filename: string; mimeType: string; dataBase64: string }> = [];
@@ -185,24 +207,34 @@ async function onFilesSelected(event: Event) {
     for (let i = 0; i < buffer.length; i += 0x8000) binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
     next.push({ filename: file.name, mimeType: file.type, dataBase64: btoa(binary) });
   }
-  selectedFiles.value = next;
+  if (key === conversationKey()) selectedFiles.value = next;
   input.value = '';
 }
 
 async function sendReply() {
   if (!selectedId.value || disconnected.value || sending.value) return;
+  if (reviewed.edited.value) return;
+  const key = conversationKey();
+  const conversationId = selectedId.value;
   const content = replyText.value.trim();
   if (!content && !selectedFiles.value.length) return;
   sending.value = true;
   error.value = null;
   try {
-    const result = await chatApi.send(selectedId.value, content, crypto.randomUUID(), selectedFiles.value);
+    const result = await chatApi.send(conversationId, content, crypto.randomUUID(), selectedFiles.value, reviewed.evidenceDraftId.value);
+    drafts.delete(key);
+    try { localStorage.removeItem(`gainos:inbox:draft:${conversationId}`); } catch { /* already accepted */ }
+    if (key !== conversationKey()) return;
     replyText.value = '';
     selectedFiles.value = [];
-    command.value = await chatApi.command(result.commandId);
-    void pollCommand(result.commandId);
+    const sent = await chatApi.command(result.commandId).catch(() => null);
+    if (key !== conversationKey()) return;
+    command.value = sent;
+    if (!sent) error.value = '回复已受理，暂时无法读取状态，请勿重复发送。';
+    void pollCommand(result.commandId, key);
     void loadMessages();
   } catch (errorValue) {
+    if (key !== conversationKey()) return;
     const code = (errorValue as { response?: { data?: { error?: { code?: string } } } })?.response?.data?.error?.code;
     error.value = code === 'CHAT_NOT_CONNECTED' ? 'WhatsApp 连接不可用，草稿已保留，连接恢复后可重新发送'
       : code === 'CHANNEL_DNC_SUPPRESSED' ? '该对端在本空间禁联，无法发送'
@@ -213,11 +245,14 @@ async function sendReply() {
   }
 }
 
-async function pollCommand(commandId: string) {
+async function pollCommand(commandId: string, key: string) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
     try {
-      command.value = await chatApi.command(commandId);
+      if (key !== conversationKey() || (command.value && command.value.id !== commandId)) return;
+      const result = await chatApi.command(commandId);
+      if (key !== conversationKey() || (command.value && command.value.id !== commandId)) return;
+      command.value = result;
     } catch { return; }
     if (['failed', 'result_unknown'].includes(command.value.status)) break;
     if (command.value.status === 'accepted') {
@@ -306,6 +341,8 @@ onBeforeUnmount(() => { source?.close(); source = null; });
               {{ whatsappStatus(selected.connectionStatus) }}
             </span>
           </div>
+          <PurchasePanel :key="selected.id" :conversation-id="selected.id"
+            :chat="{ conversationId: selected.id, messages: sortedMessages.filter(m => m.direction === 'incoming' || m.direction === 'inbound') }" />
           <button class="link" type="button" @click="refreshInbox">刷新</button>
         </header>
         <p v-if="disconnected" class="alert" role="status">暂时无法发送回复，已输入的文字会保留。</p>
@@ -335,6 +372,9 @@ onBeforeUnmount(() => { source?.close(); source = null; });
         </div>
 
         <div class="composer">
+          <ReviewedDraftPicker purpose="whatsapp" :options="reviewed.options.value" :active="reviewed.active.value"
+            :edited="reviewed.edited.value" :disabled="disconnected || sending"
+            @choose="reviewed.choose" @clear="reviewed.clear" />
           <textarea
             v-model="replyText"
             :disabled="disconnected || sending"
@@ -346,7 +386,7 @@ onBeforeUnmount(() => { source?.close(); source = null; });
             <label class="file-pick">附件<input type="file" multiple accept="image/*,.pdf,.txt,.csv,.zip,.docx,.xlsx" :disabled="disconnected || sending" @change="onFilesSelected" /></label>
             <span v-if="selectedFiles.length" class="muted">{{ selectedFiles.map((file) => file.filename).join('、') }}</span>
             <span v-if="commandLabel" class="muted">{{ commandLabel }}</span>
-            <button :disabled="disconnected || sending || (!replyText.trim() && !selectedFiles.length)" @click="sendReply">
+            <button :disabled="reviewed.edited.value || disconnected || sending || (!replyText.trim() && !selectedFiles.length)" @click="sendReply">
               {{ sending ? '发送中…' : '发送回复' }}
             </button>
           </div>

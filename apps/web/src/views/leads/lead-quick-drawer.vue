@@ -18,6 +18,7 @@ import { failureText, gainosApi } from '#/api/gainos';
 import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
+import { tr as purchaseText } from '#/views/purchases/labels';
 
 import DeliverySelector from './DeliverySelector.vue';
 import JudgeDimensions from './judge-dimensions.vue';
@@ -395,7 +396,7 @@ const hasChannels = computed(
             type="primary"
             @click="emit('promote', lead)"
           >
-            {{ $t('gainos.leads.promoteQgo') }}
+            {{ purchaseText('商机与采购','Opportunities and purchases') }}
           </Button>
         </div>
       </div>

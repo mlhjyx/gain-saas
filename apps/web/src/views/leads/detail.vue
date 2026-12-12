@@ -7,6 +7,7 @@
  * 2026-11-23：档案页改为「判断结果」优先——把引擎的五维聚合文本解析成
  * 业务维度（雷达图 + 逐维理由），机器结论码收进折叠的技术详情。
  */
+import PurchasePanel from '#/views/purchases/PurchasePanel.vue';
 import type {
   CanonicalContact,
   CanonicalContactPoint,
@@ -191,6 +192,7 @@ const reasonNote = ref('');
 const actionError = ref<{ next?: string; title: string } | null>(null);
 const { pending: submitting, run: runDecision } = usePendingAction();
 
+const legacy = ref(false);
 const promoteOpen = ref(false);
 const promoteEvidence = ref<Array<{ support: string; type: string; url: string }>>([
   { type: 'customer_reply', url: '', support: '' },
@@ -1164,7 +1166,7 @@ function removeEvidenceRow(index: number): void {
 }
 
 async function submitPromote(): Promise<void> {
-  if (promoteBusy.value || !promoteNextStep.value.trim()) return;
+  if (!legacy.value || promoteBusy.value || !promoteNextStep.value.trim()) return;
   promoteBusy.value = true;
   promoteError.value = null;
   const evidence = promoteEvidence.value
@@ -1480,6 +1482,8 @@ watch(tab, (next) => {
 });
 
 watch(leadId, () => {
+  legacy.value = false;
+  promoteOpen.value = false;
   selectedQualification.value = undefined;
   stopLeadSync();
   openedAtMs = Date.now();
@@ -1983,10 +1987,13 @@ watch(leadId, () => {
                 {{ $t('gainos.leads.cardReject') }}
               </Button>
             </div>
-            <div v-else-if="status === 'QUALIFIED'" class="ld-insp__cta-row">
+            <div v-else-if="legacy && status === 'QUALIFIED'" class="ld-insp__cta-row">
               <Button class="flex-1" type="primary" @click="promoteOpen = true">
                 {{ $t('gainos.leads.promoteQgo') }}
               </Button>
+            </div>
+            <div v-if="pkg.lead_id === leadId" class="mt-3">
+              <PurchasePanel :key="leadId" :lead-id="leadId" :initially-open="route.query.purchases === '1'" @legacy="legacy = $event" />
             </div>
             <DeliverySelector
               v-if="ACCEPTED_LEAD_STATUSES.has(status) && pkg.lead_id === leadId"

@@ -40,3 +40,11 @@
 - 按信箱、收件域、空间和 UTC 日期核对准发占位。明确未交接才释放占位。未决发送保留原批次、日期和消息标识，在同空间换批、跨日或换联系人编号均不得重发到同一地址。普通来信不能证明此前的交接结果。无法核实的记录留待核对，禁止靠重发确认。
 - 号码复制或打开与写入系统分开。已经完成动作但回执失败时，保留本页的原目标并用同一动作 ID 仅补记。账号切换或刷新可能清掉页面记录，先查已有回执。相同 ID 和不同内容的冲突需要核对原动作。复制不能计作对方收到消息。
 - 统计商机按工作空间和商机 ID 去重，再单列采纳、商机受理与结果。测试、演示和未分类空间分别汇总。[分类说明](followup-workspace-class.md)写明了学习可用范围。
+
+## 从一个买家查到具体操作
+
+- [引擎核对说明](https://github.com/mlhjyx/global-backend/blob/main/docs/backend/recovery-checks.md)解释寻源完成与评分触发的差异。[买家列表](../../apps/web/src/views/leads/index.vue)未给队列时默认 needs_review，推荐、已拒绝、停联和制裁待核另有过滤。确认空间、角色与当前筛选。
+- [消费入口](../../apps/server/src/service/event-consumer.service.ts)会把校验不通过的 LeadQualified、LeadQualifiedContactsRefreshed 或非对象载荷保留为脱敏占位。此类占位不能当原始载荷重放，先核原事件与交付，避免重复创建。
+- [退订](../../apps/server/src/outreach/outreach-unsubscribe.service.ts)按原链接的 contact_ref 记本地记录。链接限定本地或工作空间为 test、demo 时只记本地。换人后还要核原邮箱、空间抑制同步、选中联系点及[逐封发送判断](../../apps/server/src/outreach/outreach-send.service.ts)。不能用测试空间的结果推断正式同步状态。
+- [采购项目接手](../product/purchase-projects.md)确认买家需求、负责人和下一步。批次里的邮件待核用于确认之前一次 SMTP 交接，二者互不替代。SMTP 250 只表示邮件服务器受理，不能记作客户回复或成交。
+- 主站提供页面并不保证渠道已开通。[独立渠道进程](channel-worker.md)有自己的配置、心跳与就绪探针。未开通的空间不显示相应菜单，管理员也一样。线上回退先确认托管方式与运行提交，再按宿主手册操作，保留未决交接。

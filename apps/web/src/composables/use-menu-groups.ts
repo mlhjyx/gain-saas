@@ -18,7 +18,7 @@ import { useChannelCapabilities } from './use-channel-capabilities';
  * 将菜单收进新版目录结构：
  * - 总览（core）：/workspace、/analytics、/notifications
  * - 获客与筛选（acquisition）：/companies、/find-buyers、/tasks、/leads
- * - 触达与转化（engagement）：/outreach、/inbox、/publishing、/opportunities（无可见子项时整组自动隐藏）
+ * - 触达与转化（engagement）：/outreach、/publishing、/inbox、/opportunities（无可见子项时整组自动隐藏）
  * - 设置（settings）：/settings（主侧栏过滤，由底部「设置」直达 /settings/account）
  *
  * 组节点使用第一个子项的真实 path，避免全局搜索把用户带到不存在的路径。
@@ -50,7 +50,7 @@ export const MENU_GROUPS: MenuGroup[] = [
     icon: 'lucide:send',
     key: 'engagement',
     labelKey: 'gainosUi1.nav.groupEngagement',
-    paths: ['/outreach', '/inbox', '/publishing', '/opportunities'],
+    paths: ['/outreach', '/publishing', '/inbox', '/opportunities'],
   },
   {
     icon: 'lucide:settings',
