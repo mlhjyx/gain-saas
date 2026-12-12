@@ -190,9 +190,10 @@ export class ContentEvidenceService {
       if (!member) invalid();
       return row;
     });
-    // Existing actions predate the evidence ledger. Keep their own guards intact.
+    // Apply the same claim checks to historical outreach emails as to new plain drafts.
     if (!binding) {
-      if (action.required) invalid();
+      if (action.required || (purpose === 'email' &&
+          (material(text, purpose) || !plainSubjectSupported(action.subject ?? '', text)))) invalid();
       return;
     }
     const plain = z.object({ plain: z.literal(true), previousId: z.uuid(), targetHash: z.string(), attachmentHash: z.string() })

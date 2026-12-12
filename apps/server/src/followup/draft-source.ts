@@ -1,4 +1,3 @@
-import { ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Prisma } from '@prisma/client';
@@ -8,24 +7,6 @@ import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
 import { EngineOutreachDncChecker } from '../outreach/outreach-dnc.checker.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
-
-// Old lead screens used a lead UUID as the recipient, or a contact UUID
-// without the delivery. A manual flag cannot erase a known workspace source.
-export async function requireIndependentRecipient(tx: Prisma.TransactionClient, workspaceId: string, contactRef: string) {
-  const known = await tx.qualifiedLead.findFirst({
-    where: { workspaceId, OR: [
-      { leadId: contactRef },
-      { snapshot: { path: ['company_ref', 'canonical_company_id'], equals: contactRef } },
-      { snapshot: { path: ['contact_refs'], array_contains: [{ contact_id: contactRef }] } },
-    ] },
-    select: { id: true },
-  }) ?? await tx.eventInbox.findFirst({
-    where: { workspaceId, type: 'LeadQualified', aggregateId: contactRef }, select: { id: true },
-  });
-  if (known) throw new ConflictException({ error: {
-    code: 'FOLLOWUP_SOURCE_REQUIRED', message: '此收件人已有采纳记录，请从线索选择原交付',
-  } });
-}
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const draftSourceSchema = z.strictObject({
@@ -37,6 +18,8 @@ export const draftSourceSchema = z.strictObject({
   sellerCompanyId: z.uuid(),
   icpId: z.uuid(),
   icpVersion: z.int().positive(),
+  // Keep the accepted version immutable. A later product scope needs fresh confirmation.
+  productIcpVersion: z.int().positive().optional(),
   productDigest: digest,
   productRefs: z.array(z.strictObject({ offeringId: z.uuid(), coreDigest: digest })),
   targetMarkets: z.array(z.string().min(1).max(120)),
@@ -76,7 +59,7 @@ function text(input: unknown) {
   return typeof input === 'string' ? input.trim() : '';
 }
 
-type ProductFacts = Pick<DraftSource, 'productDigest' | 'productRefs' | 'targetMarkets' | 'buyerRoles'>;
+type ProductFacts = Pick<DraftSource, 'productIcpVersion' | 'productDigest' | 'productRefs' | 'targetMarkets' | 'buyerRoles'>;
 
 function normalized(value: unknown) {
   return text(value).normalize('NFC').replace(/\s+/gu, ' ');
@@ -96,9 +79,17 @@ function sha(value: object) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+// Match the engine's offering-core/v1 canonical key order.
+function offeringDigest(companyId: unknown, offering: Row) {
+  return sha({
+    companyId, contract: 'offering-core/v1',
+    description: normalized(offering.description), name: normalized(offering.name),
+  });
+}
+
 /** The versioned engine scope takes precedence. An unknown or incomplete scope
  * must never fall through to names from a previous profile. */
-export function sourceProducts(icp: Row, live: Row[]) {
+export function sourceProducts(icp: Row, live: Row[], confirmCurrentProducts = false) {
   const attrs = followupRecord(icp.companyAttributes);
   if (!attrs || attrs.inputBasis === 'selection_canceled_all') return null;
   const legacyOfferingIds: string[] = [];
@@ -129,12 +120,7 @@ export function sourceProducts(icp: Row, live: Row[]) {
       if (matches.length !== 1 || (offering.companyId != null && offering.companyId !== icp.companyId) ||
           !activeOffering(offering) || !text(item.name) ||
           normalized(offering.name) !== normalized(item.name)) return null;
-      // offering-core/v1 canonical key order from the engine. Do not trust the
-      // display name alone when a seller changes the model or description.
-      const coreDigest = sha({
-        companyId: icp.companyId, contract: 'offering-core/v1',
-        description: normalized(offering.description), name: normalized(offering.name),
-      });
+      const coreDigest = offeringDigest(icp.companyId, offering);
       if (coreDigest !== item.coreDigest) return null;
       if (!productRefs.some(ref => ref.offeringId === offeringId)) {
         productRefs.push({ offeringId, coreDigest });
@@ -152,10 +138,18 @@ export function sourceProducts(icp: Row, live: Row[]) {
     products = names.map(text);
     for (const name of products) {
       const matches = live.filter(item => normalized(item.name) === normalized(name));
-      if (matches.length !== 1 || !activeOffering(matches[0])) return null;
-      // For content matching only. Keep the frozen identity and digest of old drafts unchanged.
-      const liveId = followupUuid(matches[0]?.id);
-      if (liveId) legacyOfferingIds.push(liveId);
+      const offering = matches[0];
+      if (matches.length !== 1 || !offering || !activeOffering(offering) ||
+          (offering.companyId != null && offering.companyId !== icp.companyId)) return null;
+      const liveId = followupUuid(offering.id);
+      if (confirmCurrentProducts) {
+        // This is a new confirmation of today's scope, not a backfill of the acceptance.
+        if (!liveId) return null;
+        productRefs.push({ offeringId: liveId, coreDigest: offeringDigest(icp.companyId, offering) });
+      } else if (liveId) {
+        // Preserve the original digest for old, unchanged profiles.
+        legacyOfferingIds.push(liveId);
+      }
     }
   }
   const targetMarkets = strings(frozen?.targetMarkets ?? icp.targetMarkets);
@@ -201,6 +195,7 @@ function sourceIdentity(delivery: Delivery, sellerCompanyId: string, facts: Prod
     qualifiedLeadId: delivery.qualifiedLeadId, qualificationEventId: delivery.qualificationEventId,
     buyerCompanyId: delivery.engagement.buyerCompanyId, sellerCompanyId,
     icpId: delivery.icpId, icpVersion: delivery.icpVersion!,
+    ...(facts.productIcpVersion !== undefined ? { productIcpVersion: facts.productIcpVersion } : {}),
     productDigest: facts.productDigest, productRefs: facts.productRefs,
     targetMarkets: facts.targetMarkets, buyerRoles: facts.buyerRoles,
     snapshotVersion: delivery.snapshotVersion, contactRevision: delivery.contactRevision,
@@ -408,11 +403,16 @@ export async function readDraftHandoff(
   result.countryCode = /^[A-Z]{2}$/.test(country) ? country : '';
   result.sellerCompanyId = seller;
   result.liveValidUntil = qualificationExpiry(pkg.valid_until);
-  if (icp.version !== delivery.icpVersion) return { ...result, issue: issue ?? 'changedProfile' };
+  const liveVersion = z.int().positive().safeParse(icp.version);
+  if (!liveVersion.success || !delivery.icpVersion || liveVersion.data < delivery.icpVersion ||
+      icp.status === 'ARCHIVED' || icp.status === 'SUPERSEDED') {
+    return { ...result, issue: issue ?? 'changedProfile' };
+  }
   const response = await engine.call(tenant, 'GET', '/companies/' + seller + '/offerings',
     { timeoutMs: 5000, redirect: 'error' }).catch(() => null);
   if (response?.status !== 200) return { ...result, issue: issue ?? 'unavailable' };
-  const scope = sourceProducts(icp, rows(followupRecord(response.body)?.data));
+  const profileUpdated = liveVersion.data !== delivery.icpVersion;
+  const scope = sourceProducts(icp, rows(followupRecord(response.body)?.data), profileUpdated);
   result.products = scope?.products ?? [];
   if (issue) return result;
   if (!scope) return { ...result, issue: 'missingProducts' };
@@ -450,7 +450,10 @@ export async function readDraftHandoff(
     return { ...result, issue: 'checkFailed' };
   }
   result.legacyOfferingIds = scope.legacyOfferingIds;
-  result.source = sourceIdentity(delivery, seller, scope.facts);
+  result.source = sourceIdentity(delivery, seller, {
+    ...scope.facts,
+    ...(profileUpdated ? { productIcpVersion: liveVersion.data } : {}),
+  });
   return result;
 }
 

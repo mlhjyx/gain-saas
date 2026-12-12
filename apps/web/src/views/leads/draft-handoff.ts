@@ -5,17 +5,20 @@ import { $t } from '#/locales';
 export type DraftChoice = {
   handoff: DraftHandoff;
   recipient: HandoffRecipient;
+  confirmedProductDigest?: string;
 };
 
 export function sourceDraftFields(choice: DraftChoice) {
   const { handoff, recipient } = choice;
   const { selected, source } = handoff;
   if (handoff.issue || !selected || !source || selected.qualifiedLeadId !== source.qualifiedLeadId ||
+      (source.productIcpVersion !== undefined && choice.confirmedProductDigest !== source.productDigest) ||
       source.leadId !== handoff.leadId || !handoff.candidates.some(candidate =>
         candidate.contactRef === recipient.contactRef && candidate.contactPointId === recipient.contactPointId &&
         candidate.email === recipient.email && candidate.kind === recipient.kind)) return null;
   return {
     origin: 'delivery' as const,
+    ...(choice.confirmedProductDigest ? { confirmedProductDigest: choice.confirmedProductDigest } : {}),
     source,
     deliveryId: selected.deliveryId,
     engagementId: selected.engagementId,

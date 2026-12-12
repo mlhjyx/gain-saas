@@ -78,18 +78,8 @@
       "COMPLAINT": "投诉"
     },
     "referralTitle": "买家转交联系人（待跟进）",
-    "referralDesc": "系统从买家回信中自动识别出被推荐的新联系人邮箱，支持按禁联与国家法规预检后一键创建跟进草稿。",
+    "referralDesc": "以下邮箱由买家回信提及，仅供参考。请从已采纳的买家线索中选择收件人建稿。",
     "referralSource": "来自回信",
-    "referralCreateDraft": "创建转交跟进草稿",
-    "referralModalTitle": "为转交联系人创建跟进草稿",
-    "referralBatchLabel": "目标草稿批次",
-    "referralNoDraftBatch": "当前没有草稿状态的批次，请先在「触达批次」新建一个草稿批次。",
-    "referralEmailLabel": "转交联系人邮箱",
-    "referralCountryLabel": "收件国家（两位代码）",
-    "referralCompanyLabel": "公司名称（可选）",
-    "referralSubjectLabel": "邮件主题",
-    "referralBodyLabel": "跟进正文",
-    "referralCreated": "已通过合规预检并创建转交联系人跟进草稿。",
     "colAction": "操作",
     "copilotAction": "查看回复建议",
     "handlingAdvice": "查看处理建议",
@@ -103,8 +93,6 @@
     "copilotBody": "建议正文（可复制到邮箱，修改后发送）",
     "copilotCopy": "复制正文",
     "copilotCopied": "已复制到剪贴板",
-    "copilotReferralIntro": "给转交新联系人的破冰草稿",
-    "copilotReferralTo": "新联系人邮箱",
     "copilotNoDraft": "当前状态无需发送外联回复，请按上方提示处理。"
   },
   "growth": {

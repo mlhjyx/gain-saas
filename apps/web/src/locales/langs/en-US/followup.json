@@ -1,8 +1,5 @@
 {
-  "bindDelivery": "Link to a lead delivery",
   "fromLead": "Draft from lead",
-  "contactRef": "Contact ID",
-  "contactRefHint": "Enter the contact ID (UUID)",
   "title": "Delivery",
   "refresh": "Check again",
   "delivered": "Linked",
@@ -29,7 +26,6 @@
   "requested": "Selected record {id}",
   "ready": "Ready to draft · {count} addresses",
   "review": "Review contacts and channels",
-  "manual": "New manual draft",
   "unreceived": "No delivery received. Check the engine for pending or parked events.",
   "received": "Received in the inbox. Check again after processing.",
   "projectionFailed": "Processing failed. Ask an administrator to inspect the quarantined event.",
@@ -40,7 +36,7 @@
   "missingExpiry": "No expiry is recorded. Verify the evidence first.",
   "expired": "Evidence expired. Refresh and verify it.",
   "missingProfile": "No profile version was recorded. Check the original acceptance.",
-  "changedProfile": "The profile version changed. Check the selected products.",
+  "changedProfile": "Check the buyer profile. Its current version is unavailable or inconsistent.",
   "missingProducts": "Product evidence is missing. Check the original selection.",
   "productsUnknown": "Product scope needs review",
   "notQualified": "This lead is currently ineligible. Review qualification first.",
@@ -59,7 +55,7 @@
   "verifyPerson": "Check the role and company affiliation or complete the contact details.",
   "verifyEmail": "An address needs verification or was absent from this delivery.",
   "changedRecipient": "The linked recipient or channel changed. Create a new draft.",
-  "requiresSource": "Select a recipient with a known source from its acceptance record.",
+  "requiresSource": "Choose a delivery and recipient from an accepted buyer lead.",
   "recheck": "The delivery, products or contact details may have changed. Check again and reselect the recipient. Your text is preserved.",
   "duplicate": "This batch already has a draft for this recipient. Review it in the batch.",
   "bulkIntro": "Review each delivery and address. Only rows with a selected recipient will be added.",
@@ -73,5 +69,10 @@
   "liveExpiry": "Current evidence valid until {date}",
   "openDraft": "View batch for draft {id}",
   "noAccepted": "No accepted leads available. Open the original delivery from the lead page.",
-  "channelRecorded": "Company messaging channel found. Check before use."
+  "channelRecorded": "Company messaging channel found. Check before use.",
+  "unbound": "No linked buyer lead",
+  "unboundHint": "Link each draft to an accepted buyer lead or remove it before submitting the batch.",
+  "confirmProducts": "The profile has changed. Use the products from version {version} for this draft ({products}).",
+  "reviewCountry": "This lead has no recipient country. Sending is blocked until it is provided.",
+  "reviewPolicy": "Contact requirements for this recipient need review before sending."
 }

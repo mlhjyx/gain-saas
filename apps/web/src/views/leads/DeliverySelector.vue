@@ -5,7 +5,7 @@ import type { DraftChoice } from './draft-handoff';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { formatDateTime } from '@gain-saas/shared';
-import { Alert, Button, Select, Skeleton } from 'ant-design-vue';
+import { Alert, Button, Checkbox, Select, Skeleton } from 'ant-design-vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { GROWTH_PAGE_HIDDEN } from '#/feature-flags';
 import { $t } from '#/locales';
@@ -27,6 +27,8 @@ const router = useRouter();
 const handoff = ref<DraftHandoff | null>(null);
 const requested = ref<string>();
 const recipientIndex = ref<number>();
+const confirmed = ref(false);
+const needsConfirmation = computed(() => handoff.value?.source?.productIcpVersion !== undefined);
 const loading = ref(false);
 const error = ref('');
 const selected = computed(() => handoff.value?.selected);
@@ -46,13 +48,16 @@ function choose(index?: number) {
   recipientIndex.value = index;
   const data = handoff.value;
   const recipient = index === undefined ? null : data?.candidates[index];
-  emit('change', data && recipient && !issue.value ? { handoff: data, recipient } : null);
+  emit('change', data && recipient && !issue.value && (!needsConfirmation.value || confirmed.value)
+    ? { handoff: data, recipient, confirmedProductDigest: needsConfirmation.value ? data.source?.productDigest : undefined }
+    : null);
 }
 
 async function load(qualifiedLeadId?: string, first = false) {
   const request = ++sequence;
   const id = props.leadId;
   requested.value = qualifiedLeadId;
+  confirmed.value = false;
   choose();
   emit('delivery', qualifiedLeadId);
   loading.value = true;
@@ -108,6 +113,10 @@ onBeforeUnmount(() => { sequence++; });
     </div>
     <Skeleton v-if="loading" active :paragraph="{ rows: 2 }" :title="false" />
     <template v-else>
+      <div v-if="pickRecipient && handoff && (handoff.companyName || handoff.countryCode)" class="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+        <span>{{ $t('gainos.outreach.company') }} · <strong data-gs="draft-company">{{ handoff.companyName || '—' }}</strong></span>
+        <span>{{ $t('gainos.outreach.countryCode') }} · <strong data-gs="draft-country">{{ handoff.countryCode || '—' }}</strong></span>
+      </div>
       <Select
         v-if="options.length > 1" :value="requested" :options="options"
         :disabled="locked || Boolean(fixedDraft?.followupTouch)" :placeholder="$t('followup.choose')"
@@ -149,6 +158,13 @@ onBeforeUnmount(() => { sequence++; });
       </span>
       <Alert v-if="issue" :message="$t('followup.' + issue)" type="warning" role="status" show-icon data-gs="delivery-reason" />
       <template v-if="!issue && handoff?.source && recipients.length">
+        <Checkbox
+          v-if="pickRecipient && needsConfirmation" :checked="confirmed" :disabled="locked"
+          data-gs="confirm-products" @change="confirmed = $event.target.checked === true; choose(recipientIndex)"
+        >
+          {{ $t('followup.confirmProducts', { version: handoff.source.productIcpVersion, products: handoff.products.join(' · ') }) }}
+        </Checkbox>
+        <label v-if="pickRecipient" class="text-sm font-medium">{{ $t('gainos.outreach.recipient') }}</label>
         <Select
           v-if="pickRecipient" :value="recipientIndex" :options="recipients" :placeholder="$t('followup.recipient')"
           :aria-label="$t('followup.recipient')" :disabled="locked || Boolean(fixedDraft?.followupTouch)"
@@ -164,6 +180,11 @@ onBeforeUnmount(() => { sequence++; });
       <span v-for="note in handoff?.checks.filter(note => note !== issue)" :key="note" class="text-[var(--gs-fg-muted)]">
         {{ $t('followup.' + note) }}
       </span>
+      <RouterLink
+        v-if="pickRecipient && (issue === 'noEmail' || issue === 'changedRecipient' || handoff?.checks.includes('verifyEmail'))"
+        :to="{ path: '/leads/' + leadId, query: { tab: 'people' } }" target="_blank" rel="noopener"
+        class="text-sm" data-gs="review-recipients"
+      >{{ $t('followup.review') }}</RouterLink>
       <Button
         v-if="!pickRecipient && (issue || handoff?.checks.length)" size="small" data-gs="review-handoff-contacts"
         @click="router.push({ path: '/leads/' + leadId, query: { tab: 'people' } })"

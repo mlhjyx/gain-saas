@@ -29,12 +29,8 @@ export interface ReplyCopilotDraft {
   readonly suggestedSubject: string | null;
   readonly suggestedBody: string | null;
   readonly referredEmails: readonly string[];
-  /** 当买家转交了新联系人时，附带给新联系人的“转交破冰”开场草稿。 */
-  readonly referralIntroDraft: {
-    readonly to: string;
-    readonly subject: string;
-    readonly body: string;
-  } | null;
+  /** Compatibility field. A referral alone does not authorize a new recipient. */
+  readonly referralIntroDraft: null;
 }
 
 export interface ReplyCopilotInput {
@@ -148,18 +144,18 @@ function localizedBody(
       if (lang === 'de') {
         return {
           subject: 'Vielen Dank für die Weiterleitung',
-          body: `Guten Tag,\n\nvielen Dank für den freundlichen Hinweis${referredEmail ? ` und die Kontaktdaten (${referredEmail})` : ''}. Wir wenden uns direkt an die zuständige Kollegin bzw. den zuständigen Kollegen und nehmen Sie aus weiteren Rückfragen heraus.\n\nFreundliche Grüße\n${seller}`,
+          body: `Guten Tag,\n\nvielen Dank für den freundlichen Hinweis${referredEmail ? ` und die Kontaktdaten (${referredEmail})` : ''}. Wir nehmen Sie aus weiteren Rückfragen heraus.\n\nFreundliche Grüße\n${seller}`,
         };
       }
       if (lang === 'zh') {
         return {
           subject: '感谢引荐对接人',
-          body: `您好，\n\n非常感谢您的热心转交${referredEmail ? `（${referredEmail}）` : ''}。我们将直接联系相关负责同事，后续不再打扰您的邮箱。\n\n顺祝商祺\n${seller}`,
+          body: `您好，\n\n非常感谢您的热心转交${referredEmail ? `（${referredEmail}）` : ''}。感谢您的帮助，后续不再打扰您。\n\n顺祝商祺\n${seller}`,
         };
       }
       return {
         subject: 'Thank you for the introduction',
-        body: `Hello,\n\nThank you for pointing me in the right direction${referredEmail ? ` (${referredEmail})` : ''}. I will reach out to them directly and take you off this thread.\n\nBest regards,\n${seller}`,
+        body: `Hello,\n\nThank you for pointing me in the right direction${referredEmail ? ` (${referredEmail})` : ''}. I will take you off this thread.\n\nBest regards,\n${seller}`,
       };
 
     case 'BOOK_CALL_OR_SAMPLE':
@@ -303,7 +299,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
         : '买家表示已转交采购同事，建议礼貌致谢并询问具体对接邮箱。';
     checklist = [
       '向原联系人发一句简短致谢并停止对其后续打扰',
-      '对转交邮箱执行合法性核验后，使用下方转交破冰草稿发起首封联系',
+      '仅可从已采纳的买家线索选择已核实的收件人建稿',
     ];
   } else if (effectiveIntent === 'ASK_DATASHEET_QUOTE') {
     action = 'SEND_DATASHEET_AND_QUOTE';
@@ -335,21 +331,6 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     referredEmail: mergedReferred[0],
   });
 
-  const referralIntroDraft =
-    mergedReferred.length > 0
-      ? {
-          to: mergedReferred[0]!,
-          subject:
-            language === 'zh'
-              ? `贵司同事转交对接 — ${seller}`
-              : `Referred by your colleague at ${company}`,
-          body:
-            language === 'zh'
-              ? `您好，\n\n贵司同事建议我们就产品供应方案直接与您对接。如您本周方便，欢迎回复告知您当前关注的规格与交期需求。\n\n顺祝商祺\n${seller}`
-              : `Hello,\n\nYour colleague at ${company} kindly suggested I reach out to you directly regarding our supply capabilities. Would you be open to a quick exchange if this aligns with your upcoming sourcing plans?\n\nBest regards,\n${seller}`,
-        }
-      : null;
-
   return {
     replyId: input.replyId,
     intent: effectiveIntent,
@@ -362,6 +343,6 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     suggestedSubject: replySubject(input.subject, template.subject),
     suggestedBody: template.body,
     referredEmails: mergedReferred,
-    referralIntroDraft,
+    referralIntroDraft: null,
   };
 }

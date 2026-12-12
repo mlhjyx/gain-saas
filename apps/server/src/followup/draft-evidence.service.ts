@@ -12,7 +12,8 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
 export interface FollowupDraftChoice {
-  origin?: 'manual' | 'delivery';
+  origin: 'delivery';
+  confirmedProductDigest?: string;
   source?: DraftSource;
   engagementId?: string;
   deliveryId?: string;
@@ -41,12 +42,6 @@ export type VerifiedSelection = Selection & {
   legacyOfferingIds: string[];
   email: string;
 };
-
-export function isSourcedDraft(choice: FollowupDraftChoice) {
-  return choice.origin === 'delivery' || choice.source !== undefined ||
-    choice.deliveryId !== undefined || choice.engagementId !== undefined ||
-    choice.contactId !== undefined || choice.companyChannelRef !== undefined;
-}
 
 type ProjectedDelivery = Prisma.FollowupDeliveryGetPayload<{
   include: { engagement: { select: { buyerCompanyId: true } }; qualifiedLead: { select: { snapshot: true } } };
@@ -101,7 +96,8 @@ export class FollowupDraftEvidenceService {
   async select(
     tenant: OutreachTenant, choice: DraftChoice, contactRef: string, email: string,
   ): Promise<VerifiedSelection> {
-    if (!choice.source) rejectLink();
+    if (!choice.source || (choice.source.productIcpVersion !== undefined &&
+        choice.confirmedProductDigest !== choice.source.productDigest)) rejectLink();
     return this.verifySelection(tenant, choice, contactRef, email);
   }
 
@@ -121,6 +117,7 @@ export class FollowupDraftEvidenceService {
     const source = current.source;
     if (!source || !current.selected || !current.liveValidUntil || current.issue ||
         current.selected.deliveryId !== deliveryId || current.selected.engagementId !== engagementId ||
+        (!choice.source && source.productIcpVersion !== undefined) ||
         (choice.source && !sameDraftSource(source, choice.source)) ||
         (choice.countryCode?.trim().toUpperCase() ?? '') !== current.countryCode ||
         (choice.companyName?.trim() ?? '') !== current.companyName) rejectLink();
@@ -183,7 +180,7 @@ export class FollowupDraftEvidenceService {
       batchId: string;
       draft: { contactRef: string; contactPointId?: string | null; companyName?: string | null; countryCode?: string | null };
     },
-  ): Promise<(VerifiedSelection & { touchId: string }) | null> {
+  ): Promise<VerifiedSelection & { touchId: string }> {
     const { tenant, batchId, draft } = context;
     if (tenant.workspaceId !== workspaceId) rejectLink();
     const { touch, proof, legacy } = await this.prisma.withWorkspace(workspaceId, async tx => {
@@ -192,7 +189,7 @@ export class FollowupDraftEvidenceService {
         include: { delivery: { include: deliveryRelations } },
       });
       // A deleted delivery can cascade to its touch. The immutable draft event
-      // keeps this from silently turning a sourced message into a manual one.
+      // preserves its history. A missing touch can never authorize sending.
       const proof = await tx.outreachBatchEvent.findFirst({
         where: {
           workspaceId, batchId, type: { in: ['DRAFT_ADDED', 'DRAFT_EDITED'] },
@@ -212,7 +209,6 @@ export class FollowupDraftEvidenceService {
       }) : null;
       return { touch, proof, legacy };
     });
-    if (!touch && !proof) return null;
     const detail = followupRecord(proof?.detail ?? legacy?.detail);
     if (!touch || !detail || detail.draftId !== draftId || detail.contactRef !== draft.contactRef ||
         (!touch.contactId && !touch.companyChannelRef) ||

@@ -208,6 +208,10 @@ export const SAAS_ERROR_COPY = {
     ['跟进分类已变化', '该工作空间已归档，或分类版本已经更新。', '刷新运营工作空间信息后再提交分类。'],
     ['Follow-up classification changed', 'The workspace was archived or its classification was updated.', 'Refresh the workspace before updating its classification.'],
   ),
+  FOLLOWUP_SOURCE_REQUIRED: bilingual(
+    ['未关联买家线索', '触达草稿须绑定已采纳的线索和收件人。', '编辑草稿选择线索和收件人，或移除未关联的草稿。'],
+    ['Buyer lead required', 'Each outreach draft needs a delivery and recipient from an accepted lead.', 'Link the draft to a lead and recipient or remove it from the batch.'],
+  ),
   FOLLOWUP_DELIVERY_NOT_VERIFIED: bilingual(
     ['暂时无法验证跟进关联', '交付归属、收件地址或有效期无法确认。', '返回跟进记录，选择有效交付与对应收件人后再操作。'],
     ['Follow-up link could not be verified', 'The delivery owner, recipient, or validity could not be confirmed.', 'Return to the follow-up record and select a valid delivery and its recipient.'],
