@@ -273,11 +273,12 @@ export class OutreachReplyService {
       }
       if (shouldAutoStop) await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, input.contactRef);
-      const sao = saoId ? await tx.sao.findFirst({
+      const legacy = saoId && !await tx.purchaseMode.findUnique({ where: { workspaceId } });
+      const sao = legacy ? await tx.sao.findFirst({
         where: { id: saoId, workspaceId },
         select: { id: true, state: true, qgo: { select: { leadRef: true, canonicalCompanyRef: true, icpRef: true } } },
       }) : null;
-      if (saoId && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
+      if (legacy && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
       if (commandId) {
         await lockOutcomeCommand(tx, workspaceId, 'reply', commandId);
         const replay = await tx.outreachReply.findUnique({
@@ -511,7 +512,7 @@ export class OutreachReplyService {
         });
       }
       // 12-3 接缝：只有 REPLY 且显式给了 SAO 时回写弱信号，sourceEventId=reply.id 保证幂等。
-      if (saoId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE') {
+      if (legacy && saoId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE') {
         const existing = await tx.opportunityOutcome.findUnique({
           where: { saoId_sourceEventId: { saoId, sourceEventId: reply.id } },
           select: { id: true },
@@ -544,7 +545,7 @@ export class OutreachReplyService {
           detail: { replyId: reply.id, kind, classification, suppressed: shouldSuppress, stoppedJobsCount, stoppedCompanyDraftsCount },
         } });
       }
-      if (!origin && (kind === 'BOUNCE' || kind === 'REPLY')) {
+      if (!origin && (kind === 'BOUNCE' || (kind === 'REPLY' && (!saoId || legacy)))) {
         const eventType = kind === 'REPLY' ? (classification === 'OUT_OF_OFFICE' ? 'out_of_office' : 'seller_reported_reply')
           : (input.hardBounce ?? shouldSuppress) ? 'bounce_invalid_address' : 'bounce_temporary';
         const candidate = eventType === 'seller_reported_reply' && sao?.state === 'ACCEPTED' && sao.qgo

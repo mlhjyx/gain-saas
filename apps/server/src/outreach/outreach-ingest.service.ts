@@ -1,3 +1,4 @@
+import { receivePurchaseMail } from '../purchases/purchase-mail.js';
 import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -182,14 +183,15 @@ export class OutreachIngestService {
       const automatic = kind === 'REPLY' && isAutoReplyOrOoo(email);
       const classification = automatic ? 'OUT_OF_OFFICE' : intent?.classification ?? 'UNKNOWN';
       const leadId = thread?.touch?.delivery.leadId;
-      const sao = leadId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE' && await tx.sao.findFirst({
+      // A new project may share its lead with an older, accepted opportunity.
+      // After cutover do not infer any legacy outcome from that lead.
+      const legacy = kind === 'REPLY' && !automatic && !await tx.purchaseMode.findUnique({ where: { workspaceId } });
+      const accepted = legacy && verifiedSender && leadId ? await tx.sao.findMany({
         where: { workspaceId, state: 'ACCEPTED', qgo: { leadRef: leadId }, ...(opts.saoId ? { id: opts.saoId } : {}) },
-        select: { id: true }, orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
-      });
-      if (leadId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE' && opts.saoId && !sao) {
-        invalid('saoId 不属于该交付的已接受商机');
-      }
-      const saoId = kind === 'REPLY' && classification !== 'OUT_OF_OFFICE' ? opts.saoId ?? (sao ? sao.id : null) : null;
+        select: { id: true }, take: 2,
+      }) : [];
+      if (legacy && opts.saoId && accepted.length !== 1) invalid('saoId 不属于已确认发件人的原交付');
+      const saoId = accepted.length === 1 ? accepted[0].id : null;
       const referredEmails = intent?.referredEmails ?? [];
       const replyIntent = intent && intent.intent !== 'NONE' ? intent.intent : null;
       const input: OutreachReplyInput = {
@@ -254,6 +256,9 @@ export class OutreachIngestService {
           ...(kind === 'BOUNCE' ? bounceClass ? { details: { bounceClass } } : { held: 'FOLLOWUP_BOUNCE_CLASS_UNKNOWN' } : {}),
         });
       }
+      if (messageId && kind === 'REPLY' && !automatic) {
+        await receivePurchaseMail(tx, workspaceId, messageId, verifiedSender && (!opts.imap || !!opts.imap.mailboxId), !opts.imap);
+      }
       if (kind === 'BOUNCE' && draft.contactPointId) {
         const contactPointId = draft.contactPointId;
         const smtpCode = dsn?.status?.trim() || undefined;
@@ -308,6 +313,9 @@ export class OutreachIngestService {
     const messageId = keys && followup ? await followup.recordInbound(tx, actor.workspaceId, keys, people, null, null,
       JSON.stringify({ from: people.filter(p => p.role === 'sender').map(p => p.email),
         subject: email.subject?.slice(0, 300) ?? null, excerpt: email.textBody.slice(0, 4000) })) : undefined;
+    if (messageId && !isAutoReplyOrOoo(email) && replyComplianceKind(email) === 'REPLY' && !parseDsn(email) && !parseArf(email)) {
+      await receivePurchaseMail(tx, actor.workspaceId, messageId, false);
+    }
     if (messageId && actor.kind === 'service') {
       await recordServiceAudit(tx, actor, 'outreach.imap.unmatched', messageId, reason);
     }

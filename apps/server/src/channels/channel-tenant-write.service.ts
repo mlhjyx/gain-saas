@@ -52,7 +52,7 @@ export class ChannelTenantWrite {
           SELECT jti FROM public.session
            WHERE jti = ${actor.jti} AND realm = 'tenant' AND subject_type = 'user' AND subject_id = ${actor.userId}
              AND (workspace_id = ${actor.workspaceId}::uuid OR workspace_id IS NULL)
-             AND revoked_at IS NULL AND expires_at > clock_timestamp()
+             AND revoked_at IS NULL AND (expires_at AT TIME ZONE 'UTC') > clock_timestamp()
              AND ${actor.exp} > extract(epoch FROM clock_timestamp())
            FOR SHARE
         `;
