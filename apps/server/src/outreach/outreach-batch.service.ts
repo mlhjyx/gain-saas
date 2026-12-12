@@ -453,7 +453,7 @@ export class OutreachBatchService {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
-        include: { drafts: true },
+        include: { drafts: { orderBy: { createdAt: 'asc' } } },
       });
       if (!batch) notFound();
       if (batch.status !== 'DRAFT') {
@@ -615,7 +615,7 @@ export class OutreachBatchService {
     tenant: OutreachTenant,
     batchId: string,
     approvalId: string,
-    input: { decision: unknown; reason?: unknown },
+    input: { decision: unknown; reason?: unknown; approvedDraftIds?: readonly string[] },
   ) {
     requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId) || !UUID_RE.test(approvalId)) notFound();
@@ -649,6 +649,9 @@ export class OutreachBatchService {
       }
       if (approval.retryOfSendId) {
         if (tenant.role !== 'admin') throw new ForbiddenException();
+        if (input.approvedDraftIds !== undefined) {
+          invalid('VALIDATION_ERROR', '重试审批只处理原邮件，不支持另选邮件');
+        }
         const approve = input.decision === 'approve';
         if (approve) {
           const { send, contentHash } = await this.requireRetryableSend(tx, tenant, batchId, approval.retryOfSendId);
@@ -702,10 +705,33 @@ export class OutreachBatchService {
         conflict('OUTREACH_APPROVAL_CHANGED', '该审批已不对应当前批次');
       }
       if (input.decision === 'approve') {
+        const drafts = await tx.outreachDraft.findMany({
+          where: { workspaceId: tenant.workspaceId, batchId },
+          orderBy: { createdAt: 'asc' },
+        });
+        const selected = input.approvedDraftIds?.map((id) => id.toLowerCase());
+        const selectedIds = selected ? new Set(selected) : null;
+        const approvedDrafts = selectedIds ? drafts.filter((draft) => selectedIds.has(draft.id)) : drafts;
+        if (!approvedDrafts.length || (selected && approvedDrafts.length !== selected.length)) {
+          invalid('VALIDATION_ERROR', '请至少选择一封本批次的邮件，每封只可选择一次');
+        }
+        const decrypted = drafts.map((draft) => this.decryptDraft(tenant.workspaceId, draft));
+        if (
+          drafts.some((draft) => draft.status !== 'PENDING_APPROVAL' || draft.contentHash !== approval.contentHash) ||
+          hashOutreachDrafts(decrypted) !== approval.contentHash
+        ) {
+          conflict('OUTREACH_APPROVAL_CHANGED', '邮件内容或范围已变化，请重新提交审批');
+        }
+        const contentHash = selectedIds
+          ? hashOutreachDrafts(decrypted.filter((draft) => selectedIds.has(draft.id)))
+          : approval.contentHash;
+        const approvedIds = approvedDrafts.map((draft) => draft.id);
+        const rejectedCount = drafts.length - approvedIds.length;
         await tx.outreachBatchApproval.update({
           where: { id: approvalId },
           data: {
             state: 'APPROVED',
+            contentHash,
             decidedBy: tenant.userId,
             decidedAt: now,
             decisionReason: reason,
@@ -713,17 +739,19 @@ export class OutreachBatchService {
         });
         await tx.outreachBatch.update({
           where: { id: batchId },
-          data: { status: 'QUEUED', decidedAt: now, queuedAt: now },
+          data: { status: 'QUEUED', contentHash, decidedAt: now, queuedAt: now },
         });
         await tx.outreachDraft.updateMany({
-          where: { batchId, status: 'PENDING_APPROVAL' },
-          data: { status: 'APPROVED', approvedBy: tenant.userId, approvedAt: now },
+          where: { batchId, id: { in: approvedIds }, status: 'PENDING_APPROVAL' },
+          data: { status: 'APPROVED', contentHash, approvedBy: tenant.userId, approvedAt: now },
         });
-        // P4-04：审批通过为每封草稿入队发送 job；幂等键吸收重复审批与重放。
-        const approvedDrafts = await tx.outreachDraft.findMany({
-          where: { batchId },
-          select: { id: true },
-        });
+        if (rejectedCount > 0) {
+          await tx.outreachDraft.updateMany({
+            where: { batchId, id: { notIn: approvedIds }, status: 'PENDING_APPROVAL' },
+            data: { status: 'REJECTED', contentHash: null, rejectionReason: reason ?? 'not_selected' },
+          });
+        }
+        // 只为批准的邮件创建发送任务，并使用现有幂等键。
         await tx.outreachSendJob.createMany({
           data: approvedDrafts.map((draft) => ({
             workspaceId: tenant.workspaceId,
@@ -740,7 +768,11 @@ export class OutreachBatchService {
             batchId,
             type: 'BATCH_APPROVED',
             actor: tenant.userId,
-            detail: { approvalId, selfApproval: approval.requestedBy === tenant.userId },
+            detail: {
+              approvalId, contentHash, submittedContentHash: approval.contentHash,
+              approvedCount: approvedIds.length, rejectedCount,
+              selfApproval: approval.requestedBy === tenant.userId,
+            },
           },
         });
       } else {
@@ -892,7 +924,7 @@ export class OutreachBatchService {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
-        include: { drafts: true },
+        include: { drafts: { orderBy: { createdAt: 'asc' } } },
       });
       if (!batch) notFound();
       if (batch.status !== 'DRAFT') {

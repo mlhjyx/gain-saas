@@ -19,6 +19,7 @@ import { gainosApi, type AppNotification } from '#/api/gainos';
 import CommandPalette from '#/components/gainos/command-palette.vue';
 import SdrSidebar from '#/components/gainos/sdr-sidebar.vue';
 import UploadQueueTray from '#/components/gainos/upload-queue-tray.vue';
+import { channelEventBus } from '#/composables/use-channel-refresh';
 import { useMenuGroups } from '#/composables/use-menu-groups';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { $t } from '#/locales';
@@ -351,6 +352,7 @@ async function loadNotifications(): Promise<void> {
 
 async function handleLogout() {
   realtimeEventBus.disconnect();
+  channelEventBus.disconnect();
   await authStore.logout(false);
 }
 

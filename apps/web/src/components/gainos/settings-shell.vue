@@ -11,6 +11,7 @@ import { useRoute } from 'vue-router';
 
 import { IconifyIcon } from '@vben/icons';
 
+import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { $t } from '#/locales';
 
@@ -20,6 +21,7 @@ defineProps<{ subtitle?: string; title: string }>();
 
 interface SettingsNavItem {
   adminOnly?: boolean;
+  channelOnly?: boolean;
   icon: string;
   labelKey: string;
   path: string;
@@ -65,6 +67,13 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         labelKey: 'gainosB3.menu.outreachMailboxes',
         path: '/settings/outreach-mailboxes',
       },
+      {
+        adminOnly: true,
+        channelOnly: true,
+        icon: 'lucide:waypoints',
+        labelKey: 'gainosChannels.settings.title',
+        path: '/settings/channels',
+      },
     ],
     labelKey: 'gainosB3.shell.groupAdmin',
   },
@@ -72,11 +81,12 @@ const NAV_GROUPS: SettingsNavGroup[] = [
 
 const route = useRoute();
 const { ensureLoaded, isAdmin } = useWorkspaceAccess();
+const channelAccess = useChannelCapabilities();
 
 const visibleGroups = computed(() =>
   NAV_GROUPS.filter((group) => !group.adminOnly || isAdmin.value).map((group) => ({
     ...group,
-    items: group.items.filter((item) => !item.adminOnly || isAdmin.value),
+    items: group.items.filter((item) => (!item.adminOnly || isAdmin.value) && (!item.channelOnly || channelAccess.settings.value)),
   })),
 );
 
@@ -86,6 +96,7 @@ function isActive(path: string): boolean {
 
 onMounted(() => {
   void ensureLoaded();
+  void channelAccess.refresh();
 });
 </script>
 

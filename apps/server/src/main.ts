@@ -17,6 +17,7 @@ import { SessionService } from './tenant/session.service.js';
 import { GlobalHttpExceptionFilter } from './shared/http-exception.filter.js';
 import { registerPublicCooperationCors } from './cooperation/public-cooperation-cors.js';
 import { startR4TlsServers } from './r4/r4-tls.server.js';
+import { isPublishAssetContentRequest } from './channels/assets/channel-assets.controller.js';
 
 /**
  * web 进程:Nest HTTP(三域)+ SPA 静态托管(vben build 产物,仿中台生产模式)。
@@ -24,7 +25,10 @@ import { startR4TlsServers } from './r4/r4-tls.server.js';
  */
 async function bootstrap(): Promise<void> {
   const config = loadConfig();
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { logger: ['log', 'warn', 'error'] });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    logger: ['log', 'warn', 'error'],
+    bodyParser: false,
+  });
   app.enableShutdownHooks();
   app.useGlobalFilters(new GlobalHttpExceptionFilter());
 
@@ -53,8 +57,27 @@ async function bootstrap(): Promise<void> {
   // 资料库上传:注册在 JSON parser 之前并校验真实 saas_session 后才缓冲 51MB 二进制体，
   // 防止未登录大包 DoS 或 application/json 上传绕过上传鉴权进入 expressLib.json()（raw 已消费流后 json() 会跳过）。
   registerSellerDocumentUploadMiddleware(expressInstance, app.get(SessionService));
-  expressInstance.use(expressLib.json({ limit: '8mb' }));
-  expressInstance.use(expressLib.urlencoded({ extended: true, limit: '8mb' }));
+  // CH-20: 渠道回调必须在全局 JSON 解析前保留原始字节用于 HMAC 验签。
+  const parseChannelHookRaw = expressLib.raw({ type: '*/*', limit: '1mb' });
+  expressInstance.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/channels/hooks/')) return parseChannelHookRaw(req, res, next);
+    return next();
+  });
+  const parseJson = expressLib.json({ limit: '8mb' });
+  const parseForm = expressLib.urlencoded({ extended: true, limit: '8mb' });
+  expressInstance.use((req: Request, res: Response, next: NextFunction) => {
+    // CH-23: 聊天命令允许 ≤30MiB 编码报文；先通过 TenantGuard 校验后才由控制器流式读取。
+    if (req.method === 'POST' && /^\/api\/channels\/chat\/conversations\/[0-9a-f-]{36}\/messages\/?$/iu.test(req.path)) {
+      res.setHeader('Connection', 'close');
+      return next();
+    }
+    if (isPublishAssetContentRequest(req)) {
+      // TenantGuard runs before this raw body is read, even if the caller claims a JSON content type.
+      res.setHeader('Connection', 'close');
+      return next();
+    }
+    return parseJson(req, res, (error?: unknown) => error ? next(error) : parseForm(req, res, next));
+  });
   const bffHandler = app.get(BffHandler);
   const bffGuard = app.get(BffGuard);
   registerBffMiddleware(expressInstance, bffHandler, bffGuard);
@@ -73,7 +96,7 @@ async function bootstrap(): Promise<void> {
     // SPA fallback:非 /api /health /ops /.well-known /v1 的 GET 回 index.html
     express.use((req: Request, res: Response, next: NextFunction) => {
       if (req.method === 'GET' && !/^\/(api|health|\.well-known|v1)(\/|$)/.test(req.path)) {
-        return res.sendFile(join(distDir, 'index.html'));
+        return res.sendFile('index.html', { root: distDir });
       }
       next();
     });

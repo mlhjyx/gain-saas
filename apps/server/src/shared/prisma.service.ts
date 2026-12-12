@@ -183,14 +183,16 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   async withWorkspace<T>(
     workspaceId: string,
     fn: (tx: Prisma.TransactionClient) => Promise<T>,
-    options?: { maxWait?: number; timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel },
+    options?: { maxWait?: number; timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel; requireTopLevel?: boolean },
   ): Promise<T> {
     if (typeof workspaceId !== 'string' || !UUID_RE.test(workspaceId)) {
       throw new Error('INVALID_WORKSPACE_ID: workspaceId must be a valid UUID');
     }
     const normalizedId = workspaceId.toLowerCase();
+    const { requireTopLevel, ...transactionOptions } = options ?? {};
     const current = workspaceStorage.getStore();
     if (current) {
+      if (requireTopLevel) throw new Error('WORKSPACE_TRANSACTION_MUST_BE_TOP_LEVEL');
       if (current.workspaceId !== normalizedId) {
         throw new Error(
           `CROSS_WORKSPACE_CONTEXT_VIOLATION: active=${current.workspaceId} requested=${normalizedId}`,
@@ -207,7 +209,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${normalizedId}, true)`;
         return workspaceStorage.run({ workspaceId: normalizedId, tx }, () => fn(tx));
       },
-      options,
+      transactionOptions,
     ) as Promise<T>;
   }
 

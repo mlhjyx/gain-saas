@@ -65,7 +65,7 @@ export class FollowupMailLinksService {
     return computeAllPiiBlindIndexes(this.crypto.requireKeyring(), workspaceId, email.trim().toLowerCase(), ADDRESS_PURPOSE);
   }
 
-  keys(workspaceId: string, messageId: string | null, raw: string, candidates: string[], inReplyTo: string | null,
+  keys(workspaceId: string, messageId: string | null, raw: string | Buffer, candidates: string[], inReplyTo: string | null,
     source?: FollowupImapSource): InboundKeys {
     const keyring = this.crypto.requireKeyring();
     const mailboxId = source?.mailboxId ?? null;

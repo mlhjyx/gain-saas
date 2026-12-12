@@ -7,6 +7,7 @@ export const REALTIME_EVENT_TYPES = [
   'document.status',
   'notification.created',
   'enrichment.ready',
+  'channel.resource.updated',
   'heartbeat',
 ] as const;
 

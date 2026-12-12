@@ -30,15 +30,18 @@ import { OpsPlatformCapabilitiesController } from './ops-platform-capabilities.c
 import { OpsPlatformCapabilitiesService } from './ops-platform-capabilities.service.js';
 import { CooperationIntentOpsController } from '../cooperation/cooperation-ops.controller.js';
 import { CooperationIntentService } from '../cooperation/cooperation.service.js';
+import { ChannelOpsDiagnosticsController } from '../channels/runtime/channel-ops-diagnostics.controller.js';
+import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.module.js';
 
 /**
  * 运营域(SD9 / PRD §13):独立登录域 + 引擎库 app/owner 双池 + 白名单写。
  * 与租户域互不可调:ops cookie/realm 独立;tenant session 不能进 /api/ops。
  */
 @Module({
-  imports: [ConfigModule, ServiceModule, RealtimeEventsModule],
+  imports: [ConfigModule, ServiceModule, RealtimeEventsModule, ChannelsRuntimeModule],
   controllers: [
     OpsAuthController,
+    ChannelOpsDiagnosticsController,
     DispatchReviewController,
     EventQuarantineController,
     OpsController,

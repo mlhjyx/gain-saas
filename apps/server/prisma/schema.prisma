@@ -60,6 +60,7 @@ model Workspace {
   followupSourceStamps FollowupSourceStamp[]
   registry    WorkspaceRegistry?
   purgeApprovals WorkspacePurgeApproval[]
+  channelCleanupOutbox ChannelCleanupOutbox[]
   invitations Invitation[]
   joinRequests WorkspaceJoinRequest[]
   runLinks    DiscoveryRunLink[]
@@ -1549,6 +1550,22 @@ model FeedbackSubmission {
 }
 
 /// DSR 转发记录:引擎 deletion_request 与 SaaS 侧级联删除的对账(A6/SD5)。
+model ChannelCleanupOutbox {
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  requestId     String    @map("request_id") @db.Uuid
+  kind          String
+  approvedScope Json      @map("approved_scope")
+  requestedBy   String    @map("requested_by")
+  requestedAt   DateTime  @default(now()) @map("requested_at") @db.Timestamptz(6)
+  nextAttemptAt DateTime  @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  dispatchedAt  DateTime? @map("dispatched_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([workspaceId, requestId, kind])
+  @@map("channel_cleanup_outbox")
+}
+
 model DeletionMirror {
   id             String   @id @default(uuid()) @db.Uuid
   workspaceId    String?  @map("workspace_id") @db.Uuid

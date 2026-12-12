@@ -3,7 +3,9 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Param,
+  ParseUUIDPipe,
   Post,
   Req,
   UseGuards,
@@ -13,6 +15,7 @@ import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
+import { OutreachImapPoller } from './outreach-imap.poller.js';
 import { OutreachReplyService } from './outreach-reply.service.js';
 
 const replyBody = z.object({
@@ -49,6 +52,7 @@ export class OutreachReplyController {
   constructor(
     private readonly replies: OutreachReplyService,
     private readonly ingestService: OutreachIngestService,
+    private readonly imap: OutreachImapPoller,
   ) {}
 
   @Get()
@@ -56,7 +60,13 @@ export class OutreachReplyController {
     return { data: await this.replies.list(req.tenant!) };
   }
 
-  /** 回复副驾建议与草稿（只读，成员与管理员均可查看；实际发信仍走 AdminGuard）。 */
+  @Get(':replyId/body')
+  @Header('Cache-Control', 'private, no-store')
+  async body(@Req() req: Request, @Param('replyId', new ParseUUIDPipe()) replyId: string) {
+    return { data: await this.imap.readReplyBody(req.tenant!.workspaceId, replyId) };
+  }
+
+  /** 回复建议和可复制的草稿。 */
   @Get(':replyId/copilot')
   async copilot(@Req() req: Request, @Param('replyId') replyId: string) {
     return { data: await this.replies.getCopilotDraft(req.tenant!, replyId) };

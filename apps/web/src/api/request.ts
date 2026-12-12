@@ -21,6 +21,10 @@ import { refreshTokenApi } from './core';
 import { httpFailureCopy } from './failure-copy';
 
 const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
+// Some deployments build the SPA without a generated app-config. The BFF is
+// always same-origin under /api, so never fall back to the site root (which
+// would send login and every API call to an unknown route).
+const apiBaseURL = apiURL || '/api';
 
 function createRequestClient(baseURL: string, options?: RequestClientOptions) {
   const client = new RequestClient({
@@ -158,8 +162,8 @@ function createRequestClient(baseURL: string, options?: RequestClientOptions) {
   return client;
 }
 
-export const requestClient = createRequestClient(apiURL, {
+export const requestClient = createRequestClient(apiBaseURL, {
   responseReturn: 'data',
 });
 
-export const baseRequestClient = new RequestClient({ baseURL: apiURL });
+export const baseRequestClient = new RequestClient({ baseURL: apiBaseURL });

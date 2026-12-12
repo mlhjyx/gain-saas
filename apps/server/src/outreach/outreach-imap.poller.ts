@@ -1,6 +1,7 @@
 import {
   Inject,
   Injectable,
+  NotFoundException,
   Logger,
   Optional,
   type OnModuleDestroy,
@@ -14,7 +15,8 @@ import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { resolveAndAssertSafeMailHost } from './outreach-host-guard.js';
-import { MAX_RAW_EMAIL_BYTES } from './outreach-email-ingest.js';
+import { MAX_RAW_EMAIL_BYTES, parseEmail } from './outreach-email-ingest.js';
+import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
 import {
@@ -40,7 +42,8 @@ export interface OutreachImapMessage {
   uid: number;
   uidValidity: bigint;
   folder: string;
-  raw: string;
+  /** 原始邮件字节（保留 charset，交给解析层按 Content-Type / RFC 2047 声明解码）。 */
+  raw: Buffer;
 }
 
 /** 单租户 BYO IMAP 连接凭据（内存中按租户 DEK 解密，绝不跨租户复用）。 */
@@ -60,6 +63,7 @@ export interface OutreachImapCallOptions {
   readonly timeoutMs?: number;
   readonly expectedUidValidity?: bigint;
   readonly expectedFolder?: string;
+  readonly readOnly?: boolean;
 }
 
 /**
@@ -77,6 +81,11 @@ export interface OutreachImapClient {
     credentials?: OutreachImapCredentials,
     options?: OutreachImapCallOptions,
   ): Promise<void>;
+  fetchOriginal?(
+    uid: number,
+    credentials: OutreachImapCredentials,
+    options: OutreachImapCallOptions,
+  ): Promise<OutreachImapMessage | null>;
   testConnection?(
     credentials: OutreachImapCredentials,
     options?: OutreachImapCallOptions,
@@ -184,7 +193,7 @@ export class ImapFlowClient implements OutreachImapClient {
             if (!client.secureConnection) {
               throw new Error('IMAP 服务器未启用 TLS/STARTTLS 加密通道，已拒绝拉取');
             }
-            const lock = await client.getMailboxLock(mailboxName);
+            const lock = await client.getMailboxLock(mailboxName, { readOnly: options.readOnly });
             try {
               return await fn(client, timeoutSignal);
             } finally {
@@ -225,13 +234,32 @@ export class ImapFlowClient implements OutreachImapClient {
           if (!message.source) continue;
           messages.push({
             uid: message.uid, uidValidity: mailbox.uidValidity, folder: mailbox.path,
-            raw: message.source.toString('utf8'),
+            raw: message.source,
           });
         }
         return messages;
       },
       options,
     );
+  }
+
+  async fetchOriginal(
+    uid: number,
+    credentials: OutreachImapCredentials,
+    options: OutreachImapCallOptions,
+  ): Promise<OutreachImapMessage | null> {
+    return this.withClient(credentials, async (client) => {
+      const mailbox = client.mailbox;
+      if (!mailbox || mailbox.uidValidity !== options.expectedUidValidity) return null;
+      const message = await client.fetchOne(uid, {
+        uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES + 1 },
+      }, { uid: true });
+      if (!message || message.uid !== uid || !message.source ||
+        (message.size ?? message.source.length) > MAX_RAW_EMAIL_BYTES ||
+        message.source.length > MAX_RAW_EMAIL_BYTES ||
+        (message.size !== undefined && message.source.length < message.size)) return null;
+      return { uid, uidValidity: mailbox.uidValidity, folder: mailbox.path, raw: message.source };
+    }, { ...options, readOnly: true });
   }
 
   async markSeen(
@@ -312,6 +340,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly oauth?: OutreachOAuthService,
     @Optional() private readonly principals?: FollowupServicePrincipals,
+    @Optional() private readonly mailLinks?: FollowupMailLinksService,
   ) {}
 
   onModuleInit(): void {
@@ -368,6 +397,80 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
 
   private mailboxKey(row: ActiveByoImapRow): string {
     return row.id ? `id:${row.id}` : `${row.workspace_id}:${row.address.toLowerCase()}`;
+  }
+
+  async readReplyBody(workspaceId: string, replyId: string): Promise<{
+    format: 'text' | 'html' | 'excerpt' | 'unavailable';
+    body: string | null;
+  }> {
+    const reply = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachReply.findFirst({
+      where: { workspaceId, id: replyId },
+      select: {
+        snippet: true,
+        followupMessage: { select: {
+          id: true, direction: true, mailboxId: true, mailboxScope: true, messageKey: true,
+          folderKey: true, uid: true, uidValidity: true, erasedAt: true, erasureHoldAt: true,
+        } },
+      },
+    }));
+    if (!reply) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '回信记录不存在' } });
+    const unavailable = { format: 'unavailable', body: null } as const;
+    const source = reply.followupMessage;
+    if (source?.erasedAt || source?.erasureHoldAt) return unavailable;
+    const fallback = reply.snippet ? { format: 'excerpt' as const, body: reply.snippet } : unavailable;
+    if (!source?.mailboxId || source.mailboxScope !== 'mailbox:' + source.mailboxId ||
+      source.direction !== 'inbound' || !source.folderKey || !source.uid || !source.uidValidity ||
+      !this.client.fetchOriginal || !this.mailLinks) return fallback;
+    const mailboxId = source.mailboxId;
+    const mailbox = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachMailbox.findFirst({
+      where: { workspaceId, id: mailboxId, state: 'ACTIVE' },
+      select: {
+        id: true, address: true, imapHost: true, imapPort: true, imapSecure: true,
+        imapMailbox: true, credentialsCiphertext: true,
+      },
+    }));
+    if (!mailbox) return fallback;
+    const uid = Number(source.uid);
+    const expected = {
+      mailboxId, accountAddress: mailbox.address, folder: mailbox.imapMailbox || 'INBOX',
+      uidValidity: source.uidValidity, uid,
+    };
+    try {
+      const folder = this.mailLinks.keys(workspaceId, null, '', [], null, expected);
+      if (!folder.folderKeys.includes(source.folderKey)) return fallback;
+      const message = await runWithHardTimeout(this.mailboxTimeoutMs(), async (signal) => {
+        const credentials = await this.resolveByoCredentials({
+          id: mailboxId, workspace_id: workspaceId, address: mailbox.address,
+          imap_host: mailbox.imapHost, imap_port: mailbox.imapPort, imap_secure: mailbox.imapSecure,
+          imap_mailbox: mailbox.imapMailbox, credentials_ciphertext: mailbox.credentialsCiphertext,
+        });
+        if (!credentials || signal.aborted) return null;
+        return this.client.fetchOriginal!(uid, credentials, {
+          signal, timeoutMs: this.mailboxTimeoutMs(), expectedUidValidity: source.uidValidity!,
+        });
+      }, { label: 'IMAP reply preview' });
+      if (!message) return fallback;
+      const parsed = parseEmail(message.raw);
+      const keys = this.mailLinks.keys(workspaceId, parsed.messageId, message.raw, [], null, {
+        ...expected, folder: message.folder, uidValidity: message.uidValidity, uid: message.uid,
+      });
+      if (!keys.folderKeys.includes(source.folderKey) || !keys.messageKeys.includes(source.messageKey) ||
+        keys.uid !== source.uid || keys.uidValidity !== source.uidValidity) return fallback;
+
+      const retained = await this.prisma.withWorkspace(workspaceId, (tx) => tx.followupMessage.findFirst({
+        where: {
+          id: source.id, workspaceId, replyId, mailboxId,
+          erasedAt: null, erasureHoldAt: null, mailbox: { is: { state: 'ACTIVE' } },
+        },
+        select: { id: true },
+      }));
+      if (!retained) return unavailable;
+      if (parsed.htmlBody?.trim()) return { format: 'html', body: parsed.htmlBody };
+      if (parsed.textBody.trim()) return { format: 'text', body: parsed.textBody };
+      return fallback;
+    } catch {
+      return fallback;
+    }
   }
 
   private async resolveByoCredentials(

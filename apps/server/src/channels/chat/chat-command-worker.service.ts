@@ -1,0 +1,229 @@
+import { commandContentPurpose } from './chat-command-recipient.js';
+import { createHash } from 'node:crypto';
+import { Injectable, Logger } from '@nestjs/common';
+import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
+import { ChannelChanges } from '../events/channel-changes.service.js';
+import { WorkspaceSubmissionGate } from '../submission/workspace-submission-gate.js';
+import { ChannelChatStagingStorage } from './channel-chat-staging.storage.js';
+import { ChatPeerResolverService, ChatPeerResolutionError } from './chat-peer-resolver.service.js';
+import { ChatProvisioningService } from './chat-provisioning.service.js';
+import { ChatwootClient, CHANNEL_CHATWOOT_CLIENT } from './chatwoot-client.js';
+import { ChatDeliveryRepository, type CommandAttachment } from './chat-delivery.repository.js';
+import { Inject } from '@nestjs/common';
+
+
+
+type ProcessResult = 'handled' | 'idle';
+
+@Injectable()
+export class ChatCommandWorkerService {
+  private readonly logger = new Logger(ChatCommandWorkerService.name);
+
+  constructor(
+    private readonly repository: ChatDeliveryRepository,
+    private readonly staging: ChannelChatStagingStorage,
+    private readonly crypto: PiiCryptoService,
+    private readonly chat: ChatProvisioningService,
+    private readonly peers: ChatPeerResolverService,
+    private readonly gate: WorkspaceSubmissionGate,
+    private readonly changes: ChannelChanges,
+    @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
+  ) {}
+
+  async tick(workerId: string): Promise<void> {
+    const recovered = await this.repository.recoverExpiredCommands().catch(() => []);
+    for (const command of recovered) {
+      await this.cleanupAttachments(command.workspace_id, command.id).catch(() => undefined);
+    }
+    const heartbeat = setInterval(() => { void this.repository.renewLeases(workerId).catch(() => undefined); }, 15_000);
+    try {
+    for (let index = 0; index < 3; index += 1) {
+      const result = await this.runOnce(workerId);
+      if (result === 'idle') break;
+    }
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  private async runOnce(workerId: string): Promise<ProcessResult> {
+    const command = await this.repository.claimCommand(workerId);
+    if (!command) return 'idle';
+    const workspaceId = command.workspace_id;
+    try {
+      const conversation = await this.repository.conversationUpstream(workspaceId, command.conversation_id);
+      if (!conversation) {
+        await this.fail(command, workerId, 'CHAT_CONVERSATION_UNAVAILABLE');
+        return 'handled';
+      }
+      const account = await this.repository.accountForSubmission(workspaceId, conversation.channel_account_id);
+      if (!account || account.status !== 'connected' || account.unbound_at
+        || account.session_status !== 'connected' || account.session_generation !== account.connection_generation) {
+        await this.fail(command, workerId, 'CHAT_NOT_CONNECTED');
+        return 'handled';
+      }
+      const eligible = await this.gate.withActiveWorkspace(workspaceId, async (client, binding) => {
+        if (!binding.personalWhatsAppEnabled) return { status: 'denied' as const, reason: 'channel_workspace_inactive' as const };
+        const { rows: [row] } = await client.query<{ status: string; generation: string; session_status: string | null }>(`
+          SELECT account.status, account.connection_generation::text AS generation,
+                 session.status AS session_status
+            FROM channels.channel_accounts AS account
+            LEFT JOIN channels.channel_device_sessions AS session
+              ON session.workspace_id = account.workspace_id AND session.channel_account_id = account.id
+             AND session.generation = account.connection_generation AND session.revoked_at IS NULL
+           WHERE account.workspace_id = $1 AND account.id = $2 AND account.unbound_at IS NULL
+        `, [binding.workspaceId, conversation.channel_account_id]);
+        if (!row || row.status !== 'connected' || row.session_status !== 'connected') {
+          return { status: 'denied' as const, reason: 'account_unavailable' as const };
+        }
+        return { status: 'granted' as const, value: Number(row.generation) };
+      });
+      if (eligible.status !== 'granted') {
+        await this.fail(command, workerId, 'CHAT_NOT_CONNECTED');
+        return 'handled';
+      }
+      if (!this.chatwoot) {
+        await this.fail(command, workerId, 'CHAT_CONFIGURATION_UNAVAILABLE');
+        return 'handled';
+      }
+      const context = await this.chat.accountChatContext(workspaceId);
+      const attachments = await this.loadAttachments(workspaceId, command.id);
+      // CH-R03：正文/附件加载完成后、写提交标记前复核最新对端、空间/聊天/账号/世代。
+      let latest;
+      try {
+        latest = await this.peers.resolve(workspaceId, command.conversation_id);
+      } catch (failure) {
+        await this.fail(command, workerId, failure instanceof ChatPeerResolutionError ? failure.code : 'CHANNEL_PEER_UNRESOLVED');
+        return 'handled';
+      }
+      if (latest.channelAccountId !== conversation.channel_account_id ||
+          latest.generation !== Number(eligible.value) ||
+          (command.connection_generation !== null && Number(command.connection_generation) !== latest.generation)) {
+        await this.fail(command, workerId, 'CHANNEL_PEER_UNCONFIRMED');
+        return 'handled';
+      }
+      let content: string;
+      try {
+        content = this.crypto.decryptSecret(workspaceId, command.content_cipher,
+          commandContentPurpose(command.id, command.conversation_id, latest));
+      } catch {
+        await this.fail(command, workerId, 'CHANNEL_PEER_UNCONFIRMED');
+        return 'handled';
+      }
+      const finalGate = await this.gate.withActiveWorkspace(workspaceId, async (client, binding) => {
+        if (!binding.personalWhatsAppEnabled) {
+          return { status: 'denied' as const, reason: 'channel_workspace_inactive' as const };
+        }
+        const { rows: [state] } = await client.query<{
+          binding_status: string; chat_state: string; account_status: string;
+          generation: string; session_status: string | null;
+        }>(`
+          SELECT binding.status AS binding_status, binding.chat_provisioning_state AS chat_state,
+                 account.status AS account_status, account.connection_generation::text AS generation,
+                 session.status AS session_status
+            FROM channels.workspace_bindings AS binding
+            JOIN channels.channel_accounts AS account
+              ON account.workspace_id = binding.workspace_id AND account.id = $2
+            LEFT JOIN channels.channel_device_sessions AS session
+              ON session.workspace_id = account.workspace_id AND session.channel_account_id = account.id
+             AND session.generation = account.connection_generation AND session.revoked_at IS NULL
+           WHERE binding.workspace_id = $1
+        `, [binding.workspaceId, conversation.channel_account_id]);
+        if (!state || state.binding_status !== 'active' || state.chat_state !== 'active'
+          || state.account_status !== 'connected' || state.session_status !== 'connected') {
+          return { status: 'denied' as const, reason: 'account_unavailable' as const };
+        }
+        if (Number(state.generation) !== latest.generation || (command.connection_generation !== null
+          && String(command.connection_generation) !== state.generation)) {
+          return { status: 'denied' as const, reason: 'account_unavailable' as const };
+        }
+        const marked = await this.repository.markCommandSubmissionStartedInTransaction(
+          client, workspaceId, command.id, workerId, command.attempt_count,
+        );
+        return marked
+          ? { status: 'granted' as const, value: Number(state.generation) }
+          : { status: 'denied' as const, reason: 'attempt_unavailable' as const };
+      });
+      if (finalGate.status !== 'granted') {
+        await this.fail(command, workerId,
+          finalGate.reason === 'attempt_unavailable' ? 'CHAT_COMMAND_LEASE_LOST' : 'CHAT_NOT_CONNECTED');
+        return 'handled';
+      }
+      try {
+        const upstreamMessageId = await this.chatwoot.createOutgoingMessage(
+          context.accountId,
+          context.token,
+          Number(conversation.chatwoot_conversation_id),
+          content.trim(),
+          attachments.map((attachment) => ({
+            filename: attachment.filename, mimeType: attachment.mimeType, bytes: attachment.bytes,
+          })),
+        );
+        await this.repository.markCommandAccepted(workspaceId, command.id, workerId, command.attempt_count, upstreamMessageId);
+        await this.cleanupAttachments(workspaceId, command.id);
+        this.changes.chatMessage(workspaceId, {
+          id: command.id, status: 'outgoing', resourceVersion: 1,
+        });
+      } catch {
+        // 已越过提交标记：不能换幂等键重发，持久记录待确认。
+        await this.repository.markCommandResultUnknown(workspaceId, command.id, workerId, command.attempt_count, 'DELIVERY_RESULT_UNKNOWN');
+      }
+      return 'handled';
+    } catch (processingError) {
+      await this.repository.markCommandResultUnknown(workspaceId, command.id, workerId, command.attempt_count, 'DELIVERY_RESULT_UNKNOWN')
+        .catch(() => undefined);
+      this.logger.warn('聊天命令处理结果待确认 ' + (processingError instanceof Error ? processingError.message.slice(0, 160) : 'unknown'));
+      return 'handled';
+    }
+  }
+
+  private async fail(command: { workspace_id: string; id: string; attempt_count: number }, workerId: string, code: string): Promise<void> {
+    await this.repository.markCommandFailed(command.workspace_id, command.id, workerId, command.attempt_count, code);
+    await this.cleanupAttachments(command.workspace_id, command.id);
+  }
+
+  private async loadAttachments(workspaceId: string, commandId: string): Promise<Array<{
+    filename: string; mimeType: string; bytes: Buffer;
+  }>> {
+    const rows = await this.repository.commandAttachments(workspaceId, commandId);
+    const loaded = [];
+    for (const row of rows) {
+      if (!row.object_key) throw new Error('CHAT_ATTACHMENT_UNAVAILABLE');
+      const object = await this.staging.read(workspaceId, row.object_key);
+      const chunks: Buffer[] = [];
+      for await (const chunk of object.body) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const bytes = Buffer.concat(chunks);
+      if (bytes.length !== Number(row.byte_length)
+        || createHash('sha256').update(bytes).digest('hex') !== row.sha256) {
+        throw new Error('CHAT_ATTACHMENT_UNAVAILABLE');
+      }
+      loaded.push({ filename: row.filename, mimeType: row.mime_type, bytes });
+    }
+    return loaded;
+  }
+
+  private async cleanupAttachments(workspaceId: string, commandId: string): Promise<void> {
+    const attachments = await this.repository.commandAttachmentsForCleanup(workspaceId, commandId).catch(() => []);
+    for (const attachment of attachments) {
+      try {
+        if (attachment.object_key) await this.staging.deleteObject(workspaceId, attachment.object_key);
+        await this.repository.markAttachmentStatus(workspaceId, attachment.id, 'deleted');
+      } catch {
+        await this.repository.markAttachmentStatus(workspaceId, attachment.id, 'cleanup_required').catch(() => undefined);
+        if (attachment.object_key) {
+          await this.repository.recordStagingOrphan(
+            workspaceId, commandId, attachment.object_key, 'attachment_delete_failed',
+          ).catch(() => undefined);
+        }
+      }
+    }
+  }
+}
+
+function e164(raw: string | null): string | null {
+  if (!raw) return null;
+  const digits = raw.replace(/@.*$/u, '').replace(/\D/gu, '');
+  return /^[1-9]\d{6,14}$/u.test(digits) ? '+' + digits : null;
+}
+
+export type { CommandAttachment };

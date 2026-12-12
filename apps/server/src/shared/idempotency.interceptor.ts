@@ -6,7 +6,9 @@ import {
   HttpException,
   Injectable,
   NestInterceptor,
+  SetMetadata,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { Observable, from, of } from 'rxjs';
 import { mergeMap } from 'rxjs/operators';
@@ -16,6 +18,9 @@ import {
 } from './idempotency.service.js';
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const OWNS_REQUEST_IDEMPOTENCY = Symbol('OWNS_REQUEST_IDEMPOTENCY');
+
+export const OwnsRequestIdempotency = () => SetMetadata(OWNS_REQUEST_IDEMPOTENCY, true);
 
 function rejectStoredFailure(status: number, response: unknown): void {
   if (status < 400) return;
@@ -35,9 +40,11 @@ function rejectStoredFailure(status: number, response: unknown): void {
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
-  constructor(private readonly idempotency: IdempotencyService) {}
+  constructor(private readonly idempotency: IdempotencyService, private readonly reflector: Reflector) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    // Route-owned ledgers perform their own transaction and identity checks on every replay.
+    if (this.reflector.get<boolean>(OWNS_REQUEST_IDEMPOTENCY, context.getHandler())) return next.handle();
     const http = context.switchToHttp();
     const req = http.getRequest<Request>();
     const res = http.getResponse<Response>();

@@ -1,0 +1,489 @@
+import { preferences } from '@vben/preferences';
+
+import { baseRequestClient, requestClient } from '#/api/request';
+import { $t } from '#/locales';
+
+export type ChannelProvider = 'facebook' | 'instagram' | 'tiktok' | 'whatsapp' | 'x';
+export type PersonalWhatsAppQrStatus = 'awaiting_qr' | 'connected';
+export type PersonalWhatsAppDeviceStatus = 'awaiting_qr' | 'connected' | 'disconnected' | 'error' | 'pending';
+export type PublishStatus = 'action_required' | 'cancelled' | 'failed' | 'preparing'
+  | 'queued' | 'result_unknown' | 'submitting' | 'succeeded' | 'uploading';
+export type BatchStatus = 'cancelled' | 'failed' | 'partially_succeeded' | 'queued'
+  | 'result_unknown' | 'running' | 'succeeded';
+export type PublishContentType = 'photos' | 'text' | 'video';
+export type PublishMediaKind = 'image' | 'video';
+
+/**
+ * 能力目录中的一种发布形态。
+ * `form` 是服务端形态标识；前端按 `contentType` 决定素材与文案校验，不依赖具体命名。
+ * 旧服务端只返回 `contentTypes` 时由前端降级合成形态。
+ */
+export interface PlatformPublishForm {
+  form: string;
+  contentType: PublishContentType;
+  enabled: boolean;
+  textRequired: boolean;
+  mediaRequired: boolean;
+  maxMedia: number;
+  maxMediaBytes: number;
+  maxTextCodePoints: number;
+  mediaMimeTypes: string[];
+  minVideoDurationSec?: number;
+  maxVideoDurationSec?: number;
+  maxVideoBytes?: number;
+}
+export interface PlatformLimits {
+  maxImageBytes?: number;
+  maxImages?: number;
+  maxTargets: number;
+  maxTextCodePoints?: number;
+  imageMimeTypes?: string[];
+  videoMimeTypes?: string[];
+  maxVideoBytes?: number;
+  minVideoDurationSec?: number;
+  maxVideoDurationSec?: number;
+}
+export interface PlatformCapability {
+  provider: ChannelProvider;
+  /** 形态目录；缺少时按旧字段 `contentTypes` 降级。 */
+  forms?: PlatformPublishForm[];
+  /** 旧能力字段，保留兼容。 */
+  contentTypes: string[];
+  limits: PlatformLimits;
+}
+export interface ChannelCapabilities {
+  publishing: { enabled: boolean; providers: PlatformCapability[] };
+  personalWhatsApp: { enabled: boolean; state: string };
+}
+export interface ChannelAccount {
+  id: string;
+  provider: ChannelProvider;
+  displayName: string;
+  connectionStatus: 'action_required' | 'connected' | 'disabled' | 'disconnected' | 'pending';
+  /** 脱敏外部标识（个人 WhatsApp 为脱敏号码），仅用于展示。 */
+  externalIdentifier?: string;
+  healthStatus: string;
+  resourceVersion: number;
+  unbindPending: boolean;
+}
+
+/** 为当前空间创建待扫码的个人 WhatsApp 渠道账号。 */
+export interface PersonalWhatsAppAccount {
+  /** 创建结果的新账号 ID（契约字段）。 */
+  accountId: string;
+  /** 兼容后端直接返回渠道账号对象（含 id）时的读取。 */
+  id?: string;
+}
+/** 发起/复用扫码会话或重扫后的简短状态（不含二维码原文）。 */
+export interface PersonalWhatsAppSession {
+  status: PersonalWhatsAppSessionStatus;
+  generation: number;
+  expiresAt?: string;
+}
+/** 正常发起时为 awaiting_qr / connected；后端可能透传桥接的终态。 */
+export type PersonalWhatsAppSessionStatus = PersonalWhatsAppQrStatus | 'disconnected' | 'error';
+export interface PersonalWhatsAppQrCode {
+  status: 'awaiting_qr';
+  generation: number;
+  /** 后端只返回可直接展示的 data URL，前端不保存二维码原文。 */
+  qrDataUrl: string;
+  expiresAt: string;
+}
+export interface PersonalWhatsAppQrConnected {
+  status: 'connected';
+  generation: number;
+}
+export type PersonalWhatsAppQr = PersonalWhatsAppQrCode | PersonalWhatsAppQrConnected;
+export interface PersonalWhatsAppDeviceProfile {
+  name?: string;
+  phoneLast4?: string;
+}
+export interface PersonalWhatsAppDevice {
+  status: PersonalWhatsAppDeviceStatus;
+  generation: number;
+  accountProfile?: PersonalWhatsAppDeviceProfile;
+  /** 后端设备视图可能直接返回账号展示字段（脱敏号码等），作为 accountProfile 的兜底。 */
+  displayName?: string;
+  externalIdentifier?: string;
+}
+export interface ConnectionAttempt {
+  id: string;
+  provider: ChannelProvider;
+  status: string;
+  authorization?: { path: string };
+  account?: ChannelAccount;
+  snapshotVersion?: number;
+  destinations?: { id: string; displayName: string; availability: string }[];
+}
+
+export interface PublishRow {
+  taskId: string;
+  channelAccountId: string;
+  provider: string;
+  contentType: PublishContentType;
+  status: PublishStatus;
+  progressStage: PublishStatus;
+  errorCode: null | string;
+  resourceVersion: number;
+  resultUrl: null | string;
+  /** 供应商返回的可读警告（当前服务端未持久化，字段缺失时忽略）。 */
+  warning?: null | string;
+}
+export interface PublishTask extends PublishRow {
+  batchId: string;
+  text: string;
+  assetIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+export interface PublishBatch {
+  batchId: string;
+  status: BatchStatus;
+  resourceVersion: number;
+  summary: Record<PublishStatus, number> & { total: number };
+  tasks: PublishRow[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublishAsset {
+  id: string;
+  kind?: PublishMediaKind;
+  mimeType?: string;
+  status: string;
+  byteLength?: number;
+  width?: null | number;
+  height?: null | number;
+  /** 服务端校验后返回，未校验/图片为 null。 */
+  durationMs?: null | number;
+}
+/** 素材声明时可选携带的客户端元数据；服务端会独立校验，不信任这些值。 */
+export interface PublishAssetMetadata {
+  durationMs?: number;
+  height?: number;
+  width?: number;
+}
+
+/**
+ * 账号级 TikTok 发布设置（`GET /channels/accounts/:id/tiktok-settings`）。
+ * 拿到 200 即代表设置可用；不可用时由错误码表达，不存在半成功。
+ * `disableComment` 等为 true 表示账号本身已关闭该交互，前端应禁用对应开关。
+ */
+export interface TikTokAccountSettings {
+  provider: 'tiktok';
+  privacyLevelOptions: string[];
+  disableComment: boolean;
+  disableDuet: boolean;
+  disableStitch: boolean;
+  maxVideoPostDurationSec: number;
+  commercialDisclosureOptions: null | string[];
+  isAigcField: boolean;
+  refreshedAt: string;
+}
+
+const accounts = '/channels/accounts';
+const whatsappAccounts = '/channels/whatsapp/accounts';
+const batches = '/channels/content/publish-batches';
+const tasks = '/channels/content/publish-tasks';
+const assets = '/channels/content/assets';
+const silent = { silentErrorToast: true } as Record<string, unknown>;
+const id = encodeURIComponent;
+const attempts = accounts + '/connection-attempts';
+function attempt(value: string) { return attempts + '/' + id(value); }
+function idempotent(key: string) {
+  return { ...silent, headers: { 'Idempotency-Key': key } };
+}
+
+export const channelsApi = {
+  capabilities: () => requestClient.get<ChannelCapabilities>('/channels/capabilities', silent),
+  accounts: () => requestClient.get<ChannelAccount[]>(accounts, silent),
+  start: (provider: ChannelProvider, key: string) =>
+    requestClient.post<ConnectionAttempt>(attempts, { provider }, idempotent(key)),
+  attempt: (attemptId: string) => requestClient.get<ConnectionAttempt>(attempt(attemptId), silent),
+  refreshAttempt: (attemptId: string) => requestClient.post<ConnectionAttempt>(attempt(attemptId) + '/refresh', {}, silent),
+  cancelAttempt: (attemptId: string) => requestClient.post<ConnectionAttempt>(attempt(attemptId) + '/cancel', {}, silent),
+  select: (attemptId: string, snapshotVersion: number, destinationIds: string[], key: string) =>
+    requestClient.post<unknown>(attempt(attemptId) + '/destinations', {
+      snapshotVersion, destinationIds,
+    }, idempotent(key)),
+  reauthorize: (accountId: string) => requestClient.post<ConnectionAttempt>(accounts + '/' + id(accountId) + '/reauthorize', {}, silent),
+  disable: (accountId: string) => requestClient.post<ChannelAccount>(accounts + '/' + id(accountId) + '/disable', {}, silent),
+  unbind: (accountId: string) => requestClient.delete<ChannelAccount>(accounts + '/' + id(accountId), silent),
+  createPersonalWhatsAppAccount: (displayName?: string) => requestClient.post<PersonalWhatsAppAccount>(
+    whatsappAccounts, displayName ? { displayName } : {}, silent,
+  ),
+  startPersonalWhatsAppQr: (accountId: string) => requestClient.post<PersonalWhatsAppSession>(
+    accounts + '/' + id(accountId) + '/qr', {}, silent,
+  ),
+  personalWhatsAppQr: (accountId: string) => requestClient.get<PersonalWhatsAppQr>(
+    accounts + '/' + id(accountId) + '/qr', silent,
+  ),
+  personalWhatsAppDevice: (accountId: string) => requestClient.get<PersonalWhatsAppDevice>(
+    accounts + '/' + id(accountId) + '/device', silent,
+  ),
+  rescanPersonalWhatsApp: (accountId: string) => requestClient.post<PersonalWhatsAppSession>(
+    accounts + '/' + id(accountId) + '/rescan', {}, silent,
+  ),
+  logoutPersonalWhatsApp: (accountId: string) => requestClient.post<{ status: 'disconnected' }>(
+    accounts + '/' + id(accountId) + '/logout', {}, silent,
+  ),
+  disconnectPersonalWhatsApp: (accountId: string) => requestClient.post<{ status: 'disconnected' }>(
+    accounts + '/' + id(accountId) + '/disconnect', {}, silent,
+  ),
+  /** 声明素材；`kind` 缺省按图片兼容旧调用。可选元数据仅作参考，服务端会独立校验。 */
+  declareAsset: (
+    file: File,
+    sha256Hex: string,
+    kind: PublishMediaKind = 'image',
+    metadata: PublishAssetMetadata = {},
+  ) => requestClient.post<PublishAsset>(assets, {
+    kind,
+    mimeType: file.type,
+    byteLength: file.size,
+    sha256Hex,
+    ...(metadata.durationMs === undefined ? {} : { durationMs: metadata.durationMs }),
+    ...(metadata.width === undefined ? {} : { width: metadata.width }),
+    ...(metadata.height === undefined ? {} : { height: metadata.height }),
+  }, silent),
+  declareImage: (file: File, sha256Hex: string) => requestClient.post<PublishAsset>(assets, {
+    kind: 'image', mimeType: file.type, byteLength: file.size, sha256Hex,
+  }, silent),
+  uploadAsset: (assetId: string, file: File) => requestClient.put<PublishAsset>(assets + '/' + id(assetId) + '/content', file, {
+    ...silent, headers: { 'Content-Type': file.type },
+  }),
+  uploadImage: (assetId: string, file: File) => requestClient.put<PublishAsset>(assets + '/' + id(assetId) + '/content', file, {
+    ...silent, headers: { 'Content-Type': file.type },
+  }),
+  tiktokSettings: (accountId: string) => requestClient.get<TikTokAccountSettings>(
+    accounts + '/' + id(accountId) + '/tiktok-settings', silent,
+  ),
+  publish: (
+    accountIds: string[],
+    text: string,
+    platformAssetIds: Record<string, string[]>,
+    platformOptions: Record<string, Record<string, string | boolean>>,
+    key: string,
+  ) => requestClient.post<PublishBatch>(batches, {
+    content: { text, assetIds: [] }, targetAccountIds: accountIds, platformAssetIds, platformOptions,
+  }, idempotent(key)),
+  batch: (batchId: string) => requestClient.get<PublishBatch>(batches + '/' + id(batchId), silent),
+  task: (taskId: string) => requestClient.get<PublishTask>(tasks + '/' + id(taskId), silent),
+  reconcile: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/reconcile', {}, silent),
+  async history(cursor: null | string) {
+    const response = await baseRequestClient.get<unknown>(tasks, {
+      headers: { 'Accept-Language': preferences.app.locale },
+      params: { limit: 12, ...(cursor ? { cursor } : {}) },
+    });
+    const envelope = (response as { data: { data: PublishTask[]; page: { next_cursor: null | string } } }).data;
+    return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+  },
+};
+
+export function authorizationPath(value: ConnectionAttempt): null | string {
+  const expected = '/api' + attempt(value.id) + '/authorize';
+  return value.authorization?.path === expected ? expected : null;
+}
+
+/** 从错误响应信封读取公共错误码；不读取、不展示原始响应对象。 */
+export function channelErrorCode(error: unknown): string | undefined {
+  const code = (error as { response?: { data?: { error?: { code?: unknown } } } })?.response?.data?.error?.code;
+  return typeof code === 'string' ? code : undefined;
+}
+
+export function channelError(error: unknown): string {
+  return channelErrorText(channelErrorCode(error));
+}
+
+/** 按公共错误码映射文案；未知错误码回退到可重试提示。 */
+export function channelErrorText(code: null | string | undefined): string {
+  const key = code ? channelErrorKeys[code] : undefined;
+  return $t('gainosChannels.errors.' + (key ?? 'retry'));
+}
+
+const channelErrorKeys: Record<string, string> = {
+  ACCOUNT_NOT_CONNECTED: 'account',
+  ACCOUNT_REAUTH_REQUIRED: 'account',
+  ACCOUNT_HAS_ACTIVE_TASKS: 'activeTasks',
+  ADMIN_REQUIRED: 'adminRequired',
+  ASSET_DECLARATION_INVALID: 'assetDeclaration',
+  ASSET_OBJECT_UNAVAILABLE: 'asset',
+  ASSET_SIZE_EXCEEDED: 'assetSize',
+  ASSET_STATE_INVALID: 'assetState',
+  ASSET_UPLOAD_DEADLINE_EXCEEDED: 'uploadTimeout',
+  ASSET_VALIDATION_FAILED: 'asset',
+  CHATWOOT_NOT_PROVISIONED: 'chatwootNotProvisioned',
+  CHANNEL_PLATFORM_DISABLED: 'platformDisabled',
+  CHANNEL_PLATFORM_UNSUPPORTED: 'platformUnsupported',
+  CHANNEL_PROVIDER_UNAVAILABLE: 'providerUnavailable',
+  CHANNEL_PUBLISHING_DISABLED: 'unavailable',
+  CHANNEL_PUBLISHING_NOT_READY: 'unavailable',
+  CHANNEL_PUBLISH_CONTRACT_UNAVAILABLE: 'contractUnavailable',
+  CHANNEL_RESOURCE_NOT_FOUND: 'notFound',
+  CHANNEL_STORAGE_UNAVAILABLE: 'unavailable',
+  CHANNEL_TIKTOK_SETTINGS_UNSUPPORTED: 'tiktokSettingsUnsupported',
+  CONNECTION_OPTIONS_EXPIRED: 'connectionExpired',
+  CONNECTION_OPTIONS_INVALID: 'connectionOptionsInvalid',
+  CONTENT_LENGTH_REQUIRED: 'uploadIncomplete',
+  CONTENT_TYPE_UNSUPPORTED: 'contentType',
+  DESTINATION_ALREADY_BOUND: 'channelAlreadyBound',
+  IDEMPOTENCY_KEY_INVALID: 'retry',
+  IDEMPOTENCY_KEY_REQUIRED: 'retry',
+  IDEMPOTENCY_KEY_REUSED: 'idempotency',
+  PLATFORM_CONSTRAINT_REJECTED: 'platformConstraint',
+  PROFILE_LIMIT_REACHED: 'profileLimit',
+  PUBLISH_ASSET_INTEGRITY_INVALID: 'asset',
+  PUBLISH_ASSET_STORAGE_UNAVAILABLE: 'unavailable',
+  PUBLISH_CONTRACT_UNAVAILABLE: 'contractUnavailable',
+  PUBLISH_EXECUTION_PAUSED: 'executionPaused',
+  PUBLISH_EXECUTION_TIMEOUT: 'executionTimeout',
+  PUBLISH_FORM_MEDIA_MISMATCH: 'formMediaMismatch',
+  PUBLISH_FORM_NOT_RELEASED: 'formNotReleased',
+  PUBLISH_IMAGE_DIMENSIONS_INVALID: 'imageDimensions',
+  PUBLISH_LEASE_EXPIRED: 'leaseExpired',
+  PUBLISH_LINKS_NOT_RELEASED: 'links',
+  PUBLISH_MEDIA_LIMIT_EXCEEDED: 'mediaLimit',
+  PUBLISH_MEDIA_REQUIRED: 'mediaRequired',
+  PUBLISH_MEDIA_TYPE_UNSUPPORTED: 'mediaType',
+  PUBLISH_RECONCILIATION_NOT_ALLOWED: 'reconcileUnsupported',
+  PUBLISH_RECONCILIATION_UNSUPPORTED: 'reconcileUnsupported',
+  PUBLISH_RESULT_INVALID: 'resultInvalid',
+  PUBLISH_RESULT_STILL_UNKNOWN: 'unknown',
+  PUBLISH_RESULT_UNKNOWN: 'resultUnknown',
+  PUBLISH_RETRY_EXHAUSTED: 'retryExhausted',
+  PUBLISH_SETTINGS_CONFLICT: 'settingsConflict',
+  PUBLISH_SETTINGS_REQUIRED: 'settingsRequired',
+  PUBLISH_SETTINGS_STALE: 'settingsStale',
+  PUBLISH_SUBMISSION_CHECK_UNAVAILABLE: 'resultUnknown',
+  PUBLISH_TARGETS_NOT_RELEASED: 'targetsNotReleased',
+  PUBLISH_VIDEO_CODEC_INVALID: 'videoCodec',
+  PUBLISH_VIDEO_DURATION_INVALID: 'videoDuration',
+  PUBLISH_VIDEO_INVALID: 'video',
+  PUBLISH_WORKER_STOPPING: 'unavailable',
+  PUBLISH_WORKER_UNAVAILABLE: 'unavailable',
+  PUBLISH_WORKSPACE_UNAVAILABLE: 'unavailable',
+  PUBLISH_WORK_ITEM_INVALID: 'workItemInvalid',
+  TIKTOK_INBOX_FALLBACK_REJECTED: 'draft',
+  TIKTOK_RECONNECT_REQUIRED: 'tiktokReconnect',
+  UPSTREAM_RATE_LIMITED: 'rateLimited',
+  UPSTREAM_UNAVAILABLE: 'unavailable',
+  VALIDATION_ERROR: 'retry',
+  X_LINKS_NOT_SUPPORTED: 'xLinks',
+  ACCOUNT_OCCUPIED: 'accountOccupied',
+  QR_NOT_AVAILABLE: 'qrNotAvailable',
+  PERSONAL_WHATSAPP_BRIDGE_CONFLICT: 'unavailable',
+  PERSONAL_WHATSAPP_BRIDGE_REQUEST_FAILED: 'unavailable',
+  PERSONAL_WHATSAPP_BRIDGE_UNAVAILABLE: 'unavailable',
+  PERSONAL_WHATSAPP_NOT_CONFIGURED: 'personalWhatsAppNotConfigured',
+  PERSONAL_WHATSAPP_NOT_ENABLED: 'personalWhatsAppNotEnabled',
+};
+
+/** 个人 WhatsApp 动作的错误文案：账号未连接时使用扫码语境，其余沿用渠道错误映射。 */
+export function personalWhatsAppError(error: unknown): string {
+  return channelErrorCode(error) === 'ACCOUNT_NOT_CONNECTED'
+    ? $t('gainosChannels.errors.whatsappNotConnected')
+    : channelError(error);
+}
+
+
+// —— CH-25 共享收件箱与线索关联 ——
+export interface ChatConversationView {
+  id: string;
+  channelAccountId: string;
+  channelDisplayName: null | string;
+  connectionStatus: string;
+  status: string;
+  resourceVersion: number;
+  lastMessageAt: null | string;
+  updatedAt: string;
+}
+
+export interface ChatAttachmentView {
+  id: string;
+  mimeType: null | string;
+  fileSize: null | number;
+  filename: null | string;
+}
+
+export interface ChatMessageView {
+  id: string;
+  direction: 'inbound' | 'outbound' | string;
+  status: string;
+  content: null | string;
+  contentStatus?: 'available' | 'unavailable';
+  contentRetryable?: boolean;
+  createdAt: string;
+  resourceVersion: number;
+  attachments: ChatAttachmentView[];
+}
+
+export interface ChatCommandView {
+  id: string;
+  conversationId: string;
+  status: 'accepted' | 'failed' | 'processing' | 'queued' | 'result_unknown' | string;
+  errorCode: null | string;
+  createdAt: string;
+  resourceVersion: number;
+}
+
+export interface ChatBuyerLead {
+  id: string;
+  source: 'confirmed' | 'manual';
+  name: null | string;
+  company: null | string;
+  hint: null | string;
+}
+
+export interface NewChatBuyerLead {
+  name: string;
+  company?: string;
+  email?: string;
+  phone?: string;
+}
+
+export interface ChatContextLinks {
+  buyerLead?: null | ChatBuyerLead;
+  conversationId: string;
+  leadRef: null | string;
+  customerRef: null | string;
+  links: Array<{ kind: 'customer' | 'lead'; referenceId: string; updatedAt: string; updatedBy: null | string }>;
+  version: number;
+  updatedAt: null | string;
+}
+
+const chat = '/channels/chat';
+const chatSilent = { silentErrorToast: true } as Record<string, unknown>;
+
+export const chatApi = {
+  conversations: (cursor?: null | string) => requestClient.get<{
+    conversations: ChatConversationView[]; nextCursor: null | string;
+  }>(chat + '/conversations', { ...chatSilent, params: { limit: 20, ...(cursor ? { before: cursor } : {}) } }),
+  messages: (conversationId: string, cursor?: null | string) => requestClient.get<{
+    conversation: ChatConversationView; messages: ChatMessageView[]; nextCursor: null | string;
+  }>(chat + '/conversations/' + id(conversationId) + '/messages', {
+    ...chatSilent, params: { limit: 30, ...(cursor ? { before: cursor } : {}) },
+  }),
+  send: (conversationId: string, content: string, key: string, attachments: Array<{ filename: string; mimeType: string; dataBase64: string }> = []) => requestClient.post<{
+    commandId: string; replayed: boolean;
+  }>(chat + '/conversations/' + id(conversationId) + '/messages', { content, ...(attachments.length ? { attachments } : {}) }, idempotent(key)),
+  command: (commandId: string) => requestClient.get<ChatCommandView>(
+    chat + '/commands/' + id(commandId), chatSilent,
+  ),
+  context: (conversationId: string) => requestClient.get<ChatContextLinks>(
+    chat + '/conversations/' + id(conversationId) + '/context', chatSilent,
+  ),
+  buyerLeads: (conversationId: string, search: string) =>
+    requestClient.get<{ choices: ChatBuyerLead[]; more: boolean }>(
+      chat + '/conversations/' + id(conversationId) + '/context/buyer-leads', { ...chatSilent, params: { q: search } },
+    ),
+  createBuyerLead: (conversationId: string, buyer: NewChatBuyerLead, version: number) =>
+    requestClient.post<{ buyerLead: ChatBuyerLead; version: number }>(
+      chat + '/conversations/' + id(conversationId) + '/context/buyer-leads', { ...buyer, version }, chatSilent,
+    ),
+  updateContext: (conversationId: string, patch: { customerRef?: null | string; leadRef?: null | string }, version?: number) =>
+    requestClient.put<ChatContextLinks>(chat + '/conversations/' + id(conversationId) + '/context', { ...patch, ...(version === undefined ? {} : { version }) }, chatSilent),
+  clearContext: (conversationId: string, version?: number) => requestClient.delete(
+    chat + '/conversations/' + id(conversationId) + '/context' + (version === undefined ? '' : '?version=' + encodeURIComponent(String(version))), chatSilent,
+  ),
+  attachmentPath: (conversationId: string, messageId: string, attachmentId: string) =>
+    '/api' + chat + '/conversations/' + id(conversationId) + '/messages/' + id(messageId) + '/attachments/' + id(attachmentId),
+};

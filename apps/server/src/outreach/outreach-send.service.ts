@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma, type OutreachBatchApproval, type OutreachDraft, type OutreachSend } from '@prisma/client';
+import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.issuer.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
@@ -92,6 +93,12 @@ function errorMessageOf(error: unknown, fallback: string): string {
     ?.message;
   if (typeof message === 'string' && message) return message;
   return error instanceof Error && error.message ? error.message : fallback;
+}
+
+interface SendBatchOptions {
+  claims?: readonly ClaimedSendJob[];
+  signal?: AbortSignal;
+  issueOnSend?: boolean;
 }
 
 export interface OutreachSendSummary {
@@ -217,6 +224,7 @@ export class OutreachSendService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly controls: OutreachSendControls,
     private readonly authorization: OutreachAuthorizationConsumer,
+    private readonly authorizationIssuer: OutreachAuthorizationIssuer,
     private readonly mailboxes: OutreachMailboxService,
     private readonly health: OutreachHealthService,
     private readonly experiments: OutreachExperimentsService,
@@ -326,7 +334,7 @@ export class OutreachSendService {
       tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
         include: {
-          drafts: { orderBy: { createdAt: 'asc' } },
+          drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
         },
       }),
     );
@@ -451,11 +459,23 @@ export class OutreachSendService {
     };
   }
 
-  async sendBatch(
+  sendBatch(
     tenant: OutreachTenant | FollowupServiceActor<'outreach_send'>,
     batchId: string,
     claims?: readonly ClaimedSendJob[],
     signal?: AbortSignal,
+  ): Promise<OutreachSendSummary> {
+    return this.runSendBatch(tenant, batchId, { claims, signal });
+  }
+
+  sendManually(tenant: OutreachTenant, batchId: string): Promise<OutreachSendSummary> {
+    return this.runSendBatch(tenant, batchId, { issueOnSend: true });
+  }
+
+  private async runSendBatch(
+    tenant: OutreachTenant | FollowupServiceActor<'outreach_send'>,
+    batchId: string,
+    options: SendBatchOptions,
   ): Promise<OutreachSendSummary> {
     if (isOutreachServiceActor(tenant)) {
       // The current engine DNC read needs compliance:manage. A service job has no user scopes.
@@ -465,11 +485,11 @@ export class OutreachSendService {
     }
     requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
-    signal?.throwIfAborted();
+    options.signal?.throwIfAborted();
 
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
-      return await this.doSendBatch(tenant, batchId, lock, claims, signal);
+      return await this.doSendBatch(tenant, batchId, lock, options);
     } finally {
       await this.releaseBatchSendLock(tenant, batchId, lock);
     }
@@ -479,15 +499,14 @@ export class OutreachSendService {
     tenant: OutreachTenant,
     batchId: string,
     lock: BatchSendLock,
-    claims?: readonly ClaimedSendJob[],
-    signal?: AbortSignal,
+    { claims, signal, issueOnSend }: SendBatchOptions,
   ): Promise<OutreachSendSummary> {
     signal?.throwIfAborted();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
         include: {
-          drafts: { orderBy: { createdAt: 'asc' } },
+          drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
           approvals: {
             where: { state: 'APPROVED' },
             orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
@@ -699,12 +718,15 @@ export class OutreachSendService {
     const pending = ready.slice(0, this.config.OUTREACH_SEND_BATCH_LIMIT);
     const pendingDrafts = pending.map(({ draft }) => draft);
 
-    // G3：执行授权 v2（只读消费；无有效授权整批拒绝）。
+    // 管理员点发送时按需签发，随后走相同的批次与逐封授权校验。
     let grant!: OutreachAuthorizationGrant;
     try {
+      const authorizationId = issueOnSend
+        ? (await this.authorizationIssuer.issue(tenant, batchId, { forSend: true })).authorization.id
+        : batch.authorizationId;
       grant = await this.authorization.authorizeBatch(
         tenant,
-        batch,
+        { ...batch, authorizationId },
         decryptedDrafts,
         pendingDrafts.map((draft) => draft.id),
       );

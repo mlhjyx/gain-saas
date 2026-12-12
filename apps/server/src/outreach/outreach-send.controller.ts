@@ -114,7 +114,7 @@ export class OutreachSendController {
   @Post(':batchId/send')
   @UseGuards(AdminGuard)
   async send(@Req() req: Request, @Param('batchId') batchId: string) {
-    return { data: await this.sends.sendBatch(req.tenant!, batchId) };
+    return { data: await this.sends.sendManually(req.tenant!, batchId) };
   }
 
   @Get(':batchId/audit-package')

@@ -38,6 +38,10 @@ saas_remote_main=$(git -C /global/gain-saas ls-remote --exit-code origin refs/he
 
 体验本机托管服务或做前端预览，按 [前端发布与回退](docs/engineering/frontend-release-rollback.md) 使用独立预览端口（`:5666`）。
 
+## 服务器部署
+
+部署 GainSaaS、内容分发和 Chatwoot 时，按 [共享 PostgreSQL 部署说明](deploy/shared-postgres.md) 准备环境变量、初始化数据库和启动服务。
+
 ## 独立开发环境运行
 
 在新克隆或隔离的本机环境里独立启动前后端：

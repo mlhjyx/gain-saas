@@ -12,10 +12,13 @@ export const REALTIME_EVENT_TYPES = [
   'document.status',
   'notification.created',
   'enrichment.ready',
+  'channel.resource.updated',
   'heartbeat',
 ] as const;
 
 export type RealtimeEventType = (typeof REALTIME_EVENT_TYPES)[number];
+export type RealtimeAudience = 'workbench' | 'channels';
+type WorkbenchEventType = Exclude<RealtimeEventType, 'heartbeat' | 'channel.resource.updated'>;
 
 export interface RealtimeEventEnvelope {
   readonly id: string;
@@ -39,7 +42,7 @@ export type SubscribeResult =
   | { readonly ok: false; readonly reason: 'WORKSPACE_LIMIT' | 'GLOBAL_LIMIT'; readonly limit: number };
 
 export interface MappedRealtimeSignal {
-  readonly type: Exclude<RealtimeEventType, 'heartbeat'>;
+  readonly type: WorkbenchEventType;
   readonly data: Record<string, unknown>;
   readonly coalesceKey: string;
 }
@@ -55,7 +58,8 @@ interface ConnectedClient {
   readonly workspaceId: string;
   readonly userId: string;
   readonly jti: string;
-  readonly res: Pick<Response, 'write' | 'destroy' | 'writableEnded' | 'destroyed'>;
+  readonly audience: RealtimeAudience;
+  readonly res: Pick<Response, 'write' | 'end' | 'destroy' | 'writableEnded' | 'destroyed'>;
   active: boolean;
   closed: boolean;
   accessCheckFailed: boolean;
@@ -297,6 +301,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
     workspaceId: string;
     userId: string;
     jti: string;
+    audience?: RealtimeAudience;
     res: ConnectedClient['res'];
   }): SubscribeResult {
     const globalLimit = this.maxTotal();
@@ -316,6 +321,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
       workspaceId,
       userId: input.userId,
       jti: input.jti,
+      audience: input.audience ?? 'workbench',
       res: input.res,
       active: false,
       closed: false,
@@ -439,7 +445,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
           const valid = await this.findValidClients(workspaceId, clients);
           for (const client of clients) {
             if (valid === null) {
-              if (client.accessCheckFailed) this.closeClient(client);
+              if (client.audience === 'channels' || client.accessCheckFailed) this.closeClient(client);
               else client.accessCheckFailed = true;
             } else if (valid.has(client)) {
               client.accessCheckFailed = false;
@@ -459,7 +465,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
    */
   publish(
     inputWorkspaceId: string,
-    type: Exclude<RealtimeEventType, 'heartbeat'>,
+    type: WorkbenchEventType,
     data: Record<string, unknown> = {},
     options: { coalesceKey?: string; immediate?: boolean } = {},
   ): void {
@@ -499,6 +505,9 @@ export class RealtimeEventsService implements OnModuleDestroy {
     const nowIso = new Date().toISOString();
     for (const [workspaceId] of this.clientsByWorkspace) {
       this.deliver(workspaceId, 'heartbeat', { serverTime: nowIso });
+      void this.deliverChannelFrame(workspaceId, formatSseFrame({
+        id: randomUUID(), type: 'heartbeat', workspaceId, occurredAt: nowIso, data: { serverTime: nowIso },
+      }));
     }
   }
 
@@ -647,7 +656,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
         stale.push(client);
         continue;
       }
-      if (!client.active || (recipient && client.userId !== recipient)) continue;
+      if (!client.active || client.audience !== 'workbench' || (recipient && client.userId !== recipient)) continue;
       if (client.accessCheckFailed && type !== 'heartbeat') continue;
       try {
         client.res.write(frame);
@@ -660,18 +669,53 @@ export class RealtimeEventsService implements OnModuleDestroy {
     }
   }
 
+  publishChannel(workspaceId: string, eventId: string, change: Record<string, unknown>): void {
+    const scope = workspaceId.toLowerCase();
+    void this.deliverChannelFrame(scope, formatSseFrame({
+      id: eventId, type: 'channel.resource.updated', workspaceId: scope,
+      occurredAt: new Date().toISOString(), data: change,
+    }));
+  }
+
+  private async deliverChannelFrame(workspaceId: string, frame: string): Promise<void> {
+    const bucket = this.clientsByWorkspace.get(workspaceId);
+    const channels = [...bucket ?? []].filter(({ audience, active, closed }) => audience === 'channels' && active && !closed);
+    if (!channels.length) return;
+
+    const valid = await this.findValidClients(workspaceId, channels);
+    for (const client of channels) {
+      if (!valid?.has(client) || client.res.destroyed || client.res.writableEnded) {
+        this.closeClient(client);
+        continue;
+      }
+      if (client.closed) continue;
+      client.accessCheckFailed = false;
+      try {
+        if (!client.res.write(frame)) this.closeClient(client, true);
+      } catch {
+        this.closeClient(client, true);
+      }
+    }
+  }
+
   private canDeliverBusinessEvents(workspaceId: string): boolean {
     for (const client of this.clientsByWorkspace.get(workspaceId) ?? []) {
-      if (client.active && !client.accessCheckFailed) return true;
+      if (client.audience === 'workbench' && client.active && !client.accessCheckFailed) return true;
     }
     return false;
   }
 
-  private closeClient(client: ConnectedClient): void {
+  private closeClient(client: ConnectedClient, force = false): void {
     if (client.closed) return;
     this.removeClient(client);
+    if (client.res.destroyed) return;
     try {
-      if (!client.res.destroyed) client.res.destroy();
+      if (client.audience === 'channels' && client.active && !force && !client.res.writableEnded) {
+        // An orderly SSE end also reaches clients behind the HTTP proxy.
+        client.res.end();
+      } else {
+        client.res.destroy();
+      }
     } catch {
       // 连接已从推送列表移除，关闭时的 socket 异常不影响撤权操作。
     }

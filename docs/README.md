@@ -10,6 +10,8 @@
 | [AGENTS.md](../AGENTS.md) | 现行仓内工程规则、目录地图、实测检查命令与不能破坏的约束 |
 | [CLAUDE.md](../CLAUDE.md) | Claude Code 启动入口，指向工作区规则、仓内 `AGENTS.md` 与本索引 |
 | [.github/pull_request_template.md](../.github/pull_request_template.md) | PR 三节中文正文模板 |
+| [文档目录与维护规则](documentation-rules.md) | 文档放置、归属、更新和清理 |
+| [模块产品总设计模板](shared/templates/product.md) | 职责、流程、外部协作和验收标准 |
 | [apps/web/PRODUCT.md](../apps/web/PRODUCT.md) | 现役 Web 产品定位、角色权限、信息架构与品牌文案约束 |
 
 ## 引擎对接与合同
@@ -42,3 +44,9 @@
 | 文档 | 用途 |
 | --- | --- |
 | [docs/technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录与自检、暖场阶梯、BYO 信箱接入与上线检查清单 |
+
+## 渠道迁入
+
+| 文档 | 用途 |
+| --- | --- |
+| [Channel Hub 迁入 GainOS 产品需求](product/channel-hub-integration.md) | 内容分发、客户沟通与邮件迁入范围 |

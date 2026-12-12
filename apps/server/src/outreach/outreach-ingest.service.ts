@@ -80,29 +80,31 @@ export class OutreachIngestService {
   ) {}
 
   async ingest(
-    tenant: OutreachTenant, raw: string, opts: Pick<IngestOptions, 'saoId'> = {},
+    tenant: OutreachTenant, raw: string | Buffer, opts: Pick<IngestOptions, 'saoId'> = {},
   ): Promise<OutreachIngestOutcome> {
     return this.ingestForActor(requireOutreachUser(tenant), raw, { saoId: opts.saoId });
   }
 
   async ingestMailbox(
-    actor: FollowupServiceActor<'imap_ingest'>, raw: string, imap: FollowupImapSource,
+    actor: FollowupServiceActor<'imap_ingest'>, raw: string | Buffer, imap: FollowupImapSource,
   ): Promise<OutreachIngestOutcome> {
     if (actor?.kind !== 'service') rejectServiceActor();
     return this.ingestForActor(actor, raw, { imap });
   }
 
   private async ingestForActor(
-    actor: OutreachActor<'imap_ingest'>, raw: string, opts: IngestOptions,
+    actor: OutreachActor<'imap_ingest'>, raw: string | Buffer, opts: IngestOptions,
   ): Promise<OutreachIngestOutcome> {
     const { workspaceId } = actor;
-    if (typeof raw !== 'string' || !raw.trim()) invalid('邮件原文不能为空');
-    if (Buffer.byteLength(raw, 'utf8') > MAX_RAW_EMAIL_BYTES) {
+    // IMAP 传原始 Buffer（保留 charset 字节）；HTTP 粘贴登记入口传 UTF-8 字符串。统一收敛为字节。
+    let bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw ?? ''), 'utf8');
+    if (bytes.length === 0 || bytes.toString('latin1').trim() === '') invalid('邮件原文不能为空');
+    if (bytes.length > MAX_RAW_EMAIL_BYTES) {
       if (!opts.imap) invalid('邮件原文超过 256KB 上限');
-      raw = Buffer.from(raw, 'utf8').subarray(0, MAX_RAW_EMAIL_BYTES).toString('utf8');
+      bytes = bytes.subarray(0, MAX_RAW_EMAIL_BYTES);
     }
-    const email = parseEmail(raw);
-    const externalId = (email.messageId ?? createHash('sha256').update(raw, 'utf8').digest('hex')).slice(0, 256);
+    const email = parseEmail(bytes);
+    const externalId = (email.messageId ?? createHash('sha256').update(bytes).digest('hex')).slice(0, 256);
     const dsn = parseDsn(email);
     const arf = parseArf(email);
     const candidates = [...new Set([dsn?.messageId, arf?.messageId, email.inReplyTo, ...email.references.slice(-40).reverse()]
@@ -125,7 +127,7 @@ export class OutreachIngestService {
           address: { equals: opts.imap.accountAddress, mode: 'insensitive' } },
         select: { id: true },
       }) : null;
-      let keys = followup?.keys(workspaceId, email.messageId, raw, candidates, email.inReplyTo, opts.imap);
+      let keys = followup?.keys(workspaceId, email.messageId, bytes, candidates, email.inReplyTo, opts.imap);
       if (keys && followup) {
         const seen = await followup.findInbound(tx, workspaceId, keys);
         if (seen) return duplicate(externalId, seen);

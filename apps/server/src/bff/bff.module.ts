@@ -323,7 +323,7 @@ export class BffHandler {
 
 /**
  * Express 级注册(在 main.ts 中调用,位于 cookieParser 之后、SPA 静态之前):
- * - /api/auth、/api/members、/api/audit 由 Nest 控制器处理,跳过;
+ * - /api/auth、/api/members、/api/audit、/api/channels 由 Nest 控制器处理,跳过;
  * - 其余 /api/* 进 BFF(守卫 + 路由表);路由表之外 404;
  * - /health、/ops、/.well-known 不受影响。
  */
@@ -333,7 +333,12 @@ export function registerBffMiddleware(
   guard: BffGuard,
 ): void {
   express.use(async (req: Request, res: Response, next: () => void) => {
-    if (req.path === '/api/followup/engagements' || req.path.startsWith('/api/followup/engagements/')) {
+    if (
+      req.path === '/api/followup/engagements' ||
+      req.path.startsWith('/api/followup/engagements/') ||
+      req.path === '/api/channels' ||
+      req.path.startsWith('/api/channels/')
+    ) {
       next();
       return;
     }

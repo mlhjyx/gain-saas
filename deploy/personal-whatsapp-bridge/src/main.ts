@@ -1,0 +1,494 @@
+import 'dotenv/config';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { resolve, sep } from 'node:path';
+import express from 'express';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import pino from 'pino';
+import makeWASocket, { DisconnectReason, downloadMediaMessage, extractMessageContent, isLidUser, jidDecode, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { useEncryptedAuthState } from './encrypted-auth-state.js';
+import { BridgeDeliveryPayload, EncryptedDeliveryOutbox } from './encrypted-delivery-outbox.js';
+import { isAudioAttachment, isImageAttachment, isVideoAttachment, MessageAttachment, normalizeMimeType, parseMessageAttachments } from './message-attachments.js';
+
+type SessionStatus = 'awaiting_qr' | 'connected' | 'disconnected' | 'error';
+type Session = {
+  workspaceId: string;
+  channelId: string;
+  id: string;
+  generation: number;
+  status: SessionStatus;
+  qr?: string;
+  qrExpiresAt?: number;
+  socket?: ReturnType<typeof makeWASocket>;
+  reconnectAttempt: number;
+  inboundMessageCount: number;
+  lastInboundAt?: string;
+  messageUpsertCount: number;
+  ignoredOwnMessageCount: number;
+  unsupportedInboundMessageCount: number;
+  lastMessageEventAt?: string;
+  lastWebhookStatus?: number;
+  lastWebhookAt?: string;
+  webhookFailureCount: number;
+  reconnectTimer?: ReturnType<typeof setTimeout>;
+  closing?: boolean;
+};
+
+const sessions = new Map<string, Session>();
+const secret = process.env.BRIDGE_HMAC_SECRET ?? '';
+const sessionRoot = resolve(process.env.SESSION_DATA_DIR ?? './var/sessions');
+let enabled = process.env.PERSONAL_WHATSAPP_ENABLED === 'true';
+const app = express();
+app.use(express.json({ limit: '32mb' }));
+// Baileys can log encrypted history-sync payloads and transport metadata.
+// Keep the bridge silent: application logs must never contain message text,
+// media URLs, pairing material, tokens, or phone identifiers.
+const baileysLogger = pino({ level: 'silent' });
+
+const deliveryOutbox = new EncryptedDeliveryOutbox(deliverToIntegration);
+
+function whatsappProxyAgent() {
+  // Baileys' WebSocket client does not automatically inherit HTTP(S)_PROXY.
+  // Use an explicit CONNECT agent when a deployment supplies a safe outbound
+  // proxy, while preserving direct-connect behavior everywhere else.
+  const proxyUrl = process.env.PERSONAL_WHATSAPP_PROXY_URL
+    ?? process.env.HTTPS_PROXY
+    ?? process.env.HTTP_PROXY
+    ?? process.env.ALL_PROXY;
+  return proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+}
+
+function signed(body: Buffer, timestamp: string) {
+  return createHmac('sha256', secret).update(`${timestamp}.`).update(body).digest('hex');
+}
+
+function verify(request: express.Request) {
+  const timestamp = String(request.header('x-bridge-timestamp') ?? '');
+  const signature = String(request.header('x-bridge-signature') ?? '').replace(/^sha256=/, '');
+  const raw = Buffer.from(JSON.stringify(request.body ?? {}));
+  if (!secret || !timestamp || Math.abs(Date.now() - Number(timestamp) * 1000) > 5 * 60_000) return false;
+  const expected = signed(raw, timestamp);
+  return signature.length === expected.length && timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+}
+
+function phoneAddress(address: string): { phoneE164: string; sendAddress: string } | null {
+  const jid = jidDecode(address);
+  if (!jid?.user || jid.server === 'lid') return null;
+  if (!/^[1-9]\d{6,14}$/.test(jid.user)) return null;
+  return { phoneE164: '+' + jid.user, sendAddress: jidEncodePn(jid.user) };
+}
+
+function jidEncodePn(user: string): string {
+  return user + '@s.whatsapp.net';
+}
+
+function validIdentity(workspaceId: unknown, channelId: unknown): workspaceId is string {
+  return typeof workspaceId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(workspaceId) &&
+    typeof channelId === 'string' && /^[A-Za-z0-9-]{1,120}$/.test(channelId);
+}
+
+function keyOf(workspaceId: string, channelId: string) {
+  return `${workspaceId}:${channelId}`;
+}
+
+function authDirectory(workspaceId: string, channelId: string) {
+  const directory = resolve(sessionRoot, workspaceId, channelId);
+  if (!directory.startsWith(`${sessionRoot}${sep}`)) throw new Error('invalid session data path');
+  return directory;
+}
+
+function generationPath(workspaceId: string, channelId: string) {
+  return resolve(authDirectory(workspaceId, channelId), 'generation');
+}
+
+async function persistGeneration(workspaceId: string, channelId: string, generation: number) {
+  if (generation <= 0) return;
+  await mkdir(authDirectory(workspaceId, channelId), { recursive: true, mode: 0o700 });
+  await writeFile(generationPath(workspaceId, channelId), String(generation), { encoding: 'utf8', mode: 0o600 });
+}
+
+async function readGeneration(workspaceId: string, channelId: string) {
+  try {
+    const value = Number(await readFile(generationPath(workspaceId, channelId), 'utf8'));
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function sessionFor(workspaceId: string, channelId: string) {
+  return sessions.get(keyOf(workspaceId, channelId));
+}
+
+function safeStatus(session: Session) {
+  const delivery = deliveryOutbox.health(session.workspaceId, session.channelId);
+  // Operational diagnostics deliberately exclude sender identifiers, message
+  // ids, text, media URLs, and QR material.
+  return {
+    sessionId: session.id, generation: session.generation, status: session.status, reconnectAttempt: session.reconnectAttempt,
+    messageUpsertCount: session.messageUpsertCount,
+    ignoredOwnMessageCount: session.ignoredOwnMessageCount, unsupportedInboundMessageCount: session.unsupportedInboundMessageCount,
+    inboundMessageCount: session.inboundMessageCount, lastMessageEventAt: session.lastMessageEventAt, lastInboundAt: session.lastInboundAt,
+    lastWebhookStatus: delivery.lastWebhookStatus ?? session.lastWebhookStatus,
+    lastWebhookAt: delivery.lastWebhookAt ?? session.lastWebhookAt,
+    webhookFailureCount: delivery.webhookFailureCount + session.webhookFailureCount,
+    pendingDeliveryCount: delivery.pendingDeliveryCount,
+    expiredDeliveryCount: delivery.expiredDeliveryCount,
+  };
+}
+
+function accountProfile(session: Session) {
+  const user = session.status === 'connected' ? session.socket?.user : undefined;
+  if (!user) return undefined;
+  const name = user.name?.trim().slice(0, 240);
+  // Private device identity: the integration service derives a stable keyed
+  // fingerprint from the full E.164 and never persists or exposes the number.
+  const phoneE164 = /^([1-9]\d{6,14})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/i.exec(user.id)?.[1];
+  const phoneLast4 = phoneE164?.slice(-4);
+  return name || phoneLast4 ? {
+    ...(name ? { name } : {}),
+    ...(phoneLast4 ? { phoneLast4 } : {}),
+    ...(phoneE164 ? { phoneE164 } : {}),
+  } : undefined;
+}
+
+function messageEventId(session: Session, messageId: string) {
+  // Baileys may redeliver the same message after a reconnect. Keep its bridge
+  // event id stable so the integration-service receipt table rejects repeats.
+  return createHash('sha256').update(`${session.workspaceId}:${session.channelId}:${messageId}`).digest('base64url');
+}
+
+function attachmentExtension(mimeType: MessageAttachment['mimeType']) {
+  const extensions: Record<MessageAttachment['mimeType'], string> = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+    'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/mp4': 'm4a',
+    'application/pdf': 'pdf', 'application/msword': 'doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+    'application/vnd.ms-excel': 'xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+    'application/vnd.ms-powerpoint': 'ppt', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+    'text/plain': 'txt', 'text/csv': 'csv', 'application/zip': 'zip',
+  };
+  return extensions[mimeType];
+}
+
+async function deliverToIntegration(payload: BridgeDeliveryPayload) {
+  const destination = process.env.INTEGRATION_WEBHOOK_URL ?? '';
+  if (!destination || !secret) return { ok: false };
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const body = Buffer.from(JSON.stringify(payload));
+  try {
+    const response = await fetch(destination, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-bridge-timestamp': timestamp, 'x-bridge-signature': signed(body, timestamp) }, body,
+    });
+    return { ok: response.ok, status: response.status };
+  } catch {
+    // Deliberately avoid logging message bodies, QR strings, access tokens, or phone identifiers.
+    return { ok: false };
+  }
+}
+
+async function notify(session: Session, event: 'connected' | 'disconnected' | 'message', extra: Record<string, unknown> = {}, eventId: string = randomUUID()) {
+  // Persist before the first network attempt. The encrypted outbox makes a
+  // service restart or a temporary Chatwoot/API outage recoverable instead of
+  // losing a WhatsApp event after a few in-memory retries.
+  await deliveryOutbox.enqueue({ workspaceId: session.workspaceId, channelId: session.channelId, generation: session.generation, eventId, event, ...extra });
+}
+
+function loggedOut(update: any) {
+  return update.lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
+}
+
+function scheduleReconnect(session: Session) {
+  if (!enabled || session.closing || session.reconnectTimer) return;
+  if (session.reconnectAttempt >= 5) {
+    session.status = 'error';
+    void notify(session, 'disconnected', { reason: 'reconnect_exhausted' });
+    return;
+  }
+  const delay = [1_000, 2_000, 5_000, 10_000, 20_000][session.reconnectAttempt] ?? 20_000;
+  session.reconnectAttempt += 1;
+  session.reconnectTimer = setTimeout(() => {
+    session.reconnectTimer = undefined;
+    void startSafely(session);
+  }, delay);
+}
+
+async function startSafely(session: Session) {
+  if (!enabled || session.closing) return;
+  try {
+    const state = await useEncryptedAuthState(authDirectory(session.workspaceId, session.channelId));
+    const socket = makeWASocket({
+      auth: state.state,
+      agent: whatsappProxyAgent(),
+      logger: baileysLogger,
+      printQRInTerminal: false,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+    });
+    session.socket = socket;
+    socket.ev.on('creds.update', state.saveCreds);
+    socket.ev.on('connection.update', async (update) => {
+      if (session.closing) return;
+      if (update.qr) {
+        session.qr = update.qr;
+        session.qrExpiresAt = Date.now() + 55_000;
+        session.status = 'awaiting_qr';
+      }
+      if (update.connection === 'open') {
+        session.status = 'connected';
+        session.reconnectAttempt = 0;
+        session.qr = undefined;
+        session.qrExpiresAt = undefined;
+        await notify(session, 'connected');
+      }
+      if (update.connection === 'close') {
+        session.socket = undefined;
+        session.status = 'disconnected';
+        // Do not reflect low-level library error text; it can include device details.
+        await notify(session, 'disconnected', { reason: loggedOut(update) ? 'logged_out' : 'connection_closed' });
+        if (!loggedOut(update)) scheduleReconnect(session);
+      }
+    });
+    socket.ev.on('messages.upsert', async (event) => {
+      for (const message of event.messages) {
+        session.messageUpsertCount += 1;
+        session.lastMessageEventAt = new Date().toISOString();
+        if (message.key.fromMe) {
+          session.ignoredOwnMessageCount += 1;
+          continue;
+        }
+        const messageContent = extractMessageContent(message.message);
+        const media = messageContent?.imageMessage ?? messageContent?.videoMessage ?? messageContent?.audioMessage ?? messageContent?.documentMessage;
+        const content = messageContent?.conversation ?? messageContent?.extendedTextMessage?.text ?? messageContent?.imageMessage?.caption ?? messageContent?.videoMessage?.caption ?? messageContent?.documentMessage?.caption;
+        let attachments: MessageAttachment[] = [];
+        const mediaMimeType = normalizeMimeType(media?.mimetype);
+        if (media && mediaMimeType) {
+          try {
+            const bytes = await downloadMediaMessage(message, 'buffer', { options: { httpsAgent: whatsappProxyAgent() } } as any, { logger: baileysLogger, reuploadRequest: socket.updateMediaMessage });
+            const filename = `whatsapp-${message.key.id}.${attachmentExtension(mediaMimeType)}`;
+            attachments = parseMessageAttachments([{ mimeType: mediaMimeType, filename, dataBase64: bytes.toString('base64') }]);
+          } catch {
+            // Do not leak media URLs, message IDs, or device details in logs.
+          }
+        }
+        const sender = message.key.remoteJid;
+        if ((content || attachments.length) && sender && message.key.id) {
+          session.inboundMessageCount += 1;
+          session.lastInboundAt = new Date().toISOString();
+          const senderName = /@(?:s\.whatsapp\.net|c\.us|lid)$/i.test(sender) ? message.pushName?.trim().slice(0, 240) : undefined;
+          const isGroup = /@g\.us$/i.test(sender);
+          await notify(session, 'message', {
+            messageId: message.key.id,
+            sender,
+            chatType: isGroup ? 'group' : 'direct',
+            isGroup,
+            ...(senderName ? { senderName } : {}),
+            ...(content ? { content } : {}),
+            ...(attachments.length ? { attachments: attachments.map((attachment) => ({ mimeType: attachment.mimeType, filename: attachment.filename, dataBase64: attachment.bytes.toString('base64') })) } : {}),
+          }, messageEventId(session, message.key.id));
+        } else {
+          session.unsupportedInboundMessageCount += 1;
+        }
+      }
+    });
+  } catch {
+    session.socket = undefined;
+    session.status = 'error';
+    await notify(session, 'disconnected', { reason: 'bridge_start_failed' });
+    scheduleReconnect(session);
+  }
+}
+
+async function stop(session: Session, clearCredentials: boolean) {
+  session.closing = true;
+  if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
+  session.reconnectTimer = undefined;
+  await session.socket?.logout().catch(() => undefined);
+  session.socket = undefined;
+  session.status = 'disconnected';
+  if (clearCredentials) {
+    await rm(authDirectory(session.workspaceId, session.channelId), { recursive: true, force: true });
+    // A deliberate logout/rescan is a user choice to discard the linked-device
+    // state. Do not retain its temporary encrypted message queue afterwards.
+    await deliveryOutbox.clearSession(session.workspaceId, session.channelId);
+  }
+}
+
+async function createSession(workspaceId: string, channelId: string, generation = 0) {
+  const session: Session = {
+    id: randomUUID(), workspaceId, channelId, generation, status: 'awaiting_qr', reconnectAttempt: 0,
+    inboundMessageCount: 0, messageUpsertCount: 0, ignoredOwnMessageCount: 0, unsupportedInboundMessageCount: 0,
+    webhookFailureCount: 0,
+  };
+  sessions.set(keyOf(workspaceId, channelId), session);
+  await persistGeneration(workspaceId, channelId, generation);
+  await startSafely(session);
+  return session;
+}
+
+async function restorePersistedSessions() {
+  // Bridge process restarts must not silently leave previously scanned devices
+  // marked connected in the SaaS database while no WebSocket is active.
+  if (!enabled) return;
+  const workspaceEntries = await readdir(sessionRoot, { withFileTypes: true }).catch(() => []);
+  for (const workspaceEntry of workspaceEntries) {
+    if (!workspaceEntry.isDirectory()) continue;
+    const workspaceId = workspaceEntry.name;
+    const channelEntries = await readdir(resolve(sessionRoot, workspaceId), { withFileTypes: true }).catch(() => []);
+    for (const channelEntry of channelEntries) {
+      if (!channelEntry.isDirectory() || !validIdentity(workspaceId, channelEntry.name) || sessionFor(workspaceId, channelEntry.name)) continue;
+      await createSession(workspaceId, channelEntry.name, await readGeneration(workspaceId, channelEntry.name)).catch(() => undefined);
+    }
+  }
+}
+
+app.post('/v1/sessions', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  if (!enabled) return response.status(409).json({ error: 'personal WhatsApp is disabled by platform policy' });
+  const { workspaceId, channelId, generation } = request.body ?? {};
+  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const requestedGeneration = Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
+  const existing = sessionFor(workspaceId, channelId);
+  const session = existing ?? await createSession(workspaceId, channelId, requestedGeneration);
+  if (!existing && requestedGeneration === 0) await persistGeneration(workspaceId, channelId, session.generation);
+  return response.status(202).json({ data: safeStatus(session) });
+});
+
+app.get('/v1/sessions/:workspaceId/:channelId/health', (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  const { workspaceId, channelId } = request.params;
+  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const session = sessionFor(workspaceId, channelId);
+  const profile = session && accountProfile(session);
+  const status = session ? safeStatus(session) : { status: 'disconnected', reconnectAttempt: 0 };
+  response.setHeader('cache-control', 'no-store');
+  return response.json({ data: { ...status, risk: 'non_official_personal_whatsapp', ...(profile ? { accountProfile: profile } : {}) } });
+});
+
+app.get('/v1/sessions/:workspaceId/:channelId/qr', (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  const { workspaceId, channelId } = request.params;
+  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const session = sessionFor(workspaceId, channelId);
+  if (!session || !session.qr || !session.qrExpiresAt || session.qrExpiresAt <= Date.now()) return response.status(404).json({ error: 'no active QR; request a new connection session' });
+  response.setHeader('cache-control', 'no-store');
+  return response.json({ data: { qr: session.qr, expiresAt: new Date(session.qrExpiresAt).toISOString(), risk: 'non_official_personal_whatsapp' } });
+});
+
+app.post('/v1/sessions/:workspaceId/:channelId/rescan', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  if (!enabled) return response.status(409).json({ error: 'personal WhatsApp is disabled by platform policy' });
+  const { workspaceId, channelId } = request.params;
+  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const requestedGeneration = Number.isSafeInteger(request.body?.generation) && request.body.generation > 0 ? request.body.generation : 0;
+  const key = keyOf(workspaceId, channelId);
+  const prior = sessions.get(key);
+  const priorGeneration = prior?.generation ?? await readGeneration(workspaceId, channelId);
+  const generation = Math.max(requestedGeneration, priorGeneration + 1);
+  if (prior) await stop(prior, true);
+  else {
+    await rm(authDirectory(workspaceId, channelId), { recursive: true, force: true });
+    await deliveryOutbox.clearSession(workspaceId, channelId);
+  }
+  sessions.delete(key);
+  const session = await createSession(workspaceId, channelId, generation);
+  return response.status(202).json({ data: { ...safeStatus(session), risk: 'non_official_personal_whatsapp' } });
+});
+
+
+app.post('/v1/contacts/resolve', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  const { workspaceId, channelId, generation, address } = request.body ?? {};
+  if (!validIdentity(workspaceId, channelId) || typeof address !== 'string') {
+    return response.status(422).json({ error: 'workspaceId, channelId and address are required' });
+  }
+  const session = sessionFor(workspaceId, channelId);
+  if (!session?.socket || session.status !== 'connected') {
+    return response.status(409).json({ error: 'personal WhatsApp session is not connected' });
+  }
+  if (Number.isSafeInteger(generation) && generation > 0 && generation !== session.generation) {
+    return response.status(409).json({ error: 'personal WhatsApp session generation is stale' });
+  }
+  const direct = phoneAddress(address);
+  if (direct) return response.json({ data: direct });
+  if (!isLidUser(address)) return response.status(422).json({ error: 'address is not a supported WhatsApp user' });
+  const mapped = await session.socket.signalRepository.lidMapping.getPNForLID(address).catch(() => null);
+  if (!mapped) return response.status(404).json({ error: 'contact mapping is not confirmed' });
+  const normalized = phoneAddress(mapped) ?? (isLidUser(mapped) ? phoneAddress(jidNormalizedUser(mapped)) : null);
+  if (!normalized) return response.status(404).json({ error: 'contact mapping is not confirmed' });
+  return response.json({ data: normalized });
+});
+
+app.post('/v1/messages', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  const { workspaceId, channelId, generation, recipient, content, attachments: attachmentsInput } = request.body ?? {};
+  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const session = sessionFor(workspaceId, channelId);
+  if (!session?.socket || session.status !== 'connected') return response.status(409).json({ error: 'personal WhatsApp session is not connected; delivery state is unknown' });
+  if (Number.isSafeInteger(generation) && generation > 0 && generation !== session.generation) {
+    return response.status(409).json({ error: 'personal WhatsApp session generation is stale' });
+  }
+  let attachments: MessageAttachment[];
+  try { attachments = parseMessageAttachments(attachmentsInput); } catch { return response.status(422).json({ error: 'attachments must be supported files, at most 3 items, 10 MB each and 20 MB in total' }); }
+  if (typeof recipient !== 'string' || typeof content !== 'string' || (!content.trim() && !attachments.length) || content.length > 20_000) return response.status(422).json({ error: 'recipient and message content are invalid' });
+  let caption = content.trim() === '[附件]' ? '' : content.trim();
+  try {
+    // WhatsApp 新账号使用 LID 寻址；发送前按 Baileys LID 映射换回手机号 JID。
+    let target = recipient;
+    if (isLidUser(recipient)) {
+      const mapped = await session.socket.signalRepository.lidMapping.getPNForLID(recipient).catch(() => null);
+      if (mapped) target = mapped;
+    }
+    if (!attachments.length) {
+      await session.socket.sendMessage(target, { text: caption });
+    } else {
+      for (const attachment of attachments) {
+        if (isImageAttachment(attachment)) {
+          await session.socket.sendMessage(target, { image: attachment.bytes, ...(caption ? { caption } : {}) });
+        } else if (isVideoAttachment(attachment)) {
+          await session.socket.sendMessage(target, { video: attachment.bytes, mimetype: attachment.mimeType, ...(caption ? { caption } : {}) });
+        } else if (isAudioAttachment(attachment)) {
+          if (caption) await session.socket.sendMessage(target, { text: caption });
+          await session.socket.sendMessage(target, { audio: attachment.bytes, mimetype: attachment.mimeType, ptt: attachment.mimeType === 'audio/ogg' });
+        } else {
+          await session.socket.sendMessage(target, { document: attachment.bytes, mimetype: attachment.mimeType, fileName: attachment.filename, ...(caption ? { caption } : {}) });
+        }
+        caption = '';
+      }
+    }
+    return response.status(202).json({ data: { status: 'submitted_to_device', attachmentCount: attachments.length } });
+  } catch (error) {
+    console.error('BRIDGE_SEND_ERROR', error instanceof Error ? error.message.slice(0, 120) : 'unknown');
+    return response.status(500).json({ error: 'send failed; delivery state is unknown' });
+  }
+});
+
+app.post('/v1/platform/disable', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  enabled = false;
+  await Promise.all([...sessions.values()].map((session) => stop(session, true)));
+  sessions.clear();
+  await deliveryOutbox.clearAll();
+  return response.json({ data: { enabled: false } });
+});
+
+app.post('/v1/sessions/:workspaceId/:channelId/disconnect', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  const { workspaceId, channelId } = request.params;
+  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const key = keyOf(workspaceId, channelId);
+  const session = sessions.get(key);
+  if (session) await stop(session, true);
+  else {
+    await rm(authDirectory(workspaceId, channelId), { recursive: true, force: true });
+    await deliveryOutbox.clearSession(workspaceId, channelId);
+  }
+  sessions.delete(key);
+  return response.json({ data: { status: 'disconnected' } });
+});
+
+app.listen(Number(process.env.PORT ?? 3211), '0.0.0.0', () => {
+  if (enabled) {
+    void deliveryOutbox.restore();
+    void restorePersistedSessions();
+  }
+});

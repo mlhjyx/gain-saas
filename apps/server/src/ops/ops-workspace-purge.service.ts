@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { z } from 'zod';
+import { enqueueChannelCleanup } from '../channels/cleanup/channel-cleanup-intent.js';
 import type { AppConfig } from '../config/configuration.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { WORKSPACE_PURGE_AUDIT_REFERENCES } from '../shared/audit.service.js';
@@ -472,6 +473,10 @@ export class OpsWorkspacePurgeService {
         }
       }
 
+      await enqueueChannelCleanup(tx, {
+        workspaceId, requestId: receiptRow.id, kind: 'workspace', approvedScope: {},
+        requestedBy: receiptRow.requestedBy,
+      });
       await tx.auditLog.create({ data: {
         realm: 'ops',
         actorId: opsActorId,

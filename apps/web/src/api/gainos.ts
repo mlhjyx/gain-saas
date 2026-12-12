@@ -726,6 +726,11 @@ export interface OutreachReplyView {
   receivedAt: string;
 }
 
+export interface OutreachReplyBodyView {
+  format: 'text' | 'html' | 'excerpt' | 'unavailable';
+  body: string | null;
+}
+
 export interface OutreachReplyCopilotView {
   replyId: string;
   intent: string;
@@ -1372,8 +1377,11 @@ export const gainosApi = {
   // ── 决策人（联系人挖掘 M4；引擎只对管理员身份的 compliance:manage 放行）──
   canonicalCompanies: (params: { cursor?: string; limit?: number; status?: string } = {}) =>
     pagedGet<CanonicalCompanyListItem>('/canonical-companies', params),
-  canonicalCompany: (companyId: string) =>
-    requestClient.get<CanonicalCompanyDetail>(`/canonical-companies/${companyId}`),
+  canonicalCompany: (companyId: string, options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<CanonicalCompanyDetail>(
+      `/canonical-companies/${companyId}`,
+      options as Record<string, unknown> | undefined,
+    ),
   assignPublishedNumber: (companyId: string, numberId: string, input: PublishedNumberAssignment) =>
     requestClient.post<PublishedNumberAssignmentResult>(
       `/canonical-companies/${encodeURIComponent(companyId)}/published-numbers/${encodeURIComponent(numberId)}/assign-contact`, input,
@@ -1418,7 +1426,13 @@ export const gainosApi = {
     requestClient.post<VerifyContactPointResult>(`/contact-points/${pointId}/verify`, input ?? {}),
   leads: (params: { icpId?: string; queue?: string; status?: string; limit?: number } = {}) =>
     requestClient.get<Lead[]>('/leads', { params }),
-  leadPackage: (leadId: string) => requestClient.get<LeadPackage>(`/leads/${leadId}/package`),
+  pagedLeads: (params: { queue: string; limit: number; cursor?: string }) =>
+    pagedGet<Lead>('/leads', params),
+  leadPackage: (leadId: string, options?: { silentErrorToast?: boolean }) =>
+    requestClient.get<LeadPackage>(
+      `/leads/${leadId}/package`,
+      options as Record<string, unknown> | undefined,
+    ),
   leadOutcome: (leadId: string, input: LeadOutcomeInput) =>
     requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outcomes`, input),
   leadQueues: (icpId: string) =>
@@ -1608,7 +1622,9 @@ export const gainosApi = {
   /** 回复收件箱：任何回复/退信/退订（append-only）。 */
   outreachReplies: () =>
     requestClient.get<{ data: OutreachReplyView[] }>('/outreach/replies'),
-  /** 回复副驾建议与合规草稿（只读）。 */
+  outreachReplyBody: (replyId: string) =>
+    requestClient.get<OutreachReplyBodyView>(`/outreach/replies/${encodeURIComponent(replyId)}/body`),
+  /** 回复建议与可复制的草稿。 */
   outreachReplyCopilot: (replyId: string) =>
     requestClient.get<{ data: OutreachReplyCopilotView }>(
       `/outreach/replies/${encodeURIComponent(replyId)}/copilot`,
@@ -1730,12 +1746,22 @@ export const gainosApi = {
     requestClient.get<OutreachBatchDetail>(`/outreach/batches/${batchId}`),
   createOutreachBatch: (input: { name: string; campaignId?: string }) =>
     requestClient.post<OutreachBatchSummary>('/outreach/batches', input),
-  addOutreachDraft: (batchId: string, input: OutreachDraftInput) =>
-    requestClient.post<OutreachDraftView>(`/outreach/batches/${batchId}/drafts`, input),
-  updateOutreachDraft: (batchId: string, draftId: string, input: OutreachDraftInput) =>
+  addOutreachDraft: (
+    batchId: string,
+    input: OutreachDraftInput,
+    options?: { silentErrorToast?: boolean },
+  ) =>
+    requestClient.post<OutreachDraftView>(`/outreach/batches/${batchId}/drafts`, input, options as Record<string, unknown> | undefined),
+  updateOutreachDraft: (
+    batchId: string,
+    draftId: string,
+    input: OutreachDraftInput,
+    options?: { silentErrorToast?: boolean },
+  ) =>
     requestClient.patch<OutreachDraftView>(
       `/outreach/batches/${batchId}/drafts/${draftId}`,
       input,
+      options as Record<string, unknown> | undefined,
     ),
   removeOutreachDraft: (batchId: string, draftId: string) =>
     requestClient.delete<{ removed: boolean }>(
@@ -1746,7 +1772,7 @@ export const gainosApi = {
   decideOutreachBatch: (
     batchId: string,
     approvalId: string,
-    input: { decision: 'approve' | 'decline'; reason?: string },
+    input: { decision: 'approve' | 'decline'; reason?: string; approvedDraftIds?: string[] },
   ) =>
     requestClient.post<OutreachBatchDetail>(
       `/outreach/batches/${batchId}/approvals/${approvalId}/decide`,
@@ -1754,13 +1780,8 @@ export const gainosApi = {
     ),
   reopenOutreachBatch: (batchId: string) =>
     requestClient.post<OutreachBatchDetail>(`/outreach/batches/${batchId}/reopen`, {}),
-  /** Phase 3 T1：批次执行授权、发送执行与审计包。 */
-  authorizeOutreachBatch: (batchId: string) =>
-    requestClient.post<OutreachBatchAuthorizationView>(`/outreach/batches/${batchId}/authorize`, {}),
   sendOutreachBatch: (batchId: string) =>
     requestClient.post<OutreachSendSummaryView>(`/outreach/batches/${batchId}/send`, {}),
-  outreachAuditPackage: (batchId: string) =>
-    requestClient.get<Record<string, unknown>>(`/outreach/batches/${batchId}/audit-package`),
   /** Phase 3 T1：发信健康与退信熔断。 */
   outreachHealth: () => requestClient.get<OutreachHealthPanelView>('/outreach/health'),
   evaluateOutreachHealth: () => requestClient.post<{ opened: number }>('/outreach/health/evaluate', {}),
@@ -2034,7 +2055,7 @@ export interface T0TouchRecord {
 export interface OutreachDraftInput {
   contactRef: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用。 */
-  contactPointId?: string;
+  contactPointId?: string | null;
   recipientEmail: string;
   companyName?: string;
   countryCode?: string;

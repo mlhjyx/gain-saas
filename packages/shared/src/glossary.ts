@@ -103,6 +103,7 @@ export const NAV = {
   leads: { zh: '买家线索', en: 'Buyer leads' },
   tasks: { zh: '寻源记录', en: 'Sourcing history' },
   outreach: { zh: '外发与战役', en: 'Outreach & campaigns' },
+  publishing: { zh: '内容分发', en: 'Publishing' },
   opportunities: { zh: '商机管线', en: 'Opportunities' },
   analytics: { zh: '成效复盘', en: 'Analytics' },
   settings: { zh: '设置', en: 'Settings' },

@@ -1,0 +1,16 @@
+ARG CHATWOOT_BAILEYS_SIDECAR_IMAGE=scratch
+FROM ${CHATWOOT_BAILEYS_SIDECAR_IMAGE}
+
+USER root
+WORKDIR /srv/personal-whatsapp
+
+# Reuse the remote image's already-installed Baileys runtime and libsignal
+# dependency. The bridge's compiled ESM output is built and tested locally.
+COPY package.json ./
+COPY dist ./dist
+COPY runtime-extra/dotenv /app/node_modules/dotenv
+RUN ln -s /app/node_modules /srv/personal-whatsapp/node_modules \
+  && chown -R node:node /srv/personal-whatsapp
+
+USER node
+CMD ["node", "dist/main.js"]
