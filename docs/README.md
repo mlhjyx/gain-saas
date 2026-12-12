@@ -37,6 +37,7 @@
 ## 外联设施运维
 
 - [跟进空间分类与历史标注](engineering/followup-workspace-class.md)
+- [后台作业、交付和动作回执排查](engineering/worker-operations.md)
 
 | 文档 | 用途 |
 | --- | --- |

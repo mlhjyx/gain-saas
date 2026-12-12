@@ -1,3 +1,4 @@
+import { observeJob } from '../shared/job-observation.js';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -12,7 +13,6 @@ const INTERVAL_MS = 60_000;
 @Injectable()
 export class OutreachBounceWritebackWorker implements OnModuleInit, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
 
   constructor(
     private readonly writeback: OutreachBounceWritebackService,
@@ -21,16 +21,8 @@ export class OutreachBounceWritebackWorker implements OnModuleInit, OnModuleDest
 
   onModuleInit(): void {
     if (!this.config.OUTREACH_ENGINE_SERVICE_TOKEN) return;
-    this.timer = setInterval(() => {
-      if (this.running) return;
-      this.running = true;
-      void this.writeback
-        .drain()
-        .catch(() => undefined)
-        .finally(() => {
-          this.running = false;
-        });
-    }, INTERVAL_MS);
+    const drain = observeJob('bounce-writeback', () => this.writeback.drain(), true);
+    this.timer = setInterval(() => void drain(), INTERVAL_MS);
   }
 
   onModuleDestroy(): void {
