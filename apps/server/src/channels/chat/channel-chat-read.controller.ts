@@ -1,3 +1,9 @@
+import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
+import { PrismaService } from '../../shared/prisma.service.js';
+import { actorForWrite, lockScope, requireActive } from '../../purchases/purchase-scope.js';
+import { ingestSource } from '../../purchases/purchase-sources.js';
+import { invalid, missing, uuid } from '../../purchases/purchase-command.js';
+import { ChatReadRepository } from './chat-read.repository.js';
 import { Controller, Get, Header, HttpCode, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
@@ -24,7 +30,31 @@ export class ChannelChatHooksController {
 @Controller('api/channels/chat')
 @UseGuards(TenantGuard)
 export class ChannelChatQueryController {
-  constructor(private readonly query: ChatQueryService) {}
+  constructor(private readonly query: ChatQueryService, private readonly repository: ChatReadRepository,
+    private readonly prisma: PrismaService) {}
+
+  @Post('conversations/:conversationId/messages/:messageId/purchase-source')
+  @OwnsRequestIdempotency()
+  async purchaseSource(@Req() req: Request, @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string) {
+    const { workspaceId } = req.tenant!;
+    if (!uuid.safeParse(conversationId).success || !uuid.safeParse(messageId).success) invalid();
+    const conversation = await this.repository.getConversation(workspaceId, conversationId);
+    const message = await this.repository.getMessage(workspaceId, conversationId, messageId);
+    if (!conversation || !message || message.conversation_id !== conversation.id || message.direction !== 'incoming') missing();
+    const source = await this.prisma.withWorkspace(workspaceId, async tx => {
+      const space = await lockScope(tx, workspaceId);
+      await actorForWrite(tx, req.tenant!);
+      if (!space.purchaseMode) missing();
+      requireActive(space.purchaseMode.mode);
+      return ingestSource(tx, workspaceId, space.purchaseMode.sellerCompanyId, {
+        origin: 'chat', kind: 'whatsapp', externalId: message.id, account: conversation.channel_account_id,
+        threadId: conversation.id, occurredAt: message.sent_at ?? message.created_at, revision: 1,
+        summary: 'WHATSAPP_INBOUND',
+      });
+    });
+    return { data: { sourceId: source.id, projectId: null } };
+  }
 
   @Get('conversations')
   @Header('Cache-Control', 'private, no-store')

@@ -1,0 +1,233 @@
+import { createHash } from 'node:crypto';
+import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { z } from 'zod';
+import { PrismaService } from '../shared/prisma.service.js';
+import type { DraftSource } from '../followup/draft-source.js';
+
+const snapshotSchema = z.object({
+  offeringIds: z.array(z.uuid()),
+  evidenceIds: z.array(z.string().min(1)).min(1),
+  versions: z.record(z.string(), z.string().min(1)),
+  scopeHash: z.string(),
+  fingerprints: z.record(z.string(), z.string().regex(/^[0-9a-f]{64}$/)),
+  allowed: z.literal(true),
+  targetHash: z.string().optional(),
+  attachmentHash: z.string().optional(),
+});
+type Actor = { workspaceId: string; userId: string };
+type Action = {
+  purpose: 'email' | 'whatsapp' | 'social';
+  id: string;
+  text: string;
+  target: unknown;
+  attachments: unknown;
+  subject?: string;
+  required?: boolean;
+};
+
+function canonical(input: unknown): unknown {
+  if (Array.isArray(input)) return input.map(canonical);
+  if (input && typeof input === 'object') return Object.fromEntries(
+    Object.entries(input).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([key, value]) => [key, canonical(value)]),
+  );
+  return input;
+}
+
+export function digest(input: unknown) {
+  return createHash('sha256').update(JSON.stringify(canonical(input))).digest('hex');
+}
+
+export function draftReference(input: unknown) {
+  if (!input || typeof input !== 'object' || !('evidenceDraftId' in input)) return undefined;
+  const result = z.uuid().safeParse(input.evidenceDraftId);
+  if (!result.success) invalid();
+  return result.data;
+}
+
+export function emailAction(draft: {
+  id: string; subject: string; body: string; recipientEmail: string; contactRef: string; contactPointId: string | null;
+}, attachments: unknown): Action {
+  return {
+    purpose: 'email', id: draft.id, text: draft.body, subject: draft.subject, attachments,
+    target: [draft.contactRef, draft.contactPointId, draft.recipientEmail.trim().toLowerCase(), draft.subject],
+  };
+}
+
+export async function emailAttachments(tx: Prisma.TransactionClient, workspaceId: string, batchId: string, id: string) {
+  const event = await tx.outreachBatchEvent.findFirst({
+    where: { workspaceId, batchId, type: 'DRAFT_ATTACHMENTS_SET', detail: { path: ['draftId'], equals: id } },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+  if (!event) return [];
+  const parsed = z.object({ attachments: z.array(z.unknown()) }).safeParse(event.detail);
+  if (!parsed.success) invalid();
+  return parsed.data.attachments;
+}
+
+function invalid(): never {
+  throw new ConflictException({ error: {
+    code: 'CONTENT_EVIDENCE_REQUIRED',
+    message: '请到公司产品资料中核对正文、用途和产品版本后重新提交。标题请勿添加未经核对的承诺。',
+  } });
+}
+
+// Pasted, unlinked text cannot inherit a previous approval. Detect common
+// technical and commercial assertions even when the caller omits a draft ID.
+const claimPatterns = [
+  /(?:ATEX|T[ÜU]V|RoHS|ISO\s*\d+|IATF\s*\d+|IEC\s*\d+|\bCE\b|\bFDA\b|\bUL\b)(?:\s|认证|证书|合格|标准|[、。，]|$)/iu,
+  /(?:客户特价|(?:客户|买家)专(?:属|享)|协议特价|保密报价|仅供.{1,36}(?:客户|买家|公司)|(?:private|confidential|exclusive|buyer[- ]specific)\s+(?:price|quote|terms?))/iu,
+  /(?:现货.{0,4}发|(?:当天|立即|次日)(?:发货|发出|送达)|\d+\s*(?:个?工作日|天|日|周|小时).{0,10}(?:交货|发货|发出|出货|交付|到货)|(?:交期|起订量|报价|MOQ).{0,10}\d)/iu,
+  /(?:\d\s*(?:W|kWh|kW|MW|MPa|kg|Pa|psi|V|Hz|pcs|rpm|°[CF])(?:\b|[。；，、])|\d\s*元\s*\/|已附上|please find attached|we have attached)/iu,
+  /\b(?:ISO|IATF|IEC)\s*\d+|\b(?:CE|FDA|UL|RoHS)\s+(?:approved|certified)|(?:通过|取得|获得).{0,16}认证/iu,
+  /(?:保证|承诺|可在).{0,15}(?:交货|交付|发货)|客户专享|专属报价|独家代理|(?:交期|发货期)\s*[:为]?\s*\d+/u,
+  /\b(?:guaranteed delivery|exclusive price|special price for|certified to|customer[- ]only price)\b/iu,
+  /\b(?:lead time|deliver(?:y)?|ship(?:ping)?|Lieferzeit)\b.{0,24}\d+\s*(?:hours?|days?|weeks?|Tage[n]?|Wochen?)\b/iu,
+  /(?:[$€£¥]|\b(?:USD|EUR|CNY))\s*\d|\d\s*(?:USD|EUR|CNY)\b/iu,
+  /\d\s*(?:mbar|kpa|mpa|bar|pa|m3\/h|l\/min|mm|kw|rpm|°c)\b/iu,
+];
+function material(text: string, purpose?: Action['purpose']) {
+  const normalized = text.normalize('NFKC');
+  if (purpose === 'social' && /(?:[\w.+%-]+@[\w.-]+\.\w{2,}|\+[1-9](?:[ ().-]*\d){7,14})/u.test(normalized)) return true;
+  return claimPatterns.some(pattern => pattern.test(normalized));
+}
+
+// Salutation and sign-off may change without changing product claims. The
+// full, actual body is still bound to the outgoing target and approval.
+function withoutSalutation(text: string) {
+  return text.trim()
+    .replace(/^(?:Dear|Hello|Hi|Guten Tag) [\p{L}' .-]{1,56}[,!]?\r?\n+/iu, '')
+    .replace(/\r?\n+(?:Best regards|Kind regards|Regards|Mit freundlichen Grüßen|顺祝商祺)[,！!]?(?:\r?\n[\p{L}' .-]{1,56})?$/iu, '')
+    .trim();
+}
+
+function plainSubjectSupported(subject: string, body: string) {
+  if (!material(subject)) return true;
+  // No facts may be borrowed from a different draft or replaced by a number
+  // that merely appears elsewhere in the text.
+  const normal = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[()。，,]/gu, ' ').replace(/\s+/gu, ' ').trim();
+  const topic = normal(subject).replace(/^(re: |quotation for )/u, '').replace(/(?: quotation| 规格资料| 产品资料)$/u, '');
+  return !!topic && normal(body).includes(topic);
+}
+
+@Injectable()
+export class ContentEvidenceService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async bind(actor: Actor, action: Action, reference?: string, source?: DraftSource, transaction?: Prisma.TransactionClient, legacyOfferingIds: readonly string[] = []) {
+    const { workspaceId, userId } = actor;
+    const { purpose, text, id, target, attachments } = action;
+    const actionKey = purpose + ':' + id;
+    const textHash = digest(text.trim());
+    const save = async (tx: Prisma.TransactionClient) => {
+      const query = { workspaceId, actorId: userId, purpose, actionKey: null, textHash };
+      const allowed = { path: ['allowed'], equals: true };
+      const findDraft = (hash: string) => tx.contentEvidenceDraft.findFirst({
+        where: { ...query, textHash: hash, ...(reference ? { id: reference } : { snapshot: allowed }) },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      const paragraph = withoutSalutation(text);
+      const draft = await findDraft(textHash) ??
+        (purpose === 'email' && paragraph && paragraph !== text.trim() ? await findDraft(digest(paragraph)) : null);
+      if (!plainSubjectSupported(action.subject ?? '', text)) invalid();
+      if (!draft) {
+        if (reference || material(text, purpose) ||
+            await tx.contentEvidenceDraft.findFirst({
+              where: { workspaceId, actionKey: null, textHash },
+              select: { id: true },
+            })) invalid();
+        const prior = await tx.contentEvidenceDraft.findFirst({
+          where: { workspaceId, actionKey }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        });
+        if (prior) {
+          if (purpose !== 'email' || !transaction || attachments == null ||
+              !Array.isArray(attachments) || attachments.length > 0 || material(action.subject ?? '')) invalid();
+          // An explicit draft edit may remove all product content. Retain a
+          // record invalidating the old binding instead of erasing its history.
+          await tx.contentEvidenceDraft.create({ data: {
+            workspaceId, actorId: userId, companyId: prior.companyId, purpose, textHash, actionKey,
+            snapshot: { plain: true, previousId: prior.id, targetHash: digest(target), attachmentHash: digest(attachments) },
+          } });
+        }
+        return;
+      }
+      const parsed = snapshotSchema.safeParse(draft.snapshot);
+      if (!parsed.success) invalid();
+      const snapshot = parsed.data;
+      // A pasted body can be identical for two sellers or two models.
+      // Do not select a product by recency when the scope is ambiguous.
+      if (!reference && await tx.contentEvidenceDraft.findFirst({
+        where: { ...query, textHash: draft.textHash, AND: [{ snapshot: allowed }, { snapshot: { path: ['scopeHash'], not: snapshot.scopeHash } }] },
+        select: { id: true },
+      })) invalid();
+      if (source && (source.sellerCompanyId !== draft.companyId ||
+          snapshot.offeringIds.some(offering => !source.productRefs.some(ref => ref.offeringId === offering)
+            && (source.productRefs.length > 0 || !legacyOfferingIds.includes(offering))))) invalid();
+      await tx.contentEvidenceDraft.create({ data: {
+        workspaceId, actorId: userId, companyId: draft.companyId, purpose, textHash, actionKey,
+        snapshot: { ...(draft.snapshot as Prisma.JsonObject), draftId: draft.id,
+          targetHash: digest(target), attachmentHash: digest(attachments) } as Prisma.InputJsonObject,
+      } });
+      return true;
+    };
+    return transaction ? save(transaction) : this.prisma.withWorkspace(workspaceId, save);
+  }
+
+  async verify(workspaceId: string, action: Action) {
+    const { purpose, id, text, target, attachments } = action;
+    const binding = await this.prisma.withWorkspace(workspaceId, async tx => {
+      const row = await tx.contentEvidenceDraft.findFirst({
+        where: { workspaceId, actionKey: purpose + ':' + id },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      if (!row) return null;
+      const member = await tx.membership.findFirst({
+        where: { workspaceId, userId: row.actorId, status: 'active', user: { status: 'active' },
+          workspace: { status: 'ACTIVE' }, ...(purpose === 'whatsapp' ? {} : { role: 'admin' }) },
+        select: { id: true },
+      });
+      if (!member) invalid();
+      return row;
+    });
+    // Existing actions predate the evidence ledger. Keep their own guards intact.
+    if (!binding) {
+      if (action.required) invalid();
+      return;
+    }
+    const plain = z.object({ plain: z.literal(true), previousId: z.uuid(), targetHash: z.string(), attachmentHash: z.string() })
+      .safeParse(binding.snapshot);
+    if (plain.success) {
+      if (purpose !== 'email' || binding.purpose !== purpose || material(text) || material(action.subject ?? '') ||
+          digest(text.trim()) !== binding.textHash || plain.data.targetHash !== digest(target) ||
+          plain.data.attachmentHash !== digest(attachments)) invalid();
+      return;
+    }
+    const parsed = snapshotSchema.safeParse(binding.snapshot);
+    if (!parsed.success || binding.purpose !== purpose || digest(text.trim()) !== binding.textHash ||
+        parsed.data.targetHash !== digest(target) || parsed.data.attachmentHash !== digest(attachments)) invalid();
+    const { offeringIds, evidenceIds, versions, fingerprints } = parsed.data;
+    if (evidenceIds.some(key => !Object.hasOwn(versions, key) || !Object.hasOwn(fingerprints, key))) invalid();
+    const token = process.env.CONTENT_EVIDENCE_SERVICE_TOKEN?.trim();
+    const origin = process.env.ENGINE_ORIGIN?.trim() || 'http://127.0.0.1:3000';
+    const unavailable = () => new ServiceUnavailableException('CONTENT_EVIDENCE_UNAVAILABLE');
+    if (!token || token.length < 32) throw unavailable();
+    const endpoint = URL.parse(origin);
+    if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+      throw unavailable();
+    }
+    const url = new URL('/api/v1/companies/' + encodeURIComponent(binding.companyId) + '/content-evidence/current', endpoint);
+    const response = await fetch(url, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store',
+      headers: { 'x-service-token': token, 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId, offeringIds, purpose, evidenceIds, versions, fingerprints }),
+    }).catch(() => { throw unavailable(); });
+    if (response.status === 409) invalid();
+    // An unavailable or incompatible review service says nothing about the fact.
+    if (!response.ok) throw unavailable();
+    const result = await response.json().catch(() => null);
+    if (result?.data?.current === false) invalid();
+    if (result?.data?.current !== true) throw unavailable();
+    return true;
+  }
+}

@@ -61,7 +61,6 @@ export class ChatHooksService {
     if (!accountId) return { status: 'ignored' };
     const workspaceId = await this.repository.findWorkspaceByChatwootAccount(accountId);
     if (!workspaceId) return { status: 'ignored' };
-    if (!(await this.workspaceActive(workspaceId))) return { status: 'ignored', code: 'WORKSPACE_INACTIVE' };
     const binding = await this.provisioning.status(workspaceId);
     if (!binding?.chatwoot_webhook_secret_cipher) return { status: 'ignored' };
     const secret = this.crypto.decryptSecret(workspaceId, binding.chatwoot_webhook_secret_cipher, webhookSecretPurpose);
@@ -79,13 +78,17 @@ export class ChatHooksService {
     }, workerId);
     if (receipt.kind === 'duplicate') return { status: 'duplicate', eventId };
     try {
+      if (!(await this.workspaceActive(workspaceId))) {
+        await this.repository.markReceipt(workspaceId, 'chatwoot', eventId, 'ignored', 'WORKSPACE_INACTIVE', workerId, receipt.attemptCount);
+        return { status: 'ignored', code: 'WORKSPACE_INACTIVE' };
+      }
       const result = await this.projectChatwootEvent(workspaceId, event, payload);
-      await this.repository.markReceipt(workspaceId, 'chatwoot', eventId, result);
+      await this.repository.markReceipt(workspaceId, 'chatwoot', eventId, result, undefined, workerId, receipt.attemptCount);
       return { status: result, eventId };
     } catch (error) {
       const code = errorCode(error);
-      await this.repository.markReceipt(workspaceId, 'chatwoot', eventId, 'failed', code);
-      this.logger.warn('Chatwoot 回调投影失败 ' + code + ' ' + (error as { code?: unknown })?.code + ' ' + (error instanceof Error ? error.message.slice(0, 120) : ''));
+      await this.repository.markReceipt(workspaceId, 'chatwoot', eventId, 'failed', code, workerId, receipt.attemptCount);
+      this.logger.warn('Chatwoot 回调投影失败 ' + code);
       throw new ServiceUnavailableException({ error: { code: 'CHAT_PROJECTION_FAILED', message: '会话投影暂不可用' } });
     }
   }
@@ -115,7 +118,6 @@ export class ChatHooksService {
     const event = typeof payload.event === 'string' ? payload.event : '';
     const eventId = typeof payload.eventId === 'string' && payload.eventId
       ? payload.eventId : sha256(raw);
-    if (!(await this.workspaceActive(workspaceId))) return { status: 'ignored', code: 'WORKSPACE_INACTIVE' };
     const binding = await this.provisioning.status(workspaceId);
     if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) {
       return { status: 'ignored', code: 'PERSONAL_WHATSAPP_NOT_ENABLED' };
@@ -130,8 +132,12 @@ export class ChatHooksService {
     }, workerId);
     if (receipt.kind === 'duplicate') return { status: 'duplicate', eventId };
     try {
+      if (!(await this.workspaceActive(workspaceId))) {
+        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', 'WORKSPACE_INACTIVE', workerId, receipt.attemptCount);
+        return { status: 'ignored', code: 'WORKSPACE_INACTIVE' };
+      }
       if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
-        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored');
+        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', undefined, workerId, receipt.attemptCount);
         return { status: 'ignored', eventId };
       }
       if (event === 'connected' || event === 'disconnected' || event === 'error') {
@@ -145,23 +151,23 @@ export class ChatHooksService {
             resourceVersion: Number(account.resource_version),
           });
         }
-        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'projected');
+        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'projected', undefined, workerId, receipt.attemptCount);
         return { status: 'projected', eventId };
       }
       if (event !== 'message') {
-        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored');
+        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', undefined, workerId, receipt.attemptCount);
         return { status: 'ignored', eventId };
       }
       if (payload.isGroup === true || payload.chatType === 'group') {
-        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored');
+        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', undefined, workerId, receipt.attemptCount);
         return { status: 'ignored', eventId };
       }
       await this.projectInboundMessage(workspaceId, channelAccountId, generation, payload, eventId);
-      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'projected');
+      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'projected', undefined, workerId, receipt.attemptCount);
       return { status: 'accepted', eventId };
     } catch (error) {
       const code = errorCode(error);
-      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'failed', code);
+      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'failed', code, workerId, receipt.attemptCount);
       this.logger.warn('个人 WhatsApp 入站投影失败 ' + code);
       throw new ServiceUnavailableException({ error: { code: 'CHAT_PROJECTION_FAILED', message: '会话投影暂不可用' } });
     }
@@ -176,7 +182,7 @@ export class ChatHooksService {
     const result = { processed: 0, failed: 0, ignored: 0 };
     for (const row of rows) {
       if (!row.payload_ciphertext) {
-        await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'PAYLOAD_MISSING');
+        await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'PAYLOAD_MISSING', workerId, row.attempt_count);
         result.ignored += 1;
         continue;
       }
@@ -189,12 +195,12 @@ export class ChatHooksService {
         if (row.source === 'chatwoot') {
           const event = typeof payload.event === 'string' ? payload.event : (row.event_kind ?? '');
           if (!(await this.workspaceActive(row.workspace_id))) {
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'WORKSPACE_INACTIVE');
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'WORKSPACE_INACTIVE', workerId, row.attempt_count);
             result.ignored += 1;
             continue;
           }
           const outcome = await this.projectChatwootEvent(row.workspace_id, event, payload);
-          await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, outcome);
+          await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, outcome, undefined, workerId, row.attempt_count);
           if (outcome === 'ignored') result.ignored += 1; else result.processed += 1;
         } else if (row.source === 'personal_whatsapp') {
           const event = typeof payload.event === 'string' ? payload.event : (row.event_kind ?? '');
@@ -203,7 +209,7 @@ export class ChatHooksService {
           if (!(await this.workspaceActive(row.workspace_id))
             || !channelAccountId || generation <= 0
             || !(await this.repository.isCurrentGeneration(row.workspace_id, channelAccountId, generation))) {
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'STALE_OR_INACTIVE');
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'STALE_OR_INACTIVE', workerId, row.attempt_count);
             result.ignored += 1;
             continue;
           }
@@ -217,23 +223,23 @@ export class ChatHooksService {
                 resourceVersion: Number(account.resource_version),
               });
             }
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'projected');
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'projected', undefined, workerId, row.attempt_count);
             result.processed += 1;
           } else if (event === 'message' && payload.isGroup !== true && payload.chatType !== 'group') {
             await this.projectInboundMessage(row.workspace_id, channelAccountId, generation, payload, row.event_id);
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'projected');
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'projected', undefined, workerId, row.attempt_count);
             result.processed += 1;
           } else {
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored');
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', undefined, workerId, row.attempt_count);
             result.ignored += 1;
           }
         } else {
-          await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored');
+          await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', undefined, workerId, row.attempt_count);
           result.ignored += 1;
         }
       } catch (error) {
         const code = errorCode(error);
-        await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'failed', code);
+        await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'failed', code, workerId, row.attempt_count);
         this.logger.warn('回调恢复投影失败 ' + code);
         result.failed += 1;
       }
@@ -475,7 +481,9 @@ export class ChatHooksService {
         return workspace?.status === 'ACTIVE';
       }, { requireTopLevel: true, timeout: 5_000 });
     } catch {
-      return false;
+      // Trigger the existing failed-receipt backoff. Only an authoritative
+      // inactive workspace may discard a signed callback's encrypted payload.
+      throw new ServiceUnavailableException('CHANNEL_MAIN_DATABASE_UNAVAILABLE');
     }
   }
 

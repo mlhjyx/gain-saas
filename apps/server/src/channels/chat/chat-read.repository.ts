@@ -47,7 +47,6 @@ export type ChatAttachmentRow = {
 
 export type ChatReceiptClaim =
   | { kind: 'claimed'; receiptId: string; payloadCiphertext: string | null; eventKind: string | null; generation: number | null; attemptCount: number }
-  | { kind: 'retry' }
   | { kind: 'duplicate'; status: string };
 
 @Injectable()
@@ -127,7 +126,9 @@ export class ChatReadRepository {
        WHERE workspace_id = $1 AND source = $2 AND event_id = $3
     `, [input.workspaceId, input.source, input.eventId]);
     if (!row) return { kind: 'duplicate', status: 'pending' };
-    if (row.status === 'projected' || row.status === 'ignored') {
+    // The worker replays the first authenticated payload on its own lease.
+    // A repeated callback cannot replace ciphertext that is awaiting recovery.
+    if (row.payload_ciphertext !== null || row.status === 'projected' || row.status === 'ignored') {
       return { kind: 'duplicate', status: row.status };
     }
     if (row.status === 'processing' && row.lease_expires_at && row.lease_expires_at.getTime() > Date.now()) {
@@ -145,6 +146,7 @@ export class ChatReadRepository {
              event_kind = COALESCE($6, event_kind),
              next_attempt_at = NULL, updated_at = now()
        WHERE workspace_id = $1 AND source = $2 AND event_id = $3
+         AND payload_ciphertext IS NULL
          AND (status IN ('pending', 'failed')
            OR (status = 'processing' AND lease_expires_at < now()))
        RETURNING attempt_count, payload_ciphertext, event_kind, connection_generation::text
@@ -159,7 +161,8 @@ export class ChatReadRepository {
 
   async markReceipt(
     workspaceId: string, source: string, eventId: string,
-    status: 'projected' | 'ignored' | 'failed', errorCode?: string,
+    status: 'projected' | 'ignored' | 'failed', errorCode: string | undefined,
+    workerId: string, attemptCount: number,
   ): Promise<void> {
     await this.database.query(`
       UPDATE channels.webhook_receipts
@@ -167,10 +170,12 @@ export class ChatReadRepository {
              payload_ciphertext = CASE WHEN $4 IN ('projected','ignored') THEN NULL ELSE payload_ciphertext END,
              processed_at = CASE WHEN $4 IN ('projected','ignored') THEN now() ELSE NULL END,
              next_attempt_at = CASE WHEN $4 = 'failed'
-               THEN now() + ((LEAST(attempt_count, 6) * 30) || ' seconds')::interval ELSE NULL END,
+               THEN now() + ((LEAST(GREATEST(attempt_count, 1), 6) * 30) || ' seconds')::interval ELSE NULL END,
              lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
        WHERE workspace_id = $1 AND source = $2 AND event_id = $3
-    `, [workspaceId, source, eventId, status, errorCode ?? null]);
+         AND status = 'processing' AND lease_owner = $6 AND attempt_count = $7
+         AND lease_expires_at > clock_timestamp()
+    `, [workspaceId, source, eventId, status, errorCode ?? null, workerId, attemptCount]);
   }
 
   /** 领取到期或租约过期的待处理回执，供 Worker 恢复投影。 */

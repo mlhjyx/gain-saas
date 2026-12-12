@@ -1,3 +1,4 @@
+import { ContentEvidenceService, draftReference } from '../../content-evidence/content-evidence.service.js';
 import { commandContentPurpose } from './chat-command-recipient.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpException, Injectable, Logger } from '@nestjs/common';
@@ -35,6 +36,7 @@ export class ChatCommandService {
   private readonly logger = new Logger(ChatCommandService.name);
 
   constructor(
+    private readonly evidence: ContentEvidenceService,
     private readonly repository: ChatCommandRepository,
     private readonly peers: ChatPeerResolverService,
     private readonly staging: ChannelChatStagingStorage,
@@ -48,7 +50,8 @@ export class ChatCommandService {
     if (conversation.account_status !== 'connected') throw error(409, 'CHAT_NOT_CONNECTED', '个人 WhatsApp 设备未连接');
 
     const { content, attachments } = parsePayload(rawBody);
-    const requestHash = hashRequest(content, attachments);
+    const reference = draftReference(rawBody);
+    const requestHash = hashRequest(content, attachments, reference);
     const existing = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
     if (existing) {
       if (existing.requestHash !== requestHash) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
@@ -72,6 +75,10 @@ export class ChatCommandService {
     if (attachments.length && !this.staging.configured) throw error(503, 'CHAT_STAGING_UNAVAILABLE', '附件暂存暂不可用');
 
     const commandId = randomUUID();
+    await this.evidence.bind(actor, {
+      purpose: 'whatsapp', id: commandId, text: content, target: commandContentPurpose(commandId, conversationId, resolved),
+      attachments: attachments.map(file => file.sha256),
+    }, reference);
     const contentCipher = this.crypto.encryptSecret(
       actor.workspaceId, content, commandContentPurpose(commandId, conversationId, resolved),
     ).ciphertext;
@@ -177,9 +184,9 @@ function parsePayload(raw: unknown): { content: string; attachments: ParsedAttac
   return { content, attachments };
 }
 
-function hashRequest(content: string, attachments: ParsedAttachment[]): string {
+function hashRequest(content: string, attachments: ParsedAttachment[], evidenceDraftId?: string): string {
   return createHash('sha256').update(JSON.stringify({
-    content,
+    content, evidenceDraftId,
     attachments: attachments.map((attachment) => ({
       filename: attachment.filename, mimeType: attachment.mimeType, sha256: attachment.sha256,
     })),
