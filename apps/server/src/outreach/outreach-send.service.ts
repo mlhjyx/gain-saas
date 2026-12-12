@@ -1,4 +1,8 @@
 import {
+  confirmedEvent, handoffEvidence, mismatch, receiptEvent, receiptFingerprint, requestedEvent,
+  requireReviewer, settleStoppedBatches, type HandoffInput,
+} from './outreach-handoff.js';
+import {
   ConflictException,
   Inject,
   Injectable,
@@ -1015,6 +1019,10 @@ export class OutreachSendService {
           const telemetry = smtpFailureTelemetry(error);
           const message = telemetry.smtpResponse ?? '发送交接失败';
           const { smtpEnhancedCode, smtpStep, ...dispatchTelemetry } = telemetry;
+          if (notSent && telemetry.smtpStatusCode !== null && telemetry.smtpStatusCode >= 400 &&
+              telemetry.smtpStatusCode < 500) {
+            await this.journalReceipt(tenant, draft, decision, effectiveMailboxAddress, messageId, telemetry.smtpStatusCode, new Date());
+          }
           await this.finishDispatch(tenant, draft, decision, {
             ...dispatchTelemetry,
             deliveryState: notSent ? 'NOT_SENT' : 'UNCONFIRMED',
@@ -1055,13 +1063,15 @@ export class OutreachSendService {
           continue;
         }
 
+        const observedAt = new Date();
+        await this.journalReceipt(tenant, draft, decision, effectiveMailboxAddress, receipt.messageId, 250, observedAt);
         await this.finishDispatch(tenant, draft, decision, {
           deliveryState: 'ACCEPTED',
           status: 'SENT',
           messageId: receipt.messageId,
           smtpStatusCode: 250,
-          sentAt: new Date(),
-          latencyMs: Date.now() - attemptStartedAt,
+          sentAt: observedAt,
+          latencyMs: observedAt.getTime() - attemptStartedAt,
         });
         potentiallyAccepted += 1;
         sentDraftIds.add(draft.id);
@@ -1073,6 +1083,27 @@ export class OutreachSendService {
       interrupted = { error };
     }
 
+    // A sibling may have stopped a draft while SMTP was in flight. Only a
+    // persisted stop with no unresolved attempt can finish that draft.
+    if (batch.drafts.some(draft => !sentDraftIds.has(draft.id))) {
+      const stopped = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+        tx.outreachBatch.findFirst({
+          where: { id: batchId, workspaceId: tenant.workspaceId },
+          select: {
+            drafts: { where: { status: 'SKIPPED' }, select: { id: true } },
+            sends: {
+              where: { OR: [{ deliveryState: 'UNCONFIRMED' }, { status: 'FAILED', deliveryState: null }] },
+              select: { draftId: true },
+            },
+          },
+        }),
+      );
+      if (stopped) {
+        const unresolved = new Set(stopped.sends.map(send => send.draftId));
+        for (const { id } of stopped.drafts) if (!unresolved.has(id)) skippedDraftIds.add(id);
+        for (const id of unresolved) skippedDraftIds.delete(id);
+      }
+    }
     const allSent = batch.drafts.every((draft) => sentDraftIds.has(draft.id));
     const allTerminal = batch.drafts.every(
       (draft) => sentDraftIds.has(draft.id) || skippedDraftIds.has(draft.id),
@@ -1485,10 +1516,156 @@ export class OutreachSendService {
     });
   }
 
+  // Commit the protocol result independently before updating business records.
+  // A crash before this commit remains unknown. Hard bounces also need their
+  // original suppression/writeback path and cannot be released by this review.
+  private async journalReceipt(
+    tenant: OutreachTenant, draft: OutreachDraft,
+    dispatch: Extract<DispatchDecision, { status: 'PERMITTED' }>,
+    mailboxAddress: string, messageId: string, statusCode: number, at: Date,
+  ) {
+    const { workspaceId } = tenant;
+    await this.prisma.withWorkspace(workspaceId, async tx => {
+      const row = await tx.outreachSend.findFirst({ where: {
+        workspaceId, id: dispatch.sendId, batchId: draft.batchId, draftId: draft.id,
+        mailboxAddress, messageId, deliveryState: 'UNCONFIRMED',
+      } });
+      if (!row || !messageId || dispatch.message.messageId !== messageId) mismatch();
+      const observedAt = at.toISOString();
+      await tx.outreachBatchEvent.create({ data: {
+        workspaceId, batchId: draft.batchId, actor: tenant.userId, type: receiptEvent,
+        detail: { draftId: draft.id, sendId: row.id, statusCode, observedAt,
+          fingerprint: receiptFingerprint(row, statusCode, observedAt) },
+      } });
+    });
+  }
+
+  async listHandoffs(tenant: OutreachTenant, batchId: string) {
+    if (!UUID_RE.test(batchId)) notFound();
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await requireReviewer(tx, tenant);
+      const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId },
+        select: { legacyHandoffUnconfirmed: true } });
+      if (!batch) notFound();
+      const pending = await tx.outreachSend.findMany({
+        where: { workspaceId, batchId, status: 'FAILED',
+          OR: [{ deliveryState: 'UNCONFIRMED' }, { deliveryState: null }] },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      if (!pending.length) return [];
+      const events = await tx.outreachBatchEvent.findMany({ where: {
+        workspaceId, batchId, type: { in: ['SEND_PERMITTED', receiptEvent, requestedEvent] },
+      } });
+      return pending.map(row => {
+        const evidence = handoffEvidence(row, events);
+        const known = evidence.known && !batch.legacyHandoffUnconfirmed;
+        return {
+          sendId: row.id, draftId: row.draftId, attempt: row.attempt, createdAt: row.createdAt.toISOString(),
+          mailboxDomain: row.mailboxAddress.split('@')[1] ?? null, messageId: known ? row.messageId : null,
+          known, proof: known ? evidence.proof : null, requested: evidence.requested,
+          statusCode: known ? evidence.receipt?.statusCode ?? null : null,
+        };
+      });
+    });
+  }
+
+  async reviewHandoff(tenant: OutreachTenant, batchId: string, input: HandoffInput) {
+    if (!UUID_RE.test(batchId)) notFound();
+    const { workspaceId, userId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
+      await lockFollowupClass(tx, workspaceId, 'shared');
+      await requireReviewer(tx, tenant);
+      await lockOutreachBatch(tx, workspaceId, batchId);
+      await lockOutreachReplyStop(tx, workspaceId);
+      const batch = await tx.outreachBatch.findFirst({
+        where: { workspaceId, id: batchId },
+        include: { drafts: { where: { status: { not: 'REJECTED' } } } },
+      });
+      if (!batch || batch.legacyHandoffUnconfirmed || !batch.contentHash) mismatch();
+      if (batch.sendLockToken && (!batch.sendLockedUntil || batch.sendLockedUntil > new Date())) {
+        conflict('OUTREACH_BATCH_SEND_IN_PROGRESS', '本批次仍在执行，请稍后刷新。');
+      }
+      const row = await tx.outreachSend.findFirst({
+        where: { workspaceId, batchId, id: input.sendId, messageId: input.messageId,
+          mailboxAddress: input.mailboxAddress },
+      });
+      if (!row?.messageId || !row.approvalId || !row.authorizationId || !row.authorizationUse) mismatch();
+      const events = await tx.outreachBatchEvent.findMany({
+        where: { workspaceId, batchId, type: { in: ['SEND_PERMITTED', receiptEvent, requestedEvent, confirmedEvent] },
+          detail: { path: ['sendId'], equals: row.id } },
+      });
+      const evidence = handoffEvidence(row, events);
+      if (!evidence.known) mismatch();
+      if (row.deliveryState !== 'UNCONFIRMED' || row.status !== 'FAILED') {
+        if (input.action === 'confirm' && evidence.confirmed && row.deliveryState === evidence.proof) {
+          return { state: row.deliveryState, replayed: true };
+        }
+        mismatch();
+      }
+      const drafts = batch.drafts.map(draft => ({
+        ...draft, recipientEmail: this.decryptDraftEmail(workspaceId, draft.recipientEmail),
+      }));
+      const draft = drafts.find(item => item.id === row.draftId);
+      if (!draft || draft.contentHash !== batch.contentHash || !draft.approvedAt || !draft.approvedBy ||
+          hashOutreachDrafts(drafts) !== batch.contentHash || row.subjectHash !== hashDraftField(draft.subject) ||
+          row.bodyHash !== hashDraftField(draft.body)) mismatch();
+      await lockOutreachContact(tx, workspaceId, draft.contactRef);
+      const recipient = this.crypto
+        ? this.crypto.decryptField(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
+        : row.recipientEmail;
+      if (recipient !== draft.recipientEmail) mismatch();
+      const approval = await tx.outreachBatchApproval.findFirst({
+        where: { workspaceId, batchId, id: row.approvalId, contentHash: batch.contentHash, state: 'APPROVED' },
+      });
+      const latest = await tx.outreachSend.findFirst({
+        where: { workspaceId, batchId, draftId: draft.id }, orderBy: { attempt: 'desc' },
+      });
+      // Confirm the original use, without reauthorizing it or changing expiry.
+      const consumed = await tx.campaignExecutionAuthorization.findFirst({
+        where: { workspaceId, id: row.authorizationId, uses: { gte: row.authorizationUse } },
+        select: { id: true },
+      });
+      if (!approval || !consumed || latest?.id !== row.id) mismatch();
+      if (evidence.jobId && !await tx.outreachSendJob.findFirst({ where: {
+        workspaceId, batchId, draftId: draft.id, id: evidence.jobId,
+        idempotencyKey: sendJobKey(batchId, draft.id, row.attempt), approvalId: row.approvalId,
+      } })) mismatch();
+      if (input.action === 'request' && evidence.requested) return { state: 'UNCONFIRMED', replayed: true };
+      const confirm = input.action === 'confirm';
+      if (confirm) {
+        if (!evidence.receipt || !evidence.proof) mismatch();
+        const accepted = evidence.proof === 'ACCEPTED';
+        // Nested withWorkspace joins this transaction, including the existing
+        // counters and outcome. This path never calls the transport or enqueues a job.
+        await this.finishDispatch(tenant, draft, {
+          status: 'PERMITTED', sendId: row.id, jobId: evidence.jobId,
+        }, {
+          status: accepted ? 'SENT' : 'FAILED', deliveryState: evidence.proof,
+          messageId: row.messageId, smtpStatusCode: evidence.receipt.statusCode,
+          ...(accepted ? { sentAt: new Date(evidence.receipt.observedAt) }
+            : { bounceType: 'SOFT', error: REAPPROVAL_REQUIRED }),
+        });
+        if (batch.status === 'QUEUED') {
+          await settleStoppedBatches(tx, workspaceId, [batchId], userId, { reason: 'receipt_review', sendId: row.id });
+        }
+      }
+      const state = confirm ? evidence.proof : 'UNCONFIRMED';
+      const detail = { sendId: row.id, draftId: row.draftId, attempt: row.attempt, state };
+      await tx.outreachBatchEvent.create({ data: { workspaceId, batchId, actor: userId,
+        type: confirm ? confirmedEvent : requestedEvent, detail } });
+      await tx.auditLog.create({ data: { workspaceId, realm: 'tenant', actorId: userId,
+        action: 'outreach.handoff.' + input.action, target: row.id, detail } });
+      await this.persistAuditPackage(tenant, batchId, userId);
+      return { state, replayed: false };
+    });
+  }
+
   private async finishDispatch(
     tenant: OutreachTenant,
     draft: OutreachDraft,
-    dispatch: Extract<DispatchDecision, { status: 'PERMITTED' }>,
+    dispatch: Pick<Extract<DispatchDecision, { status: 'PERMITTED' }>, 'status' | 'sendId' | 'jobId'>,
     receipt: Prisma.OutreachSendUpdateInput & { status: 'SENT' | 'FAILED'; deliveryState: string },
   ): Promise<void> {
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
