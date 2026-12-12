@@ -4,22 +4,61 @@ import { ChannelAuthorizationCleanup } from '../accounts/channel-authorization-c
 import { ChannelAssetCleanup } from '../assets/channel-asset-cleanup.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChannelCleanupWorker } from '../cleanup/channel-cleanup.worker.js';
-import { ChannelDatabaseError, channelDatabaseErrorCode } from '../persistence/channel-database.js';
+import {
+  ChannelDatabaseError,
+  channelDatabaseErrorCode,
+  type ChannelSchemaStatus,
+} from '../persistence/channel-database.js';
 import { ChatCommandStagingCleanup } from '../chat/chat-command-staging-cleanup.service.js';
 import { ChatHooksService } from '../chat/chat-hooks.service.js';
 import { ChatCommandWorkerService } from '../chat/chat-command-worker.service.js';
 import { ChatPlatformDeliveryWorkerService } from '../chat/chat-platform-delivery-worker.service.js';
 import { PublishWorker } from '../publishing/publish-worker.service.js';
+import {
+  buildChannelRuntimeManifest,
+  computeChannelLoopBackoffMs,
+  computeChannelLoopMaxBackoffMs,
+  type ChannelRuntimeManifest,
+} from './channel-runtime-manifest.js';
 import { ChannelRuntimeRepository } from './channel-runtime.repository.js';
+
+export interface ChannelWorkerLoopState {
+  name: string;
+  kind: 'heartbeat' | 'poll';
+  intervalMs: number;
+  maxBackoffMs: number;
+  inFlight: boolean;
+  runs: number;
+  successes: number;
+  failures: number;
+  consecutiveFailures: number;
+  nextDelayMs: number;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  lastErrorCode: string | null;
+}
+
+export interface ChannelWorkerStatus {
+  workerId: string | null;
+  running: boolean;
+  startedAt: string | null;
+  manifest: ChannelRuntimeManifest;
+  loops: ChannelWorkerLoopState[];
+}
 
 @Injectable()
 export class ChannelWorker {
   private readonly logger = new Logger(ChannelWorker.name);
   private workerId = '';
-  private readonly timers: NodeJS.Timeout[] = [];
+  private startedAt: string | null = null;
+  private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly loopStates = new Map<string, ChannelWorkerLoopState>();
+  private readonly nextWarningAt = new Map<string, number>();
   private running = false;
   private publishStop: AbortController | undefined;
+  private initialHeartbeat: Promise<boolean> | undefined;
 
   constructor(
     private readonly runtime: ChannelRuntimeRepository,
@@ -34,39 +73,102 @@ export class ChannelWorker {
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
   ) {}
 
-  start(): void {
+  start(options?: { schema?: ChannelSchemaStatus }): ChannelRuntimeManifest {
     if (!this.config.CHANNEL_DATABASE_URL) throw new ChannelDatabaseError('CHANNEL_DATABASE_NOT_CONFIGURED');
-    if (this.running) return;
+    if (this.running) return this.getManifest();
     this.running = true;
     const workerId = randomUUID();
     this.workerId = workerId;
+    this.startedAt = new Date().toISOString();
+    this.loopStates.clear();
+    this.nextWarningAt.clear();
     const publishStop = new AbortController();
     this.publishStop = publishStop;
-    this.schedule('heartbeat', this.config.worker.heartbeatMs, async () => {
-      await this.runtime.heartbeat(workerId, this.publishing.executionRoutes());
+
+    const manifest = this.getManifest();
+    const firstHeartbeat = this.schedule('heartbeat', 'heartbeat', this.config.worker.heartbeatMs, async () => {
+      await this.runtime.heartbeat(workerId, this.publishing.executionRoutes(), {
+        chatDeliveryReadyByConfig: manifest.capabilities.chatDeliveryReadyByConfig,
+        contentEvidenceConfigured: manifest.dependencies.contentEvidence.configured,
+      });
     });
-    this.schedule('leases', this.config.worker.pollMs, async () => {
+    this.initialHeartbeat = firstHeartbeat.then(async () => {
+      if (!this.running || this.workerId !== workerId) return false;
+      if (!this.loopStates.get('heartbeat')?.successes) {
+        await this.stop();
+        return false;
+      }
+      this.logger.log(JSON.stringify({
+        event: 'channel_worker.started',
+        workerId,
+        pid: process.pid,
+        schema: options?.schema ?? null,
+        manifest,
+      }));
+      this.startPolling(workerId, publishStop);
+      return true;
+    });
+    return manifest;
+  }
+
+  private startPolling(workerId: string, publishStop: AbortController): void {
+    this.schedule('leases', 'poll', this.config.worker.pollMs, async () => {
       await this.runtime.reclaimExpiredAccountLeases();
     });
-    this.schedule('facebook-authorization-cleanup', this.config.worker.pollMs, () => this.authorizationCleanup.tick());
-    this.schedule('publish-asset-cleanup', this.config.worker.pollMs, () => this.assetCleanup.tick());
-    this.schedule('channel-cleanup-requests', this.config.worker.pollMs, () => this.channelCleanup.tick());
-    this.schedule('publish-tasks', this.config.worker.pollMs, () => this.publishing.tick(workerId, publishStop.signal));
-    this.schedule('chat-staging-cleanup', this.config.worker.pollMs, async () => { await this.chatStagingCleanup.tick(); });
-    this.schedule('chat-commands', this.config.worker.pollMs, async () => { await this.chatCommands.tick(workerId); });
-    this.schedule('chat-deliveries', this.config.worker.pollMs, async () => { await this.chatDeliveries.tick(workerId); });
-    this.schedule('chat-webhook-recovery', this.config.worker.pollMs, async () => { await this.chatHooks.recoverPendingReceipts('worker:' + workerId); });
-    this.logger.log('渠道 Worker 已启动');
+    this.schedule('facebook-authorization-cleanup', 'poll', this.config.worker.pollMs, () => this.authorizationCleanup.tick());
+    this.schedule('publish-asset-cleanup', 'poll', this.config.worker.pollMs, () => this.assetCleanup.tick());
+    this.schedule('channel-cleanup-requests', 'poll', this.config.worker.pollMs, () => this.channelCleanup.tick());
+    this.schedule('publish-tasks', 'poll', this.config.worker.pollMs, () => this.publishing.tick(workerId, publishStop.signal));
+    this.schedule('chat-staging-cleanup', 'poll', this.config.worker.pollMs, async () => {
+      await this.chatStagingCleanup.tick();
+    });
+    this.schedule('chat-commands', 'poll', this.config.worker.pollMs, async () => {
+      await this.chatCommands.tick(workerId);
+    });
+    this.schedule('chat-deliveries', 'poll', this.config.worker.pollMs, async () => {
+      await this.chatDeliveries.tick(workerId);
+    });
+    this.schedule('chat-webhook-recovery', 'poll', this.config.worker.pollMs, async () => {
+      await this.chatHooks.recoverPendingReceipts('worker:' + workerId);
+    });
+  }
+
+  async waitForInitialHeartbeat(): Promise<void> {
+    if (!await this.initialHeartbeat) throw new ChannelDatabaseError('CHANNEL_WORKER_INITIAL_HEARTBEAT_FAILED');
+  }
+
+  getManifest(): ChannelRuntimeManifest {
+    return buildChannelRuntimeManifest(this.config, {
+      service: 'channel-worker',
+      workerId: this.workerId || null,
+      startedAt: this.startedAt,
+      activePublishRoutes: this.publishing.executionRoutes(),
+    });
+  }
+
+  getStatus(): ChannelWorkerStatus {
+    return {
+      workerId: this.workerId || null,
+      running: this.running && Boolean(this.loopStates.get('heartbeat')?.successes),
+      startedAt: this.startedAt,
+      manifest: this.getManifest(),
+      loops: [...this.loopStates.values()].map((state) => ({ ...state })),
+    };
   }
 
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
     this.publishStop?.abort();
-    for (const timer of this.timers.splice(0)) clearInterval(timer);
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
 
     const markStopped = this.runtime.stopHeartbeat(this.workerId).catch((error: unknown) => {
-      this.logger.warn('渠道 Worker 停止标记未写入 ' + channelDatabaseErrorCode(error));
+      this.logger.warn(JSON.stringify({
+        event: 'channel_worker.stop_heartbeat_failed',
+        workerId: this.workerId,
+        errorCode: channelDatabaseErrorCode(error),
+      }));
     });
     const pending = [...this.inFlight.values(), markStopped];
     let timer: NodeJS.Timeout | undefined;
@@ -75,19 +177,114 @@ export class ChannelWorker {
     });
     const drained = await Promise.race([Promise.allSettled(pending).then(() => true), timeout]);
     clearTimeout(timer);
-    if (!drained) this.logger.warn('渠道 Worker 停止等待超时');
-    this.logger.log('渠道 Worker 已停止');
+    if (!drained) {
+      this.logger.warn(JSON.stringify({
+        event: 'channel_worker.stop_timeout',
+        workerId: this.workerId,
+        stopTimeoutMs: this.config.worker.stopTimeoutMs,
+      }));
+    }
+    this.logger.log(JSON.stringify({
+      event: 'channel_worker.stopped',
+      workerId: this.workerId,
+      drained,
+      loops: [...this.loopStates.values()].map((state) => ({
+        name: state.name,
+        runs: state.runs,
+        successes: state.successes,
+        failures: state.failures,
+        consecutiveFailures: state.consecutiveFailures,
+        lastErrorCode: state.lastErrorCode,
+      })),
+    }));
   }
 
-  private schedule(name: string, everyMs: number, action: () => Promise<void>): void {
-    const tick = () => {
-      if (!this.running || this.inFlight.has(name)) return;
-      const pending = action().catch((error: unknown) => {
-        this.logger.warn(`渠道 Worker ${name} 本轮失败 ${channelDatabaseErrorCode(error)}`);
-      }).finally(() => { this.inFlight.delete(name); });
-      this.inFlight.set(name, pending);
+  private schedule(
+    name: string,
+    kind: 'heartbeat' | 'poll',
+    everyMs: number,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    const state: ChannelWorkerLoopState = {
+      name,
+      kind,
+      intervalMs: everyMs,
+      maxBackoffMs: computeChannelLoopMaxBackoffMs(everyMs, kind),
+      inFlight: false,
+      runs: 0,
+      successes: 0,
+      failures: 0,
+      consecutiveFailures: 0,
+      nextDelayMs: everyMs,
+      lastAttemptAt: null,
+      lastSuccessAt: null,
+      lastFailureAt: null,
+      lastErrorCode: null,
     };
-    this.timers.push(setInterval(tick, everyMs));
-    tick();
+    this.loopStates.set(name, state);
+
+    const warnThrottleMs = Math.min(60_000, Math.max(5_000, everyMs * 4));
+
+    const run = (): Promise<void> => {
+      if (!this.running || this.inFlight.has(name)) return Promise.resolve();
+      state.inFlight = true;
+      state.runs += 1;
+      state.lastAttemptAt = new Date().toISOString();
+
+      const pending = action()
+        .then(() => {
+          const previousFailures = state.consecutiveFailures;
+          state.successes += 1;
+          state.consecutiveFailures = 0;
+          state.nextDelayMs = everyMs;
+          state.lastSuccessAt = new Date().toISOString();
+          this.nextWarningAt.delete(name);
+          if (previousFailures > 0) {
+            this.logger.log(JSON.stringify({
+              event: 'channel_worker.loop_recovered',
+              workerId: this.workerId,
+              loop: name,
+              previousFailures,
+              nextIntervalMs: everyMs,
+            }));
+          }
+        })
+        .catch((error: unknown) => {
+          const errorCode = channelDatabaseErrorCode(error);
+          state.failures += 1;
+          state.consecutiveFailures += 1;
+          state.lastFailureAt = new Date().toISOString();
+          state.lastErrorCode = errorCode;
+          state.nextDelayMs = computeChannelLoopBackoffMs(everyMs, state.consecutiveFailures, kind);
+          const now = Date.now();
+          const nextAllowed = this.nextWarningAt.get(name) ?? 0;
+          if (state.consecutiveFailures === 1 || now >= nextAllowed) {
+            this.nextWarningAt.set(name, now + warnThrottleMs);
+            this.logger.warn(JSON.stringify({
+              event: 'channel_worker.loop_failed',
+              workerId: this.workerId,
+              loop: name,
+              errorCode,
+              consecutiveFailures: state.consecutiveFailures,
+              nextRetryInMs: state.nextDelayMs,
+            }));
+          }
+        })
+        .finally(() => {
+          state.inFlight = false;
+          this.inFlight.delete(name);
+          if (!this.running) return;
+          const handle = setTimeout(() => {
+            this.timers.delete(name);
+            void run();
+          }, state.nextDelayMs);
+          this.timers.set(name, handle);
+        });
+
+      this.inFlight.set(name, pending);
+      return pending;
+    };
+
+    return run();
   }
 }

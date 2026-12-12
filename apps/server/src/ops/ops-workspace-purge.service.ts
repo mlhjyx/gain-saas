@@ -332,6 +332,13 @@ export class OpsWorkspacePurgeService {
       const where = { workspaceId };
       const tableDeletions: Array<[string, () => Promise<{ count: number }>]> = [
         ['workspace_join_request', () => purgeJoinRequests(tx, workspaceId)],
+        ['purchase_event', () => tx.purchaseEvent.deleteMany({ where })],
+        ['purchase_link', () => tx.purchaseLink.deleteMany({ where })],
+        ['purchase_source', () => tx.purchaseSource.deleteMany({ where })],
+        ['purchase_project', () => tx.purchaseProject.deleteMany({ where })],
+        ['purchase_buyer', () => tx.purchaseBuyer.deleteMany({ where })],
+        ['purchase_mode', () => tx.purchaseMode.deleteMany({ where })],
+        ['content_evidence_draft', () => tx.contentEvidenceDraft.deleteMany({ where })],
         ['followup_outbox', async () => ({ count: await tx.$executeRaw`
           DELETE FROM public.followup_outbox WHERE workspace_id = ${workspaceId}::uuid
         ` })],

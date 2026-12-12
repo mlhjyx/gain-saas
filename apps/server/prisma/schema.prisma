@@ -78,6 +78,8 @@ model Workspace {
   outreachSends            OutreachSend[]
   outreachAuditPackages    OutreachAuditPackage[]
   outreachReplies          OutreachReply[]
+  purchaseMode PurchaseMode?
+  evidenceDrafts ContentEvidenceDraft[]
   qgos        Qgo[]
   saos        Sao[]
   opportunityOutcomes OpportunityOutcome[]
@@ -1328,6 +1330,7 @@ model Membership {
   workspace Workspace @relation(fields: [workspaceId], references: [id])
 
   followupEngagements FollowupEngagement[]
+  purchaseProjects PurchaseProject[]
 
   @@unique([userId, workspaceId])
   @@unique([workspaceId, id])
@@ -1861,6 +1864,7 @@ model FollowupDelivery {
   qualifiedLead QualifiedLead           @relation(fields: [workspaceId, qualifiedLeadId], references: [workspaceId, id], onDelete: Cascade)
   campaign     Campaign?                @relation(fields: [workspaceId, campaignId], references: [workspaceId, id], onDelete: Restrict)
   contactPlans FollowupContactPlanRef[]
+  purchaseSources PurchaseSource[]
 
   touches FollowupTouch[]
 
@@ -2119,4 +2123,145 @@ model FollowupOutbox {
 
   @@id([workspaceId, eventId])
   @@map("followup_outbox")
+}
+
+/// Absence means legacy. A paused tenant can never fall back to a second writer.
+model PurchaseMode {
+  workspaceId     String @id @map("workspace_id") @db.Uuid
+  sellerCompanyId String @map("seller_company_id") @db.Uuid
+  mode            String
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  buyers          PurchaseBuyer[]
+  projects        PurchaseProject[]
+  sources         PurchaseSource[]
+  events          PurchaseEvent[]
+
+  @@unique([workspaceId, sellerCompanyId])
+  @@map("purchase_mode")
+}
+
+/// A tenant-confirmed commercial relationship, not a second verified company.
+model PurchaseBuyer {
+  id              String @id @default(uuid()) @db.Uuid
+  workspaceId     String @map("workspace_id") @db.Uuid
+  sellerCompanyId String @map("seller_company_id") @db.Uuid
+  canonicalId     String? @map("canonical_id") @db.Uuid
+  name            String
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  projects        PurchaseProject[]
+
+  @@unique([workspaceId,id])
+  @@unique([workspaceId,canonicalId])
+  @@map("purchase_buyer")
+}
+
+model PurchaseProject {
+  id                 String @id @default(uuid()) @db.Uuid
+  workspaceId        String @map("workspace_id") @db.Uuid
+  sellerCompanyId    String @map("seller_company_id") @db.Uuid
+  buyerId            String? @map("buyer_id") @db.Uuid
+  ownerMembershipId  String? @map("owner_membership_id") @db.Uuid
+  version            Int @default(1)
+  state              String @default("pending")
+  title              String
+  products           String[] @default([])
+  participants       String[] @default([])
+  nextStep           String @default("") @map("next_step")
+  transactionRef     String? @map("transaction_ref")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz
+  scope              PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  owner              Membership? @relation(fields: [workspaceId,ownerMembershipId], references: [workspaceId,id], onDelete: Restrict)
+  buyer              PurchaseBuyer? @relation(fields: [workspaceId,buyerId], references: [workspaceId,id], onDelete: Restrict)
+  links              PurchaseLink[]
+  events             PurchaseEvent[]
+
+  @@unique([workspaceId,id])
+  @@unique([workspaceId,transactionRef])
+  @@index([workspaceId,ownerMembershipId,state])
+  @@index([workspaceId,buyerId])
+  @@map("purchase_project")
+}
+
+/// Immutable source revisions. Manual statements cannot impersonate a verified integration.
+model PurchaseSource {
+  id              String @id @default(uuid()) @db.Uuid
+  workspaceId     String @map("workspace_id") @db.Uuid
+  sellerCompanyId String @map("seller_company_id") @db.Uuid
+  kind            String
+  origin          String
+  account         String
+  externalId      String @map("external_id")
+  revision        Int @default(1)
+  digest          String @db.Char(64)
+  summary         String
+  deliveryId      String? @map("delivery_id") @db.Uuid
+  threadId        String? @map("thread_id") @db.Uuid
+  occurredAt      DateTime @map("occurred_at") @db.Timestamptz
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  delivery        FollowupDelivery? @relation(fields: [workspaceId,deliveryId], references: [workspaceId,id], onDelete: Restrict)
+  links           PurchaseLink[]
+  events          PurchaseEvent[]
+
+  @@unique([workspaceId,id])
+  @@unique([workspaceId,origin,kind,account,externalId,revision], map: "purchase_origin_revision_key")
+  @@index([workspaceId,threadId])
+  @@index([workspaceId,deliveryId])
+  @@map("purchase_source")
+}
+
+model PurchaseLink {
+  workspaceId String @map("workspace_id") @db.Uuid
+  projectId   String @map("project_id") @db.Uuid
+  sourceId    String @map("source_id") @db.Uuid
+  active      Boolean @default(true)
+  project     PurchaseProject @relation(fields: [workspaceId,projectId], references: [workspaceId,id], onDelete: Restrict)
+  source      PurchaseSource @relation(fields: [workspaceId,sourceId], references: [workspaceId,id], onDelete: Restrict)
+
+  @@id([workspaceId,projectId,sourceId])
+  @@index([workspaceId,sourceId,active])
+  @@map("purchase_link")
+}
+
+/// The event is also the durable idempotency receipt. One command, one commit.
+model PurchaseEvent {
+  id          String @id @default(uuid()) @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  projectId   String? @map("project_id") @db.Uuid
+  sourceId    String? @map("source_id") @db.Uuid
+  commandId   String @map("command_id") @db.Uuid
+  digest      String @db.Char(64)
+  actorId     String? @map("actor_id") @db.Uuid
+  kind        String
+  version     Int?
+  occurredAt  DateTime @map("occurred_at") @db.Timestamptz
+  recordedAt  DateTime @default(now()) @map("recorded_at") @db.Timestamptz
+  detail      Json
+  scope       PurchaseMode @relation(fields:[workspaceId],references:[workspaceId],onDelete: Restrict)
+  project     PurchaseProject? @relation(fields: [workspaceId,projectId], references: [workspaceId,id], onDelete: Restrict)
+  source      PurchaseSource? @relation(fields: [workspaceId,sourceId], references: [workspaceId,id], onDelete: Restrict)
+
+  @@unique([workspaceId,commandId])
+  @@unique([workspaceId,projectId,version])
+  @@map("purchase_event")
+}
+
+model ContentEvidenceDraft {
+  id          String @id @default(uuid()) @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  actorId     String @map("actor_id") @db.Uuid
+  companyId   String @map("company_id") @db.Uuid
+  purpose     String
+  textHash    String @map("text_hash") @db.Char(64)
+  snapshot    Json
+  actionKey   String? @map("action_key")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  workspace   Workspace @relation(fields:[workspaceId],references:[id],onDelete: Restrict)
+
+  @@index([workspaceId,purpose,textHash])
+  @@index([workspaceId,actionKey])
+  @@map("content_evidence_draft")
 }

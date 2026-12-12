@@ -101,6 +101,7 @@ function sha(value: object) {
 export function sourceProducts(icp: Row, live: Row[]) {
   const attrs = followupRecord(icp.companyAttributes);
   if (!attrs || attrs.inputBasis === 'selection_canceled_all') return null;
+  const legacyOfferingIds: string[] = [];
   const productRefs: ProductFacts['productRefs'] = [];
   const frozen = followupRecord(attrs.product_scope);
   let products: string[] = [];
@@ -152,6 +153,9 @@ export function sourceProducts(icp: Row, live: Row[]) {
     for (const name of products) {
       const matches = live.filter(item => normalized(item.name) === normalized(name));
       if (matches.length !== 1 || !activeOffering(matches[0])) return null;
+      // For content matching only. Keep the frozen identity and digest of old drafts unchanged.
+      const liveId = followupUuid(matches[0]?.id);
+      if (liveId) legacyOfferingIds.push(liveId);
     }
   }
   const targetMarkets = strings(frozen?.targetMarkets ?? icp.targetMarkets);
@@ -160,7 +164,7 @@ export function sourceProducts(icp: Row, live: Row[]) {
     seller: icp.companyId, profile: icp.id, version: icp.version, basis: attrs.inputBasis ?? null,
     products, productRefs, targetMarkets, buyerRoles,
   });
-  return { products, facts: { productDigest, productRefs, targetMarkets, buyerRoles } };
+  return { products, legacyOfferingIds, facts: { productDigest, productRefs, targetMarkets, buyerRoles } };
 }
 
 function ownerState(delivery: Delivery, userId: string) {
@@ -382,7 +386,7 @@ export async function readDraftHandoff(
       roles: role !== 'admin' ? [] : [...new Set(rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
         .map(item => text(item.title) || text(item.department)).filter(Boolean))],
     } : null,
-    companyName: '', countryCode: '', sellerCompanyId: null as string | null, products: [] as string[],
+    companyName: '', countryCode: '', sellerCompanyId: null as string | null, products: [] as string[], legacyOfferingIds: [] as string[],
     source: null as DraftSource | null, liveValidUntil: null as Date | null,
   };
   if (!delivery || issue === 'conflict') return result;
@@ -445,6 +449,7 @@ export async function readDraftHandoff(
   } catch {
     return { ...result, issue: 'checkFailed' };
   }
+  result.legacyOfferingIds = scope.legacyOfferingIds;
   result.source = sourceIdentity(delivery, seller, scope.facts);
   return result;
 }

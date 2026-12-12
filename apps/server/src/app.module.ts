@@ -1,3 +1,4 @@
+import { ContentEvidenceModule } from './content-evidence/content-evidence.module.js';
 import { Module } from '@nestjs/common';
 import { APP_INTERCEPTOR } from '@nestjs/core';
 import { IdempotencyInterceptor } from './shared/idempotency.interceptor.js';
@@ -24,7 +25,7 @@ import { CooperationModule } from './cooperation/cooperation.module.js';
  * 三个登录域/三条 guard 链在这里汇聚,边界负向测试对应 PRD E1。
  */
 @Module({
-  imports: [ConfigModule, TenantModule, OpsModule, ServiceModule, BffModule, CampaignModule, OutreachModule, ChannelsModule, R4Module, CooperationModule],
+  imports: [ConfigModule, TenantModule, OpsModule, ServiceModule, BffModule, CampaignModule, OutreachModule, ContentEvidenceModule, ChannelsModule, R4Module, CooperationModule],
   controllers: [HealthController],
   providers: [
     PrismaService,

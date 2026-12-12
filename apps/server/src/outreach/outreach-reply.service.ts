@@ -13,6 +13,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { settleStoppedBatches } from './outreach-handoff.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
@@ -273,11 +274,12 @@ export class OutreachReplyService {
       }
       if (shouldAutoStop) await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, input.contactRef);
-      const sao = saoId ? await tx.sao.findFirst({
+      const legacy = saoId && !await tx.purchaseMode.findUnique({ where: { workspaceId } });
+      const sao = legacy ? await tx.sao.findFirst({
         where: { id: saoId, workspaceId },
         select: { id: true, state: true, qgo: { select: { leadRef: true, canonicalCompanyRef: true, icpRef: true } } },
       }) : null;
-      if (saoId && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
+      if (legacy && !sao) invalid('VALIDATION_ERROR', 'saoId 不属于当前工作空间');
       if (commandId) {
         await lockOutcomeCommand(tx, workspaceId, 'reply', commandId);
         const replay = await tx.outreachReply.findUnique({
@@ -390,34 +392,14 @@ export class OutreachReplyService {
         });
       }
       // 收到有效回信/退订/投诉后自动刹停同联系人及同公司其他待发队列，避免多通道撞车打扰买家。
-      // 绝不把同公司其他联系人误写入 OPT_OUT 永久拉黑，仅取消在途 PENDING job 与待发 APPROVED 草稿。
+      // 绝不把同公司其他联系人误写入 OPT_OUT 永久拉黑，取消待发作业，并停止已批准或待重审的同企业草稿。
       if (
         shouldAutoStop &&
         tx.outreachDraft?.findMany &&
         tx.outreachSendJob?.updateMany
       ) {
-        const candidateDrafts = await tx.outreachDraft.findMany({
-          where: {
-            workspaceId: workspaceId,
-            status: { in: ['DRAFT', 'APPROVED'] },
-          },
-          select: {
-            id: true,
-            contactRef: true,
-            companyName: true,
-            recipientEmail: true,
-            status: true,
-          },
-          take: 500,
-        });
         let targetCompanyKey = normalizeCompanyKey(input.companyName);
         if (!targetCompanyKey) {
-          const sameContactDraft = candidateDrafts.find(
-            (d) => d.contactRef === input.contactRef && normalizeCompanyKey(d.companyName),
-          );
-          targetCompanyKey = normalizeCompanyKey(sameContactDraft?.companyName);
-        }
-        if (!targetCompanyKey && tx.outreachDraft.findFirst) {
           const histDraft = await tx.outreachDraft.findFirst({
             where: {
               workspaceId: workspaceId,
@@ -431,61 +413,100 @@ export class OutreachReplyService {
         }
         const targetCorpDomain = corporateEmailDomain(recipientEmail);
 
-        const matchedDraftIds: string[] = [];
-        const matchedSiblingApprovedIds: string[] = [];
-        for (const d of candidateDrafts) {
-          const isSameContact = d.contactRef === input.contactRef;
-          const isSameCompany =
-            Boolean(targetCompanyKey) && normalizeCompanyKey(d.companyName) === targetCompanyKey;
-          let isSameDomain = false;
-          if (!isSameContact && !isSameCompany && targetCorpDomain && d.recipientEmail) {
-            const plain = this.crypto
-              ? this.crypto.decryptNullableField(
-                  workspaceId,
-                  d.recipientEmail,
-                  OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL,
-                )
-              : d.recipientEmail;
-            isSameDomain = corporateEmailDomain(plain) === targetCorpDomain;
-          }
-          if (isSameContact || isSameCompany || isSameDomain) {
-            matchedDraftIds.push(d.id);
-            if (!isSameContact && d.status === 'APPROVED') {
-              matchedSiblingApprovedIds.push(d.id);
+        let after: string | undefined;
+        for (;;) {
+          const candidateDrafts = await tx.outreachDraft.findMany({
+            where: {
+              workspaceId,
+              ...(after && { id: { gt: after } }),
+              OR: [
+                { status: { in: ['DRAFT', 'APPROVED'] } },
+                // A confirmed temporary failure can otherwise be reapproved after a sibling replies.
+                { status: 'FAILED', batch: { status: 'QUEUED' } },
+              ],
+            },
+            select: {
+              id: true,
+              contactRef: true,
+              companyName: true,
+              recipientEmail: true,
+              status: true,
+            },
+            orderBy: { id: 'asc' },
+            take: 500,
+          });
+          const matchedDraftIds: string[] = [];
+          const siblingIds: string[] = [];
+          for (const d of candidateDrafts) {
+            const isSameContact = d.contactRef === input.contactRef;
+            const isSameCompany =
+              Boolean(targetCompanyKey) && normalizeCompanyKey(d.companyName) === targetCompanyKey;
+            let isSameDomain = false;
+            if (!isSameContact && !isSameCompany && targetCorpDomain && d.recipientEmail) {
+              const plain = this.crypto
+                ? this.crypto.decryptNullableField(
+                    workspaceId,
+                    d.recipientEmail,
+                    OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL,
+                  )
+                : d.recipientEmail;
+              isSameDomain = corporateEmailDomain(plain) === targetCorpDomain;
+            }
+            if (isSameContact || isSameCompany || isSameDomain) {
+              matchedDraftIds.push(d.id);
+              if (!isSameContact && (d.status === 'APPROVED' || d.status === 'FAILED')) {
+                siblingIds.push(d.id);
+              }
             }
           }
-        }
-        if (matchedDraftIds.length > 0) {
-          const cancelled = await tx.outreachSendJob.updateMany({
-            where: {
-              workspaceId: workspaceId,
-              draftId: { in: matchedDraftIds },
-              state: 'PENDING',
-            },
-            data: {
-              state: 'CANCELLED',
-              claimToken: null,
-              lastError:
-                matchedSiblingApprovedIds.length > 0
-                  ? 'AUTO_STOPPED_COMPANY_REPLIED'
-                  : 'AUTO_STOPPED_CONTACT_REPLIED',
-            },
-          });
-          stoppedJobsCount = cancelled.count ?? 0;
-        }
-        if (matchedSiblingApprovedIds.length > 0 && tx.outreachDraft.updateMany) {
-          const skipped = await tx.outreachDraft.updateMany({
-            where: {
-              workspaceId: workspaceId,
-              id: { in: matchedSiblingApprovedIds },
-              status: 'APPROVED',
-            },
-            data: {
-              status: 'SKIPPED',
-              rejectionReason: '同公司已有联系人回信，系统已自动停止其他在途跟进避免重复打扰',
-            },
-          });
-          stoppedCompanyDraftsCount = skipped.count ?? 0;
+          if (matchedDraftIds.length > 0) {
+            const cancelled = await tx.outreachSendJob.updateMany({
+              where: {
+                workspaceId: workspaceId,
+                draftId: { in: matchedDraftIds },
+                state: 'PENDING',
+              },
+              data: {
+                state: 'CANCELLED',
+                claimToken: null,
+                lastError:
+                  siblingIds.length > 0
+                    ? 'AUTO_STOPPED_COMPANY_REPLIED'
+                    : 'AUTO_STOPPED_CONTACT_REPLIED',
+              },
+            });
+            stoppedJobsCount += cancelled.count;
+          }
+          if (siblingIds.length > 0) {
+            const skipped = await tx.outreachDraft.updateManyAndReturn({
+              where: {
+                workspaceId: workspaceId,
+                id: { in: siblingIds },
+                status: { in: ['APPROVED', 'FAILED'] },
+              },
+              data: {
+                status: 'SKIPPED',
+                rejectionReason: '同公司已有联系人回信，系统已自动停止其他在途跟进避免重复打扰',
+              },
+              select: { batchId: true },
+            });
+            stoppedCompanyDraftsCount += skipped.length;
+            if (skipped.length) {
+              // Approval takes the batch lock before the reply-stop lock. Never
+              // wait in the opposite order, or race an active sender's settlement.
+              const ids = [...new Set(skipped.map(d => d.batchId))];
+              const idle = await tx.$queryRaw<{ id: string }[]>`
+                SELECT id FROM public.outreach_batch
+                WHERE workspace_id = ${workspaceId}::uuid AND id = ANY(${ids}::uuid[])
+                  AND status = 'QUEUED' AND (send_lock_token IS NULL OR send_locked_until <= clock_timestamp())
+                FOR UPDATE SKIP LOCKED
+              `;
+              await settleStoppedBatches(tx, workspaceId, idle.map(batch => batch.id),
+                actor.kind === 'service' ? actor.principalId : actor.userId, { reason: 'company_reply', replyId: reply.id });
+            }
+          }
+          if (candidateDrafts.length < 500) break;
+          after = candidateDrafts[candidateDrafts.length - 1]!.id;
         }
         if ((stoppedJobsCount > 0 || stoppedCompanyDraftsCount > 0) && tx.notification?.create) {
           await tx.notification.create({
@@ -511,7 +532,7 @@ export class OutreachReplyService {
         });
       }
       // 12-3 接缝：只有 REPLY 且显式给了 SAO 时回写弱信号，sourceEventId=reply.id 保证幂等。
-      if (saoId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE') {
+      if (legacy && saoId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE') {
         const existing = await tx.opportunityOutcome.findUnique({
           where: { saoId_sourceEventId: { saoId, sourceEventId: reply.id } },
           select: { id: true },
@@ -544,7 +565,7 @@ export class OutreachReplyService {
           detail: { replyId: reply.id, kind, classification, suppressed: shouldSuppress, stoppedJobsCount, stoppedCompanyDraftsCount },
         } });
       }
-      if (!origin && (kind === 'BOUNCE' || kind === 'REPLY')) {
+      if (!origin && (kind === 'BOUNCE' || (kind === 'REPLY' && (!saoId || legacy)))) {
         const eventType = kind === 'REPLY' ? (classification === 'OUT_OF_OFFICE' ? 'out_of_office' : 'seller_reported_reply')
           : (input.hardBounce ?? shouldSuppress) ? 'bounce_invalid_address' : 'bounce_temporary';
         const candidate = eventType === 'seller_reported_reply' && sao?.state === 'ACCEPTED' && sao.qgo

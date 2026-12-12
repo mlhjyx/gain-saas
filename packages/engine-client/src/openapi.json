@@ -4843,6 +4843,72 @@
         ]
       }
     },
+    "/api/v1/companies/{companyId}/content-evidence/current": {
+      "post": {
+        "operationId": "ContentCurrentController_current_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionCheck"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "current"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "current": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "交接前仅复核所引事实与产品修订，返回是否仍有效",
+        "tags": [
+          "Companies"
+        ]
+      }
+    },
     "/api/v1/companies": {
       "post": {
         "description": "支持 Idempotency-Key 头：同 key 重放返回首次结果，不重复创建（PRD 11.16）。",
@@ -5937,6 +6003,64 @@
           "acquisition:read"
         ],
         "description": "理解阶段抽取出的结构化产品/服务，每条带来源页 URL 与原文片段。数组响应，不分页。"
+      }
+    },
+    "/api/v1/companies/{companyId}/content-evidence": {
+      "post": {
+        "description": "按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。零模型调用、不出网、不写库、不消费 Execution Budget Grant；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。",
+        "operationId": "CompanyController_evaluateContentEvidence_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContentEvidenceRequestDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ContentEvidenceResponseDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "产品事实确定性取材与文稿发前复核（邮件 / WhatsApp / 社媒 / 独立站）",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ]
       }
     },
     "/api/v1/companies/{companyId}/market-recommendations": {
@@ -24845,6 +24969,58 @@
           "messageId"
         ]
       },
+      "VersionCheck": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "offeringIds": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "email",
+              "whatsapp",
+              "social"
+            ]
+          },
+          "evidenceIds": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "versions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "fingerprints": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "workspaceId",
+          "offeringIds",
+          "purpose",
+          "evidenceIds",
+          "versions",
+          "fingerprints"
+        ]
+      },
       "PublicContactDto": {
         "type": "object",
         "properties": {
@@ -25242,6 +25418,699 @@
           "evidence",
           "confidence",
           "createdAt"
+        ]
+      },
+      "ContentEvidenceOfferingSummaryDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "example": "VP-100 氟橡胶真空泵密封件"
+          },
+          "description": {
+            "type": "string",
+            "nullable": true
+          },
+          "source": {
+            "type": "string",
+            "nullable": true
+          },
+          "sourceUrl": {
+            "type": "string",
+            "nullable": true
+          },
+          "modelCodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "snapshotDigest": {
+            "type": "string",
+            "description": "当前产品快照 SHA-256 指纹"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "source",
+          "sourceUrl",
+          "modelCodes",
+          "snapshotDigest"
+        ]
+      },
+      "ContentEvidenceUnitQuantityDto": {
+        "type": "object",
+        "properties": {
+          "dimension": {
+            "type": "string",
+            "example": "pressure"
+          },
+          "value": {
+            "type": "number",
+            "example": 50
+          },
+          "raw": {
+            "type": "string",
+            "example": "0.5 mbar"
+          }
+        },
+        "required": [
+          "dimension",
+          "value",
+          "raw"
+        ]
+      },
+      "ContentEvidenceItemDto": {
+        "type": "object",
+        "properties": {
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sourceType": {
+            "type": "string",
+            "enum": [
+              "website",
+              "seller_document",
+              "onboarding",
+              "manual",
+              "unknown"
+            ]
+          },
+          "sourceUrl": {
+            "type": "string",
+            "nullable": true
+          },
+          "snippet": {
+            "type": "string",
+            "nullable": true,
+            "description": "原文片段；人工录入已脱敏，失效文档不透出历史文本"
+          },
+          "quoteStart": {
+            "type": "number",
+            "nullable": true
+          },
+          "quoteEnd": {
+            "type": "number",
+            "nullable": true
+          },
+          "documentId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "filename": {
+            "type": "string",
+            "nullable": true
+          },
+          "parseRevision": {
+            "type": "number",
+            "nullable": true
+          },
+          "documentContentHash": {
+            "type": "string",
+            "nullable": true
+          },
+          "chunkSeq": {
+            "type": "number",
+            "nullable": true
+          },
+          "quoteStartByte": {
+            "type": "number",
+            "nullable": true
+          },
+          "quoteEndByte": {
+            "type": "number",
+            "nullable": true
+          },
+          "bindingHash": {
+            "type": "string",
+            "nullable": true
+          },
+          "fetchedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        },
+        "required": [
+          "evidenceId",
+          "sourceType",
+          "sourceUrl",
+          "snippet",
+          "quoteStart",
+          "quoteEnd",
+          "documentId",
+          "filename",
+          "parseRevision",
+          "documentContentHash",
+          "chunkSeq",
+          "quoteStartByte",
+          "quoteEndByte",
+          "bindingHash",
+          "fetchedAt"
+        ]
+      },
+      "ContentEvidenceFactDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "事实唯一 ID（对应已批准 Claim.id）"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "事实当前获批版本号"
+          },
+          "type": {
+            "type": "string",
+            "example": "param"
+          },
+          "factKey": {
+            "type": "string",
+            "nullable": true
+          },
+          "statement": {
+            "type": "string",
+            "example": "VP-100 氟橡胶真空泵密封件工作温度 -40°C 至 +200°C，极限真空度 0.5 mbar"
+          },
+          "offeringId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true,
+            "description": "归属的具体产品 Offering UUID；企业级通用事实（如 ISO 9001）为 null"
+          },
+          "applicableOfferingIds": {
+            "description": "本次请求范围内适用的产品 Offering UUID 列表",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "primaryEvidenceId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "versionedRef": {
+            "type": "string",
+            "description": "带版本锁定的事实引用令牌 `<claimId>@v<version>`",
+            "example": "60000000-0000-4000-8000-000000000001@v2"
+          },
+          "allowedPurposes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "email",
+                "whatsapp",
+                "social",
+                "site"
+              ]
+            }
+          },
+          "units": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceUnitQuantityDto"
+            }
+          },
+          "validUntil": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "verifiedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "verificationMethod": {
+            "type": "string",
+            "nullable": true
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceItemDto"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "type",
+          "factKey",
+          "statement",
+          "offeringId",
+          "applicableOfferingIds",
+          "primaryEvidenceId",
+          "versionedRef",
+          "allowedPurposes",
+          "units",
+          "validUntil",
+          "verifiedAt",
+          "verificationMethod",
+          "evidence"
+        ]
+      },
+      "ContentEvidenceGapDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "NO_OFFERING_SELECTED",
+              "OFFERING_ID_INVALID",
+              "OFFERING_NOT_FOUND",
+              "WRONG_SELLER_OFFERING",
+              "OFFERING_WITHDRAWN",
+              "NO_APPROVED_FACTS",
+              "MISSING_LEAD_TIME",
+              "MISSING_SPECIFICATION",
+              "MISSING_MOQ",
+              "CLAIM_NOT_APPROVED",
+              "CLAIM_EXPIRED",
+              "CLAIM_REVOKED",
+              "STALE_OR_UNAVAILABLE_DOCUMENT",
+              "CONFLICTING_FACT",
+              "UNGROUNDED_FACT",
+              "PURPOSE_NOT_ALLOWED",
+              "CUSTOMER_EXCLUSIVE_FACT"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "blocking",
+              "warning",
+              "info"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "offeringId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "claimId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "documentId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "suggestedQuestion": {
+            "type": "string",
+            "nullable": true,
+            "description": "面向销售的补问或核实提示（例如未知交期提示向生产/买家确认，绝不编造日期）"
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "message",
+          "offeringId",
+          "claimId",
+          "documentId",
+          "suggestedQuestion"
+        ]
+      },
+      "ContentEvidenceReviewIssueDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "OFFERING_SCOPE_INVALID",
+              "WRONG_SELLER_OFFERING",
+              "OFFERING_WITHDRAWN",
+              "NO_APPROVED_FACTS",
+              "EVIDENCE_NOT_FOUND",
+              "WRONG_SELLER_EVIDENCE",
+              "EVIDENCE_NOT_APPROVED",
+              "EVIDENCE_REVOKED",
+              "EVIDENCE_EXPIRED",
+              "EVIDENCE_DOCUMENT_STALE",
+              "EVIDENCE_IN_CONFLICT",
+              "EVIDENCE_OUT_OF_PRODUCT_SCOPE",
+              "STALE_FACT_VERSION",
+              "EVIDENCE_REVISION_CHANGED",
+              "STALE_CACHE_KEY",
+              "PURPOSE_NOT_ALLOWED",
+              "CUSTOMER_EXCLUSIVE_FACT",
+              "PRIVATE_QUOTE_IN_PUBLIC_CONTENT",
+              "PII_NOT_ALLOWED_IN_PUBLIC",
+              "REVOKED_CLAIM_REFERENCED",
+              "EXPIRED_CLAIM_REFERENCED",
+              "UNAPPROVED_CLAIM_REFERENCED",
+              "STALE_DOCUMENT_CLAIM_REFERENCED",
+              "CONFLICTING_CLAIM_REFERENCED",
+              "WRONG_MODEL_CODE",
+              "OUT_OF_SCOPE_OFFERING_MENTIONED",
+              "UNGROUNDED_QUANTITY",
+              "FABRICATED_LEAD_TIME",
+              "UNVERIFIED_CERTIFICATION",
+              "UNVERIFIED_COMMERCIAL_COMMITMENT",
+              "UNSAFE_DIRECTIVE_IN_TEXT"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "sentenceIndex": {
+            "type": "number",
+            "nullable": true
+          },
+          "sentence": {
+            "type": "string",
+            "nullable": true
+          },
+          "startChar": {
+            "type": "number",
+            "nullable": true
+          },
+          "endChar": {
+            "type": "number",
+            "nullable": true
+          },
+          "claimId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "offeringId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "documentId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "sentenceIndex",
+          "sentence",
+          "startChar",
+          "endChar",
+          "claimId",
+          "evidenceId",
+          "offeringId",
+          "documentId"
+        ]
+      },
+      "ContentEvidenceDocumentRevisionDto": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parseRevision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "documentContentHash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "documentId",
+          "parseRevision",
+          "documentContentHash"
+        ]
+      },
+      "ContentEvidenceSentenceAttributionDto": {
+        "type": "object",
+        "properties": {
+          "sentenceIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sentence": {
+            "type": "string"
+          },
+          "startChar": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endChar": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact_backed",
+              "conversational_or_question",
+              "unverified"
+            ]
+          },
+          "factIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "factVersions": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "offeringIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "evidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "documentRevisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceDocumentRevisionDto"
+            }
+          }
+        },
+        "required": [
+          "sentenceIndex",
+          "sentence",
+          "startChar",
+          "endChar",
+          "kind",
+          "factIds",
+          "factVersions",
+          "offeringIds",
+          "evidenceIds",
+          "documentRevisions"
+        ]
+      },
+      "ContentEvidenceReviewDto": {
+        "type": "object",
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "description": "是否允许放行/进入交接（issues 为空时为 true）"
+          },
+          "reviewedText": {
+            "type": "string",
+            "nullable": true
+          },
+          "matchedFactIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "matchedEvidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceReviewIssueDto"
+            }
+          },
+          "attributions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceSentenceAttributionDto"
+            }
+          }
+        },
+        "required": [
+          "allowed",
+          "reviewedText",
+          "matchedFactIds",
+          "matchedEvidenceIds",
+          "issues",
+          "attributions"
+        ]
+      },
+      "ContentEvidenceResponseDto": {
+        "type": "object",
+        "properties": {
+          "companyId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "companyName": {
+            "type": "string"
+          },
+          "companyVersion": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "email",
+              "whatsapp",
+              "social",
+              "site"
+            ]
+          },
+          "offeringIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "offerings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceOfferingSummaryDto"
+            }
+          },
+          "evidenceRevision": {
+            "type": "string",
+            "description": "当前有效事实、产品快照与文档修订的 SHA-256 指纹"
+          },
+          "cacheKey": {
+            "type": "string",
+            "description": "含空间、卖家、产品、用途、权限与证据修订的复合缓存键"
+          },
+          "evaluatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "facts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceFactDto"
+            }
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentEvidenceGapDto"
+            }
+          },
+          "draft": {
+            "type": "string",
+            "description": "确定性模板生成的受控草稿/站点字段样例（缺有效事实或范围错误时不返回）"
+          },
+          "review": {
+            "$ref": "#/components/schemas/ContentEvidenceReviewDto"
+          }
+        },
+        "required": [
+          "companyId",
+          "companyName",
+          "companyVersion",
+          "purpose",
+          "offeringIds",
+          "offerings",
+          "evidenceRevision",
+          "cacheKey",
+          "evaluatedAt",
+          "facts",
+          "gaps",
+          "review"
+        ]
+      },
+      "ContentEvidenceRequestDto": {
+        "type": "object",
+        "properties": {
+          "offeringIds": {
+            "maxItems": 20,
+            "description": "目标产品 Offering UUID 列表（支持 `<uuid>` 或 `offering:<uuid>`；social 企业级公开动态允许传空数组 `[]`）",
+            "example": [
+              "30000000-0000-4000-8000-000000000100"
+            ],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "email",
+              "whatsapp",
+              "social",
+              "site"
+            ],
+            "description": "内容用途：单客沟通（email / whatsapp）或公开内容（social / site）",
+            "example": "email"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 20000,
+            "description": "可选：待复核文稿正文（已生成草稿、手改、粘贴或翻译后的文本）"
+          },
+          "evidenceIds": {
+            "maxItems": 100,
+            "description": "可选：文稿绑定的证据或事实标识（支持 `evidenceId`、`fact.id` 或带版本锁定的 `<claimId>@v<version>`）",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "expectedEvidenceRevision": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "可选：取材时记录的证据修订摘要，发前复核用于检测事实或附件变更"
+          },
+          "expectedCacheKey": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "可选：取材时记录的复合缓存键（含空间、卖家、产品、用途、权限与证据修订）"
+          }
+        },
+        "required": [
+          "offeringIds",
+          "purpose"
         ]
       },
       "CompanyProfileSuggestionDto": {

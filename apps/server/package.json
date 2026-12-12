@@ -13,6 +13,7 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
     "channels:migrate": "node dist/scripts/migrate-channels.js",
+    "channels:check": "node dist/scripts/check-channel-runtime.js",
     "channels:workspace": "node dist/scripts/configure-channel-workspace.js",
     "channels:chat": "node dist/scripts/provision-channel-chat.js",
     "dev:db": "tsx src/scripts/dev-postgres.ts",

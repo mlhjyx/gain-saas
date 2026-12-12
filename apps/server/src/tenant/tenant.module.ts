@@ -13,6 +13,9 @@ import { RealtimeEventsController } from './realtime-events.controller.js';
 import { RealtimeEventsModule } from './realtime-events.module.js';
 import { ClaimDraftsController } from './claim-drafts.controller.js';
 import { RunTraceController } from './run-trace.controller.js';
+import { PurchaseService } from '../purchases/purchase.service.js';
+import { PurchaseController } from '../purchases/purchase.controller.js';
+import { PurchaseFormController } from '../purchases/purchase-form.controller.js';
 import { QgoController } from '../qgo/qgo.controller.js';
 import { SaoController } from '../qgo/sao.controller.js';
 import { QgoService } from '../qgo/qgo.service.js';
@@ -33,8 +36,8 @@ import { ServiceModule } from '../service/service.module.js';
  */
 @Module({
   imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
-  controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, WorkspacesController, WorkspaceContextController],
-  providers: [JoinRequestsService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService],
+  controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, WorkspacesController, WorkspaceContextController],
+  providers: [JoinRequestsService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule],
 })
 export class TenantModule {}

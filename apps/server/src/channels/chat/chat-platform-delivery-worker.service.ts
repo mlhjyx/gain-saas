@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
+import { ContentEvidenceService } from '../../content-evidence/content-evidence.service.js';
 import { commandContentPurpose } from './chat-command-recipient.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
-import { Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { Inject } from '@nestjs/common';
 import { CHANNEL_WHATSAPP_BRIDGE_CLIENT, PersonalWhatsappBridgeClient } from '../whatsapp/personal-whatsapp-bridge.client.js';
@@ -24,6 +26,7 @@ export class ChatPlatformDeliveryWorkerService {
   private readonly chatwootFrontendOrigin: string | null;
 
   constructor(
+    private readonly evidence: ContentEvidenceService,
     private readonly repository: ChatDeliveryRepository,
     private readonly staging: ChannelChatStagingStorage,
     private readonly chat: ChatProvisioningService,
@@ -84,6 +87,7 @@ export class ChatPlatformDeliveryWorkerService {
         }
         return { status: 'granted' as const, value: row.generation };
       });
+      if (gate.status === 'unavailable') return this.pause(delivery, workerId);
       if (gate.status !== 'granted') {
         await this.terminal(delivery, workerId, 'action_required', 'DELIVERY_CONFIGURATION_UNAVAILABLE');
         return true;
@@ -93,6 +97,9 @@ export class ChatPlatformDeliveryWorkerService {
         resolved = await this.peers.resolve(delivery.workspace_id, delivery.conversation_id);
       } catch (resolutionError) {
         const code = resolutionError instanceof ChatPeerResolutionError ? resolutionError.code : 'CHANNEL_PEER_SERVICE_UNAVAILABLE';
+        if (code === 'CHANNEL_DNC_UNAVAILABLE' || code === 'CHANNEL_PEER_SERVICE_UNAVAILABLE') {
+          return this.pause(delivery, workerId);
+        }
         await this.terminal(delivery, workerId, 'action_required', code);
         return true;
       }
@@ -137,12 +144,28 @@ export class ChatPlatformDeliveryWorkerService {
         await this.terminal(delivery, workerId, 'failed', 'DELIVERY_INPUT_UNAVAILABLE');
         return true;
       }
+      try {
+        await this.evidence.verify(delivery.workspace_id, {
+          purpose: 'whatsapp', id: upstream.verified_command_id, text: content,
+          target: commandContentPurpose(upstream.verified_command_id, delivery.conversation_id, resolved),
+          attachments: attachments.map(file => createHash('sha256').update(Buffer.from(file.dataBase64, 'base64')).digest('hex')),
+        });
+      } catch (error) {
+        if (!(error instanceof ConflictException)) {
+          return this.pause(delivery, workerId, 'CONTENT_EVIDENCE_UNAVAILABLE');
+        }
+        await this.terminal(delivery, workerId, 'action_required', 'CONTENT_EVIDENCE_REVIEW_REQUIRED');
+        return true;
+      }
       // CH-R03：正文/附件准备完成后、写设备提交标记前复核最新号码与空间/聊天/账号/世代。
       let latestPeer;
       try {
         latestPeer = await this.peers.resolve(delivery.workspace_id, delivery.conversation_id);
       } catch (resolutionError) {
         const code = resolutionError instanceof ChatPeerResolutionError ? resolutionError.code : 'CHANNEL_PEER_SERVICE_UNAVAILABLE';
+        if (code === 'CHANNEL_DNC_UNAVAILABLE' || code === 'CHANNEL_PEER_SERVICE_UNAVAILABLE') {
+          return this.pause(delivery, workerId);
+        }
         await this.terminal(delivery, workerId, 'action_required', code);
         return true;
       }
@@ -187,6 +210,7 @@ export class ChatPlatformDeliveryWorkerService {
           ? { status: 'granted' as const, value: Number(state.generation) }
           : { status: 'denied' as const, reason: 'attempt_unavailable' as const };
       });
+      if (finalGate.status === 'unavailable') return this.pause(delivery, workerId);
       if (finalGate.status !== 'granted') {
         await this.terminal(delivery, workerId, 'action_required',
           finalGate.reason === 'attempt_unavailable' ? 'DELIVERY_LEASE_LOST' : 'DELIVERY_CONFIGURATION_UNAVAILABLE');
@@ -219,10 +243,24 @@ export class ChatPlatformDeliveryWorkerService {
       }
       return true;
     } catch {
-      this.logger.warn('设备投递处理结果待确认');
-      await this.terminal(delivery, workerId, 'result_unknown', 'DELIVERY_RESULT_UNKNOWN').catch(() => undefined);
-      return true;
+      return this.pause(delivery, workerId);
     }
+  }
+
+  private async pause(
+    delivery: ClaimedDelivery, workerId: string,
+    reason: 'CONTENT_EVIDENCE_UNAVAILABLE' | 'CHAT_SUBMISSION_CHECK_UNAVAILABLE' = 'CHAT_SUBMISSION_CHECK_UNAVAILABLE',
+  ): Promise<boolean> {
+    try {
+      const { workspace_id: workspaceId, id, attempt_count: attempt } = delivery;
+      if (!await this.repository.deferDelivery(workspaceId, id, workerId, attempt, reason)) {
+        // Only an already marked submission under this same lease can become unknown.
+        await this.terminal(delivery, workerId, 'result_unknown', 'DELIVERY_RESULT_UNKNOWN');
+      }
+    } catch {
+      this.logger.warn('CHAT_DELIVERY_LEASE_RECOVERY_PENDING');
+    }
+    return true;
   }
 
   private async terminal(
@@ -237,7 +275,7 @@ export class ChatPlatformDeliveryWorkerService {
         id: message.id, status: message.delivery_status, resourceVersion: Number(message.resource_version),
       });
     }
-    if (delivery.command_id) await this.cleanupCommandAttachments(delivery.workspace_id, delivery.command_id);
+    if (message && delivery.command_id) await this.cleanupCommandAttachments(delivery.workspace_id, delivery.command_id);
   }
 
   private async cleanupCommandAttachments(workspaceId: string, commandId: string): Promise<void> {

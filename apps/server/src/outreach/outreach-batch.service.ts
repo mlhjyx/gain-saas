@@ -1,3 +1,4 @@
+import { ContentEvidenceService, emailAction, emailAttachments } from '../content-evidence/content-evidence.service.js';
 import { requireIndependentRecipient } from '../followup/draft-source.js';
 import {
   BadRequestException,
@@ -47,6 +48,7 @@ function conflict(code: string, message: string): never {
 }
 
 export interface OutreachDraftInput extends FollowupDraftChoice {
+  evidenceDraftId?: string;
   contactRef: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用，可空（legacy 兼容）。 */
   contactPointId?: string | null;
@@ -109,6 +111,7 @@ export class OutreachBatchService {
   private readonly maxRecipients: number;
 
   constructor(
+    private readonly evidence: ContentEvidenceService,
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
@@ -344,18 +347,21 @@ export class OutreachBatchService {
               deliveryId: selection.deliveryId, engagementId: selection.engagementId, source: selection.source },
           } });
         }
-        return this.decryptDraft(tenant.workspaceId, created);
+        if (validatedAttachments && validatedAttachments.length > 0) {
+          await tx.outreachBatchEvent.create({ data: {
+            workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ATTACHMENTS_SET',
+            detail: { draftId: created.id, attachments: validatedAttachments as unknown as Prisma.InputJsonValue },
+          } });
+        }
+        const clear = this.decryptDraft(tenant.workspaceId, created);
+        const attachments = validatedAttachments ?? [];
+        await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection?.source, tx, selection?.legacyOfferingIds);
+        return clear;
       });
       if (!selection) await this.event(tenant, batchId, 'DRAFT_ADDED', {
         draftId: draft.id,
         contactRef: normalized.contactRef,
       });
-      if (validatedAttachments && validatedAttachments.length > 0) {
-        await this.event(tenant, batchId, 'DRAFT_ATTACHMENTS_SET', {
-          draftId: draft.id,
-          attachments: validatedAttachments as unknown as Prisma.InputJsonValue,
-        });
-      }
       return validatedAttachments !== undefined
         ? { ...draft, attachments: validatedAttachments }
         : draft;
@@ -441,18 +447,21 @@ export class OutreachBatchService {
           ...(draft.contactRef.toLowerCase() === normalized.contactRef.toLowerCase() ? {} : { contactReplyStopId: null }),
         },
       });
-      return this.decryptDraft(tenant.workspaceId, saved);
+      if (validatedAttachments !== undefined) {
+        await tx.outreachBatchEvent.create({ data: {
+          workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ATTACHMENTS_SET',
+          detail: { draftId: saved.id, attachments: validatedAttachments as unknown as Prisma.InputJsonValue },
+        } });
+      }
+      const clear = this.decryptDraft(tenant.workspaceId, saved);
+      const attachments = validatedAttachments ?? await emailAttachments(tx, tenant.workspaceId, batchId, draftId);
+      await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection?.source, tx, selection?.legacyOfferingIds);
+      return clear;
     });
     if (!selection) await this.event(tenant, batchId, 'DRAFT_EDITED', {
       draftId,
       contactRef: normalized.contactRef,
     });
-    if (validatedAttachments !== undefined) {
-      await this.event(tenant, batchId, 'DRAFT_ATTACHMENTS_SET', {
-        draftId,
-        attachments: validatedAttachments as unknown as Prisma.InputJsonValue,
-      });
-    }
     return validatedAttachments !== undefined
       ? { ...updated, attachments: validatedAttachments }
       : updated;

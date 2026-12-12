@@ -361,6 +361,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/companies/{companyId}/content-evidence/current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 交接前仅复核所引事实与产品修订，返回是否仍有效 */
+        post: operations["ContentCurrentController_current_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/companies": {
         parameters: {
             query?: never;
@@ -567,6 +584,26 @@ export interface paths {
         get: operations["CompanyController_listOfferings_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/content-evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 产品事实确定性取材与文稿发前复核（邮件 / WhatsApp / 社媒 / 独立站）
+         * @description 按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。零模型调用、不出网、不写库、不消费 Execution Budget Grant；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。
+         */
+        post: operations["CompanyController_evaluateContentEvidence_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3096,6 +3133,20 @@ export interface components {
             /** @description 事件发生时间（ISO 8601） */
             receivedAt?: string;
         };
+        VersionCheck: {
+            /** Format: uuid */
+            workspaceId: string;
+            offeringIds: string[];
+            /** @enum {string} */
+            purpose: "email" | "whatsapp" | "social";
+            evidenceIds: string[];
+            versions: {
+                [key: string]: string;
+            };
+            fingerprints: {
+                [key: string]: string;
+            };
+        };
         PublicContactDto: {
             /** @enum {string} */
             type: "email" | "phone" | "social";
@@ -3279,6 +3330,188 @@ export interface components {
             confidence: number | null;
             /** Format: date-time */
             createdAt: string;
+        };
+        ContentEvidenceOfferingSummaryDto: {
+            /** Format: uuid */
+            id: string;
+            /** @example VP-100 氟橡胶真空泵密封件 */
+            name: string;
+            description: string | null;
+            source: string | null;
+            sourceUrl: string | null;
+            modelCodes: string[];
+            /** @description 当前产品快照 SHA-256 指纹 */
+            snapshotDigest: string;
+        };
+        ContentEvidenceUnitQuantityDto: {
+            /** @example pressure */
+            dimension: string;
+            /** @example 50 */
+            value: number;
+            /** @example 0.5 mbar */
+            raw: string;
+        };
+        ContentEvidenceItemDto: {
+            /** Format: uuid */
+            evidenceId: string;
+            /** @enum {string} */
+            sourceType: "website" | "seller_document" | "onboarding" | "manual" | "unknown";
+            sourceUrl: string | null;
+            /** @description 原文片段；人工录入已脱敏，失效文档不透出历史文本 */
+            snippet: string | null;
+            quoteStart: number | null;
+            quoteEnd: number | null;
+            /** Format: uuid */
+            documentId: string | null;
+            filename: string | null;
+            parseRevision: number | null;
+            documentContentHash: string | null;
+            chunkSeq: number | null;
+            quoteStartByte: number | null;
+            quoteEndByte: number | null;
+            bindingHash: string | null;
+            /** Format: date-time */
+            fetchedAt: string | null;
+        };
+        ContentEvidenceFactDto: {
+            /**
+             * Format: uuid
+             * @description 事实唯一 ID（对应已批准 Claim.id）
+             */
+            id: string;
+            /** @description 事实当前获批版本号 */
+            version: number;
+            /** @example param */
+            type: string;
+            factKey: string | null;
+            /** @example VP-100 氟橡胶真空泵密封件工作温度 -40°C 至 +200°C，极限真空度 0.5 mbar */
+            statement: string;
+            /**
+             * Format: uuid
+             * @description 归属的具体产品 Offering UUID；企业级通用事实（如 ISO 9001）为 null
+             */
+            offeringId: string | null;
+            /** @description 本次请求范围内适用的产品 Offering UUID 列表 */
+            applicableOfferingIds: string[];
+            /** Format: uuid */
+            primaryEvidenceId: string | null;
+            /**
+             * @description 带版本锁定的事实引用令牌 `<claimId>@v<version>`
+             * @example 60000000-0000-4000-8000-000000000001@v2
+             */
+            versionedRef: string;
+            allowedPurposes: ("email" | "whatsapp" | "social" | "site")[];
+            units: components["schemas"]["ContentEvidenceUnitQuantityDto"][];
+            /** Format: date-time */
+            validUntil: string | null;
+            /** Format: date-time */
+            verifiedAt: string | null;
+            verificationMethod: string | null;
+            evidence: components["schemas"]["ContentEvidenceItemDto"][];
+        };
+        ContentEvidenceGapDto: {
+            /** @enum {string} */
+            code: "NO_OFFERING_SELECTED" | "OFFERING_ID_INVALID" | "OFFERING_NOT_FOUND" | "WRONG_SELLER_OFFERING" | "OFFERING_WITHDRAWN" | "NO_APPROVED_FACTS" | "MISSING_LEAD_TIME" | "MISSING_SPECIFICATION" | "MISSING_MOQ" | "CLAIM_NOT_APPROVED" | "CLAIM_EXPIRED" | "CLAIM_REVOKED" | "STALE_OR_UNAVAILABLE_DOCUMENT" | "CONFLICTING_FACT" | "UNGROUNDED_FACT" | "PURPOSE_NOT_ALLOWED" | "CUSTOMER_EXCLUSIVE_FACT";
+            /** @enum {string} */
+            severity: "blocking" | "warning" | "info";
+            message: string;
+            /** Format: uuid */
+            offeringId: string | null;
+            /** Format: uuid */
+            claimId: string | null;
+            /** Format: uuid */
+            documentId: string | null;
+            /** @description 面向销售的补问或核实提示（例如未知交期提示向生产/买家确认，绝不编造日期） */
+            suggestedQuestion: string | null;
+        };
+        ContentEvidenceReviewIssueDto: {
+            /** @enum {string} */
+            code: "OFFERING_SCOPE_INVALID" | "WRONG_SELLER_OFFERING" | "OFFERING_WITHDRAWN" | "NO_APPROVED_FACTS" | "EVIDENCE_NOT_FOUND" | "WRONG_SELLER_EVIDENCE" | "EVIDENCE_NOT_APPROVED" | "EVIDENCE_REVOKED" | "EVIDENCE_EXPIRED" | "EVIDENCE_DOCUMENT_STALE" | "EVIDENCE_IN_CONFLICT" | "EVIDENCE_OUT_OF_PRODUCT_SCOPE" | "STALE_FACT_VERSION" | "EVIDENCE_REVISION_CHANGED" | "STALE_CACHE_KEY" | "PURPOSE_NOT_ALLOWED" | "CUSTOMER_EXCLUSIVE_FACT" | "PRIVATE_QUOTE_IN_PUBLIC_CONTENT" | "PII_NOT_ALLOWED_IN_PUBLIC" | "REVOKED_CLAIM_REFERENCED" | "EXPIRED_CLAIM_REFERENCED" | "UNAPPROVED_CLAIM_REFERENCED" | "STALE_DOCUMENT_CLAIM_REFERENCED" | "CONFLICTING_CLAIM_REFERENCED" | "WRONG_MODEL_CODE" | "OUT_OF_SCOPE_OFFERING_MENTIONED" | "UNGROUNDED_QUANTITY" | "FABRICATED_LEAD_TIME" | "UNVERIFIED_CERTIFICATION" | "UNVERIFIED_COMMERCIAL_COMMITMENT" | "UNSAFE_DIRECTIVE_IN_TEXT";
+            message: string;
+            sentenceIndex: number | null;
+            sentence: string | null;
+            startChar: number | null;
+            endChar: number | null;
+            /** Format: uuid */
+            claimId: string | null;
+            /** Format: uuid */
+            evidenceId: string | null;
+            /** Format: uuid */
+            offeringId: string | null;
+            /** Format: uuid */
+            documentId: string | null;
+        };
+        ContentEvidenceDocumentRevisionDto: {
+            /** Format: uuid */
+            documentId: string;
+            parseRevision: number;
+            documentContentHash: string;
+        };
+        ContentEvidenceSentenceAttributionDto: {
+            sentenceIndex: number;
+            sentence: string;
+            startChar: number;
+            endChar: number;
+            /** @enum {string} */
+            kind: "fact_backed" | "conversational_or_question" | "unverified";
+            factIds: string[];
+            factVersions: number[];
+            offeringIds: string[];
+            evidenceIds: string[];
+            documentRevisions: components["schemas"]["ContentEvidenceDocumentRevisionDto"][];
+        };
+        ContentEvidenceReviewDto: {
+            /** @description 是否允许放行/进入交接（issues 为空时为 true） */
+            allowed: boolean;
+            reviewedText: string | null;
+            matchedFactIds: string[];
+            matchedEvidenceIds: string[];
+            issues: components["schemas"]["ContentEvidenceReviewIssueDto"][];
+            attributions: components["schemas"]["ContentEvidenceSentenceAttributionDto"][];
+        };
+        ContentEvidenceResponseDto: {
+            /** Format: uuid */
+            companyId: string;
+            companyName: string;
+            companyVersion: number;
+            /** @enum {string} */
+            purpose: "email" | "whatsapp" | "social" | "site";
+            offeringIds: string[];
+            offerings: components["schemas"]["ContentEvidenceOfferingSummaryDto"][];
+            /** @description 当前有效事实、产品快照与文档修订的 SHA-256 指纹 */
+            evidenceRevision: string;
+            /** @description 含空间、卖家、产品、用途、权限与证据修订的复合缓存键 */
+            cacheKey: string;
+            /** Format: date-time */
+            evaluatedAt: string;
+            facts: components["schemas"]["ContentEvidenceFactDto"][];
+            gaps: components["schemas"]["ContentEvidenceGapDto"][];
+            /** @description 确定性模板生成的受控草稿/站点字段样例（缺有效事实或范围错误时不返回） */
+            draft?: string;
+            review: components["schemas"]["ContentEvidenceReviewDto"];
+        };
+        ContentEvidenceRequestDto: {
+            /**
+             * @description 目标产品 Offering UUID 列表（支持 `<uuid>` 或 `offering:<uuid>`；social 企业级公开动态允许传空数组 `[]`）
+             * @example [
+             *       "30000000-0000-4000-8000-000000000100"
+             *     ]
+             */
+            offeringIds: string[];
+            /**
+             * @description 内容用途：单客沟通（email / whatsapp）或公开内容（social / site）
+             * @example email
+             * @enum {string}
+             */
+            purpose: "email" | "whatsapp" | "social" | "site";
+            /** @description 可选：待复核文稿正文（已生成草稿、手改、粘贴或翻译后的文本） */
+            text?: string;
+            /** @description 可选：文稿绑定的证据或事实标识（支持 `evidenceId`、`fact.id` 或带版本锁定的 `<claimId>@v<version>`） */
+            evidenceIds?: string[];
+            /** @description 可选：取材时记录的证据修订摘要，发前复核用于检测事实或附件变更 */
+            expectedEvidenceRevision?: string;
+            /** @description 可选：取材时记录的复合缓存键（含空间、卖家、产品、用途、权限与证据修订） */
+            expectedCacheKey?: string;
         };
         CompanyProfileSuggestionDto: {
             /** Format: uuid */
@@ -5740,6 +5973,37 @@ export interface operations {
             };
         };
     };
+    ContentCurrentController_current_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-service-token": string;
+            };
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VersionCheck"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            current: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
     CompanyController_list_v1: {
         parameters: {
             query?: {
@@ -6175,6 +6439,33 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["OfferingDto"][];
+                    };
+                };
+            };
+        };
+    };
+    CompanyController_evaluateContentEvidence_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContentEvidenceRequestDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ContentEvidenceResponseDto"];
                     };
                 };
             };

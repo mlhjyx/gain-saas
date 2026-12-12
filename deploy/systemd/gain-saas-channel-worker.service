@@ -1,20 +1,47 @@
-# Channel work runs in its own process without a listening port.
+# 独立渠道后台 Worker 托管样例（无监听端口，与 gain-saas-web、gain-saas-worker 完全解耦）。
+# 停用或回退本单元时，主站登录、线索、商机与原生邮件不受影响；仅渠道异步发布、聊天投递与清理暂停。
+#
+# 安装样例（按实际部署用户与路径调整）：
+#   1. 基于 deploy/systemd/gain-saas-channel-worker.env.example 准备最小权限环境文件：
+#      install -d -m 750 /etc/gain-saas
+#      cp deploy/systemd/gain-saas-channel-worker.env.example /etc/gain-saas/channel-worker.env
+#      chmod 600 /etc/gain-saas/channel-worker.env
+#      严禁写入 CHANNEL_MIGRATION_DATABASE_URL、DATABASE_URL、SESSION_SECRET、
+#      OPS_SESSION_SECRET 或 ENGINE_JWT_PRIVATE_KEY。
+#   2. 仅在完成独立渠道库迁移（channels:migrate）后安装并启动：
+#      cp deploy/systemd/gain-saas-channel-worker.service /etc/systemd/system/
+#      systemctl daemon-reload
+#      systemctl enable --now gain-saas-channel-worker
+#   3. 就绪与积压核对：
+#      node --env-file=/etc/gain-saas/channel-worker.env dist/scripts/check-channel-runtime.js --require-ready
+#   4. 紧急暂停 / 回退前排空：
+#      systemctl stop gain-saas-channel-worker
+#      （保留渠道库与未决记录，切回旧版前先确认 worker.state=stopped）
+
 [Unit]
-Description=gain-saas channel worker
+Description=gain-saas channel worker (publishing, chat delivery and cleanup)
+Documentation=file:///global/gain-saas/docs/engineering/channel-worker.md
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=xin
 WorkingDirectory=/global/gain-saas/apps/server
-EnvironmentFile=/global/gain-saas/.env
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/gain-saas/channel-worker.env
 ExecStart=/usr/bin/env node dist/channel-worker.js
+SyslogIdentifier=gain-saas-channel-worker
+KillSignal=SIGTERM
 Restart=on-failure
-RestartSec=3
-TimeoutStopSec=20s
+RestartSec=5
+TimeoutStopSec=25s
 NoNewPrivileges=yes
 PrivateTmp=yes
+ProtectSystem=full
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

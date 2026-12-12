@@ -42,22 +42,50 @@ export type DeliveryMessageView = {
 export class ChatDeliveryRepository {
   constructor(private readonly database: ChannelDatabase) {}
 
+  // Keep the pre-submit phase, but stop the worker heartbeat from renewing
+  // the lease. The normal expired-lease claim path can then resume this row.
+  async deferCommand(workspaceId: string, id: string, workerId: string, attempt: number,
+    reason: 'CONTENT_EVIDENCE_UNAVAILABLE' | 'CHAT_SUBMISSION_CHECK_UNAVAILABLE' = 'CONTENT_EVIDENCE_UNAVAILABLE',
+  ): Promise<boolean> {
+    const { rowCount } = await this.database.query(`
+      UPDATE channels.chat_commands
+         SET lease_owner = NULL, heartbeat_at = NULL, lease_expires_at = now() + interval '30 seconds',
+             error_code = $5, updated_at = now(), resource_version = resource_version + 1
+       WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
+         AND status = 'processing' AND submission_started_at IS NULL AND lease_expires_at > clock_timestamp()
+    `, [workspaceId, id, workerId, attempt, reason]);
+    return rowCount === 1;
+  }
+
+  async deferDelivery(workspaceId: string, id: string, workerId: string, attempt: number,
+    reason: 'CONTENT_EVIDENCE_UNAVAILABLE' | 'CHAT_SUBMISSION_CHECK_UNAVAILABLE' = 'CONTENT_EVIDENCE_UNAVAILABLE',
+  ): Promise<boolean> {
+    const { rowCount } = await this.database.query(`
+      UPDATE channels.chat_platform_deliveries
+         SET lease_owner = NULL, heartbeat_at = NULL, lease_expires_at = now() + interval '30 seconds',
+             error_code = $5, updated_at = now(), resource_version = resource_version + 1
+       WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
+         AND status = 'preparing' AND submission_started_at IS NULL AND lease_expires_at > clock_timestamp()
+    `, [workspaceId, id, workerId, attempt, reason]);
+    return rowCount === 1;
+  }
+
   async claimCommand(workerId: string, leaseSeconds = 90): Promise<ClaimedCommand | null> {
     const { rows: [row] } = await this.database.query<ClaimedCommand>(`
       WITH candidate AS (
-        SELECT id FROM channels.chat_commands
-         WHERE (status = 'queued'
-                OR (status = 'processing' AND submission_started_at IS NULL AND lease_expires_at < now()))
+        SELECT workspace_id, id FROM channels.chat_commands
+         WHERE submission_started_at IS NULL
+           AND (status = 'queued' OR (status = 'processing' AND lease_expires_at < now()))
          ORDER BY created_at
          LIMIT 1
          FOR UPDATE SKIP LOCKED
       )
       UPDATE channels.chat_commands AS command
-         SET status = 'processing', lease_owner = $1,
+         SET status = 'processing', lease_owner = $1, error_code = NULL,
              lease_expires_at = now() + ($2 || ' seconds')::interval,
              heartbeat_at = now(), attempt_count = attempt_count + 1, updated_at = now()
         FROM candidate
-       WHERE command.id = candidate.id
+       WHERE command.workspace_id = candidate.workspace_id AND command.id = candidate.id
        RETURNING command.workspace_id, command.id, command.conversation_id,
                  command.content_cipher, command.connection_generation::text, command.attempt_count
     `, [workerId, leaseSeconds]);
@@ -138,7 +166,7 @@ export class ChatDeliveryRepository {
          SET status = 'failed', error_code = $5, lease_owner = NULL, lease_expires_at = NULL,
              heartbeat_at = NULL, resource_version = resource_version + 1, updated_at = now()
        WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
-         AND status = 'processing' AND lease_expires_at > now()
+         AND status = 'processing' AND submission_started_at IS NULL AND lease_expires_at > clock_timestamp()
     `, [workspaceId, commandId, workerId, attemptCount, errorCode]);
     return rowCount === 1;
   }
@@ -150,7 +178,7 @@ export class ChatDeliveryRepository {
              lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
              resource_version = resource_version + 1, updated_at = now()
        WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
-         AND status = 'processing' AND lease_expires_at > now()
+         AND status = 'processing' AND submission_started_at IS NOT NULL AND lease_expires_at > clock_timestamp()
     `, [workspaceId, commandId, workerId, attemptCount, errorCode]);
     return rowCount === 1;
   }
@@ -267,9 +295,9 @@ export class ChatDeliveryRepository {
   async claimDelivery(workerId: string, leaseSeconds = 90): Promise<ClaimedDelivery | null> {
     const { rows: [row] } = await this.database.query<ClaimedDelivery>(`
       WITH candidate AS (
-        SELECT id FROM channels.chat_platform_deliveries AS queued
-         WHERE (status = 'queued'
-                OR (status = 'preparing' AND submission_started_at IS NULL AND lease_expires_at < now()))
+        SELECT workspace_id, id FROM channels.chat_platform_deliveries AS queued
+         WHERE submission_started_at IS NULL
+           AND (status = 'queued' OR (status = 'preparing' AND lease_expires_at < now()))
            -- A Chatwoot event may beat the command acceptance transaction.
            -- Give it the normal lease window; never guess an unbound target.
            AND (queued.command_id IS NOT NULL OR queued.created_at <= now() - ($2 || ' seconds')::interval OR EXISTS (
@@ -284,11 +312,11 @@ export class ChatDeliveryRepository {
          FOR UPDATE SKIP LOCKED
       )
       UPDATE channels.chat_platform_deliveries AS delivery
-         SET status = 'preparing', lease_owner = $1,
+         SET status = 'preparing', lease_owner = $1, error_code = NULL,
              lease_expires_at = now() + ($2 || ' seconds')::interval,
              heartbeat_at = now(), attempt_count = attempt_count + 1, updated_at = now()
         FROM candidate
-       WHERE delivery.id = candidate.id
+       WHERE delivery.workspace_id = candidate.workspace_id AND delivery.id = candidate.id
        RETURNING delivery.workspace_id, delivery.id, delivery.channel_account_id, delivery.conversation_id,
                  delivery.message_id, delivery.command_id, delivery.connection_generation::text,
                  delivery.attempt_count
@@ -354,7 +382,9 @@ export class ChatDeliveryRepository {
            SET status = $5, error_code = $6, lease_owner = NULL, lease_expires_at = NULL,
                heartbeat_at = NULL, resource_version = resource_version + 1, updated_at = now()
          WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
-           AND status IN ('preparing','submitting') AND lease_expires_at > now()
+           AND lease_expires_at > clock_timestamp()
+           AND ((status = 'preparing' AND submission_started_at IS NULL AND $5 IN ('failed','action_required'))
+             OR (status = 'submitting' AND submission_started_at IS NOT NULL))
          RETURNING message_id
       `, [workspaceId, deliveryId, workerId, attemptCount, status, errorCode ?? null]);
       if (!delivery) return null;
