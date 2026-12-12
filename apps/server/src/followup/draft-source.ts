@@ -240,6 +240,12 @@ function blocksEmail(contact: Row, email: Row) {
     isDeepStrictEqual(point.suppression, summary));
 }
 
+// 历史交付和线索包可能同时保留隐私告知邮箱，也可能曾误挂在个人名下。
+// 与引擎 isPrivacyNoticeMailbox 保持一致，只匹配完整账号，忽略加号标签。
+function isPrivacyNoticeMailbox(email: string) {
+  return /^aviso[._-]?(?:de[._-]?)?privacidad(?:\+[^@]*)?@/.test(email);
+}
+
 function collectTargets(delivery: Delivery, pkg: Row, company: Row | null) {
   const snapshot = followupRecord(delivery.qualifiedLead.snapshot)!;
   const buyerId = delivery.engagement.buyerCompanyId;
@@ -278,6 +284,7 @@ function collectTargets(delivery: Delivery, pkg: Row, company: Row | null) {
     if (!emails.length) checks.add('verifyPerson');
     for (const point of emails) {
       const email = text(point.value).toLowerCase();
+      if (isPrivacyNoticeMailbox(email)) continue;
       const contactPointId = followupUuid(point.id);
       if (blocksEmail(contact, point) || !usable(point) || !contactPointId || !z.email().safeParse(email).success ||
           (point.contactId != null && followupUuid(point.contactId) !== contactId)) {
@@ -292,6 +299,7 @@ function collectTargets(delivery: Delivery, pkg: Row, company: Row | null) {
   }
   for (const channel of channels.filter(item => item.channel === 'email')) {
     const email = text(channel.value).toLowerCase();
+    if (isPrivacyNoticeMailbox(email)) continue;
     if (!usable(channel) || channel.email_type === 'personal' || !z.email().safeParse(email).success ||
         !delivered.some(item => item.channel === 'email' && usable(item) && text(item.value).toLowerCase() === email)) {
       checks.add('verifyEmail');
