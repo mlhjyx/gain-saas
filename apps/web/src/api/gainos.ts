@@ -2284,6 +2284,7 @@ export interface OutreachT1SequenceView {
   id: string;
   contactRef: string;
   recipientMasked: string;
+  recipientReviewStopped?: boolean;
   companyName: string | null;
   countryCode: string;
   subject: string;

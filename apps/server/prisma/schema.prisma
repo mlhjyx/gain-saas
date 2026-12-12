@@ -78,6 +78,7 @@ model Workspace {
   outreachSends            OutreachSend[]
   outreachAuditPackages    OutreachAuditPackage[]
   outreachReplies          OutreachReply[]
+  outreachRecipientReviews OutreachRecipientReview[]
   purchaseMode PurchaseMode?
   evidenceDrafts ContentEvidenceDraft[]
   qgos        Qgo[]
@@ -637,6 +638,7 @@ model OutreachSend {
   batch     OutreachBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
 
   followupMessage FollowupMessage?
+  recipientReviews OutreachRecipientReview[]
 
   @@unique([workspaceId, id])
 
@@ -1092,6 +1094,7 @@ model OutreachReply {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   followupMessage FollowupMessage?
+  recipientReviews OutreachRecipientReview[]
 
   @@unique([workspaceId, id])
 
@@ -1099,6 +1102,66 @@ model OutreachReply {
   @@index([workspaceId, kind, receivedAt])
   @@unique([workspaceId, commandId], map: "outreach_reply_command_idx")
   @@map("outreach_reply")
+}
+
+/// 疑似拒联待核（试点）。原发送地址在本空间受限：PENDING 与 CONFIRMED 都阻断，DISMISSED 只关闭本条。
+/// 地址与正文摘录加密保存，address_key 为按空间派生的盲索引；裁决只由管理员作出，裁决后不可改判。
+model OutreachRecipientReview {
+  id                 String    @id @default(uuid()) @db.Uuid
+  workspaceId        String    @map("workspace_id") @db.Uuid
+  /// PENDING | CONFIRMED | DISMISSED
+  status             String    @default("PENDING")
+  /// REFUSAL | REPORT
+  kind               String
+  addressKey         String    @map("address_key")
+  recipientEmail     String    @map("recipient_email")
+  contactRef         String    @map("contact_ref") @db.Uuid
+  contactPointId     String?   @map("contact_point_id") @db.Uuid
+  batchId            String    @map("batch_id") @db.Uuid
+  draftId            String    @map("draft_id") @db.Uuid
+  sendId             String    @map("send_id") @db.Uuid
+  replyId            String    @map("reply_id") @db.Uuid
+  inboundMessageId   String?   @map("inbound_message_id") @db.Uuid
+  mailboxId          String?   @map("mailbox_id") @db.Uuid
+  messageDigest      String    @map("message_digest") @db.Char(64)
+  /// imap | manual
+  source             String
+  senderVerified     Boolean   @map("sender_verified")
+  signals            Json
+  longReply          Boolean   @map("long_reply")
+  subjectOnly        Boolean   @map("subject_only")
+  automatic          Boolean
+  /// NONE | OPT_OUT | UNSUBSCRIBE | COMPLAINT：不走待核时原规则会做的事，不计入自动停联识别。
+  legacyAction       String    @map("legacy_action")
+  excerpt            String?
+  reviewOriginal     String?   @map("review_original")
+  excerptTruncated   Boolean   @default(false) @map("excerpt_truncated")
+  originalErasedAt   DateTime? @map("original_erased_at") @db.Timestamptz
+  receivedAt         DateTime  @map("received_at") @db.Timestamptz
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  decidedAt          DateTime? @map("decided_at") @db.Timestamptz
+  decidedBy          String?   @map("decided_by") @db.Uuid
+  decisionNote       String?   @map("decision_note") @db.VarChar(500)
+  decisionCommandId  String?   @map("decision_command_id") @db.Uuid
+  decisionDigest     String?   @map("decision_digest") @db.Char(64)
+  consentId          String?   @map("consent_id") @db.Uuid
+  suppressionQueueId String?   @map("suppression_queue_id") @db.Uuid
+  decisionLocalStop  String?   @map("decision_local_stop")
+  decisionSync       String?   @map("decision_sync")
+
+  workspace      Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  send           OutreachSend     @relation(fields: [workspaceId, sendId], references: [workspaceId, id], onDelete: Restrict)
+  reply          OutreachReply    @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Restrict)
+  /// SQL migration sets only inbound_message_id to NULL, preserving workspace_id.
+  inboundMessage FollowupMessage? @relation(fields: [workspaceId, inboundMessageId], references: [workspaceId, id], onDelete: SetNull)
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, messageDigest])
+  @@unique([workspaceId, replyId])
+  @@unique([workspaceId, decisionCommandId])
+  @@index([workspaceId, addressKey, status])
+  @@index([workspaceId, status, createdAt, id])
+  @@map("outreach_recipient_review")
 }
 
 /// 退信回写待发队列（缺口 3）：SMTP 硬拒/DSN 退信 → 引擎 bounce-events；
@@ -1983,6 +2046,7 @@ model FollowupMessage {
   send      OutreachSend?            @relation(fields: [workspaceId, sendId], references: [workspaceId, id], onDelete: Cascade)
   reply     OutreachReply?           @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Cascade)
   subjects  FollowupMessageSubject[]
+  recipientReviews OutreachRecipientReview[]
 
   @@unique([workspaceId, id])
   @@unique([workspaceId, mailboxScope, messageKey])

@@ -4,9 +4,10 @@ import type {
   OutreachReplyCopilotView,
   OutreachReplyView,
 } from '#/api/gainos';
+import type { RecipientReviewSummary } from '#/api/outreach-recipient-review';
 import type { ReferredContactLead } from '@gain-saas/shared';
 
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 
 import { Alert, Button, Input, Modal, Space, Table, Tag } from 'ant-design-vue';
 
@@ -27,6 +28,9 @@ import { failureText, gainosApi } from '#/api/gainos';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 
+import { isolatedEmailDocument } from './isolated-email';
+import RecipientReviewSection from './RecipientReviewSection.vue';
+
 /**
  * 回复收件箱：
  * - 任何回复/退信/退订/投诉都会在此出现；回复即停与退订由后端保证；
@@ -45,6 +49,8 @@ const showReadOnlyHint = computed(
 const rows = ref<OutreachReplyView[]>([]);
 const loading = ref(false);
 const error = ref<{ title: string; next?: string } | null>(null);
+const reviewSectionRef = ref<InstanceType<typeof RecipientReviewSection> | null>(null);
+const reviewsByReplyId = ref<Map<string, RecipientReviewSummary>>(new Map());
 
 const referredLeads = computed<ReferredContactLead[]>(() => extractReferredContacts(rows.value));
 
@@ -62,6 +68,29 @@ async function load(): Promise<void> {
   }
 }
 
+function refreshInbox(): void {
+  void load();
+  void reviewSectionRef.value?.refresh();
+}
+
+function closePreview(): void {
+  previewReply.value = null;
+  previewBody.value = null;
+  previewError.value = null;
+}
+
+function replyReviewLabel(review: RecipientReviewSummary): string {
+  if (review.status === 'PENDING') return $t('gainos.recipientReview.replyRowTagPending');
+  if (review.status === 'CONFIRMED') return $t('gainos.recipientReview.replyRowTagConfirmed');
+  return $t('gainos.recipientReview.replyRowTagDismissed');
+}
+
+function replyReviewColor(review: RecipientReviewSummary): string {
+  if (review.status === 'PENDING') return 'orange';
+  if (review.status === 'CONFIRMED') return 'red';
+  return 'default';
+}
+
 const previewReply = ref<OutreachReplyView | null>(null);
 const previewBody = ref<OutreachReplyBodyView | null>(null);
 const previewError = ref<string | null>(null);
@@ -77,29 +106,6 @@ async function openReply(row: OutreachReplyView): Promise<void> {
   } catch (err) {
     if (previewReply.value === opened) previewError.value = failureText(err).title;
   }
-}
-
-function isolatedEmailDocument(html: string): string {
-  const template = document.createElement('template');
-  template.innerHTML = html;
-  for (const element of template.content.querySelectorAll(
-    'script, iframe, frame, frameset, object, embed, link, meta, base, form, input, button, select, textarea, svg, math, video, audio, source, template',
-  )) element.remove();
-
-  for (const element of template.content.querySelectorAll('*')) {
-    for (const attribute of [...element.attributes]) {
-      const name = attribute.name.toLowerCase();
-      const inlineImage = element.tagName === 'IMG' && name === 'src' &&
-        /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(attribute.value);
-      if (!inlineImage && (/^on/.test(name) || /(^|:)(href|src)$/.test(name) ||
-        ['srcdoc', 'srcset', 'ping', 'poster', 'background', 'action', 'formaction'].includes(name))) {
-        element.removeAttribute(attribute.name);
-      }
-    }
-  }
-  const csp = "default-src 'none'; form-action 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src data:";
-  return '<!doctype html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="' +
-    csp + '"></head><body>' + template.innerHTML + '</body></html>';
 }
 
 const emailDocument = computed(() =>
@@ -154,6 +160,10 @@ onMounted(() => {
   void load();
 });
 
+onUnmounted(() => {
+  closePreview();
+});
+
 const CLASS_TONE: Record<string, string> = {
   POSITIVE: 'success',
   NEGATIVE: 'danger',
@@ -195,12 +205,12 @@ const columns = [
   <PageContainer :compact="embedded" :class="{ 'rpl--embedded': embedded }">
     <PageHeader v-if="!embedded" :subtitle="$t('gainos.replies.subtitle')" :title="$t('gainos.replies.title')">
       <template #actions>
-        <Button :loading="loading" @click="load">{{ $t('gainos.common.refresh') }}</Button>
+        <Button :loading="loading" @click="refreshInbox">{{ $t('gainos.common.refresh') }}</Button>
       </template>
     </PageHeader>
     <div v-else class="rpl__embedded-head">
       <p class="rpl__sub">{{ $t('gainos.replies.subtitle') }}</p>
-      <Button :loading="loading" @click="load">{{ $t('gainos.common.refresh') }}</Button>
+      <Button :loading="loading" @click="refreshInbox">{{ $t('gainos.common.refresh') }}</Button>
     </div>
 
     <Alert
@@ -210,6 +220,11 @@ const columns = [
       role="status"
       show-icon
       type="info"
+    />
+
+    <RecipientReviewSection
+      ref="reviewSectionRef"
+      @reviews-loaded="reviewsByReplyId = $event"
     />
 
     <GsCard
@@ -271,8 +286,24 @@ const columns = [
           <template v-if="column.key === 'receivedAt'">{{ fmtTime(record.receivedAt) }}</template>
           <template v-else-if="column.key === 'recipientEmail'">{{ record.recipientEmail ?? '—' }}</template>
           <template v-else-if="column.key === 'classification'">
-            <span class="gs-badge" :class="classBadge(record.classification)">{{ classLabel(record.classification) }}</span>
-            <span class="rpl__kind">{{ kindLabel(record.kind) }}</span>
+            <Space :size="4" wrap>
+              <span class="gs-badge" :class="classBadge(record.classification)">{{ classLabel(record.classification) }}</span>
+              <span class="rpl__kind">{{ kindLabel(record.kind) }}</span>
+              <Tag
+                v-if="reviewsByReplyId.get((record as OutreachReplyView).id)"
+                :bordered="false"
+                :color="replyReviewColor(reviewsByReplyId.get((record as OutreachReplyView).id)!)"
+                class="m-0 cursor-pointer text-xs"
+                data-gs="reply-row-review-link"
+                role="button"
+                tabindex="0"
+                @click="reviewSectionRef?.openByReplyId((record as OutreachReplyView).id)"
+                @keydown.enter.prevent="reviewSectionRef?.openByReplyId((record as OutreachReplyView).id)"
+                @keydown.space.prevent="reviewSectionRef?.openByReplyId((record as OutreachReplyView).id)"
+              >
+                {{ replyReviewLabel(reviewsByReplyId.get((record as OutreachReplyView).id)!) }}
+              </Tag>
+            </Space>
           </template>
           <template v-else-if="column.key === 'subject'">
             <Button class="rpl__subject" type="link" @click="openReply(record as OutreachReplyView)">
@@ -294,7 +325,7 @@ const columns = [
       :title="previewReply?.subject || $t('gainos.replies.noSubject')"
       :width="800"
       destroy-on-close
-      @cancel="previewReply = null"
+      @cancel="closePreview"
     >
       <Alert v-if="previewError" :message="previewError" role="alert" show-icon type="error" />
       <p v-else-if="!previewBody" role="status">{{ $t('gainos.common.loading') }}</p>

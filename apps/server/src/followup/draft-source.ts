@@ -5,6 +5,8 @@ import { z } from 'zod';
 import type { EngineHttp } from '../bff/engine-http.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
 import { EngineOutreachDncChecker } from '../outreach/outreach-dnc.checker.js';
+import { heldRecipientAddresses } from '../outreach/outreach-recipient-review.store.js';
+import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
 
@@ -346,7 +348,7 @@ export async function localDraftSource(tx: Prisma.TransactionClient, workspaceId
 
 export async function readDraftHandoff(
   prisma: PrismaService, engine: EngineHttp, tenant: OutreachTenant, leadId: string,
-  requested: string | null, linksEnabled: boolean,
+  requested: string | null, linksEnabled: boolean, crypto?: PiiCryptoService,
 ) {
   const { workspaceId, userId, role } = tenant;
   const { options, selected, issue } = await prisma.withWorkspace(workspaceId, async tx => {
@@ -451,7 +453,11 @@ export async function readDraftHandoff(
       select: { contactRef: true, status: true },
     }));
     const optedOut = new Set(consents.filter(row => row.status === 'OPT_OUT').map(row => row.contactRef));
-    result.candidates = candidates.filter(item => !blocked.has(item.email) && !optedOut.has(item.contactRef));
+    // 疑似拒联待核或已确认拒联的地址不进入候选。
+    const reviewHeld = await prisma.withWorkspace(workspaceId, tx =>
+      heldRecipientAddresses(tx, workspaceId, candidates.map(item => item.email), crypto));
+    result.candidates = candidates.filter(item => !blocked.has(item.email) && !optedOut.has(item.contactRef) &&
+      !reviewHeld.has(item.email.trim().toLowerCase()));
     if (result.candidates.length < candidates.length) result.checks.push('suppressed');
     if (!result.candidates.length) return { ...result, issue: 'suppressed' };
   } catch {

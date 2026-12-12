@@ -374,6 +374,16 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
 const evaluation = computed<T0EvaluationResult>(() => serverCheck.value ?? localEvaluation.value);
 const interactionBlocked = computed(() => checking.value || contactsLoading.value || evaluation.value.blockedAll);
 const suppressionReasons = computed(() => serverCheck.value?.suppressionReasons ?? []);
+const formattedSuppressionReasons = computed(() =>
+  suppressionReasons.value.map((reason) =>
+    reason.trim().toLowerCase() === 'tenant:recipient_review'
+      ? $t('gainos.recipientReview.errors.hold')
+      : reason,
+  ),
+);
+const mailtoBlockedByRecipientReview = computed(() =>
+  suppressionReasons.value.some((reason) => reason.trim().toLowerCase() === 'tenant:recipient_review'),
+);
 const effectiveEmailSuppression = computed<ChannelSuppressionStatus | null>(
   () =>
     (serverCheck.value?.channelSuppressions?.email?.suppressed
@@ -880,7 +890,7 @@ onBeforeUnmount(() => {
 
       <Alert
         v-if="evaluation.blockedAll"
-        :description="suppressionReasons.length > 0 ? suppressionReasons.join(' · ') : undefined"
+        :description="formattedSuppressionReasons.length > 0 ? formattedSuppressionReasons.join(' · ') : undefined"
         :message="reasonCopy(evaluation.blockCode)"
         data-gs="t0-blocked-banner"
         role="alert"
@@ -1107,7 +1117,9 @@ onBeforeUnmount(() => {
             {{
               evaluation.channels.mailto.allowed
                 ? $t('gainos.leads.t0.mailtoDesc')
-                : reasonCopy(evaluation.channels.mailto.reasonCode)
+                : mailtoBlockedByRecipientReview
+                  ? $t('gainos.recipientReview.errors.hold')
+                  : reasonCopy(evaluation.channels.mailto.reasonCode)
             }}
           </p>
           <Button

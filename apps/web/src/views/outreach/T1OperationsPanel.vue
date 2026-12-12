@@ -769,7 +769,7 @@ onMounted(() => {
               </div>
               <Alert
                 v-if="seq.plan.stopped && seq.plan.stopReason"
-                :message="seqStopReasonLabel(seq.plan.stopReason)"
+                :message="seqStopReasonLabel(seq.recipientReviewStopped ? 'RECIPIENT_REVIEW' : seq.plan.stopReason)"
                 data-gs="t1-seq-stop-alert"
                 show-icon
                 type="warning"

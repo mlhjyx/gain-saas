@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
   canonicalizeSuppressionChannel,
@@ -18,7 +18,9 @@ import {
 } from '@gain-saas/shared';
 import { z } from 'zod';
 import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
 import { OutreachCallsService } from './outreach-calls.service.js';
 import { OUTREACH_DNC_CHECKER, type OutreachTenant } from './outreach-consent.service.js';
 import {
@@ -200,6 +202,7 @@ export class OutreachT0Service {
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
     private readonly engine: EngineHttp,
     private readonly calls: OutreachCallsService,
+    @Optional() private readonly crypto?: PiiCryptoService,
   ) {}
 
   async check(tenant: OutreachTenant, input: T0CheckInput): Promise<T0CheckResponse> {
@@ -301,6 +304,18 @@ export class OutreachT0Service {
       }
     }
 
+    // 疑似拒联待核或已确认拒联的地址：人工邮件通道同样受限（开关关闭后仍生效）。
+    let reviewHeld = false;
+    if (rawEmail.includes('@')) {
+      try {
+        reviewHeld = (await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+          heldRecipientAddresses(tx, tenant.workspaceId, [rawEmail, canonicalEmail], this.crypto))).size > 0;
+      } catch {
+        dncCheckFailed = true;
+      }
+    }
+    if (reviewHeld) suppressionReasons.push('tenant:recipient_review');
+
     const evaluation = evaluateT0Channels({
       countryCode: input.countryCode,
       companyName: input.companyName,
@@ -313,7 +328,7 @@ export class OutreachT0Service {
       formUrl: input.formUrl,
       consentStatus,
       suppressed: leadOrConsentSuppressed,
-      emailSuppressed: Boolean(emailHit?.suppressed),
+      emailSuppressed: Boolean(emailHit?.suppressed) || reviewHeld,
       phoneSuppressed: Boolean(phoneHit?.suppressed),
       whatsappSuppressed: Boolean(whatsappHit?.suppressed),
       sanctionsHold,

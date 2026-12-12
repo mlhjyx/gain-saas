@@ -1,0 +1,309 @@
+import {
+  BadRequestException, ConflictException, Inject, Injectable, NotFoundException, Optional, ServiceUnavailableException,
+} from '@nestjs/common';
+import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
+import type { OutreachRecipientReview, Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import type { AppConfig } from '../config/configuration.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { AuditService } from '../shared/audit.service.js';
+import { APP_CONFIG } from '../shared/config.module.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { PrismaService } from '../shared/prisma.service.js';
+import type { OutreachTenant } from './outreach-consent.service.js';
+import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
+import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
+import { requireReviewer } from './outreach-handoff.js';
+import { OutreachImapPoller } from './outreach-imap.poller.js';
+import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { isRecipientReviewPilot } from './outreach-recipient-review.js';
+
+export { heldRecipientAddresses, createRecipientReviewTx } from './outreach-recipient-review.store.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const STATUSES = ['PENDING', 'CONFIRMED', 'DISMISSED'] as const;
+
+const listQuery = z.object({
+  status: z.enum([...STATUSES, 'ALL']).default('PENDING'),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  cursor: z.string().regex(UUID_RE).optional(),
+});
+const decisionBody = z.strictObject({
+  commandId: z.string().regex(UUID_RE),
+  decision: z.enum(['confirm', 'dismiss']),
+  note: z.string().trim().max(500).optional(),
+});
+
+type ReviewRow = OutreachRecipientReview & {
+  reply: { subject: string | null };
+  inboundMessage: { erasedAt: Date | null; erasureHoldAt: Date | null } | null;
+};
+
+function invalid(message: string): never {
+  throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
+}
+function notFound(): never {
+  throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '待核记录不存在' } });
+}
+function conflict(code: string, message: string): never {
+  throw new ConflictException({ error: { code, message } });
+}
+
+const reviewInclude = {
+  reply: { select: { subject: true } },
+  inboundMessage: { select: { erasedAt: true, erasureHoldAt: true } },
+} satisfies Prisma.OutreachRecipientReviewInclude;
+
+/**
+ * 疑似拒联待核：仅管理员查看原件并裁决。确认后写回本空间已有的本地停联和持久同步；
+ * 判为误报只关闭所选这一条，不删除任何同意、退订、投诉或其他待核，也不会触发发送。
+ */
+@Injectable()
+export class OutreachRecipientReviewService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    @Inject(APP_CONFIG) private readonly config: Pick<AppConfig, 'OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS'>,
+    @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly suppression?: OutreachGlobalSuppressionService,
+    @Optional() private readonly imap?: OutreachImapPoller,
+  ) {}
+
+  private open(workspaceId: string, stored: string | null, purpose: string): string | null {
+    if (!stored) return null;
+    try {
+      return this.crypto ? this.crypto.decryptField(workspaceId, stored, purpose) : stored;
+    } catch {
+      return null;
+    }
+  }
+
+  private originalAvailable(row: Pick<ReviewRow, 'originalErasedAt' | 'inboundMessageId' | 'inboundMessage'>): boolean {
+    if (row.originalErasedAt) return false;
+    if (!row.inboundMessageId) return true;
+    return !!row.inboundMessage && !row.inboundMessage.erasedAt && !row.inboundMessage.erasureHoldAt;
+  }
+
+  private summary(row: ReviewRow, companyName: string | null) {
+    const ws = row.workspaceId;
+    return {
+      id: row.id, status: row.status, kind: row.kind,
+      recipientEmail: this.open(ws, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
+      senderVerified: row.senderVerified,
+      signals: Array.isArray(row.signals) ? row.signals : [],
+      longReply: row.longReply, subjectOnly: row.subjectOnly, automatic: row.automatic,
+      legacyAction: row.legacyAction,
+      subject: row.reply.subject,
+      receivedAt: row.receivedAt.toISOString(), createdAt: row.createdAt.toISOString(),
+      decidedAt: row.decidedAt?.toISOString() ?? null, decidedBy: row.decidedBy, decisionNote: row.decisionNote,
+      origin: {
+        replyId: row.replyId, sendId: row.sendId, batchId: row.batchId, draftId: row.draftId,
+        contactRef: row.contactRef, companyName, source: row.source,
+      },
+      originalAvailable: this.originalAvailable(row),
+    };
+  }
+
+  private async companies(tx: Prisma.TransactionClient, workspaceId: string, draftIds: string[]) {
+    const drafts = draftIds.length ? await tx.outreachDraft.findMany({
+      where: { workspaceId, id: { in: [...new Set(draftIds)] } }, select: { id: true, companyName: true },
+    }) : [];
+    return new Map(drafts.map((draft) => [draft.id, draft.companyName]));
+  }
+
+  async list(tenant: OutreachTenant, rawQuery: unknown) {
+    const parsed = listQuery.safeParse(rawQuery ?? {});
+    if (!parsed.success) invalid('查询参数不合法');
+    const { status, limit, cursor } = parsed.data;
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await requireReviewer(tx, tenant);
+      const base = { workspaceId, ...(status === 'ALL' ? {} : { status }) };
+      const anchor = cursor ? await tx.outreachRecipientReview.findFirst({
+        where: { workspaceId, id: cursor }, select: { id: true, createdAt: true },
+      }) : null;
+      if (cursor && !anchor) invalid('cursor 不存在');
+      const rows = await tx.outreachRecipientReview.findMany({
+        where: anchor ? { ...base, OR: [
+          { createdAt: { lt: anchor.createdAt } }, { createdAt: anchor.createdAt, id: { lt: anchor.id } },
+        ] } : base,
+        include: reviewInclude,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: limit + 1,
+      });
+      const page = rows.slice(0, limit);
+      const names = await this.companies(tx, workspaceId, page.map((row) => row.draftId));
+      return {
+        items: page.map((row) => this.summary(row, names.get(row.draftId) ?? null)),
+        nextCursor: rows.length > limit ? page.at(-1)!.id : null,
+        pendingCount: await tx.outreachRecipientReview.count({ where: { workspaceId, status: 'PENDING' } }),
+        pilot: isRecipientReviewPilot(this.config.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, workspaceId),
+      };
+    });
+  }
+
+  async detail(tenant: OutreachTenant, id: string) {
+    if (!UUID_RE.test(id)) notFound();
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await requireReviewer(tx, tenant);
+      const row = await tx.outreachRecipientReview.findFirst({ where: { workspaceId, id }, include: reviewInclude });
+      if (!row) notFound();
+      const names = await this.companies(tx, workspaceId, [row.draftId]);
+      const available = this.originalAvailable(row);
+      return {
+        ...this.summary(row, names.get(row.draftId) ?? null),
+        excerpt: available ? this.open(workspaceId, row.excerpt, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EXCERPT) : null,
+        excerptTruncated: available && row.excerptTruncated,
+      };
+    });
+  }
+
+  /** 原件沿用回信正文的读取与校验；仅管理员，访问留审计（不含正文）。 */
+  async original(tenant: OutreachTenant, id: string) {
+    if (!UUID_RE.test(id)) notFound();
+    const { workspaceId, userId } = tenant;
+    const row = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await requireReviewer(tx, tenant);
+      const found = await tx.outreachRecipientReview.findFirst({ where: { workspaceId, id }, include: reviewInclude });
+      if (!found) notFound();
+      await tx.auditLog.create({ data: {
+        realm: 'tenant', actorId: userId, workspaceId, action: 'outreach.recipient_review.original_viewed', target: id,
+      } });
+      return found;
+    });
+    if (!this.originalAvailable(row) || !this.imap) return { format: 'unavailable' as const, body: null };
+    const saved = row.reviewOriginal
+      ? this.open(workspaceId, row.reviewOriginal, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_ORIGINAL) : null;
+    const result = saved
+      ? z.object({ format: z.enum(['text', 'html']), body: z.string() }).parse(JSON.parse(saved))
+      : await this.imap.readReplyBody(workspaceId, row.replyId, { includeEmptyBodySubject: true });
+    if (result.format === 'unavailable' || !result.body?.trim()) return { format: 'unavailable' as const, body: null };
+    // Mailbox reads may outlive a membership change or erasure. Record successful
+    // disclosure separately from attempts and recheck before returning the body.
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await requireReviewer(tx, tenant);
+      const current = await tx.outreachRecipientReview.findFirst({
+        where: { workspaceId, id, replyId: row.replyId }, include: reviewInclude,
+      });
+      if (!current || !this.originalAvailable(current)) return { format: 'unavailable' as const, body: null };
+      if (result.format !== 'excerpt' && current.reviewOriginal === row.reviewOriginal) {
+        await tx.auditLog.create({ data: {
+          realm: 'tenant', actorId: userId, workspaceId, action: 'outreach.recipient_review.original_read', target: id,
+        } });
+      } else {
+        return { format: 'unavailable' as const, body: null };
+      }
+      return result;
+    });
+  }
+
+  async decide(tenant: OutreachTenant, id: string, rawBody: unknown) {
+    if (!UUID_RE.test(id)) notFound();
+    const parsed = decisionBody.safeParse(rawBody);
+    if (!parsed.success) invalid('commandId、decision 必填，备注不超过 500 字');
+    const { commandId, decision } = parsed.data;
+    const note = parsed.data.note || null;
+    const confirm = decision === 'confirm';
+    const target = confirm ? 'CONFIRMED' : 'DISMISSED';
+    const digest = createHash('sha256').update(JSON.stringify([decision, note])).digest('hex');
+    const { workspaceId, userId } = tenant;
+    const replay = (row: OutreachRecipientReview) => ({
+      id: row.id, status: row.status, replayed: true,
+      localStop: row.decisionLocalStop, sync: row.decisionSync,
+    });
+
+    const outcome = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      // 与回信入库、交接核对相同的锁序：投影、分类、成员、回信停发、联系人。
+      await lockFollowupProjection(tx, workspaceId);
+      await lockFollowupClass(tx, workspaceId, 'shared');
+      await requireReviewer(tx, tenant);
+      await lockOutreachReplyStop(tx, workspaceId);
+      await tx.$executeRaw`
+        SELECT id FROM public.outreach_recipient_review
+        WHERE workspace_id = ${workspaceId}::uuid AND id = ${id}::uuid FOR UPDATE
+      `;
+      const row = await tx.outreachRecipientReview.findFirst({ where: { workspaceId, id }, include: reviewInclude });
+      if (!row) notFound();
+      await lockOutreachContact(tx, workspaceId, row.contactRef);
+      if (row.decisionCommandId === commandId.toLowerCase()) {
+        if (row.decisionDigest !== digest) conflict('RECIPIENT_REVIEW_COMMAND_CONFLICT', '本次操作编号已用于另一次提交');
+        return { result: replay(row), queueId: null };
+      }
+      if (await tx.outreachRecipientReview.findFirst({
+        where: { workspaceId, decisionCommandId: commandId, NOT: { id } }, select: { id: true },
+      })) conflict('RECIPIENT_REVIEW_COMMAND_CONFLICT', '本次操作编号已用于另一次提交');
+      if (row.status !== 'PENDING') {
+        if (row.status === target) return { result: replay(row), queueId: null };
+        conflict('RECIPIENT_REVIEW_ALREADY_DECIDED', '这条待核已由管理员处理，不能改判');
+      }
+      if (!this.originalAvailable(row) || !await tx.auditLog.findFirst({
+        where: { workspaceId, realm: 'tenant', actorId: tenant.userId, target: id,
+          action: 'outreach.recipient_review.original_read', at: { gte: row.createdAt } },
+        select: { id: true },
+      })) {
+        conflict('RECIPIENT_REVIEW_ORIGINAL_UNAVAILABLE', '请先核对原信。缺少完整依据时保留待核');
+      }
+
+      let consentId: string | null = null;
+      let queueId: string | null = null;
+      let localStop: 'written' | 'existing' | null = null;
+      let sync: 'queued' | 'local_only' | 'skipped_invalid' | null = null;
+      if (confirm) {
+        const email = this.open(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL);
+        if (!email) {
+          throw new ServiceUnavailableException({ error: {
+            code: 'RECIPIENT_REVIEW_UNAVAILABLE', message: '暂时无法读取收件地址，请稍后重试',
+          } });
+        }
+        const latest = await tx.outreachConsent.findFirst({
+          where: { workspaceId, contactRef: row.contactRef, channel: 'email' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
+        });
+        if (latest?.status === 'OPT_OUT') {
+          localStop = 'existing';
+        } else {
+          const consent = await tx.outreachConsent.create({ data: {
+            workspaceId, contactRef: row.contactRef, channel: 'email', status: 'OPT_OUT',
+            source: 'recipient_review:confirm', lawfulBasis: 'consent_withdrawal',
+            evidence: { reviewId: row.id, replyId: row.replyId, kind: row.kind } as Prisma.InputJsonValue,
+          } });
+          consentId = consent.id;
+          localStop = 'written';
+        }
+        if (!canonicalizeSuppressionChannel('email', email)) {
+          sync = 'skipped_invalid';
+        } else {
+          queueId = this.suppression ? await this.suppression.enqueueWorkspaceSuppressionTx(
+            tx, workspaceId, email, row.kind === 'REPORT' ? 'complaint' : 'unsubscribe', 'gain-saas:recipient-review',
+          ) : null;
+          sync = queueId ? 'queued' : 'local_only';
+        }
+      }
+      const updated = await tx.outreachRecipientReview.updateMany({
+        where: { workspaceId, id, status: 'PENDING' },
+        data: {
+          status: target, decidedAt: new Date(), decidedBy: userId, decisionNote: note,
+          decisionCommandId: commandId.toLowerCase(), decisionDigest: digest,
+          consentId, suppressionQueueId: queueId, decisionLocalStop: localStop, decisionSync: sync,
+          excerpt: null, reviewOriginal: null, excerptTruncated: false,
+        },
+      });
+      if (updated.count !== 1) conflict('RECIPIENT_REVIEW_ALREADY_DECIDED', '这条待核已由管理员处理，不能改判');
+      await tx.auditLog.create({ data: {
+        realm: 'tenant', actorId: userId, workspaceId, target: id,
+        action: confirm ? 'outreach.recipient_review.confirmed' : 'outreach.recipient_review.dismissed',
+        detail: {
+          kind: row.kind, legacyAction: row.legacyAction, senderVerified: row.senderVerified,
+          signals: (Array.isArray(row.signals) ? row.signals : []).map((s) => (s as { id?: unknown })?.id ?? null),
+          localStop, sync,
+        } as Prisma.InputJsonValue,
+      } });
+      return { result: { id, status: target, replayed: false, localStop, sync }, queueId };
+    });
+    if (outcome.queueId) await this.suppression?.syncQueued(outcome.queueId);
+    return outcome.result;
+  }
+}

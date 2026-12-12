@@ -74,6 +74,16 @@ import {
   type OutreachTransport,
 } from './outreach-smtp.transport.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
+import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
+import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+
+const OPTED_OUT_CODE = 'OUTREACH_OPTED_OUT';
+
+/** 预检里先于待核判定的既有码；交接前复查同样让它们优先，避免已有停联长期显示为待核。 */
+function precedesReviewHold(code: string | undefined): string | undefined {
+  return code === OPTED_OUT_CODE || code === 'OUTREACH_HOLDOUT' || code?.startsWith('OUTREACH_DNC_BLOCKED')
+    ? code : undefined;
+}
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -1364,6 +1374,8 @@ export class OutreachSendService {
       }
 
       const replyId = currentDraft.contactReplyStopId;
+      // 交接前在 reply-stop 锁内复查：预检之后才提交的待核也能拦下，且记为跳过，解除后不会自动补发。
+      const reviewHeld = (await heldRecipientAddresses(tx, workspaceId, [draft.recipientEmail], this.crypto)).size > 0;
       const consent = await tx.outreachConsent.findFirst({
         where: { workspaceId, contactRef: draft.contactRef, channel: 'email' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -1375,8 +1387,12 @@ export class OutreachSendService {
         usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
         frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
       });
+      // 已有停联（回信、同公司停发、退订、禁联）与实验留出照原码记录；其余情况下受限地址一律记为跳过，
+      // 不按可顺延的码延后，解除后也不会自动补发。
       const skipCode = replyId ? 'AUTO_STOPPED_CONTACT_REPLIED'
         : stoppedByReply ? job!.lastError
+        : reviewHeld ? (localDecision.code === OPTED_OUT_CODE ? OPTED_OUT_CODE
+          : precedesReviewHold(skip?.code) ?? RECIPIENT_REVIEW_HOLD)
           : !localDecision.allowed ? localDecision.code ?? 'JURISDICTION_REVIEW_REQUIRED' : skip?.code;
       if (skipCode === 'JURISDICTION_REVIEW_REQUIRED' || skipCode === ELIGIBILITY_DISABLED.code ||
         skipCode === 'FOLLOWUP_DELIVERY_NOT_VERIFIED' || skipCode === 'OUTREACH_CONSENT_NOT_VERIFIED' ||
@@ -1402,7 +1418,10 @@ export class OutreachSendService {
         }
         await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_SKIPPED', {
           code: skipCode,
-          reason: replyId || stoppedByReply ? '已收到回信或停发记录' : skip?.message ?? localDecision.message,
+          reason: replyId || stoppedByReply ? '已收到回信或停发记录'
+            : skipCode === RECIPIENT_REVIEW_HOLD ? '该收件人有待核或已确认的拒联'
+            : skipCode === localDecision.code && localDecision.message ? localDecision.message
+            : skip?.message ?? localDecision.message,
           ...(replyId ? { replyId } : {}),
         });
         return { status: 'SKIPPED', code: skipCode };
@@ -1851,6 +1870,12 @@ export class OutreachSendService {
     for (const consent of consents) {
       if (!latest.has(consent.contactRef)) latest.set(consent.contactRef, consent);
     }
+    // 疑似拒联待核或已确认拒联：同地址跨批次、跨联系人都受限，开关关闭后照样生效。
+    // 判定顺序：实验留出 → 已有退订 → 禁联 → 待核。待核只顶替其余可顺延或可补救的码，
+    // 确保受限草稿记为跳过，同时不遮住既有永久停联。
+    const reviewHeld = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      heldRecipientAddresses(tx, tenant.workspaceId, drafts.map((draft) => draft.recipientEmail), this.crypto));
+    const heldDraftIds = new Set<string>();
     for (const draft of drafts) {
       if (holdout.has(draft.contactRef)) {
         result.set(draft.id, {
@@ -1873,6 +1898,19 @@ export class OutreachSendService {
         usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
         frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
       });
+      if (decision.code !== OPTED_OUT_CODE && reviewHeld.has(draft.recipientEmail.trim().toLowerCase())) {
+        heldDraftIds.add(draft.id);
+        result.set(draft.id, {
+          skip: {
+            code: RECIPIENT_REVIEW_HOLD,
+            message: '该收件人有待核或已确认的拒联，暂不发送',
+            countryCode: normalizeCountry(draft.countryCode),
+            jurisdictionPolicy: decision.policy,
+          },
+          footerLines: [],
+        });
+        continue;
+      }
       if (!decision.allowed) {
         result.set(draft.id, {
           skip: {
@@ -1888,7 +1926,8 @@ export class OutreachSendService {
       }
     }
 
-    const remaining = drafts.filter((draft) => !result.get(draft.id)?.skip);
+    // 受限草稿照常查禁联：命中时显示禁联码；禁联服务不可用时整批失败关闭。
+    const remaining = drafts.filter((draft) => !result.get(draft.id)?.skip || heldDraftIds.has(draft.id));
     if (remaining.length > 0) {
       let suppressed: Map<string, string[]>;
       try {

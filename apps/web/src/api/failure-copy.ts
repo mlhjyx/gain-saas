@@ -33,10 +33,25 @@ function responseOf(error: unknown): ErrorLike['response'] {
   return errorOf(error)?.response;
 }
 
-/** 服务端响应体里可能带的原始说明：{ error: { message } } 或 { message }。 */
+/** 服务端响应体里可能带的原始说明：{ error: { code, message } } 或 { message }。 */
 interface FailureBody {
-  error?: { message?: unknown; userCopy?: { title?: unknown; next?: unknown } };
+  error?: { code?: unknown; message?: unknown; userCopy?: { title?: unknown; next?: unknown } };
   message?: unknown;
+}
+
+const KNOWN_CODE_COPY_KEYS: Record<string, string> = {
+  OUTREACH_RECIPIENT_REVIEW_HOLD: 'gainos.recipientReview.errors.hold',
+  RECIPIENT_REVIEW_ALREADY_DECIDED: 'gainos.recipientReview.errors.alreadyDecided',
+  RECIPIENT_REVIEW_COMMAND_CONFLICT: 'gainos.recipientReview.errors.commandConflict',
+  RECIPIENT_REVIEW_ORIGINAL_UNAVAILABLE: 'gainos.recipientReview.errors.originalUnavailable',
+};
+
+function codeFallbackTitle(code: string | undefined): string | undefined {
+  if (!code) return undefined;
+  const key = KNOWN_CODE_COPY_KEYS[code];
+  if (!key) return undefined;
+  const translated = $t(key);
+  return translated && translated !== key ? translated : undefined;
 }
 
 function serverMessageOf(error: unknown): string | undefined {
@@ -77,6 +92,10 @@ export function httpFailureCopy(error: unknown): FailureCopy {
   const canonicalTitle = textOf(body?.error?.userCopy?.title);
   if (canonicalTitle) {
     return { title: canonicalTitle, next: textOf(body?.error?.userCopy?.next) };
+  }
+  const codeTitle = codeFallbackTitle(textOf(body?.error?.code));
+  if (codeTitle) {
+    return { title: codeTitle };
   }
   const serverMessage = serverMessageOf(error);
   const english = preferences.app.locale === 'en-US';
