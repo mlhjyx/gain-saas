@@ -1,3 +1,4 @@
+import { observeJob, WorkspaceProgress } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -23,8 +24,9 @@ export class OutreachReconciliationWorker implements OnModuleInit, OnModuleDestr
 
   onModuleInit(): void {
     if (!this.config.OUTREACH_RECONCILE_ENABLED) return;
+    const tick = observeJob('reconciliation', (progress) => this.runOnce(undefined, progress), true);
     this.timer = setInterval(() => {
-      void this.runOnce().catch(() => undefined);
+      if (!this.running) void tick();
     }, this.config.OUTREACH_RECONCILE_INTERVAL_MS);
     this.timer.unref?.();
   }
@@ -33,7 +35,10 @@ export class OutreachReconciliationWorker implements OnModuleInit, OnModuleDestr
     if (this.timer) clearInterval(this.timer);
   }
 
-  async runOnce(now: Date = new Date()): Promise<{ workspaces: number; failing: number }> {
+  async runOnce(
+    now: Date = new Date(),
+    progress = new WorkspaceProgress(),
+  ): Promise<{ workspaces: number; failing: number }> {
     if (this.running) return { workspaces: 0, failing: 0 };
     this.running = true;
     try {
@@ -41,14 +46,18 @@ export class OutreachReconciliationWorker implements OnModuleInit, OnModuleDestr
         SELECT workspace_id FROM public.app_list_active_outreach_workspaces()
       `;
       const yesterday = new Date(now.getTime() - 86_400_000);
-      let failing = 0;
+      progress.workspaces = rows.length;
       for (const row of rows) {
         const actor = await this.principals.resolve(row.workspace_id, 'outreach_reconciliation');
-        if (!actor) continue;
+        if (!actor) {
+          progress.skipped++;
+          continue;
+        }
         const result = await this.reconciliation.reconcileForWorker(actor, yesterday);
-        if (!result.ok) failing += 1;
+        if (result.ok) progress.recordSuccess();
+        else progress.discrepancies++;
       }
-      return { workspaces: rows.length, failing };
+      return { workspaces: rows.length, failing: progress.discrepancies };
     } finally {
       this.running = false;
     }

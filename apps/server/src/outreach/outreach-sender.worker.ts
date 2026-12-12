@@ -1,3 +1,4 @@
+import { observeJob } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -86,8 +87,9 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       // job 队列只在真实发送模式下轮询；影子/关闭状态由人工触发 send 端点做演练。
       return;
     }
+    const tick = observeJob('sender', () => this.runOnce());
     this.timer = setInterval(() => {
-      void this.runOnce().catch(() => undefined);
+      if (!this.running) void tick();
     }, this.config.OUTREACH_SENDER_INTERVAL_MS);
     this.timer.unref?.();
   }

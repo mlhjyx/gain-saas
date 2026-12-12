@@ -1,3 +1,4 @@
+import { observeJob, WorkspaceProgress } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -23,8 +24,9 @@ export class OutreachMetricsWorker implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     if (!this.config.OUTREACH_METRICS_SNAPSHOT_ENABLED) return;
+    const tick = observeJob('metrics', (progress) => this.runOnce(undefined, progress), true);
     this.timer = setInterval(() => {
-      void this.runOnce().catch(() => undefined);
+      if (!this.running) void tick();
     }, this.config.OUTREACH_METRICS_SNAPSHOT_INTERVAL_MS);
     this.timer.unref?.();
   }
@@ -33,7 +35,10 @@ export class OutreachMetricsWorker implements OnModuleInit, OnModuleDestroy {
     if (this.timer) clearInterval(this.timer);
   }
 
-  async runOnce(now: Date = new Date()): Promise<{ workspaces: number; snapshots: number }> {
+  async runOnce(
+    now: Date = new Date(),
+    progress = new WorkspaceProgress(),
+  ): Promise<{ workspaces: number; snapshots: number }> {
     if (this.running) return { workspaces: 0, snapshots: 0 };
     this.running = true;
     try {
@@ -41,11 +46,16 @@ export class OutreachMetricsWorker implements OnModuleInit, OnModuleDestroy {
         SELECT workspace_id FROM public.app_list_active_outreach_workspaces()
       `;
       let snapshots = 0;
+      progress.workspaces = rows.length;
       for (const row of rows) {
         const actor = await this.principals.resolve(row.workspace_id, 'outreach_metrics');
-        if (!actor) continue;
+        if (!actor) {
+          progress.skipped++;
+          continue;
+        }
         const created = await this.metrics.snapshotForWorker(actor, now);
         snapshots += created.length;
+        if (created.length) progress.recordSuccess();
       }
       return { workspaces: rows.length, snapshots };
     } finally {

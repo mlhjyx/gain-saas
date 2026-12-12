@@ -1,5 +1,6 @@
 import './shared/load-env.js';
 import 'reflect-metadata';
+import { observeJob } from './shared/job-observation.js';
 import { NestFactory } from '@nestjs/core';
 import { Logger, Module } from '@nestjs/common';
 import {
@@ -38,12 +39,14 @@ async function bootstrap(): Promise<void> {
   await app.get(EngineTokenSigner).init();
   if (config.FOLLOWUP_OUTCOME_DISPATCH_ENABLED) {
     const dispatcher = app.get(FollowupOutcomeDispatcher);
-    setInterval(() => void dispatcher.drainOnce(), 5_000);
-    void dispatcher.drainOnce();
+    const sendOutcomes = observeJob('outcome-dispatch', () => dispatcher.drainOnce());
+    setInterval(() => void sendOutcomes(), 5_000);
+    void sendOutcomes();
   }
   const globalSuppression = app.get(OutreachGlobalSuppressionService);
-  setInterval(() => void globalSuppression.drainOnce(), 30_000);
-  void globalSuppression.drainOnce();
+  const syncSuppressions = observeJob('workspace-suppression', () => globalSuppression.drainOnce());
+  setInterval(() => void syncSuppressions(), 30_000);
+  void syncSuppressions();
 
   const consumer = app.get(EventConsumerService);
   const enabled = config.EVENT_CONSUMER_ENABLED;
@@ -51,56 +54,38 @@ async function bootstrap(): Promise<void> {
     `事件消费 worker 已启动(enabled=${enabled},间隔 ${config.EVENT_CONSUMER_INTERVAL_MS}ms)`,
   );
 
-  let running = false;
-  const tick = async (): Promise<void> => {
-    if (running) return; // 积压回放时一页可超过 tick 间隔,重入会重复拉页并回退游标
-    running = true;
-    try {
-      const result = await consumer.consumeOnce();
-      if (result.pulled > 0 || result.skipped) {
-        logger.log(`consume: ${JSON.stringify(result)}`);
-      }
-    } catch (err) {
-      logger.error(`consume 失败(下一轮重试): ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      running = false;
+  const tick = observeJob('event-consumer', async (): Promise<void> => {
+    const result = await consumer.consumeOnce();
+    if (result.pulled > 0 || result.skipped) {
+      logger.log(`consume: ${JSON.stringify(result)}`);
     }
-  };
+  });
 
   // Local recovery and expiry run independently of engine event intake.
   const prisma = app.get(PrismaService);
 
   // Continue settling already committed intents when new writes have been disabled.
   const dispatch = app.get(DiscoveryDispatchWorker);
-  let checking = false;
-  const checkDispatch = async () => {
-    if (checking) return;
-    checking = true;
-    try { await dispatch.drain(); } catch { logger.warn('寻源核对本轮未完成'); }
-    finally { checking = false; }
-  };
+  const checkDispatch = observeJob('discovery-dispatch', async () => {
+    await dispatch.drain();
+  });
   void checkDispatch();
   setInterval(() => void checkDispatch(), 1_000).unref();
 
-  let expiring = false;
-  const expireInbox = async () => {
-    if (expiring) return;
-    expiring = true;
-    try {
-      const workspaces = await prisma.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM public.app_ops_list_workspaces() ORDER BY id
-      `;
-      const now = new Date();
-      for (const { id } of workspaces) await prisma.withWorkspace(id, async (tx) => {
+  const expireInbox = observeJob('inbox-expiry', async () => {
+    const workspaces = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM public.app_ops_list_workspaces() ORDER BY id
+    `;
+    const now = new Date();
+    let expired = 0;
+    for (const { id } of workspaces) {
+      expired += await prisma.withWorkspace(id, async (tx) => {
         await lockFollowupProjection(tx, id);
-        await expireFollowupInbox(tx, id, now);
+        return expireFollowupInbox(tx, id, now);
       });
-    } catch {
-      logger.warn('待认领来信保留期清理失败，下一轮重试');
-    } finally {
-      expiring = false;
     }
-  };
+    return { workspaces: workspaces.length, expired };
+  }, true);
   setInterval(() => void expireInbox(), 15 * 60_000).unref();
   await expireInbox();
   // On startup, processing the inbox and pulling the engine outbox take precedence.
@@ -111,20 +96,12 @@ async function bootstrap(): Promise<void> {
 
   if (config.CAMPAIGN_PLAN_RECOVERY_ENABLED) {
     const timeoutMinutes = plannerTimeoutMinutes(config.CAMPAIGN_PLAN_RECOVERY_TIMEOUT_MINUTES);
-    let recovering = false;
-    const recoverPlanner = async () => {
-      if (recovering) return;
-      recovering = true;
-      try {
-        await recoverOverduePlannerJobs(prisma, timeoutMinutes, {
-          projectReadyReceipts: (workspaceId, eventIds) => consumer.retryPlannerFailureReceipts(workspaceId, eventIds),
-        });
-      } catch {
-        logger.warn('规划作业巡检失败，下轮重试');
-      } finally {
-        recovering = false;
-      }
-    };
+    const recoverPlanner = observeJob('planner-recovery', async () => {
+      const disposed = await recoverOverduePlannerJobs(prisma, timeoutMinutes, {
+        projectReadyReceipts: (workspaceId, eventIds) => consumer.retryPlannerFailureReceipts(workspaceId, eventIds),
+      });
+      return { disposed };
+    }, true);
     await recoverPlanner();
     setInterval(() => void recoverPlanner(), PLANNER_RECOVERY_INTERVAL_MS);
   }
