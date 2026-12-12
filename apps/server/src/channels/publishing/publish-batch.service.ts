@@ -101,7 +101,7 @@ export class PublishBatchService {
         intent,
         targets,
       });
-    }, { disabled: publishingDisabled });
+    }, { requireAdmin: true, disabled: publishingDisabled });
   }
 
   async get(workspaceId: string, rawId: string) {

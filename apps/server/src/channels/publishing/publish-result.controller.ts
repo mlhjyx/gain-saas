@@ -1,6 +1,7 @@
 import { Controller, Get, Header, HttpCode, Optional, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
+import { AdminGuard } from '../../tenant/admin.guard.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
@@ -27,6 +28,7 @@ export class PublishResultController {
   }
 
   @Post(':taskId/reconcile')
+  @UseGuards(AdminGuard)
   @OwnsRequestIdempotency()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')

@@ -55,7 +55,7 @@ export class PublishResultService {
   async reconcile(actor: ChannelWriteActor, rawId: string) {
     const id = taskId(rawId);
     const { workspaceId, userId } = actor;
-    const access = { disabled: publishBatchNotFound };
+    const access = { requireAdmin: true, disabled: publishBatchNotFound };
     const prepared = await this.tenantWrite.run(actor, async (client) => {
       const task = await this.repository.get(workspaceId, id, client);
       if (!task) throw publishBatchNotFound();

@@ -699,7 +699,7 @@ function panelViews(): PanelView[] {
 }
 
 const panels = computed(() => panelViews());
-const canReview = computed(() => publishing.value && selectedAccounts.value.length > 0
+const canReview = computed(() => isAdmin.value && publishing.value && selectedAccounts.value.length > 0
   && selectedAccounts.value.length <= selectionLimit && panels.value.length > 0
   && panels.value.every((panel) => !panel.problem && !panel.requirement
     && !panel.probing && panel.currentForm !== null) && !busy.value);
@@ -1185,7 +1185,7 @@ onUnmounted(() => {
       </RouterLink>
     </header>
     <div class="grid min-w-0 gap-5">
-      <section class="channel-panel grid min-w-0 gap-4 rounded-xl border p-4 sm:p-5" :aria-label="$t('gainosChannels.publishing.compose')">
+      <section v-if="isAdmin" class="channel-panel grid min-w-0 gap-4 rounded-xl border p-4 sm:p-5" :aria-label="$t('gainosChannels.publishing.compose')">
         <h2 class="m-0 text-base font-semibold">{{ $t('gainosChannels.publishing.compose') }}</h2>
         <Alert v-if="notice" :message="notice" type="success" show-icon />
         <Alert v-if="actionError && !confirming" :message="actionError" type="error" show-icon />
@@ -1429,7 +1429,7 @@ onUnmounted(() => {
         </nav>
       </section>
     </div>
-    <Modal v-model:open="confirming" :title="$t('gainosChannels.publishing.confirmTitleMixed', { count: intent?.platforms.reduce((count, platform) => count + platform.accountIds.length, 0) ?? 0 })"
+    <Modal v-if="isAdmin" v-model:open="confirming" :title="$t('gainosChannels.publishing.confirmTitleMixed', { count: intent?.platforms.reduce((count, platform) => count + platform.accountIds.length, 0) ?? 0 })"
       :ok-text="$t('gainosChannels.publishing.publish')"
       :cancel-text="$t('gainosChannels.cancel')" :confirm-loading="busy" :mask-closable="!busy" :closable="!busy"
       :keyboard="!busy" :cancel-button-props="{ disabled: busy }" @ok="confirm">
@@ -1502,7 +1502,7 @@ onUnmounted(() => {
               </span>
             </span>
             <Tag :color="stateColor(task.status)">{{ stateLabel(task.status) }}</Tag>
-            <Button v-if="task.status === 'result_unknown'" size="small" :loading="actingOn === task.taskId"
+            <Button v-if="isAdmin && task.status === 'result_unknown'" size="small" :loading="actingOn === task.taskId"
               :disabled="!!actingOn" @click="history.reconcile(task.taskId)">
               {{ $t('gainosChannels.history.checkResult') }}
             </Button>
