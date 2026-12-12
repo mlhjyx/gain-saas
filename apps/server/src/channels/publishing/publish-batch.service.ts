@@ -1,3 +1,4 @@
+import { draftReference } from '../../content-evidence/content-evidence.service.js';
 import { createHash } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { IDEMPOTENCY_KEY_PATTERN } from '../../shared/idempotency.service.js';
@@ -38,7 +39,9 @@ export class PublishBatchService {
   async accept(actor: ChannelWriteActor, body: unknown, rawKey: unknown) {
     const keyHash = requestKey(rawKey);
     const intent = normalizePublishBatch(body, this.policy);
-    const requestHash = publishBatchRequestHash(intent);
+    const evidenceDraftId = draftReference(body);
+    const hash = publishBatchRequestHash(intent);
+    const requestHash = evidenceDraftId ? createHash('sha256').update(hash + ':' + evidenceDraftId).digest('hex') : hash;
     const early = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
     if (early) return early;
 
@@ -95,7 +98,7 @@ export class PublishBatchService {
       });
 
       return this.repository.save(client, actor.workspaceId, {
-        actorId: actor.userId,
+        actorId: actor.userId, evidenceDraftId,
         keyHash,
         requestHash,
         intent,

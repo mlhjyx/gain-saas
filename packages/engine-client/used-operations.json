@@ -254,7 +254,8 @@
       "method": "GET",
       "path": "/api/v1/icps/{icpId}",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/purchases/purchase-sources.ts"
       ]
     },
     {
@@ -638,6 +639,20 @@
       "path": "/api/v1/companies/{companyId}/confirm",
       "sources": [
         "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/content-evidence",
+      "sources": [
+        "apps/server/src/content-evidence/content-evidence.controller.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/content-evidence/current",
+      "sources": [
+        "apps/server/src/content-evidence/content-evidence.service.ts"
       ]
     },
     {

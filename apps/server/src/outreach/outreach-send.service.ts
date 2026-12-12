@@ -6,6 +6,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ContentEvidenceService, emailAction, emailAttachments } from '../content-evidence/content-evidence.service.js';
 import { randomUUID } from 'node:crypto';
 import { Prisma, type OutreachBatchApproval, type OutreachDraft, type OutreachSend } from '@prisma/client';
 import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.issuer.js';
@@ -233,6 +234,7 @@ export class OutreachSendService {
   private readonly fallbackInFlight = new Set<string>();
 
   constructor(
+    private readonly evidence: ContentEvidenceService,
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly gate: OutreachSendGate,
@@ -895,6 +897,19 @@ export class OutreachSendService {
           continue;
         }
 
+        if (!plan.skip) {
+          try {
+            const attachments = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+              emailAttachments(tx, tenant.workspaceId, batchId, draft.id));
+            await this.evidence.verify(tenant.workspaceId, emailAction(draft, attachments));
+          } catch {
+            const code = 'CONTENT_EVIDENCE_REVIEW_REQUIRED';
+            deferredCount += 1;
+            results.push({ draftId: draft.id, status: 'DEFERRED', error: code });
+            await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', { code });
+            continue;
+          }
+        }
         let verified: SendEvidence = null;
         if (!plan.skip && this.followupDraft) {
           try {

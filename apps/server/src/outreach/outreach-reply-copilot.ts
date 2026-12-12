@@ -111,37 +111,37 @@ function localizedBody(
     case 'SEND_DATASHEET_AND_QUOTE':
       if (lang === 'de') {
         return {
-          subject: 'Datenblatt, Zertifikate und Richtpreis',
-          body: `Guten Tag,\n\nvielen Dank für Ihre schnelle Rückmeldung. Im Anhang senden wir Ihnen das aktuelle technische Datenblatt sowie unsere Zertifikatsübersicht.\n\nDamit wir Ihnen ein passgenaues Angebot (FOB/CIF/DDP, Lieferzeit und MOQ) erstellen können, teilen Sie uns bitte kurz den geschätzten Projektbedarf und den gewünschten Zielhafen mit.\n\nFreundliche Grüße\n${seller}`,
+          subject: 'Rückfrage zu Ihrem Produktbedarf',
+          body: `Guten Tag,\n\nvielen Dank für Ihre Anfrage. Für welches Modell benötigen Sie technische Unterlagen und welche Zertifikate sind für Ihren Markt erforderlich?\n\nKönnten Sie uns für das Angebot die Menge, den Zielort und den gewünschten Liefertermin nennen?\n\nFreundliche Grüße\n${seller}`,
         };
       }
       if (lang === 'zh') {
         return {
-          subject: '产品规格书、认证清单与阶梯报价',
-          body: `您好，\n\n感谢您的及时回复。附件已附上最新产品规格书与相关认证资料。\n\n为方便为您提供更精准的报价（FOB/CIF/DDP、交期与起订量），请告知您的大致采购量、目标交货地与期望交付周期，我方当天即可出具正式报价单。\n\n顺祝商祺\n${seller}`,
+          subject: '核对产品规格和报价需求',
+          body: `您好，\n\n感谢来询。请问您需要哪个型号的规格书，目标市场有哪些认证要求？\n\n为便于核对报价和交期，还请告知采购量、交货地和期望到货时间。\n\n顺祝商祺\n${seller}`,
         };
       }
       return {
-        subject: 'Datasheet, certifications & indicative quotation',
-        body: `Hello,\n\nThank you for your reply. Please find attached our latest technical datasheet and compliance certification summary.\n\nTo prepare an accurate quotation (MOQ, lead time, and FOB/CIF/DDP terms), could you share your estimated project volume and destination port? We can turn around a formal offer within 24 hours.\n\nBest regards,\n${seller}`,
+        subject: 'Product details for your quotation',
+        body: `Hello,\n\nThank you for your inquiry. Which model do you need documentation for, and which certifications does your market require?\n\nFor a quotation, could you share the quantity, destination and requested delivery date?\n\nBest regards,\n${seller}`,
       };
 
     case 'HANDLE_OBJECTION':
       if (lang === 'de') {
         return {
           subject: 'Kurze Rückmeldung — Option als Zweitlieferant',
-          body: `Guten Tag,\n\nvielen Dank für Ihre offene Rückmeldung. Dass ${company} bereits etablierte Lieferanten hat, ist absolut nachvollziehbar.\n\nViele unserer europäischen Partner nutzen uns zunächst gezielt als qualifizierten Zweitlieferanten für Spitzenbedarf oder Kleinserien-Testaufträge, um Lieferzeiten und Stückkosten ohne Umstellungsrisiko zu vergleichen. Falls hilfreich, senden wir gern eine unverbindliche Kurzübersicht für Ihr nächstes Ausschreibungsfenster.\n\nFreundliche Grüße\n${seller}`,
+          body: `Guten Tag,\n\nvielen Dank für Ihre Rückmeldung zu Ihren bisherigen Lieferanten. Falls Sie später ein Vergleichsangebot wünschen, welche Anforderungen wären dafür entscheidend?\n\nFreundliche Grüße\n${seller}`,
         };
       }
       if (lang === 'zh') {
         return {
           subject: '理解贵司已有合作供应商——提供备选二供与小单验证方案',
-          body: `您好，\n\n非常感谢坦诚告知，完全理解 ${company} 目前已有稳定的合作供应商。\n\n我们很多海外客户最初也是先将我们纳入备选二供池，在旺季补货或小批量试单时做交期与综合成本对比，零切换风险。如果您方便，我可先留一份精简规格与交付能力摘要供下次询价比价参考。\n\n顺祝商祺\n${seller}`,
+          body: `您好，\n\n感谢您说明现有的采购安排。如果之后需要对比备选方案，您最关注哪些规格和交付条件？\n\n顺祝商祺\n${seller}`,
         };
       }
       return {
         subject: 'Understood — qualified backup supplier option',
-        body: `Hello,\n\nThank you for your candid reply — completely understand that ${company} already has established supply partners.\n\nMost of our B2B partners initially qualify us as a backup supplier for peak-season overflow or a small trial lot to benchmark lead time and landed cost with zero switching risk. If helpful, I can share a concise one-page capability & lead-time sheet to keep on file for your next sourcing cycle.\n\nBest regards,\n${seller}`,
+        body: `Hello,\n\nThank you for explaining your current sourcing arrangements. If a comparison would be useful in the future, which specifications and delivery terms would matter most to you?\n\nBest regards,\n${seller}`,
       };
 
     case 'FOLLOW_UP_REFERRED_CONTACT':
@@ -166,30 +166,30 @@ function localizedBody(
       if (lang === 'de') {
         return {
           subject: 'Terminvorschlag für kurzes Fachgespräch',
-          body: `Guten Tag,\n\nvielen Dank für Ihr Interesse! Für ein kurzes 15-minütiges Gespräch zur Klärung Ihrer Anforderungen schlage ich zwei Zeitfenster vor (gerne auch alternativ nach Ihrem Kalender):\n- Dienstag, 10:00 oder 15:00 Uhr MEZ\n- Donnerstag, 10:00 oder 14:30 Uhr MEZ\n\nAlternativ senden wir vorab gern Muster- und Spezifikationsdetails.\n\nFreundliche Grüße\n${seller}`,
+          body: `Guten Tag,\n\nvielen Dank für Ihr Interesse. Würde Ihnen ein kurzes Gespräch über die gewünschten Spezifikationen passen? Bitte nennen Sie uns einen passenden Zeitpunkt und Ihre Zeitzone.\n\nFreundliche Grüße\n${seller}`,
         };
       }
       if (lang === 'zh') {
         return {
           subject: '预约 15 分钟沟通或寄样确认',
-          body: `您好，\n\n很高兴收到您的积极回复！我们可以安排 15 分钟电话/视频沟通具体需求，以下两个时段供您参考（也可按您的时间调整）：\n- 周二 10:00 或 15:00\n- 周四 10:00 或 14:30\n\n如您更倾向先看样品与规格对比，也可直接告知收件信息。\n\n顺祝商祺\n${seller}`,
+          body: `您好，\n\n感谢您的回复。您是否方便简短沟通需要的规格和交期？如方便，请告知合适的时间和时区。\n\n顺祝商祺\n${seller}`,
         };
       }
       return {
         subject: 'Quick 15-min call or sample follow-up',
-        body: `Hello,\n\nGlad to hear this is relevant for ${company}. I would be happy to walk through specs, lead times, or a sample evaluation in a brief 15-minute call.\n\nWould either of these windows work (or feel free to suggest another time)?\n- Tuesday 10:00 or 15:00 (your local time)\n- Thursday 10:00 or 14:30 (your local time)\n\nBest regards,\n${seller}`,
+        body: `Hello,\n\nThank you for your interest. Would a short call about your requirements be useful? If so, please suggest a convenient time and time zone.\n\nBest regards,\n${seller}`,
       };
 
     case 'SCHEDULE_LATER_FOLLOWUP':
       if (lang === 'zh') {
         return {
           subject: '收到，后续按您的时间再联系',
-          body: `您好，\n\n收到，感谢告知排期。我方已暂停当前跟进，将在您提到的下一采购窗口前再简要同步最新产品与交期，期间不再打扰。\n\n顺祝商祺\n${seller}`,
+          body: `您好，\n\n感谢您告知采购安排。如果以后需要补充资料或核对规格，欢迎随时联系。\n\n顺祝商祺\n${seller}`,
         };
       }
       return {
         subject: 'Noted — will check back next cycle',
-        body: `Hello,\n\nThank you for letting me know the timing. I have paused all current follow-ups and will briefly check back ahead of your next sourcing window.\n\nBest regards,\n${seller}`,
+        body: `Hello,\n\nThank you for letting me know the timing. Please feel free to contact me if you need any further information.\n\nBest regards,\n${seller}`,
       };
 
     case 'WAIT_UNTIL_RETURN':
@@ -299,7 +299,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     action = 'FOLLOW_UP_REFERRED_CONTACT';
     summary =
       mergedReferred.length > 0
-        ? `买家转交了新联系人（${mergedReferred.join(', ')}），建议先致谢原联系人并立即向新联系人发送转交破冰信。`
+        ? `买家转交了新联系人（${mergedReferred.join(', ')}），请先核实联系人、转介依据及联系资格。`
         : '买家表示已转交采购同事，建议礼貌致谢并询问具体对接邮箱。';
     checklist = [
       '向原联系人发一句简短致谢并停止对其后续打扰',
@@ -307,9 +307,9 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     ];
   } else if (effectiveIntent === 'ASK_DATASHEET_QUOTE') {
     action = 'SEND_DATASHEET_AND_QUOTE';
-    summary = '高意向询盘：买家索取规格书/认证/报价，建议 24 小时内附上资料并确认采购量与目的港。';
+    summary = '高意向询盘：买家索取规格书/认证/报价，先确认型号、采购量与目的地，再核对能提供的资料。';
     checklist = [
-      '附上对应产品规格书 PDF 与目标市场认证（如 IEC / UL / CE）',
+      '核实产品资料的版本和适用范围，确认实际添加的附件',
       '明确最小起订量（MOQ）、交期与 FOB/CIF/DDP 贸易条款',
     ];
   } else if (effectiveIntent === 'OBJECTION_PRICE_OR_SUPPLIER') {
@@ -345,8 +345,8 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
               : `Referred by your colleague at ${company}`,
           body:
             language === 'zh'
-              ? `您好，\n\n贵司同事建议我们就产品供应方案直接与您对接。附件附上我司精简资料，如您本周方便，欢迎回复告知您当前关注的规格与交期需求。\n\n顺祝商祺\n${seller}`
-              : `Hello,\n\nYour colleague at ${company} kindly suggested I reach out to you directly regarding our supply capabilities. I have attached a brief one-page overview — would you be open to a quick exchange if this aligns with your upcoming sourcing plans?\n\nBest regards,\n${seller}`,
+              ? `您好，\n\n贵司同事建议我们就产品供应方案直接与您对接。如您本周方便，欢迎回复告知您当前关注的规格与交期需求。\n\n顺祝商祺\n${seller}`
+              : `Hello,\n\nYour colleague at ${company} kindly suggested I reach out to you directly regarding our supply capabilities. Would you be open to a quick exchange if this aligns with your upcoming sourcing plans?\n\nBest regards,\n${seller}`,
         }
       : null;
 

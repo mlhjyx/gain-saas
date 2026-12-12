@@ -9,10 +9,16 @@ import { ChannelReadinessService } from './channel-readiness.service.js';
 export class ChannelOpsDiagnosticsController {
   constructor(private readonly readiness: ChannelReadinessService, private readonly prisma: PrismaService) {}
 
+  @Get('summary')
+  @Header('Cache-Control', 'private, no-store')
+  async summary() {
+    return { data: await this.readiness.inspectRuntime({ service: 'web' }) };
+  }
+
   @Get('diagnostics')
   @Header('Cache-Control', 'private, no-store')
   async diagnostics(@Query('workspaceId') requestedWorkspace: unknown) {
-    return { data: await this.readiness.inspect(requiredId(requestedWorkspace, 'workspace')) };
+    return { data: await this.readiness.inspect(requiredId(requestedWorkspace, 'workspace'), { service: 'web' }) };
   }
 
   @Get('cleanup/:requestId')

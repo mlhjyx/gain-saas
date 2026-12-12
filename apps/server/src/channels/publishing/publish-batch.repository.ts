@@ -1,3 +1,4 @@
+import { ContentEvidenceService } from '../../content-evidence/content-evidence.service.js';
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
@@ -61,6 +62,7 @@ export interface FrozenPublishTarget {
 
 type AcceptedBatch = Readonly<{
   actorId: string;
+  evidenceDraftId?: string;
   keyHash: string;
   requestHash: string;
   intent: NormalizedPublishBatch;
@@ -73,7 +75,7 @@ interface QuerySource {
 
 @Injectable()
 export class PublishBatchRepository {
-  constructor(private readonly database: ChannelDatabase) {}
+  constructor(private readonly evidence: ContentEvidenceService, private readonly database: ChannelDatabase) {}
 
   async findByKey(workspaceId: string, keyHash: string, client?: PoolClient) {
     if (!client && !this.database.configured) return undefined;
@@ -169,6 +171,17 @@ export class PublishBatchRepository {
       destination: target.destination,
       task_key: batchId + ':' + (index + 1),
     }));
+    // The channel transaction may commit before the main transaction. Persist
+    // the requirement with the task so a missing binding never becomes a legacy post.
+    for (const [index, target] of input.targets.entries()) {
+      const task = targets[index]!;
+      const bound = await this.evidence.bind({ workspaceId, userId: input.actorId }, {
+        purpose: 'social', id: task.id, text: target.text,
+        target: [target.accountId, target.provider, target.destination, target.options],
+        attachments: target.assets.map(asset => [asset.objectId, asset.sha256Hex]),
+      }, input.evidenceDraftId);
+      if (bound) task.destination = Object.assign({}, target.destination, { evidenceRequired: true });
+    }
     const tasks = await client.query(`
       INSERT INTO channels.publish_tasks (
         workspace_id, id, batch_id, channel_account_id, provider, execution_adapter, constraint_version,

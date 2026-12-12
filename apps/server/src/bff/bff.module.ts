@@ -334,6 +334,9 @@ export function registerBffMiddleware(
 ): void {
   express.use(async (req: Request, res: Response, next: () => void) => {
     if (
+      /^\/api\/purchases(?:\/actions)?\/?$/.test(req.path) ||
+      /^\/api\/purchase-forms\/?$/.test(req.path) ||
+      /^\/api\/companies\/[^/]+\/content-evidence\/?$/.test(req.path) ||
       req.path === '/api/followup/engagements' ||
       req.path.startsWith('/api/followup/engagements/') ||
       req.path === '/api/channels' ||

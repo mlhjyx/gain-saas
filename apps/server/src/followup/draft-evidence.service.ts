@@ -38,6 +38,7 @@ type Selection = {
 export type VerifiedSelection = Selection & {
   source: DraftSource;
   liveValidUntil: Date;
+  legacyOfferingIds: string[];
   email: string;
 };
 
@@ -133,7 +134,7 @@ export class FollowupDraftEvidenceService {
       if (result?.status !== 200 || !choice.attachments.every(attachment =>
         docs.some(doc => doc.id === attachment.documentId && String(doc.status).toLowerCase() === 'ready'))) rejectLink();
     }
-    const verified = { deliveryId, engagementId, source, liveValidUntil: current.liveValidUntil, email };
+    const verified = { deliveryId, engagementId, source, legacyOfferingIds: current.legacyOfferingIds, liveValidUntil: current.liveValidUntil, email };
     if (target.kind === 'company_channel') {
       if (choice.contactId !== undefined || choice.contactPointId != null) rejectLink();
       const value = source.buyerCompanyId + ':email:' + email;

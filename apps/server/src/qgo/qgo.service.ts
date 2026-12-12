@@ -1,3 +1,4 @@
+import { requireLegacyWriter } from '../purchases/purchase-scope.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -171,6 +172,7 @@ export class QgoService {
         return { qgo: await this.detailRowTx(tx, ctx, existing.id), created: false as const };
       }
 
+      await requireLegacyWriter(tx, ctx.workspaceId);
       const qualified = await tx.qualifiedLead.findFirst({
         where: { workspaceId: ctx.workspaceId, leadId: leadRef },
       });
@@ -332,6 +334,8 @@ export class QgoService {
     if (!UUID.test(id)) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'qgo not found' } });
     const decidedAt = new Date();
     const saoId = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockFollowupProjection(tx, ctx.workspaceId);
+      await requireLegacyWriter(tx, ctx.workspaceId);
       const qgo = await tx.qgo.findFirst({ where: { id, workspaceId: ctx.workspaceId } });
       if (!qgo) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'qgo not found' } });
       // CAS：只有 OPEN 能被裁决；否则 409（含并发双击）。
@@ -420,6 +424,7 @@ export class QgoService {
           return replay;
         }
       }
+      await requireLegacyWriter(tx, ctx.workspaceId);
       const created = await tx.opportunityOutcome.create({
         data: {
           workspaceId: ctx.workspaceId,

@@ -1,8 +1,9 @@
+import { ContentEvidenceService } from '../../content-evidence/content-evidence.service.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createWriteStream, type WriteStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
 import { Readable } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import { AssetValidationError, isPublishImageMime, verifyAssetMedia } from '../assets/publish-asset-media.js';
@@ -31,6 +32,7 @@ export class PublishWorker {
   private readonly submissionDatabaseConfigured: boolean;
 
   constructor(
+    private readonly evidence: ContentEvidenceService,
     private readonly repository: PublishWorkRepository,
     private readonly registry: PublishExecutionRegistry,
     private readonly storage: ChannelPublishStorage,
@@ -85,6 +87,21 @@ export class PublishWorker {
         this.changes.task(work.workspaceId, work.taskId);
         const media = await this.readVerifiedMedia(work.workspaceId, assets, signal);
         video = media.video;
+        const { evidenceRequired, ...destination } = work.frozenTarget as Record<string, unknown>;
+        try {
+          await this.evidence.verify(work.workspaceId, {
+            purpose: 'social', id: work.taskId, text: work.body, required: evidenceRequired === true,
+            target: [work.accountId, work.provider, destination, work.platformOptions],
+            attachments: assets.map(asset => [asset.objectId, asset.sha256Hex]),
+          });
+        } catch (error) {
+          if (!(error instanceof ConflictException)) {
+            await this.repository.finishUnsubmitted(work, 'defer', 'CONTENT_EVIDENCE_UNAVAILABLE');
+            return;
+          }
+          await this.repository.finishUnsubmitted(work, 'action_required', 'CONTENT_EVIDENCE_REVIEW_REQUIRED');
+          return;
+        }
         publication = execution.prepare(work, media.images, media.video);
         signal.throwIfAborted();
       } catch (error) {
