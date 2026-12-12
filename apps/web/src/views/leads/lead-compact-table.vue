@@ -15,6 +15,7 @@ import { computed } from 'vue';
 import { Button, Checkbox, Tooltip } from 'ant-design-vue';
 
 import { $t } from '#/locales';
+import { tr as purchaseText } from '#/views/purchases/labels';
 
 import {
   JUDGE_DIM_ORDER,
@@ -378,7 +379,7 @@ const rows = computed<RowModel[]>(() =>
                 type="text"
                 @click="emit('promote', row.lead)"
               >
-                {{ $t('gainos.leads.promoteQgo') }}
+                {{ purchaseText('商机与采购','Opportunities and purchases') }}
               </Button>
               <Button
                 :aria-label="$t('gainos.leads.viewPackage')"

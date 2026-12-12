@@ -22,6 +22,7 @@ import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsStatusIcon from '#/components/gainos/ui/gs-status-icon.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
+import { tr as purchaseText } from '#/views/purchases/labels';
 
 import JudgeDimensions from './judge-dimensions.vue';
 import {
@@ -375,7 +376,7 @@ function onMenu(info: MenuClickInfo): void {
           type="primary"
           @click="emit('promote')"
         >
-          {{ $t('gainos.leads.promoteQgo') }}
+          {{ purchaseText('商机与采购','Opportunities and purchases') }}
         </Button>
         <Button class="lead-actions__btn" data-gs="lead-package" @click="emit('package')">
           {{ $t('gainos.leads.viewPackage') }}

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { purchases } from '#/api/purchases';
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
@@ -665,7 +666,20 @@ const promoteNextStep = ref('');
 const promoteBusy = ref(false);
 const promoteError = ref<ReturnType<typeof failureText> | null>(null);
 
-function openPromote(lead: Lead): void {
+async function openPromote(lead: Lead) {
+  if (promoteBusy.value) return;
+  promoteBusy.value = true;
+  try {
+    const { mode } = await purchases.read({ leadId: lead.id });
+    if (mode !== 'legacy') {
+      void router.push({name: 'LeadDetail', params: {leadId: lead.id}, query: {purchases: '1'}});
+      return;
+    }
+  } catch {
+    return;
+  } finally {
+    promoteBusy.value = false;
+  }
   promoteTarget.value = lead;
   promoteOpen.value = true;
   promoteEvidence.value = [{ type: 'customer_reply', url: '', support: '' }];
@@ -701,6 +715,11 @@ async function submitPromote(): Promise<void> {
   promoteBusy.value = true;
   promoteError.value = null;
   try {
+    if ((await purchases.read({ leadId: lead.id })).mode !== 'legacy') {
+      promoteOpen.value = false;
+      void router.push({name: 'LeadDetail', params: {leadId: lead.id}, query: {purchases: '1'}});
+      return;
+    }
     await gainosApi.promoteQgo(input);
     promoteOpen.value = false;
     promoteTarget.value = null;

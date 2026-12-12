@@ -35,6 +35,7 @@ import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import GsToolbar from '#/components/gainos/ui/gs-toolbar.vue';
 import MarketCandidatesPanel from './market-candidates/market-candidates-panel.vue';
 import ProfileSuggestionsModal from './profile-suggestions-modal.vue';
+import ContentEvidence from './content-evidence.vue';
 
 import {
   formatBytes,
@@ -2565,6 +2566,8 @@ onUnmounted(() => {
                 </ul>
               </details>
               <p v-else class="cp__muted">{{ $t('gainos.companies.offeringsEmpty') }}</p>
+              <ContentEvidence v-if="claimsCompany?.id" :key="claimsCompany.id"
+                :company-id="claimsCompany.id" :offerings="offerings" />
             </div>
 
             <div

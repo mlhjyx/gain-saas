@@ -263,7 +263,9 @@ export const channelsApi = {
     platformAssetIds: Record<string, string[]>,
     platformOptions: Record<string, Record<string, string | boolean>>,
     key: string,
+    evidenceDraftId?: string,
   ) => requestClient.post<PublishBatch>(batches, {
+    ...(evidenceDraftId ? { evidenceDraftId } : {}),
     content: { text, assetIds: [] }, targetAccountIds: accountIds, platformAssetIds, platformOptions,
   }, idempotent(key)),
   batch: (batchId: string) => requestClient.get<PublishBatch>(batches + '/' + id(batchId), silent),
@@ -462,9 +464,9 @@ export const chatApi = {
   }>(chat + '/conversations/' + id(conversationId) + '/messages', {
     ...chatSilent, params: { limit: 30, ...(cursor ? { before: cursor } : {}) },
   }),
-  send: (conversationId: string, content: string, key: string, attachments: Array<{ filename: string; mimeType: string; dataBase64: string }> = []) => requestClient.post<{
+  send: (conversationId: string, content: string, key: string, attachments: Array<{ filename: string; mimeType: string; dataBase64: string }> = [], evidenceDraftId?: string) => requestClient.post<{
     commandId: string; replayed: boolean;
-  }>(chat + '/conversations/' + id(conversationId) + '/messages', { content, ...(attachments.length ? { attachments } : {}) }, idempotent(key)),
+  }>(chat + '/conversations/' + id(conversationId) + '/messages', { content, ...(evidenceDraftId ? { evidenceDraftId } : {}), ...(attachments.length ? { attachments } : {}) }, idempotent(key)),
   command: (commandId: string) => requestClient.get<ChatCommandView>(
     chat + '/commands/' + id(commandId), chatSilent,
   ),

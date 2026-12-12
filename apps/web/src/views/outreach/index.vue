@@ -21,6 +21,9 @@ import type { FormInstance, Rule } from 'ant-design-vue/es/form';
 
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { useReviewedComposer } from '#/api/reviewed-drafts';
+import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
+import HandoffReview from './handoff-review.vue';
 
 import { Alert, Button, Checkbox, Form, Input, Modal, Select, Table, Tag } from 'ant-design-vue';
 
@@ -124,6 +127,13 @@ const pickerQualification = ref<string>();
 const sourceChoice = ref<DraftChoice | null>(null);
 const pickerIcebreakers = ref<SignalIcebreakerSuggestion[]>([]);
 const draftForm = ref<DraftForm>(emptyDraft());
+const reviewed = useReviewedComposer(
+  'email', computed({ get: () => draftForm.value.body, set: value => { draftForm.value.body = value; } }),
+  () => JSON.stringify([detail.value?.id, draftForm.value.leadId, draftForm.value.contactRef,
+    draftForm.value.recipientEmail, sourceChoice.value?.handoff.source?.sellerCompanyId]),
+  () => sourceChoice.value?.handoff.source?.sellerCompanyId,
+);
+watch(draftDialog, () => reviewed.clear(), { flush: 'sync' });
 const draftFormName = 'outreach-draft';
 const draftFormRef = ref<FormInstance>();
 const draftError = ref<string | null>(null);
@@ -413,6 +423,14 @@ async function selectBatch(batchId: string): Promise<void> {
   }
 }
 
+async function handoffSettled(batchId: string, state: string) {
+  if (detail.value?.id !== batchId) return;
+  await Promise.all([selectBatch(batchId), loadBatches()]);
+  if (detail.value?.id === batchId) {
+    notice.value = state === 'ACCEPTED' ? '已按原回执补记服务器接受。' : '已核实服务器拒收。再次发送须重新审批。';
+  }
+}
+
 async function createBatch(): Promise<void> {
   if (!canDraftOutreach.value || !batchName.value.trim()) return;
   busy.value = 'create';
@@ -486,6 +504,7 @@ const pickerLeadsFailed = ref(false);
 const pickerHasMoreLeads = computed(() => pickerQueues.some((queue) => Boolean(pickerLeadCursors.value[queue])));
 
 function openDraft(dialog: DraftDialog, form: DraftForm, context: PreselectedLeadContext | null = null): void {
+  reviewed.clear();
   draftForm.value = form;
   pickerQualification.value = context?.qualifiedLeadId ?? dialog.draft?.followupTouch?.delivery.qualifiedLeadId;
   pickerIcebreakers.value = context?.icebreakers ?? [];
@@ -630,7 +649,7 @@ async function saveDraft(): Promise<void> {
     }
     return;
   }
-  if (draftDialog.value !== dialog || busy.value) return;
+  if (draftDialog.value !== dialog || busy.value || reviewed.edited.value || batchId !== detail.value?.id) return;
 
   const email = draftForm.value.recipientEmail.trim();
   const country = draftForm.value.countryCode.trim().toUpperCase();
@@ -647,6 +666,7 @@ async function saveDraft(): Promise<void> {
     return;
   }
   const input: OutreachDraftInput = {
+    ...(reviewed.evidenceDraftId.value ? { evidenceDraftId: reviewed.evidenceDraftId.value } : {}),
     ...(dialog.draft && sourceFields && !sourceFields.contactPointId ? { contactPointId: null } : {}),
     ...(sourceFields ?? {
       origin: 'manual',
@@ -987,6 +1007,8 @@ onMounted(async () => {
           type="warning"
         />
 
+        <HandoffReview v-if="isAdmin && !detailLoading && !busy" :key="detail.id"
+          :batch-id="detail.id" @settled="handoffSettled" />
         <p v-if="detailLoading" class="ob__muted">{{ $t('gainos.outreach.loading') }}</p>
 
         <section v-if="detail.status === 'PENDING_APPROVAL' && latestApproval" class="ob__approval">
@@ -1111,7 +1133,7 @@ onMounted(async () => {
       :open="Boolean(draftDialog)"
       :cancel-text="$t('gainos.outreach.cancel')"
       :confirm-loading="busy === 'draft'"
-      :ok-button-props="{ disabled: Boolean(!draftDialog?.manual && !sourceChoice) }"
+      :ok-button-props="{ disabled: reviewed.edited.value || Boolean(!draftDialog?.manual && !sourceChoice) }"
       :mask-closable="false"
       :closable="busy !== 'draft'"
       :keyboard="busy !== 'draft'"
@@ -1233,6 +1255,9 @@ onMounted(async () => {
             </Button>
           </div>
         </div>
+        <ReviewedDraftPicker purpose="email" :options="reviewed.options.value" :active="reviewed.active.value"
+          :edited="reviewed.edited.value" :disabled="!!busy || (!draftDialog?.manual && !sourceChoice)"
+          @choose="reviewed.choose" @clear="reviewed.clear" />
         <Form.Item :label="$t('gainos.outreach.body')" name="body">
           <Input.TextArea v-model:value="draftForm.body" :maxlength="20000" :rows="6" data-gs="draft-body" />
         </Form.Item>
