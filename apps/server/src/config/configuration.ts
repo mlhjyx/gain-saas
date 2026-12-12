@@ -250,7 +250,8 @@ const schema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.string().optional(),
   ),
-  // BYO SMTP/IMAP 是否允许连接内网/回环主机（默认 false 防 SSRF；仅本地自动化测试放行）。
+  OUTREACH_BYO_DOH_PROVIDER: z.enum(['off', 'alidns', 'cloudflare']).default('off'),
+  // 允许内网仅用于隔离测试，不能与公网 DNS 复查同时开启。
   OUTREACH_BYO_ALLOW_PRIVATE_HOSTS: z.string().default('false').transform((v) => v === 'true'),
   // 企业多级审批策略开关：默认 false（中小租户可走「合规自动预检 → 一键确认发送」快捷通道，仍保留全部法律与熔断红线）；
   // 设为 true 时禁用一键确认，强制走两段式提交→审批流程。
@@ -345,6 +346,14 @@ const schema = z.object({
   // 校验客户端证书的 CA（机器客户端 CA）；缺省回退到 R4_TLS_CA_FILE
   R4_MTLS_CA_FILE: z.string().optional(),
 }).superRefine((data, ctx) => {
+  if (data.OUTREACH_BYO_DOH_PROVIDER !== 'off'
+    && (data.OUTREACH_BYO_ALLOW_PRIVATE_HOSTS || !data.OUTREACH_SMTP_TLS_REJECT_UNAUTHORIZED)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['OUTREACH_BYO_DOH_PROVIDER'],
+      message: '邮箱 DNS 复查要求禁止内网地址并启用 TLS 证书校验',
+    });
+  }
   if (data.NODE_ENV === 'production' && !data.APP_DATABASE_URL) {
     ctx.addIssue({
       code: 'custom',

@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { domainToASCII } from 'node:url';
 
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const RESERVED_TLDS = new Set(['local', 'internal', 'localhost', 'arpa', 'lan', 'home', 'corp', 'intranet']);
@@ -8,13 +9,27 @@ const RESERVED_TLDS = new Set(['local', 'internal', 'localhost', 'arpa', 'lan', 
 export const ALLOWED_SMTP_PORTS = new Set([25, 465, 587, 2525]);
 export const ALLOWED_IMAP_PORTS = new Set([143, 993]);
 
+type MailAddress = { address: string; family: number };
+const resolvers = {
+  alidns: 'https://dns.alidns.com/resolve',
+  cloudflare: 'https://cloudflare-dns.com/dns-query',
+} as const;
+
 export interface MailHostGuardOptions {
+  readonly dohProvider?: 'off' | keyof typeof resolvers;
+  readonly signal?: AbortSignal;
   readonly allowPrivate?: boolean;
-  readonly lookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+  readonly lookup?: (hostname: string) => Promise<MailAddress[]>;
 }
 
-function rejectHost(message: string): never {
-  throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
+export class MailHostError extends BadRequestException {
+  constructor(message: string, readonly reason: 'DNS' | 'BLOCKED') {
+    super({ error: { code: 'VALIDATION_ERROR', message } });
+  }
+}
+
+function rejectHost(message: string, reason: 'DNS' | 'BLOCKED' = 'BLOCKED'): never {
+  throw new MailHostError(message, reason);
 }
 
 function isPrivateIpv4Octets(a: number, b: number, c: number, d: number): boolean {
@@ -154,6 +169,9 @@ export function assertSafeMailHost(
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     rejectHost(`${kind.toUpperCase()} 端口必须是 1..65535 的整数`);
   }
+  if (options.allowPrivate && options.dohProvider && options.dohProvider !== 'off') {
+    rejectHost('邮箱 DNS 复查不能允许内网连接');
+  }
   if (!options.allowPrivate) {
     const allowedPorts = kind === 'smtp' ? ALLOWED_SMTP_PORTS : ALLOWED_IMAP_PORTS;
     if (!allowedPorts.has(port)) {
@@ -167,7 +185,8 @@ export function assertSafeMailHost(
       }
       return { host, port };
     }
-    if (host === 'localhost' || !HOSTNAME_RE.test(host)) {
+    // WHATWG 会把缩写、非十进制等数字主机规范化为 IP。不能把这些值送入域名复查。
+    if (!HOSTNAME_RE.test(host) || domainToASCII(host) !== host) {
       rejectHost(`${kind.toUpperCase()} 必须是合法公网域名`);
     }
     const tld = host.split('.').pop() ?? '';
@@ -178,36 +197,99 @@ export function assertSafeMailHost(
   return { host, port };
 }
 
+async function publicMailAnswers(
+  host: string,
+  provider: keyof typeof resolvers,
+  parent?: AbortSignal,
+): Promise<MailAddress[]> {
+  const timeout = AbortSignal.timeout(3500);
+  const signal = parent ? AbortSignal.any([parent, timeout]) : timeout;
+  const answers = await Promise.all(['A', 'AAAA'].map(async (type) => {
+    const url = new URL(resolvers[provider]);
+    url.searchParams.set('name', host);
+    url.searchParams.set('type', type);
+    const response = await fetch(url, {
+      headers: { Accept: 'application/dns-json' }, redirect: 'error', signal,
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error('DNS response unavailable');
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 65536) throw new Error('DNS response too large');
+      chunks.push(Buffer.from(chunk));
+    }
+    const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (data.Status !== 0 || data.TC || (data.Answer !== undefined && !Array.isArray(data.Answer))) {
+      throw new Error('DNS response incomplete');
+    }
+    const records: MailAddress[] = [];
+    for (const row of data.Answer ?? []) {
+      if (row.type === 5) continue; // 连接只用最终地址，别名不交回系统解析。
+      if (row.type !== (type === 'A' ? 1 : 28)) throw new Error('Unexpected DNS record');
+      records.push({ address: row.data, family: row.type === 1 ? 4 : 6 });
+    }
+    return records;
+  }));
+  return answers.flat();
+}
+
 export async function resolveAndAssertSafeMailHost(
   rawHost: string,
   port: number,
   kind: 'smtp' | 'imap',
   options: MailHostGuardOptions = {},
-): Promise<{ host: string; port: number; resolvedAddress?: string }> {
+) {
   const safe = assertSafeMailHost(rawHost, port, kind, options);
-  if (options.allowPrivate) return safe;
-  if (isIP(safe.host) !== 0) {
-    return { ...safe, resolvedAddress: safe.host };
+  if (options.allowPrivate || isIP(safe.host)) {
+    return { ...safe, addresses: [safe.host], resolvedAddress: safe.host };
   }
-  const resolver =
-    options.lookup ??
-    (async (hostname: string) => {
-      const res = await dnsLookup(hostname, { all: true });
-      return res;
-    });
-  let records: Array<{ address: string; family: number }>;
+
+  let records: MailAddress[];
   try {
-    records = await resolver(safe.host);
+    records = options.lookup
+      ? await options.lookup(safe.host)
+      : await dnsLookup(safe.host, { all: true });
+    options.signal?.throwIfAborted();
+    // 命中代理候选网段只允许查一次独立 DNS，不给任何地址放行。
+    const provider = options.dohProvider;
+    if (provider && provider !== 'off' && records.length && records.every(({ address, family }) =>
+      family === 4 && isIP(address) === 4 && /^198\.(18|19)\./.test(address),
+    )) {
+      records = await publicMailAnswers(safe.host, provider, options.signal);
+    }
   } catch {
-    rejectHost(`${kind.toUpperCase()} 主机 ${safe.host} DNS 解析失败`);
+    options.signal?.throwIfAborted();
+    rejectHost(`${kind.toUpperCase()} 主机 DNS 解析失败`, 'DNS');
   }
-  if (!records || records.length === 0) {
-    rejectHost(`${kind.toUpperCase()} 主机 ${safe.host} 无可用 DNS 记录`);
-  }
-  for (const rec of records) {
-    if (isPrivateOrReservedIp(rec.address)) {
-      rejectHost(`${kind.toUpperCase()} 主机 ${safe.host} 解析到内网/保留地址，已拒绝连接`);
+  options.signal?.throwIfAborted();
+  if (!records.length) rejectHost(`${kind.toUpperCase()} 主机无可用 DNS 记录`, 'DNS');
+  for (const { address, family } of records) {
+    if ((family !== 4 && family !== 6) || typeof address !== 'string'
+      || address.includes('%') || isIP(address) !== family || isPrivateOrReservedIp(address)) {
+      rejectHost(`${kind.toUpperCase()} 主机解析到内网或保留地址，已拒绝连接`);
     }
   }
-  return { ...safe, resolvedAddress: records[0]!.address };
+  const addresses = [...new Set(records.map(({ address }) => address))].slice(0, 3);
+  return { ...safe, addresses, resolvedAddress: addresses[0]! };
+}
+
+// 只在连接建立前使用。认证、收发和证书错误都不能触发重试。
+export function retryableMailConnectError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return !!code && ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'CONNECT_TIMEOUT'].includes(code);
+}
+
+export function mailCheckFailure(error: unknown): string {
+  if (error instanceof MailHostError) return error.reason;
+  const e = error as { code?: string; authenticationFailed?: boolean; step?: string; message?: string } | null;
+  if (e?.authenticationFailed || e?.step?.startsWith('AUTH')) return 'AUTH';
+  if (/CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/.test(e?.code ?? '')
+    || /TLS|证书/.test(e?.message ?? '')) return 'TLS';
+  if (/TIMEOUT|TIMEDOUT/.test(e?.code ?? '') || /超时|timed? ?out/i.test(e?.message ?? '')) return 'TIMEOUT';
+  if (retryableMailConnectError(e)) return 'NETWORK';
+  return 'FAILED';
 }

@@ -20,7 +20,7 @@ import {
   inspectSenderDomain,
   type DnsResolver,
 } from './outreach-domain-dns.js';
-import { assertSafeMailHost } from './outreach-host-guard.js';
+import { assertSafeMailHost, mailCheckFailure } from './outreach-host-guard.js';
 import {
   OUTREACH_IMAP_CLIENT,
   type OutreachImapClient,
@@ -626,7 +626,7 @@ export class OutreachMailboxService {
 
     let smtpOutcome: { ok: boolean; latencyMs?: number; error?: string };
     if (!this.transport?.testConnection) {
-      smtpOutcome = { ok: false, error: '当前传输层不支持连通性测试' };
+      smtpOutcome = { ok: false, error: 'UNAVAILABLE' };
     } else {
       try {
         const res = await this.transport.testConnection(smtpCreds);
@@ -634,7 +634,7 @@ export class OutreachMailboxService {
       } catch (err) {
         smtpOutcome = {
           ok: false,
-          error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+          error: mailCheckFailure(err),
         };
       }
     }
@@ -667,7 +667,7 @@ export class OutreachMailboxService {
       } catch (err) {
         imapOutcome = {
           ok: false,
-          error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+          error: mailCheckFailure(err),
         };
       }
     }

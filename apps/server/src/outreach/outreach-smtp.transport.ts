@@ -6,7 +6,7 @@ import { connect as tlsConnect } from 'node:tls';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { signDkimMessage, type DkimSigningOptions } from './outreach-dkim.js';
-import { resolveAndAssertSafeMailHost } from './outreach-host-guard.js';
+import { resolveAndAssertSafeMailHost, retryableMailConnectError } from './outreach-host-guard.js';
 import type { MailboxAuthMode } from './outreach-pii.constants.js';
 
 export interface OutreachMailMessage {
@@ -173,22 +173,26 @@ class SmtpSession {
     secure: boolean,
     rejectUnauthorized: boolean,
     timeoutMs: number,
+    connectTimeoutMs = timeoutMs,
   ): Promise<SmtpSession> {
     return new Promise((resolve, reject) => {
       const socket = secure
         ? tlsConnect({ host: connectHost, port, servername: tlsServername, rejectUnauthorized })
         : netConnect({ host: connectHost, port });
-      socket.setTimeout(timeoutMs);
+      socket.setTimeout(connectTimeoutMs);
       const readyEvent = secure ? 'secureConnect' : 'connect';
       socket.once(readyEvent, () => {
+        socket.off('timeout', onTimeout);
+        socket.off('error', reject);
         socket.setTimeout(0);
         resolve(new SmtpSession(socket, timeoutMs));
       });
       socket.once('error', reject);
-      socket.once('timeout', () => {
+      function onTimeout() {
         socket.destroy();
-        reject(new Error('SMTP 连接超时'));
-      });
+        reject(Object.assign(new Error('SMTP 连接超时'), { code: 'ETIMEDOUT' }));
+      }
+      socket.once('timeout', onTimeout);
     });
   }
 
@@ -463,22 +467,27 @@ export class SmtpOutreachTransport implements OutreachTransport {
     const starttls = creds.starttls ?? true;
     const ehloHostname = resolveEhloFqdn(fromAddress);
 
-    let connectHost = creds.host;
-    if (isByo) {
-      const checked = await resolveAndAssertSafeMailHost(creds.host, creds.port, 'smtp', {
-        allowPrivate: this.config.OUTREACH_BYO_ALLOW_PRIVATE_HOSTS === true,
-      });
-      connectHost = checked.resolvedAddress ?? checked.host;
+    const hosts = isByo
+      ? (await resolveAndAssertSafeMailHost(creds.host, creds.port, 'smtp', {
+          allowPrivate: this.config.OUTREACH_BYO_ALLOW_PRIVATE_HOSTS === true,
+          dohProvider: this.config.OUTREACH_BYO_DOH_PROVIDER,
+        })).addresses
+      : [creds.host];
+    const deadline = Date.now() + timeoutMs;
+    let session: SmtpSession;
+    for (let i = 0; ; i++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('SMTP 连接超时');
+      try {
+        session = await SmtpSession.connect(
+          hosts[i]!, creds.host, creds.port, creds.secure, rejectUnauthorized, timeoutMs,
+          Math.ceil(remaining / (hosts.length - i)),
+        );
+        break;
+      } catch (error) {
+        if (i + 1 >= hosts.length || !retryableMailConnectError(error)) throw error;
+      }
     }
-
-    let session = await SmtpSession.connect(
-      connectHost,
-      creds.host,
-      creds.port,
-      creds.secure,
-      rejectUnauthorized,
-      timeoutMs,
-    );
     try {
       await session.expect([220], 'greeting');
       session.send(`EHLO ${ehloHostname}`);
