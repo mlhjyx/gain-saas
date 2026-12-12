@@ -24,7 +24,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
-import { DiscoveryDispatchService, lockDispatchPlan, lockIntentKey } from './discovery-dispatch.service.js';
+import { DiscoveryDispatchService, lockDispatchPlan, lockIntentKey, requireActiveTask } from './discovery-dispatch.service.js';
 import { unresolved } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
@@ -333,10 +333,6 @@ export class AcquisitionTasksController {
     if (!task) {
       throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND', message: '任务不存在' } });
     }
-    if (task.status === 'archived') {
-      throw new ConflictException({ error: { code: 'TASK_ARCHIVED', message: '任务已归档，不能发起执行' } });
-    }
-
     // P1 attempt 维度：attemptId 由前端在「用户意图」粒度生成（双击复用同一键）；老客户端不带时，
     // 开关打开则服务端兜底生成一次性 attempt（行为等同现状，但同一计划不再被防重放砖化）。
     const rawAttemptId = body?.attemptId;
@@ -384,6 +380,7 @@ export class AcquisitionTasksController {
       }
     }
 
+    requireActiveTask(task.status);
     const allocated = await this.allocateRun(tenant.workspaceId, task.id, planId, tenant.userId, attemptId, executionRequestSha256);
     if (allocated.replayed) {
       const replayed = allocated.run;
@@ -518,7 +515,18 @@ export class AcquisitionTasksController {
 
         const pending = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: { in: unresolved } } });
         if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING' } });
-        await tx.$queryRaw`SELECT "id" FROM "acquisition_task" WHERE "id" = ${taskId}::uuid FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM acquisition_task WHERE workspace_id=${workspaceId}::uuid AND id=${taskId}::uuid FOR UPDATE`;
+        const task = await tx.acquisitionTask.findFirst({ where: { workspaceId, id: taskId }, select: { status: true } });
+        if (!task) throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND' } });
+        // A concurrent request may have completed while we waited for the task/intent locks.
+        if (attemptId) {
+          const existing = await tx.taskRun.findFirst({ where: { workspaceId, taskId, attemptKey: attemptId } });
+          if (existing) {
+            this.assertReplayBinding(existing, planId, executionRequestSha256);
+            return { replayed: true, run: existing };
+          }
+        }
+        requireActiveTask(task.status);
         const last = await tx.taskRun.findFirst({
           where: { taskId },
           orderBy: { attempt: 'desc' },

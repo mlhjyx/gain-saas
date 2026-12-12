@@ -78,7 +78,7 @@ const runs = computed<TaskRunView[]>(() =>
 const latestRun = computed(() => runs.value[0] ?? null);
 
 const canRetry = computed(() => {
-  if (loading.value || !can('acquisition.run') || isArchived.value || isPaused.value || retryWaiting.value) return false;
+  if (loading.value || updating.value || !can('acquisition.run') || task.value?.status !== 'active' || retryWaiting.value) return false;
   const run = latestRun.value;
   if (!run || (run.historicalUnverified && !run.intentId)) return false;
   return (
@@ -186,6 +186,7 @@ async function togglePause(): Promise<void> {
   try {
     const updated = await gainosApi.updateTask(task.value.id, { status: nextStatus });
     task.value = updated && typeof updated === 'object' && 'id' in updated ? updated : { ...task.value, status: nextStatus };
+    if (nextStatus === 'paused') retryDialog.value = false;
     const msg = nextStatus === 'paused' ? $t('gainosB4.tasks.pausedDone') : $t('gainosB4.tasks.resumedDone');
     notice.value = msg;
     feedback.message.success(msg);
@@ -282,7 +283,7 @@ const runColumns = computed(() => [
 
 <template>
   <PageContainer>
-    <DispatchStatus v-if="task" :task-id="task.id" :tasks="[task]" @settled="retryWaiting = false; notice = null; load()" />
+    <DispatchStatus v-if="task" :key="task.id + task.status" :task-id="task.id" :tasks="[task]" @settled="retryWaiting = false; notice = null; load()" />
     <PageHeader
       :title="task?.name ?? $t('gainosBuyerJourney.sourcing.taskManagement')"
     >
