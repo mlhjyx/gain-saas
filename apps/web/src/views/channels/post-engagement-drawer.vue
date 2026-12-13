@@ -1,0 +1,1244 @@
+<script lang="ts" setup>
+import type {
+  CommentActionVerb,
+  PostAnalyticsDetail,
+  PostCommentItem,
+  PublishRow,
+  XEngagementKind,
+  XEngagementsResult,
+} from '#/api/channels';
+
+import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Collapse,
+  CollapsePanel,
+  Modal,
+  Popconfirm,
+  Switch,
+  TabPane,
+  Tabs,
+  Tag,
+  Tooltip,
+} from 'ant-design-vue';
+
+import { channelError, channelsApi } from '#/api/channels';
+import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
+import { $t } from '#/locales';
+import { preferences } from '@vben/preferences';
+
+defineOptions({ name: 'PostEngagementDrawer' });
+
+const props = defineProps<{
+  accountName: string;
+  isAdmin: boolean;
+  refreshSignal: number;
+  task: null | PublishRow;
+}>();
+
+const open = defineModel<boolean>('open', { default: false });
+const emit = defineEmits<{ updated: [taskId: string] }>();
+
+type CoreMetricKey = 'commentsCount' | 'likesCount' | 'reachCount' | 'savesCount' | 'sharesCount' | 'viewsCount';
+
+const activeTab = ref<'analytics' | 'comments'>('analytics');
+const analytics = shallowRef<null | PostAnalyticsDetail>(null);
+const loadingAnalytics = ref(false);
+const refreshing = ref(false);
+const syncingInsights = ref(false);
+const analyticsError = ref('');
+const trendMetric = ref<CoreMetricKey>('viewsCount');
+
+// X Engagements
+const xKind = ref<XEngagementKind>('liking_users');
+const xEngagements = shallowRef<null | XEngagementsResult>(null);
+const loadingXEngagements = ref(false);
+
+// Comments state
+const comments = ref<PostCommentItem[]>([]);
+const commentsNextCursor = ref<null | string>(null);
+const loadingComments = ref(false);
+const loadingMoreComments = ref(false);
+const includeHidden = ref(true);
+const commentsError = ref('');
+const commentsNotice = ref('');
+
+// Top-level composer
+const newCommentText = ref('');
+const submittingComment = ref(false);
+
+// Inline reply state
+const replyingToId = ref<null | string>(null);
+const replyText = ref('');
+const submittingReply = ref(false);
+
+// Inline edit state (Facebook admin)
+const editingCommentId = ref<null | string>(null);
+const editText = ref('');
+
+// Action busy indicator
+const actingCommentId = ref<null | string>(null);
+const togglingCommentsEnabled = ref(false);
+
+// Nested replies map
+const expandedReplies = ref<Record<string, boolean>>({});
+const repliesByParent = ref<Record<string, PostCommentItem[]>>({});
+const loadingReplies = ref<Record<string, boolean>>({});
+
+// Instagram Private Reply Modal
+const privateReplyTarget = shallowRef<null | PostCommentItem>(null);
+const privateReplyMessage = ref('');
+const privateReplyButtons = ref<Array<{ title: string; url: string }>>([]);
+const sendingPrivateReply = ref(false);
+const privateReplyError = ref('');
+
+// Cooldown countdown ticker
+const nowMs = ref(Date.now());
+let timer: null | ReturnType<typeof setInterval> = null;
+
+function ensureTicker() {
+  if (timer !== null) return;
+  timer = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 1000);
+}
+function stopTicker() {
+  if (timer !== null) {
+    clearInterval(timer);
+    timer = null;
+  }
+}
+onUnmounted(stopTicker);
+
+const taskId = computed(() => props.task?.taskId ?? null);
+const provider = computed(() => analytics.value?.provider ?? (props.task?.provider as 'facebook' | 'instagram' | 'tiktok' | 'x' | undefined));
+
+const cooldownSeconds = computed(() => {
+  const until = analytics.value?.sync.cooldownUntil;
+  if (!until) return 0;
+  const diff = Math.ceil((new Date(until).getTime() - nowMs.value) / 1000);
+  return diff > 0 ? diff : 0;
+});
+
+watch(cooldownSeconds, (sec) => {
+  if (sec > 0 && open.value) ensureTicker();
+  else stopTicker();
+});
+
+const drawerTitle = computed(() => {
+  const p = provider.value ? platformLabel(provider.value) : '';
+  return props.accountName ? `${props.accountName} · ${p}` : $t('gainosChannels.engagement.drawerTitle');
+});
+
+const drawerSubtitle = computed(() => {
+  const parts: string[] = [];
+  if (analytics.value?.publishedAt) parts.push(formatDate(analytics.value.publishedAt));
+  if (analytics.value?.sync.asOf) {
+    parts.push($t('gainosChannels.engagement.lastUpdated', { time: formatDate(analytics.value.sync.asOf) }));
+  } else if (analytics.value) {
+    parts.push($t('gainosChannels.engagement.pendingSync'));
+  }
+  return parts.join(' · ');
+});
+
+const tiktokMissingComments = computed(() => {
+  const a = analytics.value;
+  return a?.provider === 'tiktok'
+    && a.accountCapabilities.length > 0
+    && !a.accountCapabilities.includes('comments');
+});
+
+const commentsEnabledValue = computed(() => {
+  const raw = analytics.value?.platformMetrics?.commentsEnabled;
+  return raw === false ? false : true;
+});
+
+const coreCards = computed<Array<{ key: CoreMetricKey; label: string; missingReason: null | string; value: null | number }>>(() => {
+  const core = analytics.value?.core;
+  const missing = analytics.value?.missingFields ?? {};
+  return [
+    { key: 'viewsCount', label: $t('gainosChannels.engagement.metrics.views'), value: core?.viewsCount ?? null, missingReason: missing.views ?? missing.impressions ?? null },
+    { key: 'reachCount', label: $t('gainosChannels.engagement.metrics.reach'), value: core?.reachCount ?? null, missingReason: missing.reach ?? null },
+    { key: 'likesCount', label: $t('gainosChannels.engagement.metrics.likes'), value: core?.likesCount ?? null, missingReason: missing.likes ?? null },
+    { key: 'commentsCount', label: $t('gainosChannels.engagement.metrics.comments'), value: core?.commentsCount ?? null, missingReason: missing.comments ?? null },
+    { key: 'sharesCount', label: $t('gainosChannels.engagement.metrics.shares'), value: core?.sharesCount ?? null, missingReason: missing.shares ?? null },
+    { key: 'savesCount', label: $t('gainosChannels.engagement.metrics.saves'), value: core?.savesCount ?? null, missingReason: missing.saves ?? null },
+  ];
+});
+
+// Trend sparkline geometry (zero external dependency, crisp light/dark via CSS vars)
+const trendSeries = computed(() => {
+  const history = analytics.value?.history ?? [];
+  const key = trendMetric.value;
+  return history
+    .map((pt) => ({ bucketAt: pt.bucketAt, value: pt[key] }))
+    .filter((pt): pt is { bucketAt: string; value: number } => pt.value !== null);
+});
+
+const sparklinePath = computed(() => {
+  const pts = trendSeries.value;
+  if (pts.length < 2) return null;
+  const width = 560;
+  const height = 110;
+  const padX = 10;
+  const padY = 12;
+  const values = pts.map((p) => p.value);
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const span = Math.max(1, maxVal - minVal);
+  const coords = pts.map((p, idx) => {
+    const x = padX + (idx / (pts.length - 1)) * (width - padX * 2);
+    const y = height - padY - ((p.value - minVal) / span) * (height - padY * 2);
+    return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), value: p.value, bucketAt: p.bucketAt };
+  });
+  const line = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x},${c.y}`).join(' ');
+  const area = `${line} L${coords.at(-1)!.x},${height - padY} L${coords[0]!.x},${height - padY} Z`;
+  return { area, coords, height, line, maxVal, minVal, width };
+});
+
+// Platform breakdown helpers
+const tiktokSources = computed(() => {
+  const raw = analytics.value?.platformMetrics?.impressionSources;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is { rate: number; source: string } =>
+    typeof x === 'object' && x !== null && typeof (x as { source?: unknown }).source === 'string' && typeof (x as { rate?: unknown }).rate === 'number',
+  );
+});
+
+const tiktokAudiences = computed(() => {
+  const raw = analytics.value?.platformMetrics?.audienceTypes;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is { rate: number; type: string } =>
+    typeof x === 'object' && x !== null && typeof (x as { type?: unknown }).type === 'string' && typeof (x as { rate?: unknown }).rate === 'number',
+  );
+});
+
+function pmNumber(key: string): null | number {
+  const val = analytics.value?.platformMetrics?.[key];
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function formatNumber(value: null | number): string {
+  if (value === null || value === undefined) return '—';
+  return value.toLocaleString(preferences.app.locale);
+}
+
+function formatPercent(rate: null | number): string {
+  if (rate === null || rate === undefined) return '—';
+  const pct = rate <= 1 ? rate * 100 : rate;
+  return `${pct.toFixed(1)}%`;
+}
+
+function formatDurationSec(seconds: null | number): string {
+  if (seconds === null || seconds === undefined) return '—';
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const mins = Math.floor(seconds / 60);
+  const rem = Math.round(seconds % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function formatDate(value: string): string {
+  return new Intl.DateTimeFormat(preferences.app.locale, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value));
+}
+
+function platformLabel(p: string): string {
+  return $t('gainosChannels.platform.' + p);
+}
+
+function canLike(p: string): boolean {
+  return p === 'facebook' || p === 'tiktok' || p === 'x';
+}
+function canHide(p: string): boolean {
+  return props.isAdmin && (p === 'facebook' || p === 'instagram' || p === 'tiktok');
+}
+function canPin(p: string): boolean {
+  return props.isAdmin && p === 'tiktok';
+}
+function canEdit(p: string): boolean {
+  return props.isAdmin && p === 'facebook';
+}
+function canPrivateReply(comment: PostCommentItem): boolean {
+  if (comment.provider !== 'instagram') return false;
+  const ageMs = Date.now() - new Date(comment.commentedAt).getTime();
+  return ageMs <= 7 * 24 * 60 * 60 * 1000;
+}
+function canDelete(comment: PostCommentItem): boolean {
+  if (!props.isAdmin) return false;
+  if (comment.provider === 'tiktok' || comment.provider === 'x') return comment.isOwnComment;
+  return true;
+}
+
+async function loadAnalytics() {
+  const id = taskId.value;
+  if (!id) return;
+  loadingAnalytics.value = true;
+  analyticsError.value = '';
+  try {
+    analytics.value = await channelsApi.postAnalytics(id);
+    if (analytics.value.provider === 'x') {
+      void loadXEngagementsCache(xKind.value);
+    }
+  } catch (error) {
+    analyticsError.value = channelError(error);
+  } finally {
+    loadingAnalytics.value = false;
+  }
+}
+
+async function loadComments(reset = true) {
+  const id = taskId.value;
+  if (!id) return;
+  if (reset) {
+    loadingComments.value = true;
+    commentsError.value = '';
+  } else {
+    loadingMoreComments.value = true;
+  }
+  try {
+    const page = await channelsApi.postComments(id, {
+      cursor: reset ? null : commentsNextCursor.value,
+      includeHidden: includeHidden.value,
+      limit: 20,
+    });
+    comments.value = reset ? page.items : [...comments.value, ...page.items];
+    commentsNextCursor.value = page.nextCursor;
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    loadingComments.value = false;
+    loadingMoreComments.value = false;
+  }
+}
+
+async function handleRefresh() {
+  const id = taskId.value;
+  if (!id || refreshing.value || cooldownSeconds.value > 0) return;
+  refreshing.value = true;
+  analyticsError.value = '';
+  try {
+    analytics.value = await channelsApi.refreshPostAnalytics(id);
+    await loadComments(true);
+    emit('updated', id);
+  } catch (error) {
+    analyticsError.value = channelError(error);
+  } finally {
+    refreshing.value = false;
+  }
+}
+
+async function handleSyncFacebookInsights() {
+  const id = taskId.value;
+  if (!id || syncingInsights.value) return;
+  syncingInsights.value = true;
+  analyticsError.value = '';
+  try {
+    analytics.value = await channelsApi.syncFacebookInsights(id);
+    emit('updated', id);
+  } catch (error) {
+    analyticsError.value = channelError(error);
+  } finally {
+    syncingInsights.value = false;
+  }
+}
+
+async function loadXEngagementsCache(kind: XEngagementKind) {
+  const id = taskId.value;
+  if (!id) return;
+  xKind.value = kind;
+  loadingXEngagements.value = true;
+  try {
+    xEngagements.value = await channelsApi.xEngagements(id, kind);
+  } catch {
+    xEngagements.value = null;
+  } finally {
+    loadingXEngagements.value = false;
+  }
+}
+
+async function handleSyncXEngagements() {
+  const id = taskId.value;
+  if (!id || loadingXEngagements.value) return;
+  loadingXEngagements.value = true;
+  analyticsError.value = '';
+  try {
+    xEngagements.value = await channelsApi.syncXEngagements(id, xKind.value);
+  } catch (error) {
+    analyticsError.value = channelError(error);
+  } finally {
+    loadingXEngagements.value = false;
+  }
+}
+
+async function handleCreateComment() {
+  const id = taskId.value;
+  const text = newCommentText.value.trim();
+  if (!id || !text || submittingComment.value) return;
+  submittingComment.value = true;
+  commentsError.value = '';
+  commentsNotice.value = '';
+  try {
+    const res = await channelsApi.createComment(id, { message: text }, crypto.randomUUID());
+    comments.value = [res.comment, ...comments.value];
+    newCommentText.value = '';
+    if (res.delayedIndexHint) {
+      commentsNotice.value = $t('gainosChannels.engagement.tiktokDelayHint');
+    }
+    emit('updated', id);
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    submittingComment.value = false;
+  }
+}
+
+async function handleSendReply(parent: PostCommentItem) {
+  const id = taskId.value;
+  const text = replyText.value.trim();
+  if (!id || !text || submittingReply.value) return;
+  submittingReply.value = true;
+  commentsError.value = '';
+  commentsNotice.value = '';
+  try {
+    const res = await channelsApi.createComment(
+      id,
+      { message: text, parentCommentId: parent.id },
+      crypto.randomUUID(),
+    );
+    const prev = repliesByParent.value[parent.id] ?? [];
+    repliesByParent.value = { ...repliesByParent.value, [parent.id]: [res.comment, ...prev] };
+    expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
+    comments.value = comments.value.map((c) => c.id === parent.id ? { ...c, replyCount: c.replyCount + 1 } : c);
+    replyingToId.value = null;
+    replyText.value = '';
+    if (res.delayedIndexHint) {
+      commentsNotice.value = $t('gainosChannels.engagement.tiktokDelayHint');
+    }
+    emit('updated', id);
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    submittingReply.value = false;
+  }
+}
+
+async function toggleReplies(parent: PostCommentItem) {
+  const id = taskId.value;
+  if (!id) return;
+  const isOpen = !!expandedReplies.value[parent.id];
+  if (isOpen) {
+    expandedReplies.value = { ...expandedReplies.value, [parent.id]: false };
+    return;
+  }
+  expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
+  if (repliesByParent.value[parent.id]?.length) return;
+  loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
+  try {
+    const local = await channelsApi.postComments(id, {
+      parentCommentId: parent.id,
+      includeHidden: includeHidden.value,
+      limit: 50,
+    });
+    if (local.items.length === 0 && parent.replyCount > 0 && parent.provider !== 'x') {
+      const synced = await channelsApi.syncCommentReplies(id, parent.id);
+      repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
+    } else {
+      repliesByParent.value = { ...repliesByParent.value, [parent.id]: local.items };
+    }
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+  }
+}
+
+async function handleSyncReplies(parent: PostCommentItem) {
+  const id = taskId.value;
+  if (!id) return;
+  loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
+  try {
+    const synced = await channelsApi.syncCommentReplies(id, parent.id);
+    repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
+    expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+  }
+}
+
+function replaceCommentItem(updated: PostCommentItem) {
+  comments.value = comments.value.map((c) => c.id === updated.id ? updated : c);
+  const nextReplies: Record<string, PostCommentItem[]> = {};
+  for (const [parentId, list] of Object.entries(repliesByParent.value)) {
+    nextReplies[parentId] = list.map((c) => c.id === updated.id ? updated : c);
+  }
+  repliesByParent.value = nextReplies;
+}
+
+async function handleCommentAction(comment: PostCommentItem, action: CommentActionVerb, message?: string) {
+  const id = taskId.value;
+  if (!id || actingCommentId.value) return;
+  actingCommentId.value = comment.id;
+  commentsError.value = '';
+  try {
+    const res = await channelsApi.actOnComment(id, comment.id, { action, ...(message === undefined ? {} : { message }) });
+    replaceCommentItem(res.comment);
+    if (action === 'edit') {
+      editingCommentId.value = null;
+      editText.value = '';
+    }
+    emit('updated', id);
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    actingCommentId.value = null;
+  }
+}
+
+async function handleDeleteComment(comment: PostCommentItem) {
+  const id = taskId.value;
+  if (!id || actingCommentId.value) return;
+  actingCommentId.value = comment.id;
+  commentsError.value = '';
+  try {
+    await channelsApi.deleteComment(id, comment.id);
+    comments.value = comments.value.filter((c) => c.id !== comment.id);
+    const nextReplies: Record<string, PostCommentItem[]> = {};
+    for (const [parentId, list] of Object.entries(repliesByParent.value)) {
+      nextReplies[parentId] = list.filter((c) => c.id !== comment.id);
+    }
+    repliesByParent.value = nextReplies;
+    emit('updated', id);
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    actingCommentId.value = null;
+  }
+}
+
+async function handleToggleCommentsEnabled(checked: boolean | number | string) {
+  const id = taskId.value;
+  if (!id || togglingCommentsEnabled.value) return;
+  togglingCommentsEnabled.value = true;
+  commentsError.value = '';
+  try {
+    await channelsApi.updateCommentSettings(id, checked === true);
+    await loadAnalytics();
+  } catch (error) {
+    commentsError.value = channelError(error);
+  } finally {
+    togglingCommentsEnabled.value = false;
+  }
+}
+
+function openPrivateReply(comment: PostCommentItem) {
+  privateReplyTarget.value = comment;
+  privateReplyMessage.value = '';
+  privateReplyButtons.value = [];
+  privateReplyError.value = '';
+}
+
+function addPrivateReplyButton() {
+  if (privateReplyButtons.value.length >= 3) return;
+  privateReplyButtons.value = [...privateReplyButtons.value, { title: '', url: '' }];
+}
+
+function removePrivateReplyButton(index: number) {
+  privateReplyButtons.value = privateReplyButtons.value.filter((_, idx) => idx !== index);
+}
+
+async function submitPrivateReply() {
+  const id = taskId.value;
+  const target = privateReplyTarget.value;
+  const msg = privateReplyMessage.value.trim();
+  if (!id || !target || !msg || sendingPrivateReply.value) return;
+  const buttons = privateReplyButtons.value
+    .map((b) => ({ title: b.title.trim(), url: b.url.trim() }))
+    .filter((b) => b.title || b.url);
+  sendingPrivateReply.value = true;
+  privateReplyError.value = '';
+  try {
+    const res = await channelsApi.sendPrivateReply(
+      id,
+      target.id,
+      { message: msg, ...(buttons.length ? { buttons } : {}) },
+      crypto.randomUUID(),
+    );
+    replaceCommentItem({ ...target, privateRepliedAt: res.privateRepliedAt });
+    privateReplyTarget.value = null;
+    commentsNotice.value = $t('gainosChannels.engagement.privateReplySent');
+  } catch (error) {
+    privateReplyError.value = channelError(error);
+  } finally {
+    sendingPrivateReply.value = false;
+  }
+}
+
+watch(
+  [open, taskId],
+  ([isOpen, id]) => {
+    if (!isOpen || !id) {
+      stopTicker();
+      return;
+    }
+    analytics.value = null;
+    comments.value = [];
+    commentsNextCursor.value = null;
+    expandedReplies.value = {};
+    repliesByParent.value = {};
+    xEngagements.value = null;
+    commentsNotice.value = '';
+    commentsError.value = '';
+    analyticsError.value = '';
+    replyingToId.value = null;
+    editingCommentId.value = null;
+    void loadAnalytics();
+    void loadComments(true);
+  },
+  { immediate: true },
+);
+
+watch(includeHidden, () => {
+  if (open.value && taskId.value) {
+    void loadComments(true);
+  }
+});
+
+watch(
+  () => props.refreshSignal,
+  () => {
+    if (open.value && taskId.value) {
+      void loadAnalytics();
+    }
+  },
+);
+</script>
+
+<template>
+  <GsDrawer
+    v-model:open="open"
+    size="lg"
+    :title="drawerTitle"
+    :subtitle="drawerSubtitle"
+  >
+    <template #extra>
+      <div class="flex items-center gap-2">
+        <a
+          v-if="analytics?.resultUrl || task?.resultUrl"
+          :href="(analytics?.resultUrl || task?.resultUrl)!"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="engagement-link text-xs"
+        >
+          {{ $t('gainosChannels.engagement.viewOriginal') }}
+        </a>
+        <Button
+          size="small"
+          type="primary"
+          :loading="refreshing"
+          :disabled="cooldownSeconds > 0 || !taskId"
+          @click="handleRefresh"
+        >
+          {{ cooldownSeconds > 0
+            ? $t('gainosChannels.engagement.cooldownWait', { seconds: cooldownSeconds })
+            : $t('gainosChannels.engagement.refreshNow') }}
+        </Button>
+      </div>
+    </template>
+
+    <Tabs v-model:activeKey="activeTab" class="engagement-tabs">
+      <!-- Tab 1: 数据概览 -->
+      <TabPane key="analytics" :tab="$t('gainosChannels.engagement.tabAnalytics')">
+        <div class="grid gap-4">
+          <Alert v-if="analyticsError" :message="analyticsError" type="error" show-icon />
+          <Alert
+            v-if="analytics?.sync.status === 'reauth_required'"
+            :message="$t('gainosChannels.engagement.reauthAlert')"
+            type="warning"
+            show-icon
+          />
+          <Alert
+            v-else-if="analytics?.sync.status === 'not_found'"
+            :message="$t('gainosChannels.engagement.notFoundAlert')"
+            type="warning"
+            show-icon
+          />
+          <Alert
+            v-else-if="analytics?.sync.fromSnapshot"
+            :message="analytics.sync.snapshotNotice || $t('gainosChannels.engagement.snapshotFallback')"
+            type="info"
+            show-icon
+          />
+
+          <p v-if="loadingAnalytics && !analytics" role="status" class="m-0 py-4 text-sm engagement-muted">
+            {{ $t('gainosChannels.loading') }}
+          </p>
+
+          <template v-if="analytics">
+            <!-- 6 Core Metric Cards -->
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <div
+                v-for="card in coreCards"
+                :key="card.key"
+                class="engagement-card grid gap-1 rounded-lg border px-3.5 py-3"
+              >
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-xs engagement-muted">{{ card.label }}</span>
+                  <Tooltip v-if="card.value === null && card.missingReason" :title="card.missingReason">
+                    <span class="cursor-help text-[11px] engagement-muted">ⓘ</span>
+                  </Tooltip>
+                </div>
+                <div class="text-xl font-semibold tabular-nums tracking-tight engagement-fg">
+                  {{ formatNumber(card.value) }}
+                </div>
+              </div>
+            </div>
+
+            <!-- Trend Chart -->
+            <section class="engagement-card grid gap-3 rounded-lg border p-4">
+              <header class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="m-0 text-sm font-semibold engagement-fg">
+                  {{ $t('gainosChannels.engagement.trendTitle') }}
+                </h3>
+                <div class="flex flex-wrap gap-1">
+                  <Button
+                    v-for="card in coreCards"
+                    :key="card.key"
+                    size="small"
+                    :type="trendMetric === card.key ? 'primary' : 'default'"
+                    @click="trendMetric = card.key"
+                  >
+                    {{ card.label }}
+                  </Button>
+                </div>
+              </header>
+              <div v-if="sparklinePath" class="grid gap-1.5">
+                <svg
+                  :viewBox="`0 0 ${sparklinePath.width} ${sparklinePath.height}`"
+                  class="h-28 w-full overflow-visible"
+                  role="img"
+                  :aria-label="$t('gainosChannels.engagement.trendTitle')"
+                >
+                  <path :d="sparklinePath.area" class="engagement-spark-area" />
+                  <path :d="sparklinePath.line" class="engagement-spark-line" fill="none" stroke-width="2" />
+                  <circle
+                    v-for="(pt, idx) in sparklinePath.coords"
+                    :key="idx"
+                    :cx="pt.x"
+                    :cy="pt.y"
+                    r="3"
+                    class="engagement-spark-dot"
+                  >
+                    <title>{{ formatDate(pt.bucketAt) }}: {{ formatNumber(pt.value) }}</title>
+                  </circle>
+                </svg>
+                <div class="flex justify-between text-[11px] tabular-nums engagement-muted">
+                  <span>{{ formatDate(trendSeries[0]!.bucketAt) }} ({{ formatNumber(sparklinePath.minVal) }} – {{ formatNumber(sparklinePath.maxVal) }})</span>
+                  <span>{{ formatDate(trendSeries.at(-1)!.bucketAt) }}</span>
+                </div>
+              </div>
+              <p v-else class="m-0 text-xs engagement-muted">
+                {{ $t('gainosChannels.engagement.trendEmpty') }}
+              </p>
+            </section>
+
+            <!-- Collapsible Platform Breakdown -->
+            <Collapse ghost class="engagement-collapse">
+              <CollapsePanel key="platform" :header="$t('gainosChannels.engagement.platformDetails')">
+                <!-- Facebook Breakdown -->
+                <div v-if="analytics.provider === 'facebook'" class="grid gap-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span v-if="analytics.facebookInsightsCachedAt" class="text-xs engagement-muted">
+                      {{ $t('gainosChannels.engagement.fbInsightsCached', { time: formatDate(analytics.facebookInsightsCachedAt) }) }}
+                    </span>
+                    <Button size="small" :loading="syncingInsights" @click="handleSyncFacebookInsights">
+                      {{ $t('gainosChannels.engagement.syncFbInsights') }}
+                    </Button>
+                  </div>
+                  <div v-if="analytics.facebookInsights" class="grid gap-2 text-xs">
+                    <div v-if="analytics.facebookInsights.postMediaView !== null" class="flex justify-between">
+                      <span class="engagement-muted">{{ $t('gainosChannels.engagement.fbMediaView') }}</span>
+                      <span class="font-medium tabular-nums">{{ formatNumber(analytics.facebookInsights.postMediaView) }}</span>
+                    </div>
+                    <div v-if="analytics.facebookInsights.videoViewTimeMs !== null" class="flex justify-between">
+                      <span class="engagement-muted">{{ $t('gainosChannels.engagement.fbVideoWatch') }}</span>
+                      <span class="font-medium tabular-nums">{{ formatDurationSec(analytics.facebookInsights.videoViewTimeMs / 1000) }}</span>
+                    </div>
+                    <div v-if="analytics.facebookInsights.reactionsByType" class="grid gap-1">
+                      <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.fbReactions') }}</span>
+                      <div class="flex flex-wrap gap-1.5">
+                        <Tag v-for="(val, key) in analytics.facebookInsights.reactionsByType" :key="key" class="m-0 tabular-nums">
+                          {{ key }}: {{ formatNumber(val) }}
+                        </Tag>
+                      </div>
+                    </div>
+                    <div v-if="analytics.facebookInsights.clicksByType" class="grid gap-1">
+                      <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.fbClicks') }}</span>
+                      <div class="flex flex-wrap gap-1.5">
+                        <Tag v-for="(val, key) in analytics.facebookInsights.clicksByType" :key="key" class="m-0 tabular-nums">
+                          {{ key }}: {{ formatNumber(val) }}
+                        </Tag>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Instagram Breakdown -->
+                <div v-else-if="analytics.provider === 'instagram'" class="grid grid-cols-2 gap-2 text-xs">
+                  <div class="engagement-subcard rounded-md border p-2.5">
+                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igInteractions') }}</div>
+                    <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('totalInteractions')) }}</div>
+                  </div>
+                  <div class="engagement-subcard rounded-md border p-2.5">
+                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igFollows') }}</div>
+                    <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('follows')) }}</div>
+                  </div>
+                  <div class="engagement-subcard rounded-md border p-2.5">
+                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igProfileVisits') }}</div>
+                    <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('profileVisits')) }}</div>
+                  </div>
+                  <div class="engagement-subcard rounded-md border p-2.5">
+                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igAvgWatch') }}</div>
+                    <div class="mt-0.5 text-sm font-semibold tabular-nums">
+                      {{ pmNumber('avgWatchTimeMs') !== null ? formatDurationSec(pmNumber('avgWatchTimeMs')! / 1000) : '—' }}
+                    </div>
+                  </div>
+                </div>
+
+                <!-- TikTok Breakdown -->
+                <div v-else-if="analytics.provider === 'tiktok'" class="grid gap-3 text-xs">
+                  <div class="grid grid-cols-3 gap-2">
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttAvgWatch') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatDurationSec(pmNumber('avgTimeWatchedSec')) }}</div>
+                    </div>
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttTotalWatch') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatDurationSec(pmNumber('totalTimeWatchedSec')) }}</div>
+                    </div>
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttFullWatch') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatPercent(pmNumber('fullVideoWatchedRate')) }}</div>
+                    </div>
+                  </div>
+                  <div v-if="tiktokSources.length" class="grid gap-1.5">
+                    <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.ttTrafficSources') }}</span>
+                    <div v-for="src in tiktokSources" :key="src.source" class="grid gap-0.5">
+                      <div class="flex justify-between tabular-nums">
+                        <span>{{ src.source }}</span>
+                        <span>{{ formatPercent(src.rate) }}</span>
+                      </div>
+                      <div class="engagement-bar-bg h-1.5 w-full overflow-hidden rounded-full">
+                        <div class="engagement-bar-fill h-full rounded-full" :style="{ width: `${Math.min(100, (src.rate <= 1 ? src.rate * 100 : src.rate))}%` }" />
+                      </div>
+                    </div>
+                  </div>
+                  <div v-if="tiktokAudiences.length" class="grid gap-1.5">
+                    <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.ttAudienceTypes') }}</span>
+                    <div class="flex flex-wrap gap-1.5">
+                      <Tag v-for="aud in tiktokAudiences" :key="aud.type" class="m-0 tabular-nums">
+                        {{ aud.type }}: {{ formatPercent(aud.rate) }}
+                      </Tag>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- X Breakdown + Lazy Engagements -->
+                <div v-else-if="analytics.provider === 'x'" class="grid gap-3 text-xs">
+                  <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.xRetweets') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('retweetsCount')) }}</div>
+                    </div>
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.xQuotes') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('quotesCount')) }}</div>
+                    </div>
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.xUrlClicks') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('urlLinkClicks')) }}</div>
+                    </div>
+                    <div class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.xProfileClicks') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('userProfileClicks')) }}</div>
+                    </div>
+                  </div>
+
+                  <div class="engagement-subcard grid gap-2 rounded-md border p-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="font-medium engagement-fg">{{ $t('gainosChannels.engagement.xEngagementsTitle') }}</span>
+                      <Button size="small" :loading="loadingXEngagements" @click="handleSyncXEngagements">
+                        {{ $t('gainosChannels.engagement.xSyncList') }}
+                      </Button>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <Button size="small" :type="xKind === 'liking_users' ? 'primary' : 'default'" @click="loadXEngagementsCache('liking_users')">
+                        {{ $t('gainosChannels.engagement.xLikingUsers') }}
+                      </Button>
+                      <Button size="small" :type="xKind === 'reposted_by' ? 'primary' : 'default'" @click="loadXEngagementsCache('reposted_by')">
+                        {{ $t('gainosChannels.engagement.xRepostedBy') }}
+                      </Button>
+                      <Button size="small" :type="xKind === 'quote_posts' ? 'primary' : 'default'" @click="loadXEngagementsCache('quote_posts')">
+                        {{ $t('gainosChannels.engagement.xQuotePosts') }}
+                      </Button>
+                    </div>
+                    <ul v-if="xEngagements?.data.length" class="m-0 grid max-h-48 list-none gap-1.5 overflow-y-auto p-0">
+                      <li v-for="(item, idx) in xEngagements.data" :key="idx" class="rounded border border-[var(--gs-border)] px-2.5 py-1.5">
+                        <template v-if="xKind === 'quote_posts'">
+                          <p class="m-0 break-words">{{ String(item.text ?? '') }}</p>
+                        </template>
+                        <template v-else>
+                          <span class="font-medium">{{ String(item.name ?? item.username ?? '') }}</span>
+                          <span v-if="item.username" class="ml-1 engagement-muted">@{{ String(item.username) }}</span>
+                        </template>
+                      </li>
+                    </ul>
+                    <p v-else class="m-0 engagement-muted">{{ $t('gainosChannels.engagement.xListEmpty') }}</p>
+                  </div>
+                </div>
+              </CollapsePanel>
+            </Collapse>
+          </template>
+        </div>
+      </TabPane>
+
+      <!-- Tab 2: 评论互动 -->
+      <TabPane
+        key="comments"
+        :tab="`${$t('gainosChannels.engagement.tabComments')}${analytics?.core?.commentsCount != null ? ` (${formatNumber(analytics.core.commentsCount)})` : ''}`"
+      >
+        <div class="grid gap-3">
+          <Alert
+            v-if="tiktokMissingComments"
+            :message="$t('gainosChannels.engagement.tiktokReconnectBanner')"
+            type="warning"
+            show-icon
+          />
+          <Alert v-if="commentsNotice" :message="commentsNotice" type="info" show-icon closable @close="commentsNotice = ''" />
+          <Alert v-if="commentsError" :message="commentsError" type="error" show-icon closable @close="commentsError = ''" />
+
+          <!-- Toolbar -->
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <Checkbox v-model:checked="includeHidden">
+              <span class="text-xs">{{ $t('gainosChannels.engagement.showHidden') }}</span>
+            </Checkbox>
+            <div v-if="isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
+              <span class="engagement-muted">{{ $t('gainosChannels.engagement.igCommentsToggle') }}</span>
+              <Switch
+                size="small"
+                :checked="commentsEnabledValue"
+                :loading="togglingCommentsEnabled"
+                @change="handleToggleCommentsEnabled"
+              />
+            </div>
+          </div>
+
+          <!-- Top-level comment composer (member + admin) -->
+          <div class="engagement-card grid gap-2 rounded-lg border p-3">
+            <textarea
+              v-model="newCommentText"
+              rows="2"
+              maxlength="2000"
+              class="engagement-textarea"
+              :placeholder="$t('gainosChannels.engagement.newCommentPlaceholder')"
+              :disabled="submittingComment || tiktokMissingComments || analytics?.accountStatus !== 'connected'"
+            ></textarea>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] tabular-nums engagement-muted">{{ newCommentText.trim().length }} / 2000</span>
+              <Button
+                size="small"
+                type="primary"
+                :loading="submittingComment"
+                :disabled="!newCommentText.trim() || tiktokMissingComments || analytics?.accountStatus !== 'connected'"
+                @click="handleCreateComment"
+              >
+                {{ $t('gainosChannels.engagement.sendComment') }}
+              </Button>
+            </div>
+          </div>
+
+          <p v-if="loadingComments && !comments.length" role="status" class="m-0 py-4 text-sm engagement-muted">
+            {{ $t('gainosChannels.loading') }}
+          </p>
+          <p v-else-if="!comments.length" class="m-0 py-4 text-sm engagement-muted">
+            {{ $t('gainosChannels.engagement.commentsEmpty') }}
+          </p>
+
+          <!-- Comment Thread List -->
+          <ul v-else class="m-0 grid list-none gap-2.5 p-0">
+            <li
+              v-for="comment in comments"
+              :key="comment.id"
+              class="engagement-card grid gap-2 rounded-lg border p-3"
+              :class="{ 'opacity-65': comment.isHidden }"
+            >
+              <header class="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span class="font-medium engagement-fg">
+                    {{ comment.authorDisplayName || (comment.authorHandle ? `@${comment.authorHandle}` : 'User') }}
+                  </span>
+                  <span v-if="comment.authorHandle && comment.authorDisplayName !== comment.authorHandle" class="engagement-muted">
+                    @{{ comment.authorHandle }}
+                  </span>
+                  <Tag v-if="comment.isPinned" color="blue" class="m-0">{{ $t('gainosChannels.engagement.badgePinned') }}</Tag>
+                  <Tag v-if="comment.isHidden" color="default" class="m-0">{{ $t('gainosChannels.engagement.badgeHidden') }}</Tag>
+                  <Tag v-if="comment.isOwnComment" color="green" class="m-0">{{ $t('gainosChannels.engagement.badgeOwn') }}</Tag>
+                  <Tag v-if="comment.privateRepliedAt" color="purple" class="m-0">{{ $t('gainosChannels.engagement.badgePrivateReplied') }}</Tag>
+                </div>
+                <span class="shrink-0 tabular-nums engagement-muted">{{ formatDate(comment.commentedAt) }}</span>
+              </header>
+
+              <!-- Body or Inline Facebook Edit -->
+              <div v-if="editingCommentId === comment.id" class="grid gap-2">
+                <textarea v-model="editText" rows="2" maxlength="2000" class="engagement-textarea"></textarea>
+                <div class="flex justify-end gap-1.5">
+                  <Button size="small" @click="editingCommentId = null">{{ $t('gainosChannels.cancel') }}</Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    :loading="actingCommentId === comment.id"
+                    :disabled="!editText.trim()"
+                    @click="handleCommentAction(comment, 'edit', editText.trim())"
+                  >
+                    {{ $t('gainosChannels.engagement.editSave') }}
+                  </Button>
+                </div>
+              </div>
+              <p v-else class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ comment.bodyText }}</p>
+
+              <!-- Action Bar -->
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <Button type="link" size="small" class="px-1" @click="replyingToId = replyingToId === comment.id ? null : comment.id; replyText = ''">
+                  {{ $t('gainosChannels.engagement.actionReply') }}
+                </Button>
+                <Button
+                  v-if="canPrivateReply(comment)"
+                  type="link"
+                  size="small"
+                  class="px-1"
+                  @click="openPrivateReply(comment)"
+                >
+                  {{ $t('gainosChannels.engagement.actionPrivateReply') }}
+                </Button>
+                <Button
+                  v-if="canLike(comment.provider)"
+                  type="link"
+                  size="small"
+                  class="px-1 tabular-nums"
+                  :disabled="actingCommentId === comment.id"
+                  @click="handleCommentAction(comment, comment.isLikedByAccount ? 'unlike' : 'like')"
+                >
+                  {{ comment.isLikedByAccount ? $t('gainosChannels.engagement.actionUnlike') : $t('gainosChannels.engagement.actionLike') }}
+                  <span v-if="comment.likeCount > 0" class="ml-0.5">({{ formatNumber(comment.likeCount) }})</span>
+                </Button>
+                <span v-else-if="comment.likeCount > 0" class="px-1 tabular-nums engagement-muted">
+                  ♥ {{ formatNumber(comment.likeCount) }}
+                </span>
+
+                <Button
+                  v-if="canHide(comment.provider)"
+                  type="link"
+                  size="small"
+                  class="px-1"
+                  :disabled="actingCommentId === comment.id"
+                  @click="handleCommentAction(comment, comment.isHidden ? 'unhide' : 'hide')"
+                >
+                  {{ comment.isHidden ? $t('gainosChannels.engagement.actionUnhide') : $t('gainosChannels.engagement.actionHide') }}
+                </Button>
+                <Button
+                  v-if="canPin(comment.provider)"
+                  type="link"
+                  size="small"
+                  class="px-1"
+                  :disabled="actingCommentId === comment.id"
+                  @click="handleCommentAction(comment, comment.isPinned ? 'unpin' : 'pin')"
+                >
+                  {{ comment.isPinned ? $t('gainosChannels.engagement.actionUnpin') : $t('gainosChannels.engagement.actionPin') }}
+                </Button>
+                <Button
+                  v-if="canEdit(comment.provider)"
+                  type="link"
+                  size="small"
+                  class="px-1"
+                  @click="editingCommentId = comment.id; editText = comment.bodyText"
+                >
+                  {{ $t('gainosChannels.engagement.actionEdit') }}
+                </Button>
+                <Popconfirm
+                  v-if="canDelete(comment)"
+                  :title="$t('gainosChannels.engagement.deleteConfirm')"
+                  :ok-text="$t('gainosChannels.confirm')"
+                  :cancel-text="$t('gainosChannels.cancel')"
+                  @confirm="handleDeleteComment(comment)"
+                >
+                  <Button type="link" size="small" danger class="px-1" :disabled="actingCommentId === comment.id">
+                    {{ $t('gainosChannels.engagement.actionDelete') }}
+                  </Button>
+                </Popconfirm>
+              </div>
+
+              <!-- Inline Reply Composer -->
+              <div v-if="replyingToId === comment.id" class="mt-1 grid gap-2 rounded-md border border-[var(--gs-border)] p-2.5">
+                <textarea
+                  v-model="replyText"
+                  rows="2"
+                  maxlength="2000"
+                  class="engagement-textarea"
+                  :placeholder="$t('gainosChannels.engagement.replyPlaceholder')"
+                  :disabled="submittingReply"
+                ></textarea>
+                <div class="flex justify-end gap-1.5">
+                  <Button size="small" @click="replyingToId = null">{{ $t('gainosChannels.cancel') }}</Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    :loading="submittingReply"
+                    :disabled="!replyText.trim()"
+                    @click="handleSendReply(comment)"
+                  >
+                    {{ $t('gainosChannels.engagement.sendReply') }}
+                  </Button>
+                </div>
+              </div>
+
+              <!-- Nested Replies Toggle & Thread -->
+              <div v-if="comment.replyCount > 0 || (repliesByParent[comment.id]?.length ?? 0) > 0" class="grid gap-1.5 pt-1">
+                <div class="flex items-center gap-2">
+                  <Button type="link" size="small" class="px-0 text-xs" :loading="loadingReplies[comment.id]" @click="toggleReplies(comment)">
+                    {{ expandedReplies[comment.id]
+                      ? $t('gainosChannels.engagement.collapseReplies')
+                      : $t('gainosChannels.engagement.expandReplies', { count: comment.replyCount }) }}
+                  </Button>
+                  <Button
+                    v-if="expandedReplies[comment.id] && comment.provider !== 'x'"
+                    type="link"
+                    size="small"
+                    class="px-0 text-xs"
+                    :loading="loadingReplies[comment.id]"
+                    @click="handleSyncReplies(comment)"
+                  >
+                    {{ $t('gainosChannels.engagement.syncReplies') }}
+                  </Button>
+                </div>
+                <ul
+                  v-if="expandedReplies[comment.id] && repliesByParent[comment.id]?.length"
+                  class="m-0 grid list-none gap-2 border-l-2 border-[var(--gs-border)] pl-3"
+                >
+                  <li v-for="reply in repliesByParent[comment.id]" :key="reply.id" class="grid gap-1 text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-1">
+                      <span class="font-medium engagement-fg">
+                        {{ reply.authorDisplayName || (reply.authorHandle ? `@${reply.authorHandle}` : 'User') }}
+                        <Tag v-if="reply.isOwnComment" color="green" class="ml-1 m-0">{{ $t('gainosChannels.engagement.badgeOwn') }}</Tag>
+                      </span>
+                      <span class="tabular-nums engagement-muted">{{ formatDate(reply.commentedAt) }}</span>
+                    </div>
+                    <p class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ reply.bodyText }}</p>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <Button
+                        v-if="canLike(reply.provider)"
+                        type="link"
+                        size="small"
+                        class="px-0 text-xs"
+                        :disabled="actingCommentId === reply.id"
+                        @click="handleCommentAction(reply, reply.isLikedByAccount ? 'unlike' : 'like')"
+                      >
+                        {{ reply.isLikedByAccount ? $t('gainosChannels.engagement.actionUnlike') : $t('gainosChannels.engagement.actionLike') }}
+                      </Button>
+                      <Popconfirm
+                        v-if="canDelete(reply)"
+                        :title="$t('gainosChannels.engagement.deleteConfirm')"
+                        :ok-text="$t('gainosChannels.confirm')"
+                        :cancel-text="$t('gainosChannels.cancel')"
+                        @confirm="handleDeleteComment(reply)"
+                      >
+                        <Button type="link" size="small" danger class="px-0 text-xs" :disabled="actingCommentId === reply.id">
+                          {{ $t('gainosChannels.engagement.actionDelete') }}
+                        </Button>
+                      </Popconfirm>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+            </li>
+          </ul>
+
+          <div v-if="commentsNextCursor" class="flex justify-center pt-1">
+            <Button size="small" :loading="loadingMoreComments" @click="loadComments(false)">
+              {{ $t('gainosChannels.engagement.loadMoreComments') }}
+            </Button>
+          </div>
+        </div>
+      </TabPane>
+    </Tabs>
+
+    <!-- Instagram 7-day Private Reply Modal -->
+    <Modal
+      :open="!!privateReplyTarget"
+      :title="$t('gainosChannels.engagement.privateReplyTitle')"
+      :ok-text="$t('gainosChannels.engagement.sendReply')"
+      :cancel-text="$t('gainosChannels.cancel')"
+      :confirm-loading="sendingPrivateReply"
+      @cancel="privateReplyTarget = null"
+      @ok="submitPrivateReply"
+    >
+      <div class="grid gap-3">
+        <Alert v-if="privateReplyError" :message="privateReplyError" type="error" show-icon />
+        <p class="m-0 text-xs engagement-muted">{{ $t('gainosChannels.engagement.privateReplyHint') }}</p>
+        <textarea
+          v-model="privateReplyMessage"
+          rows="3"
+          maxlength="1000"
+          class="engagement-textarea"
+          :placeholder="$t('gainosChannels.engagement.privateReplyPlaceholder')"
+        ></textarea>
+        <div class="grid gap-2">
+          <div v-for="(btn, idx) in privateReplyButtons" :key="idx" class="flex items-center gap-2">
+            <input
+              v-model="btn.title"
+              maxlength="20"
+              class="engagement-input flex-1"
+              :placeholder="$t('gainosChannels.engagement.privateReplyBtnTitle')"
+            />
+            <input
+              v-model="btn.url"
+              class="engagement-input flex-[1.5]"
+              :placeholder="$t('gainosChannels.engagement.privateReplyBtnUrl')"
+            />
+            <Button size="small" danger @click="removePrivateReplyButton(idx)">{{ $t('gainosChannels.remove') }}</Button>
+          </div>
+          <div v-if="privateReplyButtons.length < 3">
+            <Button size="small" @click="addPrivateReplyButton">{{ $t('gainosChannels.engagement.privateReplyAddBtn') }}</Button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+  </GsDrawer>
+</template>
+
+<style scoped>
+.engagement-fg { color: var(--gs-fg); }
+.engagement-muted { color: var(--gs-fg-2); }
+.engagement-link { color: var(--gs-accent); text-decoration: underline; text-underline-offset: 2px; }
+.engagement-card { border-color: var(--gs-border); background: var(--gs-surface); }
+.engagement-subcard { border-color: var(--gs-border); background: var(--gs-surface-2); }
+.engagement-textarea, .engagement-input {
+  width: 100%;
+  border: 1px solid var(--gs-border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+  background: var(--gs-surface);
+  color: var(--gs-fg);
+}
+.engagement-textarea:focus-visible, .engagement-input:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 2px;
+}
+.engagement-spark-line { stroke: var(--gs-accent); }
+.engagement-spark-dot { fill: var(--gs-accent); }
+.engagement-spark-area { fill: var(--gs-accent); fill-opacity: 0.12; }
+.engagement-bar-bg { background: var(--gs-border); }
+.engagement-bar-fill { background: var(--gs-accent); }
+</style>

@@ -5,6 +5,7 @@ import type {
   PlatformPublishForm,
   PublishContentType,
   PublishMediaKind,
+  PublishRow,
   TikTokAccountSettings,
 } from '#/api/channels';
 
@@ -25,6 +26,7 @@ import { preferences } from '@vben/preferences';
 
 import { useReviewedComposer } from '#/api/reviewed-drafts';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
+import PostEngagementDrawer from './post-engagement-drawer.vue';
 import { usePublishHistory } from './use-publish-history';
 
 defineOptions({ name: 'ChannelPublishing' });
@@ -117,6 +119,9 @@ const notice = ref('');
 const ready = ref(false);
 const busy = ref(false);
 const confirming = ref(false);
+const engagementOpen = ref(false);
+const engagementTask = shallowRef<null | PublishRow>(null);
+const engagementRefreshSignal = ref(0);
 const historyScroller = ref<HTMLElement>();
 const intent = shallowRef<Intent | null>(null);
 let accountRequest = 0;
@@ -770,6 +775,9 @@ useChannelRefresh(refresh, (event) => {
     if (!known || known.resourceVersion < event.version) void refreshAccounts();
   } else {
     void history.change(event);
+    if (event.resourceType === 'publish_task' && engagementOpen.value && engagementTask.value?.taskId === event.resourceId) {
+      engagementRefreshSignal.value += 1;
+    }
   }
 });
 
@@ -1184,6 +1192,21 @@ function errorReason(code: null | string | undefined) {
   return code ? channelErrorText(code) : '';
 }
 
+function openEngagement(task: PublishRow) {
+  engagementTask.value = task;
+  engagementOpen.value = true;
+}
+
+function formatCompactCount(value: null | number | undefined): string {
+  if (value === null || value === undefined) return '—';
+  return value.toLocaleString(preferences.app.locale);
+}
+
+function handleEngagementUpdated() {
+  void history.load();
+  if (batchId.value) void history.loadBatch();
+}
+
 onMounted(() => {
   void ensureLoaded();
   void refresh();
@@ -1436,6 +1459,19 @@ onUnmounted(() => {
                 {{ accountLabel(row.channelAccountId) }} · {{ platformLabel(row.provider) }}
                 · {{ contentTypeLabel(row.contentType) }} · {{ formatDate(row.createdAt) }}
               </div>
+              <div
+                v-if="row.status === 'succeeded' && row.metricsSummary"
+                class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs tabular-nums channel-muted"
+              >
+                <template v-if="row.metricsSummary.asOf">
+                  <span>{{ $t('gainosChannels.engagement.summaryViews', { n: formatCompactCount(row.metricsSummary.viewsCount) }) }}</span>
+                  <span>{{ $t('gainosChannels.engagement.summaryLikes', { n: formatCompactCount(row.metricsSummary.likesCount) }) }}</span>
+                  <span>{{ $t('gainosChannels.engagement.summaryComments', { n: formatCompactCount(row.metricsSummary.commentsCount) }) }}</span>
+                  <span>{{ $t('gainosChannels.engagement.summaryShares', { n: formatCompactCount(row.metricsSummary.sharesCount) }) }}</span>
+                  <Tag v-if="row.metricsSummary.fromSnapshot" class="m-0 text-[11px]">{{ $t('gainosChannels.engagement.snapshotTag') }}</Tag>
+                </template>
+                <span v-else>{{ $t('gainosChannels.engagement.pendingSync') }}</span>
+              </div>
               <p v-if="row.errorCode" class="mt-1 mb-0 break-words text-xs text-[var(--gs-danger-fg)]">
                 {{ $t('gainosChannels.history.errorReason', { reason: errorReason(row.errorCode) }) }}
               </p>
@@ -1443,7 +1479,16 @@ onUnmounted(() => {
                 {{ $t('gainosChannels.history.warning', { warning: row.warning }) }}
               </p>
             </div>
-            <Tag class="m-0 shrink-0" :color="stateColor(row.status)">{{ stateLabel(row.status) }}</Tag>
+            <div class="flex shrink-0 items-center gap-2">
+              <Button
+                v-if="row.status === 'succeeded'"
+                size="small"
+                @click="openEngagement(row)"
+              >
+                {{ $t('gainosChannels.engagement.openButton') }}
+              </Button>
+              <Tag class="m-0 shrink-0" :color="stateColor(row.status)">{{ stateLabel(row.status) }}</Tag>
+            </div>
           </li>
         </ul>
         </div>
@@ -1530,6 +1575,9 @@ onUnmounted(() => {
               :disabled="!!actingOn" @click="history.reconcile(task.taskId)">
               {{ $t('gainosChannels.history.checkResult') }}
             </Button>
+            <Button v-if="task.status === 'succeeded'" size="small" @click="openEngagement(task)">
+              {{ $t('gainosChannels.engagement.openButton') }}
+            </Button>
             <a v-if="task.resultUrl" class="channel-link" :href="task.resultUrl" target="_blank" rel="noopener noreferrer">
               {{ $t('gainosChannels.history.viewPost') }}
             </a>
@@ -1537,6 +1585,14 @@ onUnmounted(() => {
         </ul>
       </div>
     </Modal>
+    <PostEngagementDrawer
+      v-model:open="engagementOpen"
+      :task="engagementTask"
+      :account-name="engagementTask ? accountLabel(engagementTask.channelAccountId) : ''"
+      :is-admin="isAdmin"
+      :refresh-signal="engagementRefreshSignal"
+      @updated="handleEngagementUpdated"
+    />
   </main>
 </template>
 
