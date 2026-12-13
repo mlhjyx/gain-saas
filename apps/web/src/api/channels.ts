@@ -225,6 +225,7 @@ export interface XEngagementsResult {
   kind: XEngagementKind;
   data: Array<Record<string, unknown>>;
   cachedAt: null | string;
+  nextSyncAllowedAt?: null | string;
   fromCache: boolean;
 }
 export interface PublishTask extends PublishRow {
@@ -553,6 +554,7 @@ const channelErrorKeys: Record<string, string> = {
   ENGAGEMENT_SYNC_IN_PROGRESS: 'engagementBusy',
   ENGAGEMENT_UPSTREAM_NOT_CONFIGURED: 'unavailable',
   X_DAILY_READ_BUDGET: 'xDailyReadBudget',
+  X_MANUAL_REFRESH_LIMIT: 'xManualRefreshLimit',
   X_DAILY_WRITE_LIMIT: 'xDailyWriteLimit',
   INSTAGRAM_DAILY_WRITE_LIMIT: 'instagramDailyWriteLimit',
   PRIVATE_REPLY_WINDOW_EXPIRED: 'privateReplyExpired',

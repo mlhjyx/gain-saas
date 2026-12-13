@@ -34,6 +34,11 @@ export const X_READ_QUOTA_SCOPE = 'upload_post:x_read_usd';
 const X_POST_READ_RESERVE_USD = 0.005;
 const X_SEARCH_REPLIES_RESERVE_USD = 0.05;
 const X_ENGAGEMENTS_RESERVE_USD = 0.05;
+const X_SEARCH_REPLIES_LIMIT = 20;
+const X_ENGAGEMENTS_LIMIT = 20;
+const X_MANUAL_REFRESH_COOLDOWN_MS = 60 * 60 * 1000;
+const DEFAULT_MANUAL_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+const X_WORKSPACE_HOURLY_MANUAL_LIMIT = 6;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const SEVEN_DAYS_MS = 7 * DAY_MS;
@@ -133,19 +138,21 @@ export class PostAnalyticsService {
     workspaceId: string,
     taskId: string,
     kind: XEngagementKind,
-  ): Promise<{ kind: XEngagementKind; data: unknown[]; cachedAt: string | null; fromCache: boolean }> {
+  ): Promise<{ kind: XEngagementKind; data: unknown[]; cachedAt: string | null; nextSyncAllowedAt: string | null; fromCache: boolean }> {
     assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
     const target = await this.repository.getSyncTarget(workspaceId, taskId);
     if (!target || target.provider !== 'x') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
     }
-    const cachedBucket = target.xEngagementsJson && Array.isArray(target.xEngagementsJson[kind])
-      ? target.xEngagementsJson[kind] as unknown[]
-      : [];
+    const cached = readCachedXEngagementBucket(target, kind);
+    const nextSyncAllowedAt = cached.cachedAt && (Date.now() - cached.cachedAt.getTime()) < X_ENGAGEMENTS_CACHE_TTL_MS
+      ? new Date(cached.cachedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString()
+      : null;
     return {
       kind,
-      data: cachedBucket,
-      cachedAt: target.xEngagementsCachedAt ? target.xEngagementsCachedAt.toISOString() : null,
+      data: cached.items ?? [],
+      cachedAt: cached.cachedAt ? cached.cachedAt.toISOString() : null,
+      nextSyncAllowedAt,
       fromCache: true,
     };
   }
@@ -192,23 +199,47 @@ export class PostAnalyticsService {
 
     const target = prepared.target;
     let leaseOwned = true;
+    const xHourlyScope = target.provider === 'x' ? xWorkspaceHourlyScope(actor.workspaceId, new Date()) : null;
+    let xHourlyReserved = false;
     try {
+      if (xHourlyScope) {
+        xHourlyReserved = await this.repository.reserveQuota(xHourlyScope, 1, X_WORKSPACE_HOURLY_MANUAL_LIMIT);
+        if (!xHourlyReserved) {
+          const retryAfterSec = secondsUntilNextUtcHour(new Date());
+          throw new HttpException({
+            error: {
+              code: 'X_MANUAL_REFRESH_LIMIT',
+              message: '当前工作空间本小时 X 手动查询次数已达上限，请稍后再试',
+              retryAfterSec,
+            },
+          }, 429);
+        }
+      }
       const signal = AbortSignal.timeout(MANUAL_UPSTREAM_TIMEOUT_MS);
       const metricsFetch = await this.fetchMetricsFromUpstream(target, signal);
       if (metricsFetch.kind === 'budget_paused') {
+        if (xHourlyScope && xHourlyReserved) {
+          await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
+          xHourlyReserved = false;
+        }
         await this.repository.releaseLease(target.workspaceId, target.taskId, leaseToken);
         leaseOwned = false;
         const current = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
         if (current) return current;
         throw new HttpException({
-          error: { code: 'X_DAILY_READ_BUDGET', message: '今日 X 实时读取配额已达上限，当前展示历史快照' },
+          error: { code: 'X_DAILY_READ_BUDGET', message: '今日 X 实时读取配额已达上限，当前展示缓存数据' },
         }, 429);
       }
       if (metricsFetch.kind === 'error') {
+        if (xHourlyScope && xHourlyReserved) {
+          await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
+          xHourlyReserved = false;
+        }
         await this.handleSyncError(target, 'metrics', metricsFetch.error, new Date(), leaseToken);
         leaseOwned = false;
         throw new HttpException({ error: { code: metricsFetch.error.code, message: '刷新帖子指标失败' } }, metricsFetch.error.status);
       }
+      xHourlyReserved = false;
 
       const normalized = metricsFetch.normalized;
       const upstreamPostId = normalized.upstreamPostId ?? target.upstreamPostId;
@@ -227,7 +258,7 @@ export class PostAnalyticsService {
 
       const now = new Date();
       const ageMs = Math.max(0, now.getTime() - target.publishedAt.getTime());
-      const minCooldownMs = target.provider === 'x' ? 15 * 60_000 : 5 * 60_000;
+      const minCooldownMs = target.provider === 'x' ? X_MANUAL_REFRESH_COOLDOWN_MS : DEFAULT_MANUAL_REFRESH_COOLDOWN_MS;
       const cooldownUntil = normalized.nextRefreshAt && normalized.nextRefreshAt.getTime() > now.getTime() + minCooldownMs
         ? normalized.nextRefreshAt
         : new Date(now.getTime() + minCooldownMs);
@@ -283,6 +314,9 @@ export class PostAnalyticsService {
       if (!updated) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在');
       return updated;
     } finally {
+      if (xHourlyScope && xHourlyReserved) {
+        await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
+      }
       if (leaseOwned) {
         await this.repository.releaseLease(target.workspaceId, target.taskId, leaseToken).catch(() => undefined);
       }
@@ -398,7 +432,7 @@ export class PostAnalyticsService {
     actor: ChannelWriteActor,
     taskId: string,
     kind: XEngagementKind,
-  ): Promise<{ kind: XEngagementKind; data: unknown[]; cachedAt: string | null; fromCache: boolean }> {
+  ): Promise<{ kind: XEngagementKind; data: unknown[]; cachedAt: string | null; nextSyncAllowedAt: string | null; fromCache: boolean }> {
     assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
     if (!this.client) throw serviceUnavailable('ENGAGEMENT_UPSTREAM_NOT_CONFIGURED', '社媒数据同步尚未配置');
     const tenantWrite = this.requireTenantWrite();
@@ -414,50 +448,73 @@ export class PostAnalyticsService {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
     }
     if (!target.upstreamPostId) {
-      return { kind, data: [], cachedAt: null, fromCache: true };
+      return { kind, data: [], cachedAt: null, nextSyncAllowedAt: null, fromCache: true };
     }
 
-    const cachedBucket = target.xEngagementsJson && Array.isArray(target.xEngagementsJson[kind])
-      ? target.xEngagementsJson[kind] as unknown[]
-      : null;
+    const cached = readCachedXEngagementBucket(target, kind);
     const isFresh = Boolean(
-      cachedBucket
-      && target.xEngagementsCachedAt
-      && (Date.now() - target.xEngagementsCachedAt.getTime()) < X_ENGAGEMENTS_CACHE_TTL_MS,
+      cached.items !== null
+      && cached.cachedAt
+      && (Date.now() - cached.cachedAt.getTime()) < X_ENGAGEMENTS_CACHE_TTL_MS,
     );
-    if (isFresh && cachedBucket) {
-      return { kind, data: cachedBucket, cachedAt: target.xEngagementsCachedAt!.toISOString(), fromCache: true };
+    if (isFresh && cached.items && cached.cachedAt) {
+      return {
+        kind,
+        data: cached.items,
+        cachedAt: cached.cachedAt.toISOString(),
+        nextSyncAllowedAt: new Date(cached.cachedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString(),
+        fromCache: true,
+      };
+    }
+
+    const xHourlyScope = xWorkspaceHourlyScope(actor.workspaceId, new Date());
+    const xHourlyReserved = await this.repository.reserveQuota(xHourlyScope, 1, X_WORKSPACE_HOURLY_MANUAL_LIMIT);
+    if (!xHourlyReserved) {
+      const retryAfterSec = secondsUntilNextUtcHour(new Date());
+      throw new HttpException({
+        error: {
+          code: 'X_MANUAL_REFRESH_LIMIT',
+          message: '当前工作空间本小时 X 手动查询次数已达上限，请稍后再试',
+          retryAfterSec,
+        },
+      }, 429);
     }
 
     const reserved = await this.repository.reserveQuota(X_READ_QUOTA_SCOPE, X_ENGAGEMENTS_RESERVE_USD, this.xDailyReadSoftLimitUsd);
     if (!reserved) {
+      await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
       return {
         kind,
-        data: cachedBucket ?? [],
-        cachedAt: target.xEngagementsCachedAt ? target.xEngagementsCachedAt.toISOString() : null,
+        data: cached.items ?? [],
+        cachedAt: cached.cachedAt ? cached.cachedAt.toISOString() : null,
+        nextSyncAllowedAt: nextUtcMidnight(new Date()).toISOString(),
         fromCache: true,
       };
     }
 
     let settled = false;
+    let hourlySettled = false;
     try {
       const res = await this.client.getXEngagements({
         user: target.upstreamProfileUsername,
         kind,
         postId: target.upstreamPostId,
-        limit: 50,
+        limit: X_ENGAGEMENTS_LIMIT,
       }, AbortSignal.timeout(MANUAL_UPSTREAM_TIMEOUT_MS));
 
       if (res.status !== 200) {
         const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
         const pauseUntil = err.code === 'X_DAILY_READ_BUDGET' ? nextUtcMidnight(new Date()) : null;
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_ENGAGEMENTS_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd, pauseUntil);
+        await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
         settled = true;
+        hourlySettled = true;
         if (err.code === 'X_DAILY_READ_BUDGET') {
           return {
             kind,
-            data: cachedBucket ?? [],
-            cachedAt: target.xEngagementsCachedAt ? target.xEngagementsCachedAt.toISOString() : null,
+            data: cached.items ?? [],
+            cachedAt: cached.cachedAt ? cached.cachedAt.toISOString() : null,
+            nextSyncAllowedAt: nextUtcMidnight(new Date()).toISOString(),
             fromCache: true,
           };
         }
@@ -468,15 +525,32 @@ export class PostAnalyticsService {
       const actualCost = billing && typeof billing.estimated_cost_usd === 'number' ? billing.estimated_cost_usd : 0;
       await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_ENGAGEMENTS_RESERVE_USD, actualCost, this.xDailyReadSoftLimitUsd);
       settled = true;
+      hourlySettled = true;
 
       const items = Array.isArray(res.body.data) ? res.body.data : [];
+      const syncedAt = new Date();
       await tenantWrite.run(actor, async (client) => {
-        await this.repository.saveXEngagementsCache(actor.workspaceId, taskId, kind, items, client);
+        await this.repository.saveXEngagementsCache(
+          actor.workspaceId,
+          taskId,
+          kind,
+          { items, cachedAt: syncedAt.toISOString() },
+          client,
+        );
       }, access);
-      return { kind, data: items, cachedAt: new Date().toISOString(), fromCache: false };
+      return {
+        kind,
+        data: items,
+        cachedAt: syncedAt.toISOString(),
+        nextSyncAllowedAt: new Date(syncedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString(),
+        fromCache: false,
+      };
     } finally {
       if (!settled) {
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_ENGAGEMENTS_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd).catch(() => undefined);
+      }
+      if (!hourlySettled) {
+        await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
       }
     }
   }
@@ -512,7 +586,7 @@ export class PostAnalyticsService {
     const normalized = fetchResult.normalized;
     const ageMs = Math.max(0, now.getTime() - target.publishedAt.getTime());
     const nextSyncAt = computeNextMetricsSyncAt(target.provider, ageMs, now);
-    const minCooldownMs = target.provider === 'x' ? 15 * 60_000 : 5 * 60_000;
+    const minCooldownMs = target.provider === 'x' ? X_MANUAL_REFRESH_COOLDOWN_MS : DEFAULT_MANUAL_REFRESH_COOLDOWN_MS;
     const cooldownUntil = normalized.nextRefreshAt && normalized.nextRefreshAt.getTime() > now.getTime() + minCooldownMs
       ? normalized.nextRefreshAt
       : new Date(now.getTime() + minCooldownMs);
@@ -759,7 +833,7 @@ export class PostAnalyticsService {
           tweetId: target.upstreamPostId,
           sinceId: target.xSinceReplyId ?? undefined,
           cursor: target.commentsCursor ?? undefined,
-          limit: 100,
+          limit: X_SEARCH_REPLIES_LIMIT,
         }, signal);
 
         if (res.status !== 200) {
@@ -958,6 +1032,35 @@ export function computeNextCommentsFallbackAt(provider: EngagementProvider, ageM
 
 function nextUtcMidnight(now: Date): Date {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 5));
+}
+
+function secondsUntilNextUtcHour(now: Date): number {
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours() + 1, 0, 5);
+  return Math.max(1, Math.ceil((next - now.getTime()) / 1000));
+}
+
+function xWorkspaceHourlyScope(workspaceId: string, now: Date): string {
+  const yyyy = String(now.getUTCFullYear());
+  const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(now.getUTCDate()).padStart(2, '0');
+  const hh = String(now.getUTCHours()).padStart(2, '0');
+  return `upload_post:x_manual_hr:${workspaceId}:${yyyy}${mm}${dd}${hh}`;
+}
+
+function readCachedXEngagementBucket(
+  target: SyncTarget,
+  kind: XEngagementKind,
+): { items: unknown[] | null; cachedAt: Date | null } {
+  const raw = target.xEngagementsJson?.[kind];
+  if (isRecord(raw) && Array.isArray(raw.items)) {
+    const ts = typeof raw.cachedAt === 'string' ? new Date(raw.cachedAt) : target.xEngagementsCachedAt;
+    const validTs = ts && !Number.isNaN(ts.getTime()) ? ts : null;
+    return { items: raw.items, cachedAt: validTs };
+  }
+  if (Array.isArray(raw)) {
+    return { items: raw, cachedAt: target.xEngagementsCachedAt };
+  }
+  return { items: null, cachedAt: null };
 }
 
 function assertUuid(value: string, code: string): void {
