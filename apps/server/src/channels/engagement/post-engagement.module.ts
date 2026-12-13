@@ -6,6 +6,7 @@ import { ChannelTenantWrite } from '../channel-tenant-write.service.js';
 import { ChannelEventsModule } from '../events/channel-events.module.js';
 import { ChannelsPersistenceModule } from '../persistence/channels-persistence.module.js';
 import { PostAnalyticsService } from './post-analytics.service.js';
+import { PostCommentsService } from './post-comments.service.js';
 import { PostEngagementController } from './post-engagement.controller.js';
 import { PostEngagementRepository } from './post-engagement.repository.js';
 import { PostEngagementSyncWorker } from './post-engagement-sync.worker.js';
@@ -40,6 +41,7 @@ export function uploadPostEngagementClientFactory(config: ChannelConfig): Upload
     ChannelTenantWrite,
     PostEngagementRepository,
     PostAnalyticsService,
+    PostCommentsService,
     UploadPostWebhookService,
     PostEngagementSyncWorker,
   ],
@@ -48,6 +50,7 @@ export function uploadPostEngagementClientFactory(config: ChannelConfig): Upload
     ChannelTenantWrite,
     PostEngagementRepository,
     PostAnalyticsService,
+    PostCommentsService,
     PostEngagementSyncWorker,
   ],
 })
