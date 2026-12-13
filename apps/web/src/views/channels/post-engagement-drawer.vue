@@ -94,9 +94,10 @@ const privateReplyButtons = ref<Array<{ title: string; url: string }>>([]);
 const sendingPrivateReply = ref(false);
 const privateReplyError = ref('');
 
-// Cooldown countdown ticker
+// Cooldown countdown ticker + non-X silent local auto-refresh (60s)
 const nowMs = ref(Date.now());
 let timer: null | ReturnType<typeof setInterval> = null;
+let autoPollTimer: null | ReturnType<typeof setInterval> = null;
 
 function ensureTicker() {
   if (timer !== null) return;
@@ -110,7 +111,27 @@ function stopTicker() {
     timer = null;
   }
 }
-onUnmounted(stopTicker);
+function stopAutoPoll() {
+  if (autoPollTimer !== null) {
+    clearInterval(autoPollTimer);
+    autoPollTimer = null;
+  }
+}
+function startAutoPollIfUnlimited() {
+  stopAutoPoll();
+  if (!open.value || !taskId.value || provider.value === 'x') return;
+  autoPollTimer = setInterval(() => {
+    if (!open.value || !taskId.value || provider.value === 'x') return;
+    void loadAnalytics(true);
+    if (activeTab.value === 'comments' && !commentsNextCursor.value) {
+      void loadComments(true, true);
+    }
+  }, 60_000);
+}
+onUnmounted(() => {
+  stopTicker();
+  stopAutoPoll();
+});
 
 const taskId = computed(() => props.task?.taskId ?? null);
 const provider = computed(() => analytics.value?.provider ?? (props.task?.provider as 'facebook' | 'instagram' | 'tiktok' | 'x' | undefined));
@@ -122,8 +143,15 @@ const cooldownSeconds = computed(() => {
   return diff > 0 ? diff : 0;
 });
 
-watch(cooldownSeconds, (sec) => {
-  if (sec > 0 && open.value) ensureTicker();
+const xEngagementCooldownSeconds = computed(() => {
+  const until = xEngagements.value?.nextSyncAllowedAt;
+  if (!until) return 0;
+  const diff = Math.ceil((new Date(until).getTime() - nowMs.value) / 1000);
+  return diff > 0 ? diff : 0;
+});
+
+watch([cooldownSeconds, xEngagementCooldownSeconds, open], ([sec, xSec, isOpen]) => {
+  if ((sec > 0 || xSec > 0) && isOpen) ensureTicker();
   else stopTicker();
 });
 
@@ -159,12 +187,12 @@ const coreCards = computed<Array<{ key: CoreMetricKey; label: string; missingRea
   const core = analytics.value?.core;
   const missing = analytics.value?.missingFields ?? {};
   return [
-    { key: 'viewsCount', label: $t('gainosChannels.engagement.metrics.views'), value: core?.viewsCount ?? null, missingReason: missing.views ?? missing.impressions ?? null },
-    { key: 'reachCount', label: $t('gainosChannels.engagement.metrics.reach'), value: core?.reachCount ?? null, missingReason: missing.reach ?? null },
-    { key: 'likesCount', label: $t('gainosChannels.engagement.metrics.likes'), value: core?.likesCount ?? null, missingReason: missing.likes ?? null },
-    { key: 'commentsCount', label: $t('gainosChannels.engagement.metrics.comments'), value: core?.commentsCount ?? null, missingReason: missing.comments ?? null },
-    { key: 'sharesCount', label: $t('gainosChannels.engagement.metrics.shares'), value: core?.sharesCount ?? null, missingReason: missing.shares ?? null },
-    { key: 'savesCount', label: $t('gainosChannels.engagement.metrics.saves'), value: core?.savesCount ?? null, missingReason: missing.saves ?? null },
+    { key: 'viewsCount', label: $t('gainosChannels.engagement.metrics.views'), value: core?.viewsCount ?? null, missingReason: translateMissingReason(missing.views ?? missing.impressions ?? null) },
+    { key: 'reachCount', label: $t('gainosChannels.engagement.metrics.reach'), value: core?.reachCount ?? null, missingReason: translateMissingReason(missing.reach ?? null) },
+    { key: 'likesCount', label: $t('gainosChannels.engagement.metrics.likes'), value: core?.likesCount ?? null, missingReason: translateMissingReason(missing.likes ?? null) },
+    { key: 'commentsCount', label: $t('gainosChannels.engagement.metrics.comments'), value: core?.commentsCount ?? null, missingReason: translateMissingReason(missing.comments ?? null) },
+    { key: 'sharesCount', label: $t('gainosChannels.engagement.metrics.shares'), value: core?.sharesCount ?? null, missingReason: translateMissingReason(missing.shares ?? null) },
+    { key: 'savesCount', label: $t('gainosChannels.engagement.metrics.saves'), value: core?.savesCount ?? null, missingReason: translateMissingReason(missing.saves ?? null) },
   ];
 });
 
@@ -231,12 +259,82 @@ function formatPercent(rate: null | number): string {
   return `${pct.toFixed(1)}%`;
 }
 
+function normalizeLookupKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+const KNOWN_MISSING_REASONS = new Set(['not_supported', 'unavailable', 'pending', 'permission_required', 'requires_insights']);
+const KNOWN_TRAFFIC_SOURCES = new Set([
+  'for_you', 'follow', 'following', 'personal_profile', 'profile',
+  'search', 'sound', 'direct_message', 'dm', 'hashtag', 'others', 'other',
+]);
+const KNOWN_AUDIENCE_TYPES = new Set([
+  'new_viewer', 'new_viewers', 'return_viewer', 'returning_viewer', 'return_viewers',
+  'follower_percent', 'follower', 'followers', 'non_follower_percent', 'non_follower', 'non_followers',
+]);
+const KNOWN_FB_REACTIONS = new Set(['like', 'love', 'care', 'haha', 'wow', 'sorry', 'sad', 'anger', 'angry']);
+const KNOWN_FB_CLICKS = new Set(['link_clicks', 'photo_view', 'video_play', 'other_clicks']);
+
+function translateMissingReason(raw: null | string): null | string {
+  if (!raw) return null;
+  const key = normalizeLookupKey(raw);
+  if (KNOWN_MISSING_REASONS.has(key)) {
+    return $t('gainosChannels.engagement.missingReasons.' + key);
+  }
+  return $t('gainosChannels.engagement.missingReasons.default');
+}
+
+function translateTrafficSource(raw: string): string {
+  const key = normalizeLookupKey(raw);
+  if (KNOWN_TRAFFIC_SOURCES.has(key)) {
+    return $t('gainosChannels.engagement.trafficSources.' + key);
+  }
+  return $t('gainosChannels.engagement.trafficSources.other');
+}
+
+function translateAudienceType(raw: string): string {
+  const key = normalizeLookupKey(raw);
+  if (KNOWN_AUDIENCE_TYPES.has(key)) {
+    return $t('gainosChannels.engagement.audienceTypes.' + key);
+  }
+  return raw;
+}
+
+function translateFbReaction(raw: string): string {
+  const key = normalizeLookupKey(raw);
+  if (KNOWN_FB_REACTIONS.has(key)) {
+    return $t('gainosChannels.engagement.fbReactionTypes.' + key);
+  }
+  return raw;
+}
+
+function translateFbClick(raw: string): string {
+  const key = normalizeLookupKey(raw);
+  if (KNOWN_FB_CLICKS.has(key)) {
+    return $t('gainosChannels.engagement.fbClickTypes.' + key);
+  }
+  return $t('gainosChannels.engagement.fbClickTypes.other_clicks');
+}
+
 function formatDurationSec(seconds: null | number): string {
   if (seconds === null || seconds === undefined) return '—';
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  if (seconds < 60) return $t('gainosChannels.engagement.durationSec', { sec: seconds.toFixed(1) });
   const mins = Math.floor(seconds / 60);
   const rem = Math.round(seconds % 60);
-  return `${mins}m ${rem}s`;
+  return $t('gainosChannels.engagement.durationMinSec', { min: mins, sec: rem });
+}
+
+function formatCountdown(totalSec: number): string {
+  const safe = Math.max(1, Math.ceil(totalSec));
+  if (safe < 60) return $t('gainosChannels.engagement.countdownSec', { sec: safe });
+  if (safe < 3600) {
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return $t('gainosChannels.engagement.countdownMinSec', { min: mins, sec: secs });
+  }
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.ceil((safe % 3600) / 60);
+  return $t('gainosChannels.engagement.countdownHourMin', { hours, min: mins });
 }
 
 function formatDate(value: string): string {
@@ -270,29 +368,34 @@ function canDelete(comment: PostCommentItem): boolean {
   return true;
 }
 
-async function loadAnalytics() {
+async function loadAnalytics(silentRefresh = false) {
   const id = taskId.value;
   if (!id) return;
-  loadingAnalytics.value = true;
-  analyticsError.value = '';
+  if (!silentRefresh) {
+    loadingAnalytics.value = true;
+    analyticsError.value = '';
+  }
   try {
     analytics.value = await channelsApi.postAnalytics(id);
-    if (analytics.value.provider === 'x') {
+    if (!silentRefresh && analytics.value.provider === 'x') {
       void loadXEngagementsCache(xKind.value);
     }
+    startAutoPollIfUnlimited();
   } catch (error) {
-    analyticsError.value = channelError(error);
+    if (!silentRefresh) analyticsError.value = channelError(error);
   } finally {
-    loadingAnalytics.value = false;
+    if (!silentRefresh) loadingAnalytics.value = false;
   }
 }
 
-async function loadComments(reset = true) {
+async function loadComments(reset = true, silentRefresh = false) {
   const id = taskId.value;
   if (!id) return;
   if (reset) {
-    loadingComments.value = true;
-    commentsError.value = '';
+    if (!silentRefresh) {
+      loadingComments.value = true;
+      commentsError.value = '';
+    }
   } else {
     loadingMoreComments.value = true;
   }
@@ -305,9 +408,9 @@ async function loadComments(reset = true) {
     comments.value = reset ? page.items : [...comments.value, ...page.items];
     commentsNextCursor.value = page.nextCursor;
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (!silentRefresh) commentsError.value = channelError(error);
   } finally {
-    loadingComments.value = false;
+    if (!silentRefresh) loadingComments.value = false;
     loadingMoreComments.value = false;
   }
 }
@@ -581,6 +684,7 @@ watch(
   ([isOpen, id]) => {
     if (!isOpen || !id) {
       stopTicker();
+      stopAutoPoll();
       return;
     }
     analytics.value = null;
@@ -642,7 +746,7 @@ watch(
           @click="handleRefresh"
         >
           {{ cooldownSeconds > 0
-            ? $t('gainosChannels.engagement.cooldownWait', { seconds: cooldownSeconds })
+            ? $t('gainosChannels.engagement.cooldownWait', { time: formatCountdown(cooldownSeconds) })
             : $t('gainosChannels.engagement.refreshNow') }}
         </Button>
       </div>
@@ -667,10 +771,19 @@ watch(
           />
           <Alert
             v-else-if="analytics?.sync.fromSnapshot"
-            :message="analytics.sync.snapshotNotice || $t('gainosChannels.engagement.snapshotFallback')"
+            :message="$t('gainosChannels.engagement.snapshotFallback')"
             type="info"
             show-icon
           />
+          <Alert
+            v-if="analytics?.provider === 'x'"
+            :message="$t('gainosChannels.engagement.xRateLimitNotice')"
+            type="info"
+            show-icon
+          />
+          <p v-else-if="analytics" class="m-0 text-xs engagement-muted">
+            {{ $t('gainosChannels.engagement.autoSyncNotice') }}
+          </p>
 
           <p v-if="loadingAnalytics && !analytics" role="status" class="m-0 py-4 text-sm engagement-muted">
             {{ $t('gainosChannels.loading') }}
@@ -766,19 +879,19 @@ watch(
                       <span class="engagement-muted">{{ $t('gainosChannels.engagement.fbVideoWatch') }}</span>
                       <span class="font-medium tabular-nums">{{ formatDurationSec(analytics.facebookInsights.videoViewTimeMs / 1000) }}</span>
                     </div>
-                    <div v-if="analytics.facebookInsights.reactionsByType" class="grid gap-1">
+                    <div v-if="analytics.facebookInsights.reactionsByType && Object.keys(analytics.facebookInsights.reactionsByType).length" class="grid gap-1">
                       <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.fbReactions') }}</span>
                       <div class="flex flex-wrap gap-1.5">
                         <Tag v-for="(val, key) in analytics.facebookInsights.reactionsByType" :key="key" class="m-0 tabular-nums">
-                          {{ key }}: {{ formatNumber(val) }}
+                          {{ translateFbReaction(String(key)) }}：{{ formatNumber(val) }}
                         </Tag>
                       </div>
                     </div>
-                    <div v-if="analytics.facebookInsights.clicksByType" class="grid gap-1">
+                    <div v-if="analytics.facebookInsights.clicksByType && Object.keys(analytics.facebookInsights.clicksByType).length" class="grid gap-1">
                       <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.fbClicks') }}</span>
                       <div class="flex flex-wrap gap-1.5">
                         <Tag v-for="(val, key) in analytics.facebookInsights.clicksByType" :key="key" class="m-0 tabular-nums">
-                          {{ key }}: {{ formatNumber(val) }}
+                          {{ translateFbClick(String(key)) }}：{{ formatNumber(val) }}
                         </Tag>
                       </div>
                     </div>
@@ -800,19 +913,23 @@ watch(
                     <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('profileVisits')) }}</div>
                   </div>
                   <div class="engagement-subcard rounded-md border p-2.5">
-                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igAvgWatch') }}</div>
-                    <div class="mt-0.5 text-sm font-semibold tabular-nums">
-                      {{ pmNumber('avgWatchTimeMs') !== null ? formatDurationSec(pmNumber('avgWatchTimeMs')! / 1000) : '—' }}
-                    </div>
+                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igProfileActivity') }}</div>
+                    <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('profileActivity')) }}</div>
+                  </div>
+                  <div v-if="pmNumber('reelsSkipRate') !== null" class="engagement-subcard rounded-md border p-2.5">
+                    <div class="engagement-muted">{{ $t('gainosChannels.engagement.igReelsSkipRate') }}</div>
+                    <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatPercent(pmNumber('reelsSkipRate')) }}</div>
                   </div>
                 </div>
 
                 <!-- TikTok Breakdown -->
                 <div v-else-if="analytics.provider === 'tiktok'" class="grid gap-3 text-xs">
-                  <div class="grid grid-cols-3 gap-2">
+                  <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <div class="engagement-subcard rounded-md border p-2.5">
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttAvgWatch') }}</div>
-                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatDurationSec(pmNumber('avgTimeWatchedSec')) }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">
+                        {{ formatDurationSec(pmNumber('averageTimeWatchedSec') ?? pmNumber('avgTimeWatchedSec')) }}
+                      </div>
                     </div>
                     <div class="engagement-subcard rounded-md border p-2.5">
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttTotalWatch') }}</div>
@@ -822,12 +939,20 @@ watch(
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttFullWatch') }}</div>
                       <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatPercent(pmNumber('fullVideoWatchedRate')) }}</div>
                     </div>
+                    <div v-if="pmNumber('newFollowers') !== null" class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttNewFollowers') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('newFollowers')) }}</div>
+                    </div>
+                    <div v-if="pmNumber('profileViews') !== null" class="engagement-subcard rounded-md border p-2.5">
+                      <div class="engagement-muted">{{ $t('gainosChannels.engagement.ttProfileViews') }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('profileViews')) }}</div>
+                    </div>
                   </div>
                   <div v-if="tiktokSources.length" class="grid gap-1.5">
                     <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.ttTrafficSources') }}</span>
                     <div v-for="src in tiktokSources" :key="src.source" class="grid gap-0.5">
                       <div class="flex justify-between tabular-nums">
-                        <span>{{ src.source }}</span>
+                        <span>{{ translateTrafficSource(src.source) }}</span>
                         <span>{{ formatPercent(src.rate) }}</span>
                       </div>
                       <div class="engagement-bar-bg h-1.5 w-full overflow-hidden rounded-full">
@@ -839,7 +964,7 @@ watch(
                     <span class="font-medium engagement-muted">{{ $t('gainosChannels.engagement.ttAudienceTypes') }}</span>
                     <div class="flex flex-wrap gap-1.5">
                       <Tag v-for="aud in tiktokAudiences" :key="aud.type" class="m-0 tabular-nums">
-                        {{ aud.type }}: {{ formatPercent(aud.rate) }}
+                        {{ translateAudienceType(aud.type) }}：{{ formatPercent(aud.rate) }}
                       </Tag>
                     </div>
                   </div>
@@ -847,20 +972,20 @@ watch(
 
                 <!-- X Breakdown + Lazy Engagements -->
                 <div v-else-if="analytics.provider === 'x'" class="grid gap-3 text-xs">
-                  <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div class="grid grid-cols-2 gap-2">
                     <div class="engagement-subcard rounded-md border p-2.5">
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.xRetweets') }}</div>
-                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('retweetsCount')) }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(analytics.core?.sharesCount ?? pmNumber('retweetsCount')) }}</div>
                     </div>
                     <div class="engagement-subcard rounded-md border p-2.5">
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.xQuotes') }}</div>
-                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('quotesCount')) }}</div>
+                      <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('quotes') ?? pmNumber('quotesCount')) }}</div>
                     </div>
-                    <div class="engagement-subcard rounded-md border p-2.5">
+                    <div v-if="pmNumber('urlLinkClicks') !== null" class="engagement-subcard rounded-md border p-2.5">
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.xUrlClicks') }}</div>
                       <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('urlLinkClicks')) }}</div>
                     </div>
-                    <div class="engagement-subcard rounded-md border p-2.5">
+                    <div v-if="pmNumber('userProfileClicks') !== null" class="engagement-subcard rounded-md border p-2.5">
                       <div class="engagement-muted">{{ $t('gainosChannels.engagement.xProfileClicks') }}</div>
                       <div class="mt-0.5 text-sm font-semibold tabular-nums">{{ formatNumber(pmNumber('userProfileClicks')) }}</div>
                     </div>
@@ -868,9 +993,21 @@ watch(
 
                   <div class="engagement-subcard grid gap-2 rounded-md border p-3">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <span class="font-medium engagement-fg">{{ $t('gainosChannels.engagement.xEngagementsTitle') }}</span>
-                      <Button size="small" :loading="loadingXEngagements" @click="handleSyncXEngagements">
-                        {{ $t('gainosChannels.engagement.xSyncList') }}
+                      <div class="grid gap-0.5">
+                        <span class="font-medium engagement-fg">{{ $t('gainosChannels.engagement.xEngagementsTitle') }}</span>
+                        <span v-if="xEngagements?.cachedAt" class="text-[11px] engagement-muted">
+                          {{ $t('gainosChannels.engagement.xEngagementsCachedAt', { time: formatDate(xEngagements.cachedAt) }) }}
+                        </span>
+                      </div>
+                      <Button
+                        size="small"
+                        :loading="loadingXEngagements"
+                        :disabled="xEngagementCooldownSeconds > 0"
+                        @click="handleSyncXEngagements"
+                      >
+                        {{ xEngagementCooldownSeconds > 0
+                          ? $t('gainosChannels.engagement.xEngagementCooldown', { time: formatCountdown(xEngagementCooldownSeconds) })
+                          : $t('gainosChannels.engagement.xSyncList') }}
                       </Button>
                     </div>
                     <div class="flex flex-wrap gap-1.5">
@@ -921,9 +1058,12 @@ watch(
 
           <!-- Toolbar -->
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <Checkbox v-model:checked="includeHidden">
+            <Checkbox v-if="provider !== 'x'" v-model:checked="includeHidden">
               <span class="text-xs">{{ $t('gainosChannels.engagement.showHidden') }}</span>
             </Checkbox>
+            <p v-else class="m-0 text-xs engagement-muted">
+              {{ $t('gainosChannels.engagement.xCommentsNotice') }}
+            </p>
             <div v-if="isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
               <span class="engagement-muted">{{ $t('gainosChannels.engagement.igCommentsToggle') }}</span>
               <Switch
@@ -977,7 +1117,7 @@ watch(
               <header class="flex flex-wrap items-center justify-between gap-1.5 text-xs">
                 <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                   <span class="font-medium engagement-fg">
-                    {{ comment.authorDisplayName || (comment.authorHandle ? `@${comment.authorHandle}` : 'User') }}
+                    {{ comment.authorDisplayName || (comment.authorHandle ? `@${comment.authorHandle}` : $t('gainosChannels.engagement.anonymousUser')) }}
                   </span>
                   <span v-if="comment.authorHandle && comment.authorDisplayName !== comment.authorHandle" class="engagement-muted">
                     @{{ comment.authorHandle }}
@@ -1129,7 +1269,7 @@ watch(
                   <li v-for="reply in repliesByParent[comment.id]" :key="reply.id" class="grid gap-1 text-xs">
                     <div class="flex flex-wrap items-center justify-between gap-1">
                       <span class="font-medium engagement-fg">
-                        {{ reply.authorDisplayName || (reply.authorHandle ? `@${reply.authorHandle}` : 'User') }}
+                        {{ reply.authorDisplayName || (reply.authorHandle ? `@${reply.authorHandle}` : $t('gainosChannels.engagement.anonymousUser')) }}
                         <Tag v-if="reply.isOwnComment" color="green" class="ml-1 m-0">{{ $t('gainosChannels.engagement.badgeOwn') }}</Tag>
                       </span>
                       <span class="tabular-nums engagement-muted">{{ formatDate(reply.commentedAt) }}</span>
