@@ -1,10 +1,11 @@
 import {
-  Body, Controller, Get, Header, HttpCode, HttpException, Param, Post, Query, Req, UseGuards,
+  Body, Controller, Delete, Get, Header, HttpCode, HttpException, Param, Post, Query, Req, UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { PostAnalyticsService } from './post-analytics.service.js';
+import { PostCommentsService } from './post-comments.service.js';
 import { isRecord, type XEngagementKind } from './upload-post-engagement.client.js';
 
 const ALLOWED_X_ENGAGEMENT_KINDS = new Set<XEngagementKind>(['liking_users', 'reposted_by', 'quote_posts']);
@@ -12,7 +13,10 @@ const ALLOWED_X_ENGAGEMENT_KINDS = new Set<XEngagementKind>(['liking_users', 're
 @Controller('api/channels/content/publish-tasks')
 @UseGuards(TenantGuard)
 export class PostEngagementController {
-  constructor(private readonly analytics: PostAnalyticsService) {}
+  constructor(
+    private readonly analytics: PostAnalyticsService,
+    private readonly comments: PostCommentsService,
+  ) {}
 
   @Get(':taskId/analytics')
   @Header('Cache-Control', 'private, no-store')
@@ -57,6 +61,73 @@ export class PostEngagementController {
       limit: parsedLimit && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
     });
     return { data: page.items, page: { next_cursor: page.nextCursor, has_more: page.nextCursor !== null } };
+  }
+
+  @Post(':taskId/comments')
+  @HttpCode(201)
+  @Header('Cache-Control', 'private, no-store')
+  async createComment(
+    @Req() req: Request,
+    @Param('taskId') taskId: string,
+    @Body() body: unknown,
+  ) {
+    requireChannelSameOrigin(req);
+    const data = await this.comments.createComment(req.tenant!, taskId, body);
+    return { data };
+  }
+
+  @Post(':taskId/comments/settings')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async updateCommentSettings(
+    @Req() req: Request,
+    @Param('taskId') taskId: string,
+    @Body() body: unknown,
+  ) {
+    requireChannelSameOrigin(req);
+    const data = await this.comments.updateCommentSettings(req.tenant!, taskId, body);
+    return { data };
+  }
+
+  @Post(':taskId/comments/:commentId/private-reply')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async sendPrivateReply(
+    @Req() req: Request,
+    @Param('taskId') taskId: string,
+    @Param('commentId') commentId: string,
+    @Body() body: unknown,
+  ) {
+    requireChannelSameOrigin(req);
+    const data = await this.comments.sendPrivateReply(req.tenant!, taskId, commentId, body);
+    return { data };
+  }
+
+  @Post(':taskId/comments/:commentId/action')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async actOnComment(
+    @Req() req: Request,
+    @Param('taskId') taskId: string,
+    @Param('commentId') commentId: string,
+    @Body() body: unknown,
+  ) {
+    requireChannelSameOrigin(req);
+    const data = await this.comments.actOnComment(req.tenant!, taskId, commentId, body);
+    return { data };
+  }
+
+  @Delete(':taskId/comments/:commentId')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async deleteComment(
+    @Req() req: Request,
+    @Param('taskId') taskId: string,
+    @Param('commentId') commentId: string,
+  ) {
+    requireChannelSameOrigin(req);
+    const data = await this.comments.deleteComment(req.tenant!, taskId, commentId);
+    return { data };
   }
 
   @Post(':taskId/comments/:commentId/replies/sync')
