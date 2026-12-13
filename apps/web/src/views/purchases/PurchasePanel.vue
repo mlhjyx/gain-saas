@@ -9,7 +9,7 @@ import { purchases, type PurchaseData } from '#/api/purchases';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import { feedback } from '#/feedback';
 import ChatSource from './ChatSource.vue';
-import { label, sourceLabel, sourceSummary, tr } from './labels';
+import { discoverySourceNote, discoverySourceShort, label, sourceLabel, sourceSummary, tr } from './labels';
 import { canEdit, canReport, nextStep, purchaseHistory } from './rules';
 import PurchaseAction from './PurchaseAction.vue';
 
@@ -105,7 +105,9 @@ const overview = computed(() =>
 const origins = computed(() => [
   ...(data.value?.deliveries.map((d) => ({
     value: 'delivery:' + d.id,
-    label: [tr('交付', 'Delivery'), d.companyName, d.id].filter(Boolean).join(' · '),
+    label: [tr('交付', 'Delivery'), d.companyName, discoverySourceShort(d.discoverySource), d.id.slice(0, 8)]
+      .filter(Boolean)
+      .join(' · '),
   })) ?? []),
   ...(data.value?.sources
     .filter((s) => s.kind !== 'delivery')
@@ -333,13 +335,30 @@ onMounted(() => void load());
                 </Button>
               </Space>
             </template>
-            <div v-if="delivery">
-              {{ tr('来源引用', 'Source references') }} · {{ delivery.sourceCount }} · {{ tr('计划', 'Plan') }} ·
-              {{
-                delivery.planStatus === 'pending_upstream'
-                  ? tr('等待上游资料', 'Waiting for upstream data')
-                  : delivery.planStatus || tr('待核对', 'Unverified')
-              }}
+            <div v-if="delivery" class="grid gap-1" data-gs="delivery-discovery-source">
+              <Space wrap>
+                <span>{{ tr('发现来源', 'Discovery source') }}</span>
+                <Tag
+                  :color="
+                    delivery.discoverySource?.status === 'recorded'
+                      ? 'green'
+                      : delivery.discoverySource?.reason === 'unverified'
+                        ? 'orange'
+                        : undefined
+                  "
+                >
+                  {{ discoverySourceShort(delivery.discoverySource) }}
+                </Tag>
+                <span>
+                  {{ tr('计划', 'Plan') }} ·
+                  {{
+                    delivery.planStatus === 'pending_upstream'
+                      ? tr('等待上游资料', 'Waiting for upstream data')
+                      : delivery.planStatus || tr('待核对', 'Unverified')
+                  }}
+                </span>
+              </Space>
+              <p>{{ discoverySourceNote(delivery.discoverySource) }}</p>
               <p>{{ tr('线索交付不能当作实际询价。', 'A delivery is not an inquiry.') }}</p>
             </div>
             <Space v-if="active && originLabel" wrap>
@@ -461,6 +480,10 @@ onMounted(() => void load());
             <div v-for="s in related" :key="s.id">
               <strong>{{ sourceLabel(s) }}</strong> · {{ formatDateTime(s.occurredAt) }}
               <p>{{ sourceSummary(s) }}<ChatSource :source="s" /></p>
+              <p v-if="s.origin === 'delivery' || s.kind === 'delivery'" data-gs="project-delivery-discovery-source">
+                {{ tr('发现来源', 'Discovery source') }} · {{ discoverySourceShort(s.discoverySource) }} ·
+                {{ discoverySourceNote(s.discoverySource) }}
+              </p>
             </div>
             <Space v-if="editable" wrap>
               <Button v-if="history.outcome" danger @click="action = 'correct'">{{ label('correct') }}</Button>
