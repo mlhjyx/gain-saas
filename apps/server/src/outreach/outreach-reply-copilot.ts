@@ -261,18 +261,20 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     textBody: snippet.replace(REFERRED_TAG_RE, '').trim(),
   };
   const analyzed = classifyReplyIntent(fakeEmail, [input.recipientEmail]);
+  const allowPositive = input.classification === 'POSITIVE';
   const effectiveIntent: OutreachReplyIntent =
     input.classification === 'OUT_OF_OFFICE'
       ? 'OUT_OF_OFFICE'
-      : analyzed.intent !== 'NONE'
+      : analyzed.intent !== 'NONE' && (analyzed.classification !== 'POSITIVE' || allowPositive)
         ? analyzed.intent
-        : input.classification === 'POSITIVE'
+        : allowPositive
           ? 'POSITIVE_INTEREST'
           : 'NONE';
 
-  const mergedReferred = [
-    ...new Set([...referredEmails, ...analyzed.referredEmails]),
-  ].slice(0, 5);
+  const mergedReferred =
+    effectiveIntent === 'REFERRAL_NEW_CONTACT'
+      ? [...new Set([...referredEmails, ...analyzed.referredEmails])].slice(0, 5)
+      : [];
 
   if (effectiveIntent === 'OUT_OF_OFFICE') {
     return {
