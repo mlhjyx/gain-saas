@@ -17,6 +17,7 @@ const props = defineProps<{
   initiallyOpen?: boolean;
   leadId?: string;
   conversationId?: string;
+  buttonSize?: 'large' | 'middle' | 'small';
   chat?: { conversationId: string; messages: { id: string; createdAt: string; content: string | null }[] };
 }>();
 const emit = defineEmits<{ legacy: [allowed: boolean] }>();
@@ -86,6 +87,11 @@ const projectOptions = computed(
       })
       .sort((a, b) => Number(b.here || b.inThread) - Number(a.here || a.inThread)) ?? [],
 );
+const linkedBadgeCount = computed(() => {
+  if (props.leadId) return projectOptions.value.filter((p) => p.here).length;
+  if (props.conversationId) return projectOptions.value.filter((p) => p.inThread).length;
+  return 0;
+});
 const overview = computed(() =>
   projectOptions.value
     .filter((p) =>
@@ -246,14 +252,14 @@ onMounted(() => void load());
 <template>
   <Button
     v-if="compact"
+    :size="buttonSize"
     data-gs="open-purchases"
     @click="
       visible = true;
       load();
     "
   >
-    {{ tr('采购项目', 'Purchases')
-    }}{{ leadId && projectOptions.some((p) => p.here) ? ' · ' + projectOptions.filter((p) => p.here).length : '' }}
+    {{ tr('采购项目', 'Purchases') }}{{ linkedBadgeCount > 0 ? ' · ' + linkedBadgeCount : '' }}
   </Button>
   <component
     :is="compact ? Drawer : GsCard"
