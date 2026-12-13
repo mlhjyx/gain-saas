@@ -120,7 +120,7 @@
     "bulkOutreachSubtitle": "将已选中且具备可用邮箱的线索添加到草稿状态的外发批次中。",
     "bulkOutreachBatchLabel": "选择目标外发批次（仅草稿状态可追加）",
     "bulkOutreachBatchPlaceholder": "请选择一个草稿批次",
-    "bulkOutreachNoBatch": "当前没有草稿状态的外发批次，可前往外发中心新建批次。",
+    "bulkOutreachNoBatch": "当前没有草稿状态的外发批次，可前往外发中心直接「从线索建稿」创建待发送邮件。",
     "bulkOutreachReadonly": "当前账号仅可查看外发批次，可跳转到外发页面核对或联系管理员创建草稿。",
     "bulkOutreachOpenPage": "前往外发批次页",
     "bulkOutreachSubmit": "加入所选批次",

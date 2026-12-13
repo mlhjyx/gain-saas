@@ -1423,7 +1423,7 @@ export const gainosApi = {
     requestClient.post<VerifyContactPointResult>(`/contact-points/${pointId}/verify`, input ?? {}),
   leads: (params: { icpId?: string; queue?: string; status?: string; limit?: number } = {}) =>
     requestClient.get<Lead[]>('/leads', { params }),
-  pagedLeads: (params: { queue: string; limit: number; cursor?: string }) =>
+  pagedLeads: (params: { queue: string; status?: string; limit: number; cursor?: string }) =>
     pagedGet<Lead>('/leads', params),
   leadPackage: (leadId: string, options?: { silentErrorToast?: boolean }) =>
     requestClient.get<LeadPackage>(
@@ -1741,6 +1741,43 @@ export const gainosApi = {
   readNotification: (id: string) => requestClient.post<{ ok: boolean }>(`/notifications/${id}/read`, {}),
   readAllNotifications: () => requestClient.post<{ updated: number }>('/notifications/read-all', {}),
   deleteNotification: (id: string) => requestClient.delete<{ ok: boolean }>(`/notifications/${id}`),
+  // ── 单封邮件直接建稿、可视化列表与勾选统一发送 ──────────────────────────────
+  outreachEmails: (params?: { limit?: number; cursor?: string }) =>
+    requestClient.get<OutreachEmailsListView>('/outreach/emails', params ? { params } : undefined),
+  createOutreachEmail: (
+    input: OutreachDraftInput & { campaignId?: string; mailboxId?: string; clientRequestId?: string },
+    options?: { silentErrorToast?: boolean },
+  ) =>
+    requestClient.post<OutreachEmailView>(
+      '/outreach/emails',
+      input,
+      options as Record<string, unknown> | undefined,
+    ),
+  updateOutreachEmail: (
+    draftId: string,
+    input: OutreachDraftInput,
+    options?: { silentErrorToast?: boolean },
+  ) =>
+    requestClient.patch<OutreachDraftView>(
+      `/outreach/emails/${draftId}`,
+      input,
+      options as Record<string, unknown> | undefined,
+    ),
+  deleteOutreachEmail: (draftId: string) =>
+    requestClient.delete<{ removed: boolean; draftId: string; batchId: string; batchCleaned: boolean }>(
+      `/outreach/emails/${draftId}`,
+    ),
+  preflightOutreachEmails: (payload: { draftIds: string[]; mailboxId?: string }) =>
+    requestClient.post<OutreachEmailsPreflightView>('/outreach/emails/preflight', payload),
+  sendOutreachEmails: (payload: {
+    draftIds: string[];
+    mailboxId?: string;
+    overrideSendWindow?: boolean;
+    overrideDraftIds?: string[];
+    deferDraftIds?: string[];
+  }) => requestClient.post<OutreachEmailsSendSummaryView>('/outreach/emails/send', payload),
+  submitOutreachEmails: (payload: { draftIds: string[] }) =>
+    requestClient.post<{ submittedBatchIds: string[]; count: number }>('/outreach/emails/submit', payload),
   // ── M2 步 11-2：触达批次与草稿审批 ───────────────────────────────────────
   outreachBatches: () => requestClient.get<OutreachBatchSummary[]>('/outreach/batches'),
   outreachBatch: (batchId: string) =>
@@ -2162,12 +2199,94 @@ export interface OutreachDraftView {
   latestSendId?: string | null;
   latestDeliveryState?: string | null;
   hasApprovedRetry?: boolean;
+  sentAt?: string | null;
   attachments?: import('@gain-saas/shared').T1AttachmentRef[];
   approvedBy?: string | null;
   approvedAt?: string | null;
   rejectionReason?: string | null;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface OutreachEmailView extends OutreachDraftView {
+  batchName?: string;
+  batchStatus: string;
+  batchDraftCount: number;
+  canEdit: boolean;
+  canDelete: boolean;
+  canSelectForSend: boolean;
+  canSelectForSubmit?: boolean;
+  canReopenBatch?: boolean;
+}
+
+export interface OutreachPendingApprovalDraftPreview {
+  id: string;
+  recipientEmail: string;
+  companyName: string | null;
+  countryCode: string | null;
+  subject: string;
+  bodyPreview: string;
+}
+
+export interface OutreachPendingApprovalBatchView {
+  batchId: string;
+  batchName: string;
+  approvalId: string;
+  expiresAt: string;
+  draftCount: number;
+  drafts?: OutreachPendingApprovalDraftPreview[];
+}
+
+export interface OutreachEmailsListView {
+  items: OutreachEmailView[];
+  nextCursor?: string | null;
+  enterpriseApprovalRequired: boolean;
+  counts: {
+    all: number;
+    pending: number;
+    pendingApproval: number;
+    deferred: number;
+    sent: number;
+    failed: number;
+  };
+  pendingApprovalBatches: OutreachPendingApprovalBatchView[];
+  handoffReviewBatchIds: string[];
+}
+
+export interface OutreachEmailsPreflightView {
+  totalDrafts: number;
+  readyCount: number;
+  skippedCount: number;
+  windowBlockedCount?: number;
+  sanctionsBlockedCount?: number;
+  enterpriseApprovalRequired: boolean;
+  sendEnabled: boolean;
+  shadowMode: boolean;
+  mailbox: OutreachBatchPreflightView['mailbox'];
+  health: OutreachBatchPreflightView['health'];
+  drafts: Array<
+    OutreachBatchPreflightView['drafts'][number] & {
+      batchId: string;
+      batchStatus: string;
+      draftStatus: string;
+    }
+  >;
+}
+
+export interface OutreachEmailsSendSummaryView {
+  sent: number;
+  failed: number;
+  skipped: number;
+  deferred: number;
+  shadowed: number;
+  notAttempted?: number;
+  results: Array<{
+    batchId: string;
+    draftId: string;
+    status: 'SENT' | 'FAILED' | 'SKIPPED' | 'DEFERRED' | 'SHADOWED' | 'NOT_ATTEMPTED';
+    messageId?: string;
+    error?: string;
+  }>;
 }
 
 export interface OutreachBatchPreflightView {
@@ -2184,7 +2303,7 @@ export interface OutreachBatchPreflightView {
   shadowMode: boolean;
   mailbox: {
     ready: boolean;
-    source: 'byo' | 'env' | 'none';
+    source: 'byo' | 'env' | 'sandbox' | 'none';
     address: string | null;
     authMode: string | null;
     error?: string;

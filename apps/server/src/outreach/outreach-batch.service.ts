@@ -74,7 +74,7 @@ export interface OutreachDraftInput extends FollowupDraftChoice {
   attachments?: readonly T1AttachmentRef[];
 }
 
-function normalizeDraft(input: OutreachDraftInput) {
+export function normalizeDraft(input: OutreachDraftInput) {
   if (!UUID_RE.test(input.contactRef)) {
     invalid('VALIDATION_ERROR', 'contactRef must be a UUID');
   }
@@ -136,7 +136,7 @@ export class OutreachBatchService {
     this.maxRecipients = config.OUTREACH_BATCH_MAX_RECIPIENTS ?? 50;
   }
 
-  private encryptDraftEmail(workspaceId: string, email: string): string {
+  encryptDraftEmail(workspaceId: string, email: string): string {
     if (!this.crypto) return email;
     return this.crypto.encryptField(
       workspaceId,
@@ -145,7 +145,7 @@ export class OutreachBatchService {
     );
   }
 
-  private decryptDraftEmail(workspaceId: string, stored: string): string {
+  decryptDraftEmail(workspaceId: string, stored: string): string {
     if (!this.crypto) return stored;
     return this.crypto.decryptField(
       workspaceId,
@@ -154,7 +154,7 @@ export class OutreachBatchService {
     );
   }
 
-  private decryptDraft<T extends { recipientEmail: string }>(workspaceId: string, draft: T): T {
+  decryptDraft<T extends { recipientEmail: string }>(workspaceId: string, draft: T): T {
     if (!this.crypto) return draft;
     return {
       ...draft,
@@ -294,7 +294,7 @@ export class OutreachBatchService {
     return this.attachDraftDispatchMeta(withAttachments, sends);
   }
 
-  private attachDraftDispatchMeta<
+  attachDraftDispatchMeta<
     T extends {
       status: string;
       legacyHandoffUnconfirmed?: boolean;
@@ -513,12 +513,13 @@ export class OutreachBatchService {
           latestSendId: latestSend?.id ?? null,
           latestDeliveryState: handoffPending ? 'UNCONFIRMED' : (latestSend?.deliveryState ?? null),
           hasApprovedRetry,
+          sentAt: latestSend?.status === 'SENT' ? latestSend.sentAt : null,
         };
       }),
     };
   }
 
-  private attachDraftAttachments<
+  attachDraftAttachments<
     T extends {
       drafts: Array<{ id: string }>;
       events: Array<{ type: string; detail: unknown }>;
@@ -543,7 +544,7 @@ export class OutreachBatchService {
     };
   }
 
-  private validateAttachmentsOrThrow(
+  validateAttachmentsOrThrow(
     attachments: readonly T1AttachmentRef[] | undefined,
   ): T1AttachmentRef[] | undefined {
     if (attachments === undefined) return undefined;
@@ -555,7 +556,7 @@ export class OutreachBatchService {
     return checked.valid;
   }
 
-  private async selectFollowup(tenant: OutreachTenant, input: OutreachDraftInput, email: string) {
+  async selectFollowup(tenant: OutreachTenant, input: OutreachDraftInput, email: string) {
     if (input.origin !== 'delivery' || !input.source || !input.deliveryId || !input.engagementId) {
       conflict('FOLLOWUP_SOURCE_REQUIRED', '请从已采纳的买家线索选择交付和收件人');
     }
@@ -1137,6 +1138,9 @@ export class OutreachBatchService {
 
   async reopenBatch(tenant: OutreachTenant, batchId: string) {
     requireOutreachUser(tenant);
+    if (!UUID_RE.test(batchId)) notFound();
+    // 列表查询严格只读不落库过期态；管理员显式重开时先按系统时间核验并落地过期，保证重开链路闭合。
+    await this.expireBatchIfStale(tenant, batchId);
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
@@ -1340,7 +1344,7 @@ export class OutreachBatchService {
     };
   }
 
-  private async requireDraftableBatchTx(
+  async requireDraftableBatchTx(
     tx: Prisma.TransactionClient,
     tenant: OutreachTenant,
     batchId: string,
@@ -1356,7 +1360,7 @@ export class OutreachBatchService {
     return batch;
   }
 
-  private async expireStaleBatches(tenant: OutreachTenant) {
+  async expireStaleBatches(tenant: OutreachTenant) {
     const stale = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatchApproval.findMany({
         where: {

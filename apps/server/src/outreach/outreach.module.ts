@@ -7,6 +7,8 @@ import { ServiceModule } from '../service/service.module.js';
 import { TenantModule } from '../tenant/tenant.module.js';
 import { OutreachBatchController } from './outreach-batch.controller.js';
 import { OutreachBatchService } from './outreach-batch.service.js';
+import { OutreachEmailsController } from './outreach-emails.controller.js';
+import { OutreachEmailsService } from './outreach-emails.service.js';
 import { OutreachPublicController } from './outreach-public.controller.js';
 import { OutreachReplyController } from './outreach-reply.controller.js';
 import { OutreachReplyService } from './outreach-reply.service.js';
@@ -97,6 +99,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
   controllers: [
     OutreachController,
     OutreachBatchController,
+    OutreachEmailsController,
     OutreachSendController,
     OutreachReplyController,
     OutreachRecipientReviewController,
@@ -126,6 +129,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachGlobalSuppressionService,
     OutreachUnsubscribeService,
     OutreachBatchService,
+    OutreachEmailsService,
     OutreachSendGate,
     OutreachSendControls,
     OutreachAuthorizationConsumer,
@@ -165,6 +169,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachConsentService,
     OutreachUnsubscribeService,
     OutreachBatchService,
+    OutreachEmailsService,
     OutreachSendGate,
     OutreachSendService,
     OutreachReplyService,

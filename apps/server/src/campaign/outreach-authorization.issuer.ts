@@ -265,4 +265,174 @@ export class OutreachAuthorizationIssuer {
     });
     return { authorization, created: true };
   }
+
+  /**
+   * 在调用方已开启的工作空间事务内签发并绑定 ExecutionAuthorization v2。
+   * 供多选一键确认冻结路径原子使用：任一批次签发失败，整个事务回滚，不留半冻结批次。
+   */
+  async issueInTx(
+    tx: Prisma.TransactionClient,
+    tenant: OutreachIssuerTenant,
+    batchId: string,
+    options: { forSend?: boolean } = {},
+  ) {
+    requireOutreachUser(tenant);
+    if (!UUID_RE.test(batchId)) notFound();
+    await lockOutreachBatch(tx, tenant.workspaceId, batchId);
+
+    const batch = await tx.outreachBatch.findFirst({
+      where: { id: batchId, workspaceId: tenant.workspaceId },
+      include: {
+        drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
+        approvals: {
+          where: { state: 'APPROVED' },
+          orderBy: { decidedAt: 'desc' },
+        },
+      },
+    });
+    if (!batch) notFound();
+    const existing = batch.authorizationId
+      ? await tx.campaignExecutionAuthorization.findFirst({
+          where: { id: batch.authorizationId, workspaceId: tenant.workspaceId },
+        })
+      : null;
+
+    if (batch.status !== 'QUEUED') {
+      conflict('OUTREACH_BATCH_NOT_QUEUED', '只有已批准进入待发队列的批次可以签发执行授权');
+    }
+    const approvals = batch.approvals.filter((approval) => approval.contentHash === batch.contentHash);
+    if (!batch.contentHash || !approvals.length) {
+      conflict('OUTREACH_APPROVAL_MISSING', '批次缺少与当前内容匹配的批准，不能签发授权');
+    }
+    const approval = approvals.find((row) => row.expiresAt.getTime() > Date.now());
+    if (!approval) {
+      conflict('OUTREACH_APPROVAL_EXPIRED', '批准已过期，需重新审批后才能签发授权');
+    }
+    const decryptedDrafts = batch.drafts.map((draft) => ({
+      ...draft,
+      recipientEmail: this.crypto
+        ? this.crypto.decryptField(
+            tenant.workspaceId,
+            draft.recipientEmail,
+            OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL,
+          )
+        : draft.recipientEmail,
+    }));
+    if (hashOutreachDrafts(decryptedDrafts) !== batch.contentHash) {
+      conflict('OUTREACH_CONTENT_CHANGED', '批次内容与批准时不一致，不能签发授权');
+    }
+    if (batch.drafts.length === 0) {
+      conflict('OUTREACH_BATCH_EMPTY', '批次内没有草稿');
+    }
+
+    const now = new Date();
+    if (
+      existing &&
+      existing.state === 'ISSUED' &&
+      !existing.revokedAt &&
+      existing.expiresAt.getTime() > now.getTime()
+    ) {
+      return { authorization: existing, created: false };
+    }
+    if (options.forSend && batch.authorizationId) {
+      assertAuthorizationCanRenewForSend(existing);
+    }
+
+    const contactRefs = batch.drafts.map((draft) => draft.contactRef);
+    const countries = [
+      ...new Set(
+        batch.drafts
+          .map((draft) => (draft.countryCode ?? '').trim().toUpperCase())
+          .filter((country) => country.length > 0),
+      ),
+    ].sort();
+    const notAfter = new Date(
+      now.getTime() + this.config.OUTREACH_AUTHZ_SCHEDULE_DAYS * 86_400_000,
+    );
+    const ttlMs = Math.max(
+      60_000,
+      Math.min(this.config.OUTREACH_AUTHZ_TTL_MINUTES * 60_000, notAfter.getTime() - now.getTime()),
+    );
+    const expiresAt = new Date(now.getTime() + ttlMs);
+    const scope = {
+      schemaVersion: 'campaign-authz/v2',
+      campaignId: batch.campaignId,
+      actions: [
+        {
+          type: 'outreach.email.send',
+          batchId: batch.id,
+          audience: {
+            contactRefsHash: hashOutreachAudience(contactRefs),
+            count: batch.drafts.length,
+            sizeCap: this.config.OUTREACH_BATCH_MAX_RECIPIENTS,
+          },
+          template: {
+            contentHash: batch.contentHash,
+            draftSetHash: hashOutreachDraftSet(batch.drafts),
+          },
+          caps: {
+            perMailboxDaily: this.config.OUTREACH_MAILBOX_DAILY_CAP,
+            perMailboxWeekly: this.config.OUTREACH_MAILBOX_WEEKLY_CAP,
+            perDomainHourly: this.config.OUTREACH_DOMAIN_HOURLY_CAP,
+            batchMax: this.config.OUTREACH_BATCH_MAX_RECIPIENTS,
+          },
+          schedule: {
+            notBefore: now.toISOString(),
+            notAfter: notAfter.toISOString(),
+          },
+          jurisdiction: {
+            policyVersion: 'outreach-jurisdiction/v1',
+            allowedCountries: countries,
+            deniedCountries: [] as string[],
+          },
+        },
+      ],
+    };
+    const authorizationId = randomUUID();
+    const token = await this.signer.sign(
+      {
+        authorizationId,
+        workspaceId: tenant.workspaceId,
+        campaignId: batch.campaignId ?? batch.id,
+        revisionId: batch.id,
+        planHash: batch.contentHash,
+        scope,
+      },
+      Math.floor(ttlMs / 1000),
+    );
+
+    const row = await tx.campaignExecutionAuthorization.create({
+      data: {
+        id: authorizationId,
+        workspaceId: tenant.workspaceId,
+        campaignId: batch.campaignId ?? batch.id,
+        revisionId: batch.id,
+        planHash: batch.contentHash!,
+        scope: scope as unknown as Prisma.InputJsonValue,
+        token,
+        state: 'ISSUED',
+        maxUses: batch.drafts.length,
+        uses: 0,
+        expiresAt,
+      },
+    });
+    await tx.outreachBatch.update({
+      where: { id: batch.id },
+      data: { authorizationId },
+    });
+    await tx.outreachBatchEvent.create({
+      data: {
+        workspaceId: tenant.workspaceId,
+        batchId: batch.id,
+        type: 'AUTHORIZATION_ISSUED',
+        actor: tenant.userId,
+        detail: {
+          authorizationId,
+          maxUses: batch.drafts.length,
+          expiresAt: expiresAt.toISOString(),
+        } as Prisma.InputJsonValue,
+      },
+    });
+    return { authorization: row, created: true };
+  }
 }

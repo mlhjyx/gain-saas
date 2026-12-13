@@ -1962,6 +1962,7 @@ watch(leadId, () => {
             :draft="draft"
             :is-admin="isAdmin"
             :pkg="channelPackage ?? pkg"
+            :qualified-lead-id="selectedQualification"
             :suppression-version="suppressionVersion"
             @touches-updated="onTouchesUpdated"
           />
