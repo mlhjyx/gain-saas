@@ -1,3 +1,4 @@
+import { validDiscoverySource } from './discovery-source-ref.js';
 import type { Prisma, QualifiedLead } from '@prisma/client';
 import { z } from 'zod';
 
@@ -54,9 +55,13 @@ export function followupDeliveryInput(row: QualifiedLead) {
   const validUntil = qualificationExpiry(snapshot.valid_until);
   if (snapshot.valid_until != null && validUntil === null) return 'invalidExpiry' as const;
 
-  const { evidence_digest, candidate_batch_ref } = snapshot;
+  const { evidence_digest, candidate_batch_ref, discovery_source_ref: ref } = snapshot;
+  if (ref !== undefined && (snapshotVersion !== 2 || !validDiscoverySource(ref, candidate_batch_ref))) {
+    return 'conflicts' as const;
+  }
   return {
     buyerCompanyId,
+    discoverySourceRefs: ref === undefined ? [] : [ref],
     leadId,
     icpId,
     icpVersion: version(snapshot.icp_version),
@@ -95,6 +100,12 @@ export async function projectFollowupDelivery(
     include: { engagement: { select: { buyerCompanyId: true } } },
   });
   if (existing) {
+    const [source] = delivery.discoverySourceRefs;
+    const stored = existing.discoverySourceRefs;
+    if (!Array.isArray(stored) || stored.length !== delivery.discoverySourceRefs.length ||
+        (source && (!validDiscoverySource(stored[0], delivery.candidateBatchRef) ||
+          stored[0].provider_key !== source.provider_key || stored[0].query_ordinal !== source.query_ordinal ||
+          stored[0].record_index !== source.record_index))) return 'conflicts';
     if (existing.qualifiedLeadId !== row.id || existing.leadId !== delivery.leadId ||
         existing.icpId !== delivery.icpId || existing.engagement.buyerCompanyId !== buyerCompanyId ||
         existing.snapshotVersion !== delivery.snapshotVersion || existing.icpVersion !== delivery.icpVersion ||
