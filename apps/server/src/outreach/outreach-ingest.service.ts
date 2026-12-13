@@ -181,7 +181,9 @@ export class OutreachIngestService {
       if (opts.imap?.mailboxId && !mailbox) throw new Error('FOLLOWUP_IMAP_MAILBOX_CHANGED');
 
       const primaryMatch = await this.matchSend(tx, workspaceId, candidates, opts.imap);
-      const sendMatch = primaryMatch.status === 'not_found' && !dsn && !arf
+      const inboundReference = primaryMatch.status === 'not_found' && !dsn && !arf && keys && followup
+        && await followup.referencesInbound(tx, workspaceId, keys, candidates);
+      const sendMatch = primaryMatch.status === 'not_found' && !dsn && !arf && !inboundReference
         ? await this.matchSendBySenderAndSubject(tx, workspaceId, email, opts.imap, keys, followup)
         : primaryMatch;
       const send = sendMatch.status === 'matched' ? sendMatch.send : null;

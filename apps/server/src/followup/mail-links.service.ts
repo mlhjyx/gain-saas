@@ -113,6 +113,23 @@ export class FollowupMailLinksService {
     });
   }
 
+  /** An explicit inbound reference beats an unrelated send with a matching subject.
+   * Existence alone cannot authorize a link. The pending thread is checked separately. */
+  async referencesInbound(
+    tx: Prisma.TransactionClient, workspaceId: string, keys: InboundKeys, references: string[],
+  ): Promise<boolean> {
+    if (!keys.mailboxId || !references.length) return false;
+    const keyring = this.crypto.requireKeyring();
+    const ids = references.slice(0, 41).flatMap(ref =>
+      computeAllPiiBlindIndexes(keyring, workspaceId, `inbound:${ref}`, MESSAGE_PURPOSE),
+    );
+    const matches = await tx.followupMessage.findMany({
+      where: { workspaceId, mailboxScope: keys.mailboxScope, direction: 'inbound', messageKey: { in: ids } },
+      select: { id: true }, take: 1,
+    });
+    return matches.length > 0;
+  }
+
   async hasErasedReference(tx: Prisma.TransactionClient, workspaceId: string, candidates: string[]) {
     if (!candidates.length) return false;
     const keyring = this.crypto.requireKeyring();
