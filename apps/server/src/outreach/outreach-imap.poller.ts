@@ -14,7 +14,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { resolveAndAssertSafeMailHost, retryableMailConnectError } from './outreach-host-guard.js';
+import { mailCheckFailure, resolveAndAssertSafeMailHost, retryableMailConnectError } from './outreach-host-guard.js';
 import { MAX_RAW_EMAIL_BYTES, parseEmail } from './outreach-email-ingest.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
@@ -39,12 +39,103 @@ import {
 
 export const OUTREACH_IMAP_CLIENT = Symbol('OUTREACH_IMAP_CLIENT');
 
+const INITIAL_LOOKBACK_DAYS = 14;
+const INITIAL_SCAN_LIMIT = 100;
+const MAX_MESSAGES_PER_POLL = 50;
+const UID_FETCH_CHUNK_SIZE = 20;
+const INCREMENTAL_UID_WINDOW = 500n;
+const MAX_FULL_FALLBACK_BYTES = 2 * 1024 * 1024;
+const MAX_IMAP_UID = 4_294_967_295n;
+const DEFAULT_MANUAL_SYNC_COOLDOWN_MS = 10_000;
+const SOFT_FETCH_HEADROOM_MS = 2_500;
+const LEASE_SAFETY_MARGIN_MS = 5_000;
+const LEASE_RECHECK_INTERVAL_MS = 10_000;
+
+/** RFC 9051 §5.1：仅 INBOX 大小写不敏感，非 INBOX 目录保留原始大小写。 */
+export function canonicalImapFolder(folder: string | null | undefined): string {
+  const trimmed = (folder ?? '').trim();
+  if (!trimmed) return 'INBOX';
+  return trimmed.toLowerCase() === 'inbox' ? 'INBOX' : trimmed;
+}
+
+function safeImapErrorCode(prefix: 'IMAP' | 'IMAP_CRED', err: unknown): string {
+  return `${prefix}_${mailCheckFailure(err)}`;
+}
+
+function isImapRefusalError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { responseStatus?: unknown }).responseStatus;
+  const code = (err as { code?: unknown }).code;
+  return (status === 'NO' || status === 'BAD') && code !== 'ETHROTTLE';
+}
+
+function toBigIntOrNull(value: bigint | number | string | null | undefined): bigint | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    try {
+      return BigInt(value.trim());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function toDateOrNull(value: Date | string | null | undefined): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+function parseInternalDateMs(value: unknown): number | undefined {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  return undefined;
+}
+
 export interface OutreachImapMessage {
   uid: number;
   uidValidity: bigint;
   folder: string;
   /** 原始邮件字节（保留 charset，交给解析层按 Content-Type / RFC 2047 声明解码）。 */
   raw: Buffer;
+}
+
+export interface OutreachImapCursor {
+  readonly uidValidity: bigint | null;
+  readonly lastUid: bigint | null;
+  readonly folder: string | null;
+  /** 首次同步或 UIDVALIDITY 重建尚未完成时的 14 天时间截止点，分页与重试保持同一边界。 */
+  readonly cursorSince?: Date | null;
+}
+
+export interface OutreachImapIncrementalResult {
+  readonly folder: string;
+  readonly uidValidity: bigint;
+  readonly exists: number;
+  readonly mode: 'initial' | 'incremental';
+  readonly messages: OutreachImapMessage[];
+  /** 本次元数据与正文拉取实际覆盖到的最高 UID（无失败时可安全推进为此水位）。 */
+  readonly scanHighUid: bigint;
+  /** 首次扫描若首条 UID 失败且无前置成功条目，可持久化此锚点（firstTargetUid - 1），防新信顶出尾部窗口。 */
+  readonly retryAnchorUid: bigint | null;
+  /** 首次扫描/重建回溯的时间截止点（hasMore=false 且全部成功时清为 null）。 */
+  readonly activeCursorSince: Date | null;
+  /** 本轮是否受单轮条数上限或软时间预算截断，尚有更新 UID 待下轮继续同步。 */
+  readonly hasMore: boolean;
+  /** partial BODY.PEEK[]<0.N> 未返回正文并回落到完整 BODY.PEEK[] 的次数。 */
+  readonly fallbackBodyCount: number;
+  /** 经安全回落后仍无法完整取得正文的 UID 列表（绝不以仅含头部的残缺字节入库，水位不越过最小失败 UID）。 */
+  readonly failedUids: number[];
 }
 
 /** 单租户 BYO IMAP 连接凭据（内存中按租户 DEK 解密，绝不跨租户复用）。 */
@@ -76,6 +167,11 @@ export interface OutreachImapClient {
     credentials?: OutreachImapCredentials,
     options?: OutreachImapCallOptions,
   ): Promise<OutreachImapMessage[]>;
+  fetchIncremental?(
+    credentials: OutreachImapCredentials,
+    cursor: OutreachImapCursor,
+    options?: OutreachImapCallOptions,
+  ): Promise<OutreachImapIncrementalResult>;
   markSeen(
     account: string,
     uid: number,
@@ -253,6 +349,335 @@ export class ImapFlowClient implements OutreachImapClient {
     );
   }
 
+  async fetchIncremental(
+    credentials: OutreachImapCredentials,
+    cursor: OutreachImapCursor,
+    options?: OutreachImapCallOptions,
+  ): Promise<OutreachImapIncrementalResult> {
+    const effectiveTimeoutMs = resolveRuntimeTimeoutMs(
+      options?.timeoutMs ?? this.config.OUTREACH_MAILBOX_TIMEOUT_MS,
+      DEFAULT_OUTREACH_MAILBOX_TIMEOUT_MS,
+    );
+    const softDeadlineMs = Date.now() + Math.max(2_000, effectiveTimeoutMs - SOFT_FETCH_HEADROOM_MS);
+
+    return this.withClient(
+      credentials,
+      async (client, signal) => {
+        const mailbox = client.mailbox;
+        if (!mailbox || mailbox.uidValidity < 1n) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
+        const folder = canonicalImapFolder(mailbox.path);
+        const uidValidity = mailbox.uidValidity;
+        const exists = Number(mailbox.exists ?? 0);
+        const uidNext =
+          typeof mailbox.uidNext === 'number' && Number.isInteger(mailbox.uidNext) && mailbox.uidNext >= 1
+            ? BigInt(mailbox.uidNext)
+            : typeof mailbox.uidNext === 'bigint' && mailbox.uidNext >= 1n
+              ? mailbox.uidNext
+              : null;
+
+        const sameCursor =
+          cursor.uidValidity !== null &&
+          cursor.lastUid !== null &&
+          cursor.lastUid >= 0n &&
+          cursor.uidValidity === uidValidity &&
+          Boolean(cursor.folder) &&
+          canonicalImapFolder(cursor.folder) === folder;
+
+        const mode: 'initial' | 'incremental' = sameCursor ? 'incremental' : 'initial';
+        const activeCursorSince: Date | null = sameCursor
+          ? toDateOrNull(cursor.cursorSince ?? null)
+          : new Date(Date.now() - INITIAL_LOOKBACK_DAYS * 86_400_000);
+
+        if (exists <= 0) {
+          return {
+            folder,
+            uidValidity,
+            exists: 0,
+            mode,
+            messages: [],
+            scanHighUid: sameCursor ? cursor.lastUid! : 0n,
+            retryAnchorUid: null,
+            activeCursorSince: null,
+            hasMore: false,
+            fallbackBodyCount: 0,
+            failedUids: [],
+          };
+        }
+
+        type MetaEntry = { uid: number; size?: number; internalDateMs?: number };
+        const metaMap = new Map<number, MetaEntry>();
+        let metadataTruncated = false;
+        let windowScannedUpTo: bigint | null = null;
+
+        if (sameCursor) {
+          const startUid = cursor.lastUid! + 1n;
+          if (startUid > MAX_IMAP_UID || (uidNext !== null && uidNext <= startUid)) {
+            return {
+              folder,
+              uidValidity,
+              exists,
+              mode,
+              messages: [],
+              scanHighUid: cursor.lastUid!,
+              retryAnchorUid: null,
+              activeCursorSince: null,
+              hasMore: false,
+              fallbackBodyCount: 0,
+              failedUids: [],
+            };
+          }
+
+          const metaQuery = activeCursorSince
+            ? { uid: true, size: true, internalDate: true }
+            : { uid: true, size: true };
+
+          // 大积压邮箱按有界 UID 窗口步进读取元数据，避免一次性拉全量元数据触发 15s 超时。
+          const targetUpper = uidNext !== null ? uidNext - 1n : null;
+          if (targetUpper !== null && targetUpper - startUid > INCREMENTAL_UID_WINDOW) {
+            let winStart = startUid;
+            let step = INCREMENTAL_UID_WINDOW;
+            while (winStart <= targetUpper) {
+              signal.throwIfAborted();
+              if (Date.now() >= softDeadlineMs) {
+                metadataTruncated = true;
+                break;
+              }
+              const winEnd = winStart + step - 1n < targetUpper ? winStart + step - 1n : targetUpper;
+              for await (const msg of client.fetch(
+                `${winStart.toString()}:${winEnd.toString()}`,
+                metaQuery,
+                { uid: true },
+              )) {
+                if (signal.aborted) break;
+                if (typeof msg.uid !== 'number' || !Number.isInteger(msg.uid) || msg.uid < 1) continue;
+                if (BigInt(msg.uid) <= cursor.lastUid!) continue;
+                metaMap.set(msg.uid, {
+                  uid: msg.uid,
+                  size: typeof msg.size === 'number' ? msg.size : undefined,
+                  internalDateMs: activeCursorSince ? parseInternalDateMs(msg.internalDate) : undefined,
+                });
+              }
+              windowScannedUpTo = winEnd;
+              if (metaMap.size > MAX_MESSAGES_PER_POLL) {
+                if (winEnd < targetUpper) metadataTruncated = true;
+                break;
+              }
+              winStart = winEnd + 1n;
+              if (metaMap.size === 0 && step < 10_000n) {
+                step *= 2n;
+              }
+            }
+          } else {
+            for await (const msg of client.fetch(
+              `${startUid.toString()}:*`,
+              metaQuery,
+              { uid: true },
+            )) {
+              if (signal.aborted) break;
+              if (typeof msg.uid !== 'number' || !Number.isInteger(msg.uid) || msg.uid < 1) continue;
+              if (BigInt(msg.uid) <= cursor.lastUid!) continue;
+              metaMap.set(msg.uid, {
+                uid: msg.uid,
+                size: typeof msg.size === 'number' ? msg.size : undefined,
+                internalDateMs: activeCursorSince ? parseInternalDateMs(msg.internalDate) : undefined,
+              });
+            }
+          }
+        } else {
+          const startSeq = Math.max(1, exists - INITIAL_SCAN_LIMIT + 1);
+          for await (const msg of client.fetch(
+            `${startSeq}:*`,
+            { uid: true, size: true, internalDate: true },
+          )) {
+            if (signal.aborted) break;
+            if (typeof msg.uid !== 'number' || !Number.isInteger(msg.uid) || msg.uid < 1) continue;
+            metaMap.set(msg.uid, {
+              uid: msg.uid,
+              size: typeof msg.size === 'number' ? msg.size : undefined,
+              internalDateMs: parseInternalDateMs(msg.internalDate),
+            });
+          }
+        }
+
+        signal.throwIfAborted();
+        const allEntries = [...metaMap.values()].sort((a, b) => a.uid - b.uid);
+        const maxScannedUid = allEntries.length
+          ? BigInt(allEntries[allEntries.length - 1]!.uid)
+          : windowScannedUpTo ?? (sameCursor ? cursor.lastUid! : 0n);
+
+        let targetEntries: MetaEntry[];
+        if (activeCursorSince) {
+          const cutoffMs = activeCursorSince.getTime();
+          targetEntries = allEntries.filter(
+            (entry) => entry.internalDateMs === undefined || entry.internalDateMs >= cutoffMs,
+          );
+          if (!targetEntries.length) {
+            return {
+              folder,
+              uidValidity,
+              exists,
+              mode,
+              messages: [],
+              scanHighUid: maxScannedUid,
+              retryAnchorUid: null,
+              activeCursorSince: metadataTruncated ? activeCursorSince : null,
+              hasMore: metadataTruncated,
+              fallbackBodyCount: 0,
+              failedUids: [],
+            };
+          }
+        } else {
+          targetEntries = allEntries;
+        }
+
+        const retryAnchorUid = !sameCursor && targetEntries.length
+          ? BigInt(targetEntries[0]!.uid) - 1n
+          : null;
+
+        let hasMore = metadataTruncated || targetEntries.length > MAX_MESSAGES_PER_POLL;
+        const selected = targetEntries.slice(0, MAX_MESSAGES_PER_POLL);
+
+        const messages: OutreachImapMessage[] = [];
+        const failedUids: number[] = [];
+        let fallbackBodyCount = 0;
+        let lastAttemptedUid: bigint | null = null;
+        let stoppedEarlyForBudget = false;
+
+        for (let offset = 0; offset < selected.length; offset += UID_FETCH_CHUNK_SIZE) {
+          signal.throwIfAborted();
+          if (offset > 0 && Date.now() >= softDeadlineMs) {
+            stoppedEarlyForBudget = true;
+            hasMore = true;
+            break;
+          }
+          const chunk = selected.slice(offset, offset + UID_FETCH_CHUNK_SIZE);
+          const uidSet = chunk.map((entry) => String(entry.uid)).join(',');
+          const fetchedByUid = new Map<number, { source?: Buffer; size?: number }>();
+
+          try {
+            for await (const msg of client.fetch(
+              uidSet,
+              { uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES } },
+              { uid: true },
+            )) {
+              if (signal.aborted) break;
+              if (typeof msg.uid !== 'number') continue;
+              fetchedByUid.set(msg.uid, {
+                source: Buffer.isBuffer(msg.source) && msg.source.length > 0 ? msg.source : undefined,
+                size: typeof msg.size === 'number' ? msg.size : undefined,
+              });
+            }
+          } catch (err) {
+            if (signal.aborted || !isImapRefusalError(err)) throw err;
+            // 部分邮局（如 Coremail/163）可能拒绝 partial BODY.PEEK[]<0.N>，回落逐封有界完整拉取。
+          }
+
+          for (const entry of chunk) {
+            signal.throwIfAborted();
+            if ((messages.length > 0 || failedUids.length > 0) && Date.now() >= softDeadlineMs) {
+              stoppedEarlyForBudget = true;
+              hasMore = true;
+              break;
+            }
+            lastAttemptedUid = BigInt(entry.uid);
+            const fetched = fetchedByUid.get(entry.uid);
+            const partialSize = fetched?.size ?? entry.size;
+            if (
+              fetched?.source &&
+              (partialSize === undefined ||
+                (partialSize <= MAX_RAW_EMAIL_BYTES
+                  ? fetched.source.length === partialSize
+                  : fetched.source.length >= MAX_RAW_EMAIL_BYTES))
+            ) {
+              const raw = fetched.source.length > MAX_RAW_EMAIL_BYTES
+                ? fetched.source.subarray(0, MAX_RAW_EMAIL_BYTES)
+                : fetched.source;
+              messages.push({ uid: entry.uid, uidValidity, folder, raw });
+              continue;
+            }
+
+            // 回落完整正文拉取前必须确认精确 RFC822.SIZE 且不超上限；绝不无界下载，也绝不以仅含头部的残缺字节入库。
+            let trustedSize = fetched?.size ?? entry.size;
+            if (trustedSize === undefined) {
+              try {
+                const sizeMeta = await client.fetchOne(
+                  entry.uid,
+                  { uid: true, size: true },
+                  { uid: true },
+                );
+                if (sizeMeta && sizeMeta.uid === entry.uid && typeof sizeMeta.size === 'number') {
+                  trustedSize = sizeMeta.size;
+                }
+              } catch (err) {
+                if (signal.aborted || !isImapRefusalError(err)) throw err;
+              }
+            }
+
+            let raw: Buffer | undefined;
+            if (typeof trustedSize === 'number' && trustedSize >= 0 && trustedSize <= MAX_FULL_FALLBACK_BYTES) {
+              try {
+                const full = await client.fetchOne(
+                  entry.uid,
+                  { uid: true, size: true, source: true },
+                  { uid: true },
+                );
+                const confirmedSize = full && typeof full.size === 'number' ? full.size : trustedSize;
+                if (
+                  full &&
+                  full.uid === entry.uid &&
+                  confirmedSize === trustedSize &&
+                  Buffer.isBuffer(full.source) &&
+                  full.source.length === trustedSize &&
+                  full.source.length > 0
+                ) {
+                  raw = full.source.length > MAX_RAW_EMAIL_BYTES
+                    ? full.source.subarray(0, MAX_RAW_EMAIL_BYTES)
+                    : full.source;
+                  fallbackBodyCount += 1;
+                }
+              } catch (err) {
+                if (signal.aborted || !isImapRefusalError(err)) throw err;
+              }
+            }
+
+            if (raw) {
+              messages.push({ uid: entry.uid, uidValidity, folder, raw });
+            } else {
+              failedUids.push(entry.uid);
+            }
+          }
+          if (stoppedEarlyForBudget) break;
+        }
+
+        messages.sort((a, b) => a.uid - b.uid);
+        const scanHighUid = lastAttemptedUid !== null
+          ? hasMore
+            ? lastAttemptedUid
+            : maxScannedUid > lastAttemptedUid
+              ? maxScannedUid
+              : lastAttemptedUid
+          : sameCursor
+            ? cursor.lastUid!
+            : maxScannedUid;
+
+        return {
+          folder,
+          uidValidity,
+          exists,
+          mode,
+          messages,
+          scanHighUid,
+          retryAnchorUid,
+          activeCursorSince: hasMore || failedUids.length > 0 ? activeCursorSince : null,
+          hasMore,
+          fallbackBodyCount,
+          failedUids,
+        };
+      },
+      { ...options, readOnly: true },
+    );
+  }
+
   async fetchOriginal(
     uid: number,
     credentials: OutreachImapCredentials,
@@ -261,14 +686,38 @@ export class ImapFlowClient implements OutreachImapClient {
     return this.withClient(credentials, async (client) => {
       const mailbox = client.mailbox;
       if (!mailbox || mailbox.uidValidity !== options.expectedUidValidity) return null;
-      const message = await client.fetchOne(uid, {
-        uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES + 1 },
-      }, { uid: true });
-      if (!message || message.uid !== uid || !message.source ||
-        (message.size ?? message.source.length) > MAX_RAW_EMAIL_BYTES ||
+      let message: { uid?: number; size?: number; source?: Buffer } | false = false;
+      try {
+        message = await client.fetchOne(uid, {
+          uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES + 1 },
+        }, { uid: true });
+      } catch (err) {
+        if (!isImapRefusalError(err)) throw err;
+      }
+      let trustedSize = message && message.uid === uid && typeof message.size === 'number'
+        ? message.size
+        : undefined;
+      if (!message || !Buffer.isBuffer(message.source)) {
+        const meta = message && message.uid === uid && trustedSize !== undefined
+          ? message
+          : await client.fetchOne(uid, { uid: true, size: true }, { uid: true });
+        if (!meta || meta.uid !== uid || typeof meta.size !== 'number') return null;
+        trustedSize = meta.size;
+        if (trustedSize < 0 || trustedSize > MAX_RAW_EMAIL_BYTES) return null;
+        message = await client.fetchOne(uid, { uid: true, size: true, source: true }, { uid: true });
+        if (message && typeof message.size === 'number' && message.size !== trustedSize) return null;
+      }
+      const effectiveSize = trustedSize ?? (message && typeof message.size === 'number' ? message.size : undefined);
+      if (
+        !message ||
+        message.uid !== uid ||
+        !Buffer.isBuffer(message.source) ||
         message.source.length > MAX_RAW_EMAIL_BYTES ||
-        (message.size !== undefined && message.source.length < message.size)) return null;
-      return { uid, uidValidity: mailbox.uidValidity, folder: mailbox.path, raw: message.source };
+        (effectiveSize !== undefined && (effectiveSize > MAX_RAW_EMAIL_BYTES || message.source.length !== effectiveSize))
+      ) {
+        return null;
+      }
+      return { uid, uidValidity: mailbox.uidValidity, folder: canonicalImapFolder(mailbox.path), raw: message.source };
     }, { ...options, readOnly: true });
   }
 
@@ -310,6 +759,15 @@ export interface ImapPollSummary {
   errors: number;
 }
 
+export interface WorkspaceImapSyncSummary extends ImapPollSummary {
+  enabled: boolean;
+  mailboxesChecked: number;
+  skippedCooldown: number;
+  skippedInFlight: number;
+  skippedBackoff: number;
+  lastPolledAt: string | null;
+}
+
 interface ActiveByoImapRow {
   id?: string;
   workspace_id: string;
@@ -323,22 +781,30 @@ interface ActiveByoImapRow {
   oauth_token_expires_at?: Date | null;
   imap_consecutive_failures?: number | null;
   imap_backoff_until?: Date | string | null;
+  imap_uid_validity?: bigint | number | string | null;
+  imap_last_uid?: bigint | number | string | null;
+  imap_cursor_folder?: string | null;
+  imap_cursor_since?: Date | string | null;
+  imap_last_polled_at?: Date | string | null;
 }
 
 const DEFAULT_LEASE_TTL_MS = 60_000;
 
 /**
- * 多租户高并发弹性 IMAP 入站轮询器（M9-PR2 + Wave 3 I3）：
+ * 多租户高并发弹性 IMAP 入站轮询器（M9-PR2 + Wave 3 I3 + UID 增量同步）：
  * - PostgreSQL `FOR UPDATE SKIP LOCKED` 事务级租约认领（PgBouncer transaction pooling 安全，无会话锁）；
- * - 有界并发池（默认 20，OUTREACH_IMAP_CONCURRENCY 可配且安全夹取）；
- * - 单信箱 15s 硬超时（OUTREACH_MAILBOX_TIMEOUT_MS）+ AbortController + socket 强制清理；
- * - 单信箱指数退避（imap_backoff_until + 本地退避表），1 个慢/挂死的海外 Exchange 绝不拖垮其余 499 租户；
- * - 隔离 BYO 信箱内所有已处理邮件（含 UNMATCHED）安全标 \Seen，历史共享全局信箱保留防跨租户吞信守卫。
+ * - 共享有界并发预算（默认 20，后台轮询与手动刷新共用进程内信号量，且按工作空间合并并发手动请求）；
+ * - 单信箱 15s 硬超时 + 软时间预算 + AbortController + socket 强制清理；
+ * - 隔离 BYO 信箱采用只读 EXAMINE + UID 水位增量拉取，不依赖也不篡改用户邮箱的 \Seen 标志；
+ * - 历史共享全局信箱保留 UNSEEN + markSeen 兼容通道与防跨租户吞信守卫。
  */
 @Injectable()
 export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OutreachImapPoller.name);
   private readonly backoff = new MailboxBackoffTracker();
+  private readonly workspaceSyncInFlight = new Map<string, Promise<WorkspaceImapSyncSummary>>();
+  private activeMailboxSlots = 0;
+  private readonly slotWaiters: Array<() => void> = [];
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
 
@@ -403,6 +869,21 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     return typeof raw === 'number' && Number.isFinite(raw) && raw >= this.backoffBaseMs()
       ? Math.trunc(raw)
       : DEFAULT_OUTREACH_BACKOFF_MAX_MS;
+  }
+
+  private backgroundMinPollGapMs(): number {
+    const interval = this.config.OUTREACH_IMAP_POLL_INTERVAL_MS;
+    if (typeof interval === 'number' && Number.isFinite(interval) && interval > 0) {
+      return Math.max(5_000, Math.floor(interval * 0.8));
+    }
+    return 24_000;
+  }
+
+  private manualSyncCooldownMs(): number {
+    const raw = this.config.OUTREACH_IMAP_MANUAL_SYNC_COOLDOWN_MS;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 3_000
+      ? Math.trunc(raw)
+      : DEFAULT_MANUAL_SYNC_COOLDOWN_MS;
   }
 
   private mailboxKey(row: ActiveByoImapRow): string {
@@ -516,29 +997,102 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private async withSharedConcurrencySlot<T>(fn: () => Promise<T>): Promise<T> {
+    const limit = this.concurrency();
+    if (this.activeMailboxSlots >= limit) {
+      await new Promise<void>((resolve) => {
+        this.slotWaiters.push(resolve);
+      });
+    }
+    this.activeMailboxSlots += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeMailboxSlots -= 1;
+      const next = this.slotWaiters.shift();
+      if (next) next();
+    }
+  }
+
+  private async checkLeaseOwned(mailboxId: string | undefined, leaseToken: string, now: Date): Promise<boolean> {
+    if (!mailboxId) return true;
+    if (typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw !== 'function') return true;
+    try {
+      const rows = await this.prisma.$queryRaw<Array<{ owned?: boolean }>>`
+        SELECT public.app_check_byo_imap_lease(
+          ${mailboxId}::uuid,
+          ${leaseToken}::uuid,
+          ${now}
+        ) AS owned
+      `;
+      if (!Array.isArray(rows) || rows.length === 0 || typeof rows[0]?.owned !== 'boolean') {
+        // 兼容单元测试 mock 未返回 owned 字段的情况
+        return true;
+      }
+      return rows[0].owned;
+    } catch {
+      return false;
+    }
+  }
+
   private async releaseMailboxLeaseTagged(
     row: ActiveByoImapRow,
     leaseToken: string,
-    now: Date,
+    finishedAt: Date,
     success: boolean,
     backoffUntil: Date | null,
-    errorMessage: string | null,
-  ): Promise<void> {
-    if (!row.id) return;
-    if (typeof (this.prisma as { $executeRaw?: unknown }).$executeRaw !== 'function') return;
+    errorCode: string | null,
+    cursor?: { uidValidity: bigint; lastUid: bigint; folder: string; cursorSince: Date | null } | null,
+  ): Promise<boolean> {
+    if (!row.id) return true;
+    const updateCursor = Boolean(cursor);
     try {
-      await this.prisma.$executeRaw`
-        SELECT public.app_release_byo_imap_mailbox(
-          ${row.id}::uuid,
-          ${leaseToken}::uuid,
-          ${now},
-          ${success},
-          ${backoffUntil},
-          ${errorMessage}
-        )
-      `;
+      if (typeof (this.prisma as { $queryRaw?: unknown }).$queryRaw === 'function') {
+        const rows = await this.prisma.$queryRaw<Array<{ updated?: number | bigint }>>`
+          SELECT public.app_release_byo_imap_mailbox_v2(
+            ${row.id}::uuid,
+            ${leaseToken}::uuid,
+            ${finishedAt},
+            ${success},
+            ${backoffUntil},
+            ${errorCode},
+            ${updateCursor}::boolean,
+            ${cursor ? cursor.uidValidity : null}::bigint,
+            ${cursor ? cursor.lastUid : null}::bigint,
+            ${cursor ? cursor.folder : null}::text,
+            ${cursor ? cursor.cursorSince : null}::timestamptz
+          ) AS updated
+        `;
+        if (Array.isArray(rows) && rows.length > 0 && rows[0]?.updated !== undefined) {
+          const count = Number(rows[0].updated);
+          if (count === 0) {
+            this.logger.warn(`IMAP_LEASE_LOST workspace=${row.workspace_id} mailbox=${row.id}`);
+            return false;
+          }
+          return true;
+        }
+      }
+      if (typeof (this.prisma as { $executeRaw?: unknown }).$executeRaw === 'function') {
+        await this.prisma.$executeRaw`
+          SELECT public.app_release_byo_imap_mailbox_v2(
+            ${row.id}::uuid,
+            ${leaseToken}::uuid,
+            ${finishedAt},
+            ${success},
+            ${backoffUntil},
+            ${errorCode},
+            ${updateCursor}::boolean,
+            ${cursor ? cursor.uidValidity : null}::bigint,
+            ${cursor ? cursor.lastUid : null}::bigint,
+            ${cursor ? cursor.folder : null}::text,
+            ${cursor ? cursor.cursorSince : null}::timestamptz
+          )
+        `;
+      }
+      return true;
     } catch {
-      // 释放失败不掩盖主流程，租约会随 imap_lease_until 自动过期
+      this.logger.warn(`IMAP_LEASE_RELEASE_FAILED workspace=${row.workspace_id} mailbox=${row.id}`);
+      return false;
     }
   }
 
@@ -548,37 +1102,47 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     this.polling = true;
     try {
       const concurrency = this.concurrency();
-      const claimLimit = Math.min(500, Math.max(concurrency * 2, 40));
+      const available = Math.max(1, concurrency - this.activeMailboxSlots);
+      const claimLimit = Math.min(500, available);
       const leaseToken = randomUUID();
       const leaseUntil = new Date(now.getTime() + this.leaseTtlMs());
+      const minPollBefore = new Date(now.getTime() - this.backgroundMinPollGapMs());
+      const hasGlobalImapEnv = Boolean(this.config.OUTREACH_IMAP_HOST);
 
       const rows = await this.prisma.$queryRaw<ActiveByoImapRow[]>`
         SELECT
           id, workspace_id, address, auth_mode, imap_host, imap_port,
           imap_secure, imap_mailbox, credentials_ciphertext, oauth_token_expires_at,
-          imap_consecutive_failures, imap_backoff_until
-        FROM public.app_claim_byo_imap_mailboxes(
+          imap_consecutive_failures, imap_backoff_until,
+          imap_uid_validity, imap_last_uid, imap_cursor_folder, imap_cursor_since, imap_last_polled_at
+        FROM public.app_claim_byo_imap_mailboxes_v2(
           ${claimLimit}::integer,
           ${now},
           ${leaseToken}::uuid,
-          ${leaseUntil}
+          ${leaseUntil},
+          ${minPollBefore},
+          ${hasGlobalImapEnv}::boolean
         )
       `;
 
-      const hasGlobalImapEnv = Boolean(this.config.OUTREACH_IMAP_HOST);
       const nowMs = now.getTime();
+      const leaseUntilMs = leaseUntil.getTime();
       const timeoutMs = this.mailboxTimeoutMs();
 
       await runBoundedPool(rows, concurrency, async (row) => {
-        await this.pollSingleMailbox({
-          row,
-          leaseToken,
-          now,
-          nowMs,
-          timeoutMs,
-          hasGlobalImapEnv,
-          summary,
-        });
+        await this.withSharedConcurrencySlot(() =>
+          this.pollSingleMailbox({
+            row,
+            leaseToken,
+            now,
+            nowMs,
+            leaseUntilMs,
+            timeoutMs,
+            hasGlobalImapEnv,
+            summary,
+            trigger: 'scheduled',
+          }),
+        );
       });
 
       return summary;
@@ -587,23 +1151,165 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * 单工作空间手动触发增量同步（供「回复」页刷新按钮调用）：
+   * - 进程内按 workspaceId 合并在途请求，共享全局并发预算；
+   * - 复用 PostgreSQL FOR UPDATE SKIP LOCKED 租约与防抖冷却窗口（默认 10s），绝不打爆远端 IMAP；
+   * - 仅操作当前租户工作空间，凭据解密全程不出服务端。
+   */
+  async syncWorkspaceMailboxes(
+    workspaceId: string,
+    now: Date = new Date(),
+  ): Promise<WorkspaceImapSyncSummary> {
+    const existing = this.workspaceSyncInFlight.get(workspaceId);
+    if (existing) return existing;
+    const task = this.runWorkspaceSync(workspaceId, now).finally(() => {
+      if (this.workspaceSyncInFlight.get(workspaceId) === task) {
+        this.workspaceSyncInFlight.delete(workspaceId);
+      }
+    });
+    this.workspaceSyncInFlight.set(workspaceId, task);
+    return task;
+  }
+
+  private async runWorkspaceSync(
+    workspaceId: string,
+    now: Date,
+  ): Promise<WorkspaceImapSyncSummary> {
+    const summary: WorkspaceImapSyncSummary = {
+      enabled: Boolean(this.config.OUTREACH_IMAP_ENABLED && this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED !== false),
+      mailboxesChecked: 0,
+      skippedCooldown: 0,
+      skippedInFlight: 0,
+      skippedBackoff: 0,
+      processed: 0,
+      duplicates: 0,
+      unmatched: 0,
+      errors: 0,
+      lastPolledAt: null,
+    };
+    if (!summary.enabled) return summary;
+
+    const hasGlobalImapEnv = Boolean(this.config.OUTREACH_IMAP_HOST);
+    const nowMs = now.getTime();
+    const cooldownMs = this.manualSyncCooldownMs();
+    const minPollBefore = new Date(nowMs - cooldownMs);
+    const leaseToken = randomUUID();
+    const leaseUntil = new Date(nowMs + this.leaseTtlMs());
+    const claimLimit = Math.min(20, this.concurrency());
+
+    const { eligible, claimed } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const eligibleRows = await tx.outreachMailbox.findMany({
+        where: {
+          workspaceId,
+          state: 'ACTIVE',
+          ...(hasGlobalImapEnv
+            ? {
+                OR: [
+                  { imapHost: { not: null }, credentialsCiphertext: { not: null } },
+                  { credentialsCiphertext: null },
+                ],
+              }
+            : { imapHost: { not: null }, credentialsCiphertext: { not: null } }),
+        },
+        select: {
+          id: true,
+          imapLeaseToken: true,
+          imapLeaseUntil: true,
+          imapBackoffUntil: true,
+          imapLastPolledAt: true,
+        },
+      });
+
+      const claimedRows = await tx.$queryRaw<ActiveByoImapRow[]>`
+        SELECT
+          id, workspace_id, address, auth_mode, imap_host, imap_port,
+          imap_secure, imap_mailbox, credentials_ciphertext, oauth_token_expires_at,
+          imap_consecutive_failures, imap_backoff_until,
+          imap_uid_validity, imap_last_uid, imap_cursor_folder, imap_cursor_since, imap_last_polled_at
+        FROM public.app_claim_workspace_byo_imap_mailboxes(
+          ${workspaceId}::uuid,
+          ${claimLimit}::integer,
+          ${now},
+          ${leaseToken}::uuid,
+          ${leaseUntil},
+          ${minPollBefore},
+          ${hasGlobalImapEnv}::boolean
+        )
+      `;
+
+      return { eligible: eligibleRows, claimed: claimedRows };
+    });
+
+    const claimedIds = new Set(claimed.map((row) => row.id).filter(Boolean));
+    let latestPolledMs = Number.NEGATIVE_INFINITY;
+    for (const item of eligible) {
+      if (item.imapLastPolledAt) {
+        latestPolledMs = Math.max(latestPolledMs, item.imapLastPolledAt.getTime());
+      }
+      if (claimedIds.has(item.id)) continue;
+      if (item.imapLeaseToken && item.imapLeaseUntil && item.imapLeaseUntil.getTime() > nowMs) {
+        summary.skippedInFlight += 1;
+      } else if (item.imapBackoffUntil && item.imapBackoffUntil.getTime() > nowMs) {
+        summary.skippedBackoff += 1;
+      } else if (item.imapLastPolledAt && item.imapLastPolledAt.getTime() > minPollBefore.getTime()) {
+        summary.skippedCooldown += 1;
+      } else {
+        summary.skippedInFlight += 1;
+      }
+    }
+
+    const timeoutMs = this.mailboxTimeoutMs();
+    const leaseUntilMs = leaseUntil.getTime();
+    const concurrency = Math.min(this.concurrency(), Math.max(1, claimed.length));
+    await runBoundedPool(claimed, concurrency, async (row) => {
+      await this.withSharedConcurrencySlot(() =>
+        this.pollSingleMailbox({
+          row,
+          leaseToken,
+          now,
+          nowMs,
+          leaseUntilMs,
+          timeoutMs,
+          hasGlobalImapEnv,
+          summary,
+          trigger: 'manual',
+        }),
+      );
+    });
+
+    const eligibleIds = new Set(eligible.map((item) => item.id));
+    summary.mailboxesChecked = claimed.filter((row) => !row.id || eligibleIds.has(row.id)).length;
+    if (summary.mailboxesChecked > 0) {
+      latestPolledMs = Math.max(latestPolledMs, Date.now());
+    }
+    summary.lastPolledAt = Number.isFinite(latestPolledMs)
+      ? new Date(latestPolledMs).toISOString()
+      : null;
+
+    return summary;
+  }
+
   private async pollSingleMailbox(params: {
     row: ActiveByoImapRow;
     leaseToken: string;
     now: Date;
     nowMs: number;
+    leaseUntilMs: number;
     timeoutMs: number;
     hasGlobalImapEnv: boolean;
     summary: ImapPollSummary;
+    trigger: 'scheduled' | 'manual';
   }): Promise<void> {
     const {
       row,
       leaseToken,
-      now,
       nowMs,
+      leaseUntilMs,
       timeoutMs,
       hasGlobalImapEnv,
       summary,
+      trigger,
     } = params;
 
     const hasByoCreds = Boolean(row.credentials_ciphertext);
@@ -611,12 +1317,12 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
 
     // 关键安全边界：仅配置 SMTP 未配 IMAP 的 BYO 信箱绝不能回落平台共享 env IMAP，防止跨租户串信！
     if (hasByoCreds && !row.imap_host) {
-      await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
+      await this.releaseMailboxLeaseTagged(row, leaseToken, new Date(), true, null, null);
       return;
     }
     // 历史非 BYO 行仅在显式配置了平台全局 OUTREACH_IMAP_HOST 时走兼容通道
     if (!isIsolatedByo && !hasGlobalImapEnv) {
-      await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
+      await this.releaseMailboxLeaseTagged(row, leaseToken, new Date(), true, null, null);
       return;
     }
 
@@ -624,6 +1330,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     const dbBackoffMs = row.imap_backoff_until
       ? new Date(row.imap_backoff_until).getTime()
       : Number.NaN;
+    if ((row.imap_consecutive_failures ?? 0) === 0 && !Number.isFinite(dbBackoffMs)) {
+      this.backoff.recordSuccess(key);
+    }
     if (
       this.backoff.isInBackoff(key, nowMs) ||
       (Number.isFinite(dbBackoffMs) && dbBackoffMs > nowMs)
@@ -636,8 +1345,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     if (!actor) {
       summary.errors += 1;
       const errorCode = 'FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED';
-      await this.releaseMailboxLeaseTagged(row, leaseToken, now, false,
-        new Date(nowMs + this.backoffBaseMs()), errorCode);
+      const finishedAt = new Date();
+      await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, false,
+        new Date(finishedAt.getTime() + this.backoffBaseMs()), errorCode);
       return;
     }
 
@@ -646,9 +1356,10 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       try {
         credentials = await this.resolveByoCredentials(row);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const errorCode = safeImapErrorCode('IMAP_CRED', err);
         summary.errors += 1;
-        const backoffInfo = this.backoff.recordFailure(key, nowMs, message, {
+        const finishedAt = new Date();
+        const backoffInfo = this.backoff.recordFailure(key, finishedAt.getTime(), errorCode, {
           previousFailures: row.imap_consecutive_failures ?? 0,
           baseMs: this.backoffBaseMs(),
           maxMs: this.backoffMaxMs(),
@@ -656,18 +1367,205 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         await this.releaseMailboxLeaseTagged(
           row,
           leaseToken,
-          now,
+          finishedAt,
           false,
           backoffInfo.backoffUntil,
-          message,
+          errorCode,
         );
         this.logger.warn(
-          `BYO IMAP 凭据解密/续期失败 workspace=${row.workspace_id} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}: ${message}`,
+          `BYO IMAP 凭据解密/续期失败 workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
         );
         return;
       }
     }
 
+    if (isIsolatedByo && credentials && this.client.fetchIncremental) {
+      const cursor: OutreachImapCursor = {
+        uidValidity: toBigIntOrNull(row.imap_uid_validity),
+        lastUid: toBigIntOrNull(row.imap_last_uid),
+        folder: row.imap_cursor_folder ?? null,
+        cursorSince: toDateOrNull(row.imap_cursor_since ?? null),
+      };
+      let incResult: OutreachImapIncrementalResult;
+      try {
+        incResult = await runWithHardTimeout(
+          timeoutMs,
+          (signal) => this.client.fetchIncremental!(credentials, cursor, { signal, timeoutMs }),
+          { label: `IMAP fetchIncremental workspace=${row.workspace_id}` },
+        );
+      } catch (err) {
+        const errorCode = safeImapErrorCode('IMAP', err);
+        summary.errors += 1;
+        const finishedAt = new Date();
+        const backoffInfo = this.backoff.recordFailure(key, finishedAt.getTime(), errorCode, {
+          previousFailures: row.imap_consecutive_failures ?? 0,
+          baseMs: this.backoffBaseMs(),
+          maxMs: this.backoffMaxMs(),
+        });
+        await this.releaseMailboxLeaseTagged(
+          row,
+          leaseToken,
+          finishedAt,
+          false,
+          backoffInfo.backoffUntil,
+          errorCode,
+        );
+        this.logger.warn(
+          `IMAP 增量拉取失败已退避 workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} trigger=${trigger} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
+        );
+        return;
+      }
+
+      // 入库前核对租约仍归属本次拉取且未过期（防止凭据/目录切换或慢拉取后写入旧目标记录）。
+      const ingestStartNow = new Date();
+      if (!(await this.checkLeaseOwned(row.id, leaseToken, ingestStartNow))) {
+        this.logger.warn(`IMAP_LEASE_REVOKED_BEFORE_INGEST workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'}`);
+        return;
+      }
+
+      let messageFailures = incResult.failedUids.length;
+      if (incResult.failedUids.length) {
+        summary.errors += incResult.failedUids.length;
+      }
+      let firstFailedUid: bigint | null = incResult.failedUids.length
+        ? BigInt(Math.min(...incResult.failedUids))
+        : null;
+      let contiguousCommittedUid: bigint | null = null;
+      let stoppedForLeaseBudget = false;
+      let leaseRevokedDuringIngest = false;
+      let lastLeaseCheckMs = ingestStartNow.getTime();
+      let boxProcessed = 0;
+      let boxDuplicates = 0;
+      let boxUnmatched = 0;
+
+      for (const message of incResult.messages) {
+        const loopNowMs = Date.now();
+        if (loopNowMs >= leaseUntilMs - LEASE_SAFETY_MARGIN_MS) {
+          stoppedForLeaseBudget = true;
+          break;
+        }
+        if (loopNowMs - lastLeaseCheckMs >= LEASE_RECHECK_INTERVAL_MS) {
+          if (!(await this.checkLeaseOwned(row.id, leaseToken, new Date(loopNowMs)))) {
+            leaseRevokedDuringIngest = true;
+            this.logger.warn(`IMAP_LEASE_REVOKED_DURING_INGEST workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'}`);
+            break;
+          }
+          lastLeaseCheckMs = loopNowMs;
+        }
+        const uidBig = BigInt(message.uid);
+        try {
+          if (!row.id) throw new Error('IMAP_MAILBOX_ID_REQUIRED');
+          const result = await this.ingest.ingestMailbox(actor, message.raw, {
+            mailboxId: row.id,
+            accountAddress: row.address,
+            folder: message.folder,
+            uidValidity: message.uidValidity,
+            uid: message.uid,
+          });
+          if (result.outcome === 'DUPLICATE') {
+            summary.duplicates += 1;
+            boxDuplicates += 1;
+          } else if (result.outcome === 'UNMATCHED') {
+            summary.unmatched += 1;
+            boxUnmatched += 1;
+          } else {
+            summary.processed += 1;
+            boxProcessed += 1;
+          }
+          if (firstFailedUid === null || uidBig < firstFailedUid) {
+            contiguousCommittedUid = uidBig;
+          }
+        } catch {
+          summary.errors += 1;
+          messageFailures += 1;
+          if (firstFailedUid === null || uidBig < firstFailedUid) {
+            firstFailedUid = uidBig;
+          }
+          this.logger.warn(`IMAP_MESSAGE_NOT_ACKNOWLEDGED workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} uid=${message.uid}`);
+        }
+      }
+
+      if (leaseRevokedDuringIngest) return;
+
+      const hasRemaining = incResult.hasMore || stoppedForLeaseBudget || firstFailedUid !== null;
+      const nextCursorSince = hasRemaining ? incResult.activeCursorSince : null;
+      let nextCursor: { uidValidity: bigint; lastUid: bigint; folder: string; cursorSince: Date | null } | null = null;
+
+      if (firstFailedUid === null && !stoppedForLeaseBudget) {
+        nextCursor = {
+          uidValidity: incResult.uidValidity,
+          lastUid: incResult.scanHighUid,
+          folder: incResult.folder,
+          cursorSince: nextCursorSince,
+        };
+      } else if (contiguousCommittedUid !== null) {
+        nextCursor = {
+          uidValidity: incResult.uidValidity,
+          lastUid: contiguousCommittedUid,
+          folder: incResult.folder,
+          cursorSince: nextCursorSince,
+        };
+      } else if (incResult.retryAnchorUid !== null) {
+        // 首次同步若首条目标 UID 即失败，持久化 retryAnchorUid（首条 UID - 1）与截止时间，
+        // 确保后续重试走增量起点、永不因新信到达而被顶出尾部窗口。
+        nextCursor = {
+          uidValidity: incResult.uidValidity,
+          lastUid: incResult.retryAnchorUid,
+          folder: incResult.folder,
+          cursorSince: incResult.activeCursorSince,
+        };
+      }
+
+      if (
+        trigger === 'manual' ||
+        incResult.mode === 'initial' ||
+        incResult.messages.length > 0 ||
+        incResult.fallbackBodyCount > 0 ||
+        messageFailures > 0 ||
+        stoppedForLeaseBudget
+      ) {
+        this.logger.log(
+          `IMAP sync workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} trigger=${trigger} mode=${incResult.mode} exists=${incResult.exists} fetched=${incResult.messages.length} fallbackBody=${incResult.fallbackBodyCount} processed=${boxProcessed} duplicates=${boxDuplicates} unmatched=${boxUnmatched} failures=${messageFailures} hasMore=${hasRemaining} nextUid=${nextCursor ? nextCursor.lastUid.toString() : 'unchanged'}`,
+        );
+      }
+
+      const finishedAt = new Date();
+      if (messageFailures > 0) {
+        const errorCode = incResult.failedUids.length && messageFailures === incResult.failedUids.length
+          ? 'IMAP_MESSAGE_BODY_UNAVAILABLE'
+          : 'IMAP_MESSAGES_NOT_ACKNOWLEDGED';
+        const retry = this.backoff.recordFailure(key, finishedAt.getTime(), errorCode, {
+          previousFailures: row.imap_consecutive_failures ?? 0,
+          baseMs: this.backoffBaseMs(),
+          maxMs: this.backoffMaxMs(),
+        });
+        await this.releaseMailboxLeaseTagged(
+          row,
+          leaseToken,
+          finishedAt,
+          false,
+          retry.backoffUntil,
+          errorCode,
+          nextCursor,
+        );
+        try {
+          await this.prisma.withWorkspace(row.workspace_id, async (tx) => {
+            await requireServiceActor(tx, actor, 'imap_ingest');
+            await recordServiceAudit(tx, actor, 'outreach.imap.partial_failure', row.id ?? row.workspace_id,
+              errorCode, { failures: messageFailures, failedFetchCount: incResult.failedUids.length });
+          });
+        } catch {
+          this.logger.warn(`IMAP_PARTIAL_FAILURE_AUDIT_FAILED workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'}`);
+        }
+        return;
+      }
+
+      this.backoff.recordSuccess(key);
+      await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, true, null, null, nextCursor);
+      return;
+    }
+
+    // 兼容路径：历史共享全局信箱或未实现 fetchIncremental 的测试替身沿用 UNSEEN + markSeen。
     let messages: OutreachImapMessage[];
     try {
       messages = await runWithHardTimeout(
@@ -676,9 +1574,10 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         { label: `IMAP fetchUnseen workspace=${row.workspace_id}` },
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const errorCode = safeImapErrorCode('IMAP', err);
       summary.errors += 1;
-      const backoffInfo = this.backoff.recordFailure(key, nowMs, message, {
+      const finishedAt = new Date();
+      const backoffInfo = this.backoff.recordFailure(key, finishedAt.getTime(), errorCode, {
         previousFailures: row.imap_consecutive_failures ?? 0,
         baseMs: this.backoffBaseMs(),
         maxMs: this.backoffMaxMs(),
@@ -686,19 +1585,20 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       await this.releaseMailboxLeaseTagged(
         row,
         leaseToken,
-        now,
+        finishedAt,
         false,
         backoffInfo.backoffUntil,
-        message,
+        errorCode,
       );
       this.logger.warn(
-        `IMAP 拉取失败已退避 workspace=${row.workspace_id} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}: ${message}`,
+        `IMAP 拉取失败已退避 workspace=${row.workspace_id} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
       );
       return;
     }
 
     let messageFailures = 0;
     for (const message of messages) {
+      if (Date.now() >= leaseUntilMs - LEASE_SAFETY_MARGIN_MS) break;
       try {
         if (isIsolatedByo && !row.id) throw new Error('IMAP_MAILBOX_ID_REQUIRED');
         const result = await this.ingest.ingestMailbox(actor, message.raw, {
@@ -726,13 +1626,14 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    const finishedAt = new Date();
     if (messageFailures) {
       const errorCode = 'IMAP_MESSAGES_NOT_ACKNOWLEDGED';
-      const retry = this.backoff.recordFailure(key, nowMs, errorCode, {
+      const retry = this.backoff.recordFailure(key, finishedAt.getTime(), errorCode, {
         previousFailures: row.imap_consecutive_failures ?? 0,
         baseMs: this.backoffBaseMs(), maxMs: this.backoffMaxMs(),
       });
-      await this.releaseMailboxLeaseTagged(row, leaseToken, now, false, retry.backoffUntil, errorCode);
+      await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, false, retry.backoffUntil, errorCode);
       try {
         await this.prisma.withWorkspace(row.workspace_id, async tx => {
           await requireServiceActor(tx, actor, 'imap_ingest');
@@ -745,6 +1646,6 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       return;
     }
     this.backoff.recordSuccess(key);
-    await this.releaseMailboxLeaseTagged(row, leaseToken, now, true, null, null);
+    await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, true, null, null);
   }
 }

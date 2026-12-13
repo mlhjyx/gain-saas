@@ -500,6 +500,29 @@ export class OutreachOAuthService {
         JSON.stringify(bundle),
         OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
       );
+      let prevImapUser = mailbox.address.trim().toLowerCase();
+      if (mailbox.credentialsCiphertext) {
+        try {
+          const prevRaw = this.crypto.decryptSecret(
+            statePayload.workspaceId,
+            mailbox.credentialsCiphertext,
+            OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
+          );
+          const prevBundle = JSON.parse(prevRaw) as StoredMailboxCredentials;
+          prevImapUser = (prevBundle.imapUsername || prevBundle.username || mailbox.address)
+            .trim()
+            .toLowerCase();
+        } catch {
+          prevImapUser = '';
+        }
+      }
+      const nextImapUser = mailbox.address.trim().toLowerCase();
+      const imapTargetChanged =
+        mailbox.authMode !== defaults.authMode ||
+        (mailbox.imapHost ?? null)?.toLowerCase() !== defaults.imapHost.toLowerCase() ||
+        (mailbox.imapPort ?? null) !== defaults.imapPort ||
+        prevImapUser !== nextImapUser;
+
       return tx.outreachMailbox.update({
         where: { id: mailbox.id },
         data: {
@@ -515,6 +538,19 @@ export class OutreachOAuthService {
           credentialsKeyId: keyId,
           credentialsUpdatedAt: now,
           oauthTokenExpiresAt: expiresAt,
+          imapConsecutiveFailures: 0,
+          imapBackoffUntil: null,
+          imapLastError: null,
+          ...(imapTargetChanged
+            ? {
+                imapUidValidity: null,
+                imapLastUid: null,
+                imapCursorFolder: null,
+                imapCursorSince: null,
+                imapLeaseToken: null,
+                imapLeaseUntil: null,
+              }
+            : {}),
         },
       });
     });

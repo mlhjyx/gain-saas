@@ -169,9 +169,16 @@ const schema = z.object({
   OUTREACH_IMAP_POLL_INTERVAL_MS: z.coerce
     .number()
     .int()
-    .min(30_000)
+    .min(10_000)
     .max(3_600_000)
-    .default(300_000),
+    .default(30_000),
+  // 回复页点击「刷新」触发工作空间 IMAP 增量同步的最短防抖冷却间隔（毫秒）。
+  OUTREACH_IMAP_MANUAL_SYNC_COOLDOWN_MS: z.coerce
+    .number()
+    .int()
+    .min(3_000)
+    .max(300_000)
+    .default(10_000),
   // 真实收件箱名（IMAP mailbox），不是邮箱地址；Gmail/Workspace 收件箱为 INBOX。
   OUTREACH_IMAP_MAILBOX: z.string().min(1).max(128).default('INBOX'),
   // Wave 3 I3：高并发弹性外联 Worker 并发池上限、单箱硬超时与租约/退避参数（PgBouncer 事务池安全）。
