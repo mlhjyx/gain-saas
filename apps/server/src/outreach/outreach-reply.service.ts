@@ -1,3 +1,4 @@
+import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
@@ -206,16 +207,16 @@ export class OutreachReplyService {
   }
 
   async recordInboundReply(
-    actor: OutreachActor<'imap_ingest'>, input: OutreachReplyInput, sendId: string, boundMailbox: boolean,
+    actor: OutreachActor<'imap_ingest'>, input: OutreachReplyInput, sendId: string, boundMailbox: boolean, deliveryNotice = false,
   ) {
     const observer = actor.kind === 'user' ? 'member' : boundMailbox ? 'bound_imap' : 'legacy_imap';
-    return this.persistReply(actor, input, { observer, sendId });
+    return this.persistReply(actor, input, { observer, sendId, deliveryNotice });
   }
 
   private async persistReply(
     actor: OutreachActor<'imap_ingest'>,
     input: OutreachReplyInput,
-    origin?: { observer: 'bound_imap' | 'legacy_imap' | 'member'; sendId: string },
+    origin?: { observer: 'bound_imap' | 'legacy_imap' | 'member'; sendId: string; deliveryNotice?: boolean },
   ) {
     const { workspaceId } = actor;
     if (!UUID_RE.test(input.contactRef)) {
@@ -241,12 +242,7 @@ export class OutreachReplyService {
           .filter((addr) => EMAIL_RE.test(addr) && addr.length <= 320),
       ),
     ].slice(0, 5);
-    const rawSnippet = input.snippet?.trim() || '';
-    const missingRefs = referredEmails.filter(
-      (addr) => !rawSnippet.toLowerCase().includes(addr),
-    );
-    const referralTag = missingRefs.length > 0 ? `[referred: ${missingRefs.join(', ')}]` : '';
-    const mergedSnippet = [rawSnippet, referralTag].filter(Boolean).join(' ').slice(0, 500) || null;
+    const mergedSnippet = buildReplySnippet(input.snippet, referredEmails);
     const externalId = input.externalId?.trim().slice(0, 256) || null;
     const receivedAt = input.receivedAt ? new Date(input.receivedAt) : new Date();
     if (!isOutcomeCalendarDate(receivedAt)) {
@@ -261,7 +257,7 @@ export class OutreachReplyService {
         ? input.suppress
         : shouldSuppressByDefault(kind, classification);
 
-    const shouldAutoStop = shouldAutoStopCompanyQueue(kind, classification);
+    const shouldAutoStop = !origin?.deliveryNotice && shouldAutoStopCompanyQueue(kind, classification);
     const commandId = outcomeCommandId(input.commandId);
     const digest = commandId && actor.kind === 'user' ? canonicalDigest({
       actor: actor.userId, contactRef: input.contactRef.toLowerCase(), kind, classification, recipientEmail,
@@ -540,7 +536,7 @@ export class OutreachReplyService {
         });
       }
       // 12-3 接缝：只有 REPLY 且显式给了 SAO 时回写弱信号，sourceEventId=reply.id 保证幂等。
-      if (legacy && saoId && kind === 'REPLY' && classification !== 'OUT_OF_OFFICE') {
+      if (legacy && saoId && kind === 'REPLY' && shouldAutoStop) {
         const existing = await tx.opportunityOutcome.findUnique({
           where: { saoId_sourceEventId: { saoId, sourceEventId: reply.id } },
           select: { id: true },

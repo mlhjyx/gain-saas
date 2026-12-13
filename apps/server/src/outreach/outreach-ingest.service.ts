@@ -18,7 +18,7 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
   MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
@@ -253,11 +253,10 @@ export class OutreachIngestService {
       }) : null;
       const review = route?.review ? route.review : null;
       const kind = review ? route!.kind : baseKind;
-      const intent = kind === 'REPLY'
-        ? (review && baseKind !== 'REPLY' ? null : baseIntent ?? classifyReplyIntent(email, excluded, { outbound: outboundDraft, mailboxAddress: opts.imap?.accountAddress }))
-        : null;
+      const intent = kind === 'REPLY' ? baseIntent : null;
       const automatic = kind === 'REPLY' && baseAutomatic;
-      const positiveVetoed = Boolean(review) || Boolean(assessment?.signals.length);
+      const positiveVetoed = Boolean(review) || Boolean(assessment?.signals.some(signal =>
+        signal.id !== 'refusal.decline' || intent?.intent !== 'REFERRAL_NEW_CONTACT'));
       const effectiveIntent = positiveVetoed && intent?.classification === 'POSITIVE' ? null : intent;
       const classification = automatic ? 'OUT_OF_OFFICE' : effectiveIntent?.classification ?? 'UNKNOWN';
       const leadId = thread?.touch?.delivery.leadId;
@@ -286,7 +285,8 @@ export class OutreachIngestService {
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
       if (review) await lockOutreachReplyStop(tx, workspaceId);
       const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
-        await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
+        await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId),
+          kind === 'REPLY' && classification === 'UNKNOWN' && !review && isPlainDeliveryNotice(email));
       if (suppressionQueueId) {
         effects.push(() => this.replies.syncQueuedSuppression(suppressionQueueId));
       }

@@ -176,6 +176,7 @@ const ADDRESS_REFUSAL =
 
 function possibleWithdrawal(text: string): boolean {
   if (EXCLUSION_LIST.test(text) || ADDRESS_REFUSAL.test(text)) return true;
+  text = text.replace(/\bemergency stop (?:switch|button|circuit)s?\b/gu, ' ');
   // Bounded overlap keeps long paragraphs linear even with repeated cues.
   for (let i = 0; i < text.length; i += 96) {
     const span = text.slice(i, i + 192);
@@ -186,6 +187,7 @@ function possibleWithdrawal(text: string): boolean {
 
 function matchSegment(folded: string): string[] {
   let text = folded;
+  text = text.replace(/\bavg\.? (?=monthly|annual|order|daily|weekly)|\bgdpr[- ]compliant\b/gu, ' ');
   for (const re of NEUTRALIZE) text = text.replace(re, ' ');
   const hits: string[] = possibleWithdrawal(text) ? ['refusal.stop_contact'] : [];
   for (const [id, re] of RULES) if (!hits.includes(id) && re.test(text)) hits.push(id);
@@ -211,6 +213,8 @@ export function assessRecipientReview(
   const masked = kept.split('\n')
     .map((line) => {
       const value = fold(line);
+      if (/^informationen nach art\.? 13 dsgvo zur datenverarbeitung bei [\p{L}\d &-]{1,90}\.?$/u.test(value) &&
+          !possibleWithdrawal(value) && !/\b(?:spam|abmahnung|anwalt|beschwerde)\b/u.test(value)) return ' '.repeat(line.length);
       // A single URL or mention of a newsletter cannot hide another sentence
       // reporting abuse. Still exclude standalone boilerplate below.
       return DISCLAIMER.test(value) && !possibleWithdrawal(value) && !/\b(?:spam|junk|phishing|pourriel)\b/u.test(value)
