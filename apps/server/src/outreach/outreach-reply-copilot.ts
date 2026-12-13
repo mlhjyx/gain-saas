@@ -1,5 +1,7 @@
 import {
   classifyReplyIntent,
+  requiresReplyReview,
+  NON_BUYING_REFERRAL_LOCAL_RE,
   type OutreachReplyIntent,
   type ParsedEmail,
 } from './outreach-email-ingest.js';
@@ -84,10 +86,10 @@ function extractReferredFromSnippet(snippet: string | null, recipientEmail: stri
   const excluded = new Set(recipientEmail ? [recipientEmail.trim().toLowerCase()] : []);
   const out = new Set<string>();
   const tagMatch = REFERRED_TAG_RE.exec(snippet);
-  const scanTarget = tagMatch ? `${tagMatch[1]}\n${snippet}` : snippet;
+  const scanTarget = tagMatch?.[1] ?? '';
   for (const m of scanTarget.matchAll(EMAIL_TOKEN_RE)) {
     const addr = m[1]!.toLowerCase();
-    if (!excluded.has(addr)) out.add(addr);
+    if (!excluded.has(addr) && !NON_BUYING_REFERRAL_LOCAL_RE.test(addr.split('@')[0]!)) out.add(addr);
   }
   return [...out].slice(0, 5);
 }
@@ -217,6 +219,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
   // 合规优先：退订/投诉/硬退/明确拒联绝不输出销售回复草稿。
   if (
     input.recipientReview ||
+    (input.classification === 'UNKNOWN' && requiresReplyReview(snippet)) ||
     input.kind === 'UNSUBSCRIBE' ||
     input.kind === 'COMPLAINT' ||
     input.kind === 'BOUNCE' ||
@@ -261,18 +264,22 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     textBody: snippet.replace(REFERRED_TAG_RE, '').trim(),
   };
   const analyzed = classifyReplyIntent(fakeEmail, [input.recipientEmail]);
+  const allowPositive = input.classification === 'POSITIVE';
   const effectiveIntent: OutreachReplyIntent =
     input.classification === 'OUT_OF_OFFICE'
       ? 'OUT_OF_OFFICE'
-      : analyzed.intent !== 'NONE'
+      : allowPositive && referredEmails.length > 0
+        ? 'REFERRAL_NEW_CONTACT'
+      : analyzed.intent !== 'NONE' && (analyzed.classification !== 'POSITIVE' || allowPositive)
         ? analyzed.intent
-        : input.classification === 'POSITIVE'
+        : allowPositive
           ? 'POSITIVE_INTEREST'
           : 'NONE';
 
-  const mergedReferred = [
-    ...new Set([...referredEmails, ...analyzed.referredEmails]),
-  ].slice(0, 5);
+  const mergedReferred =
+    effectiveIntent === 'REFERRAL_NEW_CONTACT'
+      ? (referredEmails.length ? referredEmails : analyzed.referredEmails)
+      : [];
 
   if (effectiveIntent === 'OUT_OF_OFFICE') {
     return {

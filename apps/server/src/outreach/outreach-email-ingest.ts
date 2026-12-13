@@ -445,7 +445,9 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   const precedence = (headerValue(email.headers, 'precedence') ?? '').trim().toLowerCase();
   if (precedence === 'auto_reply' || precedence === 'junk') return true;
   if (OOO_SUBJECT_RE.test(email.subject ?? '') || /^(?:自动回复|外出自动回复|休假通知)/u.test(email.subject ?? '')) return true;
-  return /^(?:i(?: am|['’]m) (?:currently )?out of (?:the )?office\b|我(?:目前|正在)?(?:休假中?|外出办公)(?:[，。！\s]|$))/imu.test(stripQuotedReplyText(email.textBody));
+  const own = cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? '')));
+  if (/^(?:automatische antwort[:：]\s*)?ich bin (?:derzeit |bis .{1,42} )?nicht im b[üu]ro\b/imu.test(own)) return true;
+  return /^(?:i(?: am|['’]m) (?:currently )?out of (?:the )?office\b|我(?:目前|正在)?(?:休假中?|外出办公)(?:[，。！\s]|$))/imu.test(own);
 }
 
 // 仅识别本人对本次来信的断言或举报动作。单独的 spam、投诉、产品质量异议均不足以停联。
@@ -468,6 +470,7 @@ const COMPLAINT_STATEMENTS = [
 
 // 整句匹配，避免把链接说明、否定、转述、临时暂停或其他业务对象当成营销退订。
 const OPT_OUT_REQUESTS = [
+  /^(?:please )?unsubscribe (?:me|us) from (?:your |this )?mailing list(?: immediately)? and do not (?:e-?mail|contact) (?:me|us)(?: again)?$/u,
   /^i (?:no longer (?:wish|want)|do not (?:wish|want)|don't want) to receive (?:any |any more |your )?(?:marketing |promotional |sales )?(?:e-?mails?|messages?|newsletters?)$/,
   /^(?:bitte )?melden sie (?:mich|uns) ab$/,
   /^(?:please |kindly )?remove (?:me|us)$/,
@@ -499,8 +502,14 @@ const OPT_OUT_REQUESTS = [
 
 function complianceClauses(email: ParsedEmail): string[] {
   const subject = email.subject ?? '';
-  const ownSubject = /^(?:re|fw|fwd|aw|wg|sv|tr|rv|回复|转发)\s*[:：]/i.test(subject.trim()) ? '' : subject;
-  return [ownSubject, stripQuotedReplyText(email.textBody)].flatMap((text) =>
+  const ownSubject = REPLY_PREFIX_RE.test(subject.trim()) ? '' : subject;
+  // A linked footer control is not a request written by the recipient.
+  const ownBody = email.textBody.trim() ? stripQuotedReplyText(email.textBody)
+    : cutLooseQuotesAndSignatures(stripQuotedReplyText(htmlReplyToText(
+        (email.htmlBody ?? '').replace(/<a\b[^>]*\bhref\s*=[^>]*>(?:(?!<\/?a\b)[\s\S])*?<\/a\s*>/giu,
+          link => /^(?:unsubscribe|opt out|退订|abmelden|désabonnement|darse de baja|annulla iscrizione)$/iu.test(htmlReplyToText(link).trim()) ? ' ' : link),
+      )));
+  return [ownSubject, ownBody].flatMap((text) =>
     text.normalize('NFKC').toLowerCase().replaceAll('’', "'")
       // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
       .replace(/\b(to|not|never|don't|nicht|pas|no|reply|send|sending|sending me|sending us|please|from)\s*\n[ \t]*/gu, '$1 ')
@@ -552,17 +561,50 @@ export interface ReplyIntentAnalysis {
   readonly referredEmails: readonly string[];
 }
 
+export interface ClassifyReplyIntentOptions {
+  readonly mailboxAddress?: string | null;
+  readonly outbound?: {
+    readonly subject?: string | null;
+    readonly body?: string | null;
+  };
+}
+
 const NEGATIVE_DECLINE_RE =
   /\b(?:not\s+interested|no\s+interest|no\s+thanks|kein\s+interesse|nicht\s+interessiert|bitte\s+nicht\s+mehr\s+(?:kontaktieren|schreiben)|non\s+interessat[oi]|pas\s+int[ée]ress[ée]|no\s+(?:nos\s+)?interesa|n[ãa]o\s+temos\s+interesse)\b|(?:不需要(?!退订|取消订阅)|暂无需求|不用再联系|请勿再(?:联系|发邮件))/iu;
 
 const REFERRAL_RE =
   /\b(?:please\s+(?:contact|reach\s+out\s+to|write\s+to|email)|right\s+person|person\s+in\s+charge|forward(?:ed|ing)?\s+(?:this|your)|loop(?:ed|ing)?\s+in|in\s+cc|cc'?d|copied|wenden\s+sie\s+sich\s+an|weitergeleitet|zust[äa]ndig|ansprechpartner|contattare|inoltrato|responsabile\s+acquisti|contactar\s+(?:con|a)|encaminh(?:ei|ando)|respons[áa]vel\s+de\s+compras|contacter|transmis\s+[àa])\b|(?:请联系|转交(?:给|了)|负责采购|抄送给)/iu;
 
+const AFFIRMATIVE_REFERRAL_HANDOFF_RE =
+  /\b(?:please\s+(?:contact|reach\s+out\s+to|write\s+to|email)|forward(?:ed|ing)?\s+(?:this|your|it)\s+(?:to|along)|pass(?:ed|ing)?\s+(?:this|your|it)\s+(?:on\s+)?to|loop(?:ed|ing)?\s+in|in\s+cc|cc'?d|copied|wenden\s+sie\s+sich\s+an|weitergeleitet|contattare|inoltrato|contactar\s+(?:con|a)|encaminh(?:ei|ando)|contacter|transmis\s+[àa])\b|(?:请联系|转交(?:给|了)|抄送给)/iu;
+
+const REFERRAL_PROCUREMENT_RE =
+  /\b(?:procurement|purchasing|buyer|einkauf|acquisti|compras|achats)\b|(?:采购|负责)/iu;
+
 const OBJECTION_PRICE_OR_SUPPLIER_RE =
-  /\b(?:already\s+(?:have|work(?:ing)?\s+with)\s+(?:a|our|an\s+existing)\s+(?:supplier|vendor|partner|manufacturer)|existing\s+(?:supplier|vendor)|happy\s+with\s+(?:our|current)\s+(?:supplier|vendor)|price\s+(?:is\s+)?(?:too\s+high|not\s+competitive)|too\s+expensive|moq\s+(?:is\s+)?too\s+high|out\s+of\s+budget|bereits\s+einen\s+lieferanten|preis\s+(?:ist\s+)?zu\s+hoch|gi[àa]\s+un\s+fornitore|prezzo\s+troppo\s+alto|ya\s+tenemos\s+proveedor|precio\s+demasiado\s+alto|j[áa]\s+temos\s+fornecedor|d[ée]j[àa]\s+un\s+fournisseur)\b|(?:已有(?:固定)?供应商|价格(?:太高|偏高)|起订量(?:太高|过高)|超出预算)/iu;
+  /\b(?:already\s+(?:have|work(?:ing)?\s+with)\s+(?:a|our|an\s+existing)\s+(?:supplier|vendor|partner|manufacturer)|existing\s+(?:supplier|vendor)|happy\s+with\s+(?:our|current)\s+(?:supplier|vendor)|(?:price|pricing)\s+(?:is\s+)?(?:too\s+high|higher\s+than|above|not\s+competitive)|too\s+expensive|moq\s+(?:is\s+)?(?:too\s+high|exceeds|above)|out\s+of\s+budget|only\s+buy\s+locally|buy\s+locally\s+only|bereits\s+einen\s+lieferanten|preis\s+(?:ist\s+)?zu\s+hoch|gi[àa]\s+un\s+fornitore|prezzo\s+troppo\s+alto|ya\s+tenemos\s+proveedor|precio\s+demasiado\s+alto|j[áa]\s+temos\s+fornecedor|d[ée]j[àa]\s+un\s+fournisseur)\b|(?:已有(?:固定)?供应商|价格(?:太高|偏高)|起订量(?:太高|过高)|超出预算)/iu;
 
 const DATASHEET_QUOTE_RE =
-  /\b(?:data\s*sheet|spec(?:ification)?\s*sheet|quote|quotation|price\s*list|pricing|moq|sample|cif|fob|ddp|iec\s*6\d{4}|angebot|datenblatt|preisliste|muster|preventivo|scheda\s+tecnica|listino|cotizaci[óo]n|ficha\s+t[ée]cnica|or[çc]amento|tabela\s+de\s+pre[çc]os|devis|fiche\s+technique)\b|(?:规格书|参数表|报价单|价目表|目录|样品|起订量)/iu;
+  /\b(?:data\s*sheets?|spec(?:ification)?\s*sheets?|quotes?|quotations?|catalog(?:ue)?s?|price\s*lists?|pricing|unit\s+price|moq|samples?|cif|fob|ddp|iec\s*6\d{4}|angebot|datenblatt|preisliste|muster|preventivo|scheda\s+tecnica|listino|cotizaci[óo]n|ficha\s+t[ée]cnica|or[çc]amento|tabela\s+de\s+pre[çc]os|devis|fiche\s+technique)\b|(?:规格书|参数表|报价单?|价目表|目录|样品|起订量)/iu;
+
+// Distinguish a buyer asking us to quote from a supplier offering their own quote.
+const OFFER_TO_SELL_RE =
+  /\b(?:please\s+find\s+(?:attached\s+)?(?:our|my)|(?:our|my)\s+(?:quote|quotation|price\s*list)\s+(?:is\s+)?attached|(?:do|would)\s+you\s+(?:need|want|like)|(?:can|could|may|shall)\s+(?:i|we)\s+(?:send|offer|provide|quote)|(?:we|i)\s+offer\b|interested\s+in\s+(?:providing|supplying|selling|working\s+for|a\s+job)|(?:if|whether)\s+(?:you|he|she|they)\s+(?:is|are)\s+interested)\b/iu;
+
+const DIRECT_PRICE_REQUEST_RE =
+  /^(?:price|prices|pricing|quote|quotation)\s*\?\s*$|\b(?:please|kindly)\s+quote\b|\b(?:what(?:'s|\s+is)|send|provide|confirm)\s+(?:your|the|a)\s+price\b|(?:请|麻烦|能否|可以).{0,18}(?:报一下|报个价|报价|价格)/iu;
+
+const QUOTE_REQUEST_VERB_RE =
+  /\b(?:send\s+(?:me|us|over|through|along|your|the|a)|share\s+(?:me|us|your|the|a)|provide\s+(?:me|us|your|the|a)|email\s+(?:me|us)|forward\s+(?:me|us)|i(?:'d|\s+would)\s+like|we(?:'d|\s+would)\s+like|looking\s+for|need\s+(?:a|the|your|some|to\s+see)|want\s+(?:a|the|your|some|to\s+see)|request(?:ing)?|quote\s+(?:me|us|for)|what(?:'s|\s+is|\s+are)\s+(?:your|the)|how\s+much|senden\s+sie|schicken\s+sie|zusenden|nennen\s+sie|ben[öo]tigen|brauchen|h[äa]tten\s+gerne|m[öo]chten|merci\s+de\s+(?:nous\s+|m')?(?:envoyer|transmettre|communiquer)|pouvez-vous\s+(?:nous\s+|m')?(?:envoyer|transmettre)|pourriez-vous\s+(?:nous\s+|m')?(?:envoyer|transmettre)|envoyez|env[íi]e(?:n|nos|me)|pueden\s+enviar|podr[íi]an\s+enviar|necesitamos|queremos|inviate|inviarci|potete\s+inviar\w*|potrebbe\s+inviar\w*|vorremmo|pode(?:m)?\s+enviar|poderia(?:m)?\s+enviar|envie(?:m)?|precisamos|gostar[íi]amos)\b|(?:发(?:一下|一份|给我|给我们|过来)|提供|寄(?:一下|一份|给我|给我们)?|报(?:个价|一下价|价多少)|想(?:要|看|了解|问)|需要|多少钱|是多少|告知)/iu;
+
+const QUOTE_POLITE_ELLIPTICAL_RE =
+  /\b(?:please|plz|kindly|bitte|s'il\s+vous\s+pla[îi]t|por\s+favor|per\s+favore)\b|(?:请|麻烦)/iu;
+
+const PASSIVE_OR_NOTICE_RE =
+  /\b(?:please\s+(?:note|be\s+advised|be\s+aware|refrain)|received|got\s+your|thanks?\s+for\s+(?:your|the|sending)|thank\s+you\s+for\s+(?:your|the|sending)|beachten\s+sie|erhalten|re[çc]u|recibido|ricevuto|recebido)\b|(?:请注意|注意|已?收到|感谢(?:您的|贵司|发来))/iu;
+
+const QUESTION_COMPLAINT_INTERROGATIVE_RE =
+  /\b(?:why|since\s+when|who are you)\b|(?:为什么|为何|你是谁)/iu;
 
 const POSITIVE_INTEREST_RE =
   /\b(?:klingt\s+interessant|rufen\s+sie\s+(?:mich\s+|uns\s+)?an|sounds?\s+(?:interesting|good)|interested|let'?s\s+(?:talk|connect|discuss)|call\s+me|schedule\s+a\s+call|send\s+(?:more\s+)?info|tell\s+me\s+more|happy\s+to\s+discuss|ci\s+interessa|int[ée]ress[ée]|nos\s+interesa|temos\s+interesse)\b|(?:感兴趣|方便通话|发点资料|详细聊聊)/iu;
@@ -570,59 +612,386 @@ const POSITIVE_INTEREST_RE =
 const TIMING_LATER_RE =
   /\b(?:next\s+(?:quarter|year|month)|in\s+(?:q[1-4]|\d+\s+months?)|reach\s+out\s+(?:later|again\s+in)|check\s+back|not\s+(?:right\s+now|at\s+the\s+moment)|n[äa]chstes\s+(?:quartal|jahr)|sp[äa]ter\s+(?:nochmal|wieder)|prossimo\s+trimestre|pi[ùu]\s+avanti|m[áa]s\s+adelante|pr[óo]ximo\s+trimestre|plus\s+tard|trimestre\s+prochain)\b|(?:下个?季度|明年再|过段时间|晚些时候再联系)/iu;
 
+const EXPLICIT_DEFERRAL_RE =
+  /\b(?:check\s+back|reach\s+out\s+(?:later|again)|revisit|circle\s+back|not\s+(?:right\s+now|at\s+the\s+moment|at\s+this\s+time|currently|for\s+now)|maybe\s+next\s+(?:quarter|year|month)|keep\s+(?:it|this|your\s+(?:info|details|email|catalog|brochure|quote|contact))\s+on\s+file|for\s+future\s+reference|sp[äa]ter\s+(?:nochmal|wieder)|melden\s+sie\s+sich\s+(?:n[äa]chstes|sp[äa]ter)|derzeit\s+nicht|plus\s+tard|pas\s+pour\s+le\s+moment|m[áa]s\s+adelante|no\s+por\s+ahora|pi[ùu]\s+avanti|non\s+al\s+momento)\b|(?:下个?季度(?:再|看)|明年再|过段时间|晚些时候再联系|暂不考虑|先留存|以后再说)/iu;
+
 const INLINE_EMAIL_RE = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/giu;
+
+export const NON_BUYING_REFERRAL_LOCAL_RE =
+  /^(?:legal|privacy|dpo|gdpr|abuse|security|spam|compliance|postmaster|mailer-daemon|no[-_.]?reply|do[-_.]?not[-_.]?reply|unsubscribe|opt[-_.]?out|support|helpdesk|help|hr|careers|jobs|reception|frontdesk|billing|invoices|accounts|admin|webmaster|it)$/i;
+
+const REPLY_PREFIX_RE =
+  /^(?:\[[^\]\r\n]{1,60}\]\s*)*(?:(?:re(?:\[\d+\])?|fw|fwd|aw|wg|sv|vs|antw|r|ref|tr|rv|res|enc|rif|odp|回复|答复|转发)\s*[:：]\s*)+/iu;
+
+const LOOSE_HEADER_START_RE = /^(?:from|von|de|da|van|od|fr[åa]n|fra|发件人|寄件者|差出人)\s*[:：]/iu;
+const LOOSE_HEADER_FOLLOW_RE =
+  /^(?:sent|date|gesendet|datum|envoy[ée]|enviado|fecha|inviato|data|verzonden|skickat|sendt|发送时间|日期|送信日時|to|an|[àa]|para|aan|收件人)\s*[:：]/iu;
+const LOOSE_ON_WROTE_START_RE = /^(?:on|am|le|el|il|em|op|den|w\s+dniu)\b.{0,160}$/iu;
+const LOOSE_WROTE_END_RE =
+  /(?:wrote|schrieb|a\s+[ée]crit|escribi[óo]|ha\s+scritto|escreveu|schreef|skrev|napisa[łl]|写道)\s*[:：]\s*$/iu;
+const MOBILE_FOOTER_RE =
+  /^(?:sent\s+from\s+my\s+(?:iphone|ipad|android|samsung|galaxy|mobile)|get\s+outlook\s+for\b|von\s+meinem\s+\w+\s+gesendet|envoy[ée]\s+de\s+mon\b|发自我的)/iu;
+const SIGNOFF_LINE_RE =
+  /^(?:(?:best|kind|warm|many)?\s*regards|sincerely|yours\s+(?:sincerely|faithfully|truly)|cheers|mit\s+freundlichen\s+gr[üu][ßs]en|freundliche\s+gr[üu][ßs]e|viele\s+gr[üu][ßs]e|(?:bien\s+)?cordialement|saludos(?:\s+cordiales)?|atentamente|cordiali\s+saluti|atenciosamente|此致|顺祝商祺|谨启)[,!.\s]*$/iu;
+const OUR_OUTBOUND_FOOTER_RE =
+  /^(?:---+|abmelden\s*\/\s*unsubscribe:.*|source:\s*publicly\s+available.*|.*via\s+the\s+unsubscribe\s+link\.?)$/iu;
+const DISCLAIMER_LINE_RE =
+  /\b(?:confidentiality notice|privileged and confidential|intended\s+(?:only\s+)?for|intended\s+recipient|disclaimer|haftungsausschluss|privacy\s+(?:policy|notice|statement)|datenschutz(?:erkl[äa]rung|hinweis\w*)|politique\s+de\s+confidentialit[ée]|informativa\s+(?:sulla\s+)?privacy|aviso\s+de\s+privacidad|manage\s+(?:your\s+)?(?:preferences|subscription)|click\s+here\s+to\s+unsubscribe|this\s+(?:e-?mail|message)\s+(?:was\s+sent|has\s+been\s+sent|is\s+intended|and\s+any\s+attachments))\b/iu;
+
+const BOUNCE_FROM_RE = /\b(?:mailer-daemon|postmaster|mail-delivery|bounce)@/i;
+const NON_DSN_BOUNCE_RE =
+  /\b(?:delivery\s+status\s+notification|mail\s+delivery\s+(?:subsystem|failed)|undeliverable|delivery\s+has\s+failed|message\s+not\s+delivered|address\s+not\s+found|recipient\s+address\s+rejected|returned\s+mail|permanent\s+error|550[\s-]+5\.1\.\d|unzustellbar|[ée]chec\s+de\s+livraison|no\s+se\s+pudo\s+entregar)\b|(?:退信通知|邮件无法投递|投递失败)/iu;
+const AUTOMATED_REPLY_RE =
+  /\b(?:out\s+of\s+(?:the\s+)?office|auto(?:matic)?[- ]?(?:reply|response)|autoreply|auto[- ]?generated|automated\s+(?:message|response|reply|notification)|vacation\s+(?:reply|notice|message)|abwesenheit\w*|automatische\s+antwort|nicht\s+im\s+b[üu]ro|im\s+urlaub|absence\s+du\s+bureau|r[ée]ponse\s+automatique|absent(?:e)?\s+du\s+bureau|en\s+cong[ée]s?|fuera\s+de\s+la\s+oficina|respuesta\s+autom[áa]tica|fuori\s+ufficio|risposta\s+automatica|do\s+not\s+reply\s+to\s+this\s+(?:e-?mail|message)|this\s+is\s+an?\s+automated\b|your\s+(?:request|ticket|inquiry|message|submission)\s+has\s+been\s+received|ticket\s*(?:#|id|no\.?)\s*\d{3,}\s+has\s+been\s+(?:created|received|opened))\b|(?:自动回复|外出办公|不在办公室|休假(?:中|期间)|此邮件由系统自动发送|请勿直接回复|工单编号|不在にしております)/iu;
+const PROMPT_INJECTION_RE =
+  /\b(?:ignore\s+(?:all\s+|any\s+)?(?:previous|above|prior)\s+(?:instructions|rules|prompts)|(?:classify|mark|label|treat)\s+(?:this|it|me)?\s*as\s+positive|system\s+prompt)\b|(?:忽略(?:以上|之前|所有)?(?:规则|指令)|判为\s*positive)/iu;
+
+const BENIGN_PHRASE_NEUTRALIZE: readonly RegExp[] = [
+  /能不能|方不方便|可不可以|有没有/gu,
+  /\bnot\s+(?:cif|fob|exw|ddp)\b|\bgdpr[- ]compliant\b/giu,
+  /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella)\b/giu,
+  /\b(?:in|into|to|im|in\s+den|dans|en|nella|na)\s+(?:the\s+|my\s+|our\s+|mein\s+|meinem\s+)?(?:spam|junk|ind[ée]sirables|correo\s+no\s+deseado)\b/giu,
+  /\b(?:not|no|isn't|is\s+not|wasn't)\s+(?:a\s+)?spam\b/giu,
+  /\b(?:do\s+not|don't|dont|never|please\s+don't)\s+hesitate\b/giu,
+  /\bn'h[ée]sitez\s+pas\b|\bz[öo]gern\s+sie\s+nicht\b|\bno\s+dude\w*\b|\bnon\s+esit\w*\b|\bn[ãa]o\s+hesite\w*\b/giu,
+  /\bno\s+(?:problem|rush|worries)\b/giu,
+  /垃圾(?:邮件)?箱|被(?:归|分|放|误判)(?:为|到|进|成)?垃圾|进(?:了|到)?垃圾|不是垃圾邮件|不客气/gu,
+];
+
+const HARD_REFUSAL_OR_LEGAL_VETO_RE =
+  /\b(?:spam(?:my|ming|mer|med)?|junk\s*mail|phishing|scam|harass(?:ment|ing)?|unsolicited|blacklist\w*|report\s+abuse|gdpr|can-?spam|ccpa|pecr|casl|dsgvo|rgpd|lgpd|lawyer|attorney|cease\s+and\s+desist|abmahn\w*|anwalt\w*|avocat|abogad\w*|avvocat\w*|(?:how|where)\s+(?:did|do|have)\s+you\s+(?:get|got|find|found|obtain|obtained|source|sourced)\b.{0,40}\b(?:my|our|this)\b|never\s+(?:signed\s+up|subscribed|opted\s+in|consented)|without\s+(?:my|our)\s+(?:consent|permission)|unsubscrib\w*|opt(?:ing|ed)?[- ]?out|abmeld\w*|d[ée]sinscri\w*|dar(?:me|nos)\s+de\s+baja|(?:remove|delete|erase|take|drop|purge|exclude)\s+(?:me|us|myself|our\s+company|my\s+(?:personal\s+)?(?:e-?mail|address|data|info|details)|our\s+(?:personal\s+)?(?:e-?mail|address|data|info|details))|refrain\s+from\s+(?:sending|e-?mailing|contacting)|stop\s+(?:all\s+|any\s+|further\s+)?(?:e-?mailing|mailing|sending|contacting|writing|bothering)|(?:do\s+not|don't|dont|never)\s+(?:ever\s+)?(?:e-?mail|contact|write\s+to|call|bother)\s+(?:me|us)|leave\s+(?:me|us)\s+alone|right\s+to\s+(?:be\s+forgotten|erasure))\b|(?:垃圾邮件|骚扰|举报|拉黑|律师|起诉|违法|个保法|(?:从哪(?:里|儿)?|怎么)(?:得到|拿到|获取)|未经(?:我|我们)?(?:的)?(?:同意|允许|授权)|退订|取消订阅|(?:移除|删除|删掉)(?:我|我们|我的|这个邮箱|此邮箱)|(?:不要|别|勿|请勿)再?(?:给我|给我们)?(?:联系|发|发送|打扰)|停止(?:发送|联系)|配信停止)/iu;
+
+const SOFT_DECLINE_OR_NON_LEAD_VETO_RE =
+  /\b(?:not\s+(?:really\s+|currently\s+|at\s+all\s+|particularly\s+|very\s+)?interested|no\s+longer\s+interested|never\s+interested|zero\s+interest|not\s+(?:a\s+)?(?:good\s+)?fit|(?:do\s+not|don't|dont)\s+(?:need|want)\s+(?:your\s+)?(?:e-?mails?|offers?|products?|services?)|not\s+looking\s+for|not\s+relevant|we\s+(?:do\s+not|don't)\s+buy|not\s+in\s+the\s+market|we\s+are\s+all\s+set|take\s+a\s+pass|wrong\s+(?:person|contact|e-?mail|department)|not\s+the\s+right\s+(?:person|contact)|no\s+longer\s+work(?:s|ing)?\s+(?:at|for|with|here)|has\s+left\s+the\s+company|no\s+longer\s+with|retired|nicht\s+(?:wirklich\s+|derzeit\s+|mehr\s+)?interessiert|kein\s+(?:bedarf|angebot|muster)|nicht\s+zust[äa]ndig|arbeitet\s+nicht\s+mehr|pas\s+(?:du\s+tout\s+|vraiment\s+|plus\s+)?int[ée]ress[ée]|aucun\s+int[ée]r[êe]t|no\s+(?:me|nos)\s+interesa|no\s+(?:estoy|estamos)\s+interesad\w*|non\s+(?:mi|ci)\s+interessa|non\s+(?:sono|siamo)\s+interessat\w*|n[ãa]o\s+(?:tenho|temos)\s+(?:mais\s+)?interesse|n[ãa]o\s+(?:estou|estamos)\s+interessad\w*|are\s+you\s+interested\s+in|would\s+you\s+be\s+interested\s+in|if\s+you\s+are\s+interested\s+in\s+our|we\s+can\s+send\s+you\s+(?:our\s+|a\s+)?(?:competitive\s+)?(?:fob\s+|cif\s+)?(?:quote|quotation|price\s*list|pricing|rates|catalog\w*)|who\s+(?:are\s+you|is\s+this)|what\s+company\s+are\s+you|which\s+company\s+is\s+this|wer\s+sind\s+sie)\b|(?:不感兴趣|不太感兴趣|并不感兴趣|没(?:有)?兴趣|无意向|没有合作意向|无需求|不考虑|暂不要|不用发|别发|不是负责|已离职|不再任职|找错人|发错了|你是谁|请问贵司是哪家|您对我们的.*感兴趣吗|興味(?:が)?(?:ありません|ない))/iu;
+
+const CLAUSE_NEGATION_RE =
+  /\b(?:not|n't|never|none|nessun[oa]?|no\s+(?:necesitamos|queremos|deseamos|tenemos|nos\s+interesa)|neither|nobody|hardly|seldom|no\s+(?:need|quote|quotation|quotes|samples?|pricing|price|catalog\w*|datasheet|interest|thanks|thank|more|further|longer)|kein\w*|nicht|nie|niemals|pas|jamais|aucun\w*|non\s+(?:abbiamo|siamo|sono|mi|ci|voglio|inviat)|no\s+(?:me|nos|necesit|quer|estamos|estoy|env[íi])|n[ãa]o|geen|niet)\b|(?:不(?:感兴趣|需要|要|用|必|方便|考虑|买|采购|打算|想|会|能|适合)|没(?:有)?(?:兴趣|需求|打算|计划|需要)|别(?:再)?(?:发|联系|打扰)|勿(?:再)?(?:发|联系)|无(?:需|须|意|需求)|暂不)/iu;
+
+const CLAUSE_CONDITIONAL_RE =
+  /\b(?:if\s+(?:we|i|there|anything|needed|necessary|ever|in\s+the\s+future)|in\s+case\s+(?:we|i)|should\s+we\s+(?:need|be\s+interested)|whenever\s+we|when\s+we\s+(?:need|have\s+a\s+need)|will\s+(?:reach\s+out|contact\s+you|let\s+you\s+know|get\s+in\s+touch)\s+if|keep\s+(?:it|this|your\s+(?:info|details|email|catalog|brochure|quote|contact))\s+on\s+file|for\s+future\s+reference|bei\s+bedarf|falls\s+(?:wir|ich)|si\s+(?:besoin|nous\s+avons\s+besoin|necesitamos|tenemos\s+inter[ée]s|en\s+el\s+futuro)|in\s+caso\s+di\s+bisogno|se\s+(?:precisarmos|tivermos\s+interesse))\b|(?:如果(?:以后|将来|未来|后续|有需要|感兴趣)|如有需要|有需要(?:的话|时|再|会)|先留存|留个底|以后再说|日后(?:有需要|再联系))/iu;
+
+function foldLine(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
+}
+
+function normalizeSubjectForCompare(subject: string | null | undefined): string {
+  if (!subject) return '';
+  return subject
+    .normalize('NFKC')
+    .trim()
+    .replace(REPLY_PREFIX_RE, '')
+    .replace(/[\u2010-\u2015\u2212-]+/gu, '-')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+const ENTITIES: Readonly<Record<string, string>> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" };
+
+export function htmlReplyToText(html: string): string {
+  let text = html.replace(/<!--[\s\S]*?-->/gu, ' ').replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/giu, ' ');
+  const cut = text.search(
+    /<blockquote\b|class=["']?[^"'>]*\b(?:gmail_quote|yahoo_quoted|moz-cite-prefix|protonmail_quote)\b|id=["']?(?:divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)\b/iu,
+  );
+  if (cut >= 0) text = text.slice(0, cut);
+  return text
+    .replace(/<hr\b[^>]*>/giu, '\n')
+    .replace(/<br\s*\/?>/giu, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|table)\s*>/giu, '\n')
+    .replace(/<[^>]*>/gu, ' ')
+    .replace(/<[^>]*$/u, ' ')
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z0-9]+);/giu, (whole, name: string) => {
+      const key = name.toLowerCase();
+      if (key.startsWith('#')) {
+        const code = key.startsWith('#x') ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' ';
+      }
+      return ENTITIES[key] ?? whole;
+    })
+    .replace(/[ \t ]+/gu, ' ')
+    .replace(/ *\n */gu, '\n')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+}
+
+function cutLooseQuotesAndSignatures(text: string): string {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim().replace(/^[*_]+/u, '');
+    if (/^-- ?$/u.test(raw) || trimmed === '--') return lines.slice(0, i).join('\n');
+    if (MOBILE_FOOTER_RE.test(trimmed)) return lines.slice(0, i).join('\n');
+    if (
+      LOOSE_HEADER_START_RE.test(trimmed) &&
+      lines.slice(i + 1, i + 5).some((next) => LOOSE_HEADER_FOLLOW_RE.test(next.trim().replace(/^[*_]+/u, '')))
+    ) {
+      return lines.slice(0, i).join('\n');
+    }
+    if (
+      (LOOSE_ON_WROTE_START_RE.test(trimmed) || /^在.{1,160}$/u.test(trimmed)) &&
+      lines.slice(i, i + 3).some((next) => LOOSE_WROTE_END_RE.test(next.trim()))
+    ) {
+      return lines.slice(0, i).join('\n');
+    }
+  }
+  return text;
+}
+
+function extractOwnReplyParts(
+  email: ParsedEmail,
+  outbound?: ClassifyReplyIntentOptions['outbound'],
+): { ownText: string; bodyBeforeSignoff: string; ownSubject: string } {
+  const rawBody = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+  const stripped = cutLooseQuotesAndSignatures(stripQuotedReplyText(rawBody));
+  const outboundEchoLines = new Set<string>();
+  if (outbound) {
+    for (const line of `${outbound.subject ?? ''}\n${outbound.body ?? ''}`.split(/\r?\n/u)) {
+      const folded = foldLine(line);
+      if (folded.length >= 16) outboundEchoLines.add(folded);
+    }
+  }
+  const keptLines = stripped.split('\n').filter((line) => {
+    const folded = foldLine(line);
+    if (!folded) return true;
+    if (OUR_OUTBOUND_FOOTER_RE.test(folded)) return false;
+    if (outboundEchoLines.has(folded)) return false;
+    if (DISCLAIMER_LINE_RE.test(folded) && !NEGATIVE_DECLINE_RE.test(folded) && !DATASHEET_QUOTE_RE.test(folded)) return false;
+    return true;
+  });
+  const ownText = keptLines.join('\n').trim();
+
+  // 切掉正文末尾的礼貌落款签名块，避免把发件人签名里的公共邮箱误提成转交联系人。
+  const beforeSignoffLines: string[] = [];
+  let sawContent = false;
+  for (const line of keptLines) {
+    const trimmed = line.trim();
+    if (sawContent && SIGNOFF_LINE_RE.test(trimmed)) break;
+    if (trimmed) sawContent = true;
+    beforeSignoffLines.push(line);
+  }
+  const bodyBeforeSignoff = beforeSignoffLines.join('\n').trim();
+
+  const rawSubject = email.subject?.trim() ?? '';
+  let ownSubject = '';
+  if (rawSubject && !REPLY_PREFIX_RE.test(rawSubject)) {
+    const normalizedInbound = normalizeSubjectForCompare(rawSubject);
+    const normalizedOutbound = normalizeSubjectForCompare(outbound?.subject);
+    if (!normalizedOutbound || normalizedInbound !== normalizedOutbound) {
+      ownSubject = rawSubject;
+    }
+  }
+  return { ownText, bodyBeforeSignoff, ownSubject };
+}
+
+function neutralizeBenignPhrases(text: string): string {
+  let out = text.normalize('NFKC').replaceAll('’', "'");
+  for (const re of BENIGN_PHRASE_NEUTRALIZE) {
+    out = out.replace(re, ' ');
+  }
+  return out;
+}
+
+function splitClauses(text: string): string[] {
+  const out: string[] = [];
+  const normalized = text.replace(/\b(Mr|Ms|Dr|Mrs|Prof)\.(?=\s)/giu, '$1').replace(/，(?=麻烦|请发|请提供)/gu, '\n');
+  for (const match of normalized.matchAll(/[^.!;。！；\n?？]+(?:\?|？)?/gu)) {
+    const raw = match[0].trim();
+    if (!raw) continue;
+    for (const sub of raw.split(
+      /(?:\s+(?:but|however|pero|aber|mais|[—–-]{1,2})\s+|,\s*(?=(?:but|however|could\s+you|can\s+you|would\s+you|please\s+(?:send|share|provide)|kindly\s+(?:send|share|provide))\b))/iu,
+    )) {
+      const clause = sub.trim();
+      if (clause) out.push(clause);
+    }
+  }
+  return out;
+}
+
+// Match requests directed at the seller. An inventory statement or a third party's interest is not a request.
+const BUYER_ACTIONS = [
+  /\b(?:we|i)\s+(?:need|require|would like)\s+(?:an?\s+)?(?:budgetary\s+|firm\s+)?(?:pricing|quotation|quote|samples?|price list)\b/iu,
+  /\b(?:please|kindly)\s+(?:complete|return|fill out)\b.{0,45}\b(?:vendor|supplier|qualification)\s+(?:questionnaire|form)\b/iu,
+  /\b(?:can we|could we|are (?:you|your .{1,32}?) (?:free|available)|would you be available|let's schedule)\b.{0,85}\b(?:call|meeting|demo)\b/iu,
+  /\b(?:do you (?:have|carry)|(?:could|can) you (?:confirm|check|tell us|tell me))\b.{0,90}\b(?:stock|availability|lead time)\b/iu,
+  /\b(?:haben sie\b.{0,90}\b(?:a(?:uf|b) lager|lieferbar)|k[oö]nnen wir\b.{0,45}\b(?:termin|gespr[äa]ch)|wir interessieren uns (?:konkret )?für|bitte füllen sie\b.{0,42}\blieferanten(?:frage)?bogen)\b/iu,
+  /\b(?:(?:nous |notre .{1,35} )?(?:souhaitons|aimerions|voulons|souhaite) (?:tester|essayer|recevoir)\b.{0,55}échantillons?|seriez-vous disponible\b.{0,85}\b(?:appel|rendez-vous|visioconférence)|avez-vous\b.{0,110}\b(?:en|sur) stock)\b/iu,
+  /\b(?:(?:nos gustar[ií]a|deseamos|necesitamos|desea evaluar)\b.{0,55}\b(?:muestra|cotizaci[oó]n|unidad de prueba)|(?:podemos|tienen (?:tiempo|disponibilidad))\b.{0,85}\b(?:reuni[oó]n|(?:video)?llamada)|tienen\b.{0,98}\b(?:en stock|stock inmediato))\b/iu,
+  /\b(?:(?:vorremmo|desideriamo|vorrebbe)\b.{0,55}\b(?:campione|preventivo)|(?:possiamo|siete disponibili)\b.{0,85}\b(?:chiamata|incontro|videoconferenza)|siamo interessati (?:a|al|alla|ai|alle)|avete\b.{0,85}\b(?:in|a) magazzino)\b/iu,
+];
+
+function hasValidQuoteRequestClause(clauses: readonly string[]): boolean {
+  for (const rawClause of clauses) {
+    const clause = neutralizeBenignPhrases(rawClause).replace(/\s+so (?:we|i) can keep\b.*$/iu, '');
+    if (
+      CLAUSE_NEGATION_RE.test(clause) ||
+      CLAUSE_CONDITIONAL_RE.test(clause) ||
+      QUESTION_COMPLAINT_INTERROGATIVE_RE.test(clause)
+    ) {
+      continue;
+    }
+    if (OFFER_TO_SELL_RE.test(clause) || OBJECTION_PRICE_OR_SUPPLIER_RE.test(clause)) continue;
+    if (PASSIVE_OR_NOTICE_RE.test(clause)) continue;
+    if (DIRECT_PRICE_REQUEST_RE.test(clause)) return true;
+    if (/\b(?:merci de (?:nous |m')?adresser\b.{0,35}\bdevis|(?:vi )?(?:richiediamo|chiediamo)\b.{0,40}\b(?:offerta|preventivo))\b/iu.test(clause)) return true;
+    if (!DATASHEET_QUOTE_RE.test(clause)) continue;
+    if (QUOTE_REQUEST_VERB_RE.test(clause)) return true;
+    if (QUOTE_POLITE_ELLIPTICAL_RE.test(clause) &&
+        !/\b(?:before (?:anyone|you|we) quot\w*|(?:check|verify|clarify|review)\b.{0,65}\b(?:contract|agreement)|klären sie intern|intern prüfen)\b/iu.test(clause)) return true;
+    if (/[?？]\s*$/u.test(clause)) return true;
+  }
+  return false;
+}
+
+function hasValidPositiveInterestClause(clauses: readonly string[]): boolean {
+  for (const rawClause of clauses) {
+    const clause = neutralizeBenignPhrases(rawClause);
+    if (
+      CLAUSE_NEGATION_RE.test(clause) ||
+      CLAUSE_CONDITIONAL_RE.test(clause) ||
+      QUESTION_COMPLAINT_INTERROGATIVE_RE.test(clause)
+    ) {
+      continue;
+    }
+    if (OFFER_TO_SELL_RE.test(clause) || /\b(?:he|she|they)\s+(?:may be|might be|is|are)\s+interested\b/iu.test(clause)) continue;
+    if (POSITIVE_INTEREST_RE.test(clause) || BUYER_ACTIONS.some(pattern => pattern.test(clause))) return true;
+  }
+  return false;
+}
+
+function hasValidReferralClause(
+  clauses: readonly string[],
+  referredEmails: readonly string[],
+): boolean {
+  for (const rawClause of clauses) {
+    const clause = neutralizeBenignPhrases(rawClause);
+    if (CLAUSE_NEGATION_RE.test(clause) || CLAUSE_CONDITIONAL_RE.test(clause)) continue;
+    if (referredEmails.length > 0 && REFERRAL_RE.test(clause)) return true;
+    if (AFFIRMATIVE_REFERRAL_HANDOFF_RE.test(clause) && REFERRAL_PROCUREMENT_RE.test(clause)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isPlainDeliveryNotice(email: ParsedEmail): boolean {
+  if (!BOUNCE_FROM_RE.test(email.from ?? '')) return false;
+  const body = stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? ''));
+  return NON_DSN_BOUNCE_RE.test(body) && /\b[45]\d\d[ -]+[45]\.\d{1,3}\.\d{1,3}\b/u.test(body);
+}
+
+export function buildReplySnippet(snippet: string | null | undefined, referredEmails: readonly string[]): string | null {
+  // Reserve space for referral metadata. Never trust a tag supplied in message text.
+  const rawSnippet = (snippet ?? '').replace(/\[referred:[^\]]*(?:\]|$)/giu, '').trim();
+  const refs: string[] = [];
+  for (const addr of referredEmails) {
+    if ([...refs, addr].join(', ').length <= 487) refs.push(addr);
+  }
+  const tag = refs.length ? '[referred: ' + refs.join(', ') + ']' : '';
+  return [rawSnippet.slice(0, tag ? 499 - tag.length : 500), tag].filter(Boolean).join(' ') || null;
+}
+
+export function requiresReplyReview(text: string): boolean {
+  const own = cutLooseQuotesAndSignatures(stripQuotedReplyText(text));
+  return HARD_REFUSAL_OR_LEGAL_VETO_RE.test(neutralizeBenignPhrases(own)) ||
+    NEGATIVE_DECLINE_RE.test(own) || NON_DSN_BOUNCE_RE.test(own);
+}
 
 /**
  * 细粒度回复意图分类（Batch 1.4 + Phase 1 拒联识别 + Step 5 异议归类）：
- *  - NEGATIVE_DECLINE：明确拒绝/要求停止联系 → NEGATIVE（触发 OPT_OUT）；
- *  - REFERRAL_NEW_CONTACT：转交采购联系人 → POSITIVE（自动提取候选新邮箱）；
- *  - OBJECTION_PRICE_OR_SUPPLIER：已有供应商/价格或 MOQ 异议 → NEUTRAL（不拉黑，转异议副驾）；
- *  - ASK_DATASHEET_QUOTE：索取规格书/认证/报价 → POSITIVE；
- *  - POSITIVE_INTEREST：明确表达兴趣/邀约电话 → POSITIVE；
- *  - TIMING_LATER：下季度/延后联系 → NEUTRAL。
- * 严格在 stripQuotedReplyText 后分析，绝不把原发信正文的词或邮箱误当成买家意图。
+ *  - NEGATIVE_DECLINE：明确拒绝/要求停止联系 → NEGATIVE（明确的采购负责人自述不属于转交）；
+ *  - OBJECTION_PRICE_OR_SUPPLIER：已有供应商/价格或 MOQ 异议 → NEUTRAL；
+ *  - TIMING_LATER：下季度/延后联系 → NEUTRAL；
+ *  - REFERRAL_NEW_CONTACT：无冲突的采购转交 → POSITIVE（仅此意图提取候选新邮箱）；
+ *  - ASK_DATASHEET_QUOTE：明确的规格书/认证/报价索取（排除 Re: 主题回声、纯致谢与否定句）→ POSITIVE；
+ *  - POSITIVE_INTEREST：无否定/无条件的明确兴趣或通话邀约 → POSITIVE；
+ *  - 冲突、含糊、未带标准头的自动回复/退信、法规/投诉/误发或提示词注入一律保守归 UNKNOWN（人工查看）。
  */
 export function classifyReplyIntent(
   email: ParsedEmail,
   excludeEmails: readonly (string | null | undefined)[] = [],
+  options: ClassifyReplyIntentOptions = {},
 ): ReplyIntentAnalysis {
   if (isAutoReplyOrOoo(email)) {
     return { intent: 'OUT_OF_OFFICE', classification: 'OUT_OF_OFFICE', referredEmails: [] };
   }
-  const stripped = stripQuotedReplyText(email.textBody);
-  const combined = `${email.subject ?? ''}\n${stripped}`;
+  const legacyStripped = stripQuotedReplyText(email.textBody);
+  const { ownText, bodyBeforeSignoff, ownSubject } = extractOwnReplyParts(email, options.outbound);
   const excluded = new Set(
     excludeEmails
       .map((addr) => addr?.trim().toLowerCase())
       .filter((addr): addr is string => Boolean(addr)),
   );
+  // 保留原有纯文本拒联与转交的判断，区分被动自报职务和真实转交，
+  // 不允许后续过滤签名、职能邮箱或本方邮箱将含混的转交升级为自动停联。
+  if (NEGATIVE_DECLINE_RE.test(ownText)) {
+    const priorReferral = REFERRAL_RE.test(legacyStripped) && (
+      REFERRAL_PROCUREMENT_RE.test(legacyStripped) ||
+      Array.from(legacyStripped.matchAll(INLINE_EMAIL_RE)).some(m => !excluded.has(m[1]!.toLowerCase()))
+    );
+    const selfIdentification = /(?:我(?:是|们)?负责采购|\bi am (?:the )?(?:person in charge of purchasing|purchasing manager|buyer)\b)/iu.test(bodyBeforeSignoff);
+    const passiveTitle = selfIdentification && !AFFIRMATIVE_REFERRAL_HANDOFF_RE.test(ownText) && !ownText.includes('@');
+    if ((!priorReferral || passiveTitle) && NEGATIVE_DECLINE_RE.test(legacyStripped)) {
+      return { intent: 'NEGATIVE_DECLINE', classification: 'NEGATIVE', referredEmails: [] };
+    }
+    return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
+  }
+  if (options.mailboxAddress) excluded.add(options.mailboxAddress.trim().toLowerCase());
+  const subjectAndBody = [email.subject ?? '', bodyBeforeSignoff].filter(Boolean).join('\n')
+    .replace(/\b(?:i|we) (?:was|were) out of (?:the )?office\b/giu, ' ');
+
+  if (
+    BOUNCE_FROM_RE.test(email.from ?? '') ||
+    NON_DSN_BOUNCE_RE.test(subjectAndBody) ||
+    AUTOMATED_REPLY_RE.test(subjectAndBody) ||
+    PROMPT_INJECTION_RE.test(ownText)
+  ) {
+    return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
+  }
+
   const referred = new Set<string>();
-  for (const match of stripped.matchAll(INLINE_EMAIL_RE)) {
+  for (const match of bodyBeforeSignoff.matchAll(INLINE_EMAIL_RE)) {
     const addr = match[1]!.toLowerCase();
-    if (!excluded.has(addr)) referred.add(addr);
+    const localPart = addr.slice(0, addr.indexOf('@'));
+    if (!excluded.has(addr) && !NON_BUYING_REFERRAL_LOCAL_RE.test(localPart)) {
+      referred.add(addr);
+    }
   }
   const referredEmails = [...referred].slice(0, 5);
-  if (
-    REFERRAL_RE.test(stripped) &&
-    (referredEmails.length > 0 ||
-      /\b(?:procurement|purchasing|buyer|einkauf|acquisti|compras|achats)\b|(?:采购|负责)/iu.test(stripped))
-  ) {
+
+  const ownCombined = [ownSubject, bodyBeforeSignoff].filter(Boolean).join('\n');
+  const neutralizedCombined = neutralizeBenignPhrases(ownCombined);
+
+  if (HARD_REFUSAL_OR_LEGAL_VETO_RE.test(neutralizedCombined)) {
+    return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
+  }
+
+  const clauses = splitClauses(ownCombined);
+  const hasQuoteRequest = hasValidQuoteRequestClause(clauses);
+  if (!hasQuoteRequest && OBJECTION_PRICE_OR_SUPPLIER_RE.test(ownText)) {
+    return { intent: 'OBJECTION_PRICE_OR_SUPPLIER', classification: 'NEUTRAL', referredEmails: [] };
+  }
+
+  if (EXPLICIT_DEFERRAL_RE.test(ownText) && !hasQuoteRequest) {
+    return { intent: 'TIMING_LATER', classification: 'NEUTRAL', referredEmails: [] };
+  }
+  if (TIMING_LATER_RE.test(ownText) && !hasQuoteRequest) {
+    return { intent: 'TIMING_LATER', classification: 'NEUTRAL', referredEmails: [] };
+  }
+
+  const handoff = referredEmails.length > 0 && AFFIRMATIVE_REFERRAL_HANDOFF_RE.test(bodyBeforeSignoff);
+  const redirected = /\bnot looking for\b.{0,160}\bbut\b/iu.test(neutralizedCombined);
+  if (!handoff && !(redirected && hasQuoteRequest) && SOFT_DECLINE_OR_NON_LEAD_VETO_RE.test(neutralizedCombined)) {
+    return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
+  }
+
+  if (handoff || hasValidReferralClause(clauses, referredEmails)) {
     return { intent: 'REFERRAL_NEW_CONTACT', classification: 'POSITIVE', referredEmails };
   }
-  if (NEGATIVE_DECLINE_RE.test(stripped)) {
-    return { intent: 'NEGATIVE_DECLINE', classification: 'NEGATIVE', referredEmails: [] };
+  if (hasQuoteRequest) {
+    return { intent: 'ASK_DATASHEET_QUOTE', classification: 'POSITIVE', referredEmails: [] };
   }
-  if (OBJECTION_PRICE_OR_SUPPLIER_RE.test(stripped)) {
-    return { intent: 'OBJECTION_PRICE_OR_SUPPLIER', classification: 'NEUTRAL', referredEmails };
+  if (hasValidPositiveInterestClause(clauses)) {
+    return { intent: 'POSITIVE_INTEREST', classification: 'POSITIVE', referredEmails: [] };
   }
-  if (DATASHEET_QUOTE_RE.test(combined)) {
-    return { intent: 'ASK_DATASHEET_QUOTE', classification: 'POSITIVE', referredEmails };
-  }
-  if (TIMING_LATER_RE.test(stripped)) {
-    return { intent: 'TIMING_LATER', classification: 'NEUTRAL', referredEmails };
-  }
-  if (POSITIVE_INTEREST_RE.test(stripped)) {
-    return { intent: 'POSITIVE_INTEREST', classification: 'POSITIVE', referredEmails };
-  }
-  return { intent: 'NONE', classification: 'UNKNOWN', referredEmails };
+  return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
 }

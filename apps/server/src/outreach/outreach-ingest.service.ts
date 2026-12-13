@@ -18,7 +18,7 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, headerValues, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
   MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
@@ -231,9 +231,11 @@ export class OutreachIngestService {
       const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
       const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
       const excluded = [recipientEmail, sendRecipientEmail, sender];
+      const outboundDraft = { subject: draft.subject, body: draft.body };
+      const baseAutomatic = isAutoReplyOrOoo(email);
       const baseKind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : replyComplianceKind(email);
-      const baseIntent = baseKind === 'REPLY' ? classifyReplyIntent(email, excluded) : null;
-      const baseClassification = baseKind === 'REPLY' && isAutoReplyOrOoo(email)
+      const baseIntent = baseKind === 'REPLY' ? classifyReplyIntent(email, excluded, { outbound: outboundDraft, mailboxAddress: opts.imap?.accountAddress }) : null;
+      const baseClassification = baseKind === 'REPLY' && baseAutomatic
         ? 'OUT_OF_OFFICE' : baseIntent?.classification ?? 'UNKNOWN';
       // 试点空间：疑似拒联改为待核，目标只取原发送地址；明确退订、投诉与退信照旧。
       const pilot = isRecipientReviewPilot(this.config?.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, workspaceId);
@@ -241,9 +243,9 @@ export class OutreachIngestService {
       // 试点空间：来信发件人未核实时，同企业停发只按原发送地址的域名匹配，
       // 不按未证实的来信 From 域名连带停掉其他公司的在途跟进。
       const companyStopEmail = pilot && !dsn && !arf && !verifiedSender ? sendRecipientEmail : undefined;
-      const assessment = reviewTarget && !dsn && !arf ? assessRecipientReview(email, {
-        outbound: { subject: draft.subject, body: draft.body }, automatic: isAutoReplyOrOoo(email),
-      }) : null;
+      const assessment = (reviewTarget || baseIntent?.classification === 'POSITIVE') && !dsn && !arf
+        ? assessRecipientReview(email, { outbound: outboundDraft, automatic: baseAutomatic })
+        : null;
       const route = reviewTarget ? routeRecipientReview({
         pilot: true, arf: Boolean(arf), dsn: Boolean(dsn), kind: baseKind,
         bodyKind: !arf && !dsn && baseKind !== 'REPLY' ? replyComplianceKind({ ...email, subject: null }) : baseKind,
@@ -251,9 +253,12 @@ export class OutreachIngestService {
       }) : null;
       const review = route?.review ? route.review : null;
       const kind = review ? route!.kind : baseKind;
-      const intent = kind === 'REPLY' ? baseIntent ?? classifyReplyIntent(email, excluded) : null;
-      const automatic = kind === 'REPLY' && isAutoReplyOrOoo(email);
-      const classification = automatic ? 'OUT_OF_OFFICE' : intent?.classification ?? 'UNKNOWN';
+      const intent = kind === 'REPLY' ? baseIntent : null;
+      const automatic = kind === 'REPLY' && baseAutomatic;
+      const positiveVetoed = Boolean(review) || Boolean(assessment?.signals.some(signal =>
+        signal.id !== 'refusal.decline' || intent?.intent !== 'REFERRAL_NEW_CONTACT'));
+      const effectiveIntent = positiveVetoed && intent?.classification === 'POSITIVE' ? null : intent;
+      const classification = automatic ? 'OUT_OF_OFFICE' : effectiveIntent?.classification ?? 'UNKNOWN';
       const leadId = thread?.touch?.delivery.leadId;
       // A new project may share its lead with an older, accepted opportunity.
       // After cutover do not infer any legacy outcome from that lead.
@@ -264,11 +269,12 @@ export class OutreachIngestService {
       }) : [];
       if (legacy && opts.saoId && accepted.length !== 1) invalid('saoId 不属于已确认发件人的原交付');
       const saoId = accepted.length === 1 ? accepted[0].id : null;
-      const referredEmails = intent?.referredEmails ?? [];
-      const replyIntent = intent && intent.intent !== 'NONE' ? intent.intent : null;
+      const referredEmails = effectiveIntent?.referredEmails ?? [];
+      const replyIntent = effectiveIntent && effectiveIntent.intent !== 'NONE' ? effectiveIntent.intent : null;
+      const snippetSource = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
       const input: OutreachReplyInput = {
         contactRef: draft.contactRef, recipientEmail, kind, classification,
-        subject: email.subject, snippet: email.textBody.slice(0, 500) || null,
+        subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
         ...(companyStopEmail ? { companyStopEmail } : {}),
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
@@ -279,7 +285,8 @@ export class OutreachIngestService {
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
       if (review) await lockOutreachReplyStop(tx, workspaceId);
       const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
-        await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId));
+        await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId),
+          kind === 'REPLY' && classification === 'UNKNOWN' && !review && isPlainDeliveryNotice(email));
       if (suppressionQueueId) {
         effects.push(() => this.replies.syncQueuedSuppression(suppressionQueueId));
       }
