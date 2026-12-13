@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { DraftHandoff, OutreachDraftView } from '#/api/gainos';
-import type { DraftChoice } from './draft-handoff';
+import type { DraftChoice, PreferredRecipientMatch } from './draft-handoff';
 
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
@@ -14,6 +14,7 @@ import { loadDraftHandoff, outreachRoute } from './draft-handoff';
 const props = defineProps<{
   leadId: string;
   qualifiedLeadId?: string;
+  preferredRecipient?: PreferredRecipientMatch | null;
   fixedDraft?: OutreachDraftView;
   pickRecipient?: boolean;
   locked?: boolean;
@@ -31,6 +32,7 @@ const confirmed = ref(false);
 const needsConfirmation = computed(() => handoff.value?.source?.productIcpVersion !== undefined);
 const loading = ref(false);
 const error = ref('');
+const preferredRecipientMismatch = ref(false);
 const selected = computed(() => handoff.value?.selected);
 const issue = computed(() => error.value || handoff.value?.issue);
 const options = computed(() => handoff.value?.options.map(item => ({
@@ -46,11 +48,50 @@ let sequence = 0;
 
 function choose(index?: number) {
   recipientIndex.value = index;
+  if (index !== undefined) preferredRecipientMismatch.value = false;
   const data = handoff.value;
   const recipient = index === undefined ? null : data?.candidates[index];
   emit('change', data && recipient && !issue.value && (!needsConfirmation.value || confirmed.value)
     ? { handoff: data, recipient, confirmedProductDigest: needsConfirmation.value ? data.source?.productDigest : undefined }
     : null);
+}
+
+function matchPreferredRecipientIndex(
+  candidates: DraftHandoff['candidates'],
+  preferred: PreferredRecipientMatch,
+): number {
+  const targetEmail = preferred.email?.trim().toLowerCase() ?? '';
+  const targetRef = preferred.contactRef?.trim() ?? '';
+  const targetPointId = typeof preferred.contactPointId === 'string' ? preferred.contactPointId.trim() : '';
+  const targetKind = preferred.kind;
+
+  // M8：严格按联系点/联系人/规范化邮箱唯一匹配；绝不静默退化到他人或其他邮箱。
+  const matchedIndices: number[] = [];
+  candidates.forEach((item, index) => {
+    const itemEmail = item.email.trim().toLowerCase();
+    if (targetEmail && itemEmail !== targetEmail) return;
+    if (targetKind && item.kind !== targetKind) return;
+    if (targetPointId) {
+      if (item.contactPointId !== targetPointId) return;
+      if (targetRef && item.contactRef !== targetRef) return;
+      matchedIndices.push(index);
+      return;
+    }
+    if (targetKind === 'company_channel') {
+      if (item.kind !== 'company_channel') return;
+      matchedIndices.push(index);
+      return;
+    }
+    if (targetRef) {
+      if (item.contactRef !== targetRef) return;
+      matchedIndices.push(index);
+      return;
+    }
+    if (targetEmail) {
+      matchedIndices.push(index);
+    }
+  });
+  return matchedIndices.length === 1 ? matchedIndices[0]! : -1;
 }
 
 async function load(qualifiedLeadId?: string, first = false) {
@@ -62,6 +103,7 @@ async function load(qualifiedLeadId?: string, first = false) {
   emit('delivery', qualifiedLeadId);
   loading.value = true;
   error.value = '';
+  preferredRecipientMismatch.value = false;
   handoff.value = null;
   try {
     const data = await loadDraftHandoff(id, qualifiedLeadId, () => request === sequence);
@@ -87,8 +129,23 @@ async function load(qualifiedLeadId?: string, first = false) {
         item.email === draft.recipientEmail.trim().toLowerCase());
       if (index < 0 || data.selected?.deliveryId !== draft.followupTouch.deliveryId) error.value = 'changedRecipient';
       else choose(index);
-    } else if (first && data.candidates.length === 1) {
-      choose(0);
+    } else {
+      const preferred = props.preferredRecipient;
+      const hasPreferred = Boolean(
+        preferred &&
+          (preferred.email?.trim() || preferred.contactRef?.trim() || preferred.contactPointId?.trim()),
+      );
+      if (hasPreferred && preferred) {
+        const matchedIndex = matchPreferredRecipientIndex(data.candidates, preferred);
+        if (matchedIndex >= 0) {
+          choose(matchedIndex);
+        } else {
+          // M8：指定目标无法唯一匹配时，绝不回退自动选中其他联系人，提示用户手动确认收件邮箱。
+          preferredRecipientMismatch.value = true;
+        }
+      } else if ((first || data.candidates.length === 1) && data.candidates.length === 1) {
+        choose(0);
+      }
     }
   } catch {
     if (request === sequence) error.value = 'unavailable';
@@ -165,6 +222,14 @@ onBeforeUnmount(() => { sequence++; });
           {{ $t('followup.confirmProducts', { version: handoff.source.productIcpVersion, products: handoff.products.join(' · ') }) }}
         </Checkbox>
         <label v-if="pickRecipient" class="text-sm font-medium">{{ $t('gainos.outreach.recipient') }}</label>
+        <Alert
+          v-if="pickRecipient && preferredRecipientMismatch"
+          :message="$t('gainos.outreach.queuePreferredRecipientMismatch')"
+          data-gs="preferred-recipient-mismatch"
+          role="status"
+          show-icon
+          type="warning"
+        />
         <Select
           v-if="pickRecipient" :value="recipientIndex" :options="recipients" :placeholder="$t('followup.recipient')"
           :aria-label="$t('followup.recipient')" :disabled="locked || Boolean(fixedDraft?.followupTouch)"

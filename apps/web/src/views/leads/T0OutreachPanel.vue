@@ -25,10 +25,10 @@ import type {
 } from '@gain-saas/shared';
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
 
 import {
   buildLinkedInIcebreaker,
-  buildMailtoHref,
   buildWhatsappHref,
   evaluateT0Channels,
   formatDateTime,
@@ -39,6 +39,7 @@ import {
   replaceDerivedNameGreeting,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
+import { useUserStore } from '@vben/stores';
 import { Alert, Button, Input, Space, Tag } from 'ant-design-vue';
 
 import ChannelSuppressionBadge from '#/components/gainos/channel-suppression-badge.vue';
@@ -50,6 +51,12 @@ import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { suppressionReasonLabel } from '#/utils/suppression';
 
+import {
+  CONFIRMED_RECOMMENDED_STATUSES,
+  outreachRoute,
+  saveOutreachComposeHandoff,
+  verifyConfirmedRecommendedLead,
+} from './draft-handoff';
 import NumberReceiptRetry from './number-receipt-retry.vue';
 import {
   checkPublishedNumberAction,
@@ -67,8 +74,16 @@ const props = defineProps<{
   draft?: Record<string, unknown> | null;
   isAdmin?: boolean;
   pkg: LeadPackage;
+  qualifiedLeadId?: string;
   suppressionVersion?: number;
 }>();
+
+const router = useRouter();
+const userStore = useUserStore();
+const CONFIRMED_LEAD_STATUSES = new Set<string>(CONFIRMED_RECOMMENDED_STATUSES);
+const verifiedRecommendedQueue = ref<boolean>(false);
+const verifyingLeadQueue = ref<boolean>(true);
+let queueVerifySeq = 0;
 
 const emit = defineEmits<{
   'touches-updated': [touches: T0TouchRecord[]];
@@ -76,6 +91,7 @@ const emit = defineEmits<{
 
 interface TargetOption {
   contactName: string;
+  contactPointId: string | null;
   contactRef: string;
   disabled: boolean;
   email: string;
@@ -87,6 +103,7 @@ interface TargetOption {
   phone: string;
   publishedNumber?: CompanyPublishedNumber;
   phoneSuppression: ChannelSuppressionStatus | null;
+  recipientKind: 'contact' | 'company_channel';
   whatsappSuppression: ChannelSuppressionStatus | null;
   whatsappUrl: string;
 }
@@ -247,6 +264,8 @@ const targetOptions = computed<TargetOption[]>(() => {
     options.push({
       key: `contact:${contact.id}`,
       contactRef: contact.id,
+      contactPointId: bestEmail?.id ?? null,
+      recipientKind: 'contact',
       contactName: contact.fullName,
       disabled: onlySuppressedEmail && !hasReachableDirectChannel,
       nameDerivedPendingReview: derivedPending,
@@ -273,7 +292,9 @@ const targetOptions = computed<TargetOption[]>(() => {
       : '';
     options.push({
       key: `company-email:${email}`,
-      contactRef: props.pkg.lead_id,
+      contactRef: props.pkg.company.canonical_company_id || props.pkg.lead_id,
+      contactPointId: null,
+      recipientKind: 'company_channel',
       contactName: '',
       disabled: Boolean(emailSuppression?.suppressed),
       nameDerivedPendingReview: false,
@@ -291,6 +312,8 @@ const targetOptions = computed<TargetOption[]>(() => {
   const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.map((row) => ({
     key: `published:${row.id}`,
     contactRef: props.pkg.lead_id,
+    contactPointId: null,
+    recipientKind: 'company_channel',
     contactName: '',
     disabled: !publishedNumberActionAvailable(props.pkg, row, 'open') &&
       !publishedNumberActionAvailable(props.pkg, row, 'copy'),
@@ -312,6 +335,8 @@ const targetOptions = computed<TargetOption[]>(() => {
     options.push({
       key: 'company-fallback',
       contactRef: props.pkg.lead_id,
+      contactPointId: null,
+      recipientKind: 'company_channel',
       contactName: '',
       disabled: false,
       nameDerivedPendingReview: false,
@@ -553,9 +578,55 @@ function complianceTagLabel(tag: string | null | undefined): string {
   }
 }
 
-const mailtoHref = computed(() => {
-  if (!evaluation.value.channels.mailto.allowed || !activeTarget.value.email) return null;
-  return buildMailtoHref(activeTarget.value.email, subject.value, body.value);
+async function verifyLeadRecommendedQueue(): Promise<void> {
+  const seq = ++queueVerifySeq;
+  if (!CONFIRMED_LEAD_STATUSES.has(props.pkg.status) || sanctionsHold.value || leadSuppressed.value) {
+    verifiedRecommendedQueue.value = false;
+    verifyingLeadQueue.value = false;
+    return;
+  }
+  verifyingLeadQueue.value = true;
+  const result = await verifyConfirmedRecommendedLead(props.pkg.lead_id, {
+    knownStatus: props.pkg.status,
+  });
+  if (seq !== queueVerifySeq) return;
+  verifiedRecommendedQueue.value = result.confirmed;
+  verifyingLeadQueue.value = false;
+}
+
+watch(
+  () => [props.pkg.lead_id, props.pkg.status, props.pkg.sanctions?.status] as const,
+  () => {
+    void verifyLeadRecommendedQueue();
+  },
+  { immediate: true },
+);
+
+const isLeadConfirmed = computed(
+  () =>
+    CONFIRMED_LEAD_STATUSES.has(props.pkg.status) &&
+    !sanctionsHold.value &&
+    !leadSuppressed.value &&
+    verifiedRecommendedQueue.value,
+);
+
+const canOpenEmailOutreach = computed(() =>
+  !interactionBlocked.value &&
+  !verifyingLeadQueue.value &&
+  !activePublishedNumber.value &&
+  isLeadConfirmed.value &&
+  props.isAdmin === true &&
+  evaluation.value.channels.mailto.allowed &&
+  Boolean(activeTarget.value.email),
+);
+
+const emailOutreachDesc = computed(() => {
+  if (evaluation.value.blockedAll) return reasonCopy(evaluation.value.blockCode);
+  if (!isLeadConfirmed.value) return $t('gainos.leads.t0.mailtoNotConfirmed');
+  if (props.isAdmin !== true) return $t('gainos.leads.t0.mailtoAdminOnly');
+  if (evaluation.value.channels.mailto.allowed) return $t('gainos.leads.t0.mailtoDesc');
+  if (mailtoBlockedByRecipientReview.value) return $t('gainos.recipientReview.errors.hold');
+  return reasonCopy(evaluation.value.channels.mailto.reasonCode);
 });
 
 const whatsappHref = computed(() => {
@@ -745,12 +816,27 @@ async function saveTouch(
   }
 }
 
-function openMailto(): void {
-  if (interactionBlocked.value || activePublishedNumber.value || !mailtoHref.value) return;
-  touchChannel.value = 'mailto';
-  window.location.href = mailtoHref.value;
-  void saveTouch('mailto', 'OPENED', undefined, true);
-  feedback.message.success($t('gainos.leads.t0.mailtoOpened'));
+function openEmailOutreach(): void {
+  if (!canOpenEmailOutreach.value) return;
+  const info = userStore.userInfo as { workspaceId?: string } | null | undefined;
+  const workspaceId = typeof info?.workspaceId === 'string' && info.workspaceId.trim()
+    ? info.workspaceId.trim()
+    : '';
+  // M9：仅当工作空间身份就绪时才写入 sessionStorage 预填载荷；否则退化为普通路由跳转。
+  const token = workspaceId
+    ? saveOutreachComposeHandoff({
+        workspaceId,
+        leadId: props.pkg.lead_id,
+        qualifiedLeadId: props.qualifiedLeadId || undefined,
+        recipientEmail: activeTarget.value.email || undefined,
+        contactRef: activeTarget.value.contactRef || undefined,
+        contactPointId: activeTarget.value.contactPointId,
+        recipientKind: activeTarget.value.recipientKind,
+        subject: subject.value,
+        body: body.value,
+      })
+    : undefined;
+  void router.push(outreachRoute(props.pkg.lead_id, props.qualifiedLeadId, token));
 }
 
 async function openLinkedinCopilot(): Promise<void> {
@@ -1100,8 +1186,8 @@ onBeforeUnmount(() => {
 
       <!-- 4 条合规轻外联动作 -->
       <div v-else class="grid gap-3 @min-[680px]:grid-cols-2">
-        <!-- 1. mailto -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.mailto.allowed || checking }" data-gs="t0-tile-mailto">
+        <!-- 1. 邮箱触达（原本地邮箱，跳转至外发草稿弹窗并自动填充主题与正文） -->
+        <div class="t0-tile" :class="{ 'is-disabled': !canOpenEmailOutreach || checking }" data-gs="t0-tile-mailto">
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.mailto') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
@@ -1114,19 +1200,13 @@ onBeforeUnmount(() => {
             data-gs="t0-mailto-suppression-badge"
           />
           <p class="t0-tile__desc">
-            {{
-              evaluation.channels.mailto.allowed
-                ? $t('gainos.leads.t0.mailtoDesc')
-                : mailtoBlockedByRecipientReview
-                  ? $t('gainos.recipientReview.errors.hold')
-                  : reasonCopy(evaluation.channels.mailto.reasonCode)
-            }}
+            {{ emailOutreachDesc }}
           </p>
           <Button
-            :disabled="!mailtoHref || interactionBlocked"
+            :disabled="!canOpenEmailOutreach"
             data-gs="t0-action-mailto"
             type="primary"
-            @click="openMailto"
+            @click="openEmailOutreach"
           >
             {{ $t('gainos.leads.t0.mailtoBtn') }}
           </Button>

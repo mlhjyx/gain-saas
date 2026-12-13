@@ -48,6 +48,8 @@
 | 文档 | 用途 |
 | --- | --- |
 | [docs/technical/email-domain-provisioning-checklist.md](technical/email-domain-provisioning-checklist.md) | 客户自有发信域 DNS 记录与自检、暖场阶梯、BYO 信箱接入与上线检查清单 |
+| [邮件触达单封创建与双入口整合需求变更](product/outreach-email-queue-redesign.md) | 单封直接建稿、可视化待发送列表勾选发送、已确认值得跟进线索过滤与档案包打开邮箱直达需求及 AC |
+| [邮件触达单封创建与双入口整合技术方案](technical/outreach-email-queue-redesign.md) | 零迁移单封容器映射、`/api/outreach/emails` 接口契约、存量多草稿拆离与前端双入口实现方案 |
 
 ## 渠道迁入
 

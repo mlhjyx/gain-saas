@@ -120,7 +120,7 @@
     "bulkOutreachSubtitle": "Add selected buyers with available email addresses as drafts in a draft outreach batch.",
     "bulkOutreachBatchLabel": "Target outreach batch (draft batches only)",
     "bulkOutreachBatchPlaceholder": "Select a draft batch",
-    "bulkOutreachNoBatch": "No draft outreach batch is available yet. Open the Outreach page to create one.",
+    "bulkOutreachNoBatch": "No draft outreach batch is available yet. Open the Outreach page to create an email directly from qualified leads.",
     "bulkOutreachReadonly": "Your role has read-only access to outreach batches. Open the Outreach page or ask an admin.",
     "bulkOutreachOpenPage": "Open Outreach Batches",
     "bulkOutreachSubmit": "Add to batch",

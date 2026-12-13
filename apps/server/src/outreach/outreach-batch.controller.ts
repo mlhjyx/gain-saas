@@ -32,7 +32,7 @@ const attachmentRefBody = z.object({
   status: z.string().trim().min(1).max(32),
 });
 
-const draftBody = z.strictObject({
+export const draftBody = z.strictObject({
   origin: z.literal('delivery'),
   source: draftSourceSchema,
   deliveryId: z.uuid(),

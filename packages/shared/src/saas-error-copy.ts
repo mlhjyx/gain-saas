@@ -360,9 +360,37 @@ export const SAAS_ERROR_COPY = {
     ['未找到触达草稿', '指定草稿不在当前批次或已删除。', '刷新批次，从仍可访问的草稿中选择。'],
     ['Outreach draft not found', 'The draft is outside the current batch or was deleted.', 'Refresh the batch and select an available draft.'],
   ),
+  OUTREACH_DRAFT_NOT_SENDABLE: bilingual(
+    ['所选邮件当前状态不可直接发送', '勾选列表中包含已发送、已跳过、待审批或需要单行重试确认的邮件。', '刷新邮件列表，只勾选处于待发送或可顺延续发状态的邮件。'],
+    ['Selected email cannot be sent directly', 'The selection includes an email that is already sent, skipped, pending approval, or requires single-row retry confirmation.', 'Refresh the list and select only pending or retryable deferred emails.'],
+  ),
   OUTREACH_DRAFT_STOPPED: bilingual(
     ['该草稿的发送已停止', '发送作业已停止处理此草稿。', '查看发送记录中的停止原因和后续状态。'],
     ['Sending stopped for this draft', 'The send job has stopped processing this draft.', 'Review the send history for the reason and current state.'],
+  ),
+  OUTREACH_REPLY_STOPPED: bilingual(
+    ['收件人已有回复，已停止自动外发', '该联系人已有入站回信，相关外联草稿已自动停发。', '请前往「回复」页查看对方来信后再决定后续沟通。'],
+    ['Stopped because recipient replied', 'An inbound reply was recorded for this contact, pausing outbound sends.', 'Check the Replies inbox before deciding the next step.'],
+  ),
+  OUTREACH_NO_SENDABLE_DRAFTS: bilingual(
+    ['所选邮件均不满足发送条件', '发送前检查显示本次勾选的邮件均因禁联、合规、审批或状态限制无法发送，未冻结任何草稿。', '请查看各封邮件状态提示并调整勾选后再试。'],
+    ['No selected emails are eligible to send', 'Preflight checks blocked all selected emails (suppression, compliance, approval, or state); no drafts were frozen.', 'Review each row status and adjust your selection.'],
+  ),
+  OUTREACH_HOLDOUT_UNAVAILABLE: bilingual(
+    ['暂时无法核验战役实验留出组', '关联战役的实验留出组检查未能完成，为防止误发给留出组联系人已暂停发送。', '请稍后重试，持续失败请联系平台运营。'],
+    ['Campaign experiment holdout check unavailable', 'Holdout status for the linked campaign could not be verified, so sending is paused.', 'Try again shortly or contact operations if this persists.'],
+  ),
+  OUTREACH_AUDIT_UNAVAILABLE: bilingual(
+    ['审计留痕写入失败，已中止覆盖发送', '非工作日强制发送要求先完成持久化审计留痕，当前审计记录写入失败。', '请稍后重试或联系平台运营检查数据库状态。'],
+    ['Audit logging unavailable — override aborted', 'Forcing send outside the send window requires durable audit persistence, which failed.', 'Try again later or contact operations.'],
+  ),
+  OUTREACH_SMTP_REJECTED: bilingual(
+    ['邮件服务器拒收', '发件服务器已明确拒绝接收本次投递，确认未发出。', '核对收件地址与发件箱状态后，可对该行点击「再次发送」。'],
+    ['Rejected by mail server', 'The mail server explicitly rejected this attempt and confirmed it was not sent.', 'Verify the recipient and sender mailbox, then use Retry Send on this row.'],
+  ),
+  OUTREACH_SEND_BATCH_LIMIT: bilingual(
+    ['超出单次发送上限，已延缓', '本次勾选超过单次允许的最大投递数量，剩余邮件已顺延留待下次发送。', '稍后再次勾选剩余邮件执行发送。'],
+    ['Deferred by per-request send limit', 'This selection exceeded the maximum emails allowed per dispatch; remaining emails were deferred.', 'Select the remaining emails and send again shortly.'],
   ),
   OUTREACH_ELIGIBILITY_UNAVAILABLE: bilingual(
     ['暂时无法检查发送资格', '必要的发信资格和合规检查未能完成。', '刷新检查结果，持续失败时联系平台运营。'],

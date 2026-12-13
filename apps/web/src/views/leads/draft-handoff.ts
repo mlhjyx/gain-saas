@@ -1,6 +1,82 @@
-import type { DraftHandoff, HandoffRecipient, OutreachDraftInput } from '#/api/gainos';
+import type { DraftHandoff, HandoffRecipient, Lead, OutreachDraftInput } from '#/api/gainos';
 import { failureText, gainosApi } from '#/api/gainos';
 import { $t } from '#/locales';
+
+export const CONFIRMED_RECOMMENDED_STATUSES = ['QUALIFIED', 'CONTACTED', 'CONVERTED'] as const;
+const CONFIRMED_STATUS_SET = new Set<string>(CONFIRMED_RECOMMENDED_STATUSES);
+
+/** 仅同时满足 queue === 'recommended' 且人工已确认状态（QUALIFIED/CONTACTED/CONVERTED）的线索才允许建稿或直达。 */
+export function isConfirmedRecommendedLead(lead: Pick<Lead, 'queue' | 'status'> | null | undefined): boolean {
+  if (!lead) return false;
+  return lead.queue === 'recommended' && Boolean(lead.status && CONFIRMED_STATUS_SET.has(lead.status));
+}
+
+/**
+ * 以服务端权威列表（GET /api/leads?queue=recommended&status=...）核验单条线索的真实队列与状态，
+ * 避免仅凭档案包 status 误放行 sanctions_hold / needs_review / suppressed 线索或伪造 queue='recommended'。
+ */
+export async function verifyConfirmedRecommendedLead(
+  leadId: string,
+  options: {
+    knownStatus?: string;
+    cachedLeads?: readonly Lead[];
+    maxPagesPerStatus?: number;
+  } = {},
+): Promise<{ confirmed: boolean; lead: Lead | null }> {
+  const id = leadId.trim();
+  if (!id) return { confirmed: false, lead: null };
+  if (options.knownStatus && !CONFIRMED_STATUS_SET.has(options.knownStatus)) {
+    return { confirmed: false, lead: null };
+  }
+
+  const cached = options.cachedLeads?.find((item) => item.id === id);
+  if (cached) {
+    return isConfirmedRecommendedLead(cached)
+      ? { confirmed: true, lead: cached }
+      : { confirmed: false, lead: null };
+  }
+
+  const statusesToQuery =
+    options.knownStatus && CONFIRMED_STATUS_SET.has(options.knownStatus)
+      ? [options.knownStatus]
+      : [...CONFIRMED_RECOMMENDED_STATUSES];
+  const maxPages = Math.max(1, options.maxPagesPerStatus ?? 15);
+
+  for (const status of statusesToQuery) {
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+      try {
+        const res = await gainosApi.pagedLeads({
+          queue: 'recommended',
+          status,
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        });
+        const rows = Array.isArray(res.data) ? res.data : [];
+        const match = rows.find((item) => item.id === id);
+        if (match) {
+          return isConfirmedRecommendedLead(match)
+            ? { confirmed: true, lead: match }
+            : { confirmed: false, lead: null };
+        }
+        const next = res.page?.next_cursor ?? null;
+        if (!next || next === cursor) break;
+        cursor = next;
+      } catch {
+        // 核验失败 fail-closed，不臆断为已确认推荐线索。
+        return { confirmed: false, lead: null };
+      }
+    }
+  }
+  return { confirmed: false, lead: null };
+}
+
+export interface PreferredRecipientMatch {
+  email?: string;
+  contactRef?: string;
+  contactPointId?: string | null;
+  kind?: 'contact' | 'company_channel';
+}
 
 export type DraftChoice = {
   handoff: DraftHandoff;
@@ -42,10 +118,141 @@ export function sourceDraftFailure(error: unknown) {
   }
 }
 
-export function outreachRoute(lead: string, qualifiedLeadId?: string) {
+export interface OutreachComposeHandoff {
+  workspaceId: string;
+  leadId: string;
+  qualifiedLeadId?: string;
+  recipientEmail?: string;
+  contactRef?: string;
+  contactPointId?: string | null;
+  recipientKind?: 'contact' | 'company_channel';
+  subject: string;
+  body: string;
+  createdAt: number;
+}
+
+const COMPOSE_STORAGE_PREFIX = 'gainos:outreach-compose:';
+const COMPOSE_TTL_MS = 15 * 60_000;
+
+function cleanupExpiredComposeEntries(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const now = Date.now();
+    const toRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i);
+      if (!key || !key.startsWith(COMPOSE_STORAGE_PREFIX)) continue;
+      const raw = sessionStorage.getItem(key);
+      if (!raw) {
+        toRemove.push(key);
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(raw) as { createdAt?: unknown };
+        if (typeof parsed?.createdAt !== 'number' || now - parsed.createdAt > COMPOSE_TTL_MS) {
+          toRemove.push(key);
+        }
+      } catch {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) sessionStorage.removeItem(key);
+  } catch {
+    /* sessionStorage 受限时静默降级 */
+  }
+}
+
+export function saveOutreachComposeHandoff(
+  payload: Omit<OutreachComposeHandoff, 'createdAt'>,
+): string | undefined {
+  if (typeof sessionStorage === 'undefined') return undefined;
+  const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId.trim() : '';
+  // M9：严禁写入缺少来源工作空间 ID 的交接载荷；身份未就绪时交由调用方仅执行普通导航。
+  if (!workspaceId || !payload.leadId.trim()) return undefined;
+  cleanupExpiredComposeEntries();
+  const token =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const entry: OutreachComposeHandoff = {
+    ...payload,
+    workspaceId,
+    leadId: payload.leadId.trim(),
+    createdAt: Date.now(),
+  };
+  try {
+    sessionStorage.setItem(`${COMPOSE_STORAGE_PREFIX}${token}`, JSON.stringify(entry));
+    return token;
+  } catch {
+    return undefined;
+  }
+}
+
+export function consumeOutreachComposeHandoff(
+  token: string,
+  expected: { leadId: string; workspaceId?: string },
+): OutreachComposeHandoff | null {
+  if (!token || typeof sessionStorage === 'undefined') return null;
+  const key = `${COMPOSE_STORAGE_PREFIX}${token}`;
+  let raw: string | null = null;
+  try {
+    raw = sessionStorage.getItem(key);
+    sessionStorage.removeItem(key);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<OutreachComposeHandoff>;
+    const storedWs = typeof parsed?.workspaceId === 'string' ? parsed.workspaceId.trim() : '';
+    const expectedWs = typeof expected.workspaceId === 'string' ? expected.workspaceId.trim() : '';
+    if (
+      !parsed ||
+      typeof parsed.leadId !== 'string' ||
+      parsed.leadId !== expected.leadId ||
+      typeof parsed.createdAt !== 'number' ||
+      Date.now() - parsed.createdAt > COMPOSE_TTL_MS ||
+      // M9：两端都必须具备非空工作空间 ID 且严格相等，缺失或不匹配一律丢弃。
+      !storedWs ||
+      !expectedWs ||
+      storedWs !== expectedWs
+    ) {
+      return null;
+    }
+    return {
+      workspaceId: storedWs,
+      leadId: parsed.leadId,
+      qualifiedLeadId: typeof parsed.qualifiedLeadId === 'string' ? parsed.qualifiedLeadId : undefined,
+      recipientEmail: typeof parsed.recipientEmail === 'string' ? parsed.recipientEmail : undefined,
+      contactRef: typeof parsed.contactRef === 'string' ? parsed.contactRef : undefined,
+      contactPointId:
+        typeof parsed.contactPointId === 'string'
+          ? parsed.contactPointId
+          : parsed.contactPointId === null
+            ? null
+            : undefined,
+      recipientKind:
+        parsed.recipientKind === 'contact' || parsed.recipientKind === 'company_channel'
+          ? parsed.recipientKind
+          : undefined,
+      subject: typeof parsed.subject === 'string' ? parsed.subject : '',
+      body: typeof parsed.body === 'string' ? parsed.body : '',
+      createdAt: parsed.createdAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function outreachRoute(lead: string, qualifiedLeadId?: string, composeToken?: string) {
   return {
     path: '/outreach',
-    query: { tab: 'batches', lead, ...(qualifiedLeadId ? { qualifiedLeadId } : {}) },
+    query: {
+      tab: 'batches',
+      lead,
+      ...(qualifiedLeadId ? { qualifiedLeadId } : {}),
+      ...(composeToken ? { compose: composeToken } : {}),
+    },
   };
 }
 

@@ -139,6 +139,13 @@ function safeFollowupDeferReason(rawCode: string): { code: string; reason: strin
   }
 }
 
+export interface OutreachSharedSendBudget {
+  /** 单次多选点击共享的剩余发送上限（防止逐封调用绕过 OUTREACH_SEND_BATCH_LIMIT）。 */
+  remainingBatchLimit: number;
+  /** 按实际发件出口地址累计的半开熔断已投递/待确认数（防止逐封调用绕过 HALF_OPEN 限额）。 */
+  halfOpenConsumedByScope: Map<string, number>;
+}
+
 interface SendBatchOptions {
   claims?: readonly ClaimedSendJob[];
   signal?: AbortSignal;
@@ -149,6 +156,8 @@ interface SendBatchOptions {
   overrideSendWindow?: boolean;
   /** 用户在发送窗口提示窗明确选择延缓推送的草稿列表（服务端无条件记为已顺延，本次绝不进入 SMTP）。 */
   deferDraftIds?: readonly string[];
+  /** 多选统一发送时跨单封调用共享的限额与半开熔断计数。 */
+  sharedBudget?: OutreachSharedSendBudget;
 }
 
 export interface OutreachSendSummary {
@@ -223,7 +232,7 @@ export interface OutreachBatchPreflightSummary {
   shadowMode: boolean;
   mailbox: {
     ready: boolean;
-    source: 'byo' | 'env' | 'none';
+    source: 'byo' | 'env' | 'sandbox' | 'none';
     address: string | null;
     authMode: string | null;
     error?: string;
@@ -249,6 +258,26 @@ export interface OutreachBatchPreflightSummary {
     sanctionsMessage?: string;
     footerLinesCount: number;
   }>;
+}
+
+export interface OutreachEmailsPreflightSummary {
+  totalDrafts: number;
+  readyCount: number;
+  skippedCount: number;
+  windowBlockedCount: number;
+  sanctionsBlockedCount: number;
+  enterpriseApprovalRequired: boolean;
+  sendEnabled: boolean;
+  shadowMode: boolean;
+  mailbox: OutreachBatchPreflightSummary['mailbox'];
+  health: OutreachBatchPreflightSummary['health'];
+  drafts: Array<
+    OutreachBatchPreflightSummary['drafts'][number] & {
+      batchId: string;
+      batchStatus: string;
+      draftStatus: string;
+    }
+  >;
 }
 
 const BATCH_SEND_LOCK_TTL_MS = 10 * 60_000;
@@ -436,6 +465,432 @@ export class OutreachSendService {
     const now = new Date();
     const preferredMailboxId =
       options.mailboxId?.trim() || (batch as { mailboxId?: string | null }).mailboxId || null;
+    const { mailboxInfo, healthOk, healthError } = await this.inspectPreflightEnvironment(
+      tenant,
+      preferredMailboxId,
+      now,
+    );
+
+    const holdout =
+      batch.campaignId !== null && candidateDrafts.length > 0
+        ? await this.experiments
+            .holdoutContacts(
+              tenant,
+              batch.campaignId,
+              candidateDrafts.map((draft) => draft.contactRef),
+            )
+            .catch(() => new Set<string>())
+        : new Set<string>();
+
+    const preflightMap = await this.preflightDrafts(tenant, candidateDrafts, holdout);
+    const activeDraftIds = candidateDrafts.map((draft) => draft.id);
+    const sanctionsMap = await this.inspectDraftSanctionsFailClosed(tenant, activeDraftIds);
+    const draftVerdicts = candidateDrafts.map((draft) =>
+      this.buildPreflightDraftVerdict(draft, preflightMap.get(draft.id)!, sanctionsMap.get(draft.id), now),
+    );
+    const readyCount = draftVerdicts.filter((d) => d.allowed).length;
+    const skippedCount = draftVerdicts.length - readyCount;
+    const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
+    const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
+    const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
+
+    return {
+      batchId: batch.id,
+      status: batch.status,
+      totalDrafts: draftVerdicts.length,
+      readyCount,
+      skippedCount,
+      windowBlockedCount,
+      sanctionsBlockedCount,
+      enterpriseApprovalRequired,
+      quickConfirmAllowed:
+        !enterpriseApprovalRequired && batch.status === 'DRAFT' && readyCount > 0 && healthOk,
+      sendEnabled: this.gate.enabled(),
+      shadowMode: this.isShadowMode(),
+      mailbox: mailboxInfo,
+      health: { ok: healthOk, ...(healthError ? { error: healthError } : {}) },
+      drafts: draftVerdicts,
+    };
+  }
+
+  /**
+   * 跨单封/多封已勾选邮件的发送前只读合规预检：
+   * 复用与 preflightBatch / sendBatch 完全一致的工作空间分类、逐出口信箱与熔断、逐封可发资格
+   * （来源/回执/回复停发/历史已发/审批有效期）、法域同意、DNC、实验 holdout（fail-closed）、
+   * 实时制裁核验（fail-closed）与目标国家发送窗口评估。
+   */
+  async preflightDraftSelection(
+    tenant: OutreachTenant,
+    draftIds: readonly string[],
+    options: { mailboxId?: string } = {},
+  ): Promise<OutreachEmailsPreflightSummary> {
+    const uniqueIds = [...new Set(draftIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0 || uniqueIds.some((id) => !UUID_RE.test(id))) {
+      throw new NotFoundException({
+        error: { code: 'OUTREACH_DRAFT_NOT_FOUND', message: '未找到指定邮件草稿' },
+      });
+    }
+
+    const { rows, sends, followupClass } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const [draftRows, sendRows, wsClass] = await Promise.all([
+        tx.outreachDraft.findMany({
+          where: { workspaceId: tenant.workspaceId, id: { in: uniqueIds } },
+          include: {
+            batch: {
+              select: {
+                id: true,
+                status: true,
+                campaignId: true,
+                mailboxId: true,
+                legacyHandoffUnconfirmed: true,
+                approvals: {
+                  where: { state: 'APPROVED' },
+                  orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
+                  select: { id: true, retryOfSendId: true, expiresAt: true, contentHash: true },
+                },
+              },
+            },
+            followupTouch: { select: { id: true } },
+          },
+        }),
+        tx.outreachSend.findMany({
+          where: { workspaceId: tenant.workspaceId, draftId: { in: uniqueIds } },
+          select: { id: true, draftId: true, attempt: true, status: true, deliveryState: true },
+        }),
+        tx.followupWorkspaceClass.findUnique({ where: { workspaceId: tenant.workspaceId } }),
+      ]);
+      return { rows: draftRows, sends: sendRows, followupClass: wsClass };
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    if (byId.size !== uniqueIds.length) {
+      throw new NotFoundException({
+        error: { code: 'OUTREACH_DRAFT_NOT_FOUND', message: '部分所选邮件不存在或已删除' },
+      });
+    }
+
+    const ordered = uniqueIds.map((id) => {
+      const row = byId.get(id)!;
+      return {
+        ...row,
+        recipientEmail: this.decryptDraftEmail(tenant.workspaceId, row.recipientEmail),
+      };
+    });
+
+    const requestedMailboxId = options.mailboxId?.trim() || null;
+    if (requestedMailboxId) {
+      for (const row of ordered) {
+        if (
+          row.batch.status !== 'DRAFT' &&
+          row.batch.mailboxId &&
+          row.batch.mailboxId !== requestedMailboxId
+        ) {
+          conflict('OUTREACH_MAILBOX_CHANGED', '已批准进入队列的邮件已绑定发件信箱，不能更换为其他信箱');
+        }
+      }
+    }
+
+    const now = new Date();
+    let mailboxInfo: OutreachBatchPreflightSummary['mailbox'];
+    let healthOk = true;
+    let healthError: string | undefined;
+
+    if (!followupClass || followupClass.dataClass === 'unclassified') {
+      mailboxInfo = {
+        ready: false,
+        source: 'none',
+        address: null,
+        authMode: null,
+        error: '工作空间分类待核实，暂停发送',
+      };
+      healthOk = false;
+      healthError = '工作空间分类待核实，暂停发送';
+    } else if (followupClass.dataClass !== 'live') {
+      // 测试/沙盒空间使用本地测试出口，不能误按生产 SMTP 配置阻断或误放行。
+      try {
+        this.transport.ensureConfigured(undefined, true);
+        mailboxInfo = {
+          ready: true,
+          source: 'sandbox',
+          address: OUTREACH_SANDBOX_MAILBOX,
+          authMode: null,
+        };
+      } catch (err) {
+        mailboxInfo = {
+          ready: false,
+          source: 'sandbox',
+          address: OUTREACH_SANDBOX_MAILBOX,
+          authMode: null,
+          error: err instanceof Error ? err.message : '未启用本地测试收件箱，拒绝发送',
+        };
+      }
+      try {
+        await this.controls.assertHealthy(tenant, now);
+        await this.health.assertBatchAllowed(tenant, {
+          mailboxAddress: OUTREACH_SANDBOX_MAILBOX,
+          domain: OUTREACH_SANDBOX_MAILBOX.split('@')[1],
+        });
+      } catch (err) {
+        healthOk = false;
+        healthError = errorMessageOf(err, '发信健康度熔断中');
+      }
+    } else {
+      // 生产空间：按每封邮件实际生效的发件箱去重逐一检查，绝不把多个不同邮箱折叠成默认邮箱。
+      const effectiveMailboxIds = [
+        ...new Set(
+          ordered.map((row) =>
+            row.batch.status === 'DRAFT'
+              ? (requestedMailboxId ?? row.batch.mailboxId ?? null)
+              : (row.batch.mailboxId ?? null),
+          ),
+        ),
+      ];
+      let firstReadyMailbox: OutreachBatchPreflightSummary['mailbox'] | null = null;
+      let firstFailedMailbox: OutreachBatchPreflightSummary['mailbox'] | null = null;
+      for (const mbId of effectiveMailboxIds) {
+        const envCheck = await this.inspectPreflightEnvironment(tenant, mbId, now);
+        if (!envCheck.mailboxInfo.ready && !firstFailedMailbox) {
+          firstFailedMailbox = envCheck.mailboxInfo;
+        } else if (envCheck.mailboxInfo.ready && !firstReadyMailbox) {
+          firstReadyMailbox = envCheck.mailboxInfo;
+        }
+        if (!envCheck.healthOk && healthOk) {
+          healthOk = false;
+          healthError = envCheck.healthError;
+        }
+      }
+      mailboxInfo =
+        firstFailedMailbox ??
+        firstReadyMailbox ?? {
+          ready: false,
+          source: 'none',
+          address: null,
+          authMode: null,
+          error: '尚未配置可用发信箱',
+        };
+    }
+
+    // 整理历史发送记录，用于与真实执行器对齐的逐封资格判定（已发/待核回执/重试审批/审批过期）。
+    const sendsByDraft = new Map<string, typeof sends>();
+    for (const send of sends) {
+      const list = sendsByDraft.get(send.draftId) ?? [];
+      list.push(send);
+      sendsByDraft.set(send.draftId, list);
+    }
+
+    const structuralBlock = new Map<string, { code: string; message: string }>();
+    const eligibleForCompliance: typeof ordered = [];
+    for (const draft of ordered) {
+      if (!draft.followupTouch) {
+        structuralBlock.set(draft.id, {
+          code: 'FOLLOWUP_SOURCE_REQUIRED',
+          message: '请先为草稿选择已采纳的买家线索和收件邮箱',
+        });
+        continue;
+      }
+      const draftSends = sendsByDraft.get(draft.id) ?? [];
+      const hasUnconfirmed =
+        draft.batch.legacyHandoffUnconfirmed ||
+        draftSends.some(
+          (s) => s.deliveryState === 'UNCONFIRMED' || (s.status === 'FAILED' && s.deliveryState === null),
+        );
+      if (hasUnconfirmed) {
+        structuralBlock.set(draft.id, {
+          code: 'OUTREACH_HANDOFF_UNCONFIRMED',
+          message: '所选邮件包含交接结果待核对的记录，请先核对回执',
+        });
+        continue;
+      }
+      if (draft.contactReplyStopId) {
+        structuralBlock.set(draft.id, {
+          code: 'OUTREACH_REPLY_STOPPED',
+          message: '该联系人已有回复，已停止自动外发',
+        });
+        continue;
+      }
+      if (draftSends.some((s) => s.status === 'SENT') || draft.status === 'SENT') {
+        structuralBlock.set(draft.id, {
+          code: 'OUTREACH_DRAFT_NOT_SENDABLE',
+          message: '该邮件已发送，不能重复发送',
+        });
+        continue;
+      }
+      if (draft.status === 'SKIPPED' || draftSends.some((s) => s.status === 'SKIPPED')) {
+        structuralBlock.set(draft.id, {
+          code: 'OUTREACH_DRAFT_NOT_SENDABLE',
+          message: '该邮件已被合规规则跳过，不可发送',
+        });
+        continue;
+      }
+      const isDraft = draft.batch.status === 'DRAFT' && draft.status === 'DRAFT';
+      const isQueuedSendableStatus =
+        draft.batch.status === 'QUEUED' && (draft.status === 'APPROVED' || draft.status === 'FAILED');
+      if (!isDraft && !isQueuedSendableStatus) {
+        structuralBlock.set(draft.id, {
+          code: 'OUTREACH_DRAFT_NOT_SENDABLE',
+          message: '该邮件当前状态不可直接发送，请刷新列表后确认',
+        });
+        continue;
+      }
+      if (isQueuedSendableStatus) {
+        const latestSend = draftSends.reduce<(typeof draftSends)[number] | undefined>(
+          (latest, row) => (!latest || row.attempt > latest.attempt ? row : latest),
+          undefined,
+        );
+        const batchApproval = draft.batch.approvals.find((a) => !a.retryOfSendId);
+        const activeApproval = latestSend
+          ? draft.batch.approvals.find((a) => a.retryOfSendId === latestSend.id)
+          : batchApproval;
+        if (latestSend && (latestSend.deliveryState !== 'NOT_SENT' || !activeApproval)) {
+          structuralBlock.set(draft.id, {
+            code: 'OUTREACH_REAPPROVAL_REQUIRED',
+            message: '失败邮件重发前需要有效的单封重发批准',
+          });
+          continue;
+        }
+        if (!activeApproval || activeApproval.expiresAt.getTime() <= now.getTime()) {
+          structuralBlock.set(draft.id, {
+            code: 'OUTREACH_APPROVAL_EXPIRED',
+            message: '批准已过期，需重新确认或审批后才能发送',
+          });
+          continue;
+        }
+      }
+      eligibleForCompliance.push(draft);
+    }
+
+    const holdoutByCampaign = new Map<string, Set<string>>();
+    const holdoutFailedCampaigns = new Set<string>();
+    const refsByCampaign = new Map<string, string[]>();
+    for (const draft of eligibleForCompliance) {
+      if (!draft.batch.campaignId) continue;
+      const list = refsByCampaign.get(draft.batch.campaignId) ?? [];
+      list.push(draft.contactRef);
+      refsByCampaign.set(draft.batch.campaignId, list);
+    }
+    await Promise.all(
+      [...refsByCampaign.entries()].map(async ([campaignId, refs]) => {
+        try {
+          const set = await this.experiments.holdoutContacts(tenant, campaignId, refs);
+          holdoutByCampaign.set(campaignId, set);
+        } catch {
+          // fail-closed：战役留出组查询失败时绝不按空集合放行。
+          holdoutFailedCampaigns.add(campaignId);
+        }
+      }),
+    );
+
+    // 按 campaign 分组执行逐封预检，保持与 preflightBatch 完全一致的 DNC/法域/拒联逻辑。
+    const preflightMap = new Map<string, DraftPreflight>();
+    const complianceDrafts = eligibleForCompliance.filter(
+      (draft) => !draft.batch.campaignId || !holdoutFailedCampaigns.has(draft.batch.campaignId),
+    );
+    if (complianceDrafts.length > 0) {
+      const holdoutUnion = new Set<string>();
+      const boundByCampaign = new Map<string, typeof complianceDrafts>();
+      for (const draft of complianceDrafts) {
+        const key = draft.batch.campaignId ?? '__none__';
+        const group = boundByCampaign.get(key) ?? [];
+        group.push(draft);
+        boundByCampaign.set(key, group);
+      }
+      for (const [key, group] of boundByCampaign.entries()) {
+        const groupHoldout = key === '__none__' ? holdoutUnion : (holdoutByCampaign.get(key) ?? holdoutUnion);
+        const partial = await this.preflightDrafts(tenant, group, groupHoldout);
+        for (const [id, verdict] of partial.entries()) preflightMap.set(id, verdict);
+      }
+    }
+
+    const sanctionsMap = await this.inspectDraftSanctionsFailClosed(
+      tenant,
+      eligibleForCompliance.map((draft) => draft.id),
+    );
+
+    const draftVerdicts = ordered.map((draft) => {
+      const blocked = structuralBlock.get(draft.id);
+      if (blocked) {
+        const policy = outreachJurisdictionPolicy(draft.countryCode, {
+          companyName: draft.companyName,
+        });
+        return {
+          draftId: draft.id,
+          batchId: draft.batch.id,
+          batchStatus: draft.batch.status,
+          draftStatus: draft.status,
+          contactRef: draft.contactRef,
+          countryCode: draft.countryCode,
+          jurisdictionPolicy: policy,
+          allowed: false,
+          skipCode: blocked.code,
+          skipMessage: blocked.message,
+          footerLinesCount: 0,
+        };
+      }
+      if (draft.batch.campaignId && holdoutFailedCampaigns.has(draft.batch.campaignId)) {
+        const policy = outreachJurisdictionPolicy(draft.countryCode, {
+          companyName: draft.companyName,
+        });
+        const sanctionsIssue = sanctionsMap.get(draft.id);
+        return {
+          draftId: draft.id,
+          batchId: draft.batch.id,
+          batchStatus: draft.batch.status,
+          draftStatus: draft.status,
+          contactRef: draft.contactRef,
+          countryCode: draft.countryCode,
+          jurisdictionPolicy: policy,
+          allowed: false,
+          skipCode: 'OUTREACH_HOLDOUT_UNAVAILABLE',
+          skipMessage: '暂时无法核验战役实验留出组状态，暂停发送，请稍后重试',
+          ...(sanctionsIssue
+            ? { sanctionsCode: sanctionsIssue.code, sanctionsMessage: sanctionsIssue.message }
+            : {}),
+          footerLinesCount: 0,
+        };
+      }
+      const verdict = this.buildPreflightDraftVerdict(
+        draft,
+        preflightMap.get(draft.id)!,
+        sanctionsMap.get(draft.id),
+        now,
+      );
+      return {
+        ...verdict,
+        batchId: draft.batch.id,
+        batchStatus: draft.batch.status,
+        draftStatus: draft.status,
+      };
+    });
+
+    const readyCount = draftVerdicts.filter((d) => d.allowed).length;
+    const skippedCount = draftVerdicts.length - readyCount;
+    const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
+    const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
+    const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
+
+    return {
+      totalDrafts: draftVerdicts.length,
+      readyCount,
+      skippedCount,
+      windowBlockedCount,
+      sanctionsBlockedCount,
+      enterpriseApprovalRequired,
+      sendEnabled: this.gate.enabled(),
+      shadowMode: this.isShadowMode(),
+      mailbox: mailboxInfo,
+      health: { ok: healthOk, ...(healthError ? { error: healthError } : {}) },
+      drafts: draftVerdicts,
+    };
+  }
+
+  private async inspectPreflightEnvironment(
+    tenant: OutreachTenant,
+    preferredMailboxId: string | null,
+    now: Date,
+  ): Promise<{
+    mailboxInfo: OutreachBatchPreflightSummary['mailbox'];
+    healthOk: boolean;
+    healthError?: string;
+  }> {
     const byoMailbox = this.mailboxes.findActiveByoMailbox
       ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId).catch(() => null)
       : null;
@@ -497,99 +952,89 @@ export class OutreachSendService {
       healthError = errorMessageOf(err, '发信健康度熔断中');
     }
 
-    const holdout =
-      batch.campaignId !== null && candidateDrafts.length > 0
-        ? await this.experiments
-            .holdoutContacts(
-              tenant,
-              batch.campaignId,
-              candidateDrafts.map((draft) => draft.contactRef),
-            )
-            .catch(() => new Set<string>())
-        : new Set<string>();
+    return { mailboxInfo, healthOk, healthError };
+  }
 
-    const preflightMap = await this.preflightDrafts(tenant, candidateDrafts, holdout);
-    const activeDraftIds = candidateDrafts.map((draft) => draft.id);
-    let sanctionsMap = new Map<
+  private async inspectDraftSanctionsFailClosed(
+    tenant: OutreachTenant,
+    activeDraftIds: readonly string[],
+  ): Promise<
+    Map<string, { code: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED'; message: string }>
+  > {
+    const sanctionsMap = new Map<
       string,
       { code: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED'; message: string }
     >();
-    if (this.followupDraft && activeDraftIds.length > 0) {
-      try {
-        sanctionsMap = await this.followupDraft.inspectDraftSanctions(tenant, activeDraftIds);
-      } catch {
-        // fail-closed：实时制裁预检异常绝不当作已放行。
-        for (const id of activeDraftIds) {
-          sanctionsMap.set(id, {
-            code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
-            message: '暂时无法取得最新制裁名单核验结果，暂不发送，请稍后重试或联系平台运营核查',
-          });
-        }
+    if (activeDraftIds.length === 0) return sanctionsMap;
+    if (!this.followupDraft) {
+      // fail-closed：制裁核验服务缺失时绝不当作清白放行。
+      for (const id of activeDraftIds) {
+        sanctionsMap.set(id, {
+          code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
+          message: '制裁核验服务当前未就绪，暂不发送，请稍后重试或联系平台运营核查',
+        });
       }
+      return sanctionsMap;
     }
-    const draftVerdicts = candidateDrafts.map((draft) => {
-      const plan = preflightMap.get(draft.id)!;
-      const policy = outreachJurisdictionPolicy(draft.countryCode, {
-        companyName: draft.companyName,
-      });
-      const skipSanctions =
-        plan.skip?.code === 'OUTREACH_SANCTIONS_HOLD' ||
-        plan.skip?.code === 'OUTREACH_SANCTIONS_NOT_SCREENED'
-          ? {
-              code: plan.skip.code as 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED',
-              message: plan.skip.message,
-            }
-          : undefined;
-      const sanctionsIssue = sanctionsMap.get(draft.id) ?? skipSanctions;
-      const windowCheck = !plan.skip && !sanctionsIssue
-        ? this.controls.checkSendWindow(draft.countryCode, now)
-        : null;
-      return {
-        draftId: draft.id,
-        contactRef: draft.contactRef,
-        countryCode: draft.countryCode,
-        jurisdictionPolicy: plan.skip?.jurisdictionPolicy ?? policy,
-        allowed: !plan.skip && !sanctionsIssue,
-        ...(plan.skip
-          ? { skipCode: plan.skip.code, skipMessage: plan.skip.message }
-          : {}),
-        ...(windowCheck && !windowCheck.allowed
-          ? {
-              windowBlocked: true,
-              ...(windowCheck.reasonKind ? { windowReasonKind: windowCheck.reasonKind } : {}),
-              ...(windowCheck.localTime ? { windowLocalTime: windowCheck.localTime } : {}),
-              ...(windowCheck.windowRange ? { windowRange: windowCheck.windowRange } : {}),
-              windowBlockReason: windowCheck.reason,
-            }
-          : {}),
-        ...(sanctionsIssue
-          ? { sanctionsCode: sanctionsIssue.code, sanctionsMessage: sanctionsIssue.message }
-          : {}),
-        footerLinesCount: plan.footerLines.length,
-      };
-    });
-    const readyCount = draftVerdicts.filter((d) => d.allowed).length;
-    const skippedCount = draftVerdicts.length - readyCount;
-    const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
-    const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
-    const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
+    try {
+      return await this.followupDraft.inspectDraftSanctions(tenant, activeDraftIds);
+    } catch {
+      // fail-closed：实时制裁预检异常绝不当作已放行。
+      for (const id of activeDraftIds) {
+        sanctionsMap.set(id, {
+          code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
+          message: '暂时无法取得最新制裁名单核验结果，暂不发送，请稍后重试或联系平台运营核查',
+        });
+      }
+      return sanctionsMap;
+    }
+  }
 
+  private buildPreflightDraftVerdict(
+    draft: PreflightDraft,
+    plan: DraftPreflight,
+    sanctionsFromFollowup:
+      | { code: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED'; message: string }
+      | undefined,
+    now: Date,
+  ): OutreachBatchPreflightSummary['drafts'][number] {
+    const policy = outreachJurisdictionPolicy(draft.countryCode, {
+      companyName: draft.companyName,
+    });
+    const skipSanctions =
+      plan.skip?.code === 'OUTREACH_SANCTIONS_HOLD' ||
+      plan.skip?.code === 'OUTREACH_SANCTIONS_NOT_SCREENED'
+        ? {
+            code: plan.skip.code as 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED',
+            message: plan.skip.message,
+          }
+        : undefined;
+    const sanctionsIssue = sanctionsFromFollowup ?? skipSanctions;
+    const windowCheck = !plan.skip && !sanctionsIssue
+      ? this.controls.checkSendWindow(draft.countryCode, now)
+      : null;
     return {
-      batchId: batch.id,
-      status: batch.status,
-      totalDrafts: draftVerdicts.length,
-      readyCount,
-      skippedCount,
-      windowBlockedCount,
-      sanctionsBlockedCount,
-      enterpriseApprovalRequired,
-      quickConfirmAllowed:
-        !enterpriseApprovalRequired && batch.status === 'DRAFT' && readyCount > 0 && healthOk,
-      sendEnabled: this.gate.enabled(),
-      shadowMode: this.isShadowMode(),
-      mailbox: mailboxInfo,
-      health: { ok: healthOk, ...(healthError ? { error: healthError } : {}) },
-      drafts: draftVerdicts,
+      draftId: draft.id,
+      contactRef: draft.contactRef,
+      countryCode: draft.countryCode,
+      jurisdictionPolicy: plan.skip?.jurisdictionPolicy ?? policy,
+      allowed: !plan.skip && !sanctionsIssue,
+      ...(plan.skip
+        ? { skipCode: plan.skip.code, skipMessage: plan.skip.message }
+        : {}),
+      ...(windowCheck && !windowCheck.allowed
+        ? {
+            windowBlocked: true,
+            ...(windowCheck.reasonKind ? { windowReasonKind: windowCheck.reasonKind } : {}),
+            ...(windowCheck.localTime ? { windowLocalTime: windowCheck.localTime } : {}),
+            ...(windowCheck.windowRange ? { windowRange: windowCheck.windowRange } : {}),
+            windowBlockReason: windowCheck.reason,
+          }
+        : {}),
+      ...(sanctionsIssue
+        ? { sanctionsCode: sanctionsIssue.code, sanctionsMessage: sanctionsIssue.message }
+        : {}),
+      footerLinesCount: plan.footerLines.length,
     };
   }
 
@@ -605,13 +1050,19 @@ export class OutreachSendService {
   sendManually(
     tenant: OutreachTenant,
     batchId: string,
-    options: { draftId?: string; overrideSendWindow?: boolean; deferDraftIds?: readonly string[] } = {},
+    options: {
+      draftId?: string;
+      overrideSendWindow?: boolean;
+      deferDraftIds?: readonly string[];
+      sharedBudget?: OutreachSharedSendBudget;
+    } = {},
   ): Promise<OutreachSendSummary> {
     return this.runSendBatch(tenant, batchId, {
       issueOnSend: true,
       ...(options.draftId ? { draftId: options.draftId } : {}),
       ...(options.overrideSendWindow ? { overrideSendWindow: true } : {}),
       ...(options.deferDraftIds?.length ? { deferDraftIds: [...options.deferDraftIds] } : {}),
+      ...(options.sharedBudget ? { sharedBudget: options.sharedBudget } : {}),
     });
   }
 
@@ -649,6 +1100,7 @@ export class OutreachSendService {
       draftId: targetDraftId,
       overrideSendWindow,
       deferDraftIds,
+      sharedBudget,
     }: SendBatchOptions,
   ): Promise<OutreachSendSummary> {
     if (overrideSendWindow && tenant.role !== 'admin') {
@@ -884,7 +1336,24 @@ export class OutreachSendService {
         ready.push({ draft, previous, approval: activeApproval, claim });
       }
     }
-    const pending = ready.slice(0, this.config.OUTREACH_SEND_BATCH_LIMIT);
+    const batchLimit = sharedBudget
+      ? Math.min(this.config.OUTREACH_SEND_BATCH_LIMIT, Math.max(0, sharedBudget.remainingBatchLimit))
+      : this.config.OUTREACH_SEND_BATCH_LIMIT;
+    const pending: DraftDispatch[] = [];
+    const batchLimitDeferred: DraftDispatch[] = [];
+    let nonDeferredIncluded = 0;
+    for (const candidate of ready) {
+      if (deferDraftIdSet.has(candidate.draft.id)) {
+        pending.push(candidate);
+        continue;
+      }
+      if (nonDeferredIncluded < batchLimit) {
+        pending.push(candidate);
+        nonDeferredIncluded += 1;
+      } else if (sharedBudget) {
+        batchLimitDeferred.push(candidate);
+      }
+    }
     const pendingDrafts = pending.map(({ draft }) => draft);
     const dispatchDrafts = pendingDrafts.filter((draft) => !deferDraftIdSet.has(draft.id));
 
@@ -952,17 +1421,23 @@ export class OutreachSendService {
       );
     }
     // 逐封预检：法域同意 → DNC（控制面在发送循环内逐封评估，见下方 checkDraft）。
-    // P4-09：运行中实验的 holdout 联系人在实验窗口内不得触达（含手工发送路径）。
-    const holdout =
-      batch.campaignId !== null && dispatchDrafts.length > 0
-        ? await this.experiments
-            .holdoutContacts(
-              tenant,
-              batch.campaignId,
-              dispatchDrafts.map((draft) => draft.contactRef),
-            )
-            .catch(() => new Set<string>())
-        : new Set<string>();
+    // P4-09：运行中实验的 holdout 联系人在实验窗口内不得触达（含手工发送路径，查询故障 fail-closed）。
+    let holdout = new Set<string>();
+    if (batch.campaignId !== null && dispatchDrafts.length > 0) {
+      try {
+        holdout = await this.experiments.holdoutContacts(
+          tenant,
+          batch.campaignId,
+          dispatchDrafts.map((draft) => draft.contactRef),
+        );
+      } catch {
+        await reject(
+          'OUTREACH_HOLDOUT_UNAVAILABLE',
+          '暂时无法核验战役实验留出组状态，暂停发送，请稍后重试',
+          'unavailable',
+        );
+      }
+    }
 
     let preflight!: Map<string, DraftPreflight>;
     try {
@@ -981,6 +1456,14 @@ export class OutreachSendService {
     let potentiallyAccepted = 0;
     let interrupted: { error: unknown } | undefined;
     try {
+      for (const excess of batchLimitDeferred) {
+        await this.recordDraftEvent(tenant, batchId, excess.draft, 'DRAFT_DEFERRED', {
+          code: 'OUTREACH_SEND_BATCH_LIMIT',
+          reason: '单次勾选超过单批发送上限，已延缓留待下次发送',
+        });
+        deferredCount += 1;
+        results.push({ draftId: excess.draft.id, status: 'DEFERRED', error: 'OUTREACH_SEND_BATCH_LIMIT' });
+      }
       for (const [index, candidate] of pending.entries()) {
         signal?.throwIfAborted();
         const { draft, previous } = candidate;
@@ -1004,6 +1487,9 @@ export class OutreachSendService {
           deferredCount += 1;
           results.push({ draftId: draft.id, status: 'DEFERRED', error: 'OUTREACH_WINDOW_CLOSED' });
           continue;
+        }
+        if (sharedBudget) {
+          sharedBudget.remainingBatchLimit = Math.max(0, sharedBudget.remainingBatchLimit - 1);
         }
         let plan = preflight.get(draft.id)!;
         if (plan.skip && shadow) {
@@ -1048,11 +1534,13 @@ export class OutreachSendService {
           results.push({ draftId: draft.id, status: 'SHADOWED' });
           continue;
         }
+        const sharedHalfOpenUsed =
+          sharedBudget?.halfOpenConsumedByScope.get(effectiveMailboxAddress) ?? 0;
         if (
           !plan.skip && halfOpenCap !== undefined &&
-          potentiallyAccepted >= halfOpenCap
+          sharedHalfOpenUsed + potentiallyAccepted >= halfOpenCap
         ) {
-          // 熔断 HALF_OPEN 复核期：只允许小批（默认 ≤10 封），其余顺延到复核通过之后。
+          // 熔断 HALF_OPEN 复核期：只允许小批（默认 ≤10 封），跨多选调用按发件出口共享限额。
           await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
             code: 'OUTREACH_HALF_OPEN_CAP',
             reason: '熔断半开复核期限制小批发送，顺延到复核通过后',
@@ -1241,7 +1729,15 @@ export class OutreachSendService {
                 .catch(() => undefined);
             }
           }
-          if (!notSent) potentiallyAccepted += 1;
+          if (!notSent) {
+            potentiallyAccepted += 1;
+            if (sharedBudget) {
+              sharedBudget.halfOpenConsumedByScope.set(
+                effectiveMailboxAddress,
+                (sharedBudget.halfOpenConsumedByScope.get(effectiveMailboxAddress) ?? 0) + 1,
+              );
+            }
+          }
           results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? message : HANDOFF_UNCONFIRMED });
           continue;
         }
@@ -1257,6 +1753,12 @@ export class OutreachSendService {
           latencyMs: observedAt.getTime() - attemptStartedAt,
         });
         potentiallyAccepted += 1;
+        if (sharedBudget) {
+          sharedBudget.halfOpenConsumedByScope.set(
+            effectiveMailboxAddress,
+            (sharedBudget.halfOpenConsumedByScope.get(effectiveMailboxAddress) ?? 0) + 1,
+          );
+        }
         sentDraftIds.add(draft.id);
         results.push({ draftId: draft.id, status: 'SENT', messageId: receipt.messageId });
       }
