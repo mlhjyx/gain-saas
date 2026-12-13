@@ -86,7 +86,7 @@ export function usePublishHistory() {
     }
     if (event.resourceType === 'publish_task') {
       const row = rows.value.find((item) => item.taskId === event.resourceId);
-      if (row && row.resourceVersion >= event.version) return;
+      if (row && (row.resourceVersion > event.version || (row.resourceVersion === event.version && row.status !== 'succeeded'))) return;
       try {
         const task = await channelsApi.task(event.resourceId);
         updateRow(task);

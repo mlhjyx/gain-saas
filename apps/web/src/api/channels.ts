@@ -116,6 +116,18 @@ export interface ConnectionAttempt {
   destinations?: { id: string; displayName: string; availability: string }[];
 }
 
+export interface PublishMetricsSummary {
+  viewsCount: null | number;
+  reachCount: null | number;
+  likesCount: null | number;
+  commentsCount: null | number;
+  sharesCount: null | number;
+  savesCount: null | number;
+  fromSnapshot: boolean;
+  asOf: null | string;
+  syncStatus: null | string;
+}
+
 export interface PublishRow {
   taskId: string;
   channelAccountId: string;
@@ -128,6 +140,92 @@ export interface PublishRow {
   resultUrl: null | string;
   /** 供应商返回的可读警告（当前服务端未持久化，字段缺失时忽略）。 */
   warning?: null | string;
+  metricsSummary?: null | PublishMetricsSummary;
+}
+
+export interface PostAnalyticsHistoryPoint {
+  bucketAt: string;
+  viewsCount: null | number;
+  reachCount: null | number;
+  likesCount: null | number;
+  commentsCount: null | number;
+  sharesCount: null | number;
+  savesCount: null | number;
+}
+
+export interface FacebookInsightsView {
+  postMediaView: null | number;
+  reactionsByType: null | Record<string, number>;
+  clicksByType: null | Record<string, number>;
+  videoViewTimeMs: null | number;
+  videoRetentionGraph: null | Record<string, number>;
+}
+
+export interface PostAnalyticsDetail {
+  taskId: string;
+  provider: 'facebook' | 'instagram' | 'tiktok' | 'x';
+  contentType: string;
+  status: string;
+  resultUrl: null | string;
+  publishedAt: string;
+  accountId: string;
+  accountDisplayName: string;
+  accountStatus: string;
+  accountCapabilities: string[];
+  upstreamPostId: null | string;
+  core: null | {
+    viewsCount: null | number;
+    reachCount: null | number;
+    likesCount: null | number;
+    commentsCount: null | number;
+    sharesCount: null | number;
+    savesCount: null | number;
+  };
+  missingFields: Record<string, string>;
+  platformMetrics: Record<string, unknown>;
+  facebookInsights: null | FacebookInsightsView;
+  facebookInsightsCachedAt: null | string;
+  sync: {
+    status: string;
+    errorCode: null | string;
+    asOf: null | string;
+    cooldownUntil: null | string;
+    fromSnapshot: boolean;
+    snapshotNotice: null | string;
+  };
+  history: PostAnalyticsHistoryPoint[];
+}
+
+export interface PostCommentItem {
+  id: string;
+  taskId: string;
+  provider: 'facebook' | 'instagram' | 'tiktok' | 'x';
+  parentCommentId: null | string;
+  parentExternalId: null | string;
+  externalCommentId: string;
+  authorHandle: null | string;
+  authorDisplayName: null | string;
+  authorAvatarUrl: null | string;
+  bodyText: string;
+  likeCount: number;
+  replyCount: number;
+  isHidden: boolean;
+  isPinned: boolean;
+  isLikedByAccount: boolean;
+  isOwnComment: boolean;
+  privateRepliedAt: null | string;
+  platformExtra: Record<string, unknown>;
+  commentedAt: string;
+}
+
+export type XEngagementKind = 'liking_users' | 'quote_posts' | 'reposted_by';
+export type CommentActionVerb = 'edit' | 'hide' | 'like' | 'pin' | 'unhide' | 'unlike' | 'unpin';
+
+export interface XEngagementsResult {
+  kind: XEngagementKind;
+  data: Array<Record<string, unknown>>;
+  cachedAt: null | string;
+  fromCache: boolean;
 }
 export interface PublishTask extends PublishRow {
   batchId: string;
@@ -279,6 +377,80 @@ export const channelsApi = {
     const envelope = (response as { data: { data: PublishTask[]; page: { next_cursor: null | string } } }).data;
     return { items: envelope.data, nextCursor: envelope.page.next_cursor };
   },
+  postAnalytics: (taskId: string) =>
+    requestClient.get<PostAnalyticsDetail>(tasks + '/' + id(taskId) + '/analytics', silent),
+  refreshPostAnalytics: (taskId: string) =>
+    requestClient.post<PostAnalyticsDetail>(tasks + '/' + id(taskId) + '/analytics/refresh', {}, silent),
+  syncFacebookInsights: (taskId: string) =>
+    requestClient.post<PostAnalyticsDetail>(tasks + '/' + id(taskId) + '/facebook-insights/sync', {}, silent),
+  async postComments(
+    taskId: string,
+    params: { cursor?: null | string; includeHidden?: boolean; limit?: number; parentCommentId?: string } = {},
+  ) {
+    const response = await baseRequestClient.get<unknown>(tasks + '/' + id(taskId) + '/comments', {
+      headers: { 'Accept-Language': preferences.app.locale },
+      params: {
+        limit: params.limit ?? 20,
+        includeHidden: params.includeHidden === false ? 'false' : 'true',
+        ...(params.cursor ? { cursor: params.cursor } : {}),
+        ...(params.parentCommentId ? { parentCommentId: params.parentCommentId } : {}),
+      },
+    });
+    const envelope = (response as { data: { data: PostCommentItem[]; page: { next_cursor: null | string } } }).data;
+    return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+  },
+  async syncCommentReplies(taskId: string, commentId: string) {
+    const response = await baseRequestClient.post<unknown>(
+      tasks + '/' + id(taskId) + '/comments/' + id(commentId) + '/replies/sync',
+      {},
+      { headers: { 'Accept-Language': preferences.app.locale } },
+    );
+    const envelope = (response as { data: { data: PostCommentItem[]; page: { next_cursor: null | string } } }).data;
+    return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+  },
+  createComment: (
+    taskId: string,
+    payload: { message: string; parentCommentId?: string },
+    key: string,
+  ) => requestClient.post<{ comment: PostCommentItem; delayedIndexHint: boolean }>(
+    tasks + '/' + id(taskId) + '/comments',
+    payload,
+    idempotent(key),
+  ),
+  sendPrivateReply: (
+    taskId: string,
+    commentId: string,
+    payload: { buttons?: Array<{ title: string; url: string }>; message: string },
+    key: string,
+  ) => requestClient.post<{ messageId: null | string; privateRepliedAt: string }>(
+    tasks + '/' + id(taskId) + '/comments/' + id(commentId) + '/private-reply',
+    payload,
+    idempotent(key),
+  ),
+  actOnComment: (
+    taskId: string,
+    commentId: string,
+    payload: { action: CommentActionVerb; message?: string },
+  ) => requestClient.post<{ comment: PostCommentItem }>(
+    tasks + '/' + id(taskId) + '/comments/' + id(commentId) + '/action',
+    payload,
+    silent,
+  ),
+  updateCommentSettings: (taskId: string, enabled: boolean) =>
+    requestClient.post<{ commentsEnabled: boolean }>(
+      tasks + '/' + id(taskId) + '/comments/settings',
+      { enabled },
+      silent,
+    ),
+  deleteComment: (taskId: string, commentId: string) =>
+    requestClient.delete<{ deleted: true }>(
+      tasks + '/' + id(taskId) + '/comments/' + id(commentId),
+      silent,
+    ),
+  xEngagements: (taskId: string, kind: XEngagementKind) =>
+    requestClient.get<XEngagementsResult>(tasks + '/' + id(taskId) + '/x-engagements', { ...silent, params: { kind } }),
+  syncXEngagements: (taskId: string, kind: XEngagementKind) =>
+    requestClient.post<XEngagementsResult>(tasks + '/' + id(taskId) + '/x-engagements/sync', { kind }, silent),
 };
 
 export function authorizationPath(value: ConnectionAttempt): null | string {
@@ -377,6 +549,20 @@ const channelErrorKeys: Record<string, string> = {
   PERSONAL_WHATSAPP_BRIDGE_UNAVAILABLE: 'unavailable',
   PERSONAL_WHATSAPP_NOT_CONFIGURED: 'personalWhatsAppNotConfigured',
   PERSONAL_WHATSAPP_NOT_ENABLED: 'personalWhatsAppNotEnabled',
+  ENGAGEMENT_REFRESH_COOLDOWN: 'engagementCooldown',
+  ENGAGEMENT_SYNC_IN_PROGRESS: 'engagementBusy',
+  ENGAGEMENT_UPSTREAM_NOT_CONFIGURED: 'unavailable',
+  X_DAILY_READ_BUDGET: 'xDailyReadBudget',
+  X_DAILY_WRITE_LIMIT: 'xDailyWriteLimit',
+  INSTAGRAM_DAILY_WRITE_LIMIT: 'instagramDailyWriteLimit',
+  PRIVATE_REPLY_WINDOW_EXPIRED: 'privateReplyExpired',
+  PRIVATE_REPLY_UNSUPPORTED: 'privateReplyUnsupported',
+  COMMENT_NOT_FOUND: 'commentNotFound',
+  COMMENT_ACTION_UNSUPPORTED: 'commentActionUnsupported',
+  COMMENT_SETTINGS_UNSUPPORTED: 'commentActionUnsupported',
+  UPSTREAM_POST_ID_MISSING: 'upstreamPostIdMissing',
+  UPSTREAM_ACTION_FORBIDDEN: 'upstreamActionForbidden',
+  X_RECONNECT_REQUIRED: 'xReconnectRequired',
 };
 
 /** 个人 WhatsApp 动作的错误文案：账号未连接时使用扫码语境，其余沿用渠道错误映射。 */
