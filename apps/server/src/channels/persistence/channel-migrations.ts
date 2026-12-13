@@ -13,6 +13,7 @@ const runtimeDataTables = [
   'chat_conversations', 'chat_messages', 'chat_attachments', 'chat_participants', 'chat_commands',
   'chat_command_attachments', 'chat_platform_deliveries', 'conversation_links', 'personal_conversations',
   'channel_device_sessions', 'chat_staging_orphans', 'chat_context_links', 'chat_context_revisions', 'chat_buyer_leads',
+  'post_sync_state', 'post_metrics_current', 'post_metrics_history', 'post_comments', 'upstream_quota_usage',
 ];
 
 async function configureRuntimeGrants(client: PoolClient, runtimeRole: string): Promise<void> {

@@ -38,13 +38,38 @@ export interface PublishTaskFilters {
   limit: number;
 }
 
-const detailProjection = `
+const baseDetailProjection = `
   task.id, task.batch_id, task.channel_account_id, task.provider, task.content_type,
   task.status, task.progress_stage, task.error_code, task.resource_version, task.result_public_url,
   task.body, task.created_at, task.updated_at,
   ARRAY(SELECT asset_id FROM channels.publish_task_assets AS binding
          WHERE binding.workspace_id = task.workspace_id AND binding.task_id = task.id
          ORDER BY binding.asset_order, binding.role, binding.asset_id) AS asset_ids
+`;
+
+const engagementDetailProjection = `
+  task.id, task.batch_id, task.channel_account_id, task.provider, task.content_type,
+  task.status, task.progress_stage, task.error_code, task.resource_version, task.result_public_url,
+  task.body, task.created_at, task.updated_at,
+  metrics.views_count::text AS metrics_views_count,
+  metrics.reach_count::text AS metrics_reach_count,
+  metrics.likes_count::text AS metrics_likes_count,
+  metrics.comments_count::text AS metrics_comments_count,
+  metrics.shares_count::text AS metrics_shares_count,
+  metrics.saves_count::text AS metrics_saves_count,
+  metrics.from_snapshot AS metrics_from_snapshot,
+  metrics.metrics_as_of AS metrics_as_of,
+  sync_state.last_sync_status AS metrics_sync_status,
+  ARRAY(SELECT asset_id FROM channels.publish_task_assets AS binding
+         WHERE binding.workspace_id = task.workspace_id AND binding.task_id = task.id
+         ORDER BY binding.asset_order, binding.role, binding.asset_id) AS asset_ids
+`;
+
+const detailJoins = `
+  LEFT JOIN channels.post_metrics_current AS metrics
+    ON metrics.workspace_id = task.workspace_id AND metrics.task_id = task.id
+  LEFT JOIN channels.post_sync_state AS sync_state
+    ON sync_state.workspace_id = task.workspace_id AND sync_state.task_id = task.id
 `;
 
 @Injectable()
@@ -54,8 +79,11 @@ export class PublishResultRepository {
   async list(workspaceId: string, filters: PublishTaskFilters) {
     if (!this.database.configured) return { items: [], nextCursor: null };
     const { batchId, cursor, limit } = filters;
+    const hasEngagement = await this.database.hasMigration(25);
+    const projection = hasEngagement ? engagementDetailProjection : baseDetailProjection;
+    const joins = hasEngagement ? detailJoins : '';
     const { rows } = await this.database.query<TaskDetailRow>(`
-      SELECT ` + detailProjection + ` FROM channels.publish_tasks AS task
+      SELECT ` + projection + ` FROM channels.publish_tasks AS task` + joins + `
        WHERE task.workspace_id = $1 AND ($2::uuid IS NULL OR task.batch_id = $2)
          AND ($3::uuid IS NULL OR (task.created_at, task.id) < (
            SELECT anchor.created_at, anchor.id FROM channels.publish_tasks AS anchor
@@ -71,8 +99,11 @@ export class PublishResultRepository {
   async get(workspaceId: string, taskId: string, client?: PoolClient) {
     if (!client && !this.database.configured) return undefined;
     const query: ReadQuery = client ?? this.database;
+    const hasEngagement = await this.database.hasMigration(25);
+    const projection = hasEngagement ? engagementDetailProjection : baseDetailProjection;
+    const joins = hasEngagement ? detailJoins : '';
     const { rows: [row] } = await query.query<TaskDetailRow>(`
-      SELECT ` + detailProjection + ` FROM channels.publish_tasks AS task
+      SELECT ` + projection + ` FROM channels.publish_tasks AS task` + joins + `
        WHERE task.workspace_id = $1 AND task.id = $2
     `, [workspaceId, taskId]);
     return row ? publicDetail(row) : undefined;

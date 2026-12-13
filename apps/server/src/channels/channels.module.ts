@@ -33,12 +33,13 @@ import { PublishExecutionRegistry } from './publishing/publish-execution.registr
 import { PublishResultController } from './publishing/publish-result.controller.js';
 import { PublishResultRepository } from './publishing/publish-result.repository.js';
 import { PublishResultService } from './publishing/publish-result.service.js';
+import { PostEngagementModule } from './engagement/post-engagement.module.js';
 import { ChannelsRuntimeModule } from './runtime/channels-runtime.module.js';
 
 @Module({
   imports: [
     TenantModule, PiiCryptoModule, ChannelConfigModule, ChannelsPersistenceModule,
-    UploadPostAccountsModule, ChannelAssetsModule, ChannelChatModule, ChannelChatReadModule, ChannelChatCommandModule, ChannelChatContextModule, ChannelWhatsappModule, ChannelsRuntimeModule, ChannelEventsModule, RealtimeEventsModule,
+    UploadPostAccountsModule, ChannelAssetsModule, ChannelChatModule, ChannelChatReadModule, ChannelChatCommandModule, ChannelChatContextModule, ChannelWhatsappModule, ChannelsRuntimeModule, ChannelEventsModule, RealtimeEventsModule, PostEngagementModule,
   ],
   controllers: [
     ChannelCapabilitiesController, ChannelAccountsController, ChannelAssetsController, ChannelEventsController,

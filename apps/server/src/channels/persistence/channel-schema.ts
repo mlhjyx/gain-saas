@@ -24,6 +24,7 @@ import { personalWhatsappMigration } from './personal-whatsapp-migration.js';
 import { tiktokPlatformMigration } from './tiktok-platform-migration.js';
 import { xPlatformMigration } from './x-platform-migration.js';
 import { workspaceAssetPurgeMigration } from './workspace-asset-purge-migration.js';
+import { postEngagementMigration } from './post-engagement-migration.js';
 
 export const channelMigrations = [
   {
@@ -145,6 +146,11 @@ export const channelMigrations = [
     version: 24,
     sql: workspaceAssetPurgeMigration,
     checksum: createHash('sha256').update(workspaceAssetPurgeMigration).digest('hex'),
+  },
+  {
+    version: 25,
+    sql: postEngagementMigration,
+    checksum: createHash('sha256').update(postEngagementMigration).digest('hex'),
   },
 ] as const;
 
