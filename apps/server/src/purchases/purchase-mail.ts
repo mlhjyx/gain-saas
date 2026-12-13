@@ -35,7 +35,7 @@ export async function receivePurchaseMail(tx: Tx, workspaceId: string, messageId
   });
   if (!messages.length || messages.some(row => row.threadId !== message.threadId)) return;
   const parent = messages.find(row => row.messageKey === message.inReplyToKey);
-  const parentKeys = parent ? [parent.messageKey] : messages.map(row => row.messageKey);
+  const referenced = new Set(messages.map(row => row.messageKey));
   const candidates = await tx.purchaseLink.findMany({
     where: { workspaceId, active: true, source: { origin: 'mail', threadId: message.threadId, summary: 'INBOUND_MESSAGE',
       account: source.account, id: { not: source.id } } },
@@ -48,11 +48,15 @@ export async function receivePurchaseMail(tx: Tx, workspaceId: string, messageId
       erasedAt: null, erasureHoldAt: null },
     select: { id: true, messageKey: true, inReplyToKey: true, referenceKeys: true },
   });
+  // In-Reply-To may pick a parent, but it cannot resolve conflicting purchases
+  // in References. A known parent must also point to the sole project itself.
   const linked = new Set(prior.filter(row =>
-    parentKeys.includes(row.messageKey) || (row.inReplyToKey && parentKeys.includes(row.inReplyToKey)) ||
-    (!parent && row.referenceKeys.some(k => parentKeys.includes(k)))).map(row => row.id));
+    referenced.has(row.messageKey) || (row.inReplyToKey && referenced.has(row.inReplyToKey)) ||
+    row.referenceKeys.some(key => referenced.has(key))).map(row => row.id));
   const projects = new Set(candidates.filter(c => linked.has(c.source.externalId)).map(c => c.projectId));
   if (projects.size !== 1) return;
+  if (parent && !prior.some(row =>
+    row.messageKey === parent.messageKey || row.inReplyToKey === parent.messageKey)) return;
   const projectId = [...projects][0];
   const project = await tx.purchaseProject.findFirst({ where: {
     workspaceId, id: projectId, state: { not: 'review' }, sellerCompanyId: scope.sellerCompanyId,
