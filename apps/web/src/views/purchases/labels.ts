@@ -1,5 +1,5 @@
 import { preferences } from '@vben/preferences';
-import type { Source } from '#/api/purchases';
+import type { DeliveryDiscoverySource, Source } from '#/api/purchases';
 
 export const tr = (zh: string, en: string) => (preferences.app.locale.startsWith('zh') ? zh : en);
 
@@ -12,7 +12,45 @@ export const channels = () => ({
   delivery: tr('线索交付', 'Lead delivery'),
 });
 
+export function discoverySourceShort(source?: DeliveryDiscoverySource) {
+  if (source?.status === 'recorded') {
+    return tr(source.label.zh, source.label.en);
+  }
+  if (source?.status === 'missing' && source.reason === 'unverified') {
+    return tr('来源待核对', 'Source unverified');
+  }
+  return tr('未记录发现来源', 'Discovery source not recorded');
+}
+
+export function discoverySourceNote(source?: DeliveryDiscoverySource) {
+  if (source?.status === 'recorded') {
+    return tr(
+      '本次评分对应发现运行内该企业的首个来源，仅用于追溯发现来历，不替代询价或成交归因。',
+      'First recorded source for this company in the scoring discovery run. For provenance only; does not replace inquiry or deal attribution.',
+    );
+  }
+  if (source?.status === 'missing' && source.reason === 'unverified') {
+    return tr(
+      '未通过核对的来源记录不予展示；这不代表没有发现来源，也不代表自然获客，历史快照不会自动改写。',
+      'Unverified source records are not shown. This does not mean there was no discovery source or that it was organic, and historical snapshots are not rewritten.',
+    );
+  }
+  return tr(
+    '历史交付或该评分批次未保留可核对发现来源，不代表没有发现来源，也不能推断为自然获客或零贡献。',
+    'This historical delivery or scoring batch did not retain a verifiable discovery source. That does not mean there was no discovery source, nor does it imply organic acquisition or zero contribution.',
+  );
+}
+
 export function sourceLabel(s: Source) {
+  if (s.origin === 'delivery' || s.kind === 'delivery') {
+    return [
+      tr('引擎交付', 'Engine delivery'),
+      channels().delivery,
+      discoverySourceShort(s.discoverySource),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
   const provenance = {
     manual: tr('人工登记', 'Manual entry'),
     form: tr('站点接入', 'Website submission'),

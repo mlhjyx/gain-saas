@@ -1,7 +1,11 @@
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
-import { followupRecord } from '../followup/delivery-projection.js';
 import { forbidden, invalid, purchaseQuery } from './purchase-command.js';
+import {
+  DELIVERY_DISCOVERY_SELECT,
+  inspectDeliveryForPurchase,
+  resolveDeliveryDiscoverySource,
+} from './purchase-discovery-source.js';
 import { purchaseReport } from './purchase-results.js';
 
 export async function readPurchases(db: PrismaService, ctx: TenantRequestContext, raw: unknown) {
@@ -30,8 +34,7 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
       where: { workspaceId, ...(leadId && { leadId }), engagement: { OR: [
         { sellerCompanyId: null }, { sellerCompanyId: space.onboardingCompanyId },
       ] } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
-      select: { id: true, leadId: true, discoverySourceRefs: true, engagement: { select: { buyerCompanyId: true } },
-        qualifiedLead: { select: { snapshot: true } },
+      select: { id: true, ...DELIVERY_DISCOVERY_SELECT,
         contactPlans: { orderBy: { revision: 'desc' }, take: 1, select: { status: true, missingReason: true } } },
     });
     const projectQuery = {
@@ -97,7 +100,8 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
       where: { workspaceId, id: { in: [...sourceIds, ...recent.slice(0, 100).map(s => s.id), ...conversation.map(s => s.id)] } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       select: { id: true, kind: true, origin: true, threadId: true, account: true, externalId: true, revision: true,
-        occurredAt: true, summary: true, links: { where: { active: true }, select: { projectId: true } } },
+        occurredAt: true, summary: true, links: { where: { active: true }, select: { projectId: true } },
+        delivery: { select: DELIVERY_DISCOVERY_SELECT } },
     });
     const rows = page.map(({ buyer, links, ...project }) => ({
       ...project, directLead: directLead.has(project.id), relatedConversation: relatedConversation.has(project.id),
@@ -127,15 +131,21 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
       mode: mode?.mode ?? 'legacy', canManage: me.role === 'admin', membershipId: me.id,
       sellerCompanyId: space.onboardingCompanyId, members: members.map(m => ({ id: m.id, name: m.user.email })),
       deliveries: deliveries.flatMap(d => {
-        const snapshot = followupRecord(d.qualifiedLead.snapshot);
-        if (!snapshot || snapshot.redacted === true) return [];
-        const ref = followupRecord(snapshot.company_ref);
+        const inspected = inspectDeliveryForPurchase(workspaceId, space.onboardingCompanyId, d);
+        if (!inspected) return [];
         return [{ id: d.id, leadId: d.leadId, buyerCompanyId: d.engagement.buyerCompanyId,
-          companyName: typeof ref?.name === 'string' ? ref.name : null,
+          companyName: inspected.companyName,
           planStatus: d.contactPlans[0]?.status ?? null, planMissingReason: d.contactPlans[0]?.missingReason ?? null,
-          sourceCount: Array.isArray(d.discoverySourceRefs) ? d.discoverySourceRefs.length : 0 }];
+          sourceCount: inspected.discoverySource.status === 'recorded' ? 1 : 0,
+          discoverySource: inspected.discoverySource }];
       }),
-      sources: sources.map(({ links, ...s }) => ({ ...s, projectIds: links.map(l => l.projectId) })),
+      sources: sources.map(({ links, delivery, ...s }) => ({
+        ...s,
+        projectIds: links.map(l => l.projectId),
+        ...(s.origin === 'delivery' || s.kind === 'delivery'
+          ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, space.onboardingCompanyId, delivery, s.externalId) }
+          : {}),
+      })),
       projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null })),
       nextCursor: projects.length > 50 ? projects[49]!.id : null,
       nextSourceCursor: recent.length > 100 ? recent[99]!.id : null,

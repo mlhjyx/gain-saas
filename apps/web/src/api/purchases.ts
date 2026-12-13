@@ -1,5 +1,17 @@
 import { requestClient } from './request';
 
+export type DeliveryDiscoverySource =
+  | {
+      status: 'recorded';
+      scope: 'scoring_run_first';
+      label: { zh: string; en: string };
+      knownProvider: boolean;
+    }
+  | {
+      status: 'missing';
+      reason: 'not_recorded_at_delivery' | 'unverified';
+    };
+
 export interface Source {
   id: string;
   origin: 'manual' | 'form' | 'mail' | 'chat' | 'delivery';
@@ -11,6 +23,7 @@ export interface Source {
   occurredAt: string;
   summary: string;
   projectIds: string[];
+  discoverySource?: DeliveryDiscoverySource;
 }
 
 export interface Project {
@@ -68,7 +81,9 @@ export interface PurchaseData {
     buyerCompanyId: string;
     companyName: string | null;
     planStatus: string | null;
+    planMissingReason?: string | null;
     sourceCount: number;
+    discoverySource?: DeliveryDiscoverySource;
   }[];
   sources: Source[];
   projects: Project[];
