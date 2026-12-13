@@ -53,6 +53,15 @@
     "signalKindPageChange": "Website Update",
     "signalKindOther": "Activity Signal",
     "signalSourceLink": "View Source",
+    "registryReference": {
+      "title": "Registry reference",
+      "name_candidate": "Same name, identity unconfirmed",
+      "identifier_match": "LEI and legal name match",
+      "ambiguous": "Multiple registry records, check identity",
+      "conflict": "Conflicting registry details, review required",
+      "limited": "First five records shown, no automatic merge",
+      "source": "Source and attribution"
+    },
     "legalLinksTitle": "Verified Legal & Compliance Links",
     "legalLinkConfidence": "Confidence {percent}%",
     "legalLinkSource": "Official Link",

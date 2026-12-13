@@ -53,6 +53,15 @@
     "signalKindPageChange": "官网动态",
     "signalKindOther": "动态信号",
     "signalSourceLink": "查看原文",
+    "registryReference": {
+      "title": "企业登记参考",
+      "name_candidate": "同名候选，需核实主体",
+      "identifier_match": "LEI 与法定名称一致",
+      "ambiguous": "多条登记记录，需核对主体",
+      "conflict": "登记信息存在冲突，请复核",
+      "limited": "仅展示前五条，未自动合并",
+      "source": "来源与署名"
+    },
     "legalLinksTitle": "官方主体与合规核验",
     "legalLinkConfidence": "核验可信度 {percent}%",
     "legalLinkSource": "核验外链",

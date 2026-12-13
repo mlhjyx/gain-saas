@@ -452,6 +452,14 @@ type EngineLeadPackage =
 export type LeadCompanyOverview = NonNullable<EngineLeadPackage['company_overview']>;
 
 export interface LeadPackage {
+  registryReference?: {
+    status: 'name_candidate' | 'identifier_match' | 'ambiguous' | 'conflict';
+    truncated: boolean;
+    items: Array<{
+      scheme: string; number: string; country: string; name: string; city: string | null;
+      source: string; snapshot: string; attribution: string; byNumber: boolean;
+    }>;
+  };
   qualifiedDelivery?: import('@gain-saas/shared').QualifiedDelivery;
   qualifiedProjection?: import('@gain-saas/shared').QualifiedProjectionState;
   company_overview?: LeadCompanyOverview | null;

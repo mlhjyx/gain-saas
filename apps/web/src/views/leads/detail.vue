@@ -157,6 +157,9 @@ function selectTab(next: number | string): void {
   void router.replace({ query: { ...route.query, tab: key } });
 }
 
+const registryLabels: Record<string, string> = {
+  gb_crn: 'Companies House', ie_cro: 'CRO', ch_uid: 'Zefix', nl_kvk: 'AFM / IND', lei: 'GLEIF',
+};
 const pkg = ref<LeadPackage | null>(null);
 const suppressionVersion = ref(0);
 const channelPackage = computed(() => pkg.value && deliveredCompanyPackage(pkg.value));
@@ -2065,6 +2068,31 @@ watch(leadId, () => {
               layout="compact"
               @copy="onPropertyCopy"
             />
+            <div
+              v-if="pkg?.registryReference?.items.length"
+              class="grid gap-2 border-t border-[var(--gs-divider)] pt-2.5 text-xs"
+              data-gs="registry-reference"
+            >
+              <p class="m-0 font-medium">{{ $t('gainosUi2.leadDetail.registryReference.title') }}</p>
+              <p class="m-0" :class="pkg.registryReference.status === 'conflict' ? 'font-medium text-amber-700 dark:text-amber-400' : 'text-[var(--gs-fg-muted)]'">
+                {{ $t(`gainosUi2.leadDetail.registryReference.${pkg.registryReference.status}`) }}
+              </p>
+              <div
+                v-for="entry in pkg.registryReference.items"
+                :key="entry.scheme + ':' + entry.number"
+                class="grid gap-1 break-words"
+              >
+                <span>{{ entry.name }} · {{ entry.country }}<template v-if="entry.city"> · {{ entry.city }}</template></span>
+                <a v-if="safePublicUrl(entry.source)" :href="safePublicUrl(entry.source)" target="_blank" rel="noopener noreferrer" class="text-[var(--gs-accent-fg)] hover:underline">
+                  {{ registryLabels[entry.scheme] }} · {{ entry.number }} ↗
+                </a>
+                <details class="text-[var(--gs-fg-muted)]">
+                  <summary class="cursor-pointer">{{ $t('gainosUi2.leadDetail.registryReference.source') }} · {{ entry.snapshot }}</summary>
+                  {{ entry.attribution }}
+                </details>
+              </div>
+              <span v-if="pkg.registryReference.truncated">{{ $t('gainosUi2.leadDetail.registryReference.limited') }}</span>
+            </div>
             <div
               v-if="verifiedLegalLinks.length > 0 || overviewLegalUrls.length > 0"
               class="grid gap-1.5 border-t border-[var(--gs-divider)] pt-2.5"
