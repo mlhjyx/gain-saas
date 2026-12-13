@@ -2066,6 +2066,31 @@ watch(leadId, () => {
               @copy="onPropertyCopy"
             />
             <div
+              v-if="pkg?.registryReference?.items.length"
+              class="grid gap-2 border-t border-[var(--gs-divider)] pt-2.5 text-xs"
+              data-gs="registry-reference"
+            >
+              <p class="m-0 font-medium">{{ $t('gainosUi2.leadDetail.registryReference.title') }}</p>
+              <p class="m-0 text-[var(--gs-fg-muted)]">
+                {{ $t(`gainosUi2.leadDetail.registryReference.${pkg.registryReference.status}`) }}
+              </p>
+              <div
+                v-for="entry in pkg.registryReference.items"
+                :key="entry.scheme + ':' + entry.number"
+                class="grid gap-1 break-words"
+              >
+                <span>{{ entry.name }}<template v-if="entry.city"> · {{ entry.city }}</template></span>
+                <a :href="entry.source" target="_blank" rel="noopener noreferrer" class="text-[var(--gs-accent-fg)] hover:underline">
+                  {{ entry.scheme.toUpperCase() }} · {{ entry.number }} ↗
+                </a>
+                <details class="text-[var(--gs-fg-muted)]">
+                  <summary class="cursor-pointer">{{ $t('gainosUi2.leadDetail.registryReference.source') }} · {{ entry.snapshot }}</summary>
+                  {{ entry.attribution }}
+                </details>
+              </div>
+              <span v-if="pkg.registryReference.truncated">{{ $t('gainosUi2.leadDetail.registryReference.limited') }}</span>
+            </div>
+            <div
               v-if="verifiedLegalLinks.length > 0 || overviewLegalUrls.length > 0"
               class="grid gap-1.5 border-t border-[var(--gs-divider)] pt-2.5"
               data-gs="company-legal-links"

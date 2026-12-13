@@ -5,6 +5,7 @@ import { type CanActivate, type ExecutionContext, ForbiddenException, Inject, In
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
+import { attachRegistry } from './registry-reference.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
 import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
 import { DiscoveryDispatchWorker } from './discovery-dispatch-worker.js';
@@ -271,7 +272,7 @@ export class BffHandler {
         return;
       }
       const response = route.saasPath === 'leads/:leadId/package'
-        ? await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body)
+        ? attachRegistry(await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body), params.leadId)
         : result.body;
       res.status(result.status).json(response);
     } catch {
