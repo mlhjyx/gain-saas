@@ -3,6 +3,18 @@ import type { BatchContentType } from './publish-batch-policy.js';
 export type PublishTaskStatus = 'queued' | 'preparing' | 'uploading' | 'submitting'
   | 'succeeded' | 'failed' | 'action_required' | 'result_unknown' | 'cancelled';
 
+export interface PublishMetricsSummary {
+  readonly viewsCount: number | null;
+  readonly reachCount: number | null;
+  readonly likesCount: number | null;
+  readonly commentsCount: number | null;
+  readonly sharesCount: number | null;
+  readonly savesCount: number | null;
+  readonly fromSnapshot: boolean;
+  readonly asOf: string | null;
+  readonly syncStatus: string | null;
+}
+
 export interface PublishResultRow {
   id: string;
   channel_account_id: string;
@@ -13,6 +25,15 @@ export interface PublishResultRow {
   error_code: string | null;
   resource_version: string;
   result_public_url: string | null;
+  metrics_views_count?: string | null;
+  metrics_reach_count?: string | null;
+  metrics_likes_count?: string | null;
+  metrics_comments_count?: string | null;
+  metrics_shares_count?: string | null;
+  metrics_saves_count?: string | null;
+  metrics_from_snapshot?: boolean | null;
+  metrics_as_of?: Date | null;
+  metrics_sync_status?: string | null;
 }
 
 const resultLinkPolicies: Readonly<Record<string, { hosts: readonly string[]; path: RegExp }>> = {
@@ -47,6 +68,20 @@ export function publicResultUrl(provider: string, raw: string | null): string | 
 }
 
 export function publicPublishResult(row: PublishResultRow) {
+  const hasMetrics = row.metrics_as_of !== null && row.metrics_as_of !== undefined;
+  const metricsSummary: PublishMetricsSummary | null = row.status === 'succeeded' && (hasMetrics || row.metrics_sync_status)
+    ? {
+      viewsCount: parseOptionalCount(row.metrics_views_count),
+      reachCount: parseOptionalCount(row.metrics_reach_count),
+      likesCount: parseOptionalCount(row.metrics_likes_count),
+      commentsCount: parseOptionalCount(row.metrics_comments_count),
+      sharesCount: parseOptionalCount(row.metrics_shares_count),
+      savesCount: parseOptionalCount(row.metrics_saves_count),
+      fromSnapshot: row.metrics_from_snapshot === true,
+      asOf: row.metrics_as_of ? row.metrics_as_of.toISOString() : null,
+      syncStatus: row.metrics_sync_status ?? null,
+    }
+    : null;
   return {
     taskId: row.id,
     channelAccountId: row.channel_account_id,
@@ -57,7 +92,21 @@ export function publicPublishResult(row: PublishResultRow) {
     errorCode: row.error_code,
     resourceVersion: Number(row.resource_version),
     resultUrl: row.status === 'succeeded' ? publicResultUrl(row.provider, row.result_public_url) : null,
+    metricsSummary,
   };
+}
+
+function parseOptionalCount(raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  try {
+    const big = BigInt(trimmed);
+    if (big > BigInt(Number.MAX_SAFE_INTEGER)) return Number.MAX_SAFE_INTEGER;
+    return Number(big);
+  } catch {
+    return null;
+  }
 }
 
 export function summarizePublishResults(rows: readonly PublishResultRow[]) {

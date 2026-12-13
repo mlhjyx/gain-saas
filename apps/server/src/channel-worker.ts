@@ -35,6 +35,11 @@ import { ChannelsPersistenceModule } from './channels/persistence/channels-persi
 import { PublishExecutionRegistry } from './channels/publishing/publish-execution.registry.js';
 import { PublishWorkRepository } from './channels/publishing/publish-work.repository.js';
 import { PublishWorker } from './channels/publishing/publish-worker.service.js';
+import { PostAnalyticsService } from './channels/engagement/post-analytics.service.js';
+import { PostEngagementRepository } from './channels/engagement/post-engagement.repository.js';
+import { PostEngagementSyncWorker } from './channels/engagement/post-engagement-sync.worker.js';
+import { uploadPostEngagementClientFactory } from './channels/engagement/post-engagement.module.js';
+import { CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT } from './channels/engagement/upload-post-engagement.client.js';
 import { ChannelWorker } from './channels/runtime/channel-worker.service.js';
 import { ChannelsRuntimeModule } from './channels/runtime/channels-runtime.module.js';
 import { ChannelsSubmissionModule } from './channels/submission/channels-submission.module.js';
@@ -82,6 +87,10 @@ import { PersonalWhatsappService } from './channels/whatsapp/personal-whatsapp.s
     PublishExecutionRegistry,
     PublishWorkRepository,
     PublishWorker,
+    { provide: CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT, useFactory: uploadPostEngagementClientFactory, inject: [CHANNEL_CONFIG] },
+    PostEngagementRepository,
+    PostAnalyticsService,
+    PostEngagementSyncWorker,
     { provide: CHANNEL_CHATWOOT_CLIENT, useFactory: chatwootClientFactory, inject: [CHANNEL_CONFIG] },
     ChatProvisioningRepository,
     ChatProvisioningService,

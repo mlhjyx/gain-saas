@@ -7,6 +7,11 @@ function interval(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647 ? value : fallback;
 }
 
+function positiveNumber(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 && value <= 10_000 ? value : fallback;
+}
+
 export function loadChannelConfig(env: NodeJS.ProcessEnv = process.env) {
   return {
     dnc: {
@@ -18,6 +23,7 @@ export function loadChannelConfig(env: NodeJS.ProcessEnv = process.env) {
     submissionDatabaseConfigured: Boolean(env.APP_DATABASE_URL?.trim()),
     worker: {
       pollMs: interval(env.CHANNEL_WORKER_POLL_MS, 3_000),
+      engagementPollMs: interval(env.CHANNEL_ENGAGEMENT_POLL_MS, 15_000),
       heartbeatMs: interval(env.CHANNEL_WORKER_HEARTBEAT_MS, 10_000),
       stopTimeoutMs: interval(env.CHANNEL_WORKER_STOP_TIMEOUT_MS, 10_000),
     },
@@ -25,7 +31,9 @@ export function loadChannelConfig(env: NodeJS.ProcessEnv = process.env) {
       baseUrl: env.CHANNEL_UPLOAD_POST_BASE_URL?.trim() || 'https://api.upload-post.com',
       apiKey: env.CHANNEL_UPLOAD_POST_API_KEY?.trim(),
       returnUrl: env.CHANNEL_UPLOAD_POST_RETURN_URL?.trim(),
+      webhookSecret: env.CHANNEL_UPLOAD_POST_WEBHOOK_SECRET?.trim() || undefined,
       fingerprintKey: env.CHANNEL_FACEBOOK_FINGERPRINT_KEY_BASE64?.trim(),
+      xDailyReadSoftLimitUsd: positiveNumber(env.CHANNEL_UPLOAD_POST_X_DAILY_READ_SOFT_LIMIT_USD, 1.1),
     },
     publishingCrypto: { keyringJson: env.PII_KEYRING_JSON, legacyKey: env.PII_ENCRYPTION_KEY },
     personalWhatsapp: {

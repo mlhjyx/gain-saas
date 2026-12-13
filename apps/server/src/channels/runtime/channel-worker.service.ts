@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ChannelAuthorizationCleanup } from '../accounts/channel-authorization-cleanup.service.js';
 import { ChannelAssetCleanup } from '../assets/channel-asset-cleanup.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
@@ -14,6 +14,7 @@ import { ChatHooksService } from '../chat/chat-hooks.service.js';
 import { ChatCommandWorkerService } from '../chat/chat-command-worker.service.js';
 import { ChatPlatformDeliveryWorkerService } from '../chat/chat-platform-delivery-worker.service.js';
 import { PublishWorker } from '../publishing/publish-worker.service.js';
+import { PostEngagementSyncWorker } from '../engagement/post-engagement-sync.worker.js';
 import {
   buildChannelRuntimeManifest,
   computeChannelLoopBackoffMs,
@@ -71,6 +72,7 @@ export class ChannelWorker {
     private readonly chatDeliveries: ChatPlatformDeliveryWorkerService,
     private readonly chatHooks: ChatHooksService,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
+    @Optional() private readonly postEngagementSync?: PostEngagementSyncWorker,
   ) {}
 
   start(options?: { schema?: ChannelSchemaStatus }): ChannelRuntimeManifest {
@@ -131,6 +133,10 @@ export class ChannelWorker {
     this.schedule('chat-webhook-recovery', 'poll', this.config.worker.pollMs, async () => {
       await this.chatHooks.recoverPendingReceipts('worker:' + workerId);
     });
+    if (this.postEngagementSync) {
+      const engagementSync = this.postEngagementSync;
+      this.schedule('post-engagement-sync', 'poll', this.config.worker.engagementPollMs, () => engagementSync.tick(workerId, publishStop.signal));
+    }
   }
 
   async waitForInitialHeartbeat(): Promise<void> {

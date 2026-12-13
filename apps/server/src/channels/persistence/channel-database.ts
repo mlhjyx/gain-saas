@@ -100,6 +100,7 @@ export interface ChannelSchemaStatus {
 export class ChannelDatabase implements OnModuleDestroy {
   private readonly pool: Pool | undefined;
   private verification?: Promise<void>;
+  private readonly appliedMigrationCache = new Map<number, { applied: boolean; checkedAt: number }>();
   private readonly logger = new Logger(ChannelDatabase.name);
 
   constructor(@Inject(CHANNEL_CONFIG) config: Pick<ChannelConfig, 'CHANNEL_DATABASE_URL'>) {
@@ -119,6 +120,26 @@ export class ChannelDatabase implements OnModuleDestroy {
 
   async transaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
     return runChannelTransaction(await this.readyPool(), run);
+  }
+
+  /**
+   * 检查指定迁移版本是否已应用，供滚动发布/双版本混跑期间按能力降级。
+   * 已确认存在的版本永久缓存；未就绪的版本按 30 秒短期缓存避免重复查询。
+   */
+  async hasMigration(version: number): Promise<boolean> {
+    if (!this.pool) return false;
+    const cached = this.appliedMigrationCache.get(version);
+    if (cached && (cached.applied || Date.now() - cached.checkedAt < 30_000)) {
+      return cached.applied;
+    }
+    try {
+      const applied = await readAppliedChannelMigrations(await this.readyPool());
+      const ok = applied.has(version);
+      this.appliedMigrationCache.set(version, { applied: ok, checkedAt: Date.now() });
+      return ok;
+    } catch {
+      return false;
+    }
   }
 
   async schemaStatus(): Promise<ChannelSchemaStatus> {
