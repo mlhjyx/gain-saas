@@ -535,6 +535,36 @@ export class OutreachMailboxService {
         OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
       );
 
+      const canonicalFolder = (value: string | null | undefined): string => {
+        const trimmed = (value?.trim() || 'INBOX').slice(0, 128);
+        return trimmed.toLowerCase() === 'inbox' ? 'INBOX' : trimmed;
+      };
+      let prevImapUser = existing.address.trim().toLowerCase();
+      if (existing.credentialsCiphertext) {
+        try {
+          const prevRaw = this.crypto!.decryptSecret(
+            tenant.workspaceId,
+            existing.credentialsCiphertext,
+            OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
+          );
+          const prevBundle = JSON.parse(prevRaw) as StoredMailboxCredentials;
+          prevImapUser = (prevBundle.imapUsername || prevBundle.username || existing.address)
+            .trim()
+            .toLowerCase();
+        } catch {
+          prevImapUser = '';
+        }
+      }
+      const nextImapUser = (bundle.imapUsername || bundle.username || existing.address)
+        .trim()
+        .toLowerCase();
+      const imapTargetChanged =
+        existing.authMode !== authMode ||
+        (existing.imapHost ?? null)?.toLowerCase() !== (safeImap?.host ?? null)?.toLowerCase() ||
+        (existing.imapPort ?? null) !== (safeImap?.port ?? null) ||
+        canonicalFolder(existing.imapMailbox) !== canonicalFolder(imapMailbox) ||
+        prevImapUser !== nextImapUser;
+
       return tx.outreachMailbox.update({
         where: { id: existing.id },
         data: {
@@ -545,13 +575,26 @@ export class OutreachMailboxService {
           imapHost: safeImap?.host ?? null,
           imapPort: safeImap?.port ?? null,
           imapSecure,
-          imapMailbox,
+          imapMailbox: canonicalFolder(imapMailbox),
           credentialsCiphertext: ciphertext,
           credentialsKeyId: keyId,
           credentialsUpdatedAt: now,
           oauthTokenExpiresAt,
           lastVerifyStatus: null,
           lastVerifyError: null,
+          imapConsecutiveFailures: 0,
+          imapBackoffUntil: null,
+          imapLastError: null,
+          ...(imapTargetChanged
+            ? {
+                imapUidValidity: null,
+                imapLastUid: null,
+                imapCursorFolder: null,
+                imapCursorSince: null,
+                imapLeaseToken: null,
+                imapLeaseUntil: null,
+              }
+            : {}),
         },
       });
     });

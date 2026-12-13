@@ -2,6 +2,7 @@
 import type {
   OutreachReplyBodyView,
   OutreachReplyCopilotView,
+  OutreachReplySyncResult,
   OutreachReplyView,
 } from '#/api/gainos';
 import type { RecipientReviewSummary } from '#/api/outreach-recipient-review';
@@ -48,6 +49,7 @@ const showReadOnlyHint = computed(
 
 const rows = ref<OutreachReplyView[]>([]);
 const loading = ref(false);
+const syncing = ref(false);
 const error = ref<{ title: string; next?: string } | null>(null);
 const reviewSectionRef = ref<InstanceType<typeof RecipientReviewSection> | null>(null);
 const reviewsByReplyId = ref<Map<string, RecipientReviewSummary>>(new Map());
@@ -68,9 +70,39 @@ async function load(): Promise<void> {
   }
 }
 
-function refreshInbox(): void {
-  void load();
-  void reviewSectionRef.value?.refresh();
+async function refreshInbox(): Promise<void> {
+  if (syncing.value || loading.value) return;
+  syncing.value = true;
+  try {
+    // 先立即刷新已保存记录，避免等待远端 IMAP 阻塞首屏更新；只读成员仅重载本地列表。
+    await Promise.all([load(), reviewSectionRef.value?.refresh(), ensureLoaded()]);
+    if (!isAdmin.value) return;
+    let shouldReload = false;
+    try {
+      const res = await gainosApi.syncOutreachReplies({ silentErrorToast: true });
+      const sync =
+        (res as { data?: OutreachReplySyncResult })?.data ??
+        (res as unknown as OutreachReplySyncResult);
+      if (sync && sync.processed > 0 && sync.errors > 0) {
+        feedback.message.warning($t('gainos.replies.syncFetchedPartialError', { count: sync.processed }));
+        shouldReload = true;
+      } else if (sync && sync.processed > 0) {
+        feedback.message.success($t('gainos.replies.syncFetched', { count: sync.processed }));
+        shouldReload = true;
+      } else if (sync && sync.errors > 0) {
+        feedback.message.warning($t('gainos.replies.syncPartialError'));
+      } else if (sync && sync.mailboxesChecked > 0) {
+        shouldReload = true;
+      }
+    } catch {
+      feedback.message.warning($t('gainos.replies.syncFailed'));
+    }
+    if (shouldReload) {
+      await Promise.all([load(), reviewSectionRef.value?.refresh()]);
+    }
+  } finally {
+    syncing.value = false;
+  }
 }
 
 function closePreview(): void {
@@ -205,12 +237,16 @@ const columns = [
   <PageContainer :compact="embedded" :class="{ 'rpl--embedded': embedded }">
     <PageHeader v-if="!embedded" :subtitle="$t('gainos.replies.subtitle')" :title="$t('gainos.replies.title')">
       <template #actions>
-        <Button :loading="loading" @click="refreshInbox">{{ $t('gainos.common.refresh') }}</Button>
+        <Button :disabled="loading || syncing" :loading="loading || syncing" @click="refreshInbox">
+          {{ $t('gainos.common.refresh') }}
+        </Button>
       </template>
     </PageHeader>
     <div v-else class="rpl__embedded-head">
       <p class="rpl__sub">{{ $t('gainos.replies.subtitle') }}</p>
-      <Button :loading="loading" @click="refreshInbox">{{ $t('gainos.common.refresh') }}</Button>
+      <Button :disabled="loading || syncing" :loading="loading || syncing" @click="refreshInbox">
+        {{ $t('gainos.common.refresh') }}
+      </Button>
     </div>
 
     <Alert

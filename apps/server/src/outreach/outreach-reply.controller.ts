@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   Header,
+  HttpCode,
   Param,
   ParseUUIDPipe,
   Post,
@@ -78,6 +79,17 @@ export class OutreachReplyController {
     const parsed = replyBody.safeParse(body);
     if (!parsed.success) invalid('回复字段不合法');
     return { data: await this.replies.record(req.tenant!, parsed.data) };
+  }
+
+  /**
+   * 手动触发当前工作空间信箱的一次增量 IMAP 同步（供「回复」页刷新按钮联动）：
+   * 仅限管理员调用（只读成员刷新仅重载已保存列表）；复用 DB 租约锁与防抖冷却保护。
+   */
+  @Post('sync')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async sync(@Req() req: Request) {
+    return { data: await this.imap.syncWorkspaceMailboxes(req.tenant!.workspaceId) };
   }
 
   /**
