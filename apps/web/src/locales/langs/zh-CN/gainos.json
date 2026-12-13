@@ -93,7 +93,11 @@
     "copilotBody": "建议正文（可复制到邮箱，修改后发送）",
     "copilotCopy": "复制正文",
     "copilotCopied": "已复制到剪贴板",
-    "copilotNoDraft": "当前状态无需发送外联回复，请按上方提示处理。"
+    "copilotNoDraft": "当前状态无需发送外联回复，请按上方提示处理。",
+    "syncFetched": "已同步邮箱，新增 {count} 条回复",
+    "syncFetchedPartialError": "已同步邮箱，新增 {count} 条回复，但部分信箱拉取失败",
+    "syncPartialError": "部分信箱拉取失败，已刷新当前记录",
+    "syncFailed": "邮箱同步暂不可用，已刷新当前记录"
   },
   "recipientReview": {
     "title": "疑似拒联待核",

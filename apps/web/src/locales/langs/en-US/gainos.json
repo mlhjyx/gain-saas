@@ -93,7 +93,11 @@
     "copilotBody": "Suggested text (copy to your email client, edit, and send)",
     "copilotCopy": "Copy body",
     "copilotCopied": "Copied to clipboard",
-    "copilotNoDraft": "No outbound reply is needed for this message. Follow the guidance above."
+    "copilotNoDraft": "No outbound reply is needed for this message. Follow the guidance above.",
+    "syncFetched": "Mailbox synced, {count} new reply(s) found",
+    "syncFetchedPartialError": "Mailbox synced with {count} new reply(s), but some mailboxes failed",
+    "syncPartialError": "Some mailboxes could not be synced; showing latest saved replies",
+    "syncFailed": "Mailbox sync is temporarily unavailable; showing latest saved replies"
   },
   "recipientReview": {
     "title": "Suspected refusal reviews",

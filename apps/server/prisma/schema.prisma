@@ -966,6 +966,11 @@ model OutreachMailbox {
   imapBackoffUntil        DateTime? @map("imap_backoff_until") @db.Timestamptz(6)
   imapLastError           String?   @map("imap_last_error") @db.VarChar(500)
   imapLastPolledAt        DateTime? @map("imap_last_polled_at") @db.Timestamptz(6)
+  /// IMAP 增量拉取水位（UIDVALIDITY + 最后已处理 UID + 对应目录 + 首次回溯截止点；不依赖 \Seen 未读标志）。
+  imapUidValidity         BigInt?   @map("imap_uid_validity")
+  imapLastUid             BigInt?   @map("imap_last_uid")
+  imapCursorFolder        String?   @map("imap_cursor_folder") @db.VarChar(128)
+  imapCursorSince         DateTime? @map("imap_cursor_since") @db.Timestamptz(6)
   createdAt             DateTime  @default(now()) @map("created_at")
 
   domain   OutreachDomain           @relation(fields: [domainId], references: [id], onDelete: Cascade)

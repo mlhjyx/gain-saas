@@ -747,6 +747,19 @@ export interface OutreachReplyCopilotView {
   referredEmails: string[];
 }
 
+export interface OutreachReplySyncResult {
+  enabled: boolean;
+  mailboxesChecked: number;
+  skippedCooldown: number;
+  skippedInFlight: number;
+  skippedBackoff: number;
+  processed: number;
+  duplicates: number;
+  unmatched: number;
+  errors: number;
+  lastPolledAt: string | null;
+}
+
 export interface AcquisitionTaskView {
   id: string;
   icpId: string | null;
@@ -1623,6 +1636,13 @@ export const gainosApi = {
   /** 回复收件箱：任何回复/退信/退订（append-only）。 */
   outreachReplies: () =>
     requestClient.get<{ data: OutreachReplyView[] }>('/outreach/replies'),
+  /** 手动触发当前工作空间信箱的一次增量 IMAP 同步（服务端带防抖与租约保护）。 */
+  syncOutreachReplies: (options?: { silentErrorToast?: boolean }) =>
+    requestClient.post<{ data: OutreachReplySyncResult }>(
+      '/outreach/replies/sync',
+      {},
+      (options?.silentErrorToast ? { silentErrorToast: true } : undefined) as Record<string, unknown>,
+    ),
   outreachReplyBody: (replyId: string) =>
     requestClient.get<OutreachReplyBodyView>(`/outreach/replies/${encodeURIComponent(replyId)}/body`),
   /** 回复建议与可复制的草稿。 */

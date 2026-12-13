@@ -30,6 +30,39 @@ import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
 
 const EMAIL = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,63}/gi;
+const REPLY_SUBJECT_PREFIX_RE =
+  /^(?:(?:re|aw|sv|vs|antw|ref|fwd?|回复|答复|转发)\s*[:：]\s*)+/i;
+const SUBJECT_FALLBACK_WINDOW_MS = 30 * 24 * 60 * 60_000;
+const SUBJECT_FALLBACK_CLOCK_SKEW_MS = 5 * 60_000;
+const FALLBACK_INDEX_SCAN_LIMIT = 100;
+const FALLBACK_UNLINKED_PAGE_SIZE = 200;
+const FALLBACK_UNLINKED_MAX_PAGES = 5;
+
+type MatchedSendRow = {
+  id: string;
+  batchId: string;
+  draftId: string;
+  messageId: string | null;
+  recipientEmail: string;
+};
+
+type SendMatchResult =
+  | { status: 'matched'; send: MatchedSendRow }
+  | { status: 'ambiguous'; reason: string }
+  | { status: 'not_found' };
+
+export function normalizeReplySubject(subject: string | null | undefined): string {
+  if (!subject) return '';
+  let text = subject.normalize('NFKC').trim();
+  while (REPLY_SUBJECT_PREFIX_RE.test(text)) {
+    text = text.replace(REPLY_SUBJECT_PREFIX_RE, '').trim();
+  }
+  return text
+    .replace(/[\u2010-\u2015\u2212-]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
 
 export type OutreachIngestOutcome =
   | {
@@ -147,7 +180,11 @@ export class OutreachIngestService {
       }
       if (opts.imap?.mailboxId && !mailbox) throw new Error('FOLLOWUP_IMAP_MAILBOX_CHANGED');
 
-      const send = await this.matchSend(tx, workspaceId, candidates, opts.imap);
+      const primaryMatch = await this.matchSend(tx, workspaceId, candidates, opts.imap);
+      const sendMatch = primaryMatch.status === 'not_found' && !dsn && !arf
+        ? await this.matchSendBySenderAndSubject(tx, workspaceId, email, opts.imap, keys, followup)
+        : primaryMatch;
+      const send = sendMatch.status === 'matched' ? sendMatch.send : null;
       const draft = send && await tx.outreachDraft.findFirst({
         where: { id: send.draftId, workspaceId },
         select: { contactRef: true, contactPointId: true, companyName: true, subject: true, body: true },
@@ -174,8 +211,14 @@ export class OutreachIngestService {
         if (existingReply) {
           this.logger.warn(`LEGACY_EXTERNAL_ID_COLLISION workspace=${workspaceId} mailbox=${opts.imap?.mailboxId ?? 'unbound'}`);
         }
-        return this.unmatched(tx, actor, email, opts, keys, followup,
-          existingReply ? 'LEGACY_EXTERNAL_ID_COLLISION' : !candidates.length ? 'NO_MESSAGE_ID' : 'SEND_NOT_FOUND');
+        const unmatchedReason = existingReply
+          ? 'LEGACY_EXTERNAL_ID_COLLISION'
+          : sendMatch.status === 'ambiguous'
+            ? sendMatch.reason
+            : !candidates.length
+              ? 'NO_MESSAGE_ID'
+              : 'SEND_NOT_FOUND';
+        return this.unmatched(tx, actor, email, opts, keys, followup, unmatchedReason);
       }
 
       const sendRecipientEmail = this.crypto
@@ -339,8 +382,13 @@ export class OutreachIngestService {
     return result;
   }
 
-  private async matchSend(tx: Transaction, workspaceId: string, candidates: string[], source?: FollowupImapSource) {
-    if (!candidates.length) return null;
+  private async matchSend(
+    tx: Transaction,
+    workspaceId: string,
+    candidates: string[],
+    source?: FollowupImapSource,
+  ): Promise<SendMatchResult> {
+    if (!candidates.length) return { status: 'not_found' };
     const rows = await tx.outreachSend.findMany({
       where: {
         workspaceId, messageId: { in: candidates },
@@ -351,9 +399,181 @@ export class OutreachIngestService {
     });
     for (const candidate of candidates) {
       const matches = rows.filter(row => row.messageId === candidate);
-      if (matches.length) return matches.length === 1 ? matches[0] : null;
+      if (matches.length === 1) return { status: 'matched', send: matches[0]! };
+      if (matches.length > 1) return { status: 'ambiguous', reason: 'SEND_AMBIGUOUS' };
     }
-    return null;
+    return { status: 'not_found' };
+  }
+
+  /**
+   * 受控回信归因兜底：仅当原 Message-ID 完全未命中（非歧义）时，针对已核验的隔离 BYO 信箱生效
+   * （禁止人工粘贴与共享信箱使用）。
+   * 强约束：
+   * - 优先通过 followup_message_subject 租户收件人盲索引定位候选，再有界分页检查缺索引历史发送，超预算保守留待认领；
+   * - 必须满足单一发件人等于原收件人、非自发、30 天内、去前缀归一化主题完全一致、未擦除且信箱域一致；
+   * - 过滤后仅当唯一归属（surviving.length === 1）时才自动归因，多笔候选一律返回歧义保留待认领。
+   */
+  private async matchSendBySenderAndSubject(
+    tx: Transaction,
+    workspaceId: string,
+    email: ParsedEmail,
+    source?: FollowupImapSource,
+    keys?: InboundKeys,
+    followup?: FollowupMailLinksService,
+  ): Promise<SendMatchResult> {
+    if (!source?.mailboxId || !keys || !followup || keys.mailboxScope !== `mailbox:${source.mailboxId}`) {
+      return { status: 'not_found' };
+    }
+    const senders = addresses(headerValues(email.headers, 'from'));
+    if (senders.length !== 1) return { status: 'not_found' };
+    const sender = senders[0]!;
+    if (sender === source.accountAddress.trim().toLowerCase()) return { status: 'not_found' };
+
+    const normInbound = normalizeReplySubject(email.subject);
+    if (normInbound.length < 3) return { status: 'not_found' };
+
+    const rawDate = headerValues(email.headers, 'date')[0];
+    const parsedDateMs = rawDate ? Date.parse(rawDate) : Number.NaN;
+    const maxSentMs = Number.isFinite(parsedDateMs) ? parsedDateMs + SUBJECT_FALLBACK_CLOCK_SKEW_MS : null;
+    const since = new Date(Date.now() - SUBJECT_FALLBACK_WINDOW_MS);
+
+    type CandidateSend = MatchedSendRow & { sentAt: Date | null; createdAt: Date };
+    const candidateMap = new Map<string, CandidateSend>();
+
+    // 1. 通过已有的租户地址盲索引定位该收件人在本隔离信箱的出站发送（避免先截 200 笔漏单）。
+    const addressKeys = followup.addressKeys(workspaceId, sender);
+    if (addressKeys.length) {
+      const indexedOutbounds = await tx.followupMessage.findMany({
+        where: {
+          workspaceId,
+          direction: 'outbound',
+          erasedAt: null,
+          mailboxScope: keys.mailboxScope,
+          sendId: { not: null },
+          arrivedAt: { gte: since },
+          subjects: {
+            some: {
+              workspaceId,
+              subjectKind: 'address',
+              role: 'recipient',
+              subjectId: { in: addressKeys },
+            },
+          },
+        },
+        orderBy: [{ arrivedAt: 'desc' }, { id: 'desc' }],
+        take: FALLBACK_INDEX_SCAN_LIMIT + 1,
+        select: { sendId: true },
+      });
+      if (indexedOutbounds.length > FALLBACK_INDEX_SCAN_LIMIT) {
+        return { status: 'ambiguous', reason: 'SUBJECT_FALLBACK_BUDGET_EXCEEDED' };
+      }
+      const indexedSendIds = [
+        ...new Set(
+          indexedOutbounds
+            .map((item) => item.sendId)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      if (indexedSendIds.length) {
+        const indexedSends = await tx.outreachSend.findMany({
+          where: {
+            workspaceId,
+            id: { in: indexedSendIds },
+            mailboxAddress: { equals: source.accountAddress, mode: 'insensitive' },
+            AND: [
+              { OR: [{ deliveryState: { in: ['ACCEPTED', 'UNCONFIRMED'] } }, { status: 'SENT', deliveryState: null }] },
+              { OR: [{ sentAt: { gte: since } }, { sentAt: null, createdAt: { gte: since } }] },
+            ],
+          },
+          select: { id: true, batchId: true, draftId: true, messageId: true, recipientEmail: true, sentAt: true, createdAt: true },
+        });
+        for (const row of indexedSends) candidateMap.set(row.id, row);
+      }
+    }
+
+    // 2. 兼容无 followup_message 的历史记录：仅对缺索引记录在日期窗口内有界分页，触达预算保守留待认领。
+    let cursorId: string | undefined;
+    for (let page = 0; page < FALLBACK_UNLINKED_MAX_PAGES; page += 1) {
+      const unlinkedPage = await tx.outreachSend.findMany({
+        where: {
+          workspaceId,
+          mailboxAddress: { equals: source.accountAddress, mode: 'insensitive' },
+          followupMessage: { is: null },
+          AND: [
+            { OR: [{ deliveryState: { in: ['ACCEPTED', 'UNCONFIRMED'] } }, { status: 'SENT', deliveryState: null }] },
+            { OR: [{ sentAt: { gte: since } }, { sentAt: null, createdAt: { gte: since } }] },
+          ],
+        },
+        orderBy: [{ id: 'asc' }],
+        ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+        take: FALLBACK_UNLINKED_PAGE_SIZE + 1,
+        select: { id: true, batchId: true, draftId: true, messageId: true, recipientEmail: true, sentAt: true, createdAt: true },
+      });
+      const hasMorePage = unlinkedPage.length > FALLBACK_UNLINKED_PAGE_SIZE;
+      const slice = hasMorePage ? unlinkedPage.slice(0, FALLBACK_UNLINKED_PAGE_SIZE) : unlinkedPage;
+      for (const row of slice) candidateMap.set(row.id, row);
+      if (!hasMorePage) break;
+      if (page === FALLBACK_UNLINKED_MAX_PAGES - 1) {
+        return { status: 'ambiguous', reason: 'SUBJECT_FALLBACK_BUDGET_EXCEEDED' };
+      }
+      cursorId = slice[slice.length - 1]!.id;
+    }
+
+    const rows = [...candidateMap.values()];
+    if (!rows.length) return { status: 'not_found' };
+
+    const bySender = rows.filter((row) => {
+      const sentTime = (row.sentAt ?? row.createdAt).getTime();
+      if (maxSentMs !== null && sentTime > maxSentMs) return false;
+      try {
+        const recipient = this.crypto
+          ? this.crypto.decryptField(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
+          : row.recipientEmail;
+        return recipient.trim().toLowerCase() === sender;
+      } catch {
+        return false;
+      }
+    });
+    if (!bySender.length) return { status: 'not_found' };
+
+    const draftIds = [...new Set(bySender.map((row) => row.draftId))];
+    const drafts = await tx.outreachDraft.findMany({
+      where: { workspaceId, id: { in: draftIds } },
+      select: { id: true, subject: true },
+    });
+    const subjectByDraftId = new Map(drafts.map((d) => [d.id, normalizeReplySubject(d.subject)]));
+    const subjectMatches = bySender.filter((row) => subjectByDraftId.get(row.draftId) === normInbound);
+    if (!subjectMatches.length) return { status: 'not_found' };
+
+    const outbounds = await tx.followupMessage.findMany({
+      where: { workspaceId, direction: 'outbound', sendId: { in: subjectMatches.map((row) => row.id) } },
+      select: { sendId: true, erasedAt: true, mailboxScope: true },
+    });
+    const outboundBySendId = new Map(
+      outbounds.filter((item): item is typeof item & { sendId: string } => Boolean(item.sendId))
+        .map((item) => [item.sendId, item]),
+    );
+
+    const surviving: MatchedSendRow[] = [];
+    for (const row of subjectMatches) {
+      const outbound = outboundBySendId.get(row.id);
+      if (outbound?.erasedAt) continue;
+      if (outbound && outbound.mailboxScope !== keys.mailboxScope) continue;
+      if (row.messageId && await followup.hasErasedReference(tx, workspaceId, [row.messageId])) {
+        continue;
+      }
+      surviving.push({
+        id: row.id,
+        batchId: row.batchId,
+        draftId: row.draftId,
+        messageId: row.messageId,
+        recipientEmail: row.recipientEmail,
+      });
+    }
+
+    if (surviving.length === 0) return { status: 'not_found' };
+    if (surviving.length > 1) return { status: 'ambiguous', reason: 'SUBJECT_FALLBACK_AMBIGUOUS' };
+    return { status: 'matched', send: surviving[0]! };
   }
 
   private async unmatched(
