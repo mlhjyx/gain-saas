@@ -1,3 +1,4 @@
+import { validDiscoverySource } from '../followup/discovery-source-ref.js';
 import { validQualifiedDelivery } from '@gain-saas/shared';
 import { isContactRefresh } from './qualified-contact-refresh.js';
 
@@ -34,6 +35,11 @@ export function projectionInputError(
   }
   if (type === 'LeadQualifiedContactsRefreshed' && !isContactRefresh(payload, aggregateId)) {
     return 'INVALID_QUALIFIED_CONTACT_REFRESH';
+  }
+  if (type === 'LeadQualified' && payload.discovery_source_ref !== undefined &&
+      (schemaVersion !== 2 || payload.snapshot_version !== 2 ||
+       !validDiscoverySource(payload.discovery_source_ref, payload.candidate_batch_ref))) {
+    return 'INVALID_QUALIFIED_SOURCE';
   }
   if (type === 'LeadQualified' &&
       (!validQualifiedDelivery(payload) || !(text(payload.lead_id) || text(payload.leadId) || aggregateId))) {
