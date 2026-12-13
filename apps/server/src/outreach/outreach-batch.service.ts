@@ -267,15 +267,255 @@ export class OutreachBatchService {
           },
           approvals: { orderBy: { createdAt: 'desc' } },
           events: { orderBy: { createdAt: 'asc' } },
+          sends: {
+            orderBy: [{ attempt: 'desc' }, { createdAt: 'desc' }],
+            select: {
+              id: true,
+              draftId: true,
+              attempt: true,
+              status: true,
+              deliveryState: true,
+              error: true,
+              smtpStatusCode: true,
+              sentAt: true,
+              createdAt: true,
+            },
+          },
         },
       }),
     );
     if (!batch) notFound();
+    const { sends, ...batchWithoutRawSends } = batch;
     const decryptedBatch = {
-      ...batch,
-      drafts: batch.drafts.map((draft) => this.decryptDraft(tenant.workspaceId, draft)),
+      ...batchWithoutRawSends,
+      drafts: batchWithoutRawSends.drafts.map((draft) => this.decryptDraft(tenant.workspaceId, draft)),
     };
-    return this.attachDraftAttachments(decryptedBatch);
+    const withAttachments = this.attachDraftAttachments(decryptedBatch);
+    return this.attachDraftDispatchMeta(withAttachments, sends);
+  }
+
+  private attachDraftDispatchMeta<
+    T extends {
+      status: string;
+      legacyHandoffUnconfirmed?: boolean;
+      drafts: Array<{
+        id: string;
+        status: string;
+        approvedAt?: Date | null;
+        rejectionReason?: string | null;
+        contactReplyStopId?: string | null;
+        followupTouch?: unknown;
+        updatedAt?: Date;
+      }>;
+      approvals: Array<{
+        id: string;
+        state: string;
+        retryOfSendId?: string | null;
+        expiresAt: Date;
+      }>;
+      events: Array<{ type: string; detail: unknown; createdAt: Date }>;
+    },
+  >(
+    batch: T,
+    sends: ReadonlyArray<{
+      id: string;
+      draftId: string;
+      attempt: number;
+      status: string;
+      deliveryState: string | null;
+      error: string | null;
+      smtpStatusCode: number | null;
+      sentAt: Date | null;
+      createdAt: Date;
+    }>,
+  ) {
+    const PUBLIC_CODE_RE = /^[A-Z][A-Z0-9_]{2,63}$/;
+    const sanitizeCode = (raw: string | null | undefined, fallback: string | null = null): string | null => {
+      if (!raw) return fallback;
+      const trimmed = raw.trim();
+      return PUBLIC_CODE_RE.test(trimmed) ? trimmed : fallback;
+    };
+
+    const latestSendByDraft = new Map<string, (typeof sends)[number]>();
+    const hasUnconfirmedOrSentByDraft = new Set<string>();
+    for (const send of sends) {
+      if (!latestSendByDraft.has(send.draftId)) {
+        latestSendByDraft.set(send.draftId, send);
+      }
+      if (
+        send.status === 'SENT' ||
+        send.deliveryState === 'UNCONFIRMED' ||
+        (send.status === 'FAILED' && send.deliveryState === null)
+      ) {
+        hasUnconfirmedOrSentByDraft.add(send.draftId);
+      }
+    }
+
+    interface DraftReasonMeta {
+      countryCode?: string;
+      windowReasonKind?: 'non_workday' | 'outside_hours' | 'user_deferred';
+      localTime?: string;
+      windowRange?: string;
+      smtpStatusCode?: number;
+    }
+
+    const latestEventByDraft = new Map<
+      string,
+      {
+        type: string;
+        code: string | null;
+        reason: string | null;
+        meta: DraftReasonMeta | null;
+        createdAt: Date;
+      }
+    >();
+    for (const ev of batch.events ?? []) {
+      if (
+        ev.type !== 'DRAFT_DEFERRED' &&
+        ev.type !== 'DRAFT_SKIPPED' &&
+        ev.type !== 'SEND_PERMITTED' &&
+        ev.type !== 'DRAFT_EDITED'
+      ) {
+        continue;
+      }
+      if (!ev.detail || typeof ev.detail !== 'object') continue;
+      const d = ev.detail as Record<string, unknown>;
+      const draftId = typeof d.draftId === 'string' ? d.draftId : '';
+      if (!draftId) continue;
+      const code = sanitizeCode(typeof d.code === 'string' ? d.code : null, null);
+      const reason =
+        (typeof d.reason === 'string' && d.reason.trim()) ||
+        (typeof d.message === 'string' && d.message.trim()) ||
+        null;
+      const meta: DraftReasonMeta = {};
+      if (typeof d.countryCode === 'string' && d.countryCode.trim()) {
+        meta.countryCode = d.countryCode.trim().toUpperCase();
+      }
+      if (
+        d.windowReasonKind === 'non_workday' ||
+        d.windowReasonKind === 'outside_hours' ||
+        d.windowReasonKind === 'user_deferred'
+      ) {
+        meta.windowReasonKind = d.windowReasonKind;
+      }
+      if (typeof d.localTime === 'string' && d.localTime.trim()) meta.localTime = d.localTime.trim();
+      if (typeof d.windowRange === 'string' && d.windowRange.trim()) meta.windowRange = d.windowRange.trim();
+      latestEventByDraft.set(draftId, {
+        type: ev.type,
+        code,
+        reason,
+        meta: Object.keys(meta).length > 0 ? meta : null,
+        createdAt: ev.createdAt,
+      });
+    }
+
+    const now = new Date();
+    const activeRetryApprovalBySend = new Map<string, string>();
+    for (const approval of batch.approvals ?? []) {
+      if (approval.retryOfSendId && approval.state === 'APPROVED' && approval.expiresAt > now) {
+        if (!activeRetryApprovalBySend.has(approval.retryOfSendId)) {
+          activeRetryApprovalBySend.set(approval.retryOfSendId, approval.id);
+        }
+      }
+    }
+
+    return {
+      ...batch,
+      drafts: batch.drafts.map((draft) => {
+        const latestSend = latestSendByDraft.get(draft.id);
+        const lastEv = latestEventByDraft.get(draft.id);
+        const approvedAfterEvent =
+          draft.approvedAt && lastEv ? draft.approvedAt.getTime() > lastEv.createdAt.getTime() : false;
+        const sentAfterEvent =
+          latestSend && lastEv ? latestSend.createdAt.getTime() > lastEv.createdAt.getTime() : false;
+        const handoffPending = Boolean(
+          latestSend &&
+            (latestSend.deliveryState === 'UNCONFIRMED' ||
+              (latestSend.status === 'FAILED' && latestSend.deliveryState === null)),
+        );
+        const retryableBase =
+          batch.status === 'QUEUED' &&
+          !batch.legacyHandoffUnconfirmed &&
+          !draft.contactReplyStopId &&
+          Boolean(draft.followupTouch) &&
+          !hasUnconfirmedOrSentByDraft.has(draft.id);
+        const latestIsNotSentFail = Boolean(
+          latestSend?.id && latestSend.status === 'FAILED' && latestSend.deliveryState === 'NOT_SENT',
+        );
+        const hasApprovedRetry = Boolean(
+          latestSend?.id && activeRetryApprovalBySend.has(latestSend.id),
+        );
+
+        let displayStatus = draft.status;
+        let statusReasonCode: string | null = null;
+        let statusReasonDetail: string | null = null;
+        let statusReasonMeta: DraftReasonMeta | null = null;
+        let canForceSendWindow = false;
+        let canRetrySend = false;
+
+        if (handoffPending) {
+          // 优先识别未决回执（含准发占位后进程中断导致草稿仍为 APPROVED、或旧台账 deliveryState=null）。
+          displayStatus = 'FAILED';
+          statusReasonCode = 'OUTREACH_HANDOFF_UNCONFIRMED';
+          if (typeof latestSend?.smtpStatusCode === 'number') {
+            statusReasonMeta = { smtpStatusCode: latestSend.smtpStatusCode };
+          }
+        } else if (
+          draft.status === 'APPROVED' &&
+          latestIsNotSentFail &&
+          !hasApprovedRetry
+        ) {
+          // 重试审批已过期但草稿停留在 APPROVED：显式回显失败与审批过期，允许再次走重批重发。
+          displayStatus = 'FAILED';
+          statusReasonCode = 'OUTREACH_APPROVAL_EXPIRED';
+          canRetrySend = retryableBase;
+        } else if (
+          draft.status === 'APPROVED' &&
+          lastEv?.type === 'DRAFT_DEFERRED' &&
+          !approvedAfterEvent &&
+          !sentAfterEvent
+        ) {
+          displayStatus = 'DEFERRED';
+          statusReasonCode = lastEv.code;
+          statusReasonDetail = lastEv.reason;
+          statusReasonMeta = lastEv.meta;
+          canForceSendWindow =
+            batch.status === 'QUEUED' && lastEv.code === 'OUTREACH_WINDOW_CLOSED';
+          canRetrySend =
+            batch.status === 'QUEUED' &&
+            !canForceSendWindow &&
+            lastEv.code !== 'OUTREACH_SANCTIONS_HOLD';
+        } else if (draft.status === 'FAILED') {
+          statusReasonCode = sanitizeCode(latestSend?.error, 'OUTREACH_SEND_FAILED');
+          if (typeof latestSend?.smtpStatusCode === 'number') {
+            statusReasonMeta = { smtpStatusCode: latestSend.smtpStatusCode };
+          }
+          canRetrySend = retryableBase && latestIsNotSentFail;
+        } else if (draft.status === 'SKIPPED') {
+          statusReasonCode = lastEv?.type === 'DRAFT_SKIPPED' ? lastEv.code : null;
+          statusReasonDetail = lastEv?.type === 'DRAFT_SKIPPED' ? lastEv.reason : null;
+        } else if (draft.status === 'REJECTED') {
+          statusReasonDetail = draft.rejectionReason ?? null;
+        } else if (draft.status === 'APPROVED' && latestIsNotSentFail && hasApprovedRetry) {
+          // 已获重发审批回到 APPROVED 的草稿仍允许直接执行单封发送。
+          canRetrySend = batch.status === 'QUEUED';
+        }
+
+        return {
+          ...draft,
+          displayStatus,
+          statusReasonCode,
+          statusReasonDetail,
+          statusReasonMeta,
+          needsHandoffReview: handoffPending,
+          canForceSendWindow,
+          canRetrySend,
+          latestSendId: latestSend?.id ?? null,
+          latestDeliveryState: handoffPending ? 'UNCONFIRMED' : (latestSend?.deliveryState ?? null),
+          hasApprovedRetry,
+        };
+      }),
+    };
   }
 
   private attachDraftAttachments<

@@ -261,6 +261,7 @@ export const OUTREACH_DRAFT_STATUS = {
     engine: ['PENDING_APPROVAL'],
   },
   APPROVED: { zh: '已批准', en: 'Approved', tone: 'success', engine: ['APPROVED'] },
+  DEFERRED: { zh: '已顺延', en: 'Deferred', tone: 'warning', engine: ['DEFERRED'] },
   REJECTED: { zh: '已拒绝', en: 'Rejected', tone: 'danger', engine: ['REJECTED'] },
   SKIPPED: { zh: '已跳过', en: 'Skipped', tone: 'neutral', engine: ['SKIPPED'] },
   SENT: { zh: '已发送', en: 'Sent', tone: 'success', engine: ['SENT'] },

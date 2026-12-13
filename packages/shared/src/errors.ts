@@ -756,13 +756,13 @@ export const ENGINE_ERROR_COPY = {
     },
   },
   OUTREACH_WINDOW_CLOSED: {
-    title: '当前不在收件人的接收时段',
-    why: '发送窗口按收件人当地时区（工作日 09:00–17:00）判定，现在发出去容易被忽视或投诉。',
-    next: '无需操作：该封已顺延，草稿保留在批次里，窗口开启后再次发送即可。',
+    title: '邮件目标国家当前非工作日或非发送时段',
+    why: '发送窗口按收件人当地时区（默认工作日 09:00–17:00）判定，当前不在允许发送窗口内，邮件已延缓推送。',
+    next: '可等待目标国家工作时段继续发送，或经二次确认后使用「强制发送」跳过工作日限制。',
     en: {
-      title: "Outside the recipient's receiving window",
-      why: "The send window follows the recipient's local time (weekdays 09:00–17:00); sending now risks missed or complained mail.",
-      next: "No action needed: this message is deferred and the draft stays in the batch for a later window.",
+      title: 'Outside recipient working send window',
+      why: 'The send window follows the recipient country local time (default weekdays 09:00–17:00), so delivery was deferred.',
+      next: 'Wait for the next working window or confirm Force Send to override the send window.',
     },
   },
   OUTREACH_MAILBOX_DAILY_CAP: {
