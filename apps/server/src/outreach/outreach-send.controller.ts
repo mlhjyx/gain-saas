@@ -23,6 +23,21 @@ const QuickConfirmBodySchema = z
   })
   .strict();
 
+const PreflightBatchBodySchema = z
+  .object({
+    mailboxId: z.string().uuid().optional(),
+    draftId: z.string().uuid().optional(),
+  })
+  .strict();
+
+const SendBatchBodySchema = z
+  .object({
+    draftId: z.string().uuid().optional(),
+    overrideSendWindow: z.boolean().optional(),
+    deferDraftIds: z.array(z.string().uuid()).max(100).optional(),
+  })
+  .strict();
+
 /**
  * M2 步 11-3 + M9-PR2：发送执行、审计包与中小租户合规预检一键确认通道。
  * `POST /send` 受 OUTREACH_SEND_ENABLED 门保护（默认关，返回 409 OUTREACH_SEND_DISABLED）；
@@ -38,8 +53,21 @@ export class OutreachSendController {
   ) {}
 
   @Post(':batchId/preflight')
-  async preflight(@Req() req: Request, @Param('batchId') batchId: string) {
-    return { data: await this.sends.preflightBatch(req.tenant!, batchId) };
+  async preflight(
+    @Req() req: Request,
+    @Param('batchId') batchId: string,
+    @Body() body?: unknown,
+  ) {
+    const parsed = PreflightBatchBodySchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: parsed.error.issues[0]?.message ?? '请求参数不合法',
+        },
+      });
+    }
+    return { data: await this.sends.preflightBatch(req.tenant!, batchId, parsed.data) };
   }
 
   @Post(':batchId/quick-confirm')
@@ -113,8 +141,25 @@ export class OutreachSendController {
 
   @Post(':batchId/send')
   @UseGuards(AdminGuard)
-  async send(@Req() req: Request, @Param('batchId') batchId: string) {
-    return { data: await this.sends.sendManually(req.tenant!, batchId) };
+  async send(@Req() req: Request, @Param('batchId') batchId: string, @Body() body: unknown) {
+    const parsed = SendBatchBodySchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: parsed.error.issues[0]?.message ?? '请求参数不合法',
+        },
+      });
+    }
+    if (parsed.data.overrideSendWindow && parsed.data.deferDraftIds?.length) {
+      throw new BadRequestException({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: '不能同时指定跳过发送窗口与延缓推送列表',
+        },
+      });
+    }
+    return { data: await this.sends.sendManually(req.tenant!, batchId, parsed.data) };
   }
 
   @Get(':batchId/audit-package')

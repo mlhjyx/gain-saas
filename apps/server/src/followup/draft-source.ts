@@ -392,7 +392,7 @@ export async function readDraftHandoff(
         .map(item => text(item.title) || text(item.department)).filter(Boolean))],
     } : null,
     companyName: '', countryCode: '', sellerCompanyId: null as string | null, products: [] as string[], legacyOfferingIds: [] as string[],
-    source: null as DraftSource | null, liveValidUntil: null as Date | null,
+    source: null as DraftSource | null, liveValidUntil: null as Date | null, sanctionsStatus: null as string | null,
   };
   if (!delivery || issue === 'conflict') return result;
   const [icp, pkg] = await Promise.all([
@@ -427,7 +427,9 @@ export async function readDraftHandoff(
   if (issue) return result;
   if (!scope) return { ...result, issue: 'missingProducts' };
   if (!['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(String(pkg.status))) return { ...result, issue: 'notQualified' };
-  if (!['clear', 'cleared_false_positive'].includes(String(followupRecord(pkg.sanctions)?.status))) {
+  const sanctionsStatus = String(followupRecord(pkg.sanctions)?.status ?? '').trim() || null;
+  result.sanctionsStatus = sanctionsStatus;
+  if (!['clear', 'cleared_false_positive'].includes(sanctionsStatus ?? '')) {
     return { ...result, issue: 'screening' };
   }
   if (!result.liveValidUntil) return { ...result, issue: 'missingExpiry' };

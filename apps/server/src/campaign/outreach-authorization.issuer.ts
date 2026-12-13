@@ -126,10 +126,16 @@ export class OutreachAuthorizationIssuer {
     }
 
     const now = new Date();
-    if (options.forSend && batch.authorizationId) assertAuthorizationCanRenewForSend(existing);
-    if (existing && existing.state === 'ISSUED' && existing.expiresAt.getTime() > now.getTime()) {
+    // 仍处于 ISSUED 且未过期的绑定授权直接交由消费端校验（已批准的单封 NOT_SENT 重试可复用原序号，新草稿仍受 uses < maxUses 约束）。
+    if (
+      existing &&
+      existing.state === 'ISSUED' &&
+      !existing.revokedAt &&
+      existing.expiresAt.getTime() > now.getTime()
+    ) {
       return { authorization: existing, created: false };
     }
+    if (options.forSend && batch.authorizationId) assertAuthorizationCanRenewForSend(existing);
 
     const contactRefs = batch.drafts.map((draft) => draft.contactRef);
     const countries = [

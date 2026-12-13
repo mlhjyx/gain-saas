@@ -1781,8 +1781,20 @@ export const gainosApi = {
     ),
   reopenOutreachBatch: (batchId: string) =>
     requestClient.post<OutreachBatchDetail>(`/outreach/batches/${batchId}/reopen`, {}),
-  sendOutreachBatch: (batchId: string) =>
-    requestClient.post<OutreachSendSummaryView>(`/outreach/batches/${batchId}/send`, {}),
+  preflightOutreachBatch: (batchId: string, payload?: { mailboxId?: string; draftId?: string }) =>
+    requestClient.post<OutreachBatchPreflightView>(
+      `/outreach/batches/${batchId}/preflight`,
+      payload ?? {},
+    ),
+  sendOutreachBatch: (
+    batchId: string,
+    payload?: { draftId?: string; overrideSendWindow?: boolean; deferDraftIds?: string[] },
+  ) => requestClient.post<OutreachSendSummaryView>(`/outreach/batches/${batchId}/send`, payload ?? {}),
+  submitOutreachRetryApproval: (batchId: string, sendId: string) =>
+    requestClient.post<OutreachApprovalView>(
+      `/outreach/batches/${batchId}/sends/${sendId}/retry-approval`,
+      {},
+    ),
   /** Phase 3 T1：发信健康与退信熔断。 */
   outreachHealth: () => requestClient.get<OutreachHealthPanelView>('/outreach/health'),
   evaluateOutreachHealth: () => requestClient.post<{ opened: number }>('/outreach/health/evaluate', {}),
@@ -2133,12 +2145,71 @@ export interface OutreachDraftView {
   subject: string;
   body: string;
   status: string;
+  /** 派生展示状态（如 DEFERRED）；保持 status 原始值兼容。 */
+  displayStatus?: string;
+  statusReasonCode?: string | null;
+  statusReasonDetail?: string | null;
+  statusReasonMeta?: {
+    countryCode?: string;
+    windowReasonKind?: 'non_workday' | 'outside_hours' | 'user_deferred';
+    localTime?: string;
+    windowRange?: string;
+    smtpStatusCode?: number;
+  } | null;
+  needsHandoffReview?: boolean;
+  canForceSendWindow?: boolean;
+  canRetrySend?: boolean;
+  latestSendId?: string | null;
+  latestDeliveryState?: string | null;
+  hasApprovedRetry?: boolean;
   attachments?: import('@gain-saas/shared').T1AttachmentRef[];
   approvedBy?: string | null;
   approvedAt?: string | null;
   rejectionReason?: string | null;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface OutreachBatchPreflightView {
+  batchId: string;
+  status: string;
+  totalDrafts: number;
+  readyCount: number;
+  skippedCount: number;
+  windowBlockedCount?: number;
+  sanctionsBlockedCount?: number;
+  enterpriseApprovalRequired: boolean;
+  quickConfirmAllowed: boolean;
+  sendEnabled: boolean;
+  shadowMode: boolean;
+  mailbox: {
+    ready: boolean;
+    source: 'byo' | 'env' | 'none';
+    address: string | null;
+    authMode: string | null;
+    error?: string;
+  };
+  health: {
+    ok: boolean;
+    error?: string;
+  };
+  drafts: Array<{
+    draftId: string;
+    contactRef: string;
+    countryCode: string | null;
+    jurisdictionPolicy: string;
+    allowed: boolean;
+    skipCode?: string;
+    skipMessage?: string;
+    windowBlocked?: boolean;
+    windowReasonKind?: 'non_workday' | 'outside_hours';
+    windowLocalTime?: string;
+    windowRange?: string;
+    windowBlockReason?: string;
+    sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
+    sanctionsMessage?: string;
+    footerLinesCount: number;
+  }>;
 }
 
 export interface OutreachT1ReadinessView {

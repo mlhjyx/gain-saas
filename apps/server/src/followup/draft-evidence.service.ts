@@ -51,6 +51,24 @@ function rejectLink(): never {
   throw new ConflictException({ error: { code: 'FOLLOWUP_DELIVERY_NOT_VERIFIED', message: '无法确认交付与收件地址的归属或有效期' } });
 }
 
+function rejectSanctions(status: unknown): never {
+  const normalized = typeof status === 'string' ? status.trim() : '';
+  if (normalized === 'potential_match' || normalized === 'confirmed_true_hit') {
+    throw new ConflictException({
+      error: {
+        code: 'OUTREACH_SANCTIONS_HOLD',
+        message: '买家命中或疑似命中制裁名单（OFAC / EU FSF），已拦截发送，请在线索页核查制裁复核结论',
+      },
+    });
+  }
+  throw new ConflictException({
+    error: {
+      code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
+      message: '买家尚未对照最新一期制裁名单完成核验，暂不发送，请稍后重试或联系平台运营重筛',
+    },
+  });
+}
+
 function records(value: unknown) {
   return Array.isArray(value) ? value.flatMap(item => {
     const record = followupRecord(item);
@@ -115,6 +133,7 @@ export class FollowupDraftEvidenceService {
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
       original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto);
     const source = current.source;
+    if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     if (!source || !current.selected || !current.liveValidUntil || current.issue ||
         current.selected.deliveryId !== deliveryId || current.selected.engagementId !== engagementId ||
         (!choice.source && source.productIcpVersion !== undefined) ||
@@ -148,6 +167,8 @@ export class FollowupDraftEvidenceService {
 
   /** Package read uses the existing scoped service identity, including in the sender worker. */
   private async readPackage(delivery: ProjectedDelivery): Promise<Record<string, unknown>> {
+    let pkg: Record<string, unknown> | null = null;
+    let ok = false;
     try {
       const token = await this.signer.mint({
         subjectId: 'saas-event-consumer', workspaceId: delivery.workspaceId, roles: ['saas-event-consumer'],
@@ -156,19 +177,97 @@ export class FollowupDraftEvidenceService {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(5000), redirect: 'error',
       });
-      const pkg = followupRecord(followupRecord(await response.json())?.data);
-      const expiry = qualificationExpiry(pkg?.valid_until);
-      const sanctions = followupRecord(pkg?.sanctions)?.status;
-      if (response.ok && pkg && followupUuid(pkg.lead_id) === delivery.leadId &&
-          followupUuid(followupRecord(pkg.company)?.canonical_company_id) === delivery.engagement.buyerCompanyId &&
-          ['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(String(pkg.status)) &&
-          (sanctions === 'clear' || sanctions === 'cleared_false_positive') && expiry && expiry.getTime() > Date.now()) {
-        return pkg;
-      }
+      ok = response.ok;
+      pkg = followupRecord(followupRecord(await response.json())?.data);
     } catch {
       // Do not carry upstream payloads or addresses into user-visible errors.
+      return rejectLink();
+    }
+    const expiry = qualificationExpiry(pkg?.valid_until);
+    const sanctions = followupRecord(pkg?.sanctions)?.status;
+    if (ok && pkg && followupUuid(pkg.lead_id) === delivery.leadId &&
+        followupUuid(followupRecord(pkg.company)?.canonical_company_id) === delivery.engagement.buyerCompanyId &&
+        ['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(String(pkg.status))) {
+      if (sanctions !== 'clear' && sanctions !== 'cleared_false_positive') {
+        rejectSanctions(sanctions);
+      }
+      if (expiry && expiry.getTime() > Date.now()) {
+        return pkg;
+      }
     }
     return rejectLink();
+  }
+
+  /** 只读核查批次内草稿的实时制裁状态（fail-closed：查询异常、非 200 或缺交付绑定一律记为未完成核验）。 */
+  async inspectDraftSanctions(
+    tenant: OutreachTenant,
+    draftIds: readonly string[],
+  ): Promise<Map<string, { code: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED'; message: string }>> {
+    const issues = new Map<string, { code: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED'; message: string }>();
+    if (!draftIds.length) return issues;
+    const touches = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      tx.followupTouch.findMany({
+        where: { workspaceId: tenant.workspaceId, draftId: { in: [...draftIds] } },
+        select: { draftId: true, delivery: { select: { leadId: true } } },
+      }),
+    );
+    const touchByDraft = new Map(touches.map((item) => [item.draftId, item.delivery.leadId]));
+    const leadIds = [...new Set(touches.map((item) => item.delivery.leadId))];
+    const sanctionsByLead = new Map<string, { ok: boolean; status: string | null }>();
+    await Promise.all(
+      leadIds.map(async (leadId) => {
+        try {
+          const result = await this.engine.call(tenant, 'GET', `/leads/${leadId}/package`, {
+            timeoutMs: 5000,
+            redirect: 'error',
+          });
+          if (result.status !== 200) {
+            sanctionsByLead.set(leadId, { ok: false, status: null });
+            return;
+          }
+          const pkg = followupRecord(followupRecord(result.body)?.data);
+          const status = followupRecord(pkg?.sanctions)?.status;
+          sanctionsByLead.set(leadId, {
+            ok: true,
+            status: typeof status === 'string' ? status.trim() : null,
+          });
+        } catch {
+          sanctionsByLead.set(leadId, { ok: false, status: null });
+        }
+      }),
+    );
+    for (const draftId of draftIds) {
+      const leadId = touchByDraft.get(draftId);
+      if (!leadId) {
+        issues.set(draftId, {
+          code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
+          message: '暂时无法核实该草稿关联买家的最新制裁筛查状态，暂不发送，请稍后重试或联系平台运营核查',
+        });
+        continue;
+      }
+      const outcome = sanctionsByLead.get(leadId);
+      if (!outcome?.ok) {
+        issues.set(draftId, {
+          code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
+          message: '暂时无法取得最新制裁名单核验结果，暂不发送，请稍后重试或联系平台运营核查',
+        });
+        continue;
+      }
+      const status = outcome.status;
+      if (status === 'clear' || status === 'cleared_false_positive') continue;
+      if (status === 'potential_match' || status === 'confirmed_true_hit') {
+        issues.set(draftId, {
+          code: 'OUTREACH_SANCTIONS_HOLD',
+          message: '买家命中或疑似命中制裁名单（OFAC / EU FSF），已拦截发送，请在线索页核查制裁复核结论',
+        });
+      } else {
+        issues.set(draftId, {
+          code: 'OUTREACH_SANCTIONS_NOT_SCREENED',
+          message: '买家尚未对照最新一期制裁名单完成核验，暂不发送，请稍后重试或联系平台运营重筛',
+        });
+      }
+    }
+    return issues;
   }
 
   async verifySend(

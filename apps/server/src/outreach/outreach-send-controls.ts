@@ -133,12 +133,24 @@ export interface DraftControlInput {
   recipientEmail: string;
   countryCode: unknown;
   now: Date;
+  /** 经管理员二次确认跳过收件国家非工作日/非发送时段限制（其余日/周上限与同域限速仍严格执行）。 */
+  overrideSendWindow?: boolean;
   /** 引擎判定为 CATCH_ALL_RISKY 时置 true，触发全市场统一的送达风险控量。 */
   isCatchAll?: boolean;
   /** 引擎建议的同收件域每日 catch-all 上限（可选，只收紧不放宽 SaaS env）。 */
   catchAllDomainDailyCap?: number;
   /** 引擎建议的单发件信箱每日 catch-all 上限（可选，只收紧不放宽 SaaS env）。 */
   catchAllMailboxDailyCap?: number;
+}
+
+export interface SendWindowCheck {
+  allowed: boolean;
+  reasonKind?: 'non_workday' | 'outside_hours';
+  reason?: string;
+  countryCode: string;
+  localTime?: string;
+  windowRange?: string;
+  local: RecipientLocalTime;
 }
 
 export type DraftControlVerdict =
@@ -441,6 +453,45 @@ export class OutreachSendControls {
     };
   }
 
+  private formatMinutes(total: number): string {
+    const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.floor(total)));
+    const h = String(Math.floor(clamped / 60)).padStart(2, '0');
+    const m = String(clamped % 60).padStart(2, '0');
+    return `${h}:${m}`;
+  }
+
+  /** 只读检查目标国家当前是否处于允许发送的工作日与时段，并返回面向用户的具体说明与结构化字段。 */
+  checkSendWindow(countryCode: unknown, now: Date): SendWindowCheck {
+    const cc = normalizeCountry(countryCode) || '';
+    const displayCc = cc || '目标国家';
+    const local = recipientLocalTime(countryCode, now);
+    const localTime = this.formatMinutes(local.minutes);
+    const windowRange = `${this.formatMinutes(this.windowStart)}–${this.formatMinutes(this.windowEnd)}`;
+    if (!this.weekdays.has(local.weekday)) {
+      return {
+        allowed: false,
+        reasonKind: 'non_workday',
+        reason: `邮件目标国家（${displayCc}）当前非工作日，已延缓推送`,
+        countryCode: cc,
+        localTime,
+        windowRange,
+        local,
+      };
+    }
+    if (this.windowStart >= this.windowEnd || local.minutes < this.windowStart || local.minutes >= this.windowEnd) {
+      return {
+        allowed: false,
+        reasonKind: 'outside_hours',
+        reason: `邮件目标国家（${displayCc}）当前非发送时段（当地 ${localTime}，默认窗口 ${windowRange}），已延缓推送`,
+        countryCode: cc,
+        localTime,
+        windowRange,
+        local,
+      };
+    }
+    return { allowed: true, countryCode: cc, localTime, windowRange, local };
+  }
+
   /**
    * 逐封校验：信箱上限 → 发送窗口 → 同收件域限速 → catch-all 送达控量（收件域/信箱每日上限）。
    * 全部返回顺延（DEFER）：上限/窗口/限速都是临时的，草稿保持待发，等额度或窗口恢复；
@@ -453,15 +504,11 @@ export class OutreachSendControls {
     if (state.weeklySent >= state.weeklyCap) {
       return { action: 'DEFER', code: 'OUTREACH_MAILBOX_WEEKLY_CAP' };
     }
-    const local = recipientLocalTime(input.countryCode, input.now);
-    if (!this.weekdays.has(local.weekday)) {
-      return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
-    }
-    if (this.windowStart >= this.windowEnd) {
-      return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
-    }
-    if (local.minutes < this.windowStart || local.minutes >= this.windowEnd) {
-      return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
+    if (input.overrideSendWindow !== true) {
+      const windowCheck = this.checkSendWindow(input.countryCode, input.now);
+      if (!windowCheck.allowed) {
+        return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
+      }
     }
     const domain = input.recipientEmail.split('@')[1]?.trim().toLowerCase() ?? '';
     if (domain && (state.hourlyByDomain.get(domain) ?? 0) >= state.domainHourlyCap) {

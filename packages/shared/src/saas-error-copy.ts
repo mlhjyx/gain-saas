@@ -552,6 +552,14 @@ export const SAAS_ERROR_COPY = {
     ['联系人可触达性检查未开启', '当前服务未开启引擎联系资格查询，无法核实联系点状态与送达风险，已暂停发送。', '请联系平台运营开启 OUTREACH_ENGINE_ELIGIBILITY_ENABLED 后重试。'],
     ['Contact eligibility check is disabled', 'Engine contact eligibility verification is turned off, so this send was deferred before delivery.', 'Ask operations to enable OUTREACH_ENGINE_ELIGIBILITY_ENABLED and try again.'],
   ),
+  OUTREACH_SANCTIONS_HOLD: bilingual(
+    ['买家命中制裁名单，已拦截发送', '该买家公司命中或疑似命中制裁清单（OFAC / EU FSF），严禁绕过发送。', '请前往线索页核查制裁复核结论后再决定是否继续。'],
+    ['Blocked by sanctions screening hit', 'This buyer matched or potentially matched an active sanctions list (OFAC / EU FSF) and cannot be sent.', 'Review the sanctions screening result on the lead page before taking any action.'],
+  ),
+  OUTREACH_SANCTIONS_NOT_SCREENED: bilingual(
+    ['买家制裁筛查尚未完成，暂不发送', '系统尚未对照最新一期制裁名单完成核验，暂不允许外发。', '请稍后重试，或联系平台运营触发制裁重筛。'],
+    ['Sanctions screening is not current', 'This buyer has not yet been screened against the latest sanctions list snapshot.', 'Retry shortly or ask operations to run a sanctions rescreen.'],
+  ),
   OUTREACH_SANDBOX_SMTP_NOT_CONFIGURED: bilingual(
     ['测试空间未启用本地沙盒收件箱', '当前工作空间属于测试或演示分类，发送走本地沙盒路径（不会使用租户自配 SMTP），但服务未启用本地测试收件箱。', '请平台运营启用本地测试收件箱，或将该工作空间核准为正式空间后再发送。'],
     ['Sandbox test inbox is not enabled', 'This workspace is classified as test or demo, so sends route to the local sandbox instead of a tenant SMTP mailbox, but no local test inbox is configured.', 'Ask operations to enable the local sandbox inbox or reclassify this workspace as live before sending.'],
