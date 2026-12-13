@@ -46,7 +46,7 @@ const FB_POST_INSIGHT_METRICS = ['post_media_view', 'post_reactions_by_type_tota
 
 export interface AutoRateController {
   canSpend(): boolean;
-  consumeAndTrack(status: number, rateLimit: UploadPostRateLimitInfo | null): void;
+  consumeAndTrack(status: number, rateLimit: UploadPostRateLimitInfo | null, errorCode?: string | null): void;
 }
 
 export interface SyncCallOutcome {
@@ -665,10 +665,10 @@ export class PostAnalyticsService {
     try {
       const res = await this.client.getPostAnalyticsByRequestId(target.upstreamRequestId, target.provider, signal);
       rateLimit = res.rateLimit;
-      rateController?.consumeAndTrack(res.status, res.rateLimit);
 
       if (res.status !== 200) {
         const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
+        rateController?.consumeAndTrack(res.status, res.rateLimit, err.code);
         if (isX) {
           const pauseUntil = err.code === 'X_DAILY_READ_BUDGET' ? nextUtcMidnight(new Date()) : null;
           await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd, pauseUntil);
@@ -676,6 +676,7 @@ export class PostAnalyticsService {
         }
         return { kind: 'error', error: err, rateLimit };
       }
+      rateController?.consumeAndTrack(res.status, res.rateLimit, null);
 
       const now = new Date();
       const normalized = normalizePostAnalyticsResponse(target.provider, res.body, now);
@@ -760,15 +761,16 @@ export class PostAnalyticsService {
           cursor: target.commentsCursor ?? undefined,
           limit: 100,
         }, signal);
-        rateController?.consumeAndTrack(res.status, res.rateLimit);
 
         if (res.status !== 200) {
           const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
+          rateController?.consumeAndTrack(res.status, res.rateLimit, err.code);
           const pauseUntil = err.code === 'X_DAILY_READ_BUDGET' ? nextUtcMidnight(new Date()) : null;
           await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_SEARCH_REPLIES_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd, pauseUntil);
           settled = true;
           return { kind: 'error', error: err, rateLimit: res.rateLimit };
         }
+        rateController?.consumeAndTrack(res.status, res.rateLimit, null);
 
         const parsed = normalizeXSearchReplies(res.body, target.upstreamPostId);
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_SEARCH_REPLIES_RESERVE_USD, parsed.estimatedCostUsd, this.xDailyReadSoftLimitUsd);
@@ -804,11 +806,13 @@ export class PostAnalyticsService {
         after: target.commentsCursor ?? undefined,
         limit: 50,
       }, signal);
-      rateController?.consumeAndTrack(res.status, res.rateLimit);
 
       if (res.status !== 200) {
-        return { kind: 'error', error: classifyUpstreamError(res.status, res.body, res.rateLimit), rateLimit: res.rateLimit };
+        const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
+        rateController?.consumeAndTrack(res.status, res.rateLimit, err.code);
+        return { kind: 'error', error: err, rateLimit: res.rateLimit };
       }
+      rateController?.consumeAndTrack(res.status, res.rateLimit, null);
       const comments = normalizeUnifiedComments(target.provider, res.body.comments);
       const nextCursor = extractNextCommentsCursor(res.body);
       return { kind: 'ok', comments, nextCursor, rateLimit: res.rateLimit };
@@ -839,8 +843,12 @@ export class PostAnalyticsService {
           after,
           limit: 50,
         }, signal);
-        rateController?.consumeAndTrack(res.status, res.rateLimit);
-        if (res.status !== 200) break;
+        if (res.status !== 200) {
+          const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
+          rateController?.consumeAndTrack(res.status, res.rateLimit, err.code);
+          break;
+        }
+        rateController?.consumeAndTrack(res.status, res.rateLimit, null);
         const batch = normalizeUnifiedComments(target.provider, res.body.comments, parentExternalId);
         collected.push(...batch);
         const nextCursor = extractNextCommentsCursor(res.body);

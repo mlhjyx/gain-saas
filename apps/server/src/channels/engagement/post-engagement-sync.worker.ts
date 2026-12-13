@@ -16,8 +16,14 @@ import {
  */
 const MAX_AUTO_CALLS_PER_FIVE_MIN = 50;
 const FIVE_MIN_MS = 5 * 60 * 1000;
+const MAX_GLOBAL_BACKOFF_MS = 15 * 60 * 1000;
 const BATCH_METRICS_LIMIT = 5;
 const BATCH_COMMENTS_LIMIT = 3;
+const SINGLE_PLATFORM_QUOTA_CODES = new Set([
+  'X_DAILY_READ_BUDGET',
+  'X_DAILY_WRITE_LIMIT',
+  'INSTAGRAM_DAILY_WRITE_LIMIT',
+]);
 
 @Injectable()
 export class PostEngagementSyncWorker {
@@ -27,7 +33,7 @@ export class PostEngagementSyncWorker {
 
   private readonly rateController: AutoRateController = {
     canSpend: () => this.canSpend(),
-    consumeAndTrack: (status, rateLimit) => this.consumeAndTrack(status, rateLimit),
+    consumeAndTrack: (status, rateLimit, errorCode) => this.consumeAndTrack(status, rateLimit, errorCode),
   };
 
   constructor(
@@ -103,24 +109,30 @@ export class PostEngagementSyncWorker {
     return this.callTimestamps.length < MAX_AUTO_CALLS_PER_FIVE_MIN;
   }
 
-  private consumeAndTrack(status: number, rateLimit: UploadPostRateLimitInfo | null): void {
-    this.callTimestamps.push(Date.now());
+  private consumeAndTrack(status: number, rateLimit: UploadPostRateLimitInfo | null, errorCode?: string | null): void {
+    const now = Date.now();
+    this.callTimestamps.push(now);
+    // 单平台日额度（如 X_DAILY_READ_BUDGET）只熔断该平台自身配额表，不得冻结 Facebook/Instagram/TikTok 同步。
+    if (errorCode && SINGLE_PLATFORM_QUOTA_CODES.has(errorCode)) return;
+
     const remaining = rateLimit?.remaining ?? null;
     const shouldPause = status === 429 || (remaining !== null && remaining < 15);
     if (!shouldPause) return;
 
     const resetMs = rateLimit?.resetAt ? rateLimit.resetAt.getTime() : null;
-    const retryAfterMs = rateLimit?.retryAfterSec ? Date.now() + rateLimit.retryAfterSec * 1000 : null;
-    const pauseUntil = Math.max(
-      Date.now() + 60_000,
+    const retryAfterMs = rateLimit?.retryAfterSec ? now + rateLimit.retryAfterSec * 1000 : null;
+    const rawPauseUntil = Math.max(
+      now + 60_000,
       resetMs ?? 0,
       retryAfterMs ?? 0,
     );
-    this.ratePausedUntilMs = Math.max(this.ratePausedUntilMs, pauseUntil);
+    const cappedPauseUntil = Math.min(rawPauseUntil, now + MAX_GLOBAL_BACKOFF_MS);
+    this.ratePausedUntilMs = Math.max(this.ratePausedUntilMs, cappedPauseUntil);
     this.logger.warn(JSON.stringify({
       event: 'post_engagement.rate_limit_backoff',
       status,
       remaining,
+      errorCode: errorCode ?? null,
       pausedUntil: new Date(this.ratePausedUntilMs).toISOString(),
     }));
   }
