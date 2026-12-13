@@ -4,6 +4,21 @@ export const CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT = Symbol('CHANNEL_UPLOAD_POST
 
 export type EngagementProvider = 'facebook' | 'instagram' | 'tiktok' | 'x';
 export type XEngagementKind = 'liking_users' | 'reposted_by' | 'quote_posts';
+export type CommentModerationAction =
+  | 'hide'
+  | 'unhide'
+  | 'like'
+  | 'unlike'
+  | 'pin'
+  | 'unpin'
+  | 'edit'
+  | 'enable_comments'
+  | 'disable_comments';
+
+export interface PrivateReplyButton {
+  readonly title: string;
+  readonly url: string;
+}
 
 export interface UploadPostRateLimitInfo {
   readonly limit: number | null;
@@ -164,7 +179,107 @@ export class UploadPostEngagementClient {
     return { status: 200, capabilities, reauthRequired: account.reauth_required === true, rateLimit: res.rateLimit };
   }
 
+  createComment(
+    params: Readonly<{
+      platform: EngagementProvider;
+      user: string;
+      message: string;
+      postId?: string;
+      commentId?: string;
+    }>,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    const body: Record<string, unknown> = {
+      platform: params.platform,
+      user: params.user,
+      message: params.message,
+    };
+    if (params.postId) body.post_id = params.postId;
+    if (params.commentId) body.comment_id = params.commentId;
+    return this.requestJson('POST', '/api/uploadposts/comments/create', body, signal);
+  }
+
+  sendPrivateReply(
+    params: Readonly<{
+      platform: 'instagram';
+      user: string;
+      commentId: string;
+      message: string;
+      buttons?: readonly PrivateReplyButton[];
+    }>,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    const body: Record<string, unknown> = {
+      platform: params.platform,
+      user: params.user,
+      comment_id: params.commentId,
+      message: params.message,
+    };
+    if (params.buttons && params.buttons.length > 0) {
+      body.buttons = params.buttons.map((b) => ({ title: b.title, url: b.url }));
+    }
+    return this.requestJson('POST', '/api/uploadposts/comments/reply', body, signal);
+  }
+
+  moderateComment(
+    params: Readonly<{
+      platform: EngagementProvider;
+      user: string;
+      action: CommentModerationAction;
+      commentId?: string;
+      postId?: string;
+      message?: string;
+    }>,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    const body: Record<string, unknown> = {
+      platform: params.platform,
+      user: params.user,
+      action: params.action,
+    };
+    if (params.commentId) body.comment_id = params.commentId;
+    if (params.postId) body.post_id = params.postId;
+    if (params.message !== undefined) body.message = params.message;
+    return this.requestJson('POST', '/api/uploadposts/comments/action', body, signal);
+  }
+
+  deleteComment(
+    params: Readonly<{
+      platform: EngagementProvider;
+      user: string;
+      commentId: string;
+      postId?: string;
+    }>,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    const body: Record<string, unknown> = {
+      platform: params.platform,
+      user: params.user,
+      comment_id: params.commentId,
+    };
+    if (params.postId) body.post_id = params.postId;
+    return this.requestJson('DELETE', '/api/uploadposts/comments/delete', body, signal);
+  }
+
   private async get(path: string, signal?: AbortSignal): Promise<UploadPostHttpResult> {
+    return this.send('GET', path, undefined, signal);
+  }
+
+  private async requestJson(
+    method: 'POST' | 'DELETE',
+    path: string,
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    return this.send(method, path, JSON.stringify(payload), signal);
+  }
+
+  private async send(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    rawBody: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
     const url = new URL(path, this.baseUrl);
     if (url.origin !== this.baseUrl.origin || !ALLOWED_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) {
       throw new UploadPostEngagementError(400, 'UPLOAD_POST_PATH_INVALID');
@@ -172,14 +287,19 @@ export class UploadPostEngagementClient {
     const timeout = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     requestSignal.throwIfAborted();
+    const headers: Record<string, string> = {
+      Authorization: `Apikey ${this.apiKey}`,
+      Accept: 'application/json',
+    };
+    if (rawBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
-        method: 'GET',
-        headers: {
-          Authorization: `Apikey ${this.apiKey}`,
-          Accept: 'application/json',
-        },
+        method,
+        headers,
+        body: rawBody,
         redirect: 'error',
         signal: requestSignal,
       });
@@ -216,11 +336,20 @@ export function classifyUpstreamError(
   if (upstreamCode === 'x_daily_read_budget' || upstreamCode === 'x_read_payment_required') {
     return new UploadPostEngagementError(status, 'X_DAILY_READ_BUDGET', rateLimit.retryAfterSec, false);
   }
+  if (upstreamCode === 'x_daily_write_limit' || upstreamCode === 'x_reply_limit') {
+    return new UploadPostEngagementError(429, 'X_DAILY_WRITE_LIMIT', rateLimit.retryAfterSec, false);
+  }
+  if (typeof body.daily_dm_limit === 'number' || upstreamCode === 'daily_dm_limit') {
+    return new UploadPostEngagementError(429, 'INSTAGRAM_DAILY_WRITE_LIMIT', rateLimit.retryAfterSec, false);
+  }
   if (status === 429 || upstreamCode === 'facebook_rate_limited' || upstreamCode === 'x_rate_limited') {
     return new UploadPostEngagementError(429, 'UPSTREAM_RATE_LIMITED', rateLimit.retryAfterSec ?? 300, false);
   }
   if (status === 404 || upstreamCode === 'facebook_object_not_found' || upstreamCode === 'comment_not_found') {
-    return new UploadPostEngagementError(404, 'UPSTREAM_POST_NOT_FOUND', null, false);
+    return new UploadPostEngagementError(404, upstreamCode === 'comment_not_found' ? 'COMMENT_NOT_FOUND' : 'UPSTREAM_POST_NOT_FOUND', null, false);
+  }
+  if (status === 403) {
+    return new UploadPostEngagementError(403, 'UPSTREAM_ACTION_FORBIDDEN', null, false);
   }
   if (reauth) {
     return new UploadPostEngagementError(status, 'ACCOUNT_REAUTH_REQUIRED', null, true);

@@ -1382,6 +1382,279 @@ export class PostEngagementRepository {
     } : null;
   }
 
+  /**
+   * 评论/回复本地写穿（`source = 'local_write'`，`is_own_comment = true`），
+   * 解决 TikTok ~10 秒索引延迟并让 UI 立即展示新发送的回复。
+   */
+  async insertLocalComment(params: Readonly<{
+    workspaceId: string;
+    taskId: string;
+    provider: EngagementProvider;
+    externalCommentId: string;
+    parentExternalId: string | null;
+    authorDisplayName: string | null;
+    bodyText: string;
+    commentedAt: Date;
+  }>, client: PoolClient): Promise<StoredPostComment> {
+    const { rows: [row] } = await client.query<{
+      id: string;
+      task_id: string;
+      provider: EngagementProvider;
+      parent_external_id: string | null;
+      external_comment_id: string;
+      author_handle: string | null;
+      author_display_name: string | null;
+      author_avatar_url: string | null;
+      body_text: string;
+      like_count: number;
+      reply_count: number;
+      is_hidden: boolean;
+      is_pinned: boolean;
+      is_liked_by_account: boolean;
+      is_own_comment: boolean;
+      private_replied_at: Date | null;
+      platform_extra: Record<string, unknown>;
+      commented_at: Date;
+      inserted: boolean;
+    }>(`
+      INSERT INTO channels.post_comments (
+        workspace_id, task_id, provider, external_comment_id, parent_external_id,
+        author_display_name, body_text, is_own_comment, commented_at, source, updated_at
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, 'local_write', now())
+      ON CONFLICT (workspace_id, task_id, external_comment_id) DO UPDATE SET
+        body_text = EXCLUDED.body_text,
+        is_own_comment = true,
+        deleted_at = NULL,
+        updated_at = now()
+      RETURNING id, task_id, provider, parent_external_id, external_comment_id,
+                author_handle, author_display_name, author_avatar_url, body_text,
+                like_count, reply_count, is_hidden, is_pinned, is_liked_by_account,
+                is_own_comment, private_replied_at, platform_extra, commented_at,
+                (xmax = 0) AS inserted
+    `, [
+      params.workspaceId,
+      params.taskId,
+      params.provider,
+      params.externalCommentId,
+      params.parentExternalId,
+      params.authorDisplayName,
+      params.bodyText,
+      params.commentedAt,
+    ]);
+
+    let parentCommentId: string | null = null;
+    if (params.parentExternalId) {
+      const { rows: [parentRow] } = await client.query<{ id: string }>(`
+        UPDATE channels.post_comments AS parent
+           SET reply_count = GREATEST(parent.reply_count, (
+                 SELECT count(*)::integer FROM channels.post_comments AS child
+                  WHERE child.workspace_id = parent.workspace_id
+                    AND child.task_id = parent.task_id
+                    AND child.parent_external_id = parent.external_comment_id
+                    AND child.deleted_at IS NULL
+               )),
+               updated_at = now()
+         WHERE parent.workspace_id = $1
+           AND parent.task_id = $2
+           AND parent.external_comment_id = $3
+        RETURNING parent.id
+      `, [params.workspaceId, params.taskId, params.parentExternalId]);
+      parentCommentId = parentRow?.id ?? null;
+    }
+
+    if (row?.inserted) {
+      await client.query(`
+        UPDATE channels.post_metrics_current
+           SET comments_count = COALESCE(comments_count, 0) + 1,
+               updated_at = now()
+         WHERE workspace_id = $1 AND task_id = $2
+      `, [params.workspaceId, params.taskId]);
+    }
+
+    return {
+      id: row!.id,
+      taskId: row!.task_id,
+      provider: row!.provider,
+      parentCommentId,
+      parentExternalId: row!.parent_external_id,
+      externalCommentId: row!.external_comment_id,
+      authorHandle: row!.author_handle,
+      authorDisplayName: row!.author_display_name,
+      authorAvatarUrl: row!.author_avatar_url,
+      bodyText: row!.body_text,
+      likeCount: row!.like_count,
+      replyCount: row!.reply_count,
+      isHidden: row!.is_hidden,
+      isPinned: row!.is_pinned,
+      isLikedByAccount: row!.is_liked_by_account,
+      isOwnComment: row!.is_own_comment,
+      privateRepliedAt: row!.private_replied_at ? row!.private_replied_at.toISOString() : null,
+      platformExtra: row!.platform_extra ?? {},
+      commentedAt: row!.commented_at.toISOString(),
+    };
+  }
+
+  async markPrivateReplied(workspaceId: string, taskId: string, commentId: string, client: PoolClient): Promise<string | null> {
+    const { rows: [row] } = await client.query<{ private_replied_at: Date }>(`
+      UPDATE channels.post_comments
+         SET private_replied_at = now(),
+             updated_at = now()
+       WHERE workspace_id = $1 AND task_id = $2 AND id = $3 AND deleted_at IS NULL
+      RETURNING private_replied_at
+    `, [workspaceId, taskId, commentId]);
+    return row ? row.private_replied_at.toISOString() : null;
+  }
+
+  async applyCommentActionLocal(
+    workspaceId: string,
+    taskId: string,
+    commentId: string,
+    action: 'hide' | 'unhide' | 'like' | 'unlike' | 'pin' | 'unpin' | 'edit',
+    editedBody: string | undefined,
+    client: PoolClient,
+  ): Promise<StoredPostComment | null> {
+    let sql: string;
+    let params: unknown[];
+    switch (action) {
+      case 'hide':
+      case 'unhide':
+        sql = `
+          UPDATE channels.post_comments
+             SET is_hidden = $4, updated_at = now()
+           WHERE workspace_id = $1 AND task_id = $2 AND id = $3 AND deleted_at IS NULL
+        `;
+        params = [workspaceId, taskId, commentId, action === 'hide'];
+        break;
+      case 'like':
+      case 'unlike':
+        sql = `
+          UPDATE channels.post_comments
+             SET like_count = CASE
+                   WHEN $4::boolean AND NOT is_liked_by_account THEN like_count + 1
+                   WHEN NOT $4::boolean AND is_liked_by_account THEN GREATEST(0, like_count - 1)
+                   ELSE like_count
+                 END,
+                 is_liked_by_account = $4,
+                 updated_at = now()
+           WHERE workspace_id = $1 AND task_id = $2 AND id = $3 AND deleted_at IS NULL
+        `;
+        params = [workspaceId, taskId, commentId, action === 'like'];
+        break;
+      case 'pin':
+      case 'unpin':
+        sql = `
+          UPDATE channels.post_comments
+             SET is_pinned = $4, updated_at = now()
+           WHERE workspace_id = $1 AND task_id = $2 AND id = $3 AND deleted_at IS NULL
+        `;
+        params = [workspaceId, taskId, commentId, action === 'pin'];
+        break;
+      case 'edit':
+        sql = `
+          UPDATE channels.post_comments
+             SET body_text = $4, updated_at = now()
+           WHERE workspace_id = $1 AND task_id = $2 AND id = $3 AND deleted_at IS NULL
+        `;
+        params = [workspaceId, taskId, commentId, editedBody ?? ''];
+        break;
+    }
+    await client.query(sql, params);
+    const { rows: [r] } = await client.query<{
+      id: string;
+      task_id: string;
+      provider: EngagementProvider;
+      parent_comment_id: string | null;
+      parent_external_id: string | null;
+      external_comment_id: string;
+      author_handle: string | null;
+      author_display_name: string | null;
+      author_avatar_url: string | null;
+      body_text: string;
+      like_count: number;
+      reply_count: number;
+      is_hidden: boolean;
+      is_pinned: boolean;
+      is_liked_by_account: boolean;
+      is_own_comment: boolean;
+      private_replied_at: Date | null;
+      platform_extra: Record<string, unknown>;
+      commented_at: Date;
+    }>(`
+      SELECT c.id, c.task_id, c.provider, p.id AS parent_comment_id, c.parent_external_id,
+             c.external_comment_id, c.author_handle, c.author_display_name, c.author_avatar_url,
+             c.body_text, c.like_count, c.reply_count, c.is_hidden, c.is_pinned,
+             c.is_liked_by_account, c.is_own_comment, c.private_replied_at, c.platform_extra, c.commented_at
+        FROM channels.post_comments AS c
+        LEFT JOIN channels.post_comments AS p
+          ON p.workspace_id = c.workspace_id AND p.task_id = c.task_id
+         AND p.external_comment_id = c.parent_external_id
+       WHERE c.workspace_id = $1 AND c.task_id = $2 AND c.id = $3 AND c.deleted_at IS NULL
+    `, [workspaceId, taskId, commentId]);
+    if (!r) return null;
+    return {
+      id: r.id,
+      taskId: r.task_id,
+      provider: r.provider,
+      parentCommentId: r.parent_comment_id,
+      parentExternalId: r.parent_external_id,
+      externalCommentId: r.external_comment_id,
+      authorHandle: r.author_handle,
+      authorDisplayName: r.author_display_name,
+      authorAvatarUrl: r.author_avatar_url,
+      bodyText: r.body_text,
+      likeCount: r.like_count,
+      replyCount: r.reply_count,
+      isHidden: r.is_hidden,
+      isPinned: r.is_pinned,
+      isLikedByAccount: r.is_liked_by_account,
+      isOwnComment: r.is_own_comment,
+      privateRepliedAt: r.private_replied_at ? r.private_replied_at.toISOString() : null,
+      platformExtra: r.platform_extra ?? {},
+      commentedAt: r.commented_at.toISOString(),
+    };
+  }
+
+  async softDeleteCommentLocal(workspaceId: string, taskId: string, commentId: string, client: PoolClient): Promise<boolean> {
+    const { rows: [deleted] } = await client.query<{ parent_external_id: string | null }>(`
+      UPDATE channels.post_comments
+         SET deleted_at = now(), updated_at = now()
+       WHERE workspace_id = $1 AND task_id = $2 AND id = $3 AND deleted_at IS NULL
+      RETURNING parent_external_id
+    `, [workspaceId, taskId, commentId]);
+    if (!deleted) return false;
+    if (deleted.parent_external_id) {
+      await client.query(`
+        UPDATE channels.post_comments
+           SET reply_count = GREATEST(0, reply_count - 1), updated_at = now()
+         WHERE workspace_id = $1 AND task_id = $2 AND external_comment_id = $3
+      `, [workspaceId, taskId, deleted.parent_external_id]);
+    }
+    await client.query(`
+      UPDATE channels.post_metrics_current
+         SET comments_count = GREATEST(0, COALESCE(comments_count, 0) - 1), updated_at = now()
+       WHERE workspace_id = $1 AND task_id = $2
+    `, [workspaceId, taskId]);
+    return true;
+  }
+
+  async updatePostCommentsEnabledLocal(workspaceId: string, taskId: string, enabled: boolean, client: PoolClient): Promise<void> {
+    await client.query(`
+      UPDATE channels.post_metrics_current
+         SET platform_metrics = platform_metrics || jsonb_build_object('commentsEnabled', $3::boolean),
+             updated_at = now()
+       WHERE workspace_id = $1 AND task_id = $2
+    `, [workspaceId, taskId, enabled]);
+  }
+
+  async getAccountDisplayName(workspaceId: string, accountId: string, client: PoolClient): Promise<string | null> {
+    const { rows: [row] } = await client.query<{ display_name: string }>(`
+      SELECT display_name FROM channels.channel_accounts
+       WHERE workspace_id = $1 AND id = $2
+    `, [workspaceId, accountId]);
+    return row?.display_name ?? null;
+  }
+
   async listTikTokAccountsNeedingCapabilityCheck(limit = 2): Promise<Array<{
     workspaceId: string;
     accountId: string;
