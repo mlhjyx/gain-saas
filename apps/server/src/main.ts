@@ -11,6 +11,7 @@ import { Logger } from '@nestjs/common';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
+import { startWebRegistry } from './bff/registry-reference.js';
 import { BffGuard, BffHandler, registerBffMiddleware } from './bff/bff.module.js';
 import { registerSellerDocumentUploadMiddleware } from './bff/seller-document-upload.middleware.js';
 import { SessionService } from './tenant/session.service.js';
@@ -105,6 +106,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const httpServer = await app.listen(config.PORT, config.HOST);
+  startWebRegistry(httpServer);
   // 放宽单次 HTTP 请求总超时至 15 分钟，避免弱网/远程隧道上传 40-50MB 企业 PDF 画册撞上 Node 默认 5 分钟 requestTimeout。
   httpServer.requestTimeout = 15 * 60 * 1000;
 

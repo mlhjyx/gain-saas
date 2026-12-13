@@ -456,7 +456,7 @@ export interface LeadPackage {
     status: 'name_candidate' | 'identifier_match' | 'ambiguous' | 'conflict';
     truncated: boolean;
     items: Array<{
-      scheme: string; number: string; name: string; city: string | null;
+      scheme: string; number: string; country: string; name: string; city: string | null;
       source: string; snapshot: string; attribution: string; byNumber: boolean;
     }>;
   };
