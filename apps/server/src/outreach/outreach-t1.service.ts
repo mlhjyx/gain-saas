@@ -21,8 +21,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { isRecipientReviewPilot } from './outreach-recipient-review.js';
-import { heldRecipientAddresses, reviewAddressKey, RECIPIENT_REVIEW_BLOCKING } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -312,8 +311,8 @@ export class OutreachT1Service {
             take: 20,
           }),
         ]);
-        // 疑似拒联待核或已确认拒联按地址受限：换联系人编号也不能为该地址排期跟进（开关关闭后仍生效）。
-        const held = await heldRecipientAddresses(tx, tenant.workspaceId, [recipientEmail], this.crypto);
+        // 新建跟进计划与发送预检使用相同的地址和公司范围。
+        const held = await heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, companyName }], this.crypto);
         return { latestConsent: consentRow, replies: replyRows, recipientReviewHeld: held.size > 0 };
       },
     );
@@ -363,8 +362,7 @@ export class OutreachT1Service {
             suppressedAtCreate: emailSuppressed,
             dncFailedAtCreate: dncCheckFailed,
             recipientReviewHeldAtCreate: recipientReviewHeld,
-            ...(isRecipientReviewPilot(this.config.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, tenant.workspaceId)
-              ? { reviewKey: reviewAddressKey(this.crypto, tenant.workspaceId, recipientEmail) } : {}),
+            reviewKey: reviewAddressKey(this.crypto, tenant.workspaceId, recipientEmail),
             blockedOtherChannels,
           } as Prisma.InputJsonValue,
         },
@@ -403,13 +401,21 @@ export class OutreachT1Service {
         take: 30,
       });
 
-      // 只按试点创建时保存的空间内索引核对。旧记录只有掩码，不能靠掩码猜收件人。
+      // 只按创建时保存的空间内索引核对。旧记录只有掩码，不能靠掩码猜收件人。
       const keys = rows.map(row => (row.detail as Record<string, unknown> | null)?.reviewKey)
         .filter((key): key is string => typeof key === 'string');
       const holds = new Set(keys.length ? (await tx.outreachRecipientReview.findMany({
-        where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, status: { in: [...RECIPIENT_REVIEW_BLOCKING] } },
+        where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, ...ADDRESS_BLOCKING },
         select: { addressKey: true },
       })).map(row => row.addressKey) : []);
+      // The masked address retains the domain, never use its masked local part as an identity.
+      const companyHolds = await heldReviewDrafts(tx, tenant.workspaceId, rows.map(row => {
+        const detail = row.detail as Record<string, unknown> | null;
+        return {
+          id: row.id, companyName: typeof detail?.companyName === 'string' ? detail.companyName : null,
+          recipientEmail: typeof detail?.recipientMasked === 'string' ? detail.recipientMasked : '',
+        };
+      }), this.crypto, true);
       const out: SavedT1SequenceView[] = [];
       for (const row of rows) {
         const detail = (row.detail ?? null) as Record<string, unknown> | null;
@@ -436,7 +442,7 @@ export class OutreachT1Service {
         const body = String(detail.body ?? '');
         const rounds = Number(detail.rounds ?? 3);
         const startAt = typeof detail.startAt === 'string' ? detail.startAt : undefined;
-        const held = detail.recipientReviewHeldAtCreate === true ||
+        const held = companyHolds.has(row.id) || detail.recipientReviewHeldAtCreate === true ||
           (typeof detail.reviewKey === 'string' && holds.has(detail.reviewKey));
         const plan = planWithRecipientReview({
           companyName,

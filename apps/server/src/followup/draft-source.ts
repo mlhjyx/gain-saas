@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { EngineHttp } from '../bff/engine-http.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
 import { EngineOutreachDncChecker } from '../outreach/outreach-dnc.checker.js';
-import { heldRecipientAddresses } from '../outreach/outreach-recipient-review.store.js';
+import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
@@ -457,9 +457,9 @@ export async function readDraftHandoff(
     const optedOut = new Set(consents.filter(row => row.status === 'OPT_OUT').map(row => row.contactRef));
     // 疑似拒联待核或已确认拒联的地址不进入候选。
     const reviewHeld = await prisma.withWorkspace(workspaceId, tx =>
-      heldRecipientAddresses(tx, workspaceId, candidates.map(item => item.email), crypto));
+      heldReviewDrafts(tx, workspaceId, candidates.map(item => ({ id: item.email, recipientEmail: item.email, companyName: result.companyName })), crypto));
     result.candidates = candidates.filter(item => !blocked.has(item.email) && !optedOut.has(item.contactRef) &&
-      !reviewHeld.has(item.email.trim().toLowerCase()));
+      !reviewHeld.has(item.email));
     if (result.candidates.length < candidates.length) result.checks.push('suppressed');
     if (!result.candidates.length) return { ...result, issue: 'suppressed' };
   } catch {

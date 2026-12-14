@@ -100,6 +100,18 @@
     "syncFailed": "Mailbox sync is temporarily unavailable; showing latest saved replies"
   },
   "recipientReview": {
+    "dismissCompany": "Dismiss company scope only",
+    "revokePersonal": "Revoke this individual stop",
+    "personalRemains": "Only company scope is released. The individual remains blocked until separately reviewed.",
+    "localRefusal": "This refusal stays in this workspace. No irreversible engine suppression is created.",
+    "personalIndependent": "The individual opt-out or complaint remains in force even if the company restriction is dismissed or released.",
+    "companyImpact": "Restricted domain is {domain}. Existing drafts in this workspace cover {count} distinct affected contacts including the original recipient.",
+    "noDomain": "none (company name only)",
+    "releaseNotice": "Release only the company and domain scope of this record. The original address and other restrictions remain blocked. No mail will be resent.",
+    "releaseReason": "Reason for release (required)",
+    "releaseCompany": "Confirm release of company restriction",
+    "released": "Company restriction released at {at}. The individual restriction remains active.",
+
     "title": "Suspected refusal reviews",
     "pendingBadge": "{count} pending",
     "subtitle": "While pending, outbound sends to this recipient address are paused in this workspace until an admin reviews the original email. Pending holds are not counted as automatic permanent suppressions.",
@@ -142,6 +154,9 @@
       "refusal_unsubscribe": "Mentions unsubscribe or opting out",
       "refusal_remove": "Asks to remove address from mailing list",
       "refusal_stop_contact": "Asks to stop contacting or emailing",
+      "personal_refused": "Recipient declined. Sending stopped, revocable by an admin.",
+      "personal_suppressed": "Separate personal opt-out",
+      "refusal_company": "Company or domain opt-out",
       "refusal_decline": "Declines interest or states no need",
       "refusal_erase_data": "Requests personal data erasure",
       "report_spam": "Calls email spam, harassment, or reported",
@@ -218,6 +233,7 @@
     "dismissDisabledLoadFailed": "Review the original message first. If unavailable, the hold remains pending and cannot be confirmed or dismissed.",
     "impactConfirmTitle": "Impact of confirming refusal",
     "impactConfirmLines": {
+      "company": "Confirmation blocks email to {recipient} and matching company names or verified domains in this workspace. Admins can release the company restriction separately.",
       "target": "Writes workspace local do-not-contact (OPT_OUT) for \"{recipient}\". Other workspaces and other recipients at the same company are not added.",
       "syncRefusal": "Queues persistent suppression sync as unsubscribe (test/demo workspaces write locally only).",
       "syncReport": "Queues persistent suppression sync as complaint (test/demo workspaces write locally only).",

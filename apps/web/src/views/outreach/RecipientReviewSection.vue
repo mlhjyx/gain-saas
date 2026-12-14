@@ -80,6 +80,7 @@ let originalSeq = 0;
 // ── 管理员单条裁决状态（携带幂等 commandId） ─────────────────────────────────
 const selectedDecision = ref<'confirm' | 'dismiss' | null>(null);
 const decisionNote = ref('');
+const releaseReason = ref('');
 const submitting = ref(false);
 const decisionError = ref<{
   code?: string;
@@ -99,6 +100,9 @@ const KNOWN_SIGNAL_IDS = new Set([
   'refusal.remove',
   'refusal.stop_contact',
   'refusal.decline',
+  'refusal.company',
+  'personal.suppressed',
+  'personal.refused',
   'refusal.erase_data',
   'report.spam',
   'report.legal',
@@ -281,6 +285,7 @@ function emitReplyIndex(): void {
 }
 
 function clearDrawerMemory(): void {
+  releaseReason.value = '';
   drawerSeq += 1;
   originalSeq += 1;
   activeSummary.value = null;
@@ -534,6 +539,26 @@ watch(decisionNote, (next) => {
   }
 });
 
+async function releaseCompany(): Promise<void> {
+  const current = detail.value;
+  if (!current?.companyScope || current.status !== 'CONFIRMED' || current.companyReleasedAt ||
+      !isAdmin.value || permissionLost.value || submitting.value || !releaseReason.value.trim()) return;
+  submitting.value = true;
+  decisionError.value = null;
+  try {
+    await outreachRecipientReviewApi.releaseCompany(current.id, releaseReason.value.trim());
+    if (detail.value?.id !== current.id) return;
+    releaseReason.value = '';
+    await Promise.all([fetchDetail(current.id), loadList()]);
+  } catch (error) {
+    if (detail.value?.id !== current.id) return;
+    if (extractHttpStatus(error) === 403) handlePermissionLost();
+    else decisionError.value = { message: failureText(error).title, recoverable: 'refresh' };
+  } finally {
+    submitting.value = false;
+  }
+}
+
 async function submitDecision(): Promise<void> {
   const current = effectiveReview.value;
   const decision = selectedDecision.value;
@@ -565,6 +590,7 @@ async function submitDecision(): Promise<void> {
       {
         commandId,
         decision,
+        ...(current.personalRefused && current.companyReleasedAt ? { personalOnly: true as const } : {}),
         ...(trimmedNote ? { note: trimmedNote } : {}),
       },
       { silentErrorToast: true },
@@ -573,6 +599,11 @@ async function submitDecision(): Promise<void> {
     pendingCommand.value = null;
     selectedDecision.value = null;
     decisionNote.value = '';
+    if (result.status === 'PENDING') {
+      feedback.message.success($t('gainos.recipientReview.personalRemains'));
+      await Promise.all([fetchDetail(current.id), loadList()]);
+      return;
+    }
     decisionResult.value = result;
 
     if (detail.value && detail.value.id === current.id) {
@@ -882,7 +913,8 @@ defineExpose({
 
             <template v-else-if="column.key === 'kind'">
               <GsTag :tone="kindTone((record as RecipientReviewSummary).kind)">
-                {{ kindLabel((record as RecipientReviewSummary).kind) }}
+                {{ (record as RecipientReviewSummary).personalRefused && (record as RecipientReviewSummary).status === 'PENDING'
+                  ? $t('gainos.recipientReview.signals.personal_refused') : kindLabel((record as RecipientReviewSummary).kind) }}
               </GsTag>
             </template>
 
@@ -979,7 +1011,10 @@ defineExpose({
             {{ statusLabel(effectiveReview.status) }}
           </GsTag>
           <GsTag :tone="kindTone(effectiveReview.kind)">
-            {{ kindLabel(effectiveReview.kind) }}
+            {{ effectiveReview.personalRefused && isPending ? $t('gainos.recipientReview.signals.personal_refused') : kindLabel(effectiveReview.kind) }}
+          </GsTag>
+          <GsTag v-if="effectiveReview.companyScope" tone="info">
+            {{ $t('gainos.recipientReview.signals.refusal_company') }}
           </GsTag>
           <GsTag v-if="effectiveReview.subjectOnly" tone="info">
             {{ $t('gainos.recipientReview.badgeSubjectOnly') }}
@@ -1298,6 +1333,24 @@ defineExpose({
           </template>
         </Alert>
 
+        <Alert v-if="effectiveReview.personalRefused && isPending" type="warning" show-icon
+          :message="$t('gainos.recipientReview.signals.personal_refused')" />
+        <Alert v-if="effectiveReview.personalSuppressed" type="warning" show-icon
+          :message="$t('gainos.recipientReview.personalIndependent')" />
+        <section v-if="(detail?.companyScope || detail?.companyReleasedAt) && detail.status === 'CONFIRMED'" class="grid gap-2">
+          <Alert v-if="detail.companyReleasedAt" type="info" show-icon data-gs="recipient-review-released"
+            :message="$t('gainos.recipientReview.released', { at: formatDateTime(detail.companyReleasedAt) })" />
+          <template v-else>
+            <p>{{ $t('gainos.recipientReview.releaseNotice') }}</p>
+            <Input.TextArea v-model:value="releaseReason" :maxlength="500" :disabled="submitting"
+              data-gs="recipient-review-release-reason" :placeholder="$t('gainos.recipientReview.releaseReason')" />
+            <Button danger :loading="submitting" :disabled="!releaseReason.trim() || !isAdmin || permissionLost"
+              data-gs="recipient-review-release-company" @click="releaseCompany">
+              {{ $t('gainos.recipientReview.releaseCompany') }}
+            </Button>
+          </template>
+        </section>
+
         <!-- 已裁决只读记录 -->
         <section
           v-if="!isPending"
@@ -1369,7 +1422,9 @@ defineExpose({
               data-gs="recipient-review-choose-dismiss"
               @click="chooseDecision('dismiss')"
             >
-              {{ $t('gainos.recipientReview.chooseDismiss') }}
+              {{ effectiveReview.personalRefused
+                ? $t(effectiveReview.companyScope ? 'gainos.recipientReview.dismissCompany' : 'gainos.recipientReview.revokePersonal')
+                : $t('gainos.recipientReview.chooseDismiss') }}
             </Button>
           </Space>
 
@@ -1406,14 +1461,23 @@ defineExpose({
                   <template v-if="selectedDecision === 'confirm'">
                     <li>
                       {{
-                        $t('gainos.recipientReview.impactConfirmLines.target', {
+                        $t(effectiveReview.companyScope
+                          ? 'gainos.recipientReview.impactConfirmLines.company'
+                          : 'gainos.recipientReview.impactConfirmLines.target', {
                           recipient:
                             effectiveReview.recipientEmail ||
                             $t('gainos.recipientReview.addressUnavailable'),
                         })
                       }}
                     </li>
-                    <li>
+                    <li v-if="effectiveReview.companyScope" data-gs="recipient-review-impact">
+                      {{ $t('gainos.recipientReview.companyImpact', {
+                        domain: effectiveReview.companyDomain || $t('gainos.recipientReview.noDomain'),
+                        count: effectiveReview.affectedContactCount ?? '—',
+                      }) }}
+                    </li>
+                    <li v-if="effectiveReview.personalRefused">{{ $t('gainos.recipientReview.localRefusal') }}</li>
+                    <li v-else-if="!effectiveReview.personalSuppressed">
                       {{
                         effectiveReview.kind === 'REPORT'
                           ? $t('gainos.recipientReview.impactConfirmLines.syncReport')
@@ -1422,6 +1486,9 @@ defineExpose({
                     </li>
                     <li>{{ $t('gainos.recipientReview.impactConfirmLines.scope') }}</li>
                     <li>{{ $t('gainos.recipientReview.impactConfirmLines.immutable') }}</li>
+                  </template>
+                  <template v-else-if="effectiveReview.personalRefused && effectiveReview.companyScope">
+                    <li>{{ $t('gainos.recipientReview.personalRemains') }}</li>
                   </template>
                   <template v-else>
                     <li>
@@ -1481,7 +1548,9 @@ defineExpose({
                 {{
                   selectedDecision === 'confirm'
                     ? $t('gainos.recipientReview.submitConfirm')
-                    : $t('gainos.recipientReview.submitDismiss')
+                    : effectiveReview.personalRefused
+                      ? $t(effectiveReview.companyScope ? 'gainos.recipientReview.dismissCompany' : 'gainos.recipientReview.revokePersonal')
+                      : $t('gainos.recipientReview.submitDismiss')
                 }}
               </Button>
             </div>

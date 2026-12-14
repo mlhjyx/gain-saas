@@ -470,6 +470,14 @@ const COMPLAINT_STATEMENTS = [
 
 // 整句匹配，避免把链接说明、否定、转述、临时暂停或其他业务对象当成营销退订。
 const OPT_OUT_REQUESTS = [
+  /^(?:please )?remove me from (?:your|the) (?:mailing )?list and (?:remove|block) our (?:entire|whole) domain(?: as well)?$/u,
+  /^(?:please |kindly )?(?:delete|erase|remove) (?:all )?my (?:personal |contact )?(?:data|details|information|e-?mail(?: address)?|address)(?: from (?:your|the) (?:database|records|mailing list))?(?: immediately)?$/u,
+  /^(?:请)?(?:立即)?(?:删除|删掉|清除)(?:我|本人)的?(?:个人信息|个人资料|联系方式|邮箱(?:地址)?|数据)$/u,
+  /^(?:请)?(?:别再|不要再|勿再)给我发(?:邮件|消息)?(?:了)?$/u,
+  /^(?:bitte )?(?:löschen sie meine (?:personenbezogenen )?(?:daten|e-mail-adresse)|keine werbung mehr|adresse löschen)$/u,
+  /^(?:veuillez |merci de )?supprimer (?:mes données personnelles|mon adresse (?:mail|e-mail))$/u,
+  /^(?:por favor,? )?(?:eliminen?|borren?) mis datos personales$/u,
+  /^(?:cancellatemi subito|non scrivete più|cancellate i miei dati personali)$/u,
   /^(?:please )?unsubscribe (?:me|us) from (?:your |this )?mailing list(?: immediately)? and do not (?:e-?mail|contact) (?:me|us)(?: again)?$/u,
   /^i (?:no longer (?:wish|want)|do not (?:wish|want)|don't want) to receive (?:any |any more |your )?(?:marketing |promotional |sales )?(?:e-?mails?|messages?|newsletters?)$/,
   /^(?:bitte )?melden sie (?:mich|uns) ab$/,
@@ -500,15 +508,35 @@ const OPT_OUT_REQUESTS = [
   /^配信停止(?:してください)?$/,
 ];
 
+// One forward pass over anchor tags. A malformed opening tag cannot restart
+// the search at each href, and nested anchors never rescan earlier text.
+export function complianceHtmlText(html: string): string {
+  const chunks: string[] = [];
+  let kept = 0;
+  let open = -1;
+  let content = 0;
+  for (const tag of html.matchAll(/<\/?a\b[^<>]*>/giu)) {
+    if (tag[0][1] !== '/') {
+      open = /\shref\s*=/iu.test(tag[0]) ? tag.index : -1;
+      content = tag.index + tag[0].length;
+    } else if (open >= 0) {
+      const label = htmlReplyToText(html.slice(content, tag.index)).trim();
+      if (/^(?:unsubscribe|opt out|退订|abmelden|désabonnement|darse de baja|annulla iscrizione)$/iu.test(label)) {
+        chunks.push(html.slice(kept, open), ' ');
+        kept = tag.index + tag[0].length;
+      }
+      open = -1;
+    }
+  }
+  return htmlReplyToText(chunks.join('') + html.slice(kept));
+}
+
 function complianceClauses(email: ParsedEmail): string[] {
   const subject = email.subject ?? '';
   const ownSubject = REPLY_PREFIX_RE.test(subject.trim()) ? '' : subject;
   // A linked footer control is not a request written by the recipient.
   const ownBody = email.textBody.trim() ? stripQuotedReplyText(email.textBody)
-    : cutLooseQuotesAndSignatures(stripQuotedReplyText(htmlReplyToText(
-        (email.htmlBody ?? '').replace(/<a\b[^>]*\bhref\s*=[^>]*>(?:(?!<\/?a\b)[\s\S])*?<\/a\s*>/giu,
-          link => /^(?:unsubscribe|opt out|退订|abmelden|désabonnement|darse de baja|annulla iscrizione)$/iu.test(htmlReplyToText(link).trim()) ? ' ' : link),
-      )));
+    : cutLooseQuotesAndSignatures(stripQuotedReplyText(complianceHtmlText(email.htmlBody ?? '')));
   return [ownSubject, ownBody].flatMap((text) =>
     text.normalize('NFKC').toLowerCase().replaceAll('’', "'")
       // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
@@ -809,6 +837,22 @@ function splitClauses(text: string): string[] {
 
 // Match requests directed at the seller. An inventory statement or a third party's interest is not a request.
 const BUYER_ACTIONS = [
+  /(?:^|\b(?:please|kindly|(?:could|can|would) you)\s+)(?:send|share|give|offer|provide|quote)\s+(?:(?:me|us)\s+)?(?:your |the |a )?(?:best|unit|net|bulk|wholesale) prices?\b/iu,
+  /\b(?:hätten sie|haben sie|wären sie)\b.{0,70}\b(?:zeit|verfügbar)\b.{0,55}\b(?:termin|gespräch|besprechung|meeting)\b/iu,
+  /(?:êtes-vous|seriez-vous|seriez vous)\s+(?:libre|disponible)\b.{0,70}\b(?:appel|entretien|réunion|visioconférence)\b/iu,
+  /\b(?:merci de nous|pouvez-vous nous|veuillez nous)\s+(?:faire parvenir|envoyer|transmettre|adresser)\b.{0,40}(?:liste de prix|tarifs?|échantillons?|devis)\b/iu,
+  /\b(?:nous|je)\s+(?:souhaiterions|souhaiterais|aimerions|voudrions|voudrais)\s+(?:recevoir|obtenir|tester|commander)\b.{0,40}(?:échantillons?|devis|liste de prix)\b/iu,
+  /\b(?:necesitamos|solicitamos|env[ií]ennos|env[ií]enos|m[aá]ndennos|pueden enviarnos)\b.{0,45}\b(?:precios?|muestras?|cotizaci[oó]n|presupuesto|plazos? de entrega)\b/iu,
+  /(?:^|¿)\s*(?:tienen|tiene|hay|disponen de)\s+(?:existencias|stock)\b.{0,180}\?$/iu,
+  /\b(?:ci servirebbe(?:ro)?|vi chiediamo|vorremmo ricevere|potete inviarci)\b.{0,55}\b(?:campion[ei]|listino prezzi|preventivo|offerta)\b/iu,
+  // Require both the request and its object. A signature listing certifications is not a buying signal.
+  /\b(?:bitte (?:schicken|senden) sie|können sie uns)\b.{0,85}\b(?:kennlinie[n]?|testmuster|mustereinheit|prüfprotokoll)\b/iu,
+  /\bpasst ihnen\b.{0,90}\b(?:online-besprechung|technikgespräch|videokonferenz)\b.{0,100}\?$/iu,
+  /\bseriez-vous disponible\b.{0,90}\bpoint technique\b.{0,60}\?$/iu,
+  /\bsiete disponibili\b.{0,90}\bcall tecnica\b.{0,100}\?$/iu,
+  /\b(?:rem[ií]tannos|env[ií]ennos)\b.{0,45}\b(?:certificado iso \d{4,5}|cuestionario de proveedor)\b/iu,
+  /\bvi preghiamo di inviare\b.{0,45}\b(?:certificato iso \d{4,5}|modulo qualifica)\b/iu,
+  /\bmerci de nous (?:transmettre|envoyer)\b.{0,40}\b(?:dossier|certificat) iso \d{4,5}\b/iu,
   /\b(?:we|i)\s+(?:need|require|would like)\s+(?:an?\s+)?(?:budgetary\s+|firm\s+)?(?:pricing|quotation|quote|samples?|price list)\b/iu,
   /\b(?:please|kindly)\s+(?:complete|return|fill out)\b.{0,45}\b(?:vendor|supplier|qualification)\s+(?:questionnaire|form)\b/iu,
   /\b(?:can we|could we|are (?:you|your .{1,32}?) (?:free|available)|would you be available|let's schedule)\b.{0,85}\b(?:call|meeting|demo)\b/iu,
@@ -852,6 +896,7 @@ function hasValidPositiveInterestClause(clauses: readonly string[]): boolean {
     ) {
       continue;
     }
+    if (/\b(?:hätten|haben) sie interesse an unser(?:em|en|er)\b/iu.test(clause)) continue;
     if (OFFER_TO_SELL_RE.test(clause) || /\b(?:he|she|they)\s+(?:may be|might be|is|are)\s+interested\b/iu.test(clause)) continue;
     if (POSITIVE_INTEREST_RE.test(clause) || BUYER_ACTIONS.some(pattern => pattern.test(clause))) return true;
   }
@@ -871,6 +916,13 @@ function hasValidReferralClause(
     }
   }
   return false;
+}
+
+/** Includes a request in a different clause even if a refusal vetoes positive classification. */
+export function hasBuyerRequest(body: string): boolean {
+  const clauses = splitClauses(body);
+  return hasValidQuoteRequestClause(clauses) || hasValidPositiveInterestClause(clauses) ||
+    /\b(?:send|share|provide|senden sie|schicken sie|envoyez|enviennos|inviate)\b.{0,55}\b(?:prices?|pricing|quotation|quote|samples?|catalogue|angebot|muster|devis|cotizacion|muestras?|preventivo|campioni)\b|(?:报价|样品|价格|会议|询价)/iu.test(body);
 }
 
 export function isPlainDeliveryNotice(email: ParsedEmail): boolean {

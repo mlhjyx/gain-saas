@@ -27,6 +27,12 @@ export interface RecipientReviewSummary {
   id: string;
   status: RecipientReviewStatus;
   kind: RecipientReviewKind;
+  companyScope?: boolean;
+  personalSuppressed?: boolean;
+  personalRefused?: boolean;
+  companyReleasedAt?: string | null;
+  companyDomain?: string | null;
+  affectedContactCount?: number;
   recipientEmail: string | null;
   senderVerified: boolean;
   signals: RecipientReviewSignal[];
@@ -64,12 +70,13 @@ export interface RecipientReviewOriginal {
 export interface RecipientReviewDecisionInput {
   commandId: string;
   decision: 'confirm' | 'dismiss';
+  personalOnly?: true;
   note?: string;
 }
 
 export interface RecipientReviewDecisionResult {
   id: string;
-  status: 'CONFIRMED' | 'DISMISSED';
+  status: RecipientReviewStatus;
   replayed: boolean;
   localStop: 'existing' | 'written' | null;
   sync: 'local_only' | 'queued' | 'skipped_invalid' | null;
@@ -114,6 +121,12 @@ export const outreachRecipientReviewApi = {
     requestClient.get<RecipientReviewOriginal>(
       `/outreach/recipient-reviews/${encodeURIComponent(id)}/original`,
       (options.silentErrorToast ? { silentErrorToast: true } : {}) as Record<string, unknown>,
+    ),
+
+  releaseCompany: (id: string, reason: string) =>
+    requestClient.post<{ companyReleasedAt: string }>(
+      `/outreach/recipient-reviews/${encodeURIComponent(id)}/release-company`,
+      { reason },
     ),
 
   decide: (

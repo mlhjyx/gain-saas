@@ -1,5 +1,5 @@
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
-import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import {
@@ -175,7 +175,7 @@ export class OutreachConsentService {
       };
     }
     const held = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
-      heldRecipientAddresses(tx, tenant.workspaceId, [input.email], this.crypto));
+      heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail: input.email, companyName: input.companyName }], this.crypto));
     if (held.size) {
       return {
         allowed: false, code: RECIPIENT_REVIEW_HOLD,

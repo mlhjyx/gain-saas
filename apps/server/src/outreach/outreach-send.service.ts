@@ -75,7 +75,7 @@ import {
 } from './outreach-smtp.transport.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
-import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 
 const OPTED_OUT_CODE = 'OUTREACH_OPTED_OUT';
 
@@ -2056,7 +2056,7 @@ export class OutreachSendService {
 
       const replyId = currentDraft.contactReplyStopId;
       // 交接前在 reply-stop 锁内复查：预检之后才提交的待核也能拦下，且记为跳过，解除后不会自动补发。
-      const reviewHeld = (await heldRecipientAddresses(tx, workspaceId, [draft.recipientEmail], this.crypto)).size > 0;
+      const reviewHeld = (await heldReviewDrafts(tx, workspaceId, [draft], this.crypto)).size > 0;
       const consent = await tx.outreachConsent.findFirst({
         where: { workspaceId, contactRef: draft.contactRef, channel: 'email' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -2560,7 +2560,7 @@ export class OutreachSendService {
     // 判定顺序：实验留出 → 已有退订 → 禁联 → 待核。待核只顶替其余可顺延或可补救的码，
     // 确保受限草稿记为跳过，同时不遮住既有永久停联。
     const reviewHeld = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      heldRecipientAddresses(tx, tenant.workspaceId, drafts.map((draft) => draft.recipientEmail), this.crypto));
+      heldReviewDrafts(tx, tenant.workspaceId, drafts, this.crypto));
     const heldDraftIds = new Set<string>();
     for (const draft of drafts) {
       if (holdout.has(draft.contactRef)) {
@@ -2584,7 +2584,7 @@ export class OutreachSendService {
         usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
         frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
       });
-      if (decision.code !== OPTED_OUT_CODE && reviewHeld.has(draft.recipientEmail.trim().toLowerCase())) {
+      if (decision.code !== OPTED_OUT_CODE && reviewHeld.has(draft.id)) {
         heldDraftIds.add(draft.id);
         result.set(draft.id, {
           skip: {

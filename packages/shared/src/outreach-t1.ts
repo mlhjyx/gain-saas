@@ -140,6 +140,8 @@ export function evaluateT1SequenceStopReason(input: {
     if (kind === 'COMPLAINT') return { jurisdictionPolicy, stopReason: 'COMPLAINT' };
     if (kind === 'UNSUBSCRIBE') return { jurisdictionPolicy, stopReason: 'OPT_OUT' };
     if (kind === 'BOUNCE') return { jurisdictionPolicy, stopReason: 'HARD_BOUNCE' };
+    // 休假通知不永久终止重新规划。已有拒联、待核和真实回复仍按原规则处理。
+    if (kind === 'REPLY' && ev.classification === 'OUT_OF_OFFICE') continue;
     if (kind === 'REPLY') return { jurisdictionPolicy, stopReason: 'REPLY_RECEIVED' };
   }
   if (
