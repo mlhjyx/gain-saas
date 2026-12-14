@@ -1190,6 +1190,22 @@ const pendingDraftIds = ref(new Set<string>());
 const waitingForFirstResult = computed(() => pendingDraftIds.value.size > 0 ||
   companies.value.some((company) => company.status === 'ENRICHING'));
 const needsPoll = () => waitingForFirstResult.value || deepRunning.value;
+// 列表只提供创建时间。旧档案在本页重试时，改用本次命令受理的单调时钟。
+const fastWindowMs = 90_000;
+const acceptedAt = new Map<string, number>();
+let serverTimeOrigin = Number.NaN;
+
+function shouldPollFast(): boolean {
+  const now = performance.now();
+  return companies.value.some((company) => {
+    if (!company.id || displayStatus(company) !== 'ENRICHING') return false;
+    const accepted = acceptedAt.get(company.id);
+    if (accepted !== undefined) return now - accepted < fastWindowMs;
+    const age = serverTimeOrigin + now - Date.parse(company.createdAt ?? '');
+    return age >= 0 && age < fastWindowMs;
+  });
+}
+
 let disposed = false;
 
 function schedulePoll(): void {
@@ -1202,10 +1218,10 @@ function schedulePoll(): void {
     }
     if (!enrichFallbackTask) {
       enrichFallbackTask = realtimeEventBus.registerVisibilityTask({
-        get intervalMs() { return waitingForFirstResult.value ? 2_000 : 8_000; },
+        get intervalMs() { return shouldPollFast() ? 2_000 : 8_000; },
         enabled: needsPoll,
         syncOnVisible: true,
-        tick: () => load(true, undefined, waitingForFirstResult.value),
+        tick: () => load(true, undefined, shouldPollFast()),
       });
     } else {
       enrichFallbackTask.refreshSchedule();
@@ -1219,7 +1235,14 @@ async function load(silent = false, settledDrafts?: ReadonlySet<string>, fastPol
   if (!silent) loading.value = true;
   error.value = null;
   try {
-    const data = await gainosApi.companies({ silentErrorToast: true });
+    let serverDate = '';
+    const data = await gainosApi.companies({
+      silentErrorToast: true,
+      onServerDate: (date) => { serverDate = date; },
+    });
+    // Date 精度为秒，按该秒末尾保守估计年龄。缺失或无效时只做普通轮询。
+    const origin = Date.parse(serverDate) + 999 - performance.now();
+    serverTimeOrigin = Number.isFinite(serverTimeOrigin) ? Math.max(serverTimeOrigin, origin) : origin;
     const previous = new Map(companies.value.map((row) => [row.id, row]));
     // 高频兜底只查状态，避免每两秒为所有公司重复请求完整度。
     let refreshSummaries = !fastPoll;
@@ -1227,6 +1250,7 @@ async function load(silent = false, settledDrafts?: ReadonlySet<string>, fastPol
     for (const row of companies.value) {
       if (!row.id) continue;
       const old = previous.get(row.id);
+      if (row.status !== 'ENRICHING' && row.status !== 'DRAFT') acceptedAt.delete(row.id);
       if (row.understandingDeepState !== 'ready') completedCompanies.delete(row.id);
       if (!old || old.version !== row.version) refreshSummaries = true;
       if (!old || (old.understandingDeepState === row.understandingDeepState &&
@@ -1321,6 +1345,7 @@ async function retryUnderstanding(company: CompanyProfile, mode: 'deep' | 'repla
     } else {
       await gainosApi.retryCompanyUnderstanding(companyId, newAttemptId(), mode === 'deep' ? { stage: 'deep' } : undefined);
     }
+    if (mode !== 'deep') acceptedAt.set(companyId, performance.now());
     await load(true);
     // 工作流把状态翻到 ENRICHING 需要几秒；补一次延迟刷新，让轮询接管。
     setTimeout(() => void load(true), 3_000);
@@ -1465,6 +1490,7 @@ async function startUnderstanding(companyId: string): Promise<void> {
   createdNotice.value = $t('gainos.companies.startUnderstanding');
   try {
     await gainosApi.retryCompanyUnderstanding(companyId, newAttemptId());
+    acceptedAt.set(companyId, performance.now());
     startableUnderstandingIds.value.delete(companyId);
     createdNotice.value = $t('gainos.companies.understandingQueued');
   } catch (err) {

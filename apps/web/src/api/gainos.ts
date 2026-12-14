@@ -21,6 +21,7 @@ const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
 
 export interface CompanyProfile {
   id?: string;
+  createdAt?: string;
   version?: number;
   name?: string | null;
   website?: string | null;
@@ -1220,11 +1221,21 @@ export const gainosApi = {
       method: 'PATCH',
     }),
   removeMember: (membershipId: string) => requestClient.delete(`/members/${membershipId}`),
-  companies: (options?: { silentErrorToast?: boolean }) =>
-    requestClient.get<CompanyProfile[] | { data?: CompanyProfile[] }>(
-      '/companies',
-      options as Record<string, unknown> | undefined,
-    ),
+  companies: (options?: { silentErrorToast?: boolean; onServerDate?: (date: string) => void }) => {
+    const { onServerDate, ...config } = options ?? {};
+    // 在统一解包前读取同一响应的 HTTP Date，保留默认 JSON 解析和鉴权处理。
+    const defaults = requestClient.instance.defaults.transformResponse ?? [];
+    return requestClient.get<CompanyProfile[] | { data?: CompanyProfile[] }>('/companies', {
+      ...config,
+      transformResponse: onServerDate ? [
+        ...[defaults].flat(),
+        (body: unknown, headers: Record<string, unknown>) => {
+          onServerDate(typeof headers.date === 'string' ? headers.date : '');
+          return body;
+        },
+      ] : defaults,
+    });
+  },
   createCompany: (input: CreateCompanyInput) =>
     requestClient.post<CompanyProfile>('/companies', input),
   retryCompanyUnderstanding: (companyId: string, attemptId: string, options?: { stage?: 'full' | 'deep'; website?: string }) =>
