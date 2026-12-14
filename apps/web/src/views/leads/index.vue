@@ -688,9 +688,8 @@ async function openPromote(lead: Lead) {
 }
 
 function addEvidenceRow(): void {
-  if (promoteEvidence.value.length < 10) {
-    promoteEvidence.value.push({ type: 'other', url: '', support: '' });
-  }
+  // S-245：取消 10 条证据上限，保留全部录入来源。
+  promoteEvidence.value.push({ type: 'other', url: '', support: '' });
 }
 
 function removeEvidenceRow(index: number): void {

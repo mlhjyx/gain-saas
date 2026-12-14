@@ -1868,7 +1868,7 @@ model CooperationIntent {
   contact   String?                  @db.VarChar(300)
   industry  String?                  @db.VarChar(100)
   region    String?                  @db.VarChar(100)
-  message   String?                  @db.VarChar(500)
+  message   String?                  @db.VarChar(2000)
   status    CooperationIntentStatus  @default(NEW)
   /// 运营跟进备注（只在运营台可见）。
   note      String?                  @db.VarChar(1000)

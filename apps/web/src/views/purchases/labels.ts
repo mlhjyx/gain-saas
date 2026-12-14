@@ -8,6 +8,8 @@ export const channels = () => ({
   fair: tr('展会', 'Trade fair'),
   whatsapp: 'WhatsApp',
   email: tr('邮件', 'Email'),
+  phone: tr('电话', 'Phone'),
+  social: tr('社媒', 'Social media'),
   manual: tr('其他人工记录', 'Other manual entry'),
   delivery: tr('线索交付', 'Lead delivery'),
 });

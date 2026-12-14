@@ -1,4 +1,4 @@
-import { Controller, Get, HttpException, NotFoundException, Optional, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Controller, Get, HttpException, NotFoundException, Optional, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { EngineHttp } from '../bff/engine-http.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -106,8 +106,18 @@ export class WorkspaceContextController {
   }
 
   @Get('usage-summary')
-  async usageSummary(@Req() req: Request) {
+  async usageSummary(@Req() req: Request, @Query('windowDays') rawWindowDays?: string) {
     const tenant = req.tenant!;
+    let windowDays = 30;
+    if (rawWindowDays !== undefined && rawWindowDays !== '') {
+      const parsed = Number(rawWindowDays);
+      if (parsed !== 28 && parsed !== 30) {
+        throw new BadRequestException({
+          error: { code: 'VALIDATION_ERROR', message: 'windowDays 仅支持 28 或 30' },
+        });
+      }
+      windowDays = parsed;
+    }
     if (!this.engine) {
       throw new HttpException(
         { error: { code: 'MODEL_UPSTREAM_UNUSABLE', message: '引擎客户端未初始化' } },
@@ -128,10 +138,12 @@ export class WorkspaceContextController {
       unknown
     >;
 
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 86_400_000);
+    const windowEnd = new Date();
+    const windowStart = new Date(windowEnd.getTime() - windowDays * 86_400_000);
+    const thirtyDaysAgo = new Date(windowEnd.getTime() - 30 * 86_400_000);
 
     const saas = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const [activeMembers, campaigns, qgos, saos, outreachSent30d, storageRow] = await Promise.all([
+      const [activeMembers, campaigns, qgos, saos, outreachSent30d, outreachSentInWindow, storageRow] = await Promise.all([
         tx.membership.count({ where: { workspaceId: tenant.workspaceId, status: 'active' } }),
         tx.campaign.count({ where: { workspaceId: tenant.workspaceId } }),
         tx.qgo.count({ where: { workspaceId: tenant.workspaceId } }),
@@ -139,6 +151,11 @@ export class WorkspaceContextController {
         tx.outreachSend.count({
           where: { workspaceId: tenant.workspaceId, status: 'SENT', createdAt: { gte: thirtyDaysAgo } },
         }),
+        windowDays === 30
+          ? Promise.resolve<number | null>(null)
+          : tx.outreachSend.count({
+              where: { workspaceId: tenant.workspaceId, status: 'SENT', createdAt: { gte: windowStart } },
+            }),
         tx.workspaceStorageQuota.findUnique({ where: { workspaceId: tenant.workspaceId } }),
       ]);
 
@@ -162,6 +179,10 @@ export class WorkspaceContextController {
         qgos,
         saos,
         outreachSent30d,
+        outreachWindowDays: windowDays,
+        outreachWindowStart: windowStart.toISOString(),
+        outreachWindowEnd: windowEnd.toISOString(),
+        outreachSentInWindow: outreachSentInWindow ?? outreachSent30d,
         storageQuota: {
           maxDocumentsPerWorkspace: maxDocs,
           maxDocumentsPerCompany: maxDocsPerCompany,

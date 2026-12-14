@@ -156,10 +156,10 @@ function parseOnboardingBody(input: unknown): Record<string, unknown> {
     body.products !== undefined &&
     (!Array.isArray(body.products) ||
       body.products.length < 1 ||
-      body.products.length > 5 ||
+      body.products.length > 20 ||
       !body.products.every((p) => typeof p === 'string' && p.length >= 1 && p.length <= 120))
   ) {
-    return invalid('products 须为 1–5 个产品名称（每个 1–120 字符）');
+    return invalid('products 须为 1–20 个产品名称（每个 1–120 字符）');
   }
   if (
     body.productDescription !== undefined &&

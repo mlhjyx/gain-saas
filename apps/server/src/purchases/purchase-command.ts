@@ -11,7 +11,7 @@ const info = { title: text(120), products: list.default([]), participants: list.
 const keys = { sourceId: uuid.optional(), deliveryId: uuid.optional() };
 const origin = (a: { sourceId?: string; deliveryId?: string }) => !!a.sourceId !== !!a.deliveryId;
 export const sourceInput = z.strictObject({
-  kind: z.enum(['site', 'fair', 'whatsapp', 'manual', 'email']),
+  kind: z.enum(['site', 'fair', 'whatsapp', 'phone', 'social', 'manual', 'email']),
   account: text(120), externalId: text(120), summary: text(), occurredAt: at,
   revision: z.number().int().positive().max(2147483647).default(1),
 });

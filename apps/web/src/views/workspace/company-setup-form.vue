@@ -29,8 +29,18 @@ const emit = defineEmits<{
   saved: [payload: { companyId: string; targetMarkets: string[] }];
 }>();
 
-const MAX_PRODUCTS = 5;
+const INITIAL_VISIBLE_PRODUCTS = 5;
+const MAX_PRODUCTS = 20;
 const MAX_MARKETS = 20;
+const SETUP_ACCEPT_ATTR =
+  '.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.md,' +
+  'application/pdf,application/msword,' +
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document,' +
+  'application/vnd.ms-powerpoint,' +
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation,' +
+  'application/vnd.ms-excel,' +
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,' +
+  'text/plain,text/markdown';
 const MARKET_CODES = [
   'US', 'CA', 'MX', 'BR', 'GB', 'DE', 'FR', 'IT', 'ES', 'NL', 'BE', 'PL',
   'SE', 'NO', 'DK', 'FI', 'CH', 'AT', 'CZ', 'TR', 'RU', 'IN', 'JP', 'KR',
@@ -66,6 +76,7 @@ const productInput = ref<{ focus: () => void }>();
 const manualProducts = ref<string[]>([]);
 const initialCandidates = ref<OnboardingPreview['products']>([]);
 const products = ref<string[]>([]);
+const productsExpanded = ref(false);
 const productLimit = ref(false);
 const markets = ref([...props.targetMarkets]);
 const recommendationBundle = ref<ComtradeRecommendationBundle | null>(null);
@@ -153,6 +164,12 @@ const productOptions = computed(() => {
       .map((row) => [row.name, row]),
   ).values()];
 });
+const visibleProductOptions = computed(() =>
+  productsExpanded.value ? productOptions.value : productOptions.value.slice(0, INITIAL_VISIBLE_PRODUCTS),
+);
+const hiddenProductCount = computed(() =>
+  Math.max(0, productOptions.value.length - INITIAL_VISIBLE_PRODUCTS),
+);
 const regionNames = computed(() => new Intl.DisplayNames([locale.value], { type: 'region' }));
 const suggestedMarkets = computed(() => (preview.value?.markets ?? []).filter((row) => /^[A-Z]{2}$/.test(row.code)));
 const marketOptions = computed(() => [...new Set([
@@ -201,7 +218,7 @@ function applyPreview(value: OnboardingPreview, restoreIdentity = false): void {
     industryCode.value = suggested?.matched ? suggested.code ?? undefined : undefined;
   }
   if (!productsEdited) {
-    products.value = (value.products ?? []).slice(0, MAX_PRODUCTS).map((row) => row.name);
+    products.value = (value.products ?? []).slice(0, INITIAL_VISIBLE_PRODUCTS).map((row) => row.name);
   }
 }
 
@@ -214,7 +231,7 @@ async function loadMarketRecommendations(id = preview.value?.companyId): Promise
   recommendationError.value = false;
   recommendationLoading.value = true;
   try {
-    const response = await gainosApi.marketRecommendations(id, { limit: 8 });
+    const response = await gainosApi.marketRecommendations(id, { limit: 20 });
     if (!current()) return;
     const bundle = normalizeComtradeBundle(response);
     if (bundle.companyId && bundle.companyId !== id) {
@@ -289,9 +306,12 @@ function selectFiles(incoming: FileList | null): void {
       break;
     }
     const validation = validateSellerDocumentFile(file);
-    if (!validation.ok || validation.mime !== 'application/pdf' || file.size === 0) {
-      fileHint.value = $t(!validation.ok && validation.code === 'FILE_TOO_LARGE'
-        ? 'gainos.onboarding.brochureTooLarge' : 'gainos.onboarding.brochureInvalidType');
+    if (!validation.ok || file.size === 0) {
+      fileHint.value = $t(
+        !validation.ok && (validation.code === 'FILE_TOO_LARGE' || validation.code === 'TEXT_TOO_LARGE')
+          ? 'gainos.onboarding.brochureTooLarge'
+          : 'gainos.onboarding.brochureInvalidType',
+      );
       continue;
     }
     files.value.push(file);
@@ -415,6 +435,7 @@ function addProduct(): void {
   toggleProduct(value);
   if (productLimit.value) return;
   if (!productOptions.value.some((row) => row.name === value)) manualProducts.value.push(value);
+  if (productOptions.value.length > INITIAL_VISIBLE_PRODUCTS) productsExpanded.value = true;
   productDraft.value = '';
 }
 
@@ -526,7 +547,7 @@ async function save(): Promise<void> {
             <h3>{{ $t('gainosOb.setup.brochureTitle') }}</h3>
             <p>{{ $t('gainosOb.setup.brochureHint') }}</p>
           </div>
-          <input ref="fileInput" type="file" accept=".pdf,application/pdf" multiple hidden data-gs="brochure-file-input"
+          <input ref="fileInput" type="file" :accept="SETUP_ACCEPT_ATTR" multiple hidden data-gs="brochure-file-input"
             @change="selectFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
           <Button data-gs="setup-pick-files" :disabled="sessionExpired || starting" @click="fileInput?.click()">{{ $t('gainos.onboarding.brochurePickBtn') }}</Button>
           <ul v-if="files.length" class="setup-intake__files" data-gs="pending-brochure-list">
@@ -609,7 +630,7 @@ async function save(): Promise<void> {
       <div class="setup-intake__fields">
         <label for="setup-product">{{ $t('gainos.onboarding.productsLabel') }}</label>
         <div v-if="productOptions.length" class="setup-intake__choices">
-          <div v-for="candidate in productOptions" :key="candidate.name" class="setup-intake__choice">
+          <div v-for="candidate in visibleProductOptions" :key="candidate.name" class="setup-intake__choice">
             <Button size="small"
               :aria-pressed="products.includes(candidate.name)" data-gs="setup-product-option" @click="toggleProduct(candidate.name)">
               {{ candidate.name }}
@@ -618,6 +639,20 @@ async function save(): Promise<void> {
               :title="candidate.name" target="_blank" rel="noopener noreferrer">{{ $t('gainos.onboarding.sourceLink') }}</a>
           </div>
         </div>
+        <Button
+          v-if="hiddenProductCount > 0"
+          class="setup-intake__inline-link"
+          data-gs="setup-products-expand"
+          size="small"
+          type="link"
+          @click="productsExpanded = !productsExpanded"
+        >
+          {{
+            productsExpanded
+              ? $t('gainosOb.setup.productsCollapse', { count: INITIAL_VISIBLE_PRODUCTS })
+              : $t('gainosOb.setup.productsExpandMore', { count: hiddenProductCount, total: productOptions.length })
+          }}
+        </Button>
         <div class="setup-intake__actions setup-intake__product">
           <Input id="setup-product" ref="productInput" v-model:value="productDraft" :maxlength="120" :placeholder="$t('gainos.onboarding.productsPlaceholder')"
             data-gs="setup-product-input" @keydown.enter.prevent="addProduct" />

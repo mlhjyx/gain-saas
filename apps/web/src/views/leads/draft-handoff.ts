@@ -12,8 +12,8 @@ export function isConfirmedRecommendedLead(lead: Pick<Lead, 'queue' | 'status'> 
 }
 
 /**
- * 以服务端权威列表（GET /api/leads?queue=recommended&status=...）核验单条线索的真实队列与状态，
- * 避免仅凭档案包 status 误放行 sanctions_hold / needs_review / suppressed 线索或伪造 queue='recommended'。
+ * 优先按线索 ID 直查（GET /api/leads/:leadId/package）核验单条线索的真实确认与合规状态，
+ * 避免 15 页分页截断导致历史线索找不到；若档案包尚未有 SaaS 交付投影则降级回退分页查询兜底。
  */
 export async function verifyConfirmedRecommendedLead(
   leadId: string,
@@ -34,6 +34,44 @@ export async function verifyConfirmedRecommendedLead(
     return isConfirmedRecommendedLead(cached)
       ? { confirmed: true, lead: cached }
       : { confirmed: false, lead: null };
+  }
+
+  // S-186：按线索 ID 直查，避免旧记录超过分页深度无法命中。
+  try {
+    const pkg = await gainosApi.leadPackage(id);
+    if (pkg && pkg.lead_id === id) {
+      const sanctionsStatus = pkg.sanctions?.status ?? '';
+      const sanctionsHold =
+        sanctionsStatus === 'potential_match' || sanctionsStatus === 'confirmed_true_hit';
+      if (pkg.status === 'SUPPRESSED' || sanctionsHold || !CONFIRMED_STATUS_SET.has(pkg.status)) {
+        return { confirmed: false, lead: null };
+      }
+      if (pkg.qualifiedProjection?.applied === true || pkg.qualifiedDelivery !== undefined) {
+        const directLead: Lead = {
+          id: pkg.lead_id,
+          icpId: pkg.qualifiedProjection?.icpId ?? undefined,
+          canonicalCompanyId: pkg.company?.canonical_company_id,
+          status: pkg.status,
+          queue: 'recommended',
+          queueBasis: 'human_accept',
+          company: pkg.company
+            ? {
+                id: pkg.company.canonical_company_id,
+                name: pkg.company.name,
+                domain: pkg.company.domain,
+                country: pkg.company.country,
+              }
+            : null,
+          hasCompanyWrittenChannel: Boolean(
+            pkg.company_channels?.some((ch) => ch.channel === 'email' || ch.channel === 'form_url'),
+          ),
+          hasNamedContactEmail: false,
+        };
+        return { confirmed: true, lead: directLead };
+      }
+    }
+  } catch {
+    // 直查失败或网络异常时继续走分页兜底，仍保持 fail-closed。
   }
 
   const statusesToQuery =
@@ -132,7 +170,7 @@ export interface OutreachComposeHandoff {
 }
 
 const COMPOSE_STORAGE_PREFIX = 'gainos:outreach-compose:';
-const COMPOSE_TTL_MS = 15 * 60_000;
+export const COMPOSE_TTL_MS = 60 * 60_000;
 
 function cleanupExpiredComposeEntries(): void {
   if (typeof sessionStorage === 'undefined') return;
