@@ -2011,7 +2011,7 @@
     "storeUrlInvalid": "Enter a valid 1688 or Alibaba store link (1688.com / alibaba.com)",
     "brochurePickBtn": "Attach product files",
     "brochureRemoveAria": "Remove file {name}",
-    "brochureTooLarge": "Each file must be 50MB or smaller.",
+    "brochureTooLarge": "File exceeds the size limit (PDF up to 200MB, Office 50MB, text 10MB).",
     "brochureMaxCount": "Up to 20 files can be queued per batch; you can upload more in your company library later.",
     "brochureInvalidType": "Supported formats: PDF, Word, PPT, Excel, plain text, or Markdown.",
     "backToStart": "Back to source info",

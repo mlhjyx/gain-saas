@@ -14,9 +14,11 @@ export interface BffRoute {
   readonly saasPath: string;
   readonly enginePath: string;
   readonly access: 'member' | 'admin';
-  /** 二进制原样透传(资料库上传):body 为 Buffer,content-type 原样转发。 */
+  /** 二进制原样透传(资料库分片上传):body 为 Buffer,content-type 原样转发。 */
   readonly binary?: boolean;
-  /** 流式下载透传(资料库下载):直接管道转发上游 ReadableStream,不在 BFF 内存整包缓冲。 */
+  /** 流式上传透传(资料库整文件上传 ≤200MB):直接管道转发请求体流至引擎,不在 BFF 内存整包缓冲。 */
+  readonly streamUpload?: boolean;
+  /** 流式下载透传(资料库下载/页图):直接管道转发上游 ReadableStream,不在 BFF 内存整包缓冲。 */
   readonly stream?: boolean;
   /** D6：请求未带 lawfulBasis 时由 BFF 注入租户的合法依据声明。 */
   readonly complianceInject?: true;
@@ -36,12 +38,9 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/reject', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/reject', access: 'admin' },
   { method: 'DELETE', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
   { method: 'POST', saasPath: 'companies/:companyId/website-candidates', enginePath: '/companies/:companyId/website-candidates', access: 'member' },
-  // ── 模块 02 卖家资料库（Phase 2c）：浏览器直传经 BFF→引擎（binary:true 透传原始字节）──
-  // 暂缓流式转发：上游 global-backend 的 installSellerDocumentContentBodyReader 仍将 PUT .../content
-  // 完整缓冲进 51MB Buffer 后再调用 MinIO PutObjectCommand，单侧流式不仅无法降低端到端峰值内存，
-  // 且在超过 51MB 引擎销毁连接时易触发 ECONNRESET（被 BFF 折算为 502 而非 413），故先补 180s 超时。
+  // ── 模块 02 卖家资料库（Phase 2c / PR-3）：整文件 PUT .../content 走流式转发（≤200MB 不缓冲进内存），分片走 6MB binary ──
   { method: 'POST', saasPath: 'companies/:companyId/seller-documents/presign', enginePath: '/companies/:companyId/seller-documents/presign', access: 'member' },
-  { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/content', enginePath: '/companies/:companyId/seller-documents/:documentId/content', access: 'member', binary: true, timeoutMs: 600_000 },
+  { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/content', enginePath: '/companies/:companyId/seller-documents/:documentId/content', access: 'member', streamUpload: true, timeoutMs: 600_000 },
   { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/multipart/init', enginePath: '/companies/:companyId/seller-documents/:documentId/multipart/init', access: 'member' },
   { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/parts/:partNumber', enginePath: '/companies/:companyId/seller-documents/:documentId/parts/:partNumber', access: 'member', binary: true, timeoutMs: 180_000 },
   { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/multipart/complete', enginePath: '/companies/:companyId/seller-documents/:documentId/multipart/complete', access: 'member' },
@@ -51,6 +50,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'seller-documents/:documentId', enginePath: '/seller-documents/:documentId', access: 'member' },
   { method: 'GET', saasPath: 'seller-documents/:documentId/download-url', enginePath: '/seller-documents/:documentId/download-url', access: 'member' },
   { method: 'GET', saasPath: 'seller-documents/:documentId/content', enginePath: '/seller-documents/:documentId/content', access: 'member', stream: true, timeoutMs: 180_000 },
+  { method: 'GET', saasPath: 'seller-documents/:documentId/pages/:pageNumber/image', enginePath: '/seller-documents/:documentId/pages/:pageNumber/image', access: 'member', stream: true, timeoutMs: 60_000 },
   { method: 'POST', saasPath: 'seller-documents/:documentId/retry', enginePath: '/seller-documents/:documentId/retry', access: 'member' },
   { method: 'DELETE', saasPath: 'seller-documents/:documentId', enginePath: '/seller-documents/:documentId', access: 'admin' },
   { method: 'GET', saasPath: 'companies/:companyId/seller-documents/:documentId/chunks/:seq', enginePath: '/companies/:companyId/seller-documents/:documentId/chunks/:seq', access: 'member' },
@@ -64,6 +64,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'companies/:companyId/market-recommendations', enginePath: '/companies/:companyId/market-recommendations', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/offerings', enginePath: '/companies/:companyId/offerings', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/claims', enginePath: '/companies/:companyId/claims', access: 'member' },
+  { method: 'GET', saasPath: 'companies/:companyId/claims/groups', enginePath: '/companies/:companyId/claims/groups', access: 'member' },
   { method: 'POST', saasPath: 'companies/:companyId/claims', enginePath: '/companies/:companyId/claims', access: 'member' },
   { method: 'POST', saasPath: 'claims/:claimId/approve', enginePath: '/claims/:claimId/approve', access: 'admin' },
   { method: 'POST', saasPath: 'claims/:claimId/reject', enginePath: '/claims/:claimId/reject', access: 'admin' },

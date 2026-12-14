@@ -8,7 +8,11 @@ import type {
   WorkspaceSuppressionChannelType,
 } from '@gain-saas/shared';
 
-import type { SellerDocumentParsedMeta } from './seller-documents-upload';
+import type {
+  SellerDocumentManualSpotCheckPage,
+  SellerDocumentPagePreview,
+  SellerDocumentParsedMeta,
+} from './seller-documents-upload';
 
 import { useAppConfig } from '@vben/hooks';
 import { preferences } from '@vben/preferences';
@@ -80,6 +84,30 @@ export interface CompanyClaimDocumentSource {
   status: 'CURRENT' | 'UNAVAILABLE';
   documentId: string | null;
   parseRevision: number | null;
+  documentFilename?: string | null;
+  pageNumber?: number | null;
+  pages?: number[];
+  seriesKey?: string | null;
+  seriesLabel?: string | null;
+  sourceKind?: string | null;
+  extractionSource?: string | null;
+  pageImageUrl?: string | null;
+  pageImageAvailable?: boolean;
+}
+
+export interface CompanyClaimGroup {
+  groupKey: string;
+  groupBy: 'page' | 'series';
+  label: string;
+  documentId: string | null;
+  documentFilename: string | null;
+  pageNumber: number | null;
+  pages: number[];
+  pageImageUrl: string | null;
+  pageImageAvailable: boolean;
+  totalCount: number;
+  visualCount: number;
+  claims: CompanyClaim[];
 }
 
 /** 企业事实（引擎 Claim）：只有「已通过」的事实会进入买家画像设计。 */
@@ -1262,6 +1290,12 @@ export interface SellerDocument {
   chunkCount?: number;
   processingErrorCode?: string | null;
   parsedMeta?: Record<string, unknown> | null;
+  failedPages?: number[];
+  manualSpotCheckPages?: SellerDocumentManualSpotCheckPage[];
+  pagePreviews?: SellerDocumentPagePreview[];
+  storedPageImages?: number[];
+  autoRecoveryPending?: boolean;
+  autoRecoveryAt?: string | null;
   createdAt?: string;
 }
 
@@ -1586,6 +1620,10 @@ export const gainosApi = {
     requestClient.post<SellerDocument>(`/seller-documents/${documentId}/retry`, {}),
   deleteSellerDocument: (documentId: string) =>
     requestClient.delete<{ id: string }>(`/seller-documents/${documentId}`),
+  sellerDocumentPageImageUrl: (documentId: string, pageNumber: number): string => {
+    const base = (apiURL || '/api').replace(/\/$/, '');
+    return `${base}/seller-documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/image`;
+  },
   sellerDocumentDownloadUrl: (documentId: string) =>
     requestClient.get<{ url: string; expiresAt: string }>(`/seller-documents/${documentId}/download-url`),
   downloadSellerDocument: async (documentId: string, fallbackFilename?: string): Promise<string> => {
@@ -1649,6 +1687,10 @@ export const gainosApi = {
   claims: (companyId: string, status?: string) =>
     requestClient.get<CompanyClaim[]>(`/companies/${companyId}/claims`, {
       params: status ? { status } : {},
+    }),
+  claimGroups: (companyId: string, groupBy: 'page' | 'series' = 'page', status?: string) =>
+    requestClient.get<CompanyClaimGroup[]>(`/companies/${companyId}/claims/groups`, {
+      params: { groupBy, ...(status ? { status } : {}) },
     }),
   /** P5：从公司档案（注册引导字段/产品）生成待审事实草稿（幂等）。 */
   synthesizeClaimDrafts: (companyId: string) =>

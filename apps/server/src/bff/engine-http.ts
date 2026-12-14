@@ -1,3 +1,6 @@
+import http from 'node:http';
+import https from 'node:https';
+import { type Readable, Transform } from 'node:stream';
 import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -33,6 +36,13 @@ export type EngineStreamResult =
       bodyStream: ReadableStream<Uint8Array> | null;
       errorBody?: never;
     };
+
+export class UploadStreamTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`upload stream exceeded ${maxBytes} bytes`);
+    this.name = 'UploadStreamTooLargeError';
+  }
+}
 
 @Injectable()
 export class EngineHttp {
@@ -158,6 +168,129 @@ export class EngineHttp {
       return { status: res.status, headers: res.headers, contentType, errorBody };
     }
     return { status: res.status, headers: res.headers, contentType, bodyStream: res.body };
+  }
+
+  /**
+   * 整文件流式上传透传（PUT .../content，≤200MB）：直接把可读流经字节上限闸门管道到引擎，
+   * 不在 BFF 堆内存中整包缓冲。超限时立即中止上传流并抛出 UploadStreamTooLargeError（映射 413）。
+   */
+  async uploadStream(
+    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
+    method: 'PUT' | 'POST',
+    enginePath: string,
+    inputStream: Readable,
+    options: {
+      query?: Record<string, string>;
+      contentType?: string;
+      contentLength?: string;
+      maxBytes: number;
+      headers?: Record<string, string>;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<EngineCallResult> {
+    const role: SaasRole = tenant.role === 'admin' ? 'saas-admin' : 'saas-member';
+    const token = await this.signer.mint({
+      subjectId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      roles: [role],
+    });
+    const url = new URL(`/api/v1${enginePath}`, this.config.ENGINE_ORIGIN);
+    for (const [key, value] of Object.entries(options.query ?? {})) {
+      if (value !== undefined && value !== '') url.searchParams.set(key, value);
+    }
+
+    let streamedBytes = 0;
+    let exceeded = false;
+    const limiter = new Transform({
+      highWaterMark: 64 * 1024,
+      transform(chunk: Buffer, _encoding, callback) {
+        streamedBytes += chunk.byteLength;
+        if (streamedBytes > options.maxBytes) {
+          exceeded = true;
+          const err = new UploadStreamTooLargeError(options.maxBytes);
+          inputStream.pause();
+          callback(err);
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+
+    const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 600_000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${token}`,
+      'content-type': options.contentType ?? 'application/octet-stream',
+      ...(options.contentLength ? { 'content-length': options.contentLength } : {}),
+      ...(options.headers ?? {}),
+    };
+
+    const transport = url.protocol === 'https:' ? https : http;
+    return new Promise<EngineCallResult>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+
+      const upstreamReq = transport.request(
+        url,
+        { method, headers, signal },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let totalRespBytes = 0;
+          const MAX_RESP_BYTES = 16 * 1024 * 1024;
+          res.on('data', (chunk: Buffer) => {
+            totalRespBytes += chunk.byteLength;
+            if (totalRespBytes <= MAX_RESP_BYTES) {
+              chunks.push(chunk);
+            }
+          });
+          res.on('end', () => {
+            const rawBuf = Buffer.concat(chunks, Math.min(totalRespBytes, MAX_RESP_BYTES));
+            const respHeaders: Record<string, string> = {};
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (typeof v === 'string') respHeaders[k] = v;
+              else if (Array.isArray(v)) respHeaders[k] = v.join(', ');
+            }
+            const contentType = respHeaders['content-type'] ?? 'application/json';
+            const status = res.statusCode ?? 502;
+            if (contentType.includes('application/json')) {
+              let parsed: unknown = {};
+              try {
+                parsed = rawBuf.byteLength > 0 ? JSON.parse(rawBuf.toString('utf8')) : {};
+              } catch {
+                parsed = {};
+              }
+              done(() => resolve({ status, body: parsed, contentType, headers: respHeaders }));
+              return;
+            }
+            done(() => resolve({ status, body: rawBuf, contentType, headers: respHeaders }));
+          });
+          res.on('error', (err) => {
+            done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
+          });
+        },
+      );
+
+      upstreamReq.on('error', (err) => {
+        if (!limiter.destroyed) limiter.destroy();
+        done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
+      });
+      limiter.on('error', (err) => {
+        upstreamReq.destroy();
+        done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
+      });
+      inputStream.on('error', (err) => {
+        if (!limiter.destroyed) limiter.destroy(err);
+        upstreamReq.destroy(err);
+        done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
+      });
+
+      inputStream.pipe(limiter).pipe(upstreamReq);
+    });
   }
 
   /** 非引擎 JWT 的服务身份调用(事件消费等),不走租户角色。 */

@@ -42,6 +42,8 @@ import {
   formatBytes,
   formatSpeed,
   normalizeParsedMeta,
+  type SellerDocumentManualSpotCheckPage,
+  type SellerDocumentPagePreview,
   type SellerDocumentParsedMeta,
 } from '#/api/seller-documents-upload';
 import {
@@ -54,6 +56,7 @@ import {
   failureText,
   gainosApi,
   type CompanyClaim,
+  type CompanyClaimGroup,
   type CompanyCompleteness,
   type CompanyConflict,
   type CompanyOffering,
@@ -701,8 +704,14 @@ const claims = ref<CompanyClaim[]>([]);
 const claimsLoading = ref(false);
 const claimsError = ref<ReturnType<typeof failureText> | null>(null);
 const claimTab = ref<ClaimTab>('NEEDS_REVIEW');
+const claimViewMode = ref<'flat' | 'page' | 'series'>('page');
+const claimGroupsData = ref<CompanyClaimGroup[]>([]);
+const claimGroupsBusy = ref(false);
+const approvingGroupKey = ref<string | null>(null);
 const claimQuery = ref('');
 const selectedClaimIds = ref<string[]>([]);
+const expandedPreviewDocs = reactive(new Set<string>());
+const pageImageLightbox = ref<{ title: string; url: string } | null>(null);
 const claimBusy = ref<'approve' | 'reject' | null>(null);
 const claimProgress = ref('');
 const claimActionError = ref<string | null>(null);
@@ -1061,6 +1070,185 @@ async function synthesizeDrafts(): Promise<void> {
   }
 }
 
+function isVisualClaim(claim: CompanyClaim): boolean {
+  const ds = claim.documentSource;
+  if (
+    ds?.sourceKind === 'vision_ocr' ||
+    ds?.sourceKind === 'ocr_force' ||
+    ds?.extractionSource === 'vision_transcribed' ||
+    ds?.extractionSource === 'ocr_transcribed'
+  ) {
+    return true;
+  }
+  const url = claim.evidence?.[0]?.sourceUrl ?? '';
+  return /(?:^|:)(?:src=(?:vision_ocr|ocr_force)|via=(?:vision_transcribed|ocr_transcribed))(?::|$)/i.test(url);
+}
+
+function buildFallbackClaimGroups(list: CompanyClaim[], mode: 'page' | 'series'): CompanyClaimGroup[] {
+  const map = new Map<string, CompanyClaimGroup>();
+  for (const claim of list) {
+    const ds = claim.documentSource;
+    const isDoc = ds?.status === 'CURRENT' && Boolean(ds.documentId);
+    const pageNo = isDoc && typeof ds?.pageNumber === 'number' ? ds.pageNumber : null;
+    const groupKey =
+      mode === 'page'
+        ? isDoc && pageNo !== null
+          ? `doc:${ds!.documentId}:p${pageNo}`
+          : isDoc
+            ? `doc:${ds!.documentId}:unpaged`
+            : 'non-document'
+        : isDoc && ds?.seriesKey
+          ? `doc:${ds.documentId}:${ds.seriesKey}`
+          : `type:${claim.type}`;
+    const label =
+      mode === 'page'
+        ? isDoc && pageNo !== null
+          ? `${ds?.documentFilename ?? '资料'} · 第 ${pageNo} 页`
+          : isDoc
+            ? `${ds?.documentFilename ?? '资料'} · 未标注页码`
+            : '官网 / 人工录入事实'
+        : (isDoc && ds?.seriesLabel) || claimTypeLabel(claim.type);
+    let bucket = map.get(groupKey);
+    if (!bucket) {
+      bucket = {
+        groupKey,
+        groupBy: mode,
+        label,
+        documentId: isDoc ? (ds!.documentId ?? null) : null,
+        documentFilename: isDoc ? (ds!.documentFilename ?? null) : null,
+        pageNumber: pageNo,
+        pages: pageNo !== null ? [pageNo] : [],
+        pageImageUrl: isDoc && pageNo !== null ? (ds?.pageImageUrl ?? null) : null,
+        pageImageAvailable: Boolean(isDoc && ds?.pageImageAvailable && pageNo !== null),
+        totalCount: 0,
+        visualCount: 0,
+        claims: [],
+      };
+      map.set(groupKey, bucket);
+    }
+    if (pageNo !== null && !bucket.pages.includes(pageNo)) {
+      bucket.pages.push(pageNo);
+      bucket.pages.sort((a, b) => a - b);
+    }
+    if (isDoc && ds?.pageImageAvailable && pageNo !== null && !bucket.pageImageAvailable) {
+      bucket.pageNumber = pageNo;
+      bucket.pageImageUrl = ds.pageImageUrl ?? null;
+      bucket.pageImageAvailable = true;
+    }
+    bucket.totalCount += 1;
+    if (isVisualClaim(claim)) bucket.visualCount += 1;
+    bucket.claims.push(claim);
+  }
+  return [...map.values()];
+}
+
+const visibleClaimGroups = computed<CompanyClaimGroup[]>(() => {
+  if (claimViewMode.value === 'flat') return [];
+  const query = claimQuery.value.trim().toLowerCase();
+  const baseGroups =
+    claimGroupsData.value.length > 0
+      ? claimGroupsData.value
+      : buildFallbackClaimGroups(visibleClaims.value, claimViewMode.value);
+  if (!query) return baseGroups;
+  return baseGroups
+    .map((group) => {
+      const matchedClaims = group.claims.filter((claim) =>
+        `${claim.statement ?? ''} ${claim.type} ${claim.factKey ?? ''} ${group.label}`
+          .toLowerCase()
+          .includes(query),
+      );
+      if (matchedClaims.length === 0) return null;
+      return {
+        ...group,
+        totalCount: matchedClaims.length,
+        visualCount: matchedClaims.filter(isVisualClaim).length,
+        claims: matchedClaims,
+      };
+    })
+    .filter((g): g is CompanyClaimGroup => g !== null);
+});
+
+function groupPageImageSrc(group: Pick<CompanyClaimGroup, 'documentId' | 'pageNumber' | 'pageImageAvailable'>): string | null {
+  if (!group.pageImageAvailable || !group.documentId || !group.pageNumber) return null;
+  return gainosApi.sellerDocumentPageImageUrl(group.documentId, group.pageNumber);
+}
+
+function openPageImageLightbox(documentId: string, filename: string, pageNumber: number): void {
+  pageImageLightbox.value = {
+    title: $t('gainosOb.companies.claimPageLightboxTitle', { name: filename, page: pageNumber }),
+    url: gainosApi.sellerDocumentPageImageUrl(documentId, pageNumber),
+  };
+}
+
+async function loadClaimGroups(silent = false): Promise<void> {
+  const companyId = claimsCompany.value?.id;
+  if (!companyId || claimViewMode.value === 'flat') {
+    claimGroupsData.value = [];
+    return;
+  }
+  const epoch = claimsEpoch;
+  const mode = claimViewMode.value;
+  const tab = claimTab.value;
+  if (!silent) claimGroupsBusy.value = true;
+  try {
+    const raw = await gainosApi.claimGroups(companyId, mode, tab);
+    if (claimsCompany.value?.id !== companyId || claimsEpoch !== epoch || claimViewMode.value !== mode || claimTab.value !== tab) {
+      return;
+    }
+    claimGroupsData.value = Array.isArray(raw)
+      ? raw
+      : ((raw as unknown as { data?: CompanyClaimGroup[] })?.data ?? []);
+  } catch {
+    if (claimsCompany.value?.id === companyId && claimsEpoch === epoch) {
+      claimGroupsData.value = [];
+    }
+  } finally {
+    if (claimsCompany.value?.id === companyId && claimsEpoch === epoch) {
+      claimGroupsBusy.value = false;
+    }
+  }
+}
+
+function switchClaimViewMode(mode: 'flat' | 'page' | 'series'): void {
+  if (claimViewMode.value === mode) return;
+  claimViewMode.value = mode;
+  if (mode !== 'flat') {
+    void loadClaimGroups();
+  }
+}
+
+async function approveClaimGroup(group: CompanyClaimGroup): Promise<void> {
+  if (!isAdmin.value || claimsRecoveryReadOnly.value || claimBusy.value || approvingGroupKey.value) return;
+  const pendingInGroup = group.claims.filter((c) => c.status === 'NEEDS_REVIEW');
+  if (pendingInGroup.length === 0) return;
+  approvingGroupKey.value = group.groupKey;
+  claimActionError.value = null;
+  claimNotice.value = null;
+  let failed = 0;
+  const queue = [...pendingInGroup];
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const next = queue.shift();
+      if (!next) return;
+      try {
+        await gainosApi.approveClaim(next.id, next.version, { silentErrorToast: true });
+      } catch {
+        failed += 1;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, pendingInGroup.length) }, () => worker()));
+  approvingGroupKey.value = null;
+  await Promise.all([loadClaims(true), loadClaimGroups(true)]);
+  if (failed < pendingInGroup.length) void load(true);
+  notifyChainChanged();
+  if (failed > 0) {
+    claimActionError.value = $t('gainos.companies.claimsPartialFail', { count: failed });
+  } else {
+    claimNotice.value = $t('gainos.companies.claimsApproved', { count: pendingInGroup.length });
+  }
+}
+
 async function loadClaims(silent = false): Promise<void> {
   const companyId = claimsCompany.value?.id;
   const epoch = claimsEpoch;
@@ -1076,6 +1264,9 @@ async function loadClaims(silent = false): Promise<void> {
     claims.value = Array.isArray(data) ? data : ((data as unknown as { data?: CompanyClaim[] })?.data ?? []);
     selectedClaimIds.value = selectedClaimIds.value.filter((id) =>
       claims.value.some((claim) => claim.id === id && claim.status === 'NEEDS_REVIEW'));
+    if (claimViewMode.value !== 'flat') {
+      void loadClaimGroups(silent);
+    }
   } catch (err) {
     if (current()) {
       claimsError.value = failureText(err);
@@ -1094,6 +1285,9 @@ function switchClaimTab(tab: ClaimTab): void {
   rejectArmed.value = false;
   claimActionError.value = null;
   claimNotice.value = null;
+  if (claimViewMode.value !== 'flat') {
+    void loadClaimGroups();
+  }
 }
 
 function toggleClaim(claimId: string): void {
@@ -1854,6 +2048,99 @@ function docParsedMeta(row: SellerDocument): SellerDocumentParsedMeta | null {
   return normalizeParsedMeta((row as SellerDocument & { parsedMeta?: unknown }).parsedMeta);
 }
 
+function docIsActivelyReading(row: SellerDocument): boolean {
+  const meta = docParsedMeta(row);
+  return (
+    ['committing', 'queued', 'processing'].includes(row.status) ||
+    meta?.fullParsePending === true ||
+    meta?.mode === 'priority_pages'
+  );
+}
+
+function docReadingProgress(row: SellerDocument): {
+  completed: number;
+  total: number;
+  pct: number;
+  showBar: boolean;
+} | null {
+  const meta = docParsedMeta(row);
+  const total = typeof meta?.totalPages === 'number' && meta.totalPages > 0 ? meta.totalPages : null;
+  if (!total) return null;
+  const completedRaw =
+    typeof meta?.completedPages === 'number'
+      ? meta.completedPages
+      : typeof meta?.parsedPages === 'number'
+        ? meta.parsedPages
+        : 0;
+  const completed = Math.max(0, Math.min(total, completedRaw));
+  const showBar = docIsActivelyReading(row) || completed < total;
+  return {
+    completed,
+    total,
+    pct: Math.round((completed / total) * 100),
+    showBar,
+  };
+}
+
+function docPagePreviews(row: SellerDocument): SellerDocumentPagePreview[] {
+  if (Array.isArray(row.pagePreviews) && row.pagePreviews.length > 0) return row.pagePreviews;
+  const meta = docParsedMeta(row);
+  return Array.isArray(meta?.pagePreviews) ? meta.pagePreviews : [];
+}
+
+function docStoredPageImagesSet(row: SellerDocument): Set<number> {
+  const meta = docParsedMeta(row);
+  const nums = Array.isArray(row.storedPageImages)
+    ? row.storedPageImages
+    : Array.isArray(meta?.storedPageImages)
+      ? meta.storedPageImages
+      : [];
+  return new Set(nums);
+}
+
+function docManualSpotChecks(row: SellerDocument): SellerDocumentManualSpotCheckPage[] {
+  const meta = docParsedMeta(row);
+  const byPage = new Map<number, SellerDocumentManualSpotCheckPage>();
+  const explicit = Array.isArray(row.manualSpotCheckPages)
+    ? row.manualSpotCheckPages
+    : Array.isArray(meta?.manualSpotCheckPages)
+      ? meta.manualSpotCheckPages
+      : [];
+  for (const item of explicit) {
+    if (typeof item?.page === 'number') byPage.set(item.page, item);
+  }
+  const failed = Array.isArray(row.failedPages)
+    ? row.failedPages
+    : Array.isArray(meta?.failedPages)
+      ? meta.failedPages
+      : [];
+  for (const page of failed) {
+    if (!byPage.has(page)) {
+      const reason = meta?.pageFailures?.[String(page)] ?? 'read_failed';
+      byPage.set(page, { page, reason, note: reason });
+    }
+  }
+  return [...byPage.values()].sort((a, b) => a.page - b.page);
+}
+
+function docAutoRecoveryPending(row: SellerDocument): boolean {
+  return row.autoRecoveryPending === true || docParsedMeta(row)?.autoRecoveryPending === true;
+}
+
+function docCanReread(row: SellerDocument): boolean {
+  if (docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  if (row.status === 'failed_terminal') return true;
+  if (row.status === 'ready' && (row.mime === 'application/pdf' || row.filename.toLowerCase().endsWith('.pdf'))) {
+    return true;
+  }
+  return false;
+}
+
+function toggleDocPreviews(docId: string): void {
+  if (expandedPreviewDocs.has(docId)) expandedPreviewDocs.delete(docId);
+  else expandedPreviewDocs.add(docId);
+}
+
 function docSizeLabel(row: SellerDocument): string {
   const bytes = Number(row.sizeBytes ?? 0);
   if (!bytes) return '';
@@ -1945,7 +2232,7 @@ async function openDocuments(
   const hasBusyDocs = () =>
     docsOpen.value &&
     docsEpoch === epoch &&
-    visibleDocs.value.some((row) => ['committing', 'queued', 'processing'].includes(row.status));
+    visibleDocs.value.some((row) => docIsActivelyReading(row) || docAutoRecoveryPending(row));
   docsSseUnsub = realtimeEventBus.subscribe('document.status', () => {
     if (!docsOpen.value || docsEpoch !== epoch) {
       stopDocsRealtime();
@@ -2089,7 +2376,10 @@ async function searchDocuments(): Promise<void> {
 async function retryDocument(row: SellerDocument): Promise<void> {
   try {
     await gainosApi.retrySellerDocument(row.id);
-    docsNotice.value = $t('gainos.companies.documentRetryDone');
+    docsNotice.value =
+      row.status === 'ready'
+        ? $t('gainosOb.companies.rereadDone')
+        : $t('gainos.companies.documentRetryDone');
     await loadDocuments();
   } catch (err) {
     docsError.value = failureText(err).title;
@@ -2198,6 +2488,10 @@ async function create(): Promise<void> {
 
 function onEscape(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return;
+  if (pageImageLightbox.value) {
+    pageImageLightbox.value = null;
+    return;
+  }
   if (wizardOpen.value) wizardOpen.value = false;
 }
 onMounted(async () => {
@@ -2526,12 +2820,43 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <Input
-              v-model:value="claimQuery"
-              allow-clear
-              class="co-facts__search"
-              :placeholder="$t('gainos.companies.claimsSearch')"
-            />
+            <div class="co-facts__toolbar">
+              <Input
+                v-model:value="claimQuery"
+                allow-clear
+                class="co-facts__search"
+                :placeholder="$t('gainos.companies.claimsSearch')"
+              />
+              <div class="co-facts__view-switch" data-gs="claims-view-switch" role="group">
+                <button
+                  type="button"
+                  class="co-view-pill"
+                  :class="{ 'is-active': claimViewMode === 'page' }"
+                  data-gs="claims-view-page"
+                  @click="switchClaimViewMode('page')"
+                >
+                  {{ $t('gainosOb.companies.claimGroupByPage') }}
+                </button>
+                <button
+                  type="button"
+                  class="co-view-pill"
+                  :class="{ 'is-active': claimViewMode === 'series' }"
+                  data-gs="claims-view-series"
+                  @click="switchClaimViewMode('series')"
+                >
+                  {{ $t('gainosOb.companies.claimGroupBySeries') }}
+                </button>
+                <button
+                  type="button"
+                  class="co-view-pill"
+                  :class="{ 'is-active': claimViewMode === 'flat' }"
+                  data-gs="claims-view-flat"
+                  @click="switchClaimViewMode('flat')"
+                >
+                  {{ $t('gainosOb.companies.claimGroupFlat') }}
+                </button>
+              </div>
+            </div>
 
             <div v-if="!claimsRecoveryReadOnly" class="cp__manual-bar">
               <Button size="small" @click="manualOpen = !manualOpen">
@@ -2597,8 +2922,149 @@ onUnmounted(() => {
               </p>
             </div>
 
+            <div v-else-if="claimViewMode !== 'flat'" class="co-claim-groups" data-gs="claim-groups">
+              <section
+                v-for="group in visibleClaimGroups"
+                :key="group.groupKey"
+                class="co-claim-group"
+                data-gs="claim-group-card"
+              >
+                <header class="co-claim-group__head">
+                  <div class="co-claim-group__title-wrap">
+                    <strong class="co-claim-group__title">{{ group.label }}</strong>
+                    <span class="co-claim-group__count">{{ group.totalCount }}</span>
+                    <span
+                      v-if="group.visualCount > 0"
+                      class="co-visual-pill"
+                      data-gs="claim-group-visual-warning"
+                    >
+                      {{ $t('gainosOb.companies.claimGroupVisualNotice', { count: group.visualCount }) }}
+                    </span>
+                  </div>
+                  <div class="co-claim-group__actions">
+                    <Button
+                      v-if="
+                        isAdmin &&
+                        claimTab === 'NEEDS_REVIEW' &&
+                        !claimsRecoveryReadOnly &&
+                        group.claims.some((c) => c.status === 'NEEDS_REVIEW')
+                      "
+                      :disabled="claimBusy !== null || approvingGroupKey !== null"
+                      :loading="approvingGroupKey === group.groupKey"
+                      data-gs="approve-group-btn"
+                      size="small"
+                      type="primary"
+                      @click="approveClaimGroup(group)"
+                    >
+                      {{
+                        $t('gainosOb.companies.claimGroupApproveAll', {
+                          count: group.claims.filter((c) => c.status === 'NEEDS_REVIEW').length,
+                        })
+                      }}
+                    </Button>
+                    <span
+                      v-else-if="!isAdmin && claimTab === 'NEEDS_REVIEW'"
+                      class="cp__muted"
+                      data-gs="claim-group-readonly"
+                    >
+                      {{ $t('gainosOb.companies.claimGroupReadOnlyHint') }}
+                    </span>
+                  </div>
+                </header>
+
+                <div
+                  class="co-claim-group__body"
+                  :class="{ 'has-thumb': Boolean(groupPageImageSrc(group)) }"
+                >
+                  <div v-if="groupPageImageSrc(group)" class="co-claim-group__media">
+                    <button
+                      type="button"
+                      class="co-page-thumb-btn"
+                      data-gs="claim-group-page-image"
+                      @click="
+                        openPageImageLightbox(
+                          group.documentId!,
+                          group.documentFilename || group.label,
+                          group.pageNumber!,
+                        )
+                      "
+                    >
+                      <img
+                        :alt="
+                          $t('gainosOb.companies.claimPageImageAlt', {
+                            name: group.documentFilename || group.label,
+                            page: group.pageNumber!,
+                          })
+                        "
+                        :src="groupPageImageSrc(group)!"
+                        class="co-page-thumb-img"
+                        loading="lazy"
+                      />
+                      <span class="co-page-thumb-cap">
+                        {{ $t('gainosOb.companies.claimPageImageZoom', { page: group.pageNumber! }) }}
+                      </span>
+                    </button>
+                  </div>
+
+                  <ul class="cp__claims co-claim-group__list">
+                    <li
+                      v-for="claim in group.claims"
+                      :key="claim.id"
+                      :class="{ 'is-visual-claim': isVisualClaim(claim) }"
+                      class="cp__claim"
+                    >
+                      <label
+                        v-if="isAdmin && claim.status === 'NEEDS_REVIEW' && !claimsRecoveryReadOnly"
+                        class="cp__claim-check"
+                      >
+                        <input
+                          type="checkbox"
+                          :aria-label="$t('gainos.companies.selectClaim')"
+                          :checked="selectedClaimIds.includes(claim.id)"
+                          @change="toggleClaim(claim.id)"
+                        />
+                      </label>
+                      <div class="cp__claim-main">
+                        <div class="cp__claim-head">
+                          <span class="cp__claim-type">{{ claimTypeLabel(claim.type) }}</span>
+                          <span
+                            v-if="isVisualClaim(claim)"
+                            class="co-visual-badge"
+                            data-gs="visual-ocr-badge"
+                          >
+                            {{ $t('gainosOb.companies.claimVisualBadge') }}
+                          </span>
+                          <span v-if="typeof claim.confidence === 'number'" class="cp__claim-conf">
+                            {{ Math.round(claim.confidence * 100) }}%
+                          </span>
+                          <button
+                            v-if="isAdmin && claim.status === 'APPROVED' && !claimsRecoveryReadOnly"
+                            type="button"
+                            class="cp__claim-revoke"
+                            :disabled="revokingId === claim.id"
+                            @click="revokeClaim(claim)"
+                          >
+                            {{ $t('gainos.companies.revoke') }}
+                          </button>
+                        </div>
+                        <p v-if="claim.statement" class="cp__claim-text">{{ claim.statement }}</p>
+                        <p v-if="claim.evidence?.[0]?.snippet" class="cp__claim-evidence">
+                          {{ claim.evidence[0].snippet }}
+                        </p>
+                      </div>
+                    </li>
+                  </ul>
+                </div>
+              </section>
+            </div>
+
             <ul v-else class="cp__claims">
-              <li v-for="claim in visibleClaims" :key="claim.id" class="cp__claim">
+              <li
+                v-for="claim in visibleClaims"
+                :key="claim.id"
+                :class="{ 'is-visual-claim': isVisualClaim(claim) }"
+                class="cp__claim"
+              >
                 <label
                   v-if="isAdmin && claim.status === 'NEEDS_REVIEW' && !claimsRecoveryReadOnly"
                   class="cp__claim-check"
@@ -2613,6 +3079,13 @@ onUnmounted(() => {
                 <div class="cp__claim-main">
                   <div class="cp__claim-head">
                     <span class="cp__claim-type">{{ claimTypeLabel(claim.type) }}</span>
+                    <span
+                      v-if="isVisualClaim(claim)"
+                      class="co-visual-badge"
+                      data-gs="visual-ocr-badge"
+                    >
+                      {{ $t('gainosOb.companies.claimVisualBadge') }}
+                    </span>
                     <span v-if="typeof claim.confidence === 'number'" class="cp__claim-conf">
                       {{ Math.round(claim.confidence * 100) }}%
                     </span>
@@ -2963,62 +3436,183 @@ onUnmounted(() => {
               {{ $t('gainos.companies.loading') }}
             </div>
             <ul v-else-if="visibleDocs.length > 0" class="cp__docs-list co-docs__list">
-              <li v-for="row in visibleDocs" :key="row.id" class="cp__docs-item">
-                <div class="cp__docs-main">
-                  <div class="co-docs__name-row">
-                    <strong>{{ row.filename }}</strong>
-                    <GsTag
-                      v-if="docParsedMeta(row)?.mode === 'priority_pages' || docParsedMeta(row)?.fullParsePending"
-                      tone="info"
+              <li v-for="row in visibleDocs" :key="row.id" class="cp__docs-item co-doc-card" data-gs="doc-list-item">
+                <div class="co-doc-card__top">
+                  <div class="cp__docs-main">
+                    <div class="co-docs__name-row">
+                      <strong>{{ row.filename }}</strong>
+                      <GsTag
+                        v-if="docReadingProgress(row)"
+                        data-gs="doc-reading-progress"
+                        :tone="docReadingProgress(row)!.showBar ? 'info' : 'neutral'"
+                      >
+                        {{
+                          $t('gainosOb.companies.readingPagesBadge', {
+                            completed: docReadingProgress(row)!.completed,
+                            total: docReadingProgress(row)!.total,
+                          })
+                        }}
+                      </GsTag>
+                      <GsTag v-if="docParsedMeta(row)?.visionUsed" tone="neutral">
+                        {{ $t('gainosOb.companies.visionBadge') }}
+                      </GsTag>
+                    </div>
+                    <div
+                      v-if="docReadingProgress(row)?.showBar"
+                      class="co-doc-progress-bar"
+                      role="progressbar"
+                      :aria-valuenow="docReadingProgress(row)!.pct"
+                      aria-valuemin="0"
+                      aria-valuemax="100"
+                    >
+                      <div
+                        class="co-doc-progress-bar__fill"
+                        :style="{ width: `${Math.max(4, docReadingProgress(row)!.pct)}%` }"
+                      ></div>
+                    </div>
+                    <span>
+                      {{ docSizeLabel(row) }} · {{ docStatusLabel(row.status) }}
+                      <template v-if="row.status === 'ready'">
+                        · {{ $t('gainos.companies.documentChunks', { count: row.chunkCount ?? 0 }) }}
+                      </template>
+                    </span>
+                    <span v-if="row.processingErrorCode" class="cp__item-error">
+                      {{ row.processingErrorCode }}
+                    </span>
+                  </div>
+                  <div class="cp__docs-side">
+                    <Button
+                      v-if="docPagePreviews(row).length > 0"
+                      data-gs="doc-preview-toggle"
+                      size="small"
+                      @click="toggleDocPreviews(row.id)"
                     >
                       {{
-                        $t('gainosOb.companies.priorityReadyBadge', {
-                          parsed: docParsedMeta(row)?.parsedPages ?? 15,
-                          total: docParsedMeta(row)?.totalPages ?? (docParsedMeta(row)?.parsedPages ?? 15),
-                        })
+                        expandedPreviewDocs.has(row.id)
+                          ? $t('gainosOb.companies.pagePreviewsCollapse')
+                          : $t('gainosOb.companies.pagePreviewsToggle', {
+                              count: docPagePreviews(row).length,
+                            })
                       }}
-                    </GsTag>
-                    <GsTag v-if="docParsedMeta(row)?.visionUsed" tone="neutral">
-                      {{ $t('gainosOb.companies.visionBadge') }}
-                    </GsTag>
+                    </Button>
+                    <Button
+                      v-if="row.status === 'ready'"
+                      :disabled="downloadingDocId === row.id"
+                      :loading="downloadingDocId === row.id"
+                      size="small"
+                      @click="downloadDocument(row)"
+                    >
+                      {{ downloadingDocId === row.id ? $t('gainos.companies.downloading') : $t('gainos.companies.download') }}
+                    </Button>
+                    <Button
+                      v-if="row.status === 'ready' && (row.chunkCount ?? 0) > 0 && !docsRecoveryReadOnly"
+                      size="small"
+                      @click="openExtractModal(row, 0)"
+                    >
+                      {{ $t('gainos.companies.extractFact') }}
+                    </Button>
+                    <Button
+                      v-if="docCanReread(row)"
+                      data-gs="doc-reread-btn"
+                      size="small"
+                      @click="retryDocument(row)"
+                    >
+                      {{
+                        docManualSpotChecks(row).length > 0
+                          ? $t('gainosOb.companies.rereadFailedPages')
+                          : $t('gainosOb.companies.rereadDocument')
+                      }}
+                    </Button>
+                    <Button v-if="isAdmin && !docsRecoveryReadOnly" size="small" @click="removeDocument(row)">
+                      {{ $t('gainos.companies.delete') }}
+                    </Button>
                   </div>
-                  <span>
-                    {{ docSizeLabel(row) }} · {{ docStatusLabel(row.status) }}
-                    <template v-if="row.status === 'ready'">
-                      · {{ $t('gainos.companies.documentChunks', { count: row.chunkCount ?? 0 }) }}
-                    </template>
-                  </span>
-                  <span v-if="row.processingErrorCode" class="cp__item-error">
-                    {{ row.processingErrorCode }}
-                  </span>
                 </div>
-                <div class="cp__docs-side">
-                  <Button
-                    v-if="row.status === 'ready'"
-                    :disabled="downloadingDocId === row.id"
-                    :loading="downloadingDocId === row.id"
-                    size="small"
-                    @click="downloadDocument(row)"
-                  >
-                    {{ downloadingDocId === row.id ? $t('gainos.companies.downloading') : $t('gainos.companies.download') }}
-                  </Button>
-                  <Button
-                    v-if="row.status === 'ready' && (row.chunkCount ?? 0) > 0 && !docsRecoveryReadOnly"
-                    size="small"
-                    @click="openExtractModal(row, 0)"
-                  >
-                    {{ $t('gainos.companies.extractFact') }}
-                  </Button>
-                  <Button
-                    v-if="!docsRecoveryReadOnly && (row.status === 'failed_terminal' || row.status === 'queued')"
-                    size="small"
-                    @click="retryDocument(row)"
-                  >
-                    {{ $t('gainos.companies.retryUnderstanding') }}
-                  </Button>
-                  <Button v-if="isAdmin && !docsRecoveryReadOnly" size="small" @click="removeDocument(row)">
-                    {{ $t('gainos.companies.delete') }}
-                  </Button>
+
+                <!-- 需人工抽检 / 失败页提示与自动重读状态 -->
+                <div
+                  v-if="docManualSpotChecks(row).length > 0"
+                  class="co-doc-spotcheck"
+                  data-gs="doc-spot-check-alert"
+                  role="status"
+                >
+                  <div class="co-doc-spotcheck__title">
+                    {{
+                      $t('gainosOb.companies.manualSpotCheckTitle', {
+                        pages: docManualSpotChecks(row)
+                          .map((item) => item.page)
+                          .join('、'),
+                      })
+                    }}
+                  </div>
+                  <p v-if="docAutoRecoveryPending(row)" class="co-doc-spotcheck__meta">
+                    {{ $t('gainosOb.companies.manualSpotCheckAutoRecovery') }}
+                  </p>
+                  <ul class="co-doc-spotcheck__list">
+                    <li v-for="spot in docManualSpotChecks(row)" :key="spot.page">
+                      <span>{{ $t('gainosOb.companies.pagePreviewPageLabel', { page: spot.page }) }}：{{ spot.note || spot.reason }}</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <!-- 已完成页只读预览面板（非正式待审） -->
+                <div
+                  v-if="expandedPreviewDocs.has(row.id) && docPagePreviews(row).length > 0"
+                  class="co-doc-previews"
+                  data-gs="doc-page-previews"
+                >
+                  <p class="co-doc-previews__hint">
+                    {{ $t('gainosOb.companies.pagePreviewsReadOnlyHint') }}
+                  </p>
+                  <div class="co-doc-previews__grid">
+                    <article
+                      v-for="preview in docPagePreviews(row)"
+                      :key="preview.page"
+                      :class="{ 'is-failed': preview.status === 'failed' }"
+                      class="co-page-preview-card"
+                      data-gs="doc-page-preview-card"
+                    >
+                      <button
+                        v-if="preview.hasImage || docStoredPageImagesSet(row).has(preview.page)"
+                        type="button"
+                        class="co-page-preview-card__thumb"
+                        @click="openPageImageLightbox(row.id, row.filename, preview.page)"
+                      >
+                        <img
+                          :alt="
+                            $t('gainosOb.companies.claimPageImageAlt', {
+                              name: row.filename,
+                              page: preview.page,
+                            })
+                          "
+                          :src="gainosApi.sellerDocumentPageImageUrl(row.id, preview.page)"
+                          loading="lazy"
+                        />
+                      </button>
+                      <div class="co-page-preview-card__body">
+                        <div class="co-page-preview-card__head">
+                          <strong>{{ $t('gainosOb.companies.pagePreviewPageLabel', { page: preview.page }) }}</strong>
+                          <span v-if="preview.status === 'failed'" class="co-page-preview-card__fail">
+                            {{ $t('gainosOb.companies.pagePreviewFailed') }}
+                          </span>
+                          <span v-else class="co-page-preview-card__stats">
+                            {{
+                              $t('gainosOb.companies.pagePreviewStats', {
+                                products: preview.productsCount,
+                                facts: preview.factsCount,
+                              })
+                            }}
+                          </span>
+                        </div>
+                        <p class="co-page-preview-card__topic">{{ preview.topic }}</p>
+                        <div v-if="preview.sampleModels?.length" class="co-page-preview-card__chips">
+                          <span v-for="model in preview.sampleModels" :key="model" class="co-mini-chip">
+                            {{ model }}
+                          </span>
+                        </div>
+                      </div>
+                    </article>
+                  </div>
                 </div>
               </li>
             </ul>
@@ -3486,6 +4080,22 @@ onUnmounted(() => {
           </Button>
         </div>
       </div>
+    </Modal>
+
+    <Modal
+      :footer="null"
+      :open="Boolean(pageImageLightbox)"
+      :title="pageImageLightbox?.title ?? ''"
+      :width="920"
+      data-gs="page-image-lightbox"
+      @cancel="pageImageLightbox = null"
+    >
+      <img
+        v-if="pageImageLightbox"
+        :alt="pageImageLightbox.title"
+        :src="pageImageLightbox.url"
+        class="co-lightbox-img"
+      />
     </Modal>
 
   </div>
@@ -4446,6 +5056,302 @@ onUnmounted(() => {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .co-workspace .cp__conflict-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* PR-3：逐页进度、已完成页只读预览、人工抽检提示与按页/系列成组审核样式（明暗双主题 AA） */
+.co-facts__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.co-facts__toolbar .co-facts__search {
+  flex: 1 1 200px;
+}
+.co-facts__view-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--gs-border);
+  border-radius: 8px;
+  background: var(--gs-surface-2);
+  gap: 2px;
+}
+.co-view-pill {
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 10px;
+  background: transparent;
+  color: var(--gs-fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.co-view-pill.is-active {
+  background: var(--gs-surface);
+  color: var(--gs-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+.co-claim-groups {
+  display: grid;
+  gap: 12px;
+  max-height: 600px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.co-claim-group {
+  border: 1px solid var(--gs-border);
+  border-radius: 10px;
+  background: var(--gs-surface);
+  overflow: hidden;
+}
+.co-claim-group__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--gs-divider);
+  background: var(--gs-surface-2);
+}
+.co-claim-group__title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.co-claim-group__title {
+  color: var(--gs-fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+.co-claim-group__count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--gs-surface);
+  color: var(--gs-fg-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.co-visual-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 35%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 14%, var(--gs-surface));
+  color: var(--gs-warn-fg, #92400e);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.co-visual-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 45%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 16%, var(--gs-surface));
+  color: var(--gs-warn-fg, #92400e);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.cp__claim.is-visual-claim {
+  border-left: 3px solid var(--gs-warn-fg, #d97706);
+  padding-left: 10px;
+}
+.co-claim-group__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 10px 12px;
+}
+.co-claim-group__body.has-thumb {
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: start;
+}
+.co-claim-group__list {
+  max-height: none !important;
+  overflow: visible !important;
+  margin: 0;
+}
+.co-page-thumb-btn {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding: 4px;
+  border: 1px solid var(--gs-border);
+  border-radius: 8px;
+  background: var(--gs-surface-2);
+  cursor: pointer;
+  text-align: center;
+}
+.co-page-thumb-btn:hover {
+  border-color: var(--gs-accent);
+}
+.co-page-thumb-img {
+  width: 100%;
+  max-height: 196px;
+  object-fit: cover;
+  border-radius: 5px;
+  background: var(--gs-surface);
+}
+.co-page-thumb-cap {
+  color: var(--gs-accent-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.co-doc-card {
+  display: grid !important;
+  gap: 8px;
+}
+.co-doc-card__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.co-doc-progress-bar {
+  width: min(260px, 100%);
+  height: 5px;
+  margin-top: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--gs-surface-2);
+}
+.co-doc-progress-bar__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--gs-accent);
+  transition: width 0.25s ease;
+}
+.co-doc-spotcheck {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 35%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 10%, var(--gs-surface));
+  color: var(--gs-fg);
+  font-size: 12px;
+}
+.co-doc-spotcheck__title {
+  color: var(--gs-warn-fg, #92400e);
+  font-weight: 600;
+}
+.co-doc-spotcheck__meta {
+  margin: 0;
+  color: var(--gs-fg-muted);
+}
+.co-doc-spotcheck__list {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--gs-fg-2);
+}
+.co-doc-previews {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--gs-divider);
+  border-radius: 8px;
+  background: var(--gs-surface-2);
+}
+.co-doc-previews__hint {
+  margin: 0;
+  color: var(--gs-fg-muted);
+  font-size: 12px;
+}
+.co-doc-previews__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+.co-page-preview-card {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--gs-border);
+  border-radius: 8px;
+  background: var(--gs-surface);
+}
+.co-page-preview-card.is-failed {
+  border-color: color-mix(in srgb, var(--gs-warn-fg, #b45309) 45%, transparent);
+}
+.co-page-preview-card__thumb {
+  flex: none;
+  width: 56px;
+  height: 76px;
+  padding: 0;
+  border: 1px solid var(--gs-border);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--gs-surface-2);
+  cursor: pointer;
+}
+.co-page-preview-card__thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.co-page-preview-card__body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  align-content: start;
+}
+.co-page-preview-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+.co-page-preview-card__stats {
+  color: var(--gs-fg-muted);
+  font-size: 11px;
+}
+.co-page-preview-card__fail {
+  color: var(--gs-warn-fg, #92400e);
+  font-size: 11px;
+  font-weight: 600;
+}
+.co-page-preview-card__topic {
+  margin: 0;
+  color: var(--gs-fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+.co-page-preview-card__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.co-mini-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--gs-surface-2);
+  color: var(--gs-fg-muted);
+  font-size: 11px;
+}
+.co-lightbox-img {
+  display: block;
+  width: 100%;
+  max-height: 76vh;
+  object-fit: contain;
+  border-radius: 6px;
+  background: var(--gs-surface-2);
+}
+
+@container (max-width: 639px) {
+  .co-claim-group__body.has-thumb {
     grid-template-columns: minmax(0, 1fr);
   }
 }

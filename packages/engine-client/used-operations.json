@@ -92,6 +92,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/companies/{companyId}/claims/groups",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/companies/{companyId}/completeness",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -484,6 +491,13 @@
     {
       "method": "GET",
       "path": "/api/v1/seller-documents/{documentId}/download-url",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/seller-documents/{documentId}/pages/{pageNumber}/image",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
