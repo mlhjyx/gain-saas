@@ -1,4 +1,5 @@
 import { Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { normalizePhoneDigits } from '@gain-saas/shared';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
@@ -51,6 +52,31 @@ export class ChatQueryService {
       conversations: page.map(conversationView),
       nextCursor: rows.length > limit ? encodeConversationCursor(page[page.length - 1] ?? null) : null,
     };
+  }
+
+  /** S-114：查询当前工作空间内是否存在已核实客户来询的 WhatsApp 原会话。 */
+  async findVerifiedInboundWhatsapp(
+    workspaceId: string,
+    query: { leadId?: string; phone?: string },
+  ): Promise<{ verified: boolean; conversationId: string | null; lastInboundAt: string | null }> {
+    const leadId = typeof query.leadId === 'string' && query.leadId.trim().length > 0 && query.leadId.trim().length <= 128
+      ? query.leadId.trim()
+      : null;
+    const phoneDigits = normalizePhoneDigits(query.phone);
+    if (!leadId && !phoneDigits) {
+      return { verified: false, conversationId: null, lastInboundAt: null };
+    }
+    try {
+      const match = await this.repository.findVerifiedInboundWhatsapp(workspaceId, { leadId, phoneDigits });
+      if (!match) return { verified: false, conversationId: null, lastInboundAt: null };
+      return {
+        verified: true,
+        conversationId: match.conversationId,
+        lastInboundAt: match.lastInboundAt.toISOString(),
+      };
+    } catch {
+      return { verified: false, conversationId: null, lastInboundAt: null };
+    }
   }
 
   async listMessages(workspaceId: string, conversationId: string, query: { limit?: unknown; before?: unknown }) {

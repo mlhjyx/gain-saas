@@ -182,7 +182,71 @@ export function normalizeXText(value: string): string {
 }
 
 export function xTextHasLink(text: string): boolean {
-  return urlLike.test(text);
+  return extractTextLinks(text).length > 0;
+}
+
+const URL_TOKEN_GLOBAL = /(?:https?:\/\/[^\s<>()[\]"']+|www\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)+(?:\/[^\s<>()[\]"']*)?|(?<![a-z\d.@-])(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+(?:[a-z]{2,63}|xn--[a-z\d]{2,59})(?:\/[^\s<>()[\]"']*)?\b)/giu;
+const IPV4_LITERAL = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+/** 规范化企业官网域名（剥离协议、路径、端口与前导 www.，拒绝 IP 字面量与非法主机名）。 */
+export function normalizeWebsiteHost(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/[),.;!?。，；！？]+$/u, '');
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./u, '').replace(/\.+$/u, '');
+    if (!host || !host.includes('.') || IPV4_LITERAL.test(host) || host.includes(':')) return null;
+    return host;
+  } catch {
+    return null;
+  }
+}
+
+/** 提取正文中的全部链接候选项（跳过邮箱地址中的域名部分）。 */
+export function extractTextLinks(text: string): string[] {
+  const matches: string[] = [];
+  for (const m of text.matchAll(URL_TOKEN_GLOBAL)) {
+    const token = m[0];
+    const start = m.index ?? 0;
+    const prev = start > 0 ? text[start - 1] : '';
+    if (prev === '@') continue;
+    const cleaned = token.replace(/[),.;!?。，；！？]+$/u, '');
+    if (cleaned) matches.push(cleaned);
+  }
+  return matches;
+}
+
+/**
+ * S-126：当 X 经渠道验证支持链接时，仅允许携带最多 1 个当前空间已登记的企业官网链接。
+ */
+export function validateXOfficialWebsiteLink(
+  text: string,
+  allowedOfficialWebsiteHosts: readonly string[],
+): { linkCount: number } {
+  const links = extractTextLinks(text);
+  if (links.length === 0) return { linkCount: 0 };
+  if (links.length > 1) {
+    fail('X_LINK_LIMIT_EXCEEDED', 'X 正文最多允许包含 1 个企业官网链接');
+  }
+  const allowed = allowedOfficialWebsiteHosts
+    .map((host) => normalizeWebsiteHost(host))
+    .filter((host): host is string => Boolean(host));
+  if (allowed.length === 0) {
+    fail('X_OFFICIAL_WEBSITE_LINK_ONLY', '请先在企业档案登记有效企业官网后，再在 X 正文中附带 1 个官网链接');
+  }
+  const linkHost = normalizeWebsiteHost(links[0]!);
+  if (!linkHost) {
+    fail('X_OFFICIAL_WEBSITE_LINK_ONLY', 'X 仅允许携带合法的企业官网链接（http/https）');
+  }
+  const matchesOfficial = allowed.some((official) => linkHost === official || linkHost.endsWith('.' + official));
+  if (!matchesOfficial) {
+    fail('X_OFFICIAL_WEBSITE_LINK_ONLY', 'X 仅允许携带当前空间已登记的企业官网链接，不支持第三方外链');
+  }
+  return { linkCount: 1 };
 }
 
 /** TikTok 说明：≤2200 个 UTF-16 码元（表情可能占两个）。 */
