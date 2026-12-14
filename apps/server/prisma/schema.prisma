@@ -1076,6 +1076,7 @@ enum OutreachReplyClassification {
   NEGATIVE
   OUT_OF_OFFICE
   UNKNOWN
+  DELETION_REQUEST
 }
 
 /// 入站回复、退信及退订事件。有效回信入库时为同联系人在途草稿记录停发依据。

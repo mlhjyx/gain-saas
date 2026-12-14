@@ -9,6 +9,7 @@ export type ChatInboxMapping = {
   display_name: string;
   connection_status: string;
   chatwoot_inbox_id: string;
+  account_fingerprint?: string | null;
 };
 
 export type ChatConversationRow = {
@@ -20,6 +21,7 @@ export type ChatConversationRow = {
   resource_version: string;
   created_at: Date;
   updated_at: Date;
+  updated_at_cursor?: string;
   last_message_at: Date | null;
   channel_display_name?: string;
   channel_status?: string;
@@ -80,7 +82,8 @@ export class ChatReadRepository {
   async findAccountInbox(workspaceId: string, channelAccountId: string, generation: number): Promise<ChatInboxMapping | null> {
     const { rows: [row] } = await this.database.query<ChatInboxMapping>(`
       SELECT account.workspace_id, account.id AS channel_account_id, account.display_name,
-             account.status AS connection_status, account.chatwoot_inbox_id::text
+             account.status AS connection_status, account.chatwoot_inbox_id::text,
+             account.account_fingerprint
         FROM channels.channel_accounts AS account
        WHERE account.workspace_id = $1 AND account.id = $2
          AND account.provider = 'whatsapp' AND account.connection_generation = $3
@@ -97,6 +100,138 @@ export class ChatReadRepository {
          )
     `, [workspaceId, channelAccountId, generation]);
     return row ?? null;
+  }
+
+  async hasProjectedInboundMessage(workspaceId: string, stableSourceId: string): Promise<boolean> {
+    const { rows: [row] } = await this.database.query<{ exists: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM channels.webhook_receipts
+         WHERE workspace_id = $1 AND source = 'personal_whatsapp_message'
+           AND event_id = $2 AND status = 'projected'
+      ) AS exists
+    `, [workspaceId, stableSourceId]);
+    return row?.exists === true;
+  }
+
+  /**
+   * 原子提交个人 WhatsApp 入站投影：按与解绑/重绑一致的 workspace_bindings 锁顺序重新核对
+   * 账号世代或当前同 Inbox 活动归属，避免并发重绑时将新会话误写到已解绑旧账号。
+   */
+  async commitInboundConversation(input: {
+    workspaceId: string;
+    channelAccountId: string;
+    generation: number;
+    inboxId: number;
+    sender: string;
+    chatwootContactId: number;
+    chatwootConversationId: number;
+    chatwootMessageId: number;
+    sentAt: Date;
+    stableSourceId: string | null;
+  }): Promise<{ conversation: ChatConversationRow; message: ChatMessageRow; resolvedAccountId: string } | null> {
+    return this.database.transaction(async (client) => {
+      const { rows: [binding] } = await client.query<{ status: string; personal_whatsapp_enabled: boolean }>(`
+        SELECT status, personal_whatsapp_enabled
+          FROM channels.workspace_bindings
+         WHERE workspace_id = $1 FOR UPDATE
+      `, [input.workspaceId]);
+      if (!binding || binding.status !== 'active' || !binding.personal_whatsapp_enabled) return null;
+
+      // 优先核对原账号与同代会话；若等待上游期间已完成同空间重绑，则切到当前持有同一 Inbox 的活动账号。
+      const { rows: [current] } = await client.query<{ id: string }>(`
+        SELECT account.id
+          FROM channels.channel_accounts AS account
+         WHERE account.workspace_id = $1 AND account.id = $2
+           AND account.provider = 'whatsapp' AND account.connection_generation = $3
+           AND account.chatwoot_inbox_id = $4 AND account.status = 'connected'
+           AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+           AND EXISTS (
+             SELECT 1 FROM channels.channel_device_sessions
+              WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
+                AND status = 'connected' AND revoked_at IS NULL
+           )
+      `, [input.workspaceId, input.channelAccountId, input.generation, input.inboxId]);
+      let resolvedAccountId = current?.id ?? null;
+      if (!resolvedAccountId) {
+        const { rows: [owner] } = await client.query<{ id: string }>(`
+          SELECT account.id
+            FROM channels.channel_accounts AS account
+           WHERE account.workspace_id = $1 AND account.provider = 'whatsapp'
+             AND account.chatwoot_inbox_id = $2 AND account.status = 'connected'
+             AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+           LIMIT 1
+        `, [input.workspaceId, input.inboxId]);
+        resolvedAccountId = owner?.id ?? null;
+      }
+      if (!resolvedAccountId) return null;
+
+      await client.query(`
+        INSERT INTO channels.personal_conversations
+          (workspace_id, channel_id, sender_identifier, chatwoot_contact_id, chatwoot_conversation_id)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (workspace_id, channel_id, sender_identifier) DO UPDATE
+          SET chatwoot_contact_id = EXCLUDED.chatwoot_contact_id,
+              chatwoot_conversation_id = EXCLUDED.chatwoot_conversation_id,
+              updated_at = now()
+      `, [input.workspaceId, resolvedAccountId, input.sender, input.chatwootContactId, input.chatwootConversationId]);
+
+      const { rows: [conversation] } = await client.query<ChatConversationRow>(`
+        INSERT INTO channels.chat_conversations
+          (id, workspace_id, channel_account_id, chatwoot_conversation_id, inbox_id, status, last_message_at)
+        VALUES (gen_random_uuid(), $1, $2, $3, $4, 'open', $5)
+        ON CONFLICT (workspace_id, chatwoot_conversation_id) DO UPDATE
+          SET channel_account_id = EXCLUDED.channel_account_id,
+              status = EXCLUDED.status,
+              inbox_id = COALESCE(EXCLUDED.inbox_id, channels.chat_conversations.inbox_id),
+              last_message_at = GREATEST(
+                COALESCE(channels.chat_conversations.last_message_at, EXCLUDED.last_message_at),
+                COALESCE(EXCLUDED.last_message_at, channels.chat_conversations.last_message_at)
+              ),
+              resource_version = channels.chat_conversations.resource_version + 1,
+              updated_at = now()
+        RETURNING id, channel_account_id, chatwoot_conversation_id::text, inbox_id::text, status,
+                  resource_version::text, created_at, updated_at, last_message_at
+      `, [input.workspaceId, resolvedAccountId, input.chatwootConversationId, input.inboxId, input.sentAt]);
+      if (!conversation) throw new Error('CHAT_CONVERSATION_UPSERT_FAILED');
+
+      await client.query(`
+        INSERT INTO channels.chat_participants
+          (id, workspace_id, channel_account_id, chatwoot_contact_id, participant_fingerprint,
+           identifier_cipher, key_version)
+        VALUES (gen_random_uuid(), $1, $2, $3, NULL, NULL, NULL)
+        ON CONFLICT (workspace_id, chatwoot_contact_id) DO UPDATE
+          SET channel_account_id = EXCLUDED.channel_account_id,
+              resource_version = channels.chat_participants.resource_version + 1,
+              updated_at = now()
+      `, [input.workspaceId, resolvedAccountId, input.chatwootContactId]);
+
+      const { rows: [message] } = await client.query<ChatMessageRow>(`
+        INSERT INTO channels.chat_messages
+          (id, workspace_id, conversation_id, chatwoot_message_id, direction, delivery_status, sent_at)
+        VALUES (gen_random_uuid(), $1, $2, $3, 'incoming', 'received', $4)
+        ON CONFLICT (workspace_id, chatwoot_message_id) DO UPDATE
+          SET delivery_status = EXCLUDED.delivery_status,
+              direction = EXCLUDED.direction,
+              sent_at = COALESCE(EXCLUDED.sent_at, channels.chat_messages.sent_at),
+              resource_version = channels.chat_messages.resource_version + 1,
+              updated_at = now()
+        RETURNING id, conversation_id, chatwoot_message_id::text, direction, delivery_status,
+                  resource_version::text, sent_at, created_at
+      `, [input.workspaceId, conversation.id, input.chatwootMessageId, input.sentAt]);
+      if (!message) throw new Error('CHAT_MESSAGE_UPSERT_FAILED');
+
+      if (input.stableSourceId) {
+        await client.query(`
+          INSERT INTO channels.webhook_receipts
+            (workspace_id, source, event_id, status, processed_at)
+          VALUES ($1, 'personal_whatsapp_message', $2, 'projected', now())
+          ON CONFLICT (workspace_id, source, event_id) DO UPDATE
+            SET status = 'projected', processed_at = now(), updated_at = now()
+        `, [input.workspaceId, input.stableSourceId]);
+      }
+
+      return { conversation, message, resolvedAccountId };
+    });
   }
 
   async claimReceipt(input: {
@@ -231,7 +366,8 @@ export class ChatReadRepository {
         (id, workspace_id, channel_account_id, chatwoot_conversation_id, inbox_id, status, last_message_at)
       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
       ON CONFLICT (workspace_id, chatwoot_conversation_id) DO UPDATE
-        SET status = EXCLUDED.status,
+        SET channel_account_id = EXCLUDED.channel_account_id,
+            status = EXCLUDED.status,
             inbox_id = COALESCE(EXCLUDED.inbox_id, channels.chat_conversations.inbox_id),
             last_message_at = GREATEST(
               COALESCE(channels.chat_conversations.last_message_at, EXCLUDED.last_message_at),
@@ -289,7 +425,8 @@ export class ChatReadRepository {
          identifier_cipher, key_version)
       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
       ON CONFLICT (workspace_id, chatwoot_contact_id) DO UPDATE
-        SET resource_version = channels.chat_participants.resource_version + 1, updated_at = now()
+        SET channel_account_id = EXCLUDED.channel_account_id,
+            resource_version = channels.chat_participants.resource_version + 1, updated_at = now()
     `, [input.workspaceId, input.channelAccountId, input.chatwootContactId,
       input.fingerprint, input.identifierCipher, input.keyVersion]);
   }
@@ -317,20 +454,28 @@ export class ChatReadRepository {
     `, [workspaceId, conversationId, sentAt]);
   }
 
-  async listConversations(workspaceId: string, limit: number, before: Date | null): Promise<ChatConversationRow[]> {
+  async listConversations(
+    workspaceId: string,
+    limit: number,
+    before: { updatedAtText: string; id: string | null } | null,
+  ): Promise<ChatConversationRow[]> {
     const { rows } = await this.database.query<ChatConversationRow>(`
       SELECT conversation.id, conversation.channel_account_id, conversation.chatwoot_conversation_id::text,
              conversation.inbox_id::text, conversation.status, conversation.resource_version::text,
-             conversation.created_at, conversation.updated_at, conversation.last_message_at,
+             conversation.created_at, conversation.updated_at,
+             to_char(conversation.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_cursor,
+             conversation.last_message_at,
              account.display_name AS channel_display_name, account.status AS channel_status
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id
        WHERE conversation.workspace_id = $1
-         AND ($3::timestamptz IS NULL OR conversation.updated_at < $3)
+         AND ($3::timestamptz IS NULL
+           OR conversation.updated_at < $3::timestamptz
+           OR (conversation.updated_at = $3::timestamptz AND $4::uuid IS NOT NULL AND conversation.id < $4::uuid))
        ORDER BY conversation.updated_at DESC, conversation.id DESC
        LIMIT $2
-    `, [workspaceId, limit, before]);
+    `, [workspaceId, limit, before?.updatedAtText ?? null, before?.id ?? null]);
     return rows;
   }
 
@@ -458,16 +603,20 @@ export class ChatReadRepository {
   async conversationPeerMapping(workspaceId: string, conversationId: string): Promise<{
     channel_account_id: string; connection_generation: string; account_status: string;
     session_status: string | null; peer_identifier: string | null;
+    conversation_inbox_id: string | null; account_inbox_id: string | null;
   } | null> {
     const { rows: [row] } = await this.database.query<{
       channel_account_id: string; connection_generation: string; account_status: string;
       session_status: string | null; peer_identifier: string | null;
+      conversation_inbox_id: string | null; account_inbox_id: string | null;
     }>(`
       SELECT conversation.channel_account_id,
              account.connection_generation::text,
              account.status AS account_status,
              session.status AS session_status,
-             personal.sender_identifier AS peer_identifier
+             personal.sender_identifier AS peer_identifier,
+             conversation.inbox_id::text AS conversation_inbox_id,
+             account.chatwoot_inbox_id::text AS account_inbox_id
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id

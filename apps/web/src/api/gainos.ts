@@ -731,7 +731,7 @@ export interface OutreachReplyView {
   contactRef: string;
   recipientEmail: string | null;
   kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT' | string;
-  classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string;
+  classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string;
   subject: string | null;
   snippet: string | null;
   referredEmails?: string[];
@@ -1301,9 +1301,9 @@ export const gainosApi = {
       cursor ? { cursor } : {},
     ),
   searchSellerDocuments: (companyId: string, q: string, limit = 10) =>
-    requestClient.get<Array<{ documentId: string; filename: string; seq: number; text: string; score: number }>>(
+    requestClient.get<Array<{ documentId: string; filename: string; seq: number; text: string; score: number; answerabilityVerified?: boolean }>>(
       `/companies/${companyId}/seller-documents/search`,
-      { params: { q, limit } },
+      { params: { q, limit }, silentErrorToast: true } as Record<string, unknown>,
     ),
   retrySellerDocument: (documentId: string) =>
     requestClient.post<SellerDocument>(`/seller-documents/${documentId}/retry`, {}),

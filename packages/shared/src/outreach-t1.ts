@@ -35,7 +35,7 @@ export type T1SequenceStepStatus = 'sent' | 'scheduled' | 'stopped' | 'blocked';
 
 export interface T1SequenceEventLike {
   kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT' | string;
-  classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string | null;
+  classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string | null;
   receivedAt?: string | null;
 }
 
@@ -114,7 +114,7 @@ function normalizeFollowUpSubject(round: number, baseSubject: string): string {
   return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
 
-/** 评估序列硬终止原因：任何回信 / OPT_OUT / BOUNCE / COMPLAINT / SUPPRESSED / D3 红线立即硬停。 */
+/** 评估序列硬终止原因：需接手的回信 / OPT_OUT / BOUNCE / COMPLAINT / SUPPRESSED / D3 红线立即硬停。 */
 export function evaluateT1SequenceStopReason(input: {
   countryCode?: string | null;
   companyName?: string | null;
@@ -140,8 +140,8 @@ export function evaluateT1SequenceStopReason(input: {
     if (kind === 'COMPLAINT') return { jurisdictionPolicy, stopReason: 'COMPLAINT' };
     if (kind === 'UNSUBSCRIBE') return { jurisdictionPolicy, stopReason: 'OPT_OUT' };
     if (kind === 'BOUNCE') return { jurisdictionPolicy, stopReason: 'HARD_BOUNCE' };
-    // 休假通知不永久终止重新规划。已有拒联、待核和真实回复仍按原规则处理。
-    if (kind === 'REPLY' && ev.classification === 'OUT_OF_OFFICE') continue;
+    // 休假、普通拒绝及单独删除请求不终止计划。已有禁联和待核仍优先。
+    if (kind === 'REPLY' && ['OUT_OF_OFFICE', 'NEGATIVE', 'DELETION_REQUEST'].includes(ev.classification ?? '')) continue;
     if (kind === 'REPLY') return { jurisdictionPolicy, stopReason: 'REPLY_RECEIVED' };
   }
   if (

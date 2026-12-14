@@ -243,13 +243,15 @@ export class ChannelCleanupRepository {
   private async cleanupExternal(workspaceId: string): Promise<void> {
     const { rows: accounts } = await this.database.query<{
       id: string; provider: string; chatwoot_inbox_id: string | null;
+      unbound_at: Date | null; unbind_requested_at: Date | null;
     }>(`
-      SELECT id, provider, chatwoot_inbox_id::text
+      SELECT id, provider, chatwoot_inbox_id::text, unbound_at, unbind_requested_at
         FROM channels.channel_accounts
-       WHERE workspace_id = $1 AND unbound_at IS NULL
+       WHERE workspace_id = $1
+         AND (unbound_at IS NULL OR unbind_requested_at IS NOT NULL OR chatwoot_inbox_id IS NOT NULL)
     `, [workspaceId]);
     for (const account of accounts) {
-      if (account.provider === 'whatsapp' && this.bridge) {
+      if (account.provider === 'whatsapp' && (!account.unbound_at || account.unbind_requested_at !== null) && this.bridge) {
         try {
           await this.bridge.disconnect(workspaceId, account.id);
         } catch (error) {

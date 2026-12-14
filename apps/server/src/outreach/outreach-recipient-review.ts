@@ -4,12 +4,12 @@
  * 明确退订、投诉（ARF）、退信（DSN）沿用原规则。所有空间里，只要来信本人可能拒绝联系或举报、
  * 又无法排除，就交给管理员看原件裁决，而不是直接写永久停联：
  * - 去掉引用、签名、免责声明和我方原文后，正文任意位置（含长回复中段）出现拒联或举报说法；
- * - 原规则判为拒绝（NEGATIVE）的回复；
+ * - 普通商业拒绝只作分类，只有另含疑似退订或举报时才进入待核；
  * - 明确退订或投诉，但发件人不是原收件人，或字眼只在主题里；
- * - 自动回复里夹带拒联说法。
+ * 休假自动回复不产生待核。
  * 待核暂停向原发送地址发信，明确全公司请求还限制原公司，裁决权在管理员。本文件只产出规则编号与位置，不做任何写入。
  */
-import { complianceHtmlText, hasBuyerRequest, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
+import { deletionRequest, possibleContactRefusal, complianceHtmlText, hasBuyerRequest, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
 
 export const RECIPIENT_REVIEW_HOLD = 'OUTREACH_RECIPIENT_REVIEW_HOLD';
 export const RECIPIENT_REVIEW_EXCERPT_LIMIT = 4000;
@@ -111,6 +111,15 @@ const DISCLAIMER =
 const KEEP_CONTACT = /\b(?:do not|don't|never) (?:stop (?:contacting|e-?mailing|writing to) (?:our |the )?(?:company|team|staff|me|us)|(?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company))\b|(?:请)?(?:不要|别|不用)停止(?:联系|给|向)(?:我司|我们公司|我们|我)/gu;
 const NEUTRALIZE: readonly RegExp[] = [
   KEEP_CONTACT,
+  /\b(?:do not|don't|never) (?:delete|erase|remove) (?:my|our) (?:contact |personal )?(?:information|details|data|records|e-?mail|address)\b/gu,
+  /(?:请)?(?:不要|别|不用)(?:把|将)?我(?:们)?从[^，。]{0,18}(?:名单|列表)[中里]?(?:移除|删除|删掉)/gu,
+  /\b(?:remove|delete) (?:my|our|the) (?:[a-z-]+ ){0,2}(?:price|parts?|product|packing) lists?\b/gu,
+  /\b(?:we are|i am) not asking you to (?:erase|delete|remove) (?:my|our) (?:personal )?data\b/gu,
+  /\b(?:do not|don't|never) (?:need|want|wish) to unsubscribe\b/gu,
+  /\b(?:i am|we are) not asking you to (?:remove|block|suppress) our (?:entire |whole )?domain\b/gu,
+  /\bremove our (?:entire |whole )?domain from (?:the |your )?(?:blacklist|exclusion list|blocklist|do-not-contact list)\b/gu,
+  /(?:请)?(?:不要再|别再|勿再)联系我(?:的)?同事/gu,
+  /(?:请)?(?:不要|别|不用|无需|不需要)(?:退订|取消订阅)/gu,
   /\b(?:do not|don't|never) (?:unsubscribe me|delete my (?:personal )?data)\b/gu,
   /(?:请)?(?:不要|别|不用)(?:删除|删掉|清除)我的?(?:邮箱|数据|个人信息)/gu,
   /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella|map)\b/gu,
@@ -192,7 +201,7 @@ function matchSegment(folded: string): string[] {
   let text = folded;
   text = text.replace(/\bavg\.? (?=monthly|annual|order|daily|weekly)|\bgdpr[- ]compliant\b/gu, ' ');
   for (const re of NEUTRALIZE) text = text.replace(re, ' ');
-  const hits: string[] = possibleWithdrawal(text) ? ['refusal.stop_contact'] : [];
+  const hits: string[] = possibleContactRefusal(text) || (!deletionRequest(text) && possibleWithdrawal(text)) ? ['refusal.stop_contact'] : [];
   for (const [id, re] of RULES) if (!hits.includes(id) && re.test(text)) hits.push(id);
   return hits;
 }
@@ -255,14 +264,18 @@ export function assessRecipientReview(
   }
   const automatic = opts.automatic ?? isAutomatic(email);
   const originalBody = fold(kept);
-  const foldedBody = originalBody.replace(KEEP_CONTACT, ' ');
-  const routing = ROUTING_ONLY.test(foldedBody) || originalBody !== foldedBody;
+  let foldedBody = originalBody;
+  for (const pattern of NEUTRALIZE) foldedBody = foldedBody.replace(pattern, ' ');
+  const routing = ROUTING_ONLY.test(foldedBody) || originalBody !== originalBody.replace(KEEP_CONTACT, ' ');
   const mixed = routing || hasBuyerRequest(kept) || hasBuyerRequest(foldedBody) || /\b(?:but|however|aber|sondern|mais|pero|tuttavia)\b|但是|不过|然而/u.test(foldedBody);
   const companyRequest = COMPANY_REQUESTS.some(pattern => pattern.test(foldedBody));
+  // A question, quotation, negation or limited pause cannot establish a permanent prohibition.
+  const qualified = /\b(?:if|unless|until|temporarily|for example|said|asked|not asking|do not remove|don't remove|not to|for now|bis zum|jusqu|hasta|fino a)\b|[?？“”"]|暂时|期间|示例|不是要/u.test(foldedBody);
   if (mixed && /\b(?:no need for|(?:we|i) (?:do not|don't) need)\b/u.test(foldedBody)) {
     found.set('refusal.decline', { id: 'refusal.decline', source: 'body', at: null });
   }
   if (!automatic && companyRequest && !mixed) {
+    if (!qualified) found.set('refusal.company_explicit', { id: 'refusal.company_explicit', source: 'body', at: null });
     found.set('refusal.company', { id: 'refusal.company', source: 'body', at: null });
   } else if (GROUP_MENTION.test(foldedBody) || (mixed && companyRequest)) {
     found.set('refusal.stop_contact', { id: 'refusal.stop_contact', source: 'body', at: null });
@@ -341,18 +354,15 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
   const found = [...(input.assessment?.signals ?? [])];
   const add = (id: string) => { if (!found.some((s) => s.id === id)) found.push({ id, source: 'rule', at: null }); };
   let legacyAction: RecipientReviewLegacyAction = 'NONE';
-  // A verified, unqualified refusal is an immediate workspace address block.
-  // Keep it reversible instead of writing an irreversible service suppression.
-  const decline = input.classification === 'NEGATIVE' || found.some(s => s.id === 'refusal.decline' && s.source === 'body');
-  if (input.kind === 'REPLY' && decline && input.senderVerified && !input.assessment?.mixed && !input.assessment?.automatic) {
-    add('personal.refused');
-  }
+  if (input.assessment?.automatic) return { kind: 'REPLY', suppress: false, review: null };
+  // A verified company-wide prohibition includes the original recipient.
+  // Other addresses remain under review until scope is confirmed.
   if (found.some(signal => signal.id === 'refusal.company')) {
     // A company review never replaces an independently verified personal opt-out.
-    const direct = input.senderVerified && input.bodyKind === input.kind &&
-      (input.kind === 'UNSUBSCRIBE' || input.kind === 'COMPLAINT');
+    const direct = input.senderVerified && (found.some(signal => signal.id === 'refusal.company_explicit') ||
+      (input.bodyKind === input.kind && (input.kind === 'UNSUBSCRIBE' || input.kind === 'COMPLAINT')));
     if (direct) add('personal.suppressed');
-    return { kind: direct ? input.kind : 'REPLY', suppress: direct, review: {
+    return { kind: direct ? (input.kind === 'COMPLAINT' ? 'COMPLAINT' : 'UNSUBSCRIBE') : 'REPLY', suppress: direct, review: {
       kind: kindOf(found) ?? 'REFUSAL', company: true, signals: found, legacyAction: input.kind === 'REPLY' ? 'NONE' : input.kind,
     } };
   }
@@ -365,10 +375,12 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
     const kind: RecipientReviewKind = input.kind === 'COMPLAINT' || kindOf(found) === 'REPORT' ? 'REPORT' : 'REFUSAL';
     return { kind: 'REPLY', suppress: false, review: { kind, signals: found, legacyAction } };
   }
-  if (input.classification === 'NEGATIVE') {
-    legacyAction = 'OPT_OUT';
-    add('legacy.negative');
-  }
+  // A request to erase personal information is a manual task, never consent
+  // withdrawal by itself. Independent contact restrictions still require review.
+  if (input.classification === 'DELETION_REQUEST' && !found.some(s =>
+    s.id === 'refusal.stop_contact' || s.id === 'refusal.unsubscribe' || s.id === 'report.spam')) return legacy;
+  if (input.senderVerified && found.every(s => s.id === 'refusal.decline' && s.source === 'body')) return legacy;
+  if (!input.senderVerified && input.classification === 'NEGATIVE') add('explicit.unverified_sender');
   if (!found.length) return legacy;
   return { kind: 'REPLY', suppress: false, review: { kind: kindOf(found) ?? 'REFUSAL', signals: found, legacyAction } };
 }

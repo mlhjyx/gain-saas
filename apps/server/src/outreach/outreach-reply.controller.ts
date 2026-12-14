@@ -26,7 +26,7 @@ const replyBody = z.object({
   // COMPLAINT：ARF 投诉报告或人工录入，进投诉率熔断（P4-02 v1）。
   kind: z.enum(['REPLY', 'BOUNCE', 'UNSUBSCRIBE', 'COMPLAINT']).optional(),
   classification: z
-    .enum(['POSITIVE', 'NEUTRAL', 'NEGATIVE', 'OUT_OF_OFFICE', 'UNKNOWN'])
+    .enum(['POSITIVE', 'NEUTRAL', 'NEGATIVE', 'DELETION_REQUEST', 'OUT_OF_OFFICE', 'UNKNOWN'])
     .optional(),
   subject: z.string().trim().max(300).optional(),
   snippet: z.string().trim().max(500).optional(),
@@ -46,7 +46,7 @@ function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
 }
 
-/** M2 步 11-4：入站回复/退信/退订回写（append-only，写后即停）。 */
+/** M2 步 11-4：入站回复/退信/退订回写（append-only，按意图决定是否停发）。 */
 @Controller('api/outreach/replies')
 @UseGuards(TenantGuard)
 export class OutreachReplyController {

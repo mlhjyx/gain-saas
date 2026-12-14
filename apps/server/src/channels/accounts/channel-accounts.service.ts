@@ -40,6 +40,26 @@ function idempotencyKey(raw: string | undefined) {
   return digest(raw);
 }
 
+function optionalIdempotencyKey(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  return idempotencyKey(raw);
+}
+
+function optionalExpectedResourceVersion(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const cleaned = typeof raw === 'string' ? raw.trim().replace(/^W\//i, '').replace(/^"(.*)"$/, '$1') : raw;
+  const parsed = typeof cleaned === 'number' ? cleaned : typeof cleaned === 'string' ? Number(cleaned) : NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw accountError(400, 'VALIDATION_ERROR', 'expectedResourceVersion 必须是正整数');
+  }
+  return parsed;
+}
+
+type AccountMutationGuard = {
+  expectedResourceVersion?: unknown;
+  idempotencyKey?: string;
+};
+
 function providerUnavailable() {
   return accountError(503, 'CHANNEL_PROVIDER_UNAVAILABLE', '渠道授权服务暂不可用');
 }
@@ -184,17 +204,35 @@ export class ChannelAccountsService {
     });
   }
 
-  disable(actor: AccountActor, rawId: string) {
+  disable(actor: AccountActor, rawId: string, guard?: AccountMutationGuard) {
     const id = resourceId(rawId);
-    return this.access.write(actor, null, (client) => this.accounts.disable(client, actor, id), false);
+    const expectedResourceVersion = optionalExpectedResourceVersion(guard?.expectedResourceVersion);
+    const key = optionalIdempotencyKey(guard?.idempotencyKey);
+    const requestHash = digest(JSON.stringify({ op: 'disable', accountId: id, expectedResourceVersion: expectedResourceVersion ?? null }));
+    return this.access.write(
+      actor,
+      null,
+      (client) => this.accounts.disable(client, actor, id, { expectedResourceVersion, idempotencyKey: key, requestHash }),
+      false,
+    );
   }
 
-  async unbind(actor: AccountActor, rawId: string) {
+  async unbind(actor: AccountActor, rawId: string, guard?: AccountMutationGuard) {
     const id = resourceId(rawId);
+    const expectedResourceVersion = optionalExpectedResourceVersion(guard?.expectedResourceVersion);
+    const key = optionalIdempotencyKey(guard?.idempotencyKey);
+    const requestHash = digest(JSON.stringify({ op: 'unbind', accountId: id, expectedResourceVersion: expectedResourceVersion ?? null }));
     if ((await this.whatsapp.providerOf(actor.workspaceId, id)) === 'whatsapp') {
-      return this.whatsapp.unbind(actor, id);
+      return this.whatsapp.unbind(actor, id, { expectedResourceVersion, idempotencyKey: key, requestHash });
     }
-    const account = await this.access.write(actor, null, (client) => this.accounts.prepareUnbind(client, actor, id), false);
+    const prepared = await this.access.write(
+      actor,
+      null,
+      (client) => this.accounts.prepareUnbind(client, actor, id, { expectedResourceVersion, idempotencyKey: key, requestHash }),
+      false,
+    );
+    if (prepared.replayed) return prepared.snapshot;
+    const account = prepared.account;
     if (!account.unbound_at) {
       try {
         await this.cleanup.runOne({ workspaceId: actor.workspaceId, authorizationId: account.authorization_id });

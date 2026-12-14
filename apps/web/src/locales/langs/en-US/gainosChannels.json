@@ -205,7 +205,7 @@
     "rescanImpact": "Scanning again creates a new QR code. Once the new device confirms, the current connection is revoked and the phone must confirm again.",
     "logoutImpact": "Logging out the device revokes the current connection; scan again to send and receive messages. The account and history mappings are kept.",
     "disconnectImpact": "Disconnecting stops new messages and keeps existing conversation history. You can scan again to reconnect.",
-    "unbindImpact": "Unlinking {account} removes this account's binding to the workspace and may delete or detach the upstream Chatwoot Inbox and mappings, so shared inbox history may be affected. This only affects the selected account; other accounts are unchanged.",
+    "unbindImpact": "Unlinking {account} disconnects this device and releases the number once confirmed, without deleting workspace inbox history. If upstream conversations remain retained, re-linking the same number in this workspace automatically restores them.",
     "loggedOut": "Device logged out. The account and history mappings were kept.",
     "disconnectedNotice": "Personal WhatsApp disconnected. Conversation history is still available.",
     "unbound": "Personal WhatsApp account unlinked.",
