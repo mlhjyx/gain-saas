@@ -782,8 +782,8 @@ export class OutreachMailboxService {
     );
     if (!domainRow) domainNotFound();
 
-    const selector = (rawSelector?.trim() || domainRow.dkimSelector || 'google');
-    if (!DKIM_SELECTOR_RE.test(selector)) {
+    const selector = rawSelector?.trim() ?? (domainRow.dkimSelector === 'google' && !domainRow.dnsVerifiedAt ? '' : domainRow.dkimSelector ?? '');
+    if (selector && !DKIM_SELECTOR_RE.test(selector)) {
       invalid('dkimSelector 格式不合法');
     }
 
@@ -796,7 +796,7 @@ export class OutreachMailboxService {
       tx.outreachDomain.update({
         where: { id: domainRow.id },
         data: {
-          dkimSelector: selector,
+          dkimSelector: selector || null,
           dnsVerifiedAt: now,
           dnsReady: report.ready,
           dnsReport: report as unknown as Prisma.InputJsonValue,

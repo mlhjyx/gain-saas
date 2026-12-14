@@ -476,6 +476,8 @@ export interface T0ChannelEvaluationInput {
   whatsappSuppressed?: boolean;
   sanctionsHold?: boolean;
   dncCheckFailed?: boolean;
+  /** S-114：非 13 个温热国家时，若已核实存在客户主动来询的 WhatsApp 原会话，允许在原会话回复（不扩冷启动）。 */
+  verifiedInboundConversation?: boolean;
 }
 
 export interface T0ChannelVerdict {
@@ -490,6 +492,8 @@ export interface T0LinkedInVerdict extends T0ChannelVerdict {
 
 export interface T0WhatsappVerdict extends T0ChannelVerdict {
   normalizedPhone: string | null;
+  /** S-114：仅因存在已核实来询原会话而放行的回复模式（非温热国家冷启动）。 */
+  replyOnly?: boolean;
 }
 
 export interface T0FormVerdict extends T0ChannelVerdict {
@@ -599,29 +603,44 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
       };
 
   let whatsapp: T0WhatsappVerdict;
+  const isWarmWhatsappCountry = WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode);
   if (input.phoneSuppressed || input.whatsappSuppressed) {
     whatsapp = {
       allowed: false,
       reasonCode: 'WHATSAPP_SUPPRESSED',
       normalizedPhone: null,
-    };
-  } else if (!WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)) {
-    whatsapp = {
-      allowed: false,
-      reasonCode: 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED',
-      normalizedPhone,
+      replyOnly: false,
     };
   } else if (!normalizedPhone) {
     whatsapp = {
       allowed: false,
       reasonCode: 'NO_PHONE_OR_WHATSAPP',
       normalizedPhone: null,
+      replyOnly: false,
     };
+  } else if (!isWarmWhatsappCountry) {
+    if (input.verifiedInboundConversation === true) {
+      // S-114：13 国以外不放开冷启动，但已核实存在客户来询原会话时允许原会话回复。
+      whatsapp = {
+        allowed: true,
+        reasonCode: 'WHATSAPP_VERIFIED_INBOUND_REPLY',
+        normalizedPhone,
+        replyOnly: true,
+      };
+    } else {
+      whatsapp = {
+        allowed: false,
+        reasonCode: 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED',
+        normalizedPhone,
+        replyOnly: false,
+      };
+    }
   } else {
     whatsapp = {
       allowed: true,
       reasonCode: null,
       normalizedPhone,
+      replyOnly: false,
     };
   }
 
@@ -631,8 +650,8 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
 
   const strictDachOrConsent = policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN';
   const baseSequence: T0ChannelKey[] = strictDachOrConsent
-    ? ['linkedin', 'form']
-    : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
+    ? (whatsapp.allowed ? ['whatsapp', 'linkedin', 'form'] : ['linkedin', 'form'])
+    : (isWarmWhatsappCountry || whatsapp.allowed)
       ? ['mailto', 'whatsapp', 'linkedin', 'form']
       : ['mailto', 'linkedin', 'form'];
   const recommendedSequence: T0ChannelKey[] = baseSequence.filter((channel) => {

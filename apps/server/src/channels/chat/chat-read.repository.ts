@@ -634,6 +634,111 @@ export class ChatReadRepository {
     `, [workspaceId, conversationId]);
     return row ?? null;
   }
+
+  /**
+   * S-114：核实当前工作空间内是否存在客户主动发来的 WhatsApp 原会话（至少一条 incoming 消息），
+   * 严格绑定到真正发来消息的来信号码与会话：
+   * 1) 只有来信会话的 sender_identifier 规范数字与目标 phoneDigits 完全一致时，matchedByPhone 才为 true；
+   * 2) 若号码未命中，但该线索确实关联了一条已有来信的 WhatsApp 原会话，则仅返回 matchedByPhone=false
+   *    及原会话来信号码，供上层明确禁用对外发起并提示号码不一致，绝不对未联系过的号码放行首条消息。
+   */
+  async findVerifiedInboundWhatsapp(
+    workspaceId: string,
+    input: { leadId?: string | null; phoneDigits?: string | null },
+  ): Promise<{
+    matchedByPhone: boolean;
+    conversationId: string;
+    lastInboundAt: Date;
+    inboundPhoneDigits: string | null;
+  } | null> {
+    if (!this.configured) return null;
+    const leadId = input.leadId?.trim() || null;
+    const phoneDigits = input.phoneDigits?.trim() || null;
+    if (!leadId && !phoneDigits) return null;
+
+    if (phoneDigits) {
+      const { rows: [phoneRow] } = await this.database.query<{
+        conversation_id: string;
+        last_inbound_at: Date;
+        inbound_phone_digits: string | null;
+      }>(`
+        SELECT conversation.id AS conversation_id,
+               MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
+               MAX(regexp_replace(personal.sender_identifier, '[^0-9]', '', 'g')) AS inbound_phone_digits
+          FROM channels.chat_conversations AS conversation
+          JOIN channels.channel_accounts AS account
+            ON account.workspace_id = conversation.workspace_id
+           AND account.id = conversation.channel_account_id
+           AND account.provider = 'whatsapp'
+           AND account.unbound_at IS NULL
+          JOIN channels.chat_messages AS msg
+            ON msg.workspace_id = conversation.workspace_id
+           AND msg.conversation_id = conversation.id
+           AND msg.direction = 'incoming'
+          JOIN channels.personal_conversations AS personal
+            ON personal.workspace_id = conversation.workspace_id
+           AND personal.channel_id = conversation.channel_account_id
+           AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
+           AND regexp_replace(personal.sender_identifier, '[^0-9]', '', 'g') = $2
+         WHERE conversation.workspace_id = $1
+         GROUP BY conversation.id
+         ORDER BY last_inbound_at DESC
+         LIMIT 1
+      `, [workspaceId, phoneDigits]);
+
+      if (phoneRow && phoneRow.inbound_phone_digits === phoneDigits) {
+        return {
+          matchedByPhone: true,
+          conversationId: phoneRow.conversation_id,
+          lastInboundAt: phoneRow.last_inbound_at,
+          inboundPhoneDigits: phoneRow.inbound_phone_digits,
+        };
+      }
+    }
+
+    if (!leadId) return null;
+
+    const { rows: [leadRow] } = await this.database.query<{
+      conversation_id: string;
+      last_inbound_at: Date;
+      inbound_phone_digits: string | null;
+    }>(`
+      SELECT conversation.id AS conversation_id,
+             MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
+             NULLIF(MAX(regexp_replace(COALESCE(personal.sender_identifier, ''), '[^0-9]', '', 'g')), '') AS inbound_phone_digits
+        FROM channels.chat_conversations AS conversation
+        JOIN channels.channel_accounts AS account
+          ON account.workspace_id = conversation.workspace_id
+         AND account.id = conversation.channel_account_id
+         AND account.provider = 'whatsapp'
+         AND account.unbound_at IS NULL
+        JOIN channels.chat_messages AS msg
+          ON msg.workspace_id = conversation.workspace_id
+         AND msg.conversation_id = conversation.id
+         AND msg.direction = 'incoming'
+        JOIN channels.chat_context_links AS link
+          ON link.workspace_id = conversation.workspace_id
+         AND link.conversation_id = conversation.id
+         AND link.kind = 'lead'
+         AND link.reference_id = $2
+        LEFT JOIN channels.personal_conversations AS personal
+          ON personal.workspace_id = conversation.workspace_id
+         AND personal.channel_id = conversation.channel_account_id
+         AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
+       WHERE conversation.workspace_id = $1
+       GROUP BY conversation.id
+       ORDER BY last_inbound_at DESC
+       LIMIT 1
+    `, [workspaceId, leadId]);
+
+    if (!leadRow) return null;
+    return {
+      matchedByPhone: false,
+      conversationId: leadRow.conversation_id,
+      lastInboundAt: leadRow.last_inbound_at,
+      inboundPhoneDigits: leadRow.inbound_phone_digits || null,
+    };
+  }
 }
 
 export type { PoolClient };

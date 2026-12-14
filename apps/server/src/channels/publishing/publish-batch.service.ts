@@ -1,6 +1,9 @@
 import { draftReference } from '../../content-evidence/content-evidence.service.js';
 import { createHash } from 'node:crypto';
-import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import type { AppConfig } from '../../config/configuration.js';
+import { EngineTokenSigner } from '../../service/engine-token.signer.js';
+import { APP_CONFIG } from '../../shared/config.module.js';
 import { IDEMPOTENCY_KEY_PATTERN } from '../../shared/idempotency.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
 import { channelDatabaseErrorCode } from '../persistence/channel-database.js';
@@ -9,8 +12,9 @@ import { ChannelReadinessService } from '../runtime/channel-readiness.service.js
 import { publishBatchError, publishBatchNotFound, publishingDisabled, rejectedAssets } from './publish-batch-errors.js';
 import {
   normalizePublishBatch, providerTargetLimit, publishBatchRequestHash, publishContentType, PUBLISH_BATCH_POLICY,
-  type PublishBatchPolicy, type NormalizedPublishBatch,
+  xOfficialLinkVerified, type PublishBatchPolicy, type NormalizedPublishBatch,
 } from './publish-batch-policy.js';
+import { normalizeWebsiteHost, xTextHasLink } from './publish-platform-contracts.js';
 import {
   PublishBatchRepository, type BatchAccount, type BatchAsset, type FrozenPublishTarget,
 } from './publish-batch.repository.js';
@@ -34,6 +38,8 @@ export class PublishBatchService {
     private readonly tenantWrite: ChannelTenantWrite,
     private readonly readiness: ChannelReadinessService,
     @Inject(PUBLISH_BATCH_POLICY) private readonly policy: PublishBatchPolicy,
+    @Optional() private readonly signer?: EngineTokenSigner,
+    @Optional() @Inject(APP_CONFIG) private readonly appConfig?: AppConfig,
   ) {}
 
   async accept(actor: ChannelWriteActor, body: unknown, rawKey: unknown) {
@@ -53,6 +59,13 @@ export class PublishBatchService {
       if (raced) return raced;
       throw error;
     }
+
+    // S-126：若已开启 X 官网链接渠道验证且正文含链接，在事务外读取空间已登记企业官网域名。
+    const xText = typeof intent.platformOptions.x?.text === 'string' ? intent.platformOptions.x.text : intent.content.text;
+    const xLinksEnabled = this.policy.linkEnabledProviders.includes('x') || xOfficialLinkVerified();
+    const officialWebsiteHosts = xLinksEnabled && xTextHasLink(xText)
+      ? await this.loadWorkspaceOfficialWebsiteHosts(actor)
+      : [];
 
     return this.tenantWrite.run(actor, async (client, binding) => {
       const existing = this.replay(await this.repository.findByKey(actor.workspaceId, keyHash, client), requestHash);
@@ -94,7 +107,7 @@ export class PublishBatchService {
           if (!found) throw rejectedAssets();
           return found;
         });
-        return this.prepareTarget(account, intent, targetAssets);
+        return this.prepareTarget(account, intent, targetAssets, officialWebsiteHosts);
       });
 
       return this.repository.save(client, actor.workspaceId, {
@@ -119,6 +132,7 @@ export class PublishBatchService {
     target: BatchAccount,
     intent: NormalizedPublishBatch,
     assets: readonly BatchAsset[],
+    officialWebsiteHosts: readonly string[],
   ): FrozenPublishTarget {
     const definition = this.policy.platforms.find(({ provider }) => provider === target.provider);
     if (!definition || !target.platform_enabled) {
@@ -135,12 +149,15 @@ export class PublishBatchService {
     }
     const options = intent.platformOptions[target.provider] ?? {};
     const contentType = publishContentType(assets);
+    const linksReleased = this.policy.linkEnabledProviders.includes(target.provider)
+      || (target.provider === 'x' && xOfficialLinkVerified());
     const prepared = definition.prepare({
       text: intent.content.text,
       contentType,
       assets,
       options,
-      linksReleased: this.policy.linkEnabledProviders.includes(target.provider),
+      linksReleased,
+      ...(target.provider === 'x' ? { allowedOfficialWebsiteHosts: officialWebsiteHosts } : {}),
     });
     return {
       accountId: target.id,
@@ -157,6 +174,32 @@ export class PublishBatchService {
         destinationRefCiphertext: target.destination_ref_ciphertext,
       },
     };
+  }
+
+  private async loadWorkspaceOfficialWebsiteHosts(actor: ChannelWriteActor): Promise<string[]> {
+    if (!this.signer || !this.appConfig?.ENGINE_ORIGIN) return [];
+    try {
+      const token = await this.signer.mint({
+        subjectId: actor.userId,
+        workspaceId: actor.workspaceId,
+        roles: ['saas-admin'],
+      });
+      const response = await fetch(new URL('/api/v1/companies', this.appConfig.ENGINE_ORIGIN), {
+        headers: { authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (response.status !== 200) return [];
+      const payload = await response.json() as { data?: Array<{ website?: string | null }> };
+      const rows = Array.isArray(payload?.data) ? payload.data : [];
+      const hosts = rows
+        .map((row) => normalizeWebsiteHost(row?.website))
+        .filter((host): host is string => Boolean(host));
+      return [...new Set(hosts)];
+    } catch {
+      this.logger.warn('读取工作空间企业官网域名失败，本次按无登记官网处理');
+      return [];
+    }
   }
 
   private replay(found: Awaited<ReturnType<PublishBatchRepository['findByKey']>>, requestHash: string) {

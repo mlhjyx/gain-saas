@@ -165,8 +165,11 @@ export class PostEngagementController {
   ) {
     requireChannelSameOrigin(req);
     const kind = isRecord(body) && typeof body.kind === 'string' ? body.kind : undefined;
+    const cursor = isRecord(body) && typeof body.cursor === 'string' && body.cursor.trim()
+      ? body.cursor.trim()
+      : undefined;
     const validated = assertXEngagementKind(kind);
-    const data = await this.analytics.syncXEngagements(req.tenant!, taskId, validated);
+    const data = await this.analytics.syncXEngagements(req.tenant!, taskId, validated, { cursor });
     return { data };
   }
 }

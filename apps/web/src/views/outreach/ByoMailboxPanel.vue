@@ -83,7 +83,7 @@ async function loadAll(): Promise<void> {
     domains.value = Array.isArray(domList) ? domList : [];
     for (const dom of domains.value) {
       if (!dkimSelectors.value[dom.id]) {
-        dkimSelectors.value[dom.id] = dom.dkimSelector || 'google';
+        dkimSelectors.value[dom.id] = dom.dkimSelector === 'google' && !dom.dnsVerifiedAt ? '' : dom.dkimSelector ?? '';
       }
     }
   } catch (err) {
@@ -225,7 +225,7 @@ async function verifyDomain(domain: SenderDomainView): Promise<void> {
   verifyingDomainId.value = domain.id;
   errorMessage.value = null;
   try {
-    const selector = dkimSelectors.value[domain.id]?.trim() || 'google';
+    const selector = dkimSelectors.value[domain.id]?.trim() ?? '';
     const result = await outreachByoApi.verifyDomainDns(domain.id, selector);
     latestDnsResult.value = result;
     feedback.message.success($t('outreach-byo.dnsVerifySuccess', { domain: domain.domain }));

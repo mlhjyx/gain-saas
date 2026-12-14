@@ -21,7 +21,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
+import { heldBounceAddressKeys, heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -192,8 +192,8 @@ export class OutreachT1Service {
     if (!isValidPublicDomain(domain)) {
       invalid('VALIDATION_ERROR', '请输入合法的公网发信域名（例如 mail.example.com）');
     }
-    const selector = (rawSelector ?? 'google').trim() || 'google';
-    if (!DKIM_SELECTOR_RE.test(selector)) {
+    const selector = rawSelector?.trim() ?? '';
+    if (selector && !DKIM_SELECTOR_RE.test(selector)) {
       invalid('VALIDATION_ERROR', 'DKIM selector 格式不合法');
     }
     const report = await inspectSenderDomain(domain, this.dns, { dkimSelector: selector });
@@ -404,10 +404,13 @@ export class OutreachT1Service {
       // 只按创建时保存的空间内索引核对。旧记录只有掩码，不能靠掩码猜收件人。
       const keys = rows.map(row => (row.detail as Record<string, unknown> | null)?.reviewKey)
         .filter((key): key is string => typeof key === 'string');
-      const holds = new Set(keys.length ? (await tx.outreachRecipientReview.findMany({
+      const holds = new Set<string>(keys.length ? (await tx.outreachRecipientReview.findMany({
         where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, ...ADDRESS_BLOCKING },
         select: { addressKey: true },
       })).map(row => row.addressKey) : []);
+      if (keys.length) {
+        for (const key of await heldBounceAddressKeys(tx, tenant.workspaceId, keys)) holds.add(key);
+      }
       // The masked address retains the domain, never use its masked local part as an identity.
       const companyHolds = await heldReviewDrafts(tx, tenant.workspaceId, rows.map(row => {
         const detail = row.detail as Record<string, unknown> | null;

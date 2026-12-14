@@ -64,6 +64,14 @@ export class EngineTokenSigner {
     return this.sign(role, { workspace: workspaceId.toLowerCase(), roles: [role] }, 60);
   }
 
+  async mintDncReader(actor: FollowupServiceActor<'outreach_send'>): Promise<string> {
+    if (actor.kind !== 'service' || actor.jobCode !== 'outreach_send' ||
+        !followupUuid(actor.principalId) || !followupUuid(actor.workspaceId)) throw new Error('DNC_READER_INVALID');
+    return this.sign(actor.principalId, {
+      workspace: actor.workspaceId, roles: ['saas-outreach-reader'], service_kind: 'outreach_send',
+    }, 60);
+  }
+
   async mintOutcomeWriter(actor: FollowupServiceActor<'outcome_dispatch'>): Promise<string> {
     if (actor.kind !== 'service' || actor.jobCode !== 'outcome_dispatch' ||
         !followupUuid(actor.principalId) || !followupUuid(actor.workspaceId)) {

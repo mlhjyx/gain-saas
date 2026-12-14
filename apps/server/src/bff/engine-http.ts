@@ -42,17 +42,30 @@ export class EngineHttp {
   ) {}
 
   async call(
-    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
+    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'> &
+      Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     enginePath: string,
     options: { query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect } = {},
   ): Promise<EngineCallResult> {
-    const role: SaasRole = tenant.role === 'admin' ? 'saas-admin' : 'saas-member';
-    const token = await this.signer.mint({
-      subjectId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      roles: [role],
-    });
+    const actor = tenant.senderActor;
+    let token: string | null;
+    if (actor) {
+      if (actor.workspaceId !== tenant.workspaceId || actor.principalId !== tenant.userId ||
+          actor.kind !== 'service' || actor.jobCode !== 'outreach_send') throw new Error('OUTREACH_ACTOR_MISMATCH');
+      if (method === 'POST' && ['/outreach/dnc/check', '/outreach/dnc/workspace/check-channels'].includes(enginePath)) {
+        token = await this.signer.mintDncReader(actor);
+      } else if (method === 'POST' && enginePath === '/outreach/contact-eligibility') {
+        // This endpoint only accepts the existing control-plane service header.
+        token = null;
+      } else if (method === 'GET' && /^\/(?:icps\/[\da-f-]{36}|leads\/[\da-f-]{36}\/package|companies\/[\da-f-]{36}\/offerings)$/iu.test(enginePath)) {
+        // Same workspace evidence reader used by FollowupDraftEvidenceService.readPackage.
+        token = await this.signer.mint({ subjectId: 'saas-event-consumer', workspaceId: actor.workspaceId, roles: ['saas-event-consumer'] });
+      } else throw new Error('OUTREACH_WORKER_ROUTE_FORBIDDEN');
+    } else {
+      const role: SaasRole = tenant.role === 'admin' ? 'saas-admin' : 'saas-member';
+      token = await this.signer.mint({ subjectId: tenant.userId, workspaceId: tenant.workspaceId, roles: [role] });
+    }
     const url = new URL(`/api/v1${enginePath}`, this.config.ENGINE_ORIGIN);
     for (const [key, value] of Object.entries(options.query ?? {})) {
       if (value !== undefined && value !== '') url.searchParams.set(key, value);
@@ -61,9 +74,9 @@ export class EngineHttp {
     const hasBinaryBody = options.binaryBody !== undefined;
     const res = await fetch(url, {
       method,
-      redirect: options.redirect,
+      redirect: actor ? 'error' : options.redirect,
       headers: {
-        authorization: `Bearer ${token}`,
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(hasBinaryBody
           ? { 'content-type': options.binaryContentType ?? 'application/octet-stream' }
           : hasRawBody

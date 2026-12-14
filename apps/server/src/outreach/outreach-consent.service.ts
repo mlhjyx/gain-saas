@@ -25,6 +25,8 @@ import {
 } from './outreach-jurisdiction.js';
 
 export interface OutreachTenant {
+  /** Set only after validating the worker's claimed jobs and workspace principal. */
+  readonly senderActor?: import('../followup/service-principals.service.js').FollowupServiceActor<'outreach_send'>;
   userId: string;
   workspaceId: string;
   role: 'admin' | 'member';

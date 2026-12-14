@@ -19,7 +19,7 @@ const verifyDnsBody = z
     dkimSelector: z
       .string()
       .trim()
-      .regex(/^[a-z0-9][a-z0-9._-]{0,62}$/i)
+      .regex(/^(?:[a-z0-9][a-z0-9._-]{0,62})?$/i)
       .optional(),
   })
   .optional();

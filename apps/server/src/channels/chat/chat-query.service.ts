@@ -1,4 +1,5 @@
 import { Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { normalizePhoneDigits } from '@gain-saas/shared';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
@@ -51,6 +52,66 @@ export class ChatQueryService {
       conversations: page.map(conversationView),
       nextCursor: rows.length > limit ? encodeConversationCursor(page[page.length - 1] ?? null) : null,
     };
+  }
+
+  /** S-114：查询当前工作空间内是否存在与目标号码严格一致的已核实来询 WhatsApp 原会话。 */
+  async findVerifiedInboundWhatsapp(
+    workspaceId: string,
+    query: { leadId?: string; phone?: string },
+  ): Promise<{
+    verified: boolean;
+    phoneMatched: boolean;
+    conversationId: string | null;
+    inboundPhoneDigits: string | null;
+    inboundPhoneMasked: string | null;
+    lastInboundAt: string | null;
+    mismatchReason: 'PHONE_MISMATCH' | 'NO_INBOUND_PHONE' | null;
+  }> {
+    const empty = {
+      verified: false,
+      phoneMatched: false,
+      conversationId: null,
+      inboundPhoneDigits: null,
+      inboundPhoneMasked: null,
+      lastInboundAt: null,
+      mismatchReason: null as 'PHONE_MISMATCH' | 'NO_INBOUND_PHONE' | null,
+    };
+    const leadId = typeof query.leadId === 'string' && query.leadId.trim().length > 0 && query.leadId.trim().length <= 128
+      ? query.leadId.trim()
+      : null;
+    const phoneDigits = normalizePhoneDigits(query.phone);
+    if (!leadId && !phoneDigits) {
+      return empty;
+    }
+    try {
+      const match = await this.repository.findVerifiedInboundWhatsapp(workspaceId, { leadId, phoneDigits });
+      if (!match) return empty;
+      const masked = maskPhoneDigits(match.inboundPhoneDigits);
+      if (match.matchedByPhone && phoneDigits && match.inboundPhoneDigits === phoneDigits) {
+        return {
+          verified: true,
+          phoneMatched: true,
+          conversationId: match.conversationId,
+          inboundPhoneDigits: match.inboundPhoneDigits,
+          inboundPhoneMasked: masked,
+          lastInboundAt: match.lastInboundAt.toISOString(),
+          mismatchReason: null,
+        };
+      }
+      // 线索关联到了原会话，但来信号码与当前选中号码不一致（或未记录来信号码）：
+      // 严禁放行对未联系号码发起 wa.me，仅返回原会话 ID 与脱敏号码提示。
+      return {
+        verified: false,
+        phoneMatched: false,
+        conversationId: match.conversationId,
+        inboundPhoneDigits: null,
+        inboundPhoneMasked: masked,
+        lastInboundAt: match.lastInboundAt.toISOString(),
+        mismatchReason: match.inboundPhoneDigits ? 'PHONE_MISMATCH' : 'NO_INBOUND_PHONE',
+      };
+    } catch {
+      return empty;
+    }
   }
 
   async listMessages(workspaceId: string, conversationId: string, query: { limit?: unknown; before?: unknown }) {
@@ -287,4 +348,11 @@ function safeFilename(mimeType: string | null, upstreamId: string): string {
   const extension = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp'
     : mimeType === 'image/gif' ? 'gif' : mimeType === 'application/pdf' ? 'pdf' : 'jpg';
   return 'attachment-' + upstreamId.replace(/[^0-9]/g, '').slice(0, 20) + '.' + extension;
+}
+
+function maskPhoneDigits(digits: string | null): string | null {
+  if (!digits) return null;
+  if (digits.length <= 4) return `+${'*'.repeat(digits.length)}`;
+  if (digits.length <= 7) return `+${digits.slice(0, 2)}***${digits.slice(-2)}`;
+  return `+${digits.slice(0, 2)}***${digits.slice(-4)}`;
 }
