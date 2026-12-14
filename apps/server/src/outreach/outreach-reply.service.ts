@@ -281,17 +281,18 @@ export class OutreachReplyService {
           where: { workspaceId, contactRef: input.contactRef, channel: 'email' },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
         }) : null;
+        const bounceAddressOnly = kind === 'BOUNCE' && Boolean(recipientEmail);
         const consent = await tx.outreachConsent.create({
           data: {
             workspaceId: workspaceId,
             contactRef: input.contactRef,
-            channel: 'email',
+            channel: bounceAddressOnly ? 'email_bounce' : 'email',
             status: 'OPT_OUT',
             source: `reply:${kind.toLowerCase()}`,
-            lawfulBasis: 'consent_withdrawal',
+            lawfulBasis: kind === 'BOUNCE' ? 'undeliverable' : 'consent_withdrawal',
             evidence: {
               replyId: reply.id,
-              ...(kind === 'BOUNCE' && recipientEmail ? { bounceAddressKey: reviewAddressKey(this.crypto, workspaceId, recipientEmail) } : {}),
+              ...(bounceAddressOnly ? { bounceAddressKey: reviewAddressKey(this.crypto, workspaceId, recipientEmail!) } : {}),
               kind,
               classification,
             } as Prisma.InputJsonValue,

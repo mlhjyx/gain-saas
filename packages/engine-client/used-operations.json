@@ -981,13 +981,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/outreach/dnc/suppress",
-      "sources": [
-        "apps/server/src/outreach/outreach-bounce-writeback.service.ts"
-      ]
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/outreach/dnc/workspace/check-channels",
       "sources": [
         "apps/server/src/bff/routes.ts",

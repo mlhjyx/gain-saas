@@ -1,7 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
-import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   FollowupServicePrincipals, recordServiceAudit, requireServiceActor,
 } from '../followup/service-principals.service.js';
@@ -25,12 +24,14 @@ const MAX_ATTEMPTS = 5;
 const DRAIN_BATCH = 25;
 
 /**
- * 退信回写队列（缺口 3 P2）：把 SaaS 观测到的退信（SMTP 5xx 硬拒 / DSN 退信）
+ * 退信回写队列（缺口 3 P2）：把 SaaS 观测到的已绑定联系点退信（SMTP 5xx 硬拒 / IMAP DSN 退信）
  * 回写引擎 `POST /contact-points/{pointId}/bounce-events`，让引擎的四态账本
  * 从真实退信中学习（hard → INVALID 粘滞；soft ×3 → UNKNOWN + 24h 重验）。
  *
- * 入队即幂等：((contactPointId, messageId)) 唯一索引吸收重复；
- * 未配置 OUTREACH_ENGINE_SERVICE_TOKEN 时入队照常、drain 跳过（不烧尝试次数）。
+ * 严格约束：
+ * - 无联系点（contactPointId 为空）的硬退信与手工粘贴退信只在当前工作空间本地停发，绝不调用平台级跨租户接口；
+ * - 入队即幂等：((contactPointId, messageId)) 唯一索引吸收重复；
+ * - 未配置 OUTREACH_ENGINE_SERVICE_TOKEN 时入队照常、drain 跳过（不烧尝试次数）。
  */
 @Injectable()
 export class OutreachBounceWritebackService {
@@ -40,12 +41,12 @@ export class OutreachBounceWritebackService {
     private readonly prisma: PrismaService,
     private readonly principals: FollowupServicePrincipals,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
-    private readonly crypto: PiiCryptoService,
+    @Optional() private readonly _crypto?: PiiCryptoService,
   ) {}
 
   /** Commit the retry record with the rejection, never after the send lock is released. */
   async enqueueTx(tx: Prisma.TransactionClient, workspaceId: string, input: BounceWritebackInput): Promise<void> {
-    if (!input.contactPointId && (input.event !== 'hard_bounce' || !/(?:^| )5\.1\.1$/u.test(input.smtpCode ?? ''))) return;
+    if (!input.contactPointId) return;
     if (!await isCurrentLiveFollowupSource(tx, workspaceId, input.origin)) return;
     await tx.outreachBounceWriteback.createMany({
       data: [{
@@ -102,19 +103,17 @@ export class OutreachBounceWritebackService {
             select: { status: true, originKind: true, originId: true },
           });
           if (pending?.status !== 'PENDING') return false;
+          if (!row.contactPointId) {
+            await tx.outreachBounceWriteback.updateMany({
+              where: { id: row.id, status: 'PENDING' },
+              data: { status: 'FAILED', lastError: 'BOUNCE_CONTACT_POINT_REQUIRED' },
+            });
+            return false;
+          }
           const { originKind, originId } = pending;
           if (originId && (originKind === 'reply' || originKind === 'send') &&
               await isCurrentLiveFollowupSource(tx, row.workspaceId, { kind: originKind, id: originId })) {
-            if (row.contactPointId) return true;
-            if (row.event !== 'hard_bounce' || !/(?:^| )5\.1\.1$/u.test(row.smtpCode ?? '')) return false;
-            const origin = originKind === 'send'
-              ? await tx.outreachSend.findFirst({ where: { id: originId, workspaceId: row.workspaceId,
-                  bounceType: 'HARD', deliveryState: 'NOT_SENT' }, select: { recipientEmail: true } })
-              : await tx.outreachReply.findFirst({ where: { id: originId, workspaceId: row.workspaceId,
-                  kind: 'BOUNCE', bounceType: 'HARD' }, select: { recipientEmail: true } });
-            if (!origin?.recipientEmail) throw new Error('BOUNCE_RECIPIENT_UNAVAILABLE');
-            return this.crypto.decryptField(row.workspaceId, origin.recipientEmail, originKind === 'send'
-              ? OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL : OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL);
+            return true;
           }
           await tx.outreachBounceWriteback.updateMany({
             where: { id: row.id, status: 'PENDING' },
@@ -122,29 +121,24 @@ export class OutreachBounceWritebackService {
           });
           return false;
         });
-        if (!eligible) {
+        if (!eligible || !row.contactPointId) {
           skipped += 1;
           continue;
         }
-        const path = row.contactPointId
-          ? `/api/v1/contact-points/${encodeURIComponent(row.contactPointId)}/bounce-events`
-          : '/api/v1/outreach/dnc/suppress';
+        const path = `/api/v1/contact-points/${encodeURIComponent(row.contactPointId)}/bounce-events`;
         const result = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-service-token': serviceToken },
           redirect: 'error', signal: AbortSignal.timeout(10_000),
-          body: JSON.stringify(row.contactPointId ? {
+          body: JSON.stringify({
             workspaceId: row.workspaceId, event: row.event, messageId: row.messageId,
             ...(row.smtpCode ? { smtpCode: row.smtpCode } : {}), receivedAt: row.receivedAt.toISOString(),
-          } : { email: eligible, reason: 'hard_bounce', source: 'gain-saas:hard_bounce' }),
+          }),
         });
         if (result.status >= 400) {
           // 404 CONTACT_POINT_NOT_FOUND（联系点被删）属永久失败，不再重试
           const permanent = result.status === 404 || result.status === 409;
           throw Object.assign(new Error(`引擎回写失败（HTTP ${result.status}）`), { permanent });
-        }
-        if (!row.contactPointId && (await result.json() as { data?: { suppressed?: boolean } }).data?.suppressed !== true) {
-          throw new Error('BOUNCE_ACK_INVALID');
         }
         done += await this.prisma.withWorkspace(row.workspaceId, async tx => {
           const updated = await tx.outreachBounceWriteback.updateMany({

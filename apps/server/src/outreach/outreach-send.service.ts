@@ -64,6 +64,7 @@ import { sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendControls } from './outreach-send-controls.js';
 import {
+  isPermanentBounceCode,
   isSmtpBounceWritebackStep,
   OUTREACH_SANDBOX_MAILBOX,
   OUTREACH_TRANSPORT,
@@ -2392,18 +2393,26 @@ export class OutreachSendService {
         if (address.trim().toLowerCase() !== draft.recipientEmail.trim().toLowerCase()) {
           conflict('OUTREACH_RECEIPT_MISMATCH', '硬退信地址与原发送不一致');
         }
-        if (hardReject.code.endsWith(' 5.1.1')) {
+        // 所有永久性 5xx 硬退（含 5.1.1 / 5.1.10 / 5.7.1 / 裸 550 等）均在同一事务内落本空间精确地址锁，
+        // 消除有联系点回写排空前重发窗口，且使用 email_bounce 通道不连坐同公司其他职能邮箱。
+        if (!hardReject.code || isPermanentBounceCode(hardReject.code)) {
           await tx.outreachConsent.create({ data: {
-            workspaceId, contactRef: draft.contactRef, channel: 'email', status: 'OPT_OUT',
+            workspaceId, contactRef: draft.contactRef, channel: 'email_bounce', status: 'OPT_OUT',
             source: 'smtp:hard_bounce', lawfulBasis: 'undeliverable',
-            evidence: { sendId: saved.id, bounceAddressKey: reviewAddressKey(this.crypto, workspaceId, address.trim().toLowerCase()) },
+            evidence: {
+              sendId: saved.id,
+              bounceAddressKey: reviewAddressKey(this.crypto, workspaceId, address.trim().toLowerCase()),
+              ...(hardReject.code ? { smtpCode: hardReject.code } : {}),
+            },
           } });
         }
-        await this.writeback.enqueueTx(tx, workspaceId, {
-          contactPointId: draft.contactPointId, origin: { kind: 'send', id: saved.id },
-          event: 'hard_bounce', messageId: 'saas-smtp-' + saved.id,
-          smtpCode: hardReject.code, receivedAt: saved.createdAt,
-        });
+        if (draft.contactPointId) {
+          await this.writeback.enqueueTx(tx, workspaceId, {
+            contactPointId: draft.contactPointId, origin: { kind: 'send', id: saved.id },
+            event: 'hard_bounce', messageId: 'saas-smtp-' + saved.id,
+            smtpCode: hardReject.code, receivedAt: saved.createdAt,
+          });
+        }
       }
       if (dispatch.jobId) {
         await tx.outreachSendJob.updateMany({

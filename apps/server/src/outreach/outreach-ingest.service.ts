@@ -366,9 +366,9 @@ export class OutreachIngestService {
             : !messageId ? { held: 'FOLLOWUP_EVIDENCE_MISSING' } : {}),
         });
       } else if (kind === 'REPLY' || kind === 'BOUNCE') {
-        const bounceClass = dsn?.status?.startsWith('5.7.') ? 'policy'
-          : dsn?.status?.startsWith('5.1.') ? 'invalid_address'
-          : dsn?.status?.startsWith('4.') ? 'temporary' : null;
+        const bounceClass = dsn?.status?.startsWith('5.7.') || dsn?.status === '554' ? 'policy'
+          : dsn?.status?.startsWith('5.1.') || dsn?.status === '550' || dsn?.status === '551' || dsn?.status === '553' ? 'invalid_address'
+          : dsn?.status?.startsWith('4.') || /^4\d\d$/u.test(dsn?.status ?? '') ? 'temporary' : null;
         const eventType = kind === 'REPLY' ? automatic ? 'out_of_office' : 'human_reply'
           : bounceClass === 'policy' ? 'bounce_policy'
           : bounceClass === 'invalid_address' ? 'bounce_invalid_address' : 'bounce_temporary';
@@ -388,7 +388,9 @@ export class OutreachIngestService {
       if (messageId && kind === 'REPLY' && !automatic) {
         await receivePurchaseMail(tx, workspaceId, messageId, verifiedSender && (!opts.imap || !!opts.imap.mailboxId), !opts.imap);
       }
-      if (kind === 'BOUNCE' && (draft.contactPointId || dsn?.status === '5.1.1')) {
+      // 仅服务态自动 IMAP 观测到的已绑定联系点退信才回写引擎联系点状态；
+      // 手工粘贴入口与无联系点退信只在当前工作空间本地按精确地址停发，绝不触发跨租户全局抑制。
+      if (kind === 'BOUNCE' && actor.kind === 'service' && draft.contactPointId) {
         await this.writeback.enqueueTx(tx, workspaceId, {
           contactPointId: draft.contactPointId, origin: { kind: 'reply', id: reply.id },
           event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId,

@@ -6,6 +6,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
+import { heldRecipientAddresses } from '../outreach/outreach-recipient-review.store.js';
 import { followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
 import { draftSourceSchema, readDraftHandoff, sameDraftSource, currentDraftDelivery, type DraftSource } from './draft-source.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -346,6 +347,7 @@ export class FollowupDraftEvidenceService {
     if (source.workspaceId !== workspaceId || liveValidUntil.getTime() <= Date.now()) rejectLink();
     const delivery = await currentDraftDelivery(tx, source, deliveryId, engagementId, contactId ?? source.buyerCompanyId);
     if (!delivery) rejectLink();
+    if ((await heldRecipientAddresses(tx, workspaceId, [selection.email], this.crypto)).size > 0) rejectLink();
     this.requireCurrentLink({ ...selection, delivery }, selection.email);
   }
 

@@ -32,7 +32,7 @@ node /global/gain-saas/deploy/verify-engine-integration.mjs
 # 收尾：env 已写入但容器重建失败时，只重建容器，不重复归档
 sudo python3 /global/gain-saas/deploy/engine-integration-apply.py --restart-only
 
-# 回退：用最近一次「会改变配置」的归档还原 env 并重建容器
+# 回退：仅用于还原旧 AUTH_JWKS_URI 切换归档（回退 AUTH_ROLE_SCOPE_MAP_JSON 请直接还原变更前备份的 backend-runtime.env）
 sudo python3 /global/gain-saas/deploy/engine-integration-apply.py --rollback
 ```
 
@@ -107,9 +107,9 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 - `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
 - `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。改映射前先保存原 `backend-runtime.env`。先在同一窗口换引擎镜像、执行档案建议迁移并启用新映射，再更新 SaaS 的引擎合同并上线建议入口。旧引擎遇到新 scope 会拒绝启动。
 - `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
-- `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 查询。
+- `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 写入管理（成员与后台只读 DNC 查询改由 `outreach:dnc:read` 覆盖）。
 - `acquisition:export` 只授予 `saas-admin`，当前用于管理员周报（`/api/reports/weekly`）与多通道作战清表（`/api/reports/battle-csv`）。
-- `ops:read` / `ops:write` 只授予运营台专用的 `saas-ops`（由服务端在 ops 会话下现铸，workspace claim 用哨兵 UUID `00000000-0000-4000-8000-000000000000`）。[对接脚本](engine-integration-apply.py) 维护管理员、成员与事件消费三种角色，合并映射时保留已存在的 `saas-ops`。
+- `ops:read` / `ops:write` 只授予运营台专用的 `saas-ops`（由服务端在 ops 会话下现铸，workspace claim 用哨兵 UUID `00000000-0000-4000-8000-000000000000`）。[对接脚本](engine-integration-apply.py) 维护管理员、成员、外联只读（`saas-outreach-reader`）、寻源核对与事件消费角色，合并映射时保留已存在的 `saas-ops`。
 
 如果只有 SaaS 需要回退，恢复上一 SaaS 版本即可。若还要回退引擎，先撤回依赖新接口的 SaaS 版本，再按工作区 RUNBOOK §2.4 暂停新 run 准入。档案建议迁移 `20261206120000_company_profile_suggestions` 已入库时，直接接回旧镜像会触发 `MIGRATION_REVISION_MISMATCH`。
 
@@ -169,7 +169,7 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
 
 迁移后，活跃空间为每个白名单作业预置独立 UUID。新空间首次启用作业时由受限函数创建。服务主体没有用户、成员、会话或用户角色。IMAP 回信、停发、系统商机结果及服务审计一起提交，结果意图用 `outcome_pending` 保留，供后续出箱转换。
 
-引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订先在本空间停联。需要同步的记录用服务凭据调用 `/api/v1/outreach/dnc/workspace/suppress-service`。旧名称 global 沿用至今，平台级硬退信另行处理。测试、演示及缺少可同步地址的处置见[后台作业](../docs/engineering/worker-operations.md)。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。发送前在本空间事务内核对未结数，积压时暂停该空间 live 外发。平台汇总仅供排查，test/demo 的隔离传输不受影响。引擎 DNC 查询还需要用户的 `compliance:manage`，后台自动发信保留待发作业和原因。实际管理员操作仍走既有鉴权和审批。
+引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订先在本空间停联。需要同步的记录用服务凭据调用 `/api/v1/outreach/dnc/workspace/suppress-service`。旧名称 global 沿用至今，平台级硬退信另行处理。测试、演示及缺少可同步地址的处置见[后台作业](../docs/engineering/worker-operations.md)。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。发送前在本空间事务内核对未结数，积压时暂停该空间 live 外发。平台汇总仅供排查，test/demo 的隔离传输不受影响。引擎只读 DNC 查询由 `saas-member` 与后台 60 秒单角色 `saas-outreach-reader` 通过 `outreach:dnc:read` 完成，无需 `compliance:manage`；写禁联、撤回及审批等管理员操作仍走既有鉴权和审批。
 
 回退前暂停 IMAP、发送 Worker 和 live 真实发信，保留已提交的回信、未读投递、服务主体及待同步队列。人工登记仍可通过原入口。恢复具备工作空间退订检查的版本并确认队列清空后，再启用真实发信。
 
