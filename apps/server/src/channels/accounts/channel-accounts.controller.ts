@@ -1,5 +1,5 @@
 import {
-  Body, Controller, Delete, Get, Header, Headers, HttpCode, Optional, Param, Post, Redirect, Req, Res, UseGuards,
+  Body, Controller, Delete, Get, Header, Headers, HttpCode, Optional, Param, Post, Query, Redirect, Req, Res, UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
@@ -96,8 +96,19 @@ export class ChannelAccountsController {
   @UseGuards(AdminGuard)
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
-  async disable(@Req() req: Request, @Param('id') id: string) {
-    const data = await this.accounts.disable(req.tenant!, id);
+  async disable(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Body() body?: { expectedResourceVersion?: unknown },
+    @Query('expectedResourceVersion') queryVersion?: string,
+    @Headers('x-resource-version') headerVersion?: string,
+    @Headers('if-match') ifMatch?: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    const data = await this.accounts.disable(req.tenant!, id, {
+      expectedResourceVersion: body?.expectedResourceVersion ?? queryVersion ?? headerVersion ?? ifMatch,
+      idempotencyKey,
+    });
     this.changes?.account(req.tenant!.workspaceId, data);
     return { data };
   }
@@ -106,8 +117,20 @@ export class ChannelAccountsController {
   @OwnsRequestIdempotency()
   @UseGuards(AdminGuard)
   @Header('Cache-Control', 'private, no-store')
-  async unbind(@Req() req: Request, @Param('id') id: string, @Res({ passthrough: true }) res: Response) {
-    const data = await this.accounts.unbind(req.tenant!, id);
+  async unbind(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+    @Body() body?: { expectedResourceVersion?: unknown },
+    @Query('expectedResourceVersion') queryVersion?: string,
+    @Headers('x-resource-version') headerVersion?: string,
+    @Headers('if-match') ifMatch?: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    const data = await this.accounts.unbind(req.tenant!, id, {
+      expectedResourceVersion: body?.expectedResourceVersion ?? queryVersion ?? headerVersion ?? ifMatch,
+      idempotencyKey,
+    });
     this.changes?.account(req.tenant!.workspaceId, data);
     res.status(data.unbindPending ? 202 : 200);
     return { data };

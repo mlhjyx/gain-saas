@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import type { AccountActor } from './account-access.service.js';
-import { accountError, accountNotFound, accountStorageUnavailable } from './channel-account-errors.js';
+import { accountError, accountNotFound, accountStorageUnavailable, idempotencyConflict } from './channel-account-errors.js';
 import { type AccountRow, auditAccount, publicAccount, publicAccountColumns, selectedAccount } from './channel-account.models.js';
 
 type BoundAccount = AccountRow & {
@@ -10,6 +10,18 @@ type BoundAccount = AccountRow & {
   account_fingerprint: string;
   unbound_at: Date | null;
 };
+
+type AccountMutationOptions = {
+  expectedResourceVersion?: number;
+  idempotencyKey?: string;
+  requestHash?: string;
+};
+
+type PublicAccountSnapshot = ReturnType<typeof publicAccount>;
+
+type PrepareUnbindResult =
+  | { replayed: true; snapshot: PublicAccountSnapshot }
+  | { replayed: false; account: BoundAccount };
 
 @Injectable()
 export class ChannelAccountsRepository {
@@ -74,9 +86,14 @@ export class ChannelAccountsRepository {
     return selectedAccount(client, actor.workspaceId, account.id);
   }
 
-  async disable(client: PoolClient, actor: AccountActor, accountId: string) {
+  async disable(client: PoolClient, actor: AccountActor, accountId: string, options?: AccountMutationOptions) {
+    if (options?.idempotencyKey && options.requestHash) {
+      const replay = await this.findIdempotentSnapshot(client, actor.workspaceId, 'channel_account.disable', options.idempotencyKey, options.requestHash);
+      if (replay) return replay;
+    }
     const account = await this.lockAccount(client, actor.workspaceId, accountId);
     if (account.unbound_at) throw accountNotFound();
+    this.assertResourceVersion(account.resource_version, options?.expectedResourceVersion);
     if (account.status !== 'disabled') {
       await client.query(`
         UPDATE channels.channel_accounts
@@ -86,12 +103,32 @@ export class ChannelAccountsRepository {
       `, [actor.workspaceId, accountId]);
       await auditAccount(client, actor.workspaceId, actor.userId, account.provider + '.account.disabled', accountId);
     }
-    return selectedAccount(client, actor.workspaceId, accountId);
+    const snapshot = await selectedAccount(client, actor.workspaceId, accountId);
+    if (options?.idempotencyKey && options.requestHash) {
+      await this.recordIdempotentSnapshot(client, actor.workspaceId, 'channel_account.disable', options.idempotencyKey, options.requestHash, accountId, snapshot);
+    }
+    return snapshot;
   }
 
-  async prepareUnbind(client: PoolClient, actor: AccountActor, accountId: string) {
+  async prepareUnbind(
+    client: PoolClient,
+    actor: AccountActor,
+    accountId: string,
+    options?: AccountMutationOptions,
+  ): Promise<PrepareUnbindResult> {
+    if (options?.idempotencyKey && options.requestHash) {
+      const replay = await this.findIdempotentSnapshot(client, actor.workspaceId, 'channel_account.unbind', options.idempotencyKey, options.requestHash);
+      if (replay) return { replayed: true, snapshot: replay };
+    }
     const account = await this.lockAccount(client, actor.workspaceId, accountId);
-    if (account.unbound_at || account.unbind_requested_at) return account;
+    if (account.unbound_at || account.unbind_requested_at) {
+      const snapshot = publicAccount(account);
+      if (options?.idempotencyKey && options.requestHash) {
+        await this.recordIdempotentSnapshot(client, actor.workspaceId, 'channel_account.unbind', options.idempotencyKey, options.requestHash, accountId, snapshot);
+      }
+      return { replayed: false, account };
+    }
+    this.assertResourceVersion(account.resource_version, options?.expectedResourceVersion);
     const { rows: [tasks] } = await client.query<{ active: boolean }>(`
       SELECT EXISTS (
         SELECT 1 FROM channels.publish_tasks
@@ -110,7 +147,11 @@ export class ChannelAccountsRepository {
     if (group.shared) {
       await completeAccountUnbind(client, actor.workspaceId, [account.id]);
       await auditAccount(client, actor.workspaceId, actor.userId, account.provider + '.account.unbound', accountId);
-      return this.lockAccount(client, actor.workspaceId, accountId);
+      const updated = await this.lockAccount(client, actor.workspaceId, accountId);
+      if (options?.idempotencyKey && options.requestHash) {
+        await this.recordIdempotentSnapshot(client, actor.workspaceId, 'channel_account.unbind', options.idempotencyKey, options.requestHash, accountId, publicAccount(updated));
+      }
+      return { replayed: false, account: updated };
     }
 
     await client.query(`
@@ -125,7 +166,51 @@ export class ChannelAccountsRepository {
        WHERE workspace_id = $1 AND id = $2
     `, [actor.workspaceId, account.authorization_id]);
     await auditAccount(client, actor.workspaceId, actor.userId, account.provider + '.account.unbind_requested', accountId);
-    return this.lockAccount(client, actor.workspaceId, accountId);
+    const updated = await this.lockAccount(client, actor.workspaceId, accountId);
+    if (options?.idempotencyKey && options.requestHash) {
+      await this.recordIdempotentSnapshot(client, actor.workspaceId, 'channel_account.unbind', options.idempotencyKey, options.requestHash, accountId, publicAccount(updated));
+    }
+    return { replayed: false, account: updated };
+  }
+
+  private assertResourceVersion(actual: string, expected?: number) {
+    if (expected !== undefined && Number(actual) !== expected) {
+      throw accountError(409, 'ACCOUNT_VERSION_CONFLICT', '渠道账号状态已变化，请刷新后再试');
+    }
+  }
+
+  private async findIdempotentSnapshot(
+    client: PoolClient,
+    workspaceId: string,
+    operation: string,
+    key: string,
+    requestHash: string,
+  ): Promise<PublicAccountSnapshot | null> {
+    const { rows: [replay] } = await client.query<{ request_hash: string; result_summary: { snapshot?: PublicAccountSnapshot } }>(`
+      SELECT request_hash, result_summary
+        FROM channels.idempotency_records
+       WHERE workspace_id = $1 AND operation = $2 AND idempotency_key = $3
+    `, [workspaceId, operation, key]);
+    if (!replay) return null;
+    if (replay.request_hash !== requestHash) throw idempotencyConflict();
+    return replay.result_summary.snapshot ?? null;
+  }
+
+  private async recordIdempotentSnapshot(
+    client: PoolClient,
+    workspaceId: string,
+    operation: string,
+    key: string,
+    requestHash: string,
+    accountId: string,
+    snapshot: PublicAccountSnapshot,
+  ): Promise<void> {
+    await client.query(`
+      INSERT INTO channels.idempotency_records
+        (workspace_id, operation, idempotency_key, request_hash, resource_type, resource_id, result_summary)
+      VALUES ($1, $2, $3, $4, 'channel_account', $5, $6::jsonb)
+      ON CONFLICT (workspace_id, operation, idempotency_key) DO NOTHING
+    `, [workspaceId, operation, key, requestHash, accountId, JSON.stringify({ snapshot })]);
   }
 
   private async lockAccount(client: PoolClient, workspaceId: string, accountId: string) {
