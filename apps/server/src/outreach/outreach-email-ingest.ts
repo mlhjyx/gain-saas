@@ -331,10 +331,193 @@ function extractAddress(value: string | null): string | null {
   return bare ? bare[0].toLowerCase() : null;
 }
 
+const BOUNCE_SYSTEM_LOCAL_RE =
+  /^(?:mailer-daemon|postmaster|mail-delivery|bounce|daemon|auto-?mailer|no[-_.]?reply|do[-_.]?not[-_.]?reply|abuse)$/i;
+const PLAIN_BOUNCE_CONTEXT_RE =
+  /(?:delivery|undeliver|return(?:ed)?\s*mail|mail\s+system|user\s+unknown|no\s+such\s+user|unknown\s+user|not\s+found|mailbox|recipient|rejected|permanent\s+error|failed|投递失败|退信|无法投递|邮箱不存在|查无此人)/iu;
+const BOUNCE_ORIGINAL_SEPARATOR_RE =
+  /^(?:-{2,}\s*(?:original\s+message|ursprüngliche\s+nachricht|messaggio\s+originale|原始邮件|原邮件|forwarded\s+message|转发邮件|below\s+this\s+line\b.*|undelivered\s+message\b.*|message\s+headers\s+follow\b.*)|_{5,})/iu;
+const BOUNCE_RECIPIENT_LINE_RE =
+  /^\s*(?:final-recipient|original-recipient|failed\s+recipient|recipient|rcpt\s+to|to|target|address|收件人|退信地址|目标邮箱|无法投递至)\s*[:：]\s*(.+)$/iu;
+const BOUNCE_SENDER_LINE_RE =
+  /^\s*(?:from|sender|return-path|发件人|寄件人|原始发件人)\s*[:：]/iu;
+const BOUNCE_ASSISTANCE_LINE_RE =
+  /(?:for\s+(?:further\s+)?assistance|please\s+send\s+mail\s+to|contact\s+(?:your\s+)?(?:administrator|postmaster|support)|如需帮助|联系管理员)/iu;
+const SMTP_ENHANCED_PAIR_RE =
+  /(?:^|[\s:：(\[])([45]\d\d)(?:[ -]+#?|\s*\(\s*#?)(\1\.\d{1,3}\.\d{1,3})\)?\b/mu;
+const SMTP_STANDALONE_ENHANCED_RE =
+  /(?:^|[\s:：(<#])([45]\.\d{1,3}\.\d{1,3})(?=$|[\s):;,\]])/mu;
+const SMTP_BARE_REPLY_CODE_RE =
+  /(?:^|[\s:：(\[])((?:55[0-6]|521|50[0-4]|421|45[0-5]))(?=[ -]+\S|\s*$)/mu;
+
+function extractBounceDiagnostic(
+  text: string,
+): { hard: boolean; status: string; diagnostic: string } | null {
+  const pair = SMTP_ENHANCED_PAIR_RE.exec(text);
+  if (pair) {
+    return { hard: pair[1]![0] === '5', status: pair[2]!, diagnostic: pair[0] };
+  }
+  const enhanced = SMTP_STANDALONE_ENHANCED_RE.exec(text);
+  if (enhanced) {
+    return { hard: enhanced[1]![0] === '5', status: enhanced[1]!, diagnostic: enhanced[1]! };
+  }
+  const bare = SMTP_BARE_REPLY_CODE_RE.exec(text);
+  if (bare) {
+    return { hard: bare[1]![0] === '5', status: bare[1]!, diagnostic: bare[1]! };
+  }
+  return null;
+}
+
+function splitBounceReportSection(rawFullBody: string): string {
+  const lines = rawFullBody.replace(/\r\n/g, '\n').split('\n');
+  const kept: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (BOUNCE_ORIGINAL_SEPARATOR_RE.test(trimmed)) break;
+    kept.push(line);
+  }
+  return kept.join('\n').trim();
+}
+
+function extractInlineEmails(text: string): string[] {
+  return Array.from(text.matchAll(INLINE_EMAIL_RE), (m) => m[1]!.toLowerCase());
+}
+
+function extractBounceRecipient(email: ParsedEmail, reportSection: string): string | null {
+  const excluded = new Set<string>();
+  for (const raw of [
+    email.from,
+    ...headerValues(email.headers, 'to'),
+    ...headerValues(email.headers, 'delivered-to'),
+    ...headerValues(email.headers, 'x-original-to'),
+  ]) {
+    if (!raw) continue;
+    for (const addr of extractInlineEmails(raw)) excluded.add(addr);
+  }
+  const lines = reportSection.split('\n');
+  for (const line of lines) {
+    if (BOUNCE_SENDER_LINE_RE.test(line)) {
+      for (const addr of extractInlineEmails(line)) excluded.add(addr);
+    }
+  }
+  const isCandidate = (addr: string): boolean => {
+    if (excluded.has(addr)) return false;
+    const at = addr.indexOf('@');
+    if (at <= 0) return false;
+    return !BOUNCE_SYSTEM_LOCAL_RE.test(addr.slice(0, at));
+  };
+
+  const diagnosticTargets = new Set<string>();
+  const explicitTargets = new Set<string>();
+  const bodyTargets = new Set<string>();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (BOUNCE_SENDER_LINE_RE.test(line) || BOUNCE_ASSISTANCE_LINE_RE.test(line)) continue;
+    const lineEmails = extractInlineEmails(line).filter(isCandidate);
+    for (const addr of lineEmails) bodyTargets.add(addr);
+
+    const recipMatch = BOUNCE_RECIPIENT_LINE_RE.exec(line);
+    if (recipMatch) {
+      for (const addr of extractInlineEmails(recipMatch[1]!).filter(isCandidate)) {
+        explicitTargets.add(addr);
+      }
+    }
+    const hasDiag = extractBounceDiagnostic(line) !== null;
+    const anglePrefix = /^\s*<([^<>\s]+@[^<>\s]+)>\s*:/u.exec(line);
+    if (hasDiag) {
+      for (const addr of lineEmails) diagnosticTargets.add(addr);
+      if (i > 0) {
+        const prev = lines[i - 1]!;
+        if (!BOUNCE_SENDER_LINE_RE.test(prev) && !BOUNCE_ASSISTANCE_LINE_RE.test(prev)) {
+          for (const addr of extractInlineEmails(prev).filter(isCandidate)) {
+            diagnosticTargets.add(addr);
+          }
+        }
+      }
+    } else if (anglePrefix) {
+      const addr = anglePrefix[1]!.toLowerCase();
+      if (isCandidate(addr)) diagnosticTargets.add(addr);
+    }
+  }
+
+  if (diagnosticTargets.size === 1) return [...diagnosticTargets][0]!;
+  if (explicitTargets.size === 1) return [...explicitTargets][0]!;
+  if (diagnosticTargets.size > 0 && explicitTargets.size > 0) {
+    const intersection = [...diagnosticTargets].filter((addr) => explicitTargets.has(addr));
+    if (intersection.length === 1) return intersection[0]!;
+  }
+  if (bodyTargets.size === 1) return [...bodyTargets][0]!;
+  return null;
+}
+
+function extractEmbeddedOriginalMessageId(email: ParsedEmail, rawFullBody: string): string | null {
+  const selfId = email.messageId?.toLowerCase() ?? null;
+  const accept = (raw: string | null | undefined): string | null => {
+    const normalized = normalizeMessageId(raw);
+    if (!normalized) return null;
+    if (selfId && normalized.toLowerCase() === selfId) return null;
+    return normalized;
+  };
+  for (const part of email.parts) {
+    if (part.contentType === 'message/rfc822' || part.contentType === 'text/rfc822-headers') {
+      const headers = splitHeadersAndBody(part.body).headers;
+      const found =
+        accept(headerValue(headers, 'original-message-id')) ??
+        accept(headerValue(headers, 'message-id'));
+      if (found) return found;
+    }
+  }
+  const sources = [rawFullBody];
+  if (email.htmlBody) {
+    sources.push(
+      email.htmlBody
+        .replace(/<(?:br\s*\/?|\/(?:p|div|li|tr|h[1-6]))>/giu, '\n')
+        .replace(/<[^>]*>/gu, ' ')
+        .replace(/&lt;/giu, '<')
+        .replace(/&gt;/giu, '>')
+        .replace(/&amp;/giu, '&'),
+    );
+  }
+  for (const source of sources) {
+    const normalizedText = source.replace(/\r\n/g, '\n');
+    const origMatch = /^[ \t>]*original-message-id\s*:\s*(<[^<>\s]+>|[^\s<>]+@[^\s<>]+)/imu.exec(normalizedText);
+    const origId = accept(origMatch?.[1]);
+    if (origId) return origId;
+    for (const match of normalizedText.matchAll(/^[ \t>]*message-id\s*:\s*(<[^<>\s]+>|[^\s<>]+@[^\s<>]+)/gimu)) {
+      const id = accept(match[1]);
+      if (id) return id;
+    }
+  }
+  return null;
+}
+
 /** 解析 DSN；非退信返回 null。 */
 export function parseDsn(email: ParsedEmail): ParsedBounce | null {
   const dsnPart = email.parts.find((part) => part.contentType === 'message/delivery-status');
-  if (!dsnPart && email.reportType !== 'delivery-status') return null;
+  const rawFullBody = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+  if (!dsnPart && email.reportType !== 'delivery-status') {
+    if (!BOUNCE_FROM_RE.test(email.from ?? '')) return null;
+    const reportSection = splitBounceReportSection(rawFullBody);
+    const diagnostic = extractBounceDiagnostic(reportSection);
+    if (!diagnostic || !PLAIN_BOUNCE_CONTEXT_RE.test(`${email.subject ?? ''} ${reportSection}`)) {
+      return null;
+    }
+    const recipient = extractBounceRecipient(email, reportSection);
+    if (!recipient) return null;
+    const messageId =
+      email.inReplyTo ??
+      email.references.at(-1) ??
+      extractEmbeddedOriginalMessageId(email, rawFullBody);
+    return {
+      hard: diagnostic.hard,
+      status: diagnostic.status,
+      action: 'failed',
+      recipient,
+      messageId,
+      diagnostic: diagnostic.diagnostic,
+    };
+  }
   const blocks = (dsnPart?.body ?? '')
     .split(/\n\s*\n/)
     .map((block) => splitHeaderBlock(block))
@@ -346,7 +529,9 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
     }
   }
   const status = headerValue(merged, 'status');
-  const originalRfc822 = email.parts.find((part) => part.contentType === 'message/rfc822');
+  const originalRfc822 = email.parts.find(
+    (part) => part.contentType === 'message/rfc822' || part.contentType === 'text/rfc822-headers',
+  );
   const originalHeaders = originalRfc822
     ? splitHeadersAndBody(originalRfc822.body).headers
     : {};
@@ -355,9 +540,9 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
     normalizeMessageId(headerValue(originalHeaders, 'message-id')) ??
     email.inReplyTo ??
     email.references[0] ??
-    null;
+    extractEmbeddedOriginalMessageId(email, rawFullBody);
   return {
-    hard: /^5\./.test(status ?? ''),
+    hard: /^5(?:\.|\d\d$)/.test(status ?? ''),
     status,
     action: headerValue(merged, 'action'),
     recipient:
@@ -1045,8 +1230,10 @@ export function hasBuyerRequest(body: string): boolean {
 
 export function isPlainDeliveryNotice(email: ParsedEmail): boolean {
   if (!BOUNCE_FROM_RE.test(email.from ?? '')) return false;
-  const body = stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? ''));
-  return NON_DSN_BOUNCE_RE.test(body) && /\b[45]\d\d[ -]+[45]\.\d{1,3}\.\d{1,3}\b/u.test(body);
+  const rawFullBody = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+  const body = splitBounceReportSection(rawFullBody);
+  return (NON_DSN_BOUNCE_RE.test(body) || PLAIN_BOUNCE_CONTEXT_RE.test(`${email.subject ?? ''} ${body}`)) &&
+    extractBounceDiagnostic(body) !== null;
 }
 
 export function buildReplySnippet(snippet: string | null | undefined, referredEmails: readonly string[]): string | null {

@@ -90,17 +90,18 @@ export async function inspectSenderDomain(
   options: { dkimSelector?: string } = {},
 ): Promise<DomainDnsReport> {
   const normalized = domain.trim().toLowerCase();
-  const selector = options.dkimSelector ?? 'google';
+  const selector = options.dkimSelector?.trim() ?? '';
   const [spfRecords, dmarcRecords, dkimRecords, mx] = await Promise.all([
     safeTxt(resolver, normalized),
     safeTxt(resolver, `_dmarc.${normalized}`),
-    safeTxt(resolver, `${selector}._domainkey.${normalized}`),
+    selector ? safeTxt(resolver, `${selector}._domainkey.${normalized}`) : [],
     safeMx(resolver, normalized),
   ]);
   const spf = inspectSpf(spfRecords);
   const dmarc = inspectDmarc(dmarcRecords);
   const dkim: DkimReport = {
-    present: dkimRecords.some((value) => value.trim().startsWith('v=DKIM1')),
+    present: dkimRecords.some(value => /(?:^|;)\s*p\s*=\s*[A-Za-z0-9+/]+={0,2}\s*(?:;|$)/iu.test(value) &&
+      (!/^\s*v=/iu.test(value) || /^\s*v=DKIM1\s*;/iu.test(value))),
     selector,
   };
   const ok = { spf: spf.present, dmarc: dmarc.present, dkim: dkim.present, mx: mx.length > 0 };
@@ -121,10 +122,10 @@ export function dnsRecordTemplate(
   options: { dkimSelector?: string } = {},
 ): string {
   const normalized = domain.trim().toLowerCase();
-  const selector = options.dkimSelector ?? 'google';
+  const selector = options.dkimSelector?.trim() || '<selector>';
   return [
-    `; SPF（Google Workspace）`,
-    `${normalized}.            TXT   "v=spf1 include:_spf.google.com ~all"`,
+    `; SPF（请按邮箱服务商提供的记录填写）`,
+    `${normalized}.            TXT   "v=spf1 include:<provider-spf> ~all"`,
     `; DKIM（Admin 控制台生成 2048-bit，selector=${selector}）`,
     `${selector}._domainkey.${normalized}. TXT "v=DKIM1; k=rsa; p=<控制台生成值>"`,
     `; DMARC 阶段 1（前 3 周）：仅观测`,
@@ -133,7 +134,7 @@ export function dnsRecordTemplate(
     `; _dmarc.${normalized}.   TXT   "v=DMARC1; p=quarantine; rua=mailto:dmarc@${normalized}; adkim=s; aspf=s; pct=10"`,
     `; 阶段 3（第 5–6 周）：拒绝`,
     `; _dmarc.${normalized}.   TXT   "v=DMARC1; p=reject; rua=mailto:dmarc@${normalized}; adkim=s; aspf=s; pct=100"`,
-    `; MX（Google Workspace）`,
-    `${normalized}.            MX    1 smtp.google.com.`,
+    `; MX（请按邮箱服务商提供的记录填写）`,
+    `${normalized}.            MX    1 <provider-mx>.`,
   ].join('\n');
 }
