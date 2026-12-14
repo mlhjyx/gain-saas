@@ -62,6 +62,7 @@ const industryCode = ref<string>();
 const industry = ref('');
 const customIndustry = ref(false);
 const productDraft = ref('');
+const productInput = ref<{ focus: () => void }>();
 const manualProducts = ref<string[]>([]);
 const initialCandidates = ref<OnboardingPreview['products']>([]);
 const products = ref<string[]>([]);
@@ -318,6 +319,12 @@ async function openRecoveryUpload(): Promise<void> {
   uploadSection.value?.focus();
 }
 
+async function openManualProduct(): Promise<void> {
+  closeSource();
+  await nextTick();
+  productInput.value?.focus();
+}
+
 function closeSource(): void {
   editingSource.value = false;
   uploadingAfterWebsiteFailure.value = false;
@@ -468,10 +475,18 @@ async function save(): Promise<void> {
     <Alert v-if="deepRunning" data-gs="deep-running" type="info" show-icon
       :message="$t(productOptions.length ? 'gainosOb.deep.setupRunning' : 'gainosOb.deep.waitingProducts')" />
     <Alert v-else-if="deepState === 'failed'" data-gs="deep-failed" type="warning" show-icon :message="$t('gainosOb.deep.setupFailed')">
-      <template #action>
-        <Button size="small" data-gs="deep-retry" :loading="starting" :disabled="saving || sessionExpired" @click="retryDeep">
-          {{ $t('gainosOb.deep.retry') }}
-        </Button>
+      <template #description>
+        <div class="flex flex-wrap gap-2">
+          <Button size="small" data-gs="deep-upload" :disabled="starting || saving || sessionExpired" @click="openRecoveryUpload">
+            {{ $t('gainosOb.deep.upload') }}
+          </Button>
+          <Button size="small" data-gs="deep-manual" :disabled="starting || saving || sessionExpired" @click="openManualProduct">
+            {{ $t('gainosOb.deep.manual') }}
+          </Button>
+          <Button size="small" data-gs="deep-retry" :loading="starting" :disabled="saving || sessionExpired" @click="retryDeep">
+            {{ $t('gainosOb.deep.retry') }}
+          </Button>
+        </div>
       </template>
     </Alert>
     <Alert v-if="deepNotice" data-gs="deep-notice" type="success" show-icon closable :message="deepNotice" @close="deepNotice = ''" />
@@ -604,7 +619,7 @@ async function save(): Promise<void> {
           </div>
         </div>
         <div class="setup-intake__actions setup-intake__product">
-          <Input id="setup-product" v-model:value="productDraft" :maxlength="120" :placeholder="$t('gainos.onboarding.productsPlaceholder')"
+          <Input id="setup-product" ref="productInput" v-model:value="productDraft" :maxlength="120" :placeholder="$t('gainos.onboarding.productsPlaceholder')"
             data-gs="setup-product-input" @keydown.enter.prevent="addProduct" />
           <Button :disabled="!productDraft.trim()" @click="addProduct">{{ $t('gainos.onboarding.addProduct') }}</Button>
         </div>

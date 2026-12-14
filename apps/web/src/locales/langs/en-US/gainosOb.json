@@ -10,6 +10,8 @@
     "page": "Page {page} · {label}"
   },
   "deep": {
+    "upload": "Upload a brochure",
+    "manual": "Enter a product",
     "waitingProducts": "In-depth analysis is underway. Product suggestions will appear when it finishes. You can also add a product manually and save now.",
     "change": "Change website and restart analysis",
     "label": "In-depth analysis in progress",
@@ -20,12 +22,12 @@
     "setupDone": "In-depth analysis is complete. Product and market suggestions are up to date.",
     "candidates": "In-depth analysis is complete. New product suggestions: {count}. Your selections and edits are unchanged.",
     "pending": "New facts are listed under “To review”.",
-    "setupFailed": "In-depth analysis couldn’t finish. We kept the initial website details. Confirm and continue now or try again later in the company profile.",
+    "setupFailed": "In-depth analysis couldn’t finish. Upload a brochure or enter a product manually to continue setup.",
     "running": "In-depth analysis is underway. Some details will update in about a minute. You can review facts now. Approved, dismissed and manually entered details will be kept.",
     "done": "In-depth analysis is complete. New facts under “To review”: {added}. Product specifications updated: {products}. Draft entries replaced: {replaced}. Confirmed facts and manual edits were kept.",
     "active": "In-depth analysis is complete. New facts under “To review”: {added}. Approve them before using them to find buyers or write outreach emails. Your active profile is unchanged.",
     "current": "In-depth analysis is complete. Your profile is up to date.",
-    "failed": "In-depth analysis couldn’t finish. Your company description, products and facts are still available. You can confirm your profile and find buyers.",
+    "failed": "In-depth analysis couldn’t finish. Upload a brochure or add company facts manually.",
     "retry": "Retry in-depth analysis",
     "unavailable": "Retry is temporarily unavailable. Try again later. Your existing details are still available."
   },
