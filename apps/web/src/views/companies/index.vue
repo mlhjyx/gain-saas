@@ -1634,7 +1634,8 @@ const docsLoading = ref(false);
 const docsError = ref<string | null>(null);
 const docsNotice = ref<string | null>(null);
 const docsQuery = ref('');
-const docsHits = ref<Array<{ documentId: string; filename: string; seq: number; text: string; score: number }>>([]);
+const docsHits = ref<Awaited<ReturnType<typeof gainosApi.searchSellerDocuments>> | null>(null);
+const docsSearchError = ref<string | null>(null);
 const docsSearching = ref(false);
 const downloadingDocId = ref<string | null>(null);
 let docsSseUnsub: (() => void) | null = null;
@@ -1928,7 +1929,8 @@ async function openDocuments(
   docsError.value = null;
   docsNotice.value = null;
   docsQuery.value = '';
-  docsHits.value = [];
+  docsHits.value = null;
+  docsSearchError.value = null;
   docsCursor.value = undefined;
   docsHasMore.value = false;
   await loadDocuments();
@@ -2049,6 +2051,13 @@ watch(
   },
 );
 
+watch(docsQuery, () => {
+  docsSearchSeq += 1;
+  docsSearching.value = false;
+  docsHits.value = null;
+  docsSearchError.value = null;
+});
+
 async function searchDocuments(): Promise<void> {
   const companyId = docsCompany.value?.id;
   const q = docsQuery.value.trim();
@@ -2057,15 +2066,15 @@ async function searchDocuments(): Promise<void> {
   const seq = ++docsSearchSeq;
   const sameScope = () => docsCompany.value?.id === companyId && docsEpoch === epoch && docsSearchSeq === seq;
   docsSearching.value = true;
-  docsError.value = null;
+  docsHits.value = null;
+  docsSearchError.value = null;
   try {
     const hits = (await gainosApi.searchSellerDocuments(companyId, q)) ?? [];
     if (!sameScope() || docsQuery.value.trim() !== q) return;
     docsHits.value = hits;
   } catch (err) {
     if (sameScope() && docsQuery.value.trim() === q) {
-      docsError.value = failureText(err).title;
-      docsHits.value = [];
+      docsSearchError.value = failureText(err).title;
     }
   } finally {
     if (sameScope()) docsSearching.value = false;
@@ -3026,7 +3035,13 @@ onUnmounted(() => {
                 {{ docsSearching ? $t('gainos.companies.loading') : $t('gainos.companies.documentSearch') }}
               </Button>
             </form>
-            <ul v-if="docsQuery.trim().length >= 2" class="cp__docs-hits co-docs__hits">
+            <GsAlert v-if="docsSearchError" :title="docsSearchError" tone="danger" />
+            <GsAlert
+              v-else-if="docsHits?.some((hit) => hit.answerabilityVerified === false)"
+              :title="$t('gainos.companies.documentSearchUnverified')"
+              tone="warning"
+            />
+            <ul v-if="docsHits" class="cp__docs-hits co-docs__hits">
               <li
                 v-for="hit in docsHits"
                 :key="`${hit.documentId}-${hit.seq}`"
