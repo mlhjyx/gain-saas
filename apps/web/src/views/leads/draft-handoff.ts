@@ -12,8 +12,9 @@ export function isConfirmedRecommendedLead(lead: Pick<Lead, 'queue' | 'status'> 
 }
 
 /**
- * 优先按线索 ID 直查（GET /api/leads/:leadId/package）核验单条线索的真实确认与合规状态，
- * 避免 15 页分页截断导致历史线索找不到；若档案包尚未有 SaaS 交付投影则降级回退分页查询兜底。
+ * S-186：优先调用服务端按线索 ID 直查核验接口（GET /api/followup/engagements/by-lead/:leadId/verify-handoff），
+ * 由服务端同时执行真实队列核验与公司级禁联判断并返回引擎真实 Lead 行，绝不在前端伪造 queue='recommended' 或 hasNamedContactEmail。
+ * 仅在旧服务端无该端点时回退原有分页队列核验（保持 fail-closed）。
  */
 export async function verifyConfirmedRecommendedLead(
   leadId: string,
@@ -29,49 +30,31 @@ export async function verifyConfirmedRecommendedLead(
     return { confirmed: false, lead: null };
   }
 
+  // S-186：优先走服务端直查（覆盖真实推荐队列核验 + 公司级禁联/退订/拒联判断）。
+  try {
+    const verified = await gainosApi.verifyLeadHandoff(id);
+    if (verified && typeof verified.confirmed === 'boolean') {
+      if (!verified.confirmed || verified.suppressed || verified.sanctionsHold) {
+        return { confirmed: false, lead: null };
+      }
+      if (verified.lead && isConfirmedRecommendedLead(verified.lead)) {
+        return { confirmed: true, lead: verified.lead };
+      }
+      return { confirmed: false, lead: null };
+    }
+  } catch (err) {
+    const status = (err as { response?: { status?: number } })?.response?.status;
+    // 仅在旧服务端尚未提供该接口（404）时回退客户端分页队列核验；其他错误保持 fail-closed。
+    if (status !== 404) {
+      return { confirmed: false, lead: null };
+    }
+  }
+
   const cached = options.cachedLeads?.find((item) => item.id === id);
   if (cached) {
     return isConfirmedRecommendedLead(cached)
       ? { confirmed: true, lead: cached }
       : { confirmed: false, lead: null };
-  }
-
-  // S-186：按线索 ID 直查，避免旧记录超过分页深度无法命中。
-  try {
-    const pkg = await gainosApi.leadPackage(id);
-    if (pkg && pkg.lead_id === id) {
-      const sanctionsStatus = pkg.sanctions?.status ?? '';
-      const sanctionsHold =
-        sanctionsStatus === 'potential_match' || sanctionsStatus === 'confirmed_true_hit';
-      if (pkg.status === 'SUPPRESSED' || sanctionsHold || !CONFIRMED_STATUS_SET.has(pkg.status)) {
-        return { confirmed: false, lead: null };
-      }
-      if (pkg.qualifiedProjection?.applied === true || pkg.qualifiedDelivery !== undefined) {
-        const directLead: Lead = {
-          id: pkg.lead_id,
-          icpId: pkg.qualifiedProjection?.icpId ?? undefined,
-          canonicalCompanyId: pkg.company?.canonical_company_id,
-          status: pkg.status,
-          queue: 'recommended',
-          queueBasis: 'human_accept',
-          company: pkg.company
-            ? {
-                id: pkg.company.canonical_company_id,
-                name: pkg.company.name,
-                domain: pkg.company.domain,
-                country: pkg.company.country,
-              }
-            : null,
-          hasCompanyWrittenChannel: Boolean(
-            pkg.company_channels?.some((ch) => ch.channel === 'email' || ch.channel === 'form_url'),
-          ),
-          hasNamedContactEmail: false,
-        };
-        return { confirmed: true, lead: directLead };
-      }
-    }
-  } catch {
-    // 直查失败或网络异常时继续走分页兜底，仍保持 fail-closed。
   }
 
   const statusesToQuery =

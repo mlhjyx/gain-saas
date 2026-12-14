@@ -56,6 +56,7 @@ const starting = ref(false);
 const saving = ref(false);
 const sessionExpired = ref(false);
 const error = ref('');
+const errorDetail = ref('');
 const previewError = ref('');
 const mode = ref<'store' | 'website'>('website');
 const name = ref(props.workspaceName);
@@ -371,6 +372,7 @@ async function retryDeep(): Promise<void> {
 async function start(manual = false): Promise<void> {
   if (!currentSession() || !name.value.trim() || starting.value || saving.value || (!manual && !canStart.value)) return;
   error.value = '';
+  errorDetail.value = '';
   starting.value = true;
   deepWarning.value = '';
   const replacing = deepRunning.value && !duplicate.value && Boolean(normalizedSource.value.normalizedUrl);
@@ -460,6 +462,7 @@ async function save(): Promise<void> {
   if (!id || !canSave.value || !currentSession()) return;
   saving.value = true;
   error.value = '';
+  errorDetail.value = '';
   const code = !customIndustry.value ? industryCode.value : undefined;
   const label = code ? industryOptions.value.find((row) => row.value === code)?.label : industry.value.trim();
   const targetMarkets = [...markets.value];
@@ -475,7 +478,11 @@ async function save(): Promise<void> {
     });
     if (!disposed) emit('saved', { companyId: id, targetMarkets });
   } catch (failure) {
-    if (!disposed) error.value = failureText(failure).title;
+    if (!disposed) {
+      const text = failureText(failure);
+      error.value = text.title;
+      errorDetail.value = [text.why, text.next].filter(Boolean).join(' ');
+    }
   } finally {
     if (!disposed) saving.value = false;
   }
@@ -491,7 +498,15 @@ async function save(): Promise<void> {
         <Button size="small" @click="refreshPreview(!preview)">{{ $t('gainos.common.retry') }}</Button>
       </template>
     </Alert>
-    <Alert v-if="error" class="setup-intake__error" data-gs="setup-error" type="error" show-icon :message="error" />
+    <Alert
+      v-if="error"
+      class="setup-intake__error"
+      data-gs="setup-error"
+      type="error"
+      show-icon
+      :message="error"
+      :description="errorDetail || undefined"
+    />
 
     <Alert v-if="deepRunning" data-gs="deep-running" type="info" show-icon
       :message="$t(productOptions.length ? 'gainosOb.deep.setupRunning' : 'gainosOb.deep.waitingProducts')" />

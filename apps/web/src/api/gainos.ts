@@ -1471,6 +1471,16 @@ export const gainosApi = {
     requestClient.get<DraftHandoff>('/followup/engagements/by-lead/' + encodeURIComponent(leadId), {
       params: qualifiedLeadId ? { qualifiedLeadId } : {},
     }),
+  verifyLeadHandoff: (leadId: string) =>
+    requestClient.get<{
+      confirmed: boolean;
+      lead: Lead | null;
+      reason: string;
+      sanctionsHold: boolean;
+      suppressed: boolean;
+    }>('/followup/engagements/by-lead/' + encodeURIComponent(leadId) + '/verify-handoff', {
+      silentErrorToast: true,
+    } as Record<string, unknown>),
   leadOutcome: (leadId: string, input: LeadOutcomeInput) =>
     requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outcomes`, input),
   leadQueues: (icpId: string) =>
