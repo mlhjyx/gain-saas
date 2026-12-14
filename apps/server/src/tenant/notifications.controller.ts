@@ -4,10 +4,27 @@ import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 import { PLANNER_RECOVERY_NOTIFICATION } from '../campaign/campaign-plan-recovery.js';
+import {
+  CONTACT_LOOKUP_DECIDED_NOTIFICATION,
+  CONTACT_LOOKUP_REQUEST_NOTIFICATION,
+  ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+  ONBOARDING_SUGGESTION_NOTIFICATION,
+} from '../followup/member-lead-access.js';
 import { JOIN_NOTIFICATION, JOIN_QUEUE_FULL_NOTIFICATION } from './join-requests.service.js';
 import { TenantGuard, type TenantRequestContext } from './tenant.guard.js';
 
-const PERSONAL_TYPES = [JOIN_NOTIFICATION, JOIN_QUEUE_FULL_NOTIFICATION, PLANNER_RECOVERY_NOTIFICATION];
+const ADMIN_ONLY_PERSONAL_TYPES = [
+  JOIN_NOTIFICATION,
+  JOIN_QUEUE_FULL_NOTIFICATION,
+  ONBOARDING_SUGGESTION_NOTIFICATION,
+  CONTACT_LOOKUP_REQUEST_NOTIFICATION,
+];
+const MEMBER_PERSONAL_TYPES = [
+  PLANNER_RECOVERY_NOTIFICATION,
+  ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+  CONTACT_LOOKUP_DECIDED_NOTIFICATION,
+];
+const PERSONAL_TYPES = [...ADMIN_ONLY_PERSONAL_TYPES, ...MEMBER_PERSONAL_TYPES];
 
 const HIDDEN_QUOTA_TYPES = ['WorkspaceQuotaWarning', 'WorkspaceQuotaExceeded'];
 
@@ -18,6 +35,12 @@ function linkFor(type: string, refId: string | null): string | undefined {
     if (campaignId && jobId) return `/outreach/campaigns/${encodeURIComponent(campaignId)}?job=${encodeURIComponent(jobId)}`;
   }
   if (type === JOIN_NOTIFICATION || type === JOIN_QUEUE_FULL_NOTIFICATION) return '/settings/members';
+  if (type === ONBOARDING_SUGGESTION_NOTIFICATION || type === ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION) {
+    return '/companies';
+  }
+  if ((type === CONTACT_LOOKUP_REQUEST_NOTIFICATION || type === CONTACT_LOOKUP_DECIDED_NOTIFICATION) && refId) {
+    return `/leads/${encodeURIComponent(refId)}?tab=people`;
+  }
   if (type === 'SanctionsHoldDetected') return '/leads?queue=sanctions_hold';
   if (!refId) return type.startsWith('DiscoveryRun') ? '/find-buyers' : undefined;
   if (type.startsWith('DiscoveryRun')) return `/runs/${refId}`;
@@ -38,7 +61,7 @@ export class NotificationsController {
   private personalNotifications(tenant: TenantRequestContext): Prisma.NotificationWhereInput {
     return {
       userId: tenant.userId,
-      type: { in: tenant.role === 'admin' ? PERSONAL_TYPES : [PLANNER_RECOVERY_NOTIFICATION] },
+      type: { in: tenant.role === 'admin' ? PERSONAL_TYPES : MEMBER_PERSONAL_TYPES },
     };
   }
 

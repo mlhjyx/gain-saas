@@ -5,6 +5,8 @@ import { type CanActivate, type ExecutionContext, ForbiddenException, Inject, In
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
+import { MemberContactsController } from '../followup/member-contacts.controller.js';
+import { applyMemberLeadPackageAccess } from '../followup/member-lead-access.js';
 import { attachRegistry } from './registry-reference.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
 import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
@@ -272,7 +274,12 @@ export class BffHandler {
         return;
       }
       const response = route.saasPath === 'leads/:leadId/package'
-        ? attachRegistry(await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body), params.leadId)
+        ? await applyMemberLeadPackageAccess(
+            this.prisma,
+            tenant,
+            params.leadId,
+            attachRegistry(await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body), params.leadId),
+          )
         : result.body;
       res.status(result.status).json(response);
     } catch {
@@ -339,8 +346,8 @@ export function registerBffMiddleware(
       /^\/api\/purchases(?:\/actions)?\/?$/.test(req.path) ||
       /^\/api\/purchase-forms\/?$/.test(req.path) ||
       /^\/api\/companies\/[^/]+\/content-evidence\/?$/.test(req.path) ||
-      req.path === '/api/followup/engagements' ||
-      req.path.startsWith('/api/followup/engagements/') ||
+      req.path === '/api/followup' ||
+      req.path.startsWith('/api/followup/') ||
       req.path === '/api/channels' ||
       req.path.startsWith('/api/channels/')
     ) {
@@ -374,7 +381,7 @@ export function registerBffMiddleware(
 
 @Module({
   imports: [ConfigModule, PiiCryptoModule, TenantModule, ServiceModule],
-  controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController],
+  controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController, MemberContactsController],
   providers: [
     EngineHttp,
     DiscoveryDispatchService, DiscoveryDispatchWorker,
