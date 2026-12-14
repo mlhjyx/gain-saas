@@ -192,8 +192,8 @@ export class OutreachT1Service {
     if (!isValidPublicDomain(domain)) {
       invalid('VALIDATION_ERROR', '请输入合法的公网发信域名（例如 mail.example.com）');
     }
-    const selector = (rawSelector ?? 'google').trim() || 'google';
-    if (!DKIM_SELECTOR_RE.test(selector)) {
+    const selector = rawSelector?.trim() ?? '';
+    if (selector && !DKIM_SELECTOR_RE.test(selector)) {
       invalid('VALIDATION_ERROR', 'DKIM selector 格式不合法');
     }
     const report = await inspectSenderDomain(domain, this.dns, { dkimSelector: selector });

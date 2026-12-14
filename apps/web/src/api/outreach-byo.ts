@@ -184,7 +184,7 @@ export const outreachByoApi = {
   listDomains: () => requestClient.get<SenderDomainView[]>('/outreach/domains'),
   verifyDomainDns: (domainId: string, dkimSelector?: string) =>
     requestClient.post<VerifyDomainDnsResult>(`/outreach/domains/${domainId}/verify-dns`, {
-      ...(dkimSelector ? { dkimSelector } : {}),
+      ...(dkimSelector !== undefined ? { dkimSelector } : {}),
     }),
   preflightBatch: (batchId: string) =>
     requestClient.post<BatchPreflightResult>(`/outreach/batches/${batchId}/preflight`, {}),

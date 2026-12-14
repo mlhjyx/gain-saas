@@ -127,11 +127,12 @@ export class FollowupDraftEvidenceService {
     const deliveryId = followupUuid(choice.deliveryId);
     const engagementId = followupUuid(choice.engagementId);
     if (!original || !deliveryId || !engagementId || choice.origin !== 'delivery' ||
-        original.workspaceId !== tenant.workspaceId || tenant.role !== 'admin' ||
+        original.workspaceId !== tenant.workspaceId || (tenant.role !== 'admin' && !tenant.senderActor) ||
         !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
     const keyring = this.crypto.requireKeyring();
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
-      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto);
+      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto,
+      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     if (!source || !current.selected || !current.liveValidUntil || current.issue ||

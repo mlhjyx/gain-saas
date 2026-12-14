@@ -1,3 +1,6 @@
+import type { Prisma } from '@prisma/client';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   FollowupServicePrincipals, recordServiceAudit, requireServiceActor,
@@ -6,12 +9,11 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { isCurrentLiveFollowupSource, lockFollowupClass } from '../shared/followup-classification.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
-import type { OutreachTenant } from './outreach-consent.service.js';
 
 export type BounceEvent = 'hard_bounce' | 'soft_bounce';
 
 export interface BounceWritebackInput {
-  contactPointId: string;
+  contactPointId: string | null;
   origin: { kind: 'reply' | 'send'; id: string };
   event: BounceEvent;
   messageId: string;
@@ -38,33 +40,21 @@ export class OutreachBounceWritebackService {
     private readonly prisma: PrismaService,
     private readonly principals: FollowupServicePrincipals,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly crypto: PiiCryptoService,
   ) {}
 
-  /** 检测点调用：pointId 缺失（legacy 草稿/DSN 无法归因）直接丢弃并计数，不落队。 */
-  async enqueue(tenant: Pick<OutreachTenant, 'workspaceId'>, input: BounceWritebackInput): Promise<void> {
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.contactPointId)) {
-      return;
-    }
-    const messageId = input.messageId.slice(0, 256);
-    if (!messageId) return;
-    await this.prisma
-      .withWorkspace(tenant.workspaceId, async (tx) => {
-        await lockFollowupClass(tx, tenant.workspaceId, 'shared');
-        if (!await isCurrentLiveFollowupSource(tx, tenant.workspaceId, input.origin)) return;
-        await tx.outreachBounceWriteback.create({
-          data: {
-            workspaceId: tenant.workspaceId,
-            contactPointId: input.contactPointId,
-            originKind: input.origin.kind,
-            originId: input.origin.id,
-            event: input.event,
-            messageId,
-            smtpCode: input.smtpCode?.slice(0, 64) ?? null,
-            receivedAt: input.receivedAt ?? new Date(),
-          },
-        });
-      })
-      .catch(() => undefined); // 唯一索引吸收重复入队；队列故障不阻塞发送主链路
+  /** Commit the retry record with the rejection, never after the send lock is released. */
+  async enqueueTx(tx: Prisma.TransactionClient, workspaceId: string, input: BounceWritebackInput): Promise<void> {
+    if (!input.contactPointId && (input.event !== 'hard_bounce' || !/(?:^| )5\.1\.1$/u.test(input.smtpCode ?? ''))) return;
+    if (!await isCurrentLiveFollowupSource(tx, workspaceId, input.origin)) return;
+    await tx.outreachBounceWriteback.createMany({
+      data: [{
+        workspaceId, contactPointId: input.contactPointId, originKind: input.origin.kind,
+        originId: input.origin.id, event: input.event, messageId: input.messageId.slice(0, 256),
+        smtpCode: input.smtpCode?.slice(0, 64) ?? null, receivedAt: input.receivedAt ?? new Date(),
+      }],
+      skipDuplicates: true,
+    });
   }
 
   /** worker tick：经 SECURITY DEFINER FOR UPDATE SKIP LOCKED 抢占 PENDING 避免多副本重复回写。 */
@@ -75,7 +65,7 @@ export class OutreachBounceWritebackService {
       Array<{
         id: string;
         workspace_id: string;
-        contact_point_id: string;
+        contact_point_id: string | null;
         event: string;
         message_id: string;
         smtp_code: string | null;
@@ -115,7 +105,16 @@ export class OutreachBounceWritebackService {
           const { originKind, originId } = pending;
           if (originId && (originKind === 'reply' || originKind === 'send') &&
               await isCurrentLiveFollowupSource(tx, row.workspaceId, { kind: originKind, id: originId })) {
-            return true;
+            if (row.contactPointId) return true;
+            if (row.event !== 'hard_bounce' || !/(?:^| )5\.1\.1$/u.test(row.smtpCode ?? '')) return false;
+            const origin = originKind === 'send'
+              ? await tx.outreachSend.findFirst({ where: { id: originId, workspaceId: row.workspaceId,
+                  bounceType: 'HARD', deliveryState: 'NOT_SENT' }, select: { recipientEmail: true } })
+              : await tx.outreachReply.findFirst({ where: { id: originId, workspaceId: row.workspaceId,
+                  kind: 'BOUNCE', bounceType: 'HARD' }, select: { recipientEmail: true } });
+            if (!origin?.recipientEmail) throw new Error('BOUNCE_RECIPIENT_UNAVAILABLE');
+            return this.crypto.decryptField(row.workspaceId, origin.recipientEmail, originKind === 'send'
+              ? OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL : OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL);
           }
           await tx.outreachBounceWriteback.updateMany({
             where: { id: row.id, status: 'PENDING' },
@@ -127,20 +126,25 @@ export class OutreachBounceWritebackService {
           skipped += 1;
           continue;
         }
-        const point = encodeURIComponent(row.contactPointId);
-        const result = await fetch(new URL(`/api/v1/contact-points/${point}/bounce-events`, this.config.ENGINE_ORIGIN), {
+        const path = row.contactPointId
+          ? `/api/v1/contact-points/${encodeURIComponent(row.contactPointId)}/bounce-events`
+          : '/api/v1/outreach/dnc/suppress';
+        const result = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-service-token': serviceToken },
           redirect: 'error', signal: AbortSignal.timeout(10_000),
-          body: JSON.stringify({
+          body: JSON.stringify(row.contactPointId ? {
             workspaceId: row.workspaceId, event: row.event, messageId: row.messageId,
             ...(row.smtpCode ? { smtpCode: row.smtpCode } : {}), receivedAt: row.receivedAt.toISOString(),
-          }),
+          } : { email: eligible, reason: 'hard_bounce', source: 'gain-saas:hard_bounce' }),
         });
         if (result.status >= 400) {
           // 404 CONTACT_POINT_NOT_FOUND（联系点被删）属永久失败，不再重试
           const permanent = result.status === 404 || result.status === 409;
           throw Object.assign(new Error(`引擎回写失败（HTTP ${result.status}）`), { permanent });
+        }
+        if (!row.contactPointId && (await result.json() as { data?: { suppressed?: boolean } }).data?.suppressed !== true) {
+          throw new Error('BOUNCE_ACK_INVALID');
         }
         done += await this.prisma.withWorkspace(row.workspaceId, async tx => {
           const updated = await tx.outreachBounceWriteback.updateMany({

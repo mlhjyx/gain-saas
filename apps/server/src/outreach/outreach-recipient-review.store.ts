@@ -59,6 +59,15 @@ export async function heldRecipientAddresses(
       select: { addressKey: true },
     });
     for (const row of rows) held.add(byKey.get(row.addressKey)!);
+    // A new contact record must not bypass an address rejection while the
+    // remote writeback is still waiting or temporarily unavailable.
+    const bounced = await tx.$queryRaw<Array<{ key: string }>>`
+      SELECT DISTINCT evidence->>'bounceAddressKey' AS key FROM public.outreach_consent
+      WHERE workspace_id = ${workspaceId}::uuid AND channel = 'email' AND status = 'OPT_OUT'
+        AND source IN ('smtp:hard_bounce','reply:bounce')
+        AND evidence->>'bounceAddressKey' = ANY(${keys.slice(i, i + 500)}::text[])
+    `;
+    for (const row of bounced) held.add(byKey.get(row.key)!);
   }
   return held;
 }

@@ -334,7 +334,18 @@ function extractAddress(value: string | null): string | null {
 /** 解析 DSN；非退信返回 null。 */
 export function parseDsn(email: ParsedEmail): ParsedBounce | null {
   const dsnPart = email.parts.find((part) => part.contentType === 'message/delivery-status');
-  if (!dsnPart && email.reportType !== 'delivery-status') return null;
+  if (!dsnPart && email.reportType !== 'delivery-status') {
+    if (!BOUNCE_FROM_RE.test(email.from ?? '')) return null;
+    const own = stripQuotedReplyText(email.textBody);
+    const diagnostic = /\b([45])\d\d[ -]+(\1\.\d{1,3}\.\d{1,3})\b/u.exec(own);
+    if (!diagnostic || !/(?:delivery|undeliver|return(?:ed)? mail|mail system|user unknown|mailbox|recipient|投递失败|退信)/iu.test(
+      (email.subject ?? '') + ' ' + own)) return null;
+    const targets = new Set(Array.from(own.matchAll(INLINE_EMAIL_RE), m => m[1]!.toLowerCase()));
+    if (targets.size !== 1) return null;
+    return { hard: diagnostic[1] === '5', status: diagnostic[2]!, action: 'failed',
+      recipient: [...targets][0]!, messageId: email.inReplyTo ?? email.references.at(-1) ?? null,
+      diagnostic: diagnostic[0] };
+  }
   const blocks = (dsnPart?.body ?? '')
     .split(/\n\s*\n/)
     .map((block) => splitHeaderBlock(block))

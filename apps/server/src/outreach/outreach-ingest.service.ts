@@ -45,6 +45,7 @@ type MatchedSendRow = {
   draftId: string;
   messageId: string | null;
   recipientEmail: string;
+  mailboxAddress: string;
 };
 
 type SendMatchResult =
@@ -227,6 +228,9 @@ export class OutreachIngestService {
       const sendRecipientEmail = this.crypto
         ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
         : send.recipientEmail;
+      if (dsn?.recipient && dsn.recipient !== sendRecipientEmail.trim().toLowerCase()) {
+        return this.unmatched(tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND');
+      }
       const senders = addresses(headerValues(email.headers, 'from'));
       const sender = senders[0] ?? null;
       const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
@@ -293,7 +297,7 @@ export class OutreachIngestService {
       const replyIntent = effectiveIntent && effectiveIntent.intent !== 'NONE' ? effectiveIntent.intent : null;
       const snippetSource = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
       const input: OutreachReplyInput = {
-        contactRef: draft.contactRef, recipientEmail, kind, classification,
+        contactRef: draft.contactRef, recipientEmail, kind, classification, sourceMailbox: send.mailboxAddress,
         subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
         officialDomain,
@@ -384,15 +388,11 @@ export class OutreachIngestService {
       if (messageId && kind === 'REPLY' && !automatic) {
         await receivePurchaseMail(tx, workspaceId, messageId, verifiedSender && (!opts.imap || !!opts.imap.mailboxId), !opts.imap);
       }
-      if (kind === 'BOUNCE' && draft.contactPointId) {
-        const contactPointId = draft.contactPointId;
-        const smtpCode = dsn?.status?.trim() || undefined;
-        effects.push(async () => {
-          await this.writeback.enqueue({ workspaceId }, {
-            contactPointId, origin: { kind: 'reply', id: reply.id },
-            event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId,
-            ...(smtpCode ? { smtpCode } : {}), receivedAt: new Date(),
-          }).catch(() => undefined);
+      if (kind === 'BOUNCE' && (draft.contactPointId || dsn?.status === '5.1.1')) {
+        await this.writeback.enqueueTx(tx, workspaceId, {
+          contactPointId: draft.contactPointId, origin: { kind: 'reply', id: reply.id },
+          event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId,
+          smtpCode: dsn?.status, receivedAt: reply.receivedAt,
         });
       }
       if (actor.kind === 'user') effects.push(() => this.audit.record({
@@ -425,7 +425,7 @@ export class OutreachIngestService {
         OR: [{ deliveryState: { in: ['ACCEPTED', 'UNCONFIRMED'] } }, { status: 'SENT', deliveryState: null }],
         ...(source ? { mailboxAddress: { equals: source.accountAddress, mode: 'insensitive' } } : {}),
       },
-      select: { id: true, batchId: true, draftId: true, messageId: true, recipientEmail: true },
+      select: { id: true, batchId: true, draftId: true, messageId: true, mailboxAddress: true, recipientEmail: true },
     });
     for (const candidate of candidates) {
       const matches = rows.filter(row => row.messageId === candidate);
@@ -515,7 +515,7 @@ export class OutreachIngestService {
               { OR: [{ sentAt: { gte: since } }, { sentAt: null, createdAt: { gte: since } }] },
             ],
           },
-          select: { id: true, batchId: true, draftId: true, messageId: true, recipientEmail: true, sentAt: true, createdAt: true },
+          select: { id: true, batchId: true, draftId: true, messageId: true, mailboxAddress: true, recipientEmail: true, sentAt: true, createdAt: true },
         });
         for (const row of indexedSends) candidateMap.set(row.id, row);
       }
@@ -537,7 +537,7 @@ export class OutreachIngestService {
         orderBy: [{ id: 'asc' }],
         ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
         take: FALLBACK_UNLINKED_PAGE_SIZE + 1,
-        select: { id: true, batchId: true, draftId: true, messageId: true, recipientEmail: true, sentAt: true, createdAt: true },
+        select: { id: true, batchId: true, draftId: true, messageId: true, mailboxAddress: true, recipientEmail: true, sentAt: true, createdAt: true },
       });
       const hasMorePage = unlinkedPage.length > FALLBACK_UNLINKED_PAGE_SIZE;
       const slice = hasMorePage ? unlinkedPage.slice(0, FALLBACK_UNLINKED_PAGE_SIZE) : unlinkedPage;
@@ -593,6 +593,7 @@ export class OutreachIngestService {
         continue;
       }
       surviving.push({
+        mailboxAddress: row.mailboxAddress,
         id: row.id,
         batchId: row.batchId,
         draftId: row.draftId,

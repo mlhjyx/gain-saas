@@ -52,7 +52,7 @@ const activeTab = ref<'dns' | 'health' | 'sequence' | 'templates' | 'warmup'>('d
 
 // ── 1. SPF / DKIM / DMARC / MX 域名体检 ──────────────────────────────────────
 const dnsDomain = ref(props.fromDomain ?? '');
-const dnsSelector = ref('google');
+const dnsSelector = ref('');
 const dnsBusy = ref(false);
 const dnsError = ref<string | null>(null);
 const dnsResult = ref<OutreachDomainDnsCheckView | null>(null);

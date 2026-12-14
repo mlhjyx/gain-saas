@@ -120,25 +120,28 @@ export class OutreachHealthService {
         }
       }
 
-      const senderDomain = (this.config.OUTREACH_SMTP_FROM_ADDRESS ?? '').split('@')[1];
-      if (senderDomain) {
+      // Attribute each outcome to the original sender, including BYO boxes
+      // that were subsequently removed or replaced.
+      const sources = await this.prisma.outreachSend.findMany({
+        where: { workspaceId, OR: [{ sentAt: { gte: since } }, { createdAt: { gte: since } }] },
+        distinct: ['mailboxAddress'], select: { mailboxAddress: true },
+      });
+      const domains = new Set(sources.map(row => row.mailboxAddress.split('@')[1]?.toLowerCase()).filter(Boolean));
+      for (const senderDomain of domains) {
+        if (!senderDomain) continue;
+        const suffix = { endsWith: '@' + senderDomain, mode: 'insensitive' as const };
         const [sends, dsnBounces, hardRejects, complaints] = await Promise.all([
           this.prisma.outreachSend.count({
-            where: { workspaceId, status: 'SENT', sentAt: { gte: since } },
+            where: { workspaceId, mailboxAddress: suffix, status: 'SENT', sentAt: { gte: since } },
           }),
           this.prisma.outreachReply.count({
-            where: { workspaceId, kind: 'BOUNCE', receivedAt: { gte: since } },
+            where: { workspaceId, sourceMailbox: suffix, kind: 'BOUNCE', bounceType: 'HARD', receivedAt: { gte: since } },
           }),
           this.prisma.outreachSend.count({
-            where: {
-              workspaceId,
-              status: 'FAILED',
-              bounceType: 'HARD',
-              createdAt: { gte: since },
-            },
+            where: { workspaceId, mailboxAddress: suffix, status: 'FAILED', bounceType: 'HARD', createdAt: { gte: since } },
           }),
           this.prisma.outreachReply.count({
-            where: { workspaceId, kind: 'COMPLAINT', receivedAt: { gte: since } },
+            where: { workspaceId, sourceMailbox: suffix, kind: 'COMPLAINT', receivedAt: { gte: since } },
           }),
         ]);
         const attempts = sends + hardRejects;

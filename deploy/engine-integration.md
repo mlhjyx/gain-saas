@@ -88,8 +88,9 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
     "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
     "contact-discovery:read", "profile:write:formal", "claims:review:formal"
   ],
+  "saas-outreach-reader": ["outreach:dnc:read"],
   "saas-member": [
-    "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
+    "outreach:dnc:read", "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
   ],
   "saas-discovery-reconciler": ["acquisition:admission:read"],
   "saas-event-consumer": [
@@ -102,6 +103,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 ```
 
 说明：
+- 先升级引擎，再配置只读禁联角色。后台发信只对已认领作业签发 60 秒工作空间令牌，已绑定联系点要求引擎明确返回 bindingVerified。旧镜像不支持时保持拒发。
 - `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
 - `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。改映射前先保存原 `backend-runtime.env`。先在同一窗口换引擎镜像、执行档案建议迁移并启用新映射，再更新 SaaS 的引擎合同并上线建议入口。旧引擎遇到新 scope 会拒绝启动。
 - `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。

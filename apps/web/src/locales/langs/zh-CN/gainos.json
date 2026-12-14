@@ -2283,7 +2283,7 @@
       "dnsTitle": "发信域 SPF / DKIM / DMARC / MX 实时体检",
       "dnsDesc": "直接通过标准 DNS 查询核验发信域四项关键记录，避免高退信或直接进垃圾箱。",
       "dnsDomainPlaceholder": "输入发信域名，如 mail.example.com",
-      "dnsSelectorPlaceholder": "DKIM selector（默认 google）",
+      "dnsSelectorPlaceholder": "DKIM selector（由邮箱服务商提供）",
       "dnsCheckBtn": "立即体检",
       "dnsReady": "四项齐全，具备发信基础条件",
       "dnsNotReady": "存在待补齐项（{score}/4）",
