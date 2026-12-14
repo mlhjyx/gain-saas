@@ -139,6 +139,7 @@ const schema = z.object({
     .string()
     .regex(/^[1-7](,[1-7])*$/, '发送星期必须是 1-7 的逗号分隔列表')
     .default('1,2,3,4,5'),
+  OUTREACH_REPLY_COOLDOWN_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
   OUTREACH_BOUNCE_WINDOW_DAYS: z.coerce.number().int().min(1).max(90).default(7),
   OUTREACH_BOUNCE_MIN_SAMPLE: z.coerce.number().int().min(1).default(20),
   // 2025–2026 Gmail / Microsoft 发信红线（Batch 1.4 收紧）：硬退信 2% 预警 / 3% 熔断；投诉 0.1% 预警 / 0.25% 熔断。

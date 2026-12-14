@@ -1,5 +1,5 @@
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
-import { heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { coolingDrafts, heldReviewDrafts } from './outreach-recipient-review.store.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import {
@@ -180,6 +180,14 @@ export class OutreachConsentService {
       return {
         allowed: false, code: RECIPIENT_REVIEW_HOLD,
         message: '该地址有待核或已确认的拒联记录，暂停营销邮件',
+        jurisdictionPolicy, consentStatus,
+      };
+    }
+    const cooling = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+      coolingDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail: input.email, contactRef: input.contactRef }], this.crypto));
+    if (cooling.size) {
+      return {
+        allowed: false, code: 'OUTREACH_REPLY_COOLDOWN', message: '对方暂不需要，冷却期内不发信',
         jurisdictionPolicy, consentStatus,
       };
     }

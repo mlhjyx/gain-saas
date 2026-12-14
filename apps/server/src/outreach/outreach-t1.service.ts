@@ -21,7 +21,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
+import { coolingDrafts, heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -290,7 +290,7 @@ export class OutreachT1Service {
       dncCheckFailed = true;
     }
 
-    const { latestConsent, replies, recipientReviewHeld } = await this.prisma.withWorkspace(
+    const { latestConsent, replies, recipientReviewHeld, cooling } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
         const [consentRow, replyRows] = await Promise.all([
@@ -313,10 +313,12 @@ export class OutreachT1Service {
         ]);
         // 新建跟进计划与发送预检使用相同的地址和公司范围。
         const held = await heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, companyName }], this.crypto);
-        return { latestConsent: consentRow, replies: replyRows, recipientReviewHeld: held.size > 0 };
+        const cooled = await coolingDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, contactRef: input.contactRef }], this.crypto);
+        return { latestConsent: consentRow, replies: replyRows, cooling: cooled.size > 0, recipientReviewHeld: held.size > 0 };
       },
     );
 
+    emailSuppressed ||= cooling;
     const consentStatus: T0ConsentState =
       (latestConsent?.status as T0ConsentState | undefined) ?? 'MISSING';
 
@@ -382,7 +384,8 @@ export class OutreachT1Service {
       ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
       channelSuppressions: {
         // 引擎禁联记录优先；只有未命中禁联时才标为待核受限。
-        email: !emailHit?.suppressed && recipientReviewHeld ? RECIPIENT_REVIEW_EMAIL_STATUS : toStatus(emailHit),
+        email: !emailHit?.suppressed && cooling ? { ...RECIPIENT_REVIEW_EMAIL_STATUS, reason: 'reply_cooldown' }
+          : !emailHit?.suppressed && recipientReviewHeld ? RECIPIENT_REVIEW_EMAIL_STATUS : toStatus(emailHit),
         phone: toStatus(phoneHit),
         whatsapp: toStatus(whatsappHit),
       },

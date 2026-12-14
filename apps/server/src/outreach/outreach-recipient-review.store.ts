@@ -1,3 +1,4 @@
+import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import { corporateEmailDomain, normalizeCompanyKey, recipientDomain } from './outreach-company-scope.js';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -35,6 +36,35 @@ export function reviewAddressKeys(crypto: PiiCryptoService | undefined, workspac
   const ws = workspaceId.toLowerCase();
   const keys = crypto?.enabled ? computeAllPiiBlindIndexes(crypto.requireKeyring(), ws, email, ADDRESS_PURPOSE) : [];
   return [...keys, fallbackKey(ws, email)];
+}
+
+/** Check the exact address even after reimport, and the original contact if no address was supplied. */
+export async function coolingDrafts(
+  tx: Prisma.TransactionClient, workspaceId: string,
+  drafts: readonly { id: string; recipientEmail: string; contactRef: string }[],
+  crypto?: PiiCryptoService,
+): Promise<Set<string>> {
+  const held = new Set<string>();
+  const now = new Date();
+  for (let i = 0; i < drafts.length; i += 500) {
+    const batch = drafts.slice(i, i + 500).map(draft => {
+      const address = canonicalizeSuppressionChannel('email', draft.recipientEmail);
+      return { draft, keys: address ? reviewAddressKeys(crypto, workspaceId, address) : [] };
+    });
+    const rows = await tx.outreachReply.findMany({
+      where: { workspaceId, cooldownUntil: { gt: now }, OR: [
+        { cooldownKey: { in: batch.flatMap(row => row.keys) } },
+        { contactRef: { in: batch.map(row => row.draft.contactRef) } },
+      ] },
+      select: { cooldownKey: true, contactRef: true },
+    });
+    const keys = new Set(rows.map(row => row.cooldownKey));
+    const refs = new Set(rows.map(row => row.contactRef));
+    for (const { draft, keys: candidates } of batch) {
+      if (refs.has(draft.contactRef) || candidates.some(key => keys.has(key))) held.add(draft.id);
+    }
+  }
+  return held;
 }
 
 /**

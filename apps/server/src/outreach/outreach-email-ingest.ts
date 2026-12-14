@@ -446,6 +446,7 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   if (precedence === 'auto_reply' || precedence === 'junk') return true;
   if (OOO_SUBJECT_RE.test(email.subject ?? '') || /^(?:自动回复|外出自动回复|休假通知)/u.test(email.subject ?? '')) return true;
   const own = cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? '')));
+  if (/^(?:je suis (?:actuellement )?en cong[ée]|estoy de vacaciones|sono in ferie|i am away on (?:holiday|vacation))\b/imu.test(own)) return true;
   if (/^(?:automatische antwort[:：]\s*)?ich bin (?:derzeit |bis .{1,42} )?nicht im b[üu]ro\b/imu.test(own)) return true;
   return /^(?:i(?: am|['’]m) (?:currently )?out of (?:the )?office\b|我(?:目前|正在)?(?:休假中?|外出办公)(?:[，。！\s]|$))/imu.test(own);
 }
@@ -470,6 +471,26 @@ const COMPLAINT_STATEMENTS = [
 
 // 整句匹配，避免把链接说明、否定、转述、临时暂停或其他业务对象当成营销退订。
 const OPT_OUT_REQUESTS = [
+  /^(?:please |kindly )?(?:unsubscribe (?:me|us)|stop (?:contacting|emailing|e-mailing) (?:me|us)|do not (?:contact|email) (?:me|us))(?:,? (?:and|but) (?:please )?(?:send|contact|email|write to|forward)\b)/u,
+  /^(?:bitte )?keine (?:weiteren? )?(?:werbemails|werbe-e-mails|werbung|e-mails)(?: mehr)?$/u,
+  /^(?:por favor,? )?no (?:me|nos) (?:escriban|escriba|contacten|contacte) más$/u,
+  /(?:^|[，,])也?请?(?:别再|不要再|勿再)给我(?:们)?发(?:送)?(?:推广|营销)?邮件了?$/u,
+  // First-person objection or an imperative directed at the sender. Require a
+  // marketing/list object for removal, not just any deletion or legal term.
+  /^(?:please |kindly )?(?:unsubscribe (?:my |our |this )(?:e-?mail )?address from (?:your |the )?(?:mailing |distribution )?list|(?:cease|stop) (?:all |any )?(?:further )?(?:marketing|promotional|sales) (?:communications|messages|e-?mails))(?:$| (?:immediately|and do not|to this address)\b)/u,
+  /\bi (?:hereby |formally )?object to (?:all |any )?(?:direct )?marketing\b/u,
+  /^(?:bitte )?(?:kontaktieren|schreiben|mailen) sie (?:mich|uns|mir) (?:bitte )?nicht mehr$/u,
+  /^(?:bitte )?(?:streichen|entfernen|tragen) sie (?:mich|uns|meine e-mail-adresse) (?:umgehend |sofort )?aus ihr(?:em|er) (?:verteiler(?:liste)?|mailingliste)(?: aus)?(?:$| und )/u,
+  /\b(?:hiermit )?widerspreche ich\b.{0,110}\b(?:werblichen?|werbung|direktmarketing)\b/u,
+  /^(?:stop, |merci de |veuillez )?(?:ne plus (?:me|nous) (?:contacter|solliciter|relancer)|(?:désabonnez|désinscrivez)-(?:moi|nous)(?: définitivement)?(?: de vos? (?:courriels commerciaux|listes?))?)$/u,
+  /^(?:merci de |veuillez )(?:supprimer|retirer) (?:immédiatement )?(?:mon|notre) adresse de vos listes? de diffusion\b/u,
+  /\bje m'oppose (?:formellement )?à (?:toute |la )?(?:prospection commerciale|publicité|commercialisation)\b/u,
+  /^(?:por favor,? )?(?:(?:den|da|denme) de baja mi (?:correo|dirección)|no vuelvan a (?:enviarme|enviarnos|enviar) (?:publicidad|correos)|(?:quíten|borren|elimínen)(?:me|nos) de (?:su|la) lista)(?:$| (?:inmediatamente|ya|de distribución|de correo)\b)/u,
+  /\bejerzo mi derecho de oposición\b.{0,100}\b(?:comunicaciones comerciales|publicidad|marketing)\b/u,
+  /^(?:vi (?:prego|chiedo) di )?(?:non (?:contattate|scrivete)(?:mi|ci) più|(?:cancellare|rimuovere) (?:subito )?il mio indirizzo dalla vostra lista commerciale|(?:rimuover|cancellar)(?:mi|ci) dalla vostra (?:mailing list|lista di distribuzione))(?:$| e )/u,
+  /\bmi oppongo al trattamento\b.{0,55}\b(?:marketing|pubblicità)/u,
+  /^(?:请)?(?:把|将)我(?:的邮箱|的地址)?从(?:你们|贵公司)?的?(?:邮件|推广)?名单(?:里|中)?(?:删除|移除)$/u,
+  /(?:^|[，,])(?:以后|今后)?请?(?:别再|不要再|勿再)联系我(?:们)?了?$/u,
   /^(?:please )?remove me from (?:your|the) (?:mailing )?list and (?:remove|block) our (?:entire|whole) domain(?: as well)?$/u,
   /^(?:please |kindly )?(?:delete|erase|remove) (?:all )?my (?:personal |contact )?(?:data|details|information|e-?mail(?: address)?|address)(?: from (?:your|the) (?:database|records|mailing list))?(?: immediately)?$/u,
   /^(?:请)?(?:立即)?(?:删除|删掉|清除)(?:我|本人)的?(?:个人信息|个人资料|联系方式|邮箱(?:地址)?|数据)$/u,
@@ -544,6 +565,7 @@ function complianceClauses(email: ParsedEmail): string[] {
       .replace(/(不要|不用|不必|无需|不需要|不是)[ \t]*\n[ \t]*/gu, '$1')
       // A quoted footer can span several sentences before its opt-out link.
       .split(/(?:写道|原文|引用|示例|\b(?:wrote|reads|says|example|quoted text|footer))[ \t]*:[ \t]*\r?\n/u, 1)[0]
+      .replace(/\b(art|abs|sec)\.(?=\s*\d)/gu, '$1')
       .split(/[.!。！;；\n]+/u)
       .flatMap((line) => {
         const parts = /^(this is spam|not interested|stop contacting (?:me|us))(?:,\s*| and )(.+)$/u.exec(line.trim());
@@ -564,7 +586,9 @@ export function replyComplianceKind(email: ParsedEmail): 'COMPLAINT' | 'UNSUBSCR
   if (clauses.some((line) => COMPLAINT_STATEMENTS.some((pattern) => pattern.test(line)))) {
     return 'COMPLAINT';
   }
-  return clauses.some((line) => OPT_OUT_REQUESTS.some((pattern) => pattern.test(line)))
+  return clauses.some((line) =>
+    !/^(?:if |unless |for example|example:|suppose |what if |wenn |si |se |假如|如果|例如)|[“”"？?]/u.test(line) &&
+    OPT_OUT_REQUESTS.some((pattern) => pattern.test(line)))
     ? 'UNSUBSCRIBE' : 'REPLY';
 }
 
@@ -597,8 +621,18 @@ export interface ClassifyReplyIntentOptions {
   };
 }
 
+// A commercial decline has a deadline, never the semantics of withdrawal.
+const COMMERCIAL_DECLINE = [
+  /\b(?:no (?:requirement|need) (?:for|here)|not a buyer for|(?:will not|won't) be evaluating (?:new |other )?suppliers|(?:please )?close (?:this|the) (?:opportunity|enquiry)|nothing to do with .{0,50}purchasing)\b/iu,
+  /\b(?:kein(?:en)? bedarf|benötigen (?:derzeit |aktuell )?nichts|nicht (?:dafür )?zuständig|nicht befasst|schlie(?:ß|ss)en sie (?:den|diesen) vorgang|(?:zukauf|lieferantenwechsel)\b.{0,100}\b(?:ausgeschlossen|nicht|kommt nicht))\b/iu,
+  /\b(?:pas de besoin|aucun (?:besoin|usage|intérêt)|ne (?:sommes|suis) pas acheteur|ne souhaite(?:nt)? pas référencer|clôturer (?:ce|le) dossier|ne m'occupe (?:pas|en aucun cas) des achats)/iu,
+  /\bno (?:necesitamos (?:nada|más)|(?:estamos|estoy) interesad[oa]s?|compramos|utilizamos (?:ese|este) tipo|valoramos alternativas|gestiono compras)|\bcerrar la oportunidad\b/iu,
+  /\b(?:non (?:ci interessa|mi interessa|abbiamo bisogno|acquistiamo|intendiamo valutare|mi occupo di acquisti)|nessun interesse|archiviare l'opportunità)/iu,
+  /(?:目前|暂时)不考虑|不感兴趣|没(?:有)?兴趣|(?:暂时|目前|现在|暂)?(?:没(?:有)?|无)(?:采购|购买)?需求/u,
+];
+
 const NEGATIVE_DECLINE_RE =
-  /\b(?:not\s+interested|no\s+interest|no\s+thanks|kein\s+interesse|nicht\s+interessiert|bitte\s+nicht\s+mehr\s+(?:kontaktieren|schreiben)|non\s+interessat[oi]|pas\s+int[ée]ress[ée]|no\s+(?:nos\s+)?interesa|n[ãa]o\s+temos\s+interesse)\b|(?:不需要(?!退订|取消订阅)|暂无需求|不用再联系|请勿再(?:联系|发邮件))/iu;
+  /\b(?:not\s+interested|no\s+interest|no\s+thanks(?!\s+for)|kein\s+interesse|nicht\s+interessiert|bitte\s+nicht\s+mehr\s+(?:kontaktieren|schreiben)|non\s+interessat[oi]|pas\s+int[ée]ress[ée]|no\s+(?:nos\s+)?interesa|n[ãa]o\s+temos\s+interesse)\b|(?:不需要(?!退订|取消订阅)|暂无需求|不用再联系|请勿再(?:联系|发邮件))/iu;
 
 const REFERRAL_RE =
   /\b(?:please\s+(?:contact|reach\s+out\s+to|write\s+to|email)|right\s+person|person\s+in\s+charge|forward(?:ed|ing)?\s+(?:this|your)|loop(?:ed|ing)?\s+in|in\s+cc|cc'?d|copied|wenden\s+sie\s+sich\s+an|weitergeleitet|zust[äa]ndig|ansprechpartner|contattare|inoltrato|responsabile\s+acquisti|contactar\s+(?:con|a)|encaminh(?:ei|ando)|respons[áa]vel\s+de\s+compras|contacter|transmis\s+[àa])\b|(?:请联系|转交(?:给|了)|负责采购|抄送给)/iu;
@@ -837,6 +871,13 @@ function splitClauses(text: string): string[] {
 
 // Match requests directed at the seller. An inventory statement or a third party's interest is not a request.
 const BUYER_ACTIONS = [
+  // A proposal to negotiate resale terms is actionable even without a price question.
+  /\b(?:würden wir|wir würden|möchten wir|wir möchten)\b.{0,90}\b(?:händlerkonditionen|vertriebspartnerschaft|vertriebsvertrag)\b.{0,40}\b(?:sprechen|besprechen|verhandeln)\b/iu,
+  /\b(?:parlons|discutons|pouvons-nous discuter)\b.{0,80}\b(?:distribution|revente|partenariat)\b/iu,
+  /\b(?:concertemos|organicemos|podemos concertar)\b.{0,95}\b(?:distribuidor|distribución|reventa)\b/iu,
+  /\b(?:organizziamo|fissiamo|possiamo organizzare)\b.{0,95}\b(?:rivendita|distribuzione|rivenditore)\b/iu,
+  /\b(?:nos pueden|podrían|pueden) cotizar(?:nos)?\b/iu,
+  /(?:想了解|希望商谈|能否讨论)(?:代理|经销|分销)合作|(?:能否|能|可以)约个?(?:电话|会议)/u,
   /(?:^|\b(?:please|kindly|(?:could|can|would) you)\s+)(?:send|share|give|offer|provide|quote)\s+(?:(?:me|us)\s+)?(?:your |the |a )?(?:best|unit|net|bulk|wholesale) prices?\b/iu,
   /\b(?:hätten sie|haben sie|wären sie)\b.{0,70}\b(?:zeit|verfügbar)\b.{0,55}\b(?:termin|gespräch|besprechung|meeting)\b/iu,
   /(?:êtes-vous|seriez-vous|seriez vous)\s+(?:libre|disponible)\b.{0,70}\b(?:appel|entretien|réunion|visioconférence)\b/iu,
@@ -975,14 +1016,20 @@ export function classifyReplyIntent(
   );
   // 保留原有纯文本拒联与转交的判断，区分被动自报职务和真实转交，
   // 不允许后续过滤签名、职能邮箱或本方邮箱将含混的转交升级为自动停联。
-  if (NEGATIVE_DECLINE_RE.test(ownText)) {
+  const declined = (text: string) => NEGATIVE_DECLINE_RE.test(text) || COMMERCIAL_DECLINE.some(re => re.test(text));
+  const hasDecline = declined(bodyBeforeSignoff);
+  const alternativeRequest = hasDecline && hasValidQuoteRequestClause(
+    splitClauses(bodyBeforeSignoff.replace(/[,，]\s*(?=(?:please )?(?:send|quote|provide|请报价|请提供))/giu, '\n'))
+      .filter(clause => !declined(clause)),
+  );
+  if (hasDecline && !alternativeRequest && !AFFIRMATIVE_REFERRAL_HANDOFF_RE.test(bodyBeforeSignoff)) {
     const priorReferral = REFERRAL_RE.test(legacyStripped) && (
       REFERRAL_PROCUREMENT_RE.test(legacyStripped) ||
       Array.from(legacyStripped.matchAll(INLINE_EMAIL_RE)).some(m => !excluded.has(m[1]!.toLowerCase()))
     );
     const selfIdentification = /(?:我(?:是|们)?负责采购|\bi am (?:the )?(?:person in charge of purchasing|purchasing manager|buyer)\b)/iu.test(bodyBeforeSignoff);
     const passiveTitle = selfIdentification && !AFFIRMATIVE_REFERRAL_HANDOFF_RE.test(ownText) && !ownText.includes('@');
-    if ((!priorReferral || passiveTitle) && NEGATIVE_DECLINE_RE.test(legacyStripped)) {
+    if (!priorReferral || passiveTitle) {
       return { intent: 'NEGATIVE_DECLINE', classification: 'NEGATIVE', referredEmails: [] };
     }
     return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
@@ -1018,7 +1065,7 @@ export function classifyReplyIntent(
   }
 
   const clauses = splitClauses(ownCombined);
-  const hasQuoteRequest = hasValidQuoteRequestClause(clauses);
+  const hasQuoteRequest = alternativeRequest || hasValidQuoteRequestClause(clauses);
   if (!hasQuoteRequest && OBJECTION_PRICE_OR_SUPPLIER_RE.test(ownText)) {
     return { intent: 'OBJECTION_PRICE_OR_SUPPLIER', classification: 'NEUTRAL', referredEmails: [] };
   }
@@ -1032,7 +1079,7 @@ export function classifyReplyIntent(
 
   const handoff = referredEmails.length > 0 && AFFIRMATIVE_REFERRAL_HANDOFF_RE.test(bodyBeforeSignoff);
   const redirected = /\bnot looking for\b.{0,160}\bbut\b/iu.test(neutralizedCombined);
-  if (!handoff && !(redirected && hasQuoteRequest) && SOFT_DECLINE_OR_NON_LEAD_VETO_RE.test(neutralizedCombined)) {
+  if (!handoff && !alternativeRequest && !(redirected && hasQuoteRequest) && SOFT_DECLINE_OR_NON_LEAD_VETO_RE.test(neutralizedCombined)) {
     return { intent: 'NONE', classification: 'UNKNOWN', referredEmails: [] };
   }
 

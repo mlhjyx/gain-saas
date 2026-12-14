@@ -1082,6 +1082,8 @@ enum OutreachReplyClassification {
 /// 幂等：(workspace_id, external_id) 的部分唯一索引（external_id 非空）由迁移
 /// 20261109220000_outreach_reply_external_id_unique 管理；Prisma 不支持部分索引，勿加 @@unique。
 model OutreachReply {
+  cooldownUntil DateTime? @map("cooldown_until") @db.Timestamptz(3)
+  cooldownKey String? @map("cooldown_key")
   commandId String? @map("command_id") @db.Uuid
   commandDigest String? @map("command_digest") @db.Char(64)
   id             String                     @id @default(uuid()) @db.Uuid
@@ -1106,6 +1108,7 @@ model OutreachReply {
   @@index([workspaceId, contactRef, receivedAt])
   @@index([workspaceId, kind, receivedAt])
   @@unique([workspaceId, commandId], map: "outreach_reply_command_idx")
+  @@index([workspaceId, cooldownKey, cooldownUntil], map: "outreach_reply_cooling_idx")
   @@map("outreach_reply")
 }
 
@@ -2112,6 +2115,7 @@ model OutreachGlobalSuppressionPrincipal {
 
 /// Platform-private queue. The workspace UUID is only the existing ciphertext's AAD.
 model OutreachGlobalSuppressionPending {
+  cooldownUntil DateTime? @map("cooldown_until") @db.Timestamptz(3)
   id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   cryptoWorkspaceId String    @map("crypto_workspace_id") @db.Uuid
   recipientSecret   String    @map("recipient_secret")

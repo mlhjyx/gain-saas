@@ -25,7 +25,7 @@ import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
-import { heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { coolingDrafts, heldReviewDrafts } from './outreach-recipient-review.store.js';
 
 function authorizationErrorCode(error: unknown): string {
   const code = (error as { response?: { error?: { code?: unknown } } })?.response?.error?.code;
@@ -865,6 +865,9 @@ export class OutreachBatchService {
     });
     if ((await heldReviewDrafts(tx, workspaceId, [{ id: send.draftId, recipientEmail: recipient, companyName: draft?.companyName }], this.crypto)).size) {
       conflict(RECIPIENT_REVIEW_HOLD, '该收件人有待核或已确认的拒联，不能重新审批');
+    }
+    if (draft && (await coolingDrafts(tx, workspaceId, [{ id: send.draftId, recipientEmail: recipient, contactRef: draft.contactRef }], this.crypto)).size) {
+      conflict('OUTREACH_REPLY_COOLDOWN', '对方暂不需要，冷却期内不能重新审批');
     }
     const previousApproval = await tx.outreachBatchApproval.findFirst({
       where: { id: send.approvalId, workspaceId, batchId, state: 'APPROVED' },

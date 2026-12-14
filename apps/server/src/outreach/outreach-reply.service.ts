@@ -1,7 +1,9 @@
 import { recipientDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
-import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { APP_CONFIG } from '../shared/config.module.js';
+import type { AppConfig } from '../config/configuration.js';
+import { BadRequestException, Inject, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import {
   OutreachReplyClassification,
@@ -25,7 +27,7 @@ import {
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
-import { heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts, reviewAddressKey } from './outreach-recipient-review.store.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -59,7 +61,7 @@ export interface OutreachReplyInput {
   replyIntent?: string | null;
   /**
    * 是否写 OPT_OUT 同意。未显式传入时按意图判定：
-   * UNSUBSCRIBE / COMPLAINT / BOUNCE / NEGATIVE 回复写 OPT_OUT；
+   * UNSUBSCRIBE / COMPLAINT / BOUNCE 写 OPT_OUT；
    * POSITIVE / NEUTRAL / OUT_OF_OFFICE / UNKNOWN 正常回复绝不误写 OPT_OUT。
    */
   suppress?: boolean;
@@ -74,19 +76,13 @@ function shouldAutoStopCompanyQueue(
   return false;
 }
 
-function shouldSuppressByDefault(
-  kind: OutreachReplyKind,
-  classification: OutreachReplyClassification,
-): boolean {
-  if (kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' || kind === 'BOUNCE') {
-    return true;
-  }
-  return classification === 'NEGATIVE';
+function shouldSuppressByDefault(kind: OutreachReplyKind): boolean {
+  return kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' || kind === 'BOUNCE';
 }
 
 /**
  * 入站回复/退信/退订回写（M2 步 11-4 + Phase 1 意图分级止血）。
- * 仅在明确退订、投诉、硬退信或 NEGATIVE 拒联回信时写 OPT_OUT；
+ * 仅在明确退订、投诉、硬退信时写 OPT_OUT；
  * 正向/中性/休假回信保留联系资格，避免把高意向买家拉黑。
  */
 @Injectable()
@@ -99,15 +95,18 @@ export class OutreachReplyService {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly engine?: EngineHttp,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
     workspaceId: string,
     row: T,
   ): T {
-    if (!this.crypto || !row.recipientEmail) return row;
+    // The server-side blind index is never part of a reply response.
+    const { cooldownKey: _key, ...visible } = row as T & { cooldownKey?: string | null };
+    if (!this.crypto || !row.recipientEmail) return visible as T;
     return {
-      ...row,
+      ...(visible as T),
       recipientEmail: this.crypto.decryptNullableField(
         workspaceId,
         row.recipientEmail,
@@ -117,10 +116,11 @@ export class OutreachReplyService {
   }
 
   async record(tenant: OutreachTenant, input: OutreachReplyInput) {
-    const { reply, manualUserSuppression } = await this.persistReply(
+    const { reply, manualUserSuppression, suppressionQueueId } = await this.persistReply(
       requireOutreachUser(tenant),
       input,
     );
+    if (suppressionQueueId) await this.syncQueuedSuppression(suppressionQueueId);
     if (manualUserSuppression) {
       await this.syncManualUserSuppression(
         manualUserSuppression.tenant,
@@ -214,10 +214,12 @@ export class OutreachReplyService {
     if (saoId !== null && !UUID_RE.test(saoId)) {
       invalid('VALIDATION_ERROR', 'saoId must be a UUID');
     }
-    const shouldSuppress =
-      input.suppress !== undefined
-        ? input.suppress
-        : shouldSuppressByDefault(kind, classification);
+    const decline = kind === 'REPLY' && classification === 'NEGATIVE';
+    const shouldSuppress = !decline && (input.suppress ?? shouldSuppressByDefault(kind));
+    // Freeze the deadline on the original reply. Retries and later configuration changes do not extend it.
+    const cooldownUntil = decline ? new Date(Math.min(receivedAt.getTime(), Date.now()) +
+      (this.config?.OUTREACH_REPLY_COOLDOWN_DAYS ?? 30) * 86_400_000) : null;
+    const address = recipientEmail && canonicalizeSuppressionChannel('email', recipientEmail);
 
     const shouldAutoStop = !origin?.deliveryNotice && shouldAutoStopCompanyQueue(kind, classification);
     const commandId = outcomeCommandId(input.commandId);
@@ -275,6 +277,8 @@ export class OutreachReplyService {
           workspaceId: workspaceId,
           contactRef: input.contactRef,
           recipientEmail: storedEmail,
+          cooldownUntil,
+          cooldownKey: cooldownUntil && address ? reviewAddressKey(this.crypto, workspaceId, address) : null,
           kind,
           classification,
           subject,
@@ -286,6 +290,11 @@ export class OutreachReplyService {
       let consentChange: { id: string; createdAt: Date } | null = null;
       let suppressionQueueId: string | null = null;
       let manualUserSuppression: { tenant: OutreachTenant; email: string } | null = null;
+      if (cooldownUntil && cooldownUntil > new Date() && address && this.globalSuppression) {
+        suppressionQueueId = await this.globalSuppression.enqueueWorkspaceSuppressionTx(
+          tx, workspaceId, address, 'reply_cooldown', 'gain-saas:reply', cooldownUntil,
+        );
+      }
       if (shouldSuppress) {
         const compliance = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT';
         const previous = compliance ? await tx.outreachConsent.findFirst({
@@ -416,7 +425,7 @@ export class OutreachReplyService {
                 : d.recipientEmail;
               isSameDomain = recipientDomain(plain) === targetCorpDomain;
             }
-            if (isSameContact || (!input.addressOnly && (isSameCompany || isSameDomain))) {
+            if (isSameContact || (!decline && !input.addressOnly && (isSameCompany || isSameDomain))) {
               matchedDraftIds.push(d.id);
               if (!isSameContact && (d.status === 'APPROVED' || d.status === 'FAILED')) {
                 siblingIds.push(d.id);
