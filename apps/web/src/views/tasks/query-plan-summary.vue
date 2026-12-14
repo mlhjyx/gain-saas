@@ -3,13 +3,14 @@ import type { QueryPlan } from '#/api/gainos';
 
 import { computed } from 'vue';
 
+import { Alert } from 'ant-design-vue';
 import { formatDateTime } from '@gain-saas/shared';
 
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
 import { regionName } from '#/utils/region-name';
 
-const props = defineProps<{ plan: QueryPlan }>();
+const props = defineProps<{ plan: QueryPlan; previewOnly?: boolean }>();
 
 const SOURCES: Record<string, string> = {
   b2b_company_person: 'b2bCompanyPerson',
@@ -53,7 +54,7 @@ function splitRationale(value: unknown) {
   const notes: string[] = [];
   const technical: string[] = [];
   if (typeof value !== 'string') return { notes, technical };
-  for (const raw of value.replace(/\[source_filter\]/gi, '').split(/[;；。\n]/)) {
+  for (const raw of value.replace(/\[(?:source_filter|hypothesis_preview)\]/gi, '').split(/[;；。\n]/)) {
     const line = raw.trim();
     if (!line) continue;
     const warning = /^icp_fit_warning\s*[:：]\s*(.+)$/i.exec(line)?.[1];
@@ -69,6 +70,13 @@ function splitRationale(value: unknown) {
 }
 
 const queries = computed(() => (Array.isArray(props.plan.queries) ? props.plan.queries : []));
+const isHypothesisPreview = computed(
+  () =>
+    Boolean(props.previewOnly) ||
+    queries.value.some(
+      (q) => typeof q.rationale === 'string' && q.rationale.includes('[hypothesis_preview]'),
+    ),
+);
 const groups = computed(() => {
   const grouped = new Map<string, Array<{
     filters: ReturnType<typeof filterItems>;
@@ -109,8 +117,18 @@ const state = computed(() => {
         <h3>{{ $t('gainos.findBuyers.version', { version: plan.version }) }}</h3>
         <p v-if="plan.createdAt">{{ formatDateTime(plan.createdAt) }}</p>
       </div>
-      <GsTag :tone="state.tone">{{ state.label }}</GsTag>
+      <GsTag :tone="isHypothesisPreview ? 'info' : state.tone">
+        {{ isHypothesisPreview ? $t('gainos.findBuyers.planPreviewBadge') : state.label }}
+      </GsTag>
     </header>
+    <Alert
+      v-if="isHypothesisPreview"
+      :description="$t('gainos.findBuyers.planPreviewBannerDesc')"
+      :message="$t('gainos.findBuyers.previewNoSaveNoSend')"
+      data-gs="query-plan-preview-banner"
+      show-icon
+      type="info"
+    />
     <p>{{ $t('gainos.findBuyers.planLead', { channels: groups.length, queries: queries.length }) }}</p>
     <dl class="plan-summary-data">
       <div>

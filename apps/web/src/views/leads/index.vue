@@ -48,6 +48,7 @@ import LeadCard from './lead-card.vue';
 import LeadCompactTable from './lead-compact-table.vue';
 import LeadQuickDrawer from './lead-quick-drawer.vue';
 import LeadReviewQueue from './lead-review-queue.vue';
+import { leadNeedsContact } from './qualification-reasons';
 
 defineOptions({ name: 'Leads' });
 
@@ -188,8 +189,15 @@ const REJECT_CODES = [
 ] as const;
 const ACCEPT_CODES = ['GOOD_FIT', 'WILL_FOLLOW_UP', 'OTHER'] as const;
 
+function missingContactFromRoute(): boolean {
+  const raw = route.query.missingContact;
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  return val === '1' || val === 'true';
+}
+
 const activeQueue = ref<string>(queueFromRoute() ?? 'needs_review');
 const activeStatus = ref<string>(statusFromRoute());
+const missingContactOnly = ref<boolean>(activeQueue.value === 'needs_review' && missingContactFromRoute());
 const leads = ref<Lead[]>([]);
 const searchQuery = ref(queryTextFromRoute());
 
@@ -206,12 +214,15 @@ function syncFiltersToUrl(): void {
   if (activeView.value !== 'list') return;
   const nextQuery: Record<string, string> = {};
   for (const [k, v] of Object.entries(route.query)) {
-    if (['icp', 'q', 'queue', 'status'].includes(k)) continue;
+    if (['icp', 'missingContact', 'q', 'queue', 'status'].includes(k)) continue;
     const single = Array.isArray(v) ? v[0] : v;
     if (typeof single === 'string' && single) nextQuery[k] = single;
   }
   if (activeQueue.value && (activeQueue.value !== 'needs_review' || route.query.queue !== undefined)) {
     nextQuery.queue = activeQueue.value;
+  }
+  if (activeQueue.value === 'needs_review' && missingContactOnly.value) {
+    nextQuery.missingContact = '1';
   }
   const trimmedQ = searchQuery.value.trim();
   if (trimmedQ) nextQuery.q = trimmedQ;
@@ -229,10 +240,14 @@ function syncFiltersToUrl(): void {
   }
 }
 
+const missingContactCount = computed(() => leads.value.filter(leadNeedsContact).length);
+
 const filteredLeads = computed(() => {
   const query = searchQuery.value.trim().toLowerCase();
-  if (!query) return leads.value;
+  const filterMissingContact = activeQueue.value === 'needs_review' && missingContactOnly.value;
   return leads.value.filter((lead) => {
+    if (filterMissingContact && !leadNeedsContact(lead)) return false;
+    if (!query) return true;
     const haystack = [lead.company?.name, lead.company?.domain, lead.company?.country]
       .filter(Boolean)
       .join(' ')
@@ -1019,8 +1034,18 @@ watch(activeView, (next) => {
     void initLeadsView();
   }
 });
+watch(activeQueue, (next) => {
+  if (next !== 'needs_review' && missingContactOnly.value) {
+    missingContactOnly.value = false;
+  }
+});
+watch(missingContactOnly, () => {
+  if (!leadsInitialized.value) return;
+  clearSelection();
+  syncFiltersToUrl();
+});
 watch(
-  () => [route.query.queue, route.query.q, route.query.status],
+  () => [route.query.queue, route.query.q, route.query.status, route.query.missingContact],
   () => {
     const queue = queueFromRoute();
     if (queue && queue !== activeQueue.value) activeQueue.value = queue;
@@ -1028,6 +1053,8 @@ watch(
     if (q !== searchQuery.value) searchQuery.value = q;
     const st = statusFromRoute();
     if (st !== activeStatus.value) activeStatus.value = st;
+    const mc = activeQueue.value === 'needs_review' && missingContactFromRoute();
+    if (mc !== missingContactOnly.value) missingContactOnly.value = mc;
   },
 );
 function onEscape(event: KeyboardEvent): void {
@@ -1168,6 +1195,17 @@ onUnmounted(() => {
               size="small"
             />
           </div>
+          <Button
+            v-if="activeQueue === 'needs_review'"
+            :aria-pressed="missingContactOnly"
+            :type="missingContactOnly ? 'primary' : 'default'"
+            data-gs="filter-missing-contact"
+            size="small"
+            @click="missingContactOnly = !missingContactOnly"
+          >
+            {{ $t('gainos.leads.filterMissingContact') }}
+            <template v-if="missingContactCount > 0"> ({{ missingContactCount }})</template>
+          </Button>
           <div
             class="w-[184px] @max-[640px]:min-w-0 @max-[640px]:flex-1 @max-[640px]:basis-[calc(60%-4px)]"
             data-gs="lead-search"

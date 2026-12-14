@@ -14,6 +14,7 @@ import { computed } from 'vue';
 
 import { Button, Checkbox, Tooltip } from 'ant-design-vue';
 
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
 import { tr as purchaseText } from '#/views/purchases/labels';
 
@@ -28,6 +29,7 @@ import {
   type JudgeDim,
 } from './judge';
 import { dimName, dimStatus, humanizeRationale, type GsTone } from './judge-labels';
+import { leadQualificationBadges, type QualifyReasonBadge } from './qualification-reasons';
 
 defineOptions({ name: 'LeadCompactTable' });
 
@@ -76,6 +78,7 @@ interface RowModel {
   lead: Lead;
   logoTone: (typeof LOGO_TONES)[number];
   microCells: MicroCell[];
+  qualifyReasons: QualifyReasonBadge[];
   score: null | number;
   statusDotTone: GsTone;
   statusLabel: string;
@@ -194,6 +197,7 @@ const rows = computed<RowModel[]>(() =>
       lead,
       logoTone: logoToneOf(lead),
       microCells: cells,
+      qualifyReasons: leadQualificationBadges(lead),
       score,
       statusDotTone: status.tone,
       statusLabel: status.label,
@@ -272,6 +276,20 @@ const rows = computed<RowModel[]>(() =>
                   </span>
                 </div>
           <LeadContactFlags :lead="row.lead" />
+                <div
+                  v-if="row.qualifyReasons.length > 0"
+                  class="mt-1 flex flex-wrap gap-1"
+                  data-gs="lead-qualify-reasons"
+                >
+                  <GsTag
+                    v-for="badge in row.qualifyReasons"
+                    :key="badge.code"
+                    :data-reason-code="badge.code"
+                    :tone="badge.tone"
+                  >
+                    {{ badge.label }}
+                  </GsTag>
+                </div>
                 <p v-if="row.companyMeta" class="lt-company__meta" :title="row.companyMeta">
                   {{ row.companyMeta }}
                 </p>

@@ -183,6 +183,12 @@ export interface LeadChannelSummary {
 export type PublishedNumberSummary = NonNullable<EngineLeadPackage['published_number_summary']>;
 
 type LeadListItem = operations['LeadController_list_v1']['responses'][200]['content']['application/json']['data'][number];
+export interface LeadScoreDetail {
+  reasonCodes?: string[];
+  missingFields?: string[];
+  [key: string]: unknown;
+}
+
 export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'hasNamedContactEmail'> {
   id: string;
   icpId?: string;
@@ -191,8 +197,10 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
   queue?: string;
   fitVerdict?: string | null;
   fitReasons?: unknown;
+  fitReasonCodes?: string[];
   totalScore?: number | null;
   scores?: Record<string, unknown> | null;
+  scoreDetail?: LeadScoreDetail | null;
   scored?: boolean;
   queueBasis?: string;
   createdAt?: string;
@@ -200,6 +208,30 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
   scoredAt?: string | null;
   company?: LeadCompanySummary | null;
   channelSummary?: LeadChannelSummary | null;
+}
+
+export interface LeadOutreachDraft {
+  id?: string;
+  leadId?: string;
+  version?: number;
+  language?: string;
+  subject?: string;
+  body?: string;
+  bodyZh?: string;
+  body_zh?: string;
+  translation?: string;
+  text?: string;
+  usedFacts?: string[];
+  model?: string;
+  createdAt?: string;
+  translationStatus?: 'pending_review' | 'ready' | string;
+  stale?: boolean;
+  staleReasons?: string[];
+  superseded?: boolean;
+  preview?: boolean;
+  delivered?: boolean;
+  sent?: boolean;
+  [key: string]: unknown;
 }
 
 /** 联系方式状态（引擎 contact_point.status；BLOCKED 是验证时合规门拦截的结果，也会回写状态）。 */
@@ -1011,6 +1043,7 @@ export interface IcpFeedbackReport {
   }>;
   families: Array<{ queryFamily: string; samples: number; accepted: number; qualityEma: number }>;
   suggestions: IcpSuggestion[];
+  outreachReferences?: import('@gain-saas/shared').IcpOutreachHumanReferenceSummary;
 }
 
 /** M0⑤：run 进度事件（按 seq 增量拉取）。 */
@@ -1753,14 +1786,17 @@ export const gainosApi = {
     `/leads/${leadId}/sanctions-review`,
     { decision, ...(note ? { note } : {}) },
   ),
-  outreachDraft: (leadId: string) =>
-    requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outreach-drafts`, {}),
+  outreachDraft: (leadId: string, body: { attemptId?: string; preview?: boolean } = {}) =>
+    requestClient.post<LeadOutreachDraft>(`/leads/${leadId}/outreach-drafts`, body),
+  /** E-183：未采纳线索单条手动预览开发信（不落库、不交付、不发送）。 */
+  previewOutreachDraft: (leadId: string, body: { attemptId?: string } = {}) =>
+    requestClient.post<LeadOutreachDraft>(`/leads/${leadId}/outreach-drafts/preview`, body),
   // 草稿读取是可选增强：旧引擎没有该端点时返回 404，不能弹全局错误。
-  outreachDrafts: async (leadId: string) => {
-    const response = await baseRequestClient.get<{ data?: Record<string, unknown> | null }>(
+  outreachDrafts: async (leadId: string): Promise<LeadOutreachDraft | null> => {
+    const response = await baseRequestClient.get<{ data?: LeadOutreachDraft | null }>(
       `/leads/${leadId}/outreach-drafts`,
     );
-    return response?.data?.data ?? null;
+    return (response?.data?.data ?? null) as LeadOutreachDraft | null;
   },
   // ── M2 步 10：商机域（QGO/SAO/Outcome）──
   qgos: (params: { state?: string; campaignId?: string; limit?: number; cursor?: string } = {}) =>
@@ -1839,7 +1875,10 @@ export const gainosApi = {
   },
   updateIcp: (icpId: string, input: IcpUpdateInput) =>
     requestClient.request<Icp>(`/icps/${icpId}`, { data: input, method: 'PATCH' }),
-  activateIcp: (icpId: string, options?: { keepExistingActive?: boolean }) =>
+  activateIcp: (
+    icpId: string,
+    options?: { keepExistingActive?: boolean; replaceScope?: 'all' | 'none' | 'same_product' },
+  ) =>
     requestClient.post<Icp>(`/icps/${icpId}/activate`, options ?? {}),
   createIcpRule: (icpId: string, input: IcpRuleInput) =>
     requestClient.post<IcpRule>(`/icps/${icpId}/rules`, input),

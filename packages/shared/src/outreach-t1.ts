@@ -604,6 +604,28 @@ export interface IcpFeedbackPositiveExample {
   recordedAt: string;
 }
 
+export interface IcpOutreachHumanReferenceItem {
+  eventId: string;
+  eventType: string;
+  sentiment: 'positive' | 'negative';
+  sourceCategory: string;
+  occurredAt: string | null;
+  evidenceCount: number;
+  companyId: string | null;
+  companyName: string | null;
+  domain: string | null;
+  country: string | null;
+  industry: string | null;
+  detailSummary: string | null;
+}
+
+export interface IcpOutreachHumanReferenceSummary {
+  autoApplyIcpChanges: boolean;
+  positiveCount: number;
+  negativeCount: number;
+  items: IcpOutreachHumanReferenceItem[];
+}
+
 export interface IcpFeedbackSummaryDto {
   icpId: string;
   icpName: string;
@@ -619,6 +641,7 @@ export interface IcpFeedbackSummaryDto {
     rejectionReasonCounts: Record<string, number>;
     lastRecordedAt: string | null;
   };
+  outreachReferences?: IcpOutreachHumanReferenceSummary;
 }
 
 export interface IcpFeedbackRecordResult {
@@ -675,11 +698,52 @@ function asCountRecord(value: unknown): Record<string, number> {
   return out;
 }
 
+function nonEmptyText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** 规范化 E-280 有证据的外联反馈参考（严格只取公司级非个人字段，绝不透传个人 PII）。 */
+export function normalizeOutreachReferences(raw: unknown): IcpOutreachHumanReferenceSummary | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(obj.items) ? obj.items : [];
+  const items: IcpOutreachHumanReferenceItem[] = rawItems
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+    .map((item) => ({
+      eventId: typeof item.eventId === 'string' ? item.eventId : '',
+      eventType: typeof item.eventType === 'string' ? item.eventType : '',
+      sentiment: (item.sentiment === 'negative' ? 'negative' : 'positive') as 'negative' | 'positive',
+      sourceCategory: typeof item.sourceCategory === 'string' ? item.sourceCategory : '',
+      occurredAt: nonEmptyText(item.occurredAt),
+      evidenceCount: Number.isFinite(Number(item.evidenceCount)) ? Math.max(0, Math.trunc(Number(item.evidenceCount))) : 0,
+      companyId: nonEmptyText(item.companyId),
+      companyName: nonEmptyText(item.companyName),
+      domain: nonEmptyText(item.domain),
+      country: nonEmptyText(item.country),
+      industry: nonEmptyText(item.industry),
+      detailSummary: nonEmptyText(item.detailSummary),
+    }))
+    .filter((item) => Boolean(item.eventId || item.eventType));
+  const positiveCount = Number.isFinite(Number(obj.positiveCount))
+    ? Math.max(0, Math.trunc(Number(obj.positiveCount)))
+    : items.filter((item) => item.sentiment === 'positive').length;
+  const negativeCount = Number.isFinite(Number(obj.negativeCount))
+    ? Math.max(0, Math.trunc(Number(obj.negativeCount)))
+    : items.filter((item) => item.sentiment === 'negative').length;
+  return {
+    autoApplyIcpChanges: obj.autoApplyIcpChanges === true,
+    positiveCount,
+    negativeCount,
+    items,
+  };
+}
+
 /** 规范化 Track 3B `GET /icps/:icpId/feedback/summary`（兼容 #87 完整结构与部分字段降级）。 */
 export function normalizeIcpFeedbackSummary(raw: unknown): IcpFeedbackSummaryDto {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const statsRaw =
     obj.stats && typeof obj.stats === 'object' ? (obj.stats as Record<string, unknown>) : {};
+  const outreachReferences = normalizeOutreachReferences(obj.outreachReferences);
 
   const counterExamples: IcpFeedbackCounterExample[] = Array.isArray(obj.counterExamples)
     ? obj.counterExamples
@@ -737,6 +801,7 @@ export function normalizeIcpFeedbackSummary(raw: unknown): IcpFeedbackSummaryDto
       rejectionReasonCounts: asCountRecord(statsRaw.rejectionReasonCounts ?? obj.reasonCounts),
       lastRecordedAt: typeof statsRaw.lastRecordedAt === 'string' ? statsRaw.lastRecordedAt : null,
     },
+    ...(outreachReferences ? { outreachReferences } : {}),
   };
 }
 
