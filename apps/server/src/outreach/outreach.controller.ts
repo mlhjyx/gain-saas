@@ -6,6 +6,7 @@ import {
   Header,
   HttpCode,
   Param,
+  Patch,
   Post,
   Query,
   Req,
@@ -20,6 +21,7 @@ import { OutreachSendService } from './outreach-send.service.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachConsentService } from './outreach-consent.service.js';
+import { OutreachFooterService } from './outreach-footer.service.js';
 import { OutreachT0Service } from './outreach-t0.service.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 
@@ -74,6 +76,14 @@ const t0TouchBody = z.object({
 
 const issueTokenBody = z.object({ contactRef: z.string().uuid() });
 
+const updateFooterSettingsBody = z
+  .object({
+    usPostalAddress: z.string().max(300).nullable().optional(),
+    resetUsPostalAddressToAuto: z.boolean().optional(),
+    frSourceNoticeTemplate: z.string().max(1500).nullable().optional(),
+  })
+  .strict();
+
 function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
 }
@@ -87,7 +97,23 @@ export class OutreachController {
     private readonly unsubscribe: OutreachUnsubscribeService,
     private readonly t0: OutreachT0Service,
     private readonly sender: OutreachSendService,
+    private readonly footers: OutreachFooterService,
   ) {}
+
+  @Get('footer-settings')
+  @Header('Cache-Control', 'private, no-store')
+  async getFooterSettings(@Req() req: Request) {
+    return { data: await this.footers.getSettings(req.tenant!) };
+  }
+
+  @Patch('footer-settings')
+  @UseGuards(AdminGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async updateFooterSettings(@Req() req: Request, @Body() body: unknown) {
+    const parsed = updateFooterSettingsBody.safeParse(body);
+    if (!parsed.success) invalid('页脚配置参数不合法');
+    return { data: await this.footers.updateSettings(req.tenant!, parsed.data) };
+  }
 
   @Get('batches/:batchId/handoffs')
   @UseGuards(AdminGuard)

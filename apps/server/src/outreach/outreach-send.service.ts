@@ -57,6 +57,12 @@ import {
 } from './outreach-jurisdiction.js';
 import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachExperimentsService } from './outreach-experiments.service.js';
+import {
+  OutreachFooterService,
+  type ResolvedOutreachFooters,
+  type SuggestedEngineAddressField,
+  type UsPostalAddressSource,
+} from './outreach-footer.service.js';
 import { OutreachHealthService } from './outreach-health.service.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
@@ -242,6 +248,14 @@ export interface OutreachBatchPreflightSummary {
     ok: boolean;
     error?: string;
   };
+  footer?: {
+    usPostalAddress: string | null;
+    usPostalAddressSource: UsPostalAddressSource;
+    suggestedUsPostalAddress: string | null;
+    suggestedUsPostalAddressField: SuggestedEngineAddressField | null;
+    needsUsPostalAddress: boolean;
+    frSourceNoticeCustomized: boolean;
+  };
   drafts: Array<{
     draftId: string;
     contactRef: string;
@@ -250,6 +264,7 @@ export interface OutreachBatchPreflightSummary {
     allowed: boolean;
     skipCode?: string;
     skipMessage?: string;
+    needsUsPostalAddress?: boolean;
     windowBlocked?: boolean;
     windowReasonKind?: 'non_workday' | 'outside_hours';
     windowLocalTime?: string;
@@ -258,6 +273,7 @@ export interface OutreachBatchPreflightSummary {
     sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
     sanctionsMessage?: string;
     footerLinesCount: number;
+    footerLines?: string[];
   }>;
 }
 
@@ -272,6 +288,7 @@ export interface OutreachEmailsPreflightSummary {
   shadowMode: boolean;
   mailbox: OutreachBatchPreflightSummary['mailbox'];
   health: OutreachBatchPreflightSummary['health'];
+  footer?: OutreachBatchPreflightSummary['footer'];
   drafts: Array<
     OutreachBatchPreflightSummary['drafts'][number] & {
       batchId: string;
@@ -337,7 +354,29 @@ export class OutreachSendService {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly followupDraft?: FollowupDraftEvidenceService,
     @Optional() private readonly followupMail?: FollowupMailLinksService,
+    @Optional() private readonly footers?: OutreachFooterService,
   ) {}
+
+  private async resolveFooters(
+    tenant: OutreachTenant | FollowupServiceActor<'outreach_send'>,
+    drafts: ReadonlyArray<{ id: string; recipientEmail: string; countryCode: string | null }>,
+    options: { includeUsEngineLookup?: boolean } = {},
+  ): Promise<ResolvedOutreachFooters> {
+    if (this.footers) {
+      return this.footers.resolveForDrafts(tenant as OutreachTenant, drafts, options);
+    }
+    const globalUs = this.config.OUTREACH_US_POSTAL_ADDRESS?.trim() || undefined;
+    const globalFr = this.config.OUTREACH_FR_SOURCE_NOTICE?.trim() || undefined;
+    return {
+      usPostalAddress: globalUs,
+      usPostalAddressSource: globalUs ? 'global_fallback' : 'missing',
+      suggestedUsPostalAddress: null,
+      suggestedUsPostalAddressField: null,
+      frSourceNoticeTemplate: undefined,
+      globalFrSourceNotice: globalFr,
+      provenanceByDraftId: new Map(),
+    };
+  }
 
   private decryptDraftEmail(workspaceId: string, stored: string): string {
     if (!this.crypto) return stored;
@@ -494,6 +533,13 @@ export class OutreachSendService {
     const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
     const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
     const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
+    const needsUsPostalAddress = draftVerdicts.some((d) => d.needsUsPostalAddress === true);
+    const hasAnyUsDraft =
+      needsUsPostalAddress ||
+      draftVerdicts.some((d) => (d.countryCode ?? '').trim().toUpperCase() === 'US');
+    const resolvedFooterSummary = await this.resolveFooters(tenant, [], {
+      includeUsEngineLookup: hasAnyUsDraft,
+    });
 
     return {
       batchId: batch.id,
@@ -510,6 +556,14 @@ export class OutreachSendService {
       shadowMode: this.isShadowMode(),
       mailbox: mailboxInfo,
       health: { ok: healthOk, ...(healthError ? { error: healthError } : {}) },
+      footer: {
+        usPostalAddress: resolvedFooterSummary.usPostalAddress ?? null,
+        usPostalAddressSource: resolvedFooterSummary.usPostalAddressSource,
+        suggestedUsPostalAddress: resolvedFooterSummary.suggestedUsPostalAddress,
+        suggestedUsPostalAddressField: resolvedFooterSummary.suggestedUsPostalAddressField,
+        needsUsPostalAddress,
+        frSourceNoticeCustomized: Boolean(resolvedFooterSummary.frSourceNoticeTemplate),
+      },
       drafts: draftVerdicts,
     };
   }
@@ -867,6 +921,13 @@ export class OutreachSendService {
     const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
     const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
     const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
+    const needsUsPostalAddress = draftVerdicts.some((d) => d.needsUsPostalAddress === true);
+    const hasAnyUsDraft =
+      needsUsPostalAddress ||
+      draftVerdicts.some((d) => (d.countryCode ?? '').trim().toUpperCase() === 'US');
+    const resolvedFooterSummary = await this.resolveFooters(tenant, [], {
+      includeUsEngineLookup: hasAnyUsDraft,
+    });
 
     return {
       totalDrafts: draftVerdicts.length,
@@ -879,6 +940,14 @@ export class OutreachSendService {
       shadowMode: this.isShadowMode(),
       mailbox: mailboxInfo,
       health: { ok: healthOk, ...(healthError ? { error: healthError } : {}) },
+      footer: {
+        usPostalAddress: resolvedFooterSummary.usPostalAddress ?? null,
+        usPostalAddressSource: resolvedFooterSummary.usPostalAddressSource,
+        suggestedUsPostalAddress: resolvedFooterSummary.suggestedUsPostalAddress,
+        suggestedUsPostalAddressField: resolvedFooterSummary.suggestedUsPostalAddressField,
+        needsUsPostalAddress,
+        frSourceNoticeCustomized: Boolean(resolvedFooterSummary.frSourceNoticeTemplate),
+      },
       drafts: draftVerdicts,
     };
   }
@@ -1021,7 +1090,13 @@ export class OutreachSendService {
       jurisdictionPolicy: plan.skip?.jurisdictionPolicy ?? policy,
       allowed: !plan.skip && !sanctionsIssue,
       ...(plan.skip
-        ? { skipCode: plan.skip.code, skipMessage: plan.skip.message }
+        ? {
+            skipCode: plan.skip.code,
+            skipMessage: plan.skip.message,
+            ...(plan.skip.code === 'JURISDICTION_US_POSTAL_ADDRESS_REQUIRED'
+              ? { needsUsPostalAddress: true }
+              : {}),
+          }
         : {}),
       ...(windowCheck && !windowCheck.allowed
         ? {
@@ -1036,6 +1111,7 @@ export class OutreachSendService {
         ? { sanctionsCode: sanctionsIssue.code, sanctionsMessage: sanctionsIssue.message }
         : {}),
       footerLinesCount: plan.footerLines.length,
+      footerLines: plan.footerLines,
     };
   }
 
@@ -1949,6 +2025,7 @@ export class OutreachSendService {
     const { skip } = plan;
     const attempt = (previous?.attempt ?? 0) + 1;
     const idempotencyKey = sendJobKey(batchId, draft.id, attempt);
+    const resolvedFooters = await this.resolveFooters(tenant, [draft]);
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       // 与空间清理、派生和回信保持相同锁序。
       await lockFollowupProjection(tx, workspaceId);
@@ -2056,8 +2133,10 @@ export class OutreachSendService {
         countryCode: draft.countryCode,
         companyName: draft.companyName,
         consentStatus: consent?.status ?? 'MISSING',
-        usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
-        frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
+        usPostalAddress: resolvedFooters.usPostalAddress,
+        frSourceNotice: resolvedFooters.frSourceNoticeTemplate,
+        globalFrSourceNotice: resolvedFooters.globalFrSourceNotice,
+        contactProvenanceSource: resolvedFooters.provenanceByDraftId.get(draft.id) ?? null,
       });
       // 已有停联（回信、同公司停发、退订、禁联）与实验留出照原码记录；其余情况下受限地址一律记为跳过，
       // 不按可顺延的码延后，解除后也不会自动补发。
@@ -2162,9 +2241,13 @@ export class OutreachSendService {
         tenant, draft.contactRef, sandbox ? OUTREACH_SANDBOX_MAILBOX : draft.recipientEmail, sandbox,
       );
       const unsubscribeUrl = this.unsubscribeUrl(unsubscribe.token);
-      const footer = ['---', ...plan.footerLines, `Abmelden / Unsubscribe: ${unsubscribeUrl}`].join(
-        '\r\n',
-      );
+      const effectiveFooterLines =
+        localDecision.footerLines.length > 0 ? localDecision.footerLines : plan.footerLines;
+      const footer = [
+        '---',
+        ...effectiveFooterLines,
+        `Désinscription / Abmelden / Unsubscribe: ${unsubscribeUrl}`,
+      ].join('\r\n');
       const message: OutreachMailMessage = {
         to: draft.recipientEmail,
         subject: draft.subject,
@@ -2583,8 +2666,11 @@ export class OutreachSendService {
     // 疑似拒联待核或已确认拒联：同地址跨批次、跨联系人都受限，开关关闭后照样生效。
     // 判定顺序：实验留出 → 已有退订 → 禁联 → 待核。待核只顶替其余可顺延或可补救的码，
     // 确保受限草稿记为跳过，同时不遮住既有永久停联。
-    const reviewHeld = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      heldReviewDrafts(tx, tenant.workspaceId, drafts, this.crypto));
+    const [reviewHeld, resolvedFooters] = await Promise.all([
+      this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+        heldReviewDrafts(tx, tenant.workspaceId, drafts, this.crypto)),
+      this.resolveFooters(tenant, drafts),
+    ]);
     const heldDraftIds = new Set<string>();
     for (const draft of drafts) {
       if (holdout.has(draft.contactRef)) {
@@ -2605,8 +2691,10 @@ export class OutreachSendService {
         countryCode: draft.countryCode,
         companyName: draft.companyName,
         consentStatus: latest.get(draft.contactRef)?.status ?? 'MISSING',
-        usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
-        frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
+        usPostalAddress: resolvedFooters.usPostalAddress,
+        frSourceNotice: resolvedFooters.frSourceNoticeTemplate,
+        globalFrSourceNotice: resolvedFooters.globalFrSourceNotice,
+        contactProvenanceSource: resolvedFooters.provenanceByDraftId.get(draft.id) ?? null,
       });
       if (decision.code !== OPTED_OUT_CODE && reviewHeld.has(draft.id)) {
         heldDraftIds.add(draft.id);
