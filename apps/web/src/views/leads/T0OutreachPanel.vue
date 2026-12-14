@@ -37,6 +37,7 @@ import {
   isSafeLinkedinUrl,
   normalizeCountryCode,
   normalizeIcebreakerSuggestions,
+  normalizePhoneDigits,
   replaceDerivedNameGreeting,
   WARM_MANUAL_WHATSAPP_COUNTRIES,
 } from '@gain-saas/shared';
@@ -127,12 +128,17 @@ const copyDirty = ref(false);
 const serverCheck = ref<T0CheckResult | null>(null);
 const checking = ref(true);
 let complianceCheckSeq = 0;
-/** S-114：非 13 个温热国家时，核实当前空间是否存在客户主动来询的 WhatsApp 原会话。 */
-const verifiedInboundWhatsapp = ref<VerifiedInboundWhatsappResult>({
+/** S-114：非 13 个温热国家时，核实当前空间是否存在与选中号码一致的已核实来询 WhatsApp 原会话。 */
+const EMPTY_VERIFIED_INBOUND: VerifiedInboundWhatsappResult = {
   verified: false,
+  phoneMatched: false,
   conversationId: null,
+  inboundPhoneDigits: null,
+  inboundPhoneMasked: null,
   lastInboundAt: null,
-});
+  mismatchReason: null,
+};
+const verifiedInboundWhatsapp = ref<VerifiedInboundWhatsappResult>({ ...EMPTY_VERIFIED_INBOUND });
 const mountedReady = ref(false);
 
 const touches = ref<T0TouchRecord[]>([]);
@@ -247,10 +253,12 @@ const targetOptions = computed<TargetOption[]>(() => {
     const phoneSuppression = phonePt
       ? (phonePt.suppression ?? null)
       : (primaryCompanyPhone.value?.suppression ?? null);
-    const whatsappUrl = waPt?.value ?? companyWhatsappUrl.value;
+    const whatsappUrl = waPt?.value ?? (phonePt ? '' : companyWhatsappUrl.value);
     const whatsappSuppression = waPt
       ? (waPt.suppression ?? null)
-      : companyWhatsappSuppression.value;
+      : phonePt
+        ? (phonePt.suppression ?? null)
+        : companyWhatsappSuppression.value;
     const derivedPending = Boolean(contact.nameDerivedPendingReview);
     const derivedSuffix = derivedPending
       ? ` [${$t('gainos.contacts.derivedNamePendingTag')}]`
@@ -386,6 +394,27 @@ function selectTarget(value: unknown): void {
   if (typeof value === 'string') selectedTargetKey.value = value;
 }
 
+const targetWhatsappDigits = computed(() =>
+  normalizePhoneDigits(activeTarget.value.whatsappUrl || activeTarget.value.phone || companyWhatsappUrl.value),
+);
+const verifiedInboundPhoneMatchesTarget = computed(() =>
+  Boolean(
+    verifiedInboundWhatsapp.value.verified &&
+    verifiedInboundWhatsapp.value.phoneMatched &&
+    verifiedInboundWhatsapp.value.inboundPhoneDigits &&
+    targetWhatsappDigits.value &&
+    verifiedInboundWhatsapp.value.inboundPhoneDigits === targetWhatsappDigits.value,
+  ),
+);
+const whatsappInboundPhoneMismatch = computed(() =>
+  Boolean(
+    !verifiedInboundPhoneMatchesTarget.value &&
+    verifiedInboundWhatsapp.value.conversationId &&
+    (verifiedInboundWhatsapp.value.mismatchReason === 'PHONE_MISMATCH' ||
+      verifiedInboundWhatsapp.value.mismatchReason === 'NO_INBOUND_PHONE'),
+  ),
+);
+
 const localEvaluation = computed<T0EvaluationResult>(() =>
   evaluateT0Channels({
     countryCode: countryCode.value,
@@ -402,16 +431,17 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
     phoneSuppressed: Boolean(activeTarget.value.phoneSuppression?.suppressed),
     whatsappSuppressed: Boolean(activeTarget.value.whatsappSuppression?.suppressed),
     sanctionsHold: sanctionsHold.value,
-    verifiedInboundConversation: verifiedInboundWhatsapp.value.verified,
+    verifiedInboundConversation: verifiedInboundPhoneMatchesTarget.value,
   }),
 );
 
 const evaluation = computed<T0EvaluationResult>(() => {
   const base = serverCheck.value ?? localEvaluation.value;
-  // S-114：绝不放松任何全局阻断、禁联、制裁或 DNC 不可用拦截；仅当因非 13 国冷启动受阻且已核实存在来询原会话时放行原会话回复。
+  // S-114：绝不放松任何全局阻断、禁联、制裁或 DNC 不可用拦截；
+  // 仅当因非 13 国冷启动受阻且来信号码与当前选中对象号码严格一致时，才放行对原号码的回复。
   if (
     !base.blockedAll &&
-    verifiedInboundWhatsapp.value.verified &&
+    verifiedInboundPhoneMatchesTarget.value &&
     !base.channels.whatsapp.allowed &&
     base.channels.whatsapp.reasonCode === 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED' &&
     base.channels.whatsapp.normalizedPhone &&
@@ -436,7 +466,7 @@ const isWhatsappVerifiedInboundReply = computed(
   () =>
     evaluation.value.channels.whatsapp.allowed &&
     evaluation.value.channels.whatsapp.reasonCode === 'WHATSAPP_VERIFIED_INBOUND_REPLY' &&
-    verifiedInboundWhatsapp.value.verified,
+    verifiedInboundPhoneMatchesTarget.value,
 );
 const interactionBlocked = computed(() => checking.value || contactsLoading.value || evaluation.value.blockedAll);
 const suppressionReasons = computed(() => serverCheck.value?.suppressionReasons ?? []);
@@ -672,6 +702,13 @@ const emailOutreachDesc = computed(() => {
 
 const whatsappHref = computed(() => {
   if (!evaluation.value.channels.whatsapp.allowed) return null;
+  // S-114：非 13 国仅允许回复真正发来消息的原号码，绝不能回落到其他未联系过的号码。
+  if (evaluation.value.channels.whatsapp.replyOnly) {
+    if (!verifiedInboundPhoneMatchesTarget.value || !verifiedInboundWhatsapp.value.inboundPhoneDigits) {
+      return null;
+    }
+    return buildWhatsappHref(verifiedInboundWhatsapp.value.inboundPhoneDigits, body.value);
+  }
   const phone =
     evaluation.value.channels.whatsapp.normalizedPhone ??
     activeTarget.value.whatsappUrl ??
@@ -708,7 +745,7 @@ async function runComplianceCheck(): Promise<void> {
   checking.value = true;
   serverCheck.value = null;
   publishedCheck.value = null;
-  verifiedInboundWhatsapp.value = { verified: false, conversationId: null, lastInboundAt: null };
+  verifiedInboundWhatsapp.value = { ...EMPTY_VERIFIED_INBOUND };
   if (contactsLoading.value) return;
 
   const publishedNumber = activePublishedNumber.value;
@@ -723,9 +760,9 @@ async function runComplianceCheck(): Promise<void> {
   }
 
   const normalizedCc = normalizeCountryCode(countryCode.value);
-  const candidateWhatsapp = activeTarget.value.whatsappUrl || companyWhatsappUrl.value || activeTarget.value.phone;
+  const candidateWhatsapp = activeTarget.value.whatsappUrl || activeTarget.value.phone || companyWhatsappUrl.value;
   const shouldCheckInbound =
-    Boolean(candidateWhatsapp) &&
+    Boolean(candidateWhatsapp || props.pkg.lead_id) &&
     !WARM_MANUAL_WHATSAPP_COUNTRIES.has(normalizedCc) &&
     !leadSuppressed.value &&
     !sanctionsHold.value;
@@ -735,8 +772,8 @@ async function runComplianceCheck(): Promise<void> {
           leadId: props.pkg.lead_id,
           phone: candidateWhatsapp || undefined,
         })
-        .catch(() => ({ verified: false, conversationId: null, lastInboundAt: null }))
-    : Promise.resolve({ verified: false, conversationId: null, lastInboundAt: null });
+        .catch(() => ({ ...EMPTY_VERIFIED_INBOUND }))
+    : Promise.resolve({ ...EMPTY_VERIFIED_INBOUND });
 
   try {
     const [res, inbound] = await Promise.all([
@@ -758,13 +795,17 @@ async function runComplianceCheck(): Promise<void> {
       inboundPromise,
     ]);
     if (seq !== complianceCheckSeq) return;
-    verifiedInboundWhatsapp.value = inbound?.verified
+    verifiedInboundWhatsapp.value = inbound
       ? {
-          verified: true,
+          verified: Boolean(inbound.verified && inbound.phoneMatched),
+          phoneMatched: Boolean(inbound.phoneMatched),
           conversationId: inbound.conversationId ?? null,
+          inboundPhoneDigits: inbound.phoneMatched ? (inbound.inboundPhoneDigits ?? null) : null,
+          inboundPhoneMasked: inbound.inboundPhoneMasked ?? null,
           lastInboundAt: inbound.lastInboundAt ?? null,
+          mismatchReason: inbound.mismatchReason ?? null,
         }
-      : { verified: false, conversationId: null, lastInboundAt: null };
+      : { ...EMPTY_VERIFIED_INBOUND };
     serverCheck.value =
       res && typeof res === 'object' && res.channels && typeof res.channels.mailto?.allowed === 'boolean'
         ? res
@@ -1309,7 +1350,11 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 3. Compliant wa.me -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.whatsapp.allowed || checking }" data-gs="t0-tile-whatsapp">
+        <div
+          class="t0-tile"
+          :class="{ 'is-disabled': (!evaluation.channels.whatsapp.allowed && !whatsappInboundPhoneMismatch) || checking }"
+          data-gs="t0-tile-whatsapp"
+        >
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.whatsapp') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
@@ -1324,18 +1369,29 @@ onBeforeUnmount(() => {
           <div v-if="isWhatsappVerifiedInboundReply" class="flex flex-wrap items-center gap-1.5" data-gs="t0-whatsapp-verified-inbound">
             <GsTag tone="info">{{ $t('gainos.leads.t0.whatsappVerifiedInboundBadge') }}</GsTag>
           </div>
-          <p class="t0-tile__desc">
+          <div
+            v-else-if="whatsappInboundPhoneMismatch && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed"
+            class="flex flex-wrap items-center gap-1.5"
+            data-gs="t0-whatsapp-phone-mismatch"
+          >
+            <GsTag tone="warning">{{ $t('gainos.leads.t0.whatsappPhoneMismatchBadge') }}</GsTag>
+          </div>
+          <p class="t0-tile__desc" data-gs="t0-whatsapp-desc">
             {{
               isWhatsappVerifiedInboundReply
                 ? $t('gainos.leads.t0.whatsappVerifiedInboundDesc')
-                : evaluation.channels.whatsapp.allowed
-                  ? $t('gainos.leads.t0.whatsappDesc')
-                  : reasonCopy(evaluation.channels.whatsapp.reasonCode)
+                : whatsappInboundPhoneMismatch && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed
+                  ? verifiedInboundWhatsapp.inboundPhoneMasked
+                    ? $t('gainos.leads.t0.whatsappPhoneMismatchDesc', { phone: verifiedInboundWhatsapp.inboundPhoneMasked })
+                    : $t('gainos.leads.t0.whatsappPhoneMismatchNoPhoneDesc')
+                  : evaluation.channels.whatsapp.allowed
+                    ? $t('gainos.leads.t0.whatsappDesc')
+                    : reasonCopy(evaluation.channels.whatsapp.reasonCode)
             }}
           </p>
           <Space wrap>
             <Button
-              v-if="isWhatsappVerifiedInboundReply && verifiedInboundWhatsapp.conversationId"
+              v-if="(isWhatsappVerifiedInboundReply || whatsappInboundPhoneMismatch) && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed && verifiedInboundWhatsapp.conversationId"
               data-gs="t0-action-whatsapp-thread"
               type="primary"
               @click="router.push(`/inbox/${encodeURIComponent(verifiedInboundWhatsapp.conversationId)}`)"
@@ -1347,7 +1403,7 @@ onBeforeUnmount(() => {
               data-gs="t0-action-whatsapp"
               @click="openWhatsapp"
             >
-              {{ isWhatsappVerifiedInboundReply ? $t('gainos.leads.t0.whatsappReplyBtn') : $t('gainos.leads.t0.whatsappBtn') }}
+              {{ isWhatsappVerifiedInboundReply || whatsappInboundPhoneMismatch ? $t('gainos.leads.t0.whatsappReplyBtn') : $t('gainos.leads.t0.whatsappBtn') }}
             </Button>
           </Space>
         </div>

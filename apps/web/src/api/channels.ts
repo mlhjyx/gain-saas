@@ -238,8 +238,12 @@ export interface XEngagementsResult {
 
 export interface VerifiedInboundWhatsappResult {
   verified: boolean;
+  phoneMatched: boolean;
   conversationId: null | string;
+  inboundPhoneDigits: null | string;
+  inboundPhoneMasked: null | string;
   lastInboundAt: null | string;
+  mismatchReason: 'NO_INBOUND_PHONE' | 'PHONE_MISMATCH' | null;
 }
 export interface PublishTask extends PublishRow {
   batchId: string;

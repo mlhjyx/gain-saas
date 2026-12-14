@@ -478,6 +478,13 @@ export class PostAnalyticsService {
     }
 
     const cached = readCachedXEngagementBucket(target, kind);
+    // 仅接受与本地已缓存下一页游标完全一致的续页请求，拒绝伪造或已失效游标消耗上游配额。
+    if (requestedCursor && (!cached.nextCursor || requestedCursor !== cached.nextCursor)) {
+      throw new HttpException(
+        { error: { code: 'X_ENGAGEMENT_CURSOR_INVALID', message: '分页游标已失效或与当前缓存页不匹配，请重新加载第一页' } },
+        400,
+      );
+    }
     const isFresh = Boolean(
       !requestedCursor
       && cached.items !== null
