@@ -783,6 +783,7 @@
     "uploadFailed": "上传失败：{reason}",
     "documentSearch": "在资料里检索",
     "documentSearchPlaceholder": "例如：轴承 内径 25mm",
+    "documentSearchUnverified": "智能核对暂不可用，请人工核实",
     "documentSearchEmpty": "没有命中内容",
     "documentStatusPending": "待上传",
     "documentStatusQueued": "排队中",

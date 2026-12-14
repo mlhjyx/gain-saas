@@ -783,6 +783,7 @@
     "uploadFailed": "Upload failed: {reason}",
     "documentSearch": "Search documents",
     "documentSearchPlaceholder": "e.g. bearing inner diameter 25mm",
+    "documentSearchUnverified": "Automatic verification is unavailable. Please check the original text yourself.",
     "documentSearchEmpty": "No matches",
     "documentStatusPending": "Pending upload",
     "documentStatusQueued": "Queued",
