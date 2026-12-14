@@ -36,6 +36,7 @@ export interface CompanyProfile {
   summary?: string | null;
   publicContacts?: Array<{ label?: string; value?: string; sourceUrl?: string | null; status?: string | null }>;
   completeness?: unknown;
+  understandingDeepState?: 'running' | 'ready' | 'failed' | null;
   /** 最近一次理解失败的时间（ISO）；非空且 status=DRAFT 时允许重试。 */
   understandingFailedAt?: string | null;
   /** 理解失败的错误标签（stage:ErrorType），仅诊断展示。 */
@@ -1013,6 +1014,7 @@ export interface OnboardingPreviewDocumentSummary {
 
 /** 理解预览（BFF 透传引擎 GET /companies/:id/understanding-preview）。 */
 export interface OnboardingPreview {
+  deepAnalysis?: operations['CompanyController_preview_v1']['responses'][200]['content']['application/json']['data']['deepAnalysis'];
   companyId: string;
   name: string;
   website: string | null;
@@ -1225,8 +1227,11 @@ export const gainosApi = {
     ),
   createCompany: (input: CreateCompanyInput) =>
     requestClient.post<CompanyProfile>('/companies', input),
-  retryCompanyUnderstanding: (companyId: string, attemptId: string) =>
-    requestClient.post<CompanyProfile>(`/companies/${companyId}/understanding/retry`, { attemptId }),
+  retryCompanyUnderstanding: (companyId: string, attemptId: string, options?: { stage?: 'full' | 'deep'; website?: string }) =>
+    requestClient.post<CompanyProfile>(
+      `/companies/${companyId}/understanding/retry`, { attemptId, ...options },
+      options ? ({ silentErrorToast: true } as Record<string, unknown>) : undefined,
+    ),
   recomputeCompanyUnderstanding: (
     companyId: string,
     input: RecomputeCompanyUnderstandingInput = {},
@@ -1710,8 +1715,10 @@ export const gainosApi = {
   completeOnboarding: (input: OnboardingCompanyInput) =>
     requestClient.post<CompanyProfile>('/onboarding/company', input),
   /** 注册即建档：保存或读取官网，返回草稿档案和当前理解状态。 */
-  startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string; manual?: boolean }) =>
-    requestClient.post<{ started: true; preview: OnboardingPreview }>('/onboarding/preview', input),
+  startOnboardingPreview: (input: { website?: string; name?: string; productDescription?: string; manual?: boolean }, silent = false) =>
+    requestClient.post<{ started: true; preview: OnboardingPreview }>(
+      '/onboarding/preview', input, silent ? ({ silentErrorToast: true } as Record<string, unknown>) : undefined,
+    ),
   /** 恢复进行中的理解预览；未开始时返回 { started: false }。 */
   onboardingPreview: (options?: { silentErrorToast?: boolean }) =>
     requestClient.get<OnboardingPreviewState>(

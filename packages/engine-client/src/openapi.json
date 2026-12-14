@@ -5047,7 +5047,7 @@
     },
     "/api/v1/companies/{companyId}/understanding/retry": {
       "post": {
-        "description": "只允许对最近一次理解失败、仍为 DRAFT 的档案重试。成功后重新入队理解工作流。",
+        "description": "默认对 DRAFT 档案重新入队理解工作流；传入新 website 时可在 DRAFT/REVIEW 期更换官网并取消上一轮在途深度分析；stage=deep 为两段式后台深度重试预留字段，工作流未开启前返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED。",
         "operationId": "CompanyController_retryUnderstanding_v1",
         "parameters": [
           {
@@ -5094,7 +5094,7 @@
             "bearer": []
           }
         ],
-        "summary": "重试最近一次失败的企业官网理解",
+        "summary": "启动或重试企业官网理解（支持更换官网；stage=deep 预留待两段式工作流开启后放开）",
         "tags": [
           "Companies"
         ],
@@ -5409,6 +5409,78 @@
                             },
                             "code": {
                               "type": "string"
+                            }
+                          }
+                        },
+                        "deepAnalysis": {
+                          "type": "object",
+                          "required": [
+                            "state",
+                            "startedAt",
+                            "completedAt",
+                            "partialPages",
+                            "failure",
+                            "delta"
+                          ],
+                          "properties": {
+                            "state": {
+                              "type": "string",
+                              "enum": [
+                                "not_started",
+                                "running",
+                                "ready",
+                                "failed"
+                              ],
+                              "description": "后台深度分析阶段状态（由 understanding_stage_run 与可配置深度看门狗折算）"
+                            },
+                            "startedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "completedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "partialPages": {
+                              "type": "integer"
+                            },
+                            "failure": {
+                              "type": "object",
+                              "nullable": true,
+                              "properties": {
+                                "stage": {
+                                  "type": "string"
+                                },
+                                "code": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "delta": {
+                              "type": "object",
+                              "nullable": true,
+                              "properties": {
+                                "claimsAdded": {
+                                  "type": "integer"
+                                },
+                                "claimsUpdated": {
+                                  "type": "integer"
+                                },
+                                "claimsSuperseded": {
+                                  "type": "integer"
+                                },
+                                "offeringsAdded": {
+                                  "type": "integer"
+                                },
+                                "offeringsUpdated": {
+                                  "type": "integer"
+                                },
+                                "offeringsRemoved": {
+                                  "type": "integer"
+                                }
+                              }
                             }
                           }
                         },
@@ -25142,6 +25214,17 @@
               "not_started"
             ],
             "description": "仅创建响应携带：理解是否已触发；无官网时恒为 not_started（D17），档案字段仍已保存"
+          },
+          "understandingDeepState": {
+            "type": "string",
+            "enum": [
+              "running",
+              "ready",
+              "failed",
+              null
+            ],
+            "nullable": true,
+            "description": "后台深度分析阶段状态（由 understanding_stage_run 与深度看门狗折算；无同站深度任务或已取消时为 null）"
           }
         },
         "required": [
@@ -25213,6 +25296,21 @@
             "type": "string",
             "format": "uuid",
             "description": "本次重试尝试的客户端幂等键"
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "full",
+              "deep"
+            ],
+            "default": "full",
+            "description": "重试范围：full（默认，全量理解）或 deep（仅重试失败/超时的后台深度分析，不改档案状态）"
+          },
+          "website": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048,
+            "description": "更换官网重跑时传入新官网 URL（允许在 DRAFT 或 REVIEW 期更换，自动取消上一轮在途深度分析）"
           }
         },
         "required": [

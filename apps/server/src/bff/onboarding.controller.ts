@@ -28,6 +28,7 @@ interface EngineCompany {
   name?: string;
   website?: string | null;
   status?: string;
+  understandingDeepState?: 'running' | 'ready' | 'failed' | null;
   industry?: string | null;
   industryCode?: string | null;
 }
@@ -291,7 +292,18 @@ export class OnboardingController {
     }
 
     if (companyId && existing) {
-      if (existing.status === 'DRAFT') {
+      if (
+        (existing.status === 'REVIEW' || existing.status === 'DRAFT') &&
+        existing.understandingDeepState && input.website && !input.manual
+      ) {
+        // 必须让引擎在同一事务内比较网址、取消旧轮和发起新轮，不能先 PATCH 官网。
+        if (input.website === existing.website && existing.understandingDeepState === 'running') {
+          throw new ConflictException({ error: { code: 'UNDERSTANDING_DEEP_IN_PROGRESS' } });
+        }
+        if (input.website !== existing.website) {
+          await this.startUnderstanding(tenant, companyId, input.website);
+        }
+      } else if (existing.status === 'DRAFT') {
         const current = await this.fetchPreview(tenant, companyId);
         const pending = isUnderstandingPending(current);
         // 待处理的理解命令携带旧官网，等本轮结束再改。
@@ -531,14 +543,14 @@ export class OnboardingController {
   }
 
   /** 为失败/未启动的草稿启动一次理解。 */
-  private async startUnderstanding(tenant: TenantRequestContext, companyId: string): Promise<void> {
+  private async startUnderstanding(tenant: TenantRequestContext, companyId: string, website?: string): Promise<void> {
     const attemptId = randomUUID();
     const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/understanding/retry`, {
-      body: { attemptId },
+      body: { attemptId, ...(website ? { stage: 'full', website } : {}) },
     });
     if (result.status >= 400) {
       const code = (result.body as { error?: { code?: unknown } } | null)?.error?.code;
-      if (code === 'UNDERSTANDING_ALREADY_PENDING') return; // 上一轮还在排队/进行中，直接返回当前状态
+      if (!website && code === 'UNDERSTANDING_ALREADY_PENDING') return; // 上一轮还在排队/进行中，直接返回当前状态
       throw this.engine.clientException(result.status, result.body, result.headers);
     }
   }

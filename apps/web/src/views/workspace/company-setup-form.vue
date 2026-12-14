@@ -14,6 +14,8 @@ import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
 import { failureText, gainosApi } from '#/api/gainos';
 import { formatBytes, validateSellerDocumentFile } from '#/api/seller-documents-upload';
 import ComtradeMarketRecommendations from '#/components/gainos/comtrade-market-recommendations.vue';
+import { newAttemptId } from '#/utils/attempt-id';
+import { deepFailureText, websiteKey } from '#/utils/deep-analysis';
 import { $t } from '#/locales';
 import { MAX_BATCH_FILES, useUploadQueueStore } from '#/stores/upload-queue';
 
@@ -61,6 +63,7 @@ const industry = ref('');
 const customIndustry = ref(false);
 const productDraft = ref('');
 const manualProducts = ref<string[]>([]);
+const initialCandidates = ref<OnboardingPreview['products']>([]);
 const products = ref<string[]>([]);
 const productLimit = ref(false);
 const markets = ref([...props.targetMarkets]);
@@ -108,6 +111,12 @@ const sourceValid = computed(() =>
 const pending = computed(() =>
   preview.value?.state === 'queued' || preview.value?.state === 'running',
 );
+const deepState = computed(() => preview.value?.state === 'ready' ? preview.value.deepAnalysis?.state : undefined);
+const deepRunning = computed(() => deepState.value === 'running');
+const deepNotice = ref('');
+const deepWarning = ref('');
+const duplicate = computed(() => deepRunning.value &&
+  websiteKey(normalizedSource.value.normalizedUrl) === websiteKey(preview.value?.website));
 const sourceOpen = computed(() => !preview.value || editingSource.value);
 const websiteUnreadable = computed(() => {
   const current = preview.value;
@@ -121,7 +130,7 @@ const websiteUnreadable = computed(() => {
     code === 'ROBOTS_DISALLOWED' || code === 'EMPTY_HOMEPAGE_CONTENT';
 });
 const canStart = computed(() => Boolean(
-  name.value.trim() && !starting.value && !saving.value && !sessionExpired.value &&
+  (!duplicate.value || files.value.length) && name.value.trim() && !starting.value && !saving.value && !sessionExpired.value &&
   (pending.value || uploadingAfterWebsiteFailure.value
     ? files.value.length > 0
     : sourceValid.value && (url.value.trim() || productBrief.value.trim() || files.value.length)),
@@ -139,7 +148,7 @@ const industryOptions = computed(() => (preview.value?.industry.options ?? []).m
 const productOptions = computed(() => {
   const candidates = (preview.value?.products ?? []).slice(0, MAX_PRODUCTS);
   return [...new Map(
-    [...candidates, ...manualProducts.value.map((name) => ({ name, sourceUrl: null }))]
+    [...initialCandidates.value, ...candidates, ...manualProducts.value.map((name) => ({ name, sourceUrl: null }))]
       .map((row) => [row.name, row]),
   ).values()];
 });
@@ -163,6 +172,20 @@ watch(() => props.targetMarkets, (value) => {
 });
 
 function applyPreview(value: OnboardingPreview, restoreIdentity = false): void {
+  if (pending.value && value.state !== 'queued' && value.state !== 'running') deepNotice.value = '';
+  const completed = deepRunning.value && value.deepAnalysis?.state === 'ready';
+  if (completed) {
+    // 编辑后保留原候选及其来源，用户取消勾选后也能重新选回。
+    if (productsEdited) initialCandidates.value = (preview.value?.products ?? []).slice(0, MAX_PRODUCTS);
+    const previous = new Set(productOptions.value.map((item) => item.name));
+    const count = value.products.slice(0, MAX_PRODUCTS).filter((item) => !previous.has(item.name)).length;
+    deepNotice.value = productsEdited && count
+      ? $t('gainosOb.deep.candidates', { count })
+      : $t('gainosOb.deep.setupDone');
+    if (value.deepAnalysis?.delta?.claimsAdded) deepNotice.value += ' ' + $t('gainosOb.deep.pending');
+    void loadMarketRecommendations(value.companyId);
+  }
+  if (value.deepAnalysis?.state !== deepState.value) deepWarning.value = '';
   preview.value = value;
   if (restoreIdentity) {
     name.value = value.name || props.workspaceName;
@@ -207,8 +230,8 @@ async function loadMarketRecommendations(id = preview.value?.companyId): Promise
 
 function scheduleRefresh(): void {
   clearTimeout(timer);
-  if (!disposed && pending.value && !starting.value && !sessionExpired.value) {
-    timer = setTimeout(() => { void refreshPreview(); }, 3000);
+  if (!disposed && (pending.value || deepRunning.value) && !starting.value && !sessionExpired.value) {
+    timer = setTimeout(() => { void refreshPreview(); }, deepRunning.value ? 5000 : 3000);
   }
 }
 
@@ -216,7 +239,7 @@ async function refreshPreview(restoreIdentity = false): Promise<void> {
   if (!currentSession()) return;
   const sequence = ++request;
   try {
-    const response = await gainosApi.onboardingPreview();
+    const response = await gainosApi.onboardingPreview({ silentErrorToast: deepRunning.value });
     if (disposed || sequence !== request || !currentSession()) return;
     previewError.value = '';
     if (response?.started) {
@@ -300,14 +323,34 @@ function closeSource(): void {
   uploadingAfterWebsiteFailure.value = false;
 }
 
+// 启航清单仅向管理员挂载此表单，重试仍由服务端校验权限。
+async function retryDeep(): Promise<void> {
+  const id = preview.value?.companyId;
+  if (!id || starting.value || saving.value || !currentSession()) return;
+  starting.value = true;
+  deepWarning.value = '';
+  ++request;
+  try {
+    await gainosApi.retryCompanyUnderstanding(id, newAttemptId(), { stage: 'deep' });
+    if (!disposed && currentSession()) await refreshPreview();
+  } catch (failure) {
+    if (!disposed) deepWarning.value = deepFailureText(failure);
+  } finally {
+    starting.value = false;
+    scheduleRefresh();
+  }
+}
+
 async function start(manual = false): Promise<void> {
   if (!currentSession() || !name.value.trim() || starting.value || saving.value || (!manual && !canStart.value)) return;
   error.value = '';
   starting.value = true;
+  deepWarning.value = '';
+  const replacing = deepRunning.value && !duplicate.value && Boolean(normalizedSource.value.normalizedUrl);
   ++request;
   clearTimeout(timer);
   try {
-    if ((pending.value || uploadingAfterWebsiteFailure.value) && preview.value) {
+    if ((pending.value || duplicate.value || uploadingAfterWebsiteFailure.value) && preview.value) {
       if (queueFiles(preview.value.companyId)) closeSource();
       return;
     }
@@ -318,7 +361,7 @@ async function start(manual = false): Promise<void> {
       ...(source ? { website: source } : {}),
       ...(brief ? { productDescription: brief } : {}),
       ...(manual ? { manual: true } : {}),
-    });
+    }, Boolean(deepState.value && deepState.value !== 'not_started'));
     if (!currentSession()) return;
     if (!response?.preview?.companyId) {
       if (!disposed) error.value = $t('gainosOb.setup.previewFailed');
@@ -330,12 +373,15 @@ async function start(manual = false): Promise<void> {
     }
     if (source) url.value = source;
     previewError.value = '';
+    if (websiteKey(source) !== websiteKey(preview.value?.website)) initialCandidates.value = [];
+    deepNotice.value = replacing ? $t('gainosOb.deep.replaced') : '';
     applyPreview(response.preview);
     emit('draft', response.preview.companyId);
     if (queueFiles(response.preview.companyId)) editingSource.value = false;
     void loadMarketRecommendations(response.preview.companyId);
   } catch (failure) {
-    if (!disposed) error.value = failureText(failure).title;
+    if (!disposed && deepState.value && deepState.value !== 'not_started') deepWarning.value = deepFailureText(failure);
+    else if (!disposed) error.value = failureText(failure).title;
   } finally {
     if (!disposed) {
       starting.value = false;
@@ -419,6 +465,17 @@ async function save(): Promise<void> {
     </Alert>
     <Alert v-if="error" class="setup-intake__error" data-gs="setup-error" type="error" show-icon :message="error" />
 
+    <Alert v-if="deepRunning" data-gs="deep-running" type="info" show-icon :message="$t('gainosOb.deep.setupRunning')" />
+    <Alert v-else-if="deepState === 'failed'" data-gs="deep-failed" type="warning" show-icon :message="$t('gainosOb.deep.setupFailed')">
+      <template #action>
+        <Button size="small" data-gs="deep-retry" :loading="starting" :disabled="saving || sessionExpired" @click="retryDeep">
+          {{ $t('gainosOb.deep.retry') }}
+        </Button>
+      </template>
+    </Alert>
+    <Alert v-if="deepNotice" data-gs="deep-notice" type="success" show-icon closable :message="deepNotice" @close="deepNotice = ''" />
+    <Alert v-if="deepWarning" data-gs="deep-warning" type="warning" show-icon closable :message="deepWarning" @close="deepWarning = ''" />
+
     <form v-if="!initialLoading && sourceOpen" class="setup-intake__block" data-gs="setup-source" @submit.prevent="start()">
       <div :class="{ 'setup-intake__columns': !uploadingAfterWebsiteFailure }">
         <div v-if="!uploadingAfterWebsiteFailure" class="setup-intake__fields">
@@ -437,6 +494,8 @@ async function save(): Promise<void> {
               :placeholder="$t(mode === 'store' ? 'gainos.onboarding.storeUrlPlaceholder' : 'gainos.onboarding.websitePlaceholder')"
               data-gs="setup-website" />
           </label>
+          <p v-if="duplicate" data-gs="deep-duplicate" class="setup-intake__muted">{{ $t('gainosOb.deep.duplicate') }}</p>
+          <p v-else-if="deepRunning && sourceValid && url.trim()" class="setup-intake__muted">{{ $t('gainosOb.deep.replaceHint') }}</p>
           <p v-if="url.trim() && !sourceValid" class="setup-intake__warning">
             {{ $t(mode === 'store' ? 'gainos.onboarding.storeUrlInvalid' : 'gainos.onboarding.websiteInvalidHint') }}
           </p>
@@ -472,7 +531,7 @@ async function save(): Promise<void> {
       </div>
       <div class="setup-intake__actions">
         <Button type="primary" html-type="submit" :loading="starting" :disabled="!canStart && !starting" data-gs="setup-start">
-          {{ $t(uploadingAfterWebsiteFailure ? 'gainosOb.setup.uploadMaterials' : pending ? 'gainosOb.setup.uploadMore' : 'gainosOb.setup.start') }}
+          {{ $t(uploadingAfterWebsiteFailure ? 'gainosOb.setup.uploadMaterials' : pending || (duplicate && files.length) ? 'gainosOb.setup.uploadMore' : 'gainosOb.setup.start') }}
         </Button>
         <Button v-if="!pending && !preview" type="text" :disabled="!name.trim() || starting || sessionExpired" data-gs="setup-manual" @click="start(true)">
           {{ $t('gainos.onboarding.noWebsite') }}
@@ -489,7 +548,7 @@ async function save(): Promise<void> {
       <p v-if="pending" class="setup-intake__status" role="status">{{ $t('gainosOb.setup.pending') }}</p>
       <Alert v-else-if="preview.state === 'ready' && preview.partial" type="warning" show-icon
         data-gs="setup-understanding-partial" :message="$t('gainosOb.setup.partialTitle')" />
-      <p v-else-if="preview.state === 'ready'" class="setup-intake__status">{{ $t('gainos.onboarding.previewTitle') }}</p>
+      <p v-else-if="preview.state === 'ready' && !deepRunning && deepState !== 'failed'" class="setup-intake__status">{{ $t('gainos.onboarding.previewTitle') }}</p>
       <Alert v-else-if="preview.state === 'failed'" type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')"
         :description="$t(websiteUnreadable ? 'gainosOb.setup.websiteUnreadableHint' : 'gainosOb.setup.failedHint')">
         <template #action>
