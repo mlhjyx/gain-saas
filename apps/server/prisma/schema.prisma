@@ -92,6 +92,8 @@ model Workspace {
   followupMessageSubjects FollowupMessageSubject[]
 
   followupOutcomeEvents FollowupOutcomeEvent[]
+  onboardingSuggestions CompanyOnboardingSuggestion[]
+  contactLookupRequests ContactLookupRequest[]
 
   @@map("workspace")
 }
@@ -2341,4 +2343,59 @@ model ContentEvidenceDraft {
   @@index([workspaceId,purpose,textHash])
   @@index([workspaceId,actionKey])
   @@map("content_evidence_draft")
+}
+
+/// 成员提交的建档与企业资料修改建议（S-150），最终确认归管理员。
+model CompanyOnboardingSuggestion {
+  id              String    @id @default(uuid()) @db.Uuid
+  workspaceId     String    @map("workspace_id") @db.Uuid
+  companyId       String?   @map("company_id") @db.Uuid
+  baseVersion     Int?      @map("base_version")
+  kind            String    @db.VarChar(32)
+  payload         Json
+  note            String?   @db.VarChar(500)
+  status          String    @default("PENDING") @db.VarChar(32)
+  submitterUserId String    @map("submitter_user_id") @db.Uuid
+  decidedByUserId String?   @map("decided_by_user_id") @db.Uuid
+  decisionNote    String?   @map("decision_note") @db.VarChar(500)
+  decidedAt       DateTime? @map("decided_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, status, createdAt], map: "co_onboard_sug_ws_status_at_idx")
+  @@index([workspaceId, companyId, status], map: "co_onboard_sug_ws_company_idx")
+  @@index([workspaceId, submitterUserId, createdAt], map: "co_onboard_sug_ws_submitter_idx")
+  @@map("company_onboarding_suggestion")
+}
+
+/// 获分配成员发起的联系人查找/补强请求（S-156）：自动复用已有结果，新增费用需管理员授权。
+model ContactLookupRequest {
+  id                    String    @id @default(uuid()) @db.Uuid
+  workspaceId           String    @map("workspace_id") @db.Uuid
+  leadId                String    @map("lead_id") @db.Uuid
+  canonicalCompanyId    String    @map("canonical_company_id") @db.Uuid
+  companyName           String?   @map("company_name") @db.VarChar(200)
+  requesterUserId       String    @map("requester_user_id") @db.Uuid
+  requesterMembershipId String    @map("requester_membership_id") @db.Uuid
+  actionKind            String    @map("action_kind") @db.VarChar(32)
+  note                  String?   @db.VarChar(500)
+  status                String    @default("PENDING_APPROVAL") @db.VarChar(32)
+  reusedCount           Int       @default(0) @map("reused_count")
+  reusedSummary         Json?     @map("reused_summary")
+  requiresPaidExecution Boolean   @default(false) @map("requires_paid_execution")
+  decidedByUserId       String?   @map("decided_by_user_id") @db.Uuid
+  decisionNote          String?   @map("decision_note") @db.VarChar(500)
+  decidedAt             DateTime? @map("decided_at") @db.Timestamptz
+  executedAt            DateTime? @map("executed_at") @db.Timestamptz
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, leadId, createdAt], map: "contact_lookup_ws_lead_at_idx")
+  @@index([workspaceId, status, createdAt], map: "contact_lookup_ws_status_at_idx")
+  @@index([workspaceId, requesterUserId, createdAt], map: "contact_lookup_ws_req_at_idx")
+  @@map("contact_lookup_request")
 }

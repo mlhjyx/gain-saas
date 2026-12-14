@@ -1337,6 +1337,86 @@ export const ENGINE_ERROR_COPY = {
       next: 'Ask platform operations to configure the internal purge service token and retry.',
     },
   },
+  LEAD_ASSIGNMENT_REQUIRED: {
+    title: '该线索已由其他成员负责',
+    why: '线索已有负责人时，决策人公开职务、来源与联系人查找请求仅负责人和空间管理员可用；公司公开渠道仍可正常查看。',
+    next: '如需查看或跟进，请联系管理员调整负责人。',
+    en: {
+      title: 'Lead is assigned to another member',
+      why: 'When a lead has an assigned owner, public decision-maker roles, sources, and contact lookup requests are limited to the owner and admins. Public company channels remain visible.',
+      next: 'Ask a workspace admin to reassign the lead if you need access.',
+    },
+  },
+  LOOKUP_ALREADY_EXECUTING: {
+    title: '该联系人查找请求正在执行中',
+    why: '已有管理员触发了本次付费查找，系统已锁定请求以防重复扣费。',
+    next: '请稍后刷新联系人面板查看执行结果，不要重复点击。',
+    en: {
+      title: 'This contact lookup request is already running',
+      why: 'Another admin already started this paid lookup, and the request is locked to prevent duplicate charges.',
+      next: 'Refresh the contacts panel shortly instead of clicking again.',
+    },
+  },
+  LOOKUP_EXECUTION_UNCERTAIN: {
+    title: '付费联系人查找超时或结果未确认',
+    why: '上游执行超时或服务中途重启，系统已将其标记为结果待核实以防自动重复扣费。',
+    next: '请先刷新并核实是否已经返回联系人结果；如已有结果请选择「核实后关闭」，确认未执行时可用同一防重复标识重新执行。',
+    en: {
+      title: 'Paid contact lookup timed out or returned an uncertain state',
+      why: 'The previous execution timed out or was interrupted, so the request is marked uncertain to prevent automatic duplicate billing.',
+      next: 'Refresh and verify whether contacts were already returned. Choose Verify & close if handled, or retry with the same idempotency key.',
+    },
+  },
+  SUGGESTION_ALREADY_APPLYING: {
+    title: '该资料建议正在写入中',
+    why: '另一位管理员正在将这条建议写入企业档案。',
+    next: '请稍后刷新页面查看最新档案；若超过 10 分钟仍未完成，可重新点击采纳。',
+    en: {
+      title: 'This profile suggestion is already being applied',
+      why: 'Another admin is currently writing this suggestion to the company profile.',
+      next: 'Refresh shortly to see the updated profile. If it stays stuck for over 10 minutes, you can approve it again.',
+    },
+  },
+  CONTACT_ACCESS_RESTRICTED: {
+    title: '该线索处于受限状态，不能查找联系人',
+    why: '该线索已被禁联或命中制裁复核限制。',
+    next: '请先联系管理员核查禁联或制裁状态。',
+    en: {
+      title: 'Contact lookup is restricted for this lead',
+      why: 'This lead is currently suppressed or on a sanctions hold.',
+      next: 'Ask an admin to review its suppression or sanctions status first.',
+    },
+  },
+  REQUEST_ALREADY_DECIDED: {
+    title: '该联系人查找请求已处理',
+    why: '请求已经被批准、执行或驳回。',
+    next: '请刷新列表查看最新状态。',
+    en: {
+      title: 'This contact lookup request was already decided',
+      why: 'The request has already been approved, executed, or declined.',
+      next: 'Refresh the list to view the latest status.',
+    },
+  },
+  SUGGESTION_ALREADY_DECIDED: {
+    title: '该资料修改建议已处理',
+    why: '建议已经被管理员确认或驳回。',
+    next: '请刷新列表查看最新状态。',
+    en: {
+      title: 'This profile suggestion was already decided',
+      why: 'An admin has already approved or declined this suggestion.',
+      next: 'Refresh the list to see the latest status.',
+    },
+  },
+  COMPANY_REFERENCE_MISSING: {
+    title: '线索缺少买家主体编号',
+    why: '该线索尚未绑定有效的买家企业档案，暂时无法发起联系人查找。',
+    next: '请稍后刷新线索档案包，或联系管理员核对线索数据。',
+    en: {
+      title: 'Missing buyer company reference',
+      why: 'This lead does not have a valid buyer company reference yet.',
+      next: 'Refresh the lead package later or ask an admin to check the lead record.',
+    },
+  },
 } as const satisfies Record<string, ErrorCopy>;
 
 export type EngineErrorCode = keyof typeof ENGINE_ERROR_COPY;
