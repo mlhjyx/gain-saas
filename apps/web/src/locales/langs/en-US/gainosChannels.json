@@ -134,7 +134,26 @@
     "disableImpact": "Disable {account} ({platform}) to stop new posts. You can still view its publishing history.",
     "unbindImpact": "Remove publishing authorization for {account} from this workspace. You can still view its publishing history.",
     "instagramHint": "Connect an Instagram professional account (Business or Creator) to let members publish a single image or a Reel.",
-    "instagramReconnectHint": "If the reconnected account differs from the current binding, reauthorize or disconnect and connect again."
+    "instagramReconnectHint": "If the reconnected account differs from the current binding, reauthorize or disconnect and connect again.",
+    "allChannels": "All channels",
+    "connectNewChannel": "Connect new channel",
+    "connectSubtitle": "Choose a third-party platform to connect",
+    "addChannel": "Add channel",
+    "connectablePlatforms": "Available platforms",
+    "channelCount": "{count} channels",
+    "qrBindBadge": "QR link",
+    "proAccountBadge": "Pro only",
+    "unavailableBadge": "Unavailable",
+    "moreActions": "More",
+    "bulkDelete": "Bulk disconnect",
+    "bulkSelectAll": "Select all",
+    "bulkSelectedCount": "{count} selected",
+    "bulkUnbind": "Disconnect selected ({count})",
+    "bulkConfirmTitle": "Confirm bulk disconnect",
+    "bulkConfirmImpact": "Disconnect {count} selected channel accounts from this workspace and stop new publishing. Past publishing history remains viewable.",
+    "bulkConfirmWhatsAppNote": "Selected accounts include personal WhatsApp; unlinking disconnects the device and releases the number once confirmed without deleting workspace inbox history. Re-linking the same number restores its conversations.",
+    "bulkUnboundAll": "Disconnected {count} channel accounts.",
+    "bulkUnboundPartial": "Disconnected {succeeded} accounts, {failed} failed: {details}"
   },
   "personalWhatsApp": {
     "title": "Personal WhatsApp (unofficial personal account, pilot only)",
@@ -176,12 +195,12 @@
       "done": "Done"
     },
     "actions": {
-      "reconnect": "Reconnect",
+      "reconnect": "Reauthorize",
       "continueScan": "Continue scanning",
-      "rescan": "Scan again",
+      "rescan": "Reauthorize",
       "logout": "Log out device",
-      "disconnect": "Disconnect",
-      "unbind": "Unlink"
+      "disconnect": "Disconnect session",
+      "unbind": "Disconnect"
     },
     "rescanImpact": "Scanning again creates a new QR code. Once the new device confirms, the current connection is revoked and the phone must confirm again.",
     "logoutImpact": "Logging out the device revokes the current connection; scan again to send and receive messages. The account and history mappings are kept.",
