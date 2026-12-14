@@ -75,7 +75,7 @@ import {
 } from './outreach-smtp.transport.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
-import { coolingDrafts, heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 
 const OPTED_OUT_CODE = 'OUTREACH_OPTED_OUT';
 
@@ -2056,7 +2056,6 @@ export class OutreachSendService {
 
       const replyId = currentDraft.contactReplyStopId;
       // 交接前在 reply-stop 锁内复查：预检之后才提交的待核也能拦下，且记为跳过，解除后不会自动补发。
-      const cooling = (await coolingDrafts(tx, workspaceId, [draft], this.crypto)).size > 0;
       const reviewHeld = (await heldReviewDrafts(tx, workspaceId, [draft], this.crypto)).size > 0;
       const consent = await tx.outreachConsent.findFirst({
         where: { workspaceId, contactRef: draft.contactRef, channel: 'email' },
@@ -2075,7 +2074,6 @@ export class OutreachSendService {
         : stoppedByReply ? job!.lastError
         : reviewHeld ? (localDecision.code === OPTED_OUT_CODE ? OPTED_OUT_CODE
           : precedesReviewHold(skip?.code) ?? RECIPIENT_REVIEW_HOLD)
-        : cooling && localDecision.code !== OPTED_OUT_CODE ? precedesReviewHold(skip?.code) ?? 'OUTREACH_REPLY_COOLDOWN'
           : !localDecision.allowed ? localDecision.code ?? 'JURISDICTION_REVIEW_REQUIRED' : skip?.code;
       if (skipCode === 'JURISDICTION_REVIEW_REQUIRED' || skipCode === ELIGIBILITY_DISABLED.code ||
         skipCode === 'FOLLOWUP_DELIVERY_NOT_VERIFIED' || skipCode === 'OUTREACH_CONSENT_NOT_VERIFIED' ||
@@ -2563,8 +2561,6 @@ export class OutreachSendService {
     // 确保受限草稿记为跳过，同时不遮住既有永久停联。
     const reviewHeld = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       heldReviewDrafts(tx, tenant.workspaceId, drafts, this.crypto));
-    const cooling = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      coolingDrafts(tx, tenant.workspaceId, drafts, this.crypto));
     const heldDraftIds = new Set<string>();
     for (const draft of drafts) {
       if (holdout.has(draft.contactRef)) {
@@ -2588,12 +2584,12 @@ export class OutreachSendService {
         usPostalAddress: this.config.OUTREACH_US_POSTAL_ADDRESS,
         frSourceNotice: this.config.OUTREACH_FR_SOURCE_NOTICE,
       });
-      if (decision.code !== OPTED_OUT_CODE && (reviewHeld.has(draft.id) || cooling.has(draft.id))) {
+      if (decision.code !== OPTED_OUT_CODE && reviewHeld.has(draft.id)) {
         heldDraftIds.add(draft.id);
         result.set(draft.id, {
           skip: {
-            code: reviewHeld.has(draft.id) ? RECIPIENT_REVIEW_HOLD : 'OUTREACH_REPLY_COOLDOWN',
-            message: reviewHeld.has(draft.id) ? '该收件人有待核或已确认的拒联，暂不发送' : '对方暂不需要，冷却期内不发信',
+            code: RECIPIENT_REVIEW_HOLD,
+            message: '该收件人有待核或已确认的拒联，暂不发送',
             countryCode: normalizeCountry(draft.countryCode),
             jurisdictionPolicy: decision.policy,
           },

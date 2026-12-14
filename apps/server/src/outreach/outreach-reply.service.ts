@@ -1,9 +1,7 @@
 import { recipientDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
-import { APP_CONFIG } from '../shared/config.module.js';
-import type { AppConfig } from '../config/configuration.js';
-import { BadRequestException, Inject, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import {
   OutreachReplyClassification,
@@ -27,7 +25,7 @@ import {
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
-import { heldReviewDrafts, reviewAddressKey } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -40,7 +38,7 @@ export interface OutreachReplyInput {
   contactRef: string;
   recipientEmail?: string | null;
   kind?: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT';
-  classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN';
+  classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN';
   subject?: string | null;
   snippet?: string | null;
   externalId?: string | null;
@@ -60,9 +58,7 @@ export interface OutreachReplyInput {
   /** 可选：非 PII 回复意图标签（如 POSITIVE_INTEREST / REQUEST_QUOTE / REFERRAL）。 */
   replyIntent?: string | null;
   /**
-   * 是否写 OPT_OUT 同意。未显式传入时按意图判定：
-   * UNSUBSCRIBE / COMPLAINT / BOUNCE 写 OPT_OUT；
-   * POSITIVE / NEUTRAL / OUT_OF_OFFICE / UNKNOWN 正常回复绝不误写 OPT_OUT。
+   * 退信是否写 OPT_OUT。明确退订和投诉始终写入，普通 REPLY 不写入。
    */
   suppress?: boolean;
 }
@@ -72,12 +68,8 @@ function shouldAutoStopCompanyQueue(
   classification: OutreachReplyClassification,
 ): boolean {
   if (kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT') return true;
-  if (kind === 'REPLY') return classification !== 'OUT_OF_OFFICE';
+  if (kind === 'REPLY') return !['OUT_OF_OFFICE', 'NEGATIVE', 'DELETION_REQUEST'].includes(classification);
   return false;
-}
-
-function shouldSuppressByDefault(kind: OutreachReplyKind): boolean {
-  return kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' || kind === 'BOUNCE';
 }
 
 /**
@@ -95,18 +87,15 @@ export class OutreachReplyService {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly engine?: EngineHttp,
-    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
     workspaceId: string,
     row: T,
   ): T {
-    // The server-side blind index is never part of a reply response.
-    const { cooldownKey: _key, ...visible } = row as T & { cooldownKey?: string | null };
-    if (!this.crypto || !row.recipientEmail) return visible as T;
+    if (!this.crypto || !row.recipientEmail) return row;
     return {
-      ...(visible as T),
+      ...row,
       recipientEmail: this.crypto.decryptNullableField(
         workspaceId,
         row.recipientEmail,
@@ -116,11 +105,10 @@ export class OutreachReplyService {
   }
 
   async record(tenant: OutreachTenant, input: OutreachReplyInput) {
-    const { reply, manualUserSuppression, suppressionQueueId } = await this.persistReply(
+    const { reply, manualUserSuppression } = await this.persistReply(
       requireOutreachUser(tenant),
       input,
     );
-    if (suppressionQueueId) await this.syncQueuedSuppression(suppressionQueueId);
     if (manualUserSuppression) {
       await this.syncManualUserSuppression(
         manualUserSuppression.tenant,
@@ -214,12 +202,8 @@ export class OutreachReplyService {
     if (saoId !== null && !UUID_RE.test(saoId)) {
       invalid('VALIDATION_ERROR', 'saoId must be a UUID');
     }
-    const decline = kind === 'REPLY' && classification === 'NEGATIVE';
-    const shouldSuppress = !decline && (input.suppress ?? shouldSuppressByDefault(kind));
-    // Freeze the deadline on the original reply. Retries and later configuration changes do not extend it.
-    const cooldownUntil = decline ? new Date(Math.min(receivedAt.getTime(), Date.now()) +
-      (this.config?.OUTREACH_REPLY_COOLDOWN_DAYS ?? 30) * 86_400_000) : null;
-    const address = recipientEmail && canonicalizeSuppressionChannel('email', recipientEmail);
+    const shouldSuppress = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
+      (kind === 'BOUNCE' && (input.suppress ?? input.hardBounce ?? true));
 
     const shouldAutoStop = !origin?.deliveryNotice && shouldAutoStopCompanyQueue(kind, classification);
     const commandId = outcomeCommandId(input.commandId);
@@ -277,8 +261,6 @@ export class OutreachReplyService {
           workspaceId: workspaceId,
           contactRef: input.contactRef,
           recipientEmail: storedEmail,
-          cooldownUntil,
-          cooldownKey: cooldownUntil && address ? reviewAddressKey(this.crypto, workspaceId, address) : null,
           kind,
           classification,
           subject,
@@ -290,11 +272,6 @@ export class OutreachReplyService {
       let consentChange: { id: string; createdAt: Date } | null = null;
       let suppressionQueueId: string | null = null;
       let manualUserSuppression: { tenant: OutreachTenant; email: string } | null = null;
-      if (cooldownUntil && cooldownUntil > new Date() && address && this.globalSuppression) {
-        suppressionQueueId = await this.globalSuppression.enqueueWorkspaceSuppressionTx(
-          tx, workspaceId, address, 'reply_cooldown', 'gain-saas:reply', cooldownUntil,
-        );
-      }
       if (shouldSuppress) {
         const compliance = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT';
         const previous = compliance ? await tx.outreachConsent.findFirst({
@@ -425,7 +402,7 @@ export class OutreachReplyService {
                 : d.recipientEmail;
               isSameDomain = recipientDomain(plain) === targetCorpDomain;
             }
-            if (isSameContact || (!decline && !input.addressOnly && (isSameCompany || isSameDomain))) {
+            if (isSameContact || (!input.addressOnly && (isSameCompany || isSameDomain))) {
               matchedDraftIds.push(d.id);
               if (!isSameContact && (d.status === 'APPROVED' || d.status === 'FAILED')) {
                 siblingIds.push(d.id);
@@ -505,7 +482,7 @@ export class OutreachReplyService {
         });
       }
       // 12-3 接缝：只有 REPLY 且显式给了 SAO 时回写弱信号，sourceEventId=reply.id 保证幂等。
-      if (legacy && saoId && kind === 'REPLY' && shouldAutoStop) {
+      if (legacy && saoId && kind === 'REPLY' && !origin?.deliveryNotice && classification !== 'OUT_OF_OFFICE') {
         const existing = await tx.opportunityOutcome.findUnique({
           where: { saoId_sourceEventId: { saoId, sourceEventId: reply.id } },
           select: { id: true },
@@ -617,9 +594,9 @@ export class OutreachReplyService {
     }
     const decrypted = this.decryptReplyRow(tenant.workspaceId, reply);
     return buildReplyCopilotDraft({
-      // 退订、投诉、退信与明确拒绝的回信保留原有提示，地址受限只拦本来会出销售草稿的回信。
+      // 普通拒绝本身不禁联，已有地址限制仍优先。
       recipientReview: !!recipientReview ||
-        (addressHeld && decrypted.kind === 'REPLY' && decrypted.classification !== 'NEGATIVE'),
+        (addressHeld && decrypted.kind === 'REPLY'),
       replyId: decrypted.id,
       kind: decrypted.kind,
       classification: decrypted.classification,

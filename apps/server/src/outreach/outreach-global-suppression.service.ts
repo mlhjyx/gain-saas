@@ -8,7 +8,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 
-export type WorkspaceServiceSuppressionReason = 'unsubscribe_link' | 'unsubscribe' | 'complaint' | 'reply_cooldown';
+export type WorkspaceServiceSuppressionReason = 'unsubscribe_link' | 'unsubscribe' | 'complaint';
 
 type PendingSuppression = {
   id: string;
@@ -16,7 +16,6 @@ type PendingSuppression = {
   recipient_secret: string;
   reason: string | null;
   actor_id: string | null;
-  cooldown_until: Date | null;
 };
 type GateStatus = { pending_count: bigint; revision: bigint };
 type RetryableSyncFailure =
@@ -37,7 +36,7 @@ export const GLOBAL_SUPPRESSION_CHANGED = 'OUTREACH_GLOBAL_SUPPRESSION_CHANGED';
 export const GLOBAL_SUPPRESSION_GATE_UNAVAILABLE = 'OUTREACH_GLOBAL_SUPPRESSION_GATE_UNAVAILABLE';
 
 function normalizeSyncReason(reason: string | null | undefined): WorkspaceServiceSuppressionReason {
-  if (reason === 'reply_cooldown' || reason === 'complaint' || reason === 'unsubscribe' || reason === 'unsubscribe_link') {
+  if (reason === 'complaint' || reason === 'unsubscribe' || reason === 'unsubscribe_link') {
     return reason;
   }
   return 'unsubscribe_link';
@@ -90,7 +89,6 @@ export class OutreachGlobalSuppressionService {
     recipientEmail: string,
     reason: WorkspaceServiceSuppressionReason,
     actorId?: string | null,
-    until?: Date,
   ): Promise<string | null> {
     const canonicalEmail = canonicalizeSuppressionChannel('email', recipientEmail);
     if (!canonicalEmail) {
@@ -106,11 +104,10 @@ export class OutreachGlobalSuppressionService {
     );
     const resolvedActor = actorId?.trim() || defaultActorForReason(reason);
     const [queued] = await tx.$queryRaw<Array<{ id: string | null }>>`
-      SELECT public.app_enqueue_workspace_suppression_v2(
+      SELECT public.app_enqueue_workspace_suppression(
         ${recipientSecret}::text,
         ${reason}::text,
-        ${resolvedActor}::text,
-        ${until ?? null}::timestamptz
+        ${resolvedActor}::text
       ) AS id
     `;
     return queued?.id ?? null;
@@ -139,8 +136,8 @@ export class OutreachGlobalSuppressionService {
   private async drain(limit: number, id: string | null): Promise<void> {
     const claim = randomUUID();
     const rows = await this.prisma.$queryRaw<PendingSuppression[]>`
-      SELECT id, crypto_workspace_id, recipient_secret, reason, actor_id, cooldown_until
-      FROM public.app_claim_workspace_suppression_v2(${claim}::uuid, ${limit}::integer, ${id}::uuid)
+      SELECT id, crypto_workspace_id, recipient_secret, reason, actor_id
+      FROM public.app_claim_workspace_suppression(${claim}::uuid, ${limit}::integer, ${id}::uuid)
     `;
 
     for (const row of rows) {
@@ -157,11 +154,6 @@ export class OutreachGlobalSuppressionService {
   }
 
   private async deliver(row: PendingSuppression): Promise<DeliverySettlement> {
-    const until = row.cooldown_until;
-    if (row.reason === 'reply_cooldown') {
-      if (!until) return { outcome: 'RETRY', failureCode: 'ENGINE_REJECTED' };
-      if (until.getTime() <= Date.now()) return { outcome: 'SYNCED', failureCode: null };
-    }
     const token = this.config.OUTREACH_ENGINE_SERVICE_TOKEN;
     if (!token) return { outcome: 'RETRY', failureCode: 'TOKEN_UNAVAILABLE' };
     let email: string;
@@ -190,7 +182,6 @@ export class OutreachGlobalSuppressionService {
             value: email,
             reason,
             actorId,
-            ...(until ? { cooldownUntil: until.toISOString() } : {}),
           }),
         },
       );
@@ -206,8 +197,6 @@ export class OutreachGlobalSuppressionService {
         }
         return { outcome: 'RETRY', failureCode: 'ENGINE_REJECTED' };
       }
-      // A rolling upgrade can leave the engine on the old enum. Retain the row for replay.
-      if (response.status === 400 && until) return { outcome: 'RETRY', failureCode: 'ENGINE_REJECTED' };
       if (response.status === 400) {
         const errBody = (await response.json().catch(() => null)) as {
           error?: { code?: unknown };
@@ -229,10 +218,9 @@ export class OutreachGlobalSuppressionService {
       }
       if (!response.ok) return { outcome: 'RETRY', failureCode: 'ENGINE_REJECTED' };
       const body = (await response.json().catch(() => null)) as {
-        data?: { suppression?: { id?: unknown; active?: unknown; reason?: unknown } };
+        data?: { suppression?: { id?: unknown; active?: unknown } };
       } | null;
       return body?.data?.suppression?.active === true &&
-        (!until || body.data.suppression.reason === 'reply_cooldown') &&
         typeof body?.data?.suppression?.id === 'string'
         ? { outcome: 'SYNCED', failureCode: null }
         : { outcome: 'RETRY', failureCode: 'ENGINE_INVALID_ACK' };

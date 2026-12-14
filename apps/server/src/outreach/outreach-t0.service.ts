@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { coolingDrafts, heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 import { OutreachCallsService } from './outreach-calls.service.js';
 import { OUTREACH_DNC_CHECKER, type OutreachTenant } from './outreach-consent.service.js';
 import {
@@ -306,18 +306,14 @@ export class OutreachT0Service {
 
     // 疑似拒联待核或已确认拒联的地址：人工邮件通道同样受限（开关关闭后仍生效）。
     let reviewHeld = false;
-    let cooling = false;
     if (rawEmail.includes('@')) {
       try {
-        cooling = (await this.prisma.withWorkspace(tenant.workspaceId, tx =>
-          coolingDrafts(tx, tenant.workspaceId, [{ id: rawEmail, recipientEmail: rawEmail, contactRef: consentTarget }], this.crypto))).size > 0;
         reviewHeld = (await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
           heldReviewDrafts(tx, tenant.workspaceId, [rawEmail, canonicalEmail ?? rawEmail].map(recipientEmail => ({ id: rawEmail, recipientEmail, companyName: input.companyName })), this.crypto))).size > 0;
       } catch {
         dncCheckFailed = true;
       }
     }
-    if (cooling && !suppressionReasons.includes('tenant:reply_cooldown')) suppressionReasons.push('tenant:reply_cooldown');
     if (reviewHeld) suppressionReasons.push('tenant:recipient_review');
 
     const evaluation = evaluateT0Channels({
@@ -332,7 +328,7 @@ export class OutreachT0Service {
       formUrl: input.formUrl,
       consentStatus,
       suppressed: leadOrConsentSuppressed,
-      emailSuppressed: Boolean(emailHit?.suppressed) || reviewHeld || cooling,
+      emailSuppressed: Boolean(emailHit?.suppressed) || reviewHeld,
       phoneSuppressed: Boolean(phoneHit?.suppressed),
       whatsappSuppressed: Boolean(whatsappHit?.suppressed),
       sanctionsHold,
@@ -344,8 +340,8 @@ export class OutreachT0Service {
       consentStatus,
       suppressionReasons,
       channelSuppressions: {
-        email: (reviewHeld || cooling) && !emailHit?.suppressed ? {
-          suppressed: true, reason: reviewHeld ? 'recipient_review' : 'reply_cooldown', actorId: null, suppressedAt: null, revocable: false, scope: 'workspace',
+        email: reviewHeld && !emailHit?.suppressed ? {
+          suppressed: true, reason: 'recipient_review', actorId: null, suppressedAt: null, revocable: false, scope: 'workspace',
         } : toSuppressionStatus(emailHit),
         phone: toSuppressionStatus(phoneHit),
         whatsapp: toSuppressionStatus(whatsappHit),

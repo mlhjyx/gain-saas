@@ -21,7 +21,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { coolingDrafts, heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -152,7 +152,7 @@ export interface SavedT1SequenceView {
  * Phase 3 Track 3C — T1 完整外联服务层（零 schema 迁移，全部读写经 withWorkspace 守卫）：
  * 1. 发信通道就绪态只读检查（绝不回传 SMTP 凭据）；
  * 2. 发信域 SPF / DKIM / DMARC / MX 实时 DNS 体检（注入 Node dns/promises，单测 mock）；
- * 3. 2–4 轮自动跟进序列规划与实时硬终止重算（任何回信 / OPT_OUT / BOUNCE / SUPPRESSED / D3 立即停）；
+ * 3. 2–4 轮自动跟进序列规划与实时硬终止重算（需接手的回信 / OPT_OUT / BOUNCE / SUPPRESSED / D3 立即停）；
  */
 @Injectable()
 export class OutreachT1Service {
@@ -290,7 +290,7 @@ export class OutreachT1Service {
       dncCheckFailed = true;
     }
 
-    const { latestConsent, replies, recipientReviewHeld, cooling } = await this.prisma.withWorkspace(
+    const { latestConsent, replies, recipientReviewHeld } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
         const [consentRow, replyRows] = await Promise.all([
@@ -313,12 +313,10 @@ export class OutreachT1Service {
         ]);
         // 新建跟进计划与发送预检使用相同的地址和公司范围。
         const held = await heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, companyName }], this.crypto);
-        const cooled = await coolingDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, contactRef: input.contactRef }], this.crypto);
-        return { latestConsent: consentRow, replies: replyRows, cooling: cooled.size > 0, recipientReviewHeld: held.size > 0 };
+        return { latestConsent: consentRow, replies: replyRows, recipientReviewHeld: held.size > 0 };
       },
     );
 
-    emailSuppressed ||= cooling;
     const consentStatus: T0ConsentState =
       (latestConsent?.status as T0ConsentState | undefined) ?? 'MISSING';
 
@@ -384,8 +382,7 @@ export class OutreachT1Service {
       ...(blockedOtherChannels.length > 0 ? { blockedOtherChannels } : {}),
       channelSuppressions: {
         // 引擎禁联记录优先；只有未命中禁联时才标为待核受限。
-        email: !emailHit?.suppressed && cooling ? { ...RECIPIENT_REVIEW_EMAIL_STATUS, reason: 'reply_cooldown' }
-          : !emailHit?.suppressed && recipientReviewHeld ? RECIPIENT_REVIEW_EMAIL_STATUS : toStatus(emailHit),
+        email: !emailHit?.suppressed && recipientReviewHeld ? RECIPIENT_REVIEW_EMAIL_STATUS : toStatus(emailHit),
         phone: toStatus(phoneHit),
         whatsapp: toStatus(whatsappHit),
       },

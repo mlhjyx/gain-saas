@@ -272,7 +272,7 @@ export class OutreachIngestService {
       // Use the existing multilingual refusal signals for plain declines too.
       // A referral or a separate purchase request must survive a partial rejection.
       const plainDecline = verifiedSender && kind === 'REPLY' && !automatic && !review &&
-        !assessment?.mixed && intent?.classification !== 'POSITIVE' &&
+        !assessment?.mixed && intent?.classification !== 'POSITIVE' && intent?.classification !== 'DELETION_REQUEST' &&
         assessment?.signals.some(signal => signal.source === 'body' && signal.id === 'refusal.decline');
       const effectiveIntent = plainDecline
         ? { intent: 'NEGATIVE_DECLINE', classification: 'NEGATIVE', referredEmails: [] } as const

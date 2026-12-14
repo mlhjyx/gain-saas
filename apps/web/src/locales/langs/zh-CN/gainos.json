@@ -58,7 +58,7 @@
   "replies": {
     "tab": "回复",
     "title": "回复收件箱",
-    "subtitle": "买家的回复、退信与退订都会出现在这里；任何回复都会让相关发送立即停止。",
+    "subtitle": "明确退订会停止发信。普通拒绝和单独删除资料的请求不自动停发，删除请求需人工处理。",
     "empty": "还没有收到回复。首次发送后，回复与退信会出现在这里。",
     "colTime": "时间",
     "colRecipient": "收件人",
@@ -67,7 +67,8 @@
     "class": {
       "POSITIVE": "有意向",
       "NEUTRAL": "中性",
-      "NEGATIVE": "明确拒绝",
+      "NEGATIVE": "暂不感兴趣",
+      "DELETION_REQUEST": "删除资料 · 待人工处理",
       "OUT_OF_OFFICE": "自动回复",
       "UNKNOWN": "未分类"
     },
@@ -2351,7 +2352,7 @@
         "RETIRED": "已停用"
       },
       "seqTitle": "2–4 轮自动跟进序列规划（Day 0 / Day 3 / Day 7 / Day 14）",
-      "seqDesc": "支持规划 2–4 轮定时跟进；一旦收到任何买家回信、退订、退信、禁联命中或触发严格同意制红线，剩余轮次立即硬终止。",
+      "seqDesc": "支持规划 2–4 轮定时跟进。普通拒绝、删除资料请求和休假通知本身不停止跟进。退订、退信和禁联仍会拦截。",
       "seqRoundsLabel": "跟进轮次",
       "seqPhonePlaceholder": "电话号码（可选，用于禁联校验，如 +5511999998888）",
       "seqWhatsappPlaceholder": "WhatsApp 链接或号码（可选，用于禁联校验）",

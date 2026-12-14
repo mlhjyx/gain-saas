@@ -4,12 +4,12 @@
  * 明确退订、投诉（ARF）、退信（DSN）沿用原规则。所有空间里，只要来信本人可能拒绝联系或举报、
  * 又无法排除，就交给管理员看原件裁决，而不是直接写永久停联：
  * - 去掉引用、签名、免责声明和我方原文后，正文任意位置（含长回复中段）出现拒联或举报说法；
- * - 普通商业拒绝单独冷却，只有另含疑似退订或举报时才进入待核；
+ * - 普通商业拒绝只作分类，只有另含疑似退订或举报时才进入待核；
  * - 明确退订或投诉，但发件人不是原收件人，或字眼只在主题里；
  * 休假自动回复不产生待核。
  * 待核暂停向原发送地址发信，明确全公司请求还限制原公司，裁决权在管理员。本文件只产出规则编号与位置，不做任何写入。
  */
-import { complianceHtmlText, hasBuyerRequest, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
+import { deletionRequest, possibleContactRefusal, complianceHtmlText, hasBuyerRequest, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
 
 export const RECIPIENT_REVIEW_HOLD = 'OUTREACH_RECIPIENT_REVIEW_HOLD';
 export const RECIPIENT_REVIEW_EXCERPT_LIMIT = 4000;
@@ -111,6 +111,10 @@ const DISCLAIMER =
 const KEEP_CONTACT = /\b(?:do not|don't|never) (?:stop (?:contacting|e-?mailing|writing to) (?:our |the )?(?:company|team|staff|me|us)|(?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company))\b|(?:请)?(?:不要|别|不用)停止(?:联系|给|向)(?:我司|我们公司|我们|我)/gu;
 const NEUTRALIZE: readonly RegExp[] = [
   KEEP_CONTACT,
+  /\b(?:do not|don't|never) (?:delete|erase|remove) (?:my|our) (?:contact |personal )?(?:information|details|data|records|e-?mail|address)\b/gu,
+  /(?:请)?(?:不要|别|不用)(?:把|将)?我(?:们)?从[^，。]{0,18}(?:名单|列表)[中里]?(?:移除|删除|删掉)/gu,
+  /\b(?:remove|delete) (?:my|our|the) (?:[a-z-]+ ){0,2}(?:price|parts?|product|packing) lists?\b/gu,
+  /\b(?:we are|i am) not asking you to (?:erase|delete|remove) (?:my|our) (?:personal )?data\b/gu,
   /\b(?:do not|don't|never) (?:need|want|wish) to unsubscribe\b/gu,
   /\b(?:i am|we are) not asking you to (?:remove|block|suppress) our (?:entire |whole )?domain\b/gu,
   /\bremove our (?:entire |whole )?domain from (?:the |your )?(?:blacklist|exclusion list|blocklist|do-not-contact list)\b/gu,
@@ -197,7 +201,7 @@ function matchSegment(folded: string): string[] {
   let text = folded;
   text = text.replace(/\bavg\.? (?=monthly|annual|order|daily|weekly)|\bgdpr[- ]compliant\b/gu, ' ');
   for (const re of NEUTRALIZE) text = text.replace(re, ' ');
-  const hits: string[] = possibleWithdrawal(text) ? ['refusal.stop_contact'] : [];
+  const hits: string[] = possibleContactRefusal(text) || (!deletionRequest(text) && possibleWithdrawal(text)) ? ['refusal.stop_contact'] : [];
   for (const [id, re] of RULES) if (!hits.includes(id) && re.test(text)) hits.push(id);
   return hits;
 }
@@ -371,7 +375,11 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
     const kind: RecipientReviewKind = input.kind === 'COMPLAINT' || kindOf(found) === 'REPORT' ? 'REPORT' : 'REFUSAL';
     return { kind: 'REPLY', suppress: false, review: { kind, signals: found, legacyAction } };
   }
-  if (input.senderVerified && found.every(s => s.id === 'refusal.decline')) return legacy;
+  // A request to erase personal information is a manual task, never consent
+  // withdrawal by itself. Independent contact restrictions still require review.
+  if (input.classification === 'DELETION_REQUEST' && !found.some(s =>
+    s.id === 'refusal.stop_contact' || s.id === 'refusal.unsubscribe' || s.id === 'report.spam')) return legacy;
+  if (input.senderVerified && found.every(s => s.id === 'refusal.decline' && s.source === 'body')) return legacy;
   if (!input.senderVerified && input.classification === 'NEGATIVE') add('explicit.unverified_sender');
   if (!found.length) return legacy;
   return { kind: 'REPLY', suppress: false, review: { kind: kindOf(found) ?? 'REFUSAL', signals: found, legacyAction } };

@@ -58,7 +58,7 @@
   "replies": {
     "tab": "Replies",
     "title": "Reply inbox",
-    "subtitle": "Buyer replies, bounces and unsubscribes land here; any reply stops the related sending immediately.",
+    "subtitle": "Unsubscribes stop email. A decline or data deletion request alone does not stop email. Review deletion requests manually.",
     "empty": "No replies yet. After the first send, replies and bounces will appear here.",
     "colTime": "Time",
     "colRecipient": "Recipient",
@@ -68,6 +68,7 @@
       "POSITIVE": "Interested",
       "NEUTRAL": "Neutral",
       "NEGATIVE": "Declined",
+      "DELETION_REQUEST": "Data deletion · Review needed",
       "OUT_OF_OFFICE": "Auto-reply",
       "UNKNOWN": "Unclassified"
     },
@@ -2351,7 +2352,7 @@
         "RETIRED": "Retired"
       },
       "seqTitle": "2–4 round automated follow-up planner (Day 0 / 3 / 7 / 14)",
-      "seqDesc": "Schedules 2–4 follow-up rounds and hard-stops all remaining touches immediately upon any reply, opt-out, bounce, suppression, or strict country rule.",
+      "seqDesc": "Schedule 2–4 follow-ups. A decline, data deletion request or vacation notice alone does not stop them. Opt-outs, bounces and contact restrictions still apply.",
       "seqRoundsLabel": "Rounds",
       "seqPhonePlaceholder": "Phone number (optional, checked against suppression, e.g. +5511999998888)",
       "seqWhatsappPlaceholder": "WhatsApp URL or number (optional, checked against suppression)",
