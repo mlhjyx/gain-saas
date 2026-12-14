@@ -15,6 +15,7 @@ import { ChatCommandWorkerService } from '../chat/chat-command-worker.service.js
 import { ChatPlatformDeliveryWorkerService } from '../chat/chat-platform-delivery-worker.service.js';
 import { PublishWorker } from '../publishing/publish-worker.service.js';
 import { PostEngagementSyncWorker } from '../engagement/post-engagement-sync.worker.js';
+import { PersonalWhatsappService } from '../whatsapp/personal-whatsapp.service.js';
 import {
   buildChannelRuntimeManifest,
   computeChannelLoopBackoffMs,
@@ -73,6 +74,7 @@ export class ChannelWorker {
     private readonly chatHooks: ChatHooksService,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
     @Optional() private readonly postEngagementSync?: PostEngagementSyncWorker,
+    @Optional() private readonly personalWhatsapp?: PersonalWhatsappService,
   ) {}
 
   start(options?: { schema?: ChannelSchemaStatus }): ChannelRuntimeManifest {
@@ -136,6 +138,12 @@ export class ChannelWorker {
     if (this.postEngagementSync) {
       const engagementSync = this.postEngagementSync;
       this.schedule('post-engagement-sync', 'poll', this.config.worker.engagementPollMs, () => engagementSync.tick(workerId, publishStop.signal));
+    }
+    if (this.personalWhatsapp) {
+      const whatsapp = this.personalWhatsapp;
+      this.schedule('personal-whatsapp-unbind-cleanup', 'poll', this.config.worker.pollMs, async () => {
+        await whatsapp.recoverPendingUnbinds();
+      });
     }
   }
 

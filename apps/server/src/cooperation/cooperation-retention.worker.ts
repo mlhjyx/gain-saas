@@ -19,12 +19,8 @@ export class CooperationIntentRetentionWorker implements OnApplicationBootstrap,
   ) {}
 
   onApplicationBootstrap(): void {
-    // 紧急停用开关：只停这一个任务，不必回退整个 worker。
-    const enabled = (this.config.COOPERATION_INTENT_RETENTION_ENABLED ?? 'true').trim().toLowerCase();
-    if (['false', 'off', '0', 'no'].includes(enabled)) {
-      this.logger.warn('合作意向到期擦除已停用（COOPERATION_INTENT_RETENTION_ENABLED）');
-      return;
-    }
+    const enabled = this.config.COOPERATION_INTENT_RETENTION_ENABLED?.trim().toLowerCase();
+    if (!enabled || !['true', 'on', '1', 'yes'].includes(enabled)) return;
     const retentionMonths = this.retentionMonths();
     this.timer = setInterval(() => void this.run(retentionMonths), DAILY_INTERVAL_MS).unref();
     void this.run(retentionMonths);
