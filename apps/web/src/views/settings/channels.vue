@@ -264,6 +264,7 @@ const askImpact = computed(() => {
 const askDanger = computed(() => Boolean(ask.value));
 
 const startKeys = new Map<ChannelProvider, string>();
+const unbindKeys = new Map<string, string>();
 let selection: { key: string; signature: string } | undefined;
 let accountRequest = 0;
 let attemptRequest = 0;
@@ -518,6 +519,7 @@ function exitBulkMode() {
   bulkMode.value = false;
   bulkSelectedIds.value = [];
   bulkAskOpen.value = false;
+  unbindKeys.clear();
 }
 
 function toggleBulkItem(accountId: string, checked: boolean) {
@@ -550,8 +552,12 @@ function confirmBulkUnbind() {
     const failedDetails: string[] = [];
 
     for (const account of targets) {
+      const keySlot = `${account.id}:${account.resourceVersion}`;
+      const key = unbindKeys.get(keySlot) ?? crypto.randomUUID();
+      unbindKeys.set(keySlot, key);
       try {
-        await channelsApi.unbind(account.id);
+        await channelsApi.unbind(account.id, account.resourceVersion, key);
+        unbindKeys.delete(keySlot);
         succeeded += 1;
       } catch (error) {
         failedIds.push(account.id);
@@ -880,15 +886,22 @@ function confirmAction() {
   if (!prompt) return;
   void perform(
     async () => {
-      const response = await channelsApi.unbind(prompt.account.id);
-      notice.value =
-        prompt.account.provider === 'whatsapp'
-          ? $t('gainosChannels.personalWhatsApp.unbound')
-          : $t(
-              response.unbindPending
-                ? 'gainosChannels.settings.unbindPending'
-                : 'gainosChannels.settings.unbound',
-            );
+      const keySlot = `${prompt.account.id}:${prompt.account.resourceVersion}`;
+      const key = unbindKeys.get(keySlot) ?? crypto.randomUUID();
+      unbindKeys.set(keySlot, key);
+      const response = await channelsApi.unbind(
+        prompt.account.id,
+        prompt.account.resourceVersion,
+        key,
+      );
+      unbindKeys.delete(keySlot);
+      notice.value = response.unbindPending
+        ? $t('gainosChannels.settings.unbindPending')
+        : $t(
+            prompt.account.provider === 'whatsapp'
+              ? 'gainosChannels.personalWhatsApp.unbound'
+              : 'gainosChannels.settings.unbound',
+          );
       ask.value = null;
       await refreshAccounts();
     },

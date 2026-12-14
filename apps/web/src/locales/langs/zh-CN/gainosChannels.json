@@ -151,7 +151,7 @@
     "bulkUnbind": "解绑所选（{count}）",
     "bulkConfirmTitle": "确认批量解除绑定",
     "bulkConfirmImpact": "将解除所选 {count} 个渠道账号与当前空间的绑定，并停止受理新发布；历史发布记录仍可查看。",
-    "bulkConfirmWhatsAppNote": "所选账号包含个人 WhatsApp，解绑可能同步影响上游 Chatwoot 收件箱映射与历史会话。",
+    "bulkConfirmWhatsAppNote": "所选账号包含个人 WhatsApp，解绑会断开设备并在确认断开后释放号码占用，本空间不会删除历史收件箱会话；后续在本空间重新扫码绑定同一号码时将自动恢复原会话。",
     "bulkUnboundAll": "已解除 {count} 个渠道账号的绑定。",
     "bulkUnboundPartial": "已解除 {succeeded} 个账号，{failed} 个失败：{details}"
   },
