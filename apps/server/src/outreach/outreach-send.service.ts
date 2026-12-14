@@ -876,7 +876,7 @@ export class OutreachSendService {
           });
           continue;
         }
-        if (!activeApproval || activeApproval.expiresAt.getTime() <= now.getTime()) {
+        if (!activeApproval || (!options.manualSingle && activeApproval.expiresAt.getTime() <= now.getTime())) {
           structuralBlock.set(draft.id, {
             code: 'OUTREACH_APPROVAL_EXPIRED',
             message: '批准已过期，需重新确认或审批后才能发送',
@@ -1302,7 +1302,7 @@ export class OutreachSendService {
         where: { workspaceId: tenant.workspaceId, id: batchId },
         include: {
           drafts: {
-            where: { status: { not: 'REJECTED' } },
+            where: { status: { notIn: ['REJECTED', 'DRAFT'] } },
             orderBy: { createdAt: 'asc' },
             include: {
               followupTouch: {
@@ -1389,11 +1389,19 @@ export class OutreachSendService {
     if (batch.legacyHandoffUnconfirmed) {
       await reject('OUTREACH_LEGACY_HANDOFF_UNCONFIRMED', '旧授权用量缺少逐封台账，需核对后处理');
     }
+    // E 组（S-25/S-51/S-52）：人工单封豁免提前判定（仅非 worker 队列且明确单封人工触发，多封或后台作业一律为 false）。
+    const effectiveManualSingle =
+      !claims?.length &&
+      (manualSingle === true ||
+        (manualSingle === undefined &&
+          issueOnSend === true &&
+          (Boolean(targetDraftId) || decryptedDrafts.length === 1)));
+
     const approval = batch.approvals.find((row) => !row.retryOfSendId);
     if (!approval || !batch.contentHash || approval.contentHash !== batch.contentHash) {
       await reject('OUTREACH_APPROVAL_MISSING', '批次缺少与当前内容匹配的批准，拒绝发送');
     }
-    if (batch.approvals.every((row) => row.expiresAt.getTime() <= Date.now())) {
+    if (!effectiveManualSingle && batch.approvals.every((row) => row.expiresAt.getTime() <= Date.now())) {
       await reject('OUTREACH_APPROVAL_EXPIRED', '批准已过期，需重新提交审批后才能发送');
     }
     if (hashOutreachDrafts(decryptedDrafts) !== batch.contentHash) {
@@ -1517,7 +1525,7 @@ export class OutreachSendService {
         results.push({ draftId: draft.id, status: 'FAILED', error: HANDOFF_UNCONFIRMED });
       } else if (previous && (previous.deliveryState !== 'NOT_SENT' || !activeApproval)) {
         results.push({ draftId: draft.id, status: 'FAILED', error: REAPPROVAL_REQUIRED });
-      } else if (!activeApproval || activeApproval.expiresAt <= now) {
+      } else if (!activeApproval || (!effectiveManualSingle && activeApproval.expiresAt <= now)) {
         results.push({ draftId: draft.id, status: 'FAILED', error: 'OUTREACH_APPROVAL_EXPIRED' });
       } else {
         ready.push({ draft, previous, approval: activeApproval, claim });
@@ -1548,13 +1556,19 @@ export class OutreachSendService {
     let grant!: OutreachAuthorizationGrant;
     try {
       const authorizationId = issueOnSend
-        ? (await this.authorizationIssuer.issue(tenant, batchId, { forSend: true })).authorization.id
+        ? (
+            await this.authorizationIssuer.issue(tenant, batchId, {
+              forSend: true,
+              manualSingle: effectiveManualSingle,
+            })
+          ).authorization.id
         : batch.authorizationId;
       grant = await this.authorization.authorizeBatch(
         tenant,
         { ...batch, authorizationId },
         decryptedDrafts,
         dispatchDrafts.map((draft) => draft.id),
+        { ignoreExpiry: effectiveManualSingle },
       );
     } catch (error) {
       await reject(
@@ -1628,11 +1642,6 @@ export class OutreachSendService {
         );
       }
     }
-    // S-51 / S-52 + 人工单封免限：仅人工单封（非 worker 队列且显式 manualSingle 或单封人工触发）免时段与常规限额。
-    const effectiveManualSingle =
-      !claims?.length &&
-      (manualSingle === true || (manualSingle === undefined && issueOnSend === true && pending.length === 1));
-
     let preflight!: Map<string, DraftPreflight>;
     try {
       preflight = await this.preflightDrafts(tenant, dispatchDrafts, holdout);
@@ -1909,8 +1918,8 @@ export class OutreachSendService {
             block = GLOBAL_SUPPRESSION_PENDING;
           } else if (latest.mode === 'scoped' && (!canonicalAddr || latest.pendingEmails.has(canonicalAddr))) {
             block = RECIPIENT_SUPPRESSION_PENDING;
-          } else if (latest.revision !== suppressionInspection.revision && latest.mode === 'clear') {
-            // 新退订已完成同步：复核该单封邮箱的引擎 DNC 状态后再放行，避免整批中断。
+          } else if (latest.revision !== suppressionInspection.revision) {
+            // 新退订已完成同步（即使空间内仍有其他收件人待同步）：复核该单封邮箱的引擎 DNC 状态后再放行。
             const dncCheck = await this.dnc.check(tenant, [draft.recipientEmail]).catch(() => null);
             if (!dncCheck) block = GLOBAL_SUPPRESSION_CHANGED;
             else if ((dncCheck.get(draft.recipientEmail.trim().toLowerCase())?.length ?? 0) > 0) {
@@ -2276,8 +2285,11 @@ export class OutreachSendService {
         ? row.retryOfSendId === previous.id
         : !row.retryOfSendId,
       );
-      if (currentApproval?.id !== approval.id || currentApproval.contentHash !== batch.contentHash ||
-        currentApproval.expiresAt <= new Date()) {
+      if (
+        currentApproval?.id !== approval.id ||
+        currentApproval.contentHash !== batch.contentHash ||
+        (!followup.manualSingle && currentApproval.expiresAt <= new Date())
+      ) {
         conflict('OUTREACH_APPROVAL_CHANGED', '当前草稿的批准已变化或过期');
       }
       const currentDraft = await tx.outreachDraft.findFirst({
@@ -2443,9 +2455,11 @@ export class OutreachSendService {
         };
       }
       signal?.throwIfAborted();
-      const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);
+      const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id, {
+        ignoreExpiry: followup.manualSingle === true,
+      });
       signal?.throwIfAborted();
-      if (currentApproval.expiresAt <= new Date()) {
+      if (!followup.manualSingle && currentApproval.expiresAt <= new Date()) {
         conflict('OUTREACH_APPROVAL_EXPIRED', '批准在逐封判定过程中过期');
       }
       const unsubscribe = await this.unsubscribe.issue(
@@ -2566,7 +2580,7 @@ export class OutreachSendService {
       await lockOutreachReplyStop(tx, workspaceId);
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId, id: batchId },
-        include: { drafts: { where: { status: { not: 'REJECTED' } } } },
+        include: { drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } } } },
       });
       if (!batch || batch.legacyHandoffUnconfirmed || !batch.contentHash) mismatch();
       if (batch.sendLockToken && (!batch.sendLockedUntil || batch.sendLockedUntil > new Date())) {

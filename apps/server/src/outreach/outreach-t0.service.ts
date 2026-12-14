@@ -20,7 +20,10 @@ import {
 } from '@gain-saas/shared';
 import { z } from 'zod';
 import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
-import { ChannelDatabase } from '../channels/persistence/channel-database.js';
+import {
+  ChatReadRepository,
+  extractWhatsappInboundPhoneDigits,
+} from '../channels/chat/chat-read.repository.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { heldReviewDrafts } from './outreach-recipient-review.store.js';
@@ -68,23 +71,7 @@ const publishedCompanyResponse = z.object({
 });
 
 const ALLOWED_OUTCOMES = new Set(['OPENED', 'COPIED', 'SENT', 'REPLIED'] as const);
-const WHATSAPP_PN_JID_RE = /^([1-9]\d{6,14})(?::[0-9]+)?@(?:s\.whatsapp\.net|c\.us)$/iu;
-const WHATSAPP_LID_JID_RE = /@lid$/iu;
-
-/**
- * S-114：从 WhatsApp 个人会话的 `sender_identifier` 提取可核对的纯数字手机号。
- * - 支持 `<digits>[:device]@s.whatsapp.net` / `@c.us` 与 E.164 / 纯数字号码；
- * - 严格拒绝 `@lid`（不透明 LID 不是手机号，禁止当作手机号匹配）。
- */
-export function extractWhatsappInboundPhoneDigits(senderIdentifier: string | null | undefined): string | null {
-  if (typeof senderIdentifier !== 'string') return null;
-  const trimmed = senderIdentifier.trim();
-  if (!trimmed || WHATSAPP_LID_JID_RE.test(trimmed)) return null;
-  const jid = WHATSAPP_PN_JID_RE.exec(trimmed);
-  if (jid) return jid[1]!;
-  if (trimmed.includes('@')) return null;
-  return normalizePhoneDigits(trimmed);
-}
+export { extractWhatsappInboundPhoneDigits };
 
 export type T0TouchOutcome = 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';
 
@@ -225,76 +212,32 @@ export class OutreachT0Service {
     private readonly engine: EngineHttp,
     private readonly calls: OutreachCallsService,
     @Optional() private readonly crypto?: PiiCryptoService,
-    @Optional() private readonly channelDb?: ChannelDatabase,
+    @Optional() private readonly chatRead?: ChatReadRepository,
   ) {}
 
   /**
-   * S-114：在服务端核实目标号码本身是否在该线索下存在已绑定有效 WhatsApp 账号的客户主动来信会话。
-   * 必须同时满足：
-   * 1. 当前工作空间内未解绑的 WhatsApp 渠道账号；
-   * 2. 会话已关联到该 `leadId`（`channels.chat_context_links.kind = 'lead'`）；
-   * 3. 会话至少有一条 `direction = 'incoming'` 来信；
-   * 4. 该会话对应的来信号码（`personal_conversations.sender_identifier`）与目标号码完全一致。
-   * 渠道库未配置或查询异常时 fail-closed 返回 null（按原法域规则处理，绝不误放冷启动）。
+   * S-114：复用 `ChatReadRepository.findVerifiedInboundWhatsapp` 的唯一共用核实逻辑：
+   * 本空间活跃未解绑 WhatsApp 账号下，目标号码本身有客户 `incoming` 来信会话即可回复（不要求会话已手工关联线索；
+   * 号码比较前统一去掉设备后缀并拒绝 `@lid`）。查询不可用时 fail-closed 返回 null。
    */
   private async findVerifiedInboundWhatsappForTarget(
     workspaceId: string,
-    leadId: string,
     targetPhoneDigits: string | null,
   ): Promise<{ conversationId: string; lastInboundAt: Date } | null> {
-    if (!this.channelDb?.configured || !targetPhoneDigits || !UUID_RE.test(leadId)) {
+    if (!this.chatRead || !targetPhoneDigits) {
       return null;
     }
     try {
-      const { rows } = await this.channelDb.query<{
-        conversation_id: string;
-        sender_identifier: string;
-        last_inbound_at: Date | string;
-      }>(
-        `
-        SELECT conversation.id AS conversation_id,
-               personal.sender_identifier AS sender_identifier,
-               MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at
-          FROM channels.chat_conversations AS conversation
-          JOIN channels.channel_accounts AS account
-            ON account.workspace_id = conversation.workspace_id
-           AND account.id = conversation.channel_account_id
-           AND account.provider = 'whatsapp'
-           AND account.unbound_at IS NULL
-          JOIN channels.chat_context_links AS link
-            ON link.workspace_id = conversation.workspace_id
-           AND link.conversation_id = conversation.id
-           AND link.kind = 'lead'
-           AND LOWER(link.reference_id) = LOWER($2)
-          JOIN channels.chat_messages AS msg
-            ON msg.workspace_id = conversation.workspace_id
-           AND msg.conversation_id = conversation.id
-           AND msg.direction = 'incoming'
-          JOIN channels.personal_conversations AS personal
-            ON personal.workspace_id = conversation.workspace_id
-           AND personal.channel_id = conversation.channel_account_id
-           AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
-         WHERE conversation.workspace_id = $1
-         GROUP BY conversation.id, personal.sender_identifier
-         ORDER BY last_inbound_at DESC
-         LIMIT 50
-        `,
-        [workspaceId, leadId],
-      );
-      for (const row of rows) {
-        const inboundDigits = extractWhatsappInboundPhoneDigits(row.sender_identifier);
-        if (inboundDigits && inboundDigits === targetPhoneDigits) {
-          const at =
-            row.last_inbound_at instanceof Date
-              ? row.last_inbound_at
-              : new Date(row.last_inbound_at);
-          return {
-            conversationId: row.conversation_id,
-            lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
-          };
-        }
+      const match = await this.chatRead.findVerifiedInboundWhatsapp(workspaceId, {
+        phoneDigits: targetPhoneDigits,
+      });
+      if (!match || !match.matchedByPhone || match.inboundPhoneDigits !== targetPhoneDigits) {
+        return null;
       }
-      return null;
+      return {
+        conversationId: match.conversationId,
+        lastInboundAt: match.lastInboundAt,
+      };
     } catch (error) {
       this.logger.warn(
         `S-114 WhatsApp 来信会话核实不可用，按原法域规则 fail-closed 处理: ${error instanceof Error ? error.message : 'unknown'}`,
@@ -414,15 +357,14 @@ export class OutreachT0Service {
     }
     if (reviewHeld) suppressionReasons.push('tenant:recipient_review');
 
-    // S-114：非 13 个温热国家时，仅当目标号码本身在该线索下存在已核实客户来信会话才允许回复；
-    // 同线索其他号码或未核实号码一律按原法域规则处理。
+    // S-114：非 13 个温热国家时，仅当本空间活跃账号下目标号码本身有客户来信会话才允许回复（不要求关联线索）；
+    // 其他未核实号码一律按原法域规则处理。
     const targetPhoneDigits = waDigits ?? phoneDigits;
     const normalizedCountry = normalizeCountryCode(input.countryCode);
     const verifiedInboundWhatsapp =
       targetPhoneDigits && !WARM_MANUAL_WHATSAPP_COUNTRIES.has(normalizedCountry)
         ? await this.findVerifiedInboundWhatsappForTarget(
             tenant.workspaceId,
-            input.leadId,
             targetPhoneDigits,
           )
         : null;
@@ -595,7 +537,7 @@ export class OutreachT0Service {
         : `***${suffix}`;
       note = null;
     } else if (input.channel === 'whatsapp') {
-      // S-114：服务端对 WhatsApp 轻触达留痕执行同一合规核实（温热国家或目标号码本身在该线索下有已核实来信会话）。
+      // S-114：服务端对 WhatsApp 轻触达留痕执行同一合规核实（温热国家或本空间活跃账号下目标号码本身有已核实来信会话）。
       const leadRes = await this.engine.call(tenant, 'GET', `/leads/${input.leadId}/package`, { timeoutMs: 10_000 });
       if (leadRes.status !== 200) {
         throw this.engine.clientException(leadRes.status, leadRes.body, leadRes.headers);
@@ -621,7 +563,7 @@ export class OutreachT0Service {
         throw new ForbiddenException({
           error: {
             code,
-            message: '当前号码未通过 WhatsApp 联系核实（非温热国家仅允许回复该线索下已来信的原号码）',
+            message: '当前号码未通过 WhatsApp 联系核实（非温热国家仅允许回复本空间活跃账号下已有客户来信的号码）',
           },
         });
       }

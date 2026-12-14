@@ -911,7 +911,11 @@ export class OutreachBatchService {
         );
       }
       const selectedIdSet = new Set(selectedDrafts.map((d) => d.id));
-      const unselectedIds = draftPool.filter((d) => !selectedIdSet.has(d.id)).map((d) => d.id);
+      const selectedContactRefs = new Set(selectedDrafts.map((d) => d.contactRef.toLowerCase()));
+      // S-21：仅拒绝「与已选版本同一联系人」的其余草稿版本，绝不波及其他联系人的草稿。
+      const unselectedIds = draftPool
+        .filter((d) => !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
+        .map((d) => d.id);
       const decryptedDrafts = selectedDrafts.map((d) => this.decryptDraft(tenant.workspaceId, d));
       const nextHash = hashOutreachDrafts(decryptedDrafts);
       const now = new Date();
@@ -1168,7 +1172,7 @@ export class OutreachBatchService {
       }
       if (input.decision === 'approve') {
         const drafts = await tx.outreachDraft.findMany({
-          where: { workspaceId: tenant.workspaceId, batchId },
+          where: { workspaceId: tenant.workspaceId, batchId, status: 'PENDING_APPROVAL' },
           ...approvalDrafts,
         });
         const selected = input.approvedDraftIds?.map((id) => id.toLowerCase());
@@ -1589,7 +1593,11 @@ export class OutreachBatchService {
       }
 
       const selectedIdSet = new Set(selectedDrafts.map((d) => d.id));
-      const unselectedIds = draftPool.filter((d) => !selectedIdSet.has(d.id)).map((d) => d.id);
+      const selectedContactRefs = new Set(selectedDrafts.map((d) => d.contactRef.toLowerCase()));
+      // S-21：仅拒绝「与已选版本同一联系人」的其余草稿版本，绝不波及其他联系人的草稿。
+      const unselectedIds = draftPool
+        .filter((d) => !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
+        .map((d) => d.id);
       const decryptedDrafts = selectedDrafts.map((d) => this.decryptDraft(tenant.workspaceId, d));
       const nextHash = hashOutreachDrafts(decryptedDrafts);
       const now = new Date();

@@ -370,7 +370,11 @@ export class OutreachEmailsService {
       const batchApproval = batch.approvals.find(
         (approval) => approval.state === 'APPROVED' && !approval.retryOfSendId,
       );
-      const batchApprovalValid = Boolean(batchApproval && batchApproval.expiresAt.getTime() > now.getTime());
+      const isSingleDraftBatch = _count.drafts === 1;
+      // E 组：人工单封不受批准时效限制；多封批量仍要求 7 天内有效批准。
+      const batchApprovalValid = Boolean(
+        batchApproval && (isSingleDraftBatch || batchApproval.expiresAt.getTime() > now.getTime()),
+      );
 
       const batchSendCount = sends.length;
       for (const draft of enriched.drafts) {

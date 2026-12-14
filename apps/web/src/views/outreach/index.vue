@@ -27,13 +27,14 @@ import { Alert, Button, Checkbox, Form, Input, Modal, Select, Skeleton, Table, T
 
 import {
   copyForError,
+  EMBARGOED_COUNTRIES,
   EU_EEA_COUNTRIES,
   formatDateTime,
   glossaryStatus,
   insertIcebreakerIntoBody,
+  normalizeCountryCode,
   normalizeIcebreakerSuggestions,
   replaceDerivedNameGreeting,
-  resolveD3JurisdictionPolicy,
   statusClass,
   T1_ALLOWED_ATTACHMENT_MIMES,
   T1_MAX_ATTACHMENT_BYTES,
@@ -151,6 +152,20 @@ interface SanctionsPromptState {
   busyKey: string;
 }
 const sanctionsPrompt = ref<SanctionsPromptState | null>(null);
+interface AdvisoryPromptItem {
+  draftId: string;
+  recipient: string;
+  company: string;
+  country: string;
+  code: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+  message: string;
+}
+interface AdvisoryPromptState {
+  draftIds: string[];
+  busyKey: string;
+  items: AdvisoryPromptItem[];
+}
+const advisoryPrompt = ref<AdvisoryPromptState | null>(null);
 
 // L-S1-F：工作空间合规页脚（美国邮寄地址 + 法国/欧盟来源说明）与发前缺地址引导补填弹窗
 const footerSettings = ref<OutreachFooterSettingsView | null>(null);
@@ -724,7 +739,7 @@ async function confirmDeferFromWindowPrompt(): Promise<void> {
 async function preflightAndDispatch(
   draftIds: string[],
   busyKey: string,
-  options: { refreshOnPrompt?: boolean } = {},
+  options: { refreshOnPrompt?: boolean; advisoryAcknowledged?: boolean } = {},
 ): Promise<void> {
   if (!canSendBatch.value || draftIds.length === 0) return;
   const byId = new Map(emailList.value.items.map((item) => [item.id, item]));
@@ -795,6 +810,30 @@ async function preflightAndDispatch(
       busy.value = null;
       return;
     }
+    // S-02 / S-03：英国与国家不明收件人改为非阻塞合规提示，发送前复用同一条提示文案确认后放行。
+    const advisoryItems: AdvisoryPromptItem[] = preflight.drafts
+      .filter((item) => item.allowed && Boolean(item.advisoryCode))
+      .map((item) => {
+        const draft = byId.get(item.draftId);
+        const code = item.advisoryCode!;
+        return {
+          draftId: item.draftId,
+          recipient: draft?.recipientEmail || item.draftId.slice(0, 8),
+          company: draft?.companyName || '—',
+          country: item.countryCode || draft?.countryCode || '—',
+          code,
+          message:
+            code === 'JURISDICTION_UK_ADVISORY'
+              ? $t('gainos.outreach.advisoryUk')
+              : $t('gainos.outreach.advisoryCountryUnknown'),
+        };
+      });
+    if (!options.advisoryAcknowledged && advisoryItems.length > 0) {
+      advisoryPrompt.value = { draftIds, busyKey, items: advisoryItems };
+      if (options.refreshOnPrompt) await loadEmails({ preserveNotice: true });
+      busy.value = null;
+      return;
+    }
     const windowItems = preflight.drafts
       .filter((item) => item.windowBlocked === true)
       .map((item) => {
@@ -831,6 +870,13 @@ async function preflightAndDispatch(
     return;
   }
   await runEmailsSendRequest({ draftIds }, busyKey);
+}
+
+async function confirmAdvisoryAndDispatch(): Promise<void> {
+  const state = advisoryPrompt.value;
+  if (!state) return;
+  advisoryPrompt.value = null;
+  await preflightAndDispatch(state.draftIds, state.busyKey, { advisoryAcknowledged: true });
 }
 
 async function dispatchClearedFromSanctionsPrompt(): Promise<void> {
@@ -990,11 +1036,37 @@ function retryDraftRow(draft: OutreachEmailView): void {
   void preflightAndDispatch([draft.id], busyKey);
 }
 
-const draftJurisdictionPolicy = computed(() => {
+const draftJurisdictionAlert = computed<{
+  type: 'error' | 'warning';
+  dataGs: string;
+  message: string;
+} | null>(() => {
   const buyer = sourceChoice.value?.handoff;
-  if (!buyer) return null;
-  if (!buyer.countryCode) return 'REVIEW_REQUIRED';
-  return resolveD3JurisdictionPolicy(buyer.countryCode, { companyName: buyer.companyName });
+  const editDraft = draftDialog.value?.mode === 'edit' ? draftDialog.value.draft : null;
+  if (!buyer && !editDraft) return null;
+  const cc = normalizeCountryCode(buyer?.countryCode ?? editDraft?.countryCode ?? draftForm.value.countryCode);
+  if (cc && EMBARGOED_COUNTRIES.has(cc)) {
+    return {
+      type: 'error',
+      dataGs: 'draft-jurisdiction-embargo',
+      message: $t('gainos.outreach.advisoryEmbargoBlocked'),
+    };
+  }
+  if (cc === 'GB' || cc === 'UK') {
+    return {
+      type: 'warning',
+      dataGs: 'draft-jurisdiction-advisory',
+      message: $t('gainos.outreach.advisoryUk'),
+    };
+  }
+  if (!cc) {
+    return {
+      type: 'warning',
+      dataGs: 'draft-jurisdiction-advisory',
+      message: $t('gainos.outreach.advisoryCountryUnknown'),
+    };
+  }
+  return null;
 });
 
 async function resolveLeadContext(
@@ -2070,11 +2142,12 @@ onMounted(async () => {
         </Form.Item>
 
         <Alert
-          v-if="draftJurisdictionPolicy === 'REVIEW_REQUIRED'"
-          :message="$t(sourceChoice?.handoff.countryCode ? 'followup.reviewPolicy' : 'followup.reviewCountry')"
+          v-if="draftJurisdictionAlert"
+          :data-gs="draftJurisdictionAlert.dataGs"
+          :message="draftJurisdictionAlert.message"
           class="mb-3"
           show-icon
-          type="info"
+          :type="draftJurisdictionAlert.type"
         />
 
         <Form.Item
@@ -2301,6 +2374,40 @@ onMounted(async () => {
           @click="submitApprovalDecision('approve')"
         >
           {{ $t('gainos.outreach.approve') }}
+        </Button>
+      </template>
+    </Modal>
+
+    <Modal
+      :open="Boolean(advisoryPrompt)"
+      :title="$t('gainos.outreach.advisoryPromptTitle')"
+      :width="560"
+      data-gs="advisory-prompt-modal"
+      @cancel="advisoryPrompt = null"
+    >
+      <template v-if="advisoryPrompt">
+        <Alert
+          :message="$t('gainos.outreach.advisoryPromptLead')"
+          class="mb-3"
+          show-icon
+          type="warning"
+        />
+        <ul class="oq__prompt-list">
+          <li v-for="item in advisoryPrompt.items" :key="item.draftId" data-gs="advisory-prompt-item">
+            <strong>{{ item.company }}</strong>（{{ item.recipient }}）：{{ item.message }}
+          </li>
+        </ul>
+      </template>
+      <template #footer>
+        <Button data-gs="advisory-prompt-cancel" @click="advisoryPrompt = null">
+          {{ $t('gainos.outreach.sanctionsBlockClose') }}
+        </Button>
+        <Button
+          data-gs="advisory-prompt-confirm"
+          type="primary"
+          @click="confirmAdvisoryAndDispatch"
+        >
+          {{ $t('gainos.outreach.advisoryPromptConfirmBtn') }}
         </Button>
       </template>
     </Modal>

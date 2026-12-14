@@ -2364,6 +2364,7 @@ export interface T0CheckResult {
   jurisdictionPolicy: 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQUIRED';
   blockedAll: boolean;
   blockCode: 'SUPPRESSED' | 'SANCTIONS_HOLD' | 'DNC_UNAVAILABLE' | null;
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY' | null;
   complianceTag: string;
   recommendedSequence: Array<'mailto' | 'linkedin' | 'whatsapp' | 'form'>;
   consentStatus: 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
@@ -2696,6 +2697,9 @@ export interface OutreachBatchPreflightView {
     windowBlockReason?: string;
     sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
     sanctionsMessage?: string;
+    advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+    advisoryMessage?: string;
+    timezoneWarning?: string;
     footerLinesCount: number;
     footerLines?: string[];
   }>;
