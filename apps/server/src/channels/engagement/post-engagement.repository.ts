@@ -1269,14 +1269,20 @@ export class PostEngagementRepository {
     `, [scopeKey, safeActual, softLimit, pausedUntil, safeReserved]);
   }
 
-  async updateAccountCapabilities(workspaceId: string, accountId: string, capabilities: readonly string[]): Promise<void> {
+  async updateAccountCapabilities(
+    workspaceId: string,
+    accountId: string,
+    capabilities: readonly string[],
+    expectedAuthorizationId?: string | null,
+  ): Promise<void> {
     await this.database.query(`
       UPDATE channels.channel_accounts
          SET upstream_capabilities = $3::jsonb,
              capabilities_checked_at = now(),
              updated_at = now()
        WHERE workspace_id = $1 AND id = $2
-    `, [workspaceId, accountId, JSON.stringify([...new Set(capabilities)])]);
+         AND ($4::uuid IS NULL OR authorization_id = $4::uuid)
+    `, [workspaceId, accountId, JSON.stringify([...new Set(capabilities)]), expectedAuthorizationId ?? null]);
   }
 
   async writeAudit(
@@ -1836,15 +1842,17 @@ export class PostEngagementRepository {
   async listTikTokAccountsNeedingCapabilityCheck(limit = 2): Promise<Array<{
     workspaceId: string;
     accountId: string;
+    authorizationId: string;
     profileUsername: string;
   }>> {
     if (!this.database.configured) return [];
     const { rows } = await this.database.query<{
       workspace_id: string;
       id: string;
+      authorization_id: string;
       upstream_profile_username: string;
     }>(`
-      SELECT account.workspace_id, account.id, mapping.upstream_profile_username
+      SELECT account.workspace_id, account.id, account.authorization_id, mapping.upstream_profile_username
         FROM channels.channel_accounts AS account
         JOIN channels.workspace_bindings AS binding ON binding.workspace_id = account.workspace_id
         JOIN channels.platform_authorization_upstream_mappings AS mapping
@@ -1863,6 +1871,7 @@ export class PostEngagementRepository {
     return rows.map((r) => ({
       workspaceId: r.workspace_id,
       accountId: r.id,
+      authorizationId: r.authorization_id,
       profileUsername: r.upstream_profile_username,
     }));
   }

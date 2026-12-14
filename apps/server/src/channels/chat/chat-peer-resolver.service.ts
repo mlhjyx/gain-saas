@@ -78,6 +78,10 @@ export class ChatPeerResolverService {
     if (mapping.account_status !== 'connected' || mapping.session_status !== 'connected') {
       throw new ChatPeerResolutionError('CHANNEL_PEER_UNCONFIRMED');
     }
+    if (mapping.conversation_inbox_id && mapping.account_inbox_id
+      && mapping.conversation_inbox_id !== mapping.account_inbox_id) {
+      throw new ChatPeerResolutionError('CHANNEL_PEER_UNCONFIRMED');
+    }
     const generation = Number(mapping.connection_generation);
     if (!Number.isSafeInteger(generation) || generation < 1) {
       throw new ChatPeerResolutionError('CHANNEL_PEER_UNCONFIRMED');

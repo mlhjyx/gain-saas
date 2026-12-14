@@ -26,6 +26,17 @@ import { preferences } from '@vben/preferences';
 
 import { useReviewedComposer } from '#/api/reviewed-drafts';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
+import {
+  assessInstagramImage,
+  INSTAGRAM_CROP_PRESETS,
+  pickRecommendedPreset,
+  probeImageFile,
+  renderInstagramCompliantCopy,
+  type InstagramAssessment,
+  type InstagramCropAnchor,
+  type InstagramCropPresetKey,
+  type RenderedInstagramCopy,
+} from './instagram-crop';
 import PostEngagementDrawer from './post-engagement-drawer.vue';
 import { usePublishHistory } from './use-publish-history';
 
@@ -127,6 +138,21 @@ const intent = shallowRef<Intent | null>(null);
 let accountRequest = 0;
 let tiktokRequest = 0;
 
+/** S-129：Instagram 合规裁剪副本预览确认状态（绝不静默裁剪，必须由用户确认）。 */
+interface IgCropSession {
+  originalFile: File;
+  originalUrl: string;
+  img: HTMLImageElement;
+  assessment: InstagramAssessment;
+  preset: InstagramCropPresetKey;
+  anchor: InstagramCropAnchor;
+  rendered: RenderedInstagramCopy | null;
+  rendering: boolean;
+  error: string;
+}
+const igCropSession = ref<IgCropSession | null>(null);
+let igCropRenderSeq = 0;
+
 const publishingProviders: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
 const privacyLevels = [
   'FOLLOWER_OF_CREATOR',
@@ -158,6 +184,48 @@ const settingsPath = '/settings/channels';
 
 // 与后端 publish-batch-policy 的链接检测保持一致（不含 lookbehind，避免旧浏览器解析失败）。
 const urlLike = /(?:https?:\/\/|www\.|(?:^|[^a-z\d.@-])(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+(?:[a-z]{2,63}|xn--[a-z\d-]{2,59})\b)/iu;
+const urlGlobal = /(?:https?:\/\/[^\s<>()[\]"']+|www\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)+(?:\/[^\s<>()[\]"']*)?|(?:^|[^a-z\d.@-])((?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+(?:[a-z]{2,63}|xn--[a-z\d-]{2,59})(?:\/[^\s<>()[\]"']*)?)\b)/giu;
+
+function extractPublishLinks(value: string): string[] {
+  const results: string[] = [];
+  for (const m of value.matchAll(urlGlobal)) {
+    const raw = (m[1] ?? m[0] ?? '').trim().replace(/[),.;!?。，；！？]+$/u, '');
+    if (raw) results.push(raw);
+  }
+  return results;
+}
+
+function normalizeHost(raw: string): string | null {
+  const trimmed = raw.trim().replace(/[),.;!?。，；！？]+$/u, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(/^https?:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./u, '').replace(/\.+$/u, '');
+    return host && host.includes('.') ? host : null;
+  } catch {
+    return null;
+  }
+}
+
+/** S-126：校验 X 正文链接（经渠道验证支持时允许最多 1 个已登记企业官网链接）。 */
+function validateXLinksClient(capability: PlatformCapability, publishText: string): string {
+  const links = extractPublishLinks(publishText);
+  if (links.length === 0) return '';
+  const maxOfficial = capability.limits?.maxOfficialWebsiteLinks ?? 0;
+  if (maxOfficial < 1) return $t('gainosChannels.publishing.linksNotSupported');
+  if (links.length > maxOfficial) return $t('gainosChannels.publishing.xLinkLimitExceeded');
+  const allowedHosts = (capability.limits?.allowedOfficialWebsiteHosts ?? [])
+    .map(normalizeHost)
+    .filter((h): h is string => Boolean(h));
+  if (allowedHosts.length === 0) return $t('gainosChannels.publishing.xOfficialWebsiteRequired');
+  const linkHost = normalizeHost(links[0]!);
+  const ok = Boolean(linkHost && allowedHosts.some((official) => linkHost === official || linkHost.endsWith('.' + official)));
+  if (!ok) {
+    return $t('gainosChannels.publishing.xOfficialWebsiteOnly', { hosts: allowedHosts.join(', ') });
+  }
+  return '';
+}
 
 function localError(message: string): LocalError {
   const error: LocalError = new Error(message);
@@ -655,8 +723,9 @@ function panelViews(): PanelView[] {
       });
     } else if ((draftForm.textRequired || draftForm.contentType === 'text') && !publishText) {
       requirement = $t(prefix + 'textRequired');
-    } else if (provider === 'x' && urlLike.test(publishText)) {
-      problem = $t(prefix + 'linksNotSupported');
+    } else if (provider === 'x') {
+      const xLinkProblem = validateXLinksClient(capability, publishText);
+      if (xLinkProblem) problem = xLinkProblem;
     } else if (provider === 'facebook' && urlLike.test(publishText)) {
       problem = $t(prefix + 'linksNotSupported');
     }
@@ -836,6 +905,8 @@ function acceptFor(panel: PanelView) {
   const form = panel.currentForm;
   if (!form) return '';
   if (form.contentType === 'video') return allowedMimes(form, 'video').join(',');
+  // S-129：Instagram 图片入口允许选取常见图片格式并在客户端给出合规裁剪副本预览确认。
+  if (panel.provider === 'instagram') return 'image/jpeg,image/png,image/webp';
   return allowedMimes(form, 'image').join(',');
 }
 
@@ -901,6 +972,10 @@ function chooseImages(panel: PanelView, form: PlatformPublishForm, files: File[]
     }));
     return;
   }
+  if (provider === 'instagram' && files[0]) {
+    void inspectInstagramImage(files[0]);
+    return;
+  }
   const accepted: SelectedMedia[] = [];
   let error = '';
   let rejected = 0;
@@ -925,6 +1000,104 @@ function chooseImages(panel: PanelView, form: PlatformPublishForm, files: File[]
   }
   if (error) setMediaError(provider, error);
 }
+
+function disposeIgCropSession() {
+  const current = igCropSession.value;
+  if (!current) return;
+  URL.revokeObjectURL(current.originalUrl);
+  if (current.rendered) URL.revokeObjectURL(current.rendered.previewUrl);
+  igCropSession.value = null;
+}
+
+async function regenerateIgCropPreview(preset: InstagramCropPresetKey, anchor: InstagramCropAnchor) {
+  const session = igCropSession.value;
+  if (!session) return;
+  const seq = ++igCropRenderSeq;
+  session.preset = preset;
+  session.anchor = anchor;
+  session.rendering = true;
+  session.error = '';
+  try {
+    const next = await renderInstagramCompliantCopy(session.img, preset, anchor, session.originalFile.name);
+    if (seq !== igCropRenderSeq || igCropSession.value !== session) {
+      URL.revokeObjectURL(next.previewUrl);
+      return;
+    }
+    if (session.rendered) URL.revokeObjectURL(session.rendered.previewUrl);
+    session.rendered = next;
+  } catch {
+    if (seq === igCropRenderSeq && igCropSession.value === session) {
+      session.error = $t('gainosChannels.publishing.igCropFailed');
+    }
+  } finally {
+    if (seq === igCropRenderSeq && igCropSession.value === session) {
+      session.rendering = false;
+    }
+  }
+}
+
+async function inspectInstagramImage(file: File) {
+  if (file.size < 1) {
+    setMediaError('instagram', $t('gainosChannels.publishing.mediaEmpty'));
+    return;
+  }
+  clearMediaError('instagram');
+  probing.value = { ...probing.value, instagram: true };
+  try {
+    const probed = await probeImageFile(file);
+    const assessment = assessInstagramImage(file.type, file.size, probed.width, probed.height);
+    if (assessment.compliant) {
+      setMedia('instagram', [{
+        file,
+        kind: 'image',
+        url: probed.objectUrl,
+        width: probed.width,
+        height: probed.height,
+      }]);
+      return;
+    }
+    // S-129：素材不合规时生成合规副本预览，由用户调整比例/位置并确认后才使用。
+    disposeIgCropSession();
+    const initialPreset = pickRecommendedPreset(probed.width, probed.height);
+    igCropSession.value = {
+      originalFile: file,
+      originalUrl: probed.objectUrl,
+      img: probed.img,
+      assessment,
+      preset: initialPreset,
+      anchor: 'center',
+      rendered: null,
+      rendering: true,
+      error: '',
+    };
+    await regenerateIgCropPreview(initialPreset, 'center');
+  } catch {
+    setMediaError('instagram', $t('gainosChannels.publishing.igCropLoadFailed'));
+  } finally {
+    probing.value = { ...probing.value, instagram: false };
+  }
+}
+
+function confirmIgCropCopy() {
+  const session = igCropSession.value;
+  if (!session?.rendered) return;
+  const copy = session.rendered;
+  // Transfer ownership of copy.previewUrl to selected media list
+  session.rendered = null;
+  disposeIgCropSession();
+  setMedia('instagram', [{
+    file: copy.file,
+    kind: 'image',
+    url: copy.previewUrl,
+    width: copy.width,
+    height: copy.height,
+  }]);
+  clearMediaError('instagram');
+}
+
+onUnmounted(() => {
+  disposeIgCropSession();
+});
 
 async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: File) {
   const capability = panel.capability;
@@ -1346,6 +1519,18 @@ onUnmounted(() => {
                 </ol>
               </div>
 
+              <div v-if="panel.provider === 'x' && (panel.capability.limits?.maxOfficialWebsiteLinks ?? 0) >= 1" class="grid gap-1" data-gs="x-official-link-hint">
+                <p class="m-0 text-xs channel-muted">
+                  {{
+                    panel.capability.limits?.allowedOfficialWebsiteHosts?.length
+                      ? $t('gainosChannels.publishing.xOfficialLinkHintWithHosts', {
+                          hosts: panel.capability.limits.allowedOfficialWebsiteHosts.join(', '),
+                        })
+                      : $t('gainosChannels.publishing.xOfficialLinkHint')
+                  }}
+                </p>
+              </div>
+
               <div v-if="panel.provider === 'instagram' && panel.currentForm" class="grid gap-2">
                 <p v-if="allowsImages(panel)" class="m-0 text-xs channel-muted">
                   {{ $t('gainosChannels.publishing.instagramImageHint') }}
@@ -1583,6 +1768,79 @@ onUnmounted(() => {
             </a>
           </li>
         </ul>
+      </div>
+    </Modal>
+    <Modal
+      :open="Boolean(igCropSession)"
+      :title="$t('gainosChannels.publishing.igCropTitle')"
+      :ok-text="$t('gainosChannels.publishing.igCropConfirm')"
+      :cancel-text="$t('gainosChannels.cancel')"
+      :ok-button-props="{ disabled: !igCropSession?.rendered || igCropSession?.rendering, 'data-gs': 'ig-crop-confirm' } as Record<string, unknown>"
+      width="640px"
+      @ok="confirmIgCropCopy"
+      @cancel="disposeIgCropSession"
+    >
+      <div v-if="igCropSession" class="grid gap-3" data-gs="ig-crop-preview-modal">
+        <Alert
+          type="info"
+          show-icon
+          :message="$t('gainosChannels.publishing.igCropExplain', {
+            width: igCropSession.assessment.width,
+            height: igCropSession.assessment.height,
+          })"
+        />
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-xs font-medium channel-muted">{{ $t('gainosChannels.publishing.igCropRatioLabel') }}</span>
+          <Button
+            v-for="preset in INSTAGRAM_CROP_PRESETS"
+            :key="preset.key"
+            size="small"
+            :type="igCropSession.preset === preset.key ? 'primary' : 'default'"
+            :data-gs="'ig-crop-preset-' + preset.key"
+            @click="regenerateIgCropPreview(preset.key, igCropSession.anchor)"
+          >
+            {{ preset.ratioLabel }}
+          </Button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-xs font-medium channel-muted">{{ $t('gainosChannels.publishing.igCropAnchorLabel') }}</span>
+          <Button
+            v-for="anchor in (['top', 'center', 'bottom'] as const)"
+            :key="anchor"
+            size="small"
+            :type="igCropSession.anchor === anchor ? 'primary' : 'default'"
+            :data-gs="'ig-crop-anchor-' + anchor"
+            @click="regenerateIgCropPreview(igCropSession.preset, anchor)"
+          >
+            {{ $t('gainosChannels.publishing.igCropAnchor.' + anchor) }}
+          </Button>
+        </div>
+        <Alert v-if="igCropSession.error" type="error" show-icon :message="igCropSession.error" />
+        <div class="grid grid-cols-2 gap-3">
+          <div class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] p-2">
+            <span class="text-xs font-medium channel-muted">
+              {{ $t('gainosChannels.publishing.igCropOriginal') }}
+              · {{ igCropSession.assessment.width }}×{{ igCropSession.assessment.height }}
+              · {{ byteLabel(igCropSession.originalFile.size) }}
+            </span>
+            <img :src="igCropSession.originalUrl" :alt="$t('gainosChannels.publishing.igCropOriginal')"
+              class="max-h-56 w-full rounded object-contain bg-black/5" />
+          </div>
+          <div class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] p-2">
+            <span class="text-xs font-medium text-[var(--gs-fg)]" data-gs="ig-crop-output-meta">
+              {{ $t('gainosChannels.publishing.igCropCompliantCopy') }}
+              <template v-if="igCropSession.rendered">
+                · {{ igCropSession.rendered.width }}×{{ igCropSession.rendered.height }}
+                · {{ byteLabel(igCropSession.rendered.sizeBytes) }}
+              </template>
+            </span>
+            <img v-if="igCropSession.rendered" :src="igCropSession.rendered.previewUrl"
+              :alt="$t('gainosChannels.publishing.igCropCompliantCopy')"
+              data-gs="ig-crop-preview-img"
+              class="max-h-56 w-full rounded object-contain bg-black/5" />
+            <p v-else class="m-0 py-10 text-center text-xs channel-muted">{{ $t('gainosChannels.loading') }}</p>
+          </div>
+        </div>
       </div>
     </Modal>
     <PostEngagementDrawer
