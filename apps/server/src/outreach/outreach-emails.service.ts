@@ -17,6 +17,7 @@ import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import {
@@ -31,8 +32,10 @@ import {
   GLOBAL_SUPPRESSION_CHANGED,
   GLOBAL_SUPPRESSION_GATE_UNAVAILABLE,
   GLOBAL_SUPPRESSION_PENDING,
-  readGlobalSuppressionGate,
+  inspectWorkspacePendingSuppressions,
+  RECIPIENT_SUPPRESSION_PENDING,
 } from './outreach-global-suppression.service.js';
+import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import { sendJobKey } from './outreach-send-jobs.service.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
 import {
@@ -130,6 +133,7 @@ export interface ListOutreachEmailsInput {
 
 export interface CreateOutreachEmailInput extends OutreachDraftInput {
   campaignId?: string;
+  experimentId?: string;
   mailboxId?: string;
   clientRequestId?: string;
 }
@@ -183,9 +187,10 @@ export class OutreachEmailsService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() private readonly followup?: FollowupDraftEvidenceService,
     @Optional() private readonly authorizationIssuer?: OutreachAuthorizationIssuer,
+    @Optional() private readonly crypto?: PiiCryptoService,
   ) {
     this.maxRecipients = config.OUTREACH_BATCH_MAX_RECIPIENTS ?? 50;
-    this.approvalTtlMs = (config.OUTREACH_APPROVAL_TTL_HOURS ?? 72) * 3_600_000;
+    this.approvalTtlMs = (config.OUTREACH_APPROVAL_TTL_HOURS ?? 168) * 3_600_000;
   }
 
   /**
@@ -200,17 +205,24 @@ export class OutreachEmailsService {
     const { pageDrafts, batchesForPage, pendingApprovalRows, summaryRows } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
+        // S-160：未提交的私有草稿仅对作者可见；工作空间共享草稿和已提审草稿全空间可见。
+        const visibilityFilter = {
+          OR: [{ visibility: 'workspace' }, { createdBy: tenant.userId }],
+        };
         const draftPage = await tx.outreachDraft.findMany({
           where: {
             workspaceId: tenant.workspaceId,
-            ...(cursor
-              ? {
-                  OR: [
-                    { createdAt: { lt: cursor.createdAt } },
-                    { createdAt: cursor.createdAt, id: { lt: cursor.id } },
-                  ],
-                }
-              : {}),
+            AND: [
+              visibilityFilter,
+              ...(cursor
+                ? [{
+                    OR: [
+                      { createdAt: { lt: cursor.createdAt } },
+                      { createdAt: cursor.createdAt, id: { lt: cursor.id } },
+                    ],
+                  }]
+                : []),
+            ],
           },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: limit + 1,
@@ -295,6 +307,7 @@ export class OutreachEmailsService {
               status: true,
               legacyHandoffUnconfirmed: true,
               drafts: {
+                where: visibilityFilter,
                 select: { id: true, status: true },
               },
               approvals: {
@@ -357,11 +370,21 @@ export class OutreachEmailsService {
       const batchApproval = batch.approvals.find(
         (approval) => approval.state === 'APPROVED' && !approval.retryOfSendId,
       );
-      const batchApprovalValid = Boolean(batchApproval && batchApproval.expiresAt.getTime() > now.getTime());
+      const isSingleDraftBatch = _count.drafts === 1;
+      // E 组：人工单封不受批准时效限制；多封批量仍要求 7 天内有效批准。
+      const batchApprovalValid = Boolean(
+        batchApproval && (isSingleDraftBatch || batchApproval.expiresAt.getTime() > now.getTime()),
+      );
 
+      const batchSendCount = sends.length;
       for (const draft of enriched.drafts) {
         const effectiveDisplayStatus = derivedExpired ? 'EXPIRED' : draft.displayStatus;
         const isEditableDraft = effectiveBatchStatus === 'DRAFT' && draft.status === 'DRAFT';
+        const isOwnPrivate = draft.visibility === 'private' && draft.createdBy === tenant.userId;
+        const canWriteThisDraft =
+          tenant.role === 'admin'
+            ? !(draft.visibility === 'private' && draft.createdBy && draft.createdBy !== tenant.userId)
+            : isOwnPrivate;
         const isBound = Boolean(draft.followupTouch);
         const hasValidApproval = batchApprovalValid || Boolean(draft.hasApprovedRetry);
         const isQueuedSendable =
@@ -374,11 +397,28 @@ export class OutreachEmailsService {
           (effectiveDisplayStatus === 'APPROVED' ||
             (effectiveDisplayStatus === 'DEFERRED' &&
               draft.statusReasonCode !== 'OUTREACH_SANCTIONS_HOLD'));
-        const canSelectForSend = enterpriseApprovalRequired
-          ? isQueuedSendable
-          : (isEditableDraft && isBound) || isQueuedSendable;
-        const canSelectForSubmit = enterpriseApprovalRequired && isEditableDraft && isBound;
-        const canReopenBatch = effectiveBatchStatus === 'DECLINED' || effectiveBatchStatus === 'EXPIRED';
+        const canSelectForSend =
+          tenant.role === 'admin' &&
+          (enterpriseApprovalRequired
+            ? isQueuedSendable
+            : (isEditableDraft && isBound && canWriteThisDraft) || isQueuedSendable);
+        // S-160：成员可提审自己的已关联私有草稿（即使未开启企业审批，成员也走提审给管理员批准的路径）。
+        const canSelectForSubmit =
+          isEditableDraft &&
+          isBound &&
+          canWriteThisDraft &&
+          (enterpriseApprovalRequired || tenant.role === 'member');
+        // S-23：未执行的待审批/已批准/待发批次也可撤回重编。
+        const isUnexecutedSubmitted =
+          ['PENDING_APPROVAL', 'APPROVED', 'QUEUED'].includes(effectiveBatchStatus) &&
+          !batch.legacyHandoffUnconfirmed &&
+          batchSendCount === 0;
+        const canReopenBatch =
+          effectiveBatchStatus === 'DECLINED' ||
+          effectiveBatchStatus === 'EXPIRED' ||
+          (isUnexecutedSubmitted &&
+            (tenant.role === 'admin' ||
+              (effectiveBatchStatus === 'PENDING_APPROVAL' && draft.createdBy === tenant.userId)));
 
         itemsById.set(draft.id, {
           ...draft,
@@ -393,8 +433,8 @@ export class OutreachEmailsService {
           batchName: batch.name,
           batchStatus: effectiveBatchStatus,
           batchDraftCount: _count.drafts,
-          canEdit: isEditableDraft,
-          canDelete: isEditableDraft,
+          canEdit: isEditableDraft && canWriteThisDraft,
+          canDelete: isEditableDraft && canWriteThisDraft,
           canSelectForSend,
           canSelectForSubmit,
           canReopenBatch,
@@ -544,6 +584,11 @@ export class OutreachEmailsService {
       if (!UUID_RE.test(input.campaignId)) invalid('VALIDATION_ERROR', 'campaignId must be a UUID');
       campaignId = input.campaignId;
     }
+    let experimentId: string | null = null;
+    if (input.experimentId !== undefined && input.experimentId !== null) {
+      if (!UUID_RE.test(input.experimentId)) invalid('VALIDATION_ERROR', 'experimentId must be a UUID');
+      experimentId = input.experimentId;
+    }
     let mailboxId: string | null = null;
     if (input.mailboxId !== undefined && input.mailboxId !== null) {
       if (!UUID_RE.test(input.mailboxId)) invalid('VALIDATION_ERROR', 'mailboxId must be a UUID');
@@ -557,7 +602,13 @@ export class OutreachEmailsService {
       clientRequestId = input.clientRequestId;
     }
 
-    const selection = await this.batches.selectFollowup(tenant, input, normalized.recipientEmail);
+    const selection = await this.batches.selectOptionalFollowup(
+      tenant,
+      input,
+      normalized.contactRef,
+      normalized.recipientEmail,
+    );
+    const visibility = tenant.role === 'member' ? 'private' : 'workspace';
     const batchName = deriveSingleEmailBatchName(normalized.companyName, normalized.subject);
 
     const { email: created, idempotentHit } = await this.prisma.withWorkspace(
@@ -569,6 +620,16 @@ export class OutreachEmailsService {
             select: { id: true },
           });
           if (!campaign) notFound('CAMPAIGN_NOT_FOUND', 'campaign 不存在');
+        }
+        if (experimentId !== null) {
+          const exp = await tx.outreachExperiment.findFirst({
+            where: { id: experimentId, workspaceId: tenant.workspaceId },
+            select: { id: true, campaignId: true },
+          });
+          if (!exp) notFound('OUTREACH_EXPERIMENT_NOT_FOUND', '实验不存在');
+          if (campaignId && exp.campaignId && exp.campaignId !== campaignId) {
+            invalid('VALIDATION_ERROR', 'experimentId 与 campaignId 不一致');
+          }
         }
         if (mailboxId !== null) {
           const mailbox = await tx.outreachMailbox.findFirst({
@@ -660,6 +721,7 @@ export class OutreachEmailsService {
           data: {
             workspaceId: tenant.workspaceId,
             campaignId,
+            experimentId,
             ...(mailboxId ? { mailboxId } : {}),
             name: batchName,
             createdBy: tenant.userId,
@@ -678,6 +740,7 @@ export class OutreachEmailsService {
               name: batchName,
               mode: 'single_email',
               ...(mailboxId ? { mailboxId } : {}),
+              ...(experimentId ? { experimentId } : {}),
               ...(clientRequestId ? { clientRequestId } : {}),
             },
           },
@@ -688,14 +751,18 @@ export class OutreachEmailsService {
             workspaceId: tenant.workspaceId,
             batchId: batch.id,
             ...normalized,
+            createdBy: tenant.userId,
+            visibility,
             recipientEmail: this.batches.encryptDraftEmail(tenant.workspaceId, normalized.recipientEmail),
           },
         });
 
-        if (!this.followup) {
-          conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
+        if (selection) {
+          if (!this.followup) {
+            conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
+          }
+          await this.followup.bindDraft(tx, tenant.workspaceId, draft.id, selection);
         }
-        await this.followup.bindDraft(tx, tenant.workspaceId, draft.id, selection);
 
         await tx.outreachBatchEvent.create({
           data: {
@@ -703,13 +770,19 @@ export class OutreachEmailsService {
             batchId: batch.id,
             actor: tenant.userId,
             type: 'DRAFT_ADDED',
-            detail: {
-              draftId: draft.id,
-              contactRef: normalized.contactRef,
-              deliveryId: selection.deliveryId,
-              engagementId: selection.engagementId,
-              source: selection.source,
-            },
+            detail: selection
+              ? {
+                  draftId: draft.id,
+                  contactRef: normalized.contactRef,
+                  deliveryId: selection.deliveryId,
+                  engagementId: selection.engagementId,
+                  source: selection.source,
+                }
+              : {
+                  draftId: draft.id,
+                  contactRef: normalized.contactRef,
+                  unbound: true,
+                },
           },
         });
 
@@ -730,15 +803,18 @@ export class OutreachEmailsService {
 
         const clear = this.batches.decryptDraft(tenant.workspaceId, draft);
         const attachments: T1AttachmentRef[] = validatedAttachments ?? [];
-        await this.evidence.bind(
-          tenant,
-          emailAction(clear, attachments),
-          input.evidenceDraftId,
-          selection.source,
-          tx,
-          selection.legacyOfferingIds,
-        );
+        if (selection) {
+          await this.evidence.bind(
+            tenant,
+            emailAction(clear, attachments),
+            input.evidenceDraftId,
+            selection.source,
+            tx,
+            selection.legacyOfferingIds,
+          );
+        }
 
+        const isBound = Boolean(selection);
         return {
           idempotentHit: false,
           email: {
@@ -761,17 +837,21 @@ export class OutreachEmailsService {
             sentAt: null,
             canEdit: true,
             canDelete: true,
-            canSelectForSend: !this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED,
-            canSelectForSubmit: Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED),
+            canSelectForSend:
+              tenant.role === 'admin' && isBound && !this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED,
+            canSelectForSubmit:
+              isBound && (Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED) || tenant.role === 'member'),
             canReopenBatch: false,
-            followupTouch: {
-              deliveryId: selection.deliveryId,
-              engagementId: selection.engagementId,
-              delivery: {
-                leadId: selection.source.leadId,
-                qualifiedLeadId: selection.source.qualifiedLeadId,
-              },
-            },
+            followupTouch: selection
+              ? {
+                  deliveryId: selection.deliveryId,
+                  engagementId: selection.engagementId,
+                  delivery: {
+                    leadId: selection.source.leadId,
+                    qualifiedLeadId: selection.source.qualifiedLeadId,
+                  },
+                }
+              : null,
           },
         };
       },
@@ -784,7 +864,11 @@ export class OutreachEmailsService {
         workspaceId: tenant.workspaceId,
         action: 'outreach.email.created',
         target: created.id,
-        detail: { batchId: created.batchId, deliveryId: selection.deliveryId },
+        detail: {
+          batchId: created.batchId,
+          ...(selection ? { deliveryId: selection.deliveryId } : { unbound: true }),
+          ...(visibility === 'private' ? { visibility } : {}),
+        },
       });
     }
 
@@ -812,9 +896,10 @@ export class OutreachEmailsService {
       if (this.followup) await lockFollowupProjection(tx, tenant.workspaceId);
       const existing = await tx.outreachDraft.findFirst({
         where: { workspaceId: tenant.workspaceId, id: draftId },
-        select: { id: true, batchId: true },
+        select: { id: true, batchId: true, visibility: true, createdBy: true },
       });
       if (!existing) notFound();
+      this.batches.assertDraftWritable(tenant, existing);
 
       await lockOutreachBatch(tx, tenant.workspaceId, existing.batchId);
       await this.batches.requireDraftableBatchTx(tx, tenant, existing.batchId);
@@ -879,6 +964,7 @@ export class OutreachEmailsService {
     const uniqueIds = this.normalizeDraftIds(input.draftIds);
     return this.sends.preflightDraftSelection(tenant, uniqueIds, {
       ...(input.mailboxId ? { mailboxId: input.mailboxId } : {}),
+      manualSingle: uniqueIds.length === 1,
     });
   }
 
@@ -1023,7 +1109,7 @@ export class OutreachEmailsService {
       );
     }
 
-    // 4. 工作空间分类与全局禁联门禁前置（未通过时不冻结任何草稿）。
+    // 4. 工作空间分类与 S-44 范围化禁联待同步检查（可证明隔离时仅停受影响对象；范围不明仍整空间停发）。
     const followupClass = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.followupWorkspaceClass.findUnique({ where: { workspaceId: tenant.workspaceId } }),
     );
@@ -1032,25 +1118,31 @@ export class OutreachEmailsService {
     }
     const sandbox = followupClass.dataClass !== 'live';
     const shadow = this.config.CAMPAIGN_EXECUTION_SHADOW === true;
+    let pendingSuppressionEmails: ReadonlySet<string> = new Set<string>();
     if (!sandbox && !shadow) {
-      const gateState = await this.prisma
-        .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
+      const inspection = await this.prisma
+        .withWorkspace(tenant.workspaceId, (tx) =>
+          inspectWorkspacePendingSuppressions(tx, tenant.workspaceId, this.crypto),
+        )
         .catch(() => null);
-      if (!gateState) {
+      if (!inspection) {
         throw new ServiceUnavailableException({
           error: { code: GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, message: '暂时无法确认本空间禁联同步状态' },
         });
       }
-      if (gateState.pending_count > 0n) {
+      if (inspection.mode === 'workspace_block') {
         throw new ServiceUnavailableException({
-          error: { code: GLOBAL_SUPPRESSION_PENDING, message: '本空间退订或投诉待同步，暂停真实发信' },
+          error: { code: GLOBAL_SUPPRESSION_PENDING, message: '本空间退订或投诉待同步且范围无法确认，暂停真实发信' },
         });
       }
+      pendingSuppressionEmails = inspection.pendingEmails;
     }
 
     // 5. 发送前只读预检：逐出口信箱/测试出口、熔断、逐封资格（DNC/法域/holdout fail-closed）与实时制裁（fail-closed）。
+    const isManualSingle = uniqueIds.length === 1;
     const preflight = await this.sends.preflightDraftSelection(tenant, uniqueIds, {
       ...(input.mailboxId ? { mailboxId: input.mailboxId } : {}),
+      manualSingle: isManualSingle,
     });
     if (!preflight.health.ok) {
       conflict('OUTREACH_MAILBOX_PAUSED', preflight.health.error ?? '发信健康度熔断中，暂不可发送');
@@ -1074,18 +1166,39 @@ export class OutreachEmailsService {
         },
       });
     }
-    const firstSanctions = preflight.drafts.find((item) => Boolean(item.sanctionsCode));
-    if (firstSanctions?.sanctionsCode) {
-      conflict(
-        firstSanctions.sanctionsCode,
-        firstSanctions.sanctionsMessage ?? '所选邮件包含命中制裁名单或未完成最新制裁核验的买家，已拦截发送',
-      );
-    }
 
-    // M1：预检全部不可发（如全部命中禁联/法域/holdout 不可用）时在首次写入前拒绝，绝不冻结任何 DRAFT 草稿。
+    // S-44 + S-45：多选发送中，受待同步退订影响或存在制裁疑点的草稿仅隔离该条目（保持 DRAFT 并在结果中汇报 SKIPPED），
+    // 其余独立通过核验的草稿照常发送；全部不可发时在首次冻结前拒绝。
     const verdictByDraftId = new Map(preflight.drafts.map((v) => [v.draftId, v]));
-    const actionableIds = uniqueIds.filter((id) => verdictByDraftId.get(id)?.allowed === true);
+    const suppressedPendingByDraftId = new Set<string>();
+    if (pendingSuppressionEmails.size > 0) {
+      for (const draft of orderedDrafts) {
+        const plain = this.batches.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail);
+        const canonical = canonicalizeSuppressionChannel('email', plain);
+        if (!canonical || pendingSuppressionEmails.has(canonical)) {
+          suppressedPendingByDraftId.add(draft.id);
+        }
+      }
+    }
+    const actionableIds = uniqueIds.filter(
+      (id) => verdictByDraftId.get(id)?.allowed === true && !suppressedPendingByDraftId.has(id),
+    );
     if (actionableIds.length === 0) {
+      if (suppressedPendingByDraftId.size > 0) {
+        throw new ServiceUnavailableException({
+          error: {
+            code: RECIPIENT_SUPPRESSION_PENDING,
+            message: '所选收件人的退订或投诉正在同步，暂不发信',
+          },
+        });
+      }
+      const firstSanctions = preflight.drafts.find((item) => Boolean(item.sanctionsCode));
+      if (firstSanctions?.sanctionsCode) {
+        conflict(
+          firstSanctions.sanctionsCode,
+          firstSanctions.sanctionsMessage ?? '所选邮件命中制裁名单或未完成最新制裁核验，已拦截发送',
+        );
+      }
       const firstBlocked = preflight.drafts.find((item) => !item.allowed);
       if (firstBlocked?.skipCode === 'OUTREACH_HOLDOUT_UNAVAILABLE') {
         throw new ServiceUnavailableException({
@@ -1101,16 +1214,29 @@ export class OutreachEmailsService {
       );
     }
 
-    // M1 混合选择保护：仅对 allowed=true 的草稿执行冻结与外发，预检已知不可发的 DRAFT 保持 DRAFT 可编辑并如实汇报 SKIPPED。
+    // M1 + S-44 + S-45 混合选择保护：仅对 allowed=true 且不在待同步退订名单的草稿执行冻结与外发，
+    // 被隔离的草稿保持 DRAFT 可编辑并如实汇报 SKIPPED（含制裁码/待同步退订码）。
     const preflightSkippedResults: OutreachEmailsSendSummary['results'] = [];
     for (const draft of orderedDrafts) {
+      if (suppressedPendingByDraftId.has(draft.id)) {
+        preflightSkippedResults.push({
+          batchId: draft.batch.id,
+          draftId: draft.id,
+          status: 'SKIPPED',
+          error: RECIPIENT_SUPPRESSION_PENDING,
+        });
+        continue;
+      }
       const verdict = verdictByDraftId.get(draft.id);
       if (verdict?.allowed) continue;
       preflightSkippedResults.push({
         batchId: draft.batch.id,
         draftId: draft.id,
         status: 'SKIPPED',
-        error: sanitizePublicErrorCode(verdict?.skipCode, 'OUTREACH_DRAFT_NOT_SENDABLE'),
+        error: sanitizePublicErrorCode(
+          verdict?.sanctionsCode ?? verdict?.skipCode,
+          'OUTREACH_DRAFT_NOT_SENDABLE',
+        ),
       });
     }
 
@@ -1158,6 +1284,7 @@ export class OutreachEmailsService {
       try {
         const single = await this.sends.sendManually(tenant, batchId, {
           draftId,
+          manualSingle: isManualSingle,
           ...(isWindowOverridden ? { overrideSendWindow: true } : {}),
           ...(isDeferred ? { deferDraftIds: [draftId] } : {}),
           sharedBudget,
@@ -1195,10 +1322,9 @@ export class OutreachEmailsService {
     return summary;
   }
 
-  /** 企业审批模式兼容：单事务持锁比对成员集合，原子拆离（如部分勾选）并提交审批。 */
+  /** 企业审批及成员提审通道（S-160）：单事务持锁比对成员集合，原子拆离（如部分勾选）并提交审批。 */
   async submitEmails(tenant: OutreachTenant, input: { draftIds: readonly string[] }) {
     requireOutreachUser(tenant);
-    if (tenant.role !== 'admin') throw new ForbiddenException();
     const uniqueIds = this.normalizeDraftIds(input.draftIds);
 
     const submitted = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
@@ -1206,10 +1332,13 @@ export class OutreachEmailsService {
 
       const initialDrafts = await tx.outreachDraft.findMany({
         where: { workspaceId: tenant.workspaceId, id: { in: uniqueIds } },
-        select: { id: true, batchId: true },
+        select: { id: true, batchId: true, visibility: true, createdBy: true },
       });
       if (initialDrafts.length !== uniqueIds.length) {
         notFound('OUTREACH_DRAFT_NOT_FOUND', '部分勾选的邮件不存在或已被删除');
+      }
+      for (const draft of initialDrafts) {
+        this.batches.assertDraftWritable(tenant, draft);
       }
 
       const oldBatchIds = [...new Set(initialDrafts.map((d) => d.batchId))].sort();
@@ -1288,7 +1417,7 @@ export class OutreachEmailsService {
         });
         await tx.outreachDraft.updateMany({
           where: { batchId, status: 'DRAFT' },
-          data: { status: 'PENDING_APPROVAL', contentHash },
+          data: { status: 'PENDING_APPROVAL', contentHash, visibility: 'workspace' },
         });
         await tx.outreachBatch.update({
           where: { id: batchId },
@@ -1602,6 +1731,7 @@ export class OutreachEmailsService {
         data: {
           workspaceId: tenant.workspaceId,
           campaignId: oldBatch.campaignId,
+          experimentId: oldBatch.experimentId,
           mailboxId: oldBatch.mailboxId,
           name: newBatchName,
           createdBy: tenant.userId,

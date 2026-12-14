@@ -73,6 +73,6 @@
   "unbound": "No linked buyer lead",
   "unboundHint": "Link each draft to an accepted buyer lead or remove it before submitting the batch.",
   "confirmProducts": "The profile has changed. Use the products from version {version} for this draft ({products}).",
-  "reviewCountry": "This lead has no recipient country. Sending is blocked until it is provided.",
-  "reviewPolicy": "Contact requirements for this recipient need review before sending."
+  "reviewCountry": "Recipient country is unknown: please verify the recipient's jurisdiction before sending. You may still proceed.",
+  "reviewPolicy": "UK / regional advisory: please confirm this B2B outreach relates to the recipient's corporate role. You may still proceed."
 }

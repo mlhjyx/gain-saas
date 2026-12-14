@@ -50,6 +50,8 @@
   "t0Compliance": {
     "consentRequired": "{country} · 需先获同意才可冷邮",
     "reviewRequired": "{country} · 需先人工复核地区合规",
+    "ukAdvisory": "英国 · 可继续发信，请确认商务用途与对方企业角色相关",
+    "unknownAdvisory": "地区未明 · 可继续发信，请自行核对属地与当地合规要求",
     "b2bLi": "{country} · B2B 合法利益可商务联络（须附退订说明）",
     "ukCorporate": "英国 · B2B 合法利益可商务联络（须附退订说明）",
     "gdprLi": "{country} · 欧盟 B2B 合规触达（须附退订说明）",

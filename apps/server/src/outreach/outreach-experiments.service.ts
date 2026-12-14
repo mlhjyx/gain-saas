@@ -293,7 +293,7 @@ export class OutreachExperimentsService {
     return assignments;
   }
 
-  /** 发送路径用：campaign 下 RUNNING 实验里被判为 holdout 的联系人集合。 */
+  /** 发送路径用（兼容）：campaign 下 RUNNING 实验里被判为 holdout 的联系人集合。 */
   async holdoutContacts(
     tenant: OutreachTenant,
     campaignId: string,
@@ -310,6 +310,33 @@ export class OutreachExperimentsService {
         where: {
           workspaceId: tenant.workspaceId,
           experimentId: { in: experiments.map((experiment) => experiment.id) },
+          subjectType: 'contact',
+          arm: 'holdout',
+          subjectRef: { in: [...contactRefs] },
+        },
+        select: { subjectRef: true },
+      });
+      return new Set(assignments.map((assignment) => assignment.subjectRef));
+    });
+  }
+
+  /** S-32：仅对显式声明参试（experimentId 非空）的任务按该 RUNNING 实验的 holdout 联系人排除。 */
+  async holdoutContactsForExperiment(
+    tenant: OutreachTenant,
+    experimentId: string,
+    contactRefs: readonly string[],
+  ): Promise<Set<string>> {
+    if (contactRefs.length === 0 || !UUID_RE.test(experimentId)) return new Set();
+    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const experiment = await tx.outreachExperiment.findFirst({
+        where: { workspaceId: tenant.workspaceId, id: experimentId, state: 'RUNNING' },
+        select: { id: true },
+      });
+      if (!experiment) return new Set();
+      const assignments = await tx.outreachExperimentAssignment.findMany({
+        where: {
+          workspaceId: tenant.workspaceId,
+          experimentId: experiment.id,
           subjectType: 'contact',
           arm: 'holdout',
           subjectRef: { in: [...contactRefs] },

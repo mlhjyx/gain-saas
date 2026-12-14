@@ -74,9 +74,8 @@ async function refreshInbox(): Promise<void> {
   if (syncing.value || loading.value) return;
   syncing.value = true;
   try {
-    // 先立即刷新已保存记录，避免等待远端 IMAP 阻塞首屏更新；只读成员仅重载本地列表。
+    // 先立即刷新已保存记录；S-163 成员和管理员均可请求一次受冷却保护的增量 IMAP 同步。
     await Promise.all([load(), reviewSectionRef.value?.refresh(), ensureLoaded()]);
-    if (!isAdmin.value) return;
     let shouldReload = false;
     try {
       const res = await gainosApi.syncOutreachReplies({ silentErrorToast: true });
@@ -126,17 +125,33 @@ function replyReviewColor(review: RecipientReviewSummary): string {
 const previewReply = ref<OutreachReplyView | null>(null);
 const previewBody = ref<OutreachReplyBodyView | null>(null);
 const previewError = ref<string | null>(null);
+const loadingFullReply = ref(false);
 
 async function openReply(row: OutreachReplyView): Promise<void> {
   previewReply.value = row;
   const opened = previewReply.value;
   previewBody.value = null;
   previewError.value = null;
+  loadingFullReply.value = false;
   try {
     const body = await gainosApi.outreachReplyBody(row.id);
     if (previewReply.value === opened) previewBody.value = body;
   } catch (err) {
     if (previewReply.value === opened) previewError.value = failureText(err).title;
+  }
+}
+
+async function loadFullReplyBody(): Promise<void> {
+  const opened = previewReply.value;
+  if (!opened || loadingFullReply.value) return;
+  loadingFullReply.value = true;
+  try {
+    const body = await gainosApi.outreachReplyBody(opened.id, { full: true });
+    if (previewReply.value === opened) previewBody.value = body;
+  } catch (err) {
+    if (previewReply.value === opened) previewError.value = failureText(err).title;
+  } finally {
+    loadingFullReply.value = false;
   }
 }
 
@@ -374,6 +389,26 @@ const columns = [
           show-icon
           type="info"
         />
+        <Alert
+          v-else-if="previewBody.truncated"
+          :message="$t('gainos.replies.truncatedReplyHint')"
+          class="mb-3"
+          data-gs="reply-truncated-alert"
+          show-icon
+          type="warning"
+        >
+          <template v-if="previewBody.canLoadFull" #action>
+            <Button
+              :loading="loadingFullReply"
+              data-gs="load-full-reply-btn"
+              size="small"
+              type="primary"
+              @click="loadFullReplyBody"
+            >
+              {{ $t('gainos.replies.loadFullReplyBtn') }}
+            </Button>
+          </template>
+        </Alert>
         <p v-if="previewBody.format === 'unavailable'" class="rpl__sub">
           {{ $t('gainos.replies.originalUnavailable') }}
         </p>

@@ -1,7 +1,28 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { normalizePhoneDigits } from '@gain-saas/shared';
 import type { PoolClient } from 'pg';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
+
+const WHATSAPP_PN_JID_RE = /^([1-9]\d{6,14})(?::[0-9]+)?@(?:s\.whatsapp\.net|c\.us)$/iu;
+const WHATSAPP_LID_JID_RE = /@lid$/iu;
+
+/**
+ * S-114 共用号码解析：从 WhatsApp `sender_identifier` 提取可核对的纯数字手机号。
+ * - 先去掉 JID `@...` 与 `:设备后缀`（如 `49301111111:12@s.whatsapp.net` → `49301111111`），再比纯数字；
+ * - 严格拒绝 `@lid`（不透明 LID 不是手机号，绝不当作手机号匹配）。
+ */
+export function extractWhatsappInboundPhoneDigits(
+  senderIdentifier: string | null | undefined,
+): string | null {
+  if (typeof senderIdentifier !== 'string') return null;
+  const trimmed = senderIdentifier.trim();
+  if (!trimmed || WHATSAPP_LID_JID_RE.test(trimmed)) return null;
+  const jid = WHATSAPP_PN_JID_RE.exec(trimmed);
+  if (jid) return jid[1]!;
+  if (trimmed.includes('@')) return null;
+  return normalizePhoneDigits(trimmed);
+}
 
 export type ChatInboxMapping = {
   workspace_id: string;
@@ -657,14 +678,14 @@ export class ChatReadRepository {
     if (!leadId && !phoneDigits) return null;
 
     if (phoneDigits) {
-      const { rows: [phoneRow] } = await this.database.query<{
+      const { rows } = await this.database.query<{
         conversation_id: string;
-        last_inbound_at: Date;
-        inbound_phone_digits: string | null;
+        last_inbound_at: Date | string;
+        sender_identifier: string;
       }>(`
         SELECT conversation.id AS conversation_id,
                MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
-               MAX(regexp_replace(personal.sender_identifier, '[^0-9]', '', 'g')) AS inbound_phone_digits
+               personal.sender_identifier AS sender_identifier
           FROM channels.chat_conversations AS conversation
           JOIN channels.channel_accounts AS account
             ON account.workspace_id = conversation.workspace_id
@@ -679,20 +700,31 @@ export class ChatReadRepository {
             ON personal.workspace_id = conversation.workspace_id
            AND personal.channel_id = conversation.channel_account_id
            AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
-           AND regexp_replace(personal.sender_identifier, '[^0-9]', '', 'g') = $2
+           AND personal.sender_identifier !~* '@lid$'
+           AND regexp_replace(
+                 split_part(split_part(personal.sender_identifier, '@', 1), ':', 1),
+                 '[^0-9]', '', 'g'
+               ) = $2
          WHERE conversation.workspace_id = $1
-         GROUP BY conversation.id
+         GROUP BY conversation.id, personal.sender_identifier
          ORDER BY last_inbound_at DESC
-         LIMIT 1
+         LIMIT 10
       `, [workspaceId, phoneDigits]);
 
-      if (phoneRow && phoneRow.inbound_phone_digits === phoneDigits) {
-        return {
-          matchedByPhone: true,
-          conversationId: phoneRow.conversation_id,
-          lastInboundAt: phoneRow.last_inbound_at,
-          inboundPhoneDigits: phoneRow.inbound_phone_digits,
-        };
+      for (const phoneRow of rows) {
+        const extracted = extractWhatsappInboundPhoneDigits(phoneRow.sender_identifier);
+        if (extracted && extracted === phoneDigits) {
+          const at =
+            phoneRow.last_inbound_at instanceof Date
+              ? phoneRow.last_inbound_at
+              : new Date(phoneRow.last_inbound_at);
+          return {
+            matchedByPhone: true,
+            conversationId: phoneRow.conversation_id,
+            lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
+            inboundPhoneDigits: extracted,
+          };
+        }
       }
     }
 
@@ -700,12 +732,12 @@ export class ChatReadRepository {
 
     const { rows: [leadRow] } = await this.database.query<{
       conversation_id: string;
-      last_inbound_at: Date;
-      inbound_phone_digits: string | null;
+      last_inbound_at: Date | string;
+      sender_identifier: string | null;
     }>(`
       SELECT conversation.id AS conversation_id,
              MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
-             NULLIF(MAX(regexp_replace(COALESCE(personal.sender_identifier, ''), '[^0-9]', '', 'g')), '') AS inbound_phone_digits
+             MAX(personal.sender_identifier) AS sender_identifier
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id
@@ -720,7 +752,7 @@ export class ChatReadRepository {
           ON link.workspace_id = conversation.workspace_id
          AND link.conversation_id = conversation.id
          AND link.kind = 'lead'
-         AND link.reference_id = $2
+         AND LOWER(link.reference_id) = LOWER($2)
         LEFT JOIN channels.personal_conversations AS personal
           ON personal.workspace_id = conversation.workspace_id
          AND personal.channel_id = conversation.channel_account_id
@@ -732,11 +764,15 @@ export class ChatReadRepository {
     `, [workspaceId, leadId]);
 
     if (!leadRow) return null;
+    const at =
+      leadRow.last_inbound_at instanceof Date
+        ? leadRow.last_inbound_at
+        : new Date(leadRow.last_inbound_at);
     return {
       matchedByPhone: false,
       conversationId: leadRow.conversation_id,
-      lastInboundAt: leadRow.last_inbound_at,
-      inboundPhoneDigits: leadRow.inbound_phone_digits || null,
+      lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
+      inboundPhoneDigits: extractWhatsappInboundPhoneDigits(leadRow.sender_identifier),
     };
   }
 }

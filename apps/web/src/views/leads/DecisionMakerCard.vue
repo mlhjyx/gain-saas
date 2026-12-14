@@ -55,7 +55,7 @@ import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
 import LeadPublishedNumbers from './lead-published-numbers.vue';
 import {
-  canUseContactPoint,
+  canVerifyOrDraftContactPoint,
   contactEmailHref,
   contactPhoneHref,
   focusContactChannel,
@@ -491,9 +491,11 @@ const socialChannelKinds = new Set(['facebook', 'instagram', 'linkedin', 'whatsa
 
 function pointHref(kind: string, point: CanonicalContactPoint, evidence: ContactEvidence[]): string {
   if (point.suppression?.suppressed) return '';
-  if (!canUseContactPoint(point.status)) return '';
+  // S-155：RISKY 地址允许查证和起草（实际发送仍由发送门复核）；BLOCKED / INVALID 仍禁用。
+  if (!canVerifyOrDraftContactPoint(point.status)) return '';
   if (socialChannelKinds.has(kind)) return publicSocialUrl(kind, point.value);
-  if (point.status !== 'VALID' || evidence.some((row) => row.allowedActions != null && !row.allowedActions.includes('outreach'))) {
+  if (!['VALID', 'RISKY'].includes(point.status?.toUpperCase() ?? '') ||
+      (point.status === 'VALID' && evidence.some((row) => row.allowedActions != null && !row.allowedActions.includes('outreach')))) {
     return '';
   }
   if (kind === 'email') return contactEmailHref(props.lead, point.value);

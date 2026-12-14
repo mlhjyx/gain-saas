@@ -882,6 +882,10 @@ export interface OutreachReplyView {
 export interface OutreachReplyBodyView {
   format: 'text' | 'html' | 'excerpt' | 'unavailable';
   body: string | null;
+  truncated?: boolean;
+  truncationReasons?: Array<'bytes' | 'mime_depth'>;
+  canLoadFull?: boolean;
+  fullReview?: boolean;
 }
 
 export interface OutreachReplyCopilotView {
@@ -1929,8 +1933,10 @@ export const gainosApi = {
       {},
       (options?.silentErrorToast ? { silentErrorToast: true } : undefined) as Record<string, unknown>,
     ),
-  outreachReplyBody: (replyId: string) =>
-    requestClient.get<OutreachReplyBodyView>(`/outreach/replies/${encodeURIComponent(replyId)}/body`),
+  outreachReplyBody: (replyId: string, options?: { full?: boolean }) =>
+    requestClient.get<OutreachReplyBodyView>(
+      `/outreach/replies/${encodeURIComponent(replyId)}/body${options?.full ? '?full=true' : ''}`,
+    ),
   /** 回复建议与可复制的草稿。 */
   outreachReplyCopilot: (replyId: string) =>
     requestClient.get<{ data: OutreachReplyCopilotView }>(
@@ -2358,6 +2364,7 @@ export interface T0CheckResult {
   jurisdictionPolicy: 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQUIRED';
   blockedAll: boolean;
   blockCode: 'SUPPRESSED' | 'SANCTIONS_HOLD' | 'DNC_UNAVAILABLE' | null;
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY' | null;
   complianceTag: string;
   recommendedSequence: Array<'mailto' | 'linkedin' | 'whatsapp' | 'form'>;
   consentStatus: 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
@@ -2371,7 +2378,14 @@ export interface T0CheckResult {
   channels: {
     mailto: { allowed: boolean; reasonCode: string | null };
     linkedin: { allowed: boolean; reasonCode: string | null; mode: 'direct' | 'search'; url: string | null };
-    whatsapp: { allowed: boolean; reasonCode: string | null; normalizedPhone: string | null };
+    whatsapp: {
+      allowed: boolean;
+      reasonCode: string | null;
+      normalizedPhone: string | null;
+      replyOnly?: boolean;
+      verifiedConversationId?: string | null;
+      verifiedLastInboundAt?: string | null;
+    };
     form: { allowed: boolean; reasonCode: string | null; url: string | null };
   };
 }
@@ -2461,13 +2475,13 @@ export interface DraftHandoff {
 
 export interface OutreachDraftInput {
   evidenceDraftId?: string;
-  origin: 'delivery';
+  origin?: 'delivery' | 'unbound';
   confirmedProductDigest?: string;
-  source: DraftSource;
-  deliveryId: string;
-  engagementId: string;
+  source?: DraftSource;
+  deliveryId?: string;
+  engagementId?: string;
   contactId?: string;
-  contactRef: string;
+  contactRef?: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用。 */
   contactPointId?: string | null;
   recipientEmail: string;
@@ -2683,6 +2697,9 @@ export interface OutreachBatchPreflightView {
     windowBlockReason?: string;
     sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
     sanctionsMessage?: string;
+    advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+    advisoryMessage?: string;
+    timezoneWarning?: string;
     footerLinesCount: number;
     footerLines?: string[];
   }>;

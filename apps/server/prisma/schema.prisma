@@ -479,6 +479,8 @@ model OutreachBatch {
   id           String              @id @default(uuid()) @db.Uuid
   workspaceId  String              @map("workspace_id") @db.Uuid
   campaignId   String?             @map("campaign_id") @db.Uuid
+  /// S-32：显式声明参试的实验 ID；仅参试批次受 holdout 留出约束，独立人工发信不受影响。
+  experimentId String?             @map("experiment_id") @db.Uuid
   /// 绑定的 Campaign ExecutionAuthorization（P4-03：无有效授权不发；由签发方写入，执行器只读消费）。
   authorizationId String?          @map("authorization_id") @db.Uuid
   /// M9-PR2：可选绑定的租户 BYO 发信箱（为空时自动选取工作空间默认活跃 BYO 发信箱或兼容配置）。
@@ -511,6 +513,7 @@ model OutreachBatch {
 
   @@index([workspaceId, status])
   @@index([workspaceId, campaignId])
+  @@index([workspaceId, experimentId])
   @@map("outreach_batch")
 }
 
@@ -536,6 +539,10 @@ model OutreachDraft {
   rejectionReason String?             @map("rejection_reason") @db.VarChar(500)
   /// 同联系人回信入库时写入，在途草稿的停发依据。
   contactReplyStopId String?           @map("contact_reply_stop_id") @db.Uuid
+  /// S-160：草稿创建人（用于成员私有草稿隔离）；历史存量为空。
+  createdBy       String?             @map("created_by") @db.VarChar(256)
+  /// S-160：草稿可见性（workspace=工作空间共享；private=仅作者私有，提交审批后转为 workspace）。
+  visibility      String              @default("workspace") @db.VarChar(16)
   createdAt       DateTime            @default(now()) @map("created_at")
   updatedAt       DateTime            @updatedAt @map("updated_at")
 
@@ -546,9 +553,11 @@ model OutreachDraft {
 
   @@unique([workspaceId, id])
 
-  @@unique([batchId, contactRef])
+  // S-21：草稿态允许同批同联系人保留多版本；提交/批准/已发唯一性由 SQL 部分唯一索引 outreach_draft_batch_contact_active_key 强制。
+  @@index([batchId, contactRef])
   @@index([workspaceId, batchId, status])
   @@index([workspaceId, contactRef])
+  @@index([workspaceId, visibility, createdBy])
   @@map("outreach_draft")
 }
 

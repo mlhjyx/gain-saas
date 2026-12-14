@@ -14,6 +14,7 @@ import { deletionRequest, possibleContactRefusal, complianceHtmlText, hasBuyerRe
 export const RECIPIENT_REVIEW_HOLD = 'OUTREACH_RECIPIENT_REVIEW_HOLD';
 export const RECIPIENT_REVIEW_EXCERPT_LIMIT = 4000;
 const SCAN_LIMIT = 20_000;
+const TAIL_SCAN_LIMIT = 4_000;
 const LONG_REPLY_CHARS = 400;
 const LONG_REPLY_SEGMENTS = 4;
 
@@ -233,7 +234,11 @@ export function assessRecipientReview(
   opts: { outbound?: { subject?: string | null; body?: string | null }; automatic?: boolean } = {},
 ): RecipientReviewAssessment {
   const base = email.textBody.trim() ? email.textBody : complianceHtmlText(email.htmlBody ?? '');
-  const own = cutLooseQuotes(stripQuotedReplyText(base.replace(/\r\n/gu, '\n')).slice(0, SCAN_LIMIT));
+  // S-91：去引文后超过 20,000 字的长回复，除前 20,000 字外补扫末尾 4,000 字，避免长信尾部拒联/投诉漏判。
+  const strippedOwn = cutLooseQuotes(stripQuotedReplyText(base.replace(/\r\n/gu, '\n')));
+  const own = strippedOwn.length > SCAN_LIMIT
+    ? `${strippedOwn.slice(0, SCAN_LIMIT)}\n${strippedOwn.slice(Math.max(SCAN_LIMIT, strippedOwn.length - TAIL_SCAN_LIMIT))}`
+    : strippedOwn;
   const ours = outboundLines(opts.outbound);
   const kept = own.split('\n').filter((line) => {
     const value = fold(line);

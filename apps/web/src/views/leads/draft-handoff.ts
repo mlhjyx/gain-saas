@@ -5,10 +5,30 @@ import { $t } from '#/locales';
 export const CONFIRMED_RECOMMENDED_STATUSES = ['QUALIFIED', 'CONTACTED', 'CONVERTED'] as const;
 const CONFIRMED_STATUS_SET = new Set<string>(CONFIRMED_RECOMMENDED_STATUSES);
 
-/** 仅同时满足 queue === 'recommended' 且人工已确认状态（QUALIFIED/CONTACTED/CONVERTED）的线索才允许建稿或直达。 */
+/** S-43：待核线索（非拒绝/禁联/制裁命中）允许进入内部草稿撰写；真实发送仍严格要求已确认交付。 */
+export const INTERNAL_DRAFT_ALLOWED_STATUSES = [
+  'NEW',
+  'NEEDS_REVIEW',
+  'QUALIFIED',
+  'CONTACTED',
+  'CONVERTED',
+] as const;
+const INTERNAL_DRAFT_STATUS_SET = new Set<string>(INTERNAL_DRAFT_ALLOWED_STATUSES);
+
+/** 仅同时满足 queue === 'recommended' 且人工已确认状态（QUALIFIED/CONTACTED/CONVERTED）的线索才允许直接绑交付发送。 */
 export function isConfirmedRecommendedLead(lead: Pick<Lead, 'queue' | 'status'> | null | undefined): boolean {
   if (!lead) return false;
   return lead.queue === 'recommended' && Boolean(lead.status && CONFIRMED_STATUS_SET.has(lead.status));
+}
+
+/** S-43：判断线索是否可撰写内部草稿（允许推荐队列及待核线索，排除 REJECTED/SUPPRESSED 与制裁命中）。 */
+export function canCreateInternalDraftLead(
+  lead: { status?: string | null; queue?: string | null; sanctions?: { status?: string | null } | null } | null | undefined,
+): boolean {
+  if (!lead?.status || !INTERNAL_DRAFT_STATUS_SET.has(lead.status)) return false;
+  const sanctions = lead.sanctions?.status;
+  if (sanctions === 'potential_match' || sanctions === 'confirmed_true_hit') return false;
+  return !lead.queue || lead.queue === 'recommended' || lead.queue === 'needs_review';
 }
 
 /**
@@ -147,6 +167,8 @@ export interface OutreachComposeHandoff {
   contactRef?: string;
   contactPointId?: string | null;
   recipientKind?: 'contact' | 'company_channel';
+  /** S-43：待核线索发起内部草稿标记（仅保存未关联草稿，发前仍需确认线索与来源）。 */
+  internalDraft?: boolean;
   subject: string;
   body: string;
   createdAt: number;

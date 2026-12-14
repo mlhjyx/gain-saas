@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
   canonicalizeSuppressionChannel,
   evaluateT0Channels,
   maskEmailLocalPart,
+  normalizeCountryCode,
   normalizePhoneDigits,
   PUBLISHED_NUMBER_CHANNELS,
   publishedNumberActionValue,
+  WARM_MANUAL_WHATSAPP_COUNTRIES,
   type PublishedNumberActionInput,
   type PublishedNumberActionVerdict,
   type ChannelSuppressionStatus,
@@ -18,6 +20,10 @@ import {
 } from '@gain-saas/shared';
 import { z } from 'zod';
 import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
+import {
+  ChatReadRepository,
+  extractWhatsappInboundPhoneDigits,
+} from '../channels/chat/chat-read.repository.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { heldReviewDrafts } from './outreach-recipient-review.store.js';
@@ -65,6 +71,7 @@ const publishedCompanyResponse = z.object({
 });
 
 const ALLOWED_OUTCOMES = new Set(['OPENED', 'COPIED', 'SENT', 'REPLIED'] as const);
+export { extractWhatsappInboundPhoneDigits };
 
 export type T0TouchOutcome = 'OPENED' | 'COPIED' | 'SENT' | 'REPLIED';
 
@@ -197,13 +204,47 @@ function maskT0Target(target: string | null | undefined): string | null {
  */
 @Injectable()
 export class OutreachT0Service {
+  private readonly logger = new Logger(OutreachT0Service.name);
+
   constructor(
     private readonly prisma: PrismaService,
     @Inject(OUTREACH_DNC_CHECKER) private readonly dnc: OutreachDncChecker,
     private readonly engine: EngineHttp,
     private readonly calls: OutreachCallsService,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly chatRead?: ChatReadRepository,
   ) {}
+
+  /**
+   * S-114：复用 `ChatReadRepository.findVerifiedInboundWhatsapp` 的唯一共用核实逻辑：
+   * 本空间活跃未解绑 WhatsApp 账号下，目标号码本身有客户 `incoming` 来信会话即可回复（不要求会话已手工关联线索；
+   * 号码比较前统一去掉设备后缀并拒绝 `@lid`）。查询不可用时 fail-closed 返回 null。
+   */
+  private async findVerifiedInboundWhatsappForTarget(
+    workspaceId: string,
+    targetPhoneDigits: string | null,
+  ): Promise<{ conversationId: string; lastInboundAt: Date } | null> {
+    if (!this.chatRead || !targetPhoneDigits) {
+      return null;
+    }
+    try {
+      const match = await this.chatRead.findVerifiedInboundWhatsapp(workspaceId, {
+        phoneDigits: targetPhoneDigits,
+      });
+      if (!match || !match.matchedByPhone || match.inboundPhoneDigits !== targetPhoneDigits) {
+        return null;
+      }
+      return {
+        conversationId: match.conversationId,
+        lastInboundAt: match.lastInboundAt,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `S-114 WhatsApp 来信会话核实不可用，按原法域规则 fail-closed 处理: ${error instanceof Error ? error.message : 'unknown'}`,
+      );
+      return null;
+    }
+  }
 
   async check(tenant: OutreachTenant, input: T0CheckInput): Promise<T0CheckResponse> {
     if (!UUID_RE.test(input.leadId)) invalid('leadId must be a UUID');
@@ -316,6 +357,18 @@ export class OutreachT0Service {
     }
     if (reviewHeld) suppressionReasons.push('tenant:recipient_review');
 
+    // S-114：非 13 个温热国家时，仅当本空间活跃账号下目标号码本身有客户来信会话才允许回复（不要求关联线索）；
+    // 其他未核实号码一律按原法域规则处理。
+    const targetPhoneDigits = waDigits ?? phoneDigits;
+    const normalizedCountry = normalizeCountryCode(input.countryCode);
+    const verifiedInboundWhatsapp =
+      targetPhoneDigits && !WARM_MANUAL_WHATSAPP_COUNTRIES.has(normalizedCountry)
+        ? await this.findVerifiedInboundWhatsappForTarget(
+            tenant.workspaceId,
+            targetPhoneDigits,
+          )
+        : null;
+
     const evaluation = evaluateT0Channels({
       countryCode: input.countryCode,
       companyName: input.companyName,
@@ -333,7 +386,13 @@ export class OutreachT0Service {
       whatsappSuppressed: Boolean(whatsappHit?.suppressed),
       sanctionsHold,
       dncCheckFailed,
+      verifiedInboundConversation: Boolean(verifiedInboundWhatsapp),
     });
+
+    if (verifiedInboundWhatsapp && evaluation.channels.whatsapp.allowed && evaluation.channels.whatsapp.replyOnly) {
+      evaluation.channels.whatsapp.verifiedConversationId = verifiedInboundWhatsapp.conversationId;
+      evaluation.channels.whatsapp.verifiedLastInboundAt = verifiedInboundWhatsapp.lastInboundAt.toISOString();
+    }
 
     return {
       ...evaluation,
@@ -477,6 +536,37 @@ export class OutreachT0Service {
         ? `${new URL(target).origin}/***${suffix}`
         : `***${suffix}`;
       note = null;
+    } else if (input.channel === 'whatsapp') {
+      // S-114：服务端对 WhatsApp 轻触达留痕执行同一合规核实（温热国家或本空间活跃账号下目标号码本身有已核实来信会话）。
+      const leadRes = await this.engine.call(tenant, 'GET', `/leads/${input.leadId}/package`, { timeoutMs: 10_000 });
+      if (leadRes.status !== 200) {
+        throw this.engine.clientException(leadRes.status, leadRes.body, leadRes.headers);
+      }
+      const parsedLead = publishedLeadResponse.safeParse(leadRes.body);
+      if (!parsedLead.success) publishedNumberUnavailable();
+      const { data: lead } = parsedLead.data;
+      if (lead.lead_id.toLowerCase() !== input.leadId.toLowerCase()) publishedNumberNotFound();
+      const checkResult = await this.check(tenant, {
+        leadId: input.leadId,
+        countryCode: lead.company.country,
+        leadStatus: lead.status,
+        sanctionsHold: isSanctionsHold(lead.sanctions?.status),
+        whatsappUrl: input.target ?? undefined,
+        phone: input.target ?? undefined,
+      });
+      if (checkResult.blockedAll || !checkResult.channels.whatsapp.allowed) {
+        if (checkResult.blockCode === 'DNC_UNAVAILABLE') publishedNumberUnavailable();
+        const code =
+          checkResult.blockCode ??
+          checkResult.channels.whatsapp.reasonCode ??
+          'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED';
+        throw new ForbiddenException({
+          error: {
+            code,
+            message: '当前号码未通过 WhatsApp 联系核实（非温热国家仅允许回复本空间活跃账号下已有客户来信的号码）',
+          },
+        });
+      }
     }
 
     const write = async (tx: Pick<Prisma.TransactionClient, 'auditLog'>): Promise<T0TouchView> => {

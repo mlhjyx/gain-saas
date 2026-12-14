@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ChannelChatReadModule } from '../channels/chat/channel-chat-read.module.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { CampaignModule } from '../campaign/campaign.module.js';
 import { ConfigModule } from '../shared/config.module.js';
@@ -96,7 +97,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
  * 11-2/11-3 复用 OutreachConsentService；审批链仍走 M2.0 CampaignModule。
  */
 @Module({
-  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule],
+  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule, ChannelChatReadModule],
   controllers: [
     OutreachController,
     OutreachBatchController,

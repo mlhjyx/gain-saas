@@ -21,8 +21,13 @@ import { OutreachBatchService } from './outreach-batch.service.js';
 const createBatchBody = z.object({
   name: z.string().trim().min(1).max(200),
   campaignId: z.string().uuid().optional(),
+  experimentId: z.string().uuid().optional(),
   mailboxId: z.string().uuid().optional(),
 });
+
+const submitBatchBody = z.object({
+  draftIds: z.array(z.string().uuid()).min(1).max(200).optional(),
+}).strict();
 
 const attachmentRefBody = z.object({
   documentId: z.string().uuid(),
@@ -33,21 +38,21 @@ const attachmentRefBody = z.object({
 });
 
 export const draftBody = z.strictObject({
-  origin: z.literal('delivery'),
-  source: draftSourceSchema,
-  deliveryId: z.uuid(),
-  engagementId: z.uuid(),
+  origin: z.enum(['delivery', 'unbound']).optional(),
+  source: draftSourceSchema.optional(),
+  deliveryId: z.uuid().optional(),
+  engagementId: z.uuid().optional(),
   confirmedProductDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   contactId: z.string().uuid().optional(),
   companyChannelRef: z.string().trim().min(1).max(180).optional(),
-  contactRef: z.string().uuid(),
+  contactRef: z.string().uuid().optional(),
   contactPointId: z.string().uuid().nullish(),
   recipientEmail: z.string().trim().email().max(320),
   companyName: z.string().trim().max(200).optional(),
   subject: z.string().trim().min(1).max(300),
   evidenceDraftId: z.uuid().optional(),
   body: z.string().trim().min(1).max(20_000),
-  /** 收件人国家（P4-01 法域同意门输入）；缺失时发送会被 REVIEW_REQUIRED 跳过。 */
+  /** 收件人国家（P4-01 法域同意门输入；S-03 缺失时提示不拦）。 */
   countryCode: z
     .string()
     .trim()
@@ -106,7 +111,6 @@ export class OutreachBatchController {
   }
 
   @Post(':batchId/drafts')
-  @UseGuards(AdminGuard)
   async addDraft(
     @Req() req: Request,
     @Param('batchId') batchId: string,
@@ -118,7 +122,6 @@ export class OutreachBatchController {
   }
 
   @Patch(':batchId/drafts/:draftId')
-  @UseGuards(AdminGuard)
   async updateDraft(
     @Req() req: Request,
     @Param('batchId') batchId: string,
@@ -133,7 +136,6 @@ export class OutreachBatchController {
   }
 
   @Delete(':batchId/drafts/:draftId')
-  @UseGuards(AdminGuard)
   async removeDraft(
     @Req() req: Request,
     @Param('batchId') batchId: string,
@@ -143,9 +145,14 @@ export class OutreachBatchController {
   }
 
   @Post(':batchId/submit')
-  @UseGuards(AdminGuard)
-  async submit(@Req() req: Request, @Param('batchId') batchId: string) {
-    return { data: await this.batches.submitBatch(req.tenant!, batchId) };
+  async submit(
+    @Req() req: Request,
+    @Param('batchId') batchId: string,
+    @Body() body?: unknown,
+  ) {
+    const parsed = submitBatchBody.safeParse(body ?? {});
+    if (!parsed.success) invalid('提交审批的草稿列表不合法');
+    return { data: await this.batches.submitBatch(req.tenant!, batchId, parsed.data) };
   }
 
   @Post(':batchId/sends/:sendId/retry-approval')
@@ -178,8 +185,12 @@ export class OutreachBatchController {
     };
   }
 
+  @Post(':batchId/withdraw')
+  async withdraw(@Req() req: Request, @Param('batchId') batchId: string) {
+    return { data: await this.batches.withdrawBatch(req.tenant!, batchId) };
+  }
+
   @Post(':batchId/reopen')
-  @UseGuards(AdminGuard)
   async reopen(@Req() req: Request, @Param('batchId') batchId: string) {
     return { data: await this.batches.reopenBatch(req.tenant!, batchId) };
   }

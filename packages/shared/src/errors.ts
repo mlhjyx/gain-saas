@@ -725,6 +725,36 @@ export const ENGINE_ERROR_COPY = {
       next: "Record consent (form or fair opt-in) before sending, or remove this contact from the batch.",
     },
   },
+  JURISDICTION_EMBARGOED: {
+    title: '禁运国家或地区禁止发信',
+    why: '该收件人位于制裁禁运国家或地区（朝鲜、伊朗、叙利亚、古巴），系统禁止任何外联发送。',
+    next: '请勿向禁运国家或地区发信，并从待发列表中移除该草稿。',
+    en: {
+      title: 'Outreach to embargoed countries is prohibited',
+      why: 'This recipient is in an embargoed jurisdiction (KP, IR, SY, CU), where outreach is strictly blocked.',
+      next: 'Remove this recipient from your outreach list.',
+    },
+  },
+  OUTREACH_RECIPIENT_SUPPRESSION_PENDING: {
+    title: '该收件人的退订/投诉正在同步，暂不发信',
+    why: '该收件人刚产生退订或投诉记录，禁联同步尚未完成，仅暂停发往该邮箱，不影响其他收件人。',
+    next: '请勿再向该邮箱发信；等待后台同步完成后状态会自动更新。',
+    en: {
+      title: 'Suppression sync pending for this recipient',
+      why: 'An unsubscribe or complaint for this address is still syncing; only this recipient is paused.',
+      next: 'Do not send to this address; other unaffected recipients can continue normally.',
+    },
+  },
+  OUTREACH_BATCH_ALREADY_EXECUTED: {
+    title: '该批次已进入发送或已有投递记录，不能撤回重编',
+    why: '批次已开始投递或产生发送尝试，为保持发信与回执台账一致，不支持直接撤回。',
+    next: '如需重新写信，请新建草稿。',
+    en: {
+      title: 'Batch has already been executed and cannot be withdrawn',
+      why: 'Sending has started or delivery attempts already exist, so the batch can no longer be withdrawn for editing.',
+      next: 'Create a new draft if you need to compose a revised email.',
+    },
+  },
   JURISDICTION_REVIEW_REQUIRED: {
     title: '该收件人国家暂未开放发送',
     why: '系统的法域策略默认只覆盖 US/FR/DE/AT；该国别（或草稿缺少收件人国家）需要运营先启用。',
@@ -1325,6 +1355,16 @@ export const ENGINE_ERROR_COPY = {
       title: 'The current engine version supports saving up to 5 main products',
       why: 'The interface allows selecting up to 20 products, but the connected backend engine is still limited to 5.',
       next: 'Keep 5 or fewer products to save now, or retry after the backend engine upgrade is deployed.',
+    },
+  },
+  OUTREACH_CALL_DURATION_CONFIRMATION_REQUIRED: {
+    title: '通话时长超过 2 小时，需要二次确认',
+    why: '录入的通话时长超过 7200 秒，为避免单位填错（如将分钟当成秒），系统要求人工二次确认后再保存。',
+    next: '核对通话时长无误后勾选确认并重新提交。',
+    en: {
+      title: 'Call duration exceeds 2 hours — confirmation required',
+      why: 'Recorded call duration is over 7,200 seconds; confirm to avoid unit entry mistakes.',
+      next: 'Verify the duration and resubmit with confirmation.',
     },
   },
   WORKSPACE_PURGE_NOT_CONFIGURED: {

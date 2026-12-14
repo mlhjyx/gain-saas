@@ -57,7 +57,7 @@ export class OutreachPublicController {
   }
 
   @Get('unsubscribe')
-  confirm(@Query('token') token: string | undefined, @Res() res: Response) {
+  async confirm(@Query('token') token: string | undefined, @Res() res: Response) {
     this.applyPublicHeaders(res);
     if (!token) {
       return res
@@ -66,6 +66,27 @@ export class OutreachPublicController {
         .send(page('<h1>链接无效</h1><p>缺少退订凭据。</p>'));
     }
     const safeToken = escapeHtml(token);
+    const status = await this.unsubscribe.inspectToken(token);
+    if (status === 'used') {
+      return res.type('html').send(
+        page(
+          `<h1>Abgemeldet / 已退订</h1><p>您已完成退订，不会再收到此发件人的开发邮件。</p>`,
+        ),
+      );
+    }
+    if (status === 'expired') {
+      // S-40：超过原 90 天有效期的链接仍允许收件人显式重新发起退订，避免旧邮件失去退订出口。
+      return res.type('html').send(
+        page(
+          `<h1>Link abgelaufen / 退订链接已过期</h1>` +
+            `<p>该退订链接已超过原有效期，但您仍可点击下方按钮重新发起退订。</p>` +
+            `<p><small>This unsubscribe link has expired, but you can still re-initiate your unsubscribe request below.</small></p>` +
+            `<form method="post" action="/api/public/outreach/unsubscribe/reissue">` +
+            `<input type="hidden" name="token" value="${safeToken}">` +
+            `<button type="submit">Erneut abmelden / 重新发起退订</button></form>`,
+        ),
+      );
+    }
     return res.type('html').send(
       page(
         `<h1>Abmelden / 退订</h1><p>点击下方按钮，确认不再接收此类邮件。</p>` +
@@ -91,18 +112,68 @@ export class OutreachPublicController {
         ? ((req.body as { token: string }).token)
         : undefined;
     const token = queryToken ?? bodyToken;
-    const result = await this.unsubscribe.consume(token);
+    try {
+      const result = await this.unsubscribe.consume(token);
+      if (req.accepts(['json', 'html']) === 'html') {
+        return res.type('html').send(
+          page(
+            `<h1>Abgemeldet / 已退订</h1><p>Sie erhalten von diesem Absender keine weiteren Kampagnen-E-Mails.</p>` +
+              `<p><small>Falls Sie weiterhin E-Mails erhalten, antworten Sie bitte direkt auf die Nachricht.</small></p>`,
+          ),
+        );
+      }
+      return res.json({
+        data: { unsubscribed: true, alreadyUsed: result.alreadyUsed },
+      });
+    } catch (err) {
+      const code = (err as { response?: { error?: { code?: unknown } } })?.response?.error?.code;
+      if (code === 'OUTREACH_UNSUBSCRIBE_TOKEN_EXPIRED' && token && req.accepts(['json', 'html']) === 'html') {
+        const safeToken = escapeHtml(token);
+        return res.status(410).type('html').send(
+          page(
+            `<h1>Link abgelaufen / 退订链接已过期</h1>` +
+              `<p>该退订链接已过期，点击下方按钮即可重新发起退订。</p>` +
+              `<form method="post" action="/api/public/outreach/unsubscribe/reissue">` +
+              `<input type="hidden" name="token" value="${safeToken}">` +
+              `<button type="submit">Erneut abmelden / 重新发起退订</button></form>`,
+          ),
+        );
+      }
+      throw err;
+    }
+  }
+
+  /** S-40：过期退订链接重新发起退订端点（同受速率限制，幂等写入 OPT_OUT 并排队同步禁联）。 */
+  @Post('unsubscribe/reissue')
+  async reissue(@Req() req: Request, @Res() res: Response) {
+    this.applyPublicHeaders(res);
+    if (this.rateLimited(req)) {
+      return res.status(429).json({
+        error: { code: 'RATE_LIMITED', message: '请求过于频繁，请稍后重试' },
+      });
+    }
+    const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
+    const bodyToken =
+      typeof (req.body as { token?: unknown } | undefined)?.token === 'string'
+        ? ((req.body as { token: string }).token)
+        : undefined;
+    const token = queryToken ?? bodyToken;
+    const result = await this.unsubscribe.reinitiateFromExpired(token);
 
     if (req.accepts(['json', 'html']) === 'html') {
       return res.type('html').send(
         page(
-          `<h1>Abgemeldet / 已退订</h1><p>Sie erhalten von diesem Absender keine weiteren Kampagnen-E-Mails.</p>` +
-            `<p><small>Falls Sie weiterhin E-Mails erhalten, antworten Sie bitte direkt auf die Nachricht.</small></p>`,
+          `<h1>Abgemeldet / 已重新完成退订</h1><p>您的退订请求已生效，不会再收到该发件人的开发邮件。</p>` +
+            `<p><small>Your unsubscribe request has been processed.</small></p>`,
         ),
       );
     }
     return res.json({
-      data: { unsubscribed: true, alreadyUsed: result.alreadyUsed },
+      data: {
+        unsubscribed: true,
+        alreadyUsed: result.alreadyUsed,
+        reinitiated: result.reinitiated,
+      },
     });
   }
 }
