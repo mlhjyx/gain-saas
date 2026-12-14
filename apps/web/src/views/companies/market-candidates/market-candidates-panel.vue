@@ -32,6 +32,9 @@ const {
   receipt,
   selected,
   generation,
+  previewResult,
+  previewBusy,
+  previewError,
   loading,
   busy,
   error,
@@ -310,7 +313,9 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           <button type="button" data-testid="mc-recover-facts" :disabled="busy || feedbackBusy || historyBusy" @click="requestRecovery('facts', $event)">
             {{ $t("gainos.marketCandidates.recoveryFacts") }}</button
           ><button type="button" data-testid="mc-recover-documents" :disabled="busy || feedbackBusy || historyBusy" @click="requestRecovery('documents', $event)">
-            {{ $t("gainos.marketCandidates.recoveryDocuments") }}
+            {{ $t("gainos.marketCandidates.recoveryDocuments") }}</button
+          ><button type="button" data-testid="mc-recover-preview" :disabled="busy || previewBusy || writeDenied" @click="state.runPreview()">
+            {{ previewBusy ? $t("gainos.marketCandidates.previewing") : $t("gainos.marketCandidates.previewWithPending") }}
           </button>
         </section>
         <p v-if="notice" data-testid="mc-notice" role="status">{{ notice }}</p>
@@ -390,6 +395,13 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             >
               {{ $t("gainos.marketCandidates.prepare") }}</button
             ><button
+              type="button"
+              data-testid="mc-preview-btn"
+              :disabled="busy || previewBusy || writeDenied"
+              @click="state.runPreview()"
+            >
+              {{ previewBusy ? $t("gainos.marketCandidates.previewing") : $t("gainos.marketCandidates.previewWithPending") }}</button
+            ><button
               v-if="generation?.phase === 'PREPARED'"
               type="button"
               class="mc-primary"
@@ -418,6 +430,66 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           </div>
           <p>{{ $t("gainos.marketCandidates.prepareHint") }}</p>
           <p v-if="writeDenied">{{ $t("gainos.marketCandidates.blockedHint") }}</p>
+          <p v-if="previewError" class="mc-error" data-testid="mc-preview-error" role="alert">
+            {{ previewError }}
+          </p>
+        </section>
+        <section
+          v-if="previewResult"
+          class="mc-generation"
+          data-testid="mc-preview-result"
+        >
+          <div class="mc-panel-head">
+            <div>
+              <strong data-testid="mc-preview-banner">
+                {{ $t("gainos.marketCandidates.previewNoSaveNoSend") }}
+              </strong>
+              <p class="mc-description">
+                {{
+                  $t("gainos.marketCandidates.previewBasisSummary", {
+                    offerings: previewResult.basisSummary.offeringsCount,
+                    approved: previewResult.basisSummary.approvedClaimsCount,
+                    unapproved: previewResult.basisSummary.unapprovedClaimsCount,
+                  })
+                }}
+                <template v-if="previewResult.requiresApprovedClaimsForExecution">
+                  · {{ $t("gainos.marketCandidates.previewNeedsApprovedHint") }}
+                </template>
+              </p>
+            </div>
+            <button type="button" data-testid="mc-preview-close" @click="state.clearPreview()">
+              {{ $t("gainos.marketCandidates.close") }}
+            </button>
+          </div>
+          <ul
+            v-if="Array.isArray(previewResult.draft?.candidates) && previewResult.draft.candidates.length > 0"
+            class="mc-cards"
+            data-testid="mc-preview-cards"
+          >
+            <li
+              v-for="(item, idx) in previewResult.draft.candidates"
+              :key="item.candidateId || idx"
+              class="mc-b4"
+              data-testid="mc-preview-card"
+            >
+              <h4>
+                {{
+                  item.proposal?.buyerOrganizationCountry ||
+                  item.proposal?.projectCountry ||
+                  $t("gainos.marketCandidates.unknown")
+                }}
+                <template v-if="item.proposal?.supplyOrCapability?.description">
+                  · {{ item.proposal.supplyOrCapability.description }}
+                </template>
+              </h4>
+              <p v-if="item.proposal?.application?.text">{{ item.proposal.application.text }}</p>
+              <p v-if="item.proposal?.fitExplanation?.text">{{ item.proposal.fitExplanation.text }}</p>
+              <p v-if="item.proposal?.recommendation?.reason">
+                {{ item.proposal.recommendation.reason }}
+              </p>
+            </li>
+          </ul>
+          <p v-else>{{ $t("gainos.marketCandidates.emptyResult") }}</p>
         </section>
         <section
           v-if="!loading && latest?.status === 'NOT_ANALYZED'"

@@ -64,15 +64,29 @@ const operationError = ref<ReturnType<typeof failureText> | null>(null);
 const planBusy = ref(false);
 const pendingLaunch = ref<{ planId: string; taskRunId: string } | null>(null);
 const dialog = ref<'generate' | 'launch' | null>(null);
+const dialogKind = ref<'generate' | 'launch'>('generate');
+function openDialog(kind: 'generate' | 'launch'): void {
+  dialogKind.value = kind;
+  dialog.value = kind;
+  operationError.value = null;
+}
 const intentKeys = new Map<string, string>();
 let historySequence = 0;
 let planSequence = 0;
 
+const PREVIEWABLE_ICP_STATUSES = new Set(['DRAFT', 'HYPOTHESIS', 'VALIDATING']);
 const activeProfiles = computed(() => icps.value.filter((item) => item.status === 'ACTIVE'));
 const planProfile = computed(() => {
   if (requestedIcp.value) return icps.value.find((item) => item.id === requestedIcp.value) ?? null;
-  return activeProfiles.value[0] ?? null;
+  return (
+    activeProfiles.value[0] ??
+    icps.value.find((item) => PREVIEWABLE_ICP_STATUSES.has(item.status)) ??
+    null
+  );
 });
+const isPreviewProfile = computed(() =>
+  Boolean(planProfile.value && PREVIEWABLE_ICP_STATUSES.has(planProfile.value.status)),
+);
 const scopedTasks = computed(() => {
   const id = planProfile.value?.id;
   return id ? tasks.value.filter((task) => task.icpId === id) : [];
@@ -90,6 +104,13 @@ const activePlan = computed(() => {
 const launchLabel = computed(() => activePlan.value?.status === 'EXECUTED'
   ? $t('gainosBuyerJourney.sourcing.restart') : $t('gainos.findBuyers.executePlan'));
 const canChangePlans = computed(() => canManage.value && planProfile.value?.status === 'ACTIVE' && !plansLoading.value && !plansError.value);
+const canGeneratePlan = computed(
+  () =>
+    canManage.value &&
+    Boolean(planProfile.value && (planProfile.value.status === 'ACTIVE' || isPreviewProfile.value)) &&
+    !plansLoading.value &&
+    !plansError.value,
+);
 const canLaunch = computed(() => canChangePlans.value && Boolean(activePlan.value &&
   ['READY', 'EXECUTED'].includes(activePlan.value.status) && !loading.value && !error.value &&
   !taskInProgress.value && planTask.value?.status !== 'paused' && pendingLaunch.value?.planId !== activePlan.value.id));
@@ -201,7 +222,7 @@ function resetRejectedAttempt(err: unknown, key: string): void {
 
 async function generatePlan(): Promise<void> {
   const profile = planProfile.value;
-  if (!profile || !canChangePlans.value || planBusy.value) return;
+  if (!profile || !canGeneratePlan.value || planBusy.value) return;
   const key = `generate:${profile.id}`;
   planBusy.value = true;
   operationError.value = null;
@@ -439,7 +460,15 @@ const columns = computed(() => [
           <RouterLink :to="{ name: 'FindBuyers' }">{{ $t('gainos.findBuyers.title') }}</RouterLink>
         </div>
         <template v-else>
-          <p v-if="planProfile.status !== 'ACTIVE'" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.activeProfileRequired') }}</p>
+          <Alert
+            v-if="isPreviewProfile"
+            :description="$t('gainos.findBuyers.planPreviewModeDesc')"
+            :message="$t('gainos.findBuyers.previewNoSaveNoSend')"
+            data-gs="plan-preview-mode-alert"
+            show-icon
+            type="info"
+          />
+          <p v-else-if="planProfile.status !== 'ACTIVE'" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.activeProfileRequired') }}</p>
           <p v-else-if="accessLoaded && !canManage" class="tk__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
           <div v-if="plansError" class="tasks-body">
             <ErrorNotice :title="$t('gainosBuyerJourney.sourcing.planError')" :next="plansError.title" />
@@ -454,18 +483,28 @@ const columns = computed(() => [
               show-icon
               type="info"
             />
-            <QueryPlanSummary v-if="activePlan" :key="activePlan.id" :plan="activePlan" />
+            <QueryPlanSummary
+              v-if="activePlan"
+              :key="activePlan.id"
+              :plan="activePlan"
+              :preview-only="isPreviewProfile"
+            />
             <p v-else class="tk__muted">{{ $t(route.query.plan ? 'gainosBuyerJourney.sourcing.planMissing' : 'gainos.findBuyers.noPlans') }}</p>
             <p v-if="activePlan && pendingLaunch?.planId === activePlan.id" class="tk__muted" role="status">{{ $t('gainosBuyerJourney.sourcing.outcomeUnknown') }}</p>
             <p v-else-if="taskInProgress" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.progressBlocked') }}</p>
             <p v-else-if="planTask?.status === 'paused'" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.pausedBlocked') }}</p>
             <div class="tasks-actions">
               <Button
-                v-if="canChangePlans"
+                v-if="canGeneratePlan"
                 :disabled="planBusy"
+                :data-gs="isPreviewProfile ? 'plan-generate-preview-btn' : 'plan-generate-btn'"
                 :type="activePlan ? 'default' : 'primary'"
-                @click="dialog = 'generate'; operationError = null"
-              >{{ $t(plans.length ? 'gainos.findBuyers.regeneratePlan' : 'gainosBuyerJourney.sourcing.emptyRunAction') }}</Button>
+                @click="openDialog('generate')"
+              >{{
+                isPreviewProfile
+                  ? $t(plans.length ? 'gainos.findBuyers.regeneratePlanPreview' : 'gainos.findBuyers.generatePlanPreview')
+                  : $t(plans.length ? 'gainos.findBuyers.regeneratePlan' : 'gainosBuyerJourney.sourcing.emptyRunAction')
+              }}</Button>
               <Button
                 v-if="canChangePlans && activePlan?.status === 'DRAFT'"
                 :loading="planBusy"
@@ -476,7 +515,7 @@ const columns = computed(() => [
                 v-if="canChangePlans && activePlan && ['READY', 'EXECUTED'].includes(activePlan.status)"
                 :disabled="!canLaunch || planBusy"
                 type="primary"
-                @click="dialog = 'launch'; operationError = null"
+                @click="openDialog('launch')"
               >{{ launchLabel }}</Button>
               <RouterLink v-if="planRun" class="tk__link" :to="taskRunLocation(planRun.task, planRun.run)">{{ $t('gainosBuyerJourney.profile.seeLast') }}</RouterLink>
               <RouterLink v-if="planTask" class="tk__link" :to="{ name: 'TaskDetail', params: { taskId: planTask.id } }">{{ $t('gainosBuyerJourney.sourcing.thisPlanManaged') }}</RouterLink>
@@ -578,18 +617,30 @@ const columns = computed(() => [
 
     <Modal
       :open="Boolean(dialog)"
-      :title="$t(dialog === 'generate' ? 'gainosBuyerJourney.sourcing.generateConfirmTitle' : activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryTitle' : 'gainosBuyerJourney.sourcing.startTitle')"
-      :ok-text="dialog === 'generate' ? $t('gainosBuyerJourney.sourcing.emptyRunAction') : launchLabel"
+      :title="
+        dialogKind === 'generate'
+          ? $t(isPreviewProfile ? 'gainos.findBuyers.generatePlanPreview' : 'gainosBuyerJourney.sourcing.generateConfirmTitle')
+          : $t(activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryTitle' : 'gainosBuyerJourney.sourcing.startTitle')
+      "
+      :ok-text="
+        dialogKind === 'generate'
+          ? $t(isPreviewProfile ? 'gainos.findBuyers.generatePlanPreview' : 'gainosBuyerJourney.sourcing.emptyRunAction')
+          : launchLabel
+      "
       :cancel-text="$t('gainos.common.cancel')"
       :confirm-loading="planBusy"
       :closable="!planBusy"
       :mask-closable="!planBusy"
       :keyboard="!planBusy"
       @cancel="cancelDialog"
-      @ok="dialog === 'generate' ? generatePlan() : launchPlan()"
+      @ok="dialogKind === 'generate' ? generatePlan() : launchPlan()"
     >
       <div class="tasks-body">
-        <p>{{ $t(dialog === 'generate' ? 'gainosBuyerJourney.sourcing.generateConfirm' : activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryConfirm' : 'gainosBuyerJourney.sourcing.startConfirm') }}</p>
+        <p>{{
+          dialogKind === 'generate'
+            ? $t(isPreviewProfile ? 'gainos.findBuyers.planPreviewBannerDesc' : 'gainosBuyerJourney.sourcing.generateConfirm')
+            : $t(activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryConfirm' : 'gainosBuyerJourney.sourcing.startConfirm')
+        }}</p>
         <ErrorNotice v-if="operationError" v-bind="operationError" />
       </div>
     </Modal>

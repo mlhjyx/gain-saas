@@ -65,7 +65,7 @@ import GsRadar from '#/components/gainos/ui/gs-radar.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 
-import { failureText, gainosApi } from '#/api/gainos';
+import { failureText, gainosApi, type LeadOutreachDraft } from '#/api/gainos';
 import { usePendingAction } from '#/composables/use-pending-action';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
@@ -93,6 +93,7 @@ import {
   shortRationale,
 } from './judge';
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
+import { leadQualificationBadges } from './qualification-reasons';
 import {
   canUseContactPoint,
   canVerifyOrDraftContactPoint,
@@ -283,9 +284,10 @@ let leadSyncInFlight = false;
 let runProbeSeq = 0;
 let inspectorContactsLoaded = false;
 
-const draft = ref<Record<string, unknown> | null>(null);
+const draft = ref<LeadOutreachDraft | null>(null);
 const draftLoading = ref(false);
 const draftError = ref<{ next?: string; title: string } | null>(null);
+const draftOriginalOpen = ref(false);
 const copied = ref(false);
 
 const decision = ref<'accept' | 'reject' | null>(null);
@@ -333,6 +335,7 @@ const statusTone = computed<'danger' | 'neutral' | 'success' | 'warning'>(() => 
 const judge = computed<JudgeSummary>(() =>
   parseJudge(pkg.value?.fit?.reasons ?? []),
 );
+const detailQualifyReasonBadges = computed(() => leadQualificationBadges(null, pkg.value));
 const dims = computed(() => judge.value.dims);
 
 const counts = computed(() => judgeCounts(dims.value));
@@ -1122,7 +1125,8 @@ async function loadDraft(): Promise<void> {
   try {
     const existing = await gainosApi.outreachDrafts(leadId.value).catch(() => null);
     if (existing && typeof existing === 'object') {
-      draft.value = existing as Record<string, unknown>;
+      draft.value = existing;
+      draftOriginalOpen.value = false;
     }
   } catch (err) {
     draftError.value = failureText(err);
@@ -1131,19 +1135,83 @@ async function loadDraft(): Promise<void> {
   }
 }
 
-/** 生成草稿是一次付费模型调用：只在用户点击时发生。 */
+/** 生成/重拟草稿是一次付费模型调用：只在用户点击时发生（E-184 过期后允许重拟新版）。 */
 async function generateDraft(): Promise<void> {
   if (!pkg.value || draftLoading.value) return;
   draftLoading.value = true;
   draftError.value = null;
   try {
     draft.value = await gainosApi.outreachDraft(leadId.value);
+    draftOriginalOpen.value = false;
   } catch (err) {
     draftError.value = failureText(err);
   } finally {
     draftLoading.value = false;
   }
 }
+
+/** E-183：未采纳线索单条手动预览开发信（不写库、不交付、不发送）。 */
+async function previewDraft(): Promise<void> {
+  if (!pkg.value || draftLoading.value) return;
+  draftLoading.value = true;
+  draftError.value = null;
+  try {
+    const res = await gainosApi.previewOutreachDraft(leadId.value);
+    draft.value = { ...res, preview: true, delivered: false, sent: false };
+    draftOriginalOpen.value = false;
+  } catch (err) {
+    draftError.value = failureText(err);
+  } finally {
+    draftLoading.value = false;
+  }
+}
+
+const canGenerateFormalDraft = computed(() => ACCEPTED_LEAD_STATUSES.has(status.value));
+const canPreviewDraft = computed(
+  () =>
+    !canGenerateFormalDraft.value &&
+    !contactRestricted.value &&
+    !sanctionBlocked.value &&
+    status.value !== 'SUPPRESSED',
+);
+const draftIsPreview = computed(() => draft.value?.preview === true);
+const draftTranslationPending = computed(() => draft.value?.translationStatus === 'pending_review');
+const draftIsStale = computed(() => draft.value?.stale === true && !draftIsPreview.value);
+const draftStaleReasonLabels = computed(() => {
+  const reasons = Array.isArray(draft.value?.staleReasons) ? draft.value.staleReasons : [];
+  return reasons.map((reason) => {
+    const key = `gainos.leads.draftStaleReasons.${reason}` as Parameters<typeof $t>[0];
+    const translated = $t(key);
+    return translated === key ? reason : translated;
+  });
+});
+
+function sanitizeDraftPart(part: string): string {
+  const pendingNames = derivedPendingContactNames.value;
+  if (pendingNames.length === 0) return part;
+  const country = pkg.value?.company?.country;
+  return pendingNames.reduce(
+    (text, name) => replaceDerivedNameGreeting(text, name, country),
+    part,
+  );
+}
+
+const draftOriginalSubject = computed(() => {
+  const raw = draft.value?.subject;
+  return typeof raw === 'string' && raw.trim() ? sanitizeDraftPart(raw.trim()) : '';
+});
+
+const draftOriginalBody = computed(() => {
+  const raw = draft.value?.body;
+  return typeof raw === 'string' && raw.trim() ? sanitizeDraftPart(raw.trim()) : '';
+});
+
+const draftTranslationText = computed(() => {
+  const record = draft.value;
+  if (!record) return '';
+  const raw = record.bodyZh ?? record.translation ?? record.body_zh;
+  return typeof raw === 'string' && raw.trim() ? sanitizeDraftPart(raw.trim()) : '';
+});
 
 const derivedPendingContactNames = computed(() =>
   inspectorContacts.value
@@ -1154,18 +1222,15 @@ const derivedPendingContactNames = computed(() =>
 const draftText = computed(() => {
   const record = draft.value;
   if (!record) return '';
-  const country = pkg.value?.company?.country;
-  const pendingNames = derivedPendingContactNames.value;
-  const sanitizePart = (part: string): string =>
-    pendingNames.reduce(
-      (text, name) => replaceDerivedNameGreeting(text, name, country),
-      part,
-    );
   const parts = [record.subject, record.body, record.bodyZh, record.translation, record.body_zh, record.text]
     .filter((part): part is string => typeof part === 'string' && Boolean(part.trim()))
-    .map((part) => (pendingNames.length > 0 ? sanitizePart(part) : part));
+    .map((part) => sanitizeDraftPart(part));
   return [...new Set(parts)].join('\n\n');
 });
+
+function openDraftOriginal(): void {
+  draftOriginalOpen.value = true;
+}
 
 async function copyDraft(): Promise<void> {
   try {
@@ -1853,6 +1918,21 @@ watch(leadId, () => {
                     {{ $t('gainos.leads.notScored') }}
                   </p>
 
+                  <div
+                    v-if="detailQualifyReasonBadges.length > 0"
+                    class="mt-3 flex flex-wrap gap-1.5"
+                    data-gs="detail-qualify-reasons"
+                  >
+                    <GsTag
+                      v-for="badge in detailQualifyReasonBadges"
+                      :key="badge.code"
+                      :data-reason-code="badge.code"
+                      :tone="badge.tone"
+                    >
+                      {{ badge.label }}
+                    </GsTag>
+                  </div>
+
                   <details v-if="judge.raw && isMachineAggregate(judge.raw)" class="lead-tech mt-3">
                     <summary>{{ $t('gainos.findBuyers.technicalDetails') }}</summary>
                     <dl class="lead-tech__grid">
@@ -2108,21 +2188,98 @@ watch(leadId, () => {
 
             <TabPane key="draft" :tab="$t('gainos.leads.tab.draft')">
               <div class="grid gap-4">
-                <GsCard>
-                  <template #title>{{ $t('gainos.leads.outreachDraft') }}</template>
+                <GsCard data-gs="lead-draft-card">
+                  <template #title>
+                    <span class="inline-flex items-center gap-2">
+                      <span>{{ $t('gainos.leads.outreachDraft') }}</span>
+                      <GsTag v-if="draftIsPreview" data-gs="draft-preview-tag" tone="info">
+                        {{ $t('gainos.leads.previewBadge') }}
+                      </GsTag>
+                      <GsTag v-else-if="draft?.version" tone="neutral">
+                        v{{ draft.version }}
+                      </GsTag>
+                    </span>
+                  </template>
                   <template #extra>
-                    <Button
-                      v-if="status === 'QUALIFIED'"
-                      :loading="draftLoading"
-                      size="small"
-                      @click="generateDraft"
-                    >
-                      {{ $t('gainos.leads.outreachDraft') }}
-                    </Button>
+                    <Space :size="8" wrap>
+                      <Button
+                        v-if="canGenerateFormalDraft"
+                        :loading="draftLoading"
+                        :type="draftIsStale ? 'primary' : 'default'"
+                        data-gs="draft-generate-btn"
+                        size="small"
+                        @click="generateDraft"
+                      >
+                        {{ draftIsStale ? $t('gainos.leads.draftRegenerateAction') : $t('gainos.leads.outreachDraft') }}
+                      </Button>
+                      <Button
+                        v-else-if="canPreviewDraft"
+                        :loading="draftLoading"
+                        data-gs="draft-preview-btn"
+                        size="small"
+                        type="primary"
+                        @click="previewDraft"
+                      >
+                        {{ $t('gainos.leads.draftPreviewAction') }}
+                      </Button>
+                    </Space>
                   </template>
                   <p class="m-0 text-xs text-[var(--gs-fg-subtle)]">
                     {{ $t('gainos.leads.outreachDraftDesc') }}
                   </p>
+                  <Alert
+                    v-if="draftIsPreview"
+                    :description="$t('gainos.leads.draftPreviewBannerDesc')"
+                    :message="$t('gainos.leads.previewNoSaveNoSend')"
+                    class="mt-3"
+                    data-gs="draft-preview-banner"
+                    show-icon
+                    type="info"
+                  />
+                  <Alert
+                    v-if="draftIsStale"
+                    :description="
+                      draftStaleReasonLabels.length > 0
+                        ? draftStaleReasonLabels.join('；')
+                        : $t('gainos.leads.draftStaleDesc')
+                    "
+                    :message="$t('gainos.leads.draftStaleTitle')"
+                    class="mt-3"
+                    data-gs="draft-stale-banner"
+                    show-icon
+                    type="warning"
+                  >
+                    <template #action>
+                      <Button
+                        :loading="draftLoading"
+                        data-gs="draft-regenerate-btn"
+                        size="small"
+                        type="primary"
+                        @click="generateDraft"
+                      >
+                        {{ $t('gainos.leads.draftRegenerateAction') }}
+                      </Button>
+                    </template>
+                  </Alert>
+                  <Alert
+                    v-if="draftTranslationPending"
+                    :description="$t('gainos.leads.draftTranslationPendingDesc')"
+                    :message="$t('gainos.leads.draftTranslationPendingTitle')"
+                    class="mt-3"
+                    data-gs="draft-translation-pending-banner"
+                    show-icon
+                    type="warning"
+                  >
+                    <template #action>
+                      <Button
+                        data-gs="draft-view-original-btn"
+                        size="small"
+                        @click="openDraftOriginal"
+                      >
+                        {{ $t('gainos.leads.draftViewOriginalAction') }}
+                      </Button>
+                    </template>
+                  </Alert>
                   <ErrorNotice
                     v-if="draftError"
                     class="mt-3"
@@ -2130,17 +2287,72 @@ watch(leadId, () => {
                     :title="draftError.title"
                   />
                   <template v-else-if="draftText">
-                    <pre class="lead-draft">{{ draftText }}</pre>
-                    <Button class="mt-3" @click="copyDraft">
-                      {{ copied ? $t('gainos.leads.copied') : $t('gainos.leads.copy') }}
-                    </Button>
+                    <div
+                      v-if="draftOriginalOpen && (draftOriginalSubject || draftOriginalBody)"
+                      class="mt-3 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-3"
+                      data-gs="draft-original-panel"
+                    >
+                      <div class="mb-2 flex items-center justify-between gap-2">
+                        <strong class="text-xs font-semibold text-[var(--gs-fg)]">
+                          {{ $t('gainos.leads.draftOriginalHeading') }}
+                          <span v-if="draft?.language" class="ml-1 font-normal text-[var(--gs-fg-muted)]">
+                            ({{ draft.language }})
+                          </span>
+                        </strong>
+                        <Button
+                          size="small"
+                          type="link"
+                          @click="draftOriginalOpen = false"
+                        >
+                          {{ $t('gainos.leads.collapse') }}
+                        </Button>
+                      </div>
+                      <p v-if="draftOriginalSubject" class="mb-2 mt-0 text-xs font-medium text-[var(--gs-fg)]">
+                        {{ draftOriginalSubject }}
+                      </p>
+                      <pre v-if="draftOriginalBody" class="lead-draft m-0">{{ draftOriginalBody }}</pre>
+                    </div>
+                    <template v-if="draftTranslationPending">
+                      <p v-if="draftTranslationText" class="mb-0 mt-3 text-xs text-[var(--gs-fg-muted)]">
+                        {{ draftTranslationText }}
+                      </p>
+                      <div v-if="!draftOriginalOpen && (draftOriginalSubject || draftOriginalBody)" class="mt-2">
+                        <Button
+                          data-gs="draft-view-original-inline-btn"
+                          size="small"
+                          @click="openDraftOriginal"
+                        >
+                          {{ $t('gainos.leads.draftViewOriginalAction') }}
+                        </Button>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <pre class="lead-draft">{{ draftText }}</pre>
+                    </template>
+                    <div class="mt-3 flex flex-wrap items-center gap-2">
+                      <Button @click="copyDraft">
+                        {{ copied ? $t('gainos.leads.copied') : $t('gainos.leads.copy') }}
+                      </Button>
+                      <Button
+                        v-if="!draftTranslationPending && !draftOriginalOpen && (draftOriginalSubject || draftOriginalBody)"
+                        data-gs="draft-view-original-btn"
+                        @click="openDraftOriginal"
+                      >
+                        {{ $t('gainos.leads.draftViewOriginalAction') }}
+                      </Button>
+                    </div>
                   </template>
-                  <p
-                    v-else-if="status !== 'QUALIFIED'"
-                    class="mb-0 mt-3 text-[13px] text-[var(--gs-fg-muted)]"
+                  <div
+                    v-else-if="!canGenerateFormalDraft"
+                    class="mt-3 grid gap-2"
                   >
-                    {{ $t('gainos.leads.outreachNeedsQualified') }}
-                  </p>
+                    <p class="m-0 text-[13px] text-[var(--gs-fg-muted)]">
+                      {{ $t('gainos.leads.outreachNeedsQualified') }}
+                    </p>
+                    <p v-if="canPreviewDraft" class="m-0 text-xs text-[var(--gs-fg-subtle)]">
+                      {{ $t('gainos.leads.draftPreviewUnacceptedHint') }}
+                    </p>
+                  </div>
                   <p v-else class="mb-0 mt-3 text-[13px] text-[var(--gs-fg-muted)]">
                     {{ $t('gainos.leads.outreachEmpty') }}
                   </p>
@@ -2219,7 +2431,7 @@ watch(leadId, () => {
             ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
-            :draft="draft"
+            :draft="draftIsPreview ? null : draft"
             :is-admin="isAdmin"
             :pkg="channelPackage ?? pkg"
             :qualified-lead-id="selectedQualification"

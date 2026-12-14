@@ -42,6 +42,7 @@ import {
   verdictLabel,
   verdictTone,
 } from './judge-labels';
+import { leadQualificationBadges } from './qualification-reasons';
 
 defineOptions({ name: 'LeadCard' });
 
@@ -306,6 +307,20 @@ function onMenu(info: MenuClickInfo): void {
           {{ $t('gainos.leads.reasonTitle') }}
         </p>
         <p class="lead-reason" :title="reason">{{ reason }}</p>
+        <div
+          v-if="leadQualificationBadges(lead).length > 0"
+          class="mt-1.5 flex flex-wrap gap-1"
+          data-gs="lead-qualify-reasons"
+        >
+          <GsTag
+            v-for="badge in leadQualificationBadges(lead)"
+            :key="badge.code"
+            :data-reason-code="badge.code"
+            :tone="badge.tone"
+          >
+            {{ badge.label }}
+          </GsTag>
+        </div>
         <button
           v-if="dims.length > 0"
           :aria-controls="`lead-dims-${lead.id}`"

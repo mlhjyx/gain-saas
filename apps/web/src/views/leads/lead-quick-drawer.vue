@@ -41,6 +41,7 @@ import {
   shortRationale,
 } from './judge';
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
+import { leadQualificationBadges } from './qualification-reasons';
 
 defineOptions({ name: 'LeadQuickDrawer' });
 
@@ -131,6 +132,7 @@ const score = computed(() =>
 );
 const grade = computed(() => scoreGrade(score.value));
 
+const qualifyReasonBadges = computed(() => leadQualificationBadges(props.lead, pkg.value));
 const summaryText = computed(() => {
   const counts = judgeCounts(dims.value);
   return [
@@ -269,6 +271,20 @@ const hasChannels = computed(
           <span v-if="summaryText" class="qd-summary__counts">{{ summaryText }}</span>
         </div>
         <p class="qd-summary__reason">{{ keyReason }}</p>
+        <div
+          v-if="qualifyReasonBadges.length > 0"
+          class="mt-2 flex flex-wrap gap-1.5"
+          data-gs="quick-drawer-qualify-reasons"
+        >
+          <GsTag
+            v-for="badge in qualifyReasonBadges"
+            :key="badge.code"
+            :data-reason-code="badge.code"
+            :tone="badge.tone"
+          >
+            {{ badge.label }}
+          </GsTag>
+        </div>
       </section>
 
       <!-- C1-C5 五维理由 / 评分降级 -->

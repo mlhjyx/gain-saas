@@ -4,9 +4,11 @@ import type { Lead } from '#/api/gainos';
 
 import { Checkbox } from 'ant-design-vue';
 
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
 
 import { displayLeadScore } from './judge';
+import { leadQualificationBadges } from './qualification-reasons';
 defineProps<{
   activeId: null | string;
   allSelected: boolean;
@@ -64,6 +66,20 @@ const emit = defineEmits<{
           <span class="review-queue__company">
             <strong>{{ lead.company?.name || $t('gainos.leads.unknownCompany') }}</strong>
           <LeadContactFlags :lead="lead" />
+            <span
+              v-if="leadQualificationBadges(lead).length > 0"
+              class="review-queue__reasons"
+              data-gs="lead-qualify-reasons"
+            >
+              <GsTag
+                v-for="badge in leadQualificationBadges(lead)"
+                :key="badge.code"
+                :data-reason-code="badge.code"
+                :tone="badge.tone"
+              >
+                {{ badge.label }}
+              </GsTag>
+            </span>
             <span v-if="lead.company?.country || lead.company?.domain">
               {{ [lead.company?.country, lead.company?.domain].filter(Boolean).join(' · ') }}
             </span>
@@ -169,6 +185,22 @@ const emit = defineEmits<{
 .review-queue__company > span {
   color: var(--gs-fg-muted);
   font-size: 11px;
+}
+
+.review-queue__company > .review-queue__reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+  overflow: hidden;
+  white-space: normal;
+}
+
+.review-queue__company > .review-queue__reasons :deep([data-gs='tag']) {
+  max-width: 100%;
+  white-space: normal;
+  line-height: 1.35;
+  text-align: start;
 }
 
 .review-queue__score {

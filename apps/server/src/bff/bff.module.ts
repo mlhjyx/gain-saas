@@ -293,7 +293,7 @@ export class BffHandler {
     saasPath: string,
     params: Record<string, string>,
   ): void {
-    if (!this.realtime) return;
+    if (!this.realtime || saasPath.endsWith('/preview')) return;
     if (saasPath.includes('seller-documents')) {
       this.realtime.publish(
         workspaceId,

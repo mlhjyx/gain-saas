@@ -674,6 +674,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/companies/{companyId}/market-candidate-generations/preview",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/companies/{companyId}/onboarding-facts",
       "sources": [
         "apps/server/src/bff/onboarding.controller.ts"
@@ -921,6 +928,13 @@
     {
       "method": "POST",
       "path": "/api/v1/leads/{leadId}/outreach-drafts",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/leads/{leadId}/outreach-drafts/preview",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
