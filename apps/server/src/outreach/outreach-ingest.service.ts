@@ -8,7 +8,8 @@ import { lockFollowupClass } from '../shared/followup-classification.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch } from '../followup/followup-outcome.service.js';
 import {
-  FollowupMailLinksService, threadContext, type FollowupImapSource, type InboundKeys, type MessageParticipant,
+  FollowupMailLinksService, threadContext, type FollowupImapSource, type InboundKeys,
+  type InboundReferenceMatch, type MessageParticipant,
 } from '../followup/mail-links.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -82,7 +83,25 @@ export type OutreachIngestOutcome =
       truncationReasons?: Array<'bytes' | 'mime_depth'>;
     }
   | { outcome: 'DUPLICATE'; externalId: string; messageId?: string; replyId?: string }
-  | { outcome: 'UNMATCHED'; reason: string; messageId?: string };
+  | { outcome: 'UNMATCHED'; reason: string; messageId?: string; threadId?: string };
+
+export function extractSenderDisplayName(
+  fromHeader: string | null | undefined,
+  emailAddress: string | null,
+): string | null {
+  if (!fromHeader) return null;
+  const angleIdx = fromHeader.indexOf('<');
+  if (angleIdx <= 0) return null;
+  const raw = fromHeader
+    .slice(0, angleIdx)
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return null;
+  if (emailAddress && raw.toLowerCase() === emailAddress.toLowerCase()) return null;
+  return raw.slice(0, 120);
+}
 
 function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
@@ -202,11 +221,18 @@ export class OutreachIngestService {
       if (opts.imap?.mailboxId && !mailbox) throw new Error('FOLLOWUP_IMAP_MAILBOX_CHANGED');
 
       const primaryMatch = await this.matchSend(tx, workspaceId, candidates, opts.imap);
-      const inboundReference = primaryMatch.status === 'not_found' && !dsn && !arf && keys && followup
-        && await followup.referencesInbound(tx, workspaceId, keys, candidates);
-      const sendMatch = primaryMatch.status === 'not_found' && !dsn && !arf && !inboundReference
-        ? await this.matchSendBySenderAndSubject(tx, workspaceId, email, opts.imap, keys, followup)
-        : primaryMatch;
+      const inboundRefMatches = primaryMatch.status === 'not_found' && !dsn && !arf && keys && followup
+        ? await followup.findInboundReferenceMatches(tx, workspaceId, keys, candidates)
+        : [];
+      const linkedOutboundMatch = primaryMatch.status === 'not_found' && inboundRefMatches.length > 0
+        ? await this.matchSendViaInboundLinkedThread(tx, workspaceId, inboundRefMatches, opts.imap)
+        : ({ status: 'not_found' } as const);
+      const inboundReference = inboundRefMatches.length > 0 && linkedOutboundMatch.status === 'not_found';
+      const sendMatch = linkedOutboundMatch.status !== 'not_found'
+        ? linkedOutboundMatch
+        : primaryMatch.status === 'not_found' && !dsn && !arf && !inboundReference
+          ? await this.matchSendBySenderAndSubject(tx, workspaceId, email, opts.imap, keys, followup)
+          : primaryMatch;
       const send = sendMatch.status === 'matched' ? sendMatch.send : null;
       const draft = send && await tx.outreachDraft.findFirst({
         where: { id: send.draftId, workspaceId },
@@ -244,14 +270,14 @@ export class OutreachIngestService {
             : !candidates.length
               ? 'NO_MESSAGE_ID'
               : 'SEND_NOT_FOUND';
-        return this.unmatched(tx, actor, email, opts, keys, followup, unmatchedReason);
+        return this.unmatched(tx, actor, email, opts, keys, followup, unmatchedReason, inboundRefMatches, Boolean(dsn), Boolean(arf));
       }
 
       const sendRecipientEmail = this.crypto
         ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
         : send.recipientEmail;
       if (dsn?.recipient && dsn.recipient !== sendRecipientEmail.trim().toLowerCase()) {
-        return this.unmatched(tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND');
+        return this.unmatched(tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND', [], true, false);
       }
       const senders = addresses(headerValues(email.headers, 'from'));
       const sender = senders[0] ?? null;
@@ -357,11 +383,12 @@ export class OutreachIngestService {
       }
       let messageId: string | undefined;
       if (keys) {
-        messageId = await followup!.recordInbound(tx, workspaceId, keys,
+        const recorded = await followup!.recordInbound(tx, workspaceId, keys,
           participants(email, referredEmails), thread, reply.id, null, thread?.touch ? [] : [
             { subjectKind: 'contact', subjectId: draft.contactRef, role: 'context' },
             ...(draft.contactPointId ? [{ subjectKind: 'contact_point', subjectId: draft.contactPointId, role: 'context' }] : []),
           ]);
+        messageId = recorded.messageId;
       }
       let recipientReviewId: string | undefined;
       if (review && reviewTarget) {
@@ -642,22 +669,401 @@ export class OutreachIngestService {
     return { status: 'matched', send: surviving[0]! };
   }
 
+  /** 若回复头指向已关联外发会话（linked）内的前序来信，且唯一对应一笔外发记录，则沿用该外发会话。 */
+  private async matchSendViaInboundLinkedThread(
+    tx: Transaction,
+    workspaceId: string,
+    inboundMatches: readonly InboundReferenceMatch[],
+    source?: FollowupImapSource,
+  ): Promise<SendMatchResult> {
+    if (!inboundMatches.length) return { status: 'not_found' };
+    if (inboundMatches.some((item) => item.thread?.claimState !== 'linked' || !item.threadId)) {
+      return { status: 'not_found' };
+    }
+    const threadIds = [...new Set(inboundMatches.map((item) => item.threadId!).filter(Boolean))];
+    if (threadIds.length !== 1) return { status: 'not_found' };
+    const outbounds = await tx.followupMessage.findMany({
+      where: {
+        workspaceId,
+        threadId: threadIds[0]!,
+        direction: 'outbound',
+        erasedAt: null,
+        sendId: { not: null },
+      },
+      select: { sendId: true },
+      take: 2,
+    });
+    const sendIds = [...new Set(outbounds.map((row) => row.sendId).filter((id): id is string => Boolean(id)))];
+    if (sendIds.length !== 1) return { status: 'not_found' };
+    const send = await tx.outreachSend.findFirst({
+      where: {
+        workspaceId,
+        id: sendIds[0]!,
+        OR: [{ deliveryState: { in: ['ACCEPTED', 'UNCONFIRMED'] } }, { status: 'SENT', deliveryState: null }],
+        ...(source ? { mailboxAddress: { equals: source.accountAddress, mode: 'insensitive' } } : {}),
+      },
+      select: { id: true, batchId: true, draftId: true, messageId: true, mailboxAddress: true, recipientEmail: true },
+    });
+    return send ? { status: 'matched', send } : { status: 'not_found' };
+  }
+
+  private async resolvePureInboundThread(
+    tx: Transaction,
+    workspaceId: string,
+    keys: InboundKeys,
+    followup: FollowupMailLinksService,
+    email: ParsedEmail,
+    verifiedSingleSender: string | null,
+    senderKeys: readonly string[],
+    inboundRefMatches: readonly InboundReferenceMatch[],
+  ): Promise<{
+    matchedThreadId: string | null;
+    matchedBy: 'initial' | 'header_chain' | 'sender_subject' | 'sender_mismatch_isolated';
+    headerRefMismatch: boolean;
+    headerRefThreadId: string | null;
+  }> {
+    const senderKeySet = new Set(senderKeys);
+
+    // 1. 优先按邮件头（In-Reply-To / References）归入既有纯入站会话，但严格核验发件地址一致，
+    //    不同发件地址（如换邮箱或转发他人）绝不静默串并。
+    if (inboundRefMatches.length > 0) {
+      const sameSenderThreadIds = new Set<string>();
+      const otherSenderThreadIds = new Set<string>();
+
+      for (const match of inboundRefMatches) {
+        const thread = match.thread;
+        if (!thread) continue;
+        if (thread.claimState !== 'pending') {
+          otherSenderThreadIds.add(thread.id);
+          continue;
+        }
+        const attrKey = thread.attribution?.senderAddressKey ?? null;
+        const msgSenderMatches = match.subjects.some((s) => senderKeySet.has(s.subjectId));
+        const sameSender = Boolean(
+          verifiedSingleSender &&
+            senderKeySet.size > 0 &&
+            (attrKey ? senderKeySet.has(attrKey) : msgSenderMatches),
+        );
+        if (sameSender) sameSenderThreadIds.add(thread.id);
+        else otherSenderThreadIds.add(thread.id);
+      }
+
+      if (sameSenderThreadIds.size === 1 && otherSenderThreadIds.size === 0) {
+        return {
+          matchedThreadId: [...sameSenderThreadIds][0]!,
+          matchedBy: 'header_chain',
+          headerRefMismatch: false,
+          headerRefThreadId: null,
+        };
+      }
+      if (sameSenderThreadIds.size === 1 && keys.inboundInReplyToKey) {
+        const soleSameThreadId = [...sameSenderThreadIds][0]!;
+        const directParentIsSameThread = inboundRefMatches.some(
+          (m) => m.messageKey === keys.inboundInReplyToKey && m.threadId === soleSameThreadId,
+        );
+        if (directParentIsSameThread) {
+          return {
+            matchedThreadId: soleSameThreadId,
+            matchedBy: 'header_chain',
+            headerRefMismatch: false,
+            headerRefThreadId: null,
+          };
+        }
+      }
+      if (otherSenderThreadIds.size > 0) {
+        return {
+          matchedThreadId: null,
+          matchedBy: 'sender_mismatch_isolated',
+          headerRefMismatch: true,
+          headerRefThreadId: [...otherSenderThreadIds][0]!,
+        };
+      }
+      return {
+        matchedThreadId: null,
+        matchedBy: 'initial',
+        headerRefMismatch: false,
+        headerRefThreadId: null,
+      };
+    }
+
+    // 2. 回复链断掉（无命中回复头）：仅在精确发件地址 + 归一化主题一致且 30 天内唯一会话时归入同会话。
+    //    绝不按域名、发件人姓名或正文签名猜测合并。
+    const normInbound = normalizeReplySubject(email.subject);
+    if (!verifiedSingleSender || !senderKeys.length || normInbound.length < 3) {
+      return {
+        matchedThreadId: null,
+        matchedBy: 'initial',
+        headerRefMismatch: false,
+        headerRefThreadId: null,
+      };
+    }
+
+    const since = new Date(Date.now() - SUBJECT_FALLBACK_WINDOW_MS);
+    const recentSameSender = await tx.followupMessage.findMany({
+      where: {
+        workspaceId,
+        mailboxScope: keys.mailboxScope,
+        direction: 'inbound',
+        erasedAt: null,
+        arrivedAt: { gte: since },
+        thread: { claimState: 'pending' },
+        subjects: {
+          some: {
+            workspaceId,
+            subjectKind: 'address',
+            role: 'sender',
+            subjectId: { in: [...senderKeys] },
+          },
+        },
+      },
+      orderBy: [{ arrivedAt: 'desc' }, { id: 'desc' }],
+      take: FALLBACK_INDEX_SCAN_LIMIT,
+      select: {
+        threadId: true,
+        encryptedPendingContent: true,
+        thread: { select: { attribution: { select: { senderAddressKey: true } } } },
+      },
+    });
+
+    const matchingThreadIds = new Set<string>();
+    for (const row of recentSameSender) {
+      if (!row.threadId) continue;
+      const attrKey = row.thread?.attribution?.senderAddressKey ?? null;
+      if (attrKey && !senderKeySet.has(attrKey)) continue;
+      const pending = followup.decryptPendingContent(workspaceId, row.encryptedPendingContent);
+      const prevSubject = typeof pending?.subject === 'string' ? pending.subject : null;
+      if (normalizeReplySubject(prevSubject) === normInbound) {
+        matchingThreadIds.add(row.threadId);
+      }
+    }
+
+    if (matchingThreadIds.size === 1) {
+      return {
+        matchedThreadId: [...matchingThreadIds][0]!,
+        matchedBy: 'sender_subject',
+        headerRefMismatch: false,
+        headerRefThreadId: null,
+      };
+    }
+
+    return {
+      matchedThreadId: null,
+      matchedBy: 'initial',
+      headerRefMismatch: false,
+      headerRefThreadId: null,
+    };
+  }
+
+  /**
+   * 仅当同一精确发件地址在当前工作空间已有明确人工归属（sales_manual）且指向唯一客户/线索时，
+   * 后续新开会话自动沿用纠正后的归属；存在冲突或无人工归属时保守保持待归属，绝不按域名扩散。
+   */
+  private async resolveInheritedSenderAttribution(
+    tx: Transaction,
+    workspaceId: string,
+    senderKeys: readonly string[],
+  ): Promise<{
+    targetKind: 'qualified_lead' | 'purchase_buyer' | 'offsite_customer';
+    qualifiedLeadId: string | null;
+    leadId: string | null;
+    buyerCompanyId: string | null;
+    purchaseBuyerId: string | null;
+    customerLabel: string | null;
+    inheritedFromThreadId: string;
+  } | null> {
+    if (!senderKeys.length) return null;
+    const rows = await tx.followupThreadAttribution.findMany({
+      where: {
+        workspaceId,
+        senderAddressKey: { in: [...senderKeys] },
+        assignedVia: 'sales_manual',
+        targetKind: { not: 'unassigned' },
+      },
+      orderBy: [{ updatedAt: 'desc' }, { threadId: 'desc' }],
+      take: 25,
+      select: {
+        threadId: true,
+        targetKind: true,
+        qualifiedLeadId: true,
+        leadId: true,
+        buyerCompanyId: true,
+        purchaseBuyerId: true,
+        customerLabel: true,
+      },
+    });
+    if (!rows.length) return null;
+    const signatures = new Set<string>();
+    for (const row of rows) {
+      if (row.targetKind === 'qualified_lead' && row.qualifiedLeadId) {
+        signatures.add(`qualified_lead:${row.qualifiedLeadId}`);
+      } else if (row.targetKind === 'purchase_buyer' && row.purchaseBuyerId) {
+        signatures.add(`purchase_buyer:${row.purchaseBuyerId}`);
+      } else if (row.targetKind === 'offsite_customer' && row.customerLabel) {
+        signatures.add(`offsite_customer:${row.customerLabel.trim().toLowerCase()}`);
+      }
+    }
+    if (signatures.size !== 1) return null;
+    const chosen = rows[0]!;
+    if (
+      chosen.targetKind !== 'qualified_lead' &&
+      chosen.targetKind !== 'purchase_buyer' &&
+      chosen.targetKind !== 'offsite_customer'
+    ) {
+      return null;
+    }
+    return {
+      targetKind: chosen.targetKind,
+      qualifiedLeadId: chosen.qualifiedLeadId,
+      leadId: chosen.leadId,
+      buyerCompanyId: chosen.buyerCompanyId,
+      purchaseBuyerId: chosen.purchaseBuyerId,
+      customerLabel: chosen.customerLabel,
+      inheritedFromThreadId: chosen.threadId,
+    };
+  }
+
   private async unmatched(
     tx: Transaction, actor: OutreachActor<'imap_ingest'>, email: ParsedEmail, opts: IngestOptions,
     keys: InboundKeys | undefined, followup: FollowupMailLinksService | undefined, reason: string,
+    inboundRefMatches: readonly InboundReferenceMatch[] = [], hasDsn = false, hasArf = false,
   ): Promise<OutreachIngestOutcome> {
     // A shared legacy mailbox cannot assign an ambiguous message to a tenant.
     if (opts.imap && !opts.imap.mailboxId) return { outcome: 'UNMATCHED', reason };
     const people = participants(email, []);
-    const messageId = keys && followup ? await followup.recordInbound(tx, actor.workspaceId, keys, people, null, null,
-      JSON.stringify({ from: people.filter(p => p.role === 'sender').map(p => p.email),
-        subject: email.subject?.slice(0, 300) ?? null, excerpt: email.textBody.slice(0, 4000) })) : undefined;
-    if (messageId && !isAutoReplyOrOoo(email) && replyComplianceKind(email) === 'REPLY' && !parseDsn(email) && !parseArf(email)) {
-      await receivePurchaseMail(tx, actor.workspaceId, messageId, false);
+    const senders = people.filter((p) => p.role === 'sender').map((p) => p.email);
+    const singleSender = senders.length === 1 ? senders[0]! : null;
+    const verifiedSingleSender = singleSender && (!opts.imap || singleSender !== opts.imap.accountAddress.trim().toLowerCase())
+      ? singleSender
+      : null;
+    const senderName = extractSenderDisplayName(email.from, singleSender);
+    const excerptSource = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+    const automatic = isAutoReplyOrOoo(email);
+    const complianceKind = hasArf ? 'COMPLAINT' : hasDsn ? 'BOUNCE' : replyComplianceKind(email);
+    const intentAnalysis = complianceKind === 'REPLY'
+      ? classifyReplyIntent(email, verifiedSingleSender ? [verifiedSingleSender] : [], { mailboxAddress: opts.imap?.accountAddress })
+      : null;
+    const displayClassification = complianceKind === 'REPLY' && automatic
+      ? 'OUT_OF_OFFICE'
+      : intentAnalysis?.classification ?? 'UNKNOWN';
+    const displayIntent = intentAnalysis && intentAnalysis.intent !== 'NONE' ? intentAnalysis.intent : null;
+
+    let messageId: string | undefined;
+    let threadId: string | undefined;
+
+    if (keys && followup) {
+      const senderKeys = verifiedSingleSender ? followup.addressKeys(actor.workspaceId, verifiedSingleSender) : [];
+      const resolved = await this.resolvePureInboundThread(
+        tx,
+        actor.workspaceId,
+        keys,
+        followup,
+        email,
+        verifiedSingleSender,
+        senderKeys,
+        inboundRefMatches,
+      );
+      const pendingPayload = JSON.stringify({
+        from: senders,
+        ...(senderName ? { fromName: senderName } : {}),
+        subject: email.subject?.slice(0, 300) ?? null,
+        excerpt: excerptSource.slice(0, 4000),
+        kind: complianceKind,
+        classification: displayClassification,
+        ...(displayIntent ? { replyIntent: displayIntent } : {}),
+        matchedBy: resolved.matchedBy,
+      });
+      const recorded = await followup.recordInbound(
+        tx,
+        actor.workspaceId,
+        keys,
+        people,
+        resolved.matchedThreadId ? { id: resolved.matchedThreadId, touch: null } : null,
+        null,
+        pendingPayload,
+      );
+      messageId = recorded.messageId;
+      threadId = recorded.threadId;
+
+      const senderAddressKey = verifiedSingleSender
+        ? followup.primaryAddressKey(actor.workspaceId, verifiedSingleSender)
+        : null;
+      const metaCiphertext = followup.encryptThreadMeta(actor.workspaceId, {
+        senderEmail: verifiedSingleSender ?? senders[0] ?? null,
+        senderName,
+        initialSubject: email.subject?.slice(0, 300) ?? null,
+        headerRefMismatch: resolved.headerRefMismatch,
+        headerRefThreadId: resolved.headerRefThreadId,
+      });
+      const now = new Date();
+      if (resolved.matchedThreadId) {
+        const existingAttr = await tx.followupThreadAttribution.findUnique({
+          where: { workspaceId_threadId: { workspaceId: actor.workspaceId, threadId } },
+          select: { threadId: true, senderAddressKey: true, encryptedMeta: true },
+        });
+        if (existingAttr) {
+          await tx.followupThreadAttribution.update({
+            where: { workspaceId_threadId: { workspaceId: actor.workspaceId, threadId } },
+            data: {
+              updatedAt: now,
+              ...(!existingAttr.senderAddressKey && senderAddressKey ? { senderAddressKey } : {}),
+              ...(!existingAttr.encryptedMeta ? { encryptedMeta: metaCiphertext } : {}),
+            },
+          });
+        } else {
+          await tx.followupThreadAttribution.create({
+            data: {
+              workspaceId: actor.workspaceId,
+              threadId,
+              originKind: 'offsite_first_inquiry',
+              targetKind: 'unassigned',
+              senderAddressKey,
+              encryptedMeta: metaCiphertext,
+              assignedVia: 'auto_inbound',
+            },
+          });
+        }
+      } else {
+        const inherited = await this.resolveInheritedSenderAttribution(tx, actor.workspaceId, senderKeys);
+        await tx.followupThreadAttribution.create({
+          data: {
+            workspaceId: actor.workspaceId,
+            threadId,
+            originKind: 'offsite_first_inquiry',
+            targetKind: inherited?.targetKind ?? 'unassigned',
+            qualifiedLeadId: inherited?.qualifiedLeadId ?? null,
+            leadId: inherited?.leadId ?? null,
+            buyerCompanyId: inherited?.buyerCompanyId ?? null,
+            purchaseBuyerId: inherited?.purchaseBuyerId ?? null,
+            customerLabel: inherited?.customerLabel ?? null,
+            senderAddressKey,
+            encryptedMeta: metaCiphertext,
+            assignedVia: inherited ? 'inherited_sender' : 'auto_inbound',
+            inheritedFromThreadId: inherited?.inheritedFromThreadId ?? null,
+          },
+        });
+      }
+    }
+
+    if (messageId && !automatic && complianceKind === 'REPLY' && !hasDsn && !hasArf) {
+      await receivePurchaseMail(
+        tx,
+        actor.workspaceId,
+        messageId,
+        Boolean(verifiedSingleSender && opts.imap?.mailboxId),
+        !opts.imap,
+        'offsite_first_inquiry',
+      );
     }
     if (messageId && actor.kind === 'service') {
-      await recordServiceAudit(tx, actor, 'outreach.imap.unmatched', messageId, reason);
+      await recordServiceAudit(tx, actor, 'outreach.imap.unmatched', messageId, reason, {
+        ...(threadId ? { threadId } : {}),
+      });
     }
-    return { outcome: 'UNMATCHED', reason, ...(messageId ? { messageId } : {}) };
+    return {
+      outcome: 'UNMATCHED',
+      reason,
+      ...(messageId ? { messageId } : {}),
+      ...(threadId ? { threadId } : {}),
+    };
   }
 }

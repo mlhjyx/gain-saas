@@ -14,6 +14,8 @@ import { OutreachEmailsService } from './outreach-emails.service.js';
 import { OutreachPublicController } from './outreach-public.controller.js';
 import { OutreachReplyController } from './outreach-reply.controller.js';
 import { OutreachReplyService } from './outreach-reply.service.js';
+import { OutreachInboundThreadsController } from './outreach-inbound-threads.controller.js';
+import { OutreachInboundThreadsService } from './outreach-inbound-threads.service.js';
 import { OutreachAuthorizationConsumer } from './outreach-authorization.consumer.js';
 import {
   OUTREACH_BATCH_LOCK,
@@ -104,6 +106,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachEmailsController,
     OutreachSendController,
     OutreachReplyController,
+    OutreachInboundThreadsController,
     OutreachRecipientReviewController,
     OutreachPublicController,
     OutreachMailboxController,
@@ -140,6 +143,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachSeedTestService,
     OutreachWarmupService,
     OutreachIngestService,
+    OutreachInboundThreadsService,
     OutreachRecipientReviewService,
     ImapFlowClient,
     { provide: OUTREACH_IMAP_CLIENT, useExisting: ImapFlowClient },

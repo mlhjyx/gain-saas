@@ -115,10 +115,18 @@ export function label(key: string) {
 
 export function sourceSummary(s: Source) {
   if (s.origin === 'chat') return tr('收到 WhatsApp 来信', 'Incoming WhatsApp message');
-  if (s.origin === 'mail')
-    return s.summary === 'PENDING_SENDER_VERIFICATION'
-      ? tr('邮件发件人待核实', 'Email sender unverified')
-      : tr('已收到邮件', 'Email received');
+  if (s.origin === 'mail') {
+    if (s.summary === 'OFFSITE_FIRST_INQUIRY') {
+      return tr('站外首次来询', 'Off-site first inquiry');
+    }
+    if (s.summary === 'MANUAL_MAIL_REVIEW') {
+      return tr('人工导入邮件（待核）', 'Manual email import (pending review)');
+    }
+    if (s.summary === 'PENDING_SENDER_VERIFICATION') {
+      return tr('邮件发件人待核实', 'Email sender unverified');
+    }
+    return tr('已收到邮件', 'Email received');
+  }
   if (s.origin === 'delivery') return tr('已采纳线索', 'Qualified lead');
   return s.summary;
 }

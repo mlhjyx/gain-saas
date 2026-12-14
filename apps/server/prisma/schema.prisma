@@ -88,6 +88,7 @@ model Workspace {
   followupServicePrincipals FollowupServicePrincipal[]
   followupTouches FollowupTouch[]
   followupThreads FollowupThread[]
+  followupThreadAttributions FollowupThreadAttribution[]
   followupMessages FollowupMessage[]
   followupMessageSubjects FollowupMessageSubject[]
 
@@ -1599,6 +1600,7 @@ model QualifiedLead {
   createdAt   DateTime @default(now()) @map("created_at")
 
   followupDelivery FollowupDelivery?
+  inboundThreadAttributions FollowupThreadAttribution[]
 
   @@unique([workspaceId, id])
   @@index([workspaceId])
@@ -2049,6 +2051,7 @@ model FollowupThread {
   /// SQL migration sets only mailbox_id to NULL, preserving workspace_id and mailbox_scope.
   mailbox   OutreachMailbox?  @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: SetNull)
   messages  FollowupMessage[]
+  attribution FollowupThreadAttribution?
 
   @@unique([workspaceId, id])
   @@unique([workspaceId, id, mailboxScope])
@@ -2057,6 +2060,38 @@ model FollowupThread {
   @@index([workspaceId, claimState, createdAt, id], map: "followup_thread_claim_created_idx")
   @@index([workspaceId, mailboxId], map: "followup_thread_mailbox_idx")
   @@map("followup_thread")
+}
+
+/// 纯入站多轮会话归属记录：如实保留站外首次来询来历，支持销售纠偏改挂并留审计。
+model FollowupThreadAttribution {
+  threadId              String    @map("thread_id") @db.Uuid
+  workspaceId           String    @map("workspace_id") @db.Uuid
+  originKind            String    @default("offsite_first_inquiry") @map("origin_kind") @db.VarChar(32)
+  targetKind            String    @default("unassigned") @map("target_kind") @db.VarChar(32)
+  qualifiedLeadId       String?   @map("qualified_lead_id") @db.Uuid
+  leadId                String?   @map("lead_id") @db.Uuid
+  buyerCompanyId        String?   @map("buyer_company_id") @db.Uuid
+  purchaseBuyerId       String?   @map("purchase_buyer_id") @db.Uuid
+  customerLabel         String?   @map("customer_label") @db.VarChar(200)
+  senderAddressKey      String?   @map("sender_address_key")
+  encryptedMeta         String?   @map("encrypted_meta")
+  assignedVia           String    @default("auto_inbound") @map("assigned_via") @db.VarChar(32)
+  inheritedFromThreadId String?   @map("inherited_from_thread_id") @db.Uuid
+  version               Int       @default(1)
+  assignedByUserId      String?   @map("assigned_by_user_id") @db.Uuid
+  assignedAt            DateTime? @map("assigned_at") @db.Timestamptz
+  lastReason            String?   @map("last_reason") @db.VarChar(500)
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  thread        FollowupThread @relation(fields: [workspaceId, threadId], references: [workspaceId, id], onDelete: Cascade)
+  qualifiedLead QualifiedLead? @relation(fields: [workspaceId, qualifiedLeadId], references: [workspaceId, id], onDelete: Restrict)
+  purchaseBuyer PurchaseBuyer? @relation(fields: [workspaceId, purchaseBuyerId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@id([workspaceId, threadId])
+  @@index([workspaceId, updatedAt, threadId], map: "followup_thread_attr_ws_updated_idx")
+  @@map("followup_thread_attribution")
 }
 
 model FollowupMessage {
@@ -2256,6 +2291,7 @@ model PurchaseBuyer {
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
   scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
   projects        PurchaseProject[]
+  inboundThreadAttributions FollowupThreadAttribution[]
 
   @@unique([workspaceId,id])
   @@unique([workspaceId,canonicalId])

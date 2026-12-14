@@ -30,6 +30,7 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 
 import { isolatedEmailDocument } from './isolated-email';
+import InboundThreadsSection from './InboundThreadsSection.vue';
 import RecipientReviewSection from './RecipientReviewSection.vue';
 
 /**
@@ -52,6 +53,7 @@ const loading = ref(false);
 const syncing = ref(false);
 const error = ref<{ title: string; next?: string } | null>(null);
 const reviewSectionRef = ref<InstanceType<typeof RecipientReviewSection> | null>(null);
+const inboundSectionRef = ref<InstanceType<typeof InboundThreadsSection> | null>(null);
 const reviewsByReplyId = ref<Map<string, RecipientReviewSummary>>(new Map());
 
 const referredLeads = computed<ReferredContactLead[]>(() => extractReferredContacts(rows.value));
@@ -75,7 +77,7 @@ async function refreshInbox(): Promise<void> {
   syncing.value = true;
   try {
     // 先立即刷新已保存记录；S-163 成员和管理员均可请求一次受冷却保护的增量 IMAP 同步。
-    await Promise.all([load(), reviewSectionRef.value?.refresh(), ensureLoaded()]);
+    await Promise.all([load(), reviewSectionRef.value?.refresh(), inboundSectionRef.value?.refresh(), ensureLoaded()]);
     let shouldReload = false;
     try {
       const res = await gainosApi.syncOutreachReplies({ silentErrorToast: true });
@@ -97,7 +99,7 @@ async function refreshInbox(): Promise<void> {
       feedback.message.warning($t('gainos.replies.syncFailed'));
     }
     if (shouldReload) {
-      await Promise.all([load(), reviewSectionRef.value?.refresh()]);
+      await Promise.all([load(), reviewSectionRef.value?.refresh(), inboundSectionRef.value?.refresh()]);
     }
   } finally {
     syncing.value = false;
@@ -279,6 +281,8 @@ const columns = [
       @reviews-loaded="reviewsByReplyId = $event"
     />
 
+    <InboundThreadsSection ref="inboundSectionRef" />
+
     <GsCard
       v-if="referredLeads.length > 0"
       :title="$t('gainos.replies.referralTitle')"
@@ -306,6 +310,7 @@ const columns = [
       </ul>
     </GsCard>
 
+    <GsCard :title="$t('gainos.replies.outboundSectionTitle')" data-gs="outbound-replies-section">
     <AsyncSection
       :error="error"
       :empty="!loading && !error && rows.length === 0"
@@ -370,6 +375,7 @@ const columns = [
         </template>
       </Table>
     </AsyncSection>
+    </GsCard>
 
     <Modal
       :footer="null"
