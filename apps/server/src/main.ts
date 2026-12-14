@@ -13,7 +13,10 @@ import { loadConfig } from './config/configuration.js';
 import { EngineTokenSigner } from './service/engine-token.signer.js';
 import { startWebRegistry } from './bff/registry-reference.js';
 import { BffGuard, BffHandler, registerBffMiddleware } from './bff/bff.module.js';
-import { registerSellerDocumentUploadMiddleware } from './bff/seller-document-upload.middleware.js';
+import {
+  isSellerDocumentContentUploadPath,
+  registerSellerDocumentUploadMiddleware,
+} from './bff/seller-document-upload.middleware.js';
 import { SessionService } from './tenant/session.service.js';
 import { GlobalHttpExceptionFilter } from './shared/http-exception.filter.js';
 import { registerPublicCooperationCors } from './cooperation/public-cooperation-cors.js';
@@ -55,8 +58,8 @@ async function bootstrap(): Promise<void> {
   // 官网合作意向公开端点的 CORS / 体积 / 安全响应头（只作用于该路径前缀）。
   // 注册在 JSON parser 之前：16KB 上限在解析前就按 content-length 拒绝。
   registerPublicCooperationCors(expressInstance, config.PUBLIC_COOPERATION_ALLOWED_ORIGINS);
-  // 资料库上传:注册在 JSON parser 之前并校验真实 saas_session 后才缓冲 51MB 二进制体，
-  // 防止未登录大包 DoS 或 application/json 上传绕过上传鉴权进入 expressLib.json()（raw 已消费流后 json() 会跳过）。
+  // 资料库上传:注册在 JSON parser 之前并校验真实 saas_session，整文件 PUT .../content 走流式转发（≤200MB 不整包缓冲进内存），
+  // 分片 PUT .../parts/:partNumber 走 6MB raw parser；同时在下方跳过全局 JSON/form 解析，避免消费上传原始流。
   registerSellerDocumentUploadMiddleware(expressInstance, app.get(SessionService));
   // CH-20: 渠道回调必须在全局 JSON 解析前保留原始字节用于 HMAC 验签。
   const parseChannelHookRaw = expressLib.raw({ type: '*/*', limit: '1mb' });
@@ -70,6 +73,9 @@ async function bootstrap(): Promise<void> {
     // CH-23: 聊天命令允许 ≤30MiB 编码报文；先通过 TenantGuard 校验后才由控制器流式读取。
     if (req.method === 'POST' && /^\/api\/channels\/chat\/conversations\/[0-9a-f-]{36}\/messages\/?$/iu.test(req.path)) {
       res.setHeader('Connection', 'close');
+      return next();
+    }
+    if (req.method === 'PUT' && isSellerDocumentContentUploadPath(req.path)) {
       return next();
     }
     if (isPublishAssetContentRequest(req)) {

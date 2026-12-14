@@ -23,7 +23,9 @@ import { useAccessStore } from '@vben/stores';
 export const DEFAULT_PART_SIZE_BYTES = 5 * 1024 * 1024;
 /** 大画册温和提示阈值：30 MiB。 */
 export const LARGE_PDF_HINT_BYTES = 30 * 1024 * 1024;
-/** 二进制文档（PDF/Office）单文件上限：50 MiB。 */
+/** PDF 画册单文件上限：200 MiB。 */
+export const MAX_PDF_FILE_BYTES = 200 * 1024 * 1024;
+/** Office 二进制文档（Word/PPT/Excel）单文件上限：50 MiB。 */
 export const MAX_BINARY_FILE_BYTES = 50 * 1024 * 1024;
 /** 纯文本/Markdown 单文件上限：10 MiB。 */
 export const MAX_TEXT_FILE_BYTES = 10 * 1024 * 1024;
@@ -42,12 +44,41 @@ export interface PresignSellerDocumentResult {
   uploadUrl: string;
 }
 
+export interface SellerDocumentPagePreview {
+  page: number;
+  topic: string;
+  hasTextLayer: boolean;
+  productsCount: number;
+  factsCount: number;
+  sampleModels: string[];
+  sampleFacts: string[];
+  visuals?: Array<'certificate' | 'diagram' | 'photo'>;
+  hasImage?: boolean;
+  status: 'done' | 'failed';
+  failureReason?: string;
+}
+
+export interface SellerDocumentManualSpotCheckPage {
+  page: number;
+  reason: string;
+  note: string;
+}
+
 export interface SellerDocumentParsedMeta {
   aiClaimsCount?: number | null;
   aiProductsCount?: number | null;
+  autoRecoveryAt?: string | null;
+  autoRecoveryPending?: boolean;
+  completedPages?: number | null;
+  failedPages?: number[];
   fullParsePending?: boolean;
+  manualSpotCheckPages?: SellerDocumentManualSpotCheckPage[];
   mode?: 'full' | 'priority_pages' | string;
+  pageFailures?: Record<string, string>;
+  pagePreviews?: SellerDocumentPagePreview[];
   parsedPages?: number | null;
+  recoveryInProgress?: boolean;
+  storedPageImages?: number[];
   totalPages?: number | null;
   tailParsePartial?: boolean;
   visionUsed?: boolean;
@@ -164,7 +195,8 @@ export function validateSellerDocumentFile(file: Pick<File, 'name' | 'size' | 't
     }
     return { largePdfHint: false, mime, ok: true };
   }
-  if (file.size > MAX_BINARY_FILE_BYTES) {
+  const maxBytes = mime === 'application/pdf' ? MAX_PDF_FILE_BYTES : MAX_BINARY_FILE_BYTES;
+  if (file.size > maxBytes) {
     return { code: 'FILE_TOO_LARGE', ok: false };
   }
   return {
@@ -198,17 +230,50 @@ export function normalizeParsedMeta(raw: unknown): SellerDocumentParsedMeta | nu
   const obj = raw as Record<string, unknown>;
   const num = (value: unknown): number | null =>
     typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const numArr = (value: unknown): number[] | undefined =>
+    Array.isArray(value)
+      ? value.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1)
+      : undefined;
+  const catalogStaged =
+    obj.catalog && typeof obj.catalog === 'object' && !Array.isArray(obj.catalog)
+      ? ((obj.catalog as { staged?: { manualSpotCheckPages?: unknown } }).staged ?? null)
+      : null;
+  const rawSpotChecks = Array.isArray(obj.manualSpotCheckPages)
+    ? obj.manualSpotCheckPages
+    : Array.isArray(catalogStaged?.manualSpotCheckPages)
+      ? catalogStaged.manualSpotCheckPages
+      : undefined;
   return {
     ...obj,
     aiClaimsCount: num(obj.aiClaimsCount),
     aiProductsCount: num(obj.aiProductsCount),
+    autoRecoveryAt: typeof obj.autoRecoveryAt === 'string' ? obj.autoRecoveryAt : null,
+    autoRecoveryPending: obj.autoRecoveryPending === true,
+    completedPages: num(obj.completedPages),
+    failedPages: numArr(obj.failedPages),
     fullParsePending: typeof obj.fullParsePending === 'boolean' ? obj.fullParsePending : undefined,
+    manualSpotCheckPages: Array.isArray(rawSpotChecks)
+      ? (rawSpotChecks as SellerDocumentManualSpotCheckPage[])
+      : undefined,
     mode: typeof obj.mode === 'string' ? obj.mode : undefined,
+    pageFailures:
+      obj.pageFailures && typeof obj.pageFailures === 'object' && !Array.isArray(obj.pageFailures)
+        ? (obj.pageFailures as Record<string, string>)
+        : undefined,
+    pagePreviews: Array.isArray(obj.pagePreviews)
+      ? (obj.pagePreviews as SellerDocumentPagePreview[])
+      : undefined,
     parsedPages: num(obj.parsedPages),
+    recoveryInProgress: obj.recoveryInProgress === true,
+    storedPageImages: numArr(obj.storedPageImages),
     totalPages: num(obj.totalPages),
     tailParsePartial: obj.tailParsePartial === true,
     visionUsed: typeof obj.visionUsed === 'boolean' ? obj.visionUsed : undefined,
   };
+}
+
+export function sellerDocumentPageImageUrl(documentId: string, pageNumber: number): string {
+  return `${resolveUploadApiBase()}/seller-documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/image`;
 }
 
 /** 复用项目既有 baseURL 约定，兼容 VITE_GLOB_API_URL=/api 与静态构建前缀。 */
