@@ -72,6 +72,19 @@ export class ChannelChatQueryController {
     return { data: await this.query.listConversations(req.tenant!.workspaceId, { limit, before }) };
   }
 
+  /** S-114：查询线索/号码在当前空间是否已有已核实客户来询的 WhatsApp 原会话（仅用于原会话回复判断）。 */
+  @Get('verified-inbound')
+  @Header('Cache-Control', 'private, no-store')
+  async verifiedInbound(
+    @Req() req: Request,
+    @Query('leadId') leadId?: string,
+    @Query('phone') phone?: string,
+  ) {
+    return {
+      data: await this.query.findVerifiedInboundWhatsapp(req.tenant!.workspaceId, { leadId, phone }),
+    };
+  }
+
   @Get('conversations/:conversationId/messages')
   @Header('Cache-Control', 'private, no-store')
   async messages(
