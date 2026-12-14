@@ -1206,7 +1206,7 @@ function schedulePoll(): void {
   }
 }
 
-async function load(silent = false): Promise<void> {
+async function load(silent = false, settledDrafts?: ReadonlySet<string>): Promise<void> {
   if (!silent) loading.value = true;
   error.value = null;
   try {
@@ -1231,7 +1231,7 @@ async function load(silent = false): Promise<void> {
     }
     syncPanelState();
     void loadSummaries();
-    void loadDraftStates(companies.value);
+    void loadDraftStates(companies.value, settledDrafts);
   } catch (err) {
     if (!silent || !needsPoll()) error.value = failureText(err);
   } finally {
@@ -1253,21 +1253,24 @@ function understandingFailed(company: CompanyProfile): boolean {
 
 const startableUnderstandingIds = ref(new Set<string>());
 
-async function loadDraftStates(profiles: CompanyProfile[]): Promise<void> {
+async function loadDraftStates(profiles: CompanyProfile[], settledDrafts?: ReadonlySet<string>): Promise<void> {
   const startable = new Set<string>();
   const pending = new Set<string>();
+  const settled = new Set<string>();
   await Promise.all(profiles.map(async (company) => {
     const id = company.id;
-    if (!id || !company.website || company.status !== 'DRAFT' || understandingFailed(company)) return;
-    const preview = await fetchUnderstandingPreview(id);
-    if (preview?.state === 'not_started') startable.add(id);
-    // 列表和预览不是同一快照。预览先到终态时需要再取一次列表。
-    else if (preview || pendingDraftIds.value.has(id)) pending.add(id);
+    if (!id || !company.website || company.status !== 'DRAFT' || understandingFailed(company) || settledDrafts?.has(id)) return;
+    const state = (await fetchUnderstandingPreview(id))?.state;
+    if (state === 'not_started') startable.add(id);
+    else if (state === 'queued' || state === 'running') pending.add(id);
+    else if ((state === 'ready' || state === 'failed') && pendingDraftIds.value.has(id)) settled.add(id);
   }));
   if (disposed || profiles !== companies.value) return;
   startableUnderstandingIds.value = startable;
   pendingDraftIds.value = pending;
   schedulePoll();
+  // 预览先于列表结束时，合并补刷一次列表，跳过刚确认终态的草稿。
+  if (settled.size) void load(true, settled);
 }
 
 function canStartUnderstanding(company: CompanyProfile): boolean {
