@@ -6,6 +6,7 @@ import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
+import { deepFailureText, websiteKey } from '#/utils/deep-analysis';
 import { newAttemptId } from '#/utils/attempt-id';
 import { Plus, RotateCw } from '@vben/icons';
 import { usePreferences } from '@vben/preferences';
@@ -703,6 +704,22 @@ const claimActionError = ref<string | null>(null);
 const claimNotice = ref<string | null>(null);
 const rejectArmed = ref(false);
 const companyOverview = ref<CompanyProfile | null>(null);
+const deepPreview = ref<OnboardingPreview['deepAnalysis']>();
+const deepWarning = ref('');
+const completedCompanies = reactive(new Set<string>());
+const deepNotice = computed(() => {
+  const company = panelCompany.value;
+  if (!company?.id || !completedCompanies.has(company.id) || company.understandingDeepState !== 'ready') return '';
+  if (deepPreview.value?.state !== 'ready') return '';
+  const delta = deepPreview.value.delta;
+  const added = delta?.claimsAdded ?? 0;
+  if (company.status === 'ACTIVE' && added) return $t('gainosOb.deep.active', { added });
+  const products = (delta?.offeringsAdded ?? 0) + (delta?.offeringsUpdated ?? 0);
+  const replaced = delta?.claimsSuperseded ?? 0;
+  return added || products || replaced || delta?.claimsUpdated || delta?.offeringsRemoved
+    ? $t('gainosOb.deep.done', { added, products, replaced })
+    : $t('gainosOb.deep.current');
+});
 const companyUnderstandingPartial = ref(false);
 const completeness = ref<CompanyCompleteness | null>(null);
 const offerings = ref<CompanyOffering[]>([]);
@@ -784,6 +801,8 @@ async function openClaims(
   claimsEpoch += 1;
   claims.value = [];
   companyOverview.value = null;
+  deepPreview.value = undefined;
+  deepWarning.value = '';
   companyUnderstandingPartial.value = false;
   completeness.value = null;
   offerings.value = [];
@@ -872,6 +891,7 @@ async function loadCompanyOverview(silent = false): Promise<void> {
     ]);
     if (!current()) return;
     companyOverview.value = unwrap(detail);
+    deepPreview.value = preview?.deepAnalysis;
     companyUnderstandingPartial.value = Boolean(preview?.state === 'ready' && preview?.partial === true);
     if (preview?.industry?.options?.length && cachedIndustryTaxonomy.value.length === 0) {
       cachedIndustryTaxonomy.value = preview.industry.options;
@@ -892,12 +912,12 @@ async function loadCompanyOverview(silent = false): Promise<void> {
   }
 }
 
-async function loadConflicts(): Promise<void> {
+async function loadConflicts(silent = false): Promise<void> {
   const companyId = claimsCompany.value?.id;
   const epoch = claimsEpoch;
   if (!companyId) return;
   const current = () => claimsCompany.value?.id === companyId && claimsEpoch === epoch;
-  conflictsLoading.value = true;
+  if (!silent) conflictsLoading.value = true;
   conflictsError.value = null;
   try {
     const data = await gainosApi.companyConflicts(companyId);
@@ -1132,8 +1152,11 @@ function stopEnrichPoll(): void {
   enrichFallbackTask = null;
 }
 
+const deepRunning = computed(() => companies.value.some((company) => company.understandingDeepState === 'running'));
+const needsPoll = () => deepRunning.value || companies.value.some((company) => company.status === 'ENRICHING');
+
 function schedulePoll(): void {
-  if (companies.value.some((company) => company.status === 'ENRICHING')) {
+  if (needsPoll()) {
     if (!enrichSseUnsub) {
       enrichSseUnsub = realtimeEventBus.subscribe('enrichment.ready', () => {
         void load(true);
@@ -1141,9 +1164,9 @@ function schedulePoll(): void {
     }
     if (!enrichFallbackTask) {
       enrichFallbackTask = realtimeEventBus.registerVisibilityTask({
-        intervalMs: 20_000,
-        disconnectedIntervalMs: 10_000,
-        enabled: () => companies.value.some((company) => company.status === 'ENRICHING'),
+        get intervalMs() { return deepRunning.value ? 8_000 : 20_000; },
+        get disconnectedIntervalMs() { return deepRunning.value ? 8_000 : 10_000; },
+        enabled: needsPoll,
         syncOnVisible: true,
         tick: () => load(true),
       });
@@ -1160,12 +1183,28 @@ async function load(silent = false): Promise<void> {
   error.value = null;
   try {
     const data = await gainosApi.companies({ silentErrorToast: true });
+    const previous = new Map(companies.value.map((row) => [row.id, row]));
     companies.value = Array.isArray(data) ? data : (data?.data ?? []);
+    for (const row of companies.value) {
+      if (!row.id) continue;
+      const old = previous.get(row.id);
+      if (row.understandingDeepState !== 'ready') completedCompanies.delete(row.id);
+      if (!old || old.understandingDeepState === row.understandingDeepState) continue;
+      if (row.understandingDeepState === 'ready') completedCompanies.add(row.id);
+      if (row.id !== claimsCompany.value?.id) continue;
+      deepWarning.value = '';
+      if (panelTab.value === 'facts') {
+        claimsCompany.value = row;
+        void Promise.all([loadClaims(true), loadCompanyOverview(true), loadConflicts(true)]);
+      } else {
+        claimsStale.value = true;
+      }
+    }
     syncPanelState();
     void loadSummaries();
     if (isAdmin.value) void loadStartableUnderstanding(companies.value);
   } catch (err) {
-    error.value = failureText(err);
+    if (!silent || !deepRunning.value) error.value = failureText(err);
   } finally {
     loading.value = false;
     schedulePoll();
@@ -1201,7 +1240,11 @@ function canStartUnderstanding(company: CompanyProfile): boolean {
     && Boolean(company.id && startableUnderstandingIds.value.has(company.id));
 }
 
-async function retryUnderstanding(company: CompanyProfile): Promise<void> {
+const replacementWebsite = ref<string | null>(null);
+const sameWebsite = computed(() => websiteKey(replacementWebsite.value) === websiteKey(panelCompany.value?.website));
+watch(panelCompanyId, () => { replacementWebsite.value = null; });
+
+async function retryUnderstanding(company: CompanyProfile, mode: 'deep' | 'replace' | 'retry' = 'retry'): Promise<void> {
   if (!isAdmin.value) return;
   const companyId = company.id;
   if (!companyId || retryingId.value) return;
@@ -1210,12 +1253,29 @@ async function retryUnderstanding(company: CompanyProfile): Promise<void> {
   try {
     // 每次点击生成新的幂等键：引擎按它分配独立的请求作用域，
     // 失败后的再次重试不会撞上「授权已使用过」。
-    await gainosApi.retryCompanyUnderstanding(companyId, newAttemptId());
+    deepWarning.value = '';
+    if (mode === 'replace') {
+      const website = replacementWebsite.value?.trim();
+      if (sameWebsite.value || company.status !== 'REVIEW') return;
+      if (!website || !/^https?:\/\/.+/i.test(website)) {
+        deepWarning.value = $t('gainos.companies.errWebsiteInvalid');
+        return;
+      }
+      await gainosApi.retryCompanyUnderstanding(companyId, newAttemptId(), { stage: 'full', website });
+      if (panelCompanyId.value === companyId) {
+        replacementWebsite.value = null;
+        createdNotice.value = $t(company.understandingDeepState === 'running'
+          ? 'gainosOb.deep.replaced' : 'gainos.companies.understandingQueued');
+      }
+    } else {
+      await gainosApi.retryCompanyUnderstanding(companyId, newAttemptId(), mode === 'deep' ? { stage: 'deep' } : undefined);
+    }
     await load(true);
     // 工作流把状态翻到 ENRICHING 需要几秒；补一次延迟刷新，让轮询接管。
     setTimeout(() => void load(true), 3_000);
   } catch (err) {
-    error.value = failureText(err);
+    if (mode === 'retry') error.value = failureText(err);
+    else if (panelCompanyId.value === companyId) deepWarning.value = deepFailureText(err);
   } finally {
     retryingId.value = null;
   }
@@ -2149,6 +2209,7 @@ onUnmounted(() => {
                   <span aria-hidden="true" class="co-status-dot"></span>
                   {{ companyStatus(primaryCompany) }}
                 </span>
+                <Tag v-if="primaryCompany.understandingDeepState === 'running'" color="blue">{{ $t('gainosOb.deep.label') }}</Tag>
               </div>
               <div class="co-identity-meta">
                 <span class="co-identity-site">
@@ -2271,6 +2332,40 @@ onUnmounted(() => {
             </Button>
           </div>
         </div>
+
+        <template v-if="panelTab === 'facts' && panelCompany">
+          <Alert v-if="panelCompany.understandingDeepState === 'running'" data-gs="deep-running"
+            type="info" show-icon :message="$t('gainosOb.deep.running')" />
+          <Alert v-else-if="panelCompany.understandingDeepState === 'failed'" data-gs="deep-failed"
+            type="warning" show-icon :message="$t('gainosOb.deep.failed')">
+            <template v-if="isAdmin && !claimsRecoveryReadOnly" #action>
+              <Button size="small" data-gs="deep-retry" :loading="retryingId === panelCompany.id"
+                @click="retryUnderstanding(panelCompany, 'deep')">{{ $t('gainosOb.deep.retry') }}</Button>
+            </template>
+          </Alert>
+          <Alert v-else-if="deepNotice" data-gs="deep-notice" type="success" show-icon closable
+            :message="deepNotice" @close="completedCompanies.delete(panelCompany.id!)" />
+          <div v-if="isAdmin && !claimsRecoveryReadOnly && panelCompany.status === 'REVIEW' &&
+            (panelCompany.understandingDeepState === 'running' || panelCompany.understandingDeepState === 'failed' || replacementWebsite !== null)">
+            <Button v-if="replacementWebsite === null" type="link" data-gs="deep-change" @click="replacementWebsite = panelCompany.website ?? ''">
+              {{ $t('gainosOb.deep.change') }}
+            </Button>
+            <form v-else class="grid gap-2" @submit.prevent="retryUnderstanding(panelCompany, 'replace')">
+              <Input v-model:value="replacementWebsite" type="url" required :maxlength="2000" :aria-label="$t('gainos.companies.website')" data-gs="deep-website" />
+              <p v-if="panelCompany.understandingDeepState === 'running'" class="co-muted">
+                {{ $t(sameWebsite ? 'gainosOb.deep.duplicate' : 'gainosOb.deep.replaceHint') }}
+              </p>
+              <Space>
+                <Button html-type="submit" :disabled="sameWebsite || !replacementWebsite.trim()" :loading="retryingId === panelCompany.id" data-gs="deep-restart">
+                  {{ $t('gainosOb.setup.start') }}
+                </Button>
+                <Button @click="replacementWebsite = null">{{ $t('gainos.common.cancel') }}</Button>
+              </Space>
+            </form>
+          </div>
+          <Alert v-if="deepWarning" data-gs="deep-warning" type="warning" show-icon closable
+            :message="deepWarning" @close="deepWarning = ''" />
+        </template>
 
         <!-- 企业事实：DOM 顺序是「审批清单 → 概览/冲突」——窄屏单栏时先看到要处理的事实；
              宽屏两栏用 grid-area 把概览放回左侧，作为判断事实时的上下文。 -->
@@ -2957,6 +3052,7 @@ onUnmounted(() => {
                   {{ company.website || company.domain || $t('gainos.companies.noWebsite') }}
                 </p>
               </div>
+              <Tag v-if="company.understandingDeepState === 'running'" color="blue">{{ $t('gainosOb.deep.label') }}</Tag>
               <GsTag :tone="companyTone(company)">{{ companyStatus(company) }}</GsTag>
             </div>
             <div v-if="companyTags(company).length" class="co-tags">

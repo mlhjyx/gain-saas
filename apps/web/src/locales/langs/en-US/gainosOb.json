@@ -1,4 +1,23 @@
 {
+  "deep": {
+    "change": "Change website and restart analysis",
+    "label": "In-depth analysis in progress",
+    "setupRunning": "You can select products and save now. In-depth analysis is underway. Some details will update in about a minute. Your selections and edits will stay intact. You can also correct the website and start again.",
+    "duplicate": "This website is already being analyzed. Enter a different address to start again.",
+    "replaceHint": "Starting with a new website will cancel the current analysis.",
+    "replaced": "The previous analysis was canceled. We’re reading the new website.",
+    "setupDone": "In-depth analysis is complete. Product and market suggestions are up to date.",
+    "candidates": "In-depth analysis is complete. New product suggestions: {count}. Your selections and edits are unchanged.",
+    "pending": "New facts are listed under “To review”.",
+    "setupFailed": "In-depth analysis couldn’t finish. We kept the initial website details. Confirm and continue now or try again later in the company profile.",
+    "running": "In-depth analysis is underway. Some details will update in about a minute. You can review facts now. Approved, dismissed and manually entered details will be kept.",
+    "done": "In-depth analysis is complete. New facts under “To review”: {added}. Product specifications updated: {products}. Draft entries replaced: {replaced}. Confirmed facts and manual edits were kept.",
+    "active": "In-depth analysis is complete. New facts under “To review”: {added}. Approve them before using them to find buyers or write outreach emails. Your active profile is unchanged.",
+    "current": "In-depth analysis is complete. Your profile is up to date.",
+    "failed": "In-depth analysis couldn’t finish. Your company description, products and facts are still available. You can confirm your profile and find buyers.",
+    "retry": "Retry in-depth analysis",
+    "unavailable": "Retry is temporarily unavailable. Try again later. Your existing details are still available."
+  },
   "setup": {
     "title": "Company setup checklist",
     "startHint": "Add your company information to create your first buyer profile.",

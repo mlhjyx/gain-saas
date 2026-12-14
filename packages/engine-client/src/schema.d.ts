@@ -412,8 +412,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 重试最近一次失败的企业官网理解
-         * @description 只允许对最近一次理解失败、仍为 DRAFT 的档案重试。成功后重新入队理解工作流。
+         * 启动或重试企业官网理解（支持更换官网；stage=deep 预留待两段式工作流开启后放开）
+         * @description 默认对 DRAFT 档案重新入队理解工作流；传入新 website 时可在 DRAFT/REVIEW 期更换官网并取消上一轮在途深度分析；stage=deep 为两段式后台深度重试预留字段，工作流未开启前返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED。
          */
         post: operations["CompanyController_retryUnderstanding_v1"];
         delete?: never;
@@ -3197,6 +3197,11 @@ export interface components {
              * @enum {string}
              */
             understanding?: "started" | "not_started";
+            /**
+             * @description 后台深度分析阶段状态（由 understanding_stage_run 与深度看门狗折算；无同站深度任务或已取消时为 null）
+             * @enum {string|null}
+             */
+            understandingDeepState?: "running" | "ready" | "failed" | null;
         };
         CreateCompanyDto: {
             /**
@@ -3241,6 +3246,17 @@ export interface components {
              * @description 本次重试尝试的客户端幂等键
              */
             attemptId: string;
+            /**
+             * @description 重试范围：full（默认，全量理解）或 deep（仅重试失败/超时的后台深度分析，不改档案状态）
+             * @default full
+             * @enum {string}
+             */
+            stage: "full" | "deep";
+            /**
+             * Format: uri
+             * @description 更换官网重跑时传入新官网 URL（允许在 DRAFT 或 REVIEW 期更换，自动取消上一轮在途深度分析）
+             */
+            website?: string;
         };
         RecomputeUnderstandingResponseDto: {
             /** Format: uuid */
@@ -6227,6 +6243,30 @@ export interface operations {
                                 stage?: string;
                                 code?: string;
                             } | null;
+                            deepAnalysis?: {
+                                /**
+                                 * @description 后台深度分析阶段状态（由 understanding_stage_run 与可配置深度看门狗折算）
+                                 * @enum {string}
+                                 */
+                                state: "not_started" | "running" | "ready" | "failed";
+                                /** Format: date-time */
+                                startedAt: string | null;
+                                /** Format: date-time */
+                                completedAt: string | null;
+                                partialPages: number;
+                                failure: {
+                                    stage?: string;
+                                    code?: string;
+                                } | null;
+                                delta: {
+                                    claimsAdded?: number;
+                                    claimsUpdated?: number;
+                                    claimsSuperseded?: number;
+                                    offeringsAdded?: number;
+                                    offeringsUpdated?: number;
+                                    offeringsRemoved?: number;
+                                } | null;
+                            };
                             pagesAnalyzed: number;
                             websiteDraft?: {
                                 quotes?: {
