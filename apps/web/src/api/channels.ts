@@ -306,8 +306,28 @@ export const channelsApi = {
       snapshotVersion, destinationIds,
     }, idempotent(key)),
   reauthorize: (accountId: string) => requestClient.post<ConnectionAttempt>(accounts + '/' + id(accountId) + '/reauthorize', {}, silent),
-  disable: (accountId: string) => requestClient.post<ChannelAccount>(accounts + '/' + id(accountId) + '/disable', {}, silent),
-  unbind: (accountId: string) => requestClient.delete<ChannelAccount>(accounts + '/' + id(accountId), silent),
+  disable: (accountId: string, expectedResourceVersion?: number, key?: string) => requestClient.post<ChannelAccount>(
+    accounts + '/' + id(accountId) + '/disable',
+    expectedResourceVersion === undefined ? {} : { expectedResourceVersion },
+    {
+      ...silent,
+      headers: {
+        ...(expectedResourceVersion === undefined ? {} : { 'X-Resource-Version': String(expectedResourceVersion) }),
+        ...(key ? { 'Idempotency-Key': key } : {}),
+      },
+    },
+  ),
+  unbind: (accountId: string, expectedResourceVersion?: number, key?: string) => requestClient.delete<ChannelAccount>(
+    accounts + '/' + id(accountId),
+    {
+      ...silent,
+      ...(expectedResourceVersion === undefined ? {} : { params: { expectedResourceVersion } }),
+      headers: {
+        ...(expectedResourceVersion === undefined ? {} : { 'X-Resource-Version': String(expectedResourceVersion) }),
+        ...(key ? { 'Idempotency-Key': key } : {}),
+      },
+    },
+  ),
   createPersonalWhatsAppAccount: (displayName?: string) => requestClient.post<PersonalWhatsAppAccount>(
     whatsappAccounts, displayName ? { displayName } : {}, silent,
   ),
@@ -478,6 +498,7 @@ export function channelErrorText(code: null | string | undefined): string {
 const channelErrorKeys: Record<string, string> = {
   ACCOUNT_NOT_CONNECTED: 'account',
   ACCOUNT_REAUTH_REQUIRED: 'account',
+  ACCOUNT_VERSION_CONFLICT: 'retry',
   ACCOUNT_HAS_ACTIVE_TASKS: 'activeTasks',
   ADMIN_REQUIRED: 'adminRequired',
   ASSET_DECLARATION_INVALID: 'assetDeclaration',

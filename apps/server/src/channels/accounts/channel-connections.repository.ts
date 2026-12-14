@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import type { PoolClient } from 'pg';
+import { channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { accountPlatform, type ChannelProvider } from './account-platforms.js';
 import type { AccountActor } from './account-access.service.js';
 import { accountError, accountNotFound, connectionExpired, idempotencyConflict } from './channel-account-errors.js';
@@ -255,28 +256,35 @@ export class ChannelConnectionsRepository {
     for (const id of input.ids) {
       const candidate = byId.get(id);
       if (!candidate) throw accountError(422, 'CONNECTION_OPTIONS_INVALID', '选中的渠道候选无效');
-      // 候选占用在事务内先于创建判断：任一候选被占用则整批失败、零账号创建。
+      // 候选占用在事务内先于创建判断：任一候选被占用（含解绑清理中）则整批失败、零账号创建。
       const { rows: [occupied] } = await client.query<{ id: string }>(`
         SELECT id FROM channels.channel_accounts
-         WHERE provider = $1 AND account_fingerprint = $2 AND unbound_at IS NULL AND unbind_requested_at IS NULL
+         WHERE provider = $1 AND account_fingerprint = $2 AND unbound_at IS NULL
       `, [platform.provider, candidate.fingerprint]);
       if (occupied) throw accountError(409, 'DESTINATION_ALREADY_BOUND', '选中的渠道候选已被占用');
 
-      const { rows: [created] } = await client.query<{ id: string }>(`
-        INSERT INTO channels.channel_accounts (
-          workspace_id, provider, authorization_id, execution_adapter, capability_version,
-          display_name, status, account_fingerprint, fingerprint_key_version
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, 'connected', $7, 1)
-        ON CONFLICT (provider, account_fingerprint)
-          WHERE account_fingerprint IS NOT NULL AND unbound_at IS NULL DO NOTHING
-        RETURNING id
-      `, [
-        actor.workspaceId, platform.provider, attempt.authorization_id,
-        platform.executionAdapter, platform.capabilityVersion, candidate.display_name, candidate.fingerprint,
-      ]);
-      if (!created) throw accountError(409, 'DESTINATION_ALREADY_BOUND', '选中的渠道候选已被占用');
-      results.push({ accountId: created.id, disposition: 'created' });
+      let selection = await this.reviveUnboundAccount(
+        client, actor.workspaceId, platform, attempt.authorization_id,
+        candidate.display_name, candidate.fingerprint, '选中的渠道候选已被占用',
+      );
+      if (!selection) {
+        const { rows: [created] } = await client.query<{ id: string }>(`
+          INSERT INTO channels.channel_accounts (
+            workspace_id, provider, authorization_id, execution_adapter, capability_version,
+            display_name, status, account_fingerprint, fingerprint_key_version
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, 'connected', $7, 1)
+          ON CONFLICT (provider, account_fingerprint)
+            WHERE account_fingerprint IS NOT NULL AND unbound_at IS NULL DO NOTHING
+          RETURNING id
+        `, [
+          actor.workspaceId, platform.provider, attempt.authorization_id,
+          platform.executionAdapter, platform.capabilityVersion, candidate.display_name, candidate.fingerprint,
+        ]);
+        if (!created) throw accountError(409, 'DESTINATION_ALREADY_BOUND', '选中的渠道候选已被占用');
+        selection = { accountId: created.id, disposition: 'created' };
+      }
+      results.push(selection);
       await client.query(`
         INSERT INTO channels.platform_account_destination_mappings
           (workspace_id, channel_account_id, authorization_id, destination_ref_ciphertext)
@@ -285,7 +293,7 @@ export class ChannelConnectionsRepository {
           SET authorization_id = EXCLUDED.authorization_id,
               destination_ref_ciphertext = EXCLUDED.destination_ref_ciphertext,
               deleted_at = NULL, updated_at = now()
-      `, [actor.workspaceId, created.id, attempt.authorization_id, candidate.destination_ref_ciphertext]);
+      `, [actor.workspaceId, selection.accountId, attempt.authorization_id, candidate.destination_ref_ciphertext]);
     }
 
     await client.query(`
@@ -314,7 +322,8 @@ export class ChannelConnectionsRepository {
 
   /**
    * 无需选择目标的平台（X）：授权确认后直接把当前账号绑定为发布账号。
-   * 指纹相同且仍有效的账号会复用（重连场景），否则创建新账号。
+   * 同工作空间曾解绑的同一账号会复用原 channel_account_id，保留发布历史与互动统计归属；
+   * 同一授权下的重复回调也会幂等复用。
    */
   async bindDirectAccount(
     client: PoolClient,
@@ -324,32 +333,19 @@ export class ChannelConnectionsRepository {
   ) {
     const platform = accountPlatform(attempt.provider);
     if (platform.requiresDestination) throw accountError(422, 'CONNECTION_OPTIONS_INVALID', '该平台需要选择发布目标');
-    const { rows: [created] } = await client.query<{ id: string }>(`
-      INSERT INTO channels.channel_accounts (
-        workspace_id, provider, authorization_id, execution_adapter, capability_version,
-        display_name, status, account_fingerprint, fingerprint_key_version
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, 'connected', $7, 1)
-      ON CONFLICT (provider, account_fingerprint)
-        WHERE account_fingerprint IS NOT NULL AND unbound_at IS NULL DO NOTHING
-      RETURNING id
-    `, [
-      actor.workspaceId, platform.provider, attempt.authorization_id,
-      platform.executionAdapter, platform.capabilityVersion, input.displayName, input.fingerprint,
-    ]);
+    const { rows: [active] } = await client.query<{
+      id: string; workspace_id: string; authorization_id: string; unbind_requested_at: Date | null;
+    }>(`
+      SELECT id, workspace_id, authorization_id, unbind_requested_at
+        FROM channels.channel_accounts
+       WHERE provider = $1 AND account_fingerprint = $2 AND unbound_at IS NULL
+       FOR UPDATE
+    `, [platform.provider, input.fingerprint]);
 
     let result: SelectionResult;
-    if (created) {
-      result = { accountId: created.id, disposition: 'created' };
-    } else {
-      const { rows: [existing] } = await client.query<{ id: string; authorization_id: string }>(`
-        SELECT id, authorization_id FROM channels.channel_accounts
-         WHERE workspace_id = $1 AND provider = $2 AND account_fingerprint = $3
-           AND unbound_at IS NULL AND unbind_requested_at IS NULL
-         FOR UPDATE
-      `, [actor.workspaceId, platform.provider, input.fingerprint]);
-      if (!existing) throw accountError(409, 'DESTINATION_ALREADY_BOUND', '该渠道账号已被其他授权占用');
-      if (existing.authorization_id !== attempt.authorization_id) {
+    if (active) {
+      if (active.workspace_id !== actor.workspaceId || active.authorization_id !== attempt.authorization_id
+        || active.unbind_requested_at !== null) {
         throw accountError(409, 'DESTINATION_ALREADY_BOUND', '该渠道账号已被其他授权占用');
       }
       await client.query(`
@@ -357,8 +353,32 @@ export class ChannelConnectionsRepository {
            SET status = 'connected', health_status = 'healthy', display_name = $3,
                resource_version = resource_version + 1, updated_at = now()
          WHERE workspace_id = $1 AND id = $2
-      `, [actor.workspaceId, existing.id, input.displayName]);
-      result = { accountId: existing.id, disposition: 'existing' };
+      `, [actor.workspaceId, active.id, input.displayName]);
+      result = { accountId: active.id, disposition: 'existing' };
+    } else {
+      const revived = await this.reviveUnboundAccount(
+        client, actor.workspaceId, platform, attempt.authorization_id,
+        input.displayName, input.fingerprint, '该渠道账号已被其他授权占用',
+      );
+      if (revived) {
+        result = revived;
+      } else {
+        const { rows: [created] } = await client.query<{ id: string }>(`
+          INSERT INTO channels.channel_accounts (
+            workspace_id, provider, authorization_id, execution_adapter, capability_version,
+            display_name, status, account_fingerprint, fingerprint_key_version
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, 'connected', $7, 1)
+          ON CONFLICT (provider, account_fingerprint)
+            WHERE account_fingerprint IS NOT NULL AND unbound_at IS NULL DO NOTHING
+          RETURNING id
+        `, [
+          actor.workspaceId, platform.provider, attempt.authorization_id,
+          platform.executionAdapter, platform.capabilityVersion, input.displayName, input.fingerprint,
+        ]);
+        if (!created) throw accountError(409, 'DESTINATION_ALREADY_BOUND', '该渠道账号已被其他授权占用');
+        result = { accountId: created.id, disposition: 'created' };
+      }
     }
 
     await client.query(`
@@ -399,6 +419,91 @@ export class ChannelConnectionsRepository {
          SET status = 'connected', error_code = NULL, resource_version = resource_version + 1, updated_at = now()
        WHERE workspace_id = $1 AND id = $2
     `, [workspaceId, attemptId]);
+  }
+
+  private async reviveUnboundAccount(
+    client: PoolClient,
+    workspaceId: string,
+    platform: ReturnType<typeof accountPlatform>,
+    authorizationId: string,
+    displayName: string,
+    fingerprint: string,
+    occupiedMessage: string,
+  ): Promise<SelectionResult | null> {
+    const { rows: [prior] } = await client.query<{ id: string }>(`
+      SELECT id FROM channels.channel_accounts
+       WHERE workspace_id = $1 AND provider = $2 AND execution_adapter = $3
+         AND account_fingerprint = $4 AND unbound_at IS NOT NULL
+       ORDER BY unbound_at DESC, updated_at DESC
+       LIMIT 1
+       FOR UPDATE
+    `, [workspaceId, platform.provider, platform.executionAdapter, fingerprint]);
+    if (!prior) return null;
+
+    await client.query('SAVEPOINT channel_account_revive');
+    try {
+      // 历史重授权记录通过 (workspace_id, reauthorize_account_id, authorization_id) 引用旧授权；
+      // 账号已解绑后这些历史尝试不再有效，清空引用后方可切换到新授权并保留原 channel_account_id。
+      await client.query(`
+        UPDATE channels.platform_account_connection_attempts
+           SET reauthorize_account_id = NULL, updated_at = now()
+         WHERE workspace_id = $1 AND reauthorize_account_id = $2
+      `, [workspaceId, prior.id]);
+      await client.query(`
+        DELETE FROM channels.platform_account_destination_mappings
+         WHERE workspace_id = $1 AND channel_account_id = $2
+      `, [workspaceId, prior.id]);
+      await client.query(`
+        UPDATE channels.channel_accounts
+           SET authorization_id = $3,
+               capability_version = $4,
+               display_name = $5,
+               status = 'connected',
+               health_status = 'healthy',
+               unbound_at = NULL,
+               unbind_requested_at = NULL,
+               upstream_capabilities = '[]'::jsonb,
+               capabilities_checked_at = NULL,
+               resource_version = resource_version + 1,
+               updated_at = now()
+         WHERE workspace_id = $1 AND id = $2
+      `, [workspaceId, prior.id, authorizationId, platform.capabilityVersion, displayName]);
+      // 切换授权后撤销旧互动同步租约，避免旧授权在途回写污染新授权状态，
+      // 同时恢复仍在 7 天同步窗口内且此前因授权失效暂停的任务。
+      await client.query(`
+        UPDATE channels.post_sync_state
+           SET lease_owner = NULL,
+               lease_token = NULL,
+               lease_expires_at = NULL,
+               last_sync_status = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN 'pending' ELSE last_sync_status END,
+               last_error_code = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN NULL ELSE last_error_code END,
+               consecutive_failures = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN 0 ELSE consecutive_failures END,
+               metrics_next_sync_at = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN COALESCE(metrics_next_sync_at, now()) ELSE metrics_next_sync_at END,
+               comments_next_sync_at = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN COALESCE(comments_next_sync_at, now()) ELSE comments_next_sync_at END,
+               updated_at = now()
+         WHERE workspace_id = $1 AND channel_account_id = $2
+      `, [workspaceId, prior.id]);
+      await client.query('RELEASE SAVEPOINT channel_account_revive');
+      return { accountId: prior.id, disposition: 'existing' };
+    } catch (error) {
+      await client.query('ROLLBACK TO SAVEPOINT channel_account_revive');
+      await client.query('RELEASE SAVEPOINT channel_account_revive');
+      if (channelDatabaseErrorCode(error) === '23505'
+        && (error as { constraint?: string })?.constraint === 'channel_accounts_active_fingerprint_uniq') {
+        throw accountError(409, 'DESTINATION_ALREADY_BOUND', occupiedMessage);
+      }
+      throw error;
+    }
   }
 
   private requireOwner(actor: AccountActor, attempt: AttemptRow) {

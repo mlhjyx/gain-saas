@@ -91,7 +91,12 @@ export class PostEngagementSyncWorker {
         if (info) {
           this.consumeAndTrack(info.status, info.rateLimit);
           if (info.status === 200) {
-            await this.repository.updateAccountCapabilities(candidate.workspaceId, candidate.accountId, info.capabilities);
+            await this.repository.updateAccountCapabilities(
+              candidate.workspaceId,
+              candidate.accountId,
+              info.capabilities,
+              candidate.authorizationId,
+            );
           }
         }
       } catch {
