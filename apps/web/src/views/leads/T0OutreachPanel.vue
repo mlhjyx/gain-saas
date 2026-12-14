@@ -56,6 +56,7 @@ import { $t } from '#/locales';
 import { suppressionReasonLabel } from '#/utils/suppression';
 
 import {
+  canCreateInternalDraftLead,
   CONFIRMED_RECOMMENDED_STATUSES,
   outreachRoute,
   saveOutreachComposeHandoff,
@@ -681,20 +682,31 @@ const isLeadConfirmed = computed(
     verifiedRecommendedQueue.value,
 );
 
+/** S-43：待核线索（未确认但非拒绝/禁联/制裁命中）允许进入内部草稿撰写。 */
+const canDraftInternalLead = computed(
+  () =>
+    !isLeadConfirmed.value &&
+    !sanctionsHold.value &&
+    !leadSuppressed.value &&
+    canCreateInternalDraftLead({
+      status: props.pkg.status,
+      sanctions: props.pkg.sanctions,
+    }),
+);
+
 const canOpenEmailOutreach = computed(() =>
   !interactionBlocked.value &&
   !verifyingLeadQueue.value &&
   !activePublishedNumber.value &&
-  isLeadConfirmed.value &&
-  props.isAdmin === true &&
+  (isLeadConfirmed.value || canDraftInternalLead.value) &&
   evaluation.value.channels.mailto.allowed &&
   Boolean(activeTarget.value.email),
 );
 
 const emailOutreachDesc = computed(() => {
   if (evaluation.value.blockedAll) return reasonCopy(evaluation.value.blockCode);
+  if (canDraftInternalLead.value) return $t('gainos.outreach.internalDraftHint');
   if (!isLeadConfirmed.value) return $t('gainos.leads.t0.mailtoNotConfirmed');
-  if (props.isAdmin !== true) return $t('gainos.leads.t0.mailtoAdminOnly');
   if (evaluation.value.channels.mailto.allowed) return $t('gainos.leads.t0.mailtoDesc');
   if (mailtoBlockedByRecipientReview.value) return $t('gainos.recipientReview.errors.hold');
   return reasonCopy(evaluation.value.channels.mailto.reasonCode);
@@ -941,6 +953,7 @@ function openEmailOutreach(): void {
         contactRef: activeTarget.value.contactRef || undefined,
         contactPointId: activeTarget.value.contactPointId,
         recipientKind: activeTarget.value.recipientKind,
+        ...(canDraftInternalLead.value ? { internalDraft: true } : {}),
         subject: subject.value,
         body: body.value,
       })

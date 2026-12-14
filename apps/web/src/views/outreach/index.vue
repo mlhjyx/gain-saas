@@ -53,6 +53,7 @@ import { $t } from '#/locales';
 
 import DeliverySelector from '../leads/DeliverySelector.vue';
 import {
+  canCreateInternalDraftLead,
   CONFIRMED_RECOMMENDED_STATUSES,
   consumeOutreachComposeHandoff,
   isConfirmedRecommendedLead,
@@ -87,7 +88,7 @@ const route = useRoute();
 const router = useRouter();
 const userStore = useUserStore();
 const { isAdmin, can, loaded: accessLoaded, ensureLoaded } = useWorkspaceAccess();
-const canDraftOutreach = computed(() => isAdmin.value);
+const canDraftOutreach = computed(() => isAdmin.value || can('outreach.draft'));
 const canApproveOutreach = computed(() => isAdmin.value || can('outreach.approve'));
 const canSendOutreach = computed(() => isAdmin.value || can('outreach.send'));
 const showReadOnlyHint = computed(
@@ -144,7 +145,12 @@ interface SendWindowPromptState {
   busyKey: string;
 }
 const windowPrompt = ref<SendWindowPromptState | null>(null);
-const sanctionsPrompt = ref<Array<{ recipient: string; company: string; code: string; reason: string }> | null>(null);
+interface SanctionsPromptState {
+  items: Array<{ recipient: string; company: string; code: string; reason: string }>;
+  clearedDraftIds: string[];
+  busyKey: string;
+}
+const sanctionsPrompt = ref<SanctionsPromptState | null>(null);
 
 // L-S1-F：工作空间合规页脚（美国邮寄地址 + 法国/欧盟来源说明）与发前缺地址引导补填弹窗
 const footerSettings = ref<OutreachFooterSettingsView | null>(null);
@@ -229,6 +235,9 @@ async function submitUsAddressPrompt(): Promise<void> {
 interface DraftForm {
   leadId?: string;
   campaignId?: string;
+  recipientEmail?: string;
+  companyName?: string;
+  countryCode?: string;
   subject: string;
   body: string;
   attachmentIds: string[];
@@ -241,6 +250,7 @@ interface PreselectedLeadContext {
   countryCode: string;
   qualifiedLeadId?: string;
   confirmed: boolean;
+  internalDraftEligible?: boolean;
   icebreakers: SignalIcebreakerSuggestion[];
   draftSubject: string;
   draftBody: string;
@@ -288,11 +298,17 @@ const draftFormRef = ref<FormInstance>();
 const draftError = ref<string | null>(null);
 
 const trimField = (value: string) => value.trim();
+const isInternalUnboundMode = computed(() =>
+  Boolean(draftDialog.value && !sourceChoice.value && !draftDialog.value.draft?.followupTouch && draftForm.value.recipientEmail?.trim()),
+);
+
 const draftRules = computed<Record<string, Rule[]>>(() => ({
-  leadId: [{
-    required: true,
-    message: $t('gainos.outreach.pickLeadRequired'),
-  }],
+  leadId: isInternalUnboundMode.value
+    ? []
+    : [{
+        required: true,
+        message: $t('gainos.outreach.pickLeadRequired'),
+      }],
   subject: [{
     required: true,
     transform: trimField,
@@ -416,13 +432,10 @@ const statusFilterTabs = computed(() => {
 });
 
 function isRowSelectable(record: OutreachEmailView): boolean {
-  if (enterpriseApprovalRequired.value) {
-    return (
-      (Boolean(record.canSelectForSend) && canSendOutreach.value) ||
-      (Boolean(record.canSelectForSubmit) && canDraftOutreach.value)
-    );
-  }
-  return Boolean(record.canSelectForSend) && canSendOutreach.value;
+  return (
+    (Boolean(record.canSelectForSend) && canSendOutreach.value) ||
+    (Boolean(record.canSelectForSubmit) && canDraftOutreach.value)
+  );
 }
 
 const selectedEmailObjects = computed(() => {
@@ -741,7 +754,11 @@ async function preflightAndDispatch(
         };
       });
     if (sanctionsItems.length > 0) {
-      sanctionsPrompt.value = sanctionsItems;
+      // S-45：多选中部分命中制裁时仅隔离受限条目，提供一键仅发送独立通过核验的其余邮件。
+      const clearedDraftIds = preflight.drafts
+        .filter((item) => !item.sanctionsCode && item.allowed)
+        .map((item) => item.draftId);
+      sanctionsPrompt.value = { items: sanctionsItems, clearedDraftIds, busyKey };
       if (options.refreshOnPrompt) await loadEmails({ preserveNotice: true });
       busy.value = null;
       return;
@@ -814,6 +831,13 @@ async function preflightAndDispatch(
     return;
   }
   await runEmailsSendRequest({ draftIds }, busyKey);
+}
+
+async function dispatchClearedFromSanctionsPrompt(): Promise<void> {
+  const state = sanctionsPrompt.value;
+  if (!state || state.clearedDraftIds.length === 0) return;
+  sanctionsPrompt.value = null;
+  await preflightAndDispatch(state.clearedDraftIds, state.busyKey);
 }
 
 async function executeSendSelected(): Promise<void> {
@@ -911,12 +935,16 @@ async function forceSendDraftRow(draft: OutreachEmailView): Promise<void> {
     const preflight = await gainosApi.preflightOutreachEmails({ draftIds: [draft.id] });
     const verdict = preflight.drafts.find((item) => item.draftId === draft.id);
     if (verdict?.sanctionsCode) {
-      sanctionsPrompt.value = [{
-        recipient: draft.recipientEmail,
-        company: draft.companyName || '—',
-        code: verdict.sanctionsCode,
-        reason: translateErrorCode(verdict.sanctionsCode),
-      }];
+      sanctionsPrompt.value = {
+        items: [{
+          recipient: draft.recipientEmail,
+          company: draft.companyName || '—',
+          code: verdict.sanctionsCode,
+          reason: translateErrorCode(verdict.sanctionsCode),
+        }],
+        clearedDraftIds: [],
+        busyKey,
+      };
       busy.value = null;
       return;
     }
@@ -1004,11 +1032,17 @@ async function resolveLeadContext(
     (typeof draftObj?.text === 'string' && draftObj.text.trim()) ||
     '';
 
+  const internalDraftEligible = Boolean(
+    pkg &&
+      !packageSanctionsHold &&
+      canCreateInternalDraftLead({ status: pkg.status, sanctions: pkg.sanctions }),
+  );
   return {
     leadId,
     lead: verified.lead,
     qualifiedLeadId,
     confirmed: verified.confirmed,
+    internalDraftEligible,
     companyName: pkg?.company?.name ?? verified.lead?.company?.name ?? '',
     countryCode: (pkg?.company?.country ?? verified.lead?.company?.country ?? '').trim().toUpperCase(),
     icebreakers: pkg ? normalizeIcebreakerSuggestions(pkg) : [],
@@ -1157,6 +1191,9 @@ function openEditDraft(draft: OutreachEmailView): void {
     { mode: 'edit', draft },
     {
       leadId: touch?.delivery.leadId,
+      recipientEmail: touch ? undefined : draft.recipientEmail,
+      companyName: touch ? undefined : (draft.companyName ?? undefined),
+      countryCode: touch ? undefined : (draft.countryCode ?? undefined),
       subject: draft.subject,
       body: draft.body,
       attachmentIds: (draft.attachments ?? []).map((item) => item.documentId),
@@ -1190,10 +1227,12 @@ async function saveDraft(): Promise<void> {
   if (draftDialog.value !== dialog || busy.value || reviewed.edited.value) return;
 
   const sourceFields = sourceChoice.value && sourceDraftFields(sourceChoice.value);
+  const savingUnbound = !sourceFields && isInternalUnboundMode.value;
   if (
-    !sourceFields ||
-    sourceFields.source.leadId !== draftForm.value.leadId ||
-    (dialog.draft?.followupTouch && dialog.draft.followupTouch.deliveryId !== sourceFields.deliveryId)
+    !savingUnbound &&
+    (!sourceFields ||
+      sourceFields.source.leadId !== draftForm.value.leadId ||
+      (dialog.draft?.followupTouch && dialog.draft.followupTouch.deliveryId !== sourceFields.deliveryId))
   ) {
     draftError.value = $t('followup.recheck');
     return;
@@ -1203,14 +1242,24 @@ async function saveDraft(): Promise<void> {
     draftError.value = $t('followup.attachment');
     return;
   }
-  const input: OutreachDraftInput = {
-    ...(reviewed.evidenceDraftId.value ? { evidenceDraftId: reviewed.evidenceDraftId.value } : {}),
-    ...(dialog.draft && sourceFields && !sourceFields.contactPointId ? { contactPointId: null } : {}),
-    ...sourceFields,
-    subject: draftForm.value.subject.trim(),
-    body: draftForm.value.body.trim(),
-    ...(attachments.length > 0 || dialog.mode === 'edit' ? { attachments } : {}),
-  };
+  const input: OutreachDraftInput = savingUnbound
+    ? {
+        origin: 'unbound',
+        recipientEmail: draftForm.value.recipientEmail!.trim(),
+        ...(draftForm.value.companyName?.trim() ? { companyName: draftForm.value.companyName.trim() } : {}),
+        ...(draftForm.value.countryCode?.trim() ? { countryCode: draftForm.value.countryCode.trim().toUpperCase() } : {}),
+        subject: draftForm.value.subject.trim(),
+        body: draftForm.value.body.trim(),
+        ...(attachments.length > 0 || dialog.mode === 'edit' ? { attachments } : {}),
+      }
+    : {
+        ...(reviewed.evidenceDraftId.value ? { evidenceDraftId: reviewed.evidenceDraftId.value } : {}),
+        ...(dialog.draft && sourceFields && !sourceFields.contactPointId ? { contactPointId: null } : {}),
+        ...sourceFields!,
+        subject: draftForm.value.subject.trim(),
+        body: draftForm.value.body.trim(),
+        ...(attachments.length > 0 || dialog.mode === 'edit' ? { attachments } : {}),
+      };
   busy.value = 'draft';
   try {
     const options = { silentErrorToast: true };
@@ -1401,7 +1450,7 @@ async function hydrateLeadFromRoute(): Promise<void> {
   await clearComposeQueryParams();
   if (request !== hydrationSequence) return;
 
-  if (!ctx.confirmed) {
+  if (!ctx.confirmed && !ctx.internalDraftEligible) {
     preselectBlockedMessage.value = $t('gainos.outreach.queuePreselectNotConfirmed');
     return;
   }
@@ -1439,7 +1488,14 @@ async function hydrateLeadFromRoute(): Promise<void> {
     { mode: 'create', clientRequestId: newClientRequestId() },
     {
       ...emptyDraft(),
-      leadId: ctx.leadId,
+      leadId: ctx.confirmed ? ctx.leadId : undefined,
+      ...(!ctx.confirmed
+        ? {
+            recipientEmail: handoff?.recipientEmail ?? '',
+            companyName: ctx.companyName,
+            countryCode: ctx.countryCode,
+          }
+        : {}),
       ...(routeCampaignId ? { campaignId: routeCampaignId } : {}),
       subject: handoff?.subject?.trim() ? handoff.subject : ctx.draftSubject,
       body: handoff?.body?.trim() ? handoff.body : ctx.draftBody,
@@ -1690,7 +1746,7 @@ onMounted(async () => {
         </div>
         <div class="oq__actions">
           <Button
-            v-if="enterpriseApprovalRequired && canDraftOutreach"
+            v-if="(enterpriseApprovalRequired || !canSendOutreach) && canDraftOutreach"
             :disabled="selectedSubmitIds.length === 0 || Boolean(busy)"
             :loading="busy === 'submit'"
             data-gs="submit-selected-emails"
@@ -1924,7 +1980,7 @@ onMounted(async () => {
       :open="Boolean(draftDialog)"
       :cancel-text="$t('gainos.outreach.cancel')"
       :confirm-loading="busy === 'draft'"
-      :ok-button-props="{ disabled: reviewed.edited.value || !sourceChoice }"
+      :ok-button-props="{ disabled: reviewed.edited.value || (!sourceChoice && !isInternalUnboundMode) }"
       :mask-closable="false"
       :closable="busy !== 'draft'"
       :keyboard="busy !== 'draft'"
@@ -2001,14 +2057,20 @@ onMounted(async () => {
         </div>
 
         <Alert
-          v-if="draftJurisdictionPolicy === 'CONSENT_REQUIRED'"
-          :message="$t('gainos.outreach.countryConsentWarning')"
+          v-if="isInternalUnboundMode"
+          :message="$t('gainos.outreach.internalDraftHint')"
           class="mb-3"
+          data-gs="internal-draft-banner"
           show-icon
-          type="warning"
+          type="info"
         />
+
+        <Form.Item v-if="isInternalUnboundMode" :label="$t('gainos.outreach.recipient')" name="recipientEmail">
+          <Input v-model:value="draftForm.recipientEmail" data-gs="draft-unbound-recipient" />
+        </Form.Item>
+
         <Alert
-          v-else-if="draftJurisdictionPolicy === 'REVIEW_REQUIRED'"
+          v-if="draftJurisdictionPolicy === 'REVIEW_REQUIRED'"
           :message="$t(sourceChoice?.handoff.countryCode ? 'followup.reviewPolicy' : 'followup.reviewCountry')"
           class="mb-3"
           show-icon
@@ -2251,16 +2313,33 @@ onMounted(async () => {
       @cancel="sanctionsPrompt = null"
     >
       <template v-if="sanctionsPrompt">
-        <Alert :message="$t('gainos.outreach.sanctionsBlockLead')" class="mb-3" show-icon type="error" />
+        <Alert
+          :message="
+            sanctionsPrompt.clearedDraftIds.length > 0
+              ? $t('gainos.outreach.sanctionsPartialLead', { count: sanctionsPrompt.clearedDraftIds.length })
+              : $t('gainos.outreach.sanctionsBlockLead')
+          "
+          class="mb-3"
+          show-icon
+          :type="sanctionsPrompt.clearedDraftIds.length > 0 ? 'warning' : 'error'"
+        />
         <ul class="oq__prompt-list">
-          <li v-for="(item, idx) in sanctionsPrompt" :key="idx">
+          <li v-for="(item, idx) in sanctionsPrompt.items" :key="idx">
             <strong>{{ item.company }}</strong>（{{ item.recipient }}）：{{ item.reason }}
           </li>
         </ul>
       </template>
       <template #footer>
-        <Button data-gs="sanctions-prompt-close" type="primary" @click="sanctionsPrompt = null">
+        <Button data-gs="sanctions-prompt-close" @click="sanctionsPrompt = null">
           {{ $t('gainos.outreach.sanctionsBlockClose') }}
+        </Button>
+        <Button
+          v-if="sanctionsPrompt && sanctionsPrompt.clearedDraftIds.length > 0"
+          data-gs="sanctions-send-cleared"
+          type="primary"
+          @click="dispatchClearedFromSanctionsPrompt"
+        >
+          {{ $t('gainos.outreach.sanctionsSendClearedBtn', { count: sanctionsPrompt.clearedDraftIds.length }) }}
         </Button>
       </template>
     </Modal>

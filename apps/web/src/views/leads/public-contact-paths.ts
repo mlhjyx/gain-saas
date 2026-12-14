@@ -20,6 +20,15 @@ export function canUseContactPoint(status?: string): boolean {
   return !['BLOCKED', 'INVALID', 'RISKY'].includes(status?.toUpperCase() ?? '');
 }
 
+/** S-155：风险地址（RISKY）允许查证和保存草稿（实际发送前仍走完整投递性核验），BLOCKED 与 INVALID 仍禁止。 */
+export function canVerifyOrDraftContactPoint(status?: string): boolean {
+  return !['BLOCKED', 'INVALID'].includes(status?.toUpperCase() ?? '');
+}
+
+export function isRiskyContactPoint(status?: string): boolean {
+  return (status?.toUpperCase() ?? '') === 'RISKY';
+}
+
 export function safePublicUrl(value?: string | null): string {
   if (typeof value !== 'string' || !/^https?:\/\//i.test(value.trim())) return '';
   try {

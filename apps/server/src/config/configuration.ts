@@ -76,7 +76,7 @@ const schema = z.object({
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
   // 触达批次审批 TTL（M2 步 11-2）：超时=拒绝，默认 72h。
-  OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
+  OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(168),
   // 触达发送总开关（M2 步 11-2/11-3）：默认 false，代码级 fail-closed；只有显式打开才允许执行器发送。
   OUTREACH_SEND_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   // 触达 SMTP 出口（M2 步 11-3）：未配置 host/from 时执行器拒绝发送；默认端口/STARTTLS 只是建议值。

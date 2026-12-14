@@ -9,8 +9,10 @@
  */
 
 import {
+  EMBARGOED_COUNTRIES,
   genericOutreachGreetingForCountry,
   isSafeHttpUrl,
+  normalizeCountryCode,
   replaceDerivedNameGreeting,
   resolveD3JurisdictionPolicy,
   type D3JurisdictionPolicy,
@@ -26,10 +28,13 @@ export type T1SequenceStopReason =
   | 'REPLY_RECEIVED'
   | 'OPT_OUT'
   | 'HARD_BOUNCE'
+  | 'SOFT_BOUNCE_PAUSED'
   | 'COMPLAINT'
   | 'SUPPRESSED'
   | 'JURISDICTION_BLOCKED'
   | 'DNC_UNAVAILABLE';
+
+export const T1_SOFT_BOUNCE_PAUSE_MS = 24 * 3_600_000;
 
 export type T1SequenceStepStatus = 'sent' | 'scheduled' | 'stopped' | 'blocked';
 
@@ -37,6 +42,9 @@ export interface T1SequenceEventLike {
   kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT' | string;
   classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string | null;
   receivedAt?: string | null;
+  /** S-95：明确识别软退时为 SOFT（暂停 24 小时后可再核）；硬退或未知按 HARD 永久停发。 */
+  bounceType?: 'HARD' | 'SOFT' | null;
+  hardBounce?: boolean | null;
 }
 
 export interface T1SequenceStep {
@@ -68,6 +76,8 @@ export interface T1FollowUpSequenceInput {
   events?: readonly T1SequenceEventLike[];
   /** 可选自定义每一轮文案（索引 0 对应第 1 轮）。 */
   customSteps?: ReadonlyArray<{ subject?: string; body?: string }>;
+  /** 可选评估当前时刻（默认当前系统时间，用于 S-95 软退 24h 暂停判定）。 */
+  now?: string | Date;
 }
 
 export interface T1FollowUpSequencePlan {
@@ -75,6 +85,8 @@ export interface T1FollowUpSequencePlan {
   jurisdictionPolicy: D3JurisdictionPolicy;
   stopped: boolean;
   stopReason: T1SequenceStopReason | null;
+  /** S-95：软退暂停截止时间（ISO），到期后允许重新核验继续。 */
+  pauseUntil?: string | null;
   activeRoundCount: number;
   steps: T1SequenceStep[];
 }
@@ -114,7 +126,7 @@ function normalizeFollowUpSubject(round: number, baseSubject: string): string {
   return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
 
-/** 评估序列硬终止原因：需接手的回信 / OPT_OUT / BOUNCE / COMPLAINT / SUPPRESSED / D3 红线立即硬停。 */
+/** 评估序列硬终止或软退暂停原因：需接手的回信 / OPT_OUT / 硬退信 / COMPLAINT / SUPPRESSED / 禁运国立即停；已确认软退暂停 24 小时后再核。 */
 export function evaluateT1SequenceStopReason(input: {
   countryCode?: string | null;
   companyName?: string | null;
@@ -122,8 +134,14 @@ export function evaluateT1SequenceStopReason(input: {
   suppressed?: boolean;
   dncCheckFailed?: boolean;
   events?: readonly T1SequenceEventLike[];
-}): { jurisdictionPolicy: D3JurisdictionPolicy; stopReason: T1SequenceStopReason | null } {
-  const jurisdictionPolicy = resolveD3JurisdictionPolicy(input.countryCode, {
+  now?: string | Date;
+}): {
+  jurisdictionPolicy: D3JurisdictionPolicy;
+  stopReason: T1SequenceStopReason | null;
+  pauseUntil?: string | null;
+} {
+  const cc = normalizeCountryCode(input.countryCode);
+  const jurisdictionPolicy = resolveD3JurisdictionPolicy(cc, {
     companyName: input.companyName,
   });
   if (input.dncCheckFailed) {
@@ -135,25 +153,46 @@ export function evaluateT1SequenceStopReason(input: {
   if (input.consentStatus === 'OPT_OUT') {
     return { jurisdictionPolicy, stopReason: 'OPT_OUT' };
   }
+  const nowDate = input.now instanceof Date ? input.now : new Date(input.now ?? Date.now());
+  const nowMs = Number.isNaN(nowDate.getTime()) ? Date.now() : nowDate.getTime();
+  let activeSoftPauseUntilMs: number | null = null;
   for (const ev of input.events ?? []) {
     const kind = String(ev.kind ?? '').toUpperCase();
     if (kind === 'COMPLAINT') return { jurisdictionPolicy, stopReason: 'COMPLAINT' };
     if (kind === 'UNSUBSCRIBE') return { jurisdictionPolicy, stopReason: 'OPT_OUT' };
-    if (kind === 'BOUNCE') return { jurisdictionPolicy, stopReason: 'HARD_BOUNCE' };
+    if (kind === 'BOUNCE') {
+      const isConfirmedSoft = ev.bounceType === 'SOFT' || ev.hardBounce === false;
+      if (!isConfirmedSoft) {
+        return { jurisdictionPolicy, stopReason: 'HARD_BOUNCE' };
+      }
+      const receivedMs = ev.receivedAt ? Date.parse(ev.receivedAt) : Number.NaN;
+      const pauseEndMs = Number.isFinite(receivedMs)
+        ? receivedMs + T1_SOFT_BOUNCE_PAUSE_MS
+        : nowMs + T1_SOFT_BOUNCE_PAUSE_MS;
+      if (nowMs < pauseEndMs && (activeSoftPauseUntilMs === null || pauseEndMs > activeSoftPauseUntilMs)) {
+        activeSoftPauseUntilMs = pauseEndMs;
+      }
+      continue;
+    }
     // 休假、普通拒绝及单独删除请求不终止计划。已有禁联和待核仍优先。
     if (kind === 'REPLY' && ['OUT_OF_OFFICE', 'NEGATIVE', 'DELETION_REQUEST'].includes(ev.classification ?? '')) continue;
     if (kind === 'REPLY') return { jurisdictionPolicy, stopReason: 'REPLY_RECEIVED' };
   }
-  if (
-    jurisdictionPolicy === 'REVIEW_REQUIRED' ||
-    (jurisdictionPolicy === 'CONSENT_REQUIRED' && input.consentStatus !== 'OPT_IN')
-  ) {
+  // S-01 / S-02 / S-03：仅禁运国（KP/IR/SY/CU）在法域层硬停；DE/AT/CH/CA/AE/SA、GB/UK 与国家不明放行（前端提示）。
+  if (EMBARGOED_COUNTRIES.has(cc)) {
     return { jurisdictionPolicy, stopReason: 'JURISDICTION_BLOCKED' };
   }
-  return { jurisdictionPolicy, stopReason: null };
+  if (activeSoftPauseUntilMs !== null) {
+    return {
+      jurisdictionPolicy,
+      stopReason: 'SOFT_BOUNCE_PAUSED',
+      pauseUntil: new Date(activeSoftPauseUntilMs).toISOString(),
+    };
+  }
+  return { jurisdictionPolicy, stopReason: null, pauseUntil: null };
 }
 
-/** 生成 2–4 轮（Day 0 / Day 3 / Day 7 / Day 14）自动跟进序列规划，并叠加全部合规/回信硬终止门禁。 */
+/** 生成 2–4 轮（Day 0 / Day 3 / Day 7 / Day 14）自动跟进序列规划，并叠加全部合规/回信硬终止与软退暂停门禁。 */
 export function planT1FollowUpSequence(input: T1FollowUpSequenceInput): T1FollowUpSequencePlan {
   const rounds = Math.min(4, Math.max(2, Math.trunc(Number(input.rounds ?? 3))));
   const sentRounds = Math.min(rounds, Math.max(0, Math.trunc(Number(input.sentRounds ?? 0))));
@@ -162,18 +201,21 @@ export function planT1FollowUpSequence(input: T1FollowUpSequenceInput): T1Follow
   const companyName = (input.companyName ?? '').trim();
   const contactName = (input.contactName ?? '').trim();
 
-  const { jurisdictionPolicy, stopReason } = evaluateT1SequenceStopReason({
+  const { jurisdictionPolicy, stopReason, pauseUntil } = evaluateT1SequenceStopReason({
     countryCode: input.countryCode,
     companyName: input.companyName,
     consentStatus: input.consentStatus,
     suppressed: input.suppressed,
     dncCheckFailed: input.dncCheckFailed,
     events: input.events,
+    now: input.now,
   });
 
   const stopped = stopReason !== null;
   const blockedByGate =
-    stopReason === 'JURISDICTION_BLOCKED' || stopReason === 'DNC_UNAVAILABLE';
+    stopReason === 'JURISDICTION_BLOCKED' ||
+    stopReason === 'DNC_UNAVAILABLE' ||
+    stopReason === 'SOFT_BOUNCE_PAUSED';
 
   const steps: T1SequenceStep[] = [];
   for (let i = 0; i < rounds; i += 1) {
@@ -217,6 +259,7 @@ export function planT1FollowUpSequence(input: T1FollowUpSequenceInput): T1Follow
     jurisdictionPolicy,
     stopped,
     stopReason,
+    ...(pauseUntil ? { pauseUntil } : {}),
     activeRoundCount: steps.filter((s) => s.status === 'scheduled').length,
     steps,
   };

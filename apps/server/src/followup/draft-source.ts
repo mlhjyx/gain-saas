@@ -435,8 +435,11 @@ export async function readDraftHandoff(
   }
   if (!result.liveValidUntil) return { ...result, issue: 'missingExpiry' };
   if (result.liveValidUntil.getTime() <= Date.now()) return { ...result, issue: 'expired' };
+  const canDraftAsAssignee =
+    (role === 'admin' && !tenant.senderActor) ||
+    (!tenant.senderActor && result.selected?.ownerState === 'mine');
   const hasPeople = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs).length > 0;
-  const company = hasPeople && role === 'admin' ? followupRecord((await readEngine(
+  const company = hasPeople && canDraftAsAssignee ? followupRecord((await readEngine(
     engine, tenant, '/canonical-companies/' + delivery.engagement.buyerCompanyId,
   ))?.company) : null;
   if (company && (followupUuid(company.id) !== delivery.engagement.buyerCompanyId || company.status === 'SUPPRESSED')) {
@@ -445,7 +448,8 @@ export async function readDraftHandoff(
   const { candidates, checks } = collectTargets(delivery, pkg, company);
   result.checks = [...checks];
   if (!linksEnabled) return { ...result, issue: 'disabled' };
-  if (role !== 'admin' && !tenant.senderActor) return { ...result, issue: 'admin' };
+  // S-160 + #408：获分配成员（ownerState === 'mine'）可为其名下线索撰写私有草稿并提审，后台发信服务身份保留绑定校验。
+  if (!canDraftAsAssignee && !tenant.senderActor) return { ...result, issue: 'admin' };
   if (tenant.senderActor && bound) {
     const ref = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
       .find(row => row.contact_id === bound.contactRef && row.has_verified_contact_point === true);

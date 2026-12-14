@@ -476,7 +476,7 @@ export interface T0ChannelEvaluationInput {
   whatsappSuppressed?: boolean;
   sanctionsHold?: boolean;
   dncCheckFailed?: boolean;
-  /** S-114：非 13 个温热国家时，若已核实存在客户主动来询的 WhatsApp 原会话，允许在原会话回复（不扩冷启动）。 */
+  /** S-114：非 13 个温热国家时，仅当本空间活跃账号下目标号码本身有客户来信会话，才允许回复（不放开冷启动）。 */
   verifiedInboundConversation?: boolean;
 }
 
@@ -492,8 +492,12 @@ export interface T0LinkedInVerdict extends T0ChannelVerdict {
 
 export interface T0WhatsappVerdict extends T0ChannelVerdict {
   normalizedPhone: string | null;
-  /** S-114：仅因存在已核实来询原会话而放行的回复模式（非温热国家冷启动）。 */
+  /** S-114：仅因本空间活跃账号下目标号码本身存在来信会话而放行的回复模式（非温热国家冷启动）。 */
   replyOnly?: boolean;
+  /** S-114：服务端核实命中的来信会话 ID（供前端打开原会话，不作冷启动）。 */
+  verifiedConversationId?: string | null;
+  /** S-114：服务端核实命中的最近一条来信时间（ISO 字符串）。 */
+  verifiedLastInboundAt?: string | null;
 }
 
 export interface T0FormVerdict extends T0ChannelVerdict {
@@ -505,6 +509,7 @@ export interface T0EvaluationResult {
   jurisdictionPolicy: D3JurisdictionPolicy;
   blockedAll: boolean;
   blockCode: 'SUPPRESSED' | 'SANCTIONS_HOLD' | 'DNC_UNAVAILABLE' | null;
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY' | null;
   complianceTag: string;
   recommendedSequence: readonly T0ChannelKey[];
   channels: {
@@ -566,7 +571,7 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
           mode: directProfileUrl ? 'direct' : 'search',
           url: null,
         },
-        whatsapp: { allowed: false, reasonCode: blockCode, normalizedPhone: null },
+        whatsapp: { allowed: false, reasonCode: blockCode, normalizedPhone: null, replyOnly: false },
         form: { allowed: false, reasonCode: blockCode, url: null },
       },
     };
@@ -574,15 +579,19 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
 
   const cleanEmail = (input.email ?? '').trim();
   const hasValidEmail = EMAIL_SIMPLE_RE.test(cleanEmail);
+  // S-01 / S-02 / S-03：DE/AT/CH/CA/AE/SA 不再要求事先 OPT_IN；英国（GB/UK）与国家不明改为提示不拦；
+  // 禁运国（KP/IR/SY/CU）、制裁命中、OPT_OUT 与禁联已在上方严格拦截。
+  const advisoryCode: T0EvaluationResult['advisoryCode'] =
+    countryCode === 'GB' || countryCode === 'UK'
+      ? 'JURISDICTION_UK_ADVISORY'
+      : policy === 'REVIEW_REQUIRED'
+        ? 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY'
+        : null;
   let mailto: T0ChannelVerdict;
   if (input.emailSuppressed) {
     mailto = { allowed: false, reasonCode: 'EMAIL_SUPPRESSED' };
   } else if (!hasValidEmail) {
     mailto = { allowed: false, reasonCode: 'NO_EMAIL' };
-  } else if (policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN') {
-    mailto = { allowed: false, reasonCode: 'JURISDICTION_CONSENT_REQUIRED' };
-  } else if (policy === 'REVIEW_REQUIRED') {
-    mailto = { allowed: false, reasonCode: 'JURISDICTION_REVIEW_REQUIRED' };
   } else {
     mailto = { allowed: true, reasonCode: null };
   }
@@ -620,7 +629,7 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     };
   } else if (!isWarmWhatsappCountry) {
     if (input.verifiedInboundConversation === true) {
-      // S-114：13 国以外不放开冷启动，但已核实存在客户来询原会话时允许原会话回复。
+      // S-114：非温热国家不放开冷启动，仅当本空间活跃账号下目标号码本身有客户来信会话时允许回复。
       whatsapp = {
         allowed: true,
         reasonCode: 'WHATSAPP_VERIFIED_INBOUND_REPLY',
@@ -648,35 +657,34 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     ? { allowed: true, reasonCode: null, url: safeFormUrl }
     : { allowed: false, reasonCode: 'NO_FORM_URL', url: null };
 
-  const strictDachOrConsent = policy === 'CONSENT_REQUIRED' && consentStatus !== 'OPT_IN';
-  const baseSequence: T0ChannelKey[] = strictDachOrConsent
-    ? (whatsapp.allowed ? ['whatsapp', 'linkedin', 'form'] : ['linkedin', 'form'])
-    : (isWarmWhatsappCountry || whatsapp.allowed)
-      ? ['mailto', 'whatsapp', 'linkedin', 'form']
-      : ['mailto', 'linkedin', 'form'];
+  const baseSequence: T0ChannelKey[] = (isWarmWhatsappCountry || whatsapp.allowed)
+    ? ['mailto', 'whatsapp', 'linkedin', 'form']
+    : ['mailto', 'linkedin', 'form'];
   const recommendedSequence: T0ChannelKey[] = baseSequence.filter((channel) => {
-    if (channel === 'mailto' && (input.emailSuppressed || policy === 'REVIEW_REQUIRED')) return false;
+    if (channel === 'mailto' && input.emailSuppressed) return false;
     if (channel === 'whatsapp' && (input.phoneSuppressed || input.whatsappSuppressed)) return false;
     return true;
   });
 
-  const complianceTag = strictDachOrConsent
-    ? `${countryCode || 'UNKNOWN'}:CONSENT_REQUIRED`
-    : policy === 'REVIEW_REQUIRED'
-      ? `${countryCode || 'UNKNOWN'}:REVIEW_REQUIRED`
-      : EU_EEA_COUNTRIES.has(countryCode)
-        ? `${countryCode}:GDPR_LI`
-        : countryCode === 'US'
-          ? 'US:CAN_SPAM_FOOTER'
-          : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
-            ? `${countryCode}:B2B_FOOTER+WA_MANUAL_4GUARD`
-            : `${countryCode}:B2B_FOOTER`;
+  const complianceTag =
+    advisoryCode === 'JURISDICTION_UK_ADVISORY'
+      ? 'GB:ADVISORY'
+      : advisoryCode === 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY'
+        ? `${countryCode || 'UNKNOWN'}:ADVISORY`
+        : EU_EEA_COUNTRIES.has(countryCode)
+          ? `${countryCode}:GDPR_LI`
+          : countryCode === 'US'
+            ? 'US:CAN_SPAM_FOOTER'
+            : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
+              ? `${countryCode}:B2B_FOOTER+WA_MANUAL_4GUARD`
+              : `${countryCode}:B2B_FOOTER`;
 
   return {
     countryCode,
     jurisdictionPolicy: policy,
     blockedAll: false,
     blockCode: null,
+    advisoryCode,
     complianceTag,
     recommendedSequence,
     channels: { mailto, linkedin, whatsapp, form },

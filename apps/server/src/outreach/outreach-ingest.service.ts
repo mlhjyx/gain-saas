@@ -19,7 +19,7 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
   classifyReplyIntent, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
-  MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
+  MAX_FULL_REVIEW_EMAIL_BYTES, MAX_FULL_REVIEW_MIME_DEPTH, MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
 import {
@@ -77,6 +77,9 @@ export type OutreachIngestOutcome =
       referredEmails?: readonly string[];
       /** 疑似拒联进入待核时返回。 */
       recipientReviewId?: string;
+      /** S-98：解析时因 256KiB 字节或 MIME 深度发生截断时标记。 */
+      truncated?: boolean;
+      truncationReasons?: Array<'bytes' | 'mime_depth'>;
     }
   | { outcome: 'DUPLICATE'; externalId: string; messageId?: string; replyId?: string }
   | { outcome: 'UNMATCHED'; reason: string; messageId?: string };
@@ -98,7 +101,7 @@ function participants(email: ParsedEmail, referredEmails: readonly string[]): Me
   ];
 }
 
-type IngestOptions = { saoId?: string | null; imap?: FollowupImapSource };
+type IngestOptions = { saoId?: string | null; imap?: FollowupImapSource; allowExtendedReview?: boolean };
 type Transaction = Prisma.TransactionClient;
 type PostCommit = Array<() => Promise<void>>;
 
@@ -123,9 +126,12 @@ export class OutreachIngestService {
   ) {}
 
   async ingest(
-    tenant: OutreachTenant, raw: string | Buffer, opts: Pick<IngestOptions, 'saoId'> = {},
+    tenant: OutreachTenant, raw: string | Buffer, opts: Pick<IngestOptions, 'saoId' | 'allowExtendedReview'> = {},
   ): Promise<OutreachIngestOutcome> {
-    return this.ingestForActor(requireOutreachUser(tenant), raw, { saoId: opts.saoId });
+    return this.ingestForActor(requireOutreachUser(tenant), raw, {
+      saoId: opts.saoId,
+      allowExtendedReview: opts.allowExtendedReview,
+    });
   }
 
   async ingestMailbox(
@@ -142,11 +148,24 @@ export class OutreachIngestService {
     // IMAP 传原始 Buffer（保留 charset 字节）；HTTP 粘贴登记入口传 UTF-8 字符串。统一收敛为字节。
     let bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw ?? ''), 'utf8');
     if (bytes.length === 0 || bytes.toString('latin1').trim() === '') invalid('邮件原文不能为空');
-    if (bytes.length > MAX_RAW_EMAIL_BYTES) {
-      if (!opts.imap) invalid('邮件原文超过 256KB 上限');
-      bytes = bytes.subarray(0, MAX_RAW_EMAIL_BYTES);
+    const extendedReview = !opts.imap && opts.allowExtendedReview === true;
+    const maxBytes = extendedReview ? MAX_FULL_REVIEW_EMAIL_BYTES : MAX_RAW_EMAIL_BYTES;
+    const maxMimeDepth = extendedReview ? MAX_FULL_REVIEW_MIME_DEPTH : undefined;
+    const byteTruncated = bytes.length > maxBytes;
+    if (byteTruncated) {
+      if (!opts.imap) {
+        invalid(
+          extendedReview
+            ? '邮件原文超过完整复核 2MB 上限'
+            : '邮件原文超过 256KB 上限；如需完整复核请开启 allowExtendedReview（上限 2MB）',
+        );
+      }
+      bytes = bytes.subarray(0, maxBytes);
     }
-    const email = parseEmail(bytes);
+    const email = parseEmail(bytes, { maxBytes, ...(maxMimeDepth ? { maxMimeDepth } : {}) });
+    const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(email.truncationReasons ?? [])];
+    if (byteTruncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
+    const truncated = truncationReasons.length > 0;
     const externalId = (email.messageId ?? createHash('sha256').update(bytes).digest('hex')).slice(0, 256);
     const dsn = parseDsn(email);
     const arf = parseArf(email);
@@ -191,7 +210,10 @@ export class OutreachIngestService {
       const send = sendMatch.status === 'matched' ? sendMatch.send : null;
       const draft = send && await tx.outreachDraft.findFirst({
         where: { id: send.draftId, workspaceId },
-        select: { contactRef: true, contactPointId: true, companyName: true, subject: true, body: true },
+        select: {
+          contactRef: true, contactPointId: true, companyName: true, subject: true, body: true,
+          batch: { select: { campaignId: true } },
+        },
       });
       const outbound = keys && send && await tx.followupMessage.findUnique({
         where: { workspaceId_sendId: { workspaceId, sendId: send.id } },
@@ -246,10 +268,13 @@ export class OutreachIngestService {
       const reviewTarget = normalizeReviewAddress(sendRecipientEmail);
       const touch = await tx.followupTouch.findFirst({
         where: { workspaceId, draftId: send.draftId },
-        select: { delivery: { select: {
-          engagement: { select: { buyerCompanyId: true } },
-          qualifiedLead: { select: { snapshot: true, leadId: true } },
-        } } },
+        select: {
+          engagementId: true,
+          delivery: { select: {
+            engagement: { select: { buyerCompanyId: true } },
+            qualifiedLead: { select: { snapshot: true, leadId: true } },
+          } },
+        },
       });
       const snapshot = touch?.delivery.qualifiedLead.snapshot as {
         redacted?: boolean; workspace_id?: string; lead_id?: string;
@@ -302,6 +327,13 @@ export class OutreachIngestService {
         externalId, saoId, referredEmails, companyName: draft.companyName,
         officialDomain,
         addressOnly: Boolean(assessment?.mixed && (review || assessment.routing)),
+        // S-108：明确全公司拒联（review.company === true）时整公司停发；普通回信仅停同一采购事项的同事草稿。
+        companyWideStop: Boolean(review?.company),
+        matterScope: {
+          engagementId: touch?.engagementId ?? null,
+          campaignId: draft.batch?.campaignId ?? null,
+          batchId: send.batchId,
+        },
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
         ...(replyIntent ? { replyIntent } : {}),
         suppress: review ? route?.suppress === true : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
@@ -407,6 +439,7 @@ export class OutreachIngestService {
         ...(saoId ? { saoId } : {}), ...(replyIntent ? { replyIntent } : {}),
         ...(referredEmails.length ? { referredEmails } : {}),
         ...(recipientReviewId ? { recipientReviewId } : {}),
+        ...(truncated ? { truncated: true, truncationReasons } : {}),
       };
     });
 

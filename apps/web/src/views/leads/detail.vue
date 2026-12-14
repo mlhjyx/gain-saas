@@ -95,6 +95,7 @@ import {
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import {
   canUseContactPoint,
+  canVerifyOrDraftContactPoint,
   deliveredCompanyPackage,
   companyContactPaths,
   companyPublicProfiles,
@@ -794,7 +795,7 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
     .filter((item) => item.channel === kind && item.value)
     .map((item) => ({
       href:
-        !item.suppression?.suppressed && canUseContactPoint(item.status)
+        !item.suppression?.suppressed && canVerifyOrDraftContactPoint(item.status)
           ? (kind === 'email' ? contactEmailHref(lead, item.value) : contactPhoneHref(item.value))
           : '',
       sourceUrl: safePublicUrl(item.source_url),

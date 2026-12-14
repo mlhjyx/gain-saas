@@ -53,6 +53,14 @@ export interface OutreachReplyInput {
   /** 只接受由原交付的公司官网核实过的邮箱域。 */
   officialDomain?: string | null;
   addressOnly?: boolean;
+  /** S-108：明确公司级拒联时为 true（全公司联停）；普通回信默认 false（仅停同一采购事项）。 */
+  companyWideStop?: boolean;
+  /** S-108：触发回信所属采购事项范围（engagementId > campaignId > batchId）。 */
+  matterScope?: {
+    engagementId?: string | null;
+    campaignId?: string | null;
+    batchId?: string | null;
+  };
   /** 可选：入站退信是否为 5.x.x 硬退信（供反馈中继区分硬/软退信）。 */
   sourceMailbox?: string;
   hardBounce?: boolean;
@@ -346,27 +354,58 @@ export class OutreachReplyService {
           data: { contactReplyStopId: reply.id },
         });
       }
-      // 收到有效回信/退订/投诉后自动刹停同联系人及同公司其他待发队列，避免多通道撞车打扰买家。
-      // 绝不把同公司其他联系人误写入 OPT_OUT 永久拉黑，取消待发作业，并停止已批准或待重审的同企业草稿。
+      // S-108：收到有效回信/退订/投诉后：
+      // - 同一联系人始终停发（S-107）；
+      // - 明确全公司拒联（companyWideStop === true）时停发同公司全部在途草稿；
+      // - 否则仅联停同公司「同一采购事项」（同 engagementId，其次同 campaignId，其次同 batchId）的同事草稿，
+      //   绝不波及同公司的其他独立采购项目，也绝不给同事写入 OPT_OUT 永久拉黑。
       if (
         shouldAutoStop &&
         tx.outreachDraft?.findMany &&
         tx.outreachSendJob?.updateMany
       ) {
         let targetCompanyKey = normalizeCompanyKey(input.companyName);
-        if (!targetCompanyKey) {
+        let scopeEngagementId = input.matterScope?.engagementId ?? null;
+        let scopeCampaignId = input.matterScope?.campaignId ?? null;
+        let scopeBatchId = input.matterScope?.batchId ?? null;
+        if (!targetCompanyKey || (!scopeEngagementId && !scopeCampaignId && !scopeBatchId)) {
           const histDraft = await tx.outreachDraft.findFirst({
             where: {
               workspaceId: workspaceId,
               contactRef: input.contactRef,
-              companyName: { not: null },
             },
             orderBy: { createdAt: 'desc' },
-            select: { companyName: true },
+            select: {
+              batchId: true,
+              companyName: true,
+              batch: { select: { campaignId: true } },
+              followupTouch: { select: { engagementId: true } },
+            },
           });
-          targetCompanyKey = normalizeCompanyKey(histDraft?.companyName);
+          if (!targetCompanyKey) targetCompanyKey = normalizeCompanyKey(histDraft?.companyName);
+          if (!scopeEngagementId) scopeEngagementId = histDraft?.followupTouch?.engagementId ?? null;
+          if (!scopeCampaignId) scopeCampaignId = histDraft?.batch?.campaignId ?? null;
+          if (!scopeBatchId) scopeBatchId = histDraft?.batchId ?? null;
         }
         const targetCorpDomain = origin ? input.officialDomain : null;
+        const stopWholeCompany = input.companyWideStop === true;
+        const matchesSameMatter = (d: {
+          batchId: string;
+          batch?: { campaignId: string | null } | null;
+          followupTouch?: { engagementId: string } | null;
+        }): boolean => {
+          if (stopWholeCompany) return true;
+          if (scopeEngagementId) {
+            return d.followupTouch?.engagementId === scopeEngagementId;
+          }
+          if (scopeCampaignId) {
+            return d.batch?.campaignId === scopeCampaignId;
+          }
+          if (scopeBatchId) {
+            return d.batchId === scopeBatchId;
+          }
+          return false;
+        };
 
         let after: string | undefined;
         for (;;) {
@@ -382,10 +421,13 @@ export class OutreachReplyService {
             },
             select: {
               id: true,
+              batchId: true,
               contactRef: true,
               companyName: true,
               recipientEmail: true,
               status: true,
+              batch: { select: { campaignId: true } },
+              followupTouch: { select: { engagementId: true } },
             },
             orderBy: { id: 'asc' },
             take: 500,
@@ -407,7 +449,7 @@ export class OutreachReplyService {
                 : d.recipientEmail;
               isSameDomain = recipientDomain(plain) === targetCorpDomain;
             }
-            if (isSameContact || (!input.addressOnly && (isSameCompany || isSameDomain))) {
+            if (isSameContact || (!input.addressOnly && (isSameCompany || isSameDomain) && matchesSameMatter(d))) {
               matchedDraftIds.push(d.id);
               if (!isSameContact && (d.status === 'APPROVED' || d.status === 'FAILED')) {
                 siblingIds.push(d.id);

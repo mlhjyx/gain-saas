@@ -32,8 +32,16 @@ type DeliverySettlement =
   | { outcome: 'RETRY'; failureCode: RetryableSyncFailure };
 
 export const GLOBAL_SUPPRESSION_PENDING = 'OUTREACH_GLOBAL_SUPPRESSION_PENDING';
+export const RECIPIENT_SUPPRESSION_PENDING = 'OUTREACH_RECIPIENT_SUPPRESSION_PENDING';
 export const GLOBAL_SUPPRESSION_CHANGED = 'OUTREACH_GLOBAL_SUPPRESSION_CHANGED';
 export const GLOBAL_SUPPRESSION_GATE_UNAVAILABLE = 'OUTREACH_GLOBAL_SUPPRESSION_GATE_UNAVAILABLE';
+
+const SCOPED_SUPPRESSION_MAX_ROWS = 500;
+
+export type ScopedSuppressionInspection =
+  | { mode: 'clear'; revision: bigint; pendingEmails: ReadonlySet<string> }
+  | { mode: 'scoped'; revision: bigint; pendingEmails: ReadonlySet<string> }
+  | { mode: 'workspace_block'; revision: bigint; reason: 'over_limit' | 'crypto_unavailable' | 'scope_mismatch' | 'decrypt_failed' };
 
 function normalizeSyncReason(reason: string | null | undefined): WorkspaceServiceSuppressionReason {
   if (reason === 'complaint' || reason === 'unsubscribe' || reason === 'unsubscribe_link') {
@@ -60,6 +68,59 @@ export async function readGlobalSuppressionGate(
   `;
   if (!status) throw new Error(GLOBAL_SUPPRESSION_GATE_UNAVAILABLE);
   return status;
+}
+
+/**
+ * S-44：可证明范围隔离时仅暂停受影响的待同步邮箱；若待同步数超上限、无法解密或数量不一致（范围不明），
+ * 保守回落为整空间暂停（workspace_block）。
+ */
+export async function inspectWorkspacePendingSuppressions(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  workspaceId: string,
+  crypto?: PiiCryptoService,
+): Promise<ScopedSuppressionInspection> {
+  const gate = await readGlobalSuppressionGate(db);
+  if (gate.pending_count === 0n) {
+    return { mode: 'clear', revision: gate.revision, pendingEmails: new Set<string>() };
+  }
+  if (gate.pending_count > BigInt(SCOPED_SUPPRESSION_MAX_ROWS)) {
+    return { mode: 'workspace_block', revision: gate.revision, reason: 'over_limit' };
+  }
+  if (!crypto?.enabled) {
+    return { mode: 'workspace_block', revision: gate.revision, reason: 'crypto_unavailable' };
+  }
+  const rows = await db.$queryRaw<Array<{
+    id: string;
+    crypto_workspace_id: string;
+    recipient_secret: string;
+  }>>`
+    SELECT id, crypto_workspace_id, recipient_secret
+    FROM public.app_list_workspace_pending_suppressions(${SCOPED_SUPPRESSION_MAX_ROWS + 1}::integer)
+  `;
+  if (rows.length > SCOPED_SUPPRESSION_MAX_ROWS || BigInt(rows.length) !== gate.pending_count) {
+    return { mode: 'workspace_block', revision: gate.revision, reason: 'scope_mismatch' };
+  }
+  const pendingEmails = new Set<string>();
+  for (const row of rows) {
+    if (row.crypto_workspace_id !== workspaceId) {
+      return { mode: 'workspace_block', revision: gate.revision, reason: 'scope_mismatch' };
+    }
+    try {
+      const plain = crypto.decryptField(
+        row.crypto_workspace_id,
+        row.recipient_secret,
+        OUTREACH_PII_PURPOSE.UNSUBSCRIBE_RECIPIENT_EMAIL,
+      );
+      const canonical = canonicalizeSuppressionChannel('email', plain);
+      if (!canonical) {
+        return { mode: 'workspace_block', revision: gate.revision, reason: 'decrypt_failed' };
+      }
+      pendingEmails.add(canonical);
+    } catch {
+      return { mode: 'workspace_block', revision: gate.revision, reason: 'decrypt_failed' };
+    }
+  }
+  return { mode: 'scoped', revision: gate.revision, pendingEmails };
 }
 
 /**

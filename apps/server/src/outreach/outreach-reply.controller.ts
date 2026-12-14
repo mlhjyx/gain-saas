@@ -8,6 +8,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -36,10 +37,12 @@ const replyBody = z.object({
 });
 
 const ingestBody = z.object({
-  /** 入站邮件原文（RFC822；≤256KB，由服务端再校验）。 */
+  /** 入站邮件原文（RFC822；默认 ≤256KB，开启 allowExtendedReview 时受控放宽至 2MB 供完整复核）。 */
   raw: z.string().min(1),
   /** 可选：显式关联已接受商机 SAO（缺省时自动按联系人归因）。 */
   saoId: z.string().uuid().optional(),
+  /** S-98：截断或大邮件受控完整复核（上限 2MB、MIME 深度 12）。 */
+  allowExtendedReview: z.boolean().optional(),
 });
 
 function invalid(message: string): never {
@@ -63,8 +66,17 @@ export class OutreachReplyController {
 
   @Get(':replyId/body')
   @Header('Cache-Control', 'private, no-store')
-  async body(@Req() req: Request, @Param('replyId', new ParseUUIDPipe()) replyId: string) {
-    return { data: await this.imap.readReplyBody(req.tenant!.workspaceId, replyId) };
+  async body(
+    @Req() req: Request,
+    @Param('replyId', new ParseUUIDPipe()) replyId: string,
+    @Query('full') full?: string,
+  ) {
+    const fullReview = full === 'true' || full === '1';
+    return {
+      data: await this.imap.readReplyBody(req.tenant!.workspaceId, replyId, {
+        ...(fullReview ? { full: true } : {}),
+      }),
+    };
   }
 
   /** 回复建议和可复制的草稿。 */
@@ -83,17 +95,17 @@ export class OutreachReplyController {
 
   /**
    * 手动触发当前工作空间信箱的一次增量 IMAP 同步（供「回复」页刷新按钮联动）：
-   * 仅限管理员调用（只读成员刷新仅重载已保存列表）；复用 DB 租约锁与防抖冷却保护。
+   * S-163：工作空间成员也可请求一次受防抖冷却（OUTREACH_IMAP_MANUAL_SYNC_COOLDOWN_MS）与 DB 租约锁保护的增量同步；
+   * 人工录入（POST /replies）与原信导入（POST /replies/ingest）仍限管理员。
    */
   @Post('sync')
-  @UseGuards(AdminGuard)
   @HttpCode(200)
   async sync(@Req() req: Request) {
     return { data: await this.imap.syncWorkspaceMailboxes(req.tenant!.workspaceId) };
   }
 
   /**
-   * 入站邮件 ingest（P4-06）：解析回复/DSN 退信/ARF 投诉，按原始 Message-ID 归因到发送台账，
+   * 入站邮件 ingest（P4-06 + S-98）：解析回复/DSN 退信/ARF 投诉，按原始 Message-ID 归因到发送台账，
    * 写 outreach_reply 并按「回复即停」语义压制（软退信只计数不压制）。IMAP 轮询走同一服务。
    */
   @Post('ingest')
@@ -104,6 +116,7 @@ export class OutreachReplyController {
     return {
       data: await this.ingestService.ingest(req.tenant!, parsed.data.raw, {
         saoId: parsed.data.saoId,
+        allowExtendedReview: parsed.data.allowExtendedReview,
       }),
     };
   }

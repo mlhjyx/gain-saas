@@ -45,6 +45,7 @@ export const ALLOWED_ACTIONS: Record<string, readonly string[]> = Object.freeze(
     'reports.weekly.member',
     'campaigns.view',
     'outreach.view',
+    'outreach.draft',
   ]),
 });
 

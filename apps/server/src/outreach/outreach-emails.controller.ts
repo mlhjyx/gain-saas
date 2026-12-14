@@ -20,6 +20,7 @@ import { OutreachEmailsService } from './outreach-emails.service.js';
 
 const createEmailBody = draftBody.extend({
   campaignId: z.string().uuid().optional(),
+  experimentId: z.string().uuid().optional(),
   mailboxId: z.string().uuid().optional(),
   clientRequestId: z.string().uuid().optional(),
 });
@@ -73,7 +74,6 @@ export class OutreachEmailsController {
   }
 
   @Post()
-  @UseGuards(AdminGuard)
   async create(@Req() req: Request, @Body() body: unknown) {
     const parsed = createEmailBody.safeParse(body);
     if (!parsed.success) invalid('草稿字段不合法');
@@ -81,7 +81,6 @@ export class OutreachEmailsController {
   }
 
   @Patch(':draftId')
-  @UseGuards(AdminGuard)
   async update(
     @Req() req: Request,
     @Param('draftId') draftId: string,
@@ -93,7 +92,6 @@ export class OutreachEmailsController {
   }
 
   @Delete(':draftId')
-  @UseGuards(AdminGuard)
   async remove(@Req() req: Request, @Param('draftId') draftId: string) {
     return { data: await this.emails.deleteEmail(req.tenant!, draftId) };
   }
@@ -121,7 +119,6 @@ export class OutreachEmailsController {
   }
 
   @Post('submit')
-  @UseGuards(AdminGuard)
   async submit(@Req() req: Request, @Body() body: unknown) {
     const parsed = submitEmailsBody.safeParse(body ?? {});
     if (!parsed.success) {

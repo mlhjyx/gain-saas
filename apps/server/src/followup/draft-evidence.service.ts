@@ -13,7 +13,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
 export interface FollowupDraftChoice {
-  origin: 'delivery';
+  origin?: 'delivery' | 'unbound';
   confirmedProductDigest?: string;
   source?: DraftSource;
   engagementId?: string;
@@ -128,7 +128,8 @@ export class FollowupDraftEvidenceService {
     const deliveryId = followupUuid(choice.deliveryId);
     const engagementId = followupUuid(choice.engagementId);
     if (!original || !deliveryId || !engagementId || choice.origin !== 'delivery' ||
-        original.workspaceId !== tenant.workspaceId || (tenant.role !== 'admin' && !tenant.senderActor) ||
+        original.workspaceId !== tenant.workspaceId ||
+        (tenant.role !== 'admin' && tenant.role !== 'member' && !tenant.senderActor) ||
         !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
     const keyring = this.crypto.requireKeyring();
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
@@ -136,6 +137,8 @@ export class FollowupDraftEvidenceService {
       tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
+    // S-160：成员仅能为自己获分配（ownerState === 'mine'）的跟进交付写草稿；保留 #408 后台发信服务身份。
+    if (tenant.role !== 'admin' && !tenant.senderActor && current.selected?.ownerState !== 'mine') rejectLink();
     if (!source || !current.selected || !current.liveValidUntil || current.issue ||
         current.selected.deliveryId !== deliveryId || current.selected.engagementId !== engagementId ||
         (!choice.source && source.productIcpVersion !== undefined) ||
@@ -357,5 +360,17 @@ export class FollowupDraftEvidenceService {
     await tx.followupTouch.create({ data: {
       workspaceId, draftId, deliveryId, engagementId, contactId, contactPointId, companyChannelRef, operationKey: draftId,
     } });
+  }
+
+  /** S-20：未提交且零尝试草稿更换交付/收件人时，在锁内重查新交付并以 DELETE+INSERT 重建 FollowupTouch（保持 gain_saas_app 最小权限无 UPDATE）。 */
+  async rebindDraft(tx: Prisma.TransactionClient, workspaceId: string, draftId: string, selection: VerifiedSelection) {
+    await this.recheckDraft(tx, workspaceId, selection);
+    const { deliveryId, engagementId, contactId, contactPointId, companyChannelRef } = selection;
+    await tx.followupTouch.deleteMany({ where: { workspaceId, draftId } });
+    await tx.followupTouch.create({
+      data: {
+        workspaceId, draftId, deliveryId, engagementId, contactId, contactPointId, companyChannelRef, operationKey: draftId,
+      },
+    });
   }
 }

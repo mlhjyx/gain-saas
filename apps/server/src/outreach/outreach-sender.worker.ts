@@ -253,11 +253,15 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
         await this.jobs.markFailed(workspaceId, [job], result.error ?? 'OUTREACH_HANDOFF_UNCONFIRMED');
         summary.failed += 1;
       } else {
-        // 排队顺延并未交接给 SMTP，可以再次领取同一作业。
+        // S-77：排队顺延并未交接给 SMTP，优先按发送控制面推算的下次可发时刻唤醒，未提供时回退默认间隔。
+        const parsedNext = result?.nextAttemptAt ? Date.parse(result.nextAttemptAt) : Number.NaN;
+        const nextAt = Number.isFinite(parsedNext) && parsedNext > nowMs
+          ? new Date(Math.max(nowMs + 60_000, parsedNext))
+          : new Date(nowMs + this.deferSeconds * 1000);
         summary.deferred += await this.jobs.reschedule(
           workspaceId,
           [job],
-          new Date(nowMs + this.deferSeconds * 1000),
+          nextAt,
           result?.error ?? 'DEFERRED',
         );
       }

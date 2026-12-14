@@ -139,13 +139,13 @@ export function renderFrEuSourceNotice(options: {
 }
 
 /**
- * 外联法域矩阵（第 5 章 §5.3.1.1 + D3 全球法域对齐引擎 multi-channel-playbook）：
- * - DE/AT/CH/CA/AE/SA：UWG §7(2) Nr.2 / CASL / UAE PDPL / Saudi PDPL，B2B 冷邮必须事先明示同意（OPT_IN）；
- * - US：CAN-SPAM opt-out 模型，可发，但页脚必须有真实物理邮政地址；
- * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，但必须告知数据来源与反对方式；
- * - GB/UK：营销用途和收件人依据待核，送达风险另判；
- * - 其余 EU/EEA（IT/ES/NL/BE/PL 等）与合法 ISO 3166-1 国家：OPT_OUT（EU 国家默认附公开来源与退订告知页脚）；
- * - 缺失/非法国家代码或禁运国（KP/IR/SY/CU）：REVIEW_REQUIRED，fail-closed。
+ * 外联法域矩阵（第 5 章 §5.3.1.1 + L-S1 人工单封放宽）：
+ * - DE/AT/CH/CA/AE/SA：S-01 不再要求事先明示同意（CONSENT_REQUIRED 改为放行，同意记录照常可记，OPT_OUT 仍永久拦截；
+ *   其中 DE/AT 等 EU/EEA 国家仍附公开来源与退订告知页脚）；
+ * - US：CAN-SPAM opt-out 模型，可发，页脚需有真实物理邮政地址；
+ * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，页脚需告知数据来源与反对方式；
+ * - GB/UK（S-02）与未知国家（S-03）：改为合规提示不拦截；
+ * - 禁运国（KP/IR/SY/CU）与制裁：始终严格拦截。
  */
 /** @deprecated 名称匹配不能证明订阅者身份或许可。 */
 export { isUkCorporateSubscriber };
@@ -178,13 +178,16 @@ export interface EmailJurisdictionDecision {
   /** 拒绝原因闭集码；allowed=true 时为空。 */
   code?: string;
   message?: string;
+  /** S-02 / S-03：非拦截型合规提示（英国或收件国家不明）。 */
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+  advisoryMessage?: string;
   /** 该法域要求随信发送的页脚行（身份/地址/来源告知），发送器负责拼装。 */
   footerLines: string[];
 }
 
 /**
  * 法域同意策略的唯一判定梯（发送门与只读 eligibility API 共用，防止两份合规逻辑漂移）：
- * OPT_OUT 永久压制 → REVIEW_REQUIRED 默认不发 → CONSENT_REQUIRED 必须 OPT_IN。
+ * OPT_OUT 永久压制 → 禁运国（KP/IR/SY/CU）硬拦截 → GB/UK 与未知国家提示不拦 → DE/AT/CH/CA/AE/SA 放行（同意仍可记）。
  * 页脚要求（US 地址 / FR 来源告知 / EU 来源与退订告知）由发送门的 evaluateEmailJurisdiction 追加。
  */
 export function evaluateConsentPolicy(input: {
@@ -196,9 +199,12 @@ export function evaluateConsentPolicy(input: {
   policy: OutreachJurisdictionPolicy;
   code?: string;
   message?: string;
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+  advisoryMessage?: string;
 } {
+  const country = normalizeCountry(input.countryCode);
   const policy = outreachJurisdictionPolicy(
-    input.countryCode,
+    country,
     input.companyName !== undefined ? { companyName: input.companyName } : undefined,
   );
   if (input.consentStatus === 'OPT_OUT') {
@@ -209,32 +215,38 @@ export function evaluateConsentPolicy(input: {
       message: '该联系人已退订或明确拒联，任何批次不得再发送',
     };
   }
+  if (EMBARGOED_COUNTRIES.has(country)) {
+    return {
+      allowed: false,
+      policy,
+      code: 'JURISDICTION_EMBARGOED',
+      message: '该收件人位于制裁禁运国家或地区（KP/IR/SY/CU），禁止发信',
+    };
+  }
+  if (country === 'GB' || country === 'UK') {
+    return {
+      allowed: true,
+      policy,
+      advisoryCode: 'JURISDICTION_UK_ADVISORY',
+      advisoryMessage: '英国收件人建议核对企业邮箱与营销合法利益依据（提示不拦截）',
+    };
+  }
   if (policy === 'REVIEW_REQUIRED') {
-    const country = normalizeCountry(input.countryCode);
     return {
-      allowed: false,
+      allowed: true,
       policy,
-      code: EMBARGOED_COUNTRIES.has(country) ? 'JURISDICTION_EMBARGOED' : 'JURISDICTION_REVIEW_REQUIRED',
-      message: country === 'GB' || country === 'UK'
-        ? '英国收件人及本次营销用途的依据待核，暂不发送。来询仅涉及所请求的答复，不能授权额外推广'
-        : '该法域缺少合法国家代码或属于禁运/人工复核区，默认不发送',
+      advisoryCode: 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY',
+      advisoryMessage: '未识别收件人国家，建议发前核对目标市场合规要求（提示不拦截）',
     };
   }
-  if (policy === 'CONSENT_REQUIRED' && input.consentStatus !== 'OPT_IN') {
-    return {
-      allowed: false,
-      policy,
-      code: 'JURISDICTION_CONSENT_REQUIRED',
-      message: '该法域要求事先显式同意（OPT_IN），当前无有效同意记录',
-    };
-  }
+  // S-01：DE/AT/CH/CA/AE/SA（CONSENT_REQUIRED）不再要求事先 OPT_IN，同意记录仍照常可记。
   return { allowed: true, policy };
 }
 
 /**
  * 发送路径上的法域同意门（逐封判定，纯函数，便于单测与审计复算）。
- * 输入：收件人国家 + 该联系人最新同意状态 + 法域页脚配置；输出：放行/拒绝 + 页脚行。
- * fail-closed：国家无法识别或属禁运国 → REVIEW_REQUIRED；US/FR 缺少必需页脚 → 拒绝（不裸发）。
+ * 输入：收件人国家 + 该联系人最新同意状态 + 法域页脚配置；输出：放行/拒绝 + 提示 + 页脚行。
+ * fail-closed：OPT_OUT 或禁运国（KP/IR/SY/CU）严格拒绝；US/FR 缺少必需页脚拒绝。
  */
 export function evaluateEmailJurisdiction(input: {
   countryCode: unknown;
@@ -249,6 +261,9 @@ export function evaluateEmailJurisdiction(input: {
   if (!decision.allowed) {
     return { ...decision, footerLines: [] };
   }
+  const advisory = decision.advisoryCode
+    ? { advisoryCode: decision.advisoryCode, advisoryMessage: decision.advisoryMessage }
+    : {};
   const country = normalizeCountry(input.countryCode);
   if (country === 'US') {
     const address = input.usPostalAddress?.trim();
@@ -261,7 +276,7 @@ export function evaluateEmailJurisdiction(input: {
         footerLines: [],
       };
     }
-    return { allowed: true, policy: decision.policy, footerLines: [address] };
+    return { allowed: true, policy: decision.policy, ...advisory, footerLines: [address] };
   }
   if (country === 'FR' || EU_EEA_COUNTRIES.has(country)) {
     const footerLines = renderFrEuSourceNotice({
@@ -269,7 +284,7 @@ export function evaluateEmailJurisdiction(input: {
       globalFallback: input.globalFrSourceNotice,
       provenanceSource: input.contactProvenanceSource,
     });
-    return { allowed: true, policy: decision.policy, footerLines };
+    return { allowed: true, policy: decision.policy, ...advisory, footerLines };
   }
-  return { allowed: true, policy: decision.policy, footerLines: [] };
+  return { allowed: true, policy: decision.policy, ...advisory, footerLines: [] };
 }

@@ -31,8 +31,14 @@ import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
 } from './outreach-consent.service.js';
+import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import {
-  GLOBAL_SUPPRESSION_CHANGED, GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, GLOBAL_SUPPRESSION_PENDING, readGlobalSuppressionGate,
+  GLOBAL_SUPPRESSION_CHANGED,
+  GLOBAL_SUPPRESSION_GATE_UNAVAILABLE,
+  GLOBAL_SUPPRESSION_PENDING,
+  inspectWorkspacePendingSuppressions,
+  RECIPIENT_SUPPRESSION_PENDING,
+  type ScopedSuppressionInspection,
 } from './outreach-global-suppression.service.js';
 import type { OutreachDncChecker } from './outreach-dnc.checker.js';
 import {
@@ -153,12 +159,37 @@ export interface OutreachSharedSendBudget {
   halfOpenConsumedByScope: Map<string, number>;
 }
 
+function extractSnapshotLocation(snapshot: unknown): { city?: string | null; timeZone?: string | null } {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return {};
+  const root = snapshot as Record<string, unknown>;
+  const companyRef =
+    root.company_ref && typeof root.company_ref === 'object' && !Array.isArray(root.company_ref)
+      ? (root.company_ref as Record<string, unknown>)
+      : null;
+  const company =
+    root.company && typeof root.company === 'object' && !Array.isArray(root.company)
+      ? (root.company as Record<string, unknown>)
+      : null;
+  const pickStr = (...vals: unknown[]): string | null => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  return {
+    city: pickStr(companyRef?.city, company?.city, root.city),
+    timeZone: pickStr(companyRef?.timezone, companyRef?.time_zone, company?.timezone, company?.time_zone),
+  };
+}
+
 interface SendBatchOptions {
   claims?: readonly ClaimedSendJob[];
   signal?: AbortSignal;
   issueOnSend?: boolean;
   /** 仅针对批次内指定单封草稿执行发送（用于单行强制发送或重发）。 */
   draftId?: string;
+  /** S-51 / S-52 + 人工单封免限：true 时跳过发送时段、星期与邮箱日/周/同域小时上限（自动队列始终为 false）。 */
+  manualSingle?: boolean;
   /** 经管理员二次确认跳过收件国家非工作日/非发送时段限制（绝不跳过禁联/退订/制裁/审批）。 */
   overrideSendWindow?: boolean;
   /** 用户在发送窗口提示窗明确选择延缓推送的草稿列表（服务端无条件记为已顺延，本次绝不进入 SMTP）。 */
@@ -182,6 +213,8 @@ export interface OutreachSendSummary {
     status: 'SENT' | 'FAILED' | 'SKIPPED' | 'DEFERRED' | 'SHADOWED';
     messageId?: string;
     error?: string;
+    /** S-77：顺延后推算的下次可发时刻（ISO）。 */
+    nextAttemptAt?: string;
   }>;
 }
 
@@ -196,6 +229,9 @@ interface DraftPreflight {
     countryCode: string;
     jurisdictionPolicy: string;
   };
+  /** S-02 / S-03：非拦截型合规提示（英国或国家不明）。 */
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+  advisoryMessage?: string;
   /** 该法域要求的页脚行（US 物理地址 / FR 来源告知），发送时拼装。 */
   footerLines: string[];
   /** 引擎联系点核验四态（开启 OUTREACH_ENGINE_ELIGIBILITY_ENABLED 时填充，用于 catch-all 送达控量）。 */
@@ -212,6 +248,8 @@ interface PreflightDraft {
   recipientEmail: string;
   countryCode: string | null;
   companyName: string | null;
+  city?: string | null;
+  timeZone?: string | null;
 }
 
 /**
@@ -272,6 +310,9 @@ export interface OutreachBatchPreflightSummary {
     windowBlockReason?: string;
     sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
     sanctionsMessage?: string;
+    advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+    advisoryMessage?: string;
+    timezoneWarning?: string;
     footerLinesCount: number;
     footerLines?: string[];
   }>;
@@ -322,7 +363,7 @@ interface DraftDispatch {
 }
 
 type DispatchDecision =
-  | { status: 'SKIPPED' | 'DEFERRED'; code: string }
+  | { status: 'SKIPPED' | 'DEFERRED'; code: string; nextAttemptAt?: Date }
   | { status: 'PERMITTED'; sendId: string; jobId?: string; reservedAt: Date; message: OutreachMailMessage };
 
 function needsHandoffReview(send: OutreachSend): boolean {
@@ -479,16 +520,29 @@ export class OutreachSendService {
       tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
         include: {
-          drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
+          drafts: {
+            where: { status: { not: 'REJECTED' } },
+            orderBy: { createdAt: 'asc' },
+            include: {
+              followupTouch: {
+                select: { delivery: { select: { qualifiedLead: { select: { snapshot: true } } } } },
+              },
+            },
+          },
         },
       }),
     );
     if (!batch) notFound();
 
-    const decryptedDrafts = batch.drafts.map((draft) => ({
-      ...draft,
-      recipientEmail: this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail),
-    }));
+    const decryptedDrafts = batch.drafts.map((draft) => {
+      const loc = extractSnapshotLocation(draft.followupTouch?.delivery?.qualifiedLead?.snapshot);
+      return {
+        ...draft,
+        recipientEmail: this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail),
+        city: loc.city ?? null,
+        timeZone: loc.timeZone ?? null,
+      };
+    });
     const targetDraftId = options.draftId?.trim();
     if (targetDraftId && !decryptedDrafts.some((draft) => draft.id === targetDraftId)) {
       throw new NotFoundException({
@@ -511,12 +565,14 @@ export class OutreachSendService {
       now,
     );
 
+    // S-32：仅对显式声明参试（experimentId 非空）的批次应用实验留出。
+    const experimentId = (batch as { experimentId?: string | null }).experimentId ?? null;
     const holdout =
-      batch.campaignId !== null && candidateDrafts.length > 0
+      experimentId !== null && candidateDrafts.length > 0
         ? await this.experiments
-            .holdoutContacts(
+            .holdoutContactsForExperiment(
               tenant,
-              batch.campaignId,
+              experimentId,
               candidateDrafts.map((draft) => draft.contactRef),
             )
             .catch(() => new Set<string>())
@@ -526,7 +582,13 @@ export class OutreachSendService {
     const activeDraftIds = candidateDrafts.map((draft) => draft.id);
     const sanctionsMap = await this.inspectDraftSanctionsFailClosed(tenant, activeDraftIds);
     const draftVerdicts = candidateDrafts.map((draft) =>
-      this.buildPreflightDraftVerdict(draft, preflightMap.get(draft.id)!, sanctionsMap.get(draft.id), now),
+      this.buildPreflightDraftVerdict(
+        draft,
+        preflightMap.get(draft.id)!,
+        sanctionsMap.get(draft.id),
+        now,
+        Boolean(targetDraftId),
+      ),
     );
     const readyCount = draftVerdicts.filter((d) => d.allowed).length;
     const skippedCount = draftVerdicts.length - readyCount;
@@ -577,7 +639,7 @@ export class OutreachSendService {
   async preflightDraftSelection(
     tenant: OutreachTenant,
     draftIds: readonly string[],
-    options: { mailboxId?: string } = {},
+    options: { mailboxId?: string; manualSingle?: boolean } = {},
   ): Promise<OutreachEmailsPreflightSummary> {
     const uniqueIds = [...new Set(draftIds.map((id) => id.trim()).filter(Boolean))];
     if (uniqueIds.length === 0 || uniqueIds.some((id) => !UUID_RE.test(id))) {
@@ -596,6 +658,7 @@ export class OutreachSendService {
                 id: true,
                 status: true,
                 campaignId: true,
+                experimentId: true,
                 mailboxId: true,
                 legacyHandoffUnconfirmed: true,
                 approvals: {
@@ -605,7 +668,12 @@ export class OutreachSendService {
                 },
               },
             },
-            followupTouch: { select: { id: true } },
+            followupTouch: {
+              select: {
+                id: true,
+                delivery: { select: { qualifiedLead: { select: { snapshot: true } } } },
+              },
+            },
           },
         }),
         tx.outreachSend.findMany({
@@ -625,9 +693,12 @@ export class OutreachSendService {
 
     const ordered = uniqueIds.map((id) => {
       const row = byId.get(id)!;
+      const loc = extractSnapshotLocation(row.followupTouch?.delivery?.qualifiedLead?.snapshot);
       return {
         ...row,
         recipientEmail: this.decryptDraftEmail(tenant.workspaceId, row.recipientEmail),
+        city: loc.city ?? null,
+        timeZone: loc.timeZone ?? null,
       };
     });
 
@@ -679,7 +750,10 @@ export class OutreachSendService {
         };
       }
       try {
-        await this.controls.assertHealthy(tenant, now);
+        await this.controls.assertHealthy(tenant, now, {
+          mailboxAddress: OUTREACH_SANDBOX_MAILBOX,
+          domain: OUTREACH_SANDBOX_MAILBOX.split('@')[1],
+        });
         await this.health.assertBatchAllowed(tenant, {
           mailboxAddress: OUTREACH_SANDBOX_MAILBOX,
           domain: OUTREACH_SANDBOX_MAILBOX.split('@')[1],
@@ -813,43 +887,44 @@ export class OutreachSendService {
       eligibleForCompliance.push(draft);
     }
 
-    const holdoutByCampaign = new Map<string, Set<string>>();
-    const holdoutFailedCampaigns = new Set<string>();
-    const refsByCampaign = new Map<string, string[]>();
+    // S-32：仅对显式参试（experimentId 非空）的批次核查实验留出组；独立人工任务与非参试批次不触发留出。
+    const holdoutByExperiment = new Map<string, Set<string>>();
+    const holdoutFailedExperiments = new Set<string>();
+    const refsByExperiment = new Map<string, string[]>();
     for (const draft of eligibleForCompliance) {
-      if (!draft.batch.campaignId) continue;
-      const list = refsByCampaign.get(draft.batch.campaignId) ?? [];
+      const expId = draft.batch.experimentId;
+      if (!expId) continue;
+      const list = refsByExperiment.get(expId) ?? [];
       list.push(draft.contactRef);
-      refsByCampaign.set(draft.batch.campaignId, list);
+      refsByExperiment.set(expId, list);
     }
     await Promise.all(
-      [...refsByCampaign.entries()].map(async ([campaignId, refs]) => {
+      [...refsByExperiment.entries()].map(async ([experimentId, refs]) => {
         try {
-          const set = await this.experiments.holdoutContacts(tenant, campaignId, refs);
-          holdoutByCampaign.set(campaignId, set);
+          const set = await this.experiments.holdoutContactsForExperiment(tenant, experimentId, refs);
+          holdoutByExperiment.set(experimentId, set);
         } catch {
-          // fail-closed：战役留出组查询失败时绝不按空集合放行。
-          holdoutFailedCampaigns.add(campaignId);
+          // fail-closed：参试任务的留出组查询失败时绝不按空集合放行。
+          holdoutFailedExperiments.add(experimentId);
         }
       }),
     );
 
-    // 按 campaign 分组执行逐封预检，保持与 preflightBatch 完全一致的 DNC/法域/拒联逻辑。
     const preflightMap = new Map<string, DraftPreflight>();
     const complianceDrafts = eligibleForCompliance.filter(
-      (draft) => !draft.batch.campaignId || !holdoutFailedCampaigns.has(draft.batch.campaignId),
+      (draft) => !draft.batch.experimentId || !holdoutFailedExperiments.has(draft.batch.experimentId),
     );
     if (complianceDrafts.length > 0) {
       const holdoutUnion = new Set<string>();
-      const boundByCampaign = new Map<string, typeof complianceDrafts>();
+      const boundByExperiment = new Map<string, typeof complianceDrafts>();
       for (const draft of complianceDrafts) {
-        const key = draft.batch.campaignId ?? '__none__';
-        const group = boundByCampaign.get(key) ?? [];
+        const key = draft.batch.experimentId ?? '__none__';
+        const group = boundByExperiment.get(key) ?? [];
         group.push(draft);
-        boundByCampaign.set(key, group);
+        boundByExperiment.set(key, group);
       }
-      for (const [key, group] of boundByCampaign.entries()) {
-        const groupHoldout = key === '__none__' ? holdoutUnion : (holdoutByCampaign.get(key) ?? holdoutUnion);
+      for (const [key, group] of boundByExperiment.entries()) {
+        const groupHoldout = key === '__none__' ? holdoutUnion : (holdoutByExperiment.get(key) ?? holdoutUnion);
         const partial = await this.preflightDrafts(tenant, group, groupHoldout);
         for (const [id, verdict] of partial.entries()) preflightMap.set(id, verdict);
       }
@@ -859,6 +934,7 @@ export class OutreachSendService {
       tenant,
       eligibleForCompliance.map((draft) => draft.id),
     );
+    const isManualSingle = options.manualSingle === true;
 
     const draftVerdicts = ordered.map((draft) => {
       const blocked = structuralBlock.get(draft.id);
@@ -880,7 +956,7 @@ export class OutreachSendService {
           footerLinesCount: 0,
         };
       }
-      if (draft.batch.campaignId && holdoutFailedCampaigns.has(draft.batch.campaignId)) {
+      if (draft.batch.experimentId && holdoutFailedExperiments.has(draft.batch.experimentId)) {
         const policy = outreachJurisdictionPolicy(draft.countryCode, {
           companyName: draft.companyName,
         });
@@ -895,7 +971,7 @@ export class OutreachSendService {
           jurisdictionPolicy: policy,
           allowed: false,
           skipCode: 'OUTREACH_HOLDOUT_UNAVAILABLE',
-          skipMessage: '暂时无法核验战役实验留出组状态，暂停发送，请稍后重试',
+          skipMessage: '暂时无法核验参试实验留出组状态，暂停发送，请稍后重试',
           ...(sanctionsIssue
             ? { sanctionsCode: sanctionsIssue.code, sanctionsMessage: sanctionsIssue.message }
             : {}),
@@ -907,6 +983,7 @@ export class OutreachSendService {
         preflightMap.get(draft.id)!,
         sanctionsMap.get(draft.id),
         now,
+        isManualSingle,
       );
       return {
         ...verdict,
@@ -1012,7 +1089,10 @@ export class OutreachSendService {
     let healthOk = true;
     let healthError: string | undefined;
     try {
-      await this.controls.assertHealthy(tenant, now);
+      await this.controls.assertHealthy(tenant, now, {
+        mailboxAddress: healthAddress,
+        domain: healthAddress?.split('@')[1],
+      });
       await this.health.assertBatchAllowed(tenant, {
         mailboxAddress: healthAddress,
         domain: healthAddress?.split('@')[1],
@@ -1067,6 +1147,7 @@ export class OutreachSendService {
       | { code: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED'; message: string }
       | undefined,
     now: Date,
+    manualSingle = false,
   ): OutreachBatchPreflightSummary['drafts'][number] {
     const policy = outreachJurisdictionPolicy(draft.countryCode, {
       companyName: draft.companyName,
@@ -1080,8 +1161,12 @@ export class OutreachSendService {
           }
         : undefined;
     const sanctionsIssue = sanctionsFromFollowup ?? skipSanctions;
-    const windowCheck = !plan.skip && !sanctionsIssue
-      ? this.controls.checkSendWindow(draft.countryCode, now)
+    // S-50 + S-51 / S-52：优先按城市时区评估窗口；人工单封发送不受发送时段与星期限制。
+    const windowCheck = !plan.skip && !sanctionsIssue && !manualSingle
+      ? this.controls.checkSendWindow(draft.countryCode, now, {
+          city: draft.city,
+          timeZone: draft.timeZone,
+        })
       : null;
     return {
       draftId: draft.id,
@@ -1098,6 +1183,10 @@ export class OutreachSendService {
               : {}),
           }
         : {}),
+      ...(plan.advisoryCode
+        ? { advisoryCode: plan.advisoryCode, advisoryMessage: plan.advisoryMessage }
+        : {}),
+      ...(windowCheck?.warning ? { timezoneWarning: windowCheck.warning } : {}),
       ...(windowCheck && !windowCheck.allowed
         ? {
             windowBlocked: true,
@@ -1121,7 +1210,8 @@ export class OutreachSendService {
     claims?: readonly ClaimedSendJob[],
     signal?: AbortSignal,
   ): Promise<OutreachSendSummary> {
-    return this.runSendBatch(tenant, batchId, { claims, signal });
+    // 自动任务（worker）永远不豁免发送时段、星期和信箱/收件域限额。
+    return this.runSendBatch(tenant, batchId, { claims, signal, manualSingle: false });
   }
 
   sendManually(
@@ -1129,6 +1219,7 @@ export class OutreachSendService {
     batchId: string,
     options: {
       draftId?: string;
+      manualSingle?: boolean;
       overrideSendWindow?: boolean;
       deferDraftIds?: readonly string[];
       sharedBudget?: OutreachSharedSendBudget;
@@ -1137,6 +1228,7 @@ export class OutreachSendService {
     return this.runSendBatch(tenant, batchId, {
       issueOnSend: true,
       ...(options.draftId ? { draftId: options.draftId } : {}),
+      ...(options.manualSingle !== undefined ? { manualSingle: options.manualSingle } : {}),
       ...(options.overrideSendWindow ? { overrideSendWindow: true } : {}),
       ...(options.deferDraftIds?.length ? { deferDraftIds: [...options.deferDraftIds] } : {}),
       ...(options.sharedBudget ? { sharedBudget: options.sharedBudget } : {}),
@@ -1179,6 +1271,7 @@ export class OutreachSendService {
       signal,
       issueOnSend,
       draftId: targetDraftId,
+      manualSingle,
       overrideSendWindow,
       deferDraftIds,
       sharedBudget,
@@ -1208,7 +1301,15 @@ export class OutreachSendService {
       tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
         include: {
-          drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
+          drafts: {
+            where: { status: { not: 'REJECTED' } },
+            orderBy: { createdAt: 'asc' },
+            include: {
+              followupTouch: {
+                select: { delivery: { select: { qualifiedLead: { select: { snapshot: true } } } } },
+              },
+            },
+          },
           approvals: {
             where: { state: 'APPROVED' },
             orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
@@ -1218,10 +1319,14 @@ export class OutreachSendService {
       }),
     );
     if (!batch) notFound();
-    const decryptedDrafts = batch.drafts.map((draft) => ({
-      ...draft,
-      recipientEmail: this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail),
-    }));
+    const locationByDraftId = new Map<string, { city?: string | null; timeZone?: string | null }>();
+    const decryptedDrafts = batch.drafts.map((draft) => {
+      locationByDraftId.set(draft.id, extractSnapshotLocation(draft.followupTouch?.delivery?.qualifiedLead?.snapshot));
+      return {
+        ...draft,
+        recipientEmail: this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail),
+      };
+    });
     const validDraftIds = new Set(decryptedDrafts.map((draft) => draft.id));
     if (targetDraftId && !validDraftIds.has(targetDraftId)) {
       throw new NotFoundException({
@@ -1318,18 +1423,19 @@ export class OutreachSendService {
       return reject('OUTREACH_WORKSPACE_UNCLASSIFIED', '工作空间分类待核实，暂停发送');
     }
     const sandbox = followupClass.dataClass !== 'live';
-    // Bind the DNC checks to this workspace's pending suppression gate & revision,
-    // including opt-outs queued and acknowledged while the checks are in flight.
-    let suppressionGate: Awaited<ReturnType<typeof readGlobalSuppressionGate>> | null = null;
+    // S-44：可证明范围隔离时仅暂停受待同步退订/投诉影响的邮箱，其余收件人照常发信；范围不明时保守停整个空间。
+    let suppressionInspection: ScopedSuppressionInspection | null = null;
     if (!sandbox && this.config.CAMPAIGN_EXECUTION_SHADOW !== true) {
-      suppressionGate = await this.prisma
-        .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
+      suppressionInspection = await this.prisma
+        .withWorkspace(tenant.workspaceId, (tx) =>
+          inspectWorkspacePendingSuppressions(tx, tenant.workspaceId, this.crypto),
+        )
         .catch(() => null);
-      if (!suppressionGate) {
+      if (!suppressionInspection) {
         return reject(GLOBAL_SUPPRESSION_GATE_UNAVAILABLE, '暂时无法确认本空间禁联同步状态', 'unavailable');
       }
-      if (suppressionGate.pending_count > 0n) {
-        return reject(GLOBAL_SUPPRESSION_PENDING, '本空间退订或投诉待同步，暂停真实发信', 'unavailable');
+      if (suppressionInspection.mode === 'workspace_block') {
+        return reject(GLOBAL_SUPPRESSION_PENDING, '本空间退订或投诉待同步且范围无法确认，暂停真实发信', 'unavailable');
       }
     }
 
@@ -1457,15 +1563,6 @@ export class OutreachSendService {
       );
     }
 
-    // G6：退信/投诉熔断（滚动窗口），命中即整批停发。
-    try {
-      await this.controls.assertHealthy(tenant, now);
-    } catch (error) {
-      await reject(
-        errorCodeOf(error, 'OUTREACH_MAILBOX_PAUSED'),
-        errorMessageOf(error, '发送健康度熔断'),
-      );
-    }
     // 发件信箱资产（P4-02 + M9 BYO）：状态非 ACTIVE 整批停发；日/周上限取 min(env, 信箱, 授权)；
     // 用量优先读落库计数（跨进程/重启一致），无资产时回退台账回读。
     const mailboxAsset = sandbox ? null : byoMailbox ??
@@ -1487,6 +1584,18 @@ export class OutreachSendService {
       (mailboxAsset && mailboxAsset.address.trim().toLowerCase() !== effectiveMailboxAddress))) {
       return reject('OUTREACH_MAILBOX_CHANGED', '发件信箱与实际发送地址不一致，暂停发送');
     }
+    // G6 + S-81：退信/投诉实时熔断按实际发件信箱/发件域核算，仅在来源不明时回落工作空间级保护。
+    try {
+      await this.controls.assertHealthy(tenant, now, {
+        mailboxAddress: effectiveMailboxAddress,
+        domain: effectiveMailboxAddress.split('@')[1],
+      });
+    } catch (error) {
+      await reject(
+        errorCodeOf(error, 'OUTREACH_MAILBOX_PAUSED'),
+        errorMessageOf(error, '发送健康度熔断'),
+      );
+    }
     // P4-08：持久化熔断器（OPEN 整批停发；HALF_OPEN 限制小批复核），先于逐封循环检查。
     let halfOpenCap: number | undefined;
     try {
@@ -1501,24 +1610,28 @@ export class OutreachSendService {
         errorMessageOf(error, '发送已熔断，等待运营复核'),
       );
     }
-    // 逐封预检：法域同意 → DNC（控制面在发送循环内逐封评估，见下方 checkDraft）。
-    // P4-09：运行中实验的 holdout 联系人在实验窗口内不得触达（含手工发送路径，查询故障 fail-closed）。
+    // S-32：仅对显式参试（experimentId 非空）的任务执行实验留出校验（查询故障 fail-closed）。
     let holdout = new Set<string>();
-    if (batch.campaignId !== null && dispatchDrafts.length > 0) {
+    const batchExperimentId = (batch as { experimentId?: string | null }).experimentId ?? null;
+    if (batchExperimentId !== null && dispatchDrafts.length > 0) {
       try {
-        holdout = await this.experiments.holdoutContacts(
+        holdout = await this.experiments.holdoutContactsForExperiment(
           tenant,
-          batch.campaignId,
+          batchExperimentId,
           dispatchDrafts.map((draft) => draft.contactRef),
         );
       } catch {
         await reject(
           'OUTREACH_HOLDOUT_UNAVAILABLE',
-          '暂时无法核验战役实验留出组状态，暂停发送，请稍后重试',
+          '暂时无法核验参试实验留出组状态，暂停发送，请稍后重试',
           'unavailable',
         );
       }
     }
+    // S-51 / S-52 + 人工单封免限：仅人工单封（非 worker 队列且显式 manualSingle 或单封人工触发）免时段与常规限额。
+    const effectiveManualSingle =
+      !claims?.length &&
+      (manualSingle === true || (manualSingle === undefined && issueOnSend === true && pending.length === 1));
 
     let preflight!: Map<string, DraftPreflight>;
     try {
@@ -1549,11 +1662,34 @@ export class OutreachSendService {
         signal?.throwIfAborted();
         const { draft, previous } = candidate;
         const attempt = (previous?.attempt ?? 0) + 1;
+        const draftLoc = locationByDraftId.get(draft.id);
+        // S-44：受本空间待同步退订/投诉影响的收件人仅暂停该封，不影响同批其他正常收件人。
+        if (suppressionInspection && suppressionInspection.mode === 'scoped') {
+          const canonicalAddr = canonicalizeSuppressionChannel('email', draft.recipientEmail);
+          if (!canonicalAddr || suppressionInspection.pendingEmails.has(canonicalAddr)) {
+            await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
+              code: RECIPIENT_SUPPRESSION_PENDING,
+              reason: '该收件人退订或投诉正在同步，暂不发送，不影响其他收件人',
+              countryCode: normalizeCountry(draft.countryCode),
+            });
+            deferredCount += 1;
+            results.push({ draftId: draft.id, status: 'DEFERRED', error: RECIPIENT_SUPPRESSION_PENDING });
+            continue;
+          }
+        }
         // 用户已在发送窗口提示窗明确选择延缓推送：无条件记为已顺延，即使此时已跨入发送时段也绝不进入 SMTP。
         if (deferDraftIdSet.has(draft.id)) {
           const deferNow = new Date();
-          const win = this.controls.checkSendWindow(draft.countryCode, deferNow);
+          const win = this.controls.checkSendWindow(draft.countryCode, deferNow, draftLoc);
           const cc = normalizeCountry(draft.countryCode);
+          const nextAttemptAt = this.controls
+            .computeNextSendableAt('OUTREACH_WINDOW_CLOSED', {
+              now: deferNow,
+              countryCode: draft.countryCode,
+              city: draftLoc?.city,
+              timeZone: draftLoc?.timeZone,
+            })
+            .toISOString();
           await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
             code: 'OUTREACH_WINDOW_CLOSED',
             reason:
@@ -1563,10 +1699,11 @@ export class OutreachSendService {
             windowReasonKind: win.reasonKind ?? 'user_deferred',
             localTime: win.localTime,
             windowRange: win.windowRange,
+            nextAttemptAt,
             userDeferred: true,
           });
           deferredCount += 1;
-          results.push({ draftId: draft.id, status: 'DEFERRED', error: 'OUTREACH_WINDOW_CLOSED' });
+          results.push({ draftId: draft.id, status: 'DEFERRED', error: 'OUTREACH_WINDOW_CLOSED', nextAttemptAt });
           continue;
         }
         if (sharedBudget) {
@@ -1586,12 +1723,13 @@ export class OutreachSendService {
           const shadowNow = new Date();
           const verdict = await this.checkCapacity(
             tenant, grant, draft, plan, effectiveMailboxAddress, mailboxAsset?.id ?? null, shadowNow,
-            effectiveOverrideSendWindow,
+            effectiveOverrideSendWindow, effectiveManualSingle, draftLoc,
           );
           if (verdict.action === 'DEFER') {
             const win = verdict.code === 'OUTREACH_WINDOW_CLOSED'
-              ? this.controls.checkSendWindow(draft.countryCode, shadowNow)
+              ? this.controls.checkSendWindow(draft.countryCode, shadowNow, draftLoc)
               : undefined;
+            const nextAttemptAt = verdict.nextAttemptAt?.toISOString();
             await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
               code: verdict.code,
               reason: win?.reason ?? CAPACITY_REASONS[verdict.code],
@@ -1599,9 +1737,15 @@ export class OutreachSendService {
               ...(win?.reasonKind ? { windowReasonKind: win.reasonKind } : {}),
               ...(win?.localTime ? { localTime: win.localTime } : {}),
               ...(win?.windowRange ? { windowRange: win.windowRange } : {}),
+              ...(nextAttemptAt ? { nextAttemptAt } : {}),
             });
             deferredCount += 1;
-            results.push({ draftId: draft.id, status: 'DEFERRED', error: verdict.code });
+            results.push({
+              draftId: draft.id,
+              status: 'DEFERRED',
+              error: verdict.code,
+              ...(nextAttemptAt ? { nextAttemptAt } : {}),
+            });
             continue;
           }
           await this.recordDraftEvent(tenant, batchId, draft, 'SEND_SHADOWED', {
@@ -1690,10 +1834,12 @@ export class OutreachSendService {
         signal?.throwIfAborted();
         const decision = await this.prepareDispatch(
           tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version,
-          suppressionGate?.revision ?? null, plan, sandbox,
+          suppressionInspection?.revision ?? null, plan, sandbox,
           {
             verifiedTouchId, verified, mailboxId: mailboxAsset?.id ?? null, preferredMailboxId,
             overrideSendWindow: effectiveOverrideSendWindow,
+            manualSingle: effectiveManualSingle,
+            location: draftLoc,
           }, signal,
         ).catch((error) => {
           signal?.throwIfAborted();
@@ -1714,11 +1860,17 @@ export class OutreachSendService {
           );
         });
         if (decision.status === 'SKIPPED') skippedDraftIds.add(draft.id);
+        let nextAttemptAtIso: string | undefined;
         if (decision.status === 'DEFERRED') {
           deferredCount += 1;
+          const deferCheckNow = new Date();
           const win = decision.code === 'OUTREACH_WINDOW_CLOSED'
-            ? this.controls.checkSendWindow(draft.countryCode, new Date())
+            ? this.controls.checkSendWindow(draft.countryCode, deferCheckNow, draftLoc)
             : undefined;
+          const explicitNext = 'nextAttemptAt' in decision && decision.nextAttemptAt instanceof Date
+            ? decision.nextAttemptAt
+            : undefined;
+          nextAttemptAtIso = explicitNext?.toISOString();
           const decisionReason = 'reason' in decision && decision.reason ? decision.reason : undefined;
           await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
             code: decision.code, emailState: plan.emailState,
@@ -1727,27 +1879,51 @@ export class OutreachSendService {
             ...(win?.reasonKind ? { windowReasonKind: win.reasonKind } : {}),
             ...(win?.localTime ? { localTime: win.localTime } : {}),
             ...(win?.windowRange ? { windowRange: win.windowRange } : {}),
+            ...(nextAttemptAtIso ? { nextAttemptAt: nextAttemptAtIso } : {}),
             ...(plan.skip && { jurisdictionPolicy: plan.skip.jurisdictionPolicy }),
           });
         }
         if (decision.status !== 'PERMITTED') {
-          results.push({ draftId: draft.id, status: decision.status, error: decision.code });
+          results.push({
+            draftId: draft.id,
+            status: decision.status,
+            error: decision.code,
+            ...(nextAttemptAtIso ? { nextAttemptAt: nextAttemptAtIso } : {}),
+          });
           if ('stopBatch' in decision || decision.code === 'OUTREACH_WORKSPACE_CLASS_CHANGED' ||
               decision.code === GLOBAL_SUPPRESSION_PENDING || decision.code === GLOBAL_SUPPRESSION_CHANGED) break;
           continue;
         }
 
-        if (suppressionGate) {
+        if (suppressionInspection) {
           const latest = await this.prisma
-            .withWorkspace(tenant.workspaceId, (tx) => readGlobalSuppressionGate(tx))
+            .withWorkspace(tenant.workspaceId, (tx) =>
+              inspectWorkspacePendingSuppressions(tx, tenant.workspaceId, this.crypto),
+            )
             .catch(() => null);
-          const block = !latest ? GLOBAL_SUPPRESSION_GATE_UNAVAILABLE
-            : latest.pending_count > 0n ? GLOBAL_SUPPRESSION_PENDING
-            : latest.revision !== suppressionGate.revision ? GLOBAL_SUPPRESSION_CHANGED : null;
+          const canonicalAddr = canonicalizeSuppressionChannel('email', draft.recipientEmail);
+          let block: string | null = null;
+          if (!latest) {
+            block = GLOBAL_SUPPRESSION_GATE_UNAVAILABLE;
+          } else if (latest.mode === 'workspace_block') {
+            block = GLOBAL_SUPPRESSION_PENDING;
+          } else if (latest.mode === 'scoped' && (!canonicalAddr || latest.pendingEmails.has(canonicalAddr))) {
+            block = RECIPIENT_SUPPRESSION_PENDING;
+          } else if (latest.revision !== suppressionInspection.revision && latest.mode === 'clear') {
+            // 新退订已完成同步：复核该单封邮箱的引擎 DNC 状态后再放行，避免整批中断。
+            const dncCheck = await this.dnc.check(tenant, [draft.recipientEmail]).catch(() => null);
+            if (!dncCheck) block = GLOBAL_SUPPRESSION_CHANGED;
+            else if ((dncCheck.get(draft.recipientEmail.trim().toLowerCase())?.length ?? 0) > 0) {
+              block = 'OUTREACH_DNC_BLOCKED';
+            }
+          }
           if (block) {
             await this.finishDispatch(tenant, draft, decision, { deliveryState: 'NOT_SENT', status: 'FAILED', error: block });
             results.push({ draftId: draft.id, status: 'FAILED', error: block });
-            break;
+            if (block === GLOBAL_SUPPRESSION_GATE_UNAVAILABLE || block === GLOBAL_SUPPRESSION_PENDING || block === GLOBAL_SUPPRESSION_CHANGED) {
+              break;
+            }
+            continue;
           }
         }
 
@@ -1975,7 +2151,9 @@ export class OutreachSendService {
     mailboxId: string | null,
     now: Date,
     overrideSendWindow = false,
-  ) {
+    manualSingle = false,
+    location?: { city?: string | null; timeZone?: string | null },
+  ): Promise<{ action: 'SEND' } | { action: 'DEFER'; code: string; nextAttemptAt?: Date }> {
     const { workspaceId } = tenant;
     const mailbox = mailboxId ? await this.prisma.withWorkspace(workspaceId, (tx) =>
       tx.outreachMailbox.findFirst({
@@ -1990,13 +2168,31 @@ export class OutreachSendService {
       mailbox: { ...mailbox, address },
       usage: mailboxId ? await this.mailboxes.usage(workspaceId, mailboxId, now) : undefined,
     });
-    return this.controls.checkDraft(state, {
-      now, recipientEmail: draft.recipientEmail, countryCode: draft.countryCode,
+    const verdict = this.controls.checkDraft(state, {
+      now,
+      recipientEmail: draft.recipientEmail,
+      countryCode: draft.countryCode,
+      city: location?.city,
+      timeZone: location?.timeZone,
+      manualSingle,
       overrideSendWindow,
       isCatchAll: plan.emailState === 'CATCH_ALL_RISKY',
       catchAllDomainDailyCap: plan.catchAllPolicy?.domainDailyCap,
       catchAllMailboxDailyCap: plan.catchAllPolicy?.mailboxDailyCap,
     });
+    if (verdict.action === 'DEFER') {
+      const nextAttemptAt = this.controls.computeNextSendableAt(verdict.code, {
+        now,
+        countryCode: draft.countryCode,
+        city: location?.city,
+        timeZone: location?.timeZone,
+        recipientEmail: draft.recipientEmail,
+        state,
+        fallbackSeconds: this.config.OUTREACH_SEND_JOB_DEFER_SECONDS,
+      });
+      return { ...verdict, nextAttemptAt };
+    }
+    return verdict;
   }
 
   private async prepareDispatch(
@@ -2016,6 +2212,8 @@ export class OutreachSendService {
       mailboxId: string | null;
       preferredMailboxId: string | null;
       overrideSendWindow?: boolean;
+      manualSingle?: boolean;
+      location?: { city?: string | null; timeZone?: string | null };
     },
     signal?: AbortSignal,
   ): Promise<DispatchDecision> {
@@ -2217,10 +2415,15 @@ export class OutreachSendService {
       }
       if (expectedSuppressionRevision !== null) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('outreach-global-dnc'), 0)`;
-        const latest = await readGlobalSuppressionGate(tx);
-        if (latest.pending_count > 0n) return { status: 'DEFERRED', code: GLOBAL_SUPPRESSION_PENDING };
-        if (latest.revision !== expectedSuppressionRevision) {
-          return { status: 'DEFERRED', code: GLOBAL_SUPPRESSION_CHANGED };
+        const latest = await inspectWorkspacePendingSuppressions(tx, workspaceId, this.crypto);
+        if (latest.mode === 'workspace_block') {
+          return { status: 'DEFERRED', code: GLOBAL_SUPPRESSION_PENDING };
+        }
+        if (latest.mode === 'scoped') {
+          const canonicalAddr = canonicalizeSuppressionChannel('email', draft.recipientEmail);
+          if (!canonicalAddr || latest.pendingEmails.has(canonicalAddr)) {
+            return { status: 'DEFERRED', code: RECIPIENT_SUPPRESSION_PENDING };
+          }
         }
       }
       // lockOutreachReplyStop 已在本事务内串行化同空间的各批次。嵌套 withWorkspace
@@ -2229,8 +2432,16 @@ export class OutreachSendService {
       const verdict = await this.checkCapacity(
         tenant, grant, draft, plan, mailboxAddress, followup.mailboxId, reservedAt,
         followup.overrideSendWindow === true,
+        followup.manualSingle === true,
+        followup.location,
       );
-      if (verdict.action === 'DEFER') return { status: 'DEFERRED', code: verdict.code };
+      if (verdict.action === 'DEFER') {
+        return {
+          status: 'DEFERRED',
+          code: verdict.code,
+          ...(verdict.nextAttemptAt ? { nextAttemptAt: verdict.nextAttemptAt } : {}),
+        };
+      }
       signal?.throwIfAborted();
       const authorizationUse = await this.authorization.consumeForDraft(tenant, grant, draft.id);
       signal?.throwIfAborted();
@@ -2720,7 +2931,12 @@ export class OutreachSendService {
           footerLines: [],
         });
       } else {
-        result.set(draft.id, { footerLines: decision.footerLines });
+        result.set(draft.id, {
+          footerLines: decision.footerLines,
+          ...(decision.advisoryCode
+            ? { advisoryCode: decision.advisoryCode, advisoryMessage: decision.advisoryMessage }
+            : {}),
+        });
       }
     }
 
@@ -2782,24 +2998,17 @@ export class OutreachSendService {
         stop(ELIGIBILITY_DISABLED.code, ELIGIBILITY_DISABLED.message);
         continue;
       }
-      // 同一地址可能属于多个联系点。禁止把另一人的资格或同意套到本次交付。
-      const optedIn = latest.get(draft.contactRef)?.status === 'OPT_IN';
-      const needsConsent = jurisdictionPolicy === 'CONSENT_REQUIRED' ||
-        outcome?.d3Policy?.emailPolicy === 'CONSENT_REQUIRED';
-      let verifiedPoint = false;
-      if (!draft.contactPointId || (needsConsent && optedIn)) {
+      // 同一地址可能属于多个联系点。禁止把另一人的资格套到本次交付。
+      if (!draft.contactPointId) {
         try {
           if (!this.followupDraft) throw new Error('缺少来源核验服务');
           const verified = currentEvidence !== undefined ? currentEvidence :
             await this.followupDraft.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail,
               { tenant, batchId: draft.batchId, draft });
           if (!verified || verified.email !== draft.recipientEmail ||
-              (draft.contactPointId
-                ? verified.contactId !== draft.contactRef || verified.contactPointId !== draft.contactPointId
-                : !verified.companyChannelRef || verified.contactPointId !== null)) {
+              !verified.companyChannelRef || verified.contactPointId !== null) {
             throw new Error('交付与草稿不匹配');
           }
-          verifiedPoint = !!draft.contactPointId;
         } catch (error) {
           const safe = safeFollowupDeferReason(errorCodeOf(error, 'FOLLOWUP_DELIVERY_NOT_VERIFIED'));
           stop(safe.code, safe.reason);
@@ -2809,29 +3018,20 @@ export class OutreachSendService {
       // 已核实的公司职能箱不要求存在个人联系点。未查询不能写为 VALID，
       // 查询已开启时也只有明确查无此点才可单用上述依据。
       if (!draft.contactPointId && (!enabled || outcome?.found === false)) continue;
-      if (draft.contactPointId && outcome?.found) {
-        const explicit = needsConsent && optedIn && verifiedPoint;
-        if (outcome.contactPointId !== draft.contactPointId || explicit) {
-          outcome = (await check([email], {
-            contactPointId: draft.contactPointId, ...(explicit && { hasExplicitConsent: true }),
-          })).get(email);
-          entry.requiresOptIn = explicit;
-        }
+      if (draft.contactPointId && outcome?.found && outcome.contactPointId !== draft.contactPointId) {
+        outcome = (await check([email], { contactPointId: draft.contactPointId })).get(email);
       }
+      // S-01 / S-02 / S-03：仅禁运国（KP/IR/SY/CU）触发引擎法域硬拦截；DE/AT/CH/CA/AE/SA、GB/UK 与未知国家
+      // 不再因引擎旧版 CONSENT_REQUIRED / REVIEW_REQUIRED 拦截，仍严格校验联系点匹配与送达状态（VALID/允许的 CATCH_ALL_RISKY）。
       if (requiresEngineReview(outcome)) {
-        entry.skip = { code: 'JURISDICTION_REVIEW_REQUIRED', message: '当前联系点的收件人及本次用途依据待核，暂不发送',
+        entry.skip = { code: 'JURISDICTION_EMBARGOED', message: '该收件人位于制裁禁运国家或地区，禁止发信',
           countryCode, jurisdictionPolicy: 'REVIEW_REQUIRED' };
       } else if (draft.contactPointId && (!outcome?.found || outcome.contactPointId !== draft.contactPointId)) {
         stop('OUTREACH_CONTACT_POINT_CHANGED', '当前核验的联系点与草稿绑定不一致，暂不发送');
-      } else if ((outcome?.state === 'VALID' || outcome?.state === 'CATCH_ALL_RISKY') &&
-          ((draft.contactPointId && needsConsent && !verifiedPoint) ||
-            (outcome.d3Policy?.emailPolicy === 'CONSENT_REQUIRED' &&
-              (!outcome.d3Policy.emailAllowedNow || !entry.requiresOptIn)))) {
-        stop('OUTREACH_CONSENT_NOT_VERIFIED', '未能核实此联系点的邮件同意，暂不发送');
       } else if (!outcome || !allowsEmailOutreach(outcome, draft.contactPointId)) {
         stop(`OUTREACH_ELIGIBILITY_BLOCKED: ${outcome?.state ?? 'UNKNOWN'}`,
           outcome?.state === 'CATCH_ALL_RISKY'
-            ? '该通配邮箱当前未通过送达风险或法域检查'
+            ? '该通配邮箱当前未通过送达风险检查'
             : '引擎联系人核验未通过，暂不发送');
       } else {
         entry.emailState = outcome.state;

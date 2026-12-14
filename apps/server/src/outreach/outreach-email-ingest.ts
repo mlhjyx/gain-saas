@@ -32,6 +32,9 @@ export interface ParsedEmail {
   parts: EmailPart[];
   textBody: string;
   htmlBody?: string;
+  /** S-98：默认 256KiB 或 MIME 深度 6 发生截断时置 true，提示可触发受控完整复核。 */
+  truncated?: boolean;
+  truncationReasons?: Array<'bytes' | 'mime_depth'>;
 }
 
 function splitHeaderBlock(block: string): EmailHeaders {
@@ -198,7 +201,9 @@ export function normalizeMessageId(value: string | null | undefined): string | n
 }
 
 export const MAX_RAW_EMAIL_BYTES = 256 * 1024;
+export const MAX_FULL_REVIEW_EMAIL_BYTES = 2 * 1024 * 1024;
 const MAX_MIME_DEPTH = 6;
+export const MAX_FULL_REVIEW_MIME_DEPTH = 12;
 
 function decodeRfc2047Word(charset: string, encoding: string, encoded: string): string {
   const enc = encoding.toUpperCase();
@@ -247,13 +252,23 @@ export function decodeRfc2047Header(value: string | null): string | null {
   return decoded;
 }
 
-function collectMultipartParts(body: string, boundary: string, depth: number, acc: EmailPart[]): void {
-  if (depth >= MAX_MIME_DEPTH) return;
+function collectMultipartParts(
+  body: string,
+  boundary: string,
+  depth: number,
+  maxDepth: number,
+  acc: EmailPart[],
+  state: { depthTruncated: boolean },
+): void {
+  if (depth >= maxDepth) {
+    state.depthTruncated = true;
+    return;
+  }
   for (const segment of splitMultipart(body, boundary)) {
     const parsed = splitHeadersAndBody(segment);
     const partType = parseContentType(headerValue(parsed.headers, 'content-type'));
     if (partType.mediaType.startsWith('multipart/') && partType.params.boundary) {
-      collectMultipartParts(parsed.body, partType.params.boundary, depth + 1, acc);
+      collectMultipartParts(parsed.body, partType.params.boundary, depth + 1, maxDepth, acc, state);
       continue;
     }
     const bytes = decodeTransferEncoding(
@@ -269,19 +284,31 @@ function collectMultipartParts(body: string, boundary: string, depth: number, ac
   }
 }
 
-export function parseEmail(raw: string | Buffer): ParsedEmail {
+export interface ParseEmailOptions {
+  maxBytes?: number;
+  maxMimeDepth?: number;
+}
+
+export function parseEmail(raw: string | Buffer, options: ParseEmailOptions = {}): ParsedEmail {
   // 入站字节：IMAP 直接传 Buffer；HTTP 粘贴登记入口传 UTF-8 字符串。统一收敛为字节后，
   // 用 latin1 字符串做 MIME 结构解析（每字符 1 字节），文本再按 Content-Type 的 charset 解码。
+  const maxBytes = options.maxBytes ?? MAX_RAW_EMAIL_BYTES;
+  const maxMimeDepth = options.maxMimeDepth ?? MAX_MIME_DEPTH;
   const input = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8');
-  const safeBytes =
-    input.length > MAX_RAW_EMAIL_BYTES ? input.subarray(0, MAX_RAW_EMAIL_BYTES) : input;
+  const bytesTruncated = input.length > maxBytes;
+  const safeBytes = bytesTruncated ? input.subarray(0, maxBytes) : input;
   const safeRaw = safeBytes.toString('latin1');
   const top = splitHeadersAndBody(safeRaw);
   const contentType = parseContentType(headerValue(top.headers, 'content-type'));
   const parts: EmailPart[] = [];
+  const mimeState = { depthTruncated: false };
   if (contentType.mediaType.startsWith('multipart/') && contentType.params.boundary) {
-    collectMultipartParts(top.body, contentType.params.boundary, 0, parts);
+    collectMultipartParts(top.body, contentType.params.boundary, 0, maxMimeDepth, parts, mimeState);
   }
+  const truncationReasons: Array<'bytes' | 'mime_depth'> = [];
+  if (bytesTruncated) truncationReasons.push('bytes');
+  if (mimeState.depthTruncated) truncationReasons.push('mime_depth');
+  const truncated = truncationReasons.length > 0;
   const displayParts = parts.filter((part) =>
     !/^attachment\b/i.test(headerValue(part.headers, 'content-disposition') ?? ''),
   );
@@ -311,6 +338,7 @@ export function parseEmail(raw: string | Buffer): ParsedEmail {
     parts,
     textBody,
     ...(htmlBody !== undefined ? { htmlBody } : {}),
+    ...(truncated ? { truncated: true, truncationReasons } : {}),
   };
 }
 

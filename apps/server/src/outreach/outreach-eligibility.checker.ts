@@ -48,10 +48,17 @@ export interface EngineEligibilityResult {
   d3Policy?: EngineEligibilityD3Policy | null;
 }
 
-/** 引擎仍返回旧英国标签时，草稿上的其他国家也不能把它覆盖成可发。 */
-export function requiresEngineReview(result: EngineEligibilityResult | undefined): boolean {
+const ENGINE_EMBARGOED_TAG_RE = /^(KP|IR|SY|CU):/iu;
+
+/** 引擎标记为禁运国（KP/IR/SY/CU）时始终拦截。 */
+export function isEmbargoedEnginePolicy(result: EngineEligibilityResult | undefined): boolean {
   const d3 = result?.d3Policy;
-  return !!d3 && (d3.emailPolicy === 'REVIEW_REQUIRED' || /^(GB|UK):/iu.test(d3.complianceTag));
+  return Boolean(d3 && ENGINE_EMBARGOED_TAG_RE.test(d3.complianceTag));
+}
+
+/** S-02 / S-03：英国与国家不明已改为提示不拦；仅引擎禁运国标记继续硬拦截。 */
+export function requiresEngineReview(result: EngineEligibilityResult | undefined): boolean {
+  return isEmbargoedEnginePolicy(result);
 }
 
 /** 预检、资格查询与发送共用。已绑定的草稿不能借用同邮箱另一联系点的资格。 */
@@ -59,9 +66,21 @@ export function allowsEmailOutreach(
   result: EngineEligibilityResult | undefined,
   contactPointId?: string | null,
 ): boolean {
-  if (!result?.found || !result.allowedActions.includes('outreach')) return false;
+  if (!result?.found) return false;
   if (contactPointId && result.contactPointId !== contactPointId) return false;
-  if (requiresEngineReview(result) || result.d3Policy?.emailAllowedNow === false) return false;
+  if (isEmbargoedEnginePolicy(result)) return false;
+
+  // S-01 / S-02 / S-03：若引擎仅因旧版非禁运 D3 策略（DE/AT/CH/CA/AE/SA 事先同意或 GB/未知待核）剥离了 outreach，
+  // 仍按联系点实际可投递状态（VALID 或送达风险控量允许的 CATCH_ALL_RISKY）判定放行；
+  // INVALID、UNKNOWN、受抑 Catch-All 及禁运国始终拦截。
+  const strippedOnlyByRelaxedD3 =
+    !result.allowedActions.includes('outreach') &&
+    Boolean(result.d3Policy) &&
+    result.d3Policy!.emailAllowedNow === false &&
+    (result.d3Policy!.emailPolicy === 'CONSENT_REQUIRED' || result.d3Policy!.emailPolicy === 'REVIEW_REQUIRED');
+
+  if (!result.allowedActions.includes('outreach') && !strippedOnlyByRelaxedD3) return false;
+
   if (result.state === 'VALID') return !result.catchAllPolicy;
   const risk = result.catchAllPolicy;
   return result.state === 'CATCH_ALL_RISKY' && !!risk?.allowed &&
