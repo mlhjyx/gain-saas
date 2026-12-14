@@ -11,7 +11,12 @@ export const ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION = 'OnboardingSuggestionD
 export interface MemberAssignmentResult {
   membershipId: string | null;
   isAdmin: boolean;
+  /** 当前成员是否为该线索/买家公司的显式负责人（管理员为 true）。 */
   assigned: boolean;
+  /** 该线索/买家公司在当前空间是否已有任何负责人。 */
+  hasAssignedOwner: boolean;
+  /** 新放宽能力（决策人公开职务与来源、联系人查找请求等）的准入结果：管理员、本人负责、或线索尚无负责人时为 true。 */
+  canAccessLead: boolean;
   engagementIds: string[];
   purchaseProjectIds: string[];
 }
@@ -68,9 +73,12 @@ function recordRows(value: unknown): Record<string, unknown>[] {
 }
 
 /**
- * 核验当前登录用户在工作空间内是否为管理员，或是否已被分配到该线索/买家公司。
+ * 核验当前登录用户在工作空间内对新放宽线索能力的准入关系：
  * 必须在 prisma.withWorkspace(workspaceId, ...) 事务内调用（同时受 PostgreSQL RLS 保护）。
- * 未分配（ownerMembershipId 为空）、分配给他人、或跨工作空间一律返回 assigned: false。
+ * - 非本空间活跃成员：一律拒绝（canAccessLead: false）；
+ * - 管理员：放行（canAccessLead: true）；
+ * - 线索已有负责人：仅本人负责时放行，分配给他人时拒绝（hasAssignedOwner: true, assigned: false, canAccessLead: false）；
+ * - 线索尚无负责人：本空间全部活跃成员可用（hasAssignedOwner: false, canAccessLead: true）。
  */
 export async function resolveMemberLeadAssignment(
   tx: Prisma.TransactionClient,
@@ -83,16 +91,40 @@ export async function resolveMemberLeadAssignment(
     select: { id: true, role: true },
   });
   if (!membership) {
-    return { membershipId: null, isAdmin: false, assigned: false, engagementIds: [], purchaseProjectIds: [] };
+    return {
+      membershipId: null,
+      isAdmin: false,
+      assigned: false,
+      hasAssignedOwner: false,
+      canAccessLead: false,
+      engagementIds: [],
+      purchaseProjectIds: [],
+    };
   }
   if (membership.role === 'admin') {
-    return { membershipId: membership.id, isAdmin: true, assigned: true, engagementIds: [], purchaseProjectIds: [] };
+    return {
+      membershipId: membership.id,
+      isAdmin: true,
+      assigned: true,
+      hasAssignedOwner: false,
+      canAccessLead: true,
+      engagementIds: [],
+      purchaseProjectIds: [],
+    };
   }
 
   const leadId = target.leadId ? followupUuid(target.leadId) : null;
   const buyerCompanyId = target.buyerCompanyId ? followupUuid(target.buyerCompanyId) : null;
   if (!leadId && !buyerCompanyId) {
-    return { membershipId: membership.id, isAdmin: false, assigned: false, engagementIds: [], purchaseProjectIds: [] };
+    return {
+      membershipId: membership.id,
+      isAdmin: false,
+      assigned: false,
+      hasAssignedOwner: false,
+      canAccessLead: false,
+      engagementIds: [],
+      purchaseProjectIds: [],
+    };
   }
 
   const engagementOr: Prisma.FollowupEngagementWhereInput[] = [];
@@ -103,7 +135,7 @@ export async function resolveMemberLeadAssignment(
   if (buyerCompanyId) projectOr.push({ buyer: { canonicalId: buyerCompanyId } });
   if (leadId) projectOr.push({ links: { some: { workspaceId, active: true, source: { delivery: { leadId } } } } });
 
-  const [engagements, projects] = await Promise.all([
+  const [engagements, projects, anyOwnedEngagement, anyOwnedProject] = await Promise.all([
     tx.followupEngagement.findMany({
       where: { workspaceId, ownerMembershipId: membership.id, OR: engagementOr },
       select: { id: true },
@@ -112,14 +144,26 @@ export async function resolveMemberLeadAssignment(
       where: { workspaceId, ownerMembershipId: membership.id, OR: projectOr },
       select: { id: true },
     }),
+    tx.followupEngagement.findFirst({
+      where: { workspaceId, ownerMembershipId: { not: null }, OR: engagementOr },
+      select: { id: true },
+    }),
+    tx.purchaseProject.findFirst({
+      where: { workspaceId, ownerMembershipId: { not: null }, OR: projectOr },
+      select: { id: true },
+    }),
   ]);
 
   const engagementIds = engagements.map((row) => row.id);
   const purchaseProjectIds = projects.map((row) => row.id);
+  const assigned = engagementIds.length > 0 || purchaseProjectIds.length > 0;
+  const hasAssignedOwner = assigned || anyOwnedEngagement !== null || anyOwnedProject !== null;
   return {
     membershipId: membership.id,
     isAdmin: false,
-    assigned: engagementIds.length > 0 || purchaseProjectIds.length > 0,
+    assigned,
+    hasAssignedOwner,
+    canAccessLead: assigned || !hasAssignedOwner,
     engagementIds,
     purchaseProjectIds,
   };
@@ -255,10 +299,11 @@ export function filterCompliantCompanyChannels(pkg: Record<string, unknown>): {
 }
 
 /**
- * 在 BFF 返回 GET /api/leads/:leadId/package 时执行成员分配权限过滤（S-154）：
- * - 管理员：原样返回，并附带 memberContactAccess.assigned = true；
- * - 获分配成员：保留合规公开公司渠道（过滤 email_type === 'personal' 个人邮箱），附带 assigned = true；
- * - 未分配成员：隐藏公司联系渠道、社媒链接、表单链接与已交付联系方式，附带 assigned = false。
+ * 在 BFF 返回 GET /api/leads/:leadId/package 时补充成员权限元信息并确保不透出个人邮箱（S-154）：
+ * - 既有能力不收窄：本空间所有活跃成员继续可查看合规公开的公司渠道、社媒与表单，不因未分配被清空；
+ * - 仍剔除可能误混入公司渠道的个人邮箱（email_type === 'personal'）；
+ * - 附带 memberContactAccess（assigned / hasAssignedOwner / canAccessLead），供前端控制新放宽的
+ *   决策人公开职务与来源及找人请求面板（线索有负责人时仅负责人和管理员可用，无负责人时全空间成员可用）。
  */
 export async function applyMemberLeadPackageAccess(
   prisma: PrismaService,
@@ -277,6 +322,8 @@ export async function applyMemberLeadPackageAccess(
         ...pkg,
         memberContactAccess: {
           assigned: true,
+          hasAssignedOwner: false,
+          canAccessLead: true,
           channelsRestrictedByAssignment: false,
         },
       },
@@ -289,29 +336,7 @@ export async function applyMemberLeadPackageAccess(
     resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId, buyerCompanyId }),
   );
 
-  if (!assignment.assigned) {
-    const {
-      qualifiedDelivery: _qd,
-      published_number_summary: _pns,
-      ...rest
-    } = pkg;
-    return {
-      ...envelope,
-      data: {
-        ...rest,
-        company_channels: [],
-        social_profiles: [],
-        contact_points: [],
-        suggested_contact_path: null,
-        memberContactAccess: {
-          assigned: false,
-          channelsRestrictedByAssignment: true,
-        },
-      },
-    };
-  }
-
-  // 获分配成员可见合规公开公司渠道，但过滤可能误混入的个人邮箱（email_type === 'personal'）。
+  // 所有活跃成员继续可见合规公开公司渠道，但过滤可能误混入的个人邮箱（email_type === 'personal'）。
   const sanitizedCompanyChannels = recordRows(pkg.company_channels).filter(
     (ch) => !(safeText(ch.channel).toLowerCase() === 'email' && safeText(ch.email_type).toLowerCase() === 'personal'),
   );
@@ -336,7 +361,9 @@ export async function applyMemberLeadPackageAccess(
       company_channels: sanitizedCompanyChannels,
       ...(nextQualifiedDelivery ? { qualifiedDelivery: nextQualifiedDelivery } : {}),
       memberContactAccess: {
-        assigned: true,
+        assigned: assignment.assigned,
+        hasAssignedOwner: assignment.hasAssignedOwner,
+        canAccessLead: assignment.canAccessLead,
         channelsRestrictedByAssignment: false,
       },
     },

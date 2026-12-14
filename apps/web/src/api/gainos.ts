@@ -503,9 +503,11 @@ export interface LeadPackage {
   evidence?: Array<{ field: string; source_url: string; fetched_at: string }>;
   sanctions?: { status: string; screened_at: string | null };
   valid_until?: string | null;
-  /** S-154：服务端按成员分配关系返回的联系渠道访问状态。 */
+  /** S-154：服务端返回的成员权限元信息（公司公开渠道对全空间成员开放，不因未分配收窄）。 */
   memberContactAccess?: {
     assigned: boolean;
+    hasAssignedOwner?: boolean;
+    canAccessLead?: boolean;
     channelsRestrictedByAssignment: boolean;
   };
 }
@@ -523,6 +525,7 @@ export interface OnboardingSuggestionPayload {
 
 export interface OnboardingSuggestionInput extends OnboardingSuggestionPayload {
   companyId?: string | null;
+  expectedVersion?: number;
   kind?: 'onboarding' | 'profile_update';
   note?: string;
 }
@@ -530,10 +533,11 @@ export interface OnboardingSuggestionInput extends OnboardingSuggestionPayload {
 export interface OnboardingSuggestionView {
   id: string;
   companyId: string | null;
+  baseVersion?: number | null;
   kind: 'onboarding' | 'profile_update' | string;
   payload: OnboardingSuggestionPayload;
   note: string | null;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | string;
+  status: 'PENDING' | 'APPLYING' | 'APPROVED' | 'REJECTED' | string;
   submitterUserId: string;
   decidedByUserId: string | null;
   decisionNote: string | null;
@@ -564,7 +568,15 @@ export interface ContactLookupRequestView {
   requesterUserId: string;
   actionKind: 'discover' | 'enrich' | 'verify' | string;
   note: string | null;
-  status: 'REUSED_EXISTING' | 'PENDING_APPROVAL' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | string;
+  status:
+    | 'REUSED_EXISTING'
+    | 'PENDING_APPROVAL'
+    | 'EXECUTING'
+    | 'APPROVED'
+    | 'EXECUTED'
+    | 'EXECUTION_UNCERTAIN'
+    | 'REJECTED'
+    | string;
   reusedCount: number;
   reusedSummary: { publicRoleCount?: number; companyChannelCount?: number } | null;
   requiresPaidExecution: boolean;
@@ -580,6 +592,8 @@ export interface MemberLeadContactsView {
   leadId: string;
   canonicalCompanyId: string | null;
   assigned: boolean;
+  hasAssignedOwner?: boolean;
+  canAccessLead?: boolean;
   restricted: boolean;
   personalContactsAllowed: boolean;
   roles: MemberPublicRoleView[];
@@ -1413,9 +1427,16 @@ export const gainosApi = {
   reviewOnboardingSuggestion: (
     suggestionId: string,
     decision: 'approve' | 'reject',
-    input: { applyPatch?: boolean; decisionNote?: string } = {},
+    input: { decisionNote?: string; expectedVersion?: number } = {},
   ) =>
-    requestClient.post<OnboardingSuggestionView & { appliedToEngine?: boolean }>(
+    requestClient.post<
+      OnboardingSuggestionView & {
+        appliedToEngine?: boolean;
+        requiresManualOnboarding?: boolean;
+        unappliedFields?: string[];
+        updatedCompanyVersion?: number;
+      }
+    >(
       `/onboarding/suggestions/${encodeURIComponent(suggestionId)}/${decision}`,
       input,
       { silentErrorToast: true } as Record<string, unknown>,

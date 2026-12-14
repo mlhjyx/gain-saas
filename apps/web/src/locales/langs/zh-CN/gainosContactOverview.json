@@ -9,10 +9,10 @@
   "adminOnly": "工作空间管理员可查看具名联系人并发起补强。",
   "restricted": "这条线索的联系渠道当前受限。",
   "member": {
-    "unassignedTitle": "该线索尚未分配给你",
-    "unassignedDesc": "仅获分配该线索的成员或管理员可查看决策人已公开职务、来源与合规公开公司渠道。你可以在采购项目领取跟进，或联系管理员分配。",
+    "unassignedTitle": "该线索已分配给其他成员负责",
+    "unassignedDesc": "线索已有负责人时，决策人已公开职务、来源与联系人查找请求仅负责人和空间管理员可用；公司公开渠道仍可正常查看。",
     "rolesTitle": "已公开的决策人职务与来源",
-    "rolesSubtitle": "你已获分配该线索，可查看已公开的职务、部门、职级与公开出处；受限的个人联系方式仍按现有规则管理。",
+    "rolesSubtitle": "线索归你负责或当前无指定负责人时，可查看已公开的职务、部门、职级与公开出处；受限的个人联系方式仍按现有规则管理。",
     "rolesEmpty": "当前尚未同步已公开的决策人职务信息，你可以点击下方按钮发起联系人查找请求。",
     "roleFallback": "公开联系人角色",
     "verifiedChannelHint": "已有核实联系路径（受限个人联系方式仍按现规则）",
@@ -28,8 +28,10 @@
     "lookupStatus": {
       "REUSED_EXISTING": "已自动复用",
       "PENDING_APPROVAL": "待管理员授权",
+      "EXECUTING": "付费查找执行中",
       "APPROVED": "已授权",
       "EXECUTED": "已授权并执行",
+      "EXECUTION_UNCERTAIN": "执行超时待核实",
       "REJECTED": "已驳回"
     },
     "adminPendingTitle": "待审批的成员联系人查找请求（{count} 条）",

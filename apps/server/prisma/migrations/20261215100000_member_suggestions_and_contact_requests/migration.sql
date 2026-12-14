@@ -6,6 +6,7 @@ CREATE TABLE public."company_onboarding_suggestion" (
   "id" UUID NOT NULL,
   "workspace_id" UUID NOT NULL,
   "company_id" UUID,
+  "base_version" INTEGER,
   "kind" VARCHAR(32) NOT NULL,
   "payload" JSONB NOT NULL,
   "note" VARCHAR(500),
@@ -71,13 +72,17 @@ ALTER TABLE public."contact_lookup_request"
 
 ALTER TABLE public."company_onboarding_suggestion"
   ADD CONSTRAINT "company_onboarding_suggestion_shape"
-  CHECK ("kind" IN ('onboarding', 'profile_update') AND "status" IN ('PENDING', 'APPROVED', 'REJECTED')) NOT VALID;
+  CHECK (
+    "kind" IN ('onboarding', 'profile_update')
+    AND "status" IN ('PENDING', 'APPLYING', 'APPROVED', 'REJECTED')
+    AND ("base_version" IS NULL OR "base_version" > 0)
+  ) NOT VALID;
 
 ALTER TABLE public."contact_lookup_request"
   ADD CONSTRAINT "contact_lookup_request_shape"
   CHECK (
     "action_kind" IN ('discover', 'enrich', 'verify')
-    AND "status" IN ('REUSED_EXISTING', 'PENDING_APPROVAL', 'APPROVED', 'EXECUTED', 'REJECTED')
+    AND "status" IN ('REUSED_EXISTING', 'PENDING_APPROVAL', 'EXECUTING', 'APPROVED', 'EXECUTED', 'EXECUTION_UNCERTAIN', 'REJECTED')
     AND "reused_count" >= 0
   ) NOT VALID;
 

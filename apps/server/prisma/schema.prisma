@@ -2348,6 +2348,7 @@ model CompanyOnboardingSuggestion {
   id              String    @id @default(uuid()) @db.Uuid
   workspaceId     String    @map("workspace_id") @db.Uuid
   companyId       String?   @map("company_id") @db.Uuid
+  baseVersion     Int?      @map("base_version")
   kind            String    @db.VarChar(32)
   payload         Json
   note            String?   @db.VarChar(500)

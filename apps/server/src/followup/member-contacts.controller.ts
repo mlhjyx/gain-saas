@@ -4,8 +4,10 @@ import {
   ConflictException,
   Controller,
   ForbiddenException,
+  GatewayTimeoutException,
   Get,
   Header,
+  Inject,
   NotFoundException,
   Optional,
   Param,
@@ -21,7 +23,9 @@ import { z } from 'zod';
 import { EngineHttp } from '../bff/engine-http.js';
 import { withQualifiedDelivery } from '../bff/qualified-delivery.js';
 import { injectPlatformLawfulBasis } from '../bff/routes.js';
+import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
@@ -57,7 +61,7 @@ function assignmentRequired(): never {
   throw new ForbiddenException({
     error: {
       code: 'LEAD_ASSIGNMENT_REQUIRED',
-      message: '仅获分配成员或管理员可查看该线索的决策人职务、来源与公开联系渠道',
+      message: '该线索已分配给其他成员负责，决策人公开职务、来源与联系人查找请求仅负责人和管理员可用',
     },
   });
 }
@@ -117,6 +121,7 @@ export class MemberContactsController {
     private readonly engine: EngineHttp,
     private readonly audit: AuditService,
     @Optional() private readonly realtime?: RealtimeEventsService,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   private async fetchLiveLeadPackage(tenant: TenantRequestContext, leadId: string): Promise<Record<string, unknown>> {
@@ -154,7 +159,7 @@ export class MemberContactsController {
         leadId,
         buyerCompanyId,
       });
-      if (!assignment.assigned) return { assignment, qualified: null, requests: [] };
+      if (!assignment.canAccessLead) return { assignment, qualified: null, requests: [] };
       const [qualified, requests] = await Promise.all([
         tx.qualifiedLead.findFirst({
           where: { workspaceId: tenant.workspaceId, leadId },
@@ -174,7 +179,7 @@ export class MemberContactsController {
       return { assignment, qualified, requests };
     });
 
-    if (!local.assignment.assigned) {
+    if (!local.assignment.canAccessLead) {
       assignmentRequired();
     }
 
@@ -184,7 +189,9 @@ export class MemberContactsController {
         data: {
           leadId,
           canonicalCompanyId: buyerCompanyId,
-          assigned: true,
+          assigned: local.assignment.assigned,
+          hasAssignedOwner: local.assignment.hasAssignedOwner,
+          canAccessLead: local.assignment.canAccessLead,
           restricted: true,
           personalContactsAllowed: local.assignment.isAdmin,
           roles: [],
@@ -208,7 +215,9 @@ export class MemberContactsController {
       data: {
         leadId,
         canonicalCompanyId: buyerCompanyId,
-        assigned: true,
+        assigned: local.assignment.assigned,
+        hasAssignedOwner: local.assignment.hasAssignedOwner,
+        canAccessLead: local.assignment.canAccessLead,
         restricted: false,
         personalContactsAllowed: local.assignment.isAdmin,
         roles,
@@ -254,7 +263,7 @@ export class MemberContactsController {
         leadId,
         buyerCompanyId: canonicalCompanyId,
       });
-      if (!assignment.assigned || !assignment.membershipId) {
+      if (!assignment.canAccessLead || !assignment.membershipId) {
         assignmentRequired();
       }
 
@@ -294,19 +303,27 @@ export class MemberContactsController {
         };
       }
 
-      // 防止同一线索同类操作重复堆积待授权申请。
+      // 防止同一线索同类操作重复堆积待授权或执行中的申请；命中他人申请时脱敏，不泄露他人备注与用户 ID。
       const existingPending = await tx.contactLookupRequest.findFirst({
         where: {
           workspaceId: tenant.workspaceId,
           leadId,
           actionKind,
-          status: 'PENDING_APPROVAL',
+          status: { in: ['PENDING_APPROVAL', 'EXECUTING'] },
         },
         orderBy: [{ createdAt: 'desc' }],
       });
       if (existingPending) {
+        const sanitizedExisting =
+          tenant.role === 'admin' || existingPending.requesterUserId === tenant.userId
+            ? existingPending
+            : {
+                ...existingPending,
+                requesterUserId: '',
+                note: null,
+              };
         return {
-          outcome: { reusedExisting: false, deduplicated: true, request: existingPending, roles: existingRoles },
+          outcome: { reusedExisting: false, deduplicated: true, request: sanitizedExisting, roles: existingRoles },
           adminUserIds: [] as string[],
         };
       }
@@ -390,14 +407,22 @@ export class MemberContactsController {
   ) {
     const tenant = req.tenant!;
     const leadId = rawLeadId ? followupUuid(rawLeadId) ?? invalid('leadId 必须是 UUID') : undefined;
-    const allowedStatuses = new Set(['REUSED_EXISTING', 'PENDING_APPROVAL', 'APPROVED', 'EXECUTED', 'REJECTED']);
+    const allowedStatuses = new Set([
+      'REUSED_EXISTING',
+      'PENDING_APPROVAL',
+      'EXECUTING',
+      'APPROVED',
+      'EXECUTED',
+      'EXECUTION_UNCERTAIN',
+      'REJECTED',
+    ]);
     if (status && !allowedStatuses.has(status)) invalid('status 参数不合法');
 
     const rows = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       if (tenant.role !== 'admin') {
         if (leadId) {
           const assignment = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId });
-          if (!assignment.assigned) assignmentRequired();
+          if (!assignment.canAccessLead) assignmentRequired();
         }
         return tx.contactLookupRequest.findMany({
           where: {
@@ -424,7 +449,7 @@ export class MemberContactsController {
     return { data: rows.map(serializeLookupRequest) };
   }
 
-  /** S-156：管理员批准成员的联系人查找请求（可选立即调用引擎执行）。 */
+  /** S-156：管理员批准成员的联系人查找请求（条件更新原子占位 + 稳定幂等键，防止并发与超时重复扣费）。 */
   @Post('contact-lookup-requests/:requestId/approve')
   @UseGuards(AdminGuard)
   async approveLookupRequest(
@@ -438,46 +463,188 @@ export class MemberContactsController {
     if (!parsed.success) invalid('审批参数不合法');
     const { executeNow, decisionNote } = parsed.data;
 
-    const existing = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.contactLookupRequest.findFirst({
+    // 第一步：在事务内先用条件更新占住 PENDING_APPROVAL 行，防止并发双点或超时重试重复调用付费接口。
+    const claimResult = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const current = await tx.contactLookupRequest.findFirst({
         where: { id: requestId, workspaceId: tenant.workspaceId },
-      }),
-    );
-    if (!existing) {
+      });
+      if (!current) return { kind: 'not_found' as const };
+      if (current.status !== 'PENDING_APPROVAL') {
+        return { kind: 'already_handled' as const, status: current.status };
+      }
+
+      const shouldExecute = executeNow && (current.actionKind === 'discover' || current.actionKind === 'enrich');
+      const now = new Date();
+      const claimed = await tx.contactLookupRequest.updateMany({
+        where: { id: current.id, workspaceId: tenant.workspaceId, status: 'PENDING_APPROVAL' },
+        data: shouldExecute
+          ? {
+              status: 'EXECUTING',
+              decidedByUserId: tenant.userId,
+              decisionNote: decisionNote || null,
+            }
+          : {
+              status: 'APPROVED',
+              decidedByUserId: tenant.userId,
+              decisionNote: decisionNote || null,
+              decidedAt: now,
+            },
+      });
+      if (claimed.count === 0) {
+        const fresh = await tx.contactLookupRequest.findFirst({
+          where: { id: current.id, workspaceId: tenant.workspaceId },
+          select: { status: true },
+        });
+        return { kind: 'already_handled' as const, status: fresh?.status ?? 'EXECUTING' };
+      }
+
+      if (!shouldExecute) {
+        const updated = await tx.contactLookupRequest.findFirstOrThrow({
+          where: { id: current.id, workspaceId: tenant.workspaceId },
+        });
+        if (current.requesterUserId !== tenant.userId) {
+          const label = current.companyName ?? current.leadId.slice(0, 8);
+          await tx.notification.create({
+            data: {
+              workspaceId: tenant.workspaceId,
+              userId: current.requesterUserId,
+              type: CONTACT_LOOKUP_DECIDED_NOTIFICATION,
+              refId: current.leadId,
+              title: `管理员已批准「${label}」的联系人查找请求`,
+              titleEn: `An admin approved your contact lookup request for ${label}.`,
+            },
+          });
+        }
+        return { kind: 'approved_only' as const, row: updated };
+      }
+      return { kind: 'claimed_for_execution' as const, row: current };
+    });
+
+    if (claimResult.kind === 'not_found') {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的联系人查找请求' } });
     }
-    if (existing.status !== 'PENDING_APPROVAL') {
+    if (claimResult.kind === 'already_handled') {
+      if (claimResult.status === 'EXECUTING') {
+        throw new ConflictException({
+          error: { code: 'LOOKUP_ALREADY_EXECUTING', message: '该联系人查找请求正在执行中，请勿重复发起付费查找' },
+        });
+      }
+      if (claimResult.status === 'EXECUTION_UNCERTAIN') {
+        throw new ConflictException({
+          error: {
+            code: 'LOOKUP_EXECUTION_UNCERTAIN',
+            message: '上次付费查找超时或结果未确认，请先核实是否已返回联系人结果，请勿盲目重复付费',
+          },
+        });
+      }
       throw new ConflictException({ error: { code: 'REQUEST_ALREADY_DECIDED', message: '该请求已处理，无需重复审批' } });
     }
 
-    let executedAt: Date | null = null;
-    let executionResult: unknown = null;
-    if (executeNow && (existing.actionKind === 'discover' || existing.actionKind === 'enrich')) {
-      const enginePath = existing.actionKind === 'discover'
-        ? `/canonical-companies/${encodeURIComponent(existing.canonicalCompanyId)}/discover-contacts`
-        : `/canonical-companies/${encodeURIComponent(existing.canonicalCompanyId)}/enrich-contacts`;
-      const body = injectPlatformLawfulBasis(
-        existing.actionKind === 'discover' ? { leadId: existing.leadId } : {},
-      );
-      const res = await this.engine.call(tenant, 'POST', enginePath, { body, timeoutMs: 240_000 });
-      if (res.status >= 400) {
-        throw this.engine.clientException(res.status, res.body, res.headers);
+    if (claimResult.kind === 'approved_only') {
+      const updated = claimResult.row;
+      if (updated.requesterUserId !== tenant.userId) {
+        this.realtime?.refreshRecipient(tenant.workspaceId, updated.requesterUserId);
       }
-      executedAt = new Date();
-      executionResult = followupRecord(res.body)?.data ?? null;
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'contacts.lookup_request.approve',
+        target: updated.id,
+        detail: { leadId: updated.leadId, actionKind: updated.actionKind, executed: false },
+      });
+      return { data: { request: serializeLookupRequest(updated) } };
     }
 
-    const nextStatus = executedAt ? 'EXECUTED' : 'APPROVED';
+    // 第二步：已原子占位为 EXECUTING，携带稳定的 attemptId（请求主键 UUID）与 Idempotency-Key 调用引擎。
+    const existing = claimResult.row;
+    const enginePath = existing.actionKind === 'discover'
+      ? `/canonical-companies/${encodeURIComponent(existing.canonicalCompanyId)}/discover-contacts`
+      : `/canonical-companies/${encodeURIComponent(existing.canonicalCompanyId)}/enrich-contacts`;
+    const attemptPassthroughEnabled = Boolean(
+      this.config?.ENGINE_DISCOVER_ATTEMPT_ID_ENABLED || this.config?.ENGINE_RETRY_ATTEMPT_ID_ENABLED,
+    );
+    const rawPayload = existing.actionKind === 'discover'
+      ? { leadId: existing.leadId, ...(attemptPassthroughEnabled ? { attemptId: existing.id } : {}) }
+      : { attemptId: existing.id };
+    const body = injectPlatformLawfulBasis(rawPayload);
+    const idempotencyKey = `contact-lookup:${existing.id}`;
+
+    let res;
+    try {
+      res = await this.engine.call(tenant, 'POST', enginePath, {
+        body,
+        headers: { 'idempotency-key': idempotencyKey },
+        timeoutMs: 240_000,
+      });
+    } catch {
+      // 网络中断或超时不能回退为 PENDING_APPROVAL，避免上游已扣费后被再次触发。
+      await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+        tx.contactLookupRequest.updateMany({
+          where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'EXECUTING' },
+          data: { status: 'EXECUTION_UNCERTAIN', decidedAt: new Date() },
+        }),
+      );
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'contacts.lookup_request.execution_uncertain',
+        target: existing.id,
+        detail: { leadId: existing.leadId, actionKind: existing.actionKind, reason: 'network_or_timeout' },
+      });
+      throw new GatewayTimeoutException({
+        error: {
+          code: 'LOOKUP_EXECUTION_UNCERTAIN',
+          message: '付费联系人查找超时或上游无响应，请求已锁定为待核实，请先核对是否已产生联系人结果，请勿重复付费',
+        },
+      });
+    }
+
+    if (res.status >= 400) {
+      const uncertainUpstream = res.status >= 500 || res.status === 408 || res.status === 409 || res.status === 429;
+      if (uncertainUpstream) {
+        await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+          tx.contactLookupRequest.updateMany({
+            where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'EXECUTING' },
+            data: { status: 'EXECUTION_UNCERTAIN', decidedAt: new Date() },
+          }),
+        );
+        await this.audit.record({
+          realm: 'tenant',
+          actorId: tenant.userId,
+          workspaceId: tenant.workspaceId,
+          action: 'contacts.lookup_request.execution_uncertain',
+          target: existing.id,
+          detail: { leadId: existing.leadId, actionKind: existing.actionKind, upstreamStatus: res.status },
+        });
+      } else {
+        // 明确的前置 4xx 校验失败（未进入扣费执行）：恢复为 PENDING_APPROVAL，避免永久锁死。
+        await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+          tx.contactLookupRequest.updateMany({
+            where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'EXECUTING' },
+            data: { status: 'PENDING_APPROVAL', decidedByUserId: null, decisionNote: null },
+          }),
+        );
+      }
+      throw this.engine.clientException(res.status, res.body, res.headers);
+    }
+
+    const executedAt = new Date();
+    const executionResult = followupRecord(res.body)?.data ?? null;
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const row = await tx.contactLookupRequest.update({
-        where: { id: existing.id },
+      await tx.contactLookupRequest.updateMany({
+        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'EXECUTING' },
         data: {
-          status: nextStatus,
+          status: 'EXECUTED',
           decidedByUserId: tenant.userId,
           decisionNote: decisionNote || null,
-          decidedAt: new Date(),
-          ...(executedAt ? { executedAt } : {}),
+          decidedAt: executedAt,
+          executedAt,
         },
+      });
+      const row = await tx.contactLookupRequest.findFirstOrThrow({
+        where: { id: existing.id, workspaceId: tenant.workspaceId },
       });
       if (existing.requesterUserId !== tenant.userId) {
         const label = existing.companyName ?? existing.leadId.slice(0, 8);
@@ -487,12 +654,8 @@ export class MemberContactsController {
             userId: existing.requesterUserId,
             type: CONTACT_LOOKUP_DECIDED_NOTIFICATION,
             refId: existing.leadId,
-            title: executedAt
-              ? `管理员已批准并执行「${label}」的联系人查找请求`
-              : `管理员已批准「${label}」的联系人查找请求`,
-            titleEn: executedAt
-              ? `An admin approved and ran your contact lookup request for ${label}.`
-              : `An admin approved your contact lookup request for ${label}.`,
+            title: `管理员已批准并执行「${label}」的联系人查找请求`,
+            titleEn: `An admin approved and ran your contact lookup request for ${label}.`,
           },
         });
       }
@@ -508,7 +671,7 @@ export class MemberContactsController {
       workspaceId: tenant.workspaceId,
       action: 'contacts.lookup_request.approve',
       target: existing.id,
-      detail: { leadId: existing.leadId, actionKind: existing.actionKind, executed: Boolean(executedAt) },
+      detail: { leadId: existing.leadId, actionKind: existing.actionKind, executed: true, idempotencyKey },
     });
 
     return {
@@ -533,21 +696,16 @@ export class MemberContactsController {
     if (!parsed.success) invalid('驳回参数不合法');
     const { decisionNote } = parsed.data;
 
-    const existing = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.contactLookupRequest.findFirst({
+    const result = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const current = await tx.contactLookupRequest.findFirst({
         where: { id: requestId, workspaceId: tenant.workspaceId },
-      }),
-    );
-    if (!existing) {
-      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的联系人查找请求' } });
-    }
-    if (existing.status !== 'PENDING_APPROVAL') {
-      throw new ConflictException({ error: { code: 'REQUEST_ALREADY_DECIDED', message: '该请求已处理，无需重复操作' } });
-    }
-
-    const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const row = await tx.contactLookupRequest.update({
-        where: { id: existing.id },
+      });
+      if (!current) return { kind: 'not_found' as const };
+      if (current.status !== 'PENDING_APPROVAL') {
+        return { kind: 'already_handled' as const, status: current.status };
+      }
+      const claimed = await tx.contactLookupRequest.updateMany({
+        where: { id: current.id, workspaceId: tenant.workspaceId, status: 'PENDING_APPROVAL' },
         data: {
           status: 'REJECTED',
           decidedByUserId: tenant.userId,
@@ -555,32 +713,55 @@ export class MemberContactsController {
           decidedAt: new Date(),
         },
       });
-      if (existing.requesterUserId !== tenant.userId) {
-        const label = existing.companyName ?? existing.leadId.slice(0, 8);
+      if (claimed.count === 0) {
+        const fresh = await tx.contactLookupRequest.findFirst({
+          where: { id: current.id, workspaceId: tenant.workspaceId },
+          select: { status: true },
+        });
+        return { kind: 'already_handled' as const, status: fresh?.status ?? 'EXECUTING' };
+      }
+      const row = await tx.contactLookupRequest.findFirstOrThrow({
+        where: { id: current.id, workspaceId: tenant.workspaceId },
+      });
+      if (current.requesterUserId !== tenant.userId) {
+        const label = current.companyName ?? current.leadId.slice(0, 8);
         await tx.notification.create({
           data: {
             workspaceId: tenant.workspaceId,
-            userId: existing.requesterUserId,
+            userId: current.requesterUserId,
             type: CONTACT_LOOKUP_DECIDED_NOTIFICATION,
-            refId: existing.leadId,
+            refId: current.leadId,
             title: `管理员已驳回「${label}」的联系人查找请求`,
             titleEn: `An admin declined your contact lookup request for ${label}.`,
           },
         });
       }
-      return row;
+      return { kind: 'rejected' as const, row };
     });
 
-    if (existing.requesterUserId !== tenant.userId) {
-      this.realtime?.refreshRecipient(tenant.workspaceId, existing.requesterUserId);
+    if (result.kind === 'not_found') {
+      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的联系人查找请求' } });
+    }
+    if (result.kind === 'already_handled') {
+      if (result.status === 'EXECUTING') {
+        throw new ConflictException({
+          error: { code: 'LOOKUP_ALREADY_EXECUTING', message: '该请求正在执行中，无法驳回' },
+        });
+      }
+      throw new ConflictException({ error: { code: 'REQUEST_ALREADY_DECIDED', message: '该请求已处理，无需重复操作' } });
+    }
+
+    const updated = result.row;
+    if (updated.requesterUserId !== tenant.userId) {
+      this.realtime?.refreshRecipient(tenant.workspaceId, updated.requesterUserId);
     }
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'contacts.lookup_request.reject',
-      target: existing.id,
-      detail: { leadId: existing.leadId, actionKind: existing.actionKind },
+      target: updated.id,
+      detail: { leadId: updated.leadId, actionKind: updated.actionKind },
     });
 
     return { data: { request: serializeLookupRequest(updated) } };
@@ -622,18 +803,27 @@ export class MemberContactsController {
         ...(isAdmin ? {} : { ownerMembershipId: membership.id }),
       };
 
-      const [engagements, deliveriesInWeek, projectsInWeek, totalAssignedDeliveries] = await Promise.all([
+      const weekDeliveryWhere: Prisma.FollowupDeliveryWhereInput = {
+        workspaceId: tenant.workspaceId,
+        ...(icpId ? { icpId } : {}),
+        createdAt: { gte: range.start, lt: range.end },
+        engagement: engagementWhere,
+      };
+
+      const [
+        engagements,
+        deliveriesInWeek,
+        weekDeliveredCount,
+        weekContactedCount,
+        projectsInWeek,
+        totalAssignedDeliveries,
+      ] = await Promise.all([
         tx.followupEngagement.findMany({
           where: engagementWhere,
           select: { id: true, state: true, buyerCompanyId: true, productLineId: true },
         }),
         tx.followupDelivery.findMany({
-          where: {
-            workspaceId: tenant.workspaceId,
-            ...(icpId ? { icpId } : {}),
-            createdAt: { gte: range.start, lt: range.end },
-            engagement: engagementWhere,
-          },
+          where: weekDeliveryWhere,
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: 100,
           select: {
@@ -644,6 +834,13 @@ export class MemberContactsController {
             engagement: { select: { state: true, buyerCompanyId: true } },
             qualifiedLead: { select: { snapshot: true } },
             touches: { select: { id: true }, take: 1 },
+          },
+        }),
+        tx.followupDelivery.count({ where: weekDeliveryWhere }),
+        tx.followupDelivery.count({
+          where: {
+            ...weekDeliveryWhere,
+            touches: { some: {} },
           },
         }),
         tx.purchaseProject.count({
@@ -691,7 +888,6 @@ export class MemberContactsController {
       });
 
       const activeEngagements = engagements.filter((e) => !['closed', 'paused'].includes(e.state)).length;
-      const contactedInWeek = items.filter((item) => item.contacted).length;
 
       return {
         week: range.week,
@@ -704,8 +900,8 @@ export class MemberContactsController {
           assignedEngagementsTotal: engagements.length,
           activeEngagementsCount: activeEngagements,
           assignedLeadsTotal: totalAssignedDeliveries,
-          weekDeliveredCount: items.length,
-          weekContactedCount: contactedInWeek,
+          weekDeliveredCount,
+          weekContactedCount,
           weekPurchaseProjectsCount: projectsInWeek,
         },
         items,

@@ -59,6 +59,8 @@
     "suggestionApprove": "Approve",
     "suggestionReject": "Decline",
     "suggestionReviewedApproved": "Suggestion approved.",
+    "suggestionApprovedManualOnboarding": "Onboarding suggestion acknowledged. Complete company setup manually using these details (no profile was auto-created).",
+    "suggestionManualOnboardingHint": "This is a pre-onboarding suggestion; approving acknowledges it without auto-creating a company profile.",
     "suggestionReviewedRejected": "Suggestion declined.",
     "suggestProfileBtn": "Suggest profile edit",
     "mature": "Your first sourcing job is complete. You can update your company profile anytime.",

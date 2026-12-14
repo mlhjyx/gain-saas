@@ -9,10 +9,10 @@
   "adminOnly": "Workspace admins can view named contacts and request enrichment.",
   "restricted": "Contact channels for this lead are currently restricted.",
   "member": {
-    "unassignedTitle": "Lead not assigned to you",
-    "unassignedDesc": "Only members assigned to this lead or workspace admins can view public decision-maker titles, sources, and compliant public company channels. Claim it in Purchase Projects or ask an admin to assign it.",
+    "unassignedTitle": "Lead assigned to another member",
+    "unassignedDesc": "When a lead has an assigned owner, public decision-maker titles, sources, and contact lookup requests are limited to the owner and workspace admins. Public company channels remain visible below.",
     "rolesTitle": "Public decision-maker titles & sources",
-    "rolesSubtitle": "You are assigned to this lead and can review public titles, departments, seniority, and source links. Restricted personal contact details remain governed by admin rules.",
+    "rolesSubtitle": "When assigned to you or unassigned in the workspace, you can review public titles, departments, seniority, and source links. Restricted personal contact details remain governed by admin rules.",
     "rolesEmpty": "No public decision-maker roles are recorded yet. Use the button below to request a contact lookup.",
     "roleFallback": "Public contact role",
     "verifiedChannelHint": "Verified contact path recorded (personal details remain restricted)",
@@ -28,8 +28,10 @@
     "lookupStatus": {
       "REUSED_EXISTING": "Reused existing",
       "PENDING_APPROVAL": "Pending admin approval",
+      "EXECUTING": "Paid lookup running",
       "APPROVED": "Approved",
       "EXECUTED": "Approved & executed",
+      "EXECUTION_UNCERTAIN": "Timed out — verify before retry",
       "REJECTED": "Declined"
     },
     "adminPendingTitle": "Pending member contact lookup requests ({count})",

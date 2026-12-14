@@ -173,15 +173,20 @@ const memberLookupNotice = ref<{ tone: 'info' | 'success' | 'warning'; text: str
 const memberLookupError = ref<string | null>(null);
 let memberContactsSeq = 0;
 
-const memberAssigned = computed(() => {
+const memberCanAccessDecisionMakers = computed(() => {
   if (isAdmin.value) return true;
   if (memberContactsForbidden.value) return false;
-  if (pkg.value?.memberContactAccess) return pkg.value.memberContactAccess.assigned;
-  return memberContacts.value?.assigned === true;
+  const access = pkg.value?.memberContactAccess;
+  if (access) {
+    if (typeof access.canAccessLead === 'boolean') return access.canAccessLead;
+    return access.assigned || !access.hasAssignedOwner;
+  }
+  if (memberContacts.value) {
+    if (typeof memberContacts.value.canAccessLead === 'boolean') return memberContacts.value.canAccessLead;
+    return memberContacts.value.assigned || !memberContacts.value.hasAssignedOwner;
+  }
+  return true;
 });
-const canAccessCompanyChannels = computed(() =>
-  !contactRestricted.value && (isAdmin.value || memberAssigned.value),
-);
 const canReadNamedContacts = computed(() => isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
 
 async function loadMemberContacts(options: { silent?: boolean } = {}): Promise<void> {
@@ -194,7 +199,7 @@ async function loadMemberContacts(options: { silent?: boolean } = {}): Promise<v
     memberContactsLoading.value = false;
     return;
   }
-  if (pkg.value?.memberContactAccess?.channelsRestrictedByAssignment) {
+  if (pkg.value?.memberContactAccess?.canAccessLead === false) {
     memberContacts.value = null;
     memberContactsForbidden.value = true;
     memberContactsLoading.value = false;
@@ -205,7 +210,7 @@ async function loadMemberContacts(options: { silent?: boolean } = {}): Promise<v
     const res = await gainosApi.memberLeadContacts(id);
     if (seq !== memberContactsSeq || disposed) return;
     memberContacts.value = res;
-    memberContactsForbidden.value = !res.assigned;
+    memberContactsForbidden.value = res.canAccessLead === false;
   } catch (err) {
     if (seq !== memberContactsSeq || disposed) return;
     const status = (err as { response?: { status?: number } })?.response?.status;
@@ -1920,19 +1925,18 @@ watch(leadId, () => {
                     <LeadContactCompany :key="pkg.lead_id" :lead="pkg" />
                   </GsCard>
                   <Alert
-                    v-if="accessLoaded && !isAdmin && !memberAssigned"
+                    v-if="accessLoaded && !isAdmin && !memberCanAccessDecisionMakers"
                     :description="$t('gainosContactOverview.member.unassignedDesc')"
                     :message="$t('gainosContactOverview.member.unassignedTitle')"
                     data-gs="member-lead-unassigned-notice"
                     show-icon
                     type="info"
                   />
-                  <template v-else>
-                    <GsCard
-                      v-if="!isAdmin && !contactRestricted"
-                      data-gs="member-decision-makers"
-                      padding="20px"
-                    >
+                  <GsCard
+                    v-else-if="!isAdmin && !contactRestricted"
+                    data-gs="member-decision-makers"
+                    padding="20px"
+                  >
                       <div class="grid gap-4">
                         <header class="flex flex-wrap items-start justify-between gap-3">
                           <div class="grid gap-1">
@@ -2070,7 +2074,9 @@ watch(leadId, () => {
                                     ? 'success'
                                     : reqItem.status === 'REJECTED'
                                       ? 'danger'
-                                      : 'info'
+                                      : reqItem.status === 'EXECUTION_UNCERTAIN'
+                                        ? 'warning'
+                                        : 'info'
                                 "
                               >
                                 {{ memberLookupStatusLabel(reqItem.status) }}
@@ -2081,20 +2087,19 @@ watch(leadId, () => {
                       </div>
                     </GsCard>
 
-                    <LeadCompanyChannels
-                      :can-manage-suppression="isAdmin"
-                      :groups="companyChannelGroups"
-                      :legal-note="pkg.suggested_contact_path?.legal_note"
-                      :restricted="contactRestricted"
-                      @suppression-updated="onSuppressionUpdated"
-                    />
-                    <p
-                      v-if="!contactRestricted && pkg.published_number_summary && (pkg.published_number_summary.hotline_count || pkg.published_number_summary.unverified_count)"
-                      class="m-0 text-sm text-[var(--gs-fg-muted)]" data-gs="published-number-summary"
-                    >
-                      {{ $t('gainosContactOverview.published.summary', { hotlines: pkg.published_number_summary.hotline_count, unverified: pkg.published_number_summary.unverified_count }) }}
-                    </p>
-                  </template>
+                  <LeadCompanyChannels
+                    :can-manage-suppression="isAdmin"
+                    :groups="companyChannelGroups"
+                    :legal-note="pkg.suggested_contact_path?.legal_note"
+                    :restricted="contactRestricted"
+                    @suppression-updated="onSuppressionUpdated"
+                  />
+                  <p
+                    v-if="!contactRestricted && pkg.published_number_summary && (pkg.published_number_summary.hotline_count || pkg.published_number_summary.unverified_count)"
+                    class="m-0 text-sm text-[var(--gs-fg-muted)]" data-gs="published-number-summary"
+                  >
+                    {{ $t('gainosContactOverview.published.summary', { hotlines: pkg.published_number_summary.hotline_count, unverified: pkg.published_number_summary.unverified_count }) }}
+                  </p>
                 </template>
               </div>
             </TabPane>
@@ -2206,9 +2211,9 @@ watch(leadId, () => {
             </TabPane>
           </Tabs>
 
-          <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态。 -->
+          <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态（保留合规拦截提示与全成员可用）。 -->
           <T0OutreachPanel
-            v-if="outreachOpenedFor === pkg.lead_id && canAccessCompanyChannels"
+            v-if="outreachOpenedFor === pkg.lead_id"
             ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
@@ -2390,17 +2395,10 @@ watch(leadId, () => {
             </div>
           </section>
 
-          <!-- 获分配成员与管理员可见的公司公开渠道摘要（S-154） -->
+          <!-- 全空间成员与管理员可见的公司公开渠道摘要（S-154，不因分配收窄） -->
           <section class="ld-insp__sec" data-gs="contact-paths">
             <h2 class="ld-insp__title">{{ $t(pkg.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
-            <p
-              v-if="accessLoaded && !isAdmin && !memberAssigned"
-              class="m-0 text-xs text-[var(--gs-fg-muted)]"
-              data-gs="inspector-unassigned-channels"
-            >
-              {{ $t('gainosContactOverview.member.unassignedTitle') }}
-            </p>
-            <div v-else-if="hasAnyContactPath" class="grid gap-2.5">
+            <div v-if="hasAnyContactPath" class="grid gap-2.5">
               <div v-if="companyEmails.length > 0" class="grid gap-1">
                 <p class="m-0 text-[11.5px] font-medium text-[var(--gs-fg-muted)]">
                   {{ $t('gainos.leads.channelEmailsTitle') }}

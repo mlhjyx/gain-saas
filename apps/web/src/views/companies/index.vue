@@ -1558,6 +1558,7 @@ async function saveEdit(): Promise<void> {
         await gainosApi.submitOnboardingSuggestion({
           ...payload,
           companyId,
+          ...(company.version !== undefined ? { expectedVersion: company.version } : {}),
           kind: 'profile_update',
         });
       }

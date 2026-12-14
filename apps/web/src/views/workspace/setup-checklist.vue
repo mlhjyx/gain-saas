@@ -85,6 +85,9 @@ async function submitMemberOnboardingSuggestion(): Promise<void> {
   const payload = {
     kind: (companyId.value ? 'profile_update' : 'onboarding') as 'onboarding' | 'profile_update',
     ...(companyId.value ? { companyId: companyId.value } : {}),
+    ...(companyId.value && primaryCompany.value?.version !== undefined
+      ? { expectedVersion: primaryCompany.value.version }
+      : {}),
     ...(suggestForm.name.trim() ? { name: suggestForm.name.trim() } : {}),
     ...(suggestForm.website.trim() ? { website: suggestForm.website.trim() } : {}),
     ...(suggestForm.industry.trim() ? { industry: suggestForm.industry.trim() } : {}),
@@ -126,14 +129,25 @@ async function submitMemberOnboardingSuggestion(): Promise<void> {
   }
 }
 
-async function reviewMemberSuggestion(id: string, decision: 'approve' | 'reject'): Promise<void> {
+async function reviewMemberSuggestion(item: OnboardingSuggestionView, decision: 'approve' | 'reject'): Promise<void> {
   if (reviewingSuggestionId.value) return;
-  reviewingSuggestionId.value = id;
+  reviewingSuggestionId.value = item.id;
   try {
-    await gainosApi.reviewOnboardingSuggestion(id, decision);
-    feedback.message.success(
-      $t(decision === 'approve' ? 'gainosOb.setup.suggestionReviewedApproved' : 'gainosOb.setup.suggestionReviewedRejected'),
-    );
+    const res = await gainosApi.reviewOnboardingSuggestion(item.id, decision, {
+      ...(decision === 'approve' && item.companyId && primaryCompany.value?.version !== undefined
+        ? { expectedVersion: primaryCompany.value.version }
+        : {}),
+    });
+    if (decision === 'reject') {
+      feedback.message.success($t('gainosOb.setup.suggestionReviewedRejected'));
+    } else if (res.appliedToEngine) {
+      feedback.message.success($t('gainos.companies.profileSuggestionApproved'));
+      emit('companySaved');
+    } else if (res.requiresManualOnboarding) {
+      feedback.message.info($t('gainosOb.setup.suggestionApprovedManualOnboarding'));
+    } else {
+      feedback.message.success($t('gainosOb.setup.suggestionReviewedApproved'));
+    }
     await loadOnboardingSuggestions();
   } catch (err) {
     feedback.message.error(failureText(err).title);
@@ -466,14 +480,14 @@ const buyerProfiles = computed(() => ({
               :loading="reviewingSuggestionId === item.id"
               size="small"
               type="primary"
-              @click="reviewMemberSuggestion(item.id, 'approve')"
+              @click="reviewMemberSuggestion(item, 'approve')"
             >
               {{ $t('gainosOb.setup.suggestionApprove') }}
             </Button>
             <Button
               :disabled="Boolean(reviewingSuggestionId)"
               size="small"
-              @click="reviewMemberSuggestion(item.id, 'reject')"
+              @click="reviewMemberSuggestion(item, 'reject')"
             >
               {{ $t('gainosOb.setup.suggestionReject') }}
             </Button>

@@ -59,6 +59,8 @@
     "suggestionApprove": "确认采纳",
     "suggestionReject": "驳回",
     "suggestionReviewedApproved": "已确认该建议。",
+    "suggestionApprovedManualOnboarding": "已确认收到建档建议，请按建议内容在启航向导中完成建档（未自动创建企业档案）。",
+    "suggestionManualOnboardingHint": "该条为建档前建议，批准后仅记录确认，不会自动创建企业档案。",
     "suggestionReviewedRejected": "已驳回该建议。",
     "suggestProfileBtn": "提交资料修改建议",
     "mature": "已完成首次寻源，随时可以回到企业档案补充资料。",

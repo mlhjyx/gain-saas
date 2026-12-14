@@ -279,6 +279,13 @@ export class OnboardingController {
       : typeof body.companyId === 'string'
         ? followupUuid(body.companyId) ?? invalid('companyId 必须是 UUID')
         : invalid('companyId 必须是 UUID');
+    let baseVersion: number | null = null;
+    if (body.expectedVersion !== undefined && body.expectedVersion !== null) {
+      if (typeof body.expectedVersion !== 'number' || !Number.isInteger(body.expectedVersion) || body.expectedVersion <= 0) {
+        return invalid('expectedVersion 必须是正整数');
+      }
+      baseVersion = body.expectedVersion;
+    }
     const note = body.note === undefined || body.note === null
       ? null
       : typeof body.note === 'string' && body.note.trim().length <= 500
@@ -347,12 +354,26 @@ export class OnboardingController {
       return invalid('请至少提供一项修改或建档建议内容');
     }
 
+    // 针对已有企业的修改建议，未传 expectedVersion 时尽力读取当前档案版本，供管理员采纳前核对是否过期。
+    if (companyId && baseVersion === null) {
+      try {
+        const companyRes = await this.callEngine(tenant, 'GET', `/companies/${encodeURIComponent(companyId)}`);
+        const liveVersion = (companyRes.body as { data?: { version?: unknown } } | null)?.data?.version;
+        if (companyRes.status < 400 && typeof liveVersion === 'number' && Number.isInteger(liveVersion) && liveVersion > 0) {
+          baseVersion = liveVersion;
+        }
+      } catch {
+        // 引擎短暂不可读时不阻断成员提交，采纳阶段仍会实时核验并写入。
+      }
+    }
+
     const { created, adminIds } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const row = await tx.companyOnboardingSuggestion.create({
         data: {
           id: randomUUID(),
           workspaceId: tenant.workspaceId,
           companyId,
+          baseVersion,
           kind,
           payload: payload as Prisma.InputJsonObject,
           note,
@@ -400,6 +421,7 @@ export class OnboardingController {
       data: {
         id: created.id,
         companyId: created.companyId,
+        baseVersion: created.baseVersion,
         kind: created.kind,
         payload: created.payload,
         note: created.note,
@@ -422,7 +444,7 @@ export class OnboardingController {
     @Query('companyId') rawCompanyId?: string,
   ) {
     const tenant = req.tenant!;
-    const allowed = new Set(['PENDING', 'APPROVED', 'REJECTED']);
+    const allowed = new Set(['PENDING', 'APPLYING', 'APPROVED', 'REJECTED']);
     if (status && !allowed.has(status)) {
       throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'status 参数无效' } });
     }
@@ -447,6 +469,7 @@ export class OnboardingController {
       data: rows.map((row) => ({
         id: row.id,
         companyId: row.companyId,
+        baseVersion: row.baseVersion,
         kind: row.kind,
         payload: row.payload,
         note: row.note,
@@ -461,7 +484,12 @@ export class OnboardingController {
     };
   }
 
-  /** S-150：管理员确认/采纳成员提交的建档或资料修改建议。 */
+  /**
+   * S-150：管理员确认/采纳成员提交的建档或资料修改建议。
+   * - 针对已有企业（含 ACTIVE 已生效企业）：必须带版本核对并走管理员同路径 PATCH /companies/:id 真实写入，
+   *   版本不一致或引擎写入失败时回滚为 PENDING，绝不标记已采纳，也不通知成员已采纳；
+   * - 针对尚未建档的 onboarding 建议：明确标记 requiresManualOnboarding=true，由管理员按建议完成建档。
+   */
   @Post('suggestions/:suggestionId/approve')
   async approveSuggestion(
     @Req() req: Request,
@@ -474,39 +502,180 @@ export class OnboardingController {
     if (!suggestionId) throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'suggestionId 必须是 UUID' } });
     const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
     const decisionNote = typeof body.decisionNote === 'string' ? body.decisionNote.trim().slice(0, 500) || null : null;
-    const applyPatch = body.applyPatch === true;
+    let callerExpectedVersion: number | null = null;
+    if (body.expectedVersion !== undefined && body.expectedVersion !== null) {
+      if (typeof body.expectedVersion !== 'number' || !Number.isInteger(body.expectedVersion) || body.expectedVersion <= 0) {
+        throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'expectedVersion 必须是正整数' } });
+      }
+      callerExpectedVersion = body.expectedVersion;
+    }
 
-    const existing = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.companyOnboardingSuggestion.findFirst({
+    // 第一步：原子占位，避免两位管理员同时采纳同一条建议。
+    const claim = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const existing = await tx.companyOnboardingSuggestion.findFirst({
         where: { id: suggestionId, workspaceId: tenant.workspaceId },
-      }),
-    );
-    if (!existing) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的资料修改建议' } });
-    if (existing.status !== 'PENDING') {
+      });
+      if (!existing) return { kind: 'not_found' as const };
+      if (existing.status === 'APPLYING') return { kind: 'applying' as const };
+      if (existing.status !== 'PENDING') return { kind: 'decided' as const };
+      if (existing.kind === 'profile_update' && !existing.companyId) {
+        return { kind: 'missing_company' as const };
+      }
+
+      const requiresEngineSync = Boolean(existing.companyId);
+      const claimed = await tx.companyOnboardingSuggestion.updateMany({
+        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'PENDING' },
+        data: requiresEngineSync
+          ? { status: 'APPLYING' }
+          : {
+              status: 'APPROVED',
+              decidedByUserId: tenant.userId,
+              decisionNote,
+              decidedAt: new Date(),
+            },
+      });
+      if (claimed.count === 0) {
+        const fresh = await tx.companyOnboardingSuggestion.findFirst({
+          where: { id: existing.id, workspaceId: tenant.workspaceId },
+          select: { status: true },
+        });
+        return fresh?.status === 'APPLYING' ? { kind: 'applying' as const } : { kind: 'decided' as const };
+      }
+
+      if (!requiresEngineSync) {
+        const updated = await tx.companyOnboardingSuggestion.findFirstOrThrow({
+          where: { id: existing.id, workspaceId: tenant.workspaceId },
+        });
+        if (existing.submitterUserId !== tenant.userId) {
+          await tx.notification.create({
+            data: {
+              workspaceId: tenant.workspaceId,
+              userId: existing.submitterUserId,
+              type: ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+              refId: existing.id,
+              title: '管理员已确认收到你提交的建档建议，将在建档时核对采用',
+              titleEn: 'An admin acknowledged your company onboarding suggestion.',
+            },
+          });
+        }
+        return { kind: 'onboarding_approved' as const, row: updated };
+      }
+      return { kind: 'claimed_for_apply' as const, row: existing };
+    });
+
+    if (claim.kind === 'not_found') {
+      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的资料修改建议' } });
+    }
+    if (claim.kind === 'missing_company') {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '企业资料修改建议缺少有效的 companyId' } });
+    }
+    if (claim.kind === 'applying') {
+      throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_APPLYING', message: '另一位管理员正在写入该企业资料建议，请稍后刷新' } });
+    }
+    if (claim.kind === 'decided') {
       throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_DECIDED', message: '该建议已处理' } });
     }
 
-    let appliedToEngine = false;
-    if (applyPatch && existing.companyId && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)) {
-      const p = existing.payload as Record<string, unknown>;
-      const patchBody: Record<string, unknown> = {};
-      for (const key of ['name', 'website', 'industry', 'industryCode', 'businessEmail', 'targetMarkets', 'productDescription']) {
-        if (p[key] !== undefined) patchBody[key] = p[key];
+    if (claim.kind === 'onboarding_approved') {
+      const updated = claim.row;
+      if (updated.submitterUserId !== tenant.userId) {
+        this.realtime?.refreshRecipient(tenant.workspaceId, updated.submitterUserId);
       }
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'onboarding.suggestion.approve',
+        target: updated.id,
+        detail: { kind: updated.kind, companyId: null, appliedToEngine: false, requiresManualOnboarding: true },
+      });
+      return {
+        data: {
+          id: updated.id,
+          companyId: updated.companyId,
+          baseVersion: updated.baseVersion,
+          kind: updated.kind,
+          payload: updated.payload,
+          note: updated.note,
+          status: updated.status,
+          decidedAt: updated.decidedAt?.toISOString() ?? null,
+          appliedToEngine: false,
+          requiresManualOnboarding: true,
+          unappliedFields: [] as string[],
+        },
+      };
+    }
+
+    // 第二步：已有企业（含 ACTIVE）先读取实时档案做版本核对，再经管理员同路径 PATCH /companies/:id 真实写入。
+    const existing = claim.row;
+    const companyId = existing.companyId!;
+    const rawPayload = existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)
+      ? (existing.payload as Record<string, unknown>)
+      : {};
+    const patchBody: Record<string, unknown> = {};
+    for (const key of ['name', 'website', 'industry', 'industryCode', 'businessEmail', 'targetMarkets', 'productDescription']) {
+      if (rawPayload[key] !== undefined) patchBody[key] = rawPayload[key];
+    }
+    const unappliedFields: string[] = [];
+    if (Array.isArray(rawPayload.products) && rawPayload.products.length > 0) {
+      unappliedFields.push('products');
+    }
+
+    let appliedToEngine = false;
+    let updatedCompanyVersion: number | null = null;
+    try {
+      const liveRes = await this.callEngine(tenant, 'GET', `/companies/${encodeURIComponent(companyId)}`);
+      if (liveRes.status >= 400) {
+        throw this.engine.clientException(liveRes.status, liveRes.body, liveRes.headers);
+      }
+      const liveCompany = (liveRes.body as { data?: { version?: unknown } } | null)?.data;
+      const liveVersion = typeof liveCompany?.version === 'number' && Number.isInteger(liveCompany.version)
+        ? liveCompany.version
+        : null;
+      if (callerExpectedVersion !== null && liveVersion !== null && liveVersion !== callerExpectedVersion) {
+        throw new ConflictException({
+          error: {
+            code: 'PROFILE_SUGGESTION_STALE',
+            message: '企业档案版本已变化，请刷新查看最新档案后再决定是否采纳',
+          },
+        });
+      }
+      if (existing.baseVersion !== null && liveVersion !== null && liveVersion !== existing.baseVersion) {
+        throw new ConflictException({
+          error: {
+            code: 'PROFILE_SUGGESTION_STALE',
+            message: '自成员提交建议后企业档案已发生更新，请驳回该建议并按当前档案重新提交',
+          },
+        });
+      }
+
       if (Object.keys(patchBody).length > 0) {
-        const res = await this.callEngine(tenant, 'PATCH', `/companies/${encodeURIComponent(existing.companyId)}`, {
+        const patchRes = await this.callEngine(tenant, 'PATCH', `/companies/${encodeURIComponent(companyId)}`, {
           body: patchBody,
         });
-        if (res.status >= 400) {
-          throw this.engine.clientException(res.status, res.body, res.headers);
+        if (patchRes.status >= 400) {
+          throw this.engine.clientException(patchRes.status, patchRes.body, patchRes.headers);
         }
         appliedToEngine = true;
+        const patchedVersion = (patchRes.body as { data?: { version?: unknown } } | null)?.data?.version;
+        if (typeof patchedVersion === 'number' && Number.isInteger(patchedVersion)) {
+          updatedCompanyVersion = patchedVersion;
+        }
       }
+    } catch (err) {
+      // 任何版本冲突或引擎写入失败都必须回退为 PENDING，不能对任何一方标记或通知「已采纳」。
+      await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+        tx.companyOnboardingSuggestion.updateMany({
+          where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'APPLYING' },
+          data: { status: 'PENDING' },
+        }),
+      );
+      throw err;
     }
 
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const row = await tx.companyOnboardingSuggestion.update({
-        where: { id: existing.id },
+      await tx.companyOnboardingSuggestion.updateMany({
+        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'APPLYING' },
         data: {
           status: 'APPROVED',
           decidedByUserId: tenant.userId,
@@ -514,15 +683,22 @@ export class OnboardingController {
           decidedAt: new Date(),
         },
       });
+      const row = await tx.companyOnboardingSuggestion.findFirstOrThrow({
+        where: { id: existing.id, workspaceId: tenant.workspaceId },
+      });
       if (existing.submitterUserId !== tenant.userId) {
         await tx.notification.create({
           data: {
             workspaceId: tenant.workspaceId,
             userId: existing.submitterUserId,
             type: ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
-            refId: existing.companyId ?? existing.id,
-            title: '管理员已确认你提交的企业资料建议',
-            titleEn: 'An admin approved your company profile suggestion.',
+            refId: companyId,
+            title: appliedToEngine
+              ? '管理员已采纳你的企业资料建议并更新档案'
+              : '管理员已确认你提交的企业资料补充说明',
+            titleEn: appliedToEngine
+              ? 'An admin approved your company profile suggestion and updated the profile.'
+              : 'An admin reviewed your company profile note.',
           },
         });
       }
@@ -538,19 +714,29 @@ export class OnboardingController {
       workspaceId: tenant.workspaceId,
       action: 'onboarding.suggestion.approve',
       target: existing.id,
-      detail: { kind: existing.kind, companyId: existing.companyId, appliedToEngine },
+      detail: {
+        kind: existing.kind,
+        companyId,
+        appliedToEngine,
+        unappliedFields,
+        updatedCompanyVersion,
+      },
     });
 
     return {
       data: {
         id: updated.id,
         companyId: updated.companyId,
+        baseVersion: updated.baseVersion,
         kind: updated.kind,
         payload: updated.payload,
         note: updated.note,
         status: updated.status,
         decidedAt: updated.decidedAt?.toISOString() ?? null,
         appliedToEngine,
+        requiresManualOnboarding: false,
+        unappliedFields,
+        ...(updatedCompanyVersion !== null ? { updatedCompanyVersion } : {}),
       },
     };
   }
@@ -569,25 +755,31 @@ export class OnboardingController {
     const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
     const decisionNote = typeof body.decisionNote === 'string' ? body.decisionNote.trim().slice(0, 500) || null : null;
 
-    const existing = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.companyOnboardingSuggestion.findFirst({
+    const result = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const existing = await tx.companyOnboardingSuggestion.findFirst({
         where: { id: suggestionId, workspaceId: tenant.workspaceId },
-      }),
-    );
-    if (!existing) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的资料修改建议' } });
-    if (existing.status !== 'PENDING') {
-      throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_DECIDED', message: '该建议已处理' } });
-    }
-
-    const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const row = await tx.companyOnboardingSuggestion.update({
-        where: { id: existing.id },
+      });
+      if (!existing) return { kind: 'not_found' as const };
+      if (existing.status === 'APPLYING') return { kind: 'applying' as const };
+      if (existing.status !== 'PENDING') return { kind: 'decided' as const };
+      const claimed = await tx.companyOnboardingSuggestion.updateMany({
+        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'PENDING' },
         data: {
           status: 'REJECTED',
           decidedByUserId: tenant.userId,
           decisionNote,
           decidedAt: new Date(),
         },
+      });
+      if (claimed.count === 0) {
+        const fresh = await tx.companyOnboardingSuggestion.findFirst({
+          where: { id: existing.id, workspaceId: tenant.workspaceId },
+          select: { status: true },
+        });
+        return fresh?.status === 'APPLYING' ? { kind: 'applying' as const } : { kind: 'decided' as const };
+      }
+      const row = await tx.companyOnboardingSuggestion.findFirstOrThrow({
+        where: { id: existing.id, workspaceId: tenant.workspaceId },
       });
       if (existing.submitterUserId !== tenant.userId) {
         await tx.notification.create({
@@ -601,25 +793,37 @@ export class OnboardingController {
           },
         });
       }
-      return row;
+      return { kind: 'rejected' as const, row };
     });
 
-    if (existing.submitterUserId !== tenant.userId) {
-      this.realtime?.refreshRecipient(tenant.workspaceId, existing.submitterUserId);
+    if (result.kind === 'not_found') {
+      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的资料修改建议' } });
+    }
+    if (result.kind === 'applying') {
+      throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_APPLYING', message: '另一位管理员正在采纳该建议，无法驳回' } });
+    }
+    if (result.kind === 'decided') {
+      throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_DECIDED', message: '该建议已处理' } });
+    }
+
+    const updated = result.row;
+    if (updated.submitterUserId !== tenant.userId) {
+      this.realtime?.refreshRecipient(tenant.workspaceId, updated.submitterUserId);
     }
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'onboarding.suggestion.reject',
-      target: existing.id,
-      detail: { kind: existing.kind, companyId: existing.companyId },
+      target: updated.id,
+      detail: { kind: updated.kind, companyId: updated.companyId },
     });
 
     return {
       data: {
         id: updated.id,
         companyId: updated.companyId,
+        baseVersion: updated.baseVersion,
         kind: updated.kind,
         status: updated.status,
         decisionNote: updated.decisionNote,

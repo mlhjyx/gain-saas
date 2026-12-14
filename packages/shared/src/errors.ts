@@ -1328,13 +1328,43 @@ export const ENGINE_ERROR_COPY = {
     },
   },
   LEAD_ASSIGNMENT_REQUIRED: {
-    title: '该线索尚未分配给你',
-    why: '仅获分配该线索的成员或空间管理员可查看决策人公开职务、来源与公司联系渠道。',
-    next: '请先在采购项目领取跟进，或联系管理员为你分配该线索。',
+    title: '该线索已由其他成员负责',
+    why: '线索已有负责人时，决策人公开职务、来源与联系人查找请求仅负责人和空间管理员可用；公司公开渠道仍可正常查看。',
+    next: '如需查看或跟进，请联系管理员调整负责人。',
     en: {
-      title: 'Lead assignment required',
-      why: 'Only members assigned to this lead or workspace admins can view public decision-maker roles, sources, and company channels.',
-      next: 'Claim the lead in Purchase Projects or ask an admin to assign it to you.',
+      title: 'Lead is assigned to another member',
+      why: 'When a lead has an assigned owner, public decision-maker roles, sources, and contact lookup requests are limited to the owner and admins. Public company channels remain visible.',
+      next: 'Ask a workspace admin to reassign the lead if you need access.',
+    },
+  },
+  LOOKUP_ALREADY_EXECUTING: {
+    title: '该联系人查找请求正在执行中',
+    why: '已有管理员触发了本次付费查找，系统已锁定请求以防重复扣费。',
+    next: '请稍后刷新联系人面板查看执行结果，不要重复点击。',
+    en: {
+      title: 'This contact lookup request is already running',
+      why: 'Another admin already started this paid lookup, and the request is locked to prevent duplicate charges.',
+      next: 'Refresh the contacts panel shortly instead of clicking again.',
+    },
+  },
+  LOOKUP_EXECUTION_UNCERTAIN: {
+    title: '付费联系人查找超时或结果未确认',
+    why: '上游执行结果尚未确认，系统已锁定该请求以防重复扣费。',
+    next: '请先刷新并核实是否已返回联系人结果；确认未执行后再由管理员重新发起。',
+    en: {
+      title: 'Paid contact lookup timed out or returned an uncertain state',
+      why: 'The upstream execution state could not be confirmed, so the request is locked to prevent duplicate billing.',
+      next: 'Refresh and check whether contacts were added before initiating any new lookup.',
+    },
+  },
+  SUGGESTION_ALREADY_APPLYING: {
+    title: '该资料建议正在写入中',
+    why: '另一位管理员正在将这条建议写入企业档案。',
+    next: '请稍后刷新页面查看最新档案。',
+    en: {
+      title: 'This profile suggestion is already being applied',
+      why: 'Another admin is currently writing this suggestion to the company profile.',
+      next: 'Refresh the page shortly to see the updated profile.',
     },
   },
   CONTACT_ACCESS_RESTRICTED: {

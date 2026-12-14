@@ -751,9 +751,10 @@ async function loadPendingLookupRequests(): Promise<void> {
   try {
     const rows = await gainosApi.listContactLookupRequests({
       leadId: props.lead.lead_id,
-      status: 'PENDING_APPROVAL',
     });
-    pendingLookupRequests.value = Array.isArray(rows) ? rows : [];
+    pendingLookupRequests.value = (Array.isArray(rows) ? rows : []).filter((row) =>
+      row.status === 'PENDING_APPROVAL' || row.status === 'EXECUTING' || row.status === 'EXECUTION_UNCERTAIN',
+    );
   } catch {
     pendingLookupRequests.value = [];
   }
@@ -790,6 +791,7 @@ async function decideMemberLookupRequest(
     await loadPendingLookupRequests();
   } catch (err) {
     actionError.value = failureText(err);
+    await loadPendingLookupRequests();
   } finally {
     lookupDecisionBusy.value = null;
   }
@@ -1174,10 +1176,19 @@ defineExpose({
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--gs-border)] px-3 py-2 text-xs"
             >
               <div class="grid gap-0.5">
-                <span>{{ reqItem.actionKind }} · {{ formatDateTime(reqItem.createdAt) }}</span>
+                <span>
+                  {{ reqItem.actionKind }} · {{ formatDateTime(reqItem.createdAt) }}
+                  <GsTag
+                    v-if="reqItem.status !== 'PENDING_APPROVAL'"
+                    class="ml-1.5"
+                    :tone="reqItem.status === 'EXECUTION_UNCERTAIN' ? 'warning' : 'info'"
+                  >
+                    {{ $t(`gainosContactOverview.member.lookupStatus.${reqItem.status}` as Parameters<typeof $t>[0]) }}
+                  </GsTag>
+                </span>
                 <span v-if="reqItem.note" class="text-[var(--gs-fg-muted)]">{{ reqItem.note }}</span>
               </div>
-              <Space :size="6" wrap>
+              <Space v-if="reqItem.status === 'PENDING_APPROVAL'" :size="6" wrap>
                 <Button
                   :loading="lookupDecisionBusy === reqItem.id"
                   :disabled="Boolean(lookupDecisionBusy)"
