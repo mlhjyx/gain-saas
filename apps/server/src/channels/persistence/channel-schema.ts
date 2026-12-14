@@ -25,6 +25,7 @@ import { tiktokPlatformMigration } from './tiktok-platform-migration.js';
 import { xPlatformMigration } from './x-platform-migration.js';
 import { workspaceAssetPurgeMigration } from './workspace-asset-purge-migration.js';
 import { postEngagementMigration } from './post-engagement-migration.js';
+import { postTrendPointsMigration } from './post-trend-points-migration.js';
 
 export const channelMigrations = [
   {
@@ -151,6 +152,11 @@ export const channelMigrations = [
     version: 25,
     sql: postEngagementMigration,
     checksum: createHash('sha256').update(postEngagementMigration).digest('hex'),
+  },
+  {
+    version: 26,
+    sql: postTrendPointsMigration,
+    checksum: createHash('sha256').update(postTrendPointsMigration).digest('hex'),
   },
 ] as const;
 
