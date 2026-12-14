@@ -72,7 +72,7 @@ export class OutreachUnsubscribeService {
       }),
     );
     await this.audit.record({
-      realm: 'tenant',
+      realm: tenant.senderActor ? 'service' : 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'outreach.unsubscribe_token.issued',

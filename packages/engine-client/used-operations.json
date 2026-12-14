@@ -975,6 +975,7 @@
       "method": "POST",
       "path": "/api/v1/outreach/dnc/check",
       "sources": [
+        "apps/server/src/followup/draft-source.ts",
         "apps/server/src/outreach/outreach-dnc.checker.ts"
       ]
     },

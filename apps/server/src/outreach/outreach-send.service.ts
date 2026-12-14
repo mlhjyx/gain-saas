@@ -20,7 +20,7 @@ import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
-import type { FollowupServiceActor } from '../followup/service-principals.service.js';
+import { requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { isOutreachServiceActor, requireOutreachUser } from './outreach-actor.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -64,6 +64,7 @@ import { sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendControls } from './outreach-send-controls.js';
 import {
+  isPermanentBounceCode,
   isSmtpBounceWritebackStep,
   OUTREACH_SANDBOX_MAILBOX,
   OUTREACH_TRANSPORT,
@@ -75,7 +76,7 @@ import {
 } from './outreach-smtp.transport.js';
 import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
-import { heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts, reviewAddressKey } from './outreach-recipient-review.store.js';
 
 const OPTED_OUT_CODE = 'OUTREACH_OPTED_OUT';
 
@@ -1072,12 +1073,16 @@ export class OutreachSendService {
     options: SendBatchOptions,
   ): Promise<OutreachSendSummary> {
     if (isOutreachServiceActor(tenant)) {
-      // The current engine DNC read needs compliance:manage. A service job has no user scopes.
-      throw new ServiceUnavailableException({ error: {
-        code: 'OUTREACH_DNC_SERVICE_AUTH_REQUIRED', message: '后台发送等待专用禁联检查权限',
-      } });
+      const actor = tenant;
+      if (!options.claims?.length || options.issueOnSend ||
+          options.claims.some(job => job.workspaceId !== actor.workspaceId || job.batchId !== batchId)) {
+        conflict('OUTREACH_JOB_SCOPE_MISMATCH', '后台发送必须绑定当前空间和批次的已认领作业');
+      }
+      await this.prisma.withWorkspace(actor.workspaceId, tx => requireServiceActor(tx, actor, 'outreach_send'));
+      tenant = { workspaceId: actor.workspaceId, userId: actor.principalId, role: 'member', senderActor: actor };
+    } else {
+      requireOutreachUser(tenant);
     }
-    requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
     options.signal?.throwIfAborted();
 
@@ -1168,7 +1173,7 @@ export class OutreachSendService {
         }),
       );
       await this.audit.record({
-        realm: 'tenant',
+        realm: tenant.senderActor ? 'service' : 'tenant',
         actorId: tenant.userId,
         workspaceId: tenant.workspaceId,
         action: 'outreach.batch.send_override_requested',
@@ -1700,7 +1705,8 @@ export class OutreachSendService {
             status: 'FAILED',
             error: message.slice(0, 1000),
             latencyMs: Date.now() - attemptStartedAt,
-          });
+          }, !sandbox && notSent && telemetry.bounceType === 'HARD' && isSmtpBounceWritebackStep(smtpStep)
+            ? { code: [telemetry.smtpStatusCode, smtpEnhancedCode].filter(Boolean).join(' ') } : undefined);
           if (notSent && telemetry.bounceType === 'HARD') {
             if (mailboxAsset) {
               await this.mailboxes.recordHardBounce(mailboxAsset.workspaceId, mailboxAsset.id, decision.reservedAt).catch(() => undefined);
@@ -1712,22 +1718,6 @@ export class OutreachSendService {
               ...(smtpStep ? { smtpStep } : {}),
               response: telemetry.smtpResponse,
             });
-            if (!sandbox && draft.contactPointId && isSmtpBounceWritebackStep(smtpStep)) {
-              const smtpCode =
-                smtpEnhancedCode && telemetry.smtpStatusCode !== null
-                  ? `${telemetry.smtpStatusCode} ${smtpEnhancedCode}`
-                  : smtpEnhancedCode ?? (telemetry.smtpStatusCode !== null ? String(telemetry.smtpStatusCode) : undefined);
-              await this.writeback
-                .enqueue(tenant, {
-                  contactPointId: draft.contactPointId,
-                  origin: { kind: 'send', id: decision.sendId },
-                  event: 'hard_bounce',
-                  messageId: `saas-smtp-${draft.id}-${attempt}`,
-                  smtpCode,
-                  receivedAt: decision.reservedAt,
-                })
-                .catch(() => undefined);
-            }
           }
           if (!notSent) {
             potentiallyAccepted += 1;
@@ -1865,7 +1855,7 @@ export class OutreachSendService {
     }
 
     await this.audit.record({
-      realm: 'tenant',
+      realm: tenant.senderActor ? 'service' : 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: allSent
@@ -1971,6 +1961,7 @@ export class OutreachSendService {
       if (workspace?.status !== 'ACTIVE' || workspace.followupClass?.version !== expectedClassVersion) {
         return { status: 'DEFERRED', code: 'OUTREACH_WORKSPACE_CLASS_CHANGED' };
       }
+      if (tenant.senderActor) await requireServiceActor(tx, tenant.senderActor, 'outreach_send');
       await lockOutreachBatch(tx, workspaceId, batchId);
       await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, draft.contactRef);
@@ -2367,11 +2358,16 @@ export class OutreachSendService {
     draft: OutreachDraft,
     dispatch: Pick<Extract<DispatchDecision, { status: 'PERMITTED' }>, 'status' | 'sendId' | 'jobId'>,
     receipt: Prisma.OutreachSendUpdateInput & { status: 'SENT' | 'FAILED'; deliveryState: string },
+    hardReject?: { code: string },
   ): Promise<void> {
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const { workspaceId } = tenant;
       await lockFollowupProjection(tx, workspaceId);
       await lockFollowupClass(tx, workspaceId, 'shared');
+      if (hardReject) {
+        await lockOutreachReplyStop(tx, workspaceId);
+        await lockOutreachContact(tx, workspaceId, draft.contactRef);
+      }
       // 重复确认不再写作业、计数或业务事件。迟到的未知结果不能覆盖终态。
       const current = await tx.outreachSend.findFirst({
         where: { id: dispatch.sendId, workspaceId, batchId: draft.batchId, draftId: draft.id },
@@ -2390,6 +2386,34 @@ export class OutreachSendService {
           ? { ...receipt, error: null, bounceType: null, smtpResponse: null }
           : receipt,
       });
+      if (hardReject && saved.deliveryState === 'NOT_SENT' && saved.bounceType === 'HARD') {
+        const address = this.crypto
+          ? this.crypto.decryptField(workspaceId, saved.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
+          : saved.recipientEmail;
+        if (address.trim().toLowerCase() !== draft.recipientEmail.trim().toLowerCase()) {
+          conflict('OUTREACH_RECEIPT_MISMATCH', '硬退信地址与原发送不一致');
+        }
+        // 所有永久性 5xx 硬退（含 5.1.1 / 5.1.10 / 5.7.1 / 裸 550 等）均在同一事务内落本空间精确地址锁，
+        // 消除有联系点回写排空前重发窗口，且使用 email_bounce 通道不连坐同公司其他职能邮箱。
+        if (!hardReject.code || isPermanentBounceCode(hardReject.code)) {
+          await tx.outreachConsent.create({ data: {
+            workspaceId, contactRef: draft.contactRef, channel: 'email_bounce', status: 'OPT_OUT',
+            source: 'smtp:hard_bounce', lawfulBasis: 'undeliverable',
+            evidence: {
+              sendId: saved.id,
+              bounceAddressKey: reviewAddressKey(this.crypto, workspaceId, address.trim().toLowerCase()),
+              ...(hardReject.code ? { smtpCode: hardReject.code } : {}),
+            },
+          } });
+        }
+        if (draft.contactPointId) {
+          await this.writeback.enqueueTx(tx, workspaceId, {
+            contactPointId: draft.contactPointId, origin: { kind: 'send', id: saved.id },
+            event: 'hard_bounce', messageId: 'saas-smtp-' + saved.id,
+            smtpCode: hardReject.code, receivedAt: saved.createdAt,
+          });
+        }
+      }
       if (dispatch.jobId) {
         await tx.outreachSendJob.updateMany({
           where: {
@@ -2435,12 +2459,12 @@ export class OutreachSendService {
         await appendFollowupOutcome(tx, {
           workspaceId, origin: { kind: 'send', id: saved.id, revision: 2 },
           stamp: { kind: 'send', id: saved.id, revision: 2 }, eventType: 'smtp_accepted',
-          producerCode: 'outreach_sender', actorKind: 'user', actorRef: tenant.userId, observed: 'system_observed',
+          producerCode: 'outreach_sender', actorKind: tenant.senderActor ? 'service' : 'user', actorRef: tenant.userId, observed: 'system_observed',
           occurredAt: saved.sentAt, link: { ...link, subjectRef: link.subjectRef ?? draft.contactRef, contactPointId: link.contactPointId ?? draft.contactPointId },
           evidence: { kind: 'send_attempt', id: saved.id },
         });
         await tx.auditLog.create({ data: {
-          workspaceId, realm: 'tenant', actorId: tenant.userId, action: 'outreach.smtp.accepted', target: saved.id,
+          workspaceId, realm: tenant.senderActor ? 'service' : 'tenant', actorId: tenant.userId, action: 'outreach.smtp.accepted', target: saved.id,
           detail: { reason: 'smtp_receipt', smtpStatusCode: 250 },
         } });
       }
@@ -2507,7 +2531,7 @@ export class OutreachSendService {
     await this.persistAuditPackage(tenant, batchId, tenant.userId).catch(() => undefined);
     await this.audit
       .record({
-        realm: 'tenant',
+        realm: tenant.senderActor ? 'service' : 'tenant',
         actorId: tenant.userId,
         workspaceId: tenant.workspaceId,
         action: 'outreach.batch.rejected',

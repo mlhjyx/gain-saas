@@ -104,6 +104,14 @@ export function extractEnhancedSmtpCode(response: string | null | undefined): st
   return match?.[1] ?? null;
 }
 
+/** 识别永久性 5xx 硬退码（涵盖 5.1.1 / 5.1.10 / 5.7.1 / #5.1.0 / 裸 550 等），排除 4xx 临时软退。 */
+export function isPermanentBounceCode(code: string | null | undefined): boolean {
+  const trimmed = code?.trim() ?? '';
+  if (!trimmed) return false;
+  if (/^4(?:\d\d|\.\d{1,3}\.\d{1,3})\b/u.test(trimmed)) return false;
+  return /(?:^|[\s#])(?:5\d\d|5\.\d{1,3}\.\d{1,3})\b/u.test(trimmed);
+}
+
 /**
  * 把发送失败归类为可落库的遥测（P4-04）：协议层 5xx 记 HARD，4xx 与网络/超时记 SOFT；
  * 非协议错误（配置/签名等）记 SOFT 但多半会在更早的门被拦下。

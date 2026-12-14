@@ -200,11 +200,6 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       }
     });
 
-    if (sendErrorCode === 'OUTREACH_DNC_SERVICE_AUTH_REQUIRED') {
-      summary.deferred += await this.jobs.pauseClaimed(workspaceId, batchId, jobs, now, sendErrorCode, actor);
-      return;
-    }
-
     if (!outcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
       // 另一个 worker 正在推进该批次：整组推迟，避免与对方竞争台账。
       summary.locked += await this.jobs.reschedule(

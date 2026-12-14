@@ -349,6 +349,7 @@ export async function localDraftSource(tx: Prisma.TransactionClient, workspaceId
 export async function readDraftHandoff(
   prisma: PrismaService, engine: EngineHttp, tenant: OutreachTenant, leadId: string,
   requested: string | null, linksEnabled: boolean, crypto?: PiiCryptoService,
+  bound?: { contactRef: string; contactPointId: string; email: string },
 ) {
   const { workspaceId, userId, role } = tenant;
   const { options, selected, issue } = await prisma.withWorkspace(workspaceId, async tx => {
@@ -444,7 +445,22 @@ export async function readDraftHandoff(
   const { candidates, checks } = collectTargets(delivery, pkg, company);
   result.checks = [...checks];
   if (!linksEnabled) return { ...result, issue: 'disabled' };
-  if (role !== 'admin') return { ...result, issue: 'admin' };
+  if (role !== 'admin' && !tenant.senderActor) return { ...result, issue: 'admin' };
+  if (tenant.senderActor && bound) {
+    const ref = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
+      .find(row => row.contact_id === bound.contactRef && row.has_verified_contact_point === true);
+    if (!ref || isPrivacyNoticeMailbox(bound.email)) return { ...result, issue: 'conflict' };
+    const resultCheck = await engine.call(tenant, 'POST', '/outreach/dnc/check', {
+      body: { emails: [bound.email], binding: { companyId: delivery.engagement.buyerCompanyId,
+        contactId: bound.contactRef, contactPointId: bound.contactPointId,
+        title: text(ref.title), department: text(ref.department) } },
+      timeoutMs: 5000, redirect: 'error',
+    });
+    const matches = rows(followupRecord(followupRecord(resultCheck.body)?.data)?.results);
+    if (resultCheck.status !== 200 || matches.length !== 1 || matches[0]?.bindingVerified !== true ||
+        matches[0]?.suppressed !== false) return { ...result, issue: 'checkFailed' };
+    candidates.push({ kind: 'contact', ...bound, name: '', title: text(ref.title), nameDerivedPendingReview: false });
+  }
   if (result.selected?.ownerState === 'inactive') return { ...result, issue: 'inactiveOwner' };
   if (!candidates.length) return { ...result, issue: hasPeople && !company ? 'unavailable' : 'noEmail' };
   try {

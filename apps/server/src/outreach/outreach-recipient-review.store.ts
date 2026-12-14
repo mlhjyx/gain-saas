@@ -37,6 +37,27 @@ export function reviewAddressKeys(crypto: PiiCryptoService | undefined, workspac
   return [...keys, fallbackKey(ws, email)];
 }
 
+/** 返回本空间内命中本地硬退信地址锁的盲索引键集合（不连带同公司其他邮箱，不跨租户）。 */
+export async function heldBounceAddressKeys(
+  tx: Prisma.TransactionClient, workspaceId: string, keys: readonly string[],
+): Promise<Set<string>> {
+  const held = new Set<string>();
+  for (let i = 0; i < keys.length; i += 500) {
+    const slice = keys.slice(i, i + 500);
+    if (!slice.length) continue;
+    const bounced = await tx.$queryRaw<Array<{ key: string }>>`
+      SELECT DISTINCT evidence->>'bounceAddressKey' AS key FROM public.outreach_consent
+      WHERE workspace_id = ${workspaceId}::uuid
+        AND channel IN ('email', 'email_bounce')
+        AND status = 'OPT_OUT'
+        AND source IN ('smtp:hard_bounce','reply:bounce')
+        AND evidence->>'bounceAddressKey' = ANY(${slice}::text[])
+    `;
+    for (const row of bounced) held.add(row.key);
+  }
+  return held;
+}
+
 /**
  * 返回本空间内受限的地址（已规范化）。只做精确地址匹配：同企业其他收件人、其他空间都不连带。
  * 调用方须在 withWorkspace 事务内；与发送交接共用 reply-stop 锁时可保证读到已提交的待核。
@@ -59,6 +80,12 @@ export async function heldRecipientAddresses(
       select: { addressKey: true },
     });
     for (const row of rows) held.add(byKey.get(row.addressKey)!);
+  }
+  // A new contact record must not bypass an address rejection while the
+  // remote writeback is still waiting or temporarily unavailable.
+  for (const key of await heldBounceAddressKeys(tx, workspaceId, keys)) {
+    const email = byKey.get(key);
+    if (email) held.add(email);
   }
   return held;
 }

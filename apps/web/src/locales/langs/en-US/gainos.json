@@ -2291,7 +2291,7 @@
       "dnsTitle": "Live SPF / DKIM / DMARC / MX inspection",
       "dnsDesc": "Verifies all four critical DNS records directly via standard DNS lookup to protect sender reputation.",
       "dnsDomainPlaceholder": "Enter sender domain, e.g. mail.example.com",
-      "dnsSelectorPlaceholder": "DKIM selector (default google)",
+      "dnsSelectorPlaceholder": "DKIM selector (from your mail provider)",
       "dnsCheckBtn": "Inspect DNS",
       "dnsReady": "All four records configured and ready",
       "dnsNotReady": "Action required ({score}/4 passing)",

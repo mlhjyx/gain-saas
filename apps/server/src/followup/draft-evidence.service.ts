@@ -6,6 +6,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
+import { heldRecipientAddresses } from '../outreach/outreach-recipient-review.store.js';
 import { followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
 import { draftSourceSchema, readDraftHandoff, sameDraftSource, currentDraftDelivery, type DraftSource } from './draft-source.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -127,11 +128,12 @@ export class FollowupDraftEvidenceService {
     const deliveryId = followupUuid(choice.deliveryId);
     const engagementId = followupUuid(choice.engagementId);
     if (!original || !deliveryId || !engagementId || choice.origin !== 'delivery' ||
-        original.workspaceId !== tenant.workspaceId || tenant.role !== 'admin' ||
+        original.workspaceId !== tenant.workspaceId || (tenant.role !== 'admin' && !tenant.senderActor) ||
         !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
     const keyring = this.crypto.requireKeyring();
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
-      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto);
+      original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto,
+      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     if (!source || !current.selected || !current.liveValidUntil || current.issue ||
@@ -345,6 +347,7 @@ export class FollowupDraftEvidenceService {
     if (source.workspaceId !== workspaceId || liveValidUntil.getTime() <= Date.now()) rejectLink();
     const delivery = await currentDraftDelivery(tx, source, deliveryId, engagementId, contactId ?? source.buyerCompanyId);
     if (!delivery) rejectLink();
+    if ((await heldRecipientAddresses(tx, workspaceId, [selection.email], this.crypto)).size > 0) rejectLink();
     this.requireCurrentLink({ ...selection, delivery }, selection.email);
   }
 

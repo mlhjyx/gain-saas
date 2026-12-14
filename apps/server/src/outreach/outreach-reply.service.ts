@@ -25,7 +25,7 @@ import {
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
-import { heldReviewDrafts } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts, reviewAddressKey } from './outreach-recipient-review.store.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -54,6 +54,7 @@ export interface OutreachReplyInput {
   officialDomain?: string | null;
   addressOnly?: boolean;
   /** 可选：入站退信是否为 5.x.x 硬退信（供反馈中继区分硬/软退信）。 */
+  sourceMailbox?: string;
   hardBounce?: boolean;
   /** 可选：非 PII 回复意图标签（如 POSITIVE_INTEREST / REQUEST_QUOTE / REFERRAL）。 */
   replyIntent?: string | null;
@@ -261,6 +262,8 @@ export class OutreachReplyService {
           workspaceId: workspaceId,
           contactRef: input.contactRef,
           recipientEmail: storedEmail,
+          sourceMailbox: input.sourceMailbox?.trim().toLowerCase() || null,
+          bounceType: kind === 'BOUNCE' ? (shouldSuppress ? 'HARD' : 'SOFT') : null,
           kind,
           classification,
           subject,
@@ -278,16 +281,18 @@ export class OutreachReplyService {
           where: { workspaceId, contactRef: input.contactRef, channel: 'email' },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
         }) : null;
+        const bounceAddressOnly = kind === 'BOUNCE' && Boolean(recipientEmail);
         const consent = await tx.outreachConsent.create({
           data: {
             workspaceId: workspaceId,
             contactRef: input.contactRef,
-            channel: 'email',
+            channel: bounceAddressOnly ? 'email_bounce' : 'email',
             status: 'OPT_OUT',
             source: `reply:${kind.toLowerCase()}`,
-            lawfulBasis: 'consent_withdrawal',
+            lawfulBasis: kind === 'BOUNCE' ? 'undeliverable' : 'consent_withdrawal',
             evidence: {
               replyId: reply.id,
+              ...(bounceAddressOnly ? { bounceAddressKey: reviewAddressKey(this.crypto, workspaceId, recipientEmail!) } : {}),
               kind,
               classification,
             } as Prisma.InputJsonValue,
