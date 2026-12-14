@@ -77,6 +77,7 @@ export interface SellerDocumentParsedMeta {
   pageFailures?: Record<string, string>;
   pagePreviews?: SellerDocumentPagePreview[];
   parsedPages?: number | null;
+  recoveryInProgress?: boolean;
   storedPageImages?: number[];
   totalPages?: number | null;
   tailParsePartial?: boolean;
@@ -263,6 +264,7 @@ export function normalizeParsedMeta(raw: unknown): SellerDocumentParsedMeta | nu
       ? (obj.pagePreviews as SellerDocumentPagePreview[])
       : undefined,
     parsedPages: num(obj.parsedPages),
+    recoveryInProgress: obj.recoveryInProgress === true,
     storedPageImages: numArr(obj.storedPageImages),
     totalPages: num(obj.totalPages),
     tailParsePartial: obj.tailParsePartial === true,

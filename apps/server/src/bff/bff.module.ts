@@ -196,6 +196,7 @@ export class BffHandler {
           },
         );
         if (result.status >= 400) {
+          res.setHeader('Connection', 'close');
           writeHttpException(req, res, this.engine.clientException(result.status, result.body, result.headers));
           return;
         }
@@ -211,6 +212,7 @@ export class BffHandler {
         res.status(result.status).json(result.body);
       } catch (err) {
         if (err instanceof UploadStreamTooLargeError) {
+          res.setHeader('Connection', 'close');
           writeHttpError(req, res, 413, { error: { code: 'PAYLOAD_TOO_LARGE' } });
           return;
         }
@@ -247,6 +249,8 @@ export class BffHandler {
         if (disposition) res.setHeader('Content-Disposition', disposition);
         const contentLength = result.headers.get('content-length');
         if (contentLength) res.setHeader('Content-Length', contentLength);
+        const etag = result.headers.get('etag');
+        if (etag) res.setHeader('ETag', etag);
         res.setHeader('Cache-Control', result.headers.get('cache-control') ?? 'no-store');
         res.setHeader('X-Content-Type-Options', result.headers.get('x-content-type-options') ?? 'nosniff');
         if (!result.bodyStream) {

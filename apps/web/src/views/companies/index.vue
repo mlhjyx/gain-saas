@@ -708,6 +708,8 @@ const claimViewMode = ref<'flat' | 'page' | 'series'>('page');
 const claimGroupsData = ref<CompanyClaimGroup[]>([]);
 const claimGroupsBusy = ref(false);
 const approvingGroupKey = ref<string | null>(null);
+const visualApproveModalGroup = ref<CompanyClaimGroup | null>(null);
+const visualApproveChecked = ref(false);
 const claimQuery = ref('');
 const selectedClaimIds = ref<string[]>([]);
 const expandedPreviewDocs = reactive(new Set<string>());
@@ -1089,9 +1091,11 @@ function buildFallbackClaimGroups(list: CompanyClaim[], mode: 'page' | 'series')
   for (const claim of list) {
     const ds = claim.documentSource;
     const isDoc = ds?.status === 'CURRENT' && Boolean(ds.documentId);
+    const isUnavailableDoc = ds?.status === 'UNAVAILABLE';
     const pageNo = isDoc && typeof ds?.pageNumber === 'number' ? ds.pageNumber : null;
-    const groupKey =
-      mode === 'page'
+    const groupKey = isUnavailableDoc
+      ? 'unavailable-document'
+      : mode === 'page'
         ? isDoc && pageNo !== null
           ? `doc:${ds!.documentId}:p${pageNo}`
           : isDoc
@@ -1100,8 +1104,9 @@ function buildFallbackClaimGroups(list: CompanyClaim[], mode: 'page' | 'series')
         : isDoc && ds?.seriesKey
           ? `doc:${ds.documentId}:${ds.seriesKey}`
           : `type:${claim.type}`;
-    const label =
-      mode === 'page'
+    const label = isUnavailableDoc
+      ? $t('gainosOb.companies.claimGroupUnavailableLabel')
+      : mode === 'page'
         ? isDoc && pageNo !== null
           ? `${ds?.documentFilename ?? '资料'} · 第 ${pageNo} 页`
           : isDoc
@@ -1217,36 +1222,92 @@ function switchClaimViewMode(mode: 'flat' | 'page' | 'series'): void {
   }
 }
 
-async function approveClaimGroup(group: CompanyClaimGroup): Promise<void> {
+function groupPendingClaims(group: CompanyClaimGroup): CompanyClaim[] {
+  return group.claims.filter((c) => c.status === 'NEEDS_REVIEW');
+}
+
+function groupPendingNonVisualClaims(group: CompanyClaimGroup): CompanyClaim[] {
+  return groupPendingClaims(group).filter((c) => !isVisualClaim(c));
+}
+
+function groupPendingVisualClaims(group: CompanyClaimGroup): CompanyClaim[] {
+  return groupPendingClaims(group).filter((c) => isVisualClaim(c));
+}
+
+function canShowGroupApproveActions(group: CompanyClaimGroup): boolean {
+  return (
+    isAdmin.value &&
+    claimTab.value === 'NEEDS_REVIEW' &&
+    claimViewMode.value === 'page' &&
+    !claimsRecoveryReadOnly.value &&
+    group.groupKey !== 'unavailable-document' &&
+    groupPendingClaims(group).length > 0
+  );
+}
+
+function openVisualGroupApproveModal(group: CompanyClaimGroup): void {
+  if (!canShowGroupApproveActions(group)) return;
+  if (groupPendingVisualClaims(group).length === 0) return;
+  visualApproveChecked.value = false;
+  visualApproveModalGroup.value = group;
+}
+
+function closeVisualGroupApproveModal(): void {
+  visualApproveChecked.value = false;
+  visualApproveModalGroup.value = null;
+}
+
+async function runGroupApprove(
+  group: CompanyClaimGroup,
+  targets: CompanyClaim[],
+  options: { visualReviewConfirmed?: boolean } = {},
+): Promise<void> {
   if (!isAdmin.value || claimsRecoveryReadOnly.value || claimBusy.value || approvingGroupKey.value) return;
-  const pendingInGroup = group.claims.filter((c) => c.status === 'NEEDS_REVIEW');
-  if (pendingInGroup.length === 0) return;
+  if (targets.length === 0) return;
   approvingGroupKey.value = group.groupKey;
   claimActionError.value = null;
   claimNotice.value = null;
   let failed = 0;
-  const queue = [...pendingInGroup];
+  const queue = [...targets];
   const worker = async (): Promise<void> => {
     for (;;) {
       const next = queue.shift();
       if (!next) return;
       try {
-        await gainosApi.approveClaim(next.id, next.version, { silentErrorToast: true });
+        await gainosApi.approveClaim(next.id, next.version, {
+          silentErrorToast: true,
+          ...(options.visualReviewConfirmed && isVisualClaim(next) ? { visualReviewConfirmed: true } : {}),
+        });
       } catch {
         failed += 1;
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, pendingInGroup.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(4, targets.length) }, () => worker()));
   approvingGroupKey.value = null;
   await Promise.all([loadClaims(true), loadClaimGroups(true)]);
-  if (failed < pendingInGroup.length) void load(true);
+  if (failed < targets.length) void load(true);
   notifyChainChanged();
   if (failed > 0) {
     claimActionError.value = $t('gainos.companies.claimsPartialFail', { count: failed });
   } else {
-    claimNotice.value = $t('gainos.companies.claimsApproved', { count: pendingInGroup.length });
+    claimNotice.value = $t('gainos.companies.claimsApproved', { count: targets.length });
   }
+}
+
+async function approveClaimGroupNonVisual(group: CompanyClaimGroup): Promise<void> {
+  if (claimViewMode.value !== 'page') return;
+  const nonVisual = groupPendingNonVisualClaims(group);
+  if (nonVisual.length === 0) return;
+  await runGroupApprove(group, nonVisual);
+}
+
+async function confirmVisualGroupApprove(): Promise<void> {
+  const group = visualApproveModalGroup.value;
+  if (!group || !visualApproveChecked.value) return;
+  const targets = groupPendingClaims(group);
+  closeVisualGroupApproveModal();
+  await runGroupApprove(group, targets, { visualReviewConfirmed: true });
 }
 
 async function loadClaims(silent = false): Promise<void> {
@@ -2052,6 +2113,8 @@ function docIsActivelyReading(row: SellerDocument): boolean {
   const meta = docParsedMeta(row);
   return (
     ['committing', 'queued', 'processing'].includes(row.status) ||
+    row.recoveryInProgress === true ||
+    meta?.recoveryInProgress === true ||
     meta?.fullParsePending === true ||
     meta?.mode === 'priority_pages'
   );
@@ -2127,13 +2190,32 @@ function docAutoRecoveryPending(row: SellerDocument): boolean {
   return row.autoRecoveryPending === true || docParsedMeta(row)?.autoRecoveryPending === true;
 }
 
-function docCanReread(row: SellerDocument): boolean {
-  if (docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
-  if (row.status === 'failed_terminal') return true;
-  if (row.status === 'ready' && (row.mime === 'application/pdf' || row.filename.toLowerCase().endsWith('.pdf'))) {
-    return true;
-  }
-  return false;
+function docAutoRecoveryTimeLabel(row: SellerDocument): string | null {
+  const raw = row.autoRecoveryAt ?? docParsedMeta(row)?.autoRecoveryAt;
+  if (typeof raw !== 'string' || !raw) return null;
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return null;
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function docIsPdf(row: SellerDocument): boolean {
+  return row.mime === 'application/pdf' || row.filename.toLowerCase().endsWith('.pdf');
+}
+
+function docCanRereadFailedPages(row: SellerDocument): boolean {
+  if (!isAdmin.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  if (docAutoRecoveryPending(row)) return false;
+  return row.status === 'ready' && docIsPdf(row) && docManualSpotChecks(row).length > 0;
+}
+
+function docCanFullReparse(row: SellerDocument): boolean {
+  if (!isAdmin.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  return row.status === 'ready' && docIsPdf(row);
+}
+
+function docCanRetryFailedTerminal(row: SellerDocument): boolean {
+  if (!isAdmin.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  return row.status === 'failed_terminal';
 }
 
 function toggleDocPreviews(docId: string): void {
@@ -2373,17 +2455,31 @@ async function searchDocuments(): Promise<void> {
   }
 }
 
-async function retryDocument(row: SellerDocument): Promise<void> {
+async function retryDocument(row: SellerDocument, mode?: 'failed_pages' | 'full_reparse'): Promise<void> {
+  if (!isAdmin.value) return;
   try {
-    await gainosApi.retrySellerDocument(row.id);
+    await gainosApi.retrySellerDocument(row.id, mode ? { mode } : undefined);
     docsNotice.value =
-      row.status === 'ready'
-        ? $t('gainosOb.companies.rereadDone')
-        : $t('gainos.companies.documentRetryDone');
+      mode === 'full_reparse'
+        ? $t('gainosOb.companies.rereadFullDone')
+        : row.status === 'ready'
+          ? $t('gainosOb.companies.rereadDone')
+          : $t('gainos.companies.documentRetryDone');
     await loadDocuments();
   } catch (err) {
     docsError.value = failureText(err).title;
   }
+}
+
+function confirmFullReparseDocument(row: SellerDocument): void {
+  if (!docCanFullReparse(row)) return;
+  feedback.confirm({
+    cancelText: $t('gainos.common.cancel'),
+    content: $t('gainosOb.companies.rereadFullReparseConfirm'),
+    okText: $t('gainosOb.companies.rereadFullReparse'),
+    title: $t('gainosOb.companies.rereadFullReparseTitle'),
+    onOk: () => retryDocument(row, 'full_reparse'),
+  });
 }
 
 async function downloadDocument(row: SellerDocument): Promise<void> {
@@ -2942,26 +3038,52 @@ onUnmounted(() => {
                     </span>
                   </div>
                   <div class="co-claim-group__actions">
-                    <Button
-                      v-if="
-                        isAdmin &&
-                        claimTab === 'NEEDS_REVIEW' &&
-                        !claimsRecoveryReadOnly &&
-                        group.claims.some((c) => c.status === 'NEEDS_REVIEW')
-                      "
-                      :disabled="claimBusy !== null || approvingGroupKey !== null"
-                      :loading="approvingGroupKey === group.groupKey"
-                      data-gs="approve-group-btn"
-                      size="small"
-                      type="primary"
-                      @click="approveClaimGroup(group)"
-                    >
-                      {{
-                        $t('gainosOb.companies.claimGroupApproveAll', {
-                          count: group.claims.filter((c) => c.status === 'NEEDS_REVIEW').length,
-                        })
-                      }}
-                    </Button>
+                    <template v-if="canShowGroupApproveActions(group)">
+                      <Button
+                        v-if="groupPendingNonVisualClaims(group).length > 0"
+                        :disabled="claimBusy !== null || approvingGroupKey !== null"
+                        :loading="approvingGroupKey === group.groupKey"
+                        data-gs="approve-group-btn"
+                        size="small"
+                        type="primary"
+                        @click="approveClaimGroupNonVisual(group)"
+                      >
+                        {{
+                          groupPendingVisualClaims(group).length > 0
+                            ? $t('gainosOb.companies.claimGroupApproveNonVisual', {
+                                count: groupPendingNonVisualClaims(group).length,
+                              })
+                            : $t('gainosOb.companies.claimGroupApproveAll', {
+                                count: groupPendingNonVisualClaims(group).length,
+                              })
+                        }}
+                      </Button>
+                      <span
+                        v-if="groupPendingVisualClaims(group).length > 0 && groupPendingNonVisualClaims(group).length > 0"
+                        class="cp__muted"
+                        data-gs="claim-group-visual-left-hint"
+                      >
+                        {{
+                          $t('gainosOb.companies.claimGroupVisualLeftHint', {
+                            count: groupPendingVisualClaims(group).length,
+                          })
+                        }}
+                      </span>
+                      <Button
+                        v-if="groupPendingVisualClaims(group).length > 0"
+                        :disabled="claimBusy !== null || approvingGroupKey !== null"
+                        :loading="approvingGroupKey === group.groupKey"
+                        data-gs="approve-group-with-visual-btn"
+                        size="small"
+                        @click="openVisualGroupApproveModal(group)"
+                      >
+                        {{
+                          $t('gainosOb.companies.claimGroupApproveWithVisual', {
+                            count: groupPendingClaims(group).length,
+                          })
+                        }}
+                      </Button>
+                    </template>
                     <span
                       v-else-if="!isAdmin && claimTab === 'NEEDS_REVIEW'"
                       class="cp__muted"
@@ -3512,16 +3634,28 @@ onUnmounted(() => {
                       {{ $t('gainos.companies.extractFact') }}
                     </Button>
                     <Button
-                      v-if="docCanReread(row)"
-                      data-gs="doc-reread-btn"
+                      v-if="docCanRetryFailedTerminal(row)"
+                      data-gs="doc-retry-failed-btn"
                       size="small"
                       @click="retryDocument(row)"
                     >
-                      {{
-                        docManualSpotChecks(row).length > 0
-                          ? $t('gainosOb.companies.rereadFailedPages')
-                          : $t('gainosOb.companies.rereadDocument')
-                      }}
+                      {{ $t('gainosOb.companies.rereadDocument') }}
+                    </Button>
+                    <Button
+                      v-if="docCanRereadFailedPages(row)"
+                      data-gs="doc-reread-failed-btn"
+                      size="small"
+                      @click="retryDocument(row, 'failed_pages')"
+                    >
+                      {{ $t('gainosOb.companies.rereadFailedPages') }}
+                    </Button>
+                    <Button
+                      v-if="docCanFullReparse(row)"
+                      data-gs="doc-full-reparse-btn"
+                      size="small"
+                      @click="confirmFullReparseDocument(row)"
+                    >
+                      {{ $t('gainosOb.companies.rereadFullReparse') }}
                     </Button>
                     <Button v-if="isAdmin && !docsRecoveryReadOnly" size="small" @click="removeDocument(row)">
                       {{ $t('gainos.companies.delete') }}
@@ -3545,8 +3679,12 @@ onUnmounted(() => {
                       })
                     }}
                   </div>
-                  <p v-if="docAutoRecoveryPending(row)" class="co-doc-spotcheck__meta">
-                    {{ $t('gainosOb.companies.manualSpotCheckAutoRecovery') }}
+                  <p v-if="docAutoRecoveryPending(row)" class="co-doc-spotcheck__meta" data-gs="doc-auto-recovery-notice">
+                    {{
+                      docAutoRecoveryTimeLabel(row)
+                        ? $t('gainosOb.companies.manualSpotCheckAutoRecoveryAt', { time: docAutoRecoveryTimeLabel(row) })
+                        : $t('gainosOb.companies.manualSpotCheckAutoRecovery')
+                    }}
                   </p>
                   <ul class="co-doc-spotcheck__list">
                     <li v-for="spot in docManualSpotChecks(row)" :key="spot.page">
@@ -4077,6 +4215,87 @@ onUnmounted(() => {
             @click="saveExtractDraft"
           >
             {{ extractSaveBusy ? $t('gainos.companies.chunkSaving') : $t('gainos.companies.chunkSaveDraft') }}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+
+    <Modal
+      :footer="null"
+      :open="Boolean(visualApproveModalGroup)"
+      :title="$t('gainosOb.companies.visualApproveModalTitle')"
+      :width="680"
+      data-gs="visual-approve-modal"
+      @cancel="closeVisualGroupApproveModal"
+    >
+      <div v-if="visualApproveModalGroup" class="co-visual-modal">
+        <Alert
+          :message="
+            $t('gainosOb.companies.visualApproveModalWarn', {
+              count: groupPendingVisualClaims(visualApproveModalGroup).length,
+            })
+          "
+          show-icon
+          type="warning"
+        />
+        <div v-if="groupPageImageSrc(visualApproveModalGroup)" class="co-visual-modal__page-link">
+          <Button
+            size="small"
+            @click="
+              openPageImageLightbox(
+                visualApproveModalGroup.documentId!,
+                visualApproveModalGroup.documentFilename || visualApproveModalGroup.label,
+                visualApproveModalGroup.pageNumber!,
+              )
+            "
+          >
+            {{
+              $t('gainosOb.companies.visualApproveModalViewPage', {
+                page: visualApproveModalGroup.pageNumber!,
+              })
+            }}
+          </Button>
+        </div>
+        <ul class="co-visual-modal__list" data-gs="visual-approve-items">
+          <li
+            v-for="item in groupPendingVisualClaims(visualApproveModalGroup)"
+            :key="item.id"
+            class="co-visual-modal__item"
+          >
+            <div class="co-visual-modal__item-head">
+              <Tag :bordered="false">{{ claimTypeLabel(item.type) }}</Tag>
+              <span class="co-visual-badge">{{ $t('gainosOb.companies.claimVisualBadge') }}</span>
+            </div>
+            <p class="co-visual-modal__stmt">{{ item.statement }}</p>
+          </li>
+        </ul>
+        <label class="co-visual-modal__check">
+          <input
+            v-model="visualApproveChecked"
+            data-gs="visual-approve-checkbox"
+            type="checkbox"
+          />
+          <span>
+            {{
+              $t('gainosOb.companies.visualApproveModalCheck', {
+                count: groupPendingVisualClaims(visualApproveModalGroup).length,
+              })
+            }}
+          </span>
+        </label>
+        <div class="co-visual-modal__footer">
+          <Button @click="closeVisualGroupApproveModal">{{ $t('gainos.common.cancel') }}</Button>
+          <Button
+            :disabled="!visualApproveChecked"
+            data-gs="visual-approve-confirm-btn"
+            type="primary"
+            @click="confirmVisualGroupApprove"
+          >
+            {{
+              $t('gainosOb.companies.visualApproveModalOk', {
+                total: groupPendingClaims(visualApproveModalGroup).length,
+              })
+            }}
           </Button>
         </div>
       </div>
@@ -5126,6 +5345,12 @@ onUnmounted(() => {
   gap: 6px;
   min-width: 0;
 }
+.co-claim-group__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
 .co-claim-group__title {
   color: var(--gs-fg);
   font-size: 13px;
@@ -5348,6 +5573,59 @@ onUnmounted(() => {
   object-fit: contain;
   border-radius: 6px;
   background: var(--gs-surface-2);
+}
+.co-visual-modal {
+  display: grid;
+  gap: 12px;
+}
+.co-visual-modal__page-link {
+  display: flex;
+  justify-content: flex-start;
+}
+.co-visual-modal__list {
+  display: grid;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.co-visual-modal__item {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 35%, var(--gs-border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 6%, var(--gs-surface));
+}
+.co-visual-modal__item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.co-visual-modal__stmt {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--gs-fg);
+}
+.co-visual-modal__check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--gs-fg);
+  cursor: pointer;
+}
+.co-visual-modal__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--gs-border);
 }
 
 @container (max-width: 639px) {

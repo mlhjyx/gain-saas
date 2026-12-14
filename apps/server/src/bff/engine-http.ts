@@ -229,16 +229,29 @@ export class EngineHttp {
     const transport = url.protocol === 'https:' ? https : http;
     return new Promise<EngineCallResult>((resolve, reject) => {
       let settled = false;
+      let earlyRejected = false;
       const done = (fn: () => void) => {
         if (settled) return;
         settled = true;
         fn();
+      };
+      const stopForwarding = () => {
+        inputStream.unpipe(limiter);
+        limiter.unpipe(upstreamReq);
+        inputStream.pause();
+        if (!limiter.destroyed) limiter.destroy();
       };
 
       const upstreamReq = transport.request(
         url,
         { method, headers, signal },
         (res) => {
+          const status = res.statusCode ?? 502;
+          const reqSocket = upstreamReq.socket;
+          if (status >= 400) {
+            earlyRejected = true;
+            stopForwarding();
+          }
           const chunks: Buffer[] = [];
           let totalRespBytes = 0;
           const MAX_RESP_BYTES = 16 * 1024 * 1024;
@@ -256,18 +269,34 @@ export class EngineHttp {
               else if (Array.isArray(v)) respHeaders[k] = v.join(', ');
             }
             const contentType = respHeaders['content-type'] ?? 'application/json';
-            const status = res.statusCode ?? 502;
+            let payload: unknown = rawBuf;
             if (contentType.includes('application/json')) {
-              let parsed: unknown = {};
               try {
-                parsed = rawBuf.byteLength > 0 ? JSON.parse(rawBuf.toString('utf8')) : {};
+                payload = rawBuf.byteLength > 0 ? JSON.parse(rawBuf.toString('utf8')) : {};
               } catch {
-                parsed = {};
+                payload = {};
               }
-              done(() => resolve({ status, body: parsed, contentType, headers: respHeaders }));
-              return;
             }
-            done(() => resolve({ status, body: rawBuf, contentType, headers: respHeaders }));
+            const finish = () => done(() => resolve({ status, body: payload, contentType, headers: respHeaders }));
+            if (earlyRejected) {
+              if (reqSocket && !reqSocket.destroyed) {
+                const timer = setTimeout(finish, 50);
+                timer.unref();
+                reqSocket.once('close', () => {
+                  clearTimeout(timer);
+                  setImmediate(finish);
+                });
+                if (typeof (reqSocket as { resetAndDestroy?: () => void }).resetAndDestroy === 'function') {
+                  (reqSocket as { resetAndDestroy: () => void }).resetAndDestroy();
+                } else {
+                  reqSocket.destroy();
+                }
+                if (!upstreamReq.destroyed) upstreamReq.destroy();
+                return;
+              }
+              if (!upstreamReq.destroyed) upstreamReq.destroy();
+            }
+            finish();
           });
           res.on('error', (err) => {
             done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
@@ -276,14 +305,17 @@ export class EngineHttp {
       );
 
       upstreamReq.on('error', (err) => {
+        if (earlyRejected) return;
         if (!limiter.destroyed) limiter.destroy();
         done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
       });
       limiter.on('error', (err) => {
+        if (earlyRejected) return;
         upstreamReq.destroy();
         done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));
       });
       inputStream.on('error', (err) => {
+        if (earlyRejected) return;
         if (!limiter.destroyed) limiter.destroy(err);
         upstreamReq.destroy(err);
         done(() => reject(exceeded ? new UploadStreamTooLargeError(options.maxBytes) : err));

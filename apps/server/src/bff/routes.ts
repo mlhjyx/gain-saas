@@ -51,7 +51,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'seller-documents/:documentId/download-url', enginePath: '/seller-documents/:documentId/download-url', access: 'member' },
   { method: 'GET', saasPath: 'seller-documents/:documentId/content', enginePath: '/seller-documents/:documentId/content', access: 'member', stream: true, timeoutMs: 180_000 },
   { method: 'GET', saasPath: 'seller-documents/:documentId/pages/:pageNumber/image', enginePath: '/seller-documents/:documentId/pages/:pageNumber/image', access: 'member', stream: true, timeoutMs: 60_000 },
-  { method: 'POST', saasPath: 'seller-documents/:documentId/retry', enginePath: '/seller-documents/:documentId/retry', access: 'member' },
+  { method: 'POST', saasPath: 'seller-documents/:documentId/retry', enginePath: '/seller-documents/:documentId/retry', access: 'admin' },
   { method: 'DELETE', saasPath: 'seller-documents/:documentId', enginePath: '/seller-documents/:documentId', access: 'admin' },
   { method: 'GET', saasPath: 'companies/:companyId/seller-documents/:documentId/chunks/:seq', enginePath: '/companies/:companyId/seller-documents/:documentId/chunks/:seq', access: 'member' },
   { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/claim-previews', enginePath: '/companies/:companyId/seller-documents/:documentId/claim-previews', access: 'member' },

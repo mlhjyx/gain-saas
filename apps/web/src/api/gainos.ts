@@ -1296,6 +1296,9 @@ export interface SellerDocument {
   storedPageImages?: number[];
   autoRecoveryPending?: boolean;
   autoRecoveryAt?: string | null;
+  recoveryInProgress?: boolean;
+  retiredDraftCount?: number;
+  retiredDraftNotice?: string | null;
   createdAt?: string;
 }
 
@@ -1616,8 +1619,11 @@ export const gainosApi = {
       `/companies/${companyId}/seller-documents/search`,
       { params: { q, limit }, silentErrorToast: true } as Record<string, unknown>,
     ),
-  retrySellerDocument: (documentId: string) =>
-    requestClient.post<SellerDocument>(`/seller-documents/${documentId}/retry`, {}),
+  retrySellerDocument: (documentId: string, options?: { mode?: 'failed_pages' | 'full_reparse' }) =>
+    requestClient.post<SellerDocument>(
+      `/seller-documents/${documentId}/retry`,
+      options?.mode ? { mode: options.mode } : {},
+    ),
   deleteSellerDocument: (documentId: string) =>
     requestClient.delete<{ id: string }>(`/seller-documents/${documentId}`),
   sellerDocumentPageImageUrl: (documentId: string, pageNumber: number): string => {
@@ -1701,12 +1707,17 @@ export const gainosApi = {
   approveClaim: (
     claimId: string,
     expectedVersion?: number,
-    options?: { silentErrorToast?: boolean },
+    options?: { silentErrorToast?: boolean; visualReviewConfirmed?: boolean },
   ) =>
     requestClient.post<CompanyClaim>(
       `/claims/${claimId}/approve`,
-      typeof expectedVersion === 'number' ? { expectedVersion } : {},
-      options as Record<string, unknown> | undefined,
+      {
+        ...(typeof expectedVersion === 'number' ? { expectedVersion } : {}),
+        ...(options?.visualReviewConfirmed === true ? { visualReviewConfirmed: true } : {}),
+      },
+      options?.silentErrorToast !== undefined
+        ? ({ silentErrorToast: options.silentErrorToast } as Record<string, unknown>)
+        : undefined,
     ),
   rejectClaim: (
     claimId: string,
