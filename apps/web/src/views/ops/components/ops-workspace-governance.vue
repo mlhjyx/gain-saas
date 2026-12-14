@@ -81,7 +81,6 @@ const quotaForm = ref({
   maxDocumentsPerWorkspace: 500,
   maxDocumentsPerCompany: 200,
   maxBytesPerWorkspace: '2147483648',
-  maxExportsPerDay: 10,
 });
 
 const purgeForm = ref({
@@ -320,7 +319,6 @@ async function loadDetail(workspaceId: string): Promise<void> {
         maxDocumentsPerWorkspace: Number(quota.maxDocumentsPerWorkspace ?? 500),
         maxDocumentsPerCompany: Number(quota.maxDocumentsPerCompany ?? 200),
         maxBytesPerWorkspace: String(quota.maxBytesPerWorkspace ?? '2147483648'),
-        maxExportsPerDay: Number(quota.maxExportsPerDay ?? 10),
       };
     }
     purgeForm.value = {
@@ -349,10 +347,9 @@ async function saveStorageQuota(): Promise<void> {
         maxDocumentsPerWorkspace: Number(quotaForm.value.maxDocumentsPerWorkspace),
         maxDocumentsPerCompany: Number(quotaForm.value.maxDocumentsPerCompany),
         maxBytesPerWorkspace: maxBytesRaw,
-        maxExportsPerDay: Number(quotaForm.value.maxExportsPerDay),
       }),
     });
-    emit('notice', '工作空间存储与导出配额已更新');
+    emit('notice', '工作空间存储配额已更新');
     await loadDetail(props.selectedWorkspaceId);
   } catch (err) {
     emit('error', err instanceof Error ? err.message : String(err));
@@ -587,7 +584,7 @@ watch(() => props.statusUpdatedAt, () => {
 
         <div class="ops__quota-block" data-gs="ops-storage-quota-section">
           <div class="ops__toolbar">
-            <strong>存储与导出配额</strong>
+            <strong>存储配额</strong>
             <span class="ops__badge" :class="detailSummary.isDefaultQuota ? 'is-muted' : 'is-ok'">
               {{ detailSummary.isDefaultQuota ? '平台默认配额' : '自定义配额' }}
             </span>
@@ -607,10 +604,6 @@ watch(() => props.statusUpdatedAt, () => {
             <label class="ops__gov-label">
               <span>空间字节上限（{{ fmtBytes(quotaForm.maxBytesPerWorkspace) }}）</span>
               <input v-model="quotaForm.maxBytesPerWorkspace" type="text" data-gs="ops-quota-bytes" />
-            </label>
-            <label class="ops__gov-label">
-              <span>每日导出上限</span>
-              <input v-model.number="quotaForm.maxExportsPerDay" type="number" min="1" data-gs="ops-quota-exports" />
             </label>
             <button
               type="button"

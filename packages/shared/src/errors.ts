@@ -1317,6 +1317,16 @@ export const ENGINE_ERROR_COPY = {
       next: 'Try again later. Contact support if the issue persists.',
     },
   },
+  ONBOARDING_PRODUCTS_ENGINE_LIMIT: {
+    title: '当前引擎版本暂仅支持最多保存 5 项主营产品',
+    why: '前端已支持选择最多 20 项主营产品，但当前连接的后端引擎版本尚未升级到 20 项上限。',
+    next: '请先将已选主营产品保留在 5 项以内再保存，或待后端引擎升级上线后重试。',
+    en: {
+      title: 'The current engine version supports saving up to 5 main products',
+      why: 'The interface allows selecting up to 20 products, but the connected backend engine is still limited to 5.',
+      next: 'Keep 5 or fewer products to save now, or retry after the backend engine upgrade is deployed.',
+    },
+  },
   WORKSPACE_PURGE_NOT_CONFIGURED: {
     title: '整空间物理清理服务尚未配置',
     why: '服务端未配置内部清理服务令牌，按安全默认策略拒绝执行物理清理。',

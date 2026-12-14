@@ -120,6 +120,20 @@ function stratumLabel(key: string): string {
 
 // ── 寻源可达与转化趋势（VRIC 双口径）────────────────────────────────────────
 const granularity = ref<'daily' | 'weekly'>('daily');
+const windowDays = ref<28 | 30>(28);
+const windowDayOptions = computed(() => [
+  { label: $t('gainosUi2.analytics.windowOption28'), value: 28 },
+  { label: $t('gainosUi2.analytics.windowOption30'), value: 30 },
+]);
+const windowDateBounds = computed(() => {
+  const end = new Date();
+  const start = new Date(end.getTime() - windowDays.value * 86_400_000);
+  return {
+    from: start.toISOString().slice(0, 10),
+    to: end.toISOString().slice(0, 10),
+  };
+});
+const windowRangeDisplay = computed(() => `${windowDateBounds.value.from} ~ ${windowDateBounds.value.to}`);
 const vricBuckets = ref<VricBucket[]>([]);
 const vricHasMore = ref(false);
 const vricLoading = ref(true);
@@ -264,7 +278,12 @@ async function loadVric(): Promise<void> {
   vricLoading.value = true;
   vricError.value = null;
   try {
-    const result = await gainosApi.vricSeries({ granularity: granularity.value, limit: 30 });
+    const result = await gainosApi.vricSeries({
+      from: windowDateBounds.value.from,
+      granularity: granularity.value,
+      limit: windowDays.value,
+      to: windowDateBounds.value.to,
+    });
     vricBuckets.value = Array.isArray(result.data) ? result.data : [];
     vricHasMore.value = Boolean(result.page?.has_more);
     const available = strata.value;
@@ -279,8 +298,9 @@ async function loadVric(): Promise<void> {
   }
 }
 
-watch([granularity], () => {
+watch([granularity, windowDays], () => {
   void loadVric();
+  void loadSourceYield();
 });
 watch([chartBuckets], () => {
   renderChart();
@@ -594,8 +614,10 @@ async function loadSourceYield(): Promise<void> {
   sourceYieldError.value = null;
   try {
     const result = await gainosApi.getSourceYieldMetrics({
+      from: windowDateBounds.value.from,
       granularity: sourceYieldGranularity.value,
       limit: 50,
+      to: windowDateBounds.value.to,
     });
     sourceYieldRows.value = Array.isArray(result.data) ? result.data : [];
   } catch (err) {
@@ -679,6 +701,19 @@ onMounted(() => {
           <p class="an-surface__sub">{{ $t('gainosUi2.analytics.trendSubtitle') }}</p>
         </div>
         <div class="an-controls">
+          <div class="w-[116px]" data-gs="analytics-window-days">
+            <GsSelect
+              v-model="windowDays"
+              :aria-label="$t('gainosUi2.analytics.windowLabel')"
+              :ariaLabel="$t('gainosUi2.analytics.windowLabel')"
+              :options="windowDayOptions"
+              class="w-full"
+              size="small"
+            />
+          </div>
+          <span class="text-xs tabular-nums text-[var(--gs-fg-muted)]" data-gs="analytics-window-range">
+            {{ windowRangeDisplay }}
+          </span>
           <div class="w-[116px]" data-gs="analytics-granularity">
             <GsSelect
               v-model="granularity"

@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { ServiceModule } from '../service/service.module.js';
+import { ConfigModule } from '../shared/config.module.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
 import { RealtimeEventsModule } from '../tenant/realtime-events.module.js';
 import { TenantModule } from '../tenant/tenant.module.js';
@@ -38,7 +40,7 @@ import { ChannelsRuntimeModule } from './runtime/channels-runtime.module.js';
 
 @Module({
   imports: [
-    TenantModule, PiiCryptoModule, ChannelConfigModule, ChannelsPersistenceModule,
+    TenantModule, ServiceModule, ConfigModule, PiiCryptoModule, ChannelConfigModule, ChannelsPersistenceModule,
     UploadPostAccountsModule, ChannelAssetsModule, ChannelChatModule, ChannelChatReadModule, ChannelChatCommandModule, ChannelChatContextModule, ChannelWhatsappModule, ChannelsRuntimeModule, ChannelEventsModule, RealtimeEventsModule, PostEngagementModule,
   ],
   controllers: [

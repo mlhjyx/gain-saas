@@ -17,6 +17,7 @@ import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { EngineHttp } from '../bff/engine-http.js';
 import { readDraftHandoff } from './draft-source.js';
+import { verifyLeadHandoff } from './lead-handoff-verify.js';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -78,6 +79,16 @@ export class FollowupEngagementsController {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly audit?: AuditService,
   ) {}
+
+  /** S-186：按线索 ID 走服务端真实队列核验与公司级禁联判断，绝不伪造 queue='recommended'。 */
+  @Get('by-lead/:leadId/verify-handoff')
+  @Header('Cache-Control', 'no-store')
+  async verifyHandoff(@Req() req: Request, @Param('leadId') id: string) {
+    const leadId = followupUuid(id) ?? invalid();
+    return {
+      data: await verifyLeadHandoff(this.prisma, this.engine, req.tenant!, leadId, this.crypto),
+    };
+  }
 
   @Get('by-lead/:leadId')
   @Header('Cache-Control', 'no-store')

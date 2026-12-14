@@ -5,7 +5,9 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 
 const REQUEST_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
+const QUEUE_FULL_NOTICE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const JOIN_NOTIFICATION = 'WorkspaceJoinRequestSubmitted';
+export const JOIN_QUEUE_FULL_NOTIFICATION = 'WorkspaceJoinQueueFull';
 type Tx = Prisma.TransactionClient;
 
 async function lockQueue(tx: Tx, workspaceId: string) {
@@ -64,7 +66,43 @@ export class JoinRequestsService {
     await lockQueue(tx, workspaceId);
     await this.expire(tx, workspaceId);
     const pending = await tx.workspaceJoinRequest.count({ where: { workspaceId, status: 'PENDING' } });
-    if (pending >= this.config.JOIN_REQUEST_PENDING_LIMIT) return;
+    if (pending >= this.config.JOIN_REQUEST_PENDING_LIMIT) {
+      // S-207：排队满上限时通知空间管理员并记录审计（6 小时去重），避免静默丢成员申请。
+      const cutoff = new Date(Date.now() - QUEUE_FULL_NOTICE_COOLDOWN_MS);
+      const recentNotice = await tx.notification.findFirst({
+        where: { workspaceId, type: JOIN_QUEUE_FULL_NOTIFICATION, createdAt: { gte: cutoff } },
+        select: { id: true },
+      });
+      if (!recentNotice) {
+        const admins = await tx.membership.findMany({
+          where: { workspaceId, status: 'active', role: 'admin', user: { status: 'active' } },
+          select: { userId: true },
+        });
+        if (admins.length) {
+          await tx.notification.createMany({
+            data: admins.map(({ userId }) => ({
+              workspaceId,
+              userId,
+              type: JOIN_QUEUE_FULL_NOTIFICATION,
+              refId: workspaceId,
+              title: `空间加入申请排队已满 ${this.config.JOIN_REQUEST_PENDING_LIMIT} 条，新申请未能入队，请尽快到成员管理处理`,
+              titleEn: `The workspace join request queue reached its ${this.config.JOIN_REQUEST_PENDING_LIMIT}-request limit. Review pending requests in Members.`,
+            })),
+          });
+        }
+      }
+      await tx.auditLog.create({
+        data: {
+          realm: 'tenant',
+          actorId: 'system',
+          workspaceId,
+          action: 'members.join_request.queue_full',
+          target: workspaceId,
+          detail: { pending, limit: this.config.JOIN_REQUEST_PENDING_LIMIT },
+        },
+      });
+      return;
+    }
     const user = await tx.user.create({ data: { email, passwordHash }, select: { id: true } });
     const request = await tx.workspaceJoinRequest.create({
       data: { workspaceId, applicantId: user.id, companyName, expiresAt: new Date(Date.now() + REQUEST_LIFETIME_MS) },

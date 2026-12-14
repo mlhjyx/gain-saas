@@ -42,6 +42,10 @@ export interface PlatformLimits {
   maxVideoBytes?: number;
   minVideoDurationSec?: number;
   maxVideoDurationSec?: number;
+  /** S-126：经渠道验证支持时 X 可携带最多 1 个企业官网链接。 */
+  linksSupported?: boolean;
+  maxOfficialWebsiteLinks?: number;
+  allowedOfficialWebsiteHosts?: string[];
 }
 export interface PlatformCapability {
   provider: ChannelProvider;
@@ -227,6 +231,19 @@ export interface XEngagementsResult {
   cachedAt: null | string;
   nextSyncAllowedAt?: null | string;
   fromCache: boolean;
+  /** S-137：X 互动列表下一页游标，存在时允许按需加载下一页。 */
+  nextCursor?: null | string;
+  hasMore?: boolean;
+}
+
+export interface VerifiedInboundWhatsappResult {
+  verified: boolean;
+  phoneMatched: boolean;
+  conversationId: null | string;
+  inboundPhoneDigits: null | string;
+  inboundPhoneMasked: null | string;
+  lastInboundAt: null | string;
+  mismatchReason: 'NO_INBOUND_PHONE' | 'PHONE_MISMATCH' | null;
 }
 export interface PublishTask extends PublishRow {
   batchId: string;
@@ -306,8 +323,28 @@ export const channelsApi = {
       snapshotVersion, destinationIds,
     }, idempotent(key)),
   reauthorize: (accountId: string) => requestClient.post<ConnectionAttempt>(accounts + '/' + id(accountId) + '/reauthorize', {}, silent),
-  disable: (accountId: string) => requestClient.post<ChannelAccount>(accounts + '/' + id(accountId) + '/disable', {}, silent),
-  unbind: (accountId: string) => requestClient.delete<ChannelAccount>(accounts + '/' + id(accountId), silent),
+  disable: (accountId: string, expectedResourceVersion?: number, key?: string) => requestClient.post<ChannelAccount>(
+    accounts + '/' + id(accountId) + '/disable',
+    expectedResourceVersion === undefined ? {} : { expectedResourceVersion },
+    {
+      ...silent,
+      headers: {
+        ...(expectedResourceVersion === undefined ? {} : { 'X-Resource-Version': String(expectedResourceVersion) }),
+        ...(key ? { 'Idempotency-Key': key } : {}),
+      },
+    },
+  ),
+  unbind: (accountId: string, expectedResourceVersion?: number, key?: string) => requestClient.delete<ChannelAccount>(
+    accounts + '/' + id(accountId),
+    {
+      ...silent,
+      ...(expectedResourceVersion === undefined ? {} : { params: { expectedResourceVersion } }),
+      headers: {
+        ...(expectedResourceVersion === undefined ? {} : { 'X-Resource-Version': String(expectedResourceVersion) }),
+        ...(key ? { 'Idempotency-Key': key } : {}),
+      },
+    },
+  ),
   createPersonalWhatsAppAccount: (displayName?: string) => requestClient.post<PersonalWhatsAppAccount>(
     whatsappAccounts, displayName ? { displayName } : {}, silent,
   ),
@@ -450,8 +487,21 @@ export const channelsApi = {
     ),
   xEngagements: (taskId: string, kind: XEngagementKind) =>
     requestClient.get<XEngagementsResult>(tasks + '/' + id(taskId) + '/x-engagements', { ...silent, params: { kind } }),
-  syncXEngagements: (taskId: string, kind: XEngagementKind) =>
-    requestClient.post<XEngagementsResult>(tasks + '/' + id(taskId) + '/x-engagements/sync', { kind }, silent),
+  syncXEngagements: (taskId: string, kind: XEngagementKind, cursor?: string) =>
+    requestClient.post<XEngagementsResult>(
+      tasks + '/' + id(taskId) + '/x-engagements/sync',
+      cursor ? { kind, cursor } : { kind },
+      silent,
+    ),
+  /** S-114：查询线索/号码在当前空间是否已有已核实客户来询的 WhatsApp 原会话。 */
+  verifiedInboundWhatsapp: (params: { leadId?: string; phone?: string }) =>
+    requestClient.get<VerifiedInboundWhatsappResult>('/channels/chat/verified-inbound', {
+      ...silent,
+      params: {
+        ...(params.leadId ? { leadId: params.leadId } : {}),
+        ...(params.phone ? { phone: params.phone } : {}),
+      },
+    }),
 };
 
 export function authorizationPath(value: ConnectionAttempt): null | string {
@@ -478,6 +528,7 @@ export function channelErrorText(code: null | string | undefined): string {
 const channelErrorKeys: Record<string, string> = {
   ACCOUNT_NOT_CONNECTED: 'account',
   ACCOUNT_REAUTH_REQUIRED: 'account',
+  ACCOUNT_VERSION_CONFLICT: 'retry',
   ACCOUNT_HAS_ACTIVE_TASKS: 'activeTasks',
   ADMIN_REQUIRED: 'adminRequired',
   ASSET_DECLARATION_INVALID: 'assetDeclaration',
@@ -543,6 +594,8 @@ const channelErrorKeys: Record<string, string> = {
   UPSTREAM_UNAVAILABLE: 'unavailable',
   VALIDATION_ERROR: 'retry',
   X_LINKS_NOT_SUPPORTED: 'xLinks',
+  X_LINK_LIMIT_EXCEEDED: 'xLinkLimitExceeded',
+  X_OFFICIAL_WEBSITE_LINK_ONLY: 'xOfficialWebsiteLinkOnly',
   ACCOUNT_OCCUPIED: 'accountOccupied',
   QR_NOT_AVAILABLE: 'qrNotAvailable',
   PERSONAL_WHATSAPP_BRIDGE_CONFLICT: 'unavailable',

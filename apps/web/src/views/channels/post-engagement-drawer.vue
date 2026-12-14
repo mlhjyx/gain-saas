@@ -55,6 +55,7 @@ const trendMetric = ref<CoreMetricKey>('viewsCount');
 const xKind = ref<XEngagementKind>('liking_users');
 const xEngagements = shallowRef<null | XEngagementsResult>(null);
 const loadingXEngagements = ref(false);
+const loadingMoreXEngagements = ref(false);
 
 // Comments state
 const comments = ref<PostCommentItem[]>([]);
@@ -568,6 +569,22 @@ async function handleSyncXEngagements() {
     analyticsError.value = channelError(error);
   } finally {
     loadingXEngagements.value = false;
+  }
+}
+
+/** S-137：X 互动列表按需加载下一页（仍计入 X 小时次数与日读费用上限）。 */
+async function handleLoadMoreXEngagements() {
+  const id = taskId.value;
+  const cursor = xEngagements.value?.nextCursor;
+  if (!id || !cursor || loadingXEngagements.value || loadingMoreXEngagements.value) return;
+  loadingMoreXEngagements.value = true;
+  analyticsError.value = '';
+  try {
+    xEngagements.value = await channelsApi.syncXEngagements(id, xKind.value, cursor);
+  } catch (error) {
+    analyticsError.value = channelError(error);
+  } finally {
+    loadingMoreXEngagements.value = false;
   }
 }
 
@@ -1184,7 +1201,7 @@ watch(
                         {{ $t('gainosChannels.engagement.xQuotePosts') }}
                       </Button>
                     </div>
-                    <ul v-if="xEngagements?.data.length" class="m-0 grid max-h-48 list-none gap-1.5 overflow-y-auto p-0">
+                    <ul v-if="xEngagements?.data.length" class="m-0 grid max-h-48 list-none gap-1.5 overflow-y-auto p-0" data-gs="x-engagements-list">
                       <li v-for="(item, idx) in xEngagements.data" :key="idx" class="rounded border border-[var(--gs-border)] px-2.5 py-1.5">
                         <template v-if="xKind === 'quote_posts'">
                           <p class="m-0 break-words">{{ String(item.text ?? '') }}</p>
@@ -1196,6 +1213,23 @@ watch(
                       </li>
                     </ul>
                     <p v-else class="m-0 engagement-muted">{{ $t('gainosChannels.engagement.xListEmpty') }}</p>
+                    <div
+                      v-if="xEngagements?.hasMore && xEngagements?.nextCursor"
+                      class="flex flex-wrap items-center justify-between gap-2 pt-1"
+                    >
+                      <span class="text-[11px] engagement-muted">
+                        {{ $t('gainosChannels.engagement.xLoadMoreBudgetHint') }}
+                      </span>
+                      <Button
+                        data-gs="x-engagements-load-more"
+                        size="small"
+                        :loading="loadingMoreXEngagements"
+                        :disabled="loadingXEngagements"
+                        @click="handleLoadMoreXEngagements"
+                      >
+                        {{ $t('gainosChannels.engagement.xLoadMore') }}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </CollapsePanel>

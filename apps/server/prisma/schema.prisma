@@ -915,7 +915,7 @@ model OutreachDomain {
   kind          String    @default("cold_outbound") @db.VarChar(16)
   state         String    @default("WARMING") @db.VarChar(16)
   healthState   String    @default("CLOSED") @map("health_state") @db.VarChar(16)
-  dkimSelector  String    @default("google") @map("dkim_selector") @db.VarChar(63)
+  dkimSelector  String?   @map("dkim_selector") @db.VarChar(63)
   dnsVerifiedAt DateTime? @map("dns_verified_at") @db.Timestamptz(6)
   dnsReady      Boolean   @default(false) @map("dns_ready")
   dnsReport     Json?     @map("dns_report")
@@ -1085,6 +1085,8 @@ enum OutreachReplyClassification {
 /// 幂等：(workspace_id, external_id) 的部分唯一索引（external_id 非空）由迁移
 /// 20261109220000_outreach_reply_external_id_unique 管理；Prisma 不支持部分索引，勿加 @@unique。
 model OutreachReply {
+  bounceType String? @map("bounce_type") @db.VarChar(8)
+  sourceMailbox String? @map("source_mailbox") @db.VarChar(320)
   commandId String? @map("command_id") @db.Uuid
   commandDigest String? @map("command_digest") @db.Char(64)
   id             String                     @id @default(uuid()) @db.Uuid
@@ -1870,7 +1872,7 @@ model CooperationIntent {
   contact   String?                  @db.VarChar(300)
   industry  String?                  @db.VarChar(100)
   region    String?                  @db.VarChar(100)
-  message   String?                  @db.VarChar(500)
+  message   String?                  @db.VarChar(2000)
   status    CooperationIntentStatus  @default(NEW)
   /// 运营跟进备注（只在运营台可见）。
   note      String?                  @db.VarChar(1000)

@@ -10,11 +10,12 @@ import {
   ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
   ONBOARDING_SUGGESTION_NOTIFICATION,
 } from '../followup/member-lead-access.js';
-import { JOIN_NOTIFICATION } from './join-requests.service.js';
+import { JOIN_NOTIFICATION, JOIN_QUEUE_FULL_NOTIFICATION } from './join-requests.service.js';
 import { TenantGuard, type TenantRequestContext } from './tenant.guard.js';
 
 const ADMIN_ONLY_PERSONAL_TYPES = [
   JOIN_NOTIFICATION,
+  JOIN_QUEUE_FULL_NOTIFICATION,
   ONBOARDING_SUGGESTION_NOTIFICATION,
   CONTACT_LOOKUP_REQUEST_NOTIFICATION,
 ];
@@ -33,7 +34,7 @@ function linkFor(type: string, refId: string | null): string | undefined {
     const [campaignId, jobId] = refId.split('/');
     if (campaignId && jobId) return `/outreach/campaigns/${encodeURIComponent(campaignId)}?job=${encodeURIComponent(jobId)}`;
   }
-  if (type === JOIN_NOTIFICATION) return '/settings/members';
+  if (type === JOIN_NOTIFICATION || type === JOIN_QUEUE_FULL_NOTIFICATION) return '/settings/members';
   if (type === ONBOARDING_SUGGESTION_NOTIFICATION || type === ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION) {
     return '/companies';
   }

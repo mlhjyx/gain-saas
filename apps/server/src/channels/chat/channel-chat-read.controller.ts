@@ -2,7 +2,7 @@ import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js'
 import { PrismaService } from '../../shared/prisma.service.js';
 import { actorForWrite, lockScope, requireActive } from '../../purchases/purchase-scope.js';
 import { ingestSource } from '../../purchases/purchase-sources.js';
-import { invalid, missing, uuid } from '../../purchases/purchase-command.js';
+import { conflict, invalid, missing, uuid } from '../../purchases/purchase-command.js';
 import { ChatReadRepository } from './chat-read.repository.js';
 import { Controller, Get, Header, HttpCode, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
@@ -47,6 +47,16 @@ export class ChannelChatQueryController {
       await actorForWrite(tx, req.tenant!);
       if (!space.purchaseMode) missing();
       requireActive(space.purchaseMode.mode);
+      const existing = await tx.purchaseSource.findFirst({
+        where: { workspaceId, origin: 'chat', kind: 'whatsapp', externalId: message.id, revision: 1 },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (existing) {
+        if (existing.sellerCompanyId !== space.purchaseMode.sellerCompanyId) {
+          conflict('PURCHASE_SOURCE_CONFLICT', '同一来源版本已有不同内容，请核对原件或登记新修订');
+        }
+        return existing;
+      }
       return ingestSource(tx, workspaceId, space.purchaseMode.sellerCompanyId, {
         origin: 'chat', kind: 'whatsapp', externalId: message.id, account: conversation.channel_account_id,
         threadId: conversation.id, occurredAt: message.sent_at ?? message.created_at, revision: 1,
@@ -60,6 +70,19 @@ export class ChannelChatQueryController {
   @Header('Cache-Control', 'private, no-store')
   async conversations(@Req() req: Request, @Query('limit') limit?: string, @Query('before') before?: string) {
     return { data: await this.query.listConversations(req.tenant!.workspaceId, { limit, before }) };
+  }
+
+  /** S-114：查询线索/号码在当前空间是否已有已核实客户来询的 WhatsApp 原会话（仅用于原会话回复判断）。 */
+  @Get('verified-inbound')
+  @Header('Cache-Control', 'private, no-store')
+  async verifiedInbound(
+    @Req() req: Request,
+    @Query('leadId') leadId?: string,
+    @Query('phone') phone?: string,
+  ) {
+    return {
+      data: await this.query.findVerifiedInboundWhatsapp(req.tenant!.workspaceId, { leadId, phone }),
+    };
   }
 
   @Get('conversations/:conversationId/messages')

@@ -36,8 +36,9 @@ const X_SEARCH_REPLIES_RESERVE_USD = 0.05;
 const X_ENGAGEMENTS_RESERVE_USD = 0.05;
 const X_SEARCH_REPLIES_LIMIT = 20;
 const X_ENGAGEMENTS_LIMIT = 20;
-const X_MANUAL_REFRESH_COOLDOWN_MS = 60 * 60 * 1000;
-const DEFAULT_MANUAL_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+export const X_MANUAL_REFRESH_COOLDOWN_MS = 60 * 60 * 1000;
+/** S-136：其他平台手动刷新冷却放宽至 2 分钟；X 仍维持 60 分钟与日/时费用预算保护。 */
+export const DEFAULT_MANUAL_REFRESH_COOLDOWN_MS = 2 * 60 * 1000;
 const X_WORKSPACE_HOURLY_MANUAL_LIMIT = 6;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -138,7 +139,15 @@ export class PostAnalyticsService {
     workspaceId: string,
     taskId: string,
     kind: XEngagementKind,
-  ): Promise<{ kind: XEngagementKind; data: unknown[]; cachedAt: string | null; nextSyncAllowedAt: string | null; fromCache: boolean }> {
+  ): Promise<{
+    kind: XEngagementKind;
+    data: unknown[];
+    cachedAt: string | null;
+    nextSyncAllowedAt: string | null;
+    fromCache: boolean;
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
     assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
     const target = await this.repository.getSyncTarget(workspaceId, taskId);
     if (!target || target.provider !== 'x') {
@@ -154,6 +163,8 @@ export class PostAnalyticsService {
       cachedAt: cached.cachedAt ? cached.cachedAt.toISOString() : null,
       nextSyncAllowedAt,
       fromCache: true,
+      nextCursor: cached.nextCursor,
+      hasMore: cached.nextCursor !== null,
     };
   }
 
@@ -428,13 +439,27 @@ export class PostAnalyticsService {
 
   /**
    * 同源 POST 按需拉取 X 互动详情（liking_users / reposted_by / quote_posts），带 6h 缓存 + 原子 X 预算预留/结算 + 双阶段鉴权。
+   * S-137：传入 cursor 时按需拉取下一页并追加去重，仍严格计入 X 小时次数上限与日读费用上限。
    */
   async syncXEngagements(
     actor: ChannelWriteActor,
     taskId: string,
     kind: XEngagementKind,
-  ): Promise<{ kind: XEngagementKind; data: unknown[]; cachedAt: string | null; nextSyncAllowedAt: string | null; fromCache: boolean }> {
+    options?: Readonly<{ cursor?: string }>,
+  ): Promise<{
+    kind: XEngagementKind;
+    data: unknown[];
+    cachedAt: string | null;
+    nextSyncAllowedAt: string | null;
+    fromCache: boolean;
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
     assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
+    const requestedCursor = options?.cursor?.trim() || undefined;
+    if (requestedCursor && (requestedCursor.length > 256 || /[\x00-\x1f\x7f]/.test(requestedCursor))) {
+      throw new HttpException({ error: { code: 'X_ENGAGEMENT_CURSOR_INVALID', message: '分页游标格式无效' } }, 400);
+    }
     if (!this.client) throw serviceUnavailable('ENGAGEMENT_UPSTREAM_NOT_CONFIGURED', '社媒数据同步尚未配置');
     const tenantWrite = this.requireTenantWrite();
     const access = {
@@ -449,12 +474,20 @@ export class PostAnalyticsService {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
     }
     if (!target.upstreamPostId) {
-      return { kind, data: [], cachedAt: null, nextSyncAllowedAt: null, fromCache: true };
+      return { kind, data: [], cachedAt: null, nextSyncAllowedAt: null, fromCache: true, nextCursor: null, hasMore: false };
     }
 
     const cached = readCachedXEngagementBucket(target, kind);
+    // 仅接受与本地已缓存下一页游标完全一致的续页请求，拒绝伪造或已失效游标消耗上游配额。
+    if (requestedCursor && (!cached.nextCursor || requestedCursor !== cached.nextCursor)) {
+      throw new HttpException(
+        { error: { code: 'X_ENGAGEMENT_CURSOR_INVALID', message: '分页游标已失效或与当前缓存页不匹配，请重新加载第一页' } },
+        400,
+      );
+    }
     const isFresh = Boolean(
-      cached.items !== null
+      !requestedCursor
+      && cached.items !== null
       && cached.cachedAt
       && (Date.now() - cached.cachedAt.getTime()) < X_ENGAGEMENTS_CACHE_TTL_MS,
     );
@@ -465,6 +498,8 @@ export class PostAnalyticsService {
         cachedAt: cached.cachedAt.toISOString(),
         nextSyncAllowedAt: new Date(cached.cachedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString(),
         fromCache: true,
+        nextCursor: cached.nextCursor,
+        hasMore: cached.nextCursor !== null,
       };
     }
 
@@ -490,6 +525,8 @@ export class PostAnalyticsService {
         cachedAt: cached.cachedAt ? cached.cachedAt.toISOString() : null,
         nextSyncAllowedAt: nextUtcMidnight(new Date()).toISOString(),
         fromCache: true,
+        nextCursor: cached.nextCursor,
+        hasMore: cached.nextCursor !== null,
       };
     }
 
@@ -501,6 +538,7 @@ export class PostAnalyticsService {
         kind,
         postId: target.upstreamPostId,
         limit: X_ENGAGEMENTS_LIMIT,
+        ...(requestedCursor ? { cursor: requestedCursor } : {}),
       }, AbortSignal.timeout(MANUAL_UPSTREAM_TIMEOUT_MS));
 
       if (res.status !== 200) {
@@ -517,6 +555,8 @@ export class PostAnalyticsService {
             cachedAt: cached.cachedAt ? cached.cachedAt.toISOString() : null,
             nextSyncAllowedAt: nextUtcMidnight(new Date()).toISOString(),
             fromCache: true,
+            nextCursor: cached.nextCursor,
+            hasMore: cached.nextCursor !== null,
           };
         }
         throw new HttpException({ error: { code: err.code, message: '拉取 X 互动详情失败' } }, err.status);
@@ -528,23 +568,30 @@ export class PostAnalyticsService {
       settled = true;
       hourlySettled = true;
 
-      const items = Array.isArray(res.body.data) ? res.body.data : [];
+      const pageItems = Array.isArray(res.body.data) ? res.body.data : [];
+      const rawNextCursor = extractXEngagementNextCursor(res.body);
+      const nextCursor = rawNextCursor && rawNextCursor !== requestedCursor ? rawNextCursor : null;
+      const mergedItems = requestedCursor
+        ? mergeXEngagementItems(cached.items ?? [], pageItems)
+        : pageItems;
       const syncedAt = new Date();
       await tenantWrite.run(actor, async (client) => {
         await this.repository.saveXEngagementsCache(
           actor.workspaceId,
           taskId,
           kind,
-          { items, cachedAt: syncedAt.toISOString() },
+          { items: mergedItems, cachedAt: syncedAt.toISOString(), nextCursor },
           client,
         );
       }, access);
       return {
         kind,
-        data: items,
+        data: mergedItems,
         cachedAt: syncedAt.toISOString(),
         nextSyncAllowedAt: new Date(syncedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString(),
         fromCache: false,
+        nextCursor,
+        hasMore: nextCursor !== null,
       };
     } finally {
       if (!settled) {
@@ -1048,20 +1095,68 @@ function xWorkspaceHourlyScope(workspaceId: string, now: Date): string {
   return `upload_post:x_manual_hr:${workspaceId}:${yyyy}${mm}${dd}${hh}`;
 }
 
+/** S-137：从 X 互动列表上游响应中提取下一页游标（兼容 next_token / next_cursor / pagination）。 */
+export function extractXEngagementNextCursor(body: Record<string, unknown>): string | null {
+  const candidates: unknown[] = [
+    body.next_cursor,
+    body.nextCursor,
+    body.next_token,
+    isRecord(body.meta) ? body.meta.next_token : undefined,
+    isRecord(body.meta) ? body.meta.next_cursor : undefined,
+    isRecord(body.pagination) ? body.pagination.next_cursor : undefined,
+    isRecord(body.pagination) ? body.pagination.next_token : undefined,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && trimmed.length <= 256 && !/[\x00-\x1f\x7f]/.test(trimmed)) {
+        return trimmed;
+      }
+    }
+  }
+  return null;
+}
+
+function mergeXEngagementItems(existing: unknown[], incoming: unknown[]): unknown[] {
+  const result: unknown[] = [];
+  const seen = new Set<string>();
+  const keyOf = (item: unknown): string => {
+    if (isRecord(item)) {
+      if (typeof item.id === 'string' && item.id) return `id:${item.id}`;
+      if (typeof item.username === 'string' && item.username) return `u:${item.username.toLowerCase()}`;
+    }
+    try {
+      return `raw:${JSON.stringify(item)}`;
+    } catch {
+      return `obj:${String(item)}`;
+    }
+  };
+  for (const item of [...existing, ...incoming]) {
+    const key = keyOf(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
+}
+
 function readCachedXEngagementBucket(
   target: SyncTarget,
   kind: XEngagementKind,
-): { items: unknown[] | null; cachedAt: Date | null } {
+): { items: unknown[] | null; cachedAt: Date | null; nextCursor: string | null } {
   const raw = target.xEngagementsJson?.[kind];
   if (isRecord(raw) && Array.isArray(raw.items)) {
     const ts = typeof raw.cachedAt === 'string' ? new Date(raw.cachedAt) : target.xEngagementsCachedAt;
     const validTs = ts && !Number.isNaN(ts.getTime()) ? ts : null;
-    return { items: raw.items, cachedAt: validTs };
+    const nextCursor = typeof raw.nextCursor === 'string' && raw.nextCursor.trim().length > 0
+      ? raw.nextCursor.trim()
+      : null;
+    return { items: raw.items, cachedAt: validTs, nextCursor };
   }
   if (Array.isArray(raw)) {
-    return { items: raw, cachedAt: target.xEngagementsCachedAt };
+    return { items: raw, cachedAt: target.xEngagementsCachedAt, nextCursor: null };
   }
-  return { items: null, cachedAt: null };
+  return { items: null, cachedAt: null, nextCursor: null };
 }
 
 function assertUuid(value: string, code: string): void {
