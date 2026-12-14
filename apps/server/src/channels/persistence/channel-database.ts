@@ -125,20 +125,27 @@ export class ChannelDatabase implements OnModuleDestroy {
   /**
    * 检查指定迁移版本是否已应用，供滚动发布/双版本混跑期间按能力降级。
    * 已确认存在的版本永久缓存；未就绪的版本按 30 秒短期缓存避免重复查询。
+   * 若已在事务内则复用当前 PoolClient；瞬态数据库错误直接抛出，不静默降级为未迁移。
    */
-  async hasMigration(version: number): Promise<boolean> {
-    if (!this.pool) return false;
+  async hasMigration(version: number, client?: Pick<PoolClient, 'query'>): Promise<boolean> {
+    if (!this.pool && !client) return false;
     const cached = this.appliedMigrationCache.get(version);
     if (cached && (cached.applied || Date.now() - cached.checkedAt < 30_000)) {
       return cached.applied;
     }
     try {
-      const applied = await readAppliedChannelMigrations(await this.readyPool());
+      const executor = client ?? (await this.readyPool());
+      const applied = await readAppliedChannelMigrations(executor);
       const ok = applied.has(version);
       this.appliedMigrationCache.set(version, { applied: ok, checkedAt: Date.now() });
       return ok;
-    } catch {
-      return false;
+    } catch (error) {
+      const code = channelDatabaseErrorCode(error);
+      if (code === '42P01' || code === '3F000') {
+        this.appliedMigrationCache.set(version, { applied: false, checkedAt: Date.now() });
+        return false;
+      }
+      throw error;
     }
   }
 

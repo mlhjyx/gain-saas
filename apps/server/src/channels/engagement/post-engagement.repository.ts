@@ -14,6 +14,12 @@ import type {
   NormalizedFacebookInsights,
 } from './post-metrics.normalizer.js';
 import { isRecord, type EngagementProvider } from './upload-post-engagement.client.js';
+import {
+  mergeTrendPoint,
+  reconcileCurrentIntoTrendPoints,
+  toHistoryPoints,
+  type PostMetricHistoryPoint,
+} from './post-trend-points.js';
 
 const PUBLISH_RESULT_PURPOSE = 'channels:publishing:result';
 const SYNC_LEASE_SECONDS = 90;
@@ -74,15 +80,7 @@ export interface StoredPostAnalytics {
     readonly fromSnapshot: boolean;
     readonly snapshotNotice: string | null;
   };
-  readonly history: Array<{
-    readonly bucketAt: string;
-    readonly viewsCount: number | null;
-    readonly reachCount: number | null;
-    readonly likesCount: number | null;
-    readonly commentsCount: number | null;
-    readonly sharesCount: number | null;
-    readonly savesCount: number | null;
-  }>;
+  readonly history: PostMetricHistoryPoint[];
 }
 
 export interface StoredPostComment {
@@ -576,69 +574,165 @@ export class PostEngagementRepository {
     preserveLease?: boolean;
   }>, externalClient?: PoolClient): Promise<boolean> {
     const run = async (client: PoolClient): Promise<boolean> => {
-      if (params.leaseToken) {
-        const { rows: [owned] } = await client.query<{ ok: number }>(`
-          SELECT 1 AS ok FROM channels.post_sync_state
-           WHERE workspace_id = $1 AND task_id = $2 AND lease_token = $3::uuid
-           FOR UPDATE
-        `, [params.workspaceId, params.taskId, params.leaseToken]);
-        if (!owned) return false;
+      const hasV26 = await this.database.hasMigration(26, client);
+      const { rows: [stateRow] } = await client.query<{ published_at: Date; lease_token: string | null }>(`
+        SELECT published_at, lease_token
+          FROM channels.post_sync_state
+         WHERE workspace_id = $1 AND task_id = $2
+         FOR UPDATE
+      `, [params.workspaceId, params.taskId]);
+      if (params.leaseToken && (!stateRow || stateRow.lease_token !== params.leaseToken)) {
+        return false;
       }
 
-      await client.query(`
-        INSERT INTO channels.post_metrics_current (
-          workspace_id, task_id, provider, views_count, reach_count, likes_count,
-          comments_count, shares_count, saves_count, missing_fields, platform_metrics,
-          from_snapshot, snapshot_notice, metrics_as_of, source, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15, now())
-        ON CONFLICT (workspace_id, task_id) DO UPDATE SET
-          views_count = COALESCE(EXCLUDED.views_count, channels.post_metrics_current.views_count),
-          reach_count = COALESCE(EXCLUDED.reach_count, channels.post_metrics_current.reach_count),
-          likes_count = COALESCE(EXCLUDED.likes_count, channels.post_metrics_current.likes_count),
-          comments_count = COALESCE(EXCLUDED.comments_count, channels.post_metrics_current.comments_count),
-          shares_count = COALESCE(EXCLUDED.shares_count, channels.post_metrics_current.shares_count),
-          saves_count = COALESCE(EXCLUDED.saves_count, channels.post_metrics_current.saves_count),
-          missing_fields = EXCLUDED.missing_fields,
-          platform_metrics = channels.post_metrics_current.platform_metrics || EXCLUDED.platform_metrics,
-          from_snapshot = EXCLUDED.from_snapshot,
-          snapshot_notice = EXCLUDED.snapshot_notice,
-          metrics_as_of = EXCLUDED.metrics_as_of,
-          source = EXCLUDED.source,
-          updated_at = now()
-        WHERE EXCLUDED.metrics_as_of >= channels.post_metrics_current.metrics_as_of
-      `, [
-        params.workspaceId, params.taskId, params.provider,
-        params.core.viewsCount, params.core.reachCount, params.core.likesCount,
-        params.core.commentsCount, params.core.sharesCount, params.core.savesCount,
-        JSON.stringify(params.missingFields), JSON.stringify(params.platformMetrics),
-        params.fromSnapshot, params.snapshotNotice, params.asOf, params.source,
-      ]);
+      let isStaleMetrics = false;
+      if (hasV26) {
+        const publishedAt = stateRow?.published_at ?? params.asOf;
+        const { rows: [existing] } = await client.query<{
+          views_count: string | null;
+          reach_count: string | null;
+          likes_count: string | null;
+          comments_count: string | null;
+          shares_count: string | null;
+          saves_count: string | null;
+          metrics_as_of: Date;
+          trend_points: unknown;
+        }>(`
+          SELECT views_count::text, reach_count::text, likes_count::text,
+                 comments_count::text, shares_count::text, saves_count::text,
+                 metrics_as_of, trend_points
+            FROM channels.post_metrics_current
+           WHERE workspace_id = $1 AND task_id = $2
+           FOR UPDATE
+        `, [params.workspaceId, params.taskId]);
 
-      const bucketAt = new Date(params.asOf);
-      bucketAt.setUTCMinutes(0, 0, 0);
-      await client.query(`
-        INSERT INTO channels.post_metrics_history (
-          workspace_id, task_id, bucket_at, views_count, reach_count, likes_count,
-          comments_count, shares_count, saves_count, captured_at, source
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        ON CONFLICT (workspace_id, task_id, bucket_at) DO UPDATE SET
-          views_count = COALESCE(EXCLUDED.views_count, channels.post_metrics_history.views_count),
-          reach_count = COALESCE(EXCLUDED.reach_count, channels.post_metrics_history.reach_count),
-          likes_count = COALESCE(EXCLUDED.likes_count, channels.post_metrics_history.likes_count),
-          comments_count = COALESCE(EXCLUDED.comments_count, channels.post_metrics_history.comments_count),
-          shares_count = COALESCE(EXCLUDED.shares_count, channels.post_metrics_history.shares_count),
-          saves_count = COALESCE(EXCLUDED.saves_count, channels.post_metrics_history.saves_count),
-          captured_at = EXCLUDED.captured_at,
-          source = EXCLUDED.source
-        WHERE EXCLUDED.captured_at >= channels.post_metrics_history.captured_at
-      `, [
-        params.workspaceId, params.taskId, bucketAt,
-        params.core.viewsCount, params.core.reachCount, params.core.likesCount,
-        params.core.commentsCount, params.core.sharesCount, params.core.savesCount,
-        params.asOf, params.source,
-      ]);
+        const existingCore: NormalizedCoreMetrics | null = existing ? {
+          viewsCount: nullableBigIntNumber(existing.views_count),
+          reachCount: nullableBigIntNumber(existing.reach_count),
+          likesCount: nullableBigIntNumber(existing.likes_count),
+          commentsCount: nullableBigIntNumber(existing.comments_count),
+          sharesCount: nullableBigIntNumber(existing.shares_count),
+          savesCount: nullableBigIntNumber(existing.saves_count),
+        } : null;
+        const reconciled = reconcileCurrentIntoTrendPoints(
+          existing?.trend_points,
+          publishedAt,
+          existing?.metrics_as_of ?? null,
+          existingCore,
+        );
+        const nextTrendPoints = mergeTrendPoint(reconciled, publishedAt, params.asOf, params.core);
+        const trendJson = JSON.stringify(nextTrendPoints);
+
+        isStaleMetrics = Boolean(existing && params.asOf.getTime() < existing.metrics_as_of.getTime());
+        if (isStaleMetrics) {
+          await client.query(`
+            UPDATE channels.post_metrics_current
+               SET trend_points = $3::jsonb,
+                   updated_at = now()
+             WHERE workspace_id = $1 AND task_id = $2
+          `, [params.workspaceId, params.taskId, trendJson]);
+        } else {
+          await client.query(`
+            INSERT INTO channels.post_metrics_current (
+              workspace_id, task_id, provider, views_count, reach_count, likes_count,
+              comments_count, shares_count, saves_count, missing_fields, platform_metrics,
+              trend_points, from_snapshot, snapshot_notice, metrics_as_of, source, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, $13, $14, $15, $16, now())
+            ON CONFLICT (workspace_id, task_id) DO UPDATE SET
+              views_count = COALESCE(EXCLUDED.views_count, channels.post_metrics_current.views_count),
+              reach_count = COALESCE(EXCLUDED.reach_count, channels.post_metrics_current.reach_count),
+              likes_count = COALESCE(EXCLUDED.likes_count, channels.post_metrics_current.likes_count),
+              comments_count = COALESCE(EXCLUDED.comments_count, channels.post_metrics_current.comments_count),
+              shares_count = COALESCE(EXCLUDED.shares_count, channels.post_metrics_current.shares_count),
+              saves_count = COALESCE(EXCLUDED.saves_count, channels.post_metrics_current.saves_count),
+              missing_fields = EXCLUDED.missing_fields,
+              platform_metrics = channels.post_metrics_current.platform_metrics || EXCLUDED.platform_metrics,
+              trend_points = EXCLUDED.trend_points,
+              from_snapshot = EXCLUDED.from_snapshot,
+              snapshot_notice = EXCLUDED.snapshot_notice,
+              metrics_as_of = EXCLUDED.metrics_as_of,
+              source = EXCLUDED.source,
+              updated_at = now()
+            WHERE EXCLUDED.metrics_as_of >= channels.post_metrics_current.metrics_as_of
+          `, [
+            params.workspaceId, params.taskId, params.provider,
+            params.core.viewsCount, params.core.reachCount, params.core.likesCount,
+            params.core.commentsCount, params.core.sharesCount, params.core.savesCount,
+            JSON.stringify(params.missingFields), JSON.stringify(params.platformMetrics),
+            trendJson, params.fromSnapshot, params.snapshotNotice, params.asOf, params.source,
+          ]);
+        }
+      } else {
+        await client.query(`
+          INSERT INTO channels.post_metrics_current (
+            workspace_id, task_id, provider, views_count, reach_count, likes_count,
+            comments_count, shares_count, saves_count, missing_fields, platform_metrics,
+            from_snapshot, snapshot_notice, metrics_as_of, source, updated_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15, now())
+          ON CONFLICT (workspace_id, task_id) DO UPDATE SET
+            views_count = COALESCE(EXCLUDED.views_count, channels.post_metrics_current.views_count),
+            reach_count = COALESCE(EXCLUDED.reach_count, channels.post_metrics_current.reach_count),
+            likes_count = COALESCE(EXCLUDED.likes_count, channels.post_metrics_current.likes_count),
+            comments_count = COALESCE(EXCLUDED.comments_count, channels.post_metrics_current.comments_count),
+            shares_count = COALESCE(EXCLUDED.shares_count, channels.post_metrics_current.shares_count),
+            saves_count = COALESCE(EXCLUDED.saves_count, channels.post_metrics_current.saves_count),
+            missing_fields = EXCLUDED.missing_fields,
+            platform_metrics = channels.post_metrics_current.platform_metrics || EXCLUDED.platform_metrics,
+            from_snapshot = EXCLUDED.from_snapshot,
+            snapshot_notice = EXCLUDED.snapshot_notice,
+            metrics_as_of = EXCLUDED.metrics_as_of,
+            source = EXCLUDED.source,
+            updated_at = now()
+          WHERE EXCLUDED.metrics_as_of >= channels.post_metrics_current.metrics_as_of
+        `, [
+          params.workspaceId, params.taskId, params.provider,
+          params.core.viewsCount, params.core.reachCount, params.core.likesCount,
+          params.core.commentsCount, params.core.sharesCount, params.core.savesCount,
+          JSON.stringify(params.missingFields), JSON.stringify(params.platformMetrics),
+          params.fromSnapshot, params.snapshotNotice, params.asOf, params.source,
+        ]);
+
+        const bucketAt = new Date(params.asOf);
+        bucketAt.setUTCMinutes(0, 0, 0);
+        await client.query(`
+          INSERT INTO channels.post_metrics_history (
+            workspace_id, task_id, bucket_at, views_count, reach_count, likes_count,
+            comments_count, shares_count, saves_count, captured_at, source
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          ON CONFLICT (workspace_id, task_id, bucket_at) DO UPDATE SET
+            views_count = COALESCE(EXCLUDED.views_count, channels.post_metrics_history.views_count),
+            reach_count = COALESCE(EXCLUDED.reach_count, channels.post_metrics_history.reach_count),
+            likes_count = COALESCE(EXCLUDED.likes_count, channels.post_metrics_history.likes_count),
+            comments_count = COALESCE(EXCLUDED.comments_count, channels.post_metrics_history.comments_count),
+            shares_count = COALESCE(EXCLUDED.shares_count, channels.post_metrics_history.shares_count),
+            saves_count = COALESCE(EXCLUDED.saves_count, channels.post_metrics_history.saves_count),
+            captured_at = EXCLUDED.captured_at,
+            source = EXCLUDED.source
+          WHERE EXCLUDED.captured_at >= channels.post_metrics_history.captured_at
+        `, [
+          params.workspaceId, params.taskId, bucketAt,
+          params.core.viewsCount, params.core.reachCount, params.core.likesCount,
+          params.core.commentsCount, params.core.sharesCount, params.core.savesCount,
+          params.asOf, params.source,
+        ]);
+      }
+
+      if (isStaleMetrics) {
+        if (!params.preserveLease && params.leaseToken) {
+          await client.query(`
+            UPDATE channels.post_sync_state
+               SET lease_owner = NULL,
+                   lease_token = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = now()
+             WHERE workspace_id = $1 AND task_id = $2 AND lease_token = $3::uuid
+          `, [params.workspaceId, params.taskId, params.leaseToken]);
+        }
+        return true;
+      }
 
       if (params.preserveLease) {
         await client.query(`
@@ -1002,16 +1096,83 @@ export class PostEngagementRepository {
     workspaceId: string,
     taskId: string,
     insights: NormalizedFacebookInsights,
+    capturedAt: Date,
     externalClient?: PoolClient,
   ): Promise<void> {
     const run = async (client: PoolClient) => {
-      await client.query(`
+      const hasV26 = await this.database.hasMigration(26, client);
+      const { rows: [stateRow] } = await client.query<{ published_at: Date }>(`
         UPDATE channels.post_sync_state
            SET fb_insights_json = $3::jsonb,
                fb_insights_cached_at = now(),
                updated_at = now()
          WHERE workspace_id = $1 AND task_id = $2
+        RETURNING published_at
       `, [workspaceId, taskId, JSON.stringify(insights)]);
+
+      if (hasV26 && insights.postMediaView !== null) {
+        const { rows: [cur] } = await client.query<{
+          views_count: string | null;
+          reach_count: string | null;
+          likes_count: string | null;
+          comments_count: string | null;
+          shares_count: string | null;
+          saves_count: string | null;
+          metrics_as_of: Date;
+          trend_points: unknown;
+        }>(`
+          SELECT views_count::text, reach_count::text, likes_count::text,
+                 comments_count::text, shares_count::text, saves_count::text,
+                 metrics_as_of, trend_points
+            FROM channels.post_metrics_current
+           WHERE workspace_id = $1 AND task_id = $2
+           FOR UPDATE
+        `, [workspaceId, taskId]);
+        if (cur) {
+          if (capturedAt.getTime() >= cur.metrics_as_of.getTime()) {
+            const publishedAt = stateRow?.published_at ?? capturedAt;
+            const currentCore: NormalizedCoreMetrics = {
+              viewsCount: nullableBigIntNumber(cur.views_count),
+              reachCount: nullableBigIntNumber(cur.reach_count),
+              likesCount: nullableBigIntNumber(cur.likes_count),
+              commentsCount: nullableBigIntNumber(cur.comments_count),
+              sharesCount: nullableBigIntNumber(cur.shares_count),
+              savesCount: nullableBigIntNumber(cur.saves_count),
+            };
+            const reconciled = reconcileCurrentIntoTrendPoints(
+              cur.trend_points,
+              publishedAt,
+              cur.metrics_as_of,
+              currentCore,
+            );
+            const nextTrend = mergeTrendPoint(reconciled, publishedAt, capturedAt, {
+              viewsCount: insights.postMediaView,
+              reachCount: null,
+              likesCount: null,
+              commentsCount: null,
+              sharesCount: null,
+              savesCount: null,
+            });
+            await client.query(`
+              UPDATE channels.post_metrics_current
+                 SET views_count = COALESCE($3, views_count),
+                     platform_metrics = platform_metrics || $4::jsonb,
+                     trend_points = $5::jsonb,
+                     updated_at = now()
+               WHERE workspace_id = $1 AND task_id = $2
+            `, [workspaceId, taskId, insights.postMediaView, JSON.stringify(insights), JSON.stringify(nextTrend)]);
+            return;
+          }
+          await client.query(`
+            UPDATE channels.post_metrics_current
+               SET views_count = COALESCE(views_count, $3),
+                   platform_metrics = platform_metrics || $4::jsonb,
+                   updated_at = now()
+             WHERE workspace_id = $1 AND task_id = $2
+          `, [workspaceId, taskId, insights.postMediaView, JSON.stringify(insights)]);
+          return;
+        }
+      }
 
       await client.query(`
         UPDATE channels.post_metrics_current
@@ -1135,6 +1296,7 @@ export class PostEngagementRepository {
 
   async getTaskAnalytics(workspaceId: string, taskId: string): Promise<StoredPostAnalytics | null> {
     if (!this.database.configured) return null;
+    const hasV26 = await this.database.hasMigration(26);
     const { rows: [row] } = await this.database.query<{
       task_id: string;
       provider: EngagementProvider;
@@ -1155,6 +1317,7 @@ export class PostEngagementRepository {
       saves_count: string | null;
       missing_fields: Record<string, string> | null;
       platform_metrics: Record<string, unknown> | null;
+      trend_points?: unknown;
       from_snapshot: boolean | null;
       snapshot_notice: string | null;
       metrics_as_of: Date | null;
@@ -1170,8 +1333,9 @@ export class PostEngagementRepository {
              account.upstream_capabilities, state.upstream_post_id,
              metrics.views_count::text, metrics.reach_count::text, metrics.likes_count::text,
              metrics.comments_count::text, metrics.shares_count::text, metrics.saves_count::text,
-             metrics.missing_fields, metrics.platform_metrics, metrics.from_snapshot,
-             metrics.snapshot_notice, metrics.metrics_as_of,
+             metrics.missing_fields, metrics.platform_metrics,
+             ${hasV26 ? 'metrics.trend_points,' : 'NULL::jsonb AS trend_points,'}
+             metrics.from_snapshot, metrics.snapshot_notice, metrics.metrics_as_of,
              state.last_sync_status, state.last_error_code, state.metrics_cooldown_until,
              state.fb_insights_json, state.fb_insights_cached_at
         FROM channels.publish_tasks AS task
@@ -1185,24 +1349,53 @@ export class PostEngagementRepository {
     `, [workspaceId, taskId]);
     if (!row) return null;
 
-    const { rows: historyRows } = await this.database.query<{
-      bucket_at: Date;
-      views_count: string | null;
-      reach_count: string | null;
-      likes_count: string | null;
-      comments_count: string | null;
-      shares_count: string | null;
-      saves_count: string | null;
-    }>(`
-      SELECT bucket_at, views_count::text, reach_count::text, likes_count::text,
-             comments_count::text, shares_count::text, saves_count::text
-        FROM channels.post_metrics_history
-       WHERE workspace_id = $1 AND task_id = $2
-       ORDER BY bucket_at ASC
-       LIMIT 120
-    `, [workspaceId, taskId]);
-
     const hasMetrics = row.metrics_as_of !== null;
+    const core = hasMetrics ? {
+      viewsCount: nullableBigIntNumber(row.views_count),
+      reachCount: nullableBigIntNumber(row.reach_count),
+      likesCount: nullableBigIntNumber(row.likes_count),
+      commentsCount: nullableBigIntNumber(row.comments_count),
+      sharesCount: nullableBigIntNumber(row.shares_count),
+      savesCount: nullableBigIntNumber(row.saves_count),
+    } : null;
+
+    let history: PostMetricHistoryPoint[];
+    if (hasV26) {
+      const reconciled = reconcileCurrentIntoTrendPoints(
+        row.trend_points,
+        row.published_at,
+        row.metrics_as_of,
+        core,
+      );
+      history = toHistoryPoints(reconciled);
+    } else {
+      const { rows: historyRows } = await this.database.query<{
+        captured_at: Date;
+        views_count: string | null;
+        reach_count: string | null;
+        likes_count: string | null;
+        comments_count: string | null;
+        shares_count: string | null;
+        saves_count: string | null;
+      }>(`
+        SELECT captured_at, views_count::text, reach_count::text, likes_count::text,
+               comments_count::text, shares_count::text, saves_count::text
+          FROM channels.post_metrics_history
+         WHERE workspace_id = $1 AND task_id = $2
+         ORDER BY captured_at ASC
+         LIMIT 120
+      `, [workspaceId, taskId]);
+      history = historyRows.map((h) => ({
+        bucketAt: h.captured_at.toISOString(),
+        viewsCount: nullableBigIntNumber(h.views_count),
+        reachCount: nullableBigIntNumber(h.reach_count),
+        likesCount: nullableBigIntNumber(h.likes_count),
+        commentsCount: nullableBigIntNumber(h.comments_count),
+        sharesCount: nullableBigIntNumber(h.shares_count),
+        savesCount: nullableBigIntNumber(h.saves_count),
+      }));
+    }
+
     return {
       taskId: row.task_id,
       provider: row.provider,
@@ -1215,14 +1408,7 @@ export class PostEngagementRepository {
       accountStatus: row.account_status,
       accountCapabilities: parseCapabilities(row.upstream_capabilities),
       upstreamPostId: row.upstream_post_id,
-      core: hasMetrics ? {
-        viewsCount: nullableBigIntNumber(row.views_count),
-        reachCount: nullableBigIntNumber(row.reach_count),
-        likesCount: nullableBigIntNumber(row.likes_count),
-        commentsCount: nullableBigIntNumber(row.comments_count),
-        sharesCount: nullableBigIntNumber(row.shares_count),
-        savesCount: nullableBigIntNumber(row.saves_count),
-      } : null,
+      core,
       missingFields: row.missing_fields ?? {},
       platformMetrics: row.platform_metrics ?? {},
       facebookInsights: row.fb_insights_json,
@@ -1235,15 +1421,7 @@ export class PostEngagementRepository {
         fromSnapshot: row.from_snapshot === true,
         snapshotNotice: row.snapshot_notice,
       },
-      history: historyRows.map((h) => ({
-        bucketAt: h.bucket_at.toISOString(),
-        viewsCount: nullableBigIntNumber(h.views_count),
-        reachCount: nullableBigIntNumber(h.reach_count),
-        likesCount: nullableBigIntNumber(h.likes_count),
-        commentsCount: nullableBigIntNumber(h.comments_count),
-        sharesCount: nullableBigIntNumber(h.shares_count),
-        savesCount: nullableBigIntNumber(h.saves_count),
-      })),
+      history,
     };
   }
 

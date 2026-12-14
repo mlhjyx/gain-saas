@@ -196,34 +196,131 @@ const coreCards = computed<Array<{ key: CoreMetricKey; label: string; missingRea
   ];
 });
 
-// Trend sparkline geometry (zero external dependency, crisp light/dark via CSS vars)
+// Trend sparkline geometry (zero external dependency, 0-baseline & time-proportional X-axis)
+const hoveredPointIdx = ref<null | number>(null);
+
+function niceChartMax(rawMax: number): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 4;
+  if (rawMax <= 4) return Math.max(2, Math.ceil(rawMax / 2) * 2);
+  const magnitude = 10 ** Math.floor(Math.log10(rawMax));
+  const normalized = rawMax / magnitude;
+  let ceiling = 10;
+  if (normalized <= 1.2) ceiling = 1.2;
+  else if (normalized <= 1.6) ceiling = 1.6;
+  else if (normalized <= 2) ceiling = 2;
+  else if (normalized <= 3) ceiling = 3;
+  else if (normalized <= 4) ceiling = 4;
+  else if (normalized <= 5) ceiling = 5;
+  else if (normalized <= 6) ceiling = 6;
+  else if (normalized <= 8) ceiling = 8;
+  const result = Math.ceil(ceiling * magnitude);
+  return result % 2 === 0 ? result : result + 1;
+}
+
 const trendSeries = computed(() => {
   const history = analytics.value?.history ?? [];
   const key = trendMetric.value;
-  return history
-    .map((pt) => ({ bucketAt: pt.bucketAt, value: pt[key] }))
-    .filter((pt): pt is { bucketAt: string; value: number } => pt.value !== null);
+  const recorded = history
+    .map((pt) => ({ bucketAt: pt.bucketAt, value: pt[key], isOrigin: false }))
+    .filter((pt): pt is { bucketAt: string; value: number; isOrigin: boolean } => pt.value !== null)
+    .sort((a, b) => Date.parse(a.bucketAt) - Date.parse(b.bucketAt));
+  if (recorded.length === 0) return [];
+  const publishedAt = analytics.value?.publishedAt;
+  if (publishedAt) {
+    const pubTs = Date.parse(publishedAt);
+    const firstTs = Date.parse(recorded[0]!.bucketAt);
+    if (!Number.isNaN(pubTs) && !Number.isNaN(firstTs) && pubTs < firstTs) {
+      return [{ bucketAt: publishedAt, value: 0, isOrigin: true }, ...recorded];
+    }
+  }
+  return recorded;
 });
 
 const sparklinePath = computed(() => {
   const pts = trendSeries.value;
-  if (pts.length < 2) return null;
+  if (pts.length < 1) return null;
   const width = 560;
-  const height = 110;
-  const padX = 10;
-  const padY = 12;
-  const values = pts.map((p) => p.value);
-  const minVal = Math.min(...values);
-  const maxVal = Math.max(...values);
-  const span = Math.max(1, maxVal - minVal);
+  const height = 136;
+  const rawMax = Math.max(0, ...pts.map((p) => p.value));
+  const yMax = niceChartMax(rawMax);
+  const padLeft = Math.max(36, Math.ceil(formatNumber(yMax).length * 6.8 + 10));
+  const padRight = 12;
+  const padTop = 14;
+  const padBottom = 14;
+  const plotWidth = width - padLeft - padRight;
+  const plotHeight = height - padTop - padBottom;
+  const startTs = Date.parse(pts[0]!.bucketAt);
+  const endTs = Date.parse(pts.at(-1)!.bucketAt);
+  const timeSpan = Math.max(1, endTs - startTs);
+
   const coords = pts.map((p, idx) => {
-    const x = padX + (idx / (pts.length - 1)) * (width - padX * 2);
-    const y = height - padY - ((p.value - minVal) / span) * (height - padY * 2);
-    return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), value: p.value, bucketAt: p.bucketAt };
+    const ts = Date.parse(p.bucketAt);
+    const ratio = pts.length === 1
+      ? 0.5
+      : (Number.isFinite(ts) && endTs > startTs
+          ? (ts - startTs) / timeSpan
+          : idx / (pts.length - 1));
+    const x = padLeft + ratio * plotWidth;
+    const y = height - padBottom - (p.value / yMax) * plotHeight;
+    return {
+      x: Number(x.toFixed(1)),
+      y: Number(y.toFixed(1)),
+      value: p.value,
+      bucketAt: p.bucketAt,
+      isOrigin: p.isOrigin,
+    };
   });
-  const line = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x},${c.y}`).join(' ');
-  const area = `${line} L${coords.at(-1)!.x},${height - padY} L${coords[0]!.x},${height - padY} Z`;
-  return { area, coords, height, line, maxVal, minVal, width };
+  const baseY = height - padBottom;
+  const line = coords.length >= 2
+    ? coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x},${c.y}`).join(' ')
+    : '';
+  const area = coords.length >= 2
+    ? `${line} L${coords.at(-1)!.x},${baseY} L${coords[0]!.x},${baseY} Z`
+    : '';
+  const ticks = [yMax, yMax / 2, 0].map((val) => ({
+    value: val,
+    y: Number((height - padBottom - (val / yMax) * plotHeight).toFixed(1)),
+  }));
+  return { area, baseY, coords, height, line, padLeft, padRight, padTop, ticks, width, yMax };
+});
+
+const selectedTrendCard = computed(() =>
+  coreCards.value.find((card) => card.key === trendMetric.value) ?? null,
+);
+
+function handleTrendPointerMove(event: MouseEvent) {
+  const path = sparklinePath.value;
+  if (!path || path.coords.length === 0) return;
+  const svg = event.currentTarget as SVGSVGElement | null;
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const svgX = ((event.clientX - rect.left) / rect.width) * path.width;
+  let nearestIdx = 0;
+  let nearestDist = Infinity;
+  for (let i = 0; i < path.coords.length; i += 1) {
+    const dist = Math.abs(path.coords[i]!.x - svgX);
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearestIdx = i;
+    }
+  }
+  hoveredPointIdx.value = nearestIdx;
+}
+
+const activeTrendPoint = computed(() => {
+  const path = sparklinePath.value;
+  if (!path || path.coords.length === 0) return null;
+  const idx = hoveredPointIdx.value;
+  if (idx !== null && idx >= 0 && idx < path.coords.length) {
+    return { idx, ...path.coords[idx]! };
+  }
+  const lastIdx = path.coords.length - 1;
+  return { idx: lastIdx, ...path.coords[lastIdx]! };
+});
+
+watch([taskId, trendMetric], () => {
+  hoveredPointIdx.value = null;
 });
 
 // Platform breakdown helpers
@@ -828,32 +925,98 @@ watch(
                 </div>
               </header>
               <div v-if="sparklinePath" class="grid gap-1.5">
+                <div v-if="activeTrendPoint" class="flex items-center justify-between text-xs tabular-nums">
+                  <span class="engagement-muted">
+                    <template v-if="activeTrendPoint.isOrigin">
+                      {{ $t('gainosChannels.engagement.trendOriginTag') }} · {{ formatDate(activeTrendPoint.bucketAt) }}
+                    </template>
+                    <template v-else>
+                      {{ formatDate(activeTrendPoint.bucketAt) }}
+                    </template>
+                  </span>
+                  <span class="font-semibold engagement-fg">{{ formatNumber(activeTrendPoint.value) }}</span>
+                </div>
                 <svg
                   :viewBox="`0 0 ${sparklinePath.width} ${sparklinePath.height}`"
-                  class="h-28 w-full overflow-visible"
+                  class="h-32 w-full overflow-visible"
                   role="img"
                   :aria-label="$t('gainosChannels.engagement.trendTitle')"
+                  @mousemove="handleTrendPointerMove"
+                  @mouseleave="hoveredPointIdx = null"
                 >
-                  <path :d="sparklinePath.area" class="engagement-spark-area" />
-                  <path :d="sparklinePath.line" class="engagement-spark-line" fill="none" stroke-width="2" />
-                  <circle
-                    v-for="(pt, idx) in sparklinePath.coords"
-                    :key="idx"
-                    :cx="pt.x"
-                    :cy="pt.y"
-                    r="3"
-                    class="engagement-spark-dot"
-                  >
-                    <title>{{ formatDate(pt.bucketAt) }}: {{ formatNumber(pt.value) }}</title>
-                  </circle>
+                  <g v-for="tick in sparklinePath.ticks" :key="tick.value">
+                    <line
+                      :x1="sparklinePath.padLeft"
+                      :x2="sparklinePath.width - sparklinePath.padRight"
+                      :y1="tick.y"
+                      :y2="tick.y"
+                      class="engagement-spark-grid"
+                      stroke-dasharray="3 3"
+                      stroke-width="1"
+                    />
+                    <text
+                      :x="sparklinePath.padLeft - 6"
+                      :y="tick.y + 3.5"
+                      text-anchor="end"
+                      class="engagement-spark-label"
+                    >
+                      {{ formatNumber(tick.value) }}
+                    </text>
+                  </g>
+                  <line
+                    v-if="activeTrendPoint && hoveredPointIdx !== null"
+                    :x1="activeTrendPoint.x"
+                    :x2="activeTrendPoint.x"
+                    :y1="sparklinePath.padTop"
+                    :y2="sparklinePath.baseY"
+                    class="engagement-spark-guide"
+                    stroke-dasharray="2 2"
+                    stroke-width="1"
+                  />
+                  <path v-if="sparklinePath.area" :d="sparklinePath.area" class="engagement-spark-area" />
+                  <path v-if="sparklinePath.line" :d="sparklinePath.line" class="engagement-spark-line" fill="none" stroke-width="2" />
+                  <g v-for="(pt, idx) in sparklinePath.coords" :key="idx">
+                    <circle
+                      v-if="activeTrendPoint?.idx === idx"
+                      :cx="pt.x"
+                      :cy="pt.y"
+                      r="6"
+                      class="engagement-spark-halo"
+                    />
+                    <circle
+                      :cx="pt.x"
+                      :cy="pt.y"
+                      :r="activeTrendPoint?.idx === idx ? 3.8 : 2.8"
+                      :class="pt.isOrigin ? 'engagement-spark-origin' : 'engagement-spark-dot'"
+                    />
+                    <circle
+                      :cx="pt.x"
+                      :cy="pt.y"
+                      r="9"
+                      fill="transparent"
+                      tabindex="0"
+                      class="cursor-pointer focus:outline-none"
+                      @focus="hoveredPointIdx = idx"
+                      @blur="hoveredPointIdx = null"
+                    >
+                      <title>{{ pt.isOrigin ? `${$t('gainosChannels.engagement.trendOriginTag')} ` : '' }}{{ formatDate(pt.bucketAt) }}: {{ formatNumber(pt.value) }}</title>
+                    </circle>
+                  </g>
                 </svg>
                 <div class="flex justify-between text-[11px] tabular-nums engagement-muted">
-                  <span>{{ formatDate(trendSeries[0]!.bucketAt) }} ({{ formatNumber(sparklinePath.minVal) }} – {{ formatNumber(sparklinePath.maxVal) }})</span>
-                  <span>{{ formatDate(trendSeries.at(-1)!.bucketAt) }}</span>
+                  <span>
+                    {{ trendSeries[0]!.isOrigin
+                      ? $t('gainosChannels.engagement.trendAxisStart', { time: formatDate(trendSeries[0]!.bucketAt) })
+                      : formatDate(trendSeries[0]!.bucketAt) }}
+                  </span>
+                  <span v-if="trendSeries.length >= 2">{{ $t('gainosChannels.engagement.trendAxisEnd', { time: formatDate(trendSeries.at(-1)!.bucketAt) }) }}</span>
                 </div>
+                <p class="m-0 text-[11px] engagement-muted">
+                  {{ $t('gainosChannels.engagement.trendHint') }}
+                </p>
               </div>
               <p v-else class="m-0 text-xs engagement-muted">
-                {{ $t('gainosChannels.engagement.trendEmpty') }}
+                {{ selectedTrendCard?.missingReason || $t('gainosChannels.engagement.trendEmpty') }}
               </p>
             </section>
 
@@ -1378,7 +1541,12 @@ watch(
 }
 .engagement-spark-line { stroke: var(--gs-accent); }
 .engagement-spark-dot { fill: var(--gs-accent); }
+.engagement-spark-origin { fill: var(--gs-surface); stroke: var(--gs-accent); stroke-width: 2; }
+.engagement-spark-halo { fill: var(--gs-accent); fill-opacity: 0.18; }
 .engagement-spark-area { fill: var(--gs-accent); fill-opacity: 0.12; }
+.engagement-spark-grid { stroke: var(--gs-border); }
+.engagement-spark-guide { stroke: var(--gs-accent); stroke-opacity: 0.45; }
+.engagement-spark-label { fill: var(--gs-fg-2); font-size: 10px; font-variant-numeric: tabular-nums; }
 .engagement-bar-bg { background: var(--gs-border); }
 .engagement-bar-fill { background: var(--gs-accent); }
 </style>
