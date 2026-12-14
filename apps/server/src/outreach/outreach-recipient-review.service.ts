@@ -1,14 +1,12 @@
 import {
-  BadRequestException, ConflictException, Inject, Injectable, NotFoundException, Optional, ServiceUnavailableException,
+  BadRequestException, ConflictException, Injectable, NotFoundException, Optional, ServiceUnavailableException,
 } from '@nestjs/common';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import type { OutreachRecipientReview, Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { AppConfig } from '../config/configuration.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { AuditService } from '../shared/audit.service.js';
-import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -18,7 +16,6 @@ import { OutreachGlobalSuppressionService } from './outreach-global-suppression.
 import { requireReviewer } from './outreach-handoff.js';
 import { OutreachImapPoller } from './outreach-imap.poller.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
-import { isRecipientReviewPilot } from './outreach-recipient-review.js';
 
 export { heldRecipientAddresses, createRecipientReviewTx } from './outreach-recipient-review.store.js';
 
@@ -65,7 +62,6 @@ export class OutreachRecipientReviewService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-    @Inject(APP_CONFIG) private readonly config: Pick<AppConfig, 'OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS'>,
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly suppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly imap?: OutreachImapPoller,
@@ -90,6 +86,7 @@ export class OutreachRecipientReviewService {
     const ws = row.workspaceId;
     return {
       id: row.id, status: row.status, kind: row.kind,
+      companyScope: Boolean(row.companyKey || row.domainKey),
       recipientEmail: this.open(ws, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
       senderVerified: row.senderVerified,
       signals: Array.isArray(row.signals) ? row.signals : [],
@@ -139,7 +136,7 @@ export class OutreachRecipientReviewService {
         items: page.map((row) => this.summary(row, names.get(row.draftId) ?? null)),
         nextCursor: rows.length > limit ? page.at(-1)!.id : null,
         pendingCount: await tx.outreachRecipientReview.count({ where: { workspaceId, status: 'PENDING' } }),
-        pilot: isRecipientReviewPilot(this.config.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, workspaceId),
+        pilot: true, // Kept for older clients. Review is available in every workspace.
       };
     });
   }

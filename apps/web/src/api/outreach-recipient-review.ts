@@ -27,6 +27,7 @@ export interface RecipientReviewSummary {
   id: string;
   status: RecipientReviewStatus;
   kind: RecipientReviewKind;
+  companyScope?: boolean;
   recipientEmail: string | null;
   senderVerified: boolean;
   signals: RecipientReviewSignal[];

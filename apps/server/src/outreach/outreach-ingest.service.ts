@@ -23,7 +23,7 @@ import {
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
 import {
-  assessRecipientReview, isRecipientReviewPilot, normalizeReviewAddress, routeRecipientReview,
+  assessRecipientReview, normalizeReviewAddress, routeRecipientReview,
 } from './outreach-recipient-review.js';
 import { createRecipientReviewTx } from './outreach-recipient-review.store.js';
 import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
@@ -73,7 +73,7 @@ export type OutreachIngestOutcome =
       saoId?: string;
       replyIntent?: OutreachReplyIntent;
       referredEmails?: readonly string[];
-      /** 试点空间里疑似拒联进入待核时返回。 */
+      /** 疑似拒联进入待核时返回。 */
       recipientReviewId?: string;
     }
   | { outcome: 'DUPLICATE'; externalId: string; messageId?: string; replyId?: string }
@@ -237,17 +237,14 @@ export class OutreachIngestService {
       const baseIntent = baseKind === 'REPLY' ? classifyReplyIntent(email, excluded, { outbound: outboundDraft, mailboxAddress: opts.imap?.accountAddress }) : null;
       const baseClassification = baseKind === 'REPLY' && baseAutomatic
         ? 'OUT_OF_OFFICE' : baseIntent?.classification ?? 'UNKNOWN';
-      // 试点空间：疑似拒联改为待核，目标只取原发送地址；明确退订、投诉与退信照旧。
-      const pilot = isRecipientReviewPilot(this.config?.OUTREACH_RECIPIENT_REVIEW_WORKSPACE_IDS, workspaceId);
-      const reviewTarget = pilot ? normalizeReviewAddress(sendRecipientEmail) : null;
-      // 试点空间：来信发件人未核实时，同企业停发只按原发送地址的域名匹配，
-      // 不按未证实的来信 From 域名连带停掉其他公司的在途跟进。
-      const companyStopEmail = pilot && !dsn && !arf && !verifiedSender ? sendRecipientEmail : undefined;
-      const assessment = (reviewTarget || baseIntent?.classification === 'POSITIVE') && !dsn && !arf
+      // 始终保护原收件人，来信正文中的地址和未核实的 From 不决定限制范围。
+      const reviewTarget = normalizeReviewAddress(sendRecipientEmail);
+      const companyStopEmail = !dsn && !arf && !verifiedSender ? sendRecipientEmail : undefined;
+      const assessment = !dsn && !arf && !isPlainDeliveryNotice(email)
         ? assessRecipientReview(email, { outbound: outboundDraft, automatic: baseAutomatic })
         : null;
       const route = reviewTarget ? routeRecipientReview({
-        pilot: true, arf: Boolean(arf), dsn: Boolean(dsn), kind: baseKind,
+        arf: Boolean(arf), dsn: Boolean(dsn), kind: baseKind,
         bodyKind: !arf && !dsn && baseKind !== 'REPLY' ? replyComplianceKind({ ...email, subject: null }) : baseKind,
         classification: baseClassification, senderVerified: verifiedSender, assessment,
       }) : null;
@@ -277,6 +274,7 @@ export class OutreachIngestService {
         subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
         ...(companyStopEmail ? { companyStopEmail } : {}),
+        addressOnly: review ? !review.company : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' || classification === 'NEGATIVE',
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
         ...(replyIntent ? { replyIntent } : {}),
         suppress: review ? false : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
@@ -313,7 +311,7 @@ export class OutreachIngestService {
           batchId: send.batchId, draftId: send.draftId, sendId: send.id, replyId: reply.id,
           inboundMessageId: messageId ?? null, mailboxId: opts.imap?.mailboxId ?? null, messageIdentity: externalId,
           source: opts.imap?.mailboxId ? 'imap' : 'manual', senderVerified: verifiedSender,
-          review, assessment, receivedAt: reply.receivedAt,
+          review, assessment, companyName: draft.companyName, receivedAt: reply.receivedAt,
         });
         recipientReviewId = created?.id;
         if (created?.created) {

@@ -470,6 +470,13 @@ const COMPLAINT_STATEMENTS = [
 
 // 整句匹配，避免把链接说明、否定、转述、临时暂停或其他业务对象当成营销退订。
 const OPT_OUT_REQUESTS = [
+  /^(?:please |kindly )?(?:delete|erase|remove) (?:all )?my (?:personal |contact )?(?:data|details|information|e-?mail(?: address)?|address)(?: from (?:your|the) (?:database|records|mailing list))?(?: immediately)?$/u,
+  /^(?:请)?(?:立即)?(?:删除|删掉|清除)(?:我|本人)的?(?:个人信息|个人资料|联系方式|邮箱(?:地址)?|数据)$/u,
+  /^(?:请)?(?:别再|不要再|勿再)给我发(?:邮件|消息)?(?:了)?$/u,
+  /^(?:bitte )?(?:löschen sie meine (?:personenbezogenen )?(?:daten|e-mail-adresse)|keine werbung mehr|adresse löschen)$/u,
+  /^(?:veuillez |merci de )?supprimer (?:mes données personnelles|mon adresse (?:mail|e-mail))$/u,
+  /^(?:por favor,? )?(?:elimine[n]?|borre[n]?) mis datos personales$/u,
+  /^(?:cancellatemi subito|non scrivete più|cancellate i miei dati personali)$/u,
   /^(?:please )?unsubscribe (?:me|us) from (?:your |this )?mailing list(?: immediately)? and do not (?:e-?mail|contact) (?:me|us)(?: again)?$/u,
   /^i (?:no longer (?:wish|want)|do not (?:wish|want)|don't want) to receive (?:any |any more |your )?(?:marketing |promotional |sales )?(?:e-?mails?|messages?|newsletters?)$/,
   /^(?:bitte )?melden sie (?:mich|uns) ab$/,
@@ -500,15 +507,17 @@ const OPT_OUT_REQUESTS = [
   /^配信停止(?:してください)?$/,
 ];
 
+export function complianceHtmlText(html: string): string {
+  return htmlReplyToText(html.replace(/<a\b[^>]*\bhref\s*=[^>]*>(?:(?!<\/?a\b)[\s\S])*?<\/a\s*>/giu,
+    link => /^(?:unsubscribe|opt out|退订|abmelden|désabonnement|darse de baja|annulla iscrizione)$/iu.test(htmlReplyToText(link).trim()) ? ' ' : link));
+}
+
 function complianceClauses(email: ParsedEmail): string[] {
   const subject = email.subject ?? '';
   const ownSubject = REPLY_PREFIX_RE.test(subject.trim()) ? '' : subject;
   // A linked footer control is not a request written by the recipient.
   const ownBody = email.textBody.trim() ? stripQuotedReplyText(email.textBody)
-    : cutLooseQuotesAndSignatures(stripQuotedReplyText(htmlReplyToText(
-        (email.htmlBody ?? '').replace(/<a\b[^>]*\bhref\s*=[^>]*>(?:(?!<\/?a\b)[\s\S])*?<\/a\s*>/giu,
-          link => /^(?:unsubscribe|opt out|退订|abmelden|désabonnement|darse de baja|annulla iscrizione)$/iu.test(htmlReplyToText(link).trim()) ? ' ' : link),
-      )));
+    : cutLooseQuotesAndSignatures(stripQuotedReplyText(complianceHtmlText(email.htmlBody ?? '')));
   return [ownSubject, ownBody].flatMap((text) =>
     text.normalize('NFKC').toLowerCase().replaceAll('’', "'")
       // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
@@ -809,6 +818,15 @@ function splitClauses(text: string): string[] {
 
 // Match requests directed at the seller. An inventory statement or a third party's interest is not a request.
 const BUYER_ACTIONS = [
+  // Require both the request and its object. A signature listing certifications is not a buying signal.
+  /\b(?:bitte (?:schicken|senden) sie|können sie uns)\b.{0,85}\b(?:kennlinie[n]?|testmuster|mustereinheit|prüfprotokoll)\b/iu,
+  /\bpasst ihnen\b.{0,90}\b(?:online-besprechung|technikgespräch|videokonferenz)\b.{0,100}\?$/iu,
+  /\bseriez-vous disponible\b.{0,90}\bpoint technique\b.{0,60}\?$/iu,
+  /\bsiete disponibili\b.{0,90}\bcall tecnica\b.{0,100}\?$/iu,
+  /\bdisponen de stock\b.{0,180}\?$/iu,
+  /\b(?:rem[ií]tannos|env[ií]ennos)\b.{0,45}\b(?:certificado iso \d{4,5}|cuestionario de proveedor)\b/iu,
+  /\bvi preghiamo di inviare\b.{0,45}\b(?:certificato iso \d{4,5}|modulo qualifica)\b/iu,
+  /\bmerci de nous (?:transmettre|envoyer)\b.{0,40}\b(?:dossier|certificat) iso \d{4,5}\b/iu,
   /\b(?:we|i)\s+(?:need|require|would like)\s+(?:an?\s+)?(?:budgetary\s+|firm\s+)?(?:pricing|quotation|quote|samples?|price list)\b/iu,
   /\b(?:please|kindly)\s+(?:complete|return|fill out)\b.{0,45}\b(?:vendor|supplier|qualification)\s+(?:questionnaire|form)\b/iu,
   /\b(?:can we|could we|are (?:you|your .{1,32}?) (?:free|available)|would you be available|let's schedule)\b.{0,85}\b(?:call|meeting|demo)\b/iu,

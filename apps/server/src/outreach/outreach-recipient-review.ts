@@ -1,15 +1,15 @@
 /**
  * 疑似拒联待核（纯函数，无 IO）。
  *
- * 明确退订、投诉（ARF）、退信（DSN）沿用原规则。试点空间里，只要来信本人可能拒绝联系或举报、
+ * 明确退订、投诉（ARF）、退信（DSN）沿用原规则。所有空间里，只要来信本人可能拒绝联系或举报、
  * 又无法排除，就交给管理员看原件裁决，而不是直接写永久停联：
  * - 去掉引用、签名、免责声明和我方原文后，正文任意位置（含长回复中段）出现拒联或举报说法；
  * - 原规则判为拒绝（NEGATIVE）的回复；
  * - 明确退订或投诉，但发件人不是原收件人，或字眼只在主题里；
  * - 自动回复里夹带拒联说法。
- * 待核只暂停向原发送地址发信，裁决权在管理员。本文件只产出规则编号与位置，不做任何写入。
+ * 待核暂停向原发送地址发信，明确全公司请求还限制原公司，裁决权在管理员。本文件只产出规则编号与位置，不做任何写入。
  */
-import { htmlReplyToText, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
+import { complianceHtmlText, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
 
 export const RECIPIENT_REVIEW_HOLD = 'OUTREACH_RECIPIENT_REVIEW_HOLD';
 export const RECIPIENT_REVIEW_EXCERPT_LIMIT = 4000;
@@ -39,12 +39,6 @@ export interface RecipientReviewAssessment {
 export function normalizeReviewAddress(email: string | null | undefined): string | null {
   const value = email?.trim().toLowerCase() ?? '';
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value) && value.length <= 320 ? value : null;
-}
-
-export function isRecipientReviewPilot(list: readonly string[] | null | undefined, workspaceId: string): boolean {
-  if (!list?.length) return false;
-  const id = workspaceId.trim().toLowerCase();
-  return list.some((item) => item.trim().toLowerCase() === id);
 }
 
 // ---------------------------------------------------------------------------
@@ -113,6 +107,9 @@ const DISCLAIMER =
 
 // 只删掉否定或陈述性的片段，句中其他说法照常判断。
 const NEUTRALIZE: readonly RegExp[] = [
+  /\b(?:do not|don't|never) (?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company)\b/gu,
+  /\b(?:do not|don't|never) (?:unsubscribe me|delete my (?:personal )?data)\b/gu,
+  /(?:请)?(?:不要|别|不用)(?:删除|删掉|清除)我的?(?:邮箱|数据|个人信息)/gu,
   /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella|map)\b/gu,
   /\b(?:in|into|to|im|in den|dans|en|nella|na)\s+(?:the |my |our |mein |meinem |den |le |mon |el |mi |la |il |mia |a |o )?(?:spam|junk|indesirables|correo no deseado)\b/gu,
   /\b(?:not|no|isn't|is not|wasn't|kein|keine|pas (?:du|un)|no es|non e|nao e)\s+(?:a\s+)?spam\b/gu,
@@ -165,7 +162,8 @@ const RULES: readonly Rule[] = [
 // A refusal may use an address, not a person, as its grammatical object.
 // Require an action and a marketing channel in the same short span. These
 // hints may queue review, never write a permanent opt-out on their own.
-const WITHDRAW_ACTION = /\b(?:refrain|remove|withdraw|erase|delete|exclude|cease|discontinue|stop|block|suppress|object|widerruf\w*|losch\w*|entfern\w*|untersag\w*|einstell\w*|stellen sie|widerspr\w*|cess\w*|arret\w*|stopp\w*|oppos\w*|retir\w*|supprim\w*|effac\w*|elimin\w*|borr\w*|cancel\w*|suprim\w*|suspend\w*|ces\w*|interromp\w*|interrump\w*|rimuov\w*|revoc\w*|opong\w*|no (?:me |nos )?envie\w*|non invia\w*|ne plus)\b/u;
+// French “ces” is a determiner, not Spanish “cesar” or French “cesser”.
+const WITHDRAW_ACTION = /\b(?:refrain|remove|withdraw|erase|delete|exclude|cease|discontinue|stop|block|suppress|object|widerruf\w*|losch\w*|entfern\w*|untersag\w*|einstell\w*|stellen sie|widerspr\w*|cess\w*|arret\w*|stopp\w*|oppos\w*|retir\w*|supprim\w*|effac\w*|elimin\w*|borr\w*|cancel\w*|suprim\w*|suspend\w*|ces[ae]\w*|interromp\w*|interrump\w*|rimuov\w*|revoc\w*|opong\w*|no (?:me |nos )?envie\w*|non invia\w*|ne plus)\b/u;
 const MARKETING_CHANNEL = /\b(?:marketing|advertising|promotional|mailing|sales (?:messages|emails|campaigns)|outreach|werb\w*|direktmarketing|nachfass\w*|akquise\w*|demarchage|prospection|publicit\w*|sollicitations?|promocion\w*|promozion\w*|mercadotecnia|comerciales|commerciali|commerciale|pubblicit\w*|publicidad|newsletter|contact (?:database|list))\b/u;
 const EXCLUSION_LIST = /\b(?:do[- ]not[- ](?:contact|mail|email)|non[- ]sollicitation|no[- ]contacto|non sollecitare|sperrliste|werbesperre|liste noire|lista de exclusion|lista di esclusione)\b/u;
 
@@ -196,11 +194,23 @@ function matchSegment(folded: string): string[] {
 
 const REPLY_PREFIX = /^(?:re|fw|fwd|aw|wg|sv|tr|rv|vs|antw|回复|答复|转发)\s*[:：]/iu;
 
+// Match explicit collective scope in the sender's own words. Never use a domain named
+// in untrusted text as the target, only the original outbound recipient and company.
+const COMPANY_REQUESTS = [
+  /\b(?:do not|don't|never|stop) (?:contact(?:ing)?|e-?mail(?:ing)?|writ(?:e|ing) to) (?:(?:anyone|anybody|everyone|anyone else) (?:at|in|from) (?:our|this|the) (?:company|organisation|organization)|(?:our|this) (?:entire )?(?:company|team|staff|employees|organization|organisation|domain))\b/u,
+  /\b(?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company)\b|\bdomain-wide do-not-contact\b/u,
+  /(?:不要再|别再|请勿|禁止|停止)(?:联系|打扰)(?:我司|本公司|我们公司|我公司|全公司)|(?:不要再|别再|请勿|禁止|停止)(?:给|向)(?:我司|本公司|我们公司|我公司|全公司).{0,12}(?:发邮件|发送邮件|发信|发送广告)|(?:屏蔽|拉黑|封禁)(?:我们|我司|本公司)的?(?:整个|所有)?域名/u,
+  /\b(?:kontaktieren sie niemanden in unserem unternehmen|sperren sie unsere (?:komplette )?domain|untersagt\b.{0,150}\ban mitarbeiter unter)\b/u,
+  /\b(?:ne contactez plus personne dans notre entreprise|bloquez (?:definitivement )?(?:le|notre) domaine|cesser\b.{0,150}\bvers nos adresses)\b/u,
+  /\b(?:no contacten a nadie de nuestra empresa|bloqueen nuestro dominio|cese definitivo\b.{0,180}\bdirigido a @)/u,
+  /\b(?:bloccate (?:permanentemente )?il dominio|diffida\b.{0,160}\ba qualsiasi casella)\b/u,
+];
+
 export function assessRecipientReview(
   email: ParsedEmail,
   opts: { outbound?: { subject?: string | null; body?: string | null }; automatic?: boolean } = {},
 ): RecipientReviewAssessment {
-  const base = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+  const base = email.textBody.trim() ? email.textBody : complianceHtmlText(email.htmlBody ?? '');
   const own = cutLooseQuotes(stripQuotedReplyText(base.replace(/\r\n/gu, '\n')).slice(0, SCAN_LIMIT));
   const ours = outboundLines(opts.outbound);
   const kept = own.split('\n').filter((line) => {
@@ -230,6 +240,11 @@ export function assessRecipientReview(
       if (!found.has(id)) found.set(id, { id, source: 'body', at: part.at < excerpt.length ? part.at : null });
     }
   }
+  const automatic = opts.automatic ?? isAutomatic(email);
+  const foldedBody = fold(kept).replace(/\b(?:do not|don't|never) (?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company)\b/gu, ' ');
+  if (!automatic && COMPANY_REQUESTS.some(pattern => pattern.test(foldedBody))) {
+    found.set('refusal.company', { id: 'refusal.company', source: 'body', at: null });
+  }
   const bodyHits = found.size;
   const subject = email.subject?.trim() ?? '';
   if (subject && !REPLY_PREFIX.test(subject) && !ours.has(fold(subject))) {
@@ -237,7 +252,6 @@ export function assessRecipientReview(
       if (!found.has(id)) found.set(id, { id, source: 'subject', at: null });
     }
   }
-  const automatic = opts.automatic ?? isAutomatic(email);
   if (automatic && found.size) found.set('auto.with_refusal', { id: 'auto.with_refusal', source: 'header', at: null });
   const signals = [...found.values()];
   return {
@@ -274,7 +288,6 @@ function kindOf(signals: readonly RecipientReviewSignal[]): RecipientReviewKind 
 
 export type InboundKind = 'REPLY' | 'UNSUBSCRIBE' | 'COMPLAINT' | 'BOUNCE';
 export interface RecipientReviewRouteInput {
-  readonly pilot: boolean;
   readonly arf: boolean;
   readonly dsn: boolean;
   /** 原规则（含主题）判定。 */
@@ -292,16 +305,22 @@ export interface RecipientReviewRoute {
   readonly review: null | {
     readonly kind: RecipientReviewKind;
     readonly signals: readonly RecipientReviewSignal[];
+    readonly company?: boolean;
     readonly legacyAction: RecipientReviewLegacyAction;
   };
 }
 
 export function routeRecipientReview(input: RecipientReviewRouteInput): RecipientReviewRoute {
   const legacy: RecipientReviewRoute = { kind: input.kind, suppress: null, review: null };
-  if (!input.pilot || input.arf || input.dsn || input.kind === 'BOUNCE') return legacy;
+  if (input.arf || input.dsn || input.kind === 'BOUNCE') return legacy;
   const found = [...(input.assessment?.signals ?? [])];
   const add = (id: string) => { if (!found.some((s) => s.id === id)) found.push({ id, source: 'rule', at: null }); };
   let legacyAction: RecipientReviewLegacyAction = 'NONE';
+  if (found.some(signal => signal.id === 'refusal.company')) {
+    return { kind: 'REPLY', suppress: false, review: {
+      kind: kindOf(found) ?? 'REFUSAL', company: true, signals: found, legacyAction: input.kind === 'REPLY' ? 'NONE' : input.kind,
+    } };
+  }
   if (input.kind === 'UNSUBSCRIBE' || input.kind === 'COMPLAINT') {
     const subjectOnly = input.bodyKind === 'REPLY';
     if (input.senderVerified && !subjectOnly) return legacy;
@@ -312,6 +331,7 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
     return { kind: 'REPLY', suppress: false, review: { kind, signals: found, legacyAction } };
   }
   if (input.classification === 'NEGATIVE') {
+    if (input.senderVerified && !input.assessment?.automatic) return legacy;
     legacyAction = 'OPT_OUT';
     add('legacy.negative');
   }

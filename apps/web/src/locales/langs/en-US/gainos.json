@@ -142,6 +142,7 @@
       "refusal_unsubscribe": "Mentions unsubscribe or opting out",
       "refusal_remove": "Asks to remove address from mailing list",
       "refusal_stop_contact": "Asks to stop contacting or emailing",
+      "refusal_company": "Company or domain opt-out",
       "refusal_decline": "Declines interest or states no need",
       "refusal_erase_data": "Requests personal data erasure",
       "report_spam": "Calls email spam, harassment, or reported",
@@ -218,6 +219,7 @@
     "dismissDisabledLoadFailed": "Review the original message first. If unavailable, the hold remains pending and cannot be confirmed or dismissed.",
     "impactConfirmTitle": "Impact of confirming refusal",
     "impactConfirmLines": {
+      "company": "Confirmation permanently blocks email to {recipient} and recipients matching the original company name or corporate email domain in this workspace only.",
       "target": "Writes workspace local do-not-contact (OPT_OUT) for \"{recipient}\". Other workspaces and other recipients at the same company are not added.",
       "syncRefusal": "Queues persistent suppression sync as unsubscribe (test/demo workspaces write locally only).",
       "syncReport": "Queues persistent suppression sync as complaint (test/demo workspaces write locally only).",

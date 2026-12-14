@@ -1,3 +1,4 @@
+import { corporateEmailDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
@@ -29,43 +30,6 @@ import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const FREEMAIL_DOMAINS = new Set([
-  'gmail.com',
-  'googlemail.com',
-  'outlook.com',
-  'hotmail.com',
-  'live.com',
-  'yahoo.com',
-  'icloud.com',
-  'me.com',
-  'proton.me',
-  'protonmail.com',
-  'qq.com',
-  'foxmail.com',
-  '163.com',
-  '126.com',
-  'sina.com',
-  'gmx.de',
-  'gmx.net',
-  'web.de',
-  't-online.de',
-]);
-
-function normalizeCompanyKey(name: string | null | undefined): string | null {
-  if (!name) return null;
-  const normalized = name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-  return normalized.length >= 2 ? normalized : null;
-}
-
-function corporateEmailDomain(email: string | null | undefined): string | null {
-  if (!email) return null;
-  const at = email.lastIndexOf('@');
-  if (at <= 0) return null;
-  const domain = email.slice(at + 1).trim().toLowerCase();
-  if (!domain || FREEMAIL_DOMAINS.has(domain)) return null;
-  return domain;
-}
-
 function invalid(code: string, message: string): never {
   throw new BadRequestException({ error: { code, message } });
 }
@@ -91,6 +55,7 @@ export interface OutreachReplyInput {
    * 收信入口在发件人未核实时传原发送地址，避免按未证实的来信域名停掉其他公司的在途跟进。
    */
   companyStopEmail?: string | null;
+  addressOnly?: boolean;
   /** 可选：入站退信是否为 5.x.x 硬退信（供反馈中继区分硬/软退信）。 */
   hardBounce?: boolean;
   /** 可选：非 PII 回复意图标签（如 POSITIVE_INTEREST / REQUEST_QUOTE / REFERRAL）。 */
@@ -345,7 +310,7 @@ export class OutreachReplyService {
             } as Prisma.InputJsonValue,
           },
         });
-        if (compliance && recipientEmail) {
+        if ((compliance || (origin && classification === 'NEGATIVE')) && recipientEmail) {
           if (actor.kind === 'service' && this.globalSuppression) {
             // 仅服务身份（自动 IMAP 收信 / ARF 投诉回执）走不可撤回的 LEGAL 同步队列。
             suppressionQueueId = await this.globalSuppression.enqueueWorkspaceSuppressionTx(
@@ -456,7 +421,7 @@ export class OutreachReplyService {
                 : d.recipientEmail;
               isSameDomain = corporateEmailDomain(plain) === targetCorpDomain;
             }
-            if (isSameContact || isSameCompany || isSameDomain) {
+            if (isSameContact || (!input.addressOnly && (isSameCompany || isSameDomain))) {
               matchedDraftIds.push(d.id);
               if (!isSameContact && (d.status === 'APPROVED' || d.status === 'FAILED')) {
                 siblingIds.push(d.id);

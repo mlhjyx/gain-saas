@@ -142,6 +142,7 @@
       "refusal_unsubscribe": "提到退订 / 取消订阅",
       "refusal_remove": "要求把自己移出名单或删除地址",
       "refusal_stop_contact": "要求不要再联系 / 不要再发",
+      "refusal_company": "公司或域名拒联",
       "refusal_decline": "表示不感兴趣 / 不需要",
       "refusal_erase_data": "要求删除个人数据",
       "report_spam": "称为垃圾邮件、骚扰或已举报",
@@ -218,6 +219,7 @@
     "dismissDisabledLoadFailed": "请先核对原信。原信不可用时保持待核，不能确认或解除。",
     "impactConfirmTitle": "确认拒联的影响",
     "impactConfirmLines": {
+      "company": "确认后，本空间将永久停止向「{recipient}」及匹配原公司名称或企业邮箱域的收件人发送邮件。其他空间不受影响。",
       "target": "将对本空间内收件地址「{recipient}」写回本地停联（OPT_OUT），其他空间和同公司其他收件人不受连带影响。",
       "syncRefusal": "同时将进入持久禁联同步队列（类型为退订 unsubscribe；测试/演示空间仅写本地，不同步引擎）。",
       "syncReport": "同时将进入持久禁联同步队列（类型为投诉 complaint；测试/演示空间仅写本地，不同步引擎）。",

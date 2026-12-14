@@ -1,3 +1,4 @@
+import { corporateEmailDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
@@ -55,6 +56,44 @@ export async function heldRecipientAddresses(
   return held;
 }
 
+// Prefixes separate company and domain keys from each other and from address keys.
+// Resolve every active key version, just as we do for individual addresses.
+export async function heldReviewDrafts(
+  tx: Prisma.TransactionClient, workspaceId: string,
+  drafts: readonly { id: string; recipientEmail: string; companyName?: string | null }[],
+  crypto?: PiiCryptoService,
+): Promise<Set<string>> {
+  const addresses = await heldRecipientAddresses(tx, workspaceId, drafts.map(d => d.recipientEmail), crypto);
+  const held = new Set<string>();
+  for (let i = 0; i < drafts.length; i += 500) {
+    const candidates = drafts.slice(i, i + 500).map(d => {
+      const company = normalizeCompanyKey(d.companyName);
+      const domain = corporateEmailDomain(d.recipientEmail);
+      return {
+        draft: d,
+        companies: company ? reviewAddressKeys(crypto, workspaceId, 'company\0' + company) : [],
+        domains: domain ? reviewAddressKeys(crypto, workspaceId, 'domain\0' + domain) : [],
+      };
+    });
+    const rows = await tx.outreachRecipientReview.findMany({
+      where: { workspaceId, status: { in: [...RECIPIENT_REVIEW_BLOCKING] }, OR: [
+        { companyKey: { in: candidates.flatMap(c => c.companies) } },
+        { domainKey: { in: candidates.flatMap(c => c.domains) } },
+      ] },
+      select: { companyKey: true, domainKey: true },
+    });
+    const names = new Set(rows.map(row => row.companyKey));
+    const domains = new Set(rows.map(row => row.domainKey));
+    for (const c of candidates) {
+      if (addresses.has(c.draft.recipientEmail.trim().toLowerCase()) ||
+          c.companies.some(key => names.has(key)) || c.domains.some(key => domains.has(key))) {
+        held.add(c.draft.id);
+      }
+    }
+  }
+  return held;
+}
+
 export function recipientReviewMessageDigest(workspaceId: string, messageIdentity: string): string {
   return createHash('sha256').update(`recipient-review:v1\0${workspaceId.toLowerCase()}\0${messageIdentity}`).digest('hex');
 }
@@ -63,6 +102,7 @@ export interface RecipientReviewInput {
   readonly workspaceId: string;
   /** 原发送的收件地址。来信 From 与正文中的其他地址一律不作为目标。 */
   readonly recipientEmail: string;
+  readonly companyName?: string | null;
   readonly contactRef: string;
   readonly contactPointId: string | null;
   readonly batchId: string;
@@ -99,10 +139,14 @@ export async function createRecipientReviewTx(
   if (existing) return { id: existing.id, created: false };
   const seal = (value: string, purpose: string) => crypto ? crypto.encryptField(workspaceId, value, purpose) : value;
   const excerpt = input.assessment?.excerpt?.trim() || null;
+  const company = input.review.company && normalizeCompanyKey(input.companyName);
+  const domain = input.review.company && corporateEmailDomain(email);
   const row = await tx.outreachRecipientReview.create({
     data: {
       workspaceId, status: 'PENDING', kind: input.review.kind,
       addressKey: reviewAddressKey(crypto, workspaceId, email),
+      companyKey: company ? reviewAddressKey(crypto, workspaceId, 'company\0' + company) : null,
+      domainKey: domain ? reviewAddressKey(crypto, workspaceId, 'domain\0' + domain) : null,
       recipientEmail: seal(email, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
       contactRef: input.contactRef, contactPointId: input.contactPointId,
       batchId: input.batchId, draftId: input.draftId, sendId: input.sendId, replyId: input.replyId,
@@ -125,8 +169,8 @@ export async function createRecipientReviewTx(
   await tx.notification.create({
     data: {
       workspaceId, type: 'outreach.recipient_review.pending', refId: row.id,
-      title: '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
-      titleEn: 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
+      title: company || domain ? '收到公司拒联请求，已在本空间暂停向该公司发信，请管理员核对原信' : '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
+      titleEn: company || domain ? 'Company email paused in this workspace pending admin review' : 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
     },
   });
   return { id: row.id, created: true };

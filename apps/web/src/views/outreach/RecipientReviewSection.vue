@@ -99,6 +99,7 @@ const KNOWN_SIGNAL_IDS = new Set([
   'refusal.remove',
   'refusal.stop_contact',
   'refusal.decline',
+  'refusal.company',
   'refusal.erase_data',
   'report.spam',
   'report.legal',
@@ -981,6 +982,9 @@ defineExpose({
           <GsTag :tone="kindTone(effectiveReview.kind)">
             {{ kindLabel(effectiveReview.kind) }}
           </GsTag>
+          <GsTag v-if="effectiveReview.companyScope" tone="info">
+            {{ $t('gainos.recipientReview.signals.refusal_company') }}
+          </GsTag>
           <GsTag v-if="effectiveReview.subjectOnly" tone="info">
             {{ $t('gainos.recipientReview.badgeSubjectOnly') }}
           </GsTag>
@@ -1406,7 +1410,9 @@ defineExpose({
                   <template v-if="selectedDecision === 'confirm'">
                     <li>
                       {{
-                        $t('gainos.recipientReview.impactConfirmLines.target', {
+                        $t(effectiveReview.companyScope
+                          ? 'gainos.recipientReview.impactConfirmLines.company'
+                          : 'gainos.recipientReview.impactConfirmLines.target', {
                           recipient:
                             effectiveReview.recipientEmail ||
                             $t('gainos.recipientReview.addressUnavailable'),
