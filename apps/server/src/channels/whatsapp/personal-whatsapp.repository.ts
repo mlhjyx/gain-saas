@@ -214,7 +214,7 @@ export class PersonalWhatsappRepository {
            AND NOT (workspace_id = $2 AND id = $3)
          LIMIT 1
       `, [identity.fingerprint, workspaceId, accountId]);
-      if (conflict) {
+      const markOccupied = async (): Promise<ConnectOutcome> => {
         await client.query(`
           UPDATE channels.channel_device_sessions
              SET status = 'closed', revoked_at = now(), close_reason = 'occupied', updated_at = now()
@@ -228,21 +228,83 @@ export class PersonalWhatsappRepository {
         `, [workspaceId, accountId]);
         await this.audit(client, workspaceId, actorId, 'personal_whatsapp.occupancy_rejected', accountId, 'CHANNEL_ACCOUNT_OCCUPIED');
         return { kind: 'occupied' };
+      };
+      if (conflict) {
+        return markOccupied();
       }
-      await client.query(`
-        UPDATE channels.channel_device_sessions
-           SET status = 'connected', connected_at = now(), qr_expires_at = NULL, updated_at = now()
-         WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
-      `, [workspaceId, accountId, generation]);
-      await client.query(`
-        UPDATE channels.channel_accounts
-           SET status = 'connected', health_status = 'healthy',
-               display_name = $4, external_identifier = $5,
-               account_fingerprint = $6, fingerprint_key_version = $7,
-               resource_version = resource_version + 1, updated_at = now()
-         WHERE workspace_id = $1 AND id = $2 AND connection_generation = $3
-      `, [workspaceId, accountId, generation, identity.displayName, identity.masked,
-        identity.fingerprint, identity.keyVersion]);
+      await client.query('SAVEPOINT personal_whatsapp_connect_apply');
+      let restoredFromId: string | null = null;
+      let restoredInboxId: string | null = null;
+      try {
+        if (!account.account_fingerprint && !account.chatwoot_inbox_id) {
+          const { rows: [prior] } = await client.query<{ id: string; chatwoot_inbox_id: string | null }>(`
+            SELECT id, chatwoot_inbox_id::text
+              FROM channels.channel_accounts
+             WHERE workspace_id = $1 AND provider = 'whatsapp'
+               AND account_fingerprint = $2 AND unbound_at IS NOT NULL
+               AND id <> $3
+             ORDER BY unbound_at DESC, updated_at DESC
+             LIMIT 1
+             FOR UPDATE
+          `, [workspaceId, identity.fingerprint, accountId]);
+          if (prior) {
+            restoredFromId = prior.id;
+            restoredInboxId = prior.chatwoot_inbox_id;
+            // 先释放旧解绑记录的唯一 Inbox 与指纹槽位，再转移给本次重连的新活动账号。
+            await client.query(`
+              UPDATE channels.channel_accounts
+                 SET chatwoot_inbox_id = NULL,
+                     account_fingerprint = NULL,
+                     fingerprint_key_version = NULL,
+                     resource_version = resource_version + 1,
+                     updated_at = now()
+               WHERE workspace_id = $1 AND id = $2
+            `, [workspaceId, prior.id]);
+          }
+        }
+        await client.query(`
+          UPDATE channels.channel_device_sessions
+             SET status = 'connected', connected_at = now(), qr_expires_at = NULL, updated_at = now()
+           WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
+        `, [workspaceId, accountId, generation]);
+        await client.query(`
+          UPDATE channels.channel_accounts
+             SET status = 'connected', health_status = 'healthy',
+                 display_name = $4, external_identifier = $5,
+                 account_fingerprint = $6, fingerprint_key_version = $7,
+                 chatwoot_inbox_id = COALESCE($8::bigint, chatwoot_inbox_id),
+                 resource_version = resource_version + 1, updated_at = now()
+           WHERE workspace_id = $1 AND id = $2 AND connection_generation = $3
+        `, [workspaceId, accountId, generation, identity.displayName, identity.masked,
+          identity.fingerprint, identity.keyVersion, restoredInboxId]);
+        if (restoredFromId) {
+          // 迁移同工作空间历史会话、联系人和个人对话映射到新活动账号（chat_platform_deliveries 随外键级联）。
+          await client.query(`
+            UPDATE channels.chat_conversations
+               SET channel_account_id = $3, resource_version = resource_version + 1, updated_at = now()
+             WHERE workspace_id = $1 AND channel_account_id = $2
+          `, [workspaceId, restoredFromId, accountId]);
+          await client.query(`
+            UPDATE channels.personal_conversations
+               SET channel_id = $3, updated_at = now()
+             WHERE workspace_id = $1 AND channel_id = $2
+          `, [workspaceId, restoredFromId, accountId]);
+          await client.query(`
+            UPDATE channels.chat_participants
+               SET channel_account_id = $3, resource_version = resource_version + 1, updated_at = now()
+             WHERE workspace_id = $1 AND channel_account_id = $2
+          `, [workspaceId, restoredFromId, accountId]);
+          await this.audit(client, workspaceId, actorId, 'personal_whatsapp.history_restored', accountId);
+        }
+        await client.query('RELEASE SAVEPOINT personal_whatsapp_connect_apply');
+      } catch (error) {
+        await client.query('ROLLBACK TO SAVEPOINT personal_whatsapp_connect_apply');
+        await client.query('RELEASE SAVEPOINT personal_whatsapp_connect_apply');
+        if (channelDatabaseErrorCode(error) === '23505') {
+          return markOccupied();
+        }
+        throw error;
+      }
       const { rows: [updated] } = await client.query<WhatsappAccountRow>(`
         SELECT ${accountColumns} FROM channels.channel_accounts WHERE workspace_id = $1 AND id = $2
       `, [workspaceId, accountId]);
@@ -306,9 +368,8 @@ export class PersonalWhatsappRepository {
       const { rows: [updated] } = await client.query<WhatsappAccountRow>(`
         UPDATE channels.channel_accounts
            SET unbound_at = now(), status = 'disabled', health_status = 'unavailable',
-               account_fingerprint = NULL, fingerprint_key_version = NULL,
                connection_generation = connection_generation + 1,
-               chatwoot_inbox_id = NULL, resource_version = resource_version + 1, updated_at = now()
+               resource_version = resource_version + 1, updated_at = now()
          WHERE workspace_id = $1 AND id = $2
         RETURNING ${accountColumns}
       `, [workspaceId, accountId]);
@@ -324,13 +385,20 @@ export class PersonalWhatsappRepository {
     `, [workspaceId, accountId]);
   }
 
-  async recordInbox(workspaceId: string, accountId: string, inboxId: number, generation: number): Promise<void> {
+  async recordInbox(
+    workspaceId: string,
+    accountId: string,
+    inboxId: number,
+    generation: number,
+    expectedInboxId: number | null = null,
+  ): Promise<void> {
     await this.database.query(`
       UPDATE channels.channel_accounts
          SET chatwoot_inbox_id = $3, resource_version = resource_version + 1, updated_at = now()
-       WHERE workspace_id = $1 AND id = $2 AND chatwoot_inbox_id IS NULL
+       WHERE workspace_id = $1 AND id = $2
+         AND (chatwoot_inbox_id IS NULL OR ($5::bigint IS NOT NULL AND chatwoot_inbox_id = $5))
          AND connection_generation = $4 AND unbound_at IS NULL AND status = 'connected'
-    `, [workspaceId, accountId, inboxId, generation]);
+    `, [workspaceId, accountId, inboxId, generation, expectedInboxId]);
   }
 
   private async lockBinding(client: PoolClient, workspaceId: string): Promise<void> {

@@ -214,10 +214,8 @@ export class PersonalWhatsappService {
         throw bridgeError(error);
       }
     }
-    const inboxId = account.chatwoot_inbox_id ? Number(account.chatwoot_inbox_id) : null;
-    if (inboxId) {
-      await this.chat.deleteApiInbox(actor.workspaceId, inboxId);
-    }
+    // 解绑仅断开设备并释放号码占用，保留工作空间 Chatwoot Inbox 与历史会话，
+    // 供同工作空间重新扫码绑定同一号码时自动恢复会话。
     const updated = await this.repository.unbind(actor.workspaceId, account.id, actor.userId);
     return publicAccount(updated);
   }
@@ -305,7 +303,7 @@ export class PersonalWhatsappService {
         existingInboxId,
       });
       if (!existingInboxId || inbox.inboxId !== existingInboxId) {
-        await this.repository.recordInbox(actor.workspaceId, connected.id, inbox.inboxId, generation);
+        await this.repository.recordInbox(actor.workspaceId, connected.id, inbox.inboxId, generation, existingInboxId);
       }
     } catch (error) {
       // 邮箱创建失败不撤销连接；后续轮询/重试按稳定名称收编。
