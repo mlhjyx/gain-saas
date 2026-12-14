@@ -113,7 +113,7 @@ export interface UploadQueueRuntimeConfig {
   retryDelaysMs?: number[];
 }
 
-export const MAX_BATCH_FILES = 5;
+export const MAX_BATCH_FILES = 20;
 export const ASSETS_BROADCAST_CHANNEL = 'gainos-assets';
 
 const DEFAULT_RETRY_DELAYS_MS = [1000, 3000, 6000];

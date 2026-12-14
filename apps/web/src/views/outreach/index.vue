@@ -1291,6 +1291,34 @@ async function hydrateLeadFromRoute(): Promise<void> {
     return;
   }
 
+  // S-187：跨页写信上下文延长至 60 分钟，恢复前实时重验收件地址是否仍有效且未被禁联。
+  let restoredPreferred: PreferredRecipientMatch | null = handoff
+    ? {
+        email: handoff.recipientEmail,
+        contactRef: handoff.contactRef,
+        contactPointId: handoff.contactPointId,
+        kind: handoff.recipientKind,
+      }
+    : null;
+  if (restoredPreferred?.email) {
+    try {
+      const liveHandoff = await gainosApi.draftHandoff(leadId, qualifiedLeadId);
+      if (request !== hydrationSequence) return;
+      const targetEmail = restoredPreferred.email.trim().toLowerCase();
+      const stillValid =
+        !liveHandoff.issue &&
+        Array.isArray(liveHandoff.candidates) &&
+        liveHandoff.candidates.some((c) => c.email.trim().toLowerCase() === targetEmail);
+      if (!stillValid) {
+        restoredPreferred = null;
+        preselectBlockedMessage.value = $t('followup.changedRecipient');
+      }
+    } catch {
+      restoredPreferred = null;
+      preselectBlockedMessage.value = $t('followup.recheck');
+    }
+  }
+
   const routeCampaignId = singleQueryParam('campaign');
   openDraft(
     { mode: 'create', clientRequestId: newClientRequestId() },
@@ -1302,14 +1330,7 @@ async function hydrateLeadFromRoute(): Promise<void> {
       body: handoff?.body?.trim() ? handoff.body : ctx.draftBody,
     },
     ctx,
-    handoff
-      ? {
-          email: handoff.recipientEmail,
-          contactRef: handoff.contactRef,
-          contactPointId: handoff.contactPointId,
-          kind: handoff.recipientKind,
-        }
-      : null,
+    restoredPreferred,
   );
 }
 

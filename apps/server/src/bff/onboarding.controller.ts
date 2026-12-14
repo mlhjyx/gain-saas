@@ -156,10 +156,10 @@ function parseOnboardingBody(input: unknown): Record<string, unknown> {
     body.products !== undefined &&
     (!Array.isArray(body.products) ||
       body.products.length < 1 ||
-      body.products.length > 5 ||
+      body.products.length > 20 ||
       !body.products.every((p) => typeof p === 'string' && p.length >= 1 && p.length <= 120))
   ) {
-    return invalid('products 须为 1–5 个产品名称（每个 1–120 字符）');
+    return invalid('products 须为 1–20 个产品名称（每个 1–120 字符）');
   }
   if (
     body.productDescription !== undefined &&
@@ -447,7 +447,7 @@ export class OnboardingController {
       const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/onboarding-facts`, {
         body: facts,
       });
-      if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
+      if (result.status >= 400) this.throwOnboardingEngineFailure(result, facts.products);
       await this.prisma.workspace.update({
         where: { id: tenant.workspaceId },
         data: { onboardingCompletedAt: new Date(), onboardingCompanyId: companyId },
@@ -484,7 +484,7 @@ export class OnboardingController {
 
     const result = await this.callEngine(tenant, 'POST', '/companies', { body, headers });
     if (result.status >= 400) {
-      throw this.engine.clientException(result.status, result.body, result.headers);
+      this.throwOnboardingEngineFailure(result, body.products);
     }
     const createdCompanyId = (result.body as { data?: { id?: unknown } } | null)?.data?.id;
     if (typeof createdCompanyId !== 'string') {
@@ -553,6 +553,39 @@ export class OnboardingController {
       if (!website && code === 'UNDERSTANDING_ALREADY_PENDING') return; // 上一轮还在排队/进行中，直接返回当前状态
       throw this.engine.clientException(result.status, result.body, result.headers);
     }
+  }
+
+  /** S-170：后端引擎尚未升级到 20 个产品上限时返回 400，转为可读中文错误码，绝不静默失败。 */
+  private throwOnboardingEngineFailure(
+    result: { status: number; body: unknown; headers: Record<string, string> },
+    products: unknown,
+  ): never {
+    if (result.status === 400 && Array.isArray(products) && products.length > 5) {
+      const serialized = (() => {
+        try {
+          return JSON.stringify(result.body ?? '').toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const rawCode = String((result.body as { error?: { code?: unknown } } | null)?.error?.code ?? '').toUpperCase();
+      if (
+        serialized.includes('product') ||
+        serialized.includes('arraymaxsize') ||
+        serialized.includes('no more than 5') ||
+        serialized.includes('最多 5') ||
+        rawCode === 'VALIDATION_ERROR' ||
+        rawCode === 'BAD_REQUEST'
+      ) {
+        throw new BadRequestException({
+          error: {
+            code: 'ONBOARDING_PRODUCTS_ENGINE_LIMIT',
+            message: '当前后端引擎版本暂仅支持最多保存 5 项主营产品，请先保留 5 项以内再保存，或待引擎升级生效后重试。',
+          },
+        });
+      }
+    }
+    throw this.engine.clientException(result.status, result.body, result.headers);
   }
 
   /** 网络/连接失败统一折算成 502 三层文案（与旧建档路径一致），不让 Nest 抛裸 500。 */

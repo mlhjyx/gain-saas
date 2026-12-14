@@ -1471,6 +1471,16 @@ export const gainosApi = {
     requestClient.get<DraftHandoff>('/followup/engagements/by-lead/' + encodeURIComponent(leadId), {
       params: qualifiedLeadId ? { qualifiedLeadId } : {},
     }),
+  verifyLeadHandoff: (leadId: string) =>
+    requestClient.get<{
+      confirmed: boolean;
+      lead: Lead | null;
+      reason: string;
+      sanctionsHold: boolean;
+      suppressed: boolean;
+    }>('/followup/engagements/by-lead/' + encodeURIComponent(leadId) + '/verify-handoff', {
+      silentErrorToast: true,
+    } as Record<string, unknown>),
   leadOutcome: (leadId: string, input: LeadOutcomeInput) =>
     requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outcomes`, input),
   leadQueues: (icpId: string) =>
@@ -1515,7 +1525,11 @@ export const gainosApi = {
   promoteQgo: (input: PromoteQgoInput) =>
     requestClient.post<{ qgo: QgoView; created: boolean }>('/qgos', input),
   acceptQgo: (id: string) => requestClient.post<QgoView>(`/qgos/${id}/accept`, {}),
-  declineQgo: (id: string, reason: string) => requestClient.post<QgoView>(`/qgos/${id}/decline`, { reason }),
+  declineQgo: (id: string, reason: string, reasonCode?: string) =>
+    requestClient.post<QgoView>(`/qgos/${id}/decline`, {
+      ...(reason ? { reason } : {}),
+      ...(reasonCode ? { reasonCode } : {}),
+    }),
   addQgoOutcome: (
     saoId: string,
     input: { outcome: QgoOutcomeValue; occurredAt?: string; note?: string; evidenceRef?: string },
@@ -1631,6 +1645,14 @@ export const gainosApi = {
   /** Run 2.0（M0②）：任务列表（含最近运行）。 */
   acquisitionTasks: (icpId?: string) =>
     requestClient.get<AcquisitionTaskView[]>('/tasks', { params: icpId ? { icpId } : {} }),
+  /** S-235：工作台服务端精确任务与运行计数。 */
+  acquisitionTaskSummary: (icpId?: string) =>
+    requestClient.get<{
+      activeTasks: number;
+      runningRuns: number;
+      totalRuns: number;
+      totalTasks: number;
+    }>('/tasks/summary', { params: icpId ? { icpId } : {}, silentErrorToast: true } as Record<string, unknown>),
   getTask: (taskId: string) =>
     requestClient.get<AcquisitionTaskView>(`/tasks/${encodeURIComponent(taskId)}`),
   updateTask: (taskId: string, body: UpdateAcquisitionTaskInput) =>
