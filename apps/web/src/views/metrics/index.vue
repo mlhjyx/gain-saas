@@ -9,6 +9,7 @@
  */
 import type {
   Icp,
+  MemberWeeklySummaryView,
   MetricCatalogItem,
   MetricObservation,
   MetricRollup,
@@ -450,20 +451,24 @@ function resetRollupFilters(): void {
   void loadRollups(true);
 }
 
-// ── 本周获客周报摘要（GET /reports/weekly，管理员可用，失败静默降级）──────────
+// ── 本周获客周报摘要（管理员走 GET /reports/weekly 含 CSV 导出；成员走脱敏本人范围摘要）──
 const weeklyIcps = ref<Icp[]>([]);
 const selectedWeeklyIcpId = ref('');
 const weeklyReport = ref<WeeklyReportSummary | null>(null);
+const memberWeeklySummary = ref<MemberWeeklySummaryView | null>(null);
 const weeklyLoading = ref(false);
 const weeklyUnavailable = ref(false);
 let weeklyReqSeq = 0;
 
-const weeklyIcpOptions = computed(() =>
-  weeklyIcps.value.map((item) => ({
+const weeklyIcpOptions = computed(() => {
+  const base = weeklyIcps.value.map((item) => ({
     label: item.name,
     value: item.id,
-  })),
-);
+  }));
+  return isAdmin.value
+    ? base
+    : [{ label: $t('gainosUi2.analytics.weeklyAllProfiles'), value: '' }, ...base];
+});
 
 const weeklyWithheldTotal = computed(() => {
   const withheld = weeklyReport.value?.withheld;
@@ -475,7 +480,27 @@ async function loadWeeklyReport(): Promise<void> {
   const seq = ++weeklyReqSeq;
   await ensureLoaded();
   if (seq !== weeklyReqSeq) return;
-  if (!isAdmin.value || !selectedWeeklyIcpId.value) {
+  if (!isAdmin.value) {
+    weeklyReport.value = null;
+    weeklyLoading.value = true;
+    weeklyUnavailable.value = false;
+    try {
+      const summary = await gainosApi.getMemberWeeklySummary(
+        selectedWeeklyIcpId.value ? { icpId: selectedWeeklyIcpId.value } : {},
+      );
+      if (seq !== weeklyReqSeq) return;
+      memberWeeklySummary.value = summary;
+    } catch {
+      if (seq !== weeklyReqSeq) return;
+      memberWeeklySummary.value = null;
+      weeklyUnavailable.value = true;
+    } finally {
+      if (seq === weeklyReqSeq) weeklyLoading.value = false;
+    }
+    return;
+  }
+  memberWeeklySummary.value = null;
+  if (!selectedWeeklyIcpId.value) {
     weeklyReport.value = null;
     weeklyUnavailable.value = false;
     weeklyLoading.value = false;
@@ -498,24 +523,31 @@ async function loadWeeklyReport(): Promise<void> {
 
 async function initWeeklyProfiles(): Promise<void> {
   await ensureLoaded();
-  if (!isAdmin.value) return;
   try {
     const list = await gainosApi.icps();
     weeklyIcps.value = Array.isArray(list) ? list : [];
-    const activeIcp =
-      weeklyIcps.value.find((item) => item.status === 'ACTIVE') ?? weeklyIcps.value[0];
-    selectedWeeklyIcpId.value = activeIcp?.id ?? '';
-    if (selectedWeeklyIcpId.value) {
+    if (isAdmin.value) {
+      const activeIcp =
+        weeklyIcps.value.find((item) => item.status === 'ACTIVE') ?? weeklyIcps.value[0];
+      selectedWeeklyIcpId.value = activeIcp?.id ?? '';
+      if (selectedWeeklyIcpId.value) {
+        await loadWeeklyReport();
+      }
+    } else {
+      selectedWeeklyIcpId.value = '';
       await loadWeeklyReport();
     }
   } catch {
     weeklyIcps.value = [];
     selectedWeeklyIcpId.value = '';
+    if (!isAdmin.value) {
+      await loadWeeklyReport();
+    }
   }
 }
 
 watch(selectedWeeklyIcpId, (next, prev) => {
-  if (next && next !== prev) void loadWeeklyReport();
+  if (next !== prev && (next || !isAdmin.value)) void loadWeeklyReport();
 });
 
 function downloadWeeklyCsv(): void {
@@ -582,7 +614,7 @@ function refreshAll(): void {
   void loadVric();
   void loadCatalog();
   void loadSourceYield();
-  if (isAdmin.value && selectedWeeklyIcpId.value) void loadWeeklyReport();
+  if (!isAdmin.value || selectedWeeklyIcpId.value) void loadWeeklyReport();
   if (activeTable.value === 'observations' && observationLoaded.value) void loadObservations(true);
   if (activeTable.value === 'rollups' && rollupLoaded.value) void loadRollups(true);
 }
@@ -748,7 +780,7 @@ onMounted(() => {
           <h2 class="an-surface__title">{{ $t('gainosUi2.analytics.weeklyTitle') }}</h2>
           <p class="an-surface__sub">{{ $t('gainosUi2.analytics.weeklySubtitle') }}</p>
         </div>
-        <div v-if="isAdmin && weeklyIcpOptions.length > 0" class="an-controls">
+        <div v-if="weeklyIcpOptions.length > 0" class="an-controls">
           <div class="w-[200px]" data-gs="analytics-weekly-profile">
             <GsSelect
               v-model="selectedWeeklyIcpId"
@@ -760,7 +792,7 @@ onMounted(() => {
             />
           </div>
           <Button
-            v-if="weeklyReport?.csvText"
+            v-if="isAdmin && weeklyReport?.csvText"
             data-gs="analytics-weekly-download"
             size="small"
             @click="downloadWeeklyCsv"
@@ -770,14 +802,7 @@ onMounted(() => {
         </div>
       </header>
 
-      <p
-        v-if="accessLoaded && !isAdmin"
-        class="m-0 text-[13px] text-[var(--gs-fg-muted)]"
-        data-gs="analytics-weekly-admin-only"
-      >
-        {{ $t('gainosUi2.analytics.weeklyAdminOnly') }}
-      </p>
-      <Skeleton v-else-if="weeklyLoading" active :paragraph="{ rows: 2 }" />
+      <Skeleton v-if="weeklyLoading" active :paragraph="{ rows: 2 }" />
       <p
         v-else-if="weeklyUnavailable"
         class="m-0 text-[13px] text-[var(--gs-fg-muted)]"
@@ -785,8 +810,81 @@ onMounted(() => {
       >
         {{ $t('gainosUi2.analytics.weeklyUnavailable') }}
       </p>
+      <template v-else-if="accessLoaded && !isAdmin && memberWeeklySummary">
+        <div class="grid gap-3" data-gs="analytics-weekly-member">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--gs-fg-muted)]">
+            <GsTag data-gs="analytics-weekly-member-scope" tone="info">
+              {{ $t('gainosUi2.analytics.weeklyMemberScopeBadge') }}
+            </GsTag>
+            <span data-gs="analytics-weekly-export-controlled">
+              {{ $t('gainosUi2.analytics.weeklyMemberExportControlled') }}
+            </span>
+          </div>
+          <div class="an-summary" data-gs="analytics-weekly-member-kpis">
+            <span class="an-summary__item">
+              <span class="an-summary__label">{{ $t('gainosUi2.analytics.weeklyWeekLabel') }}</span>
+              <strong class="an-summary__val">{{ memberWeeklySummary.week }}</strong>
+            </span>
+            <span aria-hidden="true" class="an-summary__sep" />
+            <span class="an-summary__item">
+              <span class="an-summary__label">{{ $t('gainosUi2.analytics.weeklyMemberAssignedTotal') }}</span>
+              <strong class="an-summary__val">{{ memberWeeklySummary.summary.assignedLeadsTotal }}</strong>
+            </span>
+            <span aria-hidden="true" class="an-summary__sep" />
+            <span class="an-summary__item">
+              <span class="an-summary__label">{{ $t('gainosUi2.analytics.weeklyMemberWeekDelivered') }}</span>
+              <strong class="an-summary__val">{{ memberWeeklySummary.summary.weekDeliveredCount }}</strong>
+            </span>
+            <span aria-hidden="true" class="an-summary__sep" />
+            <span class="an-summary__item">
+              <span class="an-summary__label">{{ $t('gainosUi2.analytics.weeklyMemberContacted') }}</span>
+              <strong class="an-summary__val">{{ memberWeeklySummary.summary.weekContactedCount }}</strong>
+            </span>
+            <span aria-hidden="true" class="an-summary__sep" />
+            <span class="an-summary__item">
+              <span class="an-summary__label">{{ $t('gainosUi2.analytics.weeklyMemberProjects') }}</span>
+              <strong class="an-summary__val">{{ memberWeeklySummary.summary.weekPurchaseProjectsCount }}</strong>
+            </span>
+          </div>
+
+          <GsEmpty
+            v-if="memberWeeklySummary.items.length === 0"
+            :description="$t('gainosUi2.analytics.weeklyMemberEmptyDesc')"
+            :title="$t('gainosUi2.analytics.weeklyMemberEmptyTitle')"
+            simple
+          />
+          <div v-else class="an-tablewrap">
+            <table class="an-table" data-gs="analytics-weekly-member-table">
+              <thead>
+                <tr>
+                  <th scope="col">{{ $t('gainosUi2.analytics.weeklyColCompany') }}</th>
+                  <th scope="col">{{ $t('gainosUi2.analytics.weeklyColDomain') }}</th>
+                  <th scope="col">{{ $t('gainosUi2.analytics.weeklyColCountry') }}</th>
+                  <th scope="col">{{ $t('gainosUi2.analytics.weeklyMemberColRoles') }}</th>
+                  <th scope="col">{{ $t('gainosUi2.analytics.weeklyMemberColChannels') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in memberWeeklySummary.items" :key="row.leadId">
+                  <td>{{ row.companyName }}</td>
+                  <td class="an-mono">{{ row.domain || '—' }}</td>
+                  <td>{{ row.country || '—' }}</td>
+                  <td class="an-num">{{ row.publicRoleCount }}</td>
+                  <td>
+                    {{
+                      row.hasCompanyChannel
+                        ? $t('gainosUi2.analytics.weeklyMemberChannelYes')
+                        : $t('gainosUi2.analytics.weeklyMemberChannelNo')
+                    }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </template>
       <p
-        v-else-if="weeklyIcpOptions.length === 0"
+        v-else-if="isAdmin && weeklyIcpOptions.length === 0"
         class="m-0 text-[13px] text-[var(--gs-fg-muted)]"
       >
         {{ $t('gainosUi2.analytics.weeklyNoProfile') }}

@@ -1327,6 +1327,56 @@ export const ENGINE_ERROR_COPY = {
       next: 'Ask platform operations to configure the internal purge service token and retry.',
     },
   },
+  LEAD_ASSIGNMENT_REQUIRED: {
+    title: '该线索尚未分配给你',
+    why: '仅获分配该线索的成员或空间管理员可查看决策人公开职务、来源与公司联系渠道。',
+    next: '请先在采购项目领取跟进，或联系管理员为你分配该线索。',
+    en: {
+      title: 'Lead assignment required',
+      why: 'Only members assigned to this lead or workspace admins can view public decision-maker roles, sources, and company channels.',
+      next: 'Claim the lead in Purchase Projects or ask an admin to assign it to you.',
+    },
+  },
+  CONTACT_ACCESS_RESTRICTED: {
+    title: '该线索处于受限状态，不能查找联系人',
+    why: '该线索已被禁联或命中制裁复核限制。',
+    next: '请先联系管理员核查禁联或制裁状态。',
+    en: {
+      title: 'Contact lookup is restricted for this lead',
+      why: 'This lead is currently suppressed or on a sanctions hold.',
+      next: 'Ask an admin to review its suppression or sanctions status first.',
+    },
+  },
+  REQUEST_ALREADY_DECIDED: {
+    title: '该联系人查找请求已处理',
+    why: '请求已经被批准、执行或驳回。',
+    next: '请刷新列表查看最新状态。',
+    en: {
+      title: 'This contact lookup request was already decided',
+      why: 'The request has already been approved, executed, or declined.',
+      next: 'Refresh the list to view the latest status.',
+    },
+  },
+  SUGGESTION_ALREADY_DECIDED: {
+    title: '该资料修改建议已处理',
+    why: '建议已经被管理员确认或驳回。',
+    next: '请刷新列表查看最新状态。',
+    en: {
+      title: 'This profile suggestion was already decided',
+      why: 'An admin has already approved or declined this suggestion.',
+      next: 'Refresh the list to see the latest status.',
+    },
+  },
+  COMPANY_REFERENCE_MISSING: {
+    title: '线索缺少买家主体编号',
+    why: '该线索尚未绑定有效的买家企业档案，暂时无法发起联系人查找。',
+    next: '请稍后刷新线索档案包，或联系管理员核对线索数据。',
+    en: {
+      title: 'Missing buyer company reference',
+      why: 'This lead does not have a valid buyer company reference yet.',
+      next: 'Refresh the lead package later or ask an admin to check the lead record.',
+    },
+  },
 } as const satisfies Record<string, ErrorCopy>;
 
 export type EngineErrorCode = keyof typeof ENGINE_ERROR_COPY;

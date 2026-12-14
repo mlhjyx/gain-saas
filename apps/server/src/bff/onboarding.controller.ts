@@ -6,16 +6,27 @@ import {
   Get,
   Headers,
   HttpException,
+  NotFoundException,
+  Optional,
+  Param,
   Post,
+  Query,
   Req,
   Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 import { TenantGuard, type TenantRequestContext } from '../tenant/tenant.guard.js';
+import {
+  ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+  ONBOARDING_SUGGESTION_NOTIFICATION,
+} from '../followup/member-lead-access.js';
+import { followupUuid } from '../followup/delivery-projection.js';
 import { EngineHttp } from './engine-http.js';
 
 const TARGET_MARKET = /^[A-Z]{2}$/;
@@ -250,7 +261,372 @@ export class OnboardingController {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly engine: EngineHttp,
+    @Optional() private readonly realtime?: RealtimeEventsService,
   ) {}
+
+  /** S-150：普通成员（及管理员）提交建档或企业资料修改建议，最终确认仍归管理员。 */
+  @Post('suggestions')
+  async submitSuggestion(@Req() req: Request, @Body() raw: unknown) {
+    const tenant = req.tenant!;
+    const invalid = (message: string): never => {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
+    };
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('请求体必须是对象');
+    const body = raw as Record<string, unknown>;
+    const kind = body.kind === 'profile_update' ? 'profile_update' : body.kind === undefined || body.kind === 'onboarding' ? 'onboarding' : invalid('kind 须为 onboarding 或 profile_update');
+    const companyId = body.companyId === undefined || body.companyId === null || body.companyId === ''
+      ? null
+      : typeof body.companyId === 'string'
+        ? followupUuid(body.companyId) ?? invalid('companyId 必须是 UUID')
+        : invalid('companyId 必须是 UUID');
+    const note = body.note === undefined || body.note === null
+      ? null
+      : typeof body.note === 'string' && body.note.trim().length <= 500
+        ? body.note.trim() || null
+        : invalid('note 长度不能超过 500 字');
+
+    const payload: Record<string, unknown> = {};
+    if (body.name !== undefined && body.name !== '') {
+      if (typeof body.name !== 'string' || body.name.trim().length < 1 || body.name.trim().length > 200) {
+        return invalid('name 长度须为 1–200');
+      }
+      payload.name = body.name.trim();
+    }
+    if (body.website !== undefined && body.website !== '') {
+      if (typeof body.website !== 'string' || !/^https?:\/\/.+/i.test(body.website.trim()) || body.website.trim().length > 2000) {
+        return invalid('website 必须是合法的 http/https 地址');
+      }
+      payload.website = body.website.trim();
+    }
+    if (body.industry !== undefined && body.industry !== '') {
+      if (typeof body.industry !== 'string' || body.industry.trim().length < 1 || body.industry.trim().length > 120) {
+        return invalid('industry 长度须为 1–120');
+      }
+      payload.industry = body.industry.trim();
+    }
+    if (body.industryCode !== undefined && body.industryCode !== '') {
+      if (typeof body.industryCode !== 'string' || !INDUSTRY_CODE.test(body.industryCode)) {
+        return invalid('industryCode 格式不合法');
+      }
+      payload.industryCode = body.industryCode;
+    }
+    if (body.targetMarkets !== undefined) {
+      if (
+        !Array.isArray(body.targetMarkets) ||
+        body.targetMarkets.length > 20 ||
+        !body.targetMarkets.every((m) => typeof m === 'string' && TARGET_MARKET.test(m))
+      ) {
+        return invalid('targetMarkets 须为最多 20 个两位大写国家代码');
+      }
+      payload.targetMarkets = [...new Set(body.targetMarkets as string[])];
+    }
+    if (body.products !== undefined) {
+      if (
+        !Array.isArray(body.products) ||
+        body.products.length > 20 ||
+        !body.products.every((p) => typeof p === 'string' && p.trim().length >= 1 && p.trim().length <= 120)
+      ) {
+        return invalid('products 须为最多 20 个产品名称（每项 1–120 字）');
+      }
+      const cleaned = [...new Set((body.products as string[]).map((p) => p.trim()))];
+      if (cleaned.length > 0) payload.products = cleaned;
+    }
+    if (body.productDescription !== undefined && body.productDescription !== '') {
+      if (typeof body.productDescription !== 'string' || body.productDescription.trim().length > 2000) {
+        return invalid('productDescription 长度须在 2000 字以内');
+      }
+      payload.productDescription = body.productDescription.trim();
+    }
+    if (body.businessEmail !== undefined && body.businessEmail !== '') {
+      if (typeof body.businessEmail !== 'string' || body.businessEmail.trim().length > 254 || !EMAIL.test(body.businessEmail.trim())) {
+        return invalid('businessEmail 必须是合法邮箱');
+      }
+      payload.businessEmail = body.businessEmail.trim();
+    }
+    if (Object.keys(payload).length === 0 && !note) {
+      return invalid('请至少提供一项修改或建档建议内容');
+    }
+
+    const { created, adminIds } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const row = await tx.companyOnboardingSuggestion.create({
+        data: {
+          id: randomUUID(),
+          workspaceId: tenant.workspaceId,
+          companyId,
+          kind,
+          payload: payload as Prisma.InputJsonObject,
+          note,
+          status: 'PENDING',
+          submitterUserId: tenant.userId,
+        },
+      });
+      const admins = await tx.membership.findMany({
+        where: { workspaceId: tenant.workspaceId, status: 'active', role: 'admin', user: { status: 'active' } },
+        select: { userId: true },
+      });
+      const recipients = admins.map((a) => a.userId).filter((uid) => uid !== tenant.userId);
+      if (recipients.length > 0) {
+        await tx.notification.createMany({
+          data: recipients.map((userId) => ({
+            workspaceId: tenant.workspaceId,
+            userId,
+            type: ONBOARDING_SUGGESTION_NOTIFICATION,
+            refId: companyId ?? row.id,
+            title: kind === 'onboarding'
+              ? '成员提交了企业建档建议，请前往审核并确认'
+              : '成员提交了企业资料修改建议，请前往审核并确认',
+            titleEn: kind === 'onboarding'
+              ? 'A member submitted a company onboarding suggestion for admin review.'
+              : 'A member submitted a company profile change suggestion for admin review.',
+          })),
+        });
+      }
+      return { created: row, adminIds: recipients };
+    });
+
+    for (const adminId of adminIds) {
+      this.realtime?.refreshRecipient(tenant.workspaceId, adminId);
+    }
+    await this.audit.record({
+      realm: 'tenant',
+      actorId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      action: 'onboarding.suggestion.submit',
+      target: created.id,
+      detail: { kind, companyId, fields: Object.keys(payload) },
+    });
+
+    return {
+      data: {
+        id: created.id,
+        companyId: created.companyId,
+        kind: created.kind,
+        payload: created.payload,
+        note: created.note,
+        status: created.status,
+        submitterUserId: created.submitterUserId,
+        decidedByUserId: created.decidedByUserId,
+        decisionNote: created.decisionNote,
+        decidedAt: created.decidedAt?.toISOString() ?? null,
+        createdAt: created.createdAt.toISOString(),
+        updatedAt: created.updatedAt.toISOString(),
+      },
+    };
+  }
+
+  /** S-150：查看建档与企业资料修改建议（管理员看全空间，成员仅看本人提交）。 */
+  @Get('suggestions')
+  async listSuggestions(
+    @Req() req: Request,
+    @Query('status') status?: string,
+    @Query('companyId') rawCompanyId?: string,
+  ) {
+    const tenant = req.tenant!;
+    const allowed = new Set(['PENDING', 'APPROVED', 'REJECTED']);
+    if (status && !allowed.has(status)) {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'status 参数无效' } });
+    }
+    const companyId = rawCompanyId ? followupUuid(rawCompanyId) ?? (() => {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'companyId 必须是 UUID' } });
+    })() : undefined;
+
+    const rows = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      tx.companyOnboardingSuggestion.findMany({
+        where: {
+          workspaceId: tenant.workspaceId,
+          ...(tenant.role === 'admin' ? {} : { submitterUserId: tenant.userId }),
+          ...(status ? { status } : {}),
+          ...(companyId ? { companyId } : {}),
+        },
+        orderBy: [{ createdAt: 'desc' }],
+        take: 100,
+      }),
+    );
+
+    return {
+      data: rows.map((row) => ({
+        id: row.id,
+        companyId: row.companyId,
+        kind: row.kind,
+        payload: row.payload,
+        note: row.note,
+        status: row.status,
+        submitterUserId: row.submitterUserId,
+        decidedByUserId: row.decidedByUserId,
+        decisionNote: row.decisionNote,
+        decidedAt: row.decidedAt?.toISOString() ?? null,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+    };
+  }
+
+  /** S-150：管理员确认/采纳成员提交的建档或资料修改建议。 */
+  @Post('suggestions/:suggestionId/approve')
+  async approveSuggestion(
+    @Req() req: Request,
+    @Param('suggestionId') rawId: string,
+    @Body() rawBody?: unknown,
+  ) {
+    const tenant = req.tenant!;
+    this.assertAdmin(tenant);
+    const suggestionId = followupUuid(rawId);
+    if (!suggestionId) throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'suggestionId 必须是 UUID' } });
+    const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
+    const decisionNote = typeof body.decisionNote === 'string' ? body.decisionNote.trim().slice(0, 500) || null : null;
+    const applyPatch = body.applyPatch === true;
+
+    const existing = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      tx.companyOnboardingSuggestion.findFirst({
+        where: { id: suggestionId, workspaceId: tenant.workspaceId },
+      }),
+    );
+    if (!existing) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的资料修改建议' } });
+    if (existing.status !== 'PENDING') {
+      throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_DECIDED', message: '该建议已处理' } });
+    }
+
+    let appliedToEngine = false;
+    if (applyPatch && existing.companyId && existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)) {
+      const p = existing.payload as Record<string, unknown>;
+      const patchBody: Record<string, unknown> = {};
+      for (const key of ['name', 'website', 'industry', 'industryCode', 'businessEmail', 'targetMarkets', 'productDescription']) {
+        if (p[key] !== undefined) patchBody[key] = p[key];
+      }
+      if (Object.keys(patchBody).length > 0) {
+        const res = await this.callEngine(tenant, 'PATCH', `/companies/${encodeURIComponent(existing.companyId)}`, {
+          body: patchBody,
+        });
+        if (res.status >= 400) {
+          throw this.engine.clientException(res.status, res.body, res.headers);
+        }
+        appliedToEngine = true;
+      }
+    }
+
+    const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const row = await tx.companyOnboardingSuggestion.update({
+        where: { id: existing.id },
+        data: {
+          status: 'APPROVED',
+          decidedByUserId: tenant.userId,
+          decisionNote,
+          decidedAt: new Date(),
+        },
+      });
+      if (existing.submitterUserId !== tenant.userId) {
+        await tx.notification.create({
+          data: {
+            workspaceId: tenant.workspaceId,
+            userId: existing.submitterUserId,
+            type: ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+            refId: existing.companyId ?? existing.id,
+            title: '管理员已确认你提交的企业资料建议',
+            titleEn: 'An admin approved your company profile suggestion.',
+          },
+        });
+      }
+      return row;
+    });
+
+    if (existing.submitterUserId !== tenant.userId) {
+      this.realtime?.refreshRecipient(tenant.workspaceId, existing.submitterUserId);
+    }
+    await this.audit.record({
+      realm: 'tenant',
+      actorId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      action: 'onboarding.suggestion.approve',
+      target: existing.id,
+      detail: { kind: existing.kind, companyId: existing.companyId, appliedToEngine },
+    });
+
+    return {
+      data: {
+        id: updated.id,
+        companyId: updated.companyId,
+        kind: updated.kind,
+        payload: updated.payload,
+        note: updated.note,
+        status: updated.status,
+        decidedAt: updated.decidedAt?.toISOString() ?? null,
+        appliedToEngine,
+      },
+    };
+  }
+
+  /** S-150：管理员驳回成员提交的建档或资料修改建议。 */
+  @Post('suggestions/:suggestionId/reject')
+  async rejectSuggestion(
+    @Req() req: Request,
+    @Param('suggestionId') rawId: string,
+    @Body() rawBody?: unknown,
+  ) {
+    const tenant = req.tenant!;
+    this.assertAdmin(tenant);
+    const suggestionId = followupUuid(rawId);
+    if (!suggestionId) throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'suggestionId 必须是 UUID' } });
+    const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
+    const decisionNote = typeof body.decisionNote === 'string' ? body.decisionNote.trim().slice(0, 500) || null : null;
+
+    const existing = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      tx.companyOnboardingSuggestion.findFirst({
+        where: { id: suggestionId, workspaceId: tenant.workspaceId },
+      }),
+    );
+    if (!existing) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '找不到对应的资料修改建议' } });
+    if (existing.status !== 'PENDING') {
+      throw new ConflictException({ error: { code: 'SUGGESTION_ALREADY_DECIDED', message: '该建议已处理' } });
+    }
+
+    const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const row = await tx.companyOnboardingSuggestion.update({
+        where: { id: existing.id },
+        data: {
+          status: 'REJECTED',
+          decidedByUserId: tenant.userId,
+          decisionNote,
+          decidedAt: new Date(),
+        },
+      });
+      if (existing.submitterUserId !== tenant.userId) {
+        await tx.notification.create({
+          data: {
+            workspaceId: tenant.workspaceId,
+            userId: existing.submitterUserId,
+            type: ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+            refId: existing.companyId ?? existing.id,
+            title: '管理员已驳回你提交的企业资料建议',
+            titleEn: 'An admin declined your company profile suggestion.',
+          },
+        });
+      }
+      return row;
+    });
+
+    if (existing.submitterUserId !== tenant.userId) {
+      this.realtime?.refreshRecipient(tenant.workspaceId, existing.submitterUserId);
+    }
+    await this.audit.record({
+      realm: 'tenant',
+      actorId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      action: 'onboarding.suggestion.reject',
+      target: existing.id,
+      detail: { kind: existing.kind, companyId: existing.companyId },
+    });
+
+    return {
+      data: {
+        id: updated.id,
+        companyId: updated.companyId,
+        kind: updated.kind,
+        status: updated.status,
+        decisionNote: updated.decisionNote,
+        decidedAt: updated.decidedAt?.toISOString() ?? null,
+      },
+    };
+  }
 
   @Get('status')
   async status(@Req() req: Request) {

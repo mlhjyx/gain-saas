@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue';
 import { Button, Modal, Skeleton, Space } from 'ant-design-vue';
 
-import { type CompanyProfileSuggestion, failureText, gainosApi } from '#/api/gainos';
+import { type CompanyProfileSuggestion, type OnboardingSuggestionView, failureText, gainosApi } from '#/api/gainos';
 import ErrorNotice from '#/components/error-notice.vue';
 import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
 import { $t } from '#/locales';
@@ -20,6 +20,7 @@ const emit = defineEmits<{
 }>();
 
 const suggestions = ref<CompanyProfileSuggestion[]>([]);
+const workspaceSuggestions = ref<OnboardingSuggestionView[]>([]);
 const loading = ref(false);
 const error = ref<ReturnType<typeof failureText> | null>(null);
 const reviewing = ref<string | null>(null);
@@ -53,11 +54,42 @@ async function load(): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    suggestions.value = await gainosApi.companyProfileSuggestions(props.companyId);
+    const [engineRows, saasRows] = await Promise.all([
+      gainosApi.companyProfileSuggestions(props.companyId).catch(() => []),
+      gainosApi.onboardingSuggestions({ status: 'PENDING' }).catch(() => []),
+    ]);
+    suggestions.value = Array.isArray(engineRows) ? engineRows : [];
+    workspaceSuggestions.value = (Array.isArray(saasRows) ? saasRows : []).filter(
+      (row) => row.companyId === props.companyId || row.companyId === null,
+    );
   } catch (cause) {
     error.value = failureText(cause);
   } finally {
     loading.value = false;
+  }
+}
+
+async function reviewWorkspaceSuggestion(
+  suggestion: OnboardingSuggestionView,
+  decision: 'approve' | 'reject',
+): Promise<void> {
+  if (reviewing.value) return;
+  reviewing.value = suggestion.id;
+  error.value = null;
+  try {
+    const applyPatch = decision === 'approve' && props.companyStatus === 'DRAFT' && Boolean(suggestion.companyId);
+    await gainosApi.reviewOnboardingSuggestion(suggestion.id, decision, { applyPatch });
+    emit(
+      'reviewed',
+      decision,
+      props.companyId,
+      decision === 'approve' && !props.companyWebsite && Boolean(suggestion.payload.website),
+    );
+    await load();
+  } catch (cause) {
+    error.value = failureText(cause);
+  } finally {
+    reviewing.value = null;
   }
 }
 
@@ -99,8 +131,8 @@ onMounted(() => void load());
       <p v-if="companyName" class="font-medium">{{ companyName }}</p>
       <ErrorNotice v-if="error" :title="error.title" :why="error.why" :next="error.next" :code="error.code" />
       <Skeleton v-if="loading" active :paragraph="{ rows: 3 }" />
-      <GsEmpty v-else-if="!suggestions.length && !error" :title="$t('gainos.companies.profileSuggestionsEmpty')" simple />
-      <Button v-else-if="!suggestions.length" class="justify-self-start" @click="load">
+      <GsEmpty v-else-if="!suggestions.length && !workspaceSuggestions.length && !error" :title="$t('gainos.companies.profileSuggestionsEmpty')" simple />
+      <Button v-else-if="!suggestions.length && !workspaceSuggestions.length" class="justify-self-start" @click="load">
         {{ $t('gainos.common.retry') }}
       </Button>
       <ul v-else class="m-0 grid max-h-[55vh] list-none gap-4 overflow-y-auto p-0">
@@ -117,6 +149,35 @@ onMounted(() => void load());
               {{ $t('gainos.companies.profileSuggestionReject') }}
             </Button>
             <Button type="primary" :disabled="Boolean(reviewing) || isStale(suggestion)" @click="review(suggestion, 'approve')">
+              {{ $t('gainos.companies.profileSuggestionApprove') }}
+            </Button>
+          </Space>
+        </li>
+        <li
+          v-for="item in workspaceSuggestions"
+          :key="`ws-${item.id}`"
+          class="grid gap-2 border-b pb-3"
+          data-gs="workspace-profile-suggestion-row"
+        >
+          <dl class="m-0 grid gap-2">
+            <div v-for="field in proposedValues(item.payload)" :key="field.key" class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2">
+              <dt class="text-muted-foreground">{{ $t(field.label) }}</dt>
+              <dd class="m-0 break-words">{{ field.value }}</dd>
+            </div>
+            <div v-if="item.payload.products?.length" class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2">
+              <dt class="text-muted-foreground">{{ $t('gainosOb.setup.memberSuggestProducts') }}</dt>
+              <dd class="m-0 break-words">{{ item.payload.products.join(' / ') }}</dd>
+            </div>
+            <div v-if="item.note" class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2">
+              <dt class="text-muted-foreground">{{ $t('gainosOb.setup.memberSuggestNote') }}</dt>
+              <dd class="m-0 break-words">{{ item.note }}</dd>
+            </div>
+          </dl>
+          <Space class="justify-self-end">
+            <Button :disabled="Boolean(reviewing)" @click="reviewWorkspaceSuggestion(item, 'reject')">
+              {{ $t('gainos.companies.profileSuggestionReject') }}
+            </Button>
+            <Button type="primary" :disabled="Boolean(reviewing)" @click="reviewWorkspaceSuggestion(item, 'approve')">
               {{ $t('gainos.companies.profileSuggestionApprove') }}
             </Button>
           </Space>

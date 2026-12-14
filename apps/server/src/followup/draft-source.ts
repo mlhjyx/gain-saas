@@ -388,7 +388,7 @@ export async function readDraftHandoff(
       recentDrafts: linksEnabled ? delivery.touches.map(touch => ({
         id: touch.draftId, batchId: touch.draft.batchId, status: touch.draft.status,
       })) : [],
-      roles: role !== 'admin' ? [] : [...new Set(rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
+      roles: (role !== 'admin' && ownerState(delivery, userId) !== 'mine') ? [] : [...new Set(rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
         .map(item => text(item.title) || text(item.department)).filter(Boolean))],
     } : null,
     companyName: '', countryCode: '', sellerCompanyId: null as string | null, products: [] as string[], legacyOfferingIds: [] as string[],
