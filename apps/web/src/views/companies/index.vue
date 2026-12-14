@@ -159,7 +159,7 @@ const filteredCompanies = computed(() =>
       .filter((value): value is string => typeof value === 'string' && value.length > 0)
       .map((value) => value.toLowerCase());
     const matchQuery = !q || haystack.some((value) => value.includes(q));
-    const effectiveStatus = understandingFailed(company) ? 'FAILED' : (company.status ?? 'DRAFT');
+    const effectiveStatus = understandingFailed(company) ? 'FAILED' : displayStatus(company);
     const matchStatus = statusFilter.value === 'ALL' || effectiveStatus === statusFilter.value;
     return matchQuery && matchStatus;
   }),
@@ -406,16 +406,21 @@ function companyTitle(company: CompanyProfile): string {
 function companyInitial(company: CompanyProfile): string {
   return Array.from(companyTitle(company))[0]?.toUpperCase() ?? '?';
 }
+function displayStatus(company: CompanyProfile): string {
+  if (company.status === 'DRAFT' && company.id && pendingDraftIds.value.has(company.id)) return 'ENRICHING';
+  return company.status ?? 'DRAFT';
+}
+
 function companyStatus(company: CompanyProfile): string {
   return understandingFailed(company)
     ? $t('gainos.companies.statusFailed')
-    : statusLabel(company.status);
+    : statusLabel(displayStatus(company));
 }
 function companyTone(
   company: CompanyProfile,
 ): 'danger' | 'info' | 'neutral' | 'success' | 'warning' {
   if (understandingFailed(company)) return 'danger';
-  switch (company.status) {
+  switch (displayStatus(company)) {
     case 'ACTIVE': {
       return 'success';
     }
@@ -483,7 +488,7 @@ const nextStep = computed<{
       title: $t(isAdmin.value ? 'gainos.companies.stepEdit' : 'gainos.companies.suggestProfile'),
     };
   }
-  if (!company || company.status === 'DRAFT') {
+  if (!company || displayStatus(company) === 'DRAFT') {
     return {
       action: 'edit',
       desc: $t(isAdmin.value ? 'gainos.companies.stepEditDesc' : 'gainos.companies.suggestProfileHint'),
@@ -491,7 +496,7 @@ const nextStep = computed<{
       title: $t(isAdmin.value ? 'gainos.companies.stepEdit' : 'gainos.companies.suggestProfile'),
     };
   }
-  if (company.status === 'ENRICHING') {
+  if (displayStatus(company) === 'ENRICHING') {
     return {
       action: 'refresh',
       desc: $t('gainos.companies.stepEnrichingDesc'),
@@ -776,6 +781,25 @@ const allVisibleSelected = computed(() =>
   visibleClaims.value.every((claim) => selectedClaimIds.value.includes(claim.id)));
 const selectedCount = computed(() => selectedClaimIds.value.length);
 
+// #1436 以 seller-document:<id>#revN:chunkN:pN:src=…:via=… 记录原页。
+// 来源必须与当前文档版本匹配，网站 URL 的同名片段不能作为画册证据。
+function documentOrigin(claim: CompanyClaim): string {
+  const source = claim.documentSource;
+  if (source?.status !== 'CURRENT') return $t('gainosOb.origin.unavailable');
+  const prefix = `seller-document:${source.documentId}#rev${source.parseRevision}:`;
+  const uri = claim.evidence?.[0]?.sourceUrl;
+  if (!uri?.startsWith(prefix)) return $t('gainosOb.origin.document');
+  const fields = uri.slice(prefix.length).split(':');
+  const page = fields.find((part) => /^p[1-9]\d*$/.test(part))?.slice(1);
+  const via = fields.find((part) => part.startsWith('via='))?.slice(4);
+  let label = $t('gainosOb.origin.document');
+  if (via === 'vision_transcribed') label = $t('gainosOb.origin.vision');
+  if (via === 'ocr_transcribed') label = $t('gainosOb.origin.ocr');
+  if (via === 'model_verified') label = $t('gainosOb.origin.text');
+  if (via === 'manual') label = $t('gainosOb.origin.manual');
+  return page ? $t('gainosOb.origin.page', { page, label }) : label;
+}
+
 function claimTypeLabel(type: string): string {
   const key = CLAIM_TYPE_KEY[type];
   if (!key) return type;
@@ -834,7 +858,7 @@ const cachedIndustryTaxonomy = ref<OnboardingIndustryOption[]>([]);
 async function fetchUnderstandingPreview(companyId: string): Promise<OnboardingPreview | null> {
   try {
     const direct = unwrap(await gainosApi.companyUnderstandingPreview(companyId));
-    if (direct && typeof direct === 'object' && direct.companyId) return direct;
+    if (direct?.companyId === companyId) return direct;
   } catch {
     // 兼容尚未部署新 BFF 路由的预览环境：直连返回 404 时回退只读 /onboarding/preview。
   }
@@ -1153,9 +1177,14 @@ function stopEnrichPoll(): void {
 }
 
 const deepRunning = computed(() => companies.value.some((company) => company.understandingDeepState === 'running'));
-const needsPoll = () => deepRunning.value || companies.value.some((company) => company.status === 'ENRICHING');
+// 命令已受理时列表仍可能是 DRAFT，只有预览能区分排队和未启动。
+const pendingDraftIds = ref(new Set<string>());
+const needsPoll = () => deepRunning.value || pendingDraftIds.value.size > 0 ||
+  companies.value.some((company) => company.status === 'ENRICHING');
+let disposed = false;
 
 function schedulePoll(): void {
+  if (disposed) return;
   if (needsPoll()) {
     if (!enrichSseUnsub) {
       enrichSseUnsub = realtimeEventBus.subscribe('enrichment.ready', () => {
@@ -1164,8 +1193,7 @@ function schedulePoll(): void {
     }
     if (!enrichFallbackTask) {
       enrichFallbackTask = realtimeEventBus.registerVisibilityTask({
-        get intervalMs() { return deepRunning.value ? 8_000 : 20_000; },
-        get disconnectedIntervalMs() { return deepRunning.value ? 8_000 : 10_000; },
+        intervalMs: 8_000,
         enabled: needsPoll,
         syncOnVisible: true,
         tick: () => load(true),
@@ -1178,7 +1206,7 @@ function schedulePoll(): void {
   }
 }
 
-async function load(silent = false): Promise<void> {
+async function load(silent = false, settledDrafts?: ReadonlySet<string>): Promise<void> {
   if (!silent) loading.value = true;
   error.value = null;
   try {
@@ -1189,8 +1217,9 @@ async function load(silent = false): Promise<void> {
       if (!row.id) continue;
       const old = previous.get(row.id);
       if (row.understandingDeepState !== 'ready') completedCompanies.delete(row.id);
-      if (!old || old.understandingDeepState === row.understandingDeepState) continue;
-      if (row.understandingDeepState === 'ready') completedCompanies.add(row.id);
+      if (!old || (old.understandingDeepState === row.understandingDeepState &&
+        old.status === row.status && old.understandingFailedAt === row.understandingFailedAt)) continue;
+      if (row.understandingDeepState === 'ready' && old.understandingDeepState !== 'ready') completedCompanies.add(row.id);
       if (row.id !== claimsCompany.value?.id) continue;
       deepWarning.value = '';
       if (panelTab.value === 'facts') {
@@ -1202,9 +1231,9 @@ async function load(silent = false): Promise<void> {
     }
     syncPanelState();
     void loadSummaries();
-    if (isAdmin.value) void loadStartableUnderstanding(companies.value);
+    void loadDraftStates(companies.value, settledDrafts);
   } catch (err) {
-    if (!silent || !deepRunning.value) error.value = failureText(err);
+    if (!silent || !needsPoll()) error.value = failureText(err);
   } finally {
     loading.value = false;
     schedulePoll();
@@ -1224,15 +1253,24 @@ function understandingFailed(company: CompanyProfile): boolean {
 
 const startableUnderstandingIds = ref(new Set<string>());
 
-async function loadStartableUnderstanding(profiles: CompanyProfile[]): Promise<void> {
-  const ids = await Promise.all(profiles.map(async (company) => {
-    if (!company.id || !company.website || company.status !== 'DRAFT' || understandingFailed(company)) return null;
-    const preview = await fetchUnderstandingPreview(company.id);
-    return preview?.state === 'not_started' ? company.id : null;
+async function loadDraftStates(profiles: CompanyProfile[], settledDrafts?: ReadonlySet<string>): Promise<void> {
+  const startable = new Set<string>();
+  const pending = new Set<string>();
+  const settled = new Set<string>();
+  await Promise.all(profiles.map(async (company) => {
+    const id = company.id;
+    if (!id || !company.website || company.status !== 'DRAFT' || understandingFailed(company) || settledDrafts?.has(id)) return;
+    const state = (await fetchUnderstandingPreview(id))?.state;
+    if (state === 'not_started') startable.add(id);
+    else if (state === 'queued' || state === 'running') pending.add(id);
+    else if ((state === 'ready' || state === 'failed') && pendingDraftIds.value.has(id)) settled.add(id);
   }));
-  if (profiles === companies.value) {
-    startableUnderstandingIds.value = new Set(ids.filter((id): id is string => id !== null));
-  }
+  if (disposed || profiles !== companies.value) return;
+  startableUnderstandingIds.value = startable;
+  pendingDraftIds.value = pending;
+  schedulePoll();
+  // 预览先于列表结束时，合并补刷一次列表，跳过刚确认终态的草稿。
+  if (settled.size) void load(true, settled);
 }
 
 function canStartUnderstanding(company: CompanyProfile): boolean {
@@ -2129,6 +2167,7 @@ onActivated(() => {
   }
 });
 onUnmounted(() => {
+  disposed = true;
   window.removeEventListener('keydown', onEscape);
   stopEnrichPoll();
   docsEpoch += 1;
@@ -2334,7 +2373,14 @@ onUnmounted(() => {
         </div>
 
         <template v-if="panelTab === 'facts' && panelCompany">
-          <Alert v-if="panelCompany.understandingDeepState === 'running'" data-gs="deep-running"
+          <Alert v-if="understandingFailed(panelCompany)" data-gs="website-failed"
+            type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')">
+            <template v-if="isAdmin && !claimsRecoveryReadOnly" #action>
+              <Button size="small" data-gs="retry-failed" :loading="retryingId === panelCompany.id"
+                @click="retryUnderstanding(panelCompany)">{{ $t('gainos.companies.retryUnderstanding') }}</Button>
+            </template>
+          </Alert>
+          <Alert v-else-if="panelCompany.understandingDeepState === 'running'" data-gs="deep-running"
             type="info" show-icon :message="$t('gainosOb.deep.running')" />
           <Alert v-else-if="panelCompany.understandingDeepState === 'failed'" data-gs="deep-failed"
             type="warning" show-icon :message="$t('gainosOb.deep.failed')">
@@ -2513,14 +2559,17 @@ onUnmounted(() => {
                       {{ $t('gainos.companies.revoke') }}
                     </button>
                   </div>
-                  <p class="cp__claim-text">{{ claim.statement }}</p>
+                  <p v-if="claim.status === 'NEEDS_REVIEW' && claim.documentSource" data-gs="document-origin" class="cp__claim-origin">
+                    {{ documentOrigin(claim) }}
+                  </p>
+                  <p v-if="claim.statement" class="cp__claim-text">{{ claim.statement }}</p>
                   <p v-if="claim.evidence?.[0]?.snippet" class="cp__claim-evidence">
                     {{ claim.evidence[0].snippet }}
                   </p>
                   <a
-                    v-if="claim.evidence?.[0]?.sourceUrl"
+                    v-if="!claim.documentSource && /^https?:\/\//i.test(claim.evidence?.[0]?.sourceUrl ?? '')"
                     class="cp__claim-source"
-                    :href="claim.evidence[0].sourceUrl ?? undefined"
+                    :href="claim.evidence?.[0]?.sourceUrl ?? undefined"
                     target="_blank"
                     rel="noopener noreferrer"
                   >{{ $t('gainos.companies.claimSource') }}</a>
@@ -3581,6 +3630,7 @@ onUnmounted(() => {
 .cp__conflict-keep { justify-self: start; border: 1px solid var(--gs-accent); background: var(--gs-surface); color: var(--gs-accent-strong); border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
 .cp__conflict-keep:disabled { opacity: .5; cursor: default; }
 .cp__claim-text { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
+.cp__claim-origin { margin: 0; font-size: 12px; color: var(--gs-fg-muted); }
 .cp__claim-evidence { margin: 0; font-size: 12px; line-height: 1.6; color: var(--gs-fg-subtle); overflow-wrap: anywhere; }
 .cp__claim-source { font-size: 12px; color: var(--gs-accent-strong); text-decoration: none; }
 .cp__claim-source:hover { text-decoration: underline; }

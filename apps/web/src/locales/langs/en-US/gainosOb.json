@@ -1,5 +1,16 @@
 {
+  "origin": {
+    "draft": "Draft from product details",
+    "document": "Brochure",
+    "vision": "Image transcription. Check the original page.",
+    "ocr": "Text recognized from a scan. Check the original page.",
+    "text": "Brochure text layer",
+    "manual": "Manually selected from the brochure",
+    "unavailable": "The original brochure is no longer available for review.",
+    "page": "Page {page} · {label}"
+  },
   "deep": {
+    "waitingProducts": "In-depth analysis is underway. Product suggestions will appear when it finishes. You can also add a product manually and save now.",
     "change": "Change website and restart analysis",
     "label": "In-depth analysis in progress",
     "setupRunning": "You can select products and save now. In-depth analysis is underway. Some details will update in about a minute. Your selections and edits will stay intact. You can also correct the website and start again.",

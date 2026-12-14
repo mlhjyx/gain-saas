@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { $t } from '#/locales';
 import { Button, Modal, Select, Textarea } from 'ant-design-vue';
 import { contentEvidence, evidenceHistory, type EvidenceHistory, type EvidenceResult, type Purpose } from '#/api/content-evidence';
 import { useReviewedDrafts } from '#/api/reviewed-drafts';
@@ -110,8 +111,8 @@ async function copy() {
 </script>
 
 <template>
-  <Button @click="open = true">用产品资料起草</Button>
-  <Modal v-model:open="open" title="用产品资料起草" :footer="null" :width="620">
+  <Button @click="open = true">{{ $t('gainosOb.origin.draft') }}</Button>
+  <Modal v-model:open="open" :title="$t('gainosOb.origin.draft')" :footer="null" :width="620">
     <section class="evidence">
       <Select v-model:value="selected" aria-label="产品" mode="multiple" placeholder="选择产品"
         :options="products" option-filter-prop="label" :disabled="busy" />
