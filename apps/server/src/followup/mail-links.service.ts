@@ -8,7 +8,7 @@ import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 const MESSAGE_PURPOSE = 'followup.message_id';
 const ADDRESS_PURPOSE = 'followup.participant_email';
 const CONTENT_PURPOSE = 'followup.pending_excerpt';
-const PENDING_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const PENDING_RETENTION_MS = 90 * 24 * 60 * 60_000;
 
 export interface FollowupImapSource {
   mailboxId: string | null;
