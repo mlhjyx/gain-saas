@@ -731,7 +731,7 @@ export interface OutreachReplyView {
   contactRef: string;
   recipientEmail: string | null;
   kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT' | string;
-  classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string;
+  classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN' | string;
   subject: string | null;
   snippet: string | null;
   referredEmails?: string[];

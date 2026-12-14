@@ -39,7 +39,7 @@ export interface ReplyCopilotInput {
   readonly recipientReview?: boolean;
   readonly replyId: string;
   readonly kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT';
-  readonly classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN';
+  readonly classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN';
   readonly subject: string | null;
   readonly snippet: string | null;
   readonly recipientEmail: string | null;
@@ -222,8 +222,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     (input.classification === 'UNKNOWN' && requiresReplyReview(snippet)) ||
     input.kind === 'UNSUBSCRIBE' ||
     input.kind === 'COMPLAINT' ||
-    input.kind === 'BOUNCE' ||
-    input.classification === 'NEGATIVE'
+    input.kind === 'BOUNCE'
   ) {
     const intent: OutreachReplyIntent =
       input.classification === 'NEGATIVE' ? 'NEGATIVE_DECLINE' : 'NONE';
@@ -239,7 +238,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
           ? '该邮箱退信，已自动停止当前跟进；请核验新决策人邮箱后再联系。'
           : input.recipientReview
             ? '该地址有待核或已确认的拒联记录，暂停营销邮件。请由管理员核对原信和当前状态。'
-            : '买家退订、投诉或表达拒绝，请核对当前停联状态，勿继续发送推广邮件。',
+            : '买家退订或投诉，请核对当前停联状态，勿继续发送推广邮件。',
       checklist: [
         '核对待核、退订和禁联记录，切勿手工绕过重发',
         '检查同公司其他在途任务是否已全部自动取消',
@@ -248,6 +247,19 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
       suggestedBody: null,
       referredEmails: [],
       referralIntroDraft: null,
+    };
+  }
+
+  if (input.classification === 'DELETION_REQUEST' || input.classification === 'NEGATIVE') {
+    const deletion = input.classification === 'DELETION_REQUEST';
+    return {
+      replyId: input.replyId, language, classification: input.classification,
+      intent: deletion ? 'DELETION_REQUEST' : 'NEGATIVE_DECLINE',
+      recommendedAction: 'MANUAL_REVIEW', sendBlocked: false,
+      summary: deletion ? '买家要求删除资料，需人工处理。系统未自动擦除资料或退订。'
+        : '买家表示暂不需要。本次回复未触发禁联，请结合原信判断是否继续联系。',
+      checklist: [deletion ? '请核对原信及请求范围后交负责人处理' : '核对买家需求及现有联系许可'],
+      suggestedSubject: null, suggestedBody: null, referredEmails: [], referralIntroDraft: null,
     };
   }
 

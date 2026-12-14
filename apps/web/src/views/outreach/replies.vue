@@ -34,7 +34,7 @@ import RecipientReviewSection from './RecipientReviewSection.vue';
 
 /**
  * 回复收件箱：
- * - 任何回复/退信/退订/投诉都会在此出现；回复即停与退订由后端保证；
+ * - 任何回复/退信/退订/投诉都会在此出现；停发与退订由后端按回信意图判断；
  * - 自动从回信中提取被转交的新联系人邮箱（REFERRAL），仅供查看。
  */
 defineOptions({ name: 'OutreachReplies' });
@@ -198,7 +198,8 @@ onUnmounted(() => {
 
 const CLASS_TONE: Record<string, string> = {
   POSITIVE: 'success',
-  NEGATIVE: 'danger',
+  NEGATIVE: 'neutral',
+  DELETION_REQUEST: 'warning',
   NEUTRAL: 'neutral',
   OUT_OF_OFFICE: 'warning',
   UNKNOWN: 'neutral',

@@ -38,7 +38,7 @@ export interface OutreachReplyInput {
   contactRef: string;
   recipientEmail?: string | null;
   kind?: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT';
-  classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'OUT_OF_OFFICE' | 'UNKNOWN';
+  classification?: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN';
   subject?: string | null;
   snippet?: string | null;
   externalId?: string | null;
@@ -58,9 +58,7 @@ export interface OutreachReplyInput {
   /** 可选：非 PII 回复意图标签（如 POSITIVE_INTEREST / REQUEST_QUOTE / REFERRAL）。 */
   replyIntent?: string | null;
   /**
-   * 是否写 OPT_OUT 同意。未显式传入时按意图判定：
-   * UNSUBSCRIBE / COMPLAINT / BOUNCE / NEGATIVE 回复写 OPT_OUT；
-   * POSITIVE / NEUTRAL / OUT_OF_OFFICE / UNKNOWN 正常回复绝不误写 OPT_OUT。
+   * 退信是否写 OPT_OUT。明确退订和投诉始终写入，普通 REPLY 不写入。
    */
   suppress?: boolean;
 }
@@ -70,23 +68,13 @@ function shouldAutoStopCompanyQueue(
   classification: OutreachReplyClassification,
 ): boolean {
   if (kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT') return true;
-  if (kind === 'REPLY') return classification !== 'OUT_OF_OFFICE';
+  if (kind === 'REPLY') return !['OUT_OF_OFFICE', 'NEGATIVE', 'DELETION_REQUEST'].includes(classification);
   return false;
-}
-
-function shouldSuppressByDefault(
-  kind: OutreachReplyKind,
-  classification: OutreachReplyClassification,
-): boolean {
-  if (kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' || kind === 'BOUNCE') {
-    return true;
-  }
-  return classification === 'NEGATIVE';
 }
 
 /**
  * 入站回复/退信/退订回写（M2 步 11-4 + Phase 1 意图分级止血）。
- * 仅在明确退订、投诉、硬退信或 NEGATIVE 拒联回信时写 OPT_OUT；
+ * 仅在明确退订、投诉、硬退信时写 OPT_OUT；
  * 正向/中性/休假回信保留联系资格，避免把高意向买家拉黑。
  */
 @Injectable()
@@ -214,10 +202,8 @@ export class OutreachReplyService {
     if (saoId !== null && !UUID_RE.test(saoId)) {
       invalid('VALIDATION_ERROR', 'saoId must be a UUID');
     }
-    const shouldSuppress =
-      input.suppress !== undefined
-        ? input.suppress
-        : shouldSuppressByDefault(kind, classification);
+    const shouldSuppress = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
+      (kind === 'BOUNCE' && (input.suppress ?? input.hardBounce ?? true));
 
     const shouldAutoStop = !origin?.deliveryNotice && shouldAutoStopCompanyQueue(kind, classification);
     const commandId = outcomeCommandId(input.commandId);
@@ -496,7 +482,7 @@ export class OutreachReplyService {
         });
       }
       // 12-3 接缝：只有 REPLY 且显式给了 SAO 时回写弱信号，sourceEventId=reply.id 保证幂等。
-      if (legacy && saoId && kind === 'REPLY' && shouldAutoStop) {
+      if (legacy && saoId && kind === 'REPLY' && !origin?.deliveryNotice && classification !== 'OUT_OF_OFFICE') {
         const existing = await tx.opportunityOutcome.findUnique({
           where: { saoId_sourceEventId: { saoId, sourceEventId: reply.id } },
           select: { id: true },
@@ -608,9 +594,9 @@ export class OutreachReplyService {
     }
     const decrypted = this.decryptReplyRow(tenant.workspaceId, reply);
     return buildReplyCopilotDraft({
-      // 退订、投诉、退信与明确拒绝的回信保留原有提示，地址受限只拦本来会出销售草稿的回信。
+      // 普通拒绝本身不禁联，已有地址限制仍优先。
       recipientReview: !!recipientReview ||
-        (addressHeld && decrypted.kind === 'REPLY' && decrypted.classification !== 'NEGATIVE'),
+        (addressHeld && decrypted.kind === 'REPLY'),
       replyId: decrypted.id,
       kind: decrypted.kind,
       classification: decrypted.classification,
