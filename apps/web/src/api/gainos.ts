@@ -2077,6 +2077,10 @@ export const gainosApi = {
     ),
   preflightOutreachEmails: (payload: { draftIds: string[]; mailboxId?: string }) =>
     requestClient.post<OutreachEmailsPreflightView>('/outreach/emails/preflight', payload),
+  outreachFooterSettings: () =>
+    requestClient.get<OutreachFooterSettingsView>('/outreach/footer-settings'),
+  updateOutreachFooterSettings: (payload: UpdateOutreachFooterSettingsPayload) =>
+    requestClient.patch<OutreachFooterSettingsView>('/outreach/footer-settings', payload),
   sendOutreachEmails: (payload: {
     draftIds: string[];
     mailboxId?: string;
@@ -2561,6 +2565,28 @@ export interface OutreachEmailsListView {
   handoffReviewBatchIds: string[];
 }
 
+export interface OutreachFooterSettingsView {
+  usPostalAddress: string | null;
+  usPostalAddressSource: 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
+  savedUsPostalAddress: string | null;
+  engineAutoAddress: string | null;
+  engineAutoField: 'legal_entity_address' | 'company_claim' | 'company_summary' | null;
+  hasGlobalUsFallback: boolean;
+  frSourceNoticeTemplate: string | null;
+  frSourceNoticeSource: 'manual' | 'global_fallback' | 'default';
+  hasGlobalFrFallback: boolean;
+  frPreviewWithSource: string[];
+  frPreviewFallback: string[];
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface UpdateOutreachFooterSettingsPayload {
+  usPostalAddress?: string | null;
+  resetUsPostalAddressToAuto?: boolean;
+  frSourceNoticeTemplate?: string | null;
+}
+
 export interface OutreachEmailsPreflightView {
   totalDrafts: number;
   readyCount: number;
@@ -2572,6 +2598,7 @@ export interface OutreachEmailsPreflightView {
   shadowMode: boolean;
   mailbox: OutreachBatchPreflightView['mailbox'];
   health: OutreachBatchPreflightView['health'];
+  footer?: OutreachBatchPreflightView['footer'];
   drafts: Array<
     OutreachBatchPreflightView['drafts'][number] & {
       batchId: string;
@@ -2620,6 +2647,12 @@ export interface OutreachBatchPreflightView {
     ok: boolean;
     error?: string;
   };
+  footer?: {
+    usPostalAddress: string | null;
+    usPostalAddressSource: 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
+    needsUsPostalAddress: boolean;
+    frSourceNoticeCustomized: boolean;
+  };
   drafts: Array<{
     draftId: string;
     contactRef: string;
@@ -2628,6 +2661,7 @@ export interface OutreachBatchPreflightView {
     allowed: boolean;
     skipCode?: string;
     skipMessage?: string;
+    needsUsPostalAddress?: boolean;
     windowBlocked?: boolean;
     windowReasonKind?: 'non_workday' | 'outside_hours';
     windowLocalTime?: string;
@@ -2636,6 +2670,7 @@ export interface OutreachBatchPreflightView {
     sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
     sanctionsMessage?: string;
     footerLinesCount: number;
+    footerLines?: string[];
   }>;
 }
 

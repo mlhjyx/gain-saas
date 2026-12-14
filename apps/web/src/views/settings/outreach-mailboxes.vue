@@ -5,6 +5,7 @@ import { gainosApi } from '#/api/gainos';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
 import { $t } from '#/locales';
 import ByoMailboxPanel from '#/views/outreach/ByoMailboxPanel.vue';
+import OutreachFooterSettingsPanel from '#/views/outreach/OutreachFooterSettingsPanel.vue';
 
 defineOptions({ name: 'SettingsOutreachMailboxes' });
 
@@ -41,5 +42,8 @@ onMounted(() => {
     :title="$t('outreach-byo.pageTitle')"
   >
     <ByoMailboxPanel :is-admin="isAdmin" />
+    <div class="mt-4">
+      <OutreachFooterSettingsPanel :is-admin="isAdmin" />
+    </div>
   </SettingsShell>
 </template>

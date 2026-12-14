@@ -736,13 +736,13 @@ export const ENGINE_ERROR_COPY = {
     },
   },
   JURISDICTION_US_POSTAL_ADDRESS_REQUIRED: {
-    title: '缺少美国法定的物理地址页脚',
-    why: 'CAN-SPAM 要求营销邮件包含真实物理邮政地址；系统尚未配置该地址，因此不会发出这封邮件。',
-    next: '联系运营配置发件物理地址（OUTREACH_US_POSTAL_ADDRESS）后重试。',
+    title: '缺少美国发信所需的公司邮寄地址',
+    why: '美国 CAN-SPAM 法规要求商业邮件末尾包含真实的公司邮寄地址；当前工作空间尚未填写邮寄地址，因此暂未发出。',
+    next: '在发信弹窗或「设置 → 发信邮箱与域名自检 → 合规页脚」中补填本公司邮寄地址后即可发送。',
     en: {
-      title: "The U.S. physical postal address footer is missing",
-      why: "CAN-SPAM requires a real physical postal address in marketing e-mail; none is configured, so this message is not sent.",
-      next: "Ask operations to configure the sender postal address (OUTREACH_US_POSTAL_ADDRESS), then retry.",
+      title: 'Company postal address required for U.S. recipients',
+      why: 'CAN-SPAM requires a real physical postal address in commercial emails; no workspace postal address is configured yet.',
+      next: 'Fill in your company postal address in the send prompt or Outreach Settings, then retry.',
     },
   },
   JURISDICTION_FR_SOURCE_NOTICE_REQUIRED: {

@@ -376,6 +376,7 @@ export class OpsWorkspacePurgeService {
         ['outreach_seed_test', () => tx.outreachSeedTest.deleteMany({ where })],
         ['outreach_mailbox_counter', () => tx.outreachMailboxCounter.deleteMany({ where })],
         ['outreach_mailbox', () => tx.outreachMailbox.deleteMany({ where })],
+        ['outreach_workspace_footer_config', () => tx.outreachWorkspaceFooterConfig.deleteMany({ where })],
         ['outreach_domain_counter', () => tx.outreachDomainCounter.deleteMany({ where })],
         ['outreach_domain', () => tx.outreachDomain.deleteMany({ where })],
         ['outreach_template_version', () => tx.outreachTemplateVersion.deleteMany({ where })],

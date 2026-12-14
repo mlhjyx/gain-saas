@@ -12,6 +12,7 @@ import type {
   OutreachDraftInput,
   OutreachEmailView,
   OutreachEmailsListView,
+  OutreachFooterSettingsView,
   OutreachPendingApprovalBatchView,
   OutreachT1ReadinessView,
   SellerDocument,
@@ -26,6 +27,7 @@ import { Alert, Button, Checkbox, Form, Input, Modal, Select, Skeleton, Table, T
 
 import {
   copyForError,
+  EU_EEA_COUNTRIES,
   formatDateTime,
   glossaryStatus,
   insertIcebreakerIntoBody,
@@ -61,6 +63,7 @@ import {
   type PreferredRecipientMatch,
 } from '../leads/draft-handoff';
 import HandoffReview from './handoff-review.vue';
+import OutreachFooterSettingsPanel from './OutreachFooterSettingsPanel.vue';
 import ReviewedDraftPicker from './reviewed-draft-picker.vue';
 import T1OperationsPanel from './T1OperationsPanel.vue';
 
@@ -142,6 +145,84 @@ interface SendWindowPromptState {
 }
 const windowPrompt = ref<SendWindowPromptState | null>(null);
 const sanctionsPrompt = ref<Array<{ recipient: string; company: string; code: string; reason: string }> | null>(null);
+
+// L-S1-F：工作空间合规页脚（美国邮寄地址 + 法国/欧盟来源说明）与发前缺地址引导补填弹窗
+const footerSettings = ref<OutreachFooterSettingsView | null>(null);
+const footerModalOpen = ref(false);
+interface UsAddressPromptState {
+  draftIds: string[];
+  busyKey: string;
+  items: Array<{ draftId: string; recipient: string; company: string }>;
+  addressInput: string;
+  saving: boolean;
+  errorMessage: string | null;
+}
+const usAddressPrompt = ref<UsAddressPromptState | null>(null);
+
+async function loadFooterSettings(): Promise<void> {
+  try {
+    footerSettings.value = await gainosApi.outreachFooterSettings();
+  } catch {
+    // 非阻塞：主列表不受页脚状态读取影响
+  }
+}
+
+function onFooterSettingsUpdated(next: OutreachFooterSettingsView): void {
+  footerSettings.value = next;
+}
+
+const draftFooterPreview = computed<{
+  kind: 'us_ok' | 'us_missing' | 'fr_eu' | null;
+  lines: string[];
+}>(() => {
+  const rawCc =
+    sourceChoice.value?.handoff.countryCode ||
+    (draftDialog.value?.mode === 'edit' ? draftDialog.value.draft.countryCode : '') ||
+    '';
+  const cc = rawCc.trim().toUpperCase();
+  if (!cc) return { kind: null, lines: [] };
+  if (cc === 'US') {
+    const addr = footerSettings.value?.usPostalAddress?.trim();
+    if (addr) return { kind: 'us_ok', lines: [addr] };
+    return { kind: 'us_missing', lines: [] };
+  }
+  if (cc === 'FR' || EU_EEA_COUNTRIES.has(cc)) {
+    const lines =
+      footerSettings.value?.frPreviewWithSource ??
+      [
+        "Vos coordonnées professionnelles proviennent d'une source publique (source : une source publique d'informations d'entreprise). Vous pouvez vous opposer à tout moment à de futurs envois via le lien de désinscription ci-dessous.",
+        'Your business contact details were obtained from a publicly available source (source: publicly available business information). You may object or unsubscribe at any time via the unsubscribe link below.',
+      ];
+    return { kind: 'fr_eu', lines };
+  }
+  return { kind: null, lines: [] };
+});
+
+async function submitUsAddressPrompt(): Promise<void> {
+  const state = usAddressPrompt.value;
+  if (!state || !isAdmin.value || state.saving) return;
+  const trimmed = state.addressInput.trim();
+  if (trimmed.length < 5) {
+    state.errorMessage = $t('gainos.outreach.usAddressPromptPlaceholder');
+    return;
+  }
+  state.saving = true;
+  state.errorMessage = null;
+  try {
+    const updated = await gainosApi.updateOutreachFooterSettings({
+      usPostalAddress: trimmed,
+    });
+    footerSettings.value = updated;
+    const { draftIds, busyKey } = state;
+    usAddressPrompt.value = null;
+    feedback.message.success($t('outreach-byo.footerSaveSuccess'));
+    await preflightAndDispatch(draftIds, busyKey);
+  } catch (err) {
+    const copy = failureText(err);
+    state.errorMessage = copy.next ? `${copy.title} · ${copy.next}` : copy.title;
+    state.saving = false;
+  }
+}
 
 interface DraftForm {
   leadId?: string;
@@ -659,6 +740,33 @@ async function preflightAndDispatch(
       });
     if (sanctionsItems.length > 0) {
       sanctionsPrompt.value = sanctionsItems;
+      if (options.refreshOnPrompt) await loadEmails({ preserveNotice: true });
+      busy.value = null;
+      return;
+    }
+    const missingUsAddressItems = preflight.drafts
+      .filter(
+        (item) =>
+          item.needsUsPostalAddress === true ||
+          item.skipCode === 'JURISDICTION_US_POSTAL_ADDRESS_REQUIRED',
+      )
+      .map((item) => {
+        const draft = byId.get(item.draftId);
+        return {
+          draftId: item.draftId,
+          recipient: draft?.recipientEmail || item.draftId.slice(0, 8),
+          company: draft?.companyName || '—',
+        };
+      });
+    if (missingUsAddressItems.length > 0) {
+      usAddressPrompt.value = {
+        draftIds,
+        busyKey,
+        items: missingUsAddressItems,
+        addressInput: footerSettings.value?.usPostalAddress ?? '',
+        saving: false,
+        errorMessage: null,
+      };
       if (options.refreshOnPrompt) await loadEmails({ preserveNotice: true });
       busy.value = null;
       return;
@@ -1348,6 +1456,7 @@ onMounted(async () => {
     ensureLoaded(),
     loadEmails(),
     loadReadiness(),
+    loadFooterSettings(),
   ]);
   if (route.query.lead || route.query.compose) {
     await hydrateLeadFromRoute();
@@ -1485,6 +1594,37 @@ onMounted(async () => {
           </Button>
         </div>
       </div>
+    </section>
+
+    <section
+      v-if="footerSettings"
+      class="oq__footer-bar"
+      data-gs="outreach-footer-bar"
+    >
+      <div class="oq__footer-bar-info">
+        <span class="oq__footer-bar-label">{{ $t('gainos.outreach.footerBarUsLabel') }}：</span>
+        <Tag
+          v-if="footerSettings.usPostalAddress"
+          color="green"
+          data-gs="footer-bar-us-value"
+        >
+          {{ footerSettings.usPostalAddress }}
+        </Tag>
+        <Tag v-else color="orange" data-gs="footer-bar-us-missing">
+          {{ $t('gainos.outreach.footerBarUsMissing') }}
+        </Tag>
+        <span class="oq__footer-bar-sep">·</span>
+        <span class="oq__footer-bar-fr" data-gs="footer-bar-fr-status">
+          {{ $t('gainos.outreach.footerBarFrReady') }}
+        </span>
+      </div>
+      <Button
+        data-gs="open-footer-modal-btn"
+        size="small"
+        @click="footerModalOpen = true"
+      >
+        {{ $t('gainos.outreach.footerBarEditBtn') }}
+      </Button>
     </section>
 
     <section class="oq__surface" data-gs="outreach-email-queue">
@@ -1935,6 +2075,47 @@ onMounted(async () => {
           />
           <p v-else class="oq__muted">{{ $t('gainos.outreach.attachmentsEmpty') }}</p>
         </Form.Item>
+
+        <div
+          v-if="draftFooterPreview.kind"
+          class="oq__draft-footer-preview"
+          data-gs="draft-footer-preview"
+        >
+          <div class="oq__draft-footer-head">
+            <span>{{ $t('gainos.outreach.draftFooterPreviewTitle') }}</span>
+            <Button
+              v-if="isAdmin"
+              data-gs="draft-footer-edit-btn"
+              size="small"
+              type="link"
+              @click="footerModalOpen = true"
+            >
+              {{ $t('gainos.outreach.footerBarEditBtn') }}
+            </Button>
+          </div>
+          <Alert
+            v-if="draftFooterPreview.kind === 'us_missing'"
+            :message="$t('gainos.outreach.draftFooterUsMissing')"
+            data-gs="draft-footer-us-missing-alert"
+            show-icon
+            type="warning"
+          >
+            <template v-if="isAdmin" #action>
+              <Button size="small" type="primary" @click="footerModalOpen = true">
+                {{ $t('gainos.outreach.draftFooterFillAddressNow') }}
+              </Button>
+            </template>
+          </Alert>
+          <template v-else>
+            <p
+              v-for="(line, idx) in draftFooterPreview.lines"
+              :key="idx"
+              class="oq__draft-footer-line"
+            >
+              {{ line }}
+            </p>
+          </template>
+        </div>
       </Form>
       <Alert v-if="draftError" :message="draftError" role="alert" show-icon type="error" />
     </Modal>
@@ -2069,6 +2250,75 @@ onMounted(async () => {
         </Button>
       </template>
     </Modal>
+
+    <Modal
+      :open="footerModalOpen"
+      :title="$t('gainos.outreach.footerModalTitle')"
+      :width="680"
+      :footer="null"
+      @cancel="footerModalOpen = false"
+    >
+      <div v-if="footerModalOpen" data-gs="outreach-footer-modal">
+        <OutreachFooterSettingsPanel
+          :is-admin="isAdmin"
+          compact
+          @updated="onFooterSettingsUpdated"
+        />
+      </div>
+    </Modal>
+
+    <Modal
+      :open="Boolean(usAddressPrompt)"
+      :title="$t('gainos.outreach.usAddressPromptTitle')"
+      :width="560"
+      @cancel="usAddressPrompt = null"
+    >
+      <div v-if="usAddressPrompt" data-gs="us-address-prompt-modal">
+        <p class="oq__prompt-lead">{{ $t('gainos.outreach.usAddressPromptLead') }}</p>
+        <ul class="oq__prompt-list">
+          <li v-for="item in usAddressPrompt.items" :key="item.draftId">
+            <strong>{{ item.company }}</strong>（{{ item.recipient }}）
+          </li>
+        </ul>
+        <Alert
+          v-if="!isAdmin"
+          :message="$t('gainos.outreach.usAddressPromptMemberOnly')"
+          class="mb-3"
+          show-icon
+          type="warning"
+        />
+        <Form v-else layout="vertical">
+          <Form.Item :label="$t('gainos.outreach.usAddressPromptInputLabel')">
+            <Input
+              v-model:value="usAddressPrompt.addressInput"
+              :disabled="usAddressPrompt.saving"
+              :maxlength="300"
+              :placeholder="$t('gainos.outreach.usAddressPromptPlaceholder')"
+              data-gs="us-address-prompt-input"
+            />
+          </Form.Item>
+        </Form>
+        <Alert
+          v-if="usAddressPrompt.errorMessage"
+          :message="usAddressPrompt.errorMessage"
+          role="alert"
+          show-icon
+          type="error"
+        />
+      </div>
+      <template #footer>
+        <Button @click="usAddressPrompt = null">{{ $t('gainos.outreach.cancel') }}</Button>
+        <Button
+          v-if="isAdmin && usAddressPrompt"
+          :loading="usAddressPrompt.saving"
+          data-gs="us-address-prompt-submit"
+          type="primary"
+          @click="submitUsAddressPrompt"
+        >
+          {{ $t('gainos.outreach.usAddressPromptSubmitBtn') }}
+        </Button>
+      </template>
+    </Modal>
   </PageContainer>
 </template>
 
@@ -2097,6 +2347,66 @@ onMounted(async () => {
   color: var(--gs-fg-muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.oq__footer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--gs-border-subtle, rgba(15, 23, 42, 0.08));
+  background: var(--gs-surface, #fff);
+  font-size: 12.5px;
+}
+
+.oq__footer-bar-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.oq__footer-bar-label {
+  font-weight: 500;
+  color: var(--gs-fg);
+}
+
+.oq__footer-bar-sep {
+  color: var(--gs-fg-muted);
+}
+
+.oq__footer-bar-fr {
+  color: var(--gs-fg-muted);
+}
+
+.oq__draft-footer-preview {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--gs-surface-subtle, rgba(15, 23, 42, 0.03));
+  border: 1px solid var(--gs-border-subtle, rgba(15, 23, 42, 0.08));
+  margin-bottom: 10px;
+}
+
+.oq__draft-footer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gs-fg);
+  margin-bottom: 6px;
+}
+
+.oq__draft-footer-line {
+  margin: 0 0 3px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--gs-fg-muted);
+  word-break: break-word;
 }
 
 .oq__surface {

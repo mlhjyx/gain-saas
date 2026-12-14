@@ -11,8 +11,73 @@ import {
 export type OutreachJurisdictionPolicy = D3JurisdictionPolicy;
 export type OutreachConsentState = T0ConsentState;
 
-const EU_B2B_DEFAULT_NOTICE =
-  'Source: publicly available corporate website. You may object to future emails at any time via the unsubscribe link.';
+const DEFAULT_FR_PROVENANCE_FALLBACK = "une source publique d'informations d'entreprise";
+const DEFAULT_EN_PROVENANCE_FALLBACK = 'publicly available business information';
+const DEFAULT_ZH_PROVENANCE_FALLBACK = '公开的企业信息来源';
+
+export const DEFAULT_FR_SOURCE_NOTICE_LINES = {
+  frTemplate:
+    "Vos coordonnées professionnelles proviennent d'une source publique (source : {source}). Vous pouvez vous opposer à tout moment à de futurs envois via le lien de désinscription ci-dessous.",
+  enTemplate:
+    'Your business contact details were obtained from a publicly available source (source: {source}). You may object or unsubscribe at any time via the unsubscribe link below.',
+  frFallbackSource: DEFAULT_FR_PROVENANCE_FALLBACK,
+  enFallbackSource: DEFAULT_EN_PROVENANCE_FALLBACK,
+  zhFallbackSource: DEFAULT_ZH_PROVENANCE_FALLBACK,
+} as const;
+
+const CJK_RE = /[\u3400-\u9fff]/u;
+const FRENCH_HINT_RE = /\b(?:vos|coordonnées|proviennent|désinscription|opposer|publique|source\s*:)\b/iu;
+
+function cleanNoticeText(raw: string | null | undefined): string {
+  return (raw ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+}
+
+function cleanSourceLabel(raw: string | null | undefined): string | null {
+  const cleaned = (raw ?? '')
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned ? cleaned.slice(0, 120) : null;
+}
+
+/**
+ * L-S1-F：生成法国与欧盟/欧洲经济区邮件末尾的公开来源与反对/退订说明。
+ * 优先级：租户自定义模板 → 平台全局兜底（OUTREACH_FR_SOURCE_NOTICE）→ 内置法语+英语双语通用模板。
+ * 任何情况下均能产出合法页脚，不再因未配全局环境变量拦截法国发信。
+ */
+export function renderFrEuSourceNotice(options: {
+  customTemplate?: string | null;
+  globalFallback?: string | null;
+  provenanceSource?: string | null;
+}): string[] {
+  const source = cleanSourceLabel(options.provenanceSource);
+  const custom = cleanNoticeText(options.customTemplate);
+  const effectiveTemplate = custom || cleanNoticeText(options.globalFallback);
+  if (effectiveTemplate) {
+    const fallbackSource = CJK_RE.test(effectiveTemplate)
+      ? DEFAULT_ZH_PROVENANCE_FALLBACK
+      : FRENCH_HINT_RE.test(effectiveTemplate)
+        ? DEFAULT_FR_PROVENANCE_FALLBACK
+        : DEFAULT_EN_PROVENANCE_FALLBACK;
+    const filled = effectiveTemplate.replace(/\{source\}/gi, source ?? fallbackSource);
+    return filled
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+  const frLine = DEFAULT_FR_SOURCE_NOTICE_LINES.frTemplate.replace(
+    /\{source\}/g,
+    source ?? DEFAULT_FR_PROVENANCE_FALLBACK,
+  );
+  const enLine = DEFAULT_FR_SOURCE_NOTICE_LINES.enTemplate.replace(
+    /\{source\}/g,
+    source ?? DEFAULT_EN_PROVENANCE_FALLBACK,
+  );
+  return [frLine, enLine];
+}
 
 /**
  * 外联法域矩阵（第 5 章 §5.3.1.1 + D3 全球法域对齐引擎 multi-channel-playbook）：
@@ -38,10 +103,14 @@ export function normalizeCountry(countryCode: unknown): string {
 }
 
 export interface EmailJurisdictionConfig {
-  /** CAN-SPAM 要求的物理邮政地址（OUTREACH_US_POSTAL_ADDRESS）。 */
+  /** CAN-SPAM 要求的物理邮政地址（工作空间配置优先，OUTREACH_US_POSTAL_ADDRESS 兜底）。 */
   usPostalAddress?: string;
-  /** CNIL 要求的来源告知（OUTREACH_FR_SOURCE_NOTICE）。 */
+  /** 租户自定义的法国/欧盟来源说明模板（可含 {source} 占位符）。 */
   frSourceNotice?: string;
+  /** 平台全局兜底来源说明（OUTREACH_FR_SOURCE_NOTICE）。 */
+  globalFrSourceNotice?: string;
+  /** 该收件人联系方式的实际公开出处（如官网域名或公开名录名称）。 */
+  contactProvenanceSource?: string | null;
 }
 
 export interface EmailJurisdictionDecision {
@@ -113,6 +182,8 @@ export function evaluateEmailJurisdiction(input: {
   consentStatus: OutreachConsentState;
   usPostalAddress?: string;
   frSourceNotice?: string;
+  globalFrSourceNotice?: string;
+  contactProvenanceSource?: string | null;
   companyName?: string | null;
 }): EmailJurisdictionDecision {
   const decision = evaluateConsentPolicy(input);
@@ -127,27 +198,19 @@ export function evaluateEmailJurisdiction(input: {
         allowed: false,
         policy: decision.policy,
         code: 'JURISDICTION_US_POSTAL_ADDRESS_REQUIRED',
-        message: '美国收件人需要 CAN-SPAM 物理邮政地址页脚（OUTREACH_US_POSTAL_ADDRESS 未配置）',
+        message: '发往美国的邮件需要填写公司邮寄地址（CAN-SPAM 页脚），请在发信界面或发信设置中补填',
         footerLines: [],
       };
     }
     return { allowed: true, policy: decision.policy, footerLines: [address] };
   }
-  if (country === 'FR') {
-    const notice = input.frSourceNotice?.trim();
-    if (!notice) {
-      return {
-        allowed: false,
-        policy: decision.policy,
-        code: 'JURISDICTION_FR_SOURCE_NOTICE_REQUIRED',
-        message: '法国收件人需要数据来源告知页脚（OUTREACH_FR_SOURCE_NOTICE 未配置）',
-        footerLines: [],
-      };
-    }
-    return { allowed: true, policy: decision.policy, footerLines: [notice] };
-  }
-  if (decision.policy === 'OPT_OUT' && EU_EEA_COUNTRIES.has(country)) {
-    return { allowed: true, policy: decision.policy, footerLines: [EU_B2B_DEFAULT_NOTICE] };
+  if (country === 'FR' || EU_EEA_COUNTRIES.has(country)) {
+    const footerLines = renderFrEuSourceNotice({
+      customTemplate: input.frSourceNotice,
+      globalFallback: input.globalFrSourceNotice,
+      provenanceSource: input.contactProvenanceSource,
+    });
+    return { allowed: true, policy: decision.policy, footerLines };
   }
   return { allowed: true, policy: decision.policy, footerLines: [] };
 }

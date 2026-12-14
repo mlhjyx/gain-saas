@@ -94,6 +94,7 @@ model Workspace {
   followupOutcomeEvents FollowupOutcomeEvent[]
   onboardingSuggestions CompanyOnboardingSuggestion[]
   contactLookupRequests ContactLookupRequest[]
+  outreachFooterConfig  OutreachWorkspaceFooterConfig?
 
   @@map("workspace")
 }
@@ -986,6 +987,22 @@ model OutreachMailbox {
 
   @@unique([workspaceId, address])
   @@map("outreach_mailbox")
+}
+
+/// 工作空间级外联页脚配置（L-S1-F）：美国 CAN-SPAM 公司邮寄地址与法国/欧盟来源说明模板。
+model OutreachWorkspaceFooterConfig {
+  workspaceId            String   @id @map("workspace_id") @db.Uuid
+  usPostalAddress        String?  @map("us_postal_address") @db.Text
+  /// manual | engine_auto
+  usPostalAddressSource  String?  @map("us_postal_address_source") @db.VarChar(32)
+  frSourceNoticeTemplate String?  @map("fr_source_notice_template") @db.Text
+  updatedBy              String?  @map("updated_by") @db.VarChar(200)
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("outreach_workspace_footer_config")
 }
 
 /// 信箱日配额计数（P4-02 落库版；发送成功后原子递增，供日/周上限读取）。
