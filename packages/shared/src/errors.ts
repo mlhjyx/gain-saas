@@ -1349,22 +1349,22 @@ export const ENGINE_ERROR_COPY = {
   },
   LOOKUP_EXECUTION_UNCERTAIN: {
     title: '付费联系人查找超时或结果未确认',
-    why: '上游执行结果尚未确认，系统已锁定该请求以防重复扣费。',
-    next: '请先刷新并核实是否已返回联系人结果；确认未执行后再由管理员重新发起。',
+    why: '上游执行超时或服务中途重启，系统已将其标记为结果待核实以防自动重复扣费。',
+    next: '请先刷新并核实是否已经返回联系人结果；如已有结果请选择「核实后关闭」，确认未执行时可用同一防重复标识重新执行。',
     en: {
       title: 'Paid contact lookup timed out or returned an uncertain state',
-      why: 'The upstream execution state could not be confirmed, so the request is locked to prevent duplicate billing.',
-      next: 'Refresh and check whether contacts were added before initiating any new lookup.',
+      why: 'The previous execution timed out or was interrupted, so the request is marked uncertain to prevent automatic duplicate billing.',
+      next: 'Refresh and verify whether contacts were already returned. Choose Verify & close if handled, or retry with the same idempotency key.',
     },
   },
   SUGGESTION_ALREADY_APPLYING: {
     title: '该资料建议正在写入中',
     why: '另一位管理员正在将这条建议写入企业档案。',
-    next: '请稍后刷新页面查看最新档案。',
+    next: '请稍后刷新页面查看最新档案；若超过 10 分钟仍未完成，可重新点击采纳。',
     en: {
       title: 'This profile suggestion is already being applied',
       why: 'Another admin is currently writing this suggestion to the company profile.',
-      next: 'Refresh the page shortly to see the updated profile.',
+      next: 'Refresh shortly to see the updated profile. If it stays stuck for over 10 minutes, you can approve it again.',
     },
   },
   CONTACT_ACCESS_RESTRICTED: {

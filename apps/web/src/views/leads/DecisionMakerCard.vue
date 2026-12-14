@@ -762,7 +762,7 @@ async function loadPendingLookupRequests(): Promise<void> {
 
 async function decideMemberLookupRequest(
   requestId: string,
-  action: 'approve' | 'approve_run' | 'reject',
+  action: 'approve' | 'approve_run' | 'reject' | 'verify_close' | 'retry',
 ): Promise<void> {
   if (lookupDecisionBusy.value) return;
   lookupDecisionBusy.value = requestId;
@@ -771,6 +771,14 @@ async function decideMemberLookupRequest(
     if (action === 'reject') {
       await gainosApi.rejectContactLookupRequest(requestId);
       setNotice($t('gainosContactOverview.member.adminRejectedNotice'), 'info');
+    } else if (action === 'verify_close') {
+      await gainosApi.closeUncertainContactLookupRequest(requestId);
+      setNotice($t('gainosContactOverview.member.adminVerifiedClosedNotice'), 'success');
+    } else if (action === 'retry') {
+      await gainosApi.retryUncertainContactLookupRequest(requestId);
+      setNotice($t('gainosContactOverview.member.adminRetriedNotice'), 'success');
+      emit('enrichment-updated');
+      await load({ silent: true });
     } else {
       await gainosApi.approveContactLookupRequest(requestId, {
         executeNow: action === 'approve_run',
@@ -1187,6 +1195,13 @@ defineExpose({
                   </GsTag>
                 </span>
                 <span v-if="reqItem.note" class="text-[var(--gs-fg-muted)]">{{ reqItem.note }}</span>
+                <span
+                  v-if="reqItem.status === 'EXECUTION_UNCERTAIN'"
+                  class="text-[var(--gs-warning-fg,#b45309)]"
+                  data-gs="admin-lookup-uncertain-hint"
+                >
+                  {{ $t('gainosContactOverview.member.adminUncertainHint') }}
+                </span>
               </div>
               <Space v-if="reqItem.status === 'PENDING_APPROVAL'" :size="6" wrap>
                 <Button
@@ -1213,6 +1228,28 @@ defineExpose({
                   @click="decideMemberLookupRequest(reqItem.id, 'reject')"
                 >
                   {{ $t('gainosContactOverview.member.adminReject') }}
+                </Button>
+              </Space>
+              <Space v-else-if="reqItem.status === 'EXECUTION_UNCERTAIN'" :size="6" wrap>
+                <Button
+                  :loading="lookupDecisionBusy === reqItem.id"
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  data-gs="admin-lookup-verify-close"
+                  size="small"
+                  @click="decideMemberLookupRequest(reqItem.id, 'verify_close')"
+                >
+                  {{ $t('gainosContactOverview.member.adminVerifyClose') }}
+                </Button>
+                <Button
+                  v-if="reqItem.actionKind === 'discover' || reqItem.actionKind === 'enrich'"
+                  :loading="lookupDecisionBusy === reqItem.id"
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  data-gs="admin-lookup-retry-idempotent"
+                  size="small"
+                  type="primary"
+                  @click="decideMemberLookupRequest(reqItem.id, 'retry')"
+                >
+                  {{ $t('gainosContactOverview.member.adminRetryIdempotent') }}
                 </Button>
               </Space>
             </li>

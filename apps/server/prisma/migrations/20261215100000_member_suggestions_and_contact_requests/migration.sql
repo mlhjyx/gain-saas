@@ -82,7 +82,7 @@ ALTER TABLE public."contact_lookup_request"
   ADD CONSTRAINT "contact_lookup_request_shape"
   CHECK (
     "action_kind" IN ('discover', 'enrich', 'verify')
-    AND "status" IN ('REUSED_EXISTING', 'PENDING_APPROVAL', 'EXECUTING', 'APPROVED', 'EXECUTED', 'EXECUTION_UNCERTAIN', 'REJECTED')
+    AND "status" IN ('REUSED_EXISTING', 'PENDING_APPROVAL', 'EXECUTING', 'APPROVED', 'EXECUTED', 'EXECUTION_UNCERTAIN', 'VERIFIED_CLOSED', 'REJECTED')
     AND "reused_count" >= 0
   ) NOT VALID;
 

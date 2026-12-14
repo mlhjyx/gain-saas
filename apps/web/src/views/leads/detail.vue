@@ -2070,7 +2070,9 @@ watch(leadId, () => {
                               <span>{{ formatDateTime(reqItem.createdAt) }}</span>
                               <GsTag
                                 :tone="
-                                  reqItem.status === 'EXECUTED' || reqItem.status === 'REUSED_EXISTING'
+                                  reqItem.status === 'EXECUTED'
+                                    || reqItem.status === 'REUSED_EXISTING'
+                                    || reqItem.status === 'VERIFIED_CLOSED'
                                     ? 'success'
                                     : reqItem.status === 'REJECTED'
                                       ? 'danger'

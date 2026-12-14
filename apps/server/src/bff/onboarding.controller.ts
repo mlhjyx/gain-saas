@@ -33,6 +33,9 @@ const TARGET_MARKET = /^[A-Z]{2}$/;
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const INDUSTRY_CODE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,31}$/;
 
+/** 采纳建议写入引擎的占位过期时间：进程中途重启超过 10 分钟后允许其他管理员重新占位并复核版本写入。 */
+export const SUGGESTION_APPLYING_TTL_MS = 10 * 60_000;
+
 /** 引擎 CompanyDto 的本端视图（只取向导用到的字段）。 */
 interface EngineCompany {
   id: string;
@@ -452,12 +455,22 @@ export class OnboardingController {
       throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'companyId 必须是 UUID' } });
     })() : undefined;
 
+    const staleCutoff = new Date(Date.now() - SUGGESTION_APPLYING_TTL_MS);
+    const statusWhere: Prisma.CompanyOnboardingSuggestionWhereInput =
+      status === 'PENDING'
+        ? { OR: [{ status: 'PENDING' }, { status: 'APPLYING', updatedAt: { lte: staleCutoff } }] }
+        : status === 'APPLYING'
+          ? { status: 'APPLYING', updatedAt: { gt: staleCutoff } }
+          : status
+            ? { status }
+            : {};
+
     const rows = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.companyOnboardingSuggestion.findMany({
         where: {
           workspaceId: tenant.workspaceId,
           ...(tenant.role === 'admin' ? {} : { submitterUserId: tenant.userId }),
-          ...(status ? { status } : {}),
+          ...statusWhere,
           ...(companyId ? { companyId } : {}),
         },
         orderBy: [{ createdAt: 'desc' }],
@@ -473,7 +486,10 @@ export class OnboardingController {
         kind: row.kind,
         payload: row.payload,
         note: row.note,
-        status: row.status,
+        status:
+          row.status === 'APPLYING' && row.updatedAt.getTime() <= staleCutoff.getTime()
+            ? 'PENDING'
+            : row.status,
         submitterUserId: row.submitterUserId,
         decidedByUserId: row.decidedByUserId,
         decisionNote: row.decisionNote,
@@ -510,28 +526,42 @@ export class OnboardingController {
       callerExpectedVersion = body.expectedVersion;
     }
 
-    // 第一步：原子占位，避免两位管理员同时采纳同一条建议。
+    // 第一步：原子占位，避免两位管理员同时采纳同一条建议；若原 APPLYING 已超过 10 分钟（如服务重启中断），允许重新占位。
     const claim = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const existing = await tx.companyOnboardingSuggestion.findFirst({
         where: { id: suggestionId, workspaceId: tenant.workspaceId },
       });
       if (!existing) return { kind: 'not_found' as const };
-      if (existing.status === 'APPLYING') return { kind: 'applying' as const };
-      if (existing.status !== 'PENDING') return { kind: 'decided' as const };
+
+      const claimAt = new Date();
+      const staleCutoff = new Date(claimAt.getTime() - SUGGESTION_APPLYING_TTL_MS);
+      const isStaleApplying =
+        existing.status === 'APPLYING' && existing.updatedAt.getTime() <= staleCutoff.getTime();
+
+      if (existing.status === 'APPLYING' && !isStaleApplying) return { kind: 'applying' as const };
+      if (existing.status !== 'PENDING' && !isStaleApplying) return { kind: 'decided' as const };
       if (existing.kind === 'profile_update' && !existing.companyId) {
         return { kind: 'missing_company' as const };
       }
 
       const requiresEngineSync = Boolean(existing.companyId);
       const claimed = await tx.companyOnboardingSuggestion.updateMany({
-        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'PENDING' },
+        where: {
+          id: existing.id,
+          workspaceId: tenant.workspaceId,
+          OR: [
+            { status: 'PENDING' },
+            { status: 'APPLYING', updatedAt: { lte: staleCutoff } },
+          ],
+        },
         data: requiresEngineSync
-          ? { status: 'APPLYING' }
+          ? { status: 'APPLYING', updatedAt: claimAt }
           : {
               status: 'APPROVED',
               decidedByUserId: tenant.userId,
               decisionNote,
-              decidedAt: new Date(),
+              decidedAt: claimAt,
+              updatedAt: claimAt,
             },
       });
       if (claimed.count === 0) {
@@ -560,7 +590,7 @@ export class OnboardingController {
         }
         return { kind: 'onboarding_approved' as const, row: updated };
       }
-      return { kind: 'claimed_for_apply' as const, row: existing };
+      return { kind: 'claimed_for_apply' as const, row: existing, claimAt };
     });
 
     if (claim.kind === 'not_found') {
@@ -608,6 +638,7 @@ export class OnboardingController {
 
     // 第二步：已有企业（含 ACTIVE）先读取实时档案做版本核对，再经管理员同路径 PATCH /companies/:id 真实写入。
     const existing = claim.row;
+    const claimAt = claim.claimAt;
     const companyId = existing.companyId!;
     const rawPayload = existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)
       ? (existing.payload as Record<string, unknown>)
@@ -663,30 +694,32 @@ export class OnboardingController {
         }
       }
     } catch (err) {
-      // 任何版本冲突或引擎写入失败都必须回退为 PENDING，不能对任何一方标记或通知「已采纳」。
+      // 任何版本冲突或引擎写入失败都必须回退为 PENDING（仅回退本次占位，避免误伤后续重新占位），不能对任何一方标记或通知「已采纳」。
       await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
         tx.companyOnboardingSuggestion.updateMany({
-          where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'APPLYING' },
-          data: { status: 'PENDING' },
+          where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'APPLYING', updatedAt: claimAt },
+          data: { status: 'PENDING', updatedAt: new Date() },
         }),
       );
       throw err;
     }
 
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      await tx.companyOnboardingSuggestion.updateMany({
-        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'APPLYING' },
+      const finalizedAt = new Date();
+      const finalized = await tx.companyOnboardingSuggestion.updateMany({
+        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'APPLYING', updatedAt: claimAt },
         data: {
           status: 'APPROVED',
           decidedByUserId: tenant.userId,
           decisionNote,
-          decidedAt: new Date(),
+          decidedAt: finalizedAt,
+          updatedAt: finalizedAt,
         },
       });
       const row = await tx.companyOnboardingSuggestion.findFirstOrThrow({
         where: { id: existing.id, workspaceId: tenant.workspaceId },
       });
-      if (existing.submitterUserId !== tenant.userId) {
+      if (finalized.count > 0 && existing.submitterUserId !== tenant.userId) {
         await tx.notification.create({
           data: {
             workspaceId: tenant.workspaceId,
@@ -760,15 +793,27 @@ export class OnboardingController {
         where: { id: suggestionId, workspaceId: tenant.workspaceId },
       });
       if (!existing) return { kind: 'not_found' as const };
-      if (existing.status === 'APPLYING') return { kind: 'applying' as const };
-      if (existing.status !== 'PENDING') return { kind: 'decided' as const };
+      const now = new Date();
+      const staleCutoff = new Date(now.getTime() - SUGGESTION_APPLYING_TTL_MS);
+      const isStaleApplying =
+        existing.status === 'APPLYING' && existing.updatedAt.getTime() <= staleCutoff.getTime();
+      if (existing.status === 'APPLYING' && !isStaleApplying) return { kind: 'applying' as const };
+      if (existing.status !== 'PENDING' && !isStaleApplying) return { kind: 'decided' as const };
       const claimed = await tx.companyOnboardingSuggestion.updateMany({
-        where: { id: existing.id, workspaceId: tenant.workspaceId, status: 'PENDING' },
+        where: {
+          id: existing.id,
+          workspaceId: tenant.workspaceId,
+          OR: [
+            { status: 'PENDING' },
+            { status: 'APPLYING', updatedAt: { lte: staleCutoff } },
+          ],
+        },
         data: {
           status: 'REJECTED',
           decidedByUserId: tenant.userId,
           decisionNote,
-          decidedAt: new Date(),
+          decidedAt: now,
+          updatedAt: now,
         },
       });
       if (claimed.count === 0) {

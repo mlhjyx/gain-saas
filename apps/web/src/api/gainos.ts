@@ -575,6 +575,7 @@ export interface ContactLookupRequestView {
     | 'APPROVED'
     | 'EXECUTED'
     | 'EXECUTION_UNCERTAIN'
+    | 'VERIFIED_CLOSED'
     | 'REJECTED'
     | string;
   reusedCount: number;
@@ -1480,6 +1481,24 @@ export const gainosApi = {
   ) =>
     requestClient.post<{ request: ContactLookupRequestView }>(
       `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/reject`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  closeUncertainContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/close`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  retryUncertainContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ executionResult?: unknown; request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/retry`,
       input,
       { silentErrorToast: true } as Record<string, unknown>,
     ),
