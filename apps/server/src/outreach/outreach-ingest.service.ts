@@ -268,8 +268,16 @@ export class OutreachIngestService {
       const intent = kind === 'REPLY' ? baseIntent : null;
       const automatic = kind === 'REPLY' && baseAutomatic;
       const positiveVetoed = Boolean(review) || Boolean(assessment?.signals.some(signal =>
-        signal.id !== 'refusal.decline' || intent?.intent !== 'REFERRAL_NEW_CONTACT'));
-      const effectiveIntent = positiveVetoed && intent?.classification === 'POSITIVE' ? null : intent;
+        signal.id !== 'refusal.decline'));
+      // Use the existing multilingual refusal signals for plain declines too.
+      // A referral or a separate purchase request must survive a partial rejection.
+      const plainDecline = verifiedSender && kind === 'REPLY' && !automatic && !review &&
+        !assessment?.mixed && intent?.classification !== 'POSITIVE' && intent?.classification !== 'DELETION_REQUEST' &&
+        assessment?.signals.some(signal => signal.source === 'body' && signal.id === 'refusal.decline');
+      const effectiveIntent = plainDecline
+        ? { intent: 'NEGATIVE_DECLINE', classification: 'NEGATIVE', referredEmails: [] } as const
+        : (positiveVetoed && intent?.classification === 'POSITIVE') ||
+          (!verifiedSender && intent?.classification === 'NEGATIVE') ? null : intent;
       const classification = automatic ? 'OUT_OF_OFFICE' : effectiveIntent?.classification ?? 'UNKNOWN';
       const leadId = thread?.touch?.delivery.leadId;
       // A new project may share its lead with an older, accepted opportunity.
@@ -293,7 +301,7 @@ export class OutreachIngestService {
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
         ...(replyIntent ? { replyIntent } : {}),
         suppress: review ? route?.suppress === true : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
-          (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
+          (kind === 'BOUNCE' && Boolean(dsn?.hard)),
       };
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
       if (review) await lockOutreachReplyStop(tx, workspaceId);

@@ -1146,6 +1146,16 @@ export const ENGINE_ERROR_COPY = {
     },
   },
   // ── MT-P0：资料下载、文档转事实、DSR 主体与上传/权限控制 ─────────────────
+  SELLER_DOCUMENT_SEARCH_UNAVAILABLE: {
+    title: '资料检索暂不可用，请稍后重试',
+    why: '检索服务未能完成本次查询，暂时无法判断资料中是否有答案。',
+    next: '请稍后再试，也可以直接打开原文查阅。',
+    en: {
+      title: 'Document search is temporarily unavailable. Please try again later.',
+      why: 'The search did not finish, so we could not determine whether your documents contain an answer.',
+      next: 'Try again later or open the original document to check it yourself.',
+    },
+  },
   SELLER_DOCUMENT_NOT_READY: {
     title: '资料尚未处理完成，暂时不能下载',
     why: '这份资料仍在上传、排队或解析中，文件尚未就绪。',
