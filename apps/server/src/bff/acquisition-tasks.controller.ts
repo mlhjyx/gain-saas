@@ -143,6 +143,35 @@ export class AcquisitionTasksController {
     return { data: (rows as unknown as TaskRow[]).map(row => taskView(row, tenant.userId)) };
   }
 
+  /** S-235：工作台服务端精确计数（不依赖列表 take=50 / runs take=20 截断）。 */
+  @Get('summary')
+  async summary(@Req() req: Request, @Query('icpId') icpId?: string) {
+    const tenant = req.tenant!;
+    if (icpId !== undefined && !UUID.test(icpId)) invalid('icpId 必须是 UUID');
+    const taskWhere = { workspaceId: tenant.workspaceId, ...(icpId ? { icpId } : {}) };
+    const counts = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const [totalTasks, activeTasks, totalRuns, runningRuns] = await Promise.all([
+        tx.acquisitionTask.count({ where: taskWhere }),
+        tx.acquisitionTask.count({ where: { ...taskWhere, status: 'active' } }),
+        tx.taskRun.count({
+          where: {
+            workspaceId: tenant.workspaceId,
+            ...(icpId ? { task: { icpId } } : {}),
+          },
+        }),
+        tx.taskRun.count({
+          where: {
+            workspaceId: tenant.workspaceId,
+            status: 'RUNNING',
+            ...(icpId ? { task: { icpId } } : {}),
+          },
+        }),
+      ]);
+      return { totalTasks, activeTasks, totalRuns, runningRuns };
+    });
+    return { data: counts };
+  }
+
   @Get(':taskId')
   async getOne(@Req() req: Request, @Param('taskId') taskId: string) {
     const tenant = req.tenant!;

@@ -50,6 +50,6 @@ export class QgoController {
 
   @Post(':id/decline')
   async decline(@Req() req: Request, @Param('id') id: string, @Body() body: Record<string, unknown>) {
-    return { data: await this.qgos.decline(req.tenant!, id, body.reason) };
+    return { data: await this.qgos.decline(req.tenant!, id, body.reason, body.reasonCode) };
   }
 }

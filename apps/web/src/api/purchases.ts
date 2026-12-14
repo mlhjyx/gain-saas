@@ -15,7 +15,7 @@ export type DeliveryDiscoverySource =
 export interface Source {
   id: string;
   origin: 'manual' | 'form' | 'mail' | 'chat' | 'delivery';
-  kind: 'site' | 'whatsapp' | 'email' | 'fair' | 'manual' | 'delivery';
+  kind: 'site' | 'whatsapp' | 'email' | 'phone' | 'social' | 'fair' | 'manual' | 'delivery';
   account: string;
   threadId?: string | null;
   externalId: string;

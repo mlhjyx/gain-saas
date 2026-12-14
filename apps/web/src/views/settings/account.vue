@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 
 import {
   Alert,
@@ -8,6 +8,7 @@ import {
   Input,
   InputPassword,
   Progress,
+  Select,
   Skeleton,
 } from 'ant-design-vue';
 
@@ -208,10 +209,30 @@ async function saveRename(): Promise<void> {
   }
 }
 
-// ── 3) 空间用量──
+// ── 3) 空间用量（S-198：观察期可选 28 或 30 天并标出起止日期区间）──
+const usageWindowDays = ref<28 | 30>(30);
+const usageWindowOptions = computed(() => [
+  { label: $t('gainosB3.account.usage.windowOption28'), value: 28 },
+  { label: $t('gainosB3.account.usage.windowOption30'), value: 30 },
+]);
 const usageLoading = ref(true);
 const usageSummary = ref<WorkspaceUsageSummaryView | null>(null);
 const usageError = ref<ErrorBanner | null>(null);
+
+const usageWindowRangeLabel = computed(() => {
+  const startRaw = usageSummary.value?.saas?.outreachWindowStart;
+  const endRaw = usageSummary.value?.saas?.outreachWindowEnd;
+  const days = usageSummary.value?.saas?.outreachWindowDays ?? usageWindowDays.value;
+  if (startRaw && endRaw) {
+    return `${startRaw.slice(0, 10)} ~ ${endRaw.slice(0, 10)}`;
+  }
+  const end = new Date();
+  const start = new Date(end.getTime() - days * 86_400_000);
+  return `${start.toISOString().slice(0, 10)} ~ ${end.toISOString().slice(0, 10)}`;
+});
+const outreachSentInSelectedWindow = computed(() =>
+  usageSummary.value?.saas?.outreachSentInWindow ?? usageSummary.value?.saas?.outreachSent30d ?? 0,
+);
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -257,7 +278,7 @@ async function loadUsage(): Promise<void> {
   usageLoading.value = true;
   usageError.value = null;
   try {
-    usageSummary.value = await fetchWorkspaceUsageSummary();
+    usageSummary.value = await fetchWorkspaceUsageSummary(usageWindowDays.value);
   } catch (error) {
     usageSummary.value = null;
     const parsed = failureText(error);
@@ -310,6 +331,10 @@ function requestLeaveWorkspace(): void {
     },
   });
 }
+
+watch(usageWindowDays, () => {
+  void loadUsage();
+});
 
 onMounted(() => {
   void Promise.all([loadWorkspaceIdentity(), loadUsage()]);
@@ -545,6 +570,14 @@ onMounted(() => {
       >
         <template #extra>
           <div class="flex flex-wrap items-center gap-2">
+            <Select
+              v-model:value="usageWindowDays"
+              :aria-label="$t('gainosB3.account.usage.windowLabel')"
+              :options="usageWindowOptions"
+              data-gs="usage-window-select"
+              size="small"
+              style="width: 112px"
+            />
             <GsTag v-if="usageSummary" :tone="alertTone" data-gs="account-usage-alert-tag">
               {{ alertLabel }}
             </GsTag>
@@ -664,8 +697,9 @@ onMounted(() => {
                   </div>
                   <div data-gs="usage-stat-outreach">
                     <GsStat
-                      :label="$t('gainosB3.account.usage.statOutreach30d')"
-                      :value="usageSummary.saas?.outreachSent30d ?? 0"
+                      :hint="usageWindowRangeLabel"
+                      :label="$t('gainosB3.account.usage.statOutreachWindow', { days: usageWindowDays })"
+                      :value="outreachSentInSelectedWindow"
                     />
                   </div>
                 </div>

@@ -100,6 +100,12 @@ const completenessByCompany = ref<Record<string, CompanyCompleteness>>({});
 const allLeads = ref<Lead[]>([]);
 const queueCounts = ref<LeadQueueCounts | null>(null);
 const workspaceTasks = ref<AcquisitionTaskView[] | null>(null);
+const workspaceTaskSummary = ref<{
+  activeTasks: number;
+  runningRuns: number;
+  totalRuns: number;
+  totalTasks: number;
+} | null>(null);
 const workspaceTasksLoading = ref(true);
 let dashboardExtrasRequest = 0;
 
@@ -291,15 +297,20 @@ const runningTaskRuns = computed(() =>
     .sort((a, b) => timeValue(b.startedAt) - timeValue(a.startedAt)),
 );
 const runningDisplay = computed(() => {
-  const tasks = workspaceTasks.value;
-  if (!tasks) return '—';
-  // /tasks 每空间最多 50 条、每条最近 20 次。命中上限时不能把下界当成全量。
-  const limited = tasks.length >= 50 || tasks.some((task) =>
-    (task.runCount ?? 0) > (task.runs?.length ?? 0),
-  );
   const engineRun = latestRun.value;
   const activeLegacyRun = engineRun?.status === 'RUNNING' &&
     !workspaceTaskRuns.value.some((run) => run.runId === engineRun.id);
+  // S-235：优先使用服务端 /api/tasks/summary 返回的精确运行计数，不再受 50 条任务列表截取影响。
+  if (workspaceTaskSummary.value !== null) {
+    const legacyExtra =
+      activeLegacyRun && workspaceTaskSummary.value.totalRuns <= workspaceTaskRuns.value.length ? 1 : 0;
+    return String(workspaceTaskSummary.value.runningRuns + legacyExtra);
+  }
+  const tasks = workspaceTasks.value;
+  if (!tasks) return '—';
+  const limited = tasks.length >= 50 || tasks.some((task) =>
+    (task.runCount ?? 0) > (task.runs?.length ?? 0),
+  );
   const count = runningTaskRuns.value.length + Number(activeLegacyRun);
   return limited ? (count ? count + '+' : '—') : String(count);
 });
@@ -394,17 +405,24 @@ const recommendedLeadCount = computed(() => {
   return allLeads.value.filter((lead) => lead.queue === 'recommended').length;
 });
 const openRecommendedCount = computed(() => {
-  const rows = allLeads.value.filter(
+  // S-235：优先使用服务端队列聚合计数，避免前端样本拉取上限影响工作台汇总数字。
+  if (queueCounts.value) {
+    return Math.max(
+      0,
+      (queueCounts.value.recommended ?? 0) -
+        (queueCounts.value.queueBasis?.human_accept ?? 0),
+    );
+  }
+  return allLeads.value.filter(
     (lead) => lead.queue === 'recommended' && lead.status !== 'QUALIFIED',
   ).length;
-  if (allLeads.value.length === 0 && queueCounts.value) {
-    return queueCounts.value.recommended ?? 0;
-  }
-  return rows;
 });
-const acceptedLeadCount = computed(
-  () => allLeads.value.filter((lead) => lead.status === 'QUALIFIED').length,
-);
+const acceptedLeadCount = computed(() => {
+  if (queueCounts.value?.queueBasis) {
+    return queueCounts.value.queueBasis.human_accept ?? 0;
+  }
+  return allLeads.value.filter((lead) => lead.status === 'QUALIFIED').length;
+});
 
 const currentStep = computed(() => {
   if (loading.value || companies.value.length === 0) return 1;
@@ -1341,17 +1359,25 @@ function loadDashboardExtras(): void {
   const request = ++dashboardExtrasRequest;
   workspaceTasksLoading.value = true;
   workspaceTasks.value = null;
+  workspaceTaskSummary.value = null;
 
-  void gainosApi.acquisitionTasks().then(
-    (result) => {
-      if (request !== dashboardExtrasRequest) return;
-      workspaceTasks.value = Array.isArray(result) ? result : null;
-      workspaceTasksLoading.value = false;
-    },
-    () => {
-      if (request === dashboardExtrasRequest) workspaceTasksLoading.value = false;
-    },
-  );
+  void Promise.allSettled([
+    gainosApi.acquisitionTasks(),
+    gainosApi.acquisitionTaskSummary(),
+  ]).then(([tasksRes, summaryRes]) => {
+    if (request !== dashboardExtrasRequest) return;
+    workspaceTasks.value =
+      tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value)
+        ? tasksRes.value
+        : null;
+    workspaceTaskSummary.value =
+      summaryRes.status === 'fulfilled' &&
+      summaryRes.value &&
+      typeof summaryRes.value.runningRuns === 'number'
+        ? summaryRes.value
+        : null;
+    workspaceTasksLoading.value = false;
+  });
 }
 
 async function load(): Promise<void> {
@@ -1463,7 +1489,8 @@ async function load(): Promise<void> {
       const detailResults = await Promise.allSettled([
         gainosApi.queryPlans(active.id),
         gainosApi.leadQueues(active.id),
-        gainosApi.leads({ icpId: active.id, limit: 200 }),
+        // S-235：工作台数字全部改用服务端计数，此处仅取最近 50 条用于预览卡片。
+        gainosApi.leads({ icpId: active.id, limit: 50 }),
       ]);
       const [plansRes, queuesRes, leadsRes] = detailResults;
       if (plansRes.status === 'fulfilled') plans.value = asArray(plansRes.value);

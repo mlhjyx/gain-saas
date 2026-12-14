@@ -39,6 +39,18 @@ const OUTCOME_VALUES: QgoOutcomeValue[] = [
 ];
 
 const STATE_TABS = ['', 'OPEN', 'CONVERTED', 'DROPPED'] as const;
+/** S-245：商机详情保留全部证据，首屏默认展示 10 条并支持展开查看全部。 */
+const INITIAL_VISIBLE_EVIDENCE = 10;
+/** S-246：常用商机拒绝原因预设码（与服务端 QGO_DECLINE_PRESET_REASONS 对齐）。 */
+const DECLINE_PRESET_CODES = [
+  'BUDGET_MISMATCH',
+  'NO_CURRENT_DEMAND',
+  'WRONG_PRODUCT_FIT',
+  'NO_DECISION_MAKER',
+  'UNRESPONSIVE',
+  'DUPLICATE_OPPORTUNITY',
+  'OTHER',
+] as const;
 
 const legacy = ref(false);
 const rows = ref<QgoView[]>([]);
@@ -58,8 +70,31 @@ const detailError = ref<ReturnType<typeof failureText> | null>(null);
 const actionBusy = ref(false);
 const actionError = ref<ReturnType<typeof failureText> | null>(null);
 const notice = ref<string | null>(null);
+const declinePreset = ref<string>('');
 const declineReason = ref('');
 const declineArmed = ref(false);
+const evidenceExpanded = ref(false);
+
+const visibleEvidence = computed(() => {
+  const list = selected.value?.evidence ?? [];
+  return evidenceExpanded.value ? list : list.slice(0, INITIAL_VISIBLE_EVIDENCE);
+});
+const hiddenEvidenceCount = computed(() =>
+  Math.max(0, (selected.value?.evidence?.length ?? 0) - INITIAL_VISIBLE_EVIDENCE),
+);
+const canConfirmDecline = computed(() => {
+  if (!declineArmed.value) return true;
+  if (declinePreset.value && declinePreset.value !== 'OTHER') return true;
+  return Boolean(declineReason.value.trim());
+});
+
+function selectDeclinePreset(code: string): void {
+  declinePreset.value = declinePreset.value === code ? '' : code;
+}
+
+function declinePresetLabel(code: string): string {
+  return $t(`gainos.qgos.declinePresets.${code}` as Parameters<typeof $t>[0]);
+}
 
 const outcomeValue = ref<QgoOutcomeValue>('REPLIED');
 const outcomeNote = ref('');
@@ -88,7 +123,9 @@ async function openDetail(id: string): Promise<void> {
   actionError.value = null;
   notice.value = null;
   declineArmed.value = false;
+  declinePreset.value = '';
   declineReason.value = '';
+  evidenceExpanded.value = false;
   try {
     selected.value = await gainosApi.qgo(id);
   } catch (error) {
@@ -134,9 +171,14 @@ async function decline(): Promise<void> {
   actionBusy.value = true;
   actionError.value = null;
   try {
-    await gainosApi.declineQgo(selected.value.id, declineReason.value.trim());
+    await gainosApi.declineQgo(
+      selected.value.id,
+      declineReason.value.trim(),
+      declinePreset.value || undefined,
+    );
     notice.value = $t('gainos.qgos.declinedNotice');
     declineArmed.value = false;
+    declinePreset.value = '';
     await refreshDetail();
   } catch (error) {
     actionError.value = failureText(error);
@@ -288,15 +330,35 @@ onMounted(load);
           </div>
 
           <div class="qg__block">
-            <h3>{{ $t('gainos.qgos.evidenceTitle') }}</h3>
-            <ul class="qg__evidence">
-              <li v-for="(item, i) in selected.evidence" :key="i" class="qg__evidence-card">
+            <h3>
+              {{ $t('gainos.qgos.evidenceTitle') }}
+              <span class="qg__muted">（{{ selected.evidence.length }}）</span>
+            </h3>
+            <ul class="qg__evidence" data-gs="qgo-evidence-list">
+              <li v-for="(item, i) in visibleEvidence" :key="i" class="qg__evidence-card">
                 <span class="qg__evidence-type">{{ evidenceTypeLabel(item.type) }}</span>
                 <a v-if="item.url" :href="item.url" target="_blank" rel="noreferrer noopener">{{ item.url }}</a>
                 <p v-if="item.support">{{ item.support }}</p>
                 <small v-if="item.retrievedAt">{{ fmt(item.retrievedAt) }}</small>
               </li>
             </ul>
+            <Button
+              v-if="hiddenEvidenceCount > 0"
+              class="qg__evidence-toggle"
+              data-gs="qgo-evidence-expand"
+              size="small"
+              type="link"
+              @click="evidenceExpanded = !evidenceExpanded"
+            >
+              {{
+                evidenceExpanded
+                  ? $t('gainos.qgos.evidenceCollapse')
+                  : $t('gainos.qgos.evidenceExpandMore', {
+                      count: hiddenEvidenceCount,
+                      total: selected.evidence.length,
+                    })
+              }}
+            </Button>
           </div>
 
           <div class="qg__block">
@@ -316,8 +378,31 @@ onMounted(load);
 
           <div v-if="legacy && selected.state === 'OPEN'" class="qg__block">
             <h3>{{ $t('gainos.qgos.decideTitle') }}</h3>
-            <div v-if="declineArmed" class="qg__decline">
-              <Input v-model:value="declineReason" :maxlength="1000" :placeholder="$t('gainos.qgos.declineReasonHint')" />
+            <div v-if="declineArmed" class="qg__decline" data-gs="qgo-decline-panel">
+              <div class="qg__decline-presets" role="group" :aria-label="$t('gainos.qgos.declineReason')">
+                <button
+                  v-for="code in DECLINE_PRESET_CODES"
+                  :key="code"
+                  type="button"
+                  class="qg__preset-chip"
+                  :class="{ 'is-active': declinePreset === code }"
+                  data-gs="qgo-decline-preset"
+                  :data-preset="code"
+                  @click="selectDeclinePreset(code)"
+                >
+                  {{ declinePresetLabel(code) }}
+                </button>
+              </div>
+              <Input
+                v-model:value="declineReason"
+                data-gs="qgo-decline-input"
+                :maxlength="1000"
+                :placeholder="
+                  declinePreset && declinePreset !== 'OTHER'
+                    ? $t('gainos.qgos.declineReasonOptionalHint')
+                    : $t('gainos.qgos.declineReasonHint')
+                "
+              />
             </div>
             <div class="qg__actions">
               <Button type="primary" :disabled="actionBusy" :loading="actionBusy" @click="accept">
@@ -325,7 +410,8 @@ onMounted(load);
               </Button>
               <Button
                 danger
-                :disabled="actionBusy || (declineArmed && !declineReason.trim())"
+                data-gs="qgo-decline-btn"
+                :disabled="actionBusy || !canConfirmDecline"
                 @click="decline"
               >
                 {{ declineArmed ? $t('gainos.qgos.declineConfirm') : $t('gainos.qgos.decline') }}
@@ -411,9 +497,27 @@ onMounted(load);
 .qg__evidence-card a { font-size: 12.5px; word-break: break-all; color: var(--gs-accent-strong); }
 .qg__evidence-card p { margin: 0; font-size: 13px; }
 .qg__evidence-card small { color: var(--gs-fg-subtle); }
+.qg__evidence-toggle { margin-top: 6px; padding-left: 0; }
 
 .qg__actions { display: flex; gap: 8px; }
-.qg__decline { margin-bottom: 8px; }
+.qg__decline { display: grid; gap: 8px; margin-bottom: 8px; }
+.qg__decline-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.qg__preset-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--gs-border);
+  background: var(--gs-bg);
+  color: var(--gs-fg-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.qg__preset-chip:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
+.qg__preset-chip.is-active {
+  border-color: var(--gs-danger);
+  background: var(--gs-danger-bg);
+  color: var(--gs-danger);
+  font-weight: 600;
+}
 
 .qg__outcome-form { display: grid; gap: 8px; }
 .qg__outcomes { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }

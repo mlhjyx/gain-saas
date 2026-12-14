@@ -2,7 +2,7 @@ import expressLib from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { writeHttpError } from '../shared/http-error.js';
 
-const MAX_BODY_BYTES = 16 * 1024;
+const MAX_BODY_BYTES = 24 * 1024;
 
 /** body-parser 的超限错误统一映射成文档里的 413；其余解析错误按 400 返回。 */
 function rejectBody(error: unknown, req: Request, res: Response): void {

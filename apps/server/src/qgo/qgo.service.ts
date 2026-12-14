@@ -55,7 +55,18 @@ export interface OutcomeInput {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const MAX_EVIDENCE = 10;
+
+/** S-246：常用商机拒绝原因预设码与默认说明。 */
+export const QGO_DECLINE_PRESET_REASONS = {
+  BUDGET_MISMATCH: '预算或起订量不匹配',
+  NO_CURRENT_DEMAND: '近期暂无明确采购需求',
+  WRONG_PRODUCT_FIT: '产品规格或品类不匹配',
+  NO_DECISION_MAKER: '暂未触达有效采购决策人',
+  UNRESPONSIVE: '多次跟进无回复',
+  DUPLICATE_OPPORTUNITY: '与已有商机或采购项目重复',
+  OTHER: '其他原因',
+} as const;
+export type QgoDeclinePresetCode = keyof typeof QGO_DECLINE_PRESET_REASONS;
 
 function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
@@ -71,7 +82,7 @@ export function normalizeQgoEvidence(input: unknown): QgoEvidenceItem[] {
       },
     });
   }
-  if (input.length > MAX_EVIDENCE) invalid(`evidence 最多 ${MAX_EVIDENCE} 条`);
+  // S-245：保留全部证据来源，不再按 10 条拦截。
   return input.map((raw, index) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid(`evidence[${index}] 必须是对象`);
     const item = raw as Record<string, unknown>;
@@ -309,18 +320,32 @@ export class QgoService {
     return this.detailRow(ctx, id);
   }
 
-  /** 人工拒绝：OPEN → DROPPED + SAO(DECLINED)，理由必填（D-10-c）。 */
-  async decline(ctx: TenantRequestContext, id: string, reason: unknown) {
-    const text = typeof reason === 'string' ? reason.trim() : '';
-    if (!text || text.length > 1000) invalid('拒绝必须填写理由（1–1000 字符）');
-    const result = await this.decide(ctx, id, 'DECLINED', text);
+  /** 人工拒绝：OPEN → DROPPED + SAO(DECLINED)，可选常用拒绝原因预设或手填理由（S-246）。 */
+  async decline(ctx: TenantRequestContext, id: string, reason: unknown, reasonCode?: unknown) {
+    const rawDetail = typeof reason === 'string' ? reason.trim() : '';
+    const rawCode = typeof reasonCode === 'string' ? reasonCode.trim().toUpperCase() : '';
+    let resolvedReason = rawDetail;
+    if (rawCode) {
+      if (!(rawCode in QGO_DECLINE_PRESET_REASONS)) {
+        invalid('拒绝原因选项不合法');
+      }
+      if (rawCode === 'OTHER') {
+        if (!rawDetail) invalid('选择“其他原因”时请补充拒绝理由（1–1000 字符）');
+        resolvedReason = rawDetail;
+      } else {
+        const presetLabel = QGO_DECLINE_PRESET_REASONS[rawCode as QgoDeclinePresetCode];
+        resolvedReason = rawDetail ? `${presetLabel}：${rawDetail}` : presetLabel;
+      }
+    }
+    if (!resolvedReason || resolvedReason.length > 1000) invalid('拒绝必须选择常用原因或填写理由（1–1000 字符）');
+    const result = await this.decide(ctx, id, 'DECLINED', resolvedReason);
     await this.audit.record({
       realm: 'tenant',
       actorId: ctx.userId,
       workspaceId: ctx.workspaceId,
       action: 'qgo.decline',
       target: id,
-      detail: { saoId: result.saoId, reason: text },
+      detail: { saoId: result.saoId, reason: resolvedReason, ...(rawCode ? { reasonCode: rawCode } : {}) },
     });
     return this.detailRow(ctx, id);
   }
