@@ -465,7 +465,8 @@ async function save(): Promise<void> {
     </Alert>
     <Alert v-if="error" class="setup-intake__error" data-gs="setup-error" type="error" show-icon :message="error" />
 
-    <Alert v-if="deepRunning" data-gs="deep-running" type="info" show-icon :message="$t('gainosOb.deep.setupRunning')" />
+    <Alert v-if="deepRunning" data-gs="deep-running" type="info" show-icon
+      :message="$t(productOptions.length ? 'gainosOb.deep.setupRunning' : 'gainosOb.deep.waitingProducts')" />
     <Alert v-else-if="deepState === 'failed'" data-gs="deep-failed" type="warning" show-icon :message="$t('gainosOb.deep.setupFailed')">
       <template #action>
         <Button size="small" data-gs="deep-retry" :loading="starting" :disabled="saving || sessionExpired" @click="retryDeep">
