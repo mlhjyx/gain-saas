@@ -1,53 +1,34 @@
-# gain-saas 工程规则
+# GainOS SaaS 工作指南
 
-本仓是 GainOS 的 SaaS 应用（`mlhjyx/gain-saas`），负责用户登录与会话、工作空间与成员、租户 Web、Campaign / QGO / SAO / 商机结果、受控外联、平台运营台 `/ops`，以及客户 Temporal 机器令牌与 JWKS 签发。
-
-它通过 BFF 代理和外部事件与获客引擎（`mlhjyx/global-backend`）协作。接口结构固定在 `packages/engine-client`（OpenAPI 合同与生成类型），实际调用清单维护在 `packages/engine-client/used-operations.json`。`gain-saas-worker` 消费引擎出箱事件写入 `event_inbox` 并派生投影。
+在 Global 工作区先读 `/global/AGENTS.md`，包括从独立工作树或子目录启动的任务。按任务核对 `pwd`、`git rev-parse HEAD`、`git status --short --branch` 和指定基线。新分支核对 `origin/main`，固定回放保留指定提交。只在 `/global/.agy-worktrees/gain-saas/<任务>` 开发，不改根 checkout 或他人工作树。
 
 ## 1. 目录地图
 
-- `apps/web`：租户端与运营台 SPA（Vue 3 + Vben 5 + Ant Design Vue）。
-- `apps/server`：NestJS 服务端（租户 BFF、运营域 `/ops`、服务域与 `web` / `worker` 双进程，Prisma 迁移在 `apps/server/prisma/`）。
-- `packages/shared`：前后端共用的业务词表、状态映射与三层错误文案。
-- `packages/engine-client`：固定引擎 OpenAPI 合同、生成类型 `src/schema.d.ts` 与已用接口清单 `used-operations.json`。
-- `packages/ops-pg`：运营域连接引擎数据库的白名单读写与双连接池封装。
-- `packages/vben`：引入的第三方 Vben 5 框架，常规业务改动不直接修改。
-- `deploy/`：开发库 Compose、systemd 单元样本与引擎对接脚本及说明。
-- `docs/`：公开接口说明、前端发布与界面规范、发信域开通清单。
+| 用户遇到的问题 | 先查 | 验证终点 |
+|---|---|---|
+| 入口不可见、操作被拒 | [Web 角色与导航](apps/web/PRODUCT.md)、[租户服务](apps/server/src/tenant/)、[引擎身份映射](deploy/engine-integration.md) | 用实际角色核对页面、服务端权限和空间隔离，不以管理员可用推断成员可用 |
+| 任务已提交却没结果 | [任务派发](apps/server/src/bff/acquisition-tasks.controller.ts)、[事件消费](apps/server/src/service/event-consumer.service.ts) | 核对原任务、引擎运行、event_inbox 与交付记录。断网或超时先查原状态，不重复派发 |
+| 消息、报价或项目归错 | [采购与接手](docs/product/purchase-projects.md)、[后台回执](docs/engineering/worker-operations.md) | 验同一客户两笔采购、迟到回复、纠正和重放。纯入站以真实咨询归单，不能虚构引擎采纳 |
+| 主站正常但渠道不工作 | [渠道 Worker](docs/engineering/channel-worker.md)、[渠道需求](docs/product/channel-hub-integration.md) | 分开核对 Web、事件 Worker 和渠道 Worker，确认空间能力、积压及实际交付。主站健康不证明渠道可用 |
 
 ## 2. 开发与检查
 
-开工前先读 `/global/AGENTS.md` 并核对 `origin/main` 基线。开发一律在 `/global/.agy-worktrees/gain-saas/<topic>` 独立工作树进行，不动 `/global/gain-saas` 根 checkout 和其他工作树。
-
-常用本地命令（Node `^22.18.0 || >=24.12.0`，由 `packageManager` 固定 pnpm 11）：
-
-```bash
-pnpm install --frozen-lockfile
-pnpm --filter @gain-saas/server db:generate
-pnpm build
-pnpm typecheck
-pnpm --filter @gain-saas/engine-client verify:pin
-pnpm --filter @gain-saas/engine-client gen:types && git diff --exit-code -- packages/engine-client/src/schema.d.ts
-```
-
-- 本仓没有单独的 `lint` 脚本，也不放测试代码；CI 只跑密钥扫描（`gitleaks`）和上面这一组基础检查。
-- `packages/engine-client/src/{openapi.json,schema.d.ts}` 只通过 `pnpm gen:engine` 或 `gen:types` 生成，不手改。
-- 界面改动在独立工作树用 `pnpm preview:web`（`:5666`）实测受影响的页面、交互与异常状态，详见 [前端发布与回退](docs/engineering/frontend-release-rollback.md)。
-- 用 `git archive` 构建发布包时，被 git 忽略的 `apps/web/.env` 和 `apps/web/.env.production` 不会带上，构建前须从根 checkout 复制，详见 [引擎对接](deploy/engine-integration.md)。
+- [首页](README.md)区分受管宿主和独立开发机。Node、pnpm 取自 [package.json](package.json)。[CI](.github/workflows/ci.yml) 负责例行构建、类型、固定合同、生成类型及密钥扫描。本仓无独立 lint 脚本，不保留测试代码。按风险做必要的复现、用户路径验证和脱敏留证。
+- 界面改动按[界面准则](docs/engineering/ui-design-guidelines.md)和[组件规范](docs/engineering/ui-design-system.md)实施。生产构建预览使用 `pnpm preview:web`。先核实端口、实际代理和授权数据范围，再验证页面、交互、接口、失败与刷新恢复。不要占用托管端口。
+- [固定合同](packages/engine-client/README.md)允许与引擎主线不同步。离线校验用 `verify:pin`、`gen:types`。只有明确升级合同时才对已确认目标运行 `pnpm gen:engine`，按专项要求独立高风险 PR，更新锁文件。不得手改 `src/openapi.json`、`src/schema.d.ts` 或在 BFF 手写平行字段。
+- 增改或停止调用同步[已用接口清单](packages/engine-client/used-operations.json)。下线先由 SaaS 移除调用和清单项、合并并上线，引擎随后才可删除并按流程标记 `breaking-api`。对事件同时验证旧负载、重复消费与状态投影。
 
 ## 3. 不能破坏的约束
 
-- **获客链路与发信避让**：建档 → 画像 → 计划 → 寻源 → 资格判断 → 联系人补强 → 人工采纳 → 合格线索必须保持畅通；发信对禁联、退订、退信的避让不得绕过或削弱。
-- **租户隔离与行级权限（RLS）**：生产运行时必须使用低权限非属主连接 `APP_DATABASE_URL`；`SECURITY DEFINER` 函数保留 `SET search_path = pg_catalog, public, pg_temp`。
-- **数据库迁移**：只做前向兼容变更，设 `lock_timeout`，新增约束先 `NOT VALID` 再单独校验；删表、删列、删角色按高风险变更处理。
-- **跨仓合同兼容顺序**：下线引擎接口时，先在 SaaS 删去调用与 `used-operations.json` 对应项、合并并上线，再由引擎提交删除路由的 PR 并加 `breaking-api` 标签。
-- **界面规范**：登录后业务页面遵循 [界面设计准则](docs/engineering/ui-design-guidelines.md) 与 [界面设计系统](docs/engineering/ui-design-system.md)。
-- **公开仓库安全**：密钥、令牌与私密连接串只走环境变量或受管存储，不读取、不打印、不提交。
+- 保持建档、画像、计划、寻源、资格判断、联系人补强、人工采纳与合格线索交付畅通。记录线索、生成草稿或收到询盘不自动授予营销许可。发送前执行禁联、退订和退信检查并回写。
+- 生产使用低权限非属主 `APP_DATABASE_URL`，保留租户行级隔离。运营域和租户身份分开，运营访问沿用 [ops-pg](packages/ops-pg/) 白名单。`SECURITY DEFINER` 函数固定 `SET search_path = pg_catalog, public, pg_temp`。
+- [迁移](apps/server/prisma/)仅做前向兼容，设置 `lock_timeout`，新增约束先 `NOT VALID` 再单独校验。删表、删列、删角色和迁移按高风险流程。确认目标库、回退兼容和授权后才执行。
+- 公开仓库保留提交、推送密钥扫描。不得读取、打印或提交密钥和令牌，样本及回执须脱敏。[第三方框架](packages/vben/VENDOR.md)不直接承载日常业务改动。
 
 ## 4. 合并与 PR
 
-PR 标题格式、三节正文、高风险独立审查、自动合并与 squash 不删分支规则，统一按 `/global/AGENTS.md` §1 和本仓 [PR 模板](.github/pull_request_template.md) 执行。
+标题、三节正文、审查和合并按 `/global/AGENTS.md` §1 与 [PR 模板](.github/pull_request_template.md)。分别报告实测角色、界面、真实 API 目标及各进程的验证范围。归档构建按[发布与回退](docs/engineering/frontend-release-rollback.md)补齐忽略的前端配置并核实 API 地址。
 
 ## 5. 文档入口
 
-全部仓内文档索引见 [docs/README.md](docs/README.md)。
+从[文档索引](docs/README.md)查对应主题，按[维护说明](docs/documentation-rules.md)更新一处正文及相关入口。
