@@ -357,6 +357,7 @@ export class PostAnalyticsService {
     if (contentType === 'video') {
       metrics.push('post_video_view_time', 'post_video_retention_graph');
     }
+    const requestedAt = new Date();
     let normalized: NormalizedFacebookInsights | null = null;
     try {
       const res = await this.client.getFacebookInsights({
@@ -375,7 +376,7 @@ export class PostAnalyticsService {
     if (normalized) {
       const insightsToSave = normalized;
       await tenantWrite.run(actor, async (client) => {
-        await this.repository.saveFacebookInsightsCache(actor.workspaceId, taskId, insightsToSave, client);
+        await this.repository.saveFacebookInsightsCache(actor.workspaceId, taskId, insightsToSave, requestedAt, client);
       }, access);
       this.changes?.task(actor.workspaceId, taskId);
     }

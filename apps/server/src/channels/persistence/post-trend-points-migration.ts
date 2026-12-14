@@ -1,8 +1,8 @@
 /**
  * Compact lifecycle-capped trend checkpoints stored inline on post_metrics_current (v26).
  * Forward-compatible additive migration: preserves post_metrics_history for v25 rollback,
- * backfills existing rows into at most 21 lifecycle slots per post, and eliminates
- * unbounded per-hour history table growth.
+ * backfills existing rows into at most 21 lifecycle slots per post (per-metric latest non-null
+ * value with deterministic tie-breaker), and eliminates unbounded per-hour history table growth.
  */
 export const postTrendPointsMigration = String.raw`
 ALTER TABLE channels.post_metrics_current
@@ -11,6 +11,7 @@ ALTER TABLE channels.post_metrics_current
 WITH ranked AS (
   SELECT h.workspace_id,
          h.task_id,
+         h.bucket_at,
          h.views_count,
          h.reach_count,
          h.likes_count,
@@ -43,11 +44,18 @@ WITH ranked AS (
     ) AS h
 ),
 deduped AS (
-  SELECT DISTINCT ON (workspace_id, task_id, slot)
-         workspace_id, task_id, slot, captured_at,
-         views_count, reach_count, likes_count, comments_count, shares_count, saves_count
+  SELECT workspace_id,
+         task_id,
+         slot,
+         MAX(captured_at) AS captured_at,
+         (array_agg(views_count ORDER BY captured_at DESC, bucket_at DESC) FILTER (WHERE views_count IS NOT NULL))[1] AS views_count,
+         (array_agg(reach_count ORDER BY captured_at DESC, bucket_at DESC) FILTER (WHERE reach_count IS NOT NULL))[1] AS reach_count,
+         (array_agg(likes_count ORDER BY captured_at DESC, bucket_at DESC) FILTER (WHERE likes_count IS NOT NULL))[1] AS likes_count,
+         (array_agg(comments_count ORDER BY captured_at DESC, bucket_at DESC) FILTER (WHERE comments_count IS NOT NULL))[1] AS comments_count,
+         (array_agg(shares_count ORDER BY captured_at DESC, bucket_at DESC) FILTER (WHERE shares_count IS NOT NULL))[1] AS shares_count,
+         (array_agg(saves_count ORDER BY captured_at DESC, bucket_at DESC) FILTER (WHERE saves_count IS NOT NULL))[1] AS saves_count
     FROM ranked
-   ORDER BY workspace_id, task_id, slot, captured_at DESC
+   GROUP BY workspace_id, task_id, slot
 ),
 aggregated AS (
   SELECT workspace_id,
@@ -56,14 +64,14 @@ aggregated AS (
            jsonb_build_object(
              'slot', slot,
              'at', to_char(captured_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-             'v', views_count,
-             'r', reach_count,
-             'l', likes_count,
-             'c', comments_count,
-             'sh', shares_count,
-             'sv', saves_count
+             'v', CASE WHEN views_count > 9007199254740991 THEN to_jsonb(views_count::text) ELSE to_jsonb(views_count) END,
+             'r', CASE WHEN reach_count > 9007199254740991 THEN to_jsonb(reach_count::text) ELSE to_jsonb(reach_count) END,
+             'l', CASE WHEN likes_count > 9007199254740991 THEN to_jsonb(likes_count::text) ELSE to_jsonb(likes_count) END,
+             'c', CASE WHEN comments_count > 9007199254740991 THEN to_jsonb(comments_count::text) ELSE to_jsonb(comments_count) END,
+             'sh', CASE WHEN shares_count > 9007199254740991 THEN to_jsonb(shares_count::text) ELSE to_jsonb(shares_count) END,
+             'sv', CASE WHEN saves_count > 9007199254740991 THEN to_jsonb(saves_count::text) ELSE to_jsonb(saves_count) END
            )
-           ORDER BY captured_at ASC
+           ORDER BY captured_at ASC, slot ASC
          ) AS points
     FROM deduped
    GROUP BY workspace_id, task_id

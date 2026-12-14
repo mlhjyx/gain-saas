@@ -238,7 +238,7 @@ const trendSeries = computed(() => {
 
 const sparklinePath = computed(() => {
   const pts = trendSeries.value;
-  if (pts.length < 2) return null;
+  if (pts.length < 1) return null;
   const width = 560;
   const height = 136;
   const rawMax = Math.max(0, ...pts.map((p) => p.value));
@@ -255,9 +255,11 @@ const sparklinePath = computed(() => {
 
   const coords = pts.map((p, idx) => {
     const ts = Date.parse(p.bucketAt);
-    const ratio = Number.isFinite(ts) && endTs > startTs
-      ? (ts - startTs) / timeSpan
-      : idx / (pts.length - 1);
+    const ratio = pts.length === 1
+      ? 0.5
+      : (Number.isFinite(ts) && endTs > startTs
+          ? (ts - startTs) / timeSpan
+          : idx / (pts.length - 1));
     const x = padLeft + ratio * plotWidth;
     const y = height - padBottom - (p.value / yMax) * plotHeight;
     return {
@@ -269,14 +271,42 @@ const sparklinePath = computed(() => {
     };
   });
   const baseY = height - padBottom;
-  const line = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x},${c.y}`).join(' ');
-  const area = `${line} L${coords.at(-1)!.x},${baseY} L${coords[0]!.x},${baseY} Z`;
+  const line = coords.length >= 2
+    ? coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x},${c.y}`).join(' ')
+    : '';
+  const area = coords.length >= 2
+    ? `${line} L${coords.at(-1)!.x},${baseY} L${coords[0]!.x},${baseY} Z`
+    : '';
   const ticks = [yMax, yMax / 2, 0].map((val) => ({
     value: val,
     y: Number((height - padBottom - (val / yMax) * plotHeight).toFixed(1)),
   }));
   return { area, baseY, coords, height, line, padLeft, padRight, padTop, ticks, width, yMax };
 });
+
+const selectedTrendCard = computed(() =>
+  coreCards.value.find((card) => card.key === trendMetric.value) ?? null,
+);
+
+function handleTrendPointerMove(event: MouseEvent) {
+  const path = sparklinePath.value;
+  if (!path || path.coords.length === 0) return;
+  const svg = event.currentTarget as SVGSVGElement | null;
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const svgX = ((event.clientX - rect.left) / rect.width) * path.width;
+  let nearestIdx = 0;
+  let nearestDist = Infinity;
+  for (let i = 0; i < path.coords.length; i += 1) {
+    const dist = Math.abs(path.coords[i]!.x - svgX);
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearestIdx = i;
+    }
+  }
+  hoveredPointIdx.value = nearestIdx;
+}
 
 const activeTrendPoint = computed(() => {
   const path = sparklinePath.value;
@@ -911,6 +941,7 @@ watch(
                   class="h-32 w-full overflow-visible"
                   role="img"
                   :aria-label="$t('gainosChannels.engagement.trendTitle')"
+                  @mousemove="handleTrendPointerMove"
                   @mouseleave="hoveredPointIdx = null"
                 >
                   <g v-for="tick in sparklinePath.ticks" :key="tick.value">
@@ -942,8 +973,8 @@ watch(
                     stroke-dasharray="2 2"
                     stroke-width="1"
                   />
-                  <path :d="sparklinePath.area" class="engagement-spark-area" />
-                  <path :d="sparklinePath.line" class="engagement-spark-line" fill="none" stroke-width="2" />
+                  <path v-if="sparklinePath.area" :d="sparklinePath.area" class="engagement-spark-area" />
+                  <path v-if="sparklinePath.line" :d="sparklinePath.line" class="engagement-spark-line" fill="none" stroke-width="2" />
                   <g v-for="(pt, idx) in sparklinePath.coords" :key="idx">
                     <circle
                       v-if="activeTrendPoint?.idx === idx"
@@ -961,11 +992,12 @@ watch(
                     <circle
                       :cx="pt.x"
                       :cy="pt.y"
-                      r="11"
+                      r="9"
                       fill="transparent"
-                      class="cursor-pointer"
-                      @mouseenter="hoveredPointIdx = idx"
+                      tabindex="0"
+                      class="cursor-pointer focus:outline-none"
                       @focus="hoveredPointIdx = idx"
+                      @blur="hoveredPointIdx = null"
                     >
                       <title>{{ pt.isOrigin ? `${$t('gainosChannels.engagement.trendOriginTag')} ` : '' }}{{ formatDate(pt.bucketAt) }}: {{ formatNumber(pt.value) }}</title>
                     </circle>
@@ -977,14 +1009,14 @@ watch(
                       ? $t('gainosChannels.engagement.trendAxisStart', { time: formatDate(trendSeries[0]!.bucketAt) })
                       : formatDate(trendSeries[0]!.bucketAt) }}
                   </span>
-                  <span>{{ $t('gainosChannels.engagement.trendAxisEnd', { time: formatDate(trendSeries.at(-1)!.bucketAt) }) }}</span>
+                  <span v-if="trendSeries.length >= 2">{{ $t('gainosChannels.engagement.trendAxisEnd', { time: formatDate(trendSeries.at(-1)!.bucketAt) }) }}</span>
                 </div>
                 <p class="m-0 text-[11px] engagement-muted">
                   {{ $t('gainosChannels.engagement.trendHint') }}
                 </p>
               </div>
               <p v-else class="m-0 text-xs engagement-muted">
-                {{ $t('gainosChannels.engagement.trendEmpty') }}
+                {{ selectedTrendCard?.missingReason || $t('gainosChannels.engagement.trendEmpty') }}
               </p>
             </section>
 

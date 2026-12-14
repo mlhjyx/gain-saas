@@ -16,7 +16,7 @@ import type {
 import { isRecord, type EngagementProvider } from './upload-post-engagement.client.js';
 import {
   mergeTrendPoint,
-  patchLatestTrendPointViews,
+  reconcileCurrentIntoTrendPoints,
   toHistoryPoints,
   type PostMetricHistoryPoint,
 } from './post-trend-points.js';
@@ -573,8 +573,8 @@ export class PostEngagementRepository {
     leaseToken?: string | null;
     preserveLease?: boolean;
   }>, externalClient?: PoolClient): Promise<boolean> {
-    const hasV26 = await this.database.hasMigration(26);
     const run = async (client: PoolClient): Promise<boolean> => {
+      const hasV26 = await this.database.hasMigration(26, client);
       const { rows: [stateRow] } = await client.query<{ published_at: Date; lease_token: string | null }>(`
         SELECT published_at, lease_token
           FROM channels.post_sync_state
@@ -585,22 +585,46 @@ export class PostEngagementRepository {
         return false;
       }
 
+      let isStaleMetrics = false;
       if (hasV26) {
         const publishedAt = stateRow?.published_at ?? params.asOf;
         const { rows: [existing] } = await client.query<{
+          views_count: string | null;
+          reach_count: string | null;
+          likes_count: string | null;
+          comments_count: string | null;
+          shares_count: string | null;
+          saves_count: string | null;
           metrics_as_of: Date;
           trend_points: unknown;
         }>(`
-          SELECT metrics_as_of, trend_points
+          SELECT views_count::text, reach_count::text, likes_count::text,
+                 comments_count::text, shares_count::text, saves_count::text,
+                 metrics_as_of, trend_points
             FROM channels.post_metrics_current
            WHERE workspace_id = $1 AND task_id = $2
            FOR UPDATE
         `, [params.workspaceId, params.taskId]);
 
-        const nextTrendPoints = mergeTrendPoint(existing?.trend_points, publishedAt, params.asOf, params.core);
+        const existingCore: NormalizedCoreMetrics | null = existing ? {
+          viewsCount: nullableBigIntNumber(existing.views_count),
+          reachCount: nullableBigIntNumber(existing.reach_count),
+          likesCount: nullableBigIntNumber(existing.likes_count),
+          commentsCount: nullableBigIntNumber(existing.comments_count),
+          sharesCount: nullableBigIntNumber(existing.shares_count),
+          savesCount: nullableBigIntNumber(existing.saves_count),
+        } : null;
+        const reconciled = reconcileCurrentIntoTrendPoints(
+          existing?.trend_points,
+          publishedAt,
+          existing?.metrics_as_of ?? null,
+          existingCore,
+        );
+        const nextTrendPoints = mergeTrendPoint(reconciled, publishedAt, params.asOf, params.core);
         const trendJson = JSON.stringify(nextTrendPoints);
 
-        if (existing && params.asOf.getTime() < existing.metrics_as_of.getTime()) {
+        isStaleMetrics = Boolean(existing && params.asOf.getTime() < existing.metrics_as_of.getTime());
+        if (isStaleMetrics) {
           await client.query(`
             UPDATE channels.post_metrics_current
                SET trend_points = $3::jsonb,
@@ -694,6 +718,20 @@ export class PostEngagementRepository {
           params.core.commentsCount, params.core.sharesCount, params.core.savesCount,
           params.asOf, params.source,
         ]);
+      }
+
+      if (isStaleMetrics) {
+        if (!params.preserveLease && params.leaseToken) {
+          await client.query(`
+            UPDATE channels.post_sync_state
+               SET lease_owner = NULL,
+                   lease_token = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = now()
+             WHERE workspace_id = $1 AND task_id = $2 AND lease_token = $3::uuid
+          `, [params.workspaceId, params.taskId, params.leaseToken]);
+        }
+        return true;
       }
 
       if (params.preserveLease) {
@@ -1058,35 +1096,80 @@ export class PostEngagementRepository {
     workspaceId: string,
     taskId: string,
     insights: NormalizedFacebookInsights,
+    capturedAt: Date,
     externalClient?: PoolClient,
   ): Promise<void> {
-    const hasV26 = await this.database.hasMigration(26);
     const run = async (client: PoolClient) => {
-      await client.query(`
+      const hasV26 = await this.database.hasMigration(26, client);
+      const { rows: [stateRow] } = await client.query<{ published_at: Date }>(`
         UPDATE channels.post_sync_state
            SET fb_insights_json = $3::jsonb,
                fb_insights_cached_at = now(),
                updated_at = now()
          WHERE workspace_id = $1 AND task_id = $2
+        RETURNING published_at
       `, [workspaceId, taskId, JSON.stringify(insights)]);
 
       if (hasV26 && insights.postMediaView !== null) {
-        const { rows: [cur] } = await client.query<{ trend_points: unknown }>(`
-          SELECT trend_points
+        const { rows: [cur] } = await client.query<{
+          views_count: string | null;
+          reach_count: string | null;
+          likes_count: string | null;
+          comments_count: string | null;
+          shares_count: string | null;
+          saves_count: string | null;
+          metrics_as_of: Date;
+          trend_points: unknown;
+        }>(`
+          SELECT views_count::text, reach_count::text, likes_count::text,
+                 comments_count::text, shares_count::text, saves_count::text,
+                 metrics_as_of, trend_points
             FROM channels.post_metrics_current
            WHERE workspace_id = $1 AND task_id = $2
            FOR UPDATE
         `, [workspaceId, taskId]);
         if (cur) {
-          const patched = patchLatestTrendPointViews(cur.trend_points, insights.postMediaView);
+          if (capturedAt.getTime() >= cur.metrics_as_of.getTime()) {
+            const publishedAt = stateRow?.published_at ?? capturedAt;
+            const currentCore: NormalizedCoreMetrics = {
+              viewsCount: nullableBigIntNumber(cur.views_count),
+              reachCount: nullableBigIntNumber(cur.reach_count),
+              likesCount: nullableBigIntNumber(cur.likes_count),
+              commentsCount: nullableBigIntNumber(cur.comments_count),
+              sharesCount: nullableBigIntNumber(cur.shares_count),
+              savesCount: nullableBigIntNumber(cur.saves_count),
+            };
+            const reconciled = reconcileCurrentIntoTrendPoints(
+              cur.trend_points,
+              publishedAt,
+              cur.metrics_as_of,
+              currentCore,
+            );
+            const nextTrend = mergeTrendPoint(reconciled, publishedAt, capturedAt, {
+              viewsCount: insights.postMediaView,
+              reachCount: null,
+              likesCount: null,
+              commentsCount: null,
+              sharesCount: null,
+              savesCount: null,
+            });
+            await client.query(`
+              UPDATE channels.post_metrics_current
+                 SET views_count = COALESCE($3, views_count),
+                     platform_metrics = platform_metrics || $4::jsonb,
+                     trend_points = $5::jsonb,
+                     updated_at = now()
+               WHERE workspace_id = $1 AND task_id = $2
+            `, [workspaceId, taskId, insights.postMediaView, JSON.stringify(insights), JSON.stringify(nextTrend)]);
+            return;
+          }
           await client.query(`
             UPDATE channels.post_metrics_current
-               SET views_count = COALESCE($3, views_count),
+               SET views_count = COALESCE(views_count, $3),
                    platform_metrics = platform_metrics || $4::jsonb,
-                   trend_points = $5::jsonb,
                    updated_at = now()
              WHERE workspace_id = $1 AND task_id = $2
-          `, [workspaceId, taskId, insights.postMediaView, JSON.stringify(insights), JSON.stringify(patched)]);
+          `, [workspaceId, taskId, insights.postMediaView, JSON.stringify(insights)]);
           return;
         }
       }
@@ -1278,16 +1361,16 @@ export class PostEngagementRepository {
 
     let history: PostMetricHistoryPoint[];
     if (hasV26) {
-      history = toHistoryPoints(row.trend_points);
-      if (history.length === 0 && core && row.metrics_as_of) {
-        history = [{
-          bucketAt: row.metrics_as_of.toISOString(),
-          ...core,
-        }];
-      }
+      const reconciled = reconcileCurrentIntoTrendPoints(
+        row.trend_points,
+        row.published_at,
+        row.metrics_as_of,
+        core,
+      );
+      history = toHistoryPoints(reconciled);
     } else {
       const { rows: historyRows } = await this.database.query<{
-        bucket_at: Date;
+        captured_at: Date;
         views_count: string | null;
         reach_count: string | null;
         likes_count: string | null;
@@ -1295,15 +1378,15 @@ export class PostEngagementRepository {
         shares_count: string | null;
         saves_count: string | null;
       }>(`
-        SELECT bucket_at, views_count::text, reach_count::text, likes_count::text,
+        SELECT captured_at, views_count::text, reach_count::text, likes_count::text,
                comments_count::text, shares_count::text, saves_count::text
           FROM channels.post_metrics_history
          WHERE workspace_id = $1 AND task_id = $2
-         ORDER BY bucket_at ASC
+         ORDER BY captured_at ASC
          LIMIT 120
       `, [workspaceId, taskId]);
       history = historyRows.map((h) => ({
-        bucketAt: h.bucket_at.toISOString(),
+        bucketAt: h.captured_at.toISOString(),
         viewsCount: nullableBigIntNumber(h.views_count),
         reachCount: nullableBigIntNumber(h.reach_count),
         likesCount: nullableBigIntNumber(h.likes_count),

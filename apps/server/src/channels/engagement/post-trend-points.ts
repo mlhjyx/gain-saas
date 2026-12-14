@@ -27,6 +27,7 @@ export const TREND_SLOT_ORDER = [
 export type TrendSlot = (typeof TREND_SLOT_ORDER)[number];
 
 const SLOT_INDEX = new Map<string, number>(TREND_SLOT_ORDER.map((slot, index) => [slot, index]));
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface CompactTrendPoint {
   slot: TrendSlot;
@@ -104,23 +105,34 @@ export function mergeTrendPoint(
   bySlot.set(slot, {
     slot,
     at: atIso,
-    v: core.viewsCount ?? prev?.v ?? null,
-    r: core.reachCount ?? prev?.r ?? null,
-    l: core.likesCount ?? prev?.l ?? null,
-    c: core.commentsCount ?? prev?.c ?? null,
-    sh: core.sharesCount ?? prev?.sh ?? null,
-    sv: core.savesCount ?? prev?.sv ?? null,
+    v: clampCount(core.viewsCount) ?? prev?.v ?? null,
+    r: clampCount(core.reachCount) ?? prev?.r ?? null,
+    l: clampCount(core.likesCount) ?? prev?.l ?? null,
+    c: clampCount(core.commentsCount) ?? prev?.c ?? null,
+    sh: clampCount(core.sharesCount) ?? prev?.sh ?? null,
+    sv: clampCount(core.savesCount) ?? prev?.sv ?? null,
   });
 
   return sortTrendPoints([...bySlot.values()]);
 }
 
-export function patchLatestTrendPointViews(existingRaw: unknown, viewsCount: number): CompactTrendPoint[] {
-  const points = parseStoredTrendPoints(existingRaw);
-  if (points.length === 0) return points;
-  const last = points[points.length - 1]!;
-  points[points.length - 1] = { ...last, v: viewsCount };
-  return points;
+/**
+ * 滚动发布兼容：若 v25 进程在 v26 迁移后更新了 post_metrics_current（未写 trend_points），
+ * 先将较新的 current 快照补齐进对应生命周期槽位，避免混跑期采样断点。
+ */
+export function reconcileCurrentIntoTrendPoints(
+  existingRaw: unknown,
+  publishedAt: Date,
+  currentAsOf: Date | null,
+  currentCore: NormalizedCoreMetrics | null,
+): CompactTrendPoint[] {
+  const existing = parseStoredTrendPoints(existingRaw);
+  if (!currentAsOf || !currentCore) return existing;
+  const latestTrendMs = existing.reduce((max, pt) => Math.max(max, Date.parse(pt.at)), -Infinity);
+  if (currentAsOf.getTime() > latestTrendMs) {
+    return mergeTrendPoint(existing, publishedAt, currentAsOf, currentCore);
+  }
+  return existing;
 }
 
 export function toHistoryPoints(raw: unknown): PostMetricHistoryPoint[] {
@@ -143,13 +155,22 @@ function sortTrendPoints(points: CompactTrendPoint[]): CompactTrendPoint[] {
   });
 }
 
+function clampCount(value: number | null): number | null {
+  if (value === null || !Number.isFinite(value) || value < 0) return null;
+  return value > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : Math.trunc(value);
+}
+
 function nullableCount(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return Math.trunc(value);
+    return value > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : Math.trunc(value);
   }
   if (typeof value === 'string' && /^\d+$/.test(value)) {
-    const num = Number(value);
-    return Number.isSafeInteger(num) ? num : null;
+    try {
+      const big = BigInt(value);
+      return big > MAX_SAFE_BIGINT ? Number.MAX_SAFE_INTEGER : Number(big);
+    } catch {
+      return null;
+    }
   }
   return null;
 }
