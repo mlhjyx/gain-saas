@@ -1409,6 +1409,8 @@
       "whatsappReplyBtn": "Reply on WhatsApp",
       "whatsappBtn": "Open WhatsApp",
       "whatsappOpened": "Opened compliant WhatsApp chat and logged touch.",
+      "whatsappPopupBlocked": "Touch was logged, but your browser blocked the popup window. Please allow popups for this site, or click the link below to open WhatsApp manually:",
+      "whatsappManualOpenLink": "Open WhatsApp chat manually",
       "formDesc": "Copies your outreach body and opens the official inquiry form page for direct submission.",
       "formBtn": "Copy copy & open form",
       "formCopiedAndOpened": "Copied message body, opened contact form, and logged touch.",

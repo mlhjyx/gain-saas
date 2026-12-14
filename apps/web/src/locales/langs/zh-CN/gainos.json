@@ -1409,6 +1409,8 @@
       "whatsappReplyBtn": "在 WhatsApp 回复原会话",
       "whatsappBtn": "打开 WhatsApp",
       "whatsappOpened": "已打开合规 WhatsApp 对话并记录触达。",
+      "whatsappPopupBlocked": "触达记录已保存，但浏览器拦截了新窗口弹出。请允许本站弹出窗口，或点击下方链接手动打开 WhatsApp：",
+      "whatsappManualOpenLink": "手动打开 WhatsApp 对话",
       "formDesc": "一键复制外联正文并直达对方官网联系或询盘表单页，粘贴即可提交。",
       "formBtn": "复制正文并打开表单",
       "formCopiedAndOpened": "已复制外联正文并打开官网表单，同时记入触达记录。",

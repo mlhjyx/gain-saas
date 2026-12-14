@@ -148,6 +148,7 @@ const touchOutcome = ref<'OPENED' | 'REPLIED' | 'SENT'>('SENT');
 const touchNote = ref('');
 const recordingTouch = ref(false);
 const whatsappError = ref<string | null>(null);
+const whatsappFallbackHref = ref<string | null>(null);
 
 const companyName = computed(() => props.pkg.company.name || '');
 const countryCode = computed(() => props.pkg.company.country ?? '');
@@ -731,6 +732,7 @@ async function runComplianceCheck(): Promise<void> {
   serverCheck.value = null;
   publishedCheck.value = null;
   whatsappError.value = null;
+  whatsappFallbackHref.value = null;
   verifiedInboundWhatsapp.value = { ...EMPTY_VERIFIED_INBOUND };
   if (contactsLoading.value) return;
 
@@ -981,18 +983,44 @@ async function openWhatsapp(): Promise<void> {
   const href = whatsappHref.value;
   const seq = complianceCheckSeq;
   whatsappError.value = null;
+  whatsappFallbackHref.value = null;
   touchChannel.value = 'whatsapp';
-  // S-114：先由服务端核实并落库触达记录，成功后再打开 WhatsApp；服务端拒绝时不打开外部链接并提示原因。
+  // 同步在用户点击事件内打开占位窗口，避免 await 服务端核实后被 Safari / Chrome 弹窗拦截。
+  // 不在 windowFeatures 中传 noopener（按规范传 noopener 会使返回值恒为 null），核实通过后再置 w.opener = null。
+  const w = window.open('', '_blank');
+  // S-114：先由服务端核实并落库触达记录；拒绝或出错时关闭占位窗口并提示原因。
   const result = await saveTouch('whatsapp', 'OPENED', undefined, true);
   if (!result.ok) {
+    try {
+      w?.close();
+    } catch {
+      // ignore close errors
+    }
     const reason = result.errorMessage || $t('gainos.leads.t0.reason.whatsappBlocked');
     whatsappError.value = reason;
     feedback.message.error(reason);
     return;
   }
-  if (!mountedReady.value || seq !== complianceCheckSeq) return;
-  window.open(href, '_blank', 'noopener,noreferrer');
-  feedback.message.success($t('gainos.leads.t0.whatsappOpened'));
+  if (!mountedReady.value || seq !== complianceCheckSeq) {
+    try {
+      w?.close();
+    } catch {
+      // ignore close errors
+    }
+    return;
+  }
+  if (w && !w.closed) {
+    try {
+      w.opener = null;
+      w.location.href = href;
+      feedback.message.success($t('gainos.leads.t0.whatsappOpened'));
+      return;
+    } catch {
+      // 若浏览器禁止脚本改写新窗口地址，降级为展示手动点击链接。
+    }
+  }
+  whatsappFallbackHref.value = href;
+  feedback.message.warning($t('gainos.leads.t0.whatsappPopupBlocked'));
 }
 
 async function openFormWithCopy(): Promise<void> {
@@ -1449,6 +1477,27 @@ onBeforeUnmount(() => {
             show-icon
             type="error"
           />
+          <Alert
+            v-else-if="whatsappFallbackHref"
+            :message="$t('gainos.leads.t0.whatsappPopupBlocked')"
+            class="mt-2"
+            data-gs="t0-whatsapp-popup-blocked"
+            role="status"
+            show-icon
+            type="warning"
+          >
+            <template #description>
+              <a
+                :href="whatsappFallbackHref"
+                class="font-medium underline"
+                data-gs="t0-whatsapp-manual-link"
+                rel="noopener noreferrer"
+                target="_blank"
+              >
+                {{ $t('gainos.leads.t0.whatsappManualOpenLink') }}
+              </a>
+            </template>
+          </Alert>
         </div>
 
         <!-- 4. Website Contact Form -->
