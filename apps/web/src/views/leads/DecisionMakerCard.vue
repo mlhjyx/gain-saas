@@ -18,6 +18,7 @@ import type {
   ContactEnrichmentQualityFactView,
   ContactEnrichmentResultView,
   ContactEvidence,
+  ContactLookupRequestView,
   LeadPackage,
   WorkspaceSuppressionChannelType,
 } from '#/api/gainos';
@@ -103,6 +104,8 @@ interface DialogState {
 }
 
 const detail = ref<CanonicalCompanyDetail | null>(null);
+const pendingLookupRequests = ref<ContactLookupRequestView[]>([]);
+const lookupDecisionBusy = ref<string | null>(null);
 const loading = ref(false);
 let loadSequence = 0;
 const loadError = ref<{ code?: string; title: string; next?: string } | null>(null);
@@ -728,6 +731,7 @@ async function load(options: { silent?: boolean } = {}): Promise<void> {
     detail.value = currentDetail;
     loadError.value = null;
     await loadEnrichmentState({ silent });
+    await loadPendingLookupRequests();
   } catch (error) {
     if (sequence !== loadSequence) return;
     if (!silent) {
@@ -736,6 +740,68 @@ async function load(options: { silent?: boolean } = {}): Promise<void> {
     }
   } finally {
     if (sequence === loadSequence && !silent) loading.value = false;
+  }
+}
+
+async function loadPendingLookupRequests(): Promise<void> {
+  if (!isAdmin.value || !props.lead?.lead_id) {
+    pendingLookupRequests.value = [];
+    return;
+  }
+  try {
+    const rows = await gainosApi.listContactLookupRequests({
+      leadId: props.lead.lead_id,
+    });
+    pendingLookupRequests.value = (Array.isArray(rows) ? rows : []).filter((row) =>
+      row.status === 'PENDING_APPROVAL' || row.status === 'EXECUTING' || row.status === 'EXECUTION_UNCERTAIN',
+    );
+  } catch {
+    pendingLookupRequests.value = [];
+  }
+}
+
+async function decideMemberLookupRequest(
+  requestId: string,
+  action: 'approve' | 'approve_run' | 'reject' | 'verify_close' | 'retry',
+): Promise<void> {
+  if (lookupDecisionBusy.value) return;
+  lookupDecisionBusy.value = requestId;
+  actionError.value = null;
+  try {
+    if (action === 'reject') {
+      await gainosApi.rejectContactLookupRequest(requestId);
+      setNotice($t('gainosContactOverview.member.adminRejectedNotice'), 'info');
+    } else if (action === 'verify_close') {
+      await gainosApi.closeUncertainContactLookupRequest(requestId);
+      setNotice($t('gainosContactOverview.member.adminVerifiedClosedNotice'), 'success');
+    } else if (action === 'retry') {
+      await gainosApi.retryUncertainContactLookupRequest(requestId);
+      setNotice($t('gainosContactOverview.member.adminRetriedNotice'), 'success');
+      emit('enrichment-updated');
+      await load({ silent: true });
+    } else {
+      await gainosApi.approveContactLookupRequest(requestId, {
+        executeNow: action === 'approve_run',
+      });
+      setNotice(
+        $t(
+          action === 'approve_run'
+            ? 'gainosContactOverview.member.adminExecutedNotice'
+            : 'gainosContactOverview.member.adminApprovedNotice',
+        ),
+        'success',
+      );
+      if (action === 'approve_run') {
+        emit('enrichment-updated');
+        await load({ silent: true });
+      }
+    }
+    await loadPendingLookupRequests();
+  } catch (err) {
+    actionError.value = failureText(err);
+    await loadPendingLookupRequests();
+  } finally {
+    lookupDecisionBusy.value = null;
   }
 }
 
@@ -1101,6 +1167,95 @@ defineExpose({
         show-icon
         @close="notice = null"
       />
+
+      <GsCard
+        v-if="isAdmin && pendingLookupRequests.length > 0"
+        data-gs="admin-contact-lookup-requests"
+        padding="14px 18px"
+      >
+        <div class="grid gap-2.5">
+          <strong class="text-sm">
+            {{ $t('gainosContactOverview.member.adminPendingTitle', { count: pendingLookupRequests.length }) }}
+          </strong>
+          <ul class="m-0 grid list-none gap-2 p-0">
+            <li
+              v-for="reqItem in pendingLookupRequests"
+              :key="reqItem.id"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--gs-border)] px-3 py-2 text-xs"
+            >
+              <div class="grid gap-0.5">
+                <span>
+                  {{ reqItem.actionKind }} · {{ formatDateTime(reqItem.createdAt) }}
+                  <GsTag
+                    v-if="reqItem.status !== 'PENDING_APPROVAL'"
+                    class="ml-1.5"
+                    :tone="reqItem.status === 'EXECUTION_UNCERTAIN' ? 'warning' : 'info'"
+                  >
+                    {{ $t(`gainosContactOverview.member.lookupStatus.${reqItem.status}` as Parameters<typeof $t>[0]) }}
+                  </GsTag>
+                </span>
+                <span v-if="reqItem.note" class="text-[var(--gs-fg-muted)]">{{ reqItem.note }}</span>
+                <span
+                  v-if="reqItem.status === 'EXECUTION_UNCERTAIN'"
+                  class="text-[var(--gs-warning-fg,#b45309)]"
+                  data-gs="admin-lookup-uncertain-hint"
+                >
+                  {{ $t('gainosContactOverview.member.adminUncertainHint') }}
+                </span>
+              </div>
+              <Space v-if="reqItem.status === 'PENDING_APPROVAL'" :size="6" wrap>
+                <Button
+                  :loading="lookupDecisionBusy === reqItem.id"
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  data-gs="admin-lookup-approve-run"
+                  size="small"
+                  type="primary"
+                  @click="decideMemberLookupRequest(reqItem.id, 'approve_run')"
+                >
+                  {{ $t('gainosContactOverview.member.adminApproveRun') }}
+                </Button>
+                <Button
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  size="small"
+                  @click="decideMemberLookupRequest(reqItem.id, 'approve')"
+                >
+                  {{ $t('gainosContactOverview.member.adminApproveOnly') }}
+                </Button>
+                <Button
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  danger
+                  size="small"
+                  @click="decideMemberLookupRequest(reqItem.id, 'reject')"
+                >
+                  {{ $t('gainosContactOverview.member.adminReject') }}
+                </Button>
+              </Space>
+              <Space v-else-if="reqItem.status === 'EXECUTION_UNCERTAIN'" :size="6" wrap>
+                <Button
+                  :loading="lookupDecisionBusy === reqItem.id"
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  data-gs="admin-lookup-verify-close"
+                  size="small"
+                  @click="decideMemberLookupRequest(reqItem.id, 'verify_close')"
+                >
+                  {{ $t('gainosContactOverview.member.adminVerifyClose') }}
+                </Button>
+                <Button
+                  v-if="reqItem.actionKind === 'discover' || reqItem.actionKind === 'enrich'"
+                  :loading="lookupDecisionBusy === reqItem.id"
+                  :disabled="Boolean(lookupDecisionBusy)"
+                  data-gs="admin-lookup-retry-idempotent"
+                  size="small"
+                  type="primary"
+                  @click="decideMemberLookupRequest(reqItem.id, 'retry')"
+                >
+                  {{ $t('gainosContactOverview.member.adminRetryIdempotent') }}
+                </Button>
+              </Space>
+            </li>
+          </ul>
+        </div>
+      </GsCard>
 
       <!-- 公司官方公开渠道与社媒（当外层线索详情页已独立渲染公开渠道时，避免重复展示） -->
       <GsCard v-if="!hideOfficialChannels && hasOfficialChannels" data-gs="official-channels" padding="18px 24px">

@@ -503,6 +503,147 @@ export interface LeadPackage {
   evidence?: Array<{ field: string; source_url: string; fetched_at: string }>;
   sanctions?: { status: string; screened_at: string | null };
   valid_until?: string | null;
+  /** S-154：服务端返回的成员权限元信息（公司公开渠道对全空间成员开放，不因未分配收窄）。 */
+  memberContactAccess?: {
+    assigned: boolean;
+    hasAssignedOwner?: boolean;
+    canAccessLead?: boolean;
+    channelsRestrictedByAssignment: boolean;
+  };
+}
+
+export interface OnboardingSuggestionPayload {
+  name?: string;
+  website?: string;
+  industry?: string;
+  industryCode?: string;
+  targetMarkets?: string[];
+  products?: string[];
+  productDescription?: string;
+  businessEmail?: string;
+}
+
+export interface OnboardingSuggestionInput extends OnboardingSuggestionPayload {
+  companyId?: string | null;
+  expectedVersion?: number;
+  kind?: 'onboarding' | 'profile_update';
+  note?: string;
+}
+
+export interface OnboardingSuggestionView {
+  id: string;
+  companyId: string | null;
+  baseVersion?: number | null;
+  kind: 'onboarding' | 'profile_update' | string;
+  payload: OnboardingSuggestionPayload;
+  note: string | null;
+  status: 'PENDING' | 'APPLYING' | 'APPROVED' | 'REJECTED' | string;
+  submitterUserId: string;
+  decidedByUserId: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberPublicRoleView {
+  id: string;
+  title: string | null;
+  department: string | null;
+  seniority: string | null;
+  hasVerifiedContactPoint: boolean;
+}
+
+export interface MemberPublicSourceView {
+  field: string;
+  sourceUrl: string;
+  fetchedAt: string | null;
+}
+
+export interface ContactLookupRequestView {
+  id: string;
+  leadId: string;
+  canonicalCompanyId: string;
+  companyName: string | null;
+  requesterUserId: string;
+  actionKind: 'discover' | 'enrich' | 'verify' | string;
+  note: string | null;
+  status:
+    | 'REUSED_EXISTING'
+    | 'PENDING_APPROVAL'
+    | 'EXECUTING'
+    | 'APPROVED'
+    | 'EXECUTED'
+    | 'EXECUTION_UNCERTAIN'
+    | 'VERIFIED_CLOSED'
+    | 'REJECTED'
+    | string;
+  reusedCount: number;
+  reusedSummary: { publicRoleCount?: number; companyChannelCount?: number } | null;
+  requiresPaidExecution: boolean;
+  decidedByUserId: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  executedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberLeadContactsView {
+  leadId: string;
+  canonicalCompanyId: string | null;
+  assigned: boolean;
+  hasAssignedOwner?: boolean;
+  canAccessLead?: boolean;
+  restricted: boolean;
+  personalContactsAllowed: boolean;
+  roles: MemberPublicRoleView[];
+  sources: MemberPublicSourceView[];
+  companyChannels: Array<{
+    channel: string;
+    value: string;
+    status: string;
+    sourceUrl: string | null;
+    phoneExt: string | null;
+  }>;
+  socialProfiles: Array<{
+    platform: string;
+    url: string;
+    source: string | null;
+  }>;
+  publishedNumberSummary: PublishedNumberSummary | null;
+  lookupRequests: ContactLookupRequestView[];
+}
+
+export interface MemberWeeklySummaryItem {
+  leadId: string;
+  icpId: string;
+  companyName: string;
+  domain: string | null;
+  country: string | null;
+  engagementState: string;
+  deliveredAt: string;
+  publicRoleCount: number;
+  hasCompanyChannel: boolean;
+  contacted: boolean;
+}
+
+export interface MemberWeeklySummaryView {
+  week: string;
+  rangeStart: string;
+  rangeEnd: string;
+  scope: 'assigned_member' | 'workspace';
+  desensitized: boolean;
+  exportAllowed: boolean;
+  summary: {
+    assignedEngagementsTotal: number;
+    activeEngagementsCount: number;
+    assignedLeadsTotal: number;
+    weekDeliveredCount: number;
+    weekContactedCount: number;
+    weekPurchaseProjectsCount: number;
+  };
+  items: MemberWeeklySummaryItem[];
 }
 
 export interface LeadQueueCounts {
@@ -1272,6 +1413,105 @@ export const gainosApi = {
       `/companies/${companyId}/profile-suggestions/${suggestionId}/${decision}`,
       {},
       { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  submitOnboardingSuggestion: (input: OnboardingSuggestionInput) =>
+    requestClient.post<OnboardingSuggestionView>(
+      '/onboarding/suggestions',
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  onboardingSuggestions: (params: { companyId?: string; status?: 'APPROVED' | 'PENDING' | 'REJECTED' } = {}) =>
+    requestClient.get<OnboardingSuggestionView[]>(
+      '/onboarding/suggestions',
+      { params, silentErrorToast: true } as Record<string, unknown>,
+    ),
+  reviewOnboardingSuggestion: (
+    suggestionId: string,
+    decision: 'approve' | 'reject',
+    input: { decisionNote?: string; expectedVersion?: number } = {},
+  ) =>
+    requestClient.post<
+      OnboardingSuggestionView & {
+        appliedToEngine?: boolean;
+        requiresManualOnboarding?: boolean;
+        unappliedFields?: string[];
+        updatedCompanyVersion?: number;
+      }
+    >(
+      `/onboarding/suggestions/${encodeURIComponent(suggestionId)}/${decision}`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  memberLeadContacts: (leadId: string) =>
+    requestClient.get<MemberLeadContactsView>(
+      `/followup/leads/${encodeURIComponent(leadId)}/member-contacts`,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  createContactLookupRequest: (
+    leadId: string,
+    input: { actionKind?: 'discover' | 'enrich' | 'verify'; note?: string; requestFreshPaid?: boolean } = {},
+  ) =>
+    requestClient.post<{
+      deduplicated: boolean;
+      request: ContactLookupRequestView;
+      reusedExisting: boolean;
+      roles: MemberPublicRoleView[];
+    }>(
+      `/followup/leads/${encodeURIComponent(leadId)}/contact-lookup-requests`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  listContactLookupRequests: (params: { leadId?: string; status?: string } = {}) =>
+    requestClient.get<ContactLookupRequestView[]>(
+      '/followup/contact-lookup-requests',
+      { params, silentErrorToast: true } as Record<string, unknown>,
+    ),
+  approveContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string; executeNow?: boolean } = {},
+  ) =>
+    requestClient.post<{ executionResult?: unknown; request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/approve`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  rejectContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/reject`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  closeUncertainContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/close`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  retryUncertainContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ executionResult?: unknown; request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/retry`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  assignEngagementOwner: (engagementId: string, ownerMembershipId: string | null) =>
+    requestClient.post<{ id: string; ownerMembershipId: string | null; updatedAt: string }>(
+      `/followup/engagements/${encodeURIComponent(engagementId)}/owner`,
+      { ownerMembershipId },
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  getMemberWeeklySummary: (params: { icpId?: string; week?: string } = {}) =>
+    requestClient.get<MemberWeeklySummaryView>(
+      '/followup/reports/weekly-summary',
+      { params, silentErrorToast: true } as Record<string, unknown>,
     ),
   /** 只读获取企业官网理解预览（含受控行业词表与 partial 标记；不触发模型调用）。 */
   companyUnderstandingPreview: (companyId: string) =>

@@ -1549,14 +1549,19 @@ async function saveEdit(): Promise<void> {
   editSaving.value = true;
   try {
     if (!isAdmin.value) {
-      if (company.version === undefined) {
-        editError.value = $t('gainos.companies.profileVersionUnavailable');
-        return;
+      if (company.status === 'DRAFT' && company.version !== undefined) {
+        await gainosApi.submitCompanyProfileSuggestion(companyId, {
+          ...payload,
+          expectedVersion: company.version,
+        });
+      } else {
+        await gainosApi.submitOnboardingSuggestion({
+          ...payload,
+          companyId,
+          ...(company.version !== undefined ? { expectedVersion: company.version } : {}),
+          kind: 'profile_update',
+        });
       }
-      await gainosApi.submitCompanyProfileSuggestion(companyId, {
-        ...payload,
-        expectedVersion: company.version,
-      });
       editOpen.value = false;
       createdNotice.value = $t('gainos.companies.profileSuggestionSubmitted');
       return;
@@ -2349,6 +2354,13 @@ onUnmounted(() => {
               @click="profileSuggestionsCompanyId = primaryCompany.id ?? null"
             >
               {{ $t('gainos.companies.reviewProfileSuggestions') }}
+            </Button>
+            <Button
+              v-else-if="primaryCompany.id"
+              data-gs="member-suggest-profile-btn"
+              @click="openEdit(primaryCompany)"
+            >
+              {{ $t('gainosOb.setup.suggestProfileBtn') }}
             </Button>
             <Button
               v-if="isAdmin && primaryCompany.id"

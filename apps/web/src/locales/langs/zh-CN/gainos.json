@@ -738,6 +738,7 @@
     "profileVersionUnavailable": "暂时无法读取档案版本，请刷新页面后重试。",
     "profileSuggestionSubmitted": "已提交档案建议，等待管理员审核。",
     "profileSuggestionApproved": "已批准建议并更新公司档案。",
+    "profileSuggestionPartialApplied": "已写入企业档案基础字段；以下字段需在企业档案中单独补充：{fields}。",
     "profileSuggestionRejected": "已驳回档案建议。",
     "profileSuggestionsEmpty": "暂无待审档案建议",
     "profileSuggestionStale": "档案已变更。请驳回这条建议，并按当前档案重新提交。",

@@ -17,6 +17,7 @@ import type {
   ContactEnrichmentResultView,
   LeadDecisionInput,
   LeadPackage,
+  MemberLeadContactsView,
   PromoteQgoInput,
   QgoView,
   T0TouchRecord,
@@ -164,7 +165,104 @@ const pkg = ref<LeadPackage | null>(null);
 const suppressionVersion = ref(0);
 const channelPackage = computed(() => pkg.value && deliveredCompanyPackage(pkg.value));
 const contactRestricted = computed(() => pkg.value ? !hasPublicContactAccess(pkg.value) : false);
+const memberContacts = ref<MemberLeadContactsView | null>(null);
+const memberContactsLoading = ref(false);
+const memberContactsForbidden = ref(false);
+const memberLookupBusy = ref<'reuse' | 'paid' | null>(null);
+const memberLookupNotice = ref<{ tone: 'info' | 'success' | 'warning'; text: string } | null>(null);
+const memberLookupError = ref<string | null>(null);
+let memberContactsSeq = 0;
+
+const memberCanAccessDecisionMakers = computed(() => {
+  if (isAdmin.value) return true;
+  if (memberContactsForbidden.value) return false;
+  const access = pkg.value?.memberContactAccess;
+  if (access) {
+    if (typeof access.canAccessLead === 'boolean') return access.canAccessLead;
+    return access.assigned || !access.hasAssignedOwner;
+  }
+  if (memberContacts.value) {
+    if (typeof memberContacts.value.canAccessLead === 'boolean') return memberContacts.value.canAccessLead;
+    return memberContacts.value.assigned || !memberContacts.value.hasAssignedOwner;
+  }
+  return true;
+});
 const canReadNamedContacts = computed(() => isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
+
+async function loadMemberContacts(options: { silent?: boolean } = {}): Promise<void> {
+  await ensureLoaded();
+  const seq = ++memberContactsSeq;
+  const id = pkg.value?.lead_id;
+  if (isAdmin.value || !id) {
+    memberContacts.value = null;
+    memberContactsForbidden.value = false;
+    memberContactsLoading.value = false;
+    return;
+  }
+  if (pkg.value?.memberContactAccess?.canAccessLead === false) {
+    memberContacts.value = null;
+    memberContactsForbidden.value = true;
+    memberContactsLoading.value = false;
+    return;
+  }
+  if (!options.silent) memberContactsLoading.value = true;
+  try {
+    const res = await gainosApi.memberLeadContacts(id);
+    if (seq !== memberContactsSeq || disposed) return;
+    memberContacts.value = res;
+    memberContactsForbidden.value = res.canAccessLead === false;
+  } catch (err) {
+    if (seq !== memberContactsSeq || disposed) return;
+    const status = (err as { response?: { status?: number } })?.response?.status;
+    if (status === 403) {
+      memberContactsForbidden.value = true;
+      memberContacts.value = null;
+    }
+  } finally {
+    if (seq === memberContactsSeq && !options.silent) memberContactsLoading.value = false;
+  }
+}
+
+async function submitMemberContactLookup(requestFreshPaid: boolean): Promise<void> {
+  const id = pkg.value?.lead_id;
+  if (!id || memberLookupBusy.value) return;
+  memberLookupBusy.value = requestFreshPaid ? 'paid' : 'reuse';
+  memberLookupError.value = null;
+  memberLookupNotice.value = null;
+  try {
+    const res = await gainosApi.createContactLookupRequest(id, {
+      actionKind: 'discover',
+      requestFreshPaid,
+    });
+    if (res.reusedExisting) {
+      memberLookupNotice.value = {
+        tone: 'success',
+        text: $t('gainosContactOverview.member.lookupReusedNotice', { count: res.roles.length }),
+      };
+    } else if (res.deduplicated) {
+      memberLookupNotice.value = {
+        tone: 'info',
+        text: $t('gainosContactOverview.member.lookupDeduplicatedNotice'),
+      };
+    } else {
+      memberLookupNotice.value = {
+        tone: 'info',
+        text: $t('gainosContactOverview.member.lookupSubmittedNotice'),
+      };
+    }
+    await loadMemberContacts({ silent: true });
+  } catch (err) {
+    memberLookupError.value = failureText(err).title;
+  } finally {
+    memberLookupBusy.value = null;
+  }
+}
+
+function memberLookupStatusLabel(status: string): string {
+  const key = `gainosContactOverview.member.lookupStatus.${status}` as Parameters<typeof $t>[0];
+  const translated = $t(key);
+  return translated === key ? status : translated;
+}
 const loading = ref(true);
 let packageLoadSequence = 0;
 const error = ref<{ next?: string; title: string } | null>(null);
@@ -997,6 +1095,7 @@ async function load(options: { background?: boolean } = {}): Promise<void> {
       void loadCompanyIntel(leadPackage?.company?.canonical_company_id);
     }
     void loadInspectorContacts({ silent: background });
+    void loadMemberContacts({ silent: background });
     await probeRunStreaming(leadPackage);
   } catch (err) {
     if (sequence !== packageLoadSequence || requestedLeadId !== leadId.value || disposed) return;
@@ -1824,6 +1923,171 @@ watch(leadId, () => {
                   <GsCard padding="20px">
                     <LeadContactCompany :key="pkg.lead_id" :lead="pkg" />
                   </GsCard>
+                  <Alert
+                    v-if="accessLoaded && !isAdmin && !memberCanAccessDecisionMakers"
+                    :description="$t('gainosContactOverview.member.unassignedDesc')"
+                    :message="$t('gainosContactOverview.member.unassignedTitle')"
+                    data-gs="member-lead-unassigned-notice"
+                    show-icon
+                    type="info"
+                  />
+                  <GsCard
+                    v-else-if="!isAdmin && !contactRestricted"
+                    data-gs="member-decision-makers"
+                    padding="20px"
+                  >
+                      <div class="grid gap-4">
+                        <header class="flex flex-wrap items-start justify-between gap-3">
+                          <div class="grid gap-1">
+                            <h3 class="m-0 text-base font-semibold">
+                              {{ $t('gainosContactOverview.member.rolesTitle') }}
+                            </h3>
+                            <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
+                              {{ $t('gainosContactOverview.member.rolesSubtitle') }}
+                            </p>
+                          </div>
+                          <Space :size="8" wrap>
+                            <Button
+                              :loading="memberLookupBusy === 'reuse'"
+                              :disabled="Boolean(memberLookupBusy)"
+                              data-gs="member-contact-lookup-btn"
+                              size="small"
+                              type="primary"
+                              @click="submitMemberContactLookup(false)"
+                            >
+                              {{ $t('gainosContactOverview.member.lookupReuseBtn') }}
+                            </Button>
+                            <Button
+                              :loading="memberLookupBusy === 'paid'"
+                              :disabled="Boolean(memberLookupBusy)"
+                              data-gs="member-contact-lookup-paid-btn"
+                              size="small"
+                              @click="submitMemberContactLookup(true)"
+                            >
+                              {{ $t('gainosContactOverview.member.lookupRequestPaidBtn') }}
+                            </Button>
+                          </Space>
+                        </header>
+
+                        <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
+                          {{ $t('gainosContactOverview.member.lookupHint') }}
+                        </p>
+
+                        <Alert
+                          v-if="memberLookupNotice"
+                          :message="memberLookupNotice.text"
+                          :type="memberLookupNotice.tone"
+                          data-gs="member-lookup-notice"
+                          show-icon
+                        />
+                        <Alert
+                          v-if="memberLookupError"
+                          :message="memberLookupError"
+                          data-gs="member-lookup-error"
+                          show-icon
+                          type="error"
+                        />
+
+                        <p v-if="memberContactsLoading" class="m-0 text-sm text-[var(--gs-fg-muted)]">
+                          {{ $t('gainos.common.loading') }}
+                        </p>
+                        <ul
+                          v-else-if="memberContacts?.roles?.length"
+                          class="m-0 grid list-none gap-2.5 p-0"
+                          data-gs="member-public-roles-list"
+                        >
+                          <li
+                            v-for="role in memberContacts.roles"
+                            :key="role.id"
+                            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] px-3.5 py-2.5"
+                            data-gs="member-public-role-item"
+                          >
+                            <div class="grid gap-0.5">
+                              <strong class="text-sm font-medium text-[var(--gs-fg)]">
+                                {{ role.title || role.department || $t('gainosContactOverview.member.roleFallback') }}
+                              </strong>
+                              <span v-if="role.department || role.seniority" class="text-xs text-[var(--gs-fg-muted)]">
+                                {{ [role.department, role.seniority].filter(Boolean).join(' · ') }}
+                              </span>
+                            </div>
+                            <GsTag :tone="role.hasVerifiedContactPoint ? 'info' : 'neutral'">
+                              {{
+                                role.hasVerifiedContactPoint
+                                  ? $t('gainosContactOverview.member.verifiedChannelHint')
+                                  : $t('gainosContactOverview.member.unverifiedChannelHint')
+                              }}
+                            </GsTag>
+                          </li>
+                        </ul>
+                        <p v-else class="m-0 text-sm text-[var(--gs-fg-muted)]">
+                          {{ $t('gainosContactOverview.member.rolesEmpty') }}
+                        </p>
+
+                        <div
+                          v-if="memberContacts?.sources?.length"
+                          class="grid gap-1.5 border-t border-[var(--gs-divider)] pt-3"
+                          data-gs="member-public-sources"
+                        >
+                          <p class="m-0 text-xs font-medium text-[var(--gs-fg-muted)]">
+                            {{ $t('gainosContactOverview.member.sourcesTitle') }}
+                          </p>
+                          <ul class="m-0 grid list-none gap-1 p-0 text-xs">
+                            <li
+                              v-for="(src, idx) in memberContacts.sources.slice(0, 10)"
+                              :key="`msrc-${idx}`"
+                              class="flex flex-wrap items-center gap-2"
+                            >
+                              <a
+                                :href="src.sourceUrl"
+                                class="break-all text-[var(--gs-accent-fg)] hover:underline"
+                                rel="noopener noreferrer"
+                                target="_blank"
+                              >
+                                {{ src.sourceUrl }}
+                              </a>
+                              <span v-if="src.fetchedAt" class="text-[var(--gs-fg-subtle)]">
+                                {{ formatDate(src.fetchedAt) }}
+                              </span>
+                            </li>
+                          </ul>
+                        </div>
+
+                        <div
+                          v-if="memberContacts?.lookupRequests?.length"
+                          class="grid gap-1.5 border-t border-[var(--gs-divider)] pt-3"
+                          data-gs="member-lookup-requests-list"
+                        >
+                          <p class="m-0 text-xs font-medium text-[var(--gs-fg-muted)]">
+                            {{ $t('gainosContactOverview.member.lookupTitle') }}
+                          </p>
+                          <ul class="m-0 grid list-none gap-1.5 p-0 text-xs">
+                            <li
+                              v-for="reqItem in memberContacts.lookupRequests.slice(0, 5)"
+                              :key="reqItem.id"
+                              class="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--gs-border)] px-2.5 py-1.5"
+                            >
+                              <span>{{ formatDateTime(reqItem.createdAt) }}</span>
+                              <GsTag
+                                :tone="
+                                  reqItem.status === 'EXECUTED'
+                                    || reqItem.status === 'REUSED_EXISTING'
+                                    || reqItem.status === 'VERIFIED_CLOSED'
+                                    ? 'success'
+                                    : reqItem.status === 'REJECTED'
+                                      ? 'danger'
+                                      : reqItem.status === 'EXECUTION_UNCERTAIN'
+                                        ? 'warning'
+                                        : 'info'
+                                "
+                              >
+                                {{ memberLookupStatusLabel(reqItem.status) }}
+                              </GsTag>
+                            </li>
+                          </ul>
+                        </div>
+                      </div>
+                    </GsCard>
+
                   <LeadCompanyChannels
                     :can-manage-suppression="isAdmin"
                     :groups="companyChannelGroups"
@@ -1831,13 +2095,6 @@ watch(leadId, () => {
                     :restricted="contactRestricted"
                     @suppression-updated="onSuppressionUpdated"
                   />
-                  <p
-                    v-if="accessLoaded && !isAdmin && !contactRestricted"
-                    class="m-0 text-sm text-[var(--gs-fg-muted)]"
-                    data-gs="decision-makers-admin-only"
-                  >
-                    {{ $t('gainosContactOverview.adminOnly') }}
-                  </p>
                   <p
                     v-if="!contactRestricted && pkg.published_number_summary && (pkg.published_number_summary.hotline_count || pkg.published_number_summary.unverified_count)"
                     class="m-0 text-sm text-[var(--gs-fg-muted)]" data-gs="published-number-summary"
@@ -1955,7 +2212,7 @@ watch(leadId, () => {
             </TabPane>
           </Tabs>
 
-          <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态。 -->
+          <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态（保留合规拦截提示与全成员可用）。 -->
           <T0OutreachPanel
             v-if="outreachOpenedFor === pkg.lead_id"
             ref="outreachPanel"
@@ -2139,7 +2396,7 @@ watch(leadId, () => {
             </div>
           </section>
 
-          <!-- 全员可见的公司公开渠道摘要 -->
+          <!-- 全空间成员与管理员可见的公司公开渠道摘要（S-154，不因分配收窄） -->
           <section class="ld-insp__sec" data-gs="contact-paths">
             <h2 class="ld-insp__title">{{ $t(pkg.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
             <div v-if="hasAnyContactPath" class="grid gap-2.5">
