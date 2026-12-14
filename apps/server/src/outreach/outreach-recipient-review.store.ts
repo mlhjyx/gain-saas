@@ -1,4 +1,4 @@
-import { corporateEmailDomain, normalizeCompanyKey } from './outreach-company-scope.js';
+import { corporateEmailDomain, normalizeCompanyKey, recipientDomain } from './outreach-company-scope.js';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
@@ -11,6 +11,13 @@ import {
 
 /** 待核与已确认拒联都阻断原发送地址；判为误报的只关闭本条。 */
 export const RECIPIENT_REVIEW_BLOCKING = ['PENDING', 'CONFIRMED'] as const;
+// A dismissed company request cannot undo a personal unsubscribe carried by the same message.
+export const ADDRESS_BLOCKING: Prisma.OutreachRecipientReviewWhereInput = {
+  OR: [
+    { status: { in: [...RECIPIENT_REVIEW_BLOCKING] } },
+    { signals: { array_contains: [{ id: 'personal.suppressed' }] } },
+  ],
+};
 const ADDRESS_PURPOSE = OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_ADDRESS_INDEX;
 
 function fallbackKey(workspaceId: string, email: string): string {
@@ -48,7 +55,7 @@ export async function heldRecipientAddresses(
   const keys = [...byKey.keys()];
   for (let i = 0; i < keys.length; i += 500) {
     const rows = await tx.outreachRecipientReview.findMany({
-      where: { workspaceId, status: { in: [...RECIPIENT_REVIEW_BLOCKING] }, addressKey: { in: keys.slice(i, i + 500) } },
+      where: { workspaceId, ...ADDRESS_BLOCKING, addressKey: { in: keys.slice(i, i + 500) } },
       select: { addressKey: true },
     });
     for (const row of rows) held.add(byKey.get(row.addressKey)!);
@@ -61,14 +68,14 @@ export async function heldRecipientAddresses(
 export async function heldReviewDrafts(
   tx: Prisma.TransactionClient, workspaceId: string,
   drafts: readonly { id: string; recipientEmail: string; companyName?: string | null }[],
-  crypto?: PiiCryptoService,
+  crypto?: PiiCryptoService, masked = false,
 ): Promise<Set<string>> {
-  const addresses = await heldRecipientAddresses(tx, workspaceId, drafts.map(d => d.recipientEmail), crypto);
+  const addresses = masked ? new Set<string>() : await heldRecipientAddresses(tx, workspaceId, drafts.map(d => d.recipientEmail), crypto);
   const held = new Set<string>();
   for (let i = 0; i < drafts.length; i += 500) {
     const candidates = drafts.slice(i, i + 500).map(d => {
       const company = normalizeCompanyKey(d.companyName);
-      const domain = corporateEmailDomain(d.recipientEmail);
+      const domain = recipientDomain(d.recipientEmail);
       return {
         draft: d,
         companies: company ? reviewAddressKeys(crypto, workspaceId, 'company\0' + company) : [],
@@ -76,7 +83,7 @@ export async function heldReviewDrafts(
       };
     });
     const rows = await tx.outreachRecipientReview.findMany({
-      where: { workspaceId, status: { in: [...RECIPIENT_REVIEW_BLOCKING] }, OR: [
+      where: { workspaceId, companyReleasedAt: null, status: { in: [...RECIPIENT_REVIEW_BLOCKING] }, OR: [
         { companyKey: { in: candidates.flatMap(c => c.companies) } },
         { domainKey: { in: candidates.flatMap(c => c.domains) } },
       ] },
@@ -103,6 +110,7 @@ export interface RecipientReviewInput {
   /** 原发送的收件地址。来信 From 与正文中的其他地址一律不作为目标。 */
   readonly recipientEmail: string;
   readonly companyName?: string | null;
+  readonly officialDomain?: string | null;
   readonly contactRef: string;
   readonly contactPointId: string | null;
   readonly batchId: string;
@@ -140,7 +148,7 @@ export async function createRecipientReviewTx(
   const seal = (value: string, purpose: string) => crypto ? crypto.encryptField(workspaceId, value, purpose) : value;
   const excerpt = input.assessment?.excerpt?.trim() || null;
   const company = input.review.company && normalizeCompanyKey(input.companyName);
-  const domain = input.review.company && corporateEmailDomain(email);
+  const domain = input.review.company && corporateEmailDomain(email, input.officialDomain);
   const row = await tx.outreachRecipientReview.create({
     data: {
       workspaceId, status: 'PENDING', kind: input.review.kind,
@@ -166,11 +174,12 @@ export async function createRecipientReviewTx(
     },
     select: { id: true },
   });
+  const refused = input.review.signals.some(s => s.id === 'personal.refused');
   await tx.notification.create({
     data: {
       workspaceId, type: 'outreach.recipient_review.pending', refId: row.id,
-      title: company || domain ? '收到公司拒联请求，已在本空间暂停向该公司发信，请管理员核对原信' : '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
-      titleEn: company || domain ? 'Company email paused in this workspace pending admin review' : 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
+      title: refused ? '对方已拒绝，已停发，可撤回。请管理员核对原信' : company || domain ? '收到公司拒联请求，已在本空间暂停向该公司发信，请管理员核对原信' : '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
+      titleEn: refused ? 'Recipient declined. Sending is blocked until an admin revokes the restriction.' : company || domain ? 'Company email paused in this workspace pending admin review' : 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
     },
   });
   return { id: row.id, created: true };

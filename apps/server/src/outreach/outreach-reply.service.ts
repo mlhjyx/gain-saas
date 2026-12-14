@@ -1,4 +1,4 @@
-import { corporateEmailDomain, normalizeCompanyKey } from './outreach-company-scope.js';
+import { recipientDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
@@ -25,7 +25,7 @@ import {
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
-import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -50,11 +50,8 @@ export interface OutreachReplyInput {
   referredEmails?: readonly string[];
   /** 可选：触发回信的企业名称（用于收到回信后自动刹停同公司其他待发队列）。 */
   companyName?: string | null;
-  /**
-   * 可选：同企业按邮箱域名刹停时依据的地址，未给出时用 recipientEmail。
-   * 收信入口在发件人未核实时传原发送地址，避免按未证实的来信域名停掉其他公司的在途跟进。
-   */
-  companyStopEmail?: string | null;
+  /** 只接受由原交付的公司官网核实过的邮箱域。 */
+  officialDomain?: string | null;
   addressOnly?: boolean;
   /** 可选：入站退信是否为 5.x.x 硬退信（供反馈中继区分硬/软退信）。 */
   hardBounce?: boolean;
@@ -310,7 +307,7 @@ export class OutreachReplyService {
             } as Prisma.InputJsonValue,
           },
         });
-        if ((compliance || (origin && classification === 'NEGATIVE')) && recipientEmail) {
+        if (compliance && recipientEmail) {
           if (actor.kind === 'service' && this.globalSuppression) {
             // 仅服务身份（自动 IMAP 收信 / ARF 投诉回执）走不可撤回的 LEGAL 同步队列。
             suppressionQueueId = await this.globalSuppression.enqueueWorkspaceSuppressionTx(
@@ -378,9 +375,7 @@ export class OutreachReplyService {
           });
           targetCompanyKey = normalizeCompanyKey(histDraft?.companyName);
         }
-        const targetCorpDomain = corporateEmailDomain(
-          input.companyStopEmail !== undefined ? input.companyStopEmail : recipientEmail,
-        );
+        const targetCorpDomain = origin ? input.officialDomain : null;
 
         let after: string | undefined;
         for (;;) {
@@ -419,7 +414,7 @@ export class OutreachReplyService {
                     OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL,
                   )
                 : d.recipientEmail;
-              isSameDomain = corporateEmailDomain(plain) === targetCorpDomain;
+              isSameDomain = recipientDomain(plain) === targetCorpDomain;
             }
             if (isSameContact || (!input.addressOnly && (isSameCompany || isSameDomain))) {
               matchedDraftIds.push(d.id);
@@ -598,11 +593,10 @@ export class OutreachReplyService {
           where: { workspaceId: tenant.workspaceId, replyId: foundReply.id, status: { in: ['PENDING', 'CONFIRMED'] } },
           select: { id: true },
         });
-        // 同一回信地址另有待核或已确认拒联时，较早的回信也不出销售草稿。只按地址精确匹配：
-        // 同公司其他收件人、其他空间都不连带；判为误报的只关闭那一条。
+        // 同一回信地址另有待核或已确认拒联时，较早的回信也不出销售草稿。公司范围同样生效。
         const replyEmail = review ? null : this.decryptReplyRow(tenant.workspaceId, foundReply).recipientEmail;
         const held = replyEmail
-          ? (await heldRecipientAddresses(tx, tenant.workspaceId, [replyEmail], this.crypto)).size > 0
+          ? (await heldReviewDrafts(tx, tenant.workspaceId, [{ id: foundReply.id, recipientEmail: replyEmail, companyName: foundDraft?.companyName }], this.crypto)).size > 0
           : false;
         return {
           reply: foundReply, draft: foundDraft, workspace: foundWorkspace, recipientReview: !!review, addressHeld: held,

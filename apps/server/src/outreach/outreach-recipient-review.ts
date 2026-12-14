@@ -9,7 +9,7 @@
  * - 自动回复里夹带拒联说法。
  * 待核暂停向原发送地址发信，明确全公司请求还限制原公司，裁决权在管理员。本文件只产出规则编号与位置，不做任何写入。
  */
-import { complianceHtmlText, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
+import { complianceHtmlText, hasBuyerRequest, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
 
 export const RECIPIENT_REVIEW_HOLD = 'OUTREACH_RECIPIENT_REVIEW_HOLD';
 export const RECIPIENT_REVIEW_EXCERPT_LIMIT = 4000;
@@ -28,6 +28,8 @@ export interface RecipientReviewSignal {
 export interface RecipientReviewAssessment {
   readonly signals: readonly RecipientReviewSignal[];
   readonly kind: RecipientReviewKind | null;
+  readonly mixed: boolean;
+  readonly routing: boolean;
   readonly longReply: boolean;
   readonly subjectOnly: boolean;
   readonly automatic: boolean;
@@ -106,8 +108,9 @@ const DISCLAIMER =
   /\b(?:click(?: here)?|klicken sie|cliquez|haga clic|clicca|manage (?:your )?(?:preferences|subscription)|newsletter|confidential|privileged|intended (?:only )?for|intended recipient|disclaimer|haftungsausschluss|vertraulich|confidentiel|riservat\w*|privacy (?:policy|notice|statement)|datenschutz(?:erklarung|hinweis\w*)|informationen zum datenschutz|politique de confidentialite|informativa (?:sulla )?privacy|aviso de privacidad|politica de privacidad|this (?:e-?mail|message) (?:was sent|has been sent|is intended|and any attachments))\b|https?:\/\/|\bwww\./u;
 
 // 只删掉否定或陈述性的片段，句中其他说法照常判断。
+const KEEP_CONTACT = /\b(?:do not|don't|never) (?:stop (?:contacting|e-?mailing|writing to) (?:our |the )?(?:company|team|staff|me|us)|(?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company))\b|(?:请)?(?:不要|别|不用)停止(?:联系|给|向)(?:我司|我们公司|我们|我)/gu;
 const NEUTRALIZE: readonly RegExp[] = [
-  /\b(?:do not|don't|never) (?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company)\b/gu,
+  KEEP_CONTACT,
   /\b(?:do not|don't|never) (?:unsubscribe me|delete my (?:personal )?data)\b/gu,
   /(?:请)?(?:不要|别|不用)(?:删除|删掉|清除)我的?(?:邮箱|数据|个人信息)/gu,
   /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella|map)\b/gu,
@@ -123,6 +126,8 @@ const NEUTRALIZE: readonly RegExp[] = [
 type Rule = readonly [id: string, re: RegExp];
 
 const RULES: readonly Rule[] = [
+  ['refusal.stop_contact', /\b(?:non (?:inviatemi|inviateci|scrivetemi|scriveteci|contattarmi|contattarci|scrivermi|contattatemi) piu|non desider(?:o|iamo) (?:piu )?ricevere (?:altre |altro |piu )?(?:e-?mail|messaggi|comunicazioni)|dejen? de (?:enviar|mandar|escribir)(?:me|nos)\b|(?:schreiben|kontaktieren|mailen) sie (?:mir|uns|mich) (?:bitte )?nicht mehr|ne souhait(?:e|ons) plus recevoir (?:vos |d'|de )?(?:e-?mails?|courriels?|messages?)|ne m'(?:ecrivez|envoyez|appelez) plus|ne plus m'(?:ecrire|envoyer|appeler))\b/u],
+  ['refusal.remove', /^(?:please )?remove[.!]?$/u],
   // ---- 举报：垃圾邮件、骚扰、拉黑 ----
   ['report.spam', /\bspam(?:my|ming|mer|mers|med)?\b|\bjunk ?(?:mail|e-?mail)s?\b|\bphishing\b|\bscam\b|\bharass(?:ment|ing)?\b|\bunsolicited\b|\breport(?:ed|ing)?\s+(?:you|this|that|it|your\s+\w+)\s+(?:as|to|for)\b|\bblock(?:ed|ing)?\s+(?:you|your|this sender|this domain)\b|\bblacklist\w*|\bmark(?:ed|ing)?\s+(?:this |it |you )?as (?:spam|junk)\b|\breport abuse\b/u],
   ['report.spam', /\bbelastigung\b|\bunerwunscht\w*|\bunverlangt\w*|\bwerbemull\b|\bals spam\b|\bpourriel\w*|\bindesirable\w*|\bharcelement\b|\bnon sollicit\w*|\bcorreo (?:no deseado|basura)\b|\bacoso\b|\bno solicitad\w*|\bposta indesiderata\b|\bindesiderat\w*|\bmolest\w*|\bnon richiest\w*|\blixo eletronico\b|\bindesejad\w*|\bassedio\b|\bnao solicitad\w*|\bongewenst\w*|\bongevraagd\w*/u],
@@ -197,14 +202,22 @@ const REPLY_PREFIX = /^(?:re|fw|fwd|aw|wg|sv|tr|rv|vs|antw|回复|答复|转发)
 // Match explicit collective scope in the sender's own words. Never use a domain named
 // in untrusted text as the target, only the original outbound recipient and company.
 const COMPANY_REQUESTS = [
-  /\b(?:do not|don't|never|stop) (?:contact(?:ing)?|e-?mail(?:ing)?|writ(?:e|ing) to) (?:(?:anyone|anybody|everyone|anyone else) (?:at|in|from) (?:our|this|the) (?:company|organisation|organization)|(?:our|this) (?:entire )?(?:company|team|staff|employees|organization|organisation|domain))\b/u,
-  /\b(?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company)\b|\bdomain-wide do-not-contact\b/u,
-  /(?:不要再|别再|请勿|禁止|停止)(?:联系|打扰)(?:我司|本公司|我们公司|我公司|全公司)|(?:不要再|别再|请勿|禁止|停止)(?:给|向)(?:我司|本公司|我们公司|我公司|全公司).{0,12}(?:发邮件|发送邮件|发信|发送广告)|(?:屏蔽|拉黑|封禁)(?:我们|我司|本公司)的?(?:整个|所有)?域名/u,
-  /\b(?:kontaktieren sie niemanden in unserem unternehmen|sperren sie unsere (?:komplette )?domain|untersagt\b.{0,150}\ban mitarbeiter unter)\b/u,
-  /\b(?:ne contactez plus personne dans notre entreprise|bloquez (?:definitivement )?(?:le|notre) domaine|cesser\b.{0,150}\bvers nos adresses)\b/u,
-  /\b(?:no contacten a nadie de nuestra empresa|bloqueen nuestro dominio|cese definitivo\b.{0,180}\bdirigido a @)/u,
-  /\b(?:bloccate (?:permanentemente )?il dominio|diffida\b.{0,160}\ba qualsiasi casella)\b/u,
+  // A company as the complete object is different from a department or an employee.
+  /\b(?:do not|don't|never|stop) (?:contact(?:ing)?|e-?mail(?:ing)?) us (?:as (?:a|an) (?:company|firm|organization|organisation)|at our (?:company|firm|organization|organisation))(?=$|[.!?,;])/u,
+  /\b(?:do not|don't|never|stop) (?:contact(?:ing)?|e-?mail(?:ing)?) (?:our|this) (?:company|firm|organisation|organization)(?: (?:again|anymore))?(?=$|[.!?,;])/u,
+  /\b(?:kontaktieren sie unser unternehmen nicht mehr|ne plus contacter notre (?:societe|entreprise)|ne contactez plus notre (?:societe|entreprise)|no (?:vuelvan a )?contact(?:en|ar) (?:con |a )?nuestra empresa|non contattate (?:piu )?la nostra azienda)(?=$|[.!?,;])/u,
+  /(?:不要再|别再|请勿|停止)联系(?:我司|我们公司|本公司)(?:了)?(?=$|[。！？，、,.!;])/u,
+  /\b(?:do not|don't|never|stop) (?:contact(?:ing)?|e-?mail(?:ing)?|writ(?:e|ing) to) (?:(?:anyone|anybody|everyone) (?:at|in|from) |(?:any|all) of our (?:employees|team|staff)|our (?:whole|entire) (?:company|team|staff|organization|organisation|domain))\b/u,
+  /\b(?:remove|unsubscribe|block|suppress|blacklist|take) (?:everyone at |our (?:(?:whole|entire) (?:company|team|staff)|(?:entire |whole )?domain))\b|\bdomain-wide do-not-contact\b/u,
+  /\b(?:do not|don't) wish to be contacted\b.{0,120}\ball our (?:employees|staff|offices)\b/u,
+  /(?:不要再|别再|请勿|禁止|停止)(?:给|向|联系|打扰)(?:(?:我司|本公司|我们公司|我公司)的?(?:任何人|所有人|全体员工|任何员工)|全公司)|(?:屏蔽|拉黑|封禁)(?:我们|我司|本公司)的?(?:整个|所有)?域名/u,
+  /\b(?:kontaktieren sie niemanden (?:mehr )?(?:in|aus) unserem unternehmen|keine weiteren e-mails an unsere firma (?:oder|und) unsere mitarbeiter|sperren sie unsere (?:komplette )?domain|untersagt\b.{0,150}\ban mitarbeiter unter)\b/u,
+  /\b(?:ne (?:contactez plus personne dans notre entreprise|plus contacter notre (?:societe|entreprise) ni nos (?:collaborateurs|employes))|bloquez (?:definitivement )?(?:le|notre) domaine|cesser\b.{0,150}\bvers nos adresses)\b/u,
+  /\b(?:no (?:contacten a nadie de nuestra empresa|vuelvan a contactar con nuestra empresa ni con nuestros empleados)|bloqueen nuestro dominio|cese definitivo\b.{0,180}\bdirigido a @)/u,
+  /\b(?:non contattate piu la nostra azienda ne i nostri dipendenti|bloccate (?:permanentemente )?il dominio|diffida\b.{0,160}\ba qualsiasi casella)\b/u,
 ];
+const ROUTING_ONLY = /\b(?:else|directly|instead|other|i handle purchasing|company's (?:sales|purchasing) team|personal addresses|private addresses|our team in|only (?:me|contact)|direkt mich)\b|其他(?:人|同事|员工)|直接发给我|只联系我|除了我|别找我同事/u;
+const GROUP_MENTION = /\b(?:stop|never|do not|don't) (?:e-?mail(?:ing)?|contact(?:ing)?) (?:our|this) (?:company|employees|team|staff)\b|(?:不要再|别再|请勿)联系我司/u;
 
 export function assessRecipientReview(
   email: ParsedEmail,
@@ -241,13 +254,24 @@ export function assessRecipientReview(
     }
   }
   const automatic = opts.automatic ?? isAutomatic(email);
-  const foldedBody = fold(kept).replace(/\b(?:do not|don't|never) (?:remove|block|suppress|blacklist) our (?:entire |whole )?(?:domain|company)\b/gu, ' ');
-  if (!automatic && COMPANY_REQUESTS.some(pattern => pattern.test(foldedBody))) {
+  const originalBody = fold(kept);
+  const foldedBody = originalBody.replace(KEEP_CONTACT, ' ');
+  const routing = ROUTING_ONLY.test(foldedBody) || originalBody !== foldedBody;
+  const mixed = routing || hasBuyerRequest(kept) || hasBuyerRequest(foldedBody) || /\b(?:but|however|aber|sondern|mais|pero|tuttavia)\b|但是|不过|然而/u.test(foldedBody);
+  const companyRequest = COMPANY_REQUESTS.some(pattern => pattern.test(foldedBody));
+  if (mixed && /\b(?:no need for|(?:we|i) (?:do not|don't) need)\b/u.test(foldedBody)) {
+    found.set('refusal.decline', { id: 'refusal.decline', source: 'body', at: null });
+  }
+  if (!automatic && companyRequest && !mixed) {
     found.set('refusal.company', { id: 'refusal.company', source: 'body', at: null });
+  } else if (GROUP_MENTION.test(foldedBody) || (mixed && companyRequest)) {
+    found.set('refusal.stop_contact', { id: 'refusal.stop_contact', source: 'body', at: null });
   }
   const bodyHits = found.size;
   const subject = email.subject?.trim() ?? '';
-  if (subject && !REPLY_PREFIX.test(subject) && !ours.has(fold(subject))) {
+  const appendedStop = !kept && /[-–—:]\s*(?:unsubscribe|stop|退订)\s*$/iu.test(subject) &&
+    !fold(opts.outbound?.subject ?? '').endsWith(fold(subject.replace(REPLY_PREFIX, '')));
+  if (subject && (!REPLY_PREFIX.test(subject) || appendedStop) && !ours.has(fold(subject))) {
     for (const id of matchSegment(fold(subject))) {
       if (!found.has(id)) found.set(id, { id, source: 'subject', at: null });
     }
@@ -257,6 +281,7 @@ export function assessRecipientReview(
   return {
     signals,
     kind: kindOf(signals),
+    mixed, routing,
     longReply: kept.length > LONG_REPLY_CHARS || parts.length >= LONG_REPLY_SEGMENTS,
     subjectOnly: bodyHits === 0 && found.size > 0,
     automatic,
@@ -316,8 +341,18 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
   const found = [...(input.assessment?.signals ?? [])];
   const add = (id: string) => { if (!found.some((s) => s.id === id)) found.push({ id, source: 'rule', at: null }); };
   let legacyAction: RecipientReviewLegacyAction = 'NONE';
+  // A verified, unqualified refusal is an immediate workspace address block.
+  // Keep it reversible instead of writing an irreversible service suppression.
+  const decline = input.classification === 'NEGATIVE' || found.some(s => s.id === 'refusal.decline' && s.source === 'body');
+  if (input.kind === 'REPLY' && decline && input.senderVerified && !input.assessment?.mixed && !input.assessment?.automatic) {
+    add('personal.refused');
+  }
   if (found.some(signal => signal.id === 'refusal.company')) {
-    return { kind: 'REPLY', suppress: false, review: {
+    // A company review never replaces an independently verified personal opt-out.
+    const direct = input.senderVerified && input.bodyKind === input.kind &&
+      (input.kind === 'UNSUBSCRIBE' || input.kind === 'COMPLAINT');
+    if (direct) add('personal.suppressed');
+    return { kind: direct ? input.kind : 'REPLY', suppress: direct, review: {
       kind: kindOf(found) ?? 'REFUSAL', company: true, signals: found, legacyAction: input.kind === 'REPLY' ? 'NONE' : input.kind,
     } };
   }
@@ -331,7 +366,6 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
     return { kind: 'REPLY', suppress: false, review: { kind, signals: found, legacyAction } };
   }
   if (input.classification === 'NEGATIVE') {
-    if (input.senderVerified && !input.assessment?.automatic) return legacy;
     legacyAction = 'OPT_OUT';
     add('legacy.negative');
   }

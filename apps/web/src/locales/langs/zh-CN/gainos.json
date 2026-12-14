@@ -100,6 +100,18 @@
     "syncFailed": "邮箱同步暂不可用，已刷新当前记录"
   },
   "recipientReview": {
+    "dismissCompany": "仅驳回公司范围",
+    "revokePersonal": "撤回本条个人停发",
+    "personalRemains": "只解除公司范围。个人地址仍停发，须另行裁决。",
+    "localRefusal": "本条拒绝只在本空间生效，不向引擎写入不可撤回的禁联。",
+    "personalIndependent": "此人已单独退订或投诉。驳回或解除公司范围不会解除该地址的停联。",
+    "companyImpact": "限制域名为 {domain}。按本空间现有草稿去重，涉及 {count} 位联系人，含原收件人。",
+    "noDomain": "无（仅按公司名称匹配）",
+    "releaseNotice": "只解除这条记录的公司和域名限制。原地址和其他停联仍然有效，不会补发。",
+    "releaseReason": "填写解除公司限制的原因（必填）",
+    "releaseCompany": "确认解除本条公司限制",
+    "released": "已于 {at} 解除本条公司限制。个人停联仍有效。",
+
     "title": "疑似拒联待核",
     "pendingBadge": "{count} 件待核",
     "subtitle": "待核期间该收件地址在本空间内暂缓发送，须由管理员核对原邮件后确认拒联或解除。待核数不计为自动永久停联。",
@@ -142,6 +154,8 @@
       "refusal_unsubscribe": "提到退订 / 取消订阅",
       "refusal_remove": "要求把自己移出名单或删除地址",
       "refusal_stop_contact": "要求不要再联系 / 不要再发",
+      "personal_refused": "对方已拒绝，已停发，可撤回",
+      "personal_suppressed": "个人已独立停联",
       "refusal_company": "公司或域名拒联",
       "refusal_decline": "表示不感兴趣 / 不需要",
       "refusal_erase_data": "要求删除个人数据",
@@ -219,7 +233,7 @@
     "dismissDisabledLoadFailed": "请先核对原信。原信不可用时保持待核，不能确认或解除。",
     "impactConfirmTitle": "确认拒联的影响",
     "impactConfirmLines": {
-      "company": "确认后，本空间将永久停止向「{recipient}」及匹配原公司名称或企业邮箱域的收件人发送邮件。其他空间不受影响。",
+      "company": "确认后，本空间将停止向「{recipient}」及匹配原公司名称或已核实企业域的收件人发信。管理员可单独解除公司限制。",
       "target": "将对本空间内收件地址「{recipient}」写回本地停联（OPT_OUT），其他空间和同公司其他收件人不受连带影响。",
       "syncRefusal": "同时将进入持久禁联同步队列（类型为退订 unsubscribe；测试/演示空间仅写本地，不同步引擎）。",
       "syncReport": "同时将进入持久禁联同步队列（类型为投诉 complaint；测试/演示空间仅写本地，不同步引擎）。",

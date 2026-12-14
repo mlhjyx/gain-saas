@@ -25,6 +25,7 @@ import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.
 import {
   assessRecipientReview, normalizeReviewAddress, routeRecipientReview,
 } from './outreach-recipient-review.js';
+import { corporateEmailDomain } from './outreach-company-scope.js';
 import { createRecipientReviewTx } from './outreach-recipient-review.store.js';
 import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
@@ -239,7 +240,21 @@ export class OutreachIngestService {
         ? 'OUT_OF_OFFICE' : baseIntent?.classification ?? 'UNKNOWN';
       // 始终保护原收件人，来信正文中的地址和未核实的 From 不决定限制范围。
       const reviewTarget = normalizeReviewAddress(sendRecipientEmail);
-      const companyStopEmail = !dsn && !arf && !verifiedSender ? sendRecipientEmail : undefined;
+      const touch = await tx.followupTouch.findFirst({
+        where: { workspaceId, draftId: send.draftId },
+        select: { delivery: { select: {
+          engagement: { select: { buyerCompanyId: true } },
+          qualifiedLead: { select: { snapshot: true, leadId: true } },
+        } } },
+      });
+      const snapshot = touch?.delivery.qualifiedLead.snapshot as {
+        redacted?: boolean; workspace_id?: string; lead_id?: string;
+        company_ref?: { canonical_company_id?: string; domain?: unknown };
+      } | null;
+      const company = snapshot?.company_ref;
+      const officialDomain = touch && snapshot && !snapshot.redacted && snapshot.workspace_id === workspaceId &&
+        snapshot.lead_id === touch.delivery.qualifiedLead.leadId && company?.canonical_company_id === touch.delivery.engagement.buyerCompanyId &&
+        typeof company.domain === 'string' ? corporateEmailDomain(sendRecipientEmail, company.domain) : null;
       const assessment = !dsn && !arf && !isPlainDeliveryNotice(email)
         ? assessRecipientReview(email, { outbound: outboundDraft, automatic: baseAutomatic })
         : null;
@@ -273,11 +288,11 @@ export class OutreachIngestService {
         contactRef: draft.contactRef, recipientEmail, kind, classification,
         subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
-        ...(companyStopEmail ? { companyStopEmail } : {}),
-        addressOnly: review ? !review.company : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' || classification === 'NEGATIVE',
+        officialDomain,
+        addressOnly: Boolean(assessment?.mixed && (review || assessment.routing)),
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
         ...(replyIntent ? { replyIntent } : {}),
-        suppress: review ? false : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
+        suppress: review ? route?.suppress === true : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
           (kind === 'BOUNCE' && Boolean(dsn?.hard)) || (kind === 'REPLY' && classification === 'NEGATIVE'),
       };
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
@@ -311,7 +326,7 @@ export class OutreachIngestService {
           batchId: send.batchId, draftId: send.draftId, sendId: send.id, replyId: reply.id,
           inboundMessageId: messageId ?? null, mailboxId: opts.imap?.mailboxId ?? null, messageIdentity: externalId,
           source: opts.imap?.mailboxId ? 'imap' : 'manual', senderVerified: verifiedSender,
-          review, assessment, companyName: draft.companyName, receivedAt: reply.receivedAt,
+          review, assessment, companyName: draft.companyName, officialDomain, receivedAt: reply.receivedAt,
         });
         recipientReviewId = created?.id;
         if (created?.created) {

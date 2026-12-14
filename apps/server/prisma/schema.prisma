@@ -1121,6 +1121,7 @@ model OutreachRecipientReview {
   addressKey         String    @map("address_key")
   companyKey         String?   @map("company_key")
   domainKey          String?   @map("domain_key")
+  companyReleasedAt  DateTime? @map("company_released_at") @db.Timestamptz
   recipientEmail     String    @map("recipient_email")
   contactRef         String    @map("contact_ref") @db.Uuid
   contactPointId     String?   @map("contact_point_id") @db.Uuid

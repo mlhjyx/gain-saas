@@ -28,6 +28,11 @@ export class OutreachRecipientReviewController {
     return { data: await this.reviews.original(req.tenant!, id) };
   }
 
+  @Post(':id/release-company')
+  async releaseCompany(@Req() req: Request, @Param('id', new ParseUUIDPipe()) id: string, @Body() body: unknown) {
+    return { data: await this.reviews.releaseCompany(req.tenant!, id, body) };
+  }
+
   @Post(':id/decision')
   async decide(@Req() req: Request, @Param('id', new ParseUUIDPipe()) id: string, @Body() body: unknown) {
     return { data: await this.reviews.decide(req.tenant!, id, body) };

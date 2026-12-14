@@ -21,7 +21,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { heldReviewDrafts, reviewAddressKey, RECIPIENT_REVIEW_BLOCKING } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -405,9 +405,17 @@ export class OutreachT1Service {
       const keys = rows.map(row => (row.detail as Record<string, unknown> | null)?.reviewKey)
         .filter((key): key is string => typeof key === 'string');
       const holds = new Set(keys.length ? (await tx.outreachRecipientReview.findMany({
-        where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, status: { in: [...RECIPIENT_REVIEW_BLOCKING] } },
+        where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, ...ADDRESS_BLOCKING },
         select: { addressKey: true },
       })).map(row => row.addressKey) : []);
+      // The masked address retains the domain, never use its masked local part as an identity.
+      const companyHolds = await heldReviewDrafts(tx, tenant.workspaceId, rows.map(row => {
+        const detail = row.detail as Record<string, unknown> | null;
+        return {
+          id: row.id, companyName: typeof detail?.companyName === 'string' ? detail.companyName : null,
+          recipientEmail: typeof detail?.recipientMasked === 'string' ? detail.recipientMasked : '',
+        };
+      }), this.crypto, true);
       const out: SavedT1SequenceView[] = [];
       for (const row of rows) {
         const detail = (row.detail ?? null) as Record<string, unknown> | null;
@@ -434,7 +442,7 @@ export class OutreachT1Service {
         const body = String(detail.body ?? '');
         const rounds = Number(detail.rounds ?? 3);
         const startAt = typeof detail.startAt === 'string' ? detail.startAt : undefined;
-        const held = detail.recipientReviewHeldAtCreate === true ||
+        const held = companyHolds.has(row.id) || detail.recipientReviewHeldAtCreate === true ||
           (typeof detail.reviewKey === 'string' && holds.has(detail.reviewKey));
         const plan = planWithRecipientReview({
           companyName,

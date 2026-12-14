@@ -15,6 +15,8 @@ import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { requireReviewer } from './outreach-handoff.js';
 import { OutreachImapPoller } from './outreach-imap.poller.js';
+import { normalizeCompanyKey, recipientDomain } from './outreach-company-scope.js';
+import { reviewAddressKeys } from './outreach-recipient-review.store.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 
 export { heldRecipientAddresses, createRecipientReviewTx } from './outreach-recipient-review.store.js';
@@ -30,6 +32,7 @@ const listQuery = z.object({
 const decisionBody = z.strictObject({
   commandId: z.string().regex(UUID_RE),
   decision: z.enum(['confirm', 'dismiss']),
+  personalOnly: z.literal(true).optional(),
   note: z.string().trim().max(500).optional(),
 });
 
@@ -37,6 +40,10 @@ type ReviewRow = OutreachRecipientReview & {
   reply: { subject: string | null };
   inboundMessage: { erasedAt: Date | null; erasureHoldAt: Date | null } | null;
 };
+
+function hasSignal(row: OutreachRecipientReview, id: string): boolean {
+  return Array.isArray(row.signals) && row.signals.some(s => (s as { id?: string })?.id === id);
+}
 
 function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
@@ -86,7 +93,10 @@ export class OutreachRecipientReviewService {
     const ws = row.workspaceId;
     return {
       id: row.id, status: row.status, kind: row.kind,
-      companyScope: Boolean(row.companyKey || row.domainKey),
+      companyScope: Boolean((row.companyKey || row.domainKey) && !row.companyReleasedAt),
+      companyReleasedAt: row.companyReleasedAt?.toISOString() ?? null,
+      personalSuppressed: hasSignal(row, 'personal.suppressed'),
+      personalRefused: hasSignal(row, 'personal.refused'),
       recipientEmail: this.open(ws, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
       senderVerified: row.senderVerified,
       signals: Array.isArray(row.signals) ? row.signals : [],
@@ -141,6 +151,63 @@ export class OutreachRecipientReviewService {
     });
   }
 
+  private async companyImpact(tx: Prisma.TransactionClient, row: ReviewRow) {
+    if (row.companyReleasedAt || (!row.companyKey && !row.domainKey)) return {};
+    const ws = row.workspaceId;
+    const domain = row.domainKey ? recipientDomain(this.open(ws, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL)) : null;
+    const contacts = new Set<string>([row.contactRef]);
+    let cursor: string | undefined;
+    const matchedNames = new Map<string, boolean>();
+    for (;;) {
+      const page = await tx.outreachDraft.findMany({
+        where: { workspaceId: ws, ...(cursor && { id: { gt: cursor } }) },
+        select: { id: true, contactRef: true, companyName: true, recipientEmail: true },
+        take: 500, orderBy: { id: 'asc' },
+      });
+      for (const draft of page) {
+        const name = normalizeCompanyKey(draft.companyName);
+        if (name && row.companyKey && !matchedNames.has(name)) {
+          matchedNames.set(name, reviewAddressKeys(this.crypto, ws, 'company\0' + name).includes(row.companyKey));
+        }
+        if ((name && matchedNames.get(name)) ||
+            (domain && recipientDomain(this.open(ws, draft.recipientEmail, OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL)) === domain)) {
+          contacts.add(draft.contactRef);
+        }
+      }
+      if (page.length < 500) break;
+      cursor = page.at(-1)!.id;
+    }
+    return { companyDomain: domain, affectedContactCount: contacts.size };
+  }
+
+  async releaseCompany(tenant: OutreachTenant, id: string, body: unknown) {
+    const parsed = z.strictObject({ reason: z.string().trim().min(1).max(500) }).safeParse(body);
+    if (!parsed.success) invalid('请填写解除公司限制的原因，最多 500 字');
+    const { workspaceId, userId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await requireReviewer(tx, tenant);
+      await lockOutreachReplyStop(tx, workspaceId);
+      const row = await tx.outreachRecipientReview.findFirst({ where: { workspaceId, id } });
+      if (!row) notFound();
+      if (row.status !== 'CONFIRMED' || !(row.companyKey || row.domainKey)) {
+        conflict('RECIPIENT_REVIEW_NOT_COMPANY', '只可解除已确认的公司限制');
+      }
+      if (row.companyReleasedAt) return { companyReleasedAt: row.companyReleasedAt.toISOString() };
+      const now = new Date();
+      const changed = await tx.outreachRecipientReview.updateMany({
+        where: { workspaceId, id, status: 'CONFIRMED', companyReleasedAt: null },
+        data: { companyReleasedAt: now },
+      });
+      if (changed.count !== 1) conflict('RECIPIENT_REVIEW_CHANGED', '限制已变化，请刷新');
+      await tx.auditLog.create({ data: {
+        realm: 'tenant', actorId: userId, workspaceId, target: id,
+        action: 'outreach.recipient_review.company_released',
+        detail: { reason: parsed.data.reason, releasedAt: now.toISOString() },
+      } });
+      return { companyReleasedAt: now.toISOString() };
+    });
+  }
+
   async detail(tenant: OutreachTenant, id: string) {
     if (!UUID_RE.test(id)) notFound();
     const { workspaceId } = tenant;
@@ -152,6 +219,7 @@ export class OutreachRecipientReviewService {
       const available = this.originalAvailable(row);
       return {
         ...this.summary(row, names.get(row.draftId) ?? null),
+        ...await this.companyImpact(tx, row),
         excerpt: available ? this.open(workspaceId, row.excerpt, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EXCERPT) : null,
         excerptTruncated: available && row.excerptTruncated,
       };
@@ -205,7 +273,7 @@ export class OutreachRecipientReviewService {
     const note = parsed.data.note || null;
     const confirm = decision === 'confirm';
     const target = confirm ? 'CONFIRMED' : 'DISMISSED';
-    const digest = createHash('sha256').update(JSON.stringify([decision, note])).digest('hex');
+    const digest = createHash('sha256').update(JSON.stringify(parsed.data.personalOnly ? [decision, note, 'personal'] : [decision, note])).digest('hex');
     const { workspaceId, userId } = tenant;
     const replay = (row: OutreachRecipientReview) => ({
       id: row.id, status: row.status, replayed: true,
@@ -244,6 +312,31 @@ export class OutreachRecipientReviewService {
         conflict('RECIPIENT_REVIEW_ORIGINAL_UNAVAILABLE', '请先核对原信。缺少完整依据时保留待核');
       }
 
+      const personalRefused = hasSignal(row, 'personal.refused');
+      const split = personalRefused && Boolean(row.companyKey || row.domainKey);
+      if (parsed.data.personalOnly && (!split || !row.companyReleasedAt)) {
+        conflict('RECIPIENT_REVIEW_CHANGED', '请先裁决公司范围');
+      }
+      // Do not let a repeated or stale company-dismiss command release the individual.
+      if (split && !parsed.data.personalOnly) {
+        if (!confirm) {
+          if (!row.companyReleasedAt) {
+            const now = new Date();
+            await tx.outreachRecipientReview.updateMany({
+              where: { workspaceId, id, status: 'PENDING', companyReleasedAt: null },
+              data: { companyReleasedAt: now },
+            });
+            await tx.auditLog.create({ data: {
+              realm: 'tenant', actorId: userId, workspaceId, target: id,
+              action: 'outreach.recipient_review.company_dismissed',
+              detail: { commandId, reason: note ?? 'scope_rejected', releasedAt: now.toISOString() },
+            } });
+          }
+          return { result: { id, status: 'PENDING', replayed: !!row.companyReleasedAt,
+            localStop: null, sync: null }, queueId: null };
+        }
+        if (row.companyReleasedAt) conflict('RECIPIENT_REVIEW_CHANGED', '公司范围已解除，请刷新');
+      }
       let consentId: string | null = null;
       let queueId: string | null = null;
       let localStop: 'written' | 'existing' | null = null;
@@ -270,7 +363,10 @@ export class OutreachRecipientReviewService {
           consentId = consent.id;
           localStop = 'written';
         }
-        if (!canonicalizeSuppressionChannel('email', email)) {
+        if (personalRefused || hasSignal(row, 'personal.suppressed')) {
+          // Refusals stay local. An explicit unsubscribe already followed its original sync path.
+          sync = 'local_only';
+        } else if (!canonicalizeSuppressionChannel('email', email)) {
           sync = 'skipped_invalid';
         } else {
           queueId = this.suppression ? await this.suppression.enqueueWorkspaceSuppressionTx(

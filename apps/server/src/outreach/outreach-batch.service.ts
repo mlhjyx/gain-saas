@@ -25,7 +25,7 @@ import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
-import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 
 function authorizationErrorCode(error: unknown): string {
   const code = (error as { response?: { error?: { code?: unknown } } })?.response?.error?.code;
@@ -860,7 +860,10 @@ export class OutreachBatchService {
     const recipient = this.crypto
       ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
       : send.recipientEmail;
-    if ((await heldRecipientAddresses(tx, workspaceId, [recipient], this.crypto)).size) {
+    const draft = await tx.outreachDraft.findFirst({
+      where: { id: send.draftId, workspaceId, batchId, followupTouch: { isNot: null } },
+    });
+    if ((await heldReviewDrafts(tx, workspaceId, [{ id: send.draftId, recipientEmail: recipient, companyName: draft?.companyName }], this.crypto)).size) {
       conflict(RECIPIENT_REVIEW_HOLD, '该收件人有待核或已确认的拒联，不能重新审批');
     }
     const previousApproval = await tx.outreachBatchApproval.findFirst({
@@ -869,9 +872,6 @@ export class OutreachBatchService {
     const latest = await tx.outreachSend.findFirst({
       where: { workspaceId, batchId, draftId: send.draftId },
       orderBy: { attempt: 'desc' },
-    });
-    const draft = await tx.outreachDraft.findFirst({
-      where: { id: send.draftId, workspaceId, batchId, followupTouch: { isNot: null } },
     });
     const needsReview = await tx.outreachSend.findFirst({
       where: {

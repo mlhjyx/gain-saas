@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { heldRecipientAddresses } from './outreach-recipient-review.store.js';
+import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 import { OutreachCallsService } from './outreach-calls.service.js';
 import { OUTREACH_DNC_CHECKER, type OutreachTenant } from './outreach-consent.service.js';
 import {
@@ -309,7 +309,7 @@ export class OutreachT0Service {
     if (rawEmail.includes('@')) {
       try {
         reviewHeld = (await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-          heldRecipientAddresses(tx, tenant.workspaceId, [rawEmail, canonicalEmail], this.crypto))).size > 0;
+          heldReviewDrafts(tx, tenant.workspaceId, [rawEmail, canonicalEmail ?? rawEmail].map(recipientEmail => ({ id: rawEmail, recipientEmail, companyName: input.companyName })), this.crypto))).size > 0;
       } catch {
         dncCheckFailed = true;
       }
@@ -340,7 +340,9 @@ export class OutreachT0Service {
       consentStatus,
       suppressionReasons,
       channelSuppressions: {
-        email: toSuppressionStatus(emailHit),
+        email: reviewHeld && !emailHit?.suppressed ? {
+          suppressed: true, reason: 'recipient_review', actorId: null, suppressedAt: null, revocable: false, scope: 'workspace',
+        } : toSuppressionStatus(emailHit),
         phone: toSuppressionStatus(phoneHit),
         whatsapp: toSuppressionStatus(whatsappHit),
       },
