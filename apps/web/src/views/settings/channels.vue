@@ -41,6 +41,14 @@ import ChannelPlatformIcon from './channel-platform-icon.vue';
 defineOptions({ name: 'SettingsChannels' });
 
 type ConfirmAction = 'unbind';
+type ConnectModalStep =
+  | 'checking'
+  | 'choose'
+  | 'error'
+  | 'incomplete'
+  | 'redirecting'
+  | 'select_pages'
+  | 'success';
 type PlatformFilter = 'all' | ChannelProvider;
 type ScanMode = 'bind' | 'reconnect' | 'rescan';
 type ScanPhase = 'awaiting' | 'connected' | 'device' | 'error' | 'expired' | 'starting' | 'waiting';
@@ -86,9 +94,15 @@ const ask = shallowRef<{ action: ConfirmAction; account: ChannelAccount } | null
 const scan = shallowRef<ScanState | null>(null);
 const now = ref(Date.now());
 
-// 频道管理视图状态：筛选、连接新频道弹窗、批量解绑
+// 频道管理视图状态：筛选、统一连接与 OAuth 弹窗、批量解绑
 const selectedPlatform = ref<PlatformFilter>('all');
 const connectModalOpen = ref(false);
+const connectStep = ref<ConnectModalStep>('choose');
+const connectProvider = ref<ChannelProvider | null>(null);
+const connectReauthorizeAccountId = ref<string | null>(null);
+const connectError = ref('');
+const connectErrorCode = ref<string | undefined>(undefined);
+const connectSuccessAccounts = shallowRef<ChannelAccount[]>([]);
 const bulkMode = ref(false);
 const bulkSelectedIds = ref<string[]>([]);
 const bulkAskOpen = ref(false);
@@ -100,9 +114,31 @@ const attemptId = computed(() =>
     : null,
 );
 const authLink = computed(() => (connection.value ? authorizationPath(connection.value) : null));
-const attemptPlatform = computed(() => platformLabel(connection.value?.provider));
+const activeConnectProvider = computed<ChannelProvider | null>(
+  () => connection.value?.provider ?? connectProvider.value,
+);
+const attemptPlatform = computed(() => platformLabel(activeConnectProvider.value ?? undefined));
 const attemptMaxTargets = computed(() => maxTargetsOf(connection.value?.provider));
 const multipleTargets = computed(() => attemptMaxTargets.value > 1);
+const connectModalWidth = computed(() => (connectStep.value === 'choose' ? 680 : 520));
+const connectModalLocked = computed(() => busy.value || connectStep.value === 'redirecting');
+const connectModalTitle = computed(() => {
+  switch (connectStep.value) {
+    case 'select_pages': {
+      return $t('gainosChannels.settings.selectPageModalTitle', { provider: attemptPlatform.value });
+    }
+    case 'redirecting':
+    case 'checking':
+    case 'incomplete': {
+      return activeConnectProvider.value
+        ? $t('gainosChannels.settings.authorization', { provider: attemptPlatform.value })
+        : $t('gainosChannels.settings.connectNewChannel');
+    }
+    default: {
+      return $t('gainosChannels.settings.connectNewChannel');
+    }
+  }
+});
 const pickedSingle = computed({
   get: () => picked.value[0] ?? '',
   set: (value: string) => {
@@ -300,18 +336,61 @@ async function refreshAccounts() {
   }
 }
 
-async function loadAttempt(force = false) {
+async function applyAttemptState(next: ConnectionAttempt) {
+  if (connection.value?.snapshotVersion !== next.snapshotVersion) picked.value = [];
+  connection.value = next;
+  connectProvider.value = next.provider;
+  if (next.accountId) connectReauthorizeAccountId.value = next.accountId;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+
+  if (next.status === 'connected') {
+    connectSuccessAccounts.value = next.account ? [next.account] : [];
+    connectStep.value = 'success';
+    await refreshAccounts();
+    return;
+  }
+  if (next.status === 'destination_selection_required') {
+    connectStep.value = 'select_pages';
+    return;
+  }
+  if (next.status === 'authorization_required' && authorizationPath(next)) {
+    connectStep.value = 'incomplete';
+    return;
+  }
+  connectError.value = $t('gainosChannels.settings.attemptEnded', {
+    provider: platformLabel(next.provider),
+  });
+  connectStep.value = 'error';
+}
+
+async function loadAttempt(force = false, openModal = false) {
   const id = attemptId.value;
   if (!id || !isAdmin.value) return;
   const request = ++attemptRequest;
+  if (openModal) {
+    connectModalOpen.value = true;
+    connectStep.value = 'checking';
+    connectError.value = '';
+    connectErrorCode.value = undefined;
+  }
+  busy.value = true;
   try {
-    const next = force ? await channelsApi.refreshAttempt(id) : await channelsApi.attempt(id);
+    let next = force ? await channelsApi.refreshAttempt(id) : await channelsApi.attempt(id);
+    // 重新授权回跳时服务端 GET 不触发主动发现，自动补一次 refresh 完成核验。
+    if (!force && next.status === 'authorization_required' && next.accountId) {
+      next = await channelsApi.refreshAttempt(id);
+    }
     if (request !== attemptRequest || attemptId.value !== id) return;
-    if (connection.value?.snapshotVersion !== next.snapshotVersion) picked.value = [];
-    connection.value = next;
-    if (next.status === 'connected') await refreshAccounts();
+    await applyAttemptState(next);
   } catch (error) {
-    if (request === attemptRequest) errorText.value = channelError(error);
+    if (request !== attemptRequest) return;
+    connectError.value = channelError(error);
+    connectErrorCode.value = channelErrorCode(error);
+    connectStep.value = 'error';
+    connectModalOpen.value = true;
+  } finally {
+    if (request === attemptRequest) busy.value = false;
   }
 }
 
@@ -324,6 +403,56 @@ async function setAttempt(next: ConnectionAttempt | null) {
   if (next) query.attemptId = next.id;
   else delete query.attemptId;
   await router.replace({ query });
+}
+
+function openConnectModal() {
+  if (busy.value) return;
+  connectStep.value = 'choose';
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  connectModalOpen.value = true;
+}
+
+async function backToChoosePlatform() {
+  if (connectModalLocked.value) return;
+  if (connection.value && ['authorization_required', 'destination_selection_required'].includes(connection.value.status)) {
+    await channelsApi.cancelAttempt(connection.value.id).catch(() => undefined);
+  }
+  await setAttempt(null);
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  connectStep.value = 'choose';
+}
+
+async function closeConnectModal(cancelActive = false) {
+  if (connectModalLocked.value) return;
+  const active = connection.value;
+  if (cancelActive && active && ['authorization_required', 'destination_selection_required'].includes(active.status)) {
+    busy.value = true;
+    try {
+      await channelsApi.cancelAttempt(active.id);
+    } catch {
+      // 取消失败不阻断关闭弹窗，尝试本身会按服务端 TTL 自动过期。
+    } finally {
+      busy.value = false;
+    }
+  }
+  connectModalOpen.value = false;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  if (attemptId.value || connection.value) {
+    await setAttempt(null);
+  }
+  connectStep.value = 'choose';
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
 }
 
 async function perform(
@@ -439,28 +568,113 @@ function needsSocialReauthorize(account: ChannelAccount) {
 
 function handleConnectPlatform(provider: ChannelProvider) {
   if (!isProviderAvailable(provider) || busy.value) return;
-  connectModalOpen.value = false;
   if (provider === 'whatsapp') {
+    connectModalOpen.value = false;
     bindPersonalWhatsApp();
     return;
   }
-  start(provider);
+  void startOAuthRedirect(provider);
 }
 
-function start(provider: ChannelProvider) {
-  void perform(async () => {
+async function startOAuthRedirect(provider: ChannelProvider) {
+  if (busy.value || !isAdmin.value) return;
+  connectModalOpen.value = true;
+  connectProvider.value = provider;
+  connectReauthorizeAccountId.value = null;
+  connectStep.value = 'redirecting';
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  busy.value = true;
+  let navigating = false;
+  try {
     const key = startKeys.get(provider) ?? crypto.randomUUID();
     startKeys.set(provider, key);
     const result = await channelsApi.start(provider, key);
     startKeys.delete(provider);
     await setAttempt(result);
-  });
+    const href = authorizationPath(result);
+    if (href) {
+      navigating = true;
+      window.location.assign(href);
+      return;
+    }
+    await applyAttemptState(result);
+  } catch (error) {
+    connectError.value = channelError(error);
+    connectErrorCode.value = channelErrorCode(error);
+    connectStep.value = 'error';
+  } finally {
+    if (!navigating) busy.value = false;
+  }
+}
+
+async function startReauthorizeRedirect(accountId: string, provider: ChannelProvider) {
+  if (busy.value || !isAdmin.value) return;
+  connectModalOpen.value = true;
+  connectProvider.value = provider;
+  connectReauthorizeAccountId.value = accountId;
+  connectStep.value = 'redirecting';
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  busy.value = true;
+  let navigating = false;
+  try {
+    const result = await channelsApi.reauthorize(accountId);
+    await setAttempt(result);
+    const href = authorizationPath(result);
+    if (href) {
+      navigating = true;
+      window.location.assign(href);
+      return;
+    }
+    await applyAttemptState(result);
+  } catch (error) {
+    connectError.value = channelError(error);
+    connectErrorCode.value = channelErrorCode(error);
+    connectStep.value = 'error';
+  } finally {
+    if (!navigating) busy.value = false;
+  }
 }
 
 function reconnect(account: ChannelAccount) {
   // 服务端 reauthorize 支持全部非停用社媒发布平台（Facebook / Instagram / X / TikTok）。
   if (account.provider === 'whatsapp' || account.connectionStatus === 'disabled') return;
-  void perform(async () => setAttempt(await channelsApi.reauthorize(account.id)));
+  void startReauthorizeRedirect(account.id, account.provider);
+}
+
+function continueAuthorizationRedirect() {
+  const href = authLink.value;
+  if (!href || busy.value) return;
+  connectStep.value = 'redirecting';
+  connectError.value = '';
+  window.location.assign(href);
+}
+
+function retryConnectFlow() {
+  if (busy.value) return;
+  if (connectReauthorizeAccountId.value && activeConnectProvider.value) {
+    void startReauthorizeRedirect(connectReauthorizeAccountId.value, activeConnectProvider.value);
+    return;
+  }
+  const current = connection.value;
+  const expiredOrMissing =
+    !current
+    || current.status === 'expired'
+    || current.status === 'failed'
+    || connectErrorCode.value === 'CONNECTION_OPTIONS_EXPIRED'
+    || connectErrorCode.value === 'NO_DESTINATIONS_AVAILABLE';
+  if (!expiredOrMissing && attemptId.value) {
+    void loadAttempt(true, true);
+    return;
+  }
+  if (activeConnectProvider.value && activeConnectProvider.value !== 'whatsapp') {
+    void startOAuthRedirect(activeConnectProvider.value);
+    return;
+  }
+  void backToChoosePlatform();
 }
 
 function candidateDisabled(candidate: { availability: string; id: string }) {
@@ -470,29 +684,34 @@ function candidateDisabled(candidate: { availability: string; id: string }) {
   return picked.value.length >= attemptMaxTargets.value && !picked.value.includes(candidate.id);
 }
 
-function select() {
+async function select() {
   const current = connection.value;
   const destinationIds = [...picked.value].sort();
   if (!current?.snapshotVersion || !destinationIds.length || destinationIds.length > attemptMaxTargets.value)
     return;
-  const provider = platformLabel(current.provider);
-  void perform(async () => {
-    const signature = [current.id, current.snapshotVersion!, ...destinationIds].join(':');
+  if (busy.value || !isAdmin.value) return;
+  busy.value = true;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  try {
+    const signature = [current.id, current.snapshotVersion, ...destinationIds].join(':');
     if (selection?.signature !== signature) selection = { signature, key: crypto.randomUUID() };
-    await channelsApi.select(current.id, current.snapshotVersion!, destinationIds, selection.key);
+    const bound = await channelsApi.select(current.id, current.snapshotVersion, destinationIds, selection.key);
+    connectProvider.value = current.provider;
+    connectSuccessAccounts.value = Array.isArray(bound) ? bound.map((item) => item.account) : [];
     await setAttempt(null);
-    notice.value = $t('gainosChannels.settings.bound', { provider });
     await refreshAccounts();
-  });
-}
-
-function cancel() {
-  const current = connection.value;
-  if (!current) return;
-  void perform(async () => {
-    await channelsApi.cancelAttempt(current.id);
-    await setAttempt(null);
-  });
+    connectStep.value = 'success';
+  } catch (error) {
+    const code = channelErrorCode(error);
+    connectError.value = channelError(error);
+    connectErrorCode.value = code;
+    if (code === 'CONNECTION_OPTIONS_EXPIRED') {
+      connectStep.value = 'error';
+    }
+  } finally {
+    busy.value = false;
+  }
 }
 
 function canRestartScan(account: ChannelAccount) {
@@ -911,7 +1130,9 @@ function confirmAction() {
 
 async function refresh() {
   await Promise.all([refreshCapabilities(true), refreshAccounts()]);
-  if (attemptId.value && !busy.value) await loadAttempt();
+  if (attemptId.value && !busy.value && connectStep.value !== 'redirecting') {
+    await loadAttempt(false, true);
+  }
 }
 
 useChannelRefresh(refresh, (event) => {
@@ -948,7 +1169,8 @@ watch(attemptId, (id) => {
     connection.value = null;
     return;
   }
-  if (connection.value?.id !== id) void loadAttempt();
+  if (connectStep.value === 'redirecting') return;
+  if (connection.value?.id !== id) void loadAttempt(false, true);
 });
 
 onMounted(async () => {
@@ -985,118 +1207,6 @@ onUnmounted(() => {
         type="info"
         show-icon
       />
-
-      <!-- OAuth 授权进行中 / 选主页承接卡（刷新带 attemptId 可无损恢复） -->
-      <section
-        v-if="connection"
-        class="scm-surface grid min-w-0 gap-3 rounded-[10px] border p-5"
-        aria-live="polite"
-        data-gs="channel-auth-attempt"
-      >
-        <div class="flex items-center gap-2.5">
-          <ChannelPlatformIcon :provider="connection.provider" size="sm" />
-          <h2 class="m-0 text-[16px] font-semibold leading-snug text-[var(--gs-fg)]">
-            {{ $t('gainosChannels.settings.authorization', { provider: attemptPlatform }) }}
-          </h2>
-        </div>
-
-        <template v-if="authLink">
-          <p class="m-0 text-[14px] text-[var(--gs-fg-2)]">
-            {{ $t('gainosChannels.settings.authorizationHelp', { provider: attemptPlatform }) }}
-          </p>
-          <div class="flex flex-wrap items-center gap-2">
-            <a
-              class="scm-auth-cta inline-flex h-8 items-center gap-1.5 rounded-[8px] px-3.5 text-[13px] font-medium no-underline transition-colors duration-150"
-              :href="authLink"
-            >
-              <IconifyIcon icon="lucide:external-link" class="size-3.5" aria-hidden="true" />
-              <span>{{ $t('gainosChannels.settings.openAuthorization') }}</span>
-            </a>
-            <Button :loading="busy" @click="perform(() => loadAttempt(true))">
-              {{ $t('gainosChannels.refresh') }}
-            </Button>
-            <Button :disabled="busy" @click="cancel">{{ $t('gainosChannels.cancel') }}</Button>
-          </div>
-        </template>
-
-        <template v-else-if="connection.status === 'destination_selection_required'">
-          <fieldset class="m-0 grid min-w-0 gap-2 border-0 p-0">
-            <legend class="mb-1 text-[14px] font-medium text-[var(--gs-fg)]">
-              {{
-                multipleTargets
-                  ? $t('gainosChannels.settings.choosePages', {
-                      provider: attemptPlatform,
-                      max: attemptMaxTargets,
-                    })
-                  : $t('gainosChannels.settings.choosePage', { provider: attemptPlatform })
-              }}
-            </legend>
-            <label
-              v-for="candidate in connection.destinations"
-              :key="candidate.id"
-              class="scm-line flex min-w-0 cursor-pointer items-center gap-2.5 rounded-[8px] border px-3 py-2.5 transition-colors duration-150"
-            >
-              <input
-                v-if="multipleTargets"
-                v-model="picked"
-                :value="candidate.id"
-                type="checkbox"
-                :disabled="candidateDisabled(candidate)"
-              />
-              <input
-                v-else
-                v-model="pickedSingle"
-                :value="candidate.id"
-                type="radio"
-                name="channel-candidate"
-                :disabled="candidateDisabled(candidate)"
-              />
-              <span class="min-w-0 flex-1 break-words text-[14px] text-[var(--gs-fg)]">
-                {{ candidate.displayName }}
-              </span>
-              <Tag v-if="candidate.availability !== 'available'" class="m-0">
-                {{ $t(`gainosChannels.availability.${candidate.availability}`) }}
-              </Tag>
-            </label>
-          </fieldset>
-          <div class="flex flex-wrap gap-2">
-            <Button
-              type="primary"
-              :disabled="!picked.length || picked.length > attemptMaxTargets"
-              :loading="busy"
-              @click="select"
-            >
-              {{
-                multipleTargets
-                  ? $t('gainosChannels.settings.bindPages', { max: attemptMaxTargets })
-                  : $t('gainosChannels.settings.bind', { provider: attemptPlatform })
-              }}
-            </Button>
-            <Button :disabled="busy" @click="perform(() => loadAttempt(true))">
-              {{ $t('gainosChannels.refresh') }}
-            </Button>
-            <Button :disabled="busy" @click="cancel">{{ $t('gainosChannels.cancel') }}</Button>
-          </div>
-        </template>
-
-        <template v-else-if="connection.status === 'connected'">
-          <p class="m-0 text-[14px] text-[var(--gs-fg-2)]">
-            {{ $t('gainosChannels.settings.connected', { provider: attemptPlatform }) }}
-          </p>
-          <div>
-            <Button size="small" @click="setAttempt(null)">{{ $t('gainosChannels.dismiss') }}</Button>
-          </div>
-        </template>
-
-        <template v-else>
-          <p class="m-0 text-[14px] text-[var(--gs-fg-2)]">
-            {{ $t('gainosChannels.settings.attemptEnded', { provider: attemptPlatform }) }}
-          </p>
-          <div>
-            <Button size="small" @click="setAttempt(null)">{{ $t('gainosChannels.dismiss') }}</Button>
-          </div>
-        </template>
-      </section>
 
       <!-- 状态 1：尚未绑定任何渠道 → 页内直接展示「连接新频道」平台卡片网格 -->
       <section
@@ -1186,7 +1296,7 @@ onUnmounted(() => {
                 block
                 :disabled="!hasAnyConnectablePlatform || busy"
                 data-gs="channel-sidebar-connect-btn"
-                @click="connectModalOpen = true"
+                @click="openConnectModal"
               >
                 <template #icon>
                   <IconifyIcon icon="lucide:plus" class="size-3.5" aria-hidden="true" />
@@ -1397,25 +1507,258 @@ onUnmounted(() => {
       </div>
     </template>
 
-    <!-- 连接新频道弹窗 -->
+    <!-- 统一连接新频道 / OAuth 授权结果 / Facebook 选主页弹窗 -->
     <Modal
-      v-model:open="connectModalOpen"
-      :title="$t('gainosChannels.settings.connectNewChannel')"
+      :open="connectModalOpen"
+      :title="connectModalTitle"
       :footer="null"
-      :width="680"
+      :width="connectModalWidth"
+      :closable="!connectModalLocked"
+      :mask-closable="!connectModalLocked && connectStep === 'choose'"
+      :keyboard="!connectModalLocked"
       :destroy-on-close="true"
       root-class-name="gs-modal"
+      @cancel="closeConnectModal(false)"
     >
-      <div class="@container grid gap-4 pt-1" data-gs="channel-connect-modal">
-        <p class="m-0 text-[13px] text-[var(--gs-fg-2)]">
-          {{ $t('gainosChannels.settings.connectSubtitle') }}
-        </p>
-        <ChannelConnectGrid
-          :platforms="connectablePlatforms"
-          :busy="busy"
-          compact
-          @select="handleConnectPlatform"
-        />
+      <div
+        class="@container grid gap-4 pt-1"
+        data-gs="channel-connect-modal"
+        :data-gs-step="connectStep"
+      >
+        <!-- 步骤 1：选择要连接的第三方平台 -->
+        <template v-if="connectStep === 'choose'">
+          <p class="m-0 text-[13px] text-[var(--gs-fg-2)]">
+            {{ $t('gainosChannels.settings.connectSubtitle') }}
+          </p>
+          <ChannelConnectGrid
+            :platforms="connectablePlatforms"
+            :busy="busy"
+            compact
+            @select="handleConnectPlatform"
+          />
+        </template>
+
+        <!-- 步骤 2：正在准备并直接跳转至第三方授权页 -->
+        <template v-else-if="connectStep === 'redirecting'">
+          <div class="grid justify-items-center gap-3 py-6 text-center" role="status" aria-live="polite">
+            <div class="relative flex items-center justify-center">
+              <ChannelPlatformIcon v-if="activeConnectProvider" :provider="activeConnectProvider" size="lg" />
+              <span class="scm-modal-spinner-badge flex size-6 items-center justify-center rounded-full">
+                <IconifyIcon icon="lucide:loader-2" class="size-3.5 animate-spin" aria-hidden="true" />
+              </span>
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.redirectingTitle', { provider: attemptPlatform }) }}
+            </h3>
+            <p class="m-0 max-w-sm text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.redirectingHint', { provider: attemptPlatform }) }}
+            </p>
+          </div>
+        </template>
+
+        <!-- 步骤 3：从授权页回跳后自动核验绑定结果 -->
+        <template v-else-if="connectStep === 'checking'">
+          <div class="grid justify-items-center gap-3 py-6 text-center" role="status" aria-live="polite">
+            <div class="scm-status-icon scm-status-icon--info flex size-12 items-center justify-center rounded-full">
+              <IconifyIcon icon="lucide:loader-2" class="size-5 animate-spin" aria-hidden="true" />
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.checkingTitle') }}
+            </h3>
+            <p class="m-0 max-w-sm text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{
+                activeConnectProvider
+                  ? $t('gainosChannels.settings.checkingHint', { provider: attemptPlatform })
+                  : $t('gainosChannels.settings.checkingGenericHint')
+              }}
+            </p>
+          </div>
+        </template>
+
+        <!-- 步骤 4：Facebook 选择要绑定的主页 -->
+        <template v-else-if="connectStep === 'select_pages' && connection">
+          <div class="flex items-center gap-2.5">
+            <ChannelPlatformIcon :provider="connection.provider" size="sm" />
+            <p class="m-0 text-[14px] font-medium text-[var(--gs-fg)]">
+              {{
+                multipleTargets
+                  ? $t('gainosChannels.settings.choosePages', {
+                      provider: attemptPlatform,
+                      max: attemptMaxTargets,
+                    })
+                  : $t('gainosChannels.settings.choosePage', { provider: attemptPlatform })
+              }}
+            </p>
+          </div>
+
+          <Alert v-if="connectError" :message="connectError" type="error" show-icon />
+
+          <fieldset class="m-0 grid max-h-72 min-w-0 gap-2 overflow-y-auto border-0 p-0" data-gs="channel-page-picker">
+            <label
+              v-for="candidate in connection.destinations"
+              :key="candidate.id"
+              class="scm-line flex min-w-0 cursor-pointer items-center gap-2.5 rounded-[8px] border px-3 py-2.5 transition-colors duration-150"
+              :class="candidateDisabled(candidate) ? 'cursor-not-allowed opacity-60' : ''"
+            >
+              <input
+                v-if="multipleTargets"
+                v-model="picked"
+                :value="candidate.id"
+                type="checkbox"
+                :disabled="candidateDisabled(candidate)"
+              />
+              <input
+                v-else
+                v-model="pickedSingle"
+                :value="candidate.id"
+                type="radio"
+                name="channel-candidate"
+                :disabled="candidateDisabled(candidate)"
+              />
+              <span class="min-w-0 flex-1 break-words text-[14px] text-[var(--gs-fg)]">
+                {{ candidate.displayName }}
+              </span>
+              <Tag v-if="candidate.availability !== 'available'" class="m-0">
+                {{ $t(`gainosChannels.availability.${candidate.availability}`) }}
+              </Tag>
+            </label>
+          </fieldset>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <Button size="middle" :disabled="busy" @click="loadAttempt(true, true)">
+              <template #icon>
+                <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
+              </template>
+              {{ $t('gainosChannels.refresh') }}
+            </Button>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button :disabled="busy" @click="closeConnectModal(true)">
+                {{ $t('gainosChannels.cancel') }}
+              </Button>
+              <Button
+                type="primary"
+                :disabled="!picked.length || picked.length > attemptMaxTargets"
+                :loading="busy"
+                data-gs="channel-bind-pages-btn"
+                @click="select"
+              >
+                {{
+                  multipleTargets
+                    ? $t('gainosChannels.settings.bindPages', { max: picked.length || attemptMaxTargets })
+                    : $t('gainosChannels.settings.bind', { provider: attemptPlatform })
+                }}
+              </Button>
+            </div>
+          </div>
+        </template>
+
+        <!-- 步骤 5：用户提前返回、尚未在第三方页完成授权 -->
+        <template v-else-if="connectStep === 'incomplete'">
+          <div class="grid justify-items-center gap-3 py-3 text-center" aria-live="polite">
+            <ChannelPlatformIcon v-if="activeConnectProvider" :provider="activeConnectProvider" size="lg" />
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.incompleteTitle', { provider: attemptPlatform }) }}
+            </h3>
+            <p class="m-0 max-w-sm text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.incompleteHint', { provider: attemptPlatform }) }}
+            </p>
+          </div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <Button :disabled="busy" @click="closeConnectModal(true)">
+              {{ $t('gainosChannels.cancel') }}
+            </Button>
+            <Button :loading="busy" @click="loadAttempt(true, true)">
+              {{ $t('gainosChannels.settings.recheckResult') }}
+            </Button>
+            <Button
+              v-if="authLink"
+              type="primary"
+              :disabled="busy"
+              data-gs="channel-continue-auth-btn"
+              @click="continueAuthorizationRedirect"
+            >
+              <template #icon>
+                <IconifyIcon icon="lucide:external-link" class="size-3.5" aria-hidden="true" />
+              </template>
+              {{ $t('gainosChannels.settings.openAuthorization') }}
+            </Button>
+          </div>
+        </template>
+
+        <!-- 步骤 6：绑定 / 重新授权成功 -->
+        <template v-else-if="connectStep === 'success'">
+          <div class="grid justify-items-center gap-3 py-3 text-center" aria-live="polite" data-gs="channel-connect-success">
+            <div class="scm-status-icon scm-status-icon--success flex size-12 items-center justify-center rounded-full">
+              <IconifyIcon icon="lucide:check" class="size-6" aria-hidden="true" />
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.connectSuccessTitle') }}
+            </h3>
+            <p class="m-0 text-[13.5px] text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.connected', { provider: attemptPlatform }) }}
+            </p>
+            <ul
+              v-if="connectSuccessAccounts.length"
+              class="scm-line m-0 grid w-full list-none gap-1.5 rounded-[8px] border p-2.5 text-left"
+            >
+              <li
+                v-for="account in connectSuccessAccounts"
+                :key="account.id"
+                class="flex items-center gap-2.5 text-[13.5px] text-[var(--gs-fg)]"
+              >
+                <ChannelPlatformIcon :provider="account.provider" size="sm" />
+                <span class="min-w-0 flex-1 truncate font-medium">{{ accountDisplayName(account) }}</span>
+                <GsTag tone="success">{{ $t('gainosChannels.state.connected') }}</GsTag>
+              </li>
+            </ul>
+          </div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <Button
+              v-if="hasAnyConnectablePlatform"
+              @click="backToChoosePlatform"
+            >
+              {{ $t('gainosChannels.settings.connectAnother') }}
+            </Button>
+            <Button type="primary" data-gs="channel-connect-done-btn" @click="closeConnectModal(false)">
+              {{ $t('gainosChannels.settings.done') }}
+            </Button>
+          </div>
+        </template>
+
+        <!-- 步骤 7：发起 / 回跳核验 / 授权过期失败（提供清晰原因与一键重试） -->
+        <template v-else-if="connectStep === 'error'">
+          <div class="grid justify-items-center gap-3 py-3 text-center" role="alert" data-gs="channel-connect-error">
+            <div class="scm-status-icon scm-status-icon--danger flex size-12 items-center justify-center rounded-full">
+              <IconifyIcon icon="lucide:alert-circle" class="size-6" aria-hidden="true" />
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.connectFailedTitle') }}
+            </h3>
+            <p class="m-0 max-w-sm break-words text-[13.5px] leading-5 text-[var(--gs-fg-2)]">
+              {{ connectError || $t('gainosChannels.errors.retry') }}
+            </p>
+          </div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <Button :disabled="busy" @click="closeConnectModal(false)">
+              {{ $t('gainosChannels.personalWhatsApp.scan.close') }}
+            </Button>
+            <Button
+              v-if="hasAnyConnectablePlatform && !connectReauthorizeAccountId"
+              :disabled="busy"
+              @click="backToChoosePlatform"
+            >
+              {{ $t('gainosChannels.settings.chooseAnotherPlatform') }}
+            </Button>
+            <Button
+              type="primary"
+              :loading="busy"
+              data-gs="channel-connect-retry-btn"
+              @click="retryConnectFlow"
+            >
+              {{ $t('gainosChannels.settings.retryConnect') }}
+            </Button>
+          </div>
+        </template>
       </div>
     </Modal>
 
@@ -1598,19 +1941,29 @@ onUnmounted(() => {
   box-shadow: var(--gs-shadow-focus);
 }
 
-.scm-auth-cta {
-  background: var(--gs-accent-cta);
-  color: var(--gs-accent-cta-fg);
+.scm-modal-spinner-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  border: 1px solid var(--gs-border);
+  background: var(--gs-surface);
+  color: var(--gs-accent);
+  box-shadow: var(--gs-shadow-xs);
 }
 
-.scm-auth-cta:hover {
-  background: var(--gs-accent-cta-hover);
-  color: var(--gs-accent-cta-fg);
+.scm-status-icon--info {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent);
 }
 
-.scm-auth-cta:focus-visible {
-  outline: none;
-  box-shadow: var(--gs-shadow-focus);
+.scm-status-icon--success {
+  background: color-mix(in srgb, #16a34a 12%, transparent);
+  color: #16a34a;
+}
+
+.scm-status-icon--danger {
+  background: color-mix(in srgb, #dc2626 12%, transparent);
+  color: #dc2626;
 }
 
 .scm-rail-item {

@@ -110,10 +110,15 @@ export interface ConnectionAttempt {
   id: string;
   provider: ChannelProvider;
   status: string;
+  accountId?: string;
   authorization?: { path: string };
   account?: ChannelAccount;
   snapshotVersion?: number;
   destinations?: { id: string; displayName: string; availability: string }[];
+}
+export interface SelectedChannelAccount {
+  account: ChannelAccount;
+  disposition: 'created' | 'existing';
 }
 
 export interface PublishMetricsSummary {
@@ -302,7 +307,7 @@ export const channelsApi = {
   refreshAttempt: (attemptId: string) => requestClient.post<ConnectionAttempt>(attempt(attemptId) + '/refresh', {}, silent),
   cancelAttempt: (attemptId: string) => requestClient.post<ConnectionAttempt>(attempt(attemptId) + '/cancel', {}, silent),
   select: (attemptId: string, snapshotVersion: number, destinationIds: string[], key: string) =>
-    requestClient.post<unknown>(attempt(attemptId) + '/destinations', {
+    requestClient.post<SelectedChannelAccount[]>(attempt(attemptId) + '/destinations', {
       snapshotVersion, destinationIds,
     }, idempotent(key)),
   reauthorize: (accountId: string) => requestClient.post<ConnectionAttempt>(accounts + '/' + id(accountId) + '/reauthorize', {}, silent),
