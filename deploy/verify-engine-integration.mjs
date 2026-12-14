@@ -60,11 +60,16 @@ function getJson(url, caPath) {
 
 async function mint(role, workspaceId) {
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ workspace: workspaceId, roles: [role] })
+  // saas-outreach-reader 是后台发送作业的服务身份：引擎要求 service_kind=outreach_send、sub 为 UUID（与 engine-token.signer.ts 的 mintDncReader 一致）。
+  const isDncReader = role === 'saas-outreach-reader';
+  const claims = isDncReader
+    ? { workspace: workspaceId, roles: [role], service_kind: 'outreach_send' }
+    : { workspace: workspaceId, roles: [role] };
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'RS256', kid })
     .setIssuer(issuer)
     .setAudience(audience)
-    .setSubject(role)
+    .setSubject(isDncReader ? crypto.randomUUID() : role)
     .setJti(crypto.randomUUID())
     .setIssuedAt(now)
     .setExpirationTime(now + 60)
