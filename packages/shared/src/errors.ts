@@ -1258,12 +1258,22 @@ export const ENGINE_ERROR_COPY = {
   },
   PAYLOAD_TOO_LARGE: {
     title: '上传文件超出大小上限',
-    why: '单份资料大小超过了平台允许的 50 MB 上限。',
+    why: 'PDF 画册单文件上限为 200 MB，Office 文档为 50 MB，纯文本为 10 MB。',
     next: '压缩文件或拆分成多个较小文档后重新上传。',
     en: {
       title: 'File exceeds the size limit',
-      why: 'A single document cannot exceed the 50 MB upload limit.',
+      why: 'Upload limits are 200 MB for PDF catalogs, 50 MB for Office documents, and 10 MB for text files.',
       next: 'Compress the file or split it into smaller documents before uploading again.',
+    },
+  },
+  SELLER_DOCUMENT_ALREADY_PROCESSING: {
+    title: '该资料正在读取中，暂不能重复发起重读',
+    why: '后台已有读取任务正在处理这份资料，重复触发会造成额外开销或版本冲突。',
+    next: '等待当前读取进度完成后再查看结果或发起重读。',
+    en: {
+      title: 'This document is already being read',
+      why: 'A parsing job is already running for this document; starting another now could cause conflicts.',
+      next: 'Wait for the current reading progress to finish before retrying.',
     },
   },
   UNSUPPORTED_CONTENT_ENCODING: {

@@ -9,7 +9,7 @@ export const SELLER_DOCUMENT_CONTENT_UPLOAD_PATH =
 export const SELLER_DOCUMENT_PART_UPLOAD_PATH =
   '/api/companies/:companyId/seller-documents/:documentId/parts/:partNumber';
 
-export const SELLER_DOCUMENT_MAX_BYTES = 51 * 1024 * 1024;
+export const SELLER_DOCUMENT_MAX_BYTES = 200 * 1024 * 1024;
 export const SELLER_DOCUMENT_PART_MAX_BYTES = 6 * 1024 * 1024;
 
 export type SessionVerifier = Pick<SessionService, 'verify'> &
@@ -94,15 +94,15 @@ function clientRawBodyErrorCode(status: number, error: unknown): string {
 }
 
 /**
- * 资料库文件上传前置鉴权与二进制体解析（作用于整文件 PUT .../content（51MB）与分片 PUT .../parts/:partNumber（6MB））：
+ * 资料库文件上传前置鉴权与大小门禁（作用于整文件 PUT .../content（流式透传 ≤200MB）与分片 PUT .../parts/:partNumber（6MB））：
  * - 使用与 `bff.module.ts:matchRoute()` 同构的路径分段规范化，消除 `//` 绕过与前缀过度匹配；
- * - 先校验真实 `saas_session` JWT 与 DB 会话未吊销，防止未登录请求触发大缓冲堆内存 DoS；
- * - 注册在全局 `express.json()` 之前，避免未登录或 `.json` 上传请求进入 JSON parser；
- * - 对超过对应大小上限的请求在解析前按 Content-Length 快速拒绝，并将 raw parser 4xx 错误映射为标准 JSON。
+ * - 先校验真实 `saas_session` JWT 与 DB 会话未吊销，防止未登录请求触发大流/缓冲 DoS；
+ * - 注册在全局 `express.json()` 之前；整文件 PUT .../content 不做整包缓冲，直接以原始流交由 BFF 流式转发至引擎；
+ * - 对超过对应大小上限的请求按 Content-Length 快速返回 413，分片继续使用 6MB raw parser 并将 4xx 映射为标准 JSON。
  */
 export function createSellerDocumentUploadMiddleware(
   sessionService: SessionVerifier,
-  rawParser: RequestHandler = expressLib.raw({ type: () => true, limit: '51mb' }),
+  _legacyRawParser?: RequestHandler,
   partRawParser: RequestHandler = expressLib.raw({ type: () => true, limit: '6mb' }),
 ): (req: Request, res: Response, next: NextFunction) => Promise<void> {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -134,7 +134,7 @@ export function createSellerDocumentUploadMiddleware(
     }
 
     const maxBytes = isPartUpload ? SELLER_DOCUMENT_PART_MAX_BYTES : SELLER_DOCUMENT_MAX_BYTES;
-    const limitMessage = isPartUpload ? '上传分片超过 6MB 限制' : '上传文件超过 51MB 限制';
+    const limitMessage = isPartUpload ? '上传分片超过 6MB 限制' : '上传文件超过 200MB 限制';
     const rawContentLength = req.headers?.['content-length'];
     const contentLength =
       typeof rawContentLength === 'string' && rawContentLength.trim() !== ''
@@ -145,8 +145,13 @@ export function createSellerDocumentUploadMiddleware(
       return;
     }
 
-    const activeParser = isPartUpload ? partRawParser : rawParser;
-    activeParser(req, res, (err?: unknown) => {
+    if (isContentUpload) {
+      // 整文件上传不缓冲进内存：放行原始 IncomingMessage，由 BffHandler + EngineHttp.uploadStream 流式转发至引擎。
+      next();
+      return;
+    }
+
+    partRawParser(req, res, (err?: unknown) => {
       if (!err) {
         next();
         return;
