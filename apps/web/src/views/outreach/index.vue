@@ -154,6 +154,7 @@ interface UsAddressPromptState {
   busyKey: string;
   items: Array<{ draftId: string; recipient: string; company: string }>;
   addressInput: string;
+  suggestedAddress: string | null;
   saving: boolean;
   errorMessage: string | null;
 }
@@ -187,8 +188,9 @@ const draftFooterPreview = computed<{
     return { kind: 'us_missing', lines: [] };
   }
   if (cc === 'FR' || EU_EEA_COUNTRIES.has(cc)) {
+    // 写信弹窗统一展示通用兜底说明预览，不展示示例域名（如 acme-industry.fr）以免误导为当前草稿的实际出处。
     const lines =
-      footerSettings.value?.frPreviewWithSource ??
+      footerSettings.value?.frPreviewFallback ??
       [
         "Vos coordonnées professionnelles proviennent d'une source publique (source : une source publique d'informations d'entreprise). Vous pouvez vous opposer à tout moment à de futurs envois via le lien de désinscription ci-dessous.",
         'Your business contact details were obtained from a publicly available source (source: publicly available business information). You may object or unsubscribe at any time via the unsubscribe link below.',
@@ -759,11 +761,16 @@ async function preflightAndDispatch(
         };
       });
     if (missingUsAddressItems.length > 0) {
+      const suggestedAddress =
+        preflight.footer?.suggestedUsPostalAddress ??
+        footerSettings.value?.suggestedUsPostalAddress ??
+        null;
       usAddressPrompt.value = {
         draftIds,
         busyKey,
         items: missingUsAddressItems,
-        addressInput: footerSettings.value?.usPostalAddress ?? '',
+        addressInput: footerSettings.value?.usPostalAddress ?? suggestedAddress ?? '',
+        suggestedAddress,
         saving: false,
         errorMessage: null,
       };
@@ -2114,6 +2121,13 @@ onMounted(async () => {
             >
               {{ line }}
             </p>
+            <p
+              v-if="draftFooterPreview.kind === 'fr_eu'"
+              class="oq__muted"
+              data-gs="draft-footer-fr-note"
+            >
+              {{ $t('gainos.outreach.draftFooterFrPreviewNote') }}
+            </p>
           </template>
         </div>
       </Form>
@@ -2284,10 +2298,19 @@ onMounted(async () => {
           v-if="!isAdmin"
           :message="$t('gainos.outreach.usAddressPromptMemberOnly')"
           class="mb-3"
+          data-gs="us-address-prompt-member-only"
           show-icon
           type="warning"
         />
         <Form v-else layout="vertical">
+          <Alert
+            v-if="usAddressPrompt.suggestedAddress"
+            :message="$t('gainos.outreach.usAddressSuggestedNotice')"
+            class="mb-3"
+            data-gs="us-address-suggested-alert"
+            show-icon
+            type="warning"
+          />
           <Form.Item :label="$t('gainos.outreach.usAddressPromptInputLabel')">
             <Input
               v-model:value="usAddressPrompt.addressInput"
@@ -2301,6 +2324,7 @@ onMounted(async () => {
         <Alert
           v-if="usAddressPrompt.errorMessage"
           :message="usAddressPrompt.errorMessage"
+          data-gs="us-address-prompt-error"
           role="alert"
           show-icon
           type="error"

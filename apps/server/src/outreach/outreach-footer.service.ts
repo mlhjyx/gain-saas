@@ -5,27 +5,49 @@ import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
-import { renderFrEuSourceNotice } from './outreach-jurisdiction.js';
+import { isCompletePostalAddress, renderFrEuSourceNotice } from './outreach-jurisdiction.js';
 
 export type UsPostalAddressSource = 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
 export type FrSourceNoticeSource = 'manual' | 'global_fallback' | 'default';
+export type TrustedEngineAddressField = 'legal_entity_address' | 'company_claim';
+export type SuggestedEngineAddressField =
+  | 'legal_entity_review'
+  | 'company_claim_unverified'
+  | 'company_summary'
+  | 'incomplete_address';
+
+export interface EnginePostalAddressInspection {
+  /** 仅包含可信且完整的地址（引擎确认的确定性登记地址，或卖家已审批通过的地址类事实）。 */
+  trusted: {
+    address: string;
+    field: TrustedEngineAddressField;
+  } | null;
+  /** 待复核的登记链接、未审批声明、公司简介或不完整地址，只作建议预填，不经确认绝不直接发信。 */
+  suggested: {
+    address: string;
+    field: SuggestedEngineAddressField;
+  } | null;
+}
 
 export interface OutreachFooterSettingsView {
-  /** 当前生效的美国 CAN-SPAM 公司邮寄地址（工作空间手动 > 引擎建档自动提取 > 平台兜底）。 */
+  /** 当前生效的美国 CAN-SPAM 公司邮寄地址（工作空间手动 > 引擎可信自动提取 > 平台兜底）。 */
   usPostalAddress: string | null;
   usPostalAddressSource: UsPostalAddressSource;
-  /** 工作空间已保存的地址（未手动覆盖时可能为空或缓存的自动提取值）。 */
+  /** 工作空间已保存的地址（未手动覆盖时可能为空或缓存的可信自动提取值）。 */
   savedUsPostalAddress: string | null;
-  /** 本次从引擎卖家公司档案提取到的地址（如有）。 */
+  /** 本次从引擎本空间卖家档案提取到的可信完整地址（如有）。 */
   engineAutoAddress: string | null;
-  /** 引擎中实际命中的字段来源（legal_entity_address | company_claim | company_summary | null）。 */
-  engineAutoField: 'legal_entity_address' | 'company_claim' | 'company_summary' | null;
+  /** 引擎可信地址命中的字段来源（legal_entity_address | company_claim | null）。 */
+  engineAutoField: TrustedEngineAddressField | null;
+  /** 引擎中的待核建议地址（仅预填给管理员核对补全，绝不未经确认用于发信）。 */
+  suggestedUsPostalAddress: string | null;
+  suggestedUsPostalAddressField: SuggestedEngineAddressField | null;
   hasGlobalUsFallback: boolean;
   /** 租户自定义的法国/欧盟来源说明模板（留空表示使用默认法语+英语说明或平台兜底）。 */
   frSourceNoticeTemplate: string | null;
   frSourceNoticeSource: FrSourceNoticeSource;
   hasGlobalFrFallback: boolean;
-  /** 预览：有具体出处（如 acme-industry.fr）时的最终页脚行。 */
+  /** 预览：有具体出处（如 acme-industry.fr）时的最终页脚行（用于设置页示例）。 */
   frPreviewWithSource: string[];
   /** 预览：未查到具体出处时的最终页脚行（兜底「公开的企业信息来源」）。 */
   frPreviewFallback: string[];
@@ -42,6 +64,8 @@ export interface UpdateOutreachFooterSettingsInput {
 export interface ResolvedOutreachFooters {
   usPostalAddress: string | undefined;
   usPostalAddressSource: UsPostalAddressSource;
+  suggestedUsPostalAddress: string | null;
+  suggestedUsPostalAddressField: SuggestedEngineAddressField | null;
   frSourceNoticeTemplate: string | undefined;
   globalFrSourceNotice: string | undefined;
   provenanceByDraftId: Map<string, string | null>;
@@ -49,9 +73,51 @@ export interface ResolvedOutreachFooters {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const INTERNAL_REF_RE = /^(?:qualify|batch|lead|contact|cp|company|evt|job|icp):/i;
-const ADDRESS_KEY_RE = /(?:address|postal|headquarter|registered_office|office_location|street|地址|注册地|办公地|邮寄)/i;
+const INTERNAL_HOST_RE = /(?:^localhost$|\.local$|\.internal$|\.lan$|\.test$|\.example$|^\d{1,3}(?:\.\d{1,3}){3}$)/i;
+const ADDRESS_KEY_RE =
+  /(?:address|postal|headquarter|registered_office|office_location|street|地址|注册地|办公地|邮寄)/i;
 const LABELED_ADDRESS_RE =
   /(?:^|[\n;；|.。])\s*(?:registered\s+address|postal\s+address|office\s+address|headquarters|company\s+address|address|公司地址|邮寄地址|注册地址|办公地址|地址)\s*[:：]\s*([^\n;；|。]{6,240})/iu;
+const LEADING_ADDRESS_LABEL_RE =
+  /^(?:registered\s+address|postal\s+address|office\s+address|headquarters|company\s+address|address|公司地址|邮寄地址|注册地址|办公地址|地址)\s*[:：]\s*/iu;
+
+/**
+ * 公开名录与官方工商登记白名单（CNIL / GDPR 来源告知仅允许输出公开域名或下列真实公开名录名称，
+ * 绝不透出 model_web_search、prospeo、apollo 等内部工具/供应商或任意自由文本）。
+ */
+const PUBLIC_DIRECTORY_SOURCE_WHITELIST = new Map<string, string>([
+  ['wikidata', 'Wikidata'],
+  ['openstreetmap', 'OpenStreetMap'],
+  ['google_places', 'Google Maps'],
+  ['google maps', 'Google Maps'],
+  ['google maps places', 'Google Maps'],
+  ['ted', 'TED'],
+  ['ted notices', 'TED'],
+  ['openfda', 'openFDA'],
+  ['samgov', 'SAM.gov'],
+  ['sam.gov', 'SAM.gov'],
+  ['companies_house_registry', 'UK Companies House'],
+  ['companies_house', 'UK Companies House'],
+  ['uk companies house', 'UK Companies House'],
+  ['uk companies house registry', 'UK Companies House'],
+  ['opencorporates', 'OpenCorporates'],
+  ['opencorporates registry', 'OpenCorporates'],
+  ['gleif', 'GLEIF'],
+  ['gleif lei registry', 'GLEIF'],
+  ['vies', 'EU VIES'],
+  ['eu vies', 'EU VIES'],
+  ['inpi_rne', 'INPI'],
+  ['inpi', 'INPI'],
+  ['france inpi registry', 'INPI'],
+  ['google_patents', 'Google Patents'],
+  ['google patents', 'Google Patents'],
+  ['kompass', 'Kompass'],
+  ['europages', 'Europages'],
+  ['thomasnet', 'Thomasnet'],
+  ['dnb', 'Dun & Bradstreet'],
+  ['dun & bradstreet', 'Dun & Bradstreet'],
+  ['linkedin', 'LinkedIn'],
+]);
 
 function sanitizePostalAddress(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -88,10 +154,31 @@ function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+function normalizeHost(rawHost: string): string | null {
+  const host = rawHost.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+  if (!host || !host.includes('.') || host.length > 120) return null;
+  if (INTERNAL_HOST_RE.test(host)) return null;
+  if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host)) return null;
+  return host;
+}
+
+function emailDomain(email: string): string | null {
+  const at = email.lastIndexOf('@');
+  if (at <= 0) return null;
+  return normalizeHost(email.slice(at + 1));
+}
+
+function emailMatchesCompanyDomain(email: string, domain: string): boolean {
+  const eDom = emailDomain(email);
+  const cDom = normalizeHost(domain);
+  if (!eDom || !cDom) return false;
+  return eDom === cDom || eDom.endsWith(`.${cDom}`);
+}
+
 /**
- * 将 URL / 域名 / 公开名录名称净化为可安全写入邮件页脚的出处文案：
- * - URL 提取不含路径参数与凭据的干净域名（去掉前缀 www.）；
- * - 过滤内部 UUID、邮箱地址与系统内部引用前缀（如 qualify:...）。
+ * 严格白名单净化可写入法国/欧盟邮件页脚的联系方式公开出处：
+ * - 仅接受合法公开 URL 域名、裸公开域名或 PUBLIC_DIRECTORY_SOURCE_WHITELIST 登记的公开名录/工商库名称；
+ * - 拒绝内部 UUID、系统引用、内部工具名（如 model_web_search、prospeo 等）及任意未登记自由文本。
  */
 export function normalizeProvenanceSourceLabel(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -106,19 +193,21 @@ export function normalizeProvenanceSourceLabel(raw: unknown): string | null {
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-      if (!host || !host.includes('.')) return null;
-      return host.slice(0, 120);
+      return normalizeHost(parsed.hostname);
     } catch {
       return null;
     }
   }
-  // 裸域名格式（如 www.acme-ind.fr/contact）
+
+  const whitelisted = PUBLIC_DIRECTORY_SOURCE_WHITELIST.get(trimmed.toLowerCase());
+  if (whitelisted) return whitelisted;
+
+  // 裸公开域名格式（如 www.acme-ind.fr/contact）
   if (/^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s]*)?$/i.test(trimmed)) {
-    const host = trimmed.split('/')[0]!.toLowerCase().replace(/^www\./, '');
-    return host.slice(0, 120);
+    return normalizeHost(trimmed.split('/')[0]!);
   }
-  return trimmed.slice(0, 120);
+
+  return null;
 }
 
 function extractSourceFromObject(obj: Record<string, unknown> | null): string | null {
@@ -140,6 +229,8 @@ function extractSourceFromObject(obj: Record<string, unknown> | null): string | 
     'url',
     'website',
     'domain',
+    'provider_key',
+    'providerKey',
     'source',
     'provider',
   ];
@@ -151,7 +242,11 @@ function extractSourceFromObject(obj: Record<string, unknown> | null): string | 
 }
 
 /**
- * 从交付快照与发现来源引用中提取收件人联系方式的实际公开出处（官网域名或公开名录名称）。
+ * 从交付快照与发现来源引用中提取收件人联系方式的实际公开出处：
+ * - 具名联系人（contactId / contactPointId 非空且非公司渠道）：仅采用该联系人/联系点自身记录的实际出处
+ *   （或精确匹配同一邮箱的 company_channels 出处）；拿不到时返回 null 由上层输出通用说明，绝不误写为买家公司官网域名。
+ * - 公司官方渠道（company_channel）：优先采用该渠道记录的 source_url；若渠道命中但未记 URL 且收件邮箱域名
+ *   与买家官网域名一致，方采用买家官网域名，否则仅接受白名单内的公开名录或返回 null。
  */
 export function extractContactProvenanceFromSnapshot(input: {
   recipientEmail: string;
@@ -163,9 +258,12 @@ export function extractContactProvenanceFromSnapshot(input: {
 }): string | null {
   const emailLower = input.recipientEmail.trim().toLowerCase();
   const snap = asRecord(input.snapshot);
+  const isNamedContact = Boolean(input.contactId || input.contactPointId) && !input.companyChannelRef;
+
+  let matchedCompanyChannel = Boolean(input.companyChannelRef);
 
   if (snap) {
-    // 1. 优先匹配 company_channels 中对应的渠道/邮箱记录
+    // 1. 匹配 company_channels 中精确对应同一邮箱或 companyChannelRef 的渠道记录
     for (const item of asArray(snap.company_channels)) {
       const rec = asRecord(item);
       if (!rec) continue;
@@ -176,6 +274,7 @@ export function extractContactProvenanceFromSnapshot(input: {
         (emailLower && (value === emailLower || email === emailLower)) ||
         (input.companyChannelRef && ref === input.companyChannelRef);
       if (matched) {
+        matchedCompanyChannel = true;
         const label = extractSourceFromObject(rec);
         if (label) return label;
       }
@@ -211,24 +310,32 @@ export function extractContactProvenanceFromSnapshot(input: {
         }
       }
     }
-
-    // 3. 快照级发现来源
-    const snapDiscovery = asRecord(snap.discovery_source_ref);
-    const snapDiscoveryLabel = extractSourceFromObject(snapDiscovery) ?? normalizeProvenanceSourceLabel(snap.discovery_source_ref);
-    if (snapDiscoveryLabel) return snapDiscoveryLabel;
   }
 
-  // 4. 交付投影中的 discoverySourceRefs
+  // 具名联系人拿不到联系人级实际出处时，直接返回 null 走通用公开信息说明，绝不回落为买家公司域名或公司级搜网来源。
+  if (isNamedContact) {
+    return null;
+  }
+
+  // 3. 公司官方渠道：若确认是公司官网渠道且收件邮箱域名与公司官网域名一致，允许使用公司官网域名
+  if (snap && matchedCompanyChannel) {
+    const companyRef = asRecord(snap.company_ref) ?? asRecord(snap.company);
+    const companyDomain = extractSourceFromObject(companyRef);
+    if (companyDomain && emailMatchesCompanyDomain(emailLower, companyDomain)) {
+      return companyDomain;
+    }
+  }
+
+  // 4. 非具名渠道：检查白名单内的公开名录/工商库发现来源（不接受内部工具名或自由文本）
+  if (snap) {
+    const snapDiscovery = asRecord(snap.discovery_source_ref);
+    const snapDiscoveryLabel =
+      extractSourceFromObject(snapDiscovery) ?? normalizeProvenanceSourceLabel(snap.discovery_source_ref);
+    if (snapDiscoveryLabel) return snapDiscoveryLabel;
+  }
   for (const item of asArray(input.discoverySourceRefs)) {
     const label = extractSourceFromObject(asRecord(item)) ?? normalizeProvenanceSourceLabel(item);
     if (label) return label;
-  }
-
-  // 5. 买家公司官网域名兜底
-  if (snap) {
-    const companyRef = asRecord(snap.company_ref) ?? asRecord(snap.company);
-    const companyLabel = extractSourceFromObject(companyRef);
-    if (companyLabel) return companyLabel;
   }
 
   return null;
@@ -236,8 +343,14 @@ export function extractContactProvenanceFromSnapshot(input: {
 
 /**
  * L-S1-F：工作空间级发信页脚服务。
- * - 美国 CAN-SPAM 公司邮寄地址：租户手动配置 > 引擎卖家建档自动提取（工商法人实体地址 / 声明 / 公司简介）> 平台环境变量兜底；
- * - 法国及欧盟/欧洲经济区来源说明：租户自定义模板 > 平台环境变量兜底 > 内置法语+英语双语说明，自动填入联系方式出处或「公开的企业信息来源」。
+ * - 美国 CAN-SPAM 公司邮寄地址：
+ *   1) 仅本工作空间 onboardingCompanyId 对应的卖家档案可参与提取，绝不查 /companies?limit=1 借用其他公司；
+ *   2) 仅「status=auto 且 matchMethod=deterministic 的法人登记地址」或「卖家已审批（APPROVED）的地址类事实」
+ *      且通过完整地址校验时才自动用于发信；
+ *   3) 待复核法人链接、未审批声明、公司简介及不完整地址只作为 suggestedUsPostalAddress 预填进补填弹窗，
+ *      管理员核对补全并确认保存为 manual 后方可用于发信；
+ *   4) GET 与只读预检绝不写库。
+ * - 法国及欧盟/欧洲经济区来源说明：租户自定义模板 > 平台环境变量兜底 > 内置法语+英语双语说明。
  */
 @Injectable()
 export class OutreachFooterService {
@@ -251,7 +364,8 @@ export class OutreachFooterService {
   ) {}
 
   private globalUsFallback(): string | null {
-    return sanitizePostalAddress(this.config.OUTREACH_US_POSTAL_ADDRESS);
+    const candidate = sanitizePostalAddress(this.config.OUTREACH_US_POSTAL_ADDRESS);
+    return candidate && isCompletePostalAddress(candidate) ? candidate : null;
   }
 
   private globalFrFallback(): string | null {
@@ -263,19 +377,15 @@ export class OutreachFooterService {
   }
 
   /**
-   * 尝试从引擎卖家公司档案提取邮寄地址（只读，失败时返回 null 不影响发信流程）。
-   * 已核对引擎 OpenAPI 端点：
-   * 1) GET /api/v1/companies/{companyId}/legal-links -> legalEntity.address（工商法人实体登记地址）
-   * 2) GET /api/v1/companies/{companyId}/claims -> 地址类有效声明
-   * 3) GET /api/v1/companies/{companyId} -> summary 中带明确地址标签的行
+   * 仅从当前工作空间自己的卖家档案（workspace.onboardingCompanyId）检查邮寄地址（严格只读）：
+   * - trusted：可直接自动用于发信的完整可信地址（auto + deterministic 法人地址，或 APPROVED 地址声明）；
+   * - suggested：待核来源或不完整地址，仅作补填弹窗预填建议，绝不未经管理员确认直接用于发信。
    */
   async extractSellerPostalAddressFromEngine(
     tenant: OutreachTenant,
-  ): Promise<{
-    address: string;
-    field: 'legal_entity_address' | 'company_claim' | 'company_summary';
-  } | null> {
-    if (!this.canQueryEngineForTenant(tenant) || !this.engine) return null;
+  ): Promise<EnginePostalAddressInspection> {
+    const empty: EnginePostalAddressInspection = { trusted: null, suggested: null };
+    if (!this.canQueryEngineForTenant(tenant) || !this.engine) return empty;
 
     let companyId: string | null = null;
     try {
@@ -287,8 +397,11 @@ export class OutreachFooterService {
       );
       companyId = ws?.onboardingCompanyId ?? null;
     } catch {
-      return null;
+      return empty;
     }
+
+    // 严格只读本工作空间自己的卖家档案，绝不回落到 /companies?limit=1。
+    if (!companyId || !UUID_RE.test(companyId)) return empty;
 
     const callGet = async (path: string): Promise<unknown | null> => {
       try {
@@ -300,66 +413,90 @@ export class OutreachFooterService {
       }
     };
 
-    if (!companyId) {
-      const listBody = asRecord(await callGet('/companies?limit=1'));
-      const first = asArray(listBody?.data ?? listBody?.items)[0];
-      const firstId = asRecord(first)?.id;
-      if (typeof firstId === 'string' && UUID_RE.test(firstId)) {
-        companyId = firstId;
+    let suggested: EnginePostalAddressInspection['suggested'] = null;
+    const recordSuggestion = (address: string, field: SuggestedEngineAddressField) => {
+      if (!suggested) {
+        suggested = { address, field };
       }
-    }
-    if (!companyId) return null;
+    };
 
-    // 1. 法人实体链接（工商登记地址，按置信度倒序，排除已拒绝链接）
+    // 1. 法人实体链接（GET /api/v1/companies/{companyId}/legal-links）
+    //    仅 status === 'auto' && matchMethod === 'deterministic' 且地址完整才可信自动使用；
+    //    review / probabilistic / 地址不完整只作建议。
     const legalBody = asRecord(await callGet(`/companies/${companyId}/legal-links`));
     const links = asArray(legalBody?.data ?? legalBody?.items)
       .map((item) => asRecord(item))
-      .filter((item): item is Record<string, unknown> => Boolean(item && item.status !== 'rejected'))
+      .filter((item): item is Record<string, unknown> => Boolean(item && String(item.status ?? '').toLowerCase() !== 'rejected'))
       .sort((a, b) => Number(b.confidence ?? 0) - Number(a.confidence ?? 0));
     for (const link of links) {
       const entity = asRecord(link.legalEntity ?? link.legal_entity);
       const addr = sanitizePostalAddress(
         typeof entity?.address === 'string' ? entity.address : undefined,
       );
-      if (addr) {
-        return { address: addr, field: 'legal_entity_address' };
+      if (!addr) continue;
+      const status = String(link.status ?? '').toLowerCase();
+      const matchMethod = String(link.matchMethod ?? link.match_method ?? '').toLowerCase();
+      const isTrustedLink = status === 'auto' && matchMethod === 'deterministic';
+      if (isTrustedLink && isCompletePostalAddress(addr)) {
+        return {
+          trusted: { address: addr, field: 'legal_entity_address' },
+          suggested: null,
+        };
       }
+      recordSuggestion(
+        addr,
+        isTrustedLink ? 'incomplete_address' : 'legal_entity_review',
+      );
     }
 
-    // 2. 卖家公司声明（claims）中的地址类声明
+    // 2. 卖家公司声明（GET /api/v1/companies/{companyId}/claims）
+    //    匹配 factKey / type / category / field 等地址键；仅 status === 'APPROVED' 且地址完整才可信自动使用；
+    //    其余未审批状态（NEEDS_REVIEW / EXTRACTED / INGESTED）或不完整地址只作建议。
     const claimsBody = asRecord(await callGet(`/companies/${companyId}/claims`));
     for (const item of asArray(claimsBody?.data ?? claimsBody?.items)) {
       const rec = asRecord(item);
       if (!rec) continue;
       const status = typeof rec.status === 'string' ? rec.status.toUpperCase() : '';
-      if (status === 'REVOKED' || status === 'REJECTED') continue;
-      const keyHints = [rec.category, rec.field, rec.key, rec.predicate, rec.title, rec.type]
+      if (status === 'REVOKED' || status === 'REJECTED' || status === 'EXPIRED') continue;
+      const keyHints = [rec.factKey, rec.fact_key, rec.category, rec.field, rec.key, rec.predicate, rec.title, rec.type]
         .filter((v): v is string => typeof v === 'string')
         .join(' ');
       if (!ADDRESS_KEY_RE.test(keyHints)) continue;
-      for (const valueKey of ['value', 'text', 'statement', 'object', 'content']) {
-        const candidate = sanitizePostalAddress(
-          typeof rec[valueKey] === 'string' ? (rec[valueKey] as string) : undefined,
+      for (const valueKey of ['value', 'statement', 'text', 'object', 'content']) {
+        const rawVal = typeof rec[valueKey] === 'string' ? (rec[valueKey] as string) : undefined;
+        if (!rawVal) continue;
+        const stripped = rawVal.replace(LEADING_ADDRESS_LABEL_RE, '');
+        const candidate = sanitizePostalAddress(stripped);
+        if (!candidate || candidate.length < 6) continue;
+        if (status === 'APPROVED' && isCompletePostalAddress(candidate)) {
+          return {
+            trusted: { address: candidate, field: 'company_claim' },
+            suggested: null,
+          };
+        }
+        recordSuggestion(
+          candidate,
+          status === 'APPROVED' ? 'incomplete_address' : 'company_claim_unverified',
         );
+        break;
+      }
+    }
+
+    // 3. 公司档案简介（GET /api/v1/companies/{companyId}）：summary 中的地址行一律只作建议，绝不自动用于发信。
+    if (!suggested) {
+      const companyBody = asRecord(await callGet(`/companies/${companyId}`));
+      const company = asRecord(companyBody?.data) ?? companyBody;
+      const summary = typeof company?.summary === 'string' ? company.summary : '';
+      if (summary) {
+        const match = LABELED_ADDRESS_RE.exec(summary);
+        const candidate = sanitizePostalAddress(match?.[1]);
         if (candidate && candidate.length >= 6) {
-          return { address: candidate, field: 'company_claim' };
+          recordSuggestion(candidate, 'company_summary');
         }
       }
     }
 
-    // 3. 公司档案简介（summary）中明确标注的地址行
-    const companyBody = asRecord(await callGet(`/companies/${companyId}`));
-    const company = asRecord(companyBody?.data) ?? companyBody;
-    const summary = typeof company?.summary === 'string' ? company.summary : '';
-    if (summary) {
-      const match = LABELED_ADDRESS_RE.exec(summary);
-      const candidate = sanitizePostalAddress(match?.[1]);
-      if (candidate && candidate.length >= 6) {
-        return { address: candidate, field: 'company_summary' };
-      }
-    }
-
-    return null;
+    return { trusted: null, suggested };
   }
 
   private async loadConfigRow(workspaceId: string) {
@@ -370,29 +507,6 @@ export class OutreachFooterService {
     );
   }
 
-  private async persistAutoAddress(workspaceId: string, address: string): Promise<void> {
-    try {
-      await this.prisma.withWorkspace(workspaceId, (tx) =>
-        tx.outreachWorkspaceFooterConfig.upsert({
-          where: { workspaceId },
-          create: {
-            workspaceId,
-            usPostalAddress: address,
-            usPostalAddressSource: 'engine_auto',
-          },
-          update: {
-            usPostalAddress: address,
-            usPostalAddressSource: 'engine_auto',
-          },
-        }),
-      );
-    } catch (error) {
-      this.logger.warn(
-        `缓存引擎提取邮寄地址失败（不影响当次使用）: ${error instanceof Error ? error.message : 'unknown'}`,
-      );
-    }
-  }
-
   private buildSettingsView(input: {
     row: {
       usPostalAddress: string | null;
@@ -401,12 +515,15 @@ export class OutreachFooterService {
       updatedAt: Date;
       updatedBy: string | null;
     } | null;
-    engineAuto: { address: string; field: 'legal_entity_address' | 'company_claim' | 'company_summary' } | null;
+    engineInspection: EnginePostalAddressInspection;
   }): OutreachFooterSettingsView {
     const globalUs = this.globalUsFallback();
     const globalFr = this.globalFrFallback();
-    const savedUs = sanitizePostalAddress(input.row?.usPostalAddress);
+    const rawSavedUs = sanitizePostalAddress(input.row?.usPostalAddress);
+    const savedUs = rawSavedUs && isCompletePostalAddress(rawSavedUs) ? rawSavedUs : null;
     const savedUsSource = input.row?.usPostalAddressSource ?? null;
+    const trusted = input.engineInspection.trusted;
+    const suggested = input.engineInspection.suggested;
 
     let effectiveUs: string | null = null;
     let effectiveUsSource: UsPostalAddressSource = 'missing';
@@ -419,8 +536,8 @@ export class OutreachFooterService {
     } else if (savedUs) {
       effectiveUs = savedUs;
       effectiveUsSource = 'manual';
-    } else if (savedUsSource !== 'manual' && input.engineAuto?.address) {
-      effectiveUs = input.engineAuto.address;
+    } else if (savedUsSource !== 'manual' && trusted?.address) {
+      effectiveUs = trusted.address;
       effectiveUsSource = 'engine_auto';
     } else if (globalUs) {
       effectiveUs = globalUs;
@@ -438,8 +555,10 @@ export class OutreachFooterService {
       usPostalAddress: effectiveUs,
       usPostalAddressSource: effectiveUsSource,
       savedUsPostalAddress: savedUs,
-      engineAutoAddress: input.engineAuto?.address ?? (savedUsSource === 'engine_auto' ? savedUs : null),
-      engineAutoField: input.engineAuto?.field ?? null,
+      engineAutoAddress: trusted?.address ?? (savedUsSource === 'engine_auto' ? savedUs : null),
+      engineAutoField: trusted?.field ?? null,
+      suggestedUsPostalAddress: effectiveUs ? null : (suggested?.address ?? null),
+      suggestedUsPostalAddressField: effectiveUs ? null : (suggested?.field ?? null),
       hasGlobalUsFallback: Boolean(globalUs),
       frSourceNoticeTemplate: customFr,
       frSourceNoticeSource,
@@ -459,25 +578,23 @@ export class OutreachFooterService {
     };
   }
 
+  /**
+   * 严格只读读取页脚设置（绝不执行写库操作）。
+   */
   async getSettings(tenant: OutreachTenant): Promise<OutreachFooterSettingsView> {
-    let row = await this.loadConfigRow(tenant.workspaceId);
-    let engineAuto: {
-      address: string;
-      field: 'legal_entity_address' | 'company_claim' | 'company_summary';
-    } | null = null;
+    const row = await this.loadConfigRow(tenant.workspaceId);
+    const savedValid = Boolean(
+      row?.usPostalAddress && isCompletePostalAddress(sanitizePostalAddress(row.usPostalAddress)),
+    );
+    let engineInspection: EnginePostalAddressInspection = { trusted: null, suggested: null };
 
-    // 仅当租户尚未手动保存/清空，且尚无缓存的自动地址时，尝试从引擎卖家公司档案提取并缓存。
-    const shouldAutoExtract =
-      !row || (!row.usPostalAddress && row.usPostalAddressSource !== 'manual');
-    if (shouldAutoExtract) {
-      engineAuto = await this.extractSellerPostalAddressFromEngine(tenant);
-      if (engineAuto?.address) {
-        await this.persistAutoAddress(tenant.workspaceId, engineAuto.address);
-        row = await this.loadConfigRow(tenant.workspaceId);
-      }
+    // 仅当尚无有效手动地址时，只读查询引擎卖家档案以展示可信自动地址或待确认建议地址。
+    const shouldInspectEngine = !savedValid || row?.usPostalAddressSource !== 'manual';
+    if (shouldInspectEngine) {
+      engineInspection = await this.extractSellerPostalAddressFromEngine(tenant);
     }
 
-    return this.buildSettingsView({ row, engineAuto });
+    return this.buildSettingsView({ row, engineInspection });
   }
 
   async updateSettings(
@@ -487,26 +604,24 @@ export class OutreachFooterService {
     const existing = await this.loadConfigRow(tenant.workspaceId);
     let nextUsAddress = existing?.usPostalAddress ?? null;
     let nextUsSource = existing?.usPostalAddressSource ?? null;
-    let engineAuto: {
-      address: string;
-      field: 'legal_entity_address' | 'company_claim' | 'company_summary';
-    } | null = null;
+    let engineInspection: EnginePostalAddressInspection = { trusted: null, suggested: null };
 
     if (input.resetUsPostalAddressToAuto === true) {
-      engineAuto = await this.extractSellerPostalAddressFromEngine(tenant);
-      nextUsAddress = engineAuto?.address ?? null;
-      nextUsSource = engineAuto?.address ? 'engine_auto' : null;
+      engineInspection = await this.extractSellerPostalAddressFromEngine(tenant);
+      nextUsAddress = engineInspection.trusted?.address ?? null;
+      nextUsSource = engineInspection.trusted?.address ? 'engine_auto' : null;
     } else if (input.usPostalAddress !== undefined) {
       if (input.usPostalAddress === null || input.usPostalAddress.trim() === '') {
         nextUsAddress = null;
         nextUsSource = 'manual';
       } else {
         const cleaned = sanitizePostalAddress(input.usPostalAddress);
-        if (!cleaned || cleaned.length < 5) {
+        if (!cleaned || !isCompletePostalAddress(cleaned)) {
           throw new BadRequestException({
             error: {
               code: 'VALIDATION_ERROR',
-              message: '公司邮寄地址过短，请填写完整的街道、城市及邮编/国家信息',
+              message:
+                '公司邮寄地址不完整，请填写包含街道门牌、城市、州或地区、邮编与国家的完整邮寄地址（仅填写城市名无法通过美国 CAN-SPAM 合规校验）',
             },
           });
         }
@@ -553,46 +668,49 @@ export class OutreachFooterService {
       },
     });
 
-    return this.buildSettingsView({ row: updated, engineAuto });
+    return this.buildSettingsView({ row: updated, engineInspection });
   }
 
   /**
-   * 为预检或发送执行器批量解析工作空间页脚与每封草稿对应的联系方式公开出处。
+   * 为预检或发送执行器批量解析工作空间页脚与每封草稿对应的联系方式公开出处（严格只读，不写库）。
    */
   async resolveForDrafts(
     tenant: OutreachTenant,
     drafts: ReadonlyArray<{ id: string; recipientEmail: string; countryCode: string | null }>,
+    options: { includeUsEngineLookup?: boolean } = {},
   ): Promise<ResolvedOutreachFooters> {
-    let row = await this.loadConfigRow(tenant.workspaceId);
-    const hasUsDraft = drafts.some(
-      (draft) => (draft.countryCode ?? '').trim().toUpperCase() === 'US',
-    );
-    if (
-      hasUsDraft &&
-      (!row || (!row.usPostalAddress && row.usPostalAddressSource !== 'manual'))
-    ) {
-      const extracted = await this.extractSellerPostalAddressFromEngine(tenant);
-      if (extracted?.address) {
-        await this.persistAutoAddress(tenant.workspaceId, extracted.address);
-        row = await this.loadConfigRow(tenant.workspaceId);
-      }
+    const row = await this.loadConfigRow(tenant.workspaceId);
+    const rawSavedUs = sanitizePostalAddress(row?.usPostalAddress);
+    const savedUs = rawSavedUs && isCompletePostalAddress(rawSavedUs) ? rawSavedUs : null;
+    const savedUsSource = row?.usPostalAddressSource ?? null;
+
+    const hasUsDraft =
+      options.includeUsEngineLookup === true ||
+      drafts.some((draft) => (draft.countryCode ?? '').trim().toUpperCase() === 'US');
+
+    let engineInspection: EnginePostalAddressInspection = { trusted: null, suggested: null };
+    if (hasUsDraft && !savedUs) {
+      engineInspection = await this.extractSellerPostalAddressFromEngine(tenant);
     }
 
     const globalUs = this.globalUsFallback();
     const globalFr = this.globalFrFallback();
-    const savedUs = sanitizePostalAddress(row?.usPostalAddress);
-    const savedUsSource = row?.usPostalAddressSource ?? null;
 
     let usPostalAddress: string | undefined;
     let usPostalAddressSource: UsPostalAddressSource = 'missing';
     if (savedUs) {
       usPostalAddress = savedUs;
       usPostalAddressSource = savedUsSource === 'engine_auto' ? 'engine_auto' : 'manual';
+    } else if (savedUsSource !== 'manual' && engineInspection.trusted?.address) {
+      usPostalAddress = engineInspection.trusted.address;
+      usPostalAddressSource = 'engine_auto';
     } else if (globalUs) {
       usPostalAddress = globalUs;
       usPostalAddressSource = 'global_fallback';
     }
 
+    const suggestedUsPostalAddress = usPostalAddress ? null : (engineInspection.suggested?.address ?? null);
+    const suggestedUsPostalAddressField = usPostalAddress ? null : (engineInspection.suggested?.field ?? null);
     const frSourceNoticeTemplate = sanitizeNoticeTemplate(row?.frSourceNoticeTemplate) ?? undefined;
 
     const provenanceByDraftId = new Map<string, string | null>();
@@ -634,6 +752,8 @@ export class OutreachFooterService {
     return {
       usPostalAddress,
       usPostalAddressSource,
+      suggestedUsPostalAddress,
+      suggestedUsPostalAddressField,
       frSourceNoticeTemplate,
       globalFrSourceNotice: globalFr ?? undefined,
       provenanceByDraftId,

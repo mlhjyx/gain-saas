@@ -2570,7 +2570,14 @@ export interface OutreachFooterSettingsView {
   usPostalAddressSource: 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
   savedUsPostalAddress: string | null;
   engineAutoAddress: string | null;
-  engineAutoField: 'legal_entity_address' | 'company_claim' | 'company_summary' | null;
+  engineAutoField: 'legal_entity_address' | 'company_claim' | null;
+  suggestedUsPostalAddress: string | null;
+  suggestedUsPostalAddressField:
+    | 'legal_entity_review'
+    | 'company_claim_unverified'
+    | 'company_summary'
+    | 'incomplete_address'
+    | null;
   hasGlobalUsFallback: boolean;
   frSourceNoticeTemplate: string | null;
   frSourceNoticeSource: 'manual' | 'global_fallback' | 'default';
@@ -2650,6 +2657,13 @@ export interface OutreachBatchPreflightView {
   footer?: {
     usPostalAddress: string | null;
     usPostalAddressSource: 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
+    suggestedUsPostalAddress: string | null;
+    suggestedUsPostalAddressField:
+      | 'legal_entity_review'
+      | 'company_claim_unverified'
+      | 'company_summary'
+      | 'incomplete_address'
+      | null;
     needsUsPostalAddress: boolean;
     frSourceNoticeCustomized: boolean;
   };

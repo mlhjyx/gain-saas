@@ -71,7 +71,7 @@ const frSourceTag = computed<{ label: string; tone: 'success' | 'info' }>(() => 
 
 function syncDraftsFromSettings(data: OutreachFooterSettingsView): void {
   settings.value = data;
-  usAddressDraft.value = data.usPostalAddress ?? '';
+  usAddressDraft.value = data.usPostalAddress ?? data.suggestedUsPostalAddress ?? '';
   frNoticeDraft.value = data.frSourceNoticeTemplate ?? '';
 }
 
@@ -163,6 +163,7 @@ onMounted(() => {
       :message="errorMessage"
       class="mb-3"
       closable
+      data-gs="footer-error-alert"
       show-icon
       type="error"
       @close="errorMessage = null"
@@ -177,6 +178,14 @@ onMounted(() => {
           </GsTag>
         </div>
         <p class="footer-panel__help">{{ $t('outreach-byo.footerUsHelp') }}</p>
+        <Alert
+          v-if="!settings?.usPostalAddress && settings?.suggestedUsPostalAddress"
+          :message="$t('outreach-byo.footerUsSuggestedHint')"
+          class="mb-2"
+          data-gs="footer-us-suggested-alert"
+          show-icon
+          type="warning"
+        />
         <Form.Item class="mb-2">
           <Input
             v-model:value="usAddressDraft"

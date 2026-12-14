@@ -60,6 +60,7 @@ import { OutreachExperimentsService } from './outreach-experiments.service.js';
 import {
   OutreachFooterService,
   type ResolvedOutreachFooters,
+  type SuggestedEngineAddressField,
   type UsPostalAddressSource,
 } from './outreach-footer.service.js';
 import { OutreachHealthService } from './outreach-health.service.js';
@@ -250,6 +251,8 @@ export interface OutreachBatchPreflightSummary {
   footer?: {
     usPostalAddress: string | null;
     usPostalAddressSource: UsPostalAddressSource;
+    suggestedUsPostalAddress: string | null;
+    suggestedUsPostalAddressField: SuggestedEngineAddressField | null;
     needsUsPostalAddress: boolean;
     frSourceNoticeCustomized: boolean;
   };
@@ -357,15 +360,18 @@ export class OutreachSendService {
   private async resolveFooters(
     tenant: OutreachTenant | FollowupServiceActor<'outreach_send'>,
     drafts: ReadonlyArray<{ id: string; recipientEmail: string; countryCode: string | null }>,
+    options: { includeUsEngineLookup?: boolean } = {},
   ): Promise<ResolvedOutreachFooters> {
     if (this.footers) {
-      return this.footers.resolveForDrafts(tenant as OutreachTenant, drafts);
+      return this.footers.resolveForDrafts(tenant as OutreachTenant, drafts, options);
     }
     const globalUs = this.config.OUTREACH_US_POSTAL_ADDRESS?.trim() || undefined;
     const globalFr = this.config.OUTREACH_FR_SOURCE_NOTICE?.trim() || undefined;
     return {
       usPostalAddress: globalUs,
       usPostalAddressSource: globalUs ? 'global_fallback' : 'missing',
+      suggestedUsPostalAddress: null,
+      suggestedUsPostalAddressField: null,
       frSourceNoticeTemplate: undefined,
       globalFrSourceNotice: globalFr,
       provenanceByDraftId: new Map(),
@@ -527,7 +533,13 @@ export class OutreachSendService {
     const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
     const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
     const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
-    const resolvedFooterSummary = await this.resolveFooters(tenant, []);
+    const needsUsPostalAddress = draftVerdicts.some((d) => d.needsUsPostalAddress === true);
+    const hasAnyUsDraft =
+      needsUsPostalAddress ||
+      draftVerdicts.some((d) => (d.countryCode ?? '').trim().toUpperCase() === 'US');
+    const resolvedFooterSummary = await this.resolveFooters(tenant, [], {
+      includeUsEngineLookup: hasAnyUsDraft,
+    });
 
     return {
       batchId: batch.id,
@@ -547,7 +559,9 @@ export class OutreachSendService {
       footer: {
         usPostalAddress: resolvedFooterSummary.usPostalAddress ?? null,
         usPostalAddressSource: resolvedFooterSummary.usPostalAddressSource,
-        needsUsPostalAddress: draftVerdicts.some((d) => d.needsUsPostalAddress === true),
+        suggestedUsPostalAddress: resolvedFooterSummary.suggestedUsPostalAddress,
+        suggestedUsPostalAddressField: resolvedFooterSummary.suggestedUsPostalAddressField,
+        needsUsPostalAddress,
         frSourceNoticeCustomized: Boolean(resolvedFooterSummary.frSourceNoticeTemplate),
       },
       drafts: draftVerdicts,
@@ -907,7 +921,13 @@ export class OutreachSendService {
     const windowBlockedCount = draftVerdicts.filter((d) => d.windowBlocked === true).length;
     const sanctionsBlockedCount = draftVerdicts.filter((d) => Boolean(d.sanctionsCode)).length;
     const enterpriseApprovalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
-    const resolvedFooterSummary = await this.resolveFooters(tenant, []);
+    const needsUsPostalAddress = draftVerdicts.some((d) => d.needsUsPostalAddress === true);
+    const hasAnyUsDraft =
+      needsUsPostalAddress ||
+      draftVerdicts.some((d) => (d.countryCode ?? '').trim().toUpperCase() === 'US');
+    const resolvedFooterSummary = await this.resolveFooters(tenant, [], {
+      includeUsEngineLookup: hasAnyUsDraft,
+    });
 
     return {
       totalDrafts: draftVerdicts.length,
@@ -923,7 +943,9 @@ export class OutreachSendService {
       footer: {
         usPostalAddress: resolvedFooterSummary.usPostalAddress ?? null,
         usPostalAddressSource: resolvedFooterSummary.usPostalAddressSource,
-        needsUsPostalAddress: draftVerdicts.some((d) => d.needsUsPostalAddress === true),
+        suggestedUsPostalAddress: resolvedFooterSummary.suggestedUsPostalAddress,
+        suggestedUsPostalAddressField: resolvedFooterSummary.suggestedUsPostalAddressField,
+        needsUsPostalAddress,
         frSourceNoticeCustomized: Boolean(resolvedFooterSummary.frSourceNoticeTemplate),
       },
       drafts: draftVerdicts,
