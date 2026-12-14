@@ -44,12 +44,12 @@ export class ChatQueryService {
 
   async listConversations(workspaceId: string, query: { limit?: unknown; before?: unknown }) {
     const limit = clampLimit(query.limit);
-    const before = parseCursor(query.before);
+    const before = parseConversationCursor(query.before);
     const rows = await this.repository.listConversations(workspaceId, limit + 1, before);
     const page = rows.slice(0, limit);
     return {
       conversations: page.map(conversationView),
-      nextCursor: rows.length > limit ? page[page.length - 1]?.updated_at.toISOString() ?? null : null,
+      nextCursor: rows.length > limit ? encodeConversationCursor(page[page.length - 1] ?? null) : null,
     };
   }
 
@@ -242,10 +242,25 @@ function clampLimit(value: unknown): number {
   return Math.min(parsed, maxLimit);
 }
 
-function parseCursor(value: unknown): Date | null {
+function parseConversationCursor(value: unknown): { updatedAtText: string; id: string | null } | null {
   if (typeof value !== 'string' || !value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
+  const divider = value.indexOf('|');
+  const dateText = (divider === -1 ? value : value.slice(0, divider)).trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(dateText)) {
+    const fallback = new Date(dateText);
+    if (Number.isNaN(fallback.getTime())) return null;
+    const id = divider === -1 ? null : value.slice(divider + 1);
+    return { updatedAtText: fallback.toISOString(), id: id && /^[0-9a-f-]{36}$/i.test(id) ? id : null };
+  }
+  if (Number.isNaN(new Date(dateText).getTime())) return null;
+  const id = divider === -1 ? null : value.slice(divider + 1);
+  return { updatedAtText: dateText, id: id && /^[0-9a-f-]{36}$/i.test(id) ? id : null };
+}
+
+function encodeConversationCursor(row: ChatConversationRow | null): string | null {
+  if (!row) return null;
+  const timestamp = row.updated_at_cursor || row.updated_at.toISOString();
+  return `${timestamp}|${row.id}`;
 }
 
 function parseMessageCursor(value: unknown): { createdAt: Date; id: string | null } | null {

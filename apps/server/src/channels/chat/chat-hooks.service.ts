@@ -375,12 +375,24 @@ export class ChatHooksService {
     if (!content.trim() && !attachments.length) throw new Error('CHAT_MESSAGE_EMPTY');
     const senderName = typeof payload.senderName === 'string'
       ? payload.senderName.slice(0, 120) : sender.slice(-8);
+    const platformMessageId = typeof payload.messageId === 'string' && payload.messageId.trim()
+      ? payload.messageId.trim().slice(0, 200) : null;
+    // 基于稳定号码指纹、对端与平台消息 ID 派生跨重绑不变的去重键，避免重绑更换 channelAccountId 后重复入站。
+    const stableSourceId = platformMessageId && mapping.account_fingerprint
+      ? 'wa:' + createHash('sha256')
+        .update(JSON.stringify([workspaceId, mapping.account_fingerprint, sender, platformMessageId]))
+        .digest('base64url')
+      : null;
+    if (stableSourceId && await this.repository.hasProjectedInboundMessage(workspaceId, stableSourceId)) {
+      return;
+    }
+    const sourceId = stableSourceId ?? idempotencyKey;
     const contacts = await client.searchContacts(context.accountId, context.token, sender);
     let contactId = contacts.find((contact) => contact.identifier === sender)?.id;
     if (!Number.isSafeInteger(contactId) || (contactId as number) <= 0) {
       contactId = await client.createContact(context.accountId, context.token, { name: senderName, identifier: sender });
     }
-    let existing = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
+    const existing = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
     let conversationId = existing ? Number(existing.chatwoot_conversation_id) : 0;
     if (!conversationId) {
       // 上次进程在外部已创建会话但本地响应丢失时，按账号/收件箱/联系人/来源查证并收编。
@@ -392,35 +404,31 @@ export class ChatHooksService {
           inboxId, contactId: contactId as number, sourceId: sender,
         });
       }
-      await this.repository.savePersonalConversation({
-        workspaceId, channelId: channelAccountId, sender,
-        chatwootContactId: contactId as number, chatwootConversationId: conversationId,
-      });
     }
-    // 同一来源事件派生稳定 source_id；响应丢失后先读回，避免重复创建入站消息。
+    // 同一来源事件派生稳定 source_id（同时兼容旧 eventId）；响应丢失或重绑重投时先读回，避免重复创建入站消息。
     const upstreamMessages = await client.conversationMessages(context.accountId, context.token, conversationId);
     const adoptedMessageId = positiveInteger(
-      upstreamMessages.find((entry) => entry.source_id === idempotencyKey)?.id,
+      upstreamMessages.find((entry) => entry.source_id === sourceId || entry.source_id === idempotencyKey)?.id,
     );
     const chatwootMessageId = adoptedMessageId ?? await client.createIncomingMessage(
-      context.accountId, context.token, conversationId, content, attachments, idempotencyKey,
+      context.accountId, context.token, conversationId, content, attachments, sourceId,
     );
-    const conversation = await this.repository.upsertConversation({
-      workspaceId, channelAccountId, chatwootConversationId: conversationId,
-      inboxId, status: 'open', lastMessageAt: new Date(),
-    });
-    if (!existing) {
-      await this.repository.upsertParticipant({
-        workspaceId, channelAccountId, chatwootContactId: contactId as number,
-        fingerprint: null, identifierCipher: null, keyVersion: null,
-      });
-    }
     const direction = 'incoming' as const;
     const sentAt = toDate(payload.timestamp) ?? new Date();
-    const messageRow = await this.repository.upsertMessage({
-      workspaceId, conversationId: conversation.id, chatwootMessageId,
-      direction, deliveryStatus: 'received', sentAt,
+    const committed = await this.repository.commitInboundConversation({
+      workspaceId,
+      channelAccountId,
+      generation,
+      inboxId,
+      sender,
+      chatwootContactId: contactId as number,
+      chatwootConversationId: conversationId,
+      chatwootMessageId,
+      sentAt,
+      stableSourceId,
     });
+    if (!committed) throw new Error('STALE_OR_INACTIVE');
+    const { conversation, message: messageRow } = committed;
     if (attachments.length) {
       const upstream = await client.conversationMessages(context.accountId, context.token, conversationId);
       const created = upstream.find((entry) => positiveInteger(entry.id) === chatwootMessageId);
@@ -440,7 +448,6 @@ export class ChatHooksService {
         });
       }
     }
-    await this.repository.markConversationMessage(workspaceId, conversation.id, sentAt);
     this.changes.chatConversation(workspaceId, {
       id: conversation.id, status: conversation.status, resourceVersion: Number(conversation.resource_version),
     });

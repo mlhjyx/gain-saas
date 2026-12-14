@@ -242,14 +242,16 @@ export class ChannelCleanupRepository {
   /** 冻结后、删库前按已确认映射撤销 Chatwoot inbox 与 Bridge 设备会话；失败由请求退避重试。 */
   private async cleanupExternal(workspaceId: string): Promise<void> {
     const { rows: accounts } = await this.database.query<{
-      id: string; provider: string; chatwoot_inbox_id: string | null; unbound_at: Date | null;
+      id: string; provider: string; chatwoot_inbox_id: string | null;
+      unbound_at: Date | null; unbind_requested_at: Date | null;
     }>(`
-      SELECT id, provider, chatwoot_inbox_id::text, unbound_at
+      SELECT id, provider, chatwoot_inbox_id::text, unbound_at, unbind_requested_at
         FROM channels.channel_accounts
-       WHERE workspace_id = $1 AND (unbound_at IS NULL OR chatwoot_inbox_id IS NOT NULL)
+       WHERE workspace_id = $1
+         AND (unbound_at IS NULL OR unbind_requested_at IS NOT NULL OR chatwoot_inbox_id IS NOT NULL)
     `, [workspaceId]);
     for (const account of accounts) {
-      if (account.provider === 'whatsapp' && !account.unbound_at && this.bridge) {
+      if (account.provider === 'whatsapp' && (!account.unbound_at || account.unbind_requested_at !== null) && this.bridge) {
         try {
           await this.bridge.disconnect(workspaceId, account.id);
         } catch (error) {

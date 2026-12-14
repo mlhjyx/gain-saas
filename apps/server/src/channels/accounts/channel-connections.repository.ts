@@ -462,16 +462,44 @@ export class ChannelConnectionsRepository {
                health_status = 'healthy',
                unbound_at = NULL,
                unbind_requested_at = NULL,
+               upstream_capabilities = '[]'::jsonb,
+               capabilities_checked_at = NULL,
                resource_version = resource_version + 1,
                updated_at = now()
          WHERE workspace_id = $1 AND id = $2
       `, [workspaceId, prior.id, authorizationId, platform.capabilityVersion, displayName]);
+      // 切换授权后撤销旧互动同步租约，避免旧授权在途回写污染新授权状态，
+      // 同时恢复仍在 7 天同步窗口内且此前因授权失效暂停的任务。
+      await client.query(`
+        UPDATE channels.post_sync_state
+           SET lease_owner = NULL,
+               lease_token = NULL,
+               lease_expires_at = NULL,
+               last_sync_status = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN 'pending' ELSE last_sync_status END,
+               last_error_code = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN NULL ELSE last_error_code END,
+               consecutive_failures = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN 0 ELSE consecutive_failures END,
+               metrics_next_sync_at = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN COALESCE(metrics_next_sync_at, now()) ELSE metrics_next_sync_at END,
+               comments_next_sync_at = CASE
+                 WHEN last_sync_status = 'reauth_required' AND published_at >= now() - interval '7 days'
+                 THEN COALESCE(comments_next_sync_at, now()) ELSE comments_next_sync_at END,
+               updated_at = now()
+         WHERE workspace_id = $1 AND channel_account_id = $2
+      `, [workspaceId, prior.id]);
       await client.query('RELEASE SAVEPOINT channel_account_revive');
       return { accountId: prior.id, disposition: 'existing' };
     } catch (error) {
       await client.query('ROLLBACK TO SAVEPOINT channel_account_revive');
       await client.query('RELEASE SAVEPOINT channel_account_revive');
-      if (channelDatabaseErrorCode(error) === '23505') {
+      if (channelDatabaseErrorCode(error) === '23505'
+        && (error as { constraint?: string })?.constraint === 'channel_accounts_active_fingerprint_uniq') {
         throw accountError(409, 'DESTINATION_ALREADY_BOUND', occupiedMessage);
       }
       throw error;
