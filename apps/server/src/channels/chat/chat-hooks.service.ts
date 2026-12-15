@@ -1,9 +1,10 @@
 import { createHmac, createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { Inject, Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { WhatsappContentGuardService } from '../../content-evidence/whatsapp-content-guard.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
+import { PersonalWhatsappRepository } from '../whatsapp/personal-whatsapp.repository.js';
 import { PersonalWhatsappService } from '../whatsapp/personal-whatsapp.service.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import {
@@ -34,6 +35,7 @@ const attachmentUrlPurpose = 'channels:chat:attachment-url';
 const webhookPayloadPurpose = 'channels:chat:webhook-payload';
 const maxChatwootRawBytes = 256 * 1024;
 const maxBridgeRawBytes = 32 * 1024 * 1024;
+const maxEligibilityRawBytes = 64 * 1024;
 const signatureWindowSeconds = 300;
 const ECHO_RACE_WINDOW_SECONDS = 90;
 
@@ -72,6 +74,7 @@ export class ChatHooksService {
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
     private readonly whatsapp: PersonalWhatsappService,
+    private readonly whatsappAccounts: PersonalWhatsappRepository,
     private readonly whatsappGuard: WhatsappContentGuardService,
   ) {}
 
@@ -121,6 +124,70 @@ export class ChatHooksService {
     }
   }
 
+  /**
+   * P0-01 只读业务会话准入判定（零落盘）：
+   * 复用同一原始体 HMAC 验签，只读查询对端是否属于当前账号下已有业务会话，绝不写 webhook_receipts、绝不落密文。
+   */
+  async checkPersonalWhatsappFromMeEligibility(
+    raw: Buffer,
+    headers: RawHeaders,
+  ): Promise<{ eligible: boolean }> {
+    const secret = this.config.personalWhatsapp.hmacSecret;
+    if (!secret || raw.length === 0 || raw.length > maxEligibilityRawBytes) {
+      throw new UnauthorizedException({ error: { code: 'BRIDGE_SIGNATURE_INVALID', message: '回调签名校验失败' } });
+    }
+    if (!this.verify(secret, raw, header(headers, 'x-bridge-timestamp'), header(headers, 'x-bridge-signature'))) {
+      throw new UnauthorizedException({ error: { code: 'BRIDGE_SIGNATURE_INVALID', message: '回调签名校验失败' } });
+    }
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(raw.toString('utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { eligible: false };
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      return { eligible: false };
+    }
+    const channelAccountId = typeof payload.channelId === 'string' && payload.channelId
+      ? payload.channelId
+      : typeof payload.accountId === 'string' ? payload.accountId : '';
+    const generation = Number.isSafeInteger(payload.generation) && (payload.generation as number) > 0
+      ? payload.generation as number : 0;
+    if (!/^[0-9a-f-]{36}$/i.test(channelAccountId) || generation === 0) {
+      return { eligible: false };
+    }
+    let workspaceId = typeof payload.workspaceId === 'string' && /^[0-9a-f-]{36}$/i.test(payload.workspaceId)
+      ? payload.workspaceId
+      : '';
+    if (!workspaceId) {
+      workspaceId = (await this.repository.findActiveWhatsappAccountWorkspace(channelAccountId)) ?? '';
+    }
+    if (!workspaceId) return { eligible: false };
+    const binding = await this.provisioning.status(workspaceId);
+    if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) {
+      return { eligible: false };
+    }
+    if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
+      return { eligible: false };
+    }
+    const sender = extractBridgeSender(payload);
+    if (!sender || sender.length > 200 || isFilteredJid(sender)) {
+      return { eligible: false };
+    }
+    const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+    const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+    const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+    const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+    const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+    const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+      workspaceId,
+      channelAccountId,
+      identity.aliases,
+      rawSenders,
+      identity.phoneDigits,
+    );
+    return { eligible: Boolean(existingConv) };
+  }
+
   async handlePersonalWhatsapp(raw: Buffer, headers: RawHeaders): Promise<HookResult> {
     if (raw.length === 0 || raw.length > maxBridgeRawBytes) return { status: 'ignored' };
     const secret = this.config.personalWhatsapp.hmacSecret;
@@ -152,6 +219,39 @@ export class ChatHooksService {
     if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) {
       return { status: 'ignored', code: 'PERSONAL_WHATSAPP_NOT_ENABLED' };
     }
+
+    // P0-01 零落盘私人消息保护：在写入 webhook_receipts 之前，先过滤群消息与业务边界外的 fromMe=true 私人消息，
+    // 确保即便旧版 Bridge 推送私人消息，也不会把私人正文或附件密文落入 webhook_receipts。
+    if (event === 'message') {
+      if (payload.isGroup === true || payload.chatType === 'group') {
+        return { status: 'ignored', eventId };
+      }
+      if (payload.fromMe === true) {
+        const sender = extractBridgeSender(payload);
+        if (!sender || sender.length > 200 || isFilteredJid(sender)) {
+          return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+        }
+        if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
+          return { status: 'ignored', eventId };
+        }
+        const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+        const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+        const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+        const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+        const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+        const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+          workspaceId,
+          channelAccountId,
+          identity.aliases,
+          rawSenders,
+          identity.phoneDigits,
+        );
+        if (!existingConv) {
+          return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
+        }
+      }
+    }
+
     const workerId = 'web:' + randomUUID();
     const receipt = await this.repository.claimReceipt({
       workspaceId, source: 'personal_whatsapp', eventId, generation,
@@ -451,11 +551,18 @@ export class ChatHooksService {
       });
     }
 
-    // A2 高危回环硬阻断：
+    // A2/P1-04 高危回环硬阻断与竞态保护：
     // 1) wa:device: 来源或本地 origin === 'other_device' 绝不再次入队；
-    // 2) 无对应 chat_commands 的非系统出站消息也绝不入队（防止等 90 秒变 action_required 或回环外发）。
+    // 2) 无对应 chat_commands 的非系统出站消息也绝不入队（若确为系统命令但回调缺 source_id 且早到，
+    //    由 ChatCommandWorkerService.markCommandAccepted 补写 command_id 并幂等入队）；
+    // 3) 若识别到 wa:cmd:<commandId> 但命令尚未 accepted，仍允许先落消息与入队（失败/待确认命令不入队），
+    //    并由 claimDelivery 严格要求 command.status = 'accepted' AND upstream_message_id = chatwoot_message_id，
+    //    避免提前领取导致误判 action_required。
     if (direction === 'outgoing') {
       if (isOtherDevice || !commandMeta) {
+        return 'projected';
+      }
+      if (commandMeta.status === 'failed' || commandMeta.status === 'result_unknown') {
         return 'projected';
       }
       const account = await this.deliveries.channelAccountMeta(workspaceId, mapping.channel_account_id);
@@ -499,10 +606,10 @@ export class ChatHooksService {
   }
 
   /**
-   * A2 手机端/其他设备发出消息（fromMe=true）处理链：
-   * 1) 回声核销：命中本系统已投递项即核销并同步主库报价发送记录，绝不新建消息；
-   * 2) 竞态保护：未命中但同账号存在近 90 秒内的 submitting 投递，暂缓重放；
-   * 3) 业务会话边界：只匹配当前账号下已有业务会话，未命中直接忽略（不建会话、不存密文）；
+   * A2/P1-05 手机端/其他设备发出消息（fromMe=true）处理链：
+   * 1) 业务会话边界：先按别名定位当前账号下已有业务会话，未命中直接忽略（不建会话、不存密文）；
+   * 2) 回声核销：在 (workspaceId, 同号账号链, generation, conversationId) 范围内核销本系统已投递项并同步报价状态；
+   * 3) 按会话隔离的竞态保护：仅当当前目标会话存在近 90 秒内的 submitting 投递时暂缓重放，不阻塞其他客户；
    * 4) 命中已有会话：查重后以 wa:device: 前缀写入 Chatwoot 并落库为 origin='other_device'。
    */
   private async projectFromMeMessage(
@@ -513,6 +620,24 @@ export class ChatHooksService {
     sender: string,
     idempotencyKey: string,
   ): Promise<ProjectionOutcome> {
+    const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+    const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+    const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+    const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+    const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+
+    // 1. 业务会话边界：只同步当前账号下已有业务会话
+    const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+      workspaceId,
+      channelAccountId,
+      identity.aliases,
+      rawSenders,
+      identity.phoneDigits,
+    );
+    if (!existingConv) {
+      return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
+    }
+
     const platformMessageId = typeof payload.messageId === 'string' && payload.messageId.trim()
       ? payload.messageId.trim().slice(0, 200)
       : null;
@@ -523,8 +648,14 @@ export class ChatHooksService {
       ? payload.echoItemIndex
       : null;
 
-    // 1. 回声核销
+    // 2. 回声核销（严格绑定同号账号链、连接世代与当前目标会话）
+    const accountChain = await this.whatsappAccounts.listVerifiedAccountChain(workspaceId, channelAccountId)
+      .catch(() => [channelAccountId]);
     const echoHit = await this.repository.findDeliveryItemForEcho(workspaceId, {
+      channelAccountId,
+      accountIds: accountChain.length > 0 ? accountChain : [channelAccountId],
+      generation,
+      conversationId: existingConv.id,
       platformMessageId,
       echoDeliveryId,
       echoItemIndex,
@@ -552,6 +683,7 @@ export class ChatHooksService {
             await this.whatsappGuard.syncQuoteDispatchFromWorker({
               workspaceId,
               channelCommandId: reconciled.commandId,
+              dispatchId: reconciled.quoteDispatchId,
               state: quoteState,
               deliveryItems: reconciled.items,
               lastFailureCode: null,
@@ -563,27 +695,14 @@ export class ChatHooksService {
       return { status: 'projected' };
     }
 
-    // 2. 竞态保护：系统正在提交的回声可能早于 Bridge HTTP 响应到达
-    if (await this.repository.hasInFlightSubmittingDelivery(workspaceId, channelAccountId, ECHO_RACE_WINDOW_SECONDS)) {
-      throw new Error('ECHO_RECONCILIATION_DEFERRED');
-    }
-
-    // 3. 业务会话边界：只同步当前账号下已有业务会话
-    const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
-    const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
-    const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
-    const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
-    const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
-
-    const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+    // 3. 按会话隔离的竞态保护：仅当当前目标会话存在在途 submitting 投递时暂缓，不延迟其他客户会话
+    if (await this.repository.hasInFlightSubmittingDelivery(
       workspaceId,
       channelAccountId,
-      identity.aliases,
-      rawSenders,
-      identity.phoneDigits,
-    );
-    if (!existingConv) {
-      return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
+      existingConv.id,
+      ECHO_RACE_WINDOW_SECONDS,
+    )) {
+      throw new Error('ECHO_RECONCILIATION_DEFERRED');
     }
 
     const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId, generation);
@@ -1019,6 +1138,12 @@ export class ChatHooksService {
     return provided.length === expected.length && /^[0-9a-f]+$/.test(provided)
       && timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
   }
+}
+
+function extractBridgeSender(payload: Record<string, unknown>): string {
+  return typeof payload.sender === 'string' ? payload.sender.trim()
+    : typeof payload.from === 'string' ? payload.from.trim()
+      : typeof payload.senderIdentifier === 'string' ? payload.senderIdentifier.trim() : '';
 }
 
 function isFilteredJid(jid: string): boolean {

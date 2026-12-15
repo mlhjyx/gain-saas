@@ -31,6 +31,7 @@ export type ClaimedDelivery = {
   conversation_id: string;
   message_id: string;
   command_id: string | null;
+  quote_dispatch_id: string | null;
   connection_generation: string | null;
   attempt_count: number;
 };
@@ -406,34 +407,150 @@ export class ChatDeliveryRepository {
     return row ?? null;
   }
 
+  /**
+   * P1-04：ChatCommandWorker 完成 markCommandAccepted 后，若 Chatwoot 回调已先一步投影出站消息
+   * （甚至因缺少 source_id 暂落为 origin='unknown' 且未入队），主动补写归属并幂等补建设备投递。
+   * 绝不触碰 origin='other_device' 或无 command_id 的 Chatwoot 后台手工出站消息。
+   */
+  async reconcileEarlyProjectedOutgoingMessage(input: {
+    workspaceId: string;
+    conversationId: string;
+    channelAccountId: string;
+    chatwootMessageId: number;
+    commandId: string;
+    actorId: string;
+    commandGeneration: string | null;
+    activeGeneration: number;
+  }): Promise<{ message: DeliveryMessageView; enqueued: boolean } | null> {
+    return this.database.transaction(async (client) => {
+      const { rows: [existing] } = await client.query<{
+        id: string;
+        origin: string;
+        command_id: string | null;
+        author_user_id: string | null;
+        delivery_status: string;
+        resource_version: string;
+      }>(`
+        SELECT id, origin, command_id, author_user_id, delivery_status, resource_version::text
+          FROM channels.chat_messages
+         WHERE workspace_id = $1
+           AND conversation_id = $2::uuid
+           AND chatwoot_message_id = $3
+           AND direction = 'outgoing'
+         LIMIT 1
+         FOR UPDATE
+      `, [input.workspaceId, input.conversationId, input.chatwootMessageId]);
+      if (!existing || existing.origin === 'other_device') return null;
+      if (existing.command_id && existing.command_id !== input.commandId) return null;
+
+      let messageView: DeliveryMessageView = {
+        id: existing.id,
+        conversation_id: input.conversationId,
+        chatwoot_message_id: String(input.chatwootMessageId),
+        delivery_status: existing.delivery_status,
+        resource_version: existing.resource_version,
+      };
+      if (!existing.command_id || existing.origin === 'unknown' || !existing.author_user_id) {
+        const { rows: [updated] } = await client.query<DeliveryMessageView>(`
+          UPDATE channels.chat_messages
+             SET command_id = COALESCE(command_id, $3::uuid),
+                 origin = CASE WHEN origin = 'unknown' THEN 'saas_web' ELSE origin END,
+                 author_user_id = COALESCE(author_user_id, $4),
+                 resource_version = resource_version + 1,
+                 updated_at = now()
+           WHERE workspace_id = $1 AND id = $2::uuid
+             AND direction = 'outgoing' AND origin <> 'other_device'
+           RETURNING id, conversation_id, chatwoot_message_id::text, delivery_status, resource_version::text
+        `, [input.workspaceId, existing.id, input.commandId, input.actorId]);
+        if (updated) messageView = updated;
+        await client.query(`
+          UPDATE channels.chat_conversations
+             SET last_message_origin = 'saas_web',
+                 updated_at = now()
+           WHERE workspace_id = $1 AND id = $2::uuid
+             AND last_message_direction = 'outgoing'
+             AND last_message_origin = 'unknown'
+        `, [input.workspaceId, input.conversationId]);
+      }
+
+      const { rows: [account] } = await client.query<{
+        provider: string;
+        status: string;
+        generation: string;
+        workspace_active: boolean;
+      }>(`
+        SELECT account.provider, account.status, account.connection_generation::text AS generation,
+               (binding.status = 'active' AND binding.personal_whatsapp_enabled AND binding.chat_provisioning_state = 'active') AS workspace_active
+          FROM channels.channel_accounts AS account
+          JOIN channels.workspace_bindings AS binding
+            ON binding.workspace_id = account.workspace_id
+         WHERE account.workspace_id = $1 AND account.id = $2::uuid AND account.unbound_at IS NULL
+         LIMIT 1
+      `, [input.workspaceId, input.channelAccountId]);
+
+      let enqueued = false;
+      if (
+        account
+        && account.workspace_active
+        && account.provider === 'whatsapp'
+        && account.status === 'connected'
+        && (input.commandGeneration === null || input.commandGeneration === account.generation)
+      ) {
+        const inserted = await client.query(`
+          INSERT INTO channels.chat_platform_deliveries
+            (id, workspace_id, channel_account_id, conversation_id, message_id, source, source_event_id,
+             status, command_id, connection_generation)
+          VALUES (gen_random_uuid(), $1, $2::uuid, $3::uuid, $4::uuid, 'chatwoot', $5, 'queued', $6::uuid, $7)
+          ON CONFLICT (workspace_id, source, source_event_id) DO NOTHING
+        `, [
+          input.workspaceId,
+          input.channelAccountId,
+          input.conversationId,
+          messageView.id,
+          'chatwoot:message:' + input.chatwootMessageId,
+          input.commandId,
+          Number(account.generation) || input.activeGeneration,
+        ]);
+        enqueued = inserted.rowCount === 1;
+      }
+
+      return { message: messageView, enqueued };
+    });
+  }
+
   async claimDelivery(workerId: string, leaseSeconds = 90): Promise<ClaimedDelivery | null> {
     const { rows: [row] } = await this.database.query<ClaimedDelivery>(`
       WITH candidate AS (
-        SELECT workspace_id, id FROM channels.chat_platform_deliveries AS queued
-         WHERE submission_started_at IS NULL
-           AND (status = 'queued' OR (status = 'preparing' AND lease_expires_at < now()))
-           -- A Chatwoot event may beat the command acceptance transaction.
-           -- Give it the normal lease window; never guess an unbound target.
-           AND (queued.command_id IS NOT NULL OR queued.created_at <= now() - ($2 || ' seconds')::interval OR EXISTS (
-             SELECT 1 FROM channels.chat_messages AS message
-             JOIN channels.chat_commands AS command
-               ON command.workspace_id = message.workspace_id AND command.conversation_id = queued.conversation_id
-              AND command.upstream_message_id = message.chatwoot_message_id AND command.status = 'accepted'
-             WHERE message.workspace_id = queued.workspace_id AND message.id = queued.message_id
-           ))
-         ORDER BY created_at
+        SELECT queued.workspace_id, queued.id,
+               command.id AS verified_command_id,
+               command.quote_dispatch_id
+          FROM channels.chat_platform_deliveries AS queued
+          JOIN channels.chat_messages AS message
+            ON message.workspace_id = queued.workspace_id
+           AND message.id = queued.message_id
+           AND message.conversation_id = queued.conversation_id
+          JOIN channels.chat_commands AS command
+            ON command.workspace_id = queued.workspace_id
+           AND command.conversation_id = queued.conversation_id
+           AND command.status = 'accepted'
+           AND command.upstream_message_id = message.chatwoot_message_id
+           AND (queued.command_id IS NULL OR queued.command_id = command.id)
+         WHERE queued.submission_started_at IS NULL
+           AND (queued.status = 'queued' OR (queued.status = 'preparing' AND queued.lease_expires_at < now()))
+         ORDER BY queued.created_at
          LIMIT 1
-         FOR UPDATE SKIP LOCKED
+         FOR UPDATE OF queued SKIP LOCKED
       )
       UPDATE channels.chat_platform_deliveries AS delivery
          SET status = 'preparing', lease_owner = $1, error_code = NULL,
+             command_id = COALESCE(delivery.command_id, candidate.verified_command_id),
              lease_expires_at = now() + ($2 || ' seconds')::interval,
              heartbeat_at = now(), attempt_count = attempt_count + 1, updated_at = now()
         FROM candidate
        WHERE delivery.workspace_id = candidate.workspace_id AND delivery.id = candidate.id
        RETURNING delivery.workspace_id, delivery.id, delivery.channel_account_id, delivery.conversation_id,
-                 delivery.message_id, delivery.command_id, delivery.connection_generation::text,
-                 delivery.attempt_count
+                 delivery.message_id, delivery.command_id, candidate.quote_dispatch_id,
+                 delivery.connection_generation::text, delivery.attempt_count
     `, [workerId, leaseSeconds]);
     return row ?? null;
   }
@@ -494,46 +611,48 @@ export class ChatDeliveryRepository {
     commandId: string | null,
     items: ReadonlyArray<BridgeSendItemResult>,
   ): Promise<void> {
-    for (const item of items) {
-      const updated = await this.database.query(`
-        UPDATE channels.chat_platform_delivery_items
-           SET status = CASE WHEN status = 'submitted' THEN 'submitted' ELSE $4 END,
-               platform_message_id = COALESCE(platform_message_id, $5),
-               error_code = CASE WHEN status = 'submitted' THEN NULL ELSE $6 END,
-               submitted_at = CASE
-                 WHEN status = 'submitted' OR $4 = 'submitted' THEN COALESCE(submitted_at, now())
-                 ELSE submitted_at
-               END,
-               updated_at = now()
-         WHERE workspace_id = $1 AND delivery_id = $2 AND item_index = $3
-      `, [
-        workspaceId,
-        deliveryId,
-        item.itemIndex,
-        item.status,
-        item.platformMessageId ?? null,
-        item.errorCode ?? null,
-      ]);
-      if (updated.rowCount === 0) {
-        await this.database.query(`
-          INSERT INTO channels.chat_platform_delivery_items
-            (id, workspace_id, delivery_id, command_id, item_index, item_kind,
-             filename, status, platform_message_id, error_code, submitted_at)
-          VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'submitted' THEN now() ELSE NULL END)
-          ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
+    await this.database.transaction(async (client) => {
+      for (const item of items) {
+        const updated = await client.query(`
+          UPDATE channels.chat_platform_delivery_items
+             SET status = CASE WHEN status = 'submitted' THEN 'submitted' ELSE $4 END,
+                 platform_message_id = COALESCE(platform_message_id, $5),
+                 error_code = CASE WHEN status = 'submitted' THEN NULL ELSE $6 END,
+                 submitted_at = CASE
+                   WHEN status = 'submitted' OR $4 = 'submitted' THEN COALESCE(submitted_at, now())
+                   ELSE submitted_at
+                 END,
+                 updated_at = now()
+           WHERE workspace_id = $1 AND delivery_id = $2 AND item_index = $3
         `, [
           workspaceId,
           deliveryId,
-          commandId,
           item.itemIndex,
-          item.kind,
-          item.filename ?? null,
           item.status,
           item.platformMessageId ?? null,
           item.errorCode ?? null,
         ]);
+        if (updated.rowCount === 0) {
+          await client.query(`
+            INSERT INTO channels.chat_platform_delivery_items
+              (id, workspace_id, delivery_id, command_id, item_index, item_kind,
+               filename, status, platform_message_id, error_code, submitted_at)
+            VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'submitted' THEN now() ELSE NULL END)
+            ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
+          `, [
+            workspaceId,
+            deliveryId,
+            commandId,
+            item.itemIndex,
+            item.kind,
+            item.filename ?? null,
+            item.status,
+            item.platformMessageId ?? null,
+            item.errorCode ?? null,
+          ]);
+        }
       }
-    }
+    });
   }
 
   async markSubmittingItemsResultUnknown(
@@ -553,6 +672,7 @@ export class ChatDeliveryRepository {
     workspace_id: string;
     id: string;
     command_id: string | null;
+    quote_dispatch_id: string | null;
     message: DeliveryMessageView | null;
   }>> {
     return this.database.transaction(async (client) => {
@@ -572,6 +692,16 @@ export class ChatDeliveryRepository {
       `);
       const result = [];
       for (const delivery of deliveries) {
+        let quoteDispatchId: string | null = null;
+        if (delivery.command_id) {
+          const { rows: [cmd] } = await client.query<{ quote_dispatch_id: string | null }>(`
+            SELECT quote_dispatch_id
+              FROM channels.chat_commands
+             WHERE workspace_id = $1 AND id = $2::uuid
+             LIMIT 1
+          `, [delivery.workspace_id, delivery.command_id]);
+          quoteDispatchId = cmd?.quote_dispatch_id ?? null;
+        }
         await client.query(`
           UPDATE channels.chat_platform_delivery_items
              SET status = 'result_unknown', error_code = COALESCE(error_code, 'DELIVERY_RESULT_UNKNOWN'),
@@ -593,6 +723,7 @@ export class ChatDeliveryRepository {
           workspace_id: delivery.workspace_id,
           id: delivery.id,
           command_id: delivery.command_id,
+          quote_dispatch_id: quoteDispatchId,
           message: message ?? null,
         });
       }

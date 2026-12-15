@@ -270,10 +270,9 @@ export interface CreatePurchaseQuoteResult {
 
 export interface ExternalQuoteDispatchPayload {
   idempotencyKey: string;
-  conversationId: string;
-  channelAccountId: string;
-  connectionGeneration?: number;
-  recipientBindingHash: string;
+  conversationId?: string;
+  channelAccountId?: string;
+  recipientBindingHash?: string;
   externalChannelNote: string;
 }
 

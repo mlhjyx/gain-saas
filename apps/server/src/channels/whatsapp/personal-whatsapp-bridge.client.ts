@@ -43,6 +43,7 @@ export type BridgeSendResponse = {
   status: BridgeSendStatus;
   attachmentCount: number;
   items: BridgeSendItemResult[];
+  incompleteItems?: boolean;
 };
 
 export type PersonalWhatsappDeliveryInput = {
@@ -72,6 +73,7 @@ export type PersonalWhatsappDeliveryOutcome =
       status: 'submitted_to_device';
       attachmentCount: number;
       items: BridgeSendItemResult[];
+      incompleteItems?: false;
     }
   | {
       outcome: 'partially_submitted';
@@ -79,12 +81,14 @@ export type PersonalWhatsappDeliveryOutcome =
       status: 'partially_submitted';
       attachmentCount: number;
       items: BridgeSendItemResult[];
+      incompleteItems?: boolean;
     }
   | {
       outcome: 'action_required';
       errorCode: 'SESSION_RECONNECT_REQUIRED';
       attachmentCount?: number;
       items?: BridgeSendItemResult[];
+      incompleteItems?: boolean;
     }
   | {
       outcome: 'failed';
@@ -92,12 +96,14 @@ export type PersonalWhatsappDeliveryOutcome =
       status?: 'failed';
       attachmentCount?: number;
       items?: BridgeSendItemResult[];
+      incompleteItems?: boolean;
     }
   | {
       outcome: 'result_unknown';
-      errorCode: 'DELIVERY_RESULT_UNKNOWN';
+      errorCode: string;
       attachmentCount?: number;
       items?: BridgeSendItemResult[];
+      incompleteItems?: boolean;
     };
 
 export type PersonalWhatsappMediaRetryInput = {
@@ -263,7 +269,17 @@ export class PersonalWhatsappBridgeClient {
     const data = this.data(body) as Record<string, unknown>;
     const parsed = parseBridgeSendResponse(data, input.attachments);
     if (!parsed) {
-      return { outcome: 'result_unknown', errorCode: 'DELIVERY_RESULT_UNKNOWN' };
+      return { outcome: 'result_unknown', errorCode: 'DELIVERY_RESULT_UNKNOWN', incompleteItems: true };
+    }
+    if (parsed.incompleteItems) {
+      const errorCode = parsed.items.find((item) => item.status !== 'submitted' && item.errorCode)?.errorCode;
+      return {
+        outcome: 'result_unknown',
+        errorCode: errorCode ?? 'DELIVERY_RESULT_UNKNOWN',
+        attachmentCount: parsed.attachmentCount,
+        items: parsed.items,
+        incompleteItems: true,
+      };
     }
     if (parsed.status === 'submitted_to_device') {
       return {
@@ -271,6 +287,7 @@ export class PersonalWhatsappBridgeClient {
         status: 'submitted_to_device',
         attachmentCount: parsed.attachmentCount,
         items: parsed.items,
+        incompleteItems: false,
       };
     }
     if (parsed.status === 'partially_submitted') {
@@ -281,6 +298,7 @@ export class PersonalWhatsappBridgeClient {
         status: 'partially_submitted',
         attachmentCount: parsed.attachmentCount,
         items: parsed.items,
+        incompleteItems: false,
       };
     }
     const failedCode = parsed.items.find((item) => item.errorCode)?.errorCode;
@@ -290,6 +308,7 @@ export class PersonalWhatsappBridgeClient {
       status: 'failed',
       attachmentCount: parsed.attachmentCount,
       items: parsed.items,
+      incompleteItems: false,
     };
   }
 
@@ -458,85 +477,80 @@ function parseBridgeSendResponse(
     ? data.attachmentCount
     : (attachments?.length ?? 0);
 
-  if (Array.isArray(data.items)) {
-    const items: BridgeSendItemResult[] = [];
-    for (let i = 0; i < data.items.length; i += 1) {
-      const parsed = parseBridgeSendItem(data.items[i], i);
-      if (parsed) items.push(parsed);
-    }
-    return { status, attachmentCount, items };
+  // P1-06：缺少逐件回执（含旧版 Bridge 兼容响应）绝不伪造 submitted，统一标记 incompleteItems=true。
+  if (!Array.isArray(data.items) || data.items.length === 0) {
+    return { status, attachmentCount, items: [], incompleteItems: true };
   }
 
-  // 兼容旧版 Bridge 响应（仅返回 { status: 'submitted_to_device', attachmentCount }，不含 items 数组）。
-  if (status === 'submitted_to_device') {
-    if (attachments && attachments.length > 0) {
-      return {
-        status,
-        attachmentCount,
-        items: attachments.map((attachment, index) => ({
-          itemIndex: index,
-          kind: inferSendItemKind(attachment.mimeType),
-          filename: attachment.filename,
-          status: 'submitted',
-          platformMessageId: null,
-          errorCode: null,
-        })),
-      };
-    }
-    return {
-      status,
-      attachmentCount,
-      items: [
-        {
-          itemIndex: 0,
-          kind: 'text',
-          filename: null,
-          status: 'submitted',
-          platformMessageId: null,
-          errorCode: null,
-        },
-      ],
-    };
+  let incompleteItems = false;
+  const items: BridgeSendItemResult[] = [];
+  for (let i = 0; i < data.items.length; i += 1) {
+    const parsed = parseBridgeSendItem(data.items[i], i);
+    if (parsed.incomplete) incompleteItems = true;
+    items.push(parsed.item);
   }
-
-  return { status, attachmentCount, items: [] };
+  return { status, attachmentCount, items, incompleteItems };
 }
 
-function parseBridgeSendItem(entry: unknown, fallbackIndex: number): BridgeSendItemResult | null {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+function parseBridgeSendItem(
+  entry: unknown,
+  fallbackIndex: number,
+): { item: BridgeSendItemResult; incomplete: boolean } {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return {
+      incomplete: true,
+      item: {
+        itemIndex: fallbackIndex,
+        kind: 'document',
+        filename: null,
+        status: 'result_unknown',
+        platformMessageId: null,
+        errorCode: 'BRIDGE_ITEM_MALFORMED',
+      },
+    };
+  }
   const record = entry as Record<string, unknown>;
-  const itemIndex = typeof record.itemIndex === 'number' && Number.isSafeInteger(record.itemIndex) && record.itemIndex >= 0
-    ? record.itemIndex
-    : fallbackIndex;
-  const kind = typeof record.kind === 'string' && VALID_ITEM_KINDS.has(record.kind as BridgeSendItemKind)
-    ? record.kind as BridgeSendItemKind
-    : 'document';
-  const status = typeof record.status === 'string' && VALID_ITEM_STATUSES.has(record.status as BridgeSendItemStatus)
-    ? record.status as BridgeSendItemStatus
-    : 'result_unknown';
+  const hasValidIndex =
+    typeof record.itemIndex === 'number' && Number.isSafeInteger(record.itemIndex) && record.itemIndex >= 0;
+  const itemIndex = hasValidIndex ? (record.itemIndex as number) : fallbackIndex;
+
+  const hasValidKind = typeof record.kind === 'string' && VALID_ITEM_KINDS.has(record.kind as BridgeSendItemKind);
+  const kind: BridgeSendItemKind = hasValidKind ? (record.kind as BridgeSendItemKind) : 'document';
+
+  const hasValidStatus =
+    typeof record.status === 'string' && VALID_ITEM_STATUSES.has(record.status as BridgeSendItemStatus);
+  let status: BridgeSendItemStatus = hasValidStatus ? (record.status as BridgeSendItemStatus) : 'result_unknown';
+
   const filename = typeof record.filename === 'string' ? record.filename : null;
   const platformMessageId = typeof record.platformMessageId === 'string' && record.platformMessageId.trim()
     ? record.platformMessageId.trim()
     : null;
-  const errorCode = typeof record.errorCode === 'string' && record.errorCode.trim()
+  let errorCode = typeof record.errorCode === 'string' && record.errorCode.trim()
     ? record.errorCode.trim()
     : null;
-  return {
-    itemIndex,
-    kind,
-    filename,
-    status,
-    platformMessageId,
-    errorCode,
-  };
-}
 
-function inferSendItemKind(mimeType: string): BridgeSendItemKind {
-  const normalized = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
-  if (normalized.startsWith('image/')) return 'image';
-  if (normalized.startsWith('audio/')) return 'audio';
-  if (normalized.startsWith('video/')) return 'video';
-  return 'document';
+  let incomplete = !hasValidIndex || !hasValidKind || !hasValidStatus;
+  if (incomplete) {
+    status = 'result_unknown';
+    errorCode = errorCode ?? 'BRIDGE_ITEM_MALFORMED';
+  } else if (status === 'submitted' && !platformMessageId) {
+    // P1-06：声称 submitted 但缺少 platformMessageId 一律降级为 result_unknown。
+    status = 'result_unknown';
+    errorCode = errorCode ?? 'MISSING_PLATFORM_MESSAGE_ID';
+    incomplete = true;
+  }
+
+  return {
+    incomplete,
+    item: {
+      itemIndex,
+      kind,
+      filename,
+      status,
+      platformMessageId,
+      errorCode,
+    },
+  };
 }
 
 function extractBridgeErrorCode(body: unknown): string | null {

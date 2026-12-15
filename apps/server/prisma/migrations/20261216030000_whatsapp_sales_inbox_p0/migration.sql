@@ -64,8 +64,8 @@ CREATE TABLE "purchase_quote_dispatch" (
   "quote_version_id" UUID NOT NULL,
   "actor_membership_id" UUID NOT NULL,
   "conversation_id" UUID NOT NULL,
-  "channel_account_id" UUID NOT NULL,
-  "connection_generation" BIGINT NOT NULL,
+  "channel_account_id" UUID,
+  "connection_generation" BIGINT,
   "recipient_binding_hash" CHAR(64) NOT NULL,
   "actual_body_hash" CHAR(64) NOT NULL,
   "attachment_manifest_hash" CHAR(64) NOT NULL,
@@ -183,7 +183,8 @@ ALTER TABLE "purchase_quote_attachment" ADD CONSTRAINT "purchase_quote_attachmen
 
 ALTER TABLE "purchase_quote_dispatch" ADD CONSTRAINT "purchase_quote_dispatch_shape"
   CHECK (
-    connection_generation > 0
+    ((state = 'external_recorded' AND connection_generation IS NULL)
+      OR (state <> 'external_recorded' AND connection_generation IS NOT NULL AND connection_generation > 0 AND channel_account_id IS NOT NULL))
     AND recipient_binding_hash ~ '^[0-9a-f]{64}$'
     AND actual_body_hash ~ '^[0-9a-f]{64}$'
     AND attachment_manifest_hash ~ '^[0-9a-f]{64}$'
@@ -215,8 +216,10 @@ BEGIN
   RETURN NEW;
 END $$;
 
+-- Enforce quote version project/seller/buyer consistency on INSERT (columns are immutable for gain_saas_app,
+-- allowing later revoke/supersede lifecycle updates even if project buyer is subsequently corrected).
 CREATE TRIGGER purchase_quote_version_project_check
-  BEFORE INSERT OR UPDATE ON public.purchase_quote_version
+  BEFORE INSERT ON public.purchase_quote_version
   FOR EACH ROW EXECUTE FUNCTION public.purchase_check_quote_version_project();
 
 -- RLS and low-privilege role grants (matching existing purchase tables)

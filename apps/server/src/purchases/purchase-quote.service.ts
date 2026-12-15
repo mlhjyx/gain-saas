@@ -15,6 +15,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { conflict, forbidden, invalid, missing, uuid } from './purchase-command.js';
 import { actorForWrite, lockScope, requireActive, type Tx } from './purchase-scope.js';
+import { PurchaseResultError, replayPurchase } from './purchase-results.js';
 
 const MAX_QUOTE_ATTACHMENTS = MAX_CHAT_ATTACHMENTS;
 const MAX_QUOTE_ATTACHMENT_BYTES = MAX_CHAT_ATTACHMENT_BYTES;
@@ -78,10 +79,9 @@ const revokeQuoteSchema = z.strictObject({
 
 const externalRecordSchema = z.strictObject({
   idempotencyKey: safeText(120),
-  conversationId: uuid,
-  channelAccountId: uuid,
-  connectionGeneration: z.number().int().positive().default(1),
-  recipientBindingHash: z.string().regex(/^[0-9a-f]{64}$/),
+  conversationId: uuid.optional(),
+  channelAccountId: uuid.optional(),
+  recipientBindingHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   externalChannelNote: safeText(300),
 });
 
@@ -388,11 +388,38 @@ export class PurchaseQuoteService {
       };
     });
 
-    const renderedSummary = input.renderedSummary.trim() || buildDefaultQuoteSummary(input);
-    const textAnalysis = analyzeWhatsappText(renderedSummary, {
-      attachmentCount: preparedAttachments.length,
-    });
-    const effectiveSpecialDiscount = input.specialDiscount || textAnalysis.hasSpecialDiscount;
+    // P0-03：服务端根据结构化条款确定性生成权威报价正文，防止可编辑摘要与结构化价格/交期/条款脱节
+    const canonicalSummary = buildDefaultQuoteSummary(input);
+    const customNote = input.renderedSummary.trim();
+    const noteAnalysis = customNote
+      ? analyzeWhatsappText(customNote, { attachmentCount: preparedAttachments.length })
+      : null;
+    if (customNote && customNote !== canonicalSummary) {
+      if (noteAnalysis?.hasCommercialCommitment && !input.specialDiscount) {
+        // 如果附注额外写了与结构化条款不同的商业/价格/交期表述，检查是否已被规范条款包含
+        const extraLines = customNote
+          .normalize('NFKC')
+          .split(/\r?\n+/u)
+          .map((l) => l.trim())
+          .filter((l) => l && !canonicalSummary.includes(l));
+        if (extraLines.length > 0) {
+          const extraAnalysis = analyzeWhatsappText(extraLines.join('\n'), {
+            attachmentCount: preparedAttachments.length,
+          });
+          if (extraAnalysis.hasCommercialCommitment || extraAnalysis.hasCertificationClaim) {
+            conflict(
+              'WHATSAPP_QUOTE_SUMMARY_DRIFT',
+              '报价备注不得包含与结构化条款不同的价格、交期或未核准认证声明，请直接在结构化字段中填写。',
+            );
+          }
+        }
+      }
+    }
+    const renderedSummary = canonicalSummary;
+    const effectiveSpecialDiscount =
+      input.specialDiscount ||
+      Boolean(noteAnalysis?.hasSpecialDiscount) ||
+      Boolean(input.priceTerms.note && analyzeWhatsappText(input.priceTerms.note).hasSpecialDiscount);
     if (effectiveSpecialDiscount && !input.specialDiscountReason?.trim() && input.specialDiscount) {
       conflict('WHATSAPP_SPECIAL_DISCOUNT_REASON_REQUIRED', '特价或特殊折扣报价须说明申请原因');
     }
@@ -438,17 +465,39 @@ export class PurchaseQuoteService {
         conflict('WHATSAPP_QUOTE_BUYER_REQUIRED', '请先在采购项目中确认买方主体，再创建单客报价');
       }
 
+      // P0-05：严格校验目标采购项目与当前会话存在活跃关联，防止把客户甲的项目错绑到客户乙会话
+      const linkedConversation = await tx.purchaseLink.findFirst({
+        where: {
+          workspaceId: ctx.workspaceId,
+          projectId: project.id,
+          active: true,
+          source: { origin: 'chat', threadId: input.conversationId },
+        },
+        select: { sourceId: true },
+      });
+      if (!linkedConversation) {
+        conflict(
+          'WHATSAPP_QUOTE_CONVERSATION_UNLINKED',
+          '当前会话尚未归入该采购项目，请先将客户消息归入对应采购项目后再创建单客报价。',
+        );
+      }
+
       let quoteId = input.quoteId ?? randomUUID();
       let revision = 1;
       if (input.quoteId) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('purchase-quote-series'), hashtext(${input.quoteId}))`;
         const latest = await tx.purchaseQuoteVersion.findFirst({
           where: { workspaceId: ctx.workspaceId, quoteId: input.quoteId },
           orderBy: { revision: 'desc' },
-          select: { revision: true, projectId: true, buyerId: true },
+          select: { revision: true, projectId: true, buyerId: true, conversationId: true },
         });
         if (!latest) missing();
-        if (latest.projectId !== project.id || latest.buyerId !== project.buyerId) {
-          conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '报价修订版必须属于原采购项目和买方');
+        if (
+          latest.projectId !== project.id ||
+          latest.buyerId !== project.buyerId ||
+          latest.conversationId !== input.conversationId
+        ) {
+          conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '报价修订版必须属于原采购项目、原买方与原会话');
         }
         revision = latest.revision + 1;
       }
@@ -510,7 +559,7 @@ export class PurchaseQuoteService {
           where: {
             workspaceId: ctx.workspaceId,
             quoteId,
-            id: { not: created.id },
+            revision: { lt: revision },
             status: { in: ['confirmed', 'approved'] },
           },
           data: { status: 'superseded', supersededById: created.id },
@@ -550,7 +599,11 @@ export class PurchaseQuoteService {
         where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
         include: {
           project: {
-            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+            include: {
+              owner: { select: { status: true, user: { select: { status: true } } } },
+              events: { orderBy: { version: 'asc' } },
+              links: { where: { active: true }, include: { source: true } },
+            },
           },
         },
       });
@@ -567,6 +620,24 @@ export class PurchaseQuoteService {
       }
 
       const now = new Date();
+      // P1-08：锁定报价序列，禁止旧草稿反向替代已确认/已批准的更高版本
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('purchase-quote-series'), hashtext(${quote.quoteId}))`;
+      const newerEffective = await tx.purchaseQuoteVersion.findFirst({
+        where: {
+          workspaceId: ctx.workspaceId,
+          quoteId: quote.quoteId,
+          revision: { gt: quote.revision },
+          status: { in: ['confirmed', 'approved'] },
+        },
+        select: { id: true, revision: true },
+      });
+      if (newerEffective) {
+        conflict(
+          'WHATSAPP_QUOTE_SUPERSEDED_BY_NEWER',
+          `已存在更新的生效版本（v${newerEffective.revision}），旧版本不能反向覆盖。如需沿用旧条款请新建修订版本。`,
+        );
+      }
+
       const nextStatus = quote.specialDiscount ? 'pending_approval' : 'confirmed';
       await tx.purchaseQuoteVersion.updateMany({
         where: { workspaceId: ctx.workspaceId, id: quote.id, status: 'draft' },
@@ -583,7 +654,7 @@ export class PurchaseQuoteService {
           where: {
             workspaceId: ctx.workspaceId,
             quoteId: quote.quoteId,
-            id: { not: quote.id },
+            revision: { lt: quote.revision },
             status: { in: ['confirmed', 'approved'] },
           },
           data: { status: 'superseded', supersededById: quote.id },
@@ -626,6 +697,24 @@ export class PurchaseQuoteService {
       }
 
       const now = new Date();
+      // P1-08：锁定报价序列，禁止迟到审批的旧版本反向替代已生效的更高版本
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('purchase-quote-series'), hashtext(${quote.quoteId}))`;
+      const newerEffective = await tx.purchaseQuoteVersion.findFirst({
+        where: {
+          workspaceId: ctx.workspaceId,
+          quoteId: quote.quoteId,
+          revision: { gt: quote.revision },
+          status: { in: ['confirmed', 'approved'] },
+        },
+        select: { id: true, revision: true },
+      });
+      if (newerEffective) {
+        conflict(
+          'WHATSAPP_QUOTE_SUPERSEDED_BY_NEWER',
+          `已存在更新的生效版本（v${newerEffective.revision}），不能再批准旧版本覆盖新版本。`,
+        );
+      }
+
       await tx.purchaseQuoteVersion.updateMany({
         where: { workspaceId: ctx.workspaceId, id: quote.id, status: 'pending_approval' },
         data: {
@@ -638,7 +727,7 @@ export class PurchaseQuoteService {
         where: {
           workspaceId: ctx.workspaceId,
           quoteId: quote.quoteId,
-          id: { not: quote.id },
+          revision: { lt: quote.revision },
           status: { in: ['confirmed', 'approved'] },
         },
         data: { status: 'superseded', supersededById: quote.id },
@@ -669,7 +758,11 @@ export class PurchaseQuoteService {
         where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
         include: {
           project: {
-            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+            include: {
+              owner: { select: { status: true, user: { select: { status: true } } } },
+              events: { orderBy: { version: 'asc' } },
+              links: { where: { active: true }, include: { source: true } },
+            },
           },
         },
       });
@@ -782,7 +875,11 @@ export class PurchaseQuoteService {
         where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
         include: {
           project: {
-            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+            include: {
+              owner: { select: { status: true, user: { select: { status: true } } } },
+              events: { orderBy: { version: 'asc' } },
+              links: { where: { active: true }, include: { source: true } },
+            },
           },
         },
       });
@@ -791,7 +888,23 @@ export class PurchaseQuoteService {
       if (quote.status !== 'confirmed' && quote.status !== 'approved') {
         conflict('WHATSAPP_QUOTE_NOT_CONFIRMED', '仅已确认或已批准的报价版本可补记外部发送');
       }
+      if (input.conversationId && input.conversationId !== quote.conversationId) {
+        conflict('WHATSAPP_QUOTE_RECIPIENT_MISMATCH', '外部补记会话与报价绑定会话不一致');
+      }
+      if (input.recipientBindingHash && input.recipientBindingHash !== quote.recipientBindingHash) {
+        conflict('WHATSAPP_QUOTE_RECIPIENT_MISMATCH', '外部补记收件人与报价绑定对象不一致');
+      }
 
+      const requestDigest = digest([
+        'external',
+        quote.id,
+        actor.id,
+        quote.conversationId,
+        quote.recipientBindingHash,
+        input.externalChannelNote,
+      ]);
+
+      // P1-10：幂等重放严格校验原报价版本、操作人和请求摘要
       const existing = await tx.purchaseQuoteDispatch.findUnique({
         where: {
           workspaceId_idempotencyKey: {
@@ -801,22 +914,30 @@ export class PurchaseQuoteService {
         },
       });
       if (existing) {
+        if (
+          existing.quoteVersionId !== quote.id ||
+          existing.actorMembershipId !== actor.id ||
+          existing.requestDigest !== requestDigest
+        ) {
+          conflict('WHATSAPP_QUOTE_DISPATCH_IDEMPOTENCY_CONFLICT', '相同请求编号已用于其他报价或内容');
+        }
         return { id: existing.id, state: existing.state };
       }
 
+      // P1-10：外部发送不虚构连接代次（connectionGeneration = null），渠道账号沿用报价原记录
       const created = await tx.purchaseQuoteDispatch.create({
         data: {
           workspaceId: ctx.workspaceId,
           quoteVersionId: quote.id,
           actorMembershipId: actor.id,
-          conversationId: input.conversationId,
-          channelAccountId: input.channelAccountId,
-          connectionGeneration: BigInt(input.connectionGeneration),
-          recipientBindingHash: input.recipientBindingHash,
+          conversationId: quote.conversationId,
+          channelAccountId: quote.channelAccountId ?? null,
+          connectionGeneration: null,
+          recipientBindingHash: quote.recipientBindingHash,
           actualBodyHash: quote.termsDigest,
           attachmentManifestHash: quote.attachmentManifestDigest,
           idempotencyKey: input.idempotencyKey,
-          requestDigest: digest(['external', quote.id, input.externalChannelNote]),
+          requestDigest,
           state: 'external_recorded',
           externalChannelNote: input.externalChannelNote,
           lastObservedAt: new Date(),
@@ -890,7 +1011,11 @@ export class PurchaseQuoteService {
         where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
         include: {
           project: {
-            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+            include: {
+              owner: { select: { status: true, user: { select: { status: true } } } },
+              events: { orderBy: { version: 'asc' } },
+              links: { where: { active: true }, include: { source: true } },
+            },
           },
         },
       });
@@ -908,44 +1033,96 @@ export class PurchaseQuoteService {
         );
       }
 
-      // 幂等重放检查
+      // P1-02 & P1-10：严格遵守既有采购状态机（须已接手，不可跳过 pending/review），写入 kind='quote' 并校验幂等摘要
+      const expectedDigest = digest([
+        'quote',
+        ctx.userId,
+        quote.projectId,
+        quote.id,
+        dispatch.id,
+        input.evidence,
+      ]);
+
       const existingEvent = await tx.purchaseEvent.findUnique({
         where: { workspaceId_commandId: { workspaceId: ctx.workspaceId, commandId: input.commandId } },
-        select: { id: true, projectId: true },
+        select: { id: true, projectId: true, digest: true, kind: true },
       });
+      if (existingEvent) {
+        if (
+          existingEvent.projectId !== quote.projectId ||
+          existingEvent.digest !== expectedDigest ||
+          existingEvent.kind !== 'quote'
+        ) {
+          conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号已用于其他采购项目或报价操作');
+        }
+      }
+
       let eventId = existingEvent?.id ?? dispatch.purchaseEventId;
 
       if (!eventId) {
+        const occurredAt = dispatch.deviceSubmittedAt ?? dispatch.createdAt;
+        if (occurredAt.getTime() > Date.now() + 60_000) {
+          conflict('PURCHASE_INVALID_TIME', '报价发生时间不能晚于当前时间');
+        }
+
         const nextVersion = quote.project.version + 1;
-        const nextState =
-          quote.project.state === 'accepted' || quote.project.state === 'pending' || quote.project.state === 'review'
-            ? 'quoted'
-            : quote.project.state;
+        const candidateDetail: Prisma.InputJsonObject = {
+          outcome: 'quote',
+          evidence: input.evidence,
+          quoteVersionId: quote.id,
+          quoteRevision: quote.revision,
+          dispatchId: dispatch.id,
+          sourceKind: dispatch.state === 'external_recorded' ? 'external' : 'whatsapp_device',
+        };
+        const candidateEventId = randomUUID();
+
+        // 直接复用现行 replayPurchase 引擎校验状态机、接手前置、买方一致性与发生时间顺序
+        let replayedState: string;
+        try {
+          const replayed = replayPurchase(
+            {
+              id: quote.project.id,
+              buyerId: quote.project.buyerId,
+              state: quote.project.state,
+              sourceIds: quote.project.links.map((l) => l.sourceId),
+              events: [
+                ...quote.project.events,
+                {
+                  id: candidateEventId,
+                  version: nextVersion,
+                  kind: 'quote',
+                  occurredAt,
+                  detail: candidateDetail,
+                },
+              ],
+            },
+            quote.project.links.map((l) => l.source),
+          );
+          replayedState = replayed.state;
+        } catch (err) {
+          if (err instanceof PurchaseResultError) conflict(err.code, err.message);
+          throw err;
+        }
+
         const updated = await tx.purchaseProject.updateMany({
           where: { workspaceId: ctx.workspaceId, id: quote.projectId, version: quote.project.version },
-          data: { version: nextVersion, state: nextState },
+          data: { version: nextVersion, state: replayedState },
         });
         if (updated.count !== 1) conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后重试');
 
-        // 绝不计入成交额（严禁携带 amount / transactionRef）
+        // 写入现行采购规则识别的标准 kind='quote' 事件，绝不计入成交额（无 amount / transactionRef）
         const event = await tx.purchaseEvent.create({
           data: {
+            id: candidateEventId,
             workspaceId: ctx.workspaceId,
             projectId: quote.projectId,
             commandId: input.commandId,
-            digest: digest(['outcome_quote', quote.id, dispatch.id, input.evidence]),
+            digest: expectedDigest,
             actorId: ctx.userId,
-            kind: 'outcome',
+            kind: 'quote',
             version: nextVersion,
-            occurredAt: dispatch.deviceSubmittedAt ?? dispatch.createdAt,
-            detail: {
-              outcome: 'quote',
-              evidence: input.evidence,
-              quoteVersionId: quote.id,
-              quoteRevision: quote.revision,
-              dispatchId: dispatch.id,
-              sourceKind: dispatch.state === 'external_recorded' ? 'external' : 'whatsapp_device',
-            },
+            occurredAt,
+            detail: candidateDetail,
           },
           select: { id: true },
         });

@@ -607,6 +607,46 @@ export class PersonalWhatsappRepository {
     return rows.map((row) => row.account_id);
   }
 
+  /**
+   * 仅当两个账号在当前工作空间都有明确的业务号码指纹且彼此不同时，才能判定为换号（ACCOUNT_MISMATCH）；
+   * 若任一账号缺少指纹或缺少同号重绑连续性记录，一律归类为缺少连续性证明（REBIND_PROOF_MISSING）。
+   */
+  async classifyAccountContinuityGap(
+    workspaceId: string,
+    currentAccountId: string,
+    sourceAccountId: string,
+  ): Promise<'ACCOUNT_MISMATCH' | 'REBIND_PROOF_MISSING'> {
+    if (
+      !this.database.configured
+      || !/^[0-9a-f-]{36}$/i.test(currentAccountId)
+      || !/^[0-9a-f-]{36}$/i.test(sourceAccountId)
+    ) {
+      return 'REBIND_PROOF_MISSING';
+    }
+    const { rows } = await this.database.query<{ account_id: string; fingerprint: string | null }>(`
+      SELECT a.id AS account_id,
+             COALESCE(
+               a.account_fingerprint,
+               (SELECT l.account_fingerprint
+                  FROM channels.channel_account_rebind_links AS l
+                 WHERE l.workspace_id = a.workspace_id
+                   AND (l.previous_account_id = a.id OR l.current_account_id = a.id)
+                   AND l.proof_kind = 'verified_same_fingerprint'
+                 ORDER BY l.migrated_at DESC
+                 LIMIT 1)
+             ) AS fingerprint
+        FROM channels.channel_accounts AS a
+       WHERE a.workspace_id = $1
+         AND a.id = ANY($2::uuid[])
+    `, [workspaceId, [currentAccountId, sourceAccountId]]);
+    const currentFp = rows.find((r) => r.account_id === currentAccountId)?.fingerprint ?? null;
+    const sourceFp = rows.find((r) => r.account_id === sourceAccountId)?.fingerprint ?? null;
+    if (currentFp && sourceFp && currentFp !== sourceFp) {
+      return 'ACCOUNT_MISMATCH';
+    }
+    return 'REBIND_PROOF_MISSING';
+  }
+
   private async lockBinding(client: PoolClient, workspaceId: string): Promise<void> {
     const { rows: [binding] } = await client.query(`
       SELECT status, personal_whatsapp_enabled, chat_provisioning_state

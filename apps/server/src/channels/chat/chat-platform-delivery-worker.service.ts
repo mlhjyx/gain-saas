@@ -85,6 +85,7 @@ export class ChatPlatformDeliveryWorkerService {
         await this.whatsappGuard.syncQuoteDispatchFromWorker({
           workspaceId: entry.workspace_id,
           channelCommandId: entry.command_id,
+          dispatchId: entry.quote_dispatch_id,
           state: 'unknown',
           lastFailureCode: 'DELIVERY_RESULT_UNKNOWN',
         }).catch(() => undefined);
@@ -156,8 +157,10 @@ export class ChatPlatformDeliveryWorkerService {
         return true;
       }
       delivery.command_id = upstream.verified_command_id;
+      delivery.quote_dispatch_id = upstream.verified_quote_dispatch_id;
+      let expectedText: string;
       try {
-        this.crypto.decryptSecret(delivery.workspace_id, upstream.verified_content_cipher,
+        expectedText = this.crypto.decryptSecret(delivery.workspace_id, upstream.verified_content_cipher,
           commandContentPurpose(upstream.verified_command_id, delivery.conversation_id, resolved));
       } catch {
         await this.terminal(delivery, workerId, 'action_required', 'CHANNEL_PEER_UNCONFIRMED');
@@ -177,8 +180,13 @@ export class ChatPlatformDeliveryWorkerService {
         await this.terminal(delivery, workerId, 'failed', 'DELIVERY_INPUT_UNAVAILABLE');
         return true;
       }
+      // P0-04：严格核对 Chatwoot 回读正文与命令提交时的解密原文，任何篡改立即阻断外发。
+      if (expectedText.normalize('NFKC').trim() !== content.normalize('NFKC').trim()) {
+        await this.terminal(delivery, workerId, 'action_required', 'CHAT_DELIVERY_CONTENT_MISMATCH');
+        return true;
+      }
 
-      // A3 修复出站附件 MIME Bug：结合 chat_command_attachments 与真实字节魔数校验，绝不把 Chatwoot file_type 传给 Bridge。
+      // A3/P0-04：严格核对 Chatwoot 回读附件数量与每件字节 SHA-256，杜绝缺件/篡改或下标兜底接受。
       const commandAttachments = await this.repository.commandAttachmentsAll(
         delivery.workspace_id,
         upstream.verified_command_id,
@@ -186,7 +194,11 @@ export class ChatPlatformDeliveryWorkerService {
       let attachments: DownloadedDeliveryAttachment[];
       try {
         attachments = await this.downloadAndVerifyAttachments(message, commandAttachments);
-      } catch {
+      } catch (attError) {
+        if (attError instanceof Error && attError.message === 'CHAT_DELIVERY_ATTACHMENT_MISMATCH') {
+          await this.terminal(delivery, workerId, 'action_required', 'CHAT_DELIVERY_ATTACHMENT_MISMATCH');
+          return true;
+        }
         await this.terminal(delivery, workerId, 'failed', 'DELIVERY_ATTACHMENT_UNAVAILABLE');
         return true;
       }
@@ -195,7 +207,7 @@ export class ChatPlatformDeliveryWorkerService {
         return true;
       }
 
-      // A4 实际设备投递前二次复核（发件人成员资格、单客报价版本/特价批准人/收件人与附件匹配、产品事实 /current）
+      // A4 实际设备投递前二次复核（发件人成员资格、原文一致性、单客报价版本/特价批准人/收件人与附件匹配、产品事实 /current）
       const peerHints = await this.repository.conversationCanonicalPeerHints(delivery.workspace_id, delivery.conversation_id);
       const peerCanonicalKey = resolveConsistentPeerCanonicalKey({
         primaryPnJid: peerHints.pnJid,
@@ -217,10 +229,12 @@ export class ChatPlatformDeliveryWorkerService {
           actorUserId: upstream.verified_actor_id,
           commandId: upstream.verified_command_id,
           text: content,
+          expectedBodyText: expectedText,
           target: commandContentPurpose(upstream.verified_command_id, delivery.conversation_id, resolved),
           attachmentsMeta: attachmentSha256s,
           attachmentSha256s,
           quoteVersionId: upstream.verified_quote_version_id,
+          quoteDispatchId: upstream.verified_quote_dispatch_id,
           conversationId: delivery.conversation_id,
           recipientBindingHash,
           requireEvidenceBinding: upstream.verified_reply_mode === 'evidence_draft',
@@ -333,37 +347,77 @@ export class ChatPlatformDeliveryWorkerService {
       }
 
       const items = result.items ?? [];
+      const firstPlatformMsgId = items.find((item) => item.platformMessageId)?.platformMessageId ?? null;
+
+      // Bridge 在尝试发送前明确拒收（401/409 或 400/404/422 无 items）：按拒收结果终态，无需逐件回执。
+      if (result.outcome === 'action_required') {
+        await this.repository.markSubmittingItemsResultUnknown(
+          delivery.workspace_id, delivery.id, result.errorCode,
+        ).catch(() => undefined);
+        await this.terminal(delivery, workerId, 'action_required', result.errorCode, items, firstPlatformMsgId);
+        return true;
+      }
+      if (result.outcome === 'failed' && result.status === undefined && items.length === 0) {
+        await this.repository.markSubmittingItemsResultUnknown(
+          delivery.workspace_id, delivery.id, result.errorCode,
+        ).catch(() => undefined);
+        await this.terminal(delivery, workerId, 'failed', result.errorCode, items, firstPlatformMsgId);
+        return true;
+      }
+
+      // P1-06：先确保逐件回执原子落库；若落库失败绝不推进父投递为 submitted！
+      let itemsPersisted = false;
       if (items.length > 0) {
-        await this.repository.updateDeliveryItemResults(
-          delivery.workspace_id,
-          delivery.id,
-          upstream.verified_command_id,
-          items,
-        ).catch((err) => this.logger.warn('更新逐件投递明细失败 ' + (err instanceof Error ? err.message : '')));
-      } else if (result.outcome === 'result_unknown') {
+        try {
+          await this.repository.updateDeliveryItemResults(
+            delivery.workspace_id,
+            delivery.id,
+            upstream.verified_command_id,
+            items,
+          );
+          itemsPersisted = true;
+        } catch (err) {
+          this.logger.warn('更新逐件投递明细失败 ' + (err instanceof Error ? err.message : ''));
+          await this.repository.markSubmittingItemsResultUnknown(
+            delivery.workspace_id,
+            delivery.id,
+            'DELIVERY_ITEM_PERSIST_FAILED',
+          ).catch(() => undefined);
+          await this.terminal(delivery, workerId, 'result_unknown', 'DELIVERY_ITEM_PERSIST_FAILED', items, firstPlatformMsgId);
+          return true;
+        }
+      } else {
         await this.repository.markSubmittingItemsResultUnknown(
           delivery.workspace_id,
           delivery.id,
-          result.errorCode ?? 'DELIVERY_RESULT_UNKNOWN',
+          ('errorCode' in result && result.errorCode) ? result.errorCode : 'DELIVERY_RESULT_UNKNOWN',
         ).catch(() => undefined);
       }
 
-      const firstPlatformMsgId = items.find((item) => item.platformMessageId)?.platformMessageId ?? null;
+      // P1-06：严格比对返回 items 与 plannedItems（数量、索引 0..N-1 无缺失无重复、itemKind、非空 platformMessageId）。
+      const planCheck = verifyBridgeItemsAgainstPlan(plannedItems, items, result.incompleteItems);
       const hasUnknownItem = items.some((item) => item.status === 'result_unknown');
-      const hasSubmittedItem = items.some((item) => item.status === 'submitted');
-      const allItemsSubmitted = items.length > 0 && items.every((item) => item.status === 'submitted');
+      const hasSubmittedItem = items.some((item) => item.status === 'submitted' && Boolean(item.platformMessageId?.trim()));
 
-      if (result.outcome === 'submitted' && (items.length === 0 || allItemsSubmitted)) {
+      if (!planCheck.structurallyValid) {
+        await this.repository.markSubmittingItemsResultUnknown(
+          delivery.workspace_id,
+          delivery.id,
+          'DELIVERY_RESULT_UNKNOWN',
+        ).catch(() => undefined);
+        const code = 'errorCode' in result && result.errorCode
+          ? result.errorCode
+          : items.find((i) => i.errorCode)?.errorCode ?? 'DELIVERY_RESULT_UNKNOWN';
+        await this.terminal(delivery, workerId, 'result_unknown', code, items, firstPlatformMsgId);
+      } else if (result.outcome === 'submitted' && planCheck.allSubmittedWithPlatformId && itemsPersisted) {
         await this.terminal(delivery, workerId, 'submitted', undefined, items, firstPlatformMsgId);
-      } else if (result.outcome === 'partially_submitted' || (hasSubmittedItem && !allItemsSubmitted)) {
+      } else if (result.outcome === 'partially_submitted' || (hasSubmittedItem && !planCheck.allSubmittedWithPlatformId)) {
         // 部分成功绝不整包重发，精准记录每件状态并标记会话异常。
         const code = 'errorCode' in result && result.errorCode
           ? result.errorCode
           : items.find((i) => i.errorCode)?.errorCode ?? 'DELIVERY_PARTIALLY_SUBMITTED';
         await this.terminal(delivery, workerId, 'partially_submitted', code, items, firstPlatformMsgId);
-      } else if (result.outcome === 'action_required') {
-        await this.terminal(delivery, workerId, 'action_required', result.errorCode, items, firstPlatformMsgId);
-      } else if (result.outcome === 'failed' && !hasUnknownItem) {
+      } else if (result.outcome === 'failed' && !hasUnknownItem && !hasSubmittedItem) {
         await this.terminal(delivery, workerId, 'failed', result.errorCode, items, firstPlatformMsgId);
       } else {
         const code = 'errorCode' in result && result.errorCode
@@ -423,6 +477,7 @@ export class ChatPlatformDeliveryWorkerService {
       await this.whatsappGuard.syncQuoteDispatchFromWorker({
         workspaceId: delivery.workspace_id,
         channelCommandId: delivery.command_id,
+        dispatchId: delivery.quote_dispatch_id,
         state: quoteState,
         deliveryItems: items,
         lastFailureCode: status === 'submitted' ? null : (errorCode ?? null),
@@ -449,9 +504,10 @@ export class ChatPlatformDeliveryWorkerService {
   }
 
   /**
-   * A3 出站附件下载与严格魔数还原：
-   * 结合 chat_command_attachments（提交时已魔数校验的 mime_type/filename/sha256）、HTTP 响应头
-   * 与 inspectAttachmentBytes 字节探测，彻底杜绝将 Chatwoot file_type（"image"/"file"）传给 Bridge。
+   * A3/P0-04 出站附件下载与严格完整性核对：
+   * - 回读附件数量必须严格等于 commandAttachments.length（禁止减少或增多）；
+   * - 逐件计算 SHA-256 必须与 commandAttachments 严格匹配（彻底禁止下标兜底接受），并按提交顺序输出；
+   * - 结合 commandAttachments 真实字节魔数校验，杜绝将 Chatwoot file_type（"image"/"file"）传给 Bridge。
    */
   private async downloadAndVerifyAttachments(
     message: Record<string, unknown>,
@@ -459,7 +515,12 @@ export class ChatPlatformDeliveryWorkerService {
   ): Promise<DownloadedDeliveryAttachment[]> {
     const raw = Array.isArray(message.attachments) ? message.attachments as Array<Record<string, unknown>> : [];
     if (raw.length > MAX_CHAT_ATTACHMENTS) throw new Error('CHAT_ATTACHMENT_LIMIT');
-    const result: DownloadedDeliveryAttachment[] = [];
+    if (raw.length !== commandAttachments.length) {
+      throw new Error('CHAT_DELIVERY_ATTACHMENT_MISMATCH');
+    }
+    if (raw.length === 0) return [];
+
+    const orderedResult: Array<DownloadedDeliveryAttachment | undefined> = new Array(commandAttachments.length);
     const usedCmdIds = new Set<string>();
     let total = 0;
 
@@ -476,39 +537,43 @@ export class ChatPlatformDeliveryWorkerService {
       }
 
       const sha256 = createHash('sha256').update(fetched.bytes).digest('hex');
-      const matchedCmd =
-        commandAttachments.find((c) => c.sha256 === sha256 && !usedCmdIds.has(c.id))
-        ?? (commandAttachments[index] && !usedCmdIds.has(commandAttachments[index]!.id)
-          ? commandAttachments[index]
-          : undefined);
-      if (matchedCmd) usedCmdIds.add(matchedCmd.id);
+      const matchedPos = commandAttachments.findIndex((c) => c.sha256 === sha256 && !usedCmdIds.has(c.id));
+      if (matchedPos === -1) {
+        throw new Error('CHAT_DELIVERY_ATTACHMENT_MISMATCH');
+      }
+      const matchedCmd = commandAttachments[matchedPos]!;
+      usedCmdIds.add(matchedCmd.id);
 
       const headerMime = normalizeChatAttachmentMimeType(fetched.contentType);
       const chatwootContentType = typeof attachment.content_type === 'string' && attachment.content_type.includes('/')
         ? normalizeChatAttachmentMimeType(attachment.content_type)
         : null;
-      const declaredMime = matchedCmd?.mime_type ?? headerMime ?? chatwootContentType ?? null;
-      const candidateFilename = matchedCmd?.filename
+      const declaredMime = matchedCmd.mime_type ?? headerMime ?? chatwootContentType ?? null;
+      const candidateFilename = matchedCmd.filename
         ?? (typeof attachment.file_name === 'string' && attachment.file_name.trim() ? attachment.file_name.trim() : null);
 
       const inspected = inspectAttachmentBytes(fetched.bytes, declaredMime, candidateFilename);
       if (!inspected.ok) {
-        throw new Error('CHAT_ATTACHMENT_UNAVAILABLE');
+        throw new Error('CHAT_DELIVERY_ATTACHMENT_MISMATCH');
       }
 
-      const finalFilename = matchedCmd?.filename
-        ? sanitizeAttachmentFilename(matchedCmd.filename, inspected.mimeType, `attachment-${index + 1}`)
-        : sanitizeAttachmentFilename(inspected.filename, inspected.mimeType, `attachment-${index + 1}`);
+      const finalFilename = matchedCmd.filename
+        ? sanitizeAttachmentFilename(matchedCmd.filename, inspected.mimeType, `attachment-${matchedPos + 1}`)
+        : sanitizeAttachmentFilename(inspected.filename, inspected.mimeType, `attachment-${matchedPos + 1}`);
 
-      result.push({
-        commandAttachmentId: matchedCmd?.id ?? null,
+      orderedResult[matchedPos] = {
+        commandAttachmentId: matchedCmd.id,
         filename: finalFilename,
         mimeType: inspected.mimeType,
         sha256,
         dataBase64: fetched.bytes.toString('base64'),
-      });
+      };
     }
-    return result;
+
+    if (usedCmdIds.size !== commandAttachments.length || orderedResult.some((entry) => !entry)) {
+      throw new Error('CHAT_DELIVERY_ATTACHMENT_MISMATCH');
+    }
+    return orderedResult as DownloadedDeliveryAttachment[];
   }
 
   private async fetchAttachment(rawUrl: string): Promise<{ bytes: Buffer; contentType: string | null }> {
@@ -610,6 +675,41 @@ function buildPrecreateDeliveryItems(
     }
   }
   return items;
+}
+
+function verifyBridgeItemsAgainstPlan(
+  plannedItems: ReadonlyArray<PrecreateDeliveryItemInput>,
+  items: ReadonlyArray<BridgeSendItemResult>,
+  incompleteItems?: boolean,
+): { structurallyValid: boolean; allSubmittedWithPlatformId: boolean } {
+  if (incompleteItems || plannedItems.length === 0 || items.length !== plannedItems.length) {
+    return { structurallyValid: false, allSubmittedWithPlatformId: false };
+  }
+  const byIndex = new Map<number, BridgeSendItemResult>();
+  for (const item of items) {
+    if (!Number.isSafeInteger(item.itemIndex) || item.itemIndex < 0 || item.itemIndex >= plannedItems.length) {
+      return { structurallyValid: false, allSubmittedWithPlatformId: false };
+    }
+    if (byIndex.has(item.itemIndex)) {
+      return { structurallyValid: false, allSubmittedWithPlatformId: false };
+    }
+    byIndex.set(item.itemIndex, item);
+  }
+  let allSubmittedWithPlatformId = true;
+  for (const planned of plannedItems) {
+    const actual = byIndex.get(planned.itemIndex);
+    if (!actual || actual.kind !== planned.itemKind) {
+      return { structurallyValid: false, allSubmittedWithPlatformId: false };
+    }
+    if (actual.status === 'submitted') {
+      if (!actual.platformMessageId?.trim()) {
+        return { structurallyValid: false, allSubmittedWithPlatformId: false };
+      }
+    } else {
+      allSubmittedWithPlatformId = false;
+    }
+  }
+  return { structurallyValid: true, allSubmittedWithPlatformId };
 }
 
 function mapDeliveryStatusToQuoteState(

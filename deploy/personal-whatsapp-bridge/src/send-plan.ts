@@ -138,10 +138,11 @@ export async function executeSendPlan(
   const items: BridgeSendItemResult[] = [];
   let stopped = false;
 
-  for (const step of plan) {
+  for (let itemIndex = 0; itemIndex < plan.length; itemIndex += 1) {
+    const step = plan[itemIndex];
     if (stopped) {
       items.push({
-        itemIndex: step.itemIndex,
+        itemIndex,
         kind: step.kind,
         filename: step.filename,
         status: 'not_attempted',
@@ -153,7 +154,7 @@ export async function executeSendPlan(
 
     if (!hooks.isConnected()) {
       items.push({
-        itemIndex: step.itemIndex,
+        itemIndex,
         kind: step.kind,
         filename: step.filename,
         status: 'failed',
@@ -166,12 +167,25 @@ export async function executeSendPlan(
 
     try {
       const sent = await hooks.send(step.payload);
-      const platformMessageId = typeof sent?.key?.id === 'string' && sent.key.id ? sent.key.id : null;
-      if (platformMessageId && hooks.onSubmitted) {
-        hooks.onSubmitted(step.itemIndex, platformMessageId);
+      const rawId = typeof sent?.key?.id === 'string' ? sent.key.id.trim() : '';
+      const platformMessageId = rawId.length > 0 ? rawId : null;
+      if (!platformMessageId) {
+        items.push({
+          itemIndex,
+          kind: step.kind,
+          filename: step.filename,
+          status: 'result_unknown',
+          platformMessageId: null,
+          errorCode: 'PLATFORM_MESSAGE_ID_MISSING',
+        });
+        stopped = true;
+        continue;
+      }
+      if (hooks.onSubmitted) {
+        hooks.onSubmitted(itemIndex, platformMessageId);
       }
       items.push({
-        itemIndex: step.itemIndex,
+        itemIndex,
         kind: step.kind,
         filename: step.filename,
         status: 'submitted',
@@ -181,7 +195,7 @@ export async function executeSendPlan(
     } catch (error) {
       const classified = classifySendError(error);
       items.push({
-        itemIndex: step.itemIndex,
+        itemIndex,
         kind: step.kind,
         filename: step.filename,
         status: classified.status,
@@ -192,9 +206,11 @@ export async function executeSendPlan(
     }
   }
 
-  const submittedCount = items.filter((item) => item.status === 'submitted').length;
+  const submittedCount = items.filter(
+    (item) => item.status === 'submitted' && typeof item.platformMessageId === 'string' && item.platformMessageId.length > 0,
+  ).length;
   const status: BridgeSendResponse['status'] =
-    submittedCount === items.length
+    items.length > 0 && submittedCount === items.length
       ? 'submitted_to_device'
       : submittedCount > 0
         ? 'partially_submitted'

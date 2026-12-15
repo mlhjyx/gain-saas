@@ -122,31 +122,104 @@ const outcomeError = ref('');
 const outcomeCommandId = ref(crypto.randomUUID());
 const outcomeReminderCommandId = ref(crypto.randomUUID());
 
+let quotesRequestSeq = 0;
+let projectsRequestSeq = 0;
+
 const confirmedBuyerProjects = computed(() =>
   (purchaseData.value?.projects ?? [])
-    .filter((p) => Boolean(p.buyerId))
-    .sort((a, b) => Number(Boolean(b.relatedConversation)) - Number(Boolean(a.relatedConversation))),
+    .filter((p) => Boolean(p.buyerId) && Boolean(p.relatedConversation)),
 );
+
+const selectableBuyerProjects = computed(() => {
+  const related = confirmedBuyerProjects.value;
+  if (!baseQuoteId.value || !formProjectId.value) return related;
+  if (related.some((p) => p.id === formProjectId.value)) return related;
+  const locked = (purchaseData.value?.projects ?? []).find(
+    (p) => p.id === formProjectId.value && Boolean(p.buyerId),
+  );
+  return locked ? [locked, ...related] : related;
+});
 
 const recipientBindingHash = computed(() => props.conversation.peer?.recipientBindingHash ?? '');
 
+function resetConversationScopedState() {
+  quotesRequestSeq += 1;
+  projectsRequestSeq += 1;
+  quotes.value = [];
+  error.value = '';
+  canApproveSpecialDiscount.value = false;
+  busyId.value = null;
+  purchaseData.value = null;
+  loadingProjects.value = false;
+
+  createOpen.value = false;
+  createSaving.value = false;
+  createError.value = '';
+  baseQuoteId.value = undefined;
+  baseRevisionLabel.value = '';
+  formProjectId.value = undefined;
+  formModels.value = '';
+  formUnitPrice.value = '';
+  formTotalPrice.value = '';
+  formPendingFields.value = '';
+  formSpecialDiscount.value = false;
+  formSpecialDiscountReason.value = '';
+  formSummary.value = '';
+  formAttachments.value = [];
+  formRejectedAttachments.value = [];
+
+  revokeOpen.value = false;
+  revokeTarget.value = null;
+  revokeReason.value = '';
+  revokeSaving.value = false;
+  revokeError.value = '';
+
+  detailOpen.value = false;
+  detailQuote.value = null;
+
+  externalOpen.value = false;
+  externalTarget.value = null;
+  externalNote.value = '';
+  externalSaving.value = false;
+  externalError.value = '';
+  externalIdempotencyKey.value = crypto.randomUUID();
+
+  outcomeOpen.value = false;
+  outcomeTarget.value = null;
+  outcomeDispatch.value = null;
+  outcomeEvidence.value = '';
+  outcomeSaving.value = false;
+  outcomeError.value = '';
+  outcomeCommandId.value = crypto.randomUUID();
+  outcomeReminderCommandId.value = crypto.randomUUID();
+}
+
 async function loadQuotes() {
+  const conversationId = props.conversation.id;
+  const seq = ++quotesRequestSeq;
   loading.value = true;
   error.value = '';
   try {
-    const res = await purchaseQuotesApi.list({ conversationId: props.conversation.id });
+    const res = await purchaseQuotesApi.list({ conversationId });
+    if (seq !== quotesRequestSeq || conversationId !== props.conversation.id) return;
     quotes.value = res.quotes ?? [];
     canApproveSpecialDiscount.value = Boolean(res.canApproveSpecialDiscount);
   } catch {
+    if (seq !== quotesRequestSeq || conversationId !== props.conversation.id) return;
     error.value = '暂时无法读取单客报价列表，请重试。';
   } finally {
-    loading.value = false;
+    if (seq === quotesRequestSeq && conversationId === props.conversation.id) {
+      loading.value = false;
+    }
   }
 }
 
 watch(
   () => props.conversation.id,
-  () => {
+  (nextId, prevId) => {
+    if (prevId && nextId !== prevId) {
+      resetConversationScopedState();
+    }
     void loadQuotes();
   },
   { immediate: true },
@@ -229,20 +302,26 @@ async function openCreateModal(base?: PurchaseQuoteVersionView) {
     formConfirmImmediately.value = true;
   }
 
+  const conversationId = props.conversation.id;
+  const seq = ++projectsRequestSeq;
   createOpen.value = true;
   loadingProjects.value = true;
   try {
-    const data = await purchases.read({ conversationId: props.conversation.id });
+    const data = await purchases.read({ conversationId });
+    if (seq !== projectsRequestSeq || conversationId !== props.conversation.id) return;
     purchaseData.value = data;
     if (!formProjectId.value) {
-      const firstConfirmed = data.projects.find((p) => Boolean(p.buyerId) && p.relatedConversation)
-        ?? data.projects.find((p) => Boolean(p.buyerId));
-      if (firstConfirmed) formProjectId.value = firstConfirmed.id;
+      // P0-05/P1-10：仅预选与当前会话明确关联且已确认买方的采购项目，绝不回退选其他客户项目。
+      const relatedConfirmed = data.projects.find((p) => Boolean(p.buyerId) && Boolean(p.relatedConversation));
+      if (relatedConfirmed) formProjectId.value = relatedConfirmed.id;
     }
   } catch {
+    if (seq !== projectsRequestSeq || conversationId !== props.conversation.id) return;
     createError.value = '暂时无法读取采购项目列表，请关闭后重试。';
   } finally {
-    loadingProjects.value = false;
+    if (seq === projectsRequestSeq && conversationId === props.conversation.id) {
+      loadingProjects.value = false;
+    }
   }
 }
 
@@ -314,13 +393,14 @@ async function submitCreateQuote() {
   const pendingFields = splitCommaList(formPendingFields.value);
   const confirmImmediately = formConfirmImmediately.value && pendingFields.length === 0;
 
+  const conversationId = props.conversation.id;
   createSaving.value = true;
   createError.value = '';
   try {
     const created = await purchaseQuotesApi.create({
       quoteId: baseQuoteId.value,
       projectId: formProjectId.value,
-      conversationId: props.conversation.id,
+      conversationId,
       channelAccountId: props.conversation.channelAccountId,
       recipientBindingHash: recipientBindingHash.value,
       modelOrOfferingRefs: splitCommaList(formModels.value),
@@ -363,48 +443,62 @@ async function submitCreateQuote() {
           ? `单客报价 v${created.revision} 已确认生效，可选用发送`
           : `单客报价草稿 v${created.revision} 已保存`,
     );
+    if (conversationId !== props.conversation.id) return;
     createOpen.value = false;
     await loadQuotes();
     emit('updated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     createError.value = serverMsg || '创建单客报价失败，请检查表单字段后重试。';
   } finally {
-    createSaving.value = false;
+    if (conversationId === props.conversation.id) {
+      createSaving.value = false;
+    }
   }
 }
 
 async function confirmQuote(quote: PurchaseQuoteVersionView) {
   if (busyId.value) return;
+  const conversationId = props.conversation.id;
   busyId.value = quote.id;
   try {
     const res = await purchaseQuotesApi.confirm(quote.id);
     feedback.message.success(
       res.requiresAdminApproval ? '已提交工作空间管理员审批' : '报价已确认生效',
     );
+    if (conversationId !== props.conversation.id) return;
     await loadQuotes();
     emit('updated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     feedback.message.error(serverMsg || '确认报价失败');
   } finally {
-    busyId.value = null;
+    if (conversationId === props.conversation.id) {
+      busyId.value = null;
+    }
   }
 }
 
 async function approveQuote(quote: PurchaseQuoteVersionView) {
   if (busyId.value) return;
+  const conversationId = props.conversation.id;
   busyId.value = quote.id;
   try {
     await purchaseQuotesApi.approve(quote.id);
     feedback.message.success(`管理员已批准单客报价 v${quote.revision}`);
+    if (conversationId !== props.conversation.id) return;
     await loadQuotes();
     emit('updated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     feedback.message.error(serverMsg || '批准特价报价失败');
   } finally {
-    busyId.value = null;
+    if (conversationId === props.conversation.id) {
+      busyId.value = null;
+    }
   }
 }
 
@@ -422,19 +516,24 @@ async function submitRevoke() {
     revokeError.value = '请填写撤销原因。';
     return;
   }
+  const conversationId = props.conversation.id;
   revokeSaving.value = true;
   revokeError.value = '';
   try {
     await purchaseQuotesApi.revoke(target.id, revokeReason.value.trim());
     feedback.message.success(`已撤销报价 v${target.revision}`);
+    if (conversationId !== props.conversation.id) return;
     revokeOpen.value = false;
     await loadQuotes();
     emit('updated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     revokeError.value = serverMsg || '撤销报价失败，请重试。';
   } finally {
-    revokeSaving.value = false;
+    if (conversationId === props.conversation.id) {
+      revokeSaving.value = false;
+    }
   }
 }
 
@@ -462,42 +561,51 @@ async function submitExternalDispatch() {
     externalError.value = '当前会话缺少对端绑定指纹，请刷新会话后重试。';
     return;
   }
+  const conversationId = props.conversation.id;
   externalSaving.value = true;
   externalError.value = '';
   try {
     await purchaseQuotesApi.externalDispatch(target.id, {
       idempotencyKey: externalIdempotencyKey.value,
-      conversationId: props.conversation.id,
+      conversationId,
       channelAccountId: props.conversation.channelAccountId,
-      connectionGeneration: 1,
       recipientBindingHash: recipientBindingHash.value,
       externalChannelNote: externalNote.value.trim(),
     });
     feedback.message.success('已补记外部发送记录');
+    if (conversationId !== props.conversation.id) return;
     externalOpen.value = false;
     await loadQuotes();
     emit('updated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     externalError.value = serverMsg || '补记外部发送失败，请重试。';
   } finally {
-    externalSaving.value = false;
+    if (conversationId === props.conversation.id) {
+      externalSaving.value = false;
+    }
   }
 }
 
 async function markCustomerConfirmed(dispatch: PurchaseQuoteDispatchView) {
   if (busyId.value) return;
+  const conversationId = props.conversation.id;
   busyId.value = dispatch.id;
   try {
     await purchaseQuotesApi.markCustomerConfirmed(dispatch.id);
     feedback.message.success('已标记客户确认收到该报价');
+    if (conversationId !== props.conversation.id) return;
     await loadQuotes();
     emit('updated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     feedback.message.error(serverMsg || '标记失败，请重试');
   } finally {
-    busyId.value = null;
+    if (conversationId === props.conversation.id) {
+      busyId.value = null;
+    }
   }
 }
 
@@ -551,6 +659,7 @@ async function submitRecordOutcome() {
     };
   }
 
+  const conversationId = props.conversation.id;
   outcomeSaving.value = true;
   outcomeError.value = '';
   try {
@@ -563,15 +672,19 @@ async function submitRecordOutcome() {
     feedback.message.success(
       res.reminderId ? '已登记采购报价进展并创建跟进提醒（不计入成交额）' : '已登记采购报价进展（不计入成交额）',
     );
+    if (conversationId !== props.conversation.id) return;
     outcomeOpen.value = false;
     await loadQuotes();
     emit('updated');
     if (res.reminderId) emit('reminderCreated');
   } catch (err) {
+    if (conversationId !== props.conversation.id) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     outcomeError.value = serverMsg || '登记报价进展失败，请重试。';
   } finally {
-    outcomeSaving.value = false;
+    if (conversationId === props.conversation.id) {
+      outcomeSaving.value = false;
+    }
   }
 }
 
@@ -816,24 +929,24 @@ defineExpose({
       <div class="grid gap-3 pt-2">
         <Skeleton v-if="loadingProjects" active :paragraph="{ rows: 2 }" />
         <Alert
-          v-else-if="!confirmedBuyerProjects.length"
+          v-else-if="!baseQuoteId && !confirmedBuyerProjects.length"
           type="warning"
           show-icon
-          message="当前没有已确认买方主体的采购项目。请先在「客户与采购」或采购项目中归入来信并确认买方，再创建单客报价。"
+          message="当前会话尚未关联已确认买方主体的采购项目，已留空避免误选其他客户项目。请先通过消息上的「归入采购」将本会话归入采购项目并确认买方，再创建单客报价。"
         />
 
         <label class="grid gap-1 text-xs">
-          <span class="font-medium">关联采购项目（须已确认买方）</span>
+          <span class="font-medium">关联采购项目（仅限本会话已关联且已确认买方的项目）</span>
           <Select
             v-model:value="formProjectId"
             show-search
             option-filter-prop="label"
-            placeholder="选择已确认买方的采购项目"
-            :disabled="createSaving || Boolean(baseQuoteId)"
+            placeholder="请先通过「归入采购」关联本会话对应的采购项目"
+            :disabled="createSaving || Boolean(baseQuoteId) || !selectableBuyerProjects.length"
             :options="
-              confirmedBuyerProjects.map((p) => ({
+              selectableBuyerProjects.map((p) => ({
                 value: p.id,
-                label: `${p.relatedConversation ? '[本会话] ' : ''}${p.title} · 买方：${p.buyerName}`,
+                label: `[本会话] ${p.title} · 买方：${p.buyerName}`,
               }))
             "
           />

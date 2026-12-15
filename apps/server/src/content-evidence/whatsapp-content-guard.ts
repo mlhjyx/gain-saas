@@ -63,8 +63,8 @@ export interface WhatsappGuardAuthorizeResult {
 // 特殊折扣/客户专属特价：无论是否以问号结尾，均需管理员批准的单客报价版本。
 const SPECIAL_DISCOUNT_PATTERNS: RegExp[] = [
   /(?:客户特价|(?:客户|买家)专(?:属|享)|协议特价|保密报价|独家(?:折扣|特价|报价)|特殊折扣|特批价|额外折扣|打[一二三四五六七八九\d]+(?:\.\d+)?折|优惠\s*\d+(?:\.\d+)?%|减免\s*\d+(?:\.\d+)?%)/iu,
-  /\b(?:special\s+price|exclusive\s+price|customer[- ]only\s+price|confidential\s+price|buyer[- ]specific\s+(?:price|quote|terms?)|extra\s+discount|special\s+discount|\d+(?:\.\d+)?%\s*(?:off|discount)|discount\s+of\s+\d+(?:\.\d+)?%|rebate\s+of\s+\d+(?:\.\d+)?%)\b/iu,
-  /(?:give\s+you|offer\s+you|grant\s+you|apply)\s+(?:a\s+)?(?:\d+(?:\.\d+)?%\s+)?(?:discount|rebate|price\s+cut)/iu,
+  /\b(?:special\s+price|exclusive\s+price|customer[- ]only\s+price|confidential\s+price|buyer[- ]specific\s+(?:price|quote|terms?)|extra\s+discount|special\s+discount|\d+(?:\.\d+)?\s*(?:%|percent)\s*(?:off|discount)|discount\s+of\s+\d+(?:\.\d+)?\s*(?:%|percent)|rebate\s+of\s+\d+(?:\.\d+)?\s*(?:%|percent))\b/iu,
+  /\b(?:give|offer|grant|apply|accept|approve)\s+(?:you\s+)?(?:a|an|our|the)?\s*(?:\d+(?:\.\d+)?\s*(?:%|percent)\s*)?(?:discount|rebate|price\s+cut|special\s+price)\b/iu,
 ];
 
 // 产品认证/合规声明：只能由引擎核准的产品事实背书，不能仅靠单客报价绕过。
@@ -77,9 +77,9 @@ const CERTIFICATION_PATTERNS: RegExp[] = [
 // 明确商业价格或交期/履约承诺（即便写成反问句也不能当澄清放行）。
 const COMMERCIAL_COMMITMENT_PATTERNS: RegExp[] = [
   /(?:[$€£¥]|\b(?:USD|EUR|CNY|GBP|JPY|MXN)\b)\s*\d|\d+(?:\.\d+)?\s*(?:USD|EUR|CNY|GBP|美元|欧元|人民币|元\s*\/)/iu,
-  /(?:现货.{0,4}发|(?:当天|立即|次日)(?:发货|发出|送达)|保证.{0,15}(?:交货|交付|发货|到货|价格)|承诺.{0,15}(?:交货|交付|发货|到货|价格)|(?:交期|发货期|货期|交货期)\s*[:：为是]?\s*\d+\s*(?:个?工作日|天|日|周|小时))/u,
-  /\b(?:guaranteed\s+delivery|we\s+(?:can|will)\s+(?:deliver|ship|guarantee|offer|quote)|our\s+(?:price|unit\s+price|quote|moq|lead\s+time)\s+is|quoted\s+at|deliver(?:y)?\s+in\s+\d+\s*(?:hours?|days?|weeks?)|ship(?:ping)?\s+(?:in|within)\s+\d+\s*(?:hours?|days?|weeks?)|lead\s+time\s*(?:is|of|:)?\s*\d+\s*(?:hours?|days?|weeks?)|Lieferzeit.{0,12}\d+\s*(?:Tage[n]?|Wochen?))\b/iu,
-  /(?:报价|单价|总价|出厂价|离岸价|到岸价|FOB|CIF|DDP|EXW|CFR)\s*[:：为是]?\s*(?:[$€£¥]|USD|EUR|CNY)?\s*\d/iu,
+  /(?:现货.{0,4}发|(?:当天|立即|次日|明天|明日)(?:发货|发出|送达|交货)|保证.{0,15}(?:交货|交付|发货|到货|价格)|承诺.{0,15}(?:交货|交付|发货|到货|价格)|(?:交期|发货期|货期|交货期)\s*[:：为是]?\s*\d+\s*(?:个?工作日|天|日|周|小时))/u,
+  /\b(?:guaranteed\s+delivery|we\s+(?:can|will)\s+(?:deliver|ship|dispatch|guarantee|offer|quote)|our\s+(?:price|unit\s+price|quote|moq|lead\s+time)\s+is|quoted\s+at|(?:deliver|delivery|ship|shipping|dispatch)\s+(?:today|tomorrow|immediately|(?:in|within)\s+\d+\s*(?:hours?|days?|weeks?))|lead\s+time\s*(?:is|of|:)?\s*\d+\s*(?:hours?|days?|weeks?)|Lieferzeit.{0,12}\d+\s*(?:Tage[n]?|Wochen?))\b/iu,
+  /(?:报价|单价|总价|出厂价|离岸价|到岸价|FOB|CIF|DDP|EXW|CFR)\s*[:：为是]?\s*(?:[$€£¥]|USD|EUR|CNY|GBP)?\s*\d/iu,
   /\d+\s*(?:个?工作日|天|日|周|小时).{0,6}(?:内)?(?:交货|发货|发出|出货|交付|到货)/u,
 ];
 
@@ -108,6 +108,9 @@ const OUR_SIDE_ASSERTION_PATTERNS: RegExp[] = [
   /(?:我(?:们|司|厂)(?:的|可以|能|支持|保证|承诺|提供|有现货)|该型号(?:支持|采用|具备|功率|电压|频率|可达|通过)|现货|质保\s*\d+)/u,
 ];
 
+const SALUTATION_OR_SIGNOFF_RE =
+  /^(?:(?:dear|hello|hi|good\s+(?:morning|afternoon|evening)|guten\s+tag|您好|你好)\b[^\n]{0,60}|(?:best\s+regards|kind\s+regards|regards|thanks|thank\s+you|mit\s+freundlichen\s+grüßen|顺祝商祺|谢谢|感谢)[^\n]{0,60})$/iu;
+
 function splitSentences(normalized: string): string[] {
   const result: string[] = [];
   for (const rawLine of normalized.split(/\r?\n+/u)) {
@@ -130,13 +133,20 @@ function normalizeForQuoteMatch(value: string): string {
   return value.normalize('NFKC').replace(/^>+\s*/u, '').replace(/\s+/gu, ' ').trim().toLowerCase();
 }
 
+function canonicalLines(text: string): string[] {
+  return text
+    .normalize('NFKC')
+    .split(/\r?\n+/u)
+    .map((line) => line.replace(/\s+/gu, ' ').trim())
+    .filter(Boolean);
+}
+
 function matchesVerifiedClientQuote(sentence: string, verifiedQuotedClientText: string | null | undefined): boolean {
   if (!verifiedQuotedClientText?.trim()) return false;
   const candidate = normalizeForQuoteMatch(sentence);
   if (candidate.length < 2) return false;
   const clientNormalized = normalizeForQuoteMatch(verifiedQuotedClientText);
   if (!clientNormalized) return false;
-  // 只有显式引用格式（> 开头或引号包裹）且内容确实出自服务端核实的客户原话，才免除我方声明检查。
   const isExplicitQuoteSyntax =
     sentence.startsWith('>') ||
     /^["'“「『].*["'”」』]$/u.test(sentence.trim()) ||
@@ -163,6 +173,10 @@ function isPureBuyerClarificationSentence(sentence: string): boolean {
   return BUYER_CLARIFICATION_LEAD_PATTERNS.some((p) => p.test(trimmed));
 }
 
+/**
+ * 逐句全维度检测（P1-01）：单句命中特价/折扣后绝不提前 return，
+ * 同一句内若同时包含认证、交期、规格、附件声明，全部独立累计标记。
+ */
 export function analyzeWhatsappText(
   text: string,
   options: { verifiedQuotedClientText?: string | null; attachmentCount?: number } = {},
@@ -185,10 +199,12 @@ export function analyzeWhatsappText(
       return;
     }
 
+    let primaryKind: WhatsappSentenceClassification = 'plain';
+
     if (ATTACHMENT_MENTION_PATTERNS.some((p) => p.test(sentence))) {
       mentionsAttachment = true;
       if ((options.attachmentCount ?? 0) === 0) {
-        sentences.push({ index, text: sentence, kind: 'attachment_reference' });
+        primaryKind = 'attachment_reference';
         issues.push({
           sentenceIndex: index,
           sentence,
@@ -196,14 +212,18 @@ export function analyzeWhatsappText(
           code: 'CHAT_ATTACHMENT_MENTION_MISSING',
           message: '正文提到附件，但当前未选择任何附件，请先添加文件或修改正文。',
         });
-        return;
       }
     }
 
-    if (SPECIAL_DISCOUNT_PATTERNS.some((p) => p.test(sentence))) {
+    const hitSpecial = SPECIAL_DISCOUNT_PATTERNS.some((p) => p.test(sentence));
+    const hitCert = CERTIFICATION_PATTERNS.some((p) => p.test(sentence));
+    const hitCommercial = COMMERCIAL_COMMITMENT_PATTERNS.some((p) => p.test(sentence));
+    const hitTechnical = TECHNICAL_UNIT_PATTERNS.some((p) => p.test(sentence));
+
+    if (hitSpecial) {
       hasSpecialDiscount = true;
       hasCommercialCommitment = true;
-      sentences.push({ index, text: sentence, kind: 'special_discount' });
+      primaryKind = 'special_discount';
       issues.push({
         sentenceIndex: index,
         sentence,
@@ -211,13 +231,12 @@ export function analyzeWhatsappText(
         code: 'WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED',
         message: '包含特价或特殊折扣表述，须关联管理员已批准的单客报价版本。',
       });
-      return;
     }
 
-    if (CERTIFICATION_PATTERNS.some((p) => p.test(sentence))) {
+    if (hitCert) {
       hasCertificationClaim = true;
       hasProductFact = true;
-      sentences.push({ index, text: sentence, kind: 'product_fact' });
+      if (primaryKind === 'plain') primaryKind = 'product_fact';
       issues.push({
         sentenceIndex: index,
         sentence,
@@ -225,12 +244,11 @@ export function analyzeWhatsappText(
         code: 'CONTENT_EVIDENCE_REQUIRED',
         message: '包含认证或合规声明，须使用已核准的产品事实稿。',
       });
-      return;
     }
 
-    if (COMMERCIAL_COMMITMENT_PATTERNS.some((p) => p.test(sentence))) {
+    if (hitCommercial && !hitSpecial) {
       hasCommercialCommitment = true;
-      sentences.push({ index, text: sentence, kind: 'commercial_commitment' });
+      if (primaryKind === 'plain') primaryKind = 'commercial_commitment';
       issues.push({
         sentenceIndex: index,
         sentence,
@@ -238,34 +256,29 @@ export function analyzeWhatsappText(
         code: 'WHATSAPP_QUOTE_OR_EVIDENCE_REQUIRED',
         message: '包含价格、交期或履约承诺，须关联有效单客报价版本或核准稿件。',
       });
-      return;
     }
 
-    if (TECHNICAL_UNIT_PATTERNS.some((p) => p.test(sentence))) {
-      if (isPureBuyerClarificationSentence(sentence)) {
+    if (hitTechnical) {
+      if (!hitSpecial && !hitCert && !hitCommercial && isPureBuyerClarificationSentence(sentence)) {
         clarificationCount += 1;
-        sentences.push({ index, text: sentence, kind: 'clarification' });
-        return;
+        if (primaryKind === 'plain') primaryKind = 'clarification';
+      } else if (!hitCert) {
+        hasProductFact = true;
+        if (primaryKind === 'plain') primaryKind = 'product_fact';
+        issues.push({
+          sentenceIndex: index,
+          sentence,
+          kind: 'product_fact',
+          code: 'CONTENT_EVIDENCE_REQUIRED',
+          message: '包含产品规格或数量断言，请改写为客户需求确认问句，或关联已核准产品事实/单客报价。',
+        });
       }
-      hasProductFact = true;
-      sentences.push({ index, text: sentence, kind: 'product_fact' });
-      issues.push({
-        sentenceIndex: index,
-        sentence,
-        kind: 'product_fact',
-        code: 'CONTENT_EVIDENCE_REQUIRED',
-        message: '包含产品规格或数量断言，请改写为客户需求确认问句，或关联已核准产品事实/单客报价。',
-      });
-      return;
-    }
-
-    if (isPureBuyerClarificationSentence(sentence)) {
+    } else if (!hitSpecial && !hitCert && !hitCommercial && isPureBuyerClarificationSentence(sentence)) {
       clarificationCount += 1;
-      sentences.push({ index, text: sentence, kind: 'clarification' });
-      return;
+      if (primaryKind === 'plain') primaryKind = 'clarification';
     }
 
-    sentences.push({ index, text: sentence, kind: 'plain' });
+    sentences.push({ index, text: sentence, kind: primaryKind });
   });
 
   const requiresEvidenceOrQuote =
@@ -284,6 +297,67 @@ export function analyzeWhatsappText(
     isPureClarification,
     requiresEvidenceOrQuote,
   };
+}
+
+/**
+ * P0-03 严格核验实际发送正文是否忠实于已获批的单客报价条款：
+ * 1) 必须包含服务端生成的全部不可变商业条款行（逐行规范化匹配，不得篡改单价/总价/数量/币种/交期/贸易条款/付款/有效期）；
+ * 2) 剥离已获批条款行、礼貌寒暄、经核实的客户引用行之后，剩余附加文本的任意新商业承诺/特价/认证/产品规格均不得绕过核验。
+ */
+export function verifyQuoteBodyIntegrity(input: {
+  actualText: string;
+  canonicalQuoteSummary: string;
+  verifiedQuotedClientText?: string | null;
+  attachmentCount: number;
+}): {
+  matchesQuote: boolean;
+  extraText: string;
+  extraAnalysis: WhatsappTextAnalysis;
+} {
+  const quoteLines = canonicalLines(input.canonicalQuoteSummary);
+  const actualLines = canonicalLines(input.actualText);
+  if (quoteLines.length === 0) {
+    return {
+      matchesQuote: false,
+      extraText: input.actualText,
+      extraAnalysis: analyzeWhatsappText(input.actualText, {
+        verifiedQuotedClientText: input.verifiedQuotedClientText,
+        attachmentCount: input.attachmentCount,
+      }),
+    };
+  }
+
+  // 每一条获批的规范条款行都必须完整、逐字出现在实际发送正文中（防改价、改交期、删有效期）
+  const remainingLines = [...actualLines];
+  for (const requiredLine of quoteLines) {
+    const idx = remainingLines.findIndex((line) => line === requiredLine);
+    if (idx === -1) {
+      return {
+        matchesQuote: false,
+        extraText: input.actualText,
+        extraAnalysis: analyzeWhatsappText(input.actualText, {
+          verifiedQuotedClientText: input.verifiedQuotedClientText,
+          attachmentCount: input.attachmentCount,
+        }),
+      };
+    }
+    remainingLines.splice(idx, 1);
+  }
+
+  // 检查除获批条款行之外的额外附加行（允许礼貌寒暄、普通问答、经核实客户引用、纯澄清；禁止私自追加新价格/折扣/交期/认证）
+  const extraNonGreeting = remainingLines.filter((line) => !SALUTATION_OR_SIGNOFF_RE.test(line));
+  const extraText = extraNonGreeting.join('\n');
+  const extraAnalysis = extraText
+    ? analyzeWhatsappText(extraText, {
+        verifiedQuotedClientText: input.verifiedQuotedClientText,
+        attachmentCount: input.attachmentCount,
+      })
+    : analyzeWhatsappText('', { attachmentCount: input.attachmentCount });
+
+  if (extraAnalysis.hasCommercialCommitment || extraAnalysis.hasSpecialDiscount) {
+    return { matchesQuote: false, extraText, extraAnalysis };
+  }
+  return { matchesQuote: true, extraText, extraAnalysis };
 }
 
 function rejectGuard(
@@ -359,16 +433,20 @@ export class WhatsappContentGuardService {
       );
     }
 
-    // 1. 若绑定了单客报价版本，优先完成严格单客报价授权校验
+    // 1. 若绑定了单客报价版本，执行完整单客报价授权、正文条款一致性和完整附件集校验
     if (input.quoteBinding) {
-      await this.verifyQuoteVersionBinding(
+      const { extraAnalysis } = await this.verifyQuoteVersionBinding(
         input.workspaceId,
         member,
         input.quoteBinding,
+        input.text,
         analysis,
+        input.verifiedQuotedClientText,
       );
 
-      // 单客报价不能代替产品认证声明：若正文中出现认证/合规声明，要求同时绑定核准产品事实稿。
+      // 单客报价不能代替产品认证或额外产品规格声明：若出现认证声明或附加文本含未核准产品事实，必须同时绑定核准稿。
+      const needsProductEvidence =
+        analysis.hasCertificationClaim || extraAnalysis.hasProductFact || Boolean(input.evidenceDraftId);
       let evidenceBound = false;
       if (input.evidenceDraftId) {
         const bound = await this.contentEvidence.bind(
@@ -382,13 +460,24 @@ export class WhatsappContentGuardService {
           },
           input.evidenceDraftId,
         );
-        evidenceBound = Boolean(bound);
-      } else if (analysis.hasCertificationClaim) {
+        if (!bound) {
+          rejectGuard(
+            'CONTENT_EVIDENCE_REQUIRED',
+            '所选核准产品资料稿与当前正文或附件不匹配，请重新选择或核对后发送。',
+            {
+              issues: analysis.issues.filter((i) => i.kind === 'product_fact'),
+              recoveryActions: ['select_evidence_draft', 'rewrite'],
+              quoteVersionId: input.quoteBinding.quoteVersionId,
+            },
+          );
+        }
+        evidenceBound = true;
+      } else if (needsProductEvidence) {
         rejectGuard(
           'CONTENT_EVIDENCE_REQUIRED',
-          '单客报价不能代替产品认证或合规事实核准。请关联对应的核准产品资料稿，或移除未核准的认证声明。',
+          '单客报价不能代替产品认证或额外技术规格核准。请同时关联核准产品资料稿，或移除未核准的认证/规格声明。',
           {
-            issues: analysis.issues.filter((i) => i.code === 'CONTENT_EVIDENCE_REQUIRED'),
+            issues: analysis.issues.filter((i) => i.kind === 'product_fact'),
             recoveryActions: ['select_evidence_draft', 'rewrite'],
             quoteVersionId: input.quoteBinding.quoteVersionId,
           },
@@ -415,10 +504,11 @@ export class WhatsappContentGuardService {
       );
     }
 
-    // 3. 若显式绑定了产品证据稿，或正文包含商业/产品事实声明，走现有 ContentEvidence 绑定
+    // 3. 若显式绑定了产品证据稿，或新 Guard 判定需要依据 -> 必须拿到有效 bound，绝不允许旧 bind() 返回空而放行（P0-02）
     if (input.evidenceDraftId || analysis.requiresEvidenceOrQuote) {
+      let bound: boolean | undefined;
       try {
-        const bound = await this.contentEvidence.bind(
+        bound = await this.contentEvidence.bind(
           { workspaceId: input.workspaceId, userId: input.actorUserId },
           {
             purpose: 'whatsapp',
@@ -429,29 +519,30 @@ export class WhatsappContentGuardService {
           },
           input.evidenceDraftId,
         );
-        if (bound) {
-          return {
-            replyMode: 'evidence_draft',
-            analysis,
-            evidenceBound: true,
-            quoteVersionId: null,
-          };
-        }
       } catch (error) {
-        if (error instanceof ConflictException) {
-          const recoveryActions = analysis.hasCommercialCommitment
-            ? ['attach_quote', 'select_evidence_draft', 'rewrite']
-            : ['select_evidence_draft', 'rewrite'];
-          const summaryMsg = analysis.hasCommercialCommitment
-            ? '正文包含价格、交期或商业承诺，尚未关联有效单客报价或核准稿件。草稿已保留。'
-            : '正文包含需核实的产品规格或认证声明，请选用已核准的产品资料稿或改写为需求确认问句。草稿已保留。';
-          rejectGuard('CONTENT_EVIDENCE_REQUIRED', summaryMsg, {
-            issues: analysis.issues,
-            recoveryActions,
-          });
-        }
-        throw error;
+        if (!(error instanceof ConflictException)) throw error;
+        bound = false;
       }
+
+      if (bound) {
+        return {
+          replyMode: 'evidence_draft',
+          analysis,
+          evidenceBound: true,
+          quoteVersionId: null,
+        };
+      }
+
+      const recoveryActions = analysis.hasCommercialCommitment
+        ? ['attach_quote', 'select_evidence_draft', 'rewrite']
+        : ['select_evidence_draft', 'rewrite'];
+      const summaryMsg = analysis.hasCommercialCommitment
+        ? '正文包含价格、交期或商业承诺，尚未关联有效单客报价或核准稿件。草稿已保留。'
+        : '正文包含需核实的产品规格或认证声明，请选用已核准的产品资料稿或改写为需求确认问句。草稿已保留。';
+      rejectGuard('CONTENT_EVIDENCE_REQUIRED', summaryMsg, {
+        issues: analysis.issues,
+        recoveryActions,
+      });
     }
 
     // 4. 普通聊天或纯需求澄清（无需产品证据稿）
@@ -465,22 +556,35 @@ export class WhatsappContentGuardService {
 
   /**
    * Worker 执行期二次复核（Chatwoot 交接前 & 实际设备投递前）：
-   * 无论是否有 ContentEvidenceDraft，都必须复核发件人当前成员资格、以及（若为报价）报价版本有效性。
+   * 复核发件人活跃成员资格、原正文一致性、报价版本/条款/附件/dispatch 快照一致性以及产品事实 /current。
    */
   async verifyBeforeExecution(input: {
     workspaceId: string;
     actorUserId: string;
     commandId: string;
     text: string;
+    expectedBodyText?: string | null;
     target: unknown;
     attachmentsMeta: unknown;
     attachmentSha256s: string[];
     quoteVersionId?: string | null;
+    quoteDispatchId?: string | null;
     conversationId: string;
     recipientBindingHash?: string | null;
     requireEvidenceBinding?: boolean;
   }): Promise<void> {
     const member = await this.assertActiveWorkspaceMember(input.workspaceId, input.actorUserId);
+
+    if (
+      typeof input.expectedBodyText === 'string' &&
+      input.expectedBodyText.normalize('NFKC').trim() !== input.text.normalize('NFKC').trim()
+    ) {
+      rejectGuard(
+        'CHAT_DELIVERY_CONTENT_MISMATCH',
+        '待发送正文与原提交确认内容不一致，已停止外发。请核对原草稿后重新确认。',
+        { recoveryActions: ['rewrite'] },
+      );
+    }
 
     if (input.quoteVersionId) {
       if (!input.recipientBindingHash) {
@@ -489,6 +593,37 @@ export class WhatsappContentGuardService {
           '缺少当前收件人绑定指纹，已阻止发出单客报价。',
         );
       }
+
+      // 核对主库授权快照（实际正文哈希与附件清单哈希）
+      if (input.quoteDispatchId) {
+        await this.prisma.withWorkspace(input.workspaceId, async (tx) => {
+          const dispatch = await tx.purchaseQuoteDispatch.findFirst({
+            where: { workspaceId: input.workspaceId, id: input.quoteDispatchId! },
+            select: {
+              quoteVersionId: true,
+              conversationId: true,
+              recipientBindingHash: true,
+              actualBodyHash: true,
+              attachmentManifestHash: true,
+            },
+          });
+          if (
+            !dispatch ||
+            dispatch.quoteVersionId !== input.quoteVersionId ||
+            dispatch.conversationId !== input.conversationId ||
+            dispatch.recipientBindingHash !== input.recipientBindingHash ||
+            dispatch.actualBodyHash !== digest(input.text.trim()) ||
+            dispatch.attachmentManifestHash !== digest(input.attachmentSha256s)
+          ) {
+            rejectGuard(
+              'WHATSAPP_QUOTE_DISPATCH_SNAPSHOT_MISMATCH',
+              '实际发送内容或附件与报价授权快照不一致，已阻止外发。',
+              { quoteVersionId: input.quoteVersionId ?? undefined },
+            );
+          }
+        });
+      }
+
       const analysis = analyzeWhatsappText(input.text, {
         attachmentCount: input.attachmentSha256s.length,
       });
@@ -501,6 +636,7 @@ export class WhatsappContentGuardService {
           recipientBindingHash: input.recipientBindingHash,
           attachmentSha256s: input.attachmentSha256s,
         },
+        input.text,
         analysis,
       );
     }
@@ -544,13 +680,19 @@ export class WhatsappContentGuardService {
         },
         select: {
           id: true,
+          quoteVersionId: true,
+          actorMembershipId: true,
           requestDigest: true,
           channelCommandId: true,
           state: true,
         },
       });
       if (existing) {
-        if (existing.requestDigest !== input.requestDigest) {
+        if (
+          existing.quoteVersionId !== input.quoteVersionId ||
+          existing.actorMembershipId !== member.membershipId ||
+          existing.requestDigest !== input.requestDigest
+        ) {
           rejectGuard(
             'WHATSAPP_QUOTE_DISPATCH_IDEMPOTENCY_CONFLICT',
             '该发送请求编号已用于其他报价或内容，请重新发起发送。',
@@ -589,7 +731,7 @@ export class WhatsappContentGuardService {
   }
 
   /**
-   * 渠道命令入库后回填 channelCommandId 与 accepted 状态。
+   * 渠道命令入库后单调回填 channelCommandId 与 accepted 状态（P1-03：绝不反向覆盖更终态，校验原命令归属）。
    */
   async attachCommandToQuoteDispatch(input: {
     workspaceId: string;
@@ -597,37 +739,93 @@ export class WhatsappContentGuardService {
     channelCommandId: string;
   }): Promise<void> {
     await this.prisma.withWorkspace(input.workspaceId, async (tx) => {
-      await tx.purchaseQuoteDispatch.updateMany({
+      const current = await tx.purchaseQuoteDispatch.findFirst({
         where: { workspaceId: input.workspaceId, id: input.dispatchId },
-        data: {
-          channelCommandId: input.channelCommandId,
-          state: 'accepted',
-          lastObservedAt: new Date(),
-        },
+        select: { id: true, channelCommandId: true, state: true },
       });
+      if (!current) return;
+      if (current.channelCommandId && current.channelCommandId !== input.channelCommandId) {
+        rejectGuard(
+          'WHATSAPP_QUOTE_DISPATCH_COMMAND_CONFLICT',
+          '报价发送记录已绑定另一条渠道命令，禁止覆盖。',
+        );
+      }
+      // 仅在 prepared 状态下推进到 accepted；若 Worker 已先推进到更后状态，只补填缺失的 channelCommandId。
+      if (current.state === 'prepared') {
+        await tx.purchaseQuoteDispatch.updateMany({
+          where: {
+            workspaceId: input.workspaceId,
+            id: input.dispatchId,
+            state: 'prepared',
+          },
+          data: {
+            channelCommandId: input.channelCommandId,
+            state: 'accepted',
+            lastObservedAt: new Date(),
+          },
+        });
+      } else if (!current.channelCommandId) {
+        await tx.purchaseQuoteDispatch.updateMany({
+          where: {
+            workspaceId: input.workspaceId,
+            id: input.dispatchId,
+            channelCommandId: null,
+          },
+          data: {
+            channelCommandId: input.channelCommandId,
+            lastObservedAt: new Date(),
+          },
+        });
+      }
     });
   }
 
   /**
-   * 供独立渠道 Worker 同步设备逐件投递状态到主库报价发送记录（不触发任何二次发送）。
+   * 供独立渠道 Worker 同步设备逐件投递状态到主库报价发送记录（P1-03：支持 dispatchId 双向定位、补填 commandId、防终态被迟到状态覆盖）。
    */
   async syncQuoteDispatchFromWorker(input: {
     workspaceId: string;
     channelCommandId: string;
+    dispatchId?: string | null;
     state: 'accepted' | 'device_submitted' | 'partial' | 'unknown' | 'action_required' | 'failed';
     deliveryItems?: unknown;
     lastFailureCode?: string | null;
     deviceSubmittedAt?: Date | null;
   }): Promise<void> {
     await this.prisma.withWorkspace(input.workspaceId, async (tx) => {
-      const existing = await tx.purchaseQuoteDispatch.findFirst({
+      let existing = await tx.purchaseQuoteDispatch.findFirst({
         where: { workspaceId: input.workspaceId, channelCommandId: input.channelCommandId },
-        select: { id: true, deviceSubmittedAt: true },
+        select: { id: true, state: true, channelCommandId: true, deviceSubmittedAt: true },
       });
+      if (!existing && input.dispatchId) {
+        existing = await tx.purchaseQuoteDispatch.findFirst({
+          where: { workspaceId: input.workspaceId, id: input.dispatchId },
+          select: { id: true, state: true, channelCommandId: true, deviceSubmittedAt: true },
+        });
+        if (existing && existing.channelCommandId && existing.channelCommandId !== input.channelCommandId) {
+          return;
+        }
+      }
       if (!existing) return;
+
+      // 保护终态：已 device_submitted 或 external_recorded 的记录不被迟到的非终态覆盖
+      if (
+        (existing.state === 'device_submitted' || existing.state === 'external_recorded') &&
+        input.state !== 'device_submitted'
+      ) {
+        if (!existing.channelCommandId) {
+          await tx.purchaseQuoteDispatch.updateMany({
+            where: { workspaceId: input.workspaceId, id: existing.id, channelCommandId: null },
+            data: { channelCommandId: input.channelCommandId, lastObservedAt: new Date() },
+          });
+        }
+        return;
+      }
+
       await tx.purchaseQuoteDispatch.updateMany({
         where: { workspaceId: input.workspaceId, id: existing.id },
         data: {
+          ...(!existing.channelCommandId ? { channelCommandId: input.channelCommandId } : {}),
           state: input.state,
           ...(input.deliveryItems !== undefined ? { deliveryItemsJson: input.deliveryItems as object } : {}),
           lastFailureCode: input.lastFailureCode ?? null,
@@ -644,9 +842,11 @@ export class WhatsappContentGuardService {
     workspaceId: string,
     member: { membershipId: string; admin: boolean },
     binding: WhatsappQuoteBindingInput,
+    actualText: string,
     analysis: WhatsappTextAnalysis,
-  ): Promise<void> {
-    await this.prisma.withWorkspace(workspaceId, async (tx) => {
+    verifiedQuotedClientText?: string | null,
+  ): Promise<{ extraAnalysis: WhatsappTextAnalysis }> {
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const space = await tx.workspace.findUnique({
         where: { id: workspaceId },
         select: { status: true, onboardingCompanyId: true, purchaseMode: true },
@@ -701,6 +901,24 @@ export class WhatsappContentGuardService {
         );
       }
 
+      // 核对项目与当前会话仍存在有效关联，防止解绑/改归属后错客发报价（P0-05）
+      const activeChatLink = await tx.purchaseLink.findFirst({
+        where: {
+          workspaceId,
+          projectId: quote.projectId,
+          active: true,
+          source: { origin: 'chat', threadId: binding.conversationId },
+        },
+        select: { sourceId: true },
+      });
+      if (!activeChatLink) {
+        rejectGuard(
+          'WHATSAPP_QUOTE_CONVERSATION_UNLINKED',
+          '当前会话与该报价所属采购项目已无有效关联，已阻止错客发送，请核对归属后再处理。',
+          { quoteVersionId: quote.id, quoteStatus: quote.status, recoveryActions: ['create_quote'] },
+        );
+      }
+
       if (
         quote.conversationId !== binding.conversationId ||
         quote.recipientBindingHash !== binding.recipientBindingHash
@@ -739,7 +957,6 @@ export class WhatsappContentGuardService {
             { quoteVersionId: quote.id, quoteStatus: quote.status, recoveryActions: ['request_admin_approval'] },
           );
         }
-        // 核验批准人在当前空间仍为活跃管理员
         const approver = await tx.membership.findFirst({
           where: {
             workspaceId,
@@ -774,21 +991,42 @@ export class WhatsappContentGuardService {
         );
       }
 
-      // 若报价版本绑定了专属附件，则本次实际发送的附件必须包含且严格匹配这些文件（顺序与哈希一致）。
-      if (quote.attachments.length > 0) {
-        const expected = quote.attachments.map((a) => a.sha256);
-        const actual = binding.attachmentSha256s;
-        if (
-          expected.length !== actual.length ||
-          expected.some((hash, idx) => hash !== actual[idx])
-        ) {
-          rejectGuard(
-            'WHATSAPP_QUOTE_ATTACHMENT_MISMATCH',
-            '实际准备发送的附件与该单客报价版本绑定的附件不一致，请核对附件清单后重试。',
-            { quoteVersionId: quote.id, quoteStatus: quote.status, recoveryActions: ['sync_quote_attachments'] },
-          );
-        }
+      // P0-03：强制校验实际发送正文必须忠实包含获批报价条款，且不得私自附加新商业承诺/折扣
+      const bodyCheck = verifyQuoteBodyIntegrity({
+        actualText,
+        canonicalQuoteSummary: quote.renderedSummary,
+        verifiedQuotedClientText,
+        attachmentCount: binding.attachmentSha256s.length,
+      });
+      if (!bodyCheck.matchesQuote) {
+        rejectGuard(
+          'WHATSAPP_QUOTE_TERMS_MISMATCH',
+          '发送正文中的商业条款与已核准的报价版本不一致（不可修改单价、数量、交期、贸易条款或私自追加折扣）。请使用原核准报价正文，或新建修订版本。',
+          {
+            quoteVersionId: quote.id,
+            quoteStatus: quote.status,
+            recoveryActions: ['use_quote_text', 'create_quote_revision'],
+          },
+        );
       }
+
+      // P0-03：无论获批报价包含 0 件还是 1–3 件附件，实际发送附件集合必须与获批清单严格一致
+      const expected = quote.attachments.map((a) => a.sha256);
+      const actual = binding.attachmentSha256s;
+      if (
+        expected.length !== actual.length ||
+        expected.some((hash, idx) => hash !== actual[idx])
+      ) {
+        rejectGuard(
+          'WHATSAPP_QUOTE_ATTACHMENT_MISMATCH',
+          expected.length === 0
+            ? '该获批报价版本未包含附件，禁止额外附带未经该版本确认的文件。如需发附件请新建修订版本。'
+            : '实际准备发送的附件与该单客报价版本绑定的附件不一致，请核对附件清单后重试。',
+          { quoteVersionId: quote.id, quoteStatus: quote.status, recoveryActions: ['sync_quote_attachments'] },
+        );
+      }
+
+      return { extraAnalysis: bodyCheck.extraAnalysis };
     });
   }
 }

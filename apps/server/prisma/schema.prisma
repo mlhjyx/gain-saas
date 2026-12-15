@@ -2568,8 +2568,8 @@ model PurchaseQuoteDispatch {
   quoteVersionId         String    @map("quote_version_id") @db.Uuid
   actorMembershipId      String    @map("actor_membership_id") @db.Uuid
   conversationId         String    @map("conversation_id") @db.Uuid
-  channelAccountId       String    @map("channel_account_id") @db.Uuid
-  connectionGeneration   BigInt    @map("connection_generation")
+  channelAccountId       String?   @map("channel_account_id") @db.Uuid
+  connectionGeneration   BigInt?   @map("connection_generation")
   recipientBindingHash   String    @map("recipient_binding_hash") @db.Char(64)
   actualBodyHash         String    @map("actual_body_hash") @db.Char(64)
   attachmentManifestHash String    @map("attachment_manifest_hash") @db.Char(64)

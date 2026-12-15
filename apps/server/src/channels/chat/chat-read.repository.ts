@@ -179,6 +179,19 @@ export class ChatReadRepository {
     return row?.workspace_id ?? null;
   }
 
+  async findActiveWhatsappAccountWorkspace(channelAccountId: string): Promise<string | null> {
+    if (!this.database.configured || !/^[0-9a-f-]{36}$/i.test(channelAccountId)) return null;
+    const { rows: [row] } = await this.database.query<{ workspace_id: string }>(`
+      SELECT workspace_id
+        FROM channels.channel_accounts
+       WHERE id = $1::uuid
+         AND provider = 'whatsapp'
+         AND unbound_at IS NULL
+       LIMIT 1
+    `, [channelAccountId]);
+    return row?.workspace_id ?? null;
+  }
+
   async findInbox(workspaceId: string, chatwootInboxId: number): Promise<ChatInboxMapping | null> {
     const { rows: [row] } = await this.database.query<ChatInboxMapping>(`
       SELECT account.workspace_id, account.id AS channel_account_id, account.display_name,
@@ -238,10 +251,21 @@ export class ChatReadRepository {
     return row ?? null;
   }
 
-  /** A2 回声核销查询：优先按 platform_message_id，其次按 echoDeliveryId (+ echoItemIndex) 匹配在途/已发项。 */
+  /**
+   * A2/P1-05 回声核销查询：严格限定当前工作空间、账号（或同号验证链）、世代与目标业务会话，
+   * 优先按 platform_message_id，其次按 echoDeliveryId (+ echoItemIndex) 匹配在途/已发项，防止跨账号/跨会话误核销。
+   */
   async findDeliveryItemForEcho(
     workspaceId: string,
-    input: { platformMessageId?: string | null; echoDeliveryId?: string | null; echoItemIndex?: number | null },
+    input: {
+      channelAccountId: string;
+      accountIds?: ReadonlyArray<string>;
+      generation?: number | null;
+      conversationId: string;
+      platformMessageId?: string | null;
+      echoDeliveryId?: string | null;
+      echoItemIndex?: number | null;
+    },
   ): Promise<{
     itemId: string | null;
     deliveryId: string;
@@ -251,6 +275,17 @@ export class ChatReadRepository {
     deliveryStatus: string;
     itemStatus: string | null;
   } | null> {
+    const accountIds = [...new Set(
+      (input.accountIds && input.accountIds.length > 0 ? input.accountIds : [input.channelAccountId])
+        .filter((id) => /^[0-9a-f-]{36}$/i.test(id)),
+    )];
+    if (accountIds.length === 0 || !/^[0-9a-f-]{36}$/i.test(input.conversationId)) {
+      return null;
+    }
+    const generation = typeof input.generation === 'number' && Number.isSafeInteger(input.generation) && input.generation > 0
+      ? input.generation
+      : null;
+
     if (input.platformMessageId) {
       const { rows: [byMsg] } = await this.database.query<{
         item_id: string;
@@ -267,9 +302,13 @@ export class ChatReadRepository {
           FROM channels.chat_platform_delivery_items AS item
           JOIN channels.chat_platform_deliveries AS delivery
             ON delivery.workspace_id = item.workspace_id AND delivery.id = item.delivery_id
-         WHERE item.workspace_id = $1 AND item.platform_message_id = $2
+         WHERE item.workspace_id = $1
+           AND item.platform_message_id = $2
+           AND delivery.channel_account_id = ANY($3::uuid[])
+           AND delivery.conversation_id = $4::uuid
+           AND ($5::bigint IS NULL OR delivery.connection_generation IS NULL OR delivery.connection_generation = $5::bigint)
          LIMIT 1
-      `, [workspaceId, input.platformMessageId]);
+      `, [workspaceId, input.platformMessageId, accountIds, input.conversationId, generation]);
       if (byMsg) {
         return {
           itemId: byMsg.item_id,
@@ -300,9 +339,14 @@ export class ChatReadRepository {
             FROM channels.chat_platform_delivery_items AS item
             JOIN channels.chat_platform_deliveries AS delivery
               ON delivery.workspace_id = item.workspace_id AND delivery.id = item.delivery_id
-           WHERE item.workspace_id = $1 AND item.delivery_id = $2::uuid AND item.item_index = $3
+           WHERE item.workspace_id = $1
+             AND item.delivery_id = $2::uuid
+             AND item.item_index = $3
+             AND delivery.channel_account_id = ANY($4::uuid[])
+             AND delivery.conversation_id = $5::uuid
+             AND ($6::bigint IS NULL OR delivery.connection_generation IS NULL OR delivery.connection_generation = $6::bigint)
            LIMIT 1
-        `, [workspaceId, input.echoDeliveryId, input.echoItemIndex]);
+        `, [workspaceId, input.echoDeliveryId, input.echoItemIndex, accountIds, input.conversationId, generation]);
         if (byItem) {
           return {
             itemId: byItem.item_id,
@@ -324,9 +368,13 @@ export class ChatReadRepository {
       }>(`
         SELECT id AS delivery_id, command_id, conversation_id, message_id, status AS delivery_status
           FROM channels.chat_platform_deliveries
-         WHERE workspace_id = $1 AND id = $2::uuid
+         WHERE workspace_id = $1
+           AND id = $2::uuid
+           AND channel_account_id = ANY($3::uuid[])
+           AND conversation_id = $4::uuid
+           AND ($5::bigint IS NULL OR connection_generation IS NULL OR connection_generation = $5::bigint)
          LIMIT 1
-      `, [workspaceId, input.echoDeliveryId]);
+      `, [workspaceId, input.echoDeliveryId, accountIds, input.conversationId, generation]);
       if (byDelivery) {
         return {
           itemId: null,
@@ -342,20 +390,24 @@ export class ChatReadRepository {
     return null;
   }
 
-  /** A2 竞态保护：检查同账号近 N 秒内是否有处于 submitting 的系统投递，防止回声早于 HTTP 响应到达导致重复建消息。 */
+  /** A2/P1-05 竞态保护：仅检查当前目标会话近 N 秒内是否有处于 submitting 的系统投递，避免跨会话误延迟。 */
   async hasInFlightSubmittingDelivery(
     workspaceId: string,
     channelAccountId: string,
+    conversationId: string,
     withinSeconds = 90,
   ): Promise<boolean> {
+    if (!/^[0-9a-f-]{36}$/i.test(conversationId)) return false;
     const { rows: [row] } = await this.database.query<{ exists: boolean }>(`
       SELECT EXISTS (
         SELECT 1 FROM channels.chat_platform_deliveries
-         WHERE workspace_id = $1 AND channel_account_id = $2
+         WHERE workspace_id = $1
+           AND channel_account_id = $2
+           AND conversation_id = $3::uuid
            AND status = 'submitting'
-           AND COALESCE(submission_started_at, updated_at) >= now() - ($3::text || ' seconds')::interval
+           AND COALESCE(submission_started_at, updated_at) >= now() - ($4::text || ' seconds')::interval
       ) AS exists
-    `, [workspaceId, channelAccountId, withinSeconds]);
+    `, [workspaceId, channelAccountId, conversationId, withinSeconds]);
     return row?.exists === true;
   }
 
@@ -368,6 +420,7 @@ export class ChatReadRepository {
   ): Promise<{
     deliveryId: string;
     commandId: string | null;
+    quoteDispatchId: string | null;
     conversationId: string;
     messageId: string;
     messageStatus: string;
@@ -387,14 +440,17 @@ export class ChatReadRepository {
       const { rows: [delivery] } = await client.query<{
         id: string;
         command_id: string | null;
+        quote_dispatch_id: string | null;
         conversation_id: string;
         message_id: string;
         status: string;
       }>(`
-        SELECT id, command_id, conversation_id, message_id, status
-          FROM channels.chat_platform_deliveries
-         WHERE workspace_id = $1 AND id = $2
-         FOR UPDATE
+        SELECT d.id, d.command_id, c.quote_dispatch_id, d.conversation_id, d.message_id, d.status
+          FROM channels.chat_platform_deliveries AS d
+          LEFT JOIN channels.chat_commands AS c
+            ON c.workspace_id = d.workspace_id AND c.id = d.command_id
+         WHERE d.workspace_id = $1 AND d.id = $2
+         FOR UPDATE OF d
       `, [workspaceId, deliveryId]);
       if (!delivery) return null;
 
@@ -481,6 +537,7 @@ export class ChatReadRepository {
       return {
         deliveryId: delivery.id,
         commandId: delivery.command_id,
+        quoteDispatchId: delivery.quote_dispatch_id,
         conversationId: delivery.conversation_id,
         messageId: delivery.message_id,
         messageStatus: msg?.delivery_status ?? (targetMsgStatus ?? 'submitted_to_device'),
@@ -1516,7 +1573,8 @@ export class ChatReadRepository {
                     AND m.direction = 'incoming'
                     AND ($5 <> '')
                     AND (rs.last_read_message_at IS NULL
-                         OR COALESCE(m.sent_at, m.created_at) > rs.last_read_message_at)
+                         OR (COALESCE(m.sent_at, m.created_at), m.id)
+                            > (rs.last_read_message_at, COALESCE(rs.last_read_message_id, '00000000-0000-0000-0000-000000000000'::uuid)))
                ) AS unread_count
           FROM channels.chat_conversations AS conversation
           JOIN channels.channel_accounts AS account
@@ -1614,7 +1672,8 @@ export class ChatReadRepository {
                   AND m.direction = 'incoming'
                   AND ($3 <> '')
                   AND (rs.last_read_message_at IS NULL
-                       OR COALESCE(m.sent_at, m.created_at) > rs.last_read_message_at)
+                       OR (COALESCE(m.sent_at, m.created_at), m.id)
+                          > (rs.last_read_message_at, COALESCE(rs.last_read_message_id, '00000000-0000-0000-0000-000000000000'::uuid)))
              ) AS unread_count
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
@@ -1685,8 +1744,14 @@ export class ChatReadRepository {
       ON CONFLICT (workspace_id, conversation_id, user_id) DO UPDATE
         SET last_read_message_at = GREATEST(channels.chat_conversation_read_states.last_read_message_at, EXCLUDED.last_read_message_at),
             last_read_message_id = CASE
-              WHEN EXCLUDED.last_read_message_at >= channels.chat_conversation_read_states.last_read_message_at
-                THEN COALESCE(EXCLUDED.last_read_message_id, channels.chat_conversation_read_states.last_read_message_id)
+              WHEN EXCLUDED.last_read_message_at > channels.chat_conversation_read_states.last_read_message_at
+                THEN EXCLUDED.last_read_message_id
+              WHEN EXCLUDED.last_read_message_at = channels.chat_conversation_read_states.last_read_message_at
+                THEN CASE
+                  WHEN channels.chat_conversation_read_states.last_read_message_id IS NULL THEN EXCLUDED.last_read_message_id
+                  WHEN EXCLUDED.last_read_message_id IS NULL THEN channels.chat_conversation_read_states.last_read_message_id
+                  ELSE GREATEST(channels.chat_conversation_read_states.last_read_message_id, EXCLUDED.last_read_message_id)
+                END
               ELSE channels.chat_conversation_read_states.last_read_message_id
             END,
             updated_at = now()

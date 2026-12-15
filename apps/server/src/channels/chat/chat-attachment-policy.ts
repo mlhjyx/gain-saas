@@ -426,17 +426,22 @@ function detectOle2MimeType(
 
 function detectZipOrOoxmlMimeType(bytes: Buffer): SupportedChatAttachmentMimeType {
   const entries = readZipEntryNames(bytes);
-  let hasWord = false;
-  let hasExcel = false;
-  let hasPowerPoint = false;
-  for (const name of entries) {
-    if (name.startsWith('word/')) hasWord = true;
-    else if (name.startsWith('xl/')) hasExcel = true;
-    else if (name.startsWith('ppt/')) hasPowerPoint = true;
+  let hasContentTypes = false;
+  let hasWordDocument = false;
+  let hasExcelWorkbook = false;
+  let hasPowerPointPresentation = false;
+  for (const rawName of entries) {
+    const name = rawName.replace(/^\.\/+/u, '').replace(/\\/gu, '/');
+    if (name === '[Content_Types].xml') hasContentTypes = true;
+    else if (name === 'word/document.xml') hasWordDocument = true;
+    else if (name === 'xl/workbook.xml') hasExcelWorkbook = true;
+    else if (name === 'ppt/presentation.xml') hasPowerPointPresentation = true;
   }
-  if (hasWord) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-  if (hasExcel) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  if (hasPowerPoint) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  if (hasContentTypes) {
+    if (hasWordDocument) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    if (hasExcelWorkbook) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    if (hasPowerPointPresentation) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  }
   return 'application/zip';
 }
 

@@ -232,9 +232,9 @@ export class ChatQueryService {
     };
   }
 
-  /** S-114：查询当前工作空间内是否存在与目标号码严格一致的已核实来询 WhatsApp 原会话。 */
+  /** S-114/P1-07：查询当前工作空间内是否存在与目标号码严格一致的已核实来询 WhatsApp 原会话（按成员线索权限隔离）。 */
   async findVerifiedInboundWhatsapp(
-    workspaceId: string,
+    tenant: TenantRequestContext,
     query: { leadId?: string; phone?: string },
   ): Promise<{
     verified: boolean;
@@ -261,8 +261,21 @@ export class ChatQueryService {
     if (!leadId && !phoneDigits) {
       return empty;
     }
+    if (leadId) {
+      try {
+        const canAccess = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+          const access = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId });
+          return access.canAccessLead;
+        });
+        if (!canAccess) {
+          return empty;
+        }
+      } catch {
+        return empty;
+      }
+    }
     try {
-      const match = await this.repository.findVerifiedInboundWhatsapp(workspaceId, { leadId, phoneDigits });
+      const match = await this.repository.findVerifiedInboundWhatsapp(tenant.workspaceId, { leadId, phoneDigits });
       if (!match) return empty;
       const masked = maskPhoneDigits(match.inboundPhoneDigits);
       if (match.matchedByPhone && phoneDigits && match.inboundPhoneDigits === phoneDigits) {
@@ -680,11 +693,15 @@ export class ChatQueryService {
       if (verifiedChain.includes(source.account)) {
         accountContinuity = 'verified_rebind';
       } else {
-        const sourceAccountKnown = await this.repository.accountExistsInWorkspace(tenant.workspaceId, source.account);
+        const reason = await this.whatsappAccounts.classifyAccountContinuityGap(
+          tenant.workspaceId,
+          found.conversation.channel_account_id,
+          source.account,
+        );
         return {
           verified: false as const,
-          reason: sourceAccountKnown ? ('ACCOUNT_MISMATCH' as const) : ('REBIND_PROOF_MISSING' as const),
-          message: sourceAccountKnown
+          reason,
+          message: reason === 'ACCOUNT_MISMATCH'
             ? '当前会话已绑定不同业务号码，与原采购来源账号不一致，禁止回看。'
             : '缺少同号重绑连续性证明，无法核实原采购来源与当前账号的一致性。',
         };

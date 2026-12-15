@@ -72,6 +72,7 @@ async function bootstrap(): Promise<void> {
     if (req.path.startsWith('/api/channels/hooks/')) return parseChannelHookRaw(req, res, next);
     return next();
   });
+  const parseQuoteCreateJson = expressLib.json({ limit: '32mb' });
   const parseJson = expressLib.json({ limit: '8mb' });
   const parseForm = expressLib.urlencoded({ extended: true, limit: '8mb' });
   expressInstance.use((req: Request, res: Response, next: NextFunction) => {
@@ -87,6 +88,10 @@ async function bootstrap(): Promise<void> {
       // TenantGuard runs before this raw body is read, even if the caller claims a JSON content type.
       res.setHeader('Connection', 'close');
       return next();
+    }
+    // P1-09: 单客报价创建允许携带最多 3 件/20MiB Base64 专属附件（编码后约 27MiB），单独放宽至 32mb，不放大其他接口限制。
+    if (req.method === 'POST' && /^\/api\/purchases\/quotes\/?$/iu.test(req.path)) {
+      return parseQuoteCreateJson(req, res, next);
     }
     return parseJson(req, res, (error?: unknown) => error ? next(error) : parseForm(req, res, next));
   });

@@ -339,28 +339,35 @@ function listZipEntryNames(bytes: Buffer, maxEntries = 512): string[] {
 }
 
 function detectZipBasedMimeType(bytes: Buffer): MessageAttachmentMimeType {
+  // OOXML packages must start with ZIP local file header PK\x03\x04 and contain
+  // both [Content_Types].xml and the exact primary document entry.
+  if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+    return 'application/zip';
+  }
   const entries = listZipEntryNames(bytes);
-  let hasWord = false;
-  let hasXl = false;
-  let hasPpt = false;
+  let hasContentTypes = false;
+  let hasWordDocument = false;
+  let hasXlWorkbook = false;
+  let hasPptPresentation = false;
   for (const name of entries) {
     const normalized = name.replace(/\\/g, '/').toLowerCase();
-    if (normalized.startsWith('word/')) hasWord = true;
-    else if (normalized.startsWith('xl/')) hasXl = true;
-    else if (normalized.startsWith('ppt/')) hasPpt = true;
+    if (normalized === '[content_types].xml') hasContentTypes = true;
+    else if (normalized === 'word/document.xml') hasWordDocument = true;
+    else if (normalized === 'xl/workbook.xml') hasXlWorkbook = true;
+    else if (normalized === 'ppt/presentation.xml') hasPptPresentation = true;
   }
-  if (hasWord && !hasXl && !hasPpt) {
+  if (!hasContentTypes) {
+    return 'application/zip';
+  }
+  if (hasWordDocument && !hasXlWorkbook && !hasPptPresentation) {
     return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
   }
-  if (hasXl && !hasWord && !hasPpt) {
+  if (hasXlWorkbook && !hasWordDocument && !hasPptPresentation) {
     return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   }
-  if (hasPpt && !hasWord && !hasXl) {
+  if (hasPptPresentation && !hasWordDocument && !hasXlWorkbook) {
     return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
   }
-  if (hasWord) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-  if (hasXl) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  if (hasPpt) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
   return 'application/zip';
 }
 

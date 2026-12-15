@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
-import { draftReference } from '../../content-evidence/content-evidence.service.js';
+import { digest, draftReference } from '../../content-evidence/content-evidence.service.js';
 import {
   computeRecipientBindingHash,
   WhatsappContentGuardService,
@@ -127,6 +127,15 @@ export class ChatCommandService {
     if (existing) {
       if (existing.requestHash !== requestHash) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
       if (existing.conversationId !== conversationId) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同会话');
+      if (existing.quoteDispatchId) {
+        await this.whatsappGuard.attachCommandToQuoteDispatch({
+          workspaceId: actor.workspaceId,
+          dispatchId: existing.quoteDispatchId,
+          channelCommandId: existing.id,
+        }).catch((err) => {
+          this.logger.warn('幂等重放回填报价命令 ID 失败 ' + (err instanceof Error ? err.message : ''));
+        });
+      }
       return {
         commandId: existing.id,
         replayed: true,
@@ -228,12 +237,8 @@ export class ChatCommandService {
     // 若为单客报价发送，先在主库按幂等键登记 prepared 意图，再写渠道命令并回填 channelCommandId。
     let quoteDispatchId: string | null = null;
     if (parsed.quoteVersionId) {
-      const actualBodyHash = createHash('sha256')
-        .update(parsed.content.normalize('NFKC').trim())
-        .digest('hex');
-      const attachmentManifestHash = createHash('sha256')
-        .update(JSON.stringify(attachments.map((a) => ({ filename: a.filename, mimeType: a.mimeType, sha256: a.sha256 }))))
-        .digest('hex');
+      const actualBodyHash = digest(parsed.content.trim());
+      const attachmentManifestHash = digest(attachmentSha256s);
 
       const prepared = await this.whatsappGuard.prepareQuoteDispatch({
         workspaceId: actor.workspaceId,
@@ -326,6 +331,15 @@ export class ChatCommandService {
       if (isUniqueViolation(errorValue)) {
         const raced = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
         if (raced && raced.requestHash === requestHash && raced.conversationId === conversationId) {
+          if (raced.quoteDispatchId) {
+            await this.whatsappGuard.attachCommandToQuoteDispatch({
+              workspaceId: actor.workspaceId,
+              dispatchId: raced.quoteDispatchId,
+              channelCommandId: raced.id,
+            }).catch((err) => {
+              this.logger.warn('竞态重放回填报价命令 ID 失败 ' + (err instanceof Error ? err.message : ''));
+            });
+          }
           return {
             commandId: raced.id,
             replayed: true,

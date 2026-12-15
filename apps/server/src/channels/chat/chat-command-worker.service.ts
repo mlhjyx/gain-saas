@@ -41,6 +41,7 @@ export class ChatCommandWorkerService {
         await this.whatsappGuard.syncQuoteDispatchFromWorker({
           workspaceId: command.workspace_id,
           channelCommandId: command.id,
+          dispatchId: command.quote_dispatch_id,
           state: 'unknown',
           lastFailureCode: 'DELIVERY_RESULT_UNKNOWN',
         }).catch(() => undefined);
@@ -148,10 +149,12 @@ export class ChatCommandWorkerService {
           actorUserId: command.actor_id,
           commandId: command.id,
           text: content,
+          expectedBodyText: content,
           target: commandContentPurpose(command.id, command.conversation_id, latest),
           attachmentsMeta: attachmentSha256s,
           attachmentSha256s,
           quoteVersionId: command.quote_version_id,
+          quoteDispatchId: command.quote_dispatch_id,
           conversationId: command.conversation_id,
           recipientBindingHash,
           requireEvidenceBinding: command.reply_mode === 'evidence_draft',
@@ -231,6 +234,35 @@ export class ChatCommandWorkerService {
           `wa:cmd:${command.id}`,
         );
         if (!await this.repository.markCommandAccepted(workspaceId, command.id, workerId, command.attempt_count, upstreamMessageId)) return 'handled';
+        if (command.quote_dispatch_id) {
+          await this.whatsappGuard.attachCommandToQuoteDispatch({
+            workspaceId,
+            dispatchId: command.quote_dispatch_id,
+            channelCommandId: command.id,
+          }).catch(() => undefined);
+        }
+        // P1-04：若 Chatwoot 回调已先于 markCommandAccepted 投影该消息（即使缺少 source_id），
+        // 主动补写 chat_messages.command_id/origin/author_user_id 并幂等补建设备投递。
+        const earlyReconciled = await this.repository.reconcileEarlyProjectedOutgoingMessage({
+          workspaceId,
+          conversationId: command.conversation_id,
+          channelAccountId: conversation.channel_account_id,
+          chatwootMessageId: upstreamMessageId,
+          commandId: command.id,
+          actorId: command.actor_id,
+          commandGeneration: command.connection_generation,
+          activeGeneration: Number(finalGate.value),
+        }).catch((err) => {
+          this.logger.warn('补建早到回调消息投递失败 ' + (err instanceof Error ? err.message : ''));
+          return null;
+        });
+        if (earlyReconciled?.message) {
+          this.changes.chatMessage(workspaceId, {
+            id: earlyReconciled.message.id,
+            status: earlyReconciled.message.delivery_status,
+            resourceVersion: Number(earlyReconciled.message.resource_version),
+          });
+        }
         await this.cleanupAttachments(workspaceId, command.id);
         this.changes.chatMessage(workspaceId, {
           id: command.id, status: 'outgoing', resourceVersion: 1,
@@ -242,6 +274,7 @@ export class ChatCommandWorkerService {
           await this.whatsappGuard.syncQuoteDispatchFromWorker({
             workspaceId,
             channelCommandId: command.id,
+            dispatchId: command.quote_dispatch_id,
             state: 'unknown',
             lastFailureCode: 'DELIVERY_RESULT_UNKNOWN',
           }).catch(() => undefined);
@@ -265,6 +298,7 @@ export class ChatCommandWorkerService {
           await this.whatsappGuard.syncQuoteDispatchFromWorker({
             workspaceId,
             channelCommandId: id,
+            dispatchId: command.quote_dispatch_id,
             state: 'unknown',
             lastFailureCode: 'DELIVERY_RESULT_UNKNOWN',
           }).catch(() => undefined);
@@ -287,6 +321,7 @@ export class ChatCommandWorkerService {
         await this.whatsappGuard.syncQuoteDispatchFromWorker({
           workspaceId: command.workspace_id,
           channelCommandId: command.id,
+          dispatchId: command.quote_dispatch_id,
           state: 'failed',
           lastFailureCode: code,
         }).catch(() => undefined);

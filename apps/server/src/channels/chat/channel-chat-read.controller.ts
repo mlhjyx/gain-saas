@@ -26,6 +26,13 @@ export class ChannelChatHooksController {
   async personalWhatsapp(@Req() req: Request) {
     return { data: await this.hooks.handlePersonalWhatsapp(rawBody(req), req.headers) };
   }
+
+  /** P0-01：只读判定 fromMe=true 对端是否属于当前账号下已有业务会话，绝不写 webhook_receipts、绝不落密文。 */
+  @Post('personal-whatsapp/from-me-eligibility')
+  @HttpCode(200)
+  async personalWhatsappFromMeEligibility(@Req() req: Request) {
+    return { data: await this.hooks.checkPersonalWhatsappFromMeEligibility(rawBody(req), req.headers) };
+  }
 }
 
 @Controller('api/channels/chat')
@@ -161,7 +168,7 @@ export class ChannelChatQueryController {
     @Query('phone') phone?: string,
   ) {
     return {
-      data: await this.query.findVerifiedInboundWhatsapp(req.tenant!.workspaceId, { leadId, phone }),
+      data: await this.query.findVerifiedInboundWhatsapp(req.tenant!, { leadId, phone }),
     };
   }
 
