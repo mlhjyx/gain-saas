@@ -93,7 +93,7 @@ import {
   scoreGrade,
   shortRationale,
 } from './judge';
-import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
+import { dimName, evidenceLabel, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import { leadQualificationBadges } from './qualification-reasons';
 import {
   canDialCompanyPhone,
@@ -1274,6 +1274,7 @@ async function copyDraft(): Promise<void> {
 }
 
 function openDecision(kind: 'accept' | 'reject'): void {
+  if (kind === 'accept' && sanctionBlocked.value) return;
   decision.value = kind;
   reasonCode.value = '';
   reasonNote.value = '';
@@ -1301,7 +1302,7 @@ async function resolveTargetIcpId(): Promise<string> {
 }
 
 async function submitDecision(): Promise<void> {
-  if (!decision.value) return;
+  if (!decision.value || (decision.value === 'accept' && sanctionBlocked.value)) return;
   if (decision.value === 'reject' && !reasonCode.value) return;
   actionError.value = null;
   const selectedReasonCode = reasonCode.value;
@@ -1824,7 +1825,7 @@ watch(leadId, () => {
                       :key="index"
                       class="flex flex-wrap items-baseline gap-2 text-[13px]"
                     >
-                      <Tag :bordered="false" class="m-0">{{ item.field }}</Tag>
+                      <Tag :bordered="false" class="m-0">{{ evidenceLabel(item.field) }}</Tag>
                       <a
                         v-if="item.url"
                         class="break-all text-[var(--gs-accent-fg)]"
@@ -2504,7 +2505,13 @@ watch(leadId, () => {
             </div>
 
             <div v-if="canDecide" class="ld-insp__cta-row">
-              <Button class="flex-1" type="primary" @click="openDecision('accept')">
+              <Button
+                class="flex-1"
+                :disabled="sanctionBlocked"
+                :title="sanctionBlocked ? $t('gainos.leads.sanctionsAdminHint') : undefined"
+                type="primary"
+                @click="openDecision('accept')"
+              >
                 {{ $t('gainos.leads.cardAccept') }}
               </Button>
               <Button class="flex-1" danger @click="openDecision('reject')">

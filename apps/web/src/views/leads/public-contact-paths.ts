@@ -87,17 +87,31 @@ export function focusContactChannel(id: string): void {
 export function companyContactPaths(pkg: LeadPackage) {
   if (!hasPublicContactAccess(pkg)) return [];
   const paths = new Map<string, { sourceUrl?: string; status?: string; url: string }>();
+  // 仅合并路径尾斜杠，保留查询、锚点及实际跳转原址。公司核验结论优先于旧的联系点。
+  function keyOf(url: string) {
+    const parsed = new URL(url);
+    return parsed.origin + parsed.pathname.replace(/\/+$/u, '') + parsed.search + parsed.hash;
+  }
+  const restricted = new Set<string>();
   for (const item of pkg.company_channels ?? []) {
-    if (item.channel !== 'form_url' || item.status !== 'VALID' || item.review || item.suppression?.suppressed) continue;
+    if (item.channel !== 'form_url') continue;
     const url = safePublicUrl(item.value);
-    if (url) paths.set(url, { sourceUrl: safePublicUrl(item.source_url), status: item.status, url });
+    if (!url) continue;
+    const key = keyOf(url);
+    if (item.status !== 'VALID' || item.review || item.suppression?.suppressed) {
+      restricted.add(key);
+      paths.delete(key);
+    } else if (!restricted.has(key) && !paths.has(key)) {
+      paths.set(key, { sourceUrl: safePublicUrl(item.source_url), status: item.status, url });
+    }
   }
   for (const item of pkg.contact_points ?? []) {
-    if (item.kind === 'contact_form' && (item.status !== 'VALID' || pkg.company_channels?.some(ch =>
-        ch.channel === 'form_url' && ch.value === item.url && (ch.status !== 'VALID' || ch.suppression?.suppressed)))) continue;
+    if (item.kind === 'contact_form' && item.status !== 'VALID') continue;
     if (!websiteContactKinds.has(item.kind) || ['BLOCKED', 'INVALID'].includes(item.status)) continue;
     const url = safePublicUrl(item.url);
-    if (url && !paths.has(url)) paths.set(url, { status: item.status, url });
+    if (!url) continue;
+    const key = keyOf(url);
+    if (!restricted.has(key) && !paths.has(key)) paths.set(key, { status: item.status, url });
   }
   return [...paths.values()];
 }
