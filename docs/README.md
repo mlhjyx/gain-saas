@@ -42,6 +42,8 @@
 ## 渠道迁入
 
 - [渠道产品范围](product/channel-hub-integration.md)说明内容发布、客户沟通与邮件各自职责。
+- [内容分发需求清单](product/content-distribution-requirements.md)记录成员发帖、删帖撤回、按平台单独配置这第一批需求，以及暂时挂起的分发需求。
+- [Upload-Post 四平台发布设置与接口参考](technical/upload-post-platform-settings.md)列出 Facebook、Instagram、TikTok、X 能设置的项目、对应字段和本项目用了哪些。
 - [独立渠道 Worker](engineering/channel-worker.md)说明专库、心跳、积压、未决投递与恢复。主站可用不能证明渠道已开通。
 
 索引覆盖项目维护的现行 Markdown 专题。第三方框架和 Web 历史变更记录单独管理。
