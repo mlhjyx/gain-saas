@@ -405,10 +405,10 @@ const POST_NOT_FOUND_CODES = new Set([
   'post_already_deleted',
 ]);
 const STRICT_POST_ABSENT_TEXT_RE = /^(?:(?:the\s+)?(?:post|tweet)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|has\s+been\s+deleted|(?:is\s+)?already\s+deleted)|no\s+(?:post|tweet)\s+found)[.!]?$/i;
-
-function isUnsetField(val: unknown): boolean {
-  return val === undefined || val === null || (typeof val === 'string' && val.trim().length === 0);
-}
+const SAFE_404_CODE_KEYS = new Set(['error_code', 'code']);
+const SAFE_404_TEXT_KEYS = new Set(['message', 'error', 'detail', 'error_message']);
+const SAFE_404_META_KEYS = new Set(['platform', 'post_id', 'postId', 'request_id', 'requestId', 'timestamp', 'path']);
+const SAFE_404_STATUS_VALUES = new Set(['not_found', 'deleted', '404']);
 
 function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string[] {
   const codes: string[] = [];
@@ -421,34 +421,57 @@ function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string
   return codes;
 }
 
+/**
+ * 封闭世界 404 正向白名单：遍历响应体全部字段，任何未知字段、非字符串错误码、
+ * 权限/状态冲突或空白/null 异常字段一律返回 false（走可恢复失败），彻底杜绝误标永久删除。
+ */
 function isStrictPostAbsent404(body: Readonly<Record<string, unknown>>): boolean {
-  if (body.retryable === true || body.pending === true || body.success === true) return false;
-  for (const extra of ['errors', 'reason', 'error_description', 'error_type', 'subcode', 'error_subcode'] as const) {
-    if (!isUnsetField(body[extra])) return false;
-  }
   let positiveEvidence = 0;
 
-  // 所有已提供的错误码字段必须为字符串，且全部落在明确原帖不存在白名单内
-  for (const key of ['error_code', 'code'] as const) {
-    const val = body[key];
-    if (isUnsetField(val)) continue;
-    if (typeof val !== 'string') return false;
-    const normalized = val.trim().toLowerCase();
-    if (!POST_NOT_FOUND_CODES.has(normalized)) return false;
-    positiveEvidence += 1;
-  }
+  for (const [key, val] of Object.entries(body)) {
+    if (SAFE_404_CODE_KEYS.has(key)) {
+      if (typeof val !== 'string') return false;
+      const normalized = val.trim().toLowerCase();
+      if (!normalized || !POST_NOT_FOUND_CODES.has(normalized)) return false;
+      positiveEvidence += 1;
+      continue;
+    }
 
-  // 所有已提供的说明字段必须为字符串，且自身整句落在明确原帖/推文不存在正向白名单内
-  for (const key of ['message', 'error', 'detail'] as const) {
-    const val = body[key];
-    if (isUnsetField(val)) continue;
-    if (typeof val !== 'string') return false;
-    const trimmed = val.trim();
-    const lowered = trimmed.toLowerCase();
-    if (!POST_NOT_FOUND_CODES.has(lowered) && !STRICT_POST_ABSENT_TEXT_RE.test(trimmed)) {
+    if (SAFE_404_TEXT_KEYS.has(key)) {
+      if (typeof val !== 'string') return false;
+      const trimmed = val.trim();
+      if (!trimmed) return false;
+      const lowered = trimmed.toLowerCase();
+      if (!POST_NOT_FOUND_CODES.has(lowered) && !STRICT_POST_ABSENT_TEXT_RE.test(trimmed)) {
+        return false;
+      }
+      positiveEvidence += 1;
+      continue;
+    }
+
+    if (key === 'success') {
+      if (val !== false) return false;
+      continue;
+    }
+
+    if (key === 'status') {
+      if (val === 404) continue;
+      if (typeof val === 'string' && SAFE_404_STATUS_VALUES.has(val.trim().toLowerCase())) continue;
       return false;
     }
-    positiveEvidence += 1;
+
+    if (key === 'status_code' || key === 'statusCode') {
+      if (val === 404) continue;
+      return false;
+    }
+
+    if (SAFE_404_META_KEYS.has(key)) {
+      if (typeof val === 'string' || typeof val === 'number') continue;
+      return false;
+    }
+
+    // 任何白名单之外的字段（如 errors/reason/pending/subcode 等）一律拒绝判永久删除
+    return false;
   }
 
   return positiveEvidence > 0;
