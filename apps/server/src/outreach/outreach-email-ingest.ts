@@ -664,7 +664,7 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   // A vacation sentence alone cannot silence a human request elsewhere in the message.
   // Ignore only absence-scoped instructions and automatic unsubscribe footer controls.
   const rest = own.replace(/(?:please )?(?:do not|don't) (?:contact|email) me (?:during my (?:leave|absence)|while i am away)|期间请勿联系|回复\s*stop\s*退订|reply stop to unsubscribe/giu, ' ');
-  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest);
+  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) && !complianceClauses({ ...email, subject: null, textBody: rest }).some(explicitStop);
 }
 
 // 仅识别本人对本次来信的断言或举报动作。单独的 spam、投诉、产品质量异议均不足以停联。
@@ -801,7 +801,7 @@ const PERSONAL_OBJECT = /\b(?:my|our|meine\w*|unsere\w*|mes|mon|nos|notre|mi|mis
 const PRODUCT_LIST = /\b(?:price|product|parts?|packing|shopping|stock|order|material|spare|exclusion|block) lists?\b|价目表|报价单|产品清单|黑名单/u;
 const MAILING_LIST = /\b(?:lists?|mailings?|distribution list|verteiler\w*|mailingliste|listes?|listas?)\b|名单|列表|通讯录/u;
 const CONTACT_ACTION = /\b(?:contact\w*|e-?mail\w*|writ\w*|send\w*|messag\w*|correspondence|inbox|campaigns?|korrespondenz|schreib\w*|kontakt\w*|anschreib\w*|envoy\w*|recevoir|courriels?|ecri\w*|escrib\w*|envi\w*|correos?|scriv\w*|contatt\w*|messaggi)\b|联系|发信|发邮件|发送|打扰|来信|投递|再发|别发|推送|寄送/u;
-const PROHIBITION = /\b(?:no more|no further|never|do not|don't|refrain|avoid|stop|cease|exclude|out of (?:your |future |all )?(?:campaigns?|mailings?|outreach)|unterlassen|nie(?:mals)?|nicht mehr|keine weiteren|plus|jamais|no|mas|non|mai|piu)\b|不要|不再|勿|别|停止|拒收/u;
+const PROHIBITION = /\b(?:no more(?! than)|no further(?! (?:costs?|charges?|fees?))|never|do not|don't|refrain|avoid|stop|cease|exclude|out of (?:your |future |all )?(?:campaigns?|mailings?|outreach)|unterlassen|nie(?:mals)?|nicht mehr|keine weiteren|ne (?:plus|jamais|(?:me |nous |m')\w+ (?:plus|jamais))|no (?:(?:me |nos |se |te )?(?:vuelv\w*|contact\w*|escrib\w*|envi\w*|pong\w*|comuniqu\w*|mand\w*)|mas(?! de ))|non (?:mi |ci )?(?:contatt\w*|scriv\w*|invi\w*|desider\w*|voglio|vogliamo)|nao (?:me|nos|entre\w*|volte\w*)|niet meer|geen contact meer)\b|不要|不再|勿|别|停止|拒收/u;
 const CONDITIONAL_OR_QUOTED = /^(?:if |unless |for example|example:|suppose |what if |wenn |si |se |假如|如果|例如)|[“”"？?]/u;
 
 function hasPreferenceCue(text: string): boolean {
@@ -829,7 +829,61 @@ export function deletionRequest(line: string): boolean {
   if (/\b(?:do not|don't|not asking|never|nicht|ne pas|no borrar|non cancellare|if|unless)\b|不要|不用|别|无需|示例/u.test(text)) return false;
   const personal = PERSONAL_OBJECT.test(text) ||
     /\b(?:me|us) from (?:your |the )?(?:database|records|crm|system)\b/u.test(text);
+  if (/^(?:por favor )?(?:apaguem?|excluam?|eliminem?) (?:os )?(?:meus|nossos) dados(?: pessoais)?$/u.test(text) ||
+      /^verwijder (?:al )?(?:mijn|onze) (?:persoonlijke )?gegevens$/u.test(text) ||
+      /^(?:私の)?個人情報を削除してください$/u.test(line.trim())) return true;
   return ERASE_ACTION.test(text) && personal && !MAILING_LIST.test(text);
+}
+
+// Whole requests only. Repetition words alone also occur in price and quantity requests.
+const DIRECT_CONTACT_STOPS = [
+  // English
+  /^(?:never|do not|don't|dont) (?:ever )?(?:reach out to|get in touch with|contact|message|write to|e-?mail) (?:me|us)(?: again| anymore| any more| in (?:the )?future)?$/u,
+  /^(?:stop getting in touch with (?:me|us)|(?:i|we) (?:no longer|don't|do not) (?:wish|want) to be contacted(?: again| anymore| any more)?)$/u,
+  // German, including separable verbs and both positions of the reflexive pronoun.
+  /^(?:kontaktier(?:e|t|en sie)?|schreib(?:e|t|en sie)?|mail(?:e|t|en sie)?) (?:bitte )?(?:mich|mir|uns) (?:bitte )?(?:nicht mehr|nicht wieder|nicht erneut|nicht weiter|nicht noch einmal|nie wieder|niemals wieder)(?: an| per e-mail)?$/u,
+  /^(?:(?:mich|uns|mir) )?(?:bitte )?(?:nicht mehr|nicht wieder|nicht erneut|nie wieder) (?:zu )?(?:kontaktieren|anschreiben|schreiben|mailen|anzuschreiben)$/u,
+  /^(?:nehmen sie |nimm |nehmt )?(?:bitte )?(?:(?:mit|zu) (?:mir|uns) )?keinen (?:weiteren )?kontakt(?: mehr)?(?: (?:mit|zu) (?:mir|uns))?(?: mehr)? (?:auf|aufnehmen)$/u,
+  /^(?:nehmen sie |nimm |nehmt )?(?:bitte )?(?:nicht mehr|nie wieder|nicht erneut) (?:mit (?:mir|uns) (?:in kontakt treten|kontakt aufnehmen)|kontakt (?:mit|zu) (?:mir|uns) (?:auf|aufnehmen))$/u,
+  /^(?:melden sie sich|melde dich|meld dich|meldet euch) (?:bitte )?(?:bei (?:mir|uns) )?(?:nicht mehr|nie wieder|nicht wieder)(?: bei (?:mir|uns))?$/u,
+  /^(?:ich|wir) (?:mochte|mochten|will|wollen) (?:bitte )?(?:nicht mehr|nie wieder) (?:von ihnen )?(?:kontaktiert|angeschrieben) werden$/u,
+  /^(?:sehen sie (?:bitte )?)?von (?:einer |jeder |jeglicher )?(?:weiterer |weiteren )?(?:kontaktaufnahmen?|kontakt) (?:ab|absehen)$/u,
+  /^(?:unterlassen sie (?:bitte )?(?:jeden weiteren kontakt|(?:jede|jegliche) (?:weitere )?kontaktaufnahme)|(?:ich wunsche|wir wunschen) keine weitere kontaktaufnahme)$/u,
+  /^(?:ich mochte|wir mochten),? dass sie (?:mich|uns) nicht mehr (?:kontaktieren|anschreiben)$|^sehen sie davon ab,? (?:mich|uns) (?:erneut |wieder )?zu kontaktieren$/u,
+  // Spanish, including volver a, reflexive ponerse/comunicarse and the subjunctive.
+  /^no (?:me|nos) (?:vuelv(?:as?|an|ais) a (?:contactar|escribir)|contact(?:es?|en|eis)|escrib(?:as?|an|ais))(?: mas| nunca mas| de nuevo| otra vez| nuevamente)?$/u,
+  /^no (?:vuelv(?:as?|an|ais) a )?(?:contactar(?:me|nos| con nosotr[oa]s| conmigo)|escribir(?:me|nos))(?: mas| nunca mas| de nuevo| otra vez| nuevamente)?$/u,
+  /^no (?:(?:se|te|os) (?:vuelv(?:as?|an|ais) a )?(?:pong(?:as?|an|ais)|comuniqu(?:es?|en|eis)|poner|comunicar)|(?:vuelv(?:as?|an|ais) a )?(?:poner|comunicar)(?:se|te|os))(?: mas| nunca mas| de nuevo| nuevamente)? (?:en contacto )?(?:conmigo|con nosotr[oa]s)(?: mas| nunca mas| de nuevo| otra vez| nuevamente)?$/u,
+  /^no (?:vuelv(?:as?|an|ais) a contactar|contact(?:es?|en|eis))(?: mas)? (?:conmigo|con nosotr[oa]s)(?: mas| de nuevo| nuevamente)?$/u,
+  /^(?:dej(?:a|e|en|ad) de (?:contactar|escribir)(?:me|nos)|no (?:quiero|queremos|deseo|deseamos) (?:volver a )?ser contactad[oa]s?(?: de nuevo| nuevamente| nunca mas)?)$/u,
+  /^no (?:vuelv(?:as?|an|ais) a )?(?:contactar|contacten|contacte|contactes|(?:poner(?:se|te|os)|se pongan?|te pongas) en contacto)(?: mas| de nuevo| nunca mas)?$/u,
+  // French
+  /^ne plus (?:jamais )?(?:me |nous |m')(?:contacter|ecrire|relancer|solliciter)$/u,
+  /^ne (?:me |nous |m')(?:contactez?|ecris|ecrivez|relancez|sollicitez|recontactez) plus(?: jamais)?$/u,
+  /^ne (?:plus (?:jamais )?(?:prendre|reprendre)|(?:prenez|reprenez|prends|reprends) plus(?: jamais)?) contact avec (?:moi|nous)$/u,
+  /^(?:je ne (?:souhaite|veux)|nous ne (?:souhaitons|voulons)) plus (?:etre contactee?s?|que vous (?:me|nous) contactiez)$/u,
+  // Italian
+  /^non (?:(?:mi|ci) (?:contatti|contattate|contattino|scriva|scrivete|scrivano)|(?:contattar|scriver|contattate|scrivete)(?:mi|ci))(?: (?:mai )?piu)?$/u,
+  /^non (?:(?:voglio|vogliamo|desidero|desideriamo) piu essere contattat[oaie]|(?:mettetevi|si metta|metterti|mettervi) piu in contatto con (?:me|noi))$/u,
+  // Portuguese
+  /^nao (?:(?:me|nos) (?:voltem? a )?(?:contac?tem?|contac?tar|escrevam?|escrever)|(?:voltem? a )?(?:contac?tar|escrever)-(?:me|nos))(?: mais| novamente| de novo| nunca mais)?$/u,
+  /^nao (?:(?:entrem?|voltem? a entrar)(?: mais)? em contac?to (?:comigo|conosco|connosco)(?: novamente| de novo| mais)?|(?:quero|queremos|desejo|desejamos) mais ser contac?tad[oa]s?)$/u,
+  // Dutch
+  /^neem(?:t u)? (?:alstublieft )?(?:geen contact meer|niet meer contact|nooit meer contact) (?:met (?:mij|me|ons) op|op(?: met (?:mij|me|ons))?)$/u,
+  /^(?:(?:wilt u |gelieve )?(?:mij|me|ons) (?:niet meer|nooit meer) (?:te )?(?:contacteren|benaderen|mailen|e-mailen)|(?:mail|e-mail|benader|contacteer) (?:mij|me|ons) (?:niet meer|nooit meer)|(?:ik wil|wij willen) niet meer (?:gecontacteerd|benaderd) worden)$/u,
+  // Chinese
+  /^(?:请|麻烦)?(?:以后|今后|往后)?(?:请|麻烦)?(?:别|不要|勿|不用)再?(?:(?:跟|与|和)我(?:们)?(?:取得)?联系|联系(?:我(?:们)?)?|给我(?:们)?发(?:送)?(?:邮件|消息|信))了?$/u,
+];
+
+function directContactStop(request: string): boolean {
+  const command = request
+    .replace(/^(?:les? (?:ruego|pido|pedimos|rogamos|agradeceria) que |je vous prie de |te (?:pido|ruego) que |(?:vi|la|ti) (?:prego|chiedo) di |peco que |(?:ich bitte|wir bitten) sie )/u, '')
+    .replace(/^no volvieran? a /u, 'no vuelvan a ')
+    .replace(/^no (me|nos) contactaran? /u, 'no $1 contacten ')
+    .replace(/^no (?:quiero|queremos|deseo|deseamos) que /u, 'no ')
+    .replace(/\b(?:kunftig|zukunftig|in zukunft|ab sofort|in futuro|en el futuro|en adelante) /u, '')
+    .replace(/ (?:en el futuro|en adelante|please|bitte|por favor|per favore|s'il vous plait|alstublieft|danke|gracias)$/u, '');
+  return DIRECT_CONTACT_STOPS.some(pattern => pattern.test(command));
 }
 
 // Evaluate independent requests in a mixed message. Do not split a condition,
@@ -839,10 +893,15 @@ function explicitStop(line: string): boolean {
   if (OPT_OUT_REQUESTS.some(pattern => pattern.test(line))) return true;
   const text = preferenceText(line);
   if (/\b(?:until|temporarily|for now|during|unless|if|said|example|not asking|do not remove|don't remove|do not unsubscribe|don't unsubscribe)\b|期间|暂时不要|暂时别|示例|原文|不要退订|不用退订/u.test(text)) return false;
-  const parts = text.split(/[,，、]|(?:并且|同时|以及|并|而且)|\s+(?:and|but|und|et|mais|pero|y|e|ma)\s+/u);
+  // A subordinate clause can depend on the request before its comma.
+  if (text.includes(',') && directContactStop(text.replace(/^bitte /u, ''))) return true;
+  // Portuguese "mais" expresses repetition. Split the French conjunction only before a refusal.
+  const parts = line.split(/[,，、]|(?:并且|同时|以及|并|而且)|\s+(?:and|but|und|et|mais(?= (?:ne |veuillez |merci |je |nous |desabonnez|desinscrivez))|pero|y|e|ma|en(?= (?:neem|mail|gelieve|wilt|ik|wij|benader|contacteer) ))\s+/u);
   return parts.some(part => {
-    const request = part.trim().replace(/^(?:(?:please|kindly|bitte|also|por favor|veuillez|merci de|per favore)\s+)+/u, '');
-    if (OPT_OUT_REQUESTS.some(pattern => pattern.test(request))) return true;
+    // Keep Japanese voicing marks, which accent folding would remove.
+    if (/^(?:今後[はの]?|もう|二度と|これ以上)?(?:一切)?(?:ご?連絡(?:を)?しないで(?:ください)?|ご?連絡(?:は)?(?:お控えください|不要です)|メールを送らないで(?:ください)?)$/u.test(part.trim())) return true;
+    const request = preferenceText(part).replace(/^(?:(?:please|kindly|bitte|also|por favor|veuillez|merci de|per favore)\s+)+/u, '');
+    if (directContactStop(request) || OPT_OUT_REQUESTS.some(pattern => pattern.test(request))) return true;
     if (MAILING_LIST.test(request) && !PRODUCT_LIST.test(request) && ERASE_ACTION.test(request) &&
         !/\b(?:blacklist|exclusion|blocklist|do-not-contact)\b|黑名单/u.test(request)) {
       return /^(?:remove|delete|erase|supprim\w*|retir\w*|borr\w*|elim\w*|cancell\w*|rimuov\w*)\b.{0,45}\b(?:me|us|my|our|moi|nous|mon|notre|mi|mis|il mio)\b|^(?:请|麻烦)?(?:把|将|从|帮我|删除|移除).{0,40}(?:我|本人的?|此邮箱)/u.test(request);
