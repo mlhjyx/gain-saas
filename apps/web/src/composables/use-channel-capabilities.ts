@@ -52,6 +52,9 @@ export function useChannelCapabilities() {
   const capabilities = computed(() => store.data);
   const providers = computed(() => capabilities.value?.publishing.providers ?? []);
   const publishing = computed(() => capabilities.value?.publishing.enabled === true);
+  const historyAvailable = computed(() =>
+    capabilities.value?.publishing.historyAvailable === true || publishing.value,
+  );
   const personalWhatsApp = computed(() => capabilities.value?.personalWhatsApp ?? { enabled: false, state: '' });
   const settings = computed(() => publishing.value || personalWhatsApp.value.enabled);
   const maxTargetsOf = (provider: string | undefined) => {
@@ -59,5 +62,15 @@ export function useChannelCapabilities() {
     return typeof maxTargets === 'number' && Number.isSafeInteger(maxTargets) && maxTargets > 1 ? maxTargets : 1;
   };
   const refresh = (force = false) => store.load(force);
-  return { capabilities, identity, maxTargetsOf, personalWhatsApp, providers, publishing, refresh, settings };
+  return {
+    capabilities,
+    historyAvailable,
+    identity,
+    maxTargetsOf,
+    personalWhatsApp,
+    providers,
+    publishing,
+    refresh,
+    settings,
+  };
 }

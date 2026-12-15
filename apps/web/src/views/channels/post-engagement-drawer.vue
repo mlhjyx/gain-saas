@@ -4,6 +4,7 @@ import type {
   PostAnalyticsDetail,
   PostCommentItem,
   PublishRow,
+  PublishTask,
   XEngagementKind,
   XEngagementsResult,
 } from '#/api/channels';
@@ -26,24 +27,38 @@ import {
 
 import { channelError, channelsApi } from '#/api/channels';
 import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
+import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 import { preferences } from '@vben/preferences';
+
+import { summarizePlatformOptions } from './publish-shared';
 
 defineOptions({ name: 'PostEngagementDrawer' });
 
-const props = defineProps<{
-  accountName: string;
-  isAdmin: boolean;
-  refreshSignal: number;
-  task: null | PublishRow;
-}>();
+const props = withDefaults(
+  defineProps<{
+    accountName: string;
+    initialTab?: 'analytics' | 'comments' | 'details';
+    isAdmin: boolean;
+    refreshSignal: number;
+    task: null | PublishRow | PublishTask;
+    taskLoadError?: string;
+    taskLoading?: boolean;
+  }>(),
+  {
+    initialTab: 'analytics',
+    taskLoadError: '',
+    taskLoading: false,
+  },
+);
 
 const open = defineModel<boolean>('open', { default: false });
 const emit = defineEmits<{ updated: [taskId: string] }>();
 
 type CoreMetricKey = 'commentsCount' | 'likesCount' | 'reachCount' | 'savesCount' | 'sharesCount' | 'viewsCount';
 
-const activeTab = ref<'analytics' | 'comments'>('analytics');
+const activeTab = ref<'analytics' | 'comments' | 'details'>('analytics');
 const analytics = shallowRef<null | PostAnalyticsDetail>(null);
 const loadingAnalytics = ref(false);
 const refreshing = ref(false);
@@ -120,9 +135,9 @@ function stopAutoPoll() {
 }
 function startAutoPollIfUnlimited() {
   stopAutoPoll();
-  if (!open.value || !taskId.value || provider.value === 'x') return;
+  if (!open.value || !taskId.value || provider.value === 'x' || isDeleted.value) return;
   autoPollTimer = setInterval(() => {
-    if (!open.value || !taskId.value || provider.value === 'x') return;
+    if (!open.value || !taskId.value || provider.value === 'x' || isDeleted.value) return;
     void loadAnalytics(true);
     if (activeTab.value === 'comments' && !commentsNextCursor.value) {
       void loadComments(true, true);
@@ -135,6 +150,35 @@ onUnmounted(() => {
 });
 
 const taskId = computed(() => props.task?.taskId ?? null);
+const isDeleted = computed(() => Boolean(props.task?.deletedAt));
+const taskDetailsText = computed(() => {
+  const t = props.task as null | PublishTask;
+  return typeof t?.text === 'string' ? t.text : '';
+});
+const taskCreatedAt = computed(() => {
+  const t = props.task as null | PublishTask;
+  return typeof t?.createdAt === 'string' ? t.createdAt : '';
+});
+const taskAssetIds = computed<string[]>(() => {
+  const t = props.task as null | PublishTask;
+  return Array.isArray(t?.assetIds) ? t.assetIds : [];
+});
+const taskContentTypeLabel = computed(() => {
+  switch (props.task?.contentType) {
+    case 'photos': {
+      return $t('gainosChannels.history.contentTypePhotos');
+    }
+    case 'video': {
+      return $t('gainosChannels.history.contentTypeVideo');
+    }
+    default: {
+      return $t('gainosChannels.history.contentTypeText');
+    }
+  }
+});
+const taskOptionChips = computed(() =>
+  props.task ? summarizePlatformOptions(props.task.provider, props.task.platformOptions, true) : [],
+);
 const provider = computed(() => analytics.value?.provider ?? (props.task?.provider as 'facebook' | 'instagram' | 'tiktok' | 'x' | undefined));
 
 const cooldownSeconds = computed(() => {
@@ -466,29 +510,38 @@ function canDelete(comment: PostCommentItem): boolean {
   return true;
 }
 
+let analyticsReqSeq = 0;
+let commentsReqSeq = 0;
+let xEngReqSeq = 0;
+
 async function loadAnalytics(silentRefresh = false) {
   const id = taskId.value;
   if (!id) return;
+  const req = ++analyticsReqSeq;
   if (!silentRefresh) {
     loadingAnalytics.value = true;
     analyticsError.value = '';
   }
   try {
-    analytics.value = await channelsApi.postAnalytics(id);
-    if (!silentRefresh && analytics.value.provider === 'x') {
+    const result = await channelsApi.postAnalytics(id);
+    if (req !== analyticsReqSeq || taskId.value !== id) return;
+    analytics.value = result;
+    if (!silentRefresh && result.provider === 'x') {
       void loadXEngagementsCache(xKind.value);
     }
     startAutoPollIfUnlimited();
   } catch (error) {
+    if (req !== analyticsReqSeq || taskId.value !== id) return;
     if (!silentRefresh) analyticsError.value = channelError(error);
   } finally {
-    if (!silentRefresh) loadingAnalytics.value = false;
+    if (req === analyticsReqSeq && !silentRefresh) loadingAnalytics.value = false;
   }
 }
 
 async function loadComments(reset = true, silentRefresh = false) {
   const id = taskId.value;
   if (!id) return;
+  const req = ++commentsReqSeq;
   if (reset) {
     if (!silentRefresh) {
       loadingComments.value = true;
@@ -503,19 +556,23 @@ async function loadComments(reset = true, silentRefresh = false) {
       includeHidden: includeHidden.value,
       limit: 20,
     });
+    if (req !== commentsReqSeq || taskId.value !== id) return;
     comments.value = reset ? page.items : [...comments.value, ...page.items];
     commentsNextCursor.value = page.nextCursor;
   } catch (error) {
+    if (req !== commentsReqSeq || taskId.value !== id) return;
     if (!silentRefresh) commentsError.value = channelError(error);
   } finally {
-    if (!silentRefresh) loadingComments.value = false;
-    loadingMoreComments.value = false;
+    if (req === commentsReqSeq) {
+      if (!silentRefresh) loadingComments.value = false;
+      loadingMoreComments.value = false;
+    }
   }
 }
 
 async function handleRefresh() {
   const id = taskId.value;
-  if (!id || refreshing.value || cooldownSeconds.value > 0) return;
+  if (!id || isDeleted.value || refreshing.value || cooldownSeconds.value > 0) return;
   refreshing.value = true;
   analyticsError.value = '';
   try {
@@ -531,7 +588,7 @@ async function handleRefresh() {
 
 async function handleSyncFacebookInsights() {
   const id = taskId.value;
-  if (!id || syncingInsights.value) return;
+  if (!id || isDeleted.value || syncingInsights.value) return;
   syncingInsights.value = true;
   analyticsError.value = '';
   try {
@@ -547,20 +604,23 @@ async function handleSyncFacebookInsights() {
 async function loadXEngagementsCache(kind: XEngagementKind) {
   const id = taskId.value;
   if (!id) return;
+  const req = ++xEngReqSeq;
   xKind.value = kind;
   loadingXEngagements.value = true;
   try {
-    xEngagements.value = await channelsApi.xEngagements(id, kind);
+    const result = await channelsApi.xEngagements(id, kind);
+    if (req !== xEngReqSeq || taskId.value !== id) return;
+    xEngagements.value = result;
   } catch {
-    xEngagements.value = null;
+    if (req === xEngReqSeq && taskId.value === id) xEngagements.value = null;
   } finally {
-    loadingXEngagements.value = false;
+    if (req === xEngReqSeq) loadingXEngagements.value = false;
   }
 }
 
 async function handleSyncXEngagements() {
   const id = taskId.value;
-  if (!id || loadingXEngagements.value) return;
+  if (!id || isDeleted.value || loadingXEngagements.value) return;
   loadingXEngagements.value = true;
   analyticsError.value = '';
   try {
@@ -576,7 +636,7 @@ async function handleSyncXEngagements() {
 async function handleLoadMoreXEngagements() {
   const id = taskId.value;
   const cursor = xEngagements.value?.nextCursor;
-  if (!id || !cursor || loadingXEngagements.value || loadingMoreXEngagements.value) return;
+  if (!id || isDeleted.value || !cursor || loadingXEngagements.value || loadingMoreXEngagements.value) return;
   loadingMoreXEngagements.value = true;
   analyticsError.value = '';
   try {
@@ -591,7 +651,7 @@ async function handleLoadMoreXEngagements() {
 async function handleCreateComment() {
   const id = taskId.value;
   const text = newCommentText.value.trim();
-  if (!id || !text || submittingComment.value) return;
+  if (!id || isDeleted.value || !text || submittingComment.value) return;
   submittingComment.value = true;
   commentsError.value = '';
   commentsNotice.value = '';
@@ -613,7 +673,7 @@ async function handleCreateComment() {
 async function handleSendReply(parent: PostCommentItem) {
   const id = taskId.value;
   const text = replyText.value.trim();
-  if (!id || !text || submittingReply.value) return;
+  if (!id || isDeleted.value || !text || submittingReply.value) return;
   submittingReply.value = true;
   commentsError.value = '';
   commentsNotice.value = '';
@@ -651,37 +711,42 @@ async function toggleReplies(parent: PostCommentItem) {
   expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
   if (repliesByParent.value[parent.id]?.length) return;
   loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
+  const reqSeq = commentsReqSeq;
   try {
     const local = await channelsApi.postComments(id, {
       parentCommentId: parent.id,
       includeHidden: includeHidden.value,
       limit: 50,
     });
-    if (local.items.length === 0 && parent.replyCount > 0 && parent.provider !== 'x') {
+    if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
+    if (!isDeleted.value && local.items.length === 0 && parent.replyCount > 0 && parent.provider !== 'x') {
       const synced = await channelsApi.syncCommentReplies(id, parent.id);
+      if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
       repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
     } else {
       repliesByParent.value = { ...repliesByParent.value, [parent.id]: local.items };
     }
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (taskId.value === id && commentsReqSeq === reqSeq) commentsError.value = channelError(error);
   } finally {
-    loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+    if (taskId.value === id) loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
   }
 }
 
 async function handleSyncReplies(parent: PostCommentItem) {
   const id = taskId.value;
-  if (!id) return;
+  if (!id || isDeleted.value) return;
+  const reqSeq = commentsReqSeq;
   loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
   try {
     const synced = await channelsApi.syncCommentReplies(id, parent.id);
+    if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
     repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
     expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (taskId.value === id && commentsReqSeq === reqSeq) commentsError.value = channelError(error);
   } finally {
-    loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+    if (taskId.value === id) loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
   }
 }
 
@@ -696,7 +761,7 @@ function replaceCommentItem(updated: PostCommentItem) {
 
 async function handleCommentAction(comment: PostCommentItem, action: CommentActionVerb, message?: string) {
   const id = taskId.value;
-  if (!id || actingCommentId.value) return;
+  if (!id || isDeleted.value || actingCommentId.value) return;
   actingCommentId.value = comment.id;
   commentsError.value = '';
   try {
@@ -716,7 +781,7 @@ async function handleCommentAction(comment: PostCommentItem, action: CommentActi
 
 async function handleDeleteComment(comment: PostCommentItem) {
   const id = taskId.value;
-  if (!id || actingCommentId.value) return;
+  if (!id || isDeleted.value || actingCommentId.value) return;
   actingCommentId.value = comment.id;
   commentsError.value = '';
   try {
@@ -737,7 +802,7 @@ async function handleDeleteComment(comment: PostCommentItem) {
 
 async function handleToggleCommentsEnabled(checked: boolean | number | string) {
   const id = taskId.value;
-  if (!id || togglingCommentsEnabled.value) return;
+  if (!id || isDeleted.value || togglingCommentsEnabled.value) return;
   togglingCommentsEnabled.value = true;
   commentsError.value = '';
   try {
@@ -770,7 +835,7 @@ async function submitPrivateReply() {
   const id = taskId.value;
   const target = privateReplyTarget.value;
   const msg = privateReplyMessage.value.trim();
-  if (!id || !target || !msg || sendingPrivateReply.value) return;
+  if (!id || isDeleted.value || !target || !msg || sendingPrivateReply.value) return;
   const buttons = privateReplyButtons.value
     .map((b) => ({ title: b.title.trim(), url: b.url.trim() }))
     .filter((b) => b.title || b.url);
@@ -796,22 +861,31 @@ async function submitPrivateReply() {
 watch(
   [open, taskId],
   ([isOpen, id]) => {
-    if (!isOpen || !id) {
-      stopTicker();
-      stopAutoPoll();
-      return;
-    }
+    stopTicker();
+    stopAutoPoll();
+    analyticsReqSeq += 1;
+    commentsReqSeq += 1;
+    xEngReqSeq += 1;
     analytics.value = null;
     comments.value = [];
     commentsNextCursor.value = null;
     expandedReplies.value = {};
     repliesByParent.value = {};
+    loadingReplies.value = {};
     xEngagements.value = null;
     commentsNotice.value = '';
     commentsError.value = '';
     analyticsError.value = '';
     replyingToId.value = null;
+    replyText.value = '';
     editingCommentId.value = null;
+    editText.value = '';
+    privateReplyTarget.value = null;
+    loadingAnalytics.value = false;
+    loadingComments.value = false;
+    loadingMoreComments.value = false;
+    if (!isOpen || !id) return;
+    activeTab.value = props.initialTab;
     void loadAnalytics();
     void loadComments(true);
   },
@@ -824,10 +898,20 @@ watch(includeHidden, () => {
   }
 });
 
+watch(isDeleted, (deleted) => {
+  if (!deleted) return;
+  stopAutoPoll();
+  replyingToId.value = null;
+  replyText.value = '';
+  editingCommentId.value = null;
+  editText.value = '';
+  privateReplyTarget.value = null;
+});
+
 watch(
   () => props.refreshSignal,
   () => {
-    if (open.value && taskId.value) {
+    if (open.value && taskId.value && !isDeleted.value) {
       void loadAnalytics();
     }
   },
@@ -844,7 +928,7 @@ watch(
     <template #extra>
       <div class="flex items-center gap-2">
         <a
-          v-if="analytics?.resultUrl || task?.resultUrl"
+          v-if="!isDeleted && (analytics?.resultUrl || task?.resultUrl)"
           :href="(analytics?.resultUrl || task?.resultUrl)!"
           target="_blank"
           rel="noopener noreferrer"
@@ -853,6 +937,7 @@ watch(
           {{ $t('gainosChannels.engagement.viewOriginal') }}
         </a>
         <Button
+          v-if="!isDeleted"
           size="small"
           type="primary"
           :loading="refreshing"
@@ -866,10 +951,22 @@ watch(
       </div>
     </template>
 
+    <Alert
+      v-if="isDeleted"
+      :message="$t('gainosChannels.engagement.deletedReadOnlyNotice')"
+      type="info"
+      show-icon
+      class="mb-3"
+    />
+
     <Tabs v-model:activeKey="activeTab" class="engagement-tabs">
       <!-- Tab 1: 数据概览 -->
       <TabPane key="analytics" :tab="$t('gainosChannels.engagement.tabAnalytics')">
-        <div class="grid gap-4">
+        <p v-if="taskLoading && !task" role="status" class="m-0 py-4 text-sm engagement-muted">
+          {{ $t('gainosChannels.loading') }}
+        </p>
+        <Alert v-else-if="taskLoadError && !task" :message="taskLoadError" type="error" show-icon />
+        <div v-else class="grid gap-4">
           <Alert v-if="analyticsError" :message="analyticsError" type="error" show-icon />
           <Alert
             v-if="analytics?.sync.status === 'reauth_required'"
@@ -1046,7 +1143,7 @@ watch(
                     <span v-if="analytics.facebookInsightsCachedAt" class="text-xs engagement-muted">
                       {{ $t('gainosChannels.engagement.fbInsightsCached', { time: formatDate(analytics.facebookInsightsCachedAt) }) }}
                     </span>
-                    <Button size="small" :loading="syncingInsights" @click="handleSyncFacebookInsights">
+                    <Button v-if="!isDeleted" size="small" :loading="syncingInsights" @click="handleSyncFacebookInsights">
                       {{ $t('gainosChannels.engagement.syncFbInsights') }}
                     </Button>
                   </div>
@@ -1180,6 +1277,7 @@ watch(
                         </span>
                       </div>
                       <Button
+                        v-if="!isDeleted"
                         size="small"
                         :loading="loadingXEngagements"
                         :disabled="xEngagementCooldownSeconds > 0"
@@ -1214,7 +1312,7 @@ watch(
                     </ul>
                     <p v-else class="m-0 engagement-muted">{{ $t('gainosChannels.engagement.xListEmpty') }}</p>
                     <div
-                      v-if="xEngagements?.hasMore && xEngagements?.nextCursor"
+                      v-if="!isDeleted && xEngagements?.hasMore && xEngagements?.nextCursor"
                       class="flex flex-wrap items-center justify-between gap-2 pt-1"
                     >
                       <span class="text-[11px] engagement-muted">
@@ -1243,7 +1341,11 @@ watch(
         key="comments"
         :tab="`${$t('gainosChannels.engagement.tabComments')}${analytics?.core?.commentsCount != null ? ` (${formatNumber(analytics.core.commentsCount)})` : ''}`"
       >
-        <div class="grid gap-3">
+        <p v-if="taskLoading && !task" role="status" class="m-0 py-4 text-sm engagement-muted">
+          {{ $t('gainosChannels.loading') }}
+        </p>
+        <Alert v-else-if="taskLoadError && !task" :message="taskLoadError" type="error" show-icon />
+        <div v-else class="grid gap-3">
           <Alert
             v-if="tiktokMissingComments"
             :message="$t('gainosChannels.engagement.tiktokReconnectBanner')"
@@ -1261,7 +1363,7 @@ watch(
             <p v-else class="m-0 text-xs engagement-muted">
               {{ $t('gainosChannels.engagement.xCommentsNotice') }}
             </p>
-            <div v-if="isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
+            <div v-if="!isDeleted && isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
               <span class="engagement-muted">{{ $t('gainosChannels.engagement.igCommentsToggle') }}</span>
               <Switch
                 size="small"
@@ -1272,8 +1374,8 @@ watch(
             </div>
           </div>
 
-          <!-- Top-level comment composer (member + admin) -->
-          <div class="engagement-card grid gap-2 rounded-lg border p-3">
+          <!-- Top-level comment composer (member + admin; hidden for deleted posts) -->
+          <div v-if="!isDeleted" class="engagement-card grid gap-2 rounded-lg border p-3">
             <textarea
               v-model="newCommentText"
               rows="2"
@@ -1345,8 +1447,8 @@ watch(
               </div>
               <p v-else class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ comment.bodyText }}</p>
 
-              <!-- Action Bar -->
-              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <!-- Action Bar (hidden for deleted posts) -->
+              <div v-if="!isDeleted" class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                 <Button type="link" size="small" class="px-1" @click="replyingToId = replyingToId === comment.id ? null : comment.id; replyText = ''">
                   {{ $t('gainosChannels.engagement.actionReply') }}
                 </Button>
@@ -1449,7 +1551,7 @@ watch(
                       : $t('gainosChannels.engagement.expandReplies', { count: comment.replyCount }) }}
                   </Button>
                   <Button
-                    v-if="expandedReplies[comment.id] && comment.provider !== 'x'"
+                    v-if="!isDeleted && expandedReplies[comment.id] && comment.provider !== 'x'"
                     type="link"
                     size="small"
                     class="px-0 text-xs"
@@ -1472,7 +1574,7 @@ watch(
                       <span class="tabular-nums engagement-muted">{{ formatDate(reply.commentedAt) }}</span>
                     </div>
                     <p class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ reply.bodyText }}</p>
-                    <div class="flex flex-wrap items-center gap-2">
+                    <div v-if="!isDeleted" class="flex flex-wrap items-center gap-2">
                       <Button
                         v-if="canLike(reply.provider)"
                         type="link"
@@ -1506,6 +1608,79 @@ watch(
               {{ $t('gainosChannels.engagement.loadMoreComments') }}
             </Button>
           </div>
+        </div>
+      </TabPane>
+
+      <!-- Tab 3: 发布内容与设置 -->
+      <TabPane key="details" :tab="$t('gainosChannels.engagement.tabDetails')">
+        <p v-if="taskLoading && !task" role="status" class="m-0 py-4 text-sm engagement-muted">
+          {{ $t('gainosChannels.loading') }}
+        </p>
+        <Alert v-else-if="taskLoadError && !task" :message="taskLoadError" type="error" show-icon />
+        <div v-else-if="task" class="grid gap-4">
+          <section class="engagement-card grid gap-2 rounded-lg border p-3.5">
+            <h3 class="m-0 text-xs font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsTextTitle') }}</h3>
+            <p class="m-0 whitespace-pre-wrap break-words text-sm leading-relaxed engagement-fg">
+              {{ taskDetailsText || $t('gainosChannels.publishing.noText') }}
+            </p>
+          </section>
+
+          <section class="engagement-card grid gap-2 rounded-lg border p-3.5">
+            <h3 class="m-0 text-xs font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsMediaTitle') }}</h3>
+            <template v-if="taskAssetIds.length > 0">
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <GsTag tone="neutral">{{ taskContentTypeLabel }}</GsTag>
+                <span class="font-medium engagement-fg">
+                  {{ $t('gainosChannels.engagement.detailsMediaCount', { count: taskAssetIds.length, type: taskContentTypeLabel }) }}
+                </span>
+              </div>
+              <p class="m-0 text-xs engagement-muted">
+                {{ $t('gainosChannels.engagement.detailsMediaArchivedHint') }}
+              </p>
+            </template>
+            <p v-else class="m-0 text-xs engagement-muted">
+              {{ $t('gainosChannels.engagement.detailsMediaNone') }}
+            </p>
+          </section>
+
+          <section class="engagement-card grid gap-2.5 rounded-lg border p-3.5">
+            <h3 class="m-0 text-xs font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsSettingsTitle') }}</h3>
+            <div v-if="taskOptionChips.length" class="flex flex-wrap gap-1.5">
+              <GsTag v-for="chip in taskOptionChips" :key="chip.key" tone="info">
+                {{ chip.label }}
+              </GsTag>
+            </div>
+            <p v-else class="m-0 text-xs engagement-muted">
+              {{ $t('gainosChannels.engagement.detailsNoExtraSettings') }}
+            </p>
+          </section>
+
+          <section class="engagement-card grid gap-2.5 rounded-lg border p-3.5 text-xs">
+            <h3 class="m-0 font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsMetaTitle') }}</h3>
+            <div class="flex items-center gap-2">
+              <ChannelPlatformIcon :provider="task.provider" size="sm" :muted="isDeleted" />
+              <span class="font-medium engagement-fg">{{ accountName }}</span>
+              <GsTag tone="neutral">{{ platformLabel(task.provider) }}</GsTag>
+            </div>
+            <div class="grid gap-1.5 pt-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsPublisher') }}</span>
+                <span class="font-medium engagement-fg">{{ task.actorName || $t('gainosChannels.history.publisherUnknown') }}</span>
+              </div>
+              <div v-if="taskCreatedAt" class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsCreatedAt') }}</span>
+                <span class="tabular-nums engagement-fg">{{ formatDate(taskCreatedAt) }}</span>
+              </div>
+              <div v-if="task.deletedAt" class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsDeleteBy') }}</span>
+                <span class="font-medium engagement-fg">{{ task.deletedByName || $t('gainosChannels.history.publisherUnknown') }}</span>
+              </div>
+              <div v-if="task.deletedAt" class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsDeletedAt') }}</span>
+                <span class="tabular-nums engagement-fg">{{ formatDate(task.deletedAt) }}</span>
+              </div>
+            </div>
+          </section>
         </div>
       </TabPane>
     </Tabs>

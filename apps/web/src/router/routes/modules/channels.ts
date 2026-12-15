@@ -20,13 +20,25 @@ const routes: RouteRecordRaw[] = [
     component: () => import('#/views/channels/publishing.vue'),
     meta: {
       fullPathKey: false,
-      icon: 'lucide:panels-top-left',
+      icon: 'lucide:square-pen',
       keepAlive: false,
       order: 8,
       title: navTitle('publishing'),
     },
     name: 'Publishing',
     path: '/publishing',
+  },
+  {
+    component: () => import('#/views/channels/publishing-history.vue'),
+    meta: {
+      fullPathKey: false,
+      icon: 'lucide:history',
+      keepAlive: false,
+      order: 9,
+      title: navTitle('publishingHistory'),
+    },
+    name: 'PublishingHistory',
+    path: '/publishing/history',
   },
   {
     component: () => import('#/views/settings/channels.vue'),

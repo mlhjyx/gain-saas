@@ -47,10 +47,16 @@ export const MENU_GROUPS: MenuGroup[] = [
     paths: ['/companies', '/find-buyers', '/tasks', '/leads'],
   },
   {
+    icon: 'lucide:share-2',
+    key: 'social',
+    labelKey: 'gainosUi1.nav.groupSocial',
+    paths: ['/publishing', '/publishing/history'],
+  },
+  {
     icon: 'lucide:send',
     key: 'engagement',
     labelKey: 'gainosUi1.nav.groupEngagement',
-    paths: ['/outreach', '/publishing', '/inbox', '/opportunities'],
+    paths: ['/outreach', '/inbox', '/opportunities'],
   },
   {
     icon: 'lucide:settings',
@@ -118,6 +124,7 @@ export function groupMenus(
   locale: string = preferences.app.locale,
   showPublishing = false,
   showInbox = false,
+  showPublishingHistory = showPublishing,
 ): MenuRecordRaw[] {
   const normalized = alreadyGrouped(menus) ? ungroupMenus(menus) : menus;
   const remaining = new Map(normalized.map((menu) => [menu.path, menu]));
@@ -127,6 +134,7 @@ export function groupMenus(
   if (inbox && showInbox) remaining.set('/inbox', { ...inbox, path: '/inbox' });
   if (!showInbox) remaining.delete('/inbox');
   if (!showPublishing) remaining.delete('/publishing');
+  if (!showPublishingHistory) remaining.delete('/publishing/history');
   const grouped: MenuRecordRaw[] = [];
   let order = 1;
 
@@ -203,6 +211,7 @@ export function useMenuGroups(): void {
       locale,
       channels.publishing.value,
       channels.personalWhatsApp.value.enabled === true,
+      channels.historyAvailable.value,
     );
     menuSources.set(grouped, source);
     accessStore.setAccessMenus(grouped);
@@ -224,6 +233,7 @@ export function useMenuGroups(): void {
       () => preferences.app.locale,
       () => i18n.global.locale.value,
       channels.publishing,
+      channels.historyAvailable,
       () => channels.personalWhatsApp.value.enabled,
     ],
     ([prefLocale]) => rebuild(accessStore.accessMenus, prefLocale),

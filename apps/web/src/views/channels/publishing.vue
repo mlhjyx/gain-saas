@@ -5,27 +5,38 @@ import type {
   PlatformPublishForm,
   PublishContentType,
   PublishMediaKind,
-  PublishRow,
+  PublishOptionsMap,
+  PublishOptionValue,
   TikTokAccountSettings,
 } from '#/api/channels';
+import type { PanelView, PublishingProvider, SelectedMedia, TikTokSettingsState } from './publish-shared';
 
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
-import { Alert, Button, Checkbox, Modal, Select, Tag } from 'ant-design-vue';
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
+import { Alert, Button, Modal } from 'ant-design-vue';
+
+import { IconifyIcon } from '@vben/icons';
+import { preferences } from '@vben/preferences';
 
 import {
   channelError,
   channelErrorCode,
-  channelErrorText,
   channelsApi,
 } from '#/api/channels';
+import { useReviewedComposer } from '#/api/reviewed-drafts';
+import GsCard from '#/components/gainos/ui/gs-card.vue';
+import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
+import GsPage from '#/components/gainos/ui/gs-page.vue';
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useChannelRefresh } from '#/composables/use-channel-refresh';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import { feedback } from '#/feedback';
 import { $t } from '#/locales';
-import { preferences } from '@vben/preferences';
-
-import { useReviewedComposer } from '#/api/reviewed-drafts';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
+import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
+
+import ChannelAccountPicker from './channel-account-picker.vue';
 import {
   assessInstagramImage,
   INSTAGRAM_CROP_PRESETS,
@@ -37,121 +48,97 @@ import {
   type InstagramCropPresetKey,
   type RenderedInstagramCopy,
 } from './instagram-crop';
-import PostEngagementDrawer from './post-engagement-drawer.vue';
-import { usePublishHistory } from './use-publish-history';
+import PlatformPostPreview from './platform-post-preview.vue';
+import PlatformSettingsPanel from './platform-settings-panel.vue';
+import {
+  consumePublishPrefill,
+  platformLabel,
+  summarizePlatformOptions,
+  tiktokPrivacyLabel,
+} from './publish-shared';
 
 defineOptions({ name: 'ChannelPublishing' });
 
-const { isAdmin, ensureLoaded } = useWorkspaceAccess();
+const route = useRoute();
+const router = useRouter();
+const { ensureLoaded, isAdmin } = useWorkspaceAccess();
 const { capabilities, maxTargetsOf, providers, publishing, refresh: refreshCapabilities } = useChannelCapabilities();
-const history = usePublishHistory();
-const {
-  actingOn, batch, batchId, detailError, listError, loading, nextCursor, page, rows,
-} = history;
-
-type PublishingProvider = 'facebook' | 'instagram' | 'tiktok' | 'x';
-type PublishOptions = Record<string, string | boolean>;
-type TikTokSettingsMode = 'blocked' | 'fallback' | 'loading' | 'ready';
-
-interface SelectedMedia {
-  durationSec?: number;
-  file: File;
-  height?: number;
-  kind: PublishMediaKind;
-  url: string;
-  width?: number;
-}
-
-interface TikTokSettingsState {
-  accountId: string;
-  data: null | TikTokAccountSettings;
-  errorCode?: string;
-  errorText: string;
-  mode: TikTokSettingsMode;
-  options: string[];
-}
-
-interface PanelView {
-  accountIds: string[];
-  capability: PlatformCapability;
-  contentType: PublishContentType;
-  currentForm: null | PlatformPublishForm;
-  customText: boolean;
-  forms: PlatformPublishForm[];
-  maxText: number;
-  media: SelectedMedia[];
-  mediaError: string;
-  options: PublishOptions;
-  privacyChoices: Array<{ disabled?: boolean; label: string; value: string }>;
-  probing: boolean;
-  problem: string;
-  provider: PublishingProvider;
-  requirement: string;
-  settings: null | TikTokSettingsState;
-  text: string;
-  textSize: number;
-  videoMaxSeconds: null | number;
-}
 
 interface PlatformIntent {
   accountIds: string[];
   contentType: PublishContentType;
   formLabel: string;
   media: SelectedMedia[];
-  options: PublishOptions;
+  options: PublishOptionsMap;
   provider: PublishingProvider;
   text: string;
-  /** 已声明/已验证的上传记录，重试时复用，避免重复上传。 */
-  uploads?: Array<{ file: File; id: string; verified: boolean }>;
 }
+
 interface Intent {
-  evidenceDraftId?: string;
   commonText: string;
+  evidenceDraftId?: string;
   key: string;
   platforms: PlatformIntent[];
+  /** 按文件对象去重的上传缓存，共用素材只上传一次并在重试时复用。 */
+  uploads: Map<File, { id: string; verified: boolean }>;
 }
 
 interface LocalError extends Error {
   local?: boolean;
 }
 
+interface IgCropSession {
+  anchor: InstagramCropAnchor;
+  assessment: InstagramAssessment;
+  error: string;
+  img: HTMLImageElement;
+  originalFile: File;
+  originalUrl: string;
+  preset: InstagramCropPresetKey;
+  rendered: null | RenderedInstagramCopy;
+  rendering: boolean;
+}
+
 const accounts = shallowRef<ChannelAccount[]>([]);
 const selected = ref<string[]>([]);
 const text = ref('');
+const activeProvider = ref<null | PublishingProvider>(null);
 const selectedForms = ref<Partial<Record<PublishingProvider, string>>>({});
-const media = shallowRef<Partial<Record<PublishingProvider, SelectedMedia[]>>>({});
+const pinnedForms = ref<Partial<Record<PublishingProvider, boolean>>>({});
+const sharedMedia = shallowRef<SelectedMedia[]>([]);
+const sharedMediaError = ref('');
+const sharedProbing = ref(false);
+const mediaOverrides = shallowRef<Partial<Record<PublishingProvider, SelectedMedia[]>>>({});
 const mediaErrors = ref<Partial<Record<PublishingProvider, string>>>({});
 const probing = ref<Partial<Record<PublishingProvider, boolean>>>({});
 const customText = ref<Partial<Record<PublishingProvider, string>>>({});
-const providerOptions = ref<Partial<Record<PublishingProvider, PublishOptions>>>({});
+const providerOptions = ref<Partial<Record<PublishingProvider, PublishOptionsMap>>>({});
 const tiktokState = shallowRef<null | TikTokSettingsState>(null);
 const actionError = ref('');
 const notice = ref('');
 const ready = ref(false);
 const busy = ref(false);
 const confirming = ref(false);
-const engagementOpen = ref(false);
-const engagementTask = shallowRef<null | PublishRow>(null);
-const engagementRefreshSignal = ref(0);
-const historyScroller = ref<HTMLElement>();
+const draggingShared = ref(false);
+const sharedImageInputRef = ref<HTMLInputElement | null>(null);
+const sharedVideoInputRef = ref<HTMLInputElement | null>(null);
 const intent = shallowRef<Intent | null>(null);
+interface IgComplianceState {
+  error?: string;
+  file: File;
+  status: 'checking' | 'compliant' | 'error' | 'needs_crop';
+}
+
+const igCropSession = ref<IgCropSession | null>(null);
+const igCompliance = shallowRef<null | IgComplianceState>(null);
+
 let accountRequest = 0;
 let tiktokRequest = 0;
-
-/** S-129：Instagram 合规裁剪副本预览确认状态（绝不静默裁剪，必须由用户确认）。 */
-interface IgCropSession {
-  originalFile: File;
-  originalUrl: string;
-  img: HTMLImageElement;
-  assessment: InstagramAssessment;
-  preset: InstagramCropPresetKey;
-  anchor: InstagramCropAnchor;
-  rendered: RenderedInstagramCopy | null;
-  rendering: boolean;
-  error: string;
-}
-const igCropSession = ref<IgCropSession | null>(null);
+let sharedProbeToken = 0;
 let igCropRenderSeq = 0;
+let igProbeSeq = 0;
+let justPublished = false;
+const probeTokens: Partial<Record<PublishingProvider, number>> = {};
 
 const publishingProviders: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
 const privacyLevels = [
@@ -163,8 +150,7 @@ const privacyLevels = [
 const fallbackPrivacyLevels: readonly string[] = ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'SELF_ONLY'];
 const fallbackImageMimes = ['image/jpeg', 'image/png', 'image/webp'];
 const fallbackVideoMimes = ['video/mp4'];
-const probeTokens: Partial<Record<PublishingProvider, number>> = {};
-const defaultTikTokOptions: PublishOptions = {
+const defaultTikTokOptions: PublishOptionsMap = {
   brandContent: false,
   brandOrganic: false,
   disableComment: false,
@@ -173,16 +159,24 @@ const defaultTikTokOptions: PublishOptions = {
   isAiGenerated: false,
   privacyLevel: '',
 };
-const defaultInstagramOptions: PublishOptions = { isAiGenerated: false };
+const defaultInstagramOptions: PublishOptionsMap = { isAiGenerated: false, shareToFeed: true };
+const defaultFacebookOptions: PublishOptionsMap = {
+  feedTargetCountries: [],
+  sponsorId: '',
+  targetCountries: [],
+};
+const defaultXOptions: PublishOptionsMap = {
+  isAiGenerated: false,
+  paidPartnership: false,
+  replySettings: 'everyone',
+};
 const defaultMaxText = 63_206;
 const defaultMaxImageBytes = 10_000_000;
 const defaultMaxVideoBytes = 100_000_000;
 const defaultMinVideoSeconds = 3;
 const defaultMaxVideoSeconds = 120;
 const selectionLimit = 20;
-const settingsPath = '/settings/channels';
 
-// 与后端 publish-batch-policy 的链接检测保持一致（不含 lookbehind，避免旧浏览器解析失败）。
 const urlLike = /(?:https?:\/\/|www\.|(?:^|[^a-z\d.@-])(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+(?:[a-z]{2,63}|xn--[a-z\d-]{2,59})\b)/iu;
 const urlGlobal = /(?:https?:\/\/[^\s<>()[\]"']+|www\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)+(?:\/[^\s<>()[\]"']*)?|(?:^|[^a-z\d.@-])((?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+(?:[a-z]{2,63}|xn--[a-z\d-]{2,59})(?:\/[^\s<>()[\]"']*)?)\b)/giu;
 
@@ -195,7 +189,7 @@ function extractPublishLinks(value: string): string[] {
   return results;
 }
 
-function normalizeHost(raw: string): string | null {
+function normalizeHost(raw: string): null | string {
   const trimmed = raw.trim().replace(/[),.;!?。，；！？]+$/u, '');
   if (!trimmed) return null;
   try {
@@ -208,7 +202,6 @@ function normalizeHost(raw: string): string | null {
   }
 }
 
-/** S-126：校验 X 正文链接（经渠道验证支持时允许最多 1 个已登记企业官网链接）。 */
 function validateXLinksClient(capability: PlatformCapability, publishText: string): string {
   const links = extractPublishLinks(publishText);
   if (links.length === 0) return '';
@@ -227,6 +220,15 @@ function validateXLinksClient(capability: PlatformCapability, publishText: strin
   return '';
 }
 
+function xOfficialLinkHintFor(capability: PlatformCapability): string {
+  if ((capability.limits?.maxOfficialWebsiteLinks ?? 0) < 1) return '';
+  const hosts = capability.limits?.allowedOfficialWebsiteHosts ?? [];
+  if (hosts.length > 0) {
+    return $t('gainosChannels.publishing.xOfficialLinkHintWithHosts', { hosts: hosts.join(', ') });
+  }
+  return $t('gainosChannels.publishing.xOfficialLinkHint');
+}
+
 function localError(message: string): LocalError {
   const error: LocalError = new Error(message);
   error.local = true;
@@ -236,21 +238,6 @@ function localError(message: string): LocalError {
 function localMessage(error: unknown): string {
   const value = error as LocalError | undefined;
   return value?.local === true && error instanceof Error ? error.message : '';
-}
-
-function platformLabel(provider: string | undefined) {
-  switch (provider) {
-    case 'facebook':
-      return $t('gainosChannels.platform.facebook');
-    case 'instagram':
-      return $t('gainosChannels.platform.instagram');
-    case 'x':
-      return $t('gainosChannels.platform.x');
-    case 'tiktok':
-      return $t('gainosChannels.platform.tiktok');
-    default:
-      return $t('gainosChannels.platform.unknown');
-  }
 }
 
 function publishingProvider(provider: string): provider is PublishingProvider {
@@ -263,16 +250,21 @@ function byteLabel(bytes: number) {
 
 function mimeLabel(mime: string) {
   switch (mime) {
-    case 'image/jpeg':
+    case 'image/jpeg': {
       return 'JPEG';
-    case 'image/png':
+    }
+    case 'image/png': {
       return 'PNG';
-    case 'image/webp':
+    }
+    case 'image/webp': {
       return 'WebP';
-    case 'video/mp4':
+    }
+    case 'video/mp4': {
       return 'MP4';
-    default:
+    }
+    default: {
       return mime;
+    }
   }
 }
 
@@ -305,37 +297,55 @@ const selectedAccounts = computed(() => connected.value.filter(({ id }) => selec
 const content = computed(() => text.value.normalize('NFC').trim());
 const commonCount = computed(() => [...content.value].length);
 
+function hasNonDefaultOptions(): boolean {
+  for (const provider of Object.keys(providerOptions.value) as PublishingProvider[]) {
+    const current = providerOptions.value[provider];
+    if (!current) continue;
+    const defaults = defaultOptions(provider);
+    if (JSON.stringify(current) !== JSON.stringify(defaults)) return true;
+  }
+  return false;
+}
+
+const isDirty = computed(() =>
+  content.value.length > 0
+  || sharedMedia.value.length > 0
+  || Object.keys(mediaOverrides.value).length > 0
+  || Object.keys(customText.value).length > 0
+  || Object.keys(pinnedForms.value).length > 0
+  || hasNonDefaultOptions(),
+);
+
 function hasCustomText(provider: PublishingProvider) {
   return Object.prototype.hasOwnProperty.call(customText.value, provider);
 }
 
+function hasCustomMedia(provider: PublishingProvider) {
+  return Object.prototype.hasOwnProperty.call(mediaOverrides.value, provider);
+}
+
 function textSizeOf(provider: PublishingProvider, value: string) {
-  // TikTok 按 UTF-16 码元计数（表情可能占两个）；其它平台与后端一致按 Unicode 码点计数。
   return provider === 'tiktok' ? value.length : [...value].length;
 }
 
-function defaultOptions(provider: PublishingProvider): PublishOptions {
+function defaultOptions(provider: PublishingProvider): PublishOptionsMap {
   if (provider === 'tiktok') return { ...defaultTikTokOptions };
   if (provider === 'instagram') return { ...defaultInstagramOptions };
-  return {};
+  if (provider === 'facebook') return { ...defaultFacebookOptions };
+  return { ...defaultXOptions };
 }
 
-function optionsFor(provider: PublishingProvider): PublishOptions {
+function optionsFor(provider: PublishingProvider): PublishOptionsMap {
   return { ...defaultOptions(provider), ...(providerOptions.value[provider] ?? {}) };
 }
 
-function setOption(provider: PublishingProvider, key: string, value: boolean | string) {
+function setOption(provider: PublishingProvider, key: string, value: PublishOptionValue) {
   providerOptions.value = {
     ...providerOptions.value,
     [provider]: { ...optionsFor(provider), [key]: value },
   };
 }
 
-function toggleOption(provider: PublishingProvider, key: string, checked: boolean) {
-  setOption(provider, key, checked === true);
-}
-
-/** 旧能力没有 forms 时按 contentTypes 合成形态，保持与已部署服务端兼容。 */
 function legacyForms(capability: PlatformCapability): PlatformPublishForm[] {
   const limits = capability.limits ?? {};
   const contentTypes = Array.isArray(capability.contentTypes) ? capability.contentTypes : [];
@@ -343,12 +353,12 @@ function legacyForms(capability: PlatformCapability): PlatformPublishForm[] {
   const forms: PlatformPublishForm[] = [];
   for (const contentType of ['text', 'photos', 'video'] as PublishContentType[]) {
     if (!contentTypes.includes(contentType)) continue;
-    const media = contentType !== 'text';
+    const hasMedia = contentType !== 'text';
     forms.push({
       contentType,
       enabled: true,
       form: `${capability.provider}_${contentType}`,
-      maxMedia: media ? (contentType === 'photos' ? limits.maxImages ?? 1 : 1) : 0,
+      maxMedia: hasMedia ? (contentType === 'photos' ? limits.maxImages ?? 1 : 1) : 0,
       maxMediaBytes: contentType === 'video'
         ? limits.maxVideoBytes ?? defaultMaxVideoBytes
         : limits.maxImageBytes ?? defaultMaxImageBytes,
@@ -357,7 +367,7 @@ function legacyForms(capability: PlatformCapability): PlatformPublishForm[] {
       mediaMimeTypes: contentType === 'video'
         ? limits.videoMimeTypes ?? fallbackVideoMimes
         : contentType === 'photos' ? limits.imageMimeTypes ?? fallbackImageMimes : [],
-      mediaRequired: media,
+      mediaRequired: hasMedia,
       minVideoDurationSec: contentType === 'video' ? limits.minVideoDurationSec ?? defaultMinVideoSeconds : undefined,
       textRequired: contentType === 'text',
     });
@@ -365,7 +375,6 @@ function legacyForms(capability: PlatformCapability): PlatformPublishForm[] {
   return forms;
 }
 
-/** 服务端返回 forms[] 时以它为准；缺省时兼容旧 contentTypes。 */
 function allForms(capability: PlatformCapability): PlatformPublishForm[] {
   if (Array.isArray(capability.forms)) return capability.forms;
   return legacyForms(capability);
@@ -381,6 +390,12 @@ function isExplicitForm(capability: PlatformCapability) {
 }
 
 function defaultFormOf(provider: PublishingProvider, forms: PlatformPublishForm[]) {
+  // 若公共素材已上传图片或视频，优先匹配对应形态，减少手动切换。
+  if (sharedMedia.value.length > 0 && !pinnedForms.value[provider]) {
+    const sharedKind = sharedMedia.value[0]!.kind;
+    const matched = forms.find((f) => f.contentType === (sharedKind === 'video' ? 'video' : 'photos'));
+    if (matched) return matched;
+  }
   const preferred: Record<PublishingProvider, PublishContentType> = {
     facebook: 'text',
     instagram: 'photos',
@@ -396,7 +411,7 @@ function currentFormOf(provider: PublishingProvider, forms: PlatformPublishForm[
   return chosen ?? defaultFormOf(provider, forms) ?? null;
 }
 
-function formLabel(provider: PublishingProvider, form: PlatformPublishForm | null) {
+function formLabel(provider: PublishingProvider, form: null | PlatformPublishForm) {
   if (!form) return '';
   if (form.contentType === 'text') return $t('gainosChannels.publishing.formText');
   if (form.contentType === 'video') {
@@ -407,17 +422,6 @@ function formLabel(provider: PublishingProvider, form: PlatformPublishForm | nul
   return provider === 'tiktok'
     ? $t('gainosChannels.publishing.formSingleImage')
     : $t('gainosChannels.publishing.formImage');
-}
-
-function contentTypeLabel(contentType: PublishContentType | undefined) {
-  switch (contentType) {
-    case 'photos':
-      return $t('gainosChannels.history.contentTypePhotos');
-    case 'video':
-      return $t('gainosChannels.history.contentTypeVideo');
-    default:
-      return $t('gainosChannels.history.contentTypeText');
-  }
 }
 
 function allowedMimes(form: PlatformPublishForm, kind: PublishMediaKind) {
@@ -443,7 +447,6 @@ function videoDurationBase(form: PlatformPublishForm, capability: PlatformCapabi
   return { max: Math.max(min, max), min };
 }
 
-/** 账号时长上限与平台上限取较小值；读取设置失败时按平台上限预检。 */
 function effectiveVideoMaxSeconds(
   provider: PublishingProvider,
   form: PlatformPublishForm,
@@ -456,21 +459,6 @@ function effectiveVideoMaxSeconds(
   return typeof accountMax === 'number' && Number.isFinite(accountMax) && accountMax > 0
     ? Math.min(base, accountMax)
     : base;
-}
-
-function tiktokPrivacyLabel(value: string) {
-  switch (value) {
-    case 'PUBLIC_TO_EVERYONE':
-      return $t('gainosChannels.publishing.privacyPublic');
-    case 'MUTUAL_FOLLOW_FRIENDS':
-      return $t('gainosChannels.publishing.privacyFriends');
-    case 'FOLLOWER_OF_CREATOR':
-      return $t('gainosChannels.publishing.privacyFollowers');
-    case 'SELF_ONLY':
-      return $t('gainosChannels.publishing.privacySelf');
-    default:
-      return value;
-  }
 }
 
 function sanitizeTikTokSettings(raw: TikTokAccountSettings): TikTokAccountSettings {
@@ -501,8 +489,8 @@ function channelHttpStatus(error: unknown): number | undefined {
   return typeof status === 'number' ? status : undefined;
 }
 
+/** R1 + D1：成员与管理员、图片与视频形态均读取 TikTok 账号发布设置。 */
 async function loadTikTokSettings(accountId: string, force = false) {
-  if (!isAdmin.value) return;
   const current = tiktokState.value;
   if (!force && current?.accountId === accountId && current.mode !== 'blocked') return;
   const request = ++tiktokRequest;
@@ -525,7 +513,6 @@ async function loadTikTokSettings(accountId: string, force = false) {
     if (request !== tiktokRequest) return;
     const code = channelErrorCode(error);
     const status = channelHttpStatus(error);
-    // 接口不存在/路由未部署时降级为手动选择：不默认任何可见范围，必须显式选择。
     const fallback = code === 'CHANNEL_RESOURCE_NOT_FOUND'
       || code === 'CHANNEL_TIKTOK_SETTINGS_UNSUPPORTED'
       || (code === undefined && (status === 404 || status === 405));
@@ -554,17 +541,11 @@ async function loadTikTokSettings(accountId: string, force = false) {
   }
 }
 
-const tiktokVideoAccount = computed(() => {
-  if (!isAdmin.value) return null;
-  const capability = capabilityOf('tiktok');
-  if (!capability) return null;
-  const forms = enabledForms(capability);
-  const form = currentFormOf('tiktok', forms);
-  if (!form || form.contentType !== 'video') return null;
-  return selectedAccounts.value.find((account) => account.provider === 'tiktok') ?? null;
-});
+const tiktokSelectedAccount = computed(() =>
+  selectedAccounts.value.find((account) => account.provider === 'tiktok') ?? null,
+);
 
-watch(tiktokVideoAccount, (account) => {
+watch(tiktokSelectedAccount, (account) => {
   if (!account) {
     tiktokState.value = null;
     tiktokRequest += 1;
@@ -574,8 +555,21 @@ watch(tiktokVideoAccount, (account) => {
 }, { immediate: true });
 
 function refreshTikTokSettings() {
-  const accountId = tiktokVideoAccount.value?.id ?? tiktokState.value?.accountId;
+  const accountId = tiktokSelectedAccount.value?.id ?? tiktokState.value?.accountId;
   if (accountId) void loadTikTokSettings(accountId, true);
+}
+
+/** 根据形态解析该平台实际生效的素材列表（优先单独覆盖，其次继承兼容的公共素材）。 */
+function resolvedMediaFor(provider: PublishingProvider, form: PlatformPublishForm): SelectedMedia[] {
+  if (hasCustomMedia(provider)) {
+    return mediaOverrides.value[provider] ?? [];
+  }
+  if (form.contentType === 'text') return [];
+  const expectedKind: PublishMediaKind = form.contentType === 'video' ? 'video' : 'image';
+  const compatible = sharedMedia.value.filter((item) => item.kind === expectedKind);
+  if (!compatible.length) return [];
+  const maxMedia = Math.max(0, Number.isSafeInteger(form.maxMedia) ? form.maxMedia : 1);
+  return compatible.slice(0, maxMedia);
 }
 
 function buildOptions(
@@ -584,29 +578,55 @@ function buildOptions(
   form: PlatformPublishForm,
   publishText: string,
   custom: boolean,
-): PublishOptions {
-  const options: PublishOptions = {};
+): PublishOptionsMap {
+  const options: PublishOptionsMap = {};
   if (isExplicitForm(capability)) options.form = form.form;
   if (custom) {
     if (provider === 'tiktok' || provider === 'instagram') options.caption = publishText;
     else options.text = publishText;
   }
-  if (provider === 'tiktok' && form.contentType === 'video') {
+
+  if (provider === 'tiktok') {
     const values = optionsFor('tiktok');
     const settings = tiktokState.value?.mode === 'ready' ? tiktokState.value.data : null;
     const privacyLevel = typeof values.privacyLevel === 'string' ? values.privacyLevel : '';
     if (privacyLevel) options.privacyLevel = privacyLevel;
     options.disableComment = settings?.disableComment === true || values.disableComment === true;
-    options.disableDuet = settings?.disableDuet === true || values.disableDuet === true;
-    options.disableStitch = settings?.disableStitch === true || values.disableStitch === true;
+    // D3：仅视频形态传合拍与拼接开关
+    if (form.contentType === 'video') {
+      options.disableDuet = settings?.disableDuet === true || values.disableDuet === true;
+      options.disableStitch = settings?.disableStitch === true || values.disableStitch === true;
+    }
+    // D2：图片与视频均支持商业内容披露
     options.brandContent = values.brandContent === true;
     options.brandOrganic = values.brandOrganic === true;
     if (settings?.isAigcField !== false) options.isAiGenerated = values.isAiGenerated === true;
-  }
-  if (provider === 'instagram') {
+  } else if (provider === 'instagram') {
     const values = optionsFor('instagram');
     options.isAiGenerated = values.isAiGenerated === true;
-    if (form.contentType === 'video') options.shareToFeed = true;
+    if (form.contentType === 'video') options.shareToFeed = values.shareToFeed !== false;
+  } else if (provider === 'facebook') {
+    const values = optionsFor('facebook');
+    if (Array.isArray(values.targetCountries) && values.targetCountries.length > 0) {
+      options.targetCountries = [...values.targetCountries];
+    }
+    if (Array.isArray(values.feedTargetCountries) && values.feedTargetCountries.length > 0) {
+      options.feedTargetCountries = [...values.feedTargetCountries];
+    }
+    if (typeof values.sponsorId === 'string' && values.sponsorId.trim()) {
+      options.sponsorId = values.sponsorId.trim();
+    }
+  } else if (provider === 'x') {
+    const values = optionsFor('x');
+    if (typeof values.replySettings === 'string' && values.replySettings && values.replySettings !== 'everyone') {
+      options.replySettings = values.replySettings;
+    }
+    if (form.contentType !== 'text' && values.isAiGenerated === true) {
+      options.isAiGenerated = true;
+    }
+    if (values.paidPartnership === true) {
+      options.paidPartnership = true;
+    }
   }
   return options;
 }
@@ -672,13 +692,13 @@ function panelViews(): PanelView[] {
     const forms = enabledForms(capability);
     const draftForm = currentFormOf(provider, forms);
     const custom = hasCustomText(provider);
+    const customMediaFlag = hasCustomMedia(provider);
     const publishText = custom
       ? (customText.value[provider] ?? '').normalize('NFC').trim()
       : content.value;
     const textSize = textSizeOf(provider, publishText);
     const formMaxText = draftForm?.maxTextCodePoints ?? capability.limits?.maxTextCodePoints ?? defaultMaxText;
     const maxText = Number.isSafeInteger(formMaxText) && formMaxText > 0 ? formMaxText : defaultMaxText;
-    const mediaList = media.value[provider] ?? [];
 
     if (!draftForm) {
       result.push({
@@ -686,6 +706,7 @@ function panelViews(): PanelView[] {
         capability,
         contentType: 'text',
         currentForm: null,
+        customMedia: customMediaFlag,
         customText: custom,
         forms,
         maxText,
@@ -693,7 +714,7 @@ function panelViews(): PanelView[] {
         mediaError: mediaErrors.value[provider] ?? '',
         options: {},
         privacyChoices: [],
-        probing: probing.value[provider] === true,
+        probing: probing.value[provider] === true || sharedProbing.value,
         problem: $t('gainosChannels.publishing.unsupportedSelection'),
         provider,
         requirement: '',
@@ -705,15 +726,17 @@ function panelViews(): PanelView[] {
       continue;
     }
 
+    const mediaList = resolvedMediaFor(provider, draftForm);
     const videoMax = draftForm.contentType === 'video'
       ? effectiveVideoMaxSeconds(provider, draftForm, capability)
       : null;
     const options = buildOptions(capability, provider, draftForm, publishText, custom);
-    const settings = provider === 'tiktok' && draftForm.contentType === 'video' ? tiktokState.value : null;
+    const settings = provider === 'tiktok' ? tiktokState.value : null;
     const privacyChoices = (settings?.options ?? []).map((value) => ({
       label: tiktokPrivacyLabel(value),
       value,
     }));
+
     let problem = '';
     let requirement = '';
     const prefix = 'gainosChannels.publishing.';
@@ -729,15 +752,43 @@ function panelViews(): PanelView[] {
     } else if (provider === 'facebook' && urlLike.test(publishText)) {
       problem = $t(prefix + 'linksNotSupported');
     }
+
+    if (!problem && provider === 'facebook') {
+      const sponsor = typeof options.sponsorId === 'string' ? options.sponsorId : '';
+      const targets = Array.isArray(options.targetCountries) ? options.targetCountries : [];
+      const feedTargets = Array.isArray(options.feedTargetCountries) ? options.feedTargetCountries : [];
+      if (sponsor && !/^\d{1,32}$/.test(sponsor)) {
+        problem = $t(prefix + 'fbSponsorIdInvalid');
+      } else if (targets.length > 25 || feedTargets.length > 25) {
+        problem = $t(prefix + 'fbCountriesLimitExceeded');
+      }
+    }
+
     if (!problem) {
       const mediaProblem = firstMediaProblem(capability, draftForm, mediaList, videoMax ?? defaultMaxVideoSeconds);
       if (mediaProblem) {
-        // 缺少素材属于待补全；已有素材但不合格按错误提示并阻止提交。
         if (mediaList.length) problem = mediaProblem;
         else requirement = mediaProblem;
       }
     }
-    if (!problem && provider === 'tiktok' && draftForm.contentType === 'video') {
+
+    // B4：Instagram 静态图必须经过合规校验或裁剪确认后才允许提交（取消裁剪后继续阻止 IG 提交）
+    if (!problem && provider === 'instagram' && draftForm.contentType === 'photos' && mediaList.length > 0) {
+      const firstImg = mediaList[0]!;
+      if (!firstImg.igCropped) {
+        const comp = igCompliance.value;
+        if (!comp || comp.file !== firstImg.file || comp.status === 'checking') {
+          requirement = $t(prefix + 'igChecking');
+        } else if (comp.status === 'needs_crop') {
+          problem = $t(prefix + 'igCropRequired');
+        } else if (comp.status === 'error') {
+          problem = comp.error || $t(prefix + 'igCropLoadFailed');
+        }
+      }
+    }
+
+    // D1 + D2：TikTok 图片与视频均必须显式选择可见范围，且拦截 brandContent + SELF_ONLY
+    if (!problem && provider === 'tiktok') {
       const privacyLevel = typeof options.privacyLevel === 'string' ? options.privacyLevel : '';
       if (!settings || settings.mode === 'loading') {
         requirement = $t(prefix + 'tiktokSettingsLoading');
@@ -757,6 +808,7 @@ function panelViews(): PanelView[] {
       capability,
       contentType: draftForm.contentType,
       currentForm: draftForm,
+      customMedia: customMediaFlag,
       customText: custom,
       forms,
       maxText,
@@ -764,7 +816,7 @@ function panelViews(): PanelView[] {
       mediaError: mediaErrors.value[provider] ?? '',
       options,
       privacyChoices,
-      probing: probing.value[provider] === true,
+      probing: probing.value[provider] === true || sharedProbing.value,
       problem,
       provider,
       requirement,
@@ -778,13 +830,30 @@ function panelViews(): PanelView[] {
 }
 
 const panels = computed(() => panelViews());
+const activePanel = computed(() => {
+  if (!panels.value.length) return null;
+  return panels.value.find((p) => p.provider === activeProvider.value) ?? panels.value[0]!;
+});
+
+watch(panels, (list) => {
+  if (!list.length) {
+    activeProvider.value = null;
+    return;
+  }
+  if (!activeProvider.value || !list.some((p) => p.provider === activeProvider.value)) {
+    activeProvider.value = list[0]!.provider;
+  }
+}, { immediate: true });
+
 const reviewed = useReviewedComposer('social', text, () => JSON.stringify(selected.value));
 watch(customText, () => reviewed.invalidate(), { deep: true, flush: 'sync' });
 watch([reviewed.identity, reviewed.evidenceDraftId, () => JSON.stringify(selected.value)], () => {
   intent.value = null;
   confirming.value = false;
 }, { flush: 'sync' });
-const canReview = computed(() => !reviewed.edited.value && isAdmin.value && publishing.value && selectedAccounts.value.length > 0
+
+// R1：不再以 isAdmin 拦截发帖按钮，成员与管理员均可直接核对并发布。
+const canReview = computed(() => !reviewed.edited.value && publishing.value && selectedAccounts.value.length > 0
   && selectedAccounts.value.length <= selectionLimit && panels.value.length > 0
   && panels.value.every((panel) => !panel.problem && !panel.requirement
     && !panel.probing && panel.currentForm !== null) && !busy.value);
@@ -795,6 +864,45 @@ function targetDisabled(account: ChannelAccount) {
   if (selected.value.length >= selectionLimit) return true;
   const providerCount = selectedAccounts.value.filter(({ provider }) => provider === account.provider).length;
   return providerCount >= maxTargetsOf(account.provider);
+}
+
+function toggleAccount(accountId: string) {
+  if (busy.value) return;
+  if (selected.value.includes(accountId)) {
+    selected.value = selected.value.filter((id) => id !== accountId);
+    return;
+  }
+  const account = accountById(accountId);
+  if (!account || targetDisabled(account)) return;
+  selected.value = [...selected.value, accountId];
+  if (publishingProvider(account.provider)) {
+    activeProvider.value = account.provider;
+  }
+}
+
+function selectAllAvailable() {
+  if (busy.value) return;
+  const next: string[] = [];
+  const byProvider = new Map<string, number>();
+  for (const acc of connected.value) {
+    if (next.length >= selectionLimit) break;
+    const count = byProvider.get(acc.provider) ?? 0;
+    if (count >= maxTargetsOf(acc.provider)) continue;
+    next.push(acc.id);
+    byProvider.set(acc.provider, count + 1);
+  }
+  selected.value = next;
+}
+
+function clearSelection() {
+  if (busy.value) return;
+  selected.value = [];
+}
+
+function skipPlatform(provider: PublishingProvider) {
+  if (busy.value) return;
+  const toRemove = new Set(connected.value.filter((a) => a.provider === provider).map((a) => a.id));
+  selected.value = selected.value.filter((id) => !toRemove.has(id));
 }
 
 function pruneTargets() {
@@ -816,7 +924,6 @@ function pruneTargets() {
 
 watch(connected, pruneTargets);
 watch(providers, pruneTargets);
-watch(page, () => historyScroller.value?.scrollTo({ top: 0 }));
 
 async function refreshAccounts() {
   const request = ++accountRequest;
@@ -834,7 +941,7 @@ async function refreshAccounts() {
 }
 
 async function refresh() {
-  await Promise.all([refreshCapabilities(true), refreshAccounts(), history.load(), history.loadBatch()]);
+  await Promise.all([refreshCapabilities(true), refreshAccounts()]);
   ready.value = true;
 }
 
@@ -842,16 +949,39 @@ useChannelRefresh(refresh, (event) => {
   if (event.resourceType === 'channel_account') {
     const known = accounts.value.find(({ id }) => id === event.resourceId);
     if (!known || known.resourceVersion < event.version) void refreshAccounts();
-  } else {
-    void history.change(event);
-    if (event.resourceType === 'publish_task' && engagementOpen.value && engagementTask.value?.taskId === event.resourceId) {
-      engagementRefreshSignal.value += 1;
-    }
   }
 });
 
-function setMedia(provider: PublishingProvider, next: SelectedMedia[]) {
-  media.value = { ...media.value, [provider]: next };
+// —— 共用素材与分平台素材管理 ——
+
+function setMediaOverride(provider: PublishingProvider, next: SelectedMedia[]) {
+  mediaOverrides.value = { ...mediaOverrides.value, [provider]: next };
+}
+
+function clearMediaOverride(provider: PublishingProvider) {
+  probeTokens[provider] = (probeTokens[provider] ?? 0) + 1;
+  for (const item of mediaOverrides.value[provider] ?? []) URL.revokeObjectURL(item.url);
+  const next = { ...mediaOverrides.value };
+  delete next[provider];
+  mediaOverrides.value = next;
+  probing.value = { ...probing.value, [provider]: false };
+}
+
+function clearSharedMedia() {
+  sharedProbeToken += 1;
+  for (const item of sharedMedia.value) URL.revokeObjectURL(item.url);
+  sharedMedia.value = [];
+  sharedMediaError.value = '';
+  sharedProbing.value = false;
+}
+
+function clearAllMedia() {
+  clearSharedMedia();
+  for (const provider of Object.keys(mediaOverrides.value) as PublishingProvider[]) {
+    clearMediaOverride(provider);
+  }
+  mediaErrors.value = {};
+  probing.value = {};
 }
 
 function setMediaError(provider: PublishingProvider, message: string) {
@@ -862,31 +992,14 @@ function clearMediaError(provider: PublishingProvider) {
   if (mediaErrors.value[provider]) setMediaError(provider, '');
 }
 
-function clearMedia(provider: PublishingProvider) {
-  probeTokens[provider] = (probeTokens[provider] ?? 0) + 1;
-  for (const item of media.value[provider] ?? []) URL.revokeObjectURL(item.url);
-  const next = { ...media.value };
-  delete next[provider];
-  media.value = next;
-  probing.value = { ...probing.value, [provider]: false };
-}
-
-function clearAllMedia() {
-  for (const provider of Object.keys(media.value) as PublishingProvider[]) clearMedia(provider);
-  mediaErrors.value = {};
-  probing.value = {};
-}
-
 function selectForm(provider: PublishingProvider, formKey: string) {
   if (busy.value) return;
   if ((selectedForms.value[provider] ?? '') === formKey) return;
   selectedForms.value = { ...selectedForms.value, [provider]: formKey };
-  clearMedia(provider);
+  pinnedForms.value = { ...pinnedForms.value, [provider]: true };
+  // 切换形态保留共用素材，只清掉不兼容的该平台单独覆盖与错误
+  clearMediaOverride(provider);
   clearMediaError(provider);
-  if (provider === 'tiktok') {
-    tiktokState.value = null;
-    tiktokRequest += 1;
-  }
 }
 
 function toggleCustomText(provider: PublishingProvider, checked: boolean) {
@@ -896,8 +1009,7 @@ function toggleCustomText(provider: PublishingProvider, checked: boolean) {
   customText.value = next;
 }
 
-function inputCustomText(provider: PublishingProvider, event: Event) {
-  const value = (event.target as HTMLTextAreaElement | null)?.value ?? '';
+function inputCustomText(provider: PublishingProvider, value: string) {
   customText.value = { ...customText.value, [provider]: value };
 }
 
@@ -905,7 +1017,6 @@ function acceptFor(panel: PanelView) {
   const form = panel.currentForm;
   if (!form) return '';
   if (form.contentType === 'video') return allowedMimes(form, 'video').join(',');
-  // S-129：Instagram 图片入口允许选取常见图片格式并在客户端给出合规裁剪副本预览确认。
   if (panel.provider === 'instagram') return 'image/jpeg,image/png,image/webp';
   return allowedMimes(form, 'image').join(',');
 }
@@ -918,15 +1029,110 @@ function allowsImages(panel: PanelView) {
 function multipleMedia(panel: PanelView) {
   const form = panel.currentForm;
   if (!form) return false;
-  if (form.contentType === 'photos') return form.maxMedia > 1;
-  return form.contentType === 'text' && (form.maxMedia ?? 0) > 1;
+  return form.contentType === 'photos' ? form.maxMedia > 1 : form.contentType === 'text' && (form.maxMedia ?? 0) > 1;
 }
 
-function isVideoForm(panel: PanelView) {
-  return panel.currentForm?.contentType === 'video';
+async function handleSharedFiles(files: File[]) {
+  if (!files.length || busy.value) return;
+  sharedMediaError.value = '';
+  const first = files[0]!;
+  if (first.type.startsWith('video/')) {
+    if (first.size < 1) {
+      sharedMediaError.value = $t('gainosChannels.publishing.mediaEmpty');
+      return;
+    }
+    if (!fallbackVideoMimes.includes(first.type)) {
+      sharedMediaError.value = $t('gainosChannels.publishing.mediaTypeUnsupportedMimes', { formats: 'MP4' });
+      return;
+    }
+    clearSharedMedia();
+    const item: SelectedMedia = { file: first, kind: 'video', url: URL.createObjectURL(first) };
+    const token = ++sharedProbeToken;
+    sharedMedia.value = [item];
+    sharedProbing.value = true;
+    try {
+      const info = await probeVideo(first);
+      if (token !== sharedProbeToken) return;
+      sharedMedia.value = [{ ...item, ...info }];
+      // 若用户未手动固定形态，同步让支持视频的已选平台切换到视频形态
+      autoAlignFormsForSharedMedia('video');
+    } catch {
+      if (token !== sharedProbeToken) return;
+      clearSharedMedia();
+      sharedMediaError.value = $t('gainosChannels.publishing.videoProbeFailed');
+    } finally {
+      if (token === sharedProbeToken) sharedProbing.value = false;
+    }
+    return;
+  }
+
+  // 图片共用素材（最多 4 张，与之前选过的视频互斥）
+  const existing = sharedMedia.value.every((m) => m.kind === 'image') ? [...sharedMedia.value] : [];
+  if (sharedMedia.value.some((m) => m.kind === 'video')) clearSharedMedia();
+  const maxSharedImages = 4;
+  const remaining = maxSharedImages - existing.length;
+  if (remaining <= 0) {
+    sharedMediaError.value = $t('gainosChannels.publishing.imageLimitExceeded', { count: files.length, max: maxSharedImages });
+    return;
+  }
+  const accepted: SelectedMedia[] = [];
+  for (const file of files) {
+    if (accepted.length >= remaining) break;
+    if (file.size < 1) {
+      sharedMediaError.value = $t('gainosChannels.publishing.mediaEmpty');
+      continue;
+    }
+    if (!fallbackImageMimes.includes(file.type)) {
+      sharedMediaError.value = $t('gainosChannels.publishing.mediaTypeUnsupportedMimes', { formats: 'JPEG, PNG, WebP' });
+      continue;
+    }
+    if (file.size > defaultMaxImageBytes) {
+      sharedMediaError.value = $t('gainosChannels.publishing.mediaSizeUnsupported', { max: byteLabel(defaultMaxImageBytes) });
+      continue;
+    }
+    accepted.push({ file, kind: 'image', url: URL.createObjectURL(file) });
+  }
+  if (accepted.length) {
+    sharedMedia.value = [...existing, ...accepted];
+    autoAlignFormsForSharedMedia('image');
+  }
 }
 
-function chooseMedia(panel: PanelView, event: Event) {
+function autoAlignFormsForSharedMedia(kind: PublishMediaKind) {
+  const targetContentType: PublishContentType = kind === 'video' ? 'video' : 'photos';
+  const next = { ...selectedForms.value };
+  for (const provider of publishingProviders) {
+    if (pinnedForms.value[provider]) continue;
+    const cap = capabilityOf(provider);
+    if (!cap) continue;
+    const matched = enabledForms(cap).find((f) => f.contentType === targetContentType);
+    if (matched) next[provider] = matched.form;
+  }
+  selectedForms.value = next;
+}
+
+function onSharedFileInput(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = [...(input.files ?? [])];
+  input.value = '';
+  void handleSharedFiles(files);
+}
+
+function onSharedDrop(event: DragEvent) {
+  draggingShared.value = false;
+  const files = [...(event.dataTransfer?.files ?? [])];
+  void handleSharedFiles(files);
+}
+
+function removeSharedMediaAt(index: number) {
+  const list = [...sharedMedia.value];
+  const [removed] = list.splice(index, 1);
+  if (removed) URL.revokeObjectURL(removed.url);
+  sharedMedia.value = list;
+  sharedMediaError.value = '';
+}
+
+function choosePlatformMedia(panel: PanelView, event: Event) {
   const form = panel.currentForm;
   const input = event.target as HTMLInputElement;
   const files = [...(input.files ?? [])];
@@ -958,22 +1164,19 @@ function imageFileError(capability: PlatformCapability, form: PlatformPublishFor
 function chooseImages(panel: PanelView, form: PlatformPublishForm, files: File[]) {
   const capability = panel.capability;
   const provider = panel.provider;
-  const current = media.value[provider] ?? [];
   const maxMedia = Math.max(0, Number.isSafeInteger(form.maxMedia) ? form.maxMedia : 0);
   if (!maxMedia) {
     setMediaError(provider, $t('gainosChannels.publishing.mediaNotAllowed'));
     return;
   }
-  const remaining = maxMedia - current.length;
-  if (remaining <= 0) {
-    setMediaError(provider, $t('gainosChannels.publishing.imageLimitExceeded', {
-      count: files.length,
-      max: maxMedia,
-    }));
+  if (provider === 'instagram' && files[0]) {
+    void inspectInstagramImage(files[0], false);
     return;
   }
-  if (provider === 'instagram' && files[0]) {
-    void inspectInstagramImage(files[0]);
+  const current = hasCustomMedia(provider) ? [...(mediaOverrides.value[provider] ?? [])] : [];
+  const remaining = maxMedia - current.length;
+  if (remaining <= 0) {
+    setMediaError(provider, $t('gainosChannels.publishing.imageLimitExceeded', { count: files.length, max: maxMedia }));
     return;
   }
   const accepted: SelectedMedia[] = [];
@@ -992,7 +1195,7 @@ function chooseImages(panel: PanelView, form: PlatformPublishForm, files: File[]
     accepted.push({ file, kind: 'image', url: URL.createObjectURL(file) });
   }
   if (accepted.length) {
-    setMedia(provider, [...current, ...accepted]);
+    setMediaOverride(provider, [...current, ...accepted]);
     clearMediaError(provider);
   }
   if (rejected) {
@@ -1007,6 +1210,24 @@ function disposeIgCropSession() {
   URL.revokeObjectURL(current.originalUrl);
   if (current.rendered) URL.revokeObjectURL(current.rendered.previewUrl);
   igCropSession.value = null;
+}
+
+/** 取消裁剪弹窗时恢复当前实际生效图片的合规状态，防止单独选图 B 取消后卡在「正在校验」。 */
+function cancelIgCropSession() {
+  disposeIgCropSession();
+  const active = activeInstagramImage.value;
+  if (!active) {
+    igCompliance.value = null;
+    probing.value = { ...probing.value, instagram: false };
+    return;
+  }
+  if (active.igCropped) {
+    igCompliance.value = { file: active.file, status: 'compliant' };
+    return;
+  }
+  if (igCompliance.value?.file !== active.file) {
+    void inspectInstagramImage(active.file, !hasCustomMedia('instagram'), false);
+  }
 }
 
 async function regenerateIgCropPreview(preset: InstagramCropPresetKey, anchor: InstagramCropAnchor) {
@@ -1036,68 +1257,136 @@ async function regenerateIgCropPreview(preset: InstagramCropPresetKey, anchor: I
   }
 }
 
-async function inspectInstagramImage(file: File) {
+const hasInstagramSelected = computed(() =>
+  selectedAccounts.value.some((a) => a.provider === 'instagram'),
+);
+
+watch(hasInstagramSelected, (selectedIg) => {
+  if (selectedIg) return;
+  igProbeSeq += 1;
+  igCompliance.value = null;
+  probing.value = { ...probing.value, instagram: false };
+  disposeIgCropSession();
+});
+
+async function inspectInstagramImage(file: File, fromShared: boolean, autoOpenCrop = true) {
+  const seq = ++igProbeSeq;
   if (file.size < 1) {
+    igCompliance.value = { error: $t('gainosChannels.publishing.mediaEmpty'), file, status: 'error' };
     setMediaError('instagram', $t('gainosChannels.publishing.mediaEmpty'));
     return;
   }
   clearMediaError('instagram');
+  igCompliance.value = { file, status: 'checking' };
   probing.value = { ...probing.value, instagram: true };
   try {
     const probed = await probeImageFile(file);
-    const assessment = assessInstagramImage(file.type, file.size, probed.width, probed.height);
-    if (assessment.compliant) {
-      setMedia('instagram', [{
-        file,
-        kind: 'image',
-        url: probed.objectUrl,
-        width: probed.width,
-        height: probed.height,
-      }]);
+    if (seq !== igProbeSeq || !hasInstagramSelected.value) {
+      URL.revokeObjectURL(probed.objectUrl);
       return;
     }
-    // S-129：素材不合规时生成合规副本预览，由用户调整比例/位置并确认后才使用。
+    const assessment = assessInstagramImage(file.type, file.size, probed.width, probed.height);
+    if (assessment.compliant) {
+      igCompliance.value = { file, status: 'compliant' };
+      if (fromShared) {
+        URL.revokeObjectURL(probed.objectUrl);
+      } else {
+        clearMediaOverride('instagram');
+        setMediaOverride('instagram', [{
+          file,
+          height: probed.height,
+          kind: 'image',
+          url: probed.objectUrl,
+          width: probed.width,
+        }]);
+      }
+      return;
+    }
+    igCompliance.value = { file, status: 'needs_crop' };
+    if (!autoOpenCrop) {
+      URL.revokeObjectURL(probed.objectUrl);
+      return;
+    }
+    // 不合规时弹出预览确认，只为 Instagram 生成合规裁剪副本，绝不静默改动共用原图
     disposeIgCropSession();
     const initialPreset = pickRecommendedPreset(probed.width, probed.height);
     igCropSession.value = {
+      anchor: 'center',
+      assessment,
+      error: '',
+      img: probed.img,
       originalFile: file,
       originalUrl: probed.objectUrl,
-      img: probed.img,
-      assessment,
       preset: initialPreset,
-      anchor: 'center',
       rendered: null,
       rendering: true,
-      error: '',
     };
     await regenerateIgCropPreview(initialPreset, 'center');
   } catch {
-    setMediaError('instagram', $t('gainosChannels.publishing.igCropLoadFailed'));
+    if (seq !== igProbeSeq) return;
+    const msg = $t('gainosChannels.publishing.igCropLoadFailed');
+    igCompliance.value = { error: msg, file, status: 'error' };
+    setMediaError('instagram', msg);
   } finally {
-    probing.value = { ...probing.value, instagram: false };
+    if (seq === igProbeSeq) {
+      probing.value = { ...probing.value, instagram: false };
+    }
   }
+}
+
+/** 统一响应 Instagram 当前实际生效图片（含先传图再全选、删首图补位、恢复共享等所有入口）。 */
+const activeInstagramImage = computed<null | SelectedMedia>(() => {
+  const hasIg = selectedAccounts.value.some((a) => a.provider === 'instagram');
+  if (!hasIg) return null;
+  const cap = capabilityOf('instagram');
+  if (!cap) return null;
+  const form = currentFormOf('instagram', enabledForms(cap));
+  if (!form || form.contentType !== 'photos') return null;
+  const list = resolvedMediaFor('instagram', form);
+  return list[0]?.kind === 'image' ? list[0]! : null;
+});
+
+watch(activeInstagramImage, (item) => {
+  if (!item) {
+    igProbeSeq += 1;
+    igCompliance.value = null;
+    probing.value = { ...probing.value, instagram: false };
+    return;
+  }
+  if (item.igCropped) {
+    igCompliance.value = { file: item.file, status: 'compliant' };
+    return;
+  }
+  if (igCompliance.value?.file === item.file && igCompliance.value.status !== 'error') {
+    return;
+  }
+  void inspectInstagramImage(item.file, !hasCustomMedia('instagram'), true);
+}, { immediate: true });
+
+function reopenInstagramCrop() {
+  const item = activeInstagramImage.value;
+  if (!item || item.igCropped) return;
+  void inspectInstagramImage(item.file, !hasCustomMedia('instagram'), true);
 }
 
 function confirmIgCropCopy() {
   const session = igCropSession.value;
   if (!session?.rendered) return;
   const copy = session.rendered;
-  // Transfer ownership of copy.previewUrl to selected media list
   session.rendered = null;
   disposeIgCropSession();
-  setMedia('instagram', [{
+  clearMediaOverride('instagram');
+  setMediaOverride('instagram', [{
     file: copy.file,
+    height: copy.height,
+    igCropped: true,
     kind: 'image',
     url: copy.previewUrl,
     width: copy.width,
-    height: copy.height,
   }]);
+  igCompliance.value = { file: copy.file, status: 'compliant' };
   clearMediaError('instagram');
 }
-
-onUnmounted(() => {
-  disposeIgCropSession();
-});
 
 async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: File) {
   const capability = panel.capability;
@@ -1119,12 +1408,12 @@ async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: Fi
     }));
     return;
   }
-  clearMedia(provider);
+  clearMediaOverride(provider);
   clearMediaError(provider);
   const item: SelectedMedia = { file, kind: 'video', url: URL.createObjectURL(file) };
   const token = (probeTokens[provider] ?? 0) + 1;
   probeTokens[provider] = token;
-  setMedia(provider, [item]);
+  setMediaOverride(provider, [item]);
   probing.value = { ...probing.value, [provider]: true };
   try {
     const info = await probeVideo(file);
@@ -1132,17 +1421,17 @@ async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: Fi
     const { min } = videoDurationBase(form, capability);
     const max = effectiveVideoMaxSeconds(provider, form, capability);
     if (info.durationSec < min || info.durationSec > max) {
-      clearMedia(provider);
+      clearMediaOverride(provider);
       setMediaError(provider, $t(prefix + 'videoDurationOutOfRange', {
         max: formatSeconds(max),
         min: formatSeconds(min),
       }));
       return;
     }
-    setMedia(provider, [{ ...item, ...info }]);
+    setMediaOverride(provider, [{ ...item, ...info }]);
   } catch {
     if (probeTokens[provider] !== token) return;
-    clearMedia(provider);
+    clearMediaOverride(provider);
     setMediaError(provider, $t(prefix + 'videoProbeFailed'));
   } finally {
     if (probeTokens[provider] === token) probing.value = { ...probing.value, [provider]: false };
@@ -1182,20 +1471,39 @@ async function probeVideo(file: File): Promise<{ durationSec: number; height?: n
   }
 }
 
-function removeMedia(provider: PublishingProvider, index: number) {
-  const list = [...(media.value[provider] ?? [])];
+function removePlatformMedia(provider: PublishingProvider, index: number) {
+  if (!hasCustomMedia(provider)) {
+    // 若用户删除的是继承来的公共素材，转成该平台单独覆写（移出此张），不影响其它平台
+    const base = activePanel.value?.provider === provider ? activePanel.value.media : [];
+    const cloned = base
+      .filter((_, idx) => idx !== index)
+      .map((item) => ({ ...item, url: URL.createObjectURL(item.file) }));
+    setMediaOverride(provider, cloned);
+    clearMediaError(provider);
+    return;
+  }
+  const list = [...(mediaOverrides.value[provider] ?? [])];
   const [removed] = list.splice(index, 1);
   if (removed) URL.revokeObjectURL(removed.url);
-  setMedia(provider, list);
+  setMediaOverride(provider, list);
   clearMediaError(provider);
 }
 
-function moveMedia(provider: PublishingProvider, index: number, delta: -1 | 1) {
-  const list = [...(media.value[provider] ?? [])];
+function movePlatformMedia(provider: PublishingProvider, index: number, delta: -1 | 1) {
+  if (!hasCustomMedia(provider)) {
+    const base = activePanel.value?.provider === provider ? activePanel.value.media : [];
+    const cloned = base.map((item) => ({ ...item, url: URL.createObjectURL(item.file) }));
+    const target = index + delta;
+    if (target < 0 || target >= cloned.length) return;
+    [cloned[index], cloned[target]] = [cloned[target]!, cloned[index]!];
+    setMediaOverride(provider, cloned);
+    return;
+  }
+  const list = [...(mediaOverrides.value[provider] ?? [])];
   const target = index + delta;
   if (target < 0 || target >= list.length) return;
   [list[index], list[target]] = [list[target]!, list[index]!];
-  setMedia(provider, list);
+  setMediaOverride(provider, list);
 }
 
 function mediaHint(panel: PanelView) {
@@ -1219,6 +1527,8 @@ function mediaHint(panel: PanelView) {
     maxSize: byteLabel(maxBytesOf(form, 'image', panel.capability)),
   });
 }
+
+// —— 确认与提交（含共用文件去重上传） ——
 
 function sameIntent(previous: Intent, platforms: PlatformIntent[]) {
   return previous.evidenceDraftId === reviewed.evidenceDraftId.value && previous.commonText === content.value && previous.platforms.length === platforms.length
@@ -1250,19 +1560,17 @@ function review() {
   const platforms = currentPlatforms();
   const previous = intent.value;
   if (!previous || !sameIntent(previous, platforms)) {
-    intent.value = { evidenceDraftId: reviewed.evidenceDraftId.value, commonText: content.value, key: crypto.randomUUID(), platforms };
+    intent.value = {
+      commonText: content.value,
+      evidenceDraftId: reviewed.evidenceDraftId.value,
+      key: crypto.randomUUID(),
+      platforms,
+      uploads: new Map(),
+    };
   }
   actionError.value = '';
   notice.value = '';
   confirming.value = true;
-}
-
-function privacyLabel(value: string | boolean | undefined) {
-  return typeof value === 'string' ? tiktokPrivacyLabel(value) : '';
-}
-
-function changePrivacy(value: unknown) {
-  setOption('tiktok', 'privacyLevel', typeof value === 'string' ? value : '');
 }
 
 async function sha256Hex(file: File) {
@@ -1270,45 +1578,43 @@ async function sha256Hex(file: File) {
   return [...digest].map((part) => part.toString(16).padStart(2, '0')).join('');
 }
 
+async function uploadMediaOnce(
+  uploads: Map<File, { id: string; verified: boolean }>,
+  item: SelectedMedia,
+): Promise<string> {
+  let record = uploads.get(item.file);
+  if (!record) {
+    const sha = await sha256Hex(item.file);
+    const metadata = item.kind === 'video'
+      ? {
+        ...(item.durationSec === undefined ? {} : { durationMs: Math.round(item.durationSec * 1000) }),
+        ...(item.height === undefined ? {} : { height: item.height }),
+        ...(item.width === undefined ? {} : { width: item.width }),
+      }
+      : {};
+    const asset = await channelsApi.declareAsset(item.file, sha, item.kind, metadata);
+    record = { id: asset.id, verified: false };
+    uploads.set(item.file, record);
+  }
+  if (!record.verified) {
+    const uploaded = await channelsApi.uploadAsset(record.id, item.file);
+    if (uploaded.status !== 'verified') throw localError($t('gainosChannels.errors.asset'));
+    record.verified = true;
+  }
+  return record.id;
+}
+
 function resetAfterPublish() {
   text.value = '';
   clearAllMedia();
   customText.value = {};
   selectedForms.value = {};
+  pinnedForms.value = {};
   providerOptions.value = {};
   intent.value = null;
 }
 
-async function uploadPlatformAssets(platform: PlatformIntent) {
-  const uploads = platform.uploads ?? [];
-  platform.uploads = uploads;
-  const assetIds: string[] = [];
-  for (const item of platform.media) {
-    let upload = uploads.find((record) => record.file === item.file);
-    if (!upload) {
-      const sha = await sha256Hex(item.file);
-      const metadata = item.kind === 'video'
-        ? {
-          ...(item.durationSec === undefined ? {} : { durationMs: Math.round(item.durationSec * 1000) }),
-          ...(item.height === undefined ? {} : { height: item.height }),
-          ...(item.width === undefined ? {} : { width: item.width }),
-        }
-        : {};
-      const asset = await channelsApi.declareAsset(item.file, sha, item.kind, metadata);
-      upload = { file: item.file, id: asset.id, verified: false };
-      platform.uploads.push(upload);
-    }
-    if (!upload.verified) {
-      const uploaded = await channelsApi.uploadAsset(upload.id, item.file);
-      if (uploaded.status !== 'verified') throw localError($t('gainosChannels.errors.asset'));
-      upload.verified = true;
-    }
-    assetIds.push(upload.id);
-  }
-  return assetIds;
-}
-
-async function confirm() {
+async function confirmPublish() {
   const value = intent.value;
   if (!value || busy.value) return;
   if (!canReview.value || !sameIntent(value, currentPlatforms())) {
@@ -1320,21 +1626,32 @@ async function confirm() {
   actionError.value = '';
   try {
     const platformAssetIds: Record<string, string[]> = {};
-    const platformOptions: Record<string, PublishOptions> = {};
+    const platformOptions: Record<string, PublishOptionsMap> = {};
     for (const platform of value.platforms) {
-      platformAssetIds[platform.provider] = await uploadPlatformAssets(platform);
+      const ids: string[] = [];
+      for (const item of platform.media) {
+        ids.push(await uploadMediaOnce(value.uploads, item));
+      }
+      platformAssetIds[platform.provider] = ids;
       platformOptions[platform.provider] = platform.options;
     }
     const accountIds = value.platforms.flatMap((platform) => platform.accountIds);
     if (intent.value !== value || !sameIntent(value, currentPlatforms())) {
       throw localError($t('gainosChannels.publishing.reviewInvalid'));
     }
-    const receipt = await channelsApi.publish(accountIds, value.commonText, platformAssetIds, platformOptions, value.key, value.evidenceDraftId);
+    const receipt = await channelsApi.publish(
+      accountIds,
+      value.commonText,
+      platformAssetIds,
+      platformOptions,
+      value.key,
+      value.evidenceDraftId,
+    );
     confirming.value = false;
+    justPublished = true;
     resetAfterPublish();
-    notice.value = $t('gainosChannels.publishing.accepted');
-    await history.showBatch(receipt.batchId);
-    await history.load();
+    feedback.message.success($t('gainosChannels.publishing.accepted'));
+    await router.push({ path: '/publishing/history', query: { batchId: receipt.batchId } });
   } catch (error) {
     actionError.value = localMessage(error) || channelError(error);
   } finally {
@@ -1342,532 +1659,675 @@ async function confirm() {
   }
 }
 
-function stateLabel(status: string) {
-  return $t('gainosChannels.state.' + status);
+// —— 防丢稿保护（路由离开 + 浏览器关闭提示） ——
+
+function onBeforeUnload(event: BeforeUnloadEvent) {
+  if (!isDirty.value || justPublished) return;
+  event.preventDefault();
+  event.returnValue = '';
 }
 
-function stateColor(status: string): string | undefined {
-  if (status === 'succeeded') return 'success';
-  if (status === 'failed') return 'error';
-  if (status === 'action_required' || status === 'result_unknown') return 'warning';
-  if (status === 'running' || status === 'preparing' || status === 'uploading' || status === 'submitting') return 'processing';
-}
+onBeforeRouteLeave(() => {
+  if (!isDirty.value || justPublished) return true;
+  return new Promise<boolean>((resolve) => {
+    feedback.confirm({
+      cancelText: $t('gainosChannels.publishing.unsavedLeaveCancel'),
+      content: $t('gainosChannels.publishing.unsavedLeaveContent'),
+      okText: $t('gainosChannels.publishing.unsavedLeaveOk'),
+      okType: 'danger',
+      title: $t('gainosChannels.publishing.unsavedLeaveTitle'),
+      onCancel: () => resolve(false),
+      onOk: () => resolve(true),
+    });
+  });
+});
 
-function formatDate(value: string) {
-  return new Intl.DateTimeFormat(preferences.app.locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
-}
+// —— 历史深链兼容：/publishing?batchId=... 自动跳转至 /publishing/history ——
 
-function accountLabel(id: string) {
-  return accountById(id)?.displayName ?? $t('gainosChannels.targetUnknown');
-}
-
-function errorReason(code: null | string | undefined) {
-  return code ? channelErrorText(code) : '';
-}
-
-function openEngagement(task: PublishRow) {
-  engagementTask.value = task;
-  engagementOpen.value = true;
-}
-
-function formatCompactCount(value: null | number | undefined): string {
-  if (value === null || value === undefined) return '—';
-  return value.toLocaleString(preferences.app.locale);
-}
-
-function handleEngagementUpdated() {
-  void history.load();
-  if (batchId.value) void history.loadBatch();
-}
+watch(
+  () => route.query.batchId,
+  (batchId) => {
+    if (typeof batchId === 'string' && batchId.trim()) {
+      void router.replace({ path: '/publishing/history', query: { ...route.query } });
+    }
+  },
+  { immediate: true },
+);
 
 onMounted(() => {
+  window.addEventListener('beforeunload', onBeforeUnload);
+  const prefill = consumePublishPrefill();
+  if (prefill?.text) {
+    text.value = prefill.text;
+    notice.value = $t('gainosChannels.publishing.prefillLoaded');
+  }
   void ensureLoaded();
   void refresh();
 });
+
 onUnmounted(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload);
+  igProbeSeq += 1;
+  disposeIgCropSession();
   clearAllMedia();
   tiktokRequest += 1;
 });
 </script>
 
 <template>
-  <main class="channel-page mx-auto grid w-full max-w-[1280px] gap-5 px-4 py-5 pb-12 sm:px-6">
-    <header class="flex flex-wrap items-center justify-between gap-3">
-      <h1 class="channel-title m-0 text-2xl font-medium">{{ $t('gainosChannels.publishing.title') }}</h1>
-      <RouterLink v-if="isAdmin && publishing" :to="settingsPath" class="channel-link">
-        {{ $t('gainosChannels.settings.title') }}
-      </RouterLink>
-    </header>
-    <div class="grid min-w-0 gap-5">
-      <section v-if="isAdmin" class="channel-panel grid min-w-0 gap-4 rounded-xl border p-4 sm:p-5" :aria-label="$t('gainosChannels.publishing.compose')">
-        <h2 class="m-0 text-base font-semibold">{{ $t('gainosChannels.publishing.compose') }}</h2>
-        <Alert v-if="notice" :message="notice" type="success" show-icon />
-        <Alert v-if="actionError && !confirming" :message="actionError" type="error" show-icon />
-        <p v-if="!ready" role="status" class="m-0 channel-muted">{{ $t('gainosChannels.loading') }}</p>
-        <Alert v-else-if="!capabilities" :message="$t('gainosChannels.errors.unavailable')" type="warning" show-icon />
-        <Alert v-else-if="!publishing" :message="$t('gainosChannels.publishing.unavailable')" type="info" show-icon />
-        <div v-else-if="!connected.length" class="grid justify-items-start gap-3 py-3">
-          <p class="m-0 channel-muted">{{ $t('gainosChannels.publishing.noAccounts') }}</p>
-          <RouterLink v-if="isAdmin" :to="settingsPath" class="channel-link">{{ $t('gainosChannels.settings.open') }}</RouterLink>
-        </div>
-        <form v-else class="grid gap-4" @submit.prevent="review">
-          <fieldset class="m-0 grid min-w-0 gap-2 border-0 p-0 sm:grid-cols-2 lg:grid-cols-3">
-            <legend class="mb-2 text-sm font-medium">
-              {{ $t('gainosChannels.publishing.chooseTargets', { max: selectionLimit }) }}
-            </legend>
-            <label v-for="account in connected" :key="account.id"
-              class="channel-target flex min-w-0 items-center gap-2 rounded-lg border px-3 py-2">
-              <input v-model="selected" :value="account.id" type="checkbox" :disabled="targetDisabled(account)" />
-              <span class="min-w-0 break-words">
-                <span class="font-medium">{{ account.displayName }}</span>
-                <span class="channel-muted"> · {{ platformLabel(account.provider) }}</span>
-              </span>
-            </label>
-          </fieldset>
+  <main class="pub-page">
+    <!-- 紧凑页头：严格移除右上角「管理渠道账号」快捷入口 -->
+    <GsPage
+      :title="$t('gainosChannels.publishing.title')"
+      :subtitle="$t('gainosChannels.publishing.subtitle')"
+    />
 
-          <ReviewedDraftPicker purpose="social" :options="reviewed.options.value" :active="reviewed.active.value"
-            :edited="reviewed.edited.value" :disabled="busy || !selectedAccounts.length || panels.some(panel => panel.customText)"
-            @choose="reviewed.choose" @clear="reviewed.clear" />
-          <p v-if="reviewed.options.value.length && panels.some(panel => panel.customText)" class="channel-muted">
-            请先关闭平台单独文案，再填入已复核的共同正文。
-          </p>
-          <div class="grid min-w-0 gap-1.5">
-            <label for="channel-publish-text" class="text-sm font-medium">{{ $t('gainosChannels.publishing.sharedText') }}</label>
-            <textarea id="channel-publish-text" v-model="text" :disabled="busy" rows="5" class="channel-field"
-              aria-describedby="channel-publish-count"></textarea>
-            <div id="channel-publish-count" class="flex justify-between gap-3 text-xs channel-muted">
-              <span>{{ $t('gainosChannels.publishing.sharedTextHint') }}</span>
-              <span class="shrink-0">{{ $t('gainosChannels.publishing.charCount', { count: commonCount.toLocaleString(preferences.app.locale) }) }}</span>
-            </div>
-          </div>
+    <Alert v-if="notice" :message="notice" type="success" show-icon closable @close="notice = ''" />
+    <Alert v-if="actionError && !confirming" :message="actionError" type="error" show-icon closable @close="actionError = ''" />
 
-          <div v-if="panels.length" class="grid min-w-0 items-start gap-3 lg:grid-cols-2">
-            <section v-for="panel in panels" :key="panel.provider" :aria-label="platformLabel(panel.provider)"
-              class="channel-platform grid min-w-0 gap-3 rounded-lg border p-4">
-              <header class="flex flex-wrap items-center justify-between gap-2">
-                <h3 class="m-0 text-sm font-semibold">{{ platformLabel(panel.provider) }}</h3>
-                <span class="text-xs channel-muted">
-                  {{ panel.textSize.toLocaleString(preferences.app.locale) }} / {{ panel.maxText.toLocaleString(preferences.app.locale) }}
-                </span>
-              </header>
+    <GsCard v-if="!ready">
+      <p role="status" class="m-0 text-sm text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.loading') }}</p>
+    </GsCard>
 
-              <fieldset v-if="panel.forms.length" class="m-0 grid min-w-0 gap-2 border-0 p-0">
-                <legend class="mb-1 text-xs font-medium channel-muted">{{ $t('gainosChannels.publishing.chooseForm') }}</legend>
-                <div class="flex flex-wrap gap-2">
-                  <label v-for="form in panel.forms" :key="form.form"
-                    class="channel-form inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-sm">
-                    <input type="radio" :name="'channel-form-' + panel.provider" :value="form.form"
-                      :checked="panel.currentForm?.form === form.form" :disabled="busy"
-                      @change="selectForm(panel.provider, form.form)" />
-                    <span>{{ formLabel(panel.provider, form) }}</span>
+    <Alert v-else-if="!capabilities" :message="$t('gainosChannels.errors.unavailable')" type="warning" show-icon />
+
+    <GsCard v-else-if="!publishing">
+      <GsEmpty
+        :title="$t('gainosChannels.publishing.unavailable')"
+        :description="$t('gainosChannels.history.subtitle')"
+      >
+        <template #actions>
+          <Button type="primary" @click="router.push('/publishing/history')">
+            {{ $t('gainosChannels.history.title') }}
+          </Button>
+        </template>
+      </GsEmpty>
+    </GsCard>
+
+    <GsCard v-else-if="!connected.length">
+      <GsEmpty
+        :title="$t('gainosChannels.publishing.title')"
+        :description="isAdmin ? $t('gainosChannels.publishing.noAccountsAdmin') : $t('gainosChannels.publishing.noAccounts')"
+      />
+    </GsCard>
+
+    <!-- 主工作区：@container 响应式双栏（左编辑与配置，右实时预览与核对清单） -->
+    <div v-else class="pub-shell">
+      <div class="pub-layout">
+        <!-- 左栏：公共内容区 + 分平台配置页签 -->
+        <div class="pub-main">
+          <!-- 1. 公共内容区：选账号 + 共用正文 + 共用素材 -->
+          <GsCard padding="20px">
+            <div class="pub-stack">
+              <ChannelAccountPicker
+                :accounts="connected"
+                :selected-ids="selected"
+                :max-selection="selectionLimit"
+                :disabled="busy"
+                :is-disabled-account="targetDisabled"
+                @toggle="toggleAccount"
+                @select-all="selectAllAvailable"
+                @clear="clearSelection"
+              />
+
+              <div class="pub-divider" />
+
+              <!-- 已复核文稿复用 -->
+              <div class="pub-draft-wrap">
+                <ReviewedDraftPicker
+                  purpose="social"
+                  :options="reviewed.options.value"
+                  :active="reviewed.active.value"
+                  :edited="reviewed.edited.value"
+                  :disabled="busy || !selectedAccounts.length || panels.some((panel) => panel.customText)"
+                  @choose="reviewed.choose"
+                  @clear="reviewed.clear"
+                />
+                <p
+                  v-if="reviewed.options.value.length && panels.some((panel) => panel.customText)"
+                  class="m-0 text-xs text-[var(--gs-fg-muted)]"
+                >
+                  {{ $t('gainosChannels.publishing.customTextDisablesDraft') }}
+                </p>
+              </div>
+
+              <!-- 共用正文 -->
+              <div class="pub-field">
+                <div class="pub-field__head">
+                  <label for="channel-publish-text" class="pub-label">
+                    {{ $t('gainosChannels.publishing.sharedText') }}
                   </label>
+                  <span class="pub-count tabular-nums">
+                    {{ $t('gainosChannels.publishing.charCount', { count: commonCount.toLocaleString(preferences.app.locale) }) }}
+                  </span>
                 </div>
-              </fieldset>
-
-              <div class="grid gap-2">
-                <Checkbox :checked="panel.customText" :disabled="busy || !!reviewed.active.value || reviewed.edited.value"
-                  @change="toggleCustomText(panel.provider, $event.target?.checked === true)">
-                  {{ $t('gainosChannels.publishing.customText', { platform: platformLabel(panel.provider) }) }}
-                </Checkbox>
-                <textarea v-if="panel.customText" :value="customText[panel.provider] ?? ''" rows="3" class="channel-field"
-                  :disabled="busy" :aria-label="$t('gainosChannels.publishing.customText', { platform: platformLabel(panel.provider) })"
-                  @input="inputCustomText(panel.provider, $event)"></textarea>
+                <textarea
+                  id="channel-publish-text"
+                  v-model="text"
+                  :disabled="busy"
+                  rows="5"
+                  class="pub-textarea"
+                  :placeholder="$t('gainosChannels.publishing.sharedTextHint')"
+                  aria-describedby="channel-publish-count"
+                ></textarea>
+                <p id="channel-publish-count" class="pub-hint">
+                  {{ $t('gainosChannels.publishing.sharedTextHint') }}
+                </p>
               </div>
 
-              <div v-if="panel.currentForm && panel.currentForm.maxMedia > 0" class="grid min-w-0 gap-1.5">
-                <label :for="'channel-publish-media-' + panel.provider" class="text-sm font-medium">
-                  {{ isVideoForm(panel)
-                    ? $t('gainosChannels.publishing.chooseVideo')
-                    : $t('gainosChannels.publishing.chooseImages') }}
-                </label>
-                <input :id="'channel-publish-media-' + panel.provider" type="file" :accept="acceptFor(panel)"
-                  :multiple="multipleMedia(panel)"
-                  class="channel-field min-w-0" :disabled="busy || panel.probing"
-                  @change="chooseMedia(panel, $event)" />
-                <p class="m-0 text-xs channel-muted">{{ mediaHint(panel) }}</p>
-                <p v-if="panel.probing" class="m-0 text-xs channel-muted" role="status">
-                  {{ $t('gainosChannels.publishing.videoProbing') }}
-                </p>
-                <p v-if="panel.mediaError" class="m-0 text-xs text-[var(--gs-danger-fg)]" role="alert">{{ panel.mediaError }}</p>
-                <ol v-if="panel.media.length" class="m-0 grid list-none gap-2 p-0">
-                  <li v-for="(item, index) in panel.media" :key="item.url"
-                    class="flex min-w-0 flex-wrap items-center gap-2 rounded-md border px-2 py-2">
-                    <span class="shrink-0 text-xs channel-muted">{{ index + 1 }}</span>
-                    <img v-if="item.kind === 'image'" :src="item.url"
-                      :alt="$t('gainosChannels.publishing.mediaPreview')" class="size-12 shrink-0 rounded-md object-cover" />
-                    <video v-else :src="item.url + '#t=0.1'" muted playsinline preload="metadata"
-                      :aria-label="$t('gainosChannels.publishing.mediaPreview')"
-                      class="h-12 w-20 shrink-0 rounded-md bg-black object-contain"></video>
-                    <span class="min-w-0 flex-1 break-all text-xs">
-                      {{ item.file.name }}
-                      <span class="channel-muted">
-                        · {{ byteLabel(item.file.size) }}
-                        <template v-if="item.durationSec !== undefined"> · {{ formatSeconds(item.durationSec) }}</template>
-                      </span>
-                    </span>
-                    <div class="flex shrink-0 items-center gap-1">
-                      <Button v-if="index > 0" type="link" size="small" :disabled="busy"
-                        :aria-label="$t('gainosChannels.publishing.moveUp')"
-                        @click="moveMedia(panel.provider, index, -1)">{{ $t('gainosChannels.publishing.moveUp') }}</Button>
-                      <Button v-if="index < panel.media.length - 1" type="link" size="small" :disabled="busy"
-                        :aria-label="$t('gainosChannels.publishing.moveDown')"
-                        @click="moveMedia(panel.provider, index, 1)">{{ $t('gainosChannels.publishing.moveDown') }}</Button>
-                      <Button type="link" size="small" danger :disabled="busy"
-                        @click="removeMedia(panel.provider, index)">{{ $t('gainosChannels.remove') }}</Button>
+              <!-- 共用素材上传（一次上传，兼容平台自动继承） -->
+              <div class="pub-field">
+                <div class="pub-field__head">
+                  <span class="pub-label">{{ $t('gainosChannels.publishing.sharedMedia') }}</span>
+                  <div class="flex items-center gap-2">
+                    <Button v-if="sharedMedia.length" size="small" type="link" danger :disabled="busy" @click="clearSharedMedia">
+                      {{ $t('gainosChannels.publishing.clearSharedMedia') }}
+                    </Button>
+                    <Button size="small" :disabled="busy || sharedProbing" @click="sharedImageInputRef?.click()">
+                      {{ $t('gainosChannels.publishing.uploadSharedImages') }}
+                    </Button>
+                    <Button size="small" :disabled="busy || sharedProbing" @click="sharedVideoInputRef?.click()">
+                      {{ $t('gainosChannels.publishing.uploadSharedVideo') }}
+                    </Button>
+                    <input
+                      ref="sharedImageInputRef"
+                      type="file"
+                      class="sr-only"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      :disabled="busy"
+                      @change="onSharedFileInput"
+                    />
+                    <input
+                      ref="sharedVideoInputRef"
+                      type="file"
+                      class="sr-only"
+                      accept="video/mp4"
+                      :disabled="busy"
+                      @change="onSharedFileInput"
+                    />
+                  </div>
+                </div>
+
+                <div
+                  class="pub-dropzone"
+                  :class="{ 'is-dragging': draggingShared }"
+                  @dragover.prevent="draggingShared = true"
+                  @dragleave.prevent="draggingShared = false"
+                  @drop.prevent="onSharedDrop"
+                >
+                  <template v-if="!sharedMedia.length">
+                    <IconifyIcon icon="lucide:image-plus" class="size-5 text-[var(--gs-fg-subtle)]" />
+                    <span class="text-xs text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.dropMediaHint') }}</span>
+                  </template>
+                  <div v-else class="pub-shared-grid">
+                    <div v-for="(item, idx) in sharedMedia" :key="`${item.url}-${idx}`" class="pub-shared-item">
+                      <video
+                        v-if="item.kind === 'video'"
+                        :src="item.url"
+                        muted
+                        playsinline
+                        controls
+                        class="pub-shared-thumb"
+                      />
+                      <img v-else :src="item.url" :alt="item.file.name" class="pub-shared-thumb" />
+                      <div class="pub-shared-meta">
+                        <span class="pub-shared-name" :title="item.file.name">{{ item.file.name }}</span>
+                        <Button size="small" type="text" danger :disabled="busy" @click="removeSharedMediaAt(idx)">
+                          {{ $t('gainosChannels.remove') }}
+                        </Button>
+                      </div>
                     </div>
-                  </li>
-                </ol>
-              </div>
-
-              <div v-if="panel.provider === 'x' && (panel.capability.limits?.maxOfficialWebsiteLinks ?? 0) >= 1" class="grid gap-1" data-gs="x-official-link-hint">
-                <p class="m-0 text-xs channel-muted">
-                  {{
-                    panel.capability.limits?.allowedOfficialWebsiteHosts?.length
-                      ? $t('gainosChannels.publishing.xOfficialLinkHintWithHosts', {
-                          hosts: panel.capability.limits.allowedOfficialWebsiteHosts.join(', '),
-                        })
-                      : $t('gainosChannels.publishing.xOfficialLinkHint')
-                  }}
-                </p>
-              </div>
-
-              <div v-if="panel.provider === 'instagram' && panel.currentForm" class="grid gap-2">
-                <p v-if="allowsImages(panel)" class="m-0 text-xs channel-muted">
-                  {{ $t('gainosChannels.publishing.instagramImageHint') }}
-                </p>
-                <p v-else class="m-0 text-xs channel-muted">{{ $t('gainosChannels.publishing.shareToFeedFixed') }}</p>
-                <Checkbox :checked="panel.options.isAiGenerated === true" :disabled="busy"
-                  @change="toggleOption('instagram', 'isAiGenerated', $event.target?.checked === true)">
-                  {{ $t('gainosChannels.publishing.aiGenerated') }}
-                </Checkbox>
-              </div>
-
-              <div v-if="panel.provider === 'tiktok' && panel.currentForm?.contentType === 'video'" class="grid gap-3">
-                <header class="flex flex-wrap items-center justify-between gap-2">
-                  <h4 class="m-0 text-sm font-medium">{{ $t('gainosChannels.publishing.tiktokSettings') }}</h4>
-                  <Button size="small" :loading="panel.settings?.mode === 'loading'" :disabled="busy"
-                    @click="refreshTikTokSettings">{{ $t('gainosChannels.publishing.tiktokSettingsRefresh') }}</Button>
-                </header>
-                <p v-if="panel.settings?.mode === 'loading'" class="m-0 text-xs channel-muted" role="status">
-                  {{ $t('gainosChannels.publishing.tiktokSettingsLoading') }}
-                </p>
-                <Alert v-else-if="panel.settings?.mode === 'blocked'" :message="panel.settings.errorText"
-                  type="warning" show-icon />
-                <RouterLink v-if="panel.settings?.mode === 'blocked' && isAdmin" :to="settingsPath" class="channel-link text-xs">
-                  {{ $t('gainosChannels.settings.open') }}
-                </RouterLink>
-                <template v-else>
-                  <Alert v-if="panel.settings?.mode === 'fallback'" :message="panel.settings.errorText"
-                    type="warning" show-icon />
-                  <div class="grid gap-1.5">
-                    <label :for="'channel-tiktok-visibility-' + panel.provider" class="text-sm font-medium">
-                      {{ $t('gainosChannels.publishing.visibility') }}
-                    </label>
-                    <Select :id="'channel-tiktok-visibility-' + panel.provider"
-                      :value="typeof panel.options.privacyLevel === 'string' ? panel.options.privacyLevel : undefined"
-                      :options="panel.privacyChoices" :disabled="busy" allow-clear
-                      :placeholder="$t('gainosChannels.publishing.privacyRequired')"
-                      @change="changePrivacy" />
                   </div>
-                  <div class="grid grid-cols-2 gap-x-3 gap-y-2">
-                    <Checkbox :checked="panel.options.disableComment === true"
-                      :disabled="busy || panel.settings?.data?.disableComment === true"
-                      @change="toggleOption('tiktok', 'disableComment', $event.target?.checked === true)">
-                      {{ panel.settings?.data?.disableComment === true
-                        ? $t('gainosChannels.publishing.disableCommentsClosed')
-                        : $t('gainosChannels.publishing.disableComments') }}
-                    </Checkbox>
-                    <Checkbox :checked="panel.options.disableDuet === true"
-                      :disabled="busy || panel.settings?.data?.disableDuet === true"
-                      @change="toggleOption('tiktok', 'disableDuet', $event.target?.checked === true)">
-                      {{ panel.settings?.data?.disableDuet === true
-                        ? $t('gainosChannels.publishing.disableDuetClosed')
-                        : $t('gainosChannels.publishing.disableDuet') }}
-                    </Checkbox>
-                    <Checkbox :checked="panel.options.disableStitch === true"
-                      :disabled="busy || panel.settings?.data?.disableStitch === true"
-                      @change="toggleOption('tiktok', 'disableStitch', $event.target?.checked === true)">
-                      {{ panel.settings?.data?.disableStitch === true
-                        ? $t('gainosChannels.publishing.disableStitchClosed')
-                        : $t('gainosChannels.publishing.disableStitch') }}
-                    </Checkbox>
-                    <Checkbox :checked="panel.options.isAiGenerated === true"
-                      :disabled="busy || panel.settings?.data?.isAigcField === false"
-                      @change="toggleOption('tiktok', 'isAiGenerated', $event.target?.checked === true)">
-                      {{ $t('gainosChannels.publishing.aiGenerated') }}
-                    </Checkbox>
-                  </div>
-                  <fieldset class="m-0 grid gap-2 border-0 p-0">
-                    <legend class="mb-1 text-xs font-medium channel-muted">{{ $t('gainosChannels.publishing.brandDisclosure') }}</legend>
-                    <Checkbox :checked="panel.options.brandOrganic === true" :disabled="busy"
-                      @change="toggleOption('tiktok', 'brandOrganic', $event.target?.checked === true)">
-                      {{ $t('gainosChannels.publishing.brandOrganic') }}
-                    </Checkbox>
-                    <Checkbox :checked="panel.options.brandContent === true" :disabled="busy"
-                      @change="toggleOption('tiktok', 'brandContent', $event.target?.checked === true)">
-                      {{ $t('gainosChannels.publishing.brandContent') }}
-                    </Checkbox>
-                  </fieldset>
-                  <p v-if="panel.videoMaxSeconds !== null" class="m-0 text-xs channel-muted">
-                    {{ $t('gainosChannels.publishing.videoMaxDuration', { seconds: formatSeconds(panel.videoMaxSeconds ?? 0) }) }}
-                  </p>
-                </template>
+                </div>
+
+                <p class="pub-hint">{{ $t('gainosChannels.publishing.sharedMediaHint') }}</p>
+                <Alert v-if="sharedMediaError" :message="sharedMediaError" type="error" show-icon />
+                <p v-if="sharedProbing" role="status" class="pub-hint">{{ $t('gainosChannels.publishing.videoProbing') }}</p>
+              </div>
+            </div>
+          </GsCard>
+
+          <!-- 2. 分平台独立配置区（单页签切换，减少同屏噪音） -->
+          <GsCard :title="$t('gainosChannels.publishing.platformConfigTitle')" padding="20px">
+            <div v-if="!panels.length" class="pub-config-empty">
+              <p class="m-0 text-sm text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.platformConfigEmpty') }}</p>
+            </div>
+
+            <div v-else class="pub-config-body">
+              <div class="pub-tabs" role="tablist" :aria-label="$t('gainosChannels.publishing.platformConfigTitle')">
+                <button
+                  v-for="panel in panels"
+                  :key="panel.provider"
+                  type="button"
+                  role="tab"
+                  :aria-selected="activePanel?.provider === panel.provider"
+                  class="pub-tab"
+                  :class="{
+                    'is-active': activePanel?.provider === panel.provider,
+                    'has-error': Boolean(panel.problem),
+                    'has-warn': !panel.problem && Boolean(panel.requirement),
+                  }"
+                  @click="activeProvider = panel.provider"
+                >
+                  <ChannelPlatformIcon :provider="panel.provider" size="sm" />
+                  <span class="pub-tab__label">{{ platformLabel(panel.provider) }}</span>
+                  <span class="pub-tab__count tabular-nums">{{ panel.accountIds.length }}</span>
+                  <span
+                    class="pub-tab__dot"
+                    :class="panel.problem ? 'is-error' : panel.requirement ? 'is-warn' : 'is-ready'"
+                    aria-hidden="true"
+                  />
+                </button>
               </div>
 
-              <p v-if="panel.problem" class="m-0 text-xs text-[var(--gs-danger-fg)]" role="alert">{{ panel.problem }}</p>
-              <p v-else-if="panel.requirement" class="m-0 text-xs channel-muted">{{ panel.requirement }}</p>
-            </section>
-          </div>
-          <div><Button type="primary" html-type="submit" :disabled="!canReview">{{ $t('gainosChannels.publishing.review') }}</Button></div>
-        </form>
-      </section>
-
-      <section class="channel-panel grid min-w-0 content-start gap-3 rounded-xl border p-4 sm:p-5" :aria-label="$t('gainosChannels.history.title')">
-        <header class="flex items-center justify-between gap-2">
-          <h2 class="m-0 text-base font-semibold">{{ $t('gainosChannels.history.title') }}</h2>
-          <Button size="small" :loading="loading" @click="history.load">{{ $t('gainosChannels.refresh') }}</Button>
-        </header>
-        <Alert v-if="listError" :message="listError" type="error" show-icon />
-        <p v-if="!rows.length && !listError" class="m-0 py-3 channel-muted" role="status">
-          {{ $t(loading ? 'gainosChannels.loading' : 'gainosChannels.history.empty') }}
-        </p>
-        <div v-if="rows.length" ref="historyScroller" tabindex="0" class="channel-history-scroll"
-          :aria-label="$t('gainosChannels.history.title')">
-        <ul class="m-0 grid min-w-0 list-none p-0">
-          <li v-for="row in rows" :key="row.taskId" class="channel-history flex min-w-0 items-start justify-between gap-2 py-3"
-              :data-task-id="row.taskId" :data-version="row.resourceVersion">
-            <div class="min-w-0">
-              <button type="button" class="channel-link block max-w-full truncate text-left font-medium" @click="history.showBatch(row.batchId)">
-                {{ row.text || contentTypeLabel(row.contentType) }}
-              </button>
-              <div class="mt-1 break-words text-xs channel-muted">
-                {{ accountLabel(row.channelAccountId) }} · {{ platformLabel(row.provider) }}
-                · {{ contentTypeLabel(row.contentType) }} · {{ formatDate(row.createdAt) }}
-              </div>
-              <div
-                v-if="row.status === 'succeeded' && row.metricsSummary"
-                class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs tabular-nums channel-muted"
-              >
-                <template v-if="row.metricsSummary.asOf">
-                  <span>{{ $t('gainosChannels.engagement.summaryViews', { n: formatCompactCount(row.metricsSummary.viewsCount) }) }}</span>
-                  <span>{{ $t('gainosChannels.engagement.summaryLikes', { n: formatCompactCount(row.metricsSummary.likesCount) }) }}</span>
-                  <span>{{ $t('gainosChannels.engagement.summaryComments', { n: formatCompactCount(row.metricsSummary.commentsCount) }) }}</span>
-                  <span>{{ $t('gainosChannels.engagement.summaryShares', { n: formatCompactCount(row.metricsSummary.sharesCount) }) }}</span>
-                  <Tag v-if="row.metricsSummary.fromSnapshot" class="m-0 text-[11px]">{{ $t('gainosChannels.engagement.snapshotTag') }}</Tag>
-                </template>
-                <span v-else>{{ $t('gainosChannels.engagement.pendingSync') }}</span>
-              </div>
-              <p v-if="row.errorCode" class="mt-1 mb-0 break-words text-xs text-[var(--gs-danger-fg)]">
-                {{ $t('gainosChannels.history.errorReason', { reason: errorReason(row.errorCode) }) }}
-              </p>
-              <p v-else-if="row.warning" class="mt-1 mb-0 break-words text-xs channel-muted">
-                {{ $t('gainosChannels.history.warning', { warning: row.warning }) }}
-              </p>
+              <PlatformSettingsPanel
+                v-if="activePanel"
+                :panel="activePanel"
+                :busy="busy"
+                :raw-custom-text="customText[activePanel.provider] ?? ''"
+                :raw-options="optionsFor(activePanel.provider)"
+                :has-shared-media="sharedMedia.length > 0"
+                :ig-needs-crop="activePanel.provider === 'instagram' && igCompliance?.status === 'needs_crop'"
+                :accept-mimes="acceptFor(activePanel)"
+                :allows-images="allowsImages(activePanel)"
+                :multiple-media="multipleMedia(activePanel)"
+                :media-hint="mediaHint(activePanel)"
+                :x-official-link-hint="activePanel.provider === 'x' ? xOfficialLinkHintFor(activePanel.capability) : ''"
+                :form-label-of="(form) => formLabel(activePanel!.provider, form)"
+                @select-form="(formKey) => selectForm(activePanel!.provider, formKey)"
+                @toggle-custom-text="(enabled) => toggleCustomText(activePanel!.provider, enabled)"
+                @input-custom-text="(val) => inputCustomText(activePanel!.provider, val)"
+                @set-option="(k, v) => setOption(activePanel!.provider, k, v)"
+                @refresh-tik-tok-settings="refreshTikTokSettings"
+                @open-ig-crop="reopenInstagramCrop"
+                @choose-media="(e) => choosePlatformMedia(activePanel!, e)"
+                @restore-shared-media="clearMediaOverride(activePanel!.provider)"
+                @remove-media="(idx) => removePlatformMedia(activePanel!.provider, idx)"
+                @move-media="(idx, delta) => movePlatformMedia(activePanel!.provider, idx, delta)"
+              />
             </div>
-            <div class="flex shrink-0 items-center gap-2">
-              <Button
-                v-if="row.status === 'succeeded'"
-                size="small"
-                @click="openEngagement(row)"
-              >
-                {{ $t('gainosChannels.engagement.openButton') }}
-              </Button>
-              <Tag class="m-0 shrink-0" :color="stateColor(row.status)">{{ stateLabel(row.status) }}</Tag>
-            </div>
-          </li>
-        </ul>
+          </GsCard>
         </div>
-        <nav v-if="page > 1 || nextCursor" class="flex justify-end gap-2" :aria-label="$t('gainosChannels.history.pages')">
-          <Button size="small" :disabled="page < 2 || loading" @click="history.move(-1)">{{ $t('gainosChannels.history.previous') }}</Button>
-          <Button size="small" :disabled="!nextCursor || loading" @click="history.move(1)">{{ $t('gainosChannels.history.next') }}</Button>
-        </nav>
-      </section>
+
+        <!-- 右栏：实时平台效果预览 + 发前核对清单 + 唯一主提交按钮 -->
+        <div class="pub-aside">
+          <PlatformPostPreview
+            :active-panel="activePanel"
+            :panels="panels"
+            :total-targets="selectedAccounts.length"
+            :can-review="canReview"
+            :busy="busy"
+            :account-by-id="accountById"
+            :form-label-of="formLabel"
+            @focus-platform="(provider) => { activeProvider = provider; }"
+            @skip-platform="skipPlatform"
+            @review="review"
+          />
+        </div>
+      </div>
     </div>
-    <Modal v-if="isAdmin" v-model:open="confirming" :title="$t('gainosChannels.publishing.confirmTitleMixed', { count: intent?.platforms.reduce((count, platform) => count + platform.accountIds.length, 0) ?? 0 })"
+
+    <!-- 核对并发布确认弹窗 -->
+    <Modal
+      :open="confirming"
+      :title="$t('gainosChannels.publishing.confirmTitleMixed', { count: intent?.platforms.reduce((n, p) => n + p.accountIds.length, 0) ?? 0 })"
       :ok-text="$t('gainosChannels.publishing.publish')"
-      :cancel-text="$t('gainosChannels.cancel')" :confirm-loading="busy" :mask-closable="!busy" :closable="!busy"
-      :keyboard="!busy" :cancel-button-props="{ disabled: busy }" @ok="confirm">
-      <div v-if="intent" class="grid min-w-0 gap-3">
+      :cancel-text="$t('gainosChannels.cancel')"
+      :confirm-loading="busy"
+      :width="620"
+      @cancel="confirming = false"
+      @ok="confirmPublish"
+    >
+      <div v-if="intent" class="grid gap-3">
         <Alert v-if="actionError" :message="actionError" type="error" show-icon />
-        <section v-for="platform in intent.platforms" :key="platform.provider"
-          class="channel-platform grid min-w-0 gap-2 rounded-lg border p-3">
-          <h3 class="m-0 break-words text-sm font-semibold">
-            {{ platformLabel(platform.provider) }} · {{ platform.accountIds.map(accountLabel).join('、') }}
-          </h3>
-          <div class="flex flex-wrap items-center gap-1 text-xs">
-            <Tag>{{ $t('gainosChannels.publishing.formLabel') }} · {{ platform.formLabel }}</Tag>
-          </div>
-          <p v-if="platform.text" class="m-0 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-sm">{{ platform.text }}</p>
-          <p v-else class="m-0 text-sm channel-muted">{{ $t('gainosChannels.publishing.noText') }}</p>
-          <template v-if="platform.media.length">
-            <ol class="m-0 grid list-none gap-1.5 p-0">
-              <li v-for="(item, index) in platform.media" :key="item.url" class="flex min-w-0 items-center gap-2">
-                <span class="shrink-0 text-xs channel-muted">{{ index + 1 }}</span>
-                <img v-if="item.kind === 'image'" :src="item.url" :alt="$t('gainosChannels.publishing.mediaPreview')"
-                  class="size-10 shrink-0 rounded-md object-cover" />
-                <video v-else :src="item.url + '#t=0.1'" muted playsinline preload="metadata"
-                  :aria-label="$t('gainosChannels.publishing.mediaPreview')"
-                  class="h-10 w-16 shrink-0 rounded-md bg-black object-contain"></video>
-                <span class="min-w-0 break-all text-xs">{{ item.file.name }}
-                  <span v-if="item.durationSec !== undefined" class="channel-muted"> · {{ formatSeconds(item.durationSec) }}</span>
-                </span>
-              </li>
-            </ol>
-          </template>
-          <div class="flex flex-wrap gap-1 text-xs">
-            <template v-if="platform.provider === 'tiktok'">
-              <Tag v-if="platform.options.privacyLevel">{{ $t('gainosChannels.publishing.visibility') }} · {{ privacyLabel(platform.options.privacyLevel) }}</Tag>
-              <Tag v-if="platform.options.disableComment">{{ $t('gainosChannels.publishing.disableComments') }}</Tag>
-              <Tag v-if="platform.options.disableDuet">{{ $t('gainosChannels.publishing.disableDuet') }}</Tag>
-              <Tag v-if="platform.options.disableStitch">{{ $t('gainosChannels.publishing.disableStitch') }}</Tag>
-              <Tag v-if="platform.options.isAiGenerated">{{ $t('gainosChannels.publishing.aiGenerated') }}</Tag>
-              <Tag v-if="platform.options.brandOrganic">{{ $t('gainosChannels.publishing.brandOrganic') }}</Tag>
-              <Tag v-if="platform.options.brandContent">{{ $t('gainosChannels.publishing.brandContent') }}</Tag>
-            </template>
-            <template v-else-if="platform.provider === 'instagram'">
-              <Tag v-if="platform.options.shareToFeed">{{ $t('gainosChannels.publishing.shareToFeed') }}</Tag>
-              <Tag v-if="platform.options.isAiGenerated">{{ $t('gainosChannels.publishing.aiGenerated') }}</Tag>
-            </template>
-          </div>
-        </section>
-      </div>
-    </Modal>
-    <Modal :open="!!batchId" :title="$t('gainosChannels.history.details')" :footer="null" @cancel="history.showBatch(null)">
-      <Alert v-if="detailError" class="mb-3" :message="detailError" type="warning" show-icon />
-      <p v-if="!batch && !detailError" role="status" class="channel-muted">{{ $t('gainosChannels.loading') }}</p>
-      <div v-if="batch" :data-batch-version="batch.resourceVersion" class="grid min-w-0 gap-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <Tag :color="stateColor(batch.status)">{{ stateLabel(batch.status) }}</Tag>
-          <span v-if="batch.summary.result_unknown" class="text-sm channel-muted">
-            {{ $t('gainosChannels.history.unknownCount', { count: batch.summary.result_unknown }) }}
-          </span>
-        </div>
-        <ul class="m-0 grid list-none p-0">
-          <li v-for="task in batch.tasks" :key="task.taskId" class="channel-history flex flex-wrap items-center gap-2 py-3"
-            :data-task-id="task.taskId" :data-version="task.resourceVersion">
-            <span class="min-w-0 flex-1 break-words">
-              {{ accountLabel(task.channelAccountId) }} · {{ platformLabel(task.provider) }}
-              · {{ contentTypeLabel(task.contentType) }}
-              <span v-if="task.errorCode" class="block text-xs text-[var(--gs-danger-fg)]">
-                {{ $t('gainosChannels.history.errorReason', { reason: errorReason(task.errorCode) }) }}
-              </span>
-              <span v-else-if="task.warning" class="block text-xs channel-muted">
-                {{ $t('gainosChannels.history.warning', { warning: task.warning }) }}
-              </span>
+        <div
+          v-for="platform in intent.platforms"
+          :key="platform.provider"
+          class="grid gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-3)] p-3"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <ChannelPlatformIcon :provider="platform.provider" size="sm" />
+              <span class="text-sm font-semibold text-[var(--gs-fg)]">{{ platformLabel(platform.provider) }}</span>
+              <GsTag tone="neutral">{{ platform.formLabel }}</GsTag>
+            </div>
+            <span class="text-xs text-[var(--gs-fg-muted)]">
+              {{ platform.accountIds.map((id) => accountById(id)?.displayName ?? $t('gainosChannels.targetUnknown')).join('、') }}
             </span>
-            <Tag :color="stateColor(task.status)">{{ stateLabel(task.status) }}</Tag>
-            <Button v-if="isAdmin && task.status === 'result_unknown'" size="small" :loading="actingOn === task.taskId"
-              :disabled="!!actingOn" @click="history.reconcile(task.taskId)">
-              {{ $t('gainosChannels.history.checkResult') }}
-            </Button>
-            <Button v-if="task.status === 'succeeded'" size="small" @click="openEngagement(task)">
-              {{ $t('gainosChannels.engagement.openButton') }}
-            </Button>
-            <a v-if="task.resultUrl" class="channel-link" :href="task.resultUrl" target="_blank" rel="noopener noreferrer">
-              {{ $t('gainosChannels.history.viewPost') }}
-            </a>
-          </li>
-        </ul>
+          </div>
+          <p class="m-0 line-clamp-3 whitespace-pre-wrap break-words text-xs text-[var(--gs-fg-2)]">
+            {{ platform.text || $t('gainosChannels.publishing.noText') }}
+          </p>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <GsTag v-if="platform.media.length" tone="neutral">
+              {{ platform.media[0]?.kind === 'video' ? $t('gainosChannels.publishing.formVideo') : $t('gainosChannels.publishing.formImage') }} × {{ platform.media.length }}
+            </GsTag>
+            <GsTag
+              v-for="chip in summarizePlatformOptions(platform.provider, platform.options, true)"
+              :key="chip.key"
+              tone="info"
+            >
+              {{ chip.label }}
+            </GsTag>
+          </div>
+        </div>
       </div>
     </Modal>
+
+    <!-- Instagram 合规裁剪预览确认弹窗（S-129） -->
     <Modal
       :open="Boolean(igCropSession)"
       :title="$t('gainosChannels.publishing.igCropTitle')"
       :ok-text="$t('gainosChannels.publishing.igCropConfirm')"
       :cancel-text="$t('gainosChannels.cancel')"
-      :ok-button-props="{ disabled: !igCropSession?.rendered || igCropSession?.rendering, 'data-gs': 'ig-crop-confirm' } as Record<string, unknown>"
-      width="640px"
+      :ok-button-props="{ disabled: !igCropSession?.rendered || igCropSession?.rendering }"
+      :width="640"
+      @cancel="cancelIgCropSession"
       @ok="confirmIgCropCopy"
-      @cancel="disposeIgCropSession"
     >
-      <div v-if="igCropSession" class="grid gap-3" data-gs="ig-crop-preview-modal">
-        <Alert
-          type="info"
-          show-icon
-          :message="$t('gainosChannels.publishing.igCropExplain', {
-            width: igCropSession.assessment.width,
+      <div v-if="igCropSession" class="grid gap-3">
+        <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
+          {{ $t('gainosChannels.publishing.igCropExplain', {
             height: igCropSession.assessment.height,
-          })"
-        />
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-medium channel-muted">{{ $t('gainosChannels.publishing.igCropRatioLabel') }}</span>
+            width: igCropSession.assessment.width,
+          }) }}
+        </p>
+        <Alert v-if="igCropSession.error" :message="igCropSession.error" type="error" show-icon />
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="font-medium text-[var(--gs-fg)]">{{ $t('gainosChannels.publishing.igCropRatioLabel') }}</span>
           <Button
             v-for="preset in INSTAGRAM_CROP_PRESETS"
             :key="preset.key"
             size="small"
             :type="igCropSession.preset === preset.key ? 'primary' : 'default'"
-            :data-gs="'ig-crop-preset-' + preset.key"
+            :disabled="igCropSession.rendering"
             @click="regenerateIgCropPreview(preset.key, igCropSession.anchor)"
           >
             {{ preset.ratioLabel }}
           </Button>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-medium channel-muted">{{ $t('gainosChannels.publishing.igCropAnchorLabel') }}</span>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="font-medium text-[var(--gs-fg)]">{{ $t('gainosChannels.publishing.igCropAnchorLabel') }}</span>
           <Button
             v-for="anchor in (['top', 'center', 'bottom'] as const)"
             :key="anchor"
             size="small"
             :type="igCropSession.anchor === anchor ? 'primary' : 'default'"
-            :data-gs="'ig-crop-anchor-' + anchor"
+            :disabled="igCropSession.rendering"
             @click="regenerateIgCropPreview(igCropSession.preset, anchor)"
           >
-            {{ $t('gainosChannels.publishing.igCropAnchor.' + anchor) }}
+            {{ $t(`gainosChannels.publishing.igCropAnchor.${anchor}`) }}
           </Button>
         </div>
-        <Alert v-if="igCropSession.error" type="error" show-icon :message="igCropSession.error" />
         <div class="grid grid-cols-2 gap-3">
-          <div class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] p-2">
-            <span class="text-xs font-medium channel-muted">
-              {{ $t('gainosChannels.publishing.igCropOriginal') }}
-              · {{ igCropSession.assessment.width }}×{{ igCropSession.assessment.height }}
-              · {{ byteLabel(igCropSession.originalFile.size) }}
-            </span>
-            <img :src="igCropSession.originalUrl" :alt="$t('gainosChannels.publishing.igCropOriginal')"
-              class="max-h-56 w-full rounded object-contain bg-black/5" />
+          <div class="grid gap-1.5">
+            <span class="text-xs font-medium text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.igCropOriginal') }}</span>
+            <img :src="igCropSession.originalUrl" :alt="$t('gainosChannels.publishing.igCropOriginal')" class="max-h-56 w-full rounded-lg border border-[var(--gs-border)] object-contain" />
           </div>
-          <div class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] p-2">
-            <span class="text-xs font-medium text-[var(--gs-fg)]" data-gs="ig-crop-output-meta">
-              {{ $t('gainosChannels.publishing.igCropCompliantCopy') }}
-              <template v-if="igCropSession.rendered">
-                · {{ igCropSession.rendered.width }}×{{ igCropSession.rendered.height }}
-                · {{ byteLabel(igCropSession.rendered.sizeBytes) }}
-              </template>
-            </span>
-            <img v-if="igCropSession.rendered" :src="igCropSession.rendered.previewUrl"
+          <div class="grid gap-1.5">
+            <span class="text-xs font-medium text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.igCropCompliantCopy') }}</span>
+            <img
+              v-if="igCropSession.rendered"
+              :src="igCropSession.rendered.previewUrl"
               :alt="$t('gainosChannels.publishing.igCropCompliantCopy')"
-              data-gs="ig-crop-preview-img"
-              class="max-h-56 w-full rounded object-contain bg-black/5" />
-            <p v-else class="m-0 py-10 text-center text-xs channel-muted">{{ $t('gainosChannels.loading') }}</p>
+              class="max-h-56 w-full rounded-lg border border-[var(--gs-border)] object-contain"
+            />
+            <div v-else class="grid h-44 place-items-center rounded-lg border border-[var(--gs-border)] text-xs text-[var(--gs-fg-muted)]">
+              {{ $t('gainosChannels.loading') }}
+            </div>
           </div>
         </div>
       </div>
     </Modal>
-    <PostEngagementDrawer
-      v-model:open="engagementOpen"
-      :task="engagementTask"
-      :account-name="engagementTask ? accountLabel(engagementTask.channelAccountId) : ''"
-      :is-admin="isAdmin"
-      :refresh-signal="engagementRefreshSignal"
-      @updated="handleEngagementUpdated"
-    />
   </main>
 </template>
 
 <style scoped>
-.channel-page, .channel-title { color: var(--gs-fg); }
-.channel-panel { border-color: var(--gs-border); background: var(--gs-surface); box-shadow: var(--gs-shadow-xs); }
-.channel-field { width: 100%; border: 1px solid var(--gs-border); border-radius: 8px; padding: 8px 10px; background: var(--gs-surface); color: var(--gs-fg); }
-.channel-field:focus-visible, .channel-link:focus-visible { outline: 2px solid var(--gs-accent); outline-offset: 3px; }
-.channel-link { color: var(--gs-accent); text-decoration: underline; text-underline-offset: 2px; }
-.channel-muted { color: var(--gs-fg-2); }
-.channel-target { border-color: var(--gs-border); }
-.channel-target:focus-within { outline: 2px solid var(--gs-accent); outline-offset: 3px; }
-.channel-form { border-color: var(--gs-border); }
-.channel-form:focus-within { outline: 2px solid var(--gs-accent); outline-offset: 2px; }
-.channel-history { border-top: 1px solid var(--gs-border); }
-.channel-platform { border-color: var(--gs-border); }
-.channel-history-scroll { height: min(18rem, 50vh); overflow-y: auto; scrollbar-gutter: stable; padding-right: 0.5rem; }
-.channel-history-scroll:focus-visible { outline: 2px solid var(--gs-accent); outline-offset: 2px; }
-.channel-field::file-selector-button { margin-right: 8px; border: 0; border-radius: 4px; background: var(--gs-surface-2); color: var(--gs-fg); padding: 4px 8px; }
+.pub-page {
+  margin: 0 auto;
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  max-width: var(--gs-page-max);
+  padding: 0 var(--gs-page-pad) 48px;
+}
+
+.pub-shell {
+  container-type: inline-size;
+  min-width: 0;
+}
+
+.pub-layout {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+@container (min-width: 960px) {
+  .pub-layout {
+    grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.92fr);
+  }
+
+  .pub-aside {
+    position: sticky;
+    top: 16px;
+  }
+}
+
+.pub-main,
+.pub-aside {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.pub-stack {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.pub-divider {
+  height: 1px;
+  background: var(--gs-divider);
+}
+
+.pub-draft-wrap {
+  display: grid;
+  gap: 6px;
+}
+
+.pub-field {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pub-field__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pub-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--gs-fg);
+}
+
+.pub-count {
+  font-size: 12px;
+  color: var(--gs-fg-muted);
+}
+
+.pub-textarea {
+  width: 100%;
+  min-height: 118px;
+  padding: 12px 14px;
+  border: 1px solid var(--gs-border);
+  border-radius: 10px;
+  background: var(--gs-surface);
+  color: var(--gs-fg);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.6;
+  resize: vertical;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.pub-textarea:focus-visible {
+  outline: none;
+  border-color: var(--gs-accent);
+  box-shadow: var(--gs-shadow-focus);
+}
+
+.pub-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--gs-fg-muted);
+}
+
+.pub-dropzone {
+  display: grid;
+  place-items: center;
+  gap: 8px;
+  min-height: 84px;
+  padding: 14px;
+  border: 1px dashed var(--gs-border-strong);
+  border-radius: 10px;
+  background: var(--gs-surface-3);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.pub-dropzone.is-dragging {
+  border-color: var(--gs-accent);
+  background: var(--gs-accent-soft);
+}
+
+.pub-shared-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.pub-shared-item {
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--gs-border);
+  border-radius: 8px;
+  background: var(--gs-surface);
+}
+
+.pub-shared-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--gs-surface-2);
+}
+
+.pub-shared-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pub-shared-name {
+  font-size: 11px;
+  color: var(--gs-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pub-config-empty {
+  padding: 16px 0;
+}
+
+.pub-config-body {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.pub-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--gs-border);
+}
+
+.pub-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid var(--gs-border);
+  border-radius: 9px;
+  background: var(--gs-surface);
+  color: var(--gs-fg-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.pub-tab:hover {
+  border-color: var(--gs-border-strong);
+  color: var(--gs-fg);
+}
+
+.pub-tab.is-active {
+  border-color: var(--gs-accent);
+  background: color-mix(in srgb, var(--gs-accent-soft) 50%, var(--gs-surface));
+  color: var(--gs-fg);
+  font-weight: 600;
+  box-shadow: var(--gs-shadow-xs);
+}
+
+.pub-tab:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 2px;
+}
+
+.pub-tab__count {
+  padding: 0 6px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--gs-surface-2);
+  color: var(--gs-fg-muted);
+}
+
+.pub-tab__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.pub-tab__dot.is-ready {
+  background: var(--gs-success);
+}
+
+.pub-tab__dot.is-warn {
+  background: var(--gs-warn);
+}
+
+.pub-tab__dot.is-error {
+  background: var(--gs-danger);
+}
 </style>
