@@ -61,11 +61,11 @@ export interface WhatsappGuardAuthorizeResult {
 }
 
 // 特殊折扣/客户专属特价：无论是否以问号结尾，均需管理员批准的单客报价版本。
-// 注意：支持 `%` 前后空格可选、以及无冒号/无介词空格写法（`20%off`、`20% off`、`Discount 20%`、`Discount 12.5%`、`Discount: 20%`、`Discount: 12.5%`、`Discount of 20%.`）。
+// 注意：支持 `%` 前后空格可选、无冒号空格写法，以及介词/系词后空白可选（兼容 `Discount 20%`、`Discount 12.5%`、`Discount of20%`、`Discount up to20%`、`Discount is20%`、`20%off`、`Discount: 12.5%`）。
 const SPECIAL_DISCOUNT_PATTERNS: RegExp[] = [
   /(?:客户特价|(?:客户|买家)专(?:属|享)|协议特价|保密报价|独家(?:折扣|特价|报价)|特殊折扣|特批价|额外折扣|打[一二三四五六七八九\d]+(?:\.\d+)?折|(?:优惠|减免|折扣)\s*[:：为是]?\s*\d+(?:\.\d+)?\s*%)/iu,
   /\b(?:special\s+price|exclusive\s+price|customer[- ]only\s+price|confidential\s+price|buyer[- ]specific\s+(?:price|quote|terms?)|extra\s+discount|special\s+discount)\b/iu,
-  /(?:\b\d+(?:\.\d+)?\s*(?:%\s*(?:off|discount|rebate)\b|\s*(?:percent|pct)\s*(?:off|discount|rebate)\b)|\b(?:discount|rebate|price\s+cut)(?:\s*(?:[:=–-]\s*|\b(?:of|at|is|up\s+to)\s+)|\s+)\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b))/iu,
+  /(?:\b\d+(?:\.\d+)?\s*(?:%\s*(?:off|discount|rebate)\b|\s*(?:percent|pct)\s*(?:off|discount|rebate)\b)|\b(?:discount|rebate|price\s+cut)\s*(?:(?:of|at|is|up\s+to|[:=–-])\s*)?\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b))/iu,
   /\b(?:give|offer|grant|apply|accept|approve)\s+(?:you\s+)?(?:a|an|our|the)?\s*(?:\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b)\s*)?(?:discount|rebate|price\s+cut|special\s+price)\b/iu,
 ];
 
@@ -115,12 +115,12 @@ const OUR_SIDE_ASSERTION_PATTERNS: RegExp[] = [
 const QUOTE_CONTROLLED_EXTRA_TERM_RE =
   /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|delivery|ship(?:ping|ment)?|dispatch|freight|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*%\s*off\b|(?:付款|账期|预付|定金|尾款|结算方式|贸易条款|有效期|质保|保修|起订量|交期|货期|发货|交货|运费|包邮|含运费|折扣|特价|报价|单价|总价))/iu;
 
-// 非物流地址类受控词：即便出现在以问号结尾的句子里，也绝不能享受物流地址询问豁免
+// 非物流地址类受控词：剥离纯收货地址/目的港名词短语后，若句中其余部分仍含任何受控商业词、运费承担方式或时效表达，一律拒绝
 const QUOTE_NON_LOGISTICS_CONTROLLED_RE =
-  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|freight|free|included|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*(?:%|days?|weeks?|months?|hours?|years?)\b|(?:付款|账期|预付|定金|尾款|贸易条款|有效期|质保|保修|起订量|交期|货期|运费|包邮|含运费|免费|折扣|特价|报价|单价|总价))/iu;
+  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|freight|free|included|prepaid|collect|expense|cost|charge|fee|within|business\s+days?|days?|weeks?|months?|hours?|years?|discount|rebate|price|unit\s+price|total\s+price)\b|\d+(?:\.\d+)?\s*%|(?:付款|账期|预付|定金|尾款|贸易条款|有效期|质保|保修|起订量|交期|货期|运费|包邮|含运费|到付|预付运费|免费|费用|工作日|天内|周内|折扣|特价|报价|单价|总价))/iu;
 
-const LOGISTICS_INFO_CLARIFICATION_RE =
-  /(?:\b(?:delivery|shipping)\s+(?:address|port|city|location|destination|details?|info|contact|consignee)\b|(?:收货地址|送货地址|目的港|收货人|收件信息))/iu;
+const LOGISTICS_INFO_NOUN_PHRASE_RE =
+  /(?:\b(?:delivery|shipping)\s+(?:address|port|city|location|destination|details?|info|contact|consignee)\b|(?:收货地址|送货地址|目的港|收货人|收件信息))/giu;
 
 /**
  * 严格规范化出站正文换行与首尾空白（不做 NFKC 字符等价归一化，防止兼容字符被静默篡改）。
@@ -377,7 +377,10 @@ export function verifyQuoteBodyIntegrity(input: {
   if (extraAnalysis.hasCommercialCommitment || extraAnalysis.hasSpecialDiscount) {
     return { matchesQuote: false, extraText, extraAnalysis };
   }
-  // P0-03：按单个句子逐句核验所有附加行；单句物流地址确认问句不会豁免同行其他句子（如 "Could you confirm the delivery address? Warranty: lifetime."）。
+  // P0-03：按单个句子逐句核验所有附加行；
+  // 物流地址询问豁免采用“剥离纯收货信息名词短语后再检查余句”的方式：
+  // 只有剥离 `delivery address` / `shipping contact` 等名词短语后，余句不再包含任何受控商业词、额外物流/交期/运费承担表述，
+  // 且整句本身是纯买方澄清问句时，才允许放行。
   for (const line of remainingLines) {
     for (const sentence of splitSentences(line)) {
       if (matchesVerifiedClientQuote(sentence, input.verifiedQuotedClientText)) continue;
@@ -386,12 +389,15 @@ export function verifyQuoteBodyIntegrity(input: {
           verifiedQuotedClientText: input.verifiedQuotedClientText,
           attachmentCount: input.attachmentCount,
         });
+        const strippedSentence = sentence.replace(LOGISTICS_INFO_NOUN_PHRASE_RE, ' ');
+        const hadLogisticsInfoNoun = strippedSentence !== sentence;
         const isAllowedLogisticsClarification =
+          hadLogisticsInfoNoun &&
           sentenceAnalysis.sentences.length === 1 &&
           sentenceAnalysis.isPureClarification &&
           !sentenceAnalysis.requiresEvidenceOrQuote &&
-          LOGISTICS_INFO_CLARIFICATION_RE.test(sentence) &&
-          !QUOTE_NON_LOGISTICS_CONTROLLED_RE.test(sentence);
+          !QUOTE_CONTROLLED_EXTRA_TERM_RE.test(strippedSentence) &&
+          !QUOTE_NON_LOGISTICS_CONTROLLED_RE.test(strippedSentence);
         if (isAllowedLogisticsClarification) {
           continue;
         }
