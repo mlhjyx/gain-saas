@@ -81,9 +81,30 @@ function emailValue(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
-function containsCompanyEmail(value: unknown, email: string): boolean {
-  return records(value).some(channel => channel.channel === 'email' &&
-    channel.status === 'VALID' && emailValue(channel.value) === email);
+function containsCompanyEmail(value: unknown, buyerCompanyId: string, email: string): boolean {
+  return records(value).some(channel => {
+    const itemCompanyId = followupUuid(channel.company_id ?? channel.companyId);
+    return channel.channel === 'email' &&
+      channel.email_type !== 'personal' &&
+      channel.status === 'VALID' &&
+      channel.subject_verified !== false &&
+      (!itemCompanyId || itemCompanyId === buyerCompanyId) &&
+      !channel.review &&
+      followupRecord(channel.suppression)?.suppressed !== true &&
+      emailValue(channel.value) === email;
+  });
+}
+
+/** 快照仅核对是否为同一公司邮箱（值与归属一致），核验状态以实时包为准。 */
+function containsDeliveredCompanyEmail(value: unknown, buyerCompanyId: string, email: string): boolean {
+  return records(value).some(channel => {
+    const itemCompanyId = followupUuid(channel.company_id ?? channel.companyId);
+    return channel.channel === 'email' &&
+      channel.email_type !== 'personal' &&
+      channel.subject_verified !== false &&
+      (!itemCompanyId || itemCompanyId === buyerCompanyId) &&
+      emailValue(channel.value) === email;
+  });
 }
 
 function hasDeliveredContact(snapshot: Record<string, unknown>, id: string): boolean {
@@ -335,14 +356,14 @@ export class FollowupDraftEvidenceService {
       companyName: draft.companyName, countryCode: draft.countryCode,
     }, draft.contactRef, email, touch.delivery);
     const pkg = await this.readPackage(touch.delivery);
-    if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, email)) rejectLink();
+    if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, touch.delivery.engagement.buyerCompanyId, email)) rejectLink();
     return { ...verified, touchId: touch.id };
   }
 
   requireCurrentLink(selection: Selection & { delivery: ProjectedDelivery }, email: string) {
     const snapshot = checkedSnapshot(selection.delivery);
     if (selection.contactId ? !hasDeliveredContact(snapshot, selection.contactId)
-      : !containsCompanyEmail(snapshot.company_channels, email)) rejectLink();
+      : !containsDeliveredCompanyEmail(snapshot.company_channels, selection.delivery.engagement.buyerCompanyId, email)) rejectLink();
   }
 
   async recheckDraft(tx: Prisma.TransactionClient, workspaceId: string, selection: VerifiedSelection) {

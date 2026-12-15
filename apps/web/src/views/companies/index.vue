@@ -555,7 +555,8 @@ function runNextStep(): void {
   if (!company) return;
   switch (nextStep.value.action) {
     case 'edit': {
-      openEdit(company);
+      if (isAdmin.value) openEdit(company);
+      else openSuggestProfile(company);
       break;
     }
     case 'facts': {
@@ -599,7 +600,10 @@ function onPrimaryMenu(info: { key: number | string }): void {
 
 function relatedMenuItems(company: CompanyProfile): Array<{ key: string; label: string }> {
   const items: Array<{ key: string; label: string }> = [];
-  if (company.status === 'DRAFT') items.push({ key: 'edit', label: profileEditLabel.value });
+  if (isAdmin.value && company.status === 'DRAFT') items.push({ key: 'edit', label: profileEditLabel.value });
+  if (!isAdmin.value && company.id) {
+    items.push({ key: 'suggest', label: $t('gainosOb.setup.suggestProfileBtn') });
+  }
   if (marketContext.value) items.push({ key: 'market', label: $t('gainos.companies.marketCandidates') });
   if (isAdmin.value && company.id) {
     items.push({ key: 'suggestions', label: $t('gainos.companies.reviewProfileSuggestions') });
@@ -616,6 +620,7 @@ function relatedMenuItems(company: CompanyProfile): Array<{ key: string; label: 
 function onRelatedMenu(info: { key: number | string }, company: CompanyProfile): void {
   const key = String(info.key);
   if (key === 'edit') openEdit(company);
+  if (key === 'suggest') openSuggestProfile(company);
   if (key === 'market') openMarketCandidates(company);
   if (key === 'recompute') void recomputeUnderstanding(company);
   if (key === 'suggestions' && isAdmin.value) profileSuggestionsCompanyId.value = company.id ?? null;
@@ -630,12 +635,16 @@ function onRelatedMenu(info: { key: number | string }, company: CompanyProfile):
 /** 关联公司卡片的主操作：有待审/已通过事实就去看档案，否则先补全资料。 */
 function relatedPrimaryAction(company: CompanyProfile): void {
   if (company.status === 'REVIEW' || company.status === 'ACTIVE') showFacts(company);
-  else openEdit(company);
+  else if (!isAdmin.value) openSuggestProfile(company);
+  else if (company.status === 'DRAFT') openEdit(company);
+  else showFacts(company);
 }
 function relatedPrimaryLabel(company: CompanyProfile): string {
-  return company.status === 'REVIEW' || company.status === 'ACTIVE'
-    ? $t('gainos.companies.openFacts')
-    : profileEditLabel.value;
+  if (company.status === 'REVIEW' || company.status === 'ACTIVE') {
+    return $t('gainos.companies.openFacts');
+  }
+  if (!isAdmin.value) return profileEditLabel.value;
+  return company.status === 'DRAFT' ? profileEditLabel.value : $t('gainos.companies.openFacts');
 }
 
 function addRelatedCompany(): void {
@@ -1644,10 +1653,11 @@ async function recomputeUnderstanding(company: CompanyProfile): Promise<void> {
 
 // ── 档案编辑 / 软删除 / 自动找官网（2026-11-03）─────────────────────────────
 const editOpen = ref(false);
+const editMode = ref<'edit' | 'suggest'>('edit');
 const editCompany = ref<CompanyProfile | null>(null);
 const editSaving = ref(false);
 const editError = ref<string | null>(null);
-const editForm = reactive({ name: '', website: '', industry: '', businessEmail: '', markets: '' });
+const editForm = reactive({ name: '', website: '', industry: '', businessEmail: '', markets: '', note: '' });
 const editIndustryCode = ref<string | undefined>(undefined);
 const editCustomIndustry = ref(false);
 const editIndustryLoading = ref(false);
@@ -1685,17 +1695,15 @@ const candidatesError = ref<string | null>(null);
 const deletingId = ref<string | null>(null);
 const startingUnderstandingId = ref<string | null>(null);
 
-function openEdit(company: CompanyProfile): void {
-  if (company.status !== 'DRAFT') {
-    error.value = { title: $t('gainos.companies.editNotAllowed') };
-    return;
-  }
+function populateEditModal(company: CompanyProfile, mode: 'edit' | 'suggest'): void {
+  editMode.value = mode;
   editCompany.value = company;
   editForm.name = company.name ?? '';
   editForm.website = company.website ?? '';
   editForm.industry = company.industry ?? '';
   editForm.businessEmail = company.businessEmail ?? '';
   editForm.markets = (company.targetMarkets ?? []).join(', ');
+  editForm.note = '';
   const initialCode = company.industryCode?.trim() || undefined;
   const initialLabel = (company.industry ?? '').trim();
   editInitialIndustry = { code: initialCode, label: initialLabel };
@@ -1712,6 +1720,23 @@ function openEdit(company: CompanyProfile): void {
       if (editIndustryEpoch === epoch) editIndustryLoading.value = false;
     });
   }
+}
+
+function openSuggestProfile(company: CompanyProfile): void {
+  if (!company.id) return;
+  populateEditModal(company, 'suggest');
+}
+
+function openEdit(company: CompanyProfile): void {
+  if (!isAdmin.value) {
+    openSuggestProfile(company);
+    return;
+  }
+  if (company.status !== 'DRAFT') {
+    error.value = { title: $t('gainos.companies.editNotAllowed') };
+    return;
+  }
+  populateEditModal(company, 'edit');
 }
 
 function parseMarkets(raw: string): string[] | null {
@@ -1798,15 +1823,17 @@ async function saveEdit(): Promise<void> {
   const businessEmail = editForm.businessEmail.trim();
   if (businessEmail && businessEmail !== company.businessEmail) payload.businessEmail = businessEmail;
   if (markets.join(',') !== (company.targetMarkets ?? []).join(',')) payload.targetMarkets = markets;
-  if (Object.keys(payload).length === 0) {
+  const suggesting = editMode.value === 'suggest' || !isAdmin.value;
+  const note = suggesting ? editForm.note.trim() : '';
+  if (Object.keys(payload).length === 0 && !note) {
     editError.value = $t('gainos.companies.profileNoChanges');
     return;
   }
   const websiteNewlySet = !company.website && Boolean(website);
   editSaving.value = true;
   try {
-    if (!isAdmin.value) {
-      if (company.status === 'DRAFT' && company.version !== undefined) {
+    if (suggesting) {
+      if (company.status === 'DRAFT' && company.version !== undefined && !note) {
         await gainosApi.submitCompanyProfileSuggestion(companyId, {
           ...payload,
           expectedVersion: company.version,
@@ -1814,6 +1841,7 @@ async function saveEdit(): Promise<void> {
       } else {
         await gainosApi.submitOnboardingSuggestion({
           ...payload,
+          ...(note ? { note } : {}),
           companyId,
           ...(company.version !== undefined ? { expectedVersion: company.version } : {}),
           kind: 'profile_update',
@@ -2750,7 +2778,7 @@ onUnmounted(() => {
             <Button
               v-else-if="primaryCompany.id"
               data-gs="member-suggest-profile-btn"
-              @click="openEdit(primaryCompany)"
+              @click="openSuggestProfile(primaryCompany)"
             >
               {{ $t('gainosOb.setup.suggestProfileBtn') }}
             </Button>
@@ -4016,14 +4044,14 @@ onUnmounted(() => {
     <Modal
       v-model:open="editOpen"
       :confirm-loading="editSaving"
-      :ok-text="$t(isAdmin ? 'gainos.companies.save' : 'gainos.companies.submitProfileSuggestion')"
-      :title="$t(isAdmin ? 'gainos.companies.editTitle' : 'gainos.companies.suggestProfile')"
+      :ok-text="$t(editMode === 'edit' ? 'gainos.companies.save' : 'gainos.companies.submitProfileSuggestion')"
+      :title="$t(editMode === 'edit' ? 'gainos.companies.editTitle' : 'gainos.companies.suggestProfile')"
       :width="640"
-      data-gs="company-edit"
+      :data-gs="editMode === 'edit' ? 'company-edit' : 'company-suggest'"
       @ok="saveEdit"
     >
       <div class="co-form">
-        <p class="co-muted">{{ $t(isAdmin ? 'gainos.companies.editHint' : 'gainos.companies.suggestProfileHint') }}</p>
+        <p class="co-muted">{{ $t(editMode === 'edit' ? 'gainos.companies.editHint' : 'gainos.companies.suggestProfileHint') }}</p>
         <label class="co-field">
           <span>{{ $t('gainos.companies.name') }}</span>
           <Input v-model:value="editForm.name" :maxlength="200" type="text" />
@@ -4106,6 +4134,16 @@ onUnmounted(() => {
           <Input
             v-model:value="editForm.markets"
             :placeholder="$t('gainos.companies.targetMarketsPlaceholder')"
+          />
+        </label>
+        <label v-if="editMode === 'suggest'" class="co-field">
+          <span>{{ $t('gainosOb.setup.memberSuggestNote') }}</span>
+          <Input.TextArea
+            v-model:value="editForm.note"
+            :maxlength="500"
+            :rows="2"
+            :placeholder="$t('gainosOb.setup.memberSuggestNotePlaceholder')"
+            data-gs="suggest-profile-note"
           />
         </label>
         <Alert v-if="editError" :message="editError" role="alert" show-icon type="error" />

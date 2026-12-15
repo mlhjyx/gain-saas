@@ -13,7 +13,19 @@
     "unassigned": "待领取或指派负责人",
     "inactive": "原负责人已不在本空间的有效成员中",
     "mine": "负责人 · 我",
-    "assigned": "负责人 · 成员 {member}"
+    "assigned": "负责人 · {member}"
+  },
+  "ownerActions": {
+    "claim": "领取跟进",
+    "assign": "指派负责人",
+    "reassign": "更改负责人",
+    "confirmAssign": "确认指派",
+    "clearOwner": "取消指派",
+    "cancel": "取消",
+    "selectMember": "选择本空间活跃成员",
+    "claimed": "已领取该条跟进，现在可以继续建稿",
+    "assigned": "已更新跟进负责人",
+    "cleared": "已取消跟进负责人"
   },
   "pendingPlan": "上游尚未提供联系方案，可以人工核验。",
   "noPlan": "尚无可用的联系方案，需人工核验。",
@@ -43,6 +55,9 @@
   "screening": "尚未通过当前筛查，请先查看筛查结果。",
   "disabled": "来源关联暂不可用，请保留所选交付。",
   "admin": "请由管理员核验收件人并关联草稿。",
+  "claimOrAssignToDraft": "请先领取本条跟进，或由管理员指派负责人后再建稿。",
+  "assignedToOther": "该跟进已由其他成员负责，仅负责人或管理员可建稿。",
+  "personalContactAdminOnly": "当前交付仅含具名个人邮箱，请由管理员核验收件人并建稿。",
   "inactiveOwner": "请先核对本空间内的负责人。",
   "noEmail": "暂无已核实的收件邮箱。请先核验联系人或公司渠道。",
   "suppressed": "有收件地址已退订或停联，不能选用。",
