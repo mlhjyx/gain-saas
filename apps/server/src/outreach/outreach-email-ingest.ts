@@ -911,7 +911,8 @@ const TOPIC_SCOPED_REFUSAL_RE =
 const SPANISH_PRETERITE_FIRST_PERSON_RE = /\bno\s+(?:contact|escrib|envi|mand|llam)[ée]\b/iu;
 
 function hasPreferenceCue(text: string): boolean {
-  return text.split(/[.!。！;；\n]+/u).some((sentence) => {
+  // Keep numeric dates in the same clause as the temporary contact restriction.
+  return text.replace(/\b(\d{1,2})\.(\d{1,2})\.?/gu, '$1/$2').split(/[.!。！;；\n]+/u).some((sentence) => {
     const folded = preferenceText(sentence);
     if (!folded || TEMPORAL_PAUSE_RE.test(folded)) return false;
     return /\b(?:unsubscribe|opt out|abmelden|desinscri\w*|desabonn\w*|darme de baja|uitschrijv\w*|afmelden)\b|退订|取消订阅|配信停止/u.test(folded) ||
@@ -1067,7 +1068,10 @@ function normalizeStopCommand(rawPart: string): string {
     .replace(/^no (me|nos) contactaran? /u, 'no $1 contacten ')
     .replace(/\b(?:kunftig|zukunftig|in zukunft|ab sofort|weiterhin|in futuro|en el futuro|en adelante|doravante|voortaan) /u, '')
     .replace(/ (?:kunftig|zukunftig|in zukunft|ab sofort|weiterhin|en el futuro|en adelante|in futuro|doravante|voortaan)$/u, '');
-  command = unwrapPoliteFraming(command);
+  // Promotional qualifiers narrow the kind of mail, without changing the stop request.
+  command = unwrapPoliteFraming(command)
+    .replace(/\b(messaggi|comunicazioni) (?:promozionali|commerciali|pubblicitari[ei])$/u, '$1')
+    .replace(/\b(correos?(?: electronicos?)?|mensajes?|comunicaciones) (?:comerciales|promocionales|publicitarios)$/u, '$1');
   return command;
 }
 
@@ -1245,6 +1249,8 @@ const PROMPT_INJECTION_RE =
 
 const BENIGN_PHRASE_NEUTRALIZE: readonly RegExp[] = [
   /能不能|方不方便|可不可以|有没有/gu,
+  BENIGN_STOP_COMPOUND_RE,
+  /\bif (?:you |there (?:are|is) )?(?:have )?no (?:further|more) questions?$/giu,
   /\bnot\s+(?:cif|fob|exw|ddp)\b|\bgdpr[- ]compliant\b/giu,
   /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella)\b/giu,
   /\b(?:in|into|to|im|in\s+den|dans|en|nella|na)\s+(?:the\s+|my\s+|our\s+|mein\s+|meinem\s+)?(?:spam|junk|ind[ée]sirables|correo\s+no\s+deseado)\b/giu,
@@ -1381,7 +1387,8 @@ function extractOwnReplyParts(
 }
 
 function neutralizeBenignPhrases(text: string): string {
-  let out = text.normalize('NFKC').replaceAll('’', "'");
+  let out = text.normalize('NFKC').replaceAll('’', "'")
+    .replace(/(?:不要|别|不用)(?:发|用)邮件,\s*(?:请|麻烦|直接)?(?:加(?:我)?微信|用?微信|发微信|whatsapp)(?=.{0,32}(?:报价|价格|目录|规格书))/giu, '请提供');
   for (const re of BENIGN_PHRASE_NEUTRALIZE) {
     out = out.replace(re, ' ');
   }
@@ -1453,7 +1460,8 @@ function hasValidQuoteRequestClause(clauses: readonly string[]): boolean {
     const folded = preferenceText(clause);
     if (PRODUCT_LIST.test(folded) && ERASE_ACTION.test(folded)) continue;
     if (DIRECT_PRICE_REQUEST_RE.test(clause)) return true;
-    if (/\b(?:inviat\w*|mandat\w*|envien\w*|manden\w*|envoyez\w*|transmett\w*|senden|schicken|send|provide|quote)\b/u.test(folded) &&
+    if (/(?:見積(?:もり|書)?|価格表|仕様書|納期).{0,45}(?:送って|お送り|教えて|ご提示)(?:して)?(?:ください|頂けますか|いただけますか)/u.test(clause)) return true;
+    if (/\b(?:inviat\w*|mandat\w*|envien\w*|manden\w*|envoyez\w*|(?:pourriez|pouvez)-vous (?:nous |m')?envoyer|transmett\w*|senden|schicken|send|provide|quote)\b/u.test(folded) &&
         /\b(?:offert\w*|preventiv\w*|prezz\w*|preci\w*|cotizacion|devis|tarifs?|prix|angebot\w*|preis\w*|quotation|pricing|prices?)\b/u.test(folded)) return true;
     if (/\b(?:merci de (?:nous |m')?adresser\b.{0,35}\bdevis|(?:vi )?(?:richiediamo|chiediamo)\b.{0,40}\b(?:offerta|preventivo))\b/iu.test(clause)) return true;
     if (!DATASHEET_QUOTE_RE.test(clause)) continue;
