@@ -4,6 +4,7 @@ import type {
   PostAnalyticsDetail,
   PostCommentItem,
   PublishRow,
+  PublishTask,
   XEngagementKind,
   XEngagementsResult,
 } from '#/api/channels';
@@ -26,24 +27,34 @@ import {
 
 import { channelError, channelsApi } from '#/api/channels';
 import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
+import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 import { preferences } from '@vben/preferences';
+
+import { summarizePlatformOptions } from './publish-shared';
 
 defineOptions({ name: 'PostEngagementDrawer' });
 
-const props = defineProps<{
-  accountName: string;
-  isAdmin: boolean;
-  refreshSignal: number;
-  task: null | PublishRow;
-}>();
+const props = withDefaults(
+  defineProps<{
+    accountName: string;
+    initialTab?: 'analytics' | 'comments' | 'details';
+    isAdmin: boolean;
+    refreshSignal: number;
+    task: null | PublishRow | PublishTask;
+  }>(),
+  {
+    initialTab: 'analytics',
+  },
+);
 
 const open = defineModel<boolean>('open', { default: false });
 const emit = defineEmits<{ updated: [taskId: string] }>();
 
 type CoreMetricKey = 'commentsCount' | 'likesCount' | 'reachCount' | 'savesCount' | 'sharesCount' | 'viewsCount';
 
-const activeTab = ref<'analytics' | 'comments'>('analytics');
+const activeTab = ref<'analytics' | 'comments' | 'details'>('analytics');
 const analytics = shallowRef<null | PostAnalyticsDetail>(null);
 const loadingAnalytics = ref(false);
 const refreshing = ref(false);
@@ -120,9 +131,9 @@ function stopAutoPoll() {
 }
 function startAutoPollIfUnlimited() {
   stopAutoPoll();
-  if (!open.value || !taskId.value || provider.value === 'x') return;
+  if (!open.value || !taskId.value || provider.value === 'x' || isDeleted.value) return;
   autoPollTimer = setInterval(() => {
-    if (!open.value || !taskId.value || provider.value === 'x') return;
+    if (!open.value || !taskId.value || provider.value === 'x' || isDeleted.value) return;
     void loadAnalytics(true);
     if (activeTab.value === 'comments' && !commentsNextCursor.value) {
       void loadComments(true, true);
@@ -135,6 +146,18 @@ onUnmounted(() => {
 });
 
 const taskId = computed(() => props.task?.taskId ?? null);
+const isDeleted = computed(() => Boolean(props.task?.deletedAt));
+const taskDetailsText = computed(() => {
+  const t = props.task as null | PublishTask;
+  return typeof t?.text === 'string' ? t.text : '';
+});
+const taskCreatedAt = computed(() => {
+  const t = props.task as null | PublishTask;
+  return typeof t?.createdAt === 'string' ? t.createdAt : '';
+});
+const taskOptionChips = computed(() =>
+  props.task ? summarizePlatformOptions(props.task.provider, props.task.platformOptions, true) : [],
+);
 const provider = computed(() => analytics.value?.provider ?? (props.task?.provider as 'facebook' | 'instagram' | 'tiktok' | 'x' | undefined));
 
 const cooldownSeconds = computed(() => {
@@ -801,6 +824,7 @@ watch(
       stopAutoPoll();
       return;
     }
+    activeTab.value = props.initialTab;
     analytics.value = null;
     comments.value = [];
     commentsNextCursor.value = null;
@@ -844,7 +868,7 @@ watch(
     <template #extra>
       <div class="flex items-center gap-2">
         <a
-          v-if="analytics?.resultUrl || task?.resultUrl"
+          v-if="!isDeleted && (analytics?.resultUrl || task?.resultUrl)"
           :href="(analytics?.resultUrl || task?.resultUrl)!"
           target="_blank"
           rel="noopener noreferrer"
@@ -853,6 +877,7 @@ watch(
           {{ $t('gainosChannels.engagement.viewOriginal') }}
         </a>
         <Button
+          v-if="!isDeleted"
           size="small"
           type="primary"
           :loading="refreshing"
@@ -865,6 +890,14 @@ watch(
         </Button>
       </div>
     </template>
+
+    <Alert
+      v-if="isDeleted"
+      :message="$t('gainosChannels.engagement.deletedReadOnlyNotice')"
+      type="info"
+      show-icon
+      class="mb-3"
+    />
 
     <Tabs v-model:activeKey="activeTab" class="engagement-tabs">
       <!-- Tab 1: 数据概览 -->
@@ -1046,7 +1079,7 @@ watch(
                     <span v-if="analytics.facebookInsightsCachedAt" class="text-xs engagement-muted">
                       {{ $t('gainosChannels.engagement.fbInsightsCached', { time: formatDate(analytics.facebookInsightsCachedAt) }) }}
                     </span>
-                    <Button size="small" :loading="syncingInsights" @click="handleSyncFacebookInsights">
+                    <Button v-if="!isDeleted" size="small" :loading="syncingInsights" @click="handleSyncFacebookInsights">
                       {{ $t('gainosChannels.engagement.syncFbInsights') }}
                     </Button>
                   </div>
@@ -1180,6 +1213,7 @@ watch(
                         </span>
                       </div>
                       <Button
+                        v-if="!isDeleted"
                         size="small"
                         :loading="loadingXEngagements"
                         :disabled="xEngagementCooldownSeconds > 0"
@@ -1214,7 +1248,7 @@ watch(
                     </ul>
                     <p v-else class="m-0 engagement-muted">{{ $t('gainosChannels.engagement.xListEmpty') }}</p>
                     <div
-                      v-if="xEngagements?.hasMore && xEngagements?.nextCursor"
+                      v-if="!isDeleted && xEngagements?.hasMore && xEngagements?.nextCursor"
                       class="flex flex-wrap items-center justify-between gap-2 pt-1"
                     >
                       <span class="text-[11px] engagement-muted">
@@ -1261,7 +1295,7 @@ watch(
             <p v-else class="m-0 text-xs engagement-muted">
               {{ $t('gainosChannels.engagement.xCommentsNotice') }}
             </p>
-            <div v-if="isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
+            <div v-if="!isDeleted && isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
               <span class="engagement-muted">{{ $t('gainosChannels.engagement.igCommentsToggle') }}</span>
               <Switch
                 size="small"
@@ -1272,8 +1306,8 @@ watch(
             </div>
           </div>
 
-          <!-- Top-level comment composer (member + admin) -->
-          <div class="engagement-card grid gap-2 rounded-lg border p-3">
+          <!-- Top-level comment composer (member + admin; hidden for deleted posts) -->
+          <div v-if="!isDeleted" class="engagement-card grid gap-2 rounded-lg border p-3">
             <textarea
               v-model="newCommentText"
               rows="2"
@@ -1345,8 +1379,8 @@ watch(
               </div>
               <p v-else class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ comment.bodyText }}</p>
 
-              <!-- Action Bar -->
-              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <!-- Action Bar (hidden for deleted posts) -->
+              <div v-if="!isDeleted" class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                 <Button type="link" size="small" class="px-1" @click="replyingToId = replyingToId === comment.id ? null : comment.id; replyText = ''">
                   {{ $t('gainosChannels.engagement.actionReply') }}
                 </Button>
@@ -1449,7 +1483,7 @@ watch(
                       : $t('gainosChannels.engagement.expandReplies', { count: comment.replyCount }) }}
                   </Button>
                   <Button
-                    v-if="expandedReplies[comment.id] && comment.provider !== 'x'"
+                    v-if="!isDeleted && expandedReplies[comment.id] && comment.provider !== 'x'"
                     type="link"
                     size="small"
                     class="px-0 text-xs"
@@ -1472,7 +1506,7 @@ watch(
                       <span class="tabular-nums engagement-muted">{{ formatDate(reply.commentedAt) }}</span>
                     </div>
                     <p class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ reply.bodyText }}</p>
-                    <div class="flex flex-wrap items-center gap-2">
+                    <div v-if="!isDeleted" class="flex flex-wrap items-center gap-2">
                       <Button
                         v-if="canLike(reply.provider)"
                         type="link"
@@ -1506,6 +1540,57 @@ watch(
               {{ $t('gainosChannels.engagement.loadMoreComments') }}
             </Button>
           </div>
+        </div>
+      </TabPane>
+
+      <!-- Tab 3: 发布内容与设置 -->
+      <TabPane key="details" :tab="$t('gainosChannels.engagement.tabDetails')">
+        <div v-if="task" class="grid gap-4">
+          <section class="engagement-card grid gap-2 rounded-lg border p-3.5">
+            <h3 class="m-0 text-xs font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsTextTitle') }}</h3>
+            <p class="m-0 whitespace-pre-wrap break-words text-sm leading-relaxed engagement-fg">
+              {{ taskDetailsText || $t('gainosChannels.publishing.noText') }}
+            </p>
+          </section>
+
+          <section class="engagement-card grid gap-2.5 rounded-lg border p-3.5">
+            <h3 class="m-0 text-xs font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsSettingsTitle') }}</h3>
+            <div v-if="taskOptionChips.length" class="flex flex-wrap gap-1.5">
+              <GsTag v-for="chip in taskOptionChips" :key="chip.key" tone="info">
+                {{ chip.label }}
+              </GsTag>
+            </div>
+            <p v-else class="m-0 text-xs engagement-muted">
+              {{ $t('gainosChannels.engagement.detailsNoExtraSettings') }}
+            </p>
+          </section>
+
+          <section class="engagement-card grid gap-2.5 rounded-lg border p-3.5 text-xs">
+            <h3 class="m-0 font-semibold engagement-muted">{{ $t('gainosChannels.engagement.detailsMetaTitle') }}</h3>
+            <div class="flex items-center gap-2">
+              <ChannelPlatformIcon :provider="task.provider" size="sm" :muted="isDeleted" />
+              <span class="font-medium engagement-fg">{{ accountName }}</span>
+              <GsTag tone="neutral">{{ platformLabel(task.provider) }}</GsTag>
+            </div>
+            <div class="grid gap-1.5 pt-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsPublisher') }}</span>
+                <span class="font-medium engagement-fg">{{ task.actorName || $t('gainosChannels.history.publisherUnknown') }}</span>
+              </div>
+              <div v-if="taskCreatedAt" class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsCreatedAt') }}</span>
+                <span class="tabular-nums engagement-fg">{{ formatDate(taskCreatedAt) }}</span>
+              </div>
+              <div v-if="task.deletedAt" class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsDeleteBy') }}</span>
+                <span class="font-medium engagement-fg">{{ task.deletedByName || $t('gainosChannels.history.publisherUnknown') }}</span>
+              </div>
+              <div v-if="task.deletedAt" class="flex items-center justify-between gap-2">
+                <span class="engagement-muted">{{ $t('gainosChannels.engagement.detailsDeletedAt') }}</span>
+                <span class="tabular-nums engagement-fg">{{ formatDate(task.deletedAt) }}</span>
+              </div>
+            </div>
+          </section>
         </div>
       </TabPane>
     </Tabs>

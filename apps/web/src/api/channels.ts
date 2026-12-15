@@ -12,6 +12,20 @@ export type BatchStatus = 'cancelled' | 'failed' | 'partially_succeeded' | 'queu
   | 'result_unknown' | 'running' | 'succeeded';
 export type PublishContentType = 'photos' | 'text' | 'video';
 export type PublishMediaKind = 'image' | 'video';
+export type PublishDeleteState = 'delete_failed' | 'deleted' | 'deleted_missing' | 'deleting' | 'manual_deleted';
+export type PublishOptionValue = boolean | string | string[];
+export type PublishOptionsMap = Record<string, PublishOptionValue>;
+
+export interface PublishHistoryQuery {
+  accountId?: string;
+  cursor?: null | string;
+  from?: string;
+  limit?: number;
+  mine?: boolean;
+  provider?: string;
+  status?: string;
+  to?: string;
+}
 
 /**
  * 能力目录中的一种发布形态。
@@ -56,7 +70,7 @@ export interface PlatformCapability {
   limits: PlatformLimits;
 }
 export interface ChannelCapabilities {
-  publishing: { enabled: boolean; providers: PlatformCapability[] };
+  publishing: { enabled: boolean; historyAvailable?: boolean; providers: PlatformCapability[] };
   personalWhatsApp: { enabled: boolean; state: string };
 }
 export interface ChannelAccount {
@@ -147,6 +161,17 @@ export interface PublishRow {
   errorCode: null | string;
   resourceVersion: number;
   resultUrl: null | string;
+  actorId?: null | string;
+  actorName?: null | string;
+  platformOptions?: Record<string, unknown>;
+  deleteState?: null | PublishDeleteState;
+  deletedAt?: null | string;
+  deletedBy?: null | string;
+  deletedByName?: null | string;
+  deleteErrorCode?: null | string;
+  cancelledAt?: null | string;
+  cancelledBy?: null | string;
+  cancelledByName?: null | string;
   /** 供应商返回的可读警告（当前服务端未持久化，字段缺失时忽略）。 */
   warning?: null | string;
   metricsSummary?: null | PublishMetricsSummary;
@@ -252,6 +277,7 @@ export interface VerifiedInboundWhatsappResult {
 }
 export interface PublishTask extends PublishRow {
   batchId: string;
+  batchTaskCount?: number;
   text: string;
   assetIds: string[];
   createdAt: string;
@@ -259,6 +285,8 @@ export interface PublishTask extends PublishRow {
 }
 export interface PublishBatch {
   batchId: string;
+  actorId?: null | string;
+  actorName?: null | string;
   status: BatchStatus;
   resourceVersion: number;
   summary: Record<PublishStatus, number> & { total: number };
@@ -402,7 +430,7 @@ export const channelsApi = {
     accountIds: string[],
     text: string,
     platformAssetIds: Record<string, string[]>,
-    platformOptions: Record<string, Record<string, string | boolean>>,
+    platformOptions: Record<string, PublishOptionsMap>,
     key: string,
     evidenceDraftId?: string,
   ) => requestClient.post<PublishBatch>(batches, {
@@ -412,10 +440,25 @@ export const channelsApi = {
   batch: (batchId: string) => requestClient.get<PublishBatch>(batches + '/' + id(batchId), silent),
   task: (taskId: string) => requestClient.get<PublishTask>(tasks + '/' + id(taskId), silent),
   reconcile: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/reconcile', {}, silent),
-  async history(cursor: null | string) {
+  withdraw: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/withdraw', {}, silent),
+  deletePost: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/delete', {}, silent),
+  setManualDeleted: (taskId: string, deleted: boolean) =>
+    requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/manual-delete', { deleted }, silent),
+  async history(input: null | PublishHistoryQuery | string) {
+    const query: PublishHistoryQuery = typeof input === 'string' || input === null
+      ? { cursor: input }
+      : input;
+    const params: Record<string, unknown> = { limit: query.limit ?? 12 };
+    if (query.cursor) params.cursor = query.cursor;
+    if (query.mine) params.mine = 'true';
+    if (query.provider) params.provider = query.provider;
+    if (query.accountId) params.accountId = query.accountId;
+    if (query.status) params.status = query.status;
+    if (query.from) params.from = query.from;
+    if (query.to) params.to = query.to;
     const response = await baseRequestClient.get<unknown>(tasks, {
       headers: { 'Accept-Language': preferences.app.locale },
-      params: { limit: 12, ...(cursor ? { cursor } : {}) },
+      params,
     });
     const envelope = (response as { data: { data: PublishTask[]; page: { next_cursor: null | string } } }).data;
     return { items: envelope.data, nextCursor: envelope.page.next_cursor };
@@ -623,6 +666,14 @@ const channelErrorKeys: Record<string, string> = {
   UPSTREAM_POST_ID_MISSING: 'upstreamPostIdMissing',
   UPSTREAM_ACTION_FORBIDDEN: 'upstreamActionForbidden',
   X_RECONNECT_REQUIRED: 'xReconnectRequired',
+  FORBIDDEN: 'forbidden',
+  PUBLISH_WITHDRAW_NOT_ALLOWED: 'withdrawNotAllowed',
+  PUBLISH_DELETE_NOT_ALLOWED: 'deleteNotAllowed',
+  PUBLISH_DELETE_UNSUPPORTED: 'deleteUnsupported',
+  PUBLISH_MANUAL_DELETE_UNSUPPORTED: 'manualDeleteUnsupported',
+  PUBLISH_DELETE_IN_PROGRESS: 'deleteInProgress',
+  PUBLISH_DELETE_NOT_REVERSIBLE: 'deleteNotReversible',
+  PUBLISH_POST_DELETED: 'postDeleted',
 };
 
 /** 个人 WhatsApp 动作的错误文案：账号未连接时使用扫码语境，其余沿用渠道错误映射。 */
