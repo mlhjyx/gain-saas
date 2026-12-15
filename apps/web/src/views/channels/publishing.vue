@@ -1212,6 +1212,24 @@ function disposeIgCropSession() {
   igCropSession.value = null;
 }
 
+/** 取消裁剪弹窗时恢复当前实际生效图片的合规状态，防止单独选图 B 取消后卡在「正在校验」。 */
+function cancelIgCropSession() {
+  disposeIgCropSession();
+  const active = activeInstagramImage.value;
+  if (!active) {
+    igCompliance.value = null;
+    probing.value = { ...probing.value, instagram: false };
+    return;
+  }
+  if (active.igCropped) {
+    igCompliance.value = { file: active.file, status: 'compliant' };
+    return;
+  }
+  if (igCompliance.value?.file !== active.file) {
+    void inspectInstagramImage(active.file, !hasCustomMedia('instagram'), false);
+  }
+}
+
 async function regenerateIgCropPreview(preset: InstagramCropPresetKey, anchor: InstagramCropAnchor) {
   const session = igCropSession.value;
   if (!session) return;
@@ -1239,6 +1257,18 @@ async function regenerateIgCropPreview(preset: InstagramCropPresetKey, anchor: I
   }
 }
 
+const hasInstagramSelected = computed(() =>
+  selectedAccounts.value.some((a) => a.provider === 'instagram'),
+);
+
+watch(hasInstagramSelected, (selectedIg) => {
+  if (selectedIg) return;
+  igProbeSeq += 1;
+  igCompliance.value = null;
+  probing.value = { ...probing.value, instagram: false };
+  disposeIgCropSession();
+});
+
 async function inspectInstagramImage(file: File, fromShared: boolean, autoOpenCrop = true) {
   const seq = ++igProbeSeq;
   if (file.size < 1) {
@@ -1251,7 +1281,7 @@ async function inspectInstagramImage(file: File, fromShared: boolean, autoOpenCr
   probing.value = { ...probing.value, instagram: true };
   try {
     const probed = await probeImageFile(file);
-    if (seq !== igProbeSeq) {
+    if (seq !== igProbeSeq || !hasInstagramSelected.value) {
       URL.revokeObjectURL(probed.objectUrl);
       return;
     }
@@ -1993,7 +2023,7 @@ onUnmounted(() => {
       :cancel-text="$t('gainosChannels.cancel')"
       :ok-button-props="{ disabled: !igCropSession?.rendered || igCropSession?.rendering }"
       :width="640"
-      @cancel="disposeIgCropSession"
+      @cancel="cancelIgCropSession"
       @ok="confirmIgCropCopy"
     >
       <div v-if="igCropSession" class="grid gap-3">

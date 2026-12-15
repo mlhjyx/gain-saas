@@ -510,29 +510,38 @@ function canDelete(comment: PostCommentItem): boolean {
   return true;
 }
 
+let analyticsReqSeq = 0;
+let commentsReqSeq = 0;
+let xEngReqSeq = 0;
+
 async function loadAnalytics(silentRefresh = false) {
   const id = taskId.value;
   if (!id) return;
+  const req = ++analyticsReqSeq;
   if (!silentRefresh) {
     loadingAnalytics.value = true;
     analyticsError.value = '';
   }
   try {
-    analytics.value = await channelsApi.postAnalytics(id);
-    if (!silentRefresh && analytics.value.provider === 'x') {
+    const result = await channelsApi.postAnalytics(id);
+    if (req !== analyticsReqSeq || taskId.value !== id) return;
+    analytics.value = result;
+    if (!silentRefresh && result.provider === 'x') {
       void loadXEngagementsCache(xKind.value);
     }
     startAutoPollIfUnlimited();
   } catch (error) {
+    if (req !== analyticsReqSeq || taskId.value !== id) return;
     if (!silentRefresh) analyticsError.value = channelError(error);
   } finally {
-    if (!silentRefresh) loadingAnalytics.value = false;
+    if (req === analyticsReqSeq && !silentRefresh) loadingAnalytics.value = false;
   }
 }
 
 async function loadComments(reset = true, silentRefresh = false) {
   const id = taskId.value;
   if (!id) return;
+  const req = ++commentsReqSeq;
   if (reset) {
     if (!silentRefresh) {
       loadingComments.value = true;
@@ -547,13 +556,17 @@ async function loadComments(reset = true, silentRefresh = false) {
       includeHidden: includeHidden.value,
       limit: 20,
     });
+    if (req !== commentsReqSeq || taskId.value !== id) return;
     comments.value = reset ? page.items : [...comments.value, ...page.items];
     commentsNextCursor.value = page.nextCursor;
   } catch (error) {
+    if (req !== commentsReqSeq || taskId.value !== id) return;
     if (!silentRefresh) commentsError.value = channelError(error);
   } finally {
-    if (!silentRefresh) loadingComments.value = false;
-    loadingMoreComments.value = false;
+    if (req === commentsReqSeq) {
+      if (!silentRefresh) loadingComments.value = false;
+      loadingMoreComments.value = false;
+    }
   }
 }
 
@@ -591,14 +604,17 @@ async function handleSyncFacebookInsights() {
 async function loadXEngagementsCache(kind: XEngagementKind) {
   const id = taskId.value;
   if (!id) return;
+  const req = ++xEngReqSeq;
   xKind.value = kind;
   loadingXEngagements.value = true;
   try {
-    xEngagements.value = await channelsApi.xEngagements(id, kind);
+    const result = await channelsApi.xEngagements(id, kind);
+    if (req !== xEngReqSeq || taskId.value !== id) return;
+    xEngagements.value = result;
   } catch {
-    xEngagements.value = null;
+    if (req === xEngReqSeq && taskId.value === id) xEngagements.value = null;
   } finally {
-    loadingXEngagements.value = false;
+    if (req === xEngReqSeq) loadingXEngagements.value = false;
   }
 }
 
@@ -695,37 +711,42 @@ async function toggleReplies(parent: PostCommentItem) {
   expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
   if (repliesByParent.value[parent.id]?.length) return;
   loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
+  const reqSeq = commentsReqSeq;
   try {
     const local = await channelsApi.postComments(id, {
       parentCommentId: parent.id,
       includeHidden: includeHidden.value,
       limit: 50,
     });
+    if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
     if (!isDeleted.value && local.items.length === 0 && parent.replyCount > 0 && parent.provider !== 'x') {
       const synced = await channelsApi.syncCommentReplies(id, parent.id);
+      if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
       repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
     } else {
       repliesByParent.value = { ...repliesByParent.value, [parent.id]: local.items };
     }
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (taskId.value === id && commentsReqSeq === reqSeq) commentsError.value = channelError(error);
   } finally {
-    loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+    if (taskId.value === id) loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
   }
 }
 
 async function handleSyncReplies(parent: PostCommentItem) {
   const id = taskId.value;
   if (!id || isDeleted.value) return;
+  const reqSeq = commentsReqSeq;
   loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
   try {
     const synced = await channelsApi.syncCommentReplies(id, parent.id);
+    if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
     repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
     expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (taskId.value === id && commentsReqSeq === reqSeq) commentsError.value = channelError(error);
   } finally {
-    loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+    if (taskId.value === id) loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
   }
 }
 
@@ -840,23 +861,31 @@ async function submitPrivateReply() {
 watch(
   [open, taskId],
   ([isOpen, id]) => {
-    if (!isOpen || !id) {
-      stopTicker();
-      stopAutoPoll();
-      return;
-    }
-    activeTab.value = props.initialTab;
+    stopTicker();
+    stopAutoPoll();
+    analyticsReqSeq += 1;
+    commentsReqSeq += 1;
+    xEngReqSeq += 1;
     analytics.value = null;
     comments.value = [];
     commentsNextCursor.value = null;
     expandedReplies.value = {};
     repliesByParent.value = {};
+    loadingReplies.value = {};
     xEngagements.value = null;
     commentsNotice.value = '';
     commentsError.value = '';
     analyticsError.value = '';
     replyingToId.value = null;
+    replyText.value = '';
     editingCommentId.value = null;
+    editText.value = '';
+    privateReplyTarget.value = null;
+    loadingAnalytics.value = false;
+    loadingComments.value = false;
+    loadingMoreComments.value = false;
+    if (!isOpen || !id) return;
+    activeTab.value = props.initialTab;
     void loadAnalytics();
     void loadComments(true);
   },
@@ -1312,7 +1341,11 @@ watch(
         key="comments"
         :tab="`${$t('gainosChannels.engagement.tabComments')}${analytics?.core?.commentsCount != null ? ` (${formatNumber(analytics.core.commentsCount)})` : ''}`"
       >
-        <div class="grid gap-3">
+        <p v-if="taskLoading && !task" role="status" class="m-0 py-4 text-sm engagement-muted">
+          {{ $t('gainosChannels.loading') }}
+        </p>
+        <Alert v-else-if="taskLoadError && !task" :message="taskLoadError" type="error" show-icon />
+        <div v-else class="grid gap-3">
           <Alert
             v-if="tiktokMissingComments"
             :message="$t('gainosChannels.engagement.tiktokReconnectBanner')"
