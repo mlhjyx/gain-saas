@@ -104,7 +104,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 说明：
 - 先升级引擎，再配置只读禁联角色。后台发信只对已认领作业签发 60 秒工作空间令牌，已绑定联系点要求引擎明确返回 bindingVerified。旧镜像不支持时保持拒发。
-- `personal-data:read` 只授予 `saas-event-consumer`（仅用于 worker 拉取事件，绝不授予用户角色）。
+- `personal-data:read` 只授予 `saas-event-consumer`（含 `acquisition:read`、`personal-data:read`、`acquisition:event:ack` 权限，并非只读角色，绝不直接授予 `saas-admin` / `saas-member`）。除 worker 拉取事件外，存在一项经负责人 2026-12-15 批准的受控例外：SaaS 服务端在 `EngineHttp.readAssignedLeadContacts` 内拒绝管理员与后台发信身份，并用 `resolveMemberLeadAssignment` 核实成员显式负责当前跟进（`assigned` 且含当前 `engagementId`）后，短时借用 `saas-event-consumer`（60 秒、不缓存、不出服务端，以成员 `userId` 为 `sub`）调用固定的 `GET /api/v1/leads/:leadId`，经交付快照 `contact_refs` 白名单过滤仅返回该交付联系人姓名及其名下当前有效的个人邮箱候选项，并强制写入零明文审计 `followup.assigned_personal_email.read`（审计失败时不返回个人邮箱）。退出条件：引擎上线绑定线索与联系人的成员专用短时授权与窄接口后，SaaS 立即替换并撤掉此借用。
 - `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。改映射前先保存原 `backend-runtime.env`。先在同一窗口换引擎镜像、执行档案建议迁移并启用新映射，再更新 SaaS 的引擎合同并上线建议入口。旧引擎遇到新 scope 会拒绝启动。
 - `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
 - `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 写入管理（成员与后台只读 DNC 查询改由 `outreach:dnc:read` 覆盖）。

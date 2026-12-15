@@ -8,7 +8,9 @@ import type { SaasRole } from '../service/engine-token.signer.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { publicErrorCode, publicRequestId } from '../shared/http-error.js';
+import type { PrismaService } from '../shared/prisma.service.js';
 import { followupUuid } from '../followup/delivery-projection.js';
+import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 
 /**
  * 引擎调用(SD7):BFF 内现铸 ≤60s RS256 token(workspace claim + 角色),调 /api/v1/*。
@@ -128,17 +130,38 @@ export class EngineHttp {
   }
 
   /**
-   * 负责人 2026-12-15 决定：仅在 SaaS 服务端已核实成员为该跟进显式负责人
-   * （resolveMemberLeadAssignment.assigned 且包含当前 engagementId）后，调用引擎单线索读接口
-   * 读取该交付快照内已核实个人邮箱候选项；使用只读 saas-event-consumer 角色并记录实际成员 subjectId，
-   * 绝不授予 admin/contact-discovery scope 或放开公司联系人全列表代理。
+   * 负责人 2026-12-15 决定：仅限获分配普通成员读取当前显式负责跟进的交付联系人姓名与当前有效个人邮箱。
+   * - 入口强制拒绝管理员与后台发信身份，并在方法内以 resolveMemberLeadAssignment 再次核实
+   *   `!isAdmin && assigned && engagementIds.includes(engagementId)`，防止误用；
+   * - 临时借用 `saas-event-consumer`（含 acquisition:read、personal-data:read、acquisition:event:ack，
+   *   并非只读角色），现签 60 秒令牌且不缓存、不出服务端，固定仅调用 GET /api/v1/leads/:leadId，
+   *   绝不授予 admin/contact-discovery scope 或放开公司联系人全列表代理；
+   * - 退出条件：引擎上线绑定线索与联系人的成员专用短时授权与窄接口后，替换并撤掉本方法对
+   *   `saas-event-consumer` 的借用。
    */
   async readAssignedLeadContacts(
-    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
-    leadId: string,
+    prisma: PrismaService,
+    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'> &
+      Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
+    target: { leadId: string; engagementId: string; buyerCompanyId?: string | null },
   ): Promise<EngineCallResult> {
-    if (!followupUuid(leadId)) {
-      throw new Error('ASSIGNED_LEAD_ID_INVALID');
+    if (tenant.role !== 'member' || Boolean(tenant.senderActor)) {
+      throw new Error('ASSIGNED_LEAD_MEMBER_ONLY');
+    }
+    const leadId = followupUuid(target.leadId);
+    const engagementId = followupUuid(target.engagementId);
+    const buyerCompanyId = target.buyerCompanyId ? followupUuid(target.buyerCompanyId) : null;
+    if (!leadId || !engagementId || (target.buyerCompanyId && !buyerCompanyId)) {
+      throw new Error('ASSIGNED_LEAD_TARGET_INVALID');
+    }
+    const assignment = await prisma.withWorkspace(tenant.workspaceId, tx =>
+      resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, {
+        leadId,
+        buyerCompanyId,
+      }),
+    );
+    if (assignment.isAdmin || !assignment.assigned || !assignment.engagementIds.includes(engagementId)) {
+      throw new Error('ASSIGNED_LEAD_OWNERSHIP_REQUIRED');
     }
     const token = await this.signer.mint({
       subjectId: tenant.userId,

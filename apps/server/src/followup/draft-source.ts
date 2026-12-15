@@ -218,26 +218,32 @@ async function readEngine(engine: EngineHttp, tenant: OutreachTenant, path: stri
 }
 
 async function readAssignedLeadCompany(
+  prisma: PrismaService,
   engine: EngineHttp,
   tenant: OutreachTenant,
-  leadId: string,
-  buyerCompanyId: string,
-): Promise<{ status: 'ok'; company: Row } | { status: 'conflict' } | { status: 'unavailable' }> {
+  target: { leadId: string; engagementId: string; buyerCompanyId: string },
+): Promise<{ status: 'ok'; company: Row } | { status: 'conflict' } | { status: 'forbidden' } | { status: 'unavailable' }> {
   try {
-    const result = await engine.readAssignedLeadContacts(tenant, leadId);
+    const result = await engine.readAssignedLeadContacts(prisma, tenant, target);
     if (result.status !== 200) return { status: 'unavailable' };
     const leadDetail = followupRecord(followupRecord(result.body)?.data);
     const company = followupRecord(leadDetail?.company);
     if (!leadDetail || !company) return { status: 'unavailable' };
     if (
-      followupUuid(leadDetail.id) !== leadId ||
-      followupUuid(company.id) !== buyerCompanyId ||
+      followupUuid(leadDetail.id) !== target.leadId ||
+      followupUuid(company.id) !== target.buyerCompanyId ||
       company.status === 'SUPPRESSED'
     ) {
       return { status: 'conflict' };
     }
     return { status: 'ok', company };
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message === 'ASSIGNED_LEAD_OWNERSHIP_REQUIRED' || error.message === 'ASSIGNED_LEAD_MEMBER_ONLY')
+    ) {
+      return { status: 'forbidden' };
+    }
     return { status: 'unavailable' };
   }
 }
@@ -528,10 +534,16 @@ export async function readDraftHandoff(
     }
   } else if (hasVerifiedPersonalContact && canReadAssignedPersonalEmail) {
     // 负责人 2026-12-15 决定：仅对本人显式负责的当前跟进（resolveMemberLeadAssignment.assigned 且含 engagementId）
-    // 读取该线索交付快照中已核实的具名个人邮箱候选项，未分配成员与他人的线索仍走 skip，不触发引擎个人数据读取。
-    const assignedLead = await readAssignedLeadCompany(
-      engine, tenant, delivery.leadId, delivery.engagement.buyerCompanyId,
-    );
+    // 经 readAssignedLeadContacts（内部再次核验成员身份与跟进归属）读取该交付快照中联系人的姓名与当前有效个人邮箱；
+    // 未分配成员、管理员、后台身份与他人的线索不走此路径，引擎专用窄接口上线后撤掉对 saas-event-consumer 的借用。
+    const assignedLead = await readAssignedLeadCompany(prisma, engine, tenant, {
+      leadId: delivery.leadId,
+      engagementId: delivery.engagementId,
+      buyerCompanyId: delivery.engagement.buyerCompanyId,
+    });
+    if (assignedLead.status === 'forbidden') {
+      return { ...result, issue: 'admin' };
+    }
     if (assignedLead.status === 'conflict') {
       return { ...result, issue: 'conflict' };
     }
@@ -593,19 +605,35 @@ export async function readDraftHandoff(
   if (contactInspection === 'member_assigned') {
     const personalCount = result.candidates.filter(item => item.kind === 'contact').length;
     if (personalCount > 0) {
-      await audit?.record({
-        realm: 'tenant',
-        actorId: userId,
-        workspaceId,
-        action: 'followup.assigned_personal_email.read',
-        target: delivery.id,
-        detail: {
-          leadId: delivery.leadId,
-          engagementId: delivery.engagementId,
-          buyerCompanyId: delivery.engagement.buyerCompanyId,
-          contactCandidateCount: personalCount,
-        },
-      });
+      let auditFailed = !audit;
+      if (audit) {
+        try {
+          await audit.record(
+            {
+              realm: 'tenant',
+              actorId: userId,
+              workspaceId,
+              action: 'followup.assigned_personal_email.read',
+              target: delivery.id,
+              detail: {
+                leadId: delivery.leadId,
+                engagementId: delivery.engagementId,
+                buyerCompanyId: delivery.engagement.buyerCompanyId,
+                contactCandidateCount: personalCount,
+              },
+            },
+            () => {
+              auditFailed = true;
+            },
+          );
+        } catch {
+          auditFailed = true;
+        }
+      }
+      if (auditFailed) {
+        result.candidates = result.candidates.filter(item => item.kind !== 'contact');
+        if (!result.candidates.length) return { ...result, issue: 'checkFailed' };
+      }
     }
   }
   result.legacyOfferingIds = scope.legacyOfferingIds;

@@ -340,6 +340,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/leads/{leadId}",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/leads/{leadId}/outreach-drafts",
       "sources": [
         "apps/server/src/bff/routes.ts"
