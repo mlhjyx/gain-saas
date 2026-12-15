@@ -261,42 +261,152 @@ export class ChatQueryService {
     if (!leadId && !phoneDigits) {
       return empty;
     }
-    if (leadId) {
-      try {
-        const canAccess = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-          const access = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId });
-          return access.canAccessLead;
-        });
-        if (!canAccess) {
-          return empty;
-        }
-      } catch {
-        return empty;
-      }
-    }
+
+    let caller: { membershipId: string; isAdmin: boolean } | null = null;
     try {
-      const match = await this.repository.findVerifiedInboundWhatsapp(tenant.workspaceId, { leadId, phoneDigits });
-      if (!match) return empty;
-      const masked = maskPhoneDigits(match.inboundPhoneDigits);
-      if (match.matchedByPhone && phoneDigits && match.inboundPhoneDigits === phoneDigits) {
+      caller = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        const membership = await tx.membership.findFirst({
+          where: { workspaceId: tenant.workspaceId, userId: tenant.userId, status: 'active', user: { status: 'active' } },
+          select: { id: true, role: true },
+        });
+        if (!membership) return null;
+        if (leadId && membership.role !== 'admin') {
+          const access = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId });
+          if (!access.canAccessLead) return null;
+        }
+        return { membershipId: membership.id, isAdmin: membership.role === 'admin' };
+      });
+    } catch {
+      return empty;
+    }
+    if (!caller) {
+      return empty;
+    }
+
+    try {
+      const candidates = await this.repository.listVerifiedInboundWhatsappCandidates(
+        tenant.workspaceId,
+        { leadId, phoneDigits },
+      );
+      if (candidates.length === 0) return empty;
+
+      // P1-07：对实际匹配到的候选会话逐一核验成员可见性与目标线索一致性，无法确认归属或越权时统一返回空结果。
+      const authorizedMatch = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        for (const candidate of candidates) {
+          const linkedProjects = await tx.purchaseProject.findMany({
+            where: {
+              workspaceId: tenant.workspaceId,
+              links: {
+                some: {
+                  workspaceId: tenant.workspaceId,
+                  active: true,
+                  source: { origin: 'chat', threadId: candidate.conversationId },
+                },
+              },
+            },
+            select: {
+              id: true,
+              ownerMembershipId: true,
+              buyer: { select: { canonicalId: true } },
+              links: {
+                where: { active: true },
+                select: {
+                  source: {
+                    select: {
+                      delivery: { select: { leadId: true } },
+                    },
+                  },
+                },
+              },
+            },
+          });
+
+          const associatedLeadIds = new Set<string>(
+            candidate.linkedLeadIds.map((id) => id.trim().toLowerCase()).filter(Boolean),
+          );
+          const buyerCompanyIds = new Set<string>();
+          for (const project of linkedProjects) {
+            if (project.buyer?.canonicalId) {
+              buyerCompanyIds.add(project.buyer.canonicalId);
+            }
+            for (const link of project.links) {
+              const deliveryLeadId = link.source?.delivery?.leadId?.trim();
+              if (deliveryLeadId) {
+                associatedLeadIds.add(deliveryLeadId.toLowerCase());
+              }
+            }
+          }
+
+          if (leadId) {
+            const targetLeadLower = leadId.toLowerCase();
+            if (associatedLeadIds.size > 0 && !associatedLeadIds.has(targetLeadLower)) {
+              // 候选会话明确归属其他线索，绝不跨线索误匹配
+              continue;
+            }
+            if (!caller!.isAdmin && !associatedLeadIds.has(targetLeadLower)) {
+              // 受限成员携带 leadId 时，号码匹配分支必须证明返回会话与该线索关联
+              continue;
+            }
+          }
+
+          if (!caller!.isAdmin) {
+            const hasOwnedOrLinkedScope = associatedLeadIds.size > 0 || linkedProjects.length > 0;
+            if (!hasOwnedOrLinkedScope) {
+              // 受限成员纯号码查询对无关联线索/项目的会话无法确认授权范围，保守返回空
+              continue;
+            }
+            if (linkedProjects.some((p) => p.ownerMembershipId !== null && p.ownerMembershipId !== caller!.membershipId)) {
+              continue;
+            }
+            let allTargetsAccessible = true;
+            for (const assocLeadId of associatedLeadIds) {
+              const access = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, {
+                leadId: assocLeadId,
+              });
+              if (!access.canAccessLead) {
+                allTargetsAccessible = false;
+                break;
+              }
+            }
+            if (!allTargetsAccessible) continue;
+            for (const buyerId of buyerCompanyIds) {
+              const access = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, {
+                buyerCompanyId: buyerId,
+              });
+              if (!access.canAccessLead) {
+                allTargetsAccessible = false;
+                break;
+              }
+            }
+            if (!allTargetsAccessible) continue;
+          }
+
+          return candidate;
+        }
+        return null;
+      });
+
+      if (!authorizedMatch) return empty;
+      const masked = maskPhoneDigits(authorizedMatch.inboundPhoneDigits);
+      if (authorizedMatch.matchedByPhone && phoneDigits && authorizedMatch.inboundPhoneDigits === phoneDigits) {
         return {
           verified: true,
           phoneMatched: true,
-          conversationId: match.conversationId,
-          inboundPhoneDigits: match.inboundPhoneDigits,
+          conversationId: authorizedMatch.conversationId,
+          inboundPhoneDigits: authorizedMatch.inboundPhoneDigits,
           inboundPhoneMasked: masked,
-          lastInboundAt: match.lastInboundAt.toISOString(),
+          lastInboundAt: authorizedMatch.lastInboundAt.toISOString(),
           mismatchReason: null,
         };
       }
       return {
         verified: false,
         phoneMatched: false,
-        conversationId: match.conversationId,
+        conversationId: authorizedMatch.conversationId,
         inboundPhoneDigits: null,
         inboundPhoneMasked: masked,
-        lastInboundAt: match.lastInboundAt.toISOString(),
-        mismatchReason: match.inboundPhoneDigits ? 'PHONE_MISMATCH' : 'NO_INBOUND_PHONE',
+        lastInboundAt: authorizedMatch.lastInboundAt.toISOString(),
+        mismatchReason: authorizedMatch.inboundPhoneDigits ? 'PHONE_MISMATCH' : 'NO_INBOUND_PHONE',
       };
     } catch {
       return empty;

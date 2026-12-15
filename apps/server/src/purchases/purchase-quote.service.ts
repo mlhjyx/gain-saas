@@ -80,7 +80,6 @@ const revokeQuoteSchema = z.strictObject({
 const externalRecordSchema = z.strictObject({
   idempotencyKey: safeText(120),
   conversationId: uuid.optional(),
-  channelAccountId: uuid.optional(),
   recipientBindingHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   externalChannelNote: safeText(300),
 });

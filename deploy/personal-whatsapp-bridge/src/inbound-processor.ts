@@ -306,13 +306,9 @@ export async function processUpsertMessage(
     return 'unsupported';
   }
 
-  session.verifiedBusinessPeers.add(session.channelId, session.generation, [
-    sender,
-    senderAlt,
-    peerPhoneJid,
-    peerLid,
-  ]);
-
+  // P0-01: Do NOT add peer to verifiedBusinessPeers on unconfirmed inbound messages.
+  // Only an explicit SaaS eligibility confirmation (`checkFromMeEligibility === true`)
+  // may promote a peer into the per-generation verified business peer cache.
   session.inboundMessageCount += 1;
   session.lastInboundAt = new Date().toISOString();
   await deps.notifyMessage(

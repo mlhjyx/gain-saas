@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
 import {
   computeRecipientBindingHash,
+  normalizeDeliveryLineEndings,
   WhatsappContentGuardService,
 } from '../../content-evidence/whatsapp-content-guard.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
@@ -46,6 +47,15 @@ export class ChatCommandWorkerService {
           lastFailureCode: 'DELIVERY_RESULT_UNKNOWN',
         }).catch(() => undefined);
       }
+    }
+    // P1-04：补偿任何早到回调或短暂异常遗漏的已接受出站命令投递入队。
+    const unqueuedReconciled = await this.repository.reconcileUnqueuedAcceptedCommands(10).catch(() => []);
+    for (const item of unqueuedReconciled) {
+      this.changes.chatMessage(item.workspaceId, {
+        id: item.message.id,
+        status: item.message.delivery_status,
+        resourceVersion: Number(item.message.resource_version),
+      });
     }
     const heartbeat = setInterval(() => { void this.repository.renewLeases(workerId).catch(() => undefined); }, 15_000);
     try {
@@ -142,14 +152,15 @@ export class ChatCommandWorkerService {
         conversationId: command.conversation_id,
         peerCanonicalKey,
       });
+      const normalizedContent = normalizeDeliveryLineEndings(content);
       const attachmentSha256s = attachments.map((file) => createHash('sha256').update(file.bytes).digest('hex'));
       try {
         await this.whatsappGuard.verifyBeforeExecution({
           workspaceId,
           actorUserId: command.actor_id,
           commandId: command.id,
-          text: content,
-          expectedBodyText: content,
+          text: normalizedContent,
+          expectedBodyText: normalizedContent,
           target: commandContentPurpose(command.id, command.conversation_id, latest),
           attachmentsMeta: attachmentSha256s,
           attachmentSha256s,
@@ -227,7 +238,7 @@ export class ChatCommandWorkerService {
           context.accountId,
           context.token,
           Number(conversation.chatwoot_conversation_id),
-          content.trim(),
+          normalizedContent,
           attachments.map((attachment) => ({
             filename: attachment.filename, mimeType: attachment.mimeType, bytes: attachment.bytes,
           })),

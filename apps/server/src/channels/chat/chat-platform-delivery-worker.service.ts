@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { ConflictException, Inject, Injectable, Logger } from '@nestjs/common';
 import {
   computeRecipientBindingHash,
+  normalizeDeliveryLineEndings,
   WhatsappContentGuardService,
 } from '../../content-evidence/whatsapp-content-guard.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
@@ -48,6 +49,16 @@ export class ChatPlatformDeliveryWorkerService {
   private readonly allowedOrigins: Set<string>;
   private readonly chatwootBaseOrigin: string | null;
   private readonly chatwootFrontendOrigin: string | null;
+  private readonly pendingQuoteSyncs = new Map<string, {
+    workspaceId: string;
+    channelCommandId: string;
+    dispatchId: string | null;
+    state: 'accepted' | 'device_submitted' | 'partial' | 'unknown' | 'action_required' | 'failed';
+    deliveryItems?: unknown;
+    lastFailureCode?: string | null;
+    deviceSubmittedAt?: Date | null;
+  }>();
+  private lastQuoteReconcileAt = 0;
 
   constructor(
     private readonly whatsappGuard: WhatsappContentGuardService,
@@ -82,14 +93,20 @@ export class ChatPlatformDeliveryWorkerService {
         });
       }
       if (entry.command_id) {
-        await this.whatsappGuard.syncQuoteDispatchFromWorker({
+        await this.syncQuoteDispatchWithRetry({
           workspaceId: entry.workspace_id,
           channelCommandId: entry.command_id,
           dispatchId: entry.quote_dispatch_id,
           state: 'unknown',
           lastFailureCode: 'DELIVERY_RESULT_UNKNOWN',
-        }).catch(() => undefined);
+        });
       }
+    }
+    await this.flushPendingQuoteSyncs();
+    const nowMs = Date.now();
+    if (nowMs - this.lastQuoteReconcileAt >= 30_000) {
+      this.lastQuoteReconcileAt = nowMs;
+      await this.reconcileRecentTerminalQuoteDeliveries();
     }
     const heartbeat = setInterval(() => { void this.repository.renewLeases(workerId).catch(() => undefined); }, 15_000);
     try {
@@ -180,8 +197,10 @@ export class ChatPlatformDeliveryWorkerService {
         await this.terminal(delivery, workerId, 'failed', 'DELIVERY_INPUT_UNAVAILABLE');
         return true;
       }
-      // P0-04：严格核对 Chatwoot 回读正文与命令提交时的解密原文，任何篡改立即阻断外发。
-      if (expectedText.normalize('NFKC').trim() !== content.normalize('NFKC').trim()) {
+      // P0-04：严格核对 Chatwoot 回读正文与命令提交时的解密原文（仅统一 CRLF/CR 换行与首尾空白，禁止 NFKC 等价归一化），
+      // 任何篡改立即阻断，且后续核验与 Bridge 外发一律使用已验证的命令原文 verifiedContent。
+      const verifiedContent = normalizeDeliveryLineEndings(expectedText);
+      if (verifiedContent !== normalizeDeliveryLineEndings(content)) {
         await this.terminal(delivery, workerId, 'action_required', 'CHAT_DELIVERY_CONTENT_MISMATCH');
         return true;
       }
@@ -202,7 +221,7 @@ export class ChatPlatformDeliveryWorkerService {
         await this.terminal(delivery, workerId, 'failed', 'DELIVERY_ATTACHMENT_UNAVAILABLE');
         return true;
       }
-      if (!content.trim() && !attachments.length) {
+      if (!verifiedContent && !attachments.length) {
         await this.terminal(delivery, workerId, 'failed', 'DELIVERY_INPUT_UNAVAILABLE');
         return true;
       }
@@ -228,8 +247,8 @@ export class ChatPlatformDeliveryWorkerService {
           workspaceId: delivery.workspace_id,
           actorUserId: upstream.verified_actor_id,
           commandId: upstream.verified_command_id,
-          text: content,
-          expectedBodyText: expectedText,
+          text: verifiedContent,
+          expectedBodyText: verifiedContent,
           target: commandContentPurpose(upstream.verified_command_id, delivery.conversation_id, resolved),
           attachmentsMeta: attachmentSha256s,
           attachmentSha256s,
@@ -313,8 +332,8 @@ export class ChatPlatformDeliveryWorkerService {
         return true;
       }
 
-      // A3：调用 Bridge 前预写逐件投递记录（与 Bridge buildSendPlan 严格同序）。
-      const plannedItems = buildPrecreateDeliveryItems(content, attachments);
+      // A3：调用 Bridge 前预写逐件投递记录（与 Bridge buildSendPlan 严格同序），外发正文严格使用已核验的命令原文。
+      const plannedItems = buildPrecreateDeliveryItems(verifiedContent, attachments);
       await this.repository.precreateDeliveryItems(
         delivery.workspace_id,
         delivery.id,
@@ -331,7 +350,7 @@ export class ChatPlatformDeliveryWorkerService {
           channelId: delivery.channel_account_id,
           generation,
           recipient: latestPeer.sendAddress,
-          content,
+          content: verifiedContent,
           attachments: attachments.map((att) => ({
             filename: att.filename,
             mimeType: att.mimeType,
@@ -347,7 +366,7 @@ export class ChatPlatformDeliveryWorkerService {
       }
 
       const items = result.items ?? [];
-      const firstPlatformMsgId = items.find((item) => item.platformMessageId)?.platformMessageId ?? null;
+      const firstPlatformMsgId = items.find((item) => item.platformMessageId?.trim())?.platformMessageId?.trim() ?? null;
 
       // Bridge 在尝试发送前明确拒收（401/409 或 400/404/422 无 items）：按拒收结果终态，无需逐件回执。
       if (result.outcome === 'action_required') {
@@ -365,40 +384,9 @@ export class ChatPlatformDeliveryWorkerService {
         return true;
       }
 
-      // P1-06：先确保逐件回执原子落库；若落库失败绝不推进父投递为 submitted！
-      let itemsPersisted = false;
-      if (items.length > 0) {
-        try {
-          await this.repository.updateDeliveryItemResults(
-            delivery.workspace_id,
-            delivery.id,
-            upstream.verified_command_id,
-            items,
-          );
-          itemsPersisted = true;
-        } catch (err) {
-          this.logger.warn('更新逐件投递明细失败 ' + (err instanceof Error ? err.message : ''));
-          await this.repository.markSubmittingItemsResultUnknown(
-            delivery.workspace_id,
-            delivery.id,
-            'DELIVERY_ITEM_PERSIST_FAILED',
-          ).catch(() => undefined);
-          await this.terminal(delivery, workerId, 'result_unknown', 'DELIVERY_ITEM_PERSIST_FAILED', items, firstPlatformMsgId);
-          return true;
-        }
-      } else {
-        await this.repository.markSubmittingItemsResultUnknown(
-          delivery.workspace_id,
-          delivery.id,
-          ('errorCode' in result && result.errorCode) ? result.errorCode : 'DELIVERY_RESULT_UNKNOWN',
-        ).catch(() => undefined);
-      }
-
-      // P1-06：严格比对返回 items 与 plannedItems（数量、索引 0..N-1 无缺失无重复、itemKind、非空 platformMessageId）。
+      // P1-06：必须先对完整回执执行严格计划比对（数量、索引 0..N-1 无缺无重、itemKind 一致、submitted 具非空 platformMessageId），
+      // 未通过结构校验的回执严禁写入逐件成功状态，直接降级为 result_unknown！
       const planCheck = verifyBridgeItemsAgainstPlan(plannedItems, items, result.incompleteItems);
-      const hasUnknownItem = items.some((item) => item.status === 'result_unknown');
-      const hasSubmittedItem = items.some((item) => item.status === 'submitted' && Boolean(item.platformMessageId?.trim()));
-
       if (!planCheck.structurallyValid) {
         await this.repository.markSubmittingItemsResultUnknown(
           delivery.workspace_id,
@@ -408,8 +396,32 @@ export class ChatPlatformDeliveryWorkerService {
         const code = 'errorCode' in result && result.errorCode
           ? result.errorCode
           : items.find((i) => i.errorCode)?.errorCode ?? 'DELIVERY_RESULT_UNKNOWN';
-        await this.terminal(delivery, workerId, 'result_unknown', code, items, firstPlatformMsgId);
-      } else if (result.outcome === 'submitted' && planCheck.allSubmittedWithPlatformId && itemsPersisted) {
+        await this.terminal(delivery, workerId, 'result_unknown', code, undefined, null);
+        return true;
+      }
+
+      // 结构校验通过后再原子更新预创建项（按 item_index + item_kind 严格 UPDATE，无未知项补插）
+      try {
+        await this.repository.updateDeliveryItemResults(
+          delivery.workspace_id,
+          delivery.id,
+          items,
+        );
+      } catch (err) {
+        this.logger.warn('更新逐件投递明细失败 ' + (err instanceof Error ? err.message : ''));
+        await this.repository.markSubmittingItemsResultUnknown(
+          delivery.workspace_id,
+          delivery.id,
+          'DELIVERY_ITEM_PERSIST_FAILED',
+        ).catch(() => undefined);
+        await this.terminal(delivery, workerId, 'result_unknown', 'DELIVERY_ITEM_PERSIST_FAILED', undefined, null);
+        return true;
+      }
+
+      const hasUnknownItem = items.some((item) => item.status === 'result_unknown');
+      const hasSubmittedItem = items.some((item) => item.status === 'submitted' && Boolean(item.platformMessageId?.trim()));
+
+      if (result.outcome === 'submitted' && planCheck.allSubmittedWithPlatformId) {
         await this.terminal(delivery, workerId, 'submitted', undefined, items, firstPlatformMsgId);
       } else if (result.outcome === 'partially_submitted' || (hasSubmittedItem && !planCheck.allSubmittedWithPlatformId)) {
         // 部分成功绝不整包重发，精准记录每件状态并标记会话异常。
@@ -474,7 +486,7 @@ export class ChatPlatformDeliveryWorkerService {
     if (message && delivery.command_id) {
       await this.cleanupCommandAttachments(delivery.workspace_id, delivery.command_id);
       const quoteState = mapDeliveryStatusToQuoteState(status);
-      await this.whatsappGuard.syncQuoteDispatchFromWorker({
+      await this.syncQuoteDispatchWithRetry({
         workspaceId: delivery.workspace_id,
         channelCommandId: delivery.command_id,
         dispatchId: delivery.quote_dispatch_id,
@@ -482,7 +494,58 @@ export class ChatPlatformDeliveryWorkerService {
         deliveryItems: items,
         lastFailureCode: status === 'submitted' ? null : (errorCode ?? null),
         deviceSubmittedAt: status === 'submitted' ? new Date() : null,
-      }).catch((err) => this.logger.warn('同步报价发送状态失败 ' + (err instanceof Error ? err.message : '')));
+      });
+    }
+  }
+
+  private async syncQuoteDispatchWithRetry(payload: {
+    workspaceId: string;
+    channelCommandId: string;
+    dispatchId: string | null;
+    state: 'accepted' | 'device_submitted' | 'partial' | 'unknown' | 'action_required' | 'failed';
+    deliveryItems?: unknown;
+    lastFailureCode?: string | null;
+    deviceSubmittedAt?: Date | null;
+  }): Promise<void> {
+    const key = `${payload.workspaceId}:${payload.channelCommandId}`;
+    try {
+      await this.whatsappGuard.syncQuoteDispatchFromWorker(payload);
+      this.pendingQuoteSyncs.delete(key);
+    } catch (err) {
+      this.logger.warn('同步报价发送状态失败，已登记补偿重试 ' + (err instanceof Error ? err.message : ''));
+      if (this.pendingQuoteSyncs.size >= 200) {
+        const oldest = this.pendingQuoteSyncs.keys().next().value;
+        if (oldest) this.pendingQuoteSyncs.delete(oldest);
+      }
+      this.pendingQuoteSyncs.set(key, payload);
+    }
+  }
+
+  private async flushPendingQuoteSyncs(): Promise<void> {
+    if (this.pendingQuoteSyncs.size === 0) return;
+    for (const [key, payload] of [...this.pendingQuoteSyncs.entries()]) {
+      try {
+        await this.whatsappGuard.syncQuoteDispatchFromWorker(payload);
+        this.pendingQuoteSyncs.delete(key);
+      } catch {
+        // 保留在补偿队列中，下一 tick 继续重试
+      }
+    }
+  }
+
+  private async reconcileRecentTerminalQuoteDeliveries(): Promise<void> {
+    const rows = await this.repository.listRecentTerminalQuoteDeliveries(20).catch(() => []);
+    for (const row of rows) {
+      const quoteState = mapDeliveryStatusToQuoteState(row.deliveryStatus);
+      await this.whatsappGuard.syncQuoteDispatchFromWorker({
+        workspaceId: row.workspaceId,
+        channelCommandId: row.commandId,
+        dispatchId: row.quoteDispatchId,
+        state: quoteState,
+        deliveryItems: row.items.length > 0 ? row.items : undefined,
+        lastFailureCode: row.deliveryStatus === 'submitted' ? null : row.errorCode,
+        deviceSubmittedAt: row.deliveryStatus === 'submitted' ? row.updatedAt : null,
+      }).catch(() => undefined);
     }
   }
 

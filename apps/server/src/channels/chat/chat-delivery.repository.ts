@@ -605,51 +605,47 @@ export class ChatDeliveryRepository {
     }
   }
 
+  /**
+   * P1-06：严格更新预创建的逐件投递项（必须在调用前通过计划结构校验）：
+   * - 同时匹配 item_index 与 item_kind；
+   * - 严禁补插未知项；任意一项更新行数不为 1 或 submitted 缺少非空 platform_message_id 时整体事务回滚。
+   */
   async updateDeliveryItemResults(
     workspaceId: string,
     deliveryId: string,
-    commandId: string | null,
     items: ReadonlyArray<BridgeSendItemResult>,
   ): Promise<void> {
     await this.database.transaction(async (client) => {
       for (const item of items) {
+        const trimmedPlatformId = item.platformMessageId?.trim() || null;
+        if (item.status === 'submitted' && !trimmedPlatformId) {
+          throw new Error('DELIVERY_ITEM_PLATFORM_ID_MISSING');
+        }
         const updated = await client.query(`
           UPDATE channels.chat_platform_delivery_items
-             SET status = CASE WHEN status = 'submitted' THEN 'submitted' ELSE $4 END,
-                 platform_message_id = COALESCE(platform_message_id, $5),
-                 error_code = CASE WHEN status = 'submitted' THEN NULL ELSE $6 END,
+             SET status = CASE WHEN status = 'submitted' THEN 'submitted' ELSE $5 END,
+                 platform_message_id = COALESCE(platform_message_id, $6),
+                 error_code = CASE WHEN status = 'submitted' THEN NULL ELSE $7 END,
                  submitted_at = CASE
-                   WHEN status = 'submitted' OR $4 = 'submitted' THEN COALESCE(submitted_at, now())
+                   WHEN status = 'submitted' OR $5 = 'submitted' THEN COALESCE(submitted_at, now())
                    ELSE submitted_at
                  END,
                  updated_at = now()
-           WHERE workspace_id = $1 AND delivery_id = $2 AND item_index = $3
+           WHERE workspace_id = $1
+             AND delivery_id = $2
+             AND item_index = $3
+             AND item_kind = $4
         `, [
           workspaceId,
           deliveryId,
           item.itemIndex,
+          item.kind,
           item.status,
-          item.platformMessageId ?? null,
+          trimmedPlatformId,
           item.errorCode ?? null,
         ]);
-        if (updated.rowCount === 0) {
-          await client.query(`
-            INSERT INTO channels.chat_platform_delivery_items
-              (id, workspace_id, delivery_id, command_id, item_index, item_kind,
-               filename, status, platform_message_id, error_code, submitted_at)
-            VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'submitted' THEN now() ELSE NULL END)
-            ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
-          `, [
-            workspaceId,
-            deliveryId,
-            commandId,
-            item.itemIndex,
-            item.kind,
-            item.filename ?? null,
-            item.status,
-            item.platformMessageId ?? null,
-            item.errorCode ?? null,
-          ]);
+        if (updated.rowCount !== 1) {
+          throw new Error('DELIVERY_ITEM_PLAN_MISMATCH');
         }
       }
     });
@@ -840,6 +836,158 @@ export class ChatDeliveryRepository {
 
   async messageConversationPeer(workspaceId: string, conversationId: string): Promise<string | null> {
     return this.commandPeer(workspaceId, conversationId);
+  }
+
+  /**
+   * P1-04 可恢复兜底：扫描近期已 accepted 且 Chatwoot 出站消息已投影但尚未入队设备投递的命令，幂等补建投递。
+   */
+  async reconcileUnqueuedAcceptedCommands(limit = 10): Promise<Array<{
+    workspaceId: string;
+    message: DeliveryMessageView;
+    enqueued: boolean;
+  }>> {
+    const { rows: candidates } = await this.database.query<{
+      workspace_id: string;
+      conversation_id: string;
+      channel_account_id: string;
+      chatwoot_message_id: string;
+      command_id: string;
+      actor_id: string;
+      connection_generation: string | null;
+      active_generation: string;
+    }>(`
+      SELECT c.workspace_id,
+             c.conversation_id,
+             conv.channel_account_id,
+             m.chatwoot_message_id::text,
+             c.id AS command_id,
+             c.actor_id,
+             c.connection_generation::text,
+             acc.connection_generation::text AS active_generation
+        FROM channels.chat_commands AS c
+        JOIN channels.chat_conversations AS conv
+          ON conv.workspace_id = c.workspace_id AND conv.id = c.conversation_id
+        JOIN channels.channel_accounts AS acc
+          ON acc.workspace_id = conv.workspace_id AND acc.id = conv.channel_account_id
+         AND acc.provider = 'whatsapp' AND acc.status = 'connected' AND acc.unbound_at IS NULL
+        JOIN channels.chat_messages AS m
+          ON m.workspace_id = c.workspace_id
+         AND m.conversation_id = c.conversation_id
+         AND m.chatwoot_message_id = c.upstream_message_id
+         AND m.direction = 'outgoing'
+         AND m.origin <> 'other_device'
+       WHERE c.status = 'accepted'
+         AND c.upstream_message_id IS NOT NULL
+         AND c.updated_at >= now() - interval '24 hours'
+         AND NOT EXISTS (
+           SELECT 1 FROM channels.chat_platform_deliveries AS d
+            WHERE d.workspace_id = c.workspace_id
+              AND (d.message_id = m.id OR d.source_event_id = ('chatwoot:message:' || m.chatwoot_message_id::text))
+         )
+       ORDER BY c.updated_at ASC
+       LIMIT $1
+    `, [limit]);
+
+    const results: Array<{ workspaceId: string; message: DeliveryMessageView; enqueued: boolean }> = [];
+    for (const row of candidates) {
+      const reconciled = await this.reconcileEarlyProjectedOutgoingMessage({
+        workspaceId: row.workspace_id,
+        conversationId: row.conversation_id,
+        channelAccountId: row.channel_account_id,
+        chatwootMessageId: Number(row.chatwoot_message_id),
+        commandId: row.command_id,
+        actorId: row.actor_id,
+        commandGeneration: row.connection_generation,
+        activeGeneration: Number(row.active_generation),
+      }).catch(() => null);
+      if (reconciled) {
+        results.push({ workspaceId: row.workspace_id, message: reconciled.message, enqueued: reconciled.enqueued });
+      }
+    }
+    return results;
+  }
+
+  /**
+   * P1-03 跨库终态对账：列出近期已进入终态且关联报价发送记录的渠道投递，供 Worker 幂等补偿主库。
+   */
+  async listRecentTerminalQuoteDeliveries(limit = 20): Promise<Array<{
+    workspaceId: string;
+    commandId: string;
+    quoteDispatchId: string;
+    deliveryStatus: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
+    errorCode: string | null;
+    updatedAt: Date;
+    items: BridgeSendItemResult[];
+  }>> {
+    const { rows } = await this.database.query<{
+      workspace_id: string;
+      delivery_id: string;
+      command_id: string;
+      quote_dispatch_id: string;
+      status: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
+      error_code: string | null;
+      updated_at: Date;
+    }>(`
+      SELECT d.workspace_id,
+             d.id AS delivery_id,
+             c.id AS command_id,
+             c.quote_dispatch_id,
+             d.status,
+             d.error_code,
+             d.updated_at
+        FROM channels.chat_platform_deliveries AS d
+        JOIN channels.chat_commands AS c
+          ON c.workspace_id = d.workspace_id
+         AND c.id = d.command_id
+       WHERE c.quote_dispatch_id IS NOT NULL
+         AND d.status IN ('submitted', 'partially_submitted', 'failed', 'action_required', 'result_unknown')
+         AND d.updated_at >= now() - interval '15 minutes'
+       ORDER BY d.updated_at DESC
+       LIMIT $1
+    `, [limit]);
+
+    const result: Array<{
+      workspaceId: string;
+      commandId: string;
+      quoteDispatchId: string;
+      deliveryStatus: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
+      errorCode: string | null;
+      updatedAt: Date;
+      items: BridgeSendItemResult[];
+    }> = [];
+
+    for (const row of rows) {
+      const { rows: itemRows } = await this.database.query<{
+        item_index: number;
+        item_kind: 'text' | 'image' | 'audio' | 'video' | 'document';
+        filename: string | null;
+        status: 'submitted' | 'failed' | 'result_unknown' | 'not_attempted';
+        platform_message_id: string | null;
+        error_code: string | null;
+      }>(`
+        SELECT item_index, item_kind, filename, status, platform_message_id, error_code
+          FROM channels.chat_platform_delivery_items
+         WHERE workspace_id = $1 AND delivery_id = $2
+         ORDER BY item_index ASC
+      `, [row.workspace_id, row.delivery_id]);
+      result.push({
+        workspaceId: row.workspace_id,
+        commandId: row.command_id,
+        quoteDispatchId: row.quote_dispatch_id,
+        deliveryStatus: row.status,
+        errorCode: row.error_code,
+        updatedAt: row.updated_at instanceof Date ? row.updated_at : new Date(row.updated_at),
+        items: itemRows.map((it) => ({
+          itemIndex: it.item_index,
+          kind: it.item_kind,
+          filename: it.filename,
+          status: it.status,
+          platformMessageId: it.platform_message_id,
+          errorCode: it.error_code,
+        })),
+      });
+    }
+    return result;
   }
 
   async commandAttachmentsForCleanup(workspaceId: string, commandId: string): Promise<CommandAttachment[]> {

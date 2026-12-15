@@ -285,6 +285,10 @@ export class ChatReadRepository {
     const generation = typeof input.generation === 'number' && Number.isSafeInteger(input.generation) && input.generation > 0
       ? input.generation
       : null;
+    // P1-05：自动回声核销必须具备有效且严格相等的连接代次，禁止 NULL 作为通配条件。
+    if (generation === null) {
+      return null;
+    }
 
     if (input.platformMessageId) {
       const { rows: [byMsg] } = await this.database.query<{
@@ -306,7 +310,8 @@ export class ChatReadRepository {
            AND item.platform_message_id = $2
            AND delivery.channel_account_id = ANY($3::uuid[])
            AND delivery.conversation_id = $4::uuid
-           AND ($5::bigint IS NULL OR delivery.connection_generation IS NULL OR delivery.connection_generation = $5::bigint)
+           AND delivery.connection_generation IS NOT NULL
+           AND delivery.connection_generation = $5::bigint
          LIMIT 1
       `, [workspaceId, input.platformMessageId, accountIds, input.conversationId, generation]);
       if (byMsg) {
@@ -344,7 +349,8 @@ export class ChatReadRepository {
              AND item.item_index = $3
              AND delivery.channel_account_id = ANY($4::uuid[])
              AND delivery.conversation_id = $5::uuid
-             AND ($6::bigint IS NULL OR delivery.connection_generation IS NULL OR delivery.connection_generation = $6::bigint)
+             AND delivery.connection_generation IS NOT NULL
+             AND delivery.connection_generation = $6::bigint
            LIMIT 1
         `, [workspaceId, input.echoDeliveryId, input.echoItemIndex, accountIds, input.conversationId, generation]);
         if (byItem) {
@@ -372,7 +378,8 @@ export class ChatReadRepository {
            AND id = $2::uuid
            AND channel_account_id = ANY($3::uuid[])
            AND conversation_id = $4::uuid
-           AND ($5::bigint IS NULL OR connection_generation IS NULL OR connection_generation = $5::bigint)
+           AND connection_generation IS NOT NULL
+           AND connection_generation = $5::bigint
          LIMIT 1
       `, [workspaceId, input.echoDeliveryId, accountIds, input.conversationId, generation]);
       if (byDelivery) {
@@ -454,7 +461,8 @@ export class ChatReadRepository {
       `, [workspaceId, deliveryId]);
       if (!delivery) return null;
 
-      if (itemId) {
+      const trimmedPlatformId = platformMessageId?.trim() || null;
+      if (itemId && trimmedPlatformId) {
         await client.query(`
           UPDATE channels.chat_platform_delivery_items
              SET status = CASE WHEN status IN ('queued', 'submitting', 'result_unknown') THEN 'submitted' ELSE status END,
@@ -463,26 +471,53 @@ export class ChatReadRepository {
                  submitted_at = COALESCE(submitted_at, now()),
                  updated_at = now()
            WHERE workspace_id = $1 AND id = $2
-        `, [workspaceId, itemId, platformMessageId]);
+        `, [workspaceId, itemId, trimmedPlatformId]);
       }
 
       const { rows: allItems } = await client.query<{
         item_index: number;
         item_kind: string;
+        command_attachment_id: string | null;
         filename: string | null;
         status: string;
         platform_message_id: string | null;
         error_code: string | null;
         submitted_at: Date | null;
       }>(`
-        SELECT item_index, item_kind, filename, status, platform_message_id, error_code, submitted_at
+        SELECT item_index, item_kind, command_attachment_id, filename, status,
+               platform_message_id, error_code, submitted_at
           FROM channels.chat_platform_delivery_items
          WHERE workspace_id = $1 AND delivery_id = $2
          ORDER BY item_index ASC
       `, [workspaceId, deliveryId]);
 
+      // P1-06：回声推进父投递为 submitted 前，重新核验完整预期项集（连续索引 0..N-1、覆盖全部命令附件、每项均为 submitted 且具备非空 platform_message_id）。
+      let planComplete = allItems.length > 0
+        && allItems.every((it, idx) =>
+          it.item_index === idx
+          && it.status === 'submitted'
+          && typeof it.platform_message_id === 'string'
+          && it.platform_message_id.trim().length > 0,
+        );
+      if (planComplete && delivery.command_id) {
+        const { rows: cmdAttachments } = await client.query<{ id: string }>(`
+          SELECT id FROM channels.chat_command_attachments
+           WHERE workspace_id = $1 AND command_id = $2
+        `, [workspaceId, delivery.command_id]);
+        if (cmdAttachments.length === 0) {
+          planComplete = allItems.length === 1 && allItems[0]!.item_kind === 'text';
+        } else {
+          const coveredAttachmentIds = new Set(
+            allItems
+              .map((it) => it.command_attachment_id)
+              .filter((id): id is string => Boolean(id)),
+          );
+          planComplete = cmdAttachments.every((att) => coveredAttachmentIds.has(att.id));
+        }
+      }
+
       let nextDeliveryStatus = delivery.status;
-      if (allItems.length > 0 && allItems.every((it) => it.status === 'submitted')) {
+      if (planComplete) {
         if (['submitting', 'result_unknown', 'partially_submitted'].includes(delivery.status)) {
           nextDeliveryStatus = 'submitted';
           await client.query(`
@@ -492,7 +527,10 @@ export class ChatReadRepository {
              WHERE workspace_id = $1 AND id = $2
           `, [workspaceId, deliveryId]);
         }
-      } else if (allItems.some((it) => it.status === 'submitted') && delivery.status === 'result_unknown') {
+      } else if (
+        allItems.some((it) => it.status === 'submitted' && Boolean(it.platform_message_id?.trim()))
+        && delivery.status === 'result_unknown'
+      ) {
         nextDeliveryStatus = 'partially_submitted';
         await client.query(`
           UPDATE channels.chat_platform_deliveries
@@ -2161,29 +2199,45 @@ export class ChatReadRepository {
    * S-114：核实当前工作空间内是否存在客户主动发来的 WhatsApp 原会话（至少一条 incoming 消息），
    * 严格绑定到真正发来消息的来信号码与会话。
    */
-  async findVerifiedInboundWhatsapp(
+  /**
+   * S-114/P1-07：按号码与/或线索列出已核实来询 WhatsApp 候选会话及其已关联的 leadIds，
+   * 供调用方按成员线索权限与目标线索范围执行严格过滤。
+   */
+  async listVerifiedInboundWhatsappCandidates(
     workspaceId: string,
     input: { leadId?: string | null; phoneDigits?: string | null },
-  ): Promise<{
+  ): Promise<Array<{
     matchedByPhone: boolean;
     conversationId: string;
     lastInboundAt: Date;
     inboundPhoneDigits: string | null;
-  } | null> {
-    if (!this.configured) return null;
+    linkedLeadIds: string[];
+  }>> {
+    if (!this.configured) return [];
     const leadId = input.leadId?.trim() || null;
     const phoneDigits = input.phoneDigits?.trim() || null;
-    if (!leadId && !phoneDigits) return null;
+    if (!leadId && !phoneDigits) return [];
+
+    const candidates: Array<{
+      matchedByPhone: boolean;
+      conversationId: string;
+      lastInboundAt: Date;
+      inboundPhoneDigits: string | null;
+      linkedLeadIds: string[];
+    }> = [];
+    const seen = new Set<string>();
 
     if (phoneDigits) {
       const { rows } = await this.database.query<{
         conversation_id: string;
         last_inbound_at: Date | string;
         sender_identifier: string;
+        linked_lead_ids: string[] | null;
       }>(`
         SELECT conversation.id AS conversation_id,
                MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
-               personal.sender_identifier AS sender_identifier
+               personal.sender_identifier AS sender_identifier,
+               ARRAY_REMOVE(ARRAY_AGG(DISTINCT link.reference_id), NULL) AS linked_lead_ids
           FROM channels.chat_conversations AS conversation
           JOIN channels.channel_accounts AS account
             ON account.workspace_id = conversation.workspace_id
@@ -2203,6 +2257,10 @@ export class ChatReadRepository {
                  split_part(split_part(personal.sender_identifier, '@', 1), ':', 1),
                  '[^0-9]', '', 'g'
                ) = $2
+          LEFT JOIN channels.chat_context_links AS link
+            ON link.workspace_id = conversation.workspace_id
+           AND link.conversation_id = conversation.id
+           AND link.kind = 'lead'
          WHERE conversation.workspace_id = $1
          GROUP BY conversation.id, personal.sender_identifier
          ORDER BY last_inbound_at DESC
@@ -2211,66 +2269,100 @@ export class ChatReadRepository {
 
       for (const phoneRow of rows) {
         const extracted = extractWhatsappInboundPhoneDigits(phoneRow.sender_identifier);
-        if (extracted && extracted === phoneDigits) {
+        if (extracted && extracted === phoneDigits && !seen.has(phoneRow.conversation_id)) {
+          seen.add(phoneRow.conversation_id);
           const at =
             phoneRow.last_inbound_at instanceof Date
               ? phoneRow.last_inbound_at
               : new Date(phoneRow.last_inbound_at);
-          return {
+          candidates.push({
             matchedByPhone: true,
             conversationId: phoneRow.conversation_id,
             lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
             inboundPhoneDigits: extracted,
-          };
+            linkedLeadIds: Array.isArray(phoneRow.linked_lead_ids) ? phoneRow.linked_lead_ids : [],
+          });
         }
       }
     }
 
-    if (!leadId) return null;
+    if (leadId) {
+      const { rows: leadRows } = await this.database.query<{
+        conversation_id: string;
+        last_inbound_at: Date | string;
+        sender_identifier: string | null;
+        linked_lead_ids: string[] | null;
+      }>(`
+        SELECT conversation.id AS conversation_id,
+               MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
+               MAX(personal.sender_identifier) AS sender_identifier,
+               ARRAY_REMOVE(ARRAY_AGG(DISTINCT all_links.reference_id), NULL) AS linked_lead_ids
+          FROM channels.chat_conversations AS conversation
+          JOIN channels.channel_accounts AS account
+            ON account.workspace_id = conversation.workspace_id
+           AND account.id = conversation.channel_account_id
+           AND account.provider = 'whatsapp'
+           AND account.unbound_at IS NULL
+          JOIN channels.chat_messages AS msg
+            ON msg.workspace_id = conversation.workspace_id
+           AND msg.conversation_id = conversation.id
+           AND msg.direction = 'incoming'
+          JOIN channels.chat_context_links AS link
+            ON link.workspace_id = conversation.workspace_id
+           AND link.conversation_id = conversation.id
+           AND link.kind = 'lead'
+           AND LOWER(link.reference_id) = LOWER($2)
+          LEFT JOIN channels.chat_context_links AS all_links
+            ON all_links.workspace_id = conversation.workspace_id
+           AND all_links.conversation_id = conversation.id
+           AND all_links.kind = 'lead'
+          LEFT JOIN channels.personal_conversations AS personal
+            ON personal.workspace_id = conversation.workspace_id
+           AND personal.channel_id = conversation.channel_account_id
+           AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
+         WHERE conversation.workspace_id = $1
+         GROUP BY conversation.id
+         ORDER BY last_inbound_at DESC
+         LIMIT 5
+      `, [workspaceId, leadId]);
 
-    const { rows: [leadRow] } = await this.database.query<{
-      conversation_id: string;
-      last_inbound_at: Date | string;
-      sender_identifier: string | null;
-    }>(`
-      SELECT conversation.id AS conversation_id,
-             MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
-             MAX(personal.sender_identifier) AS sender_identifier
-        FROM channels.chat_conversations AS conversation
-        JOIN channels.channel_accounts AS account
-          ON account.workspace_id = conversation.workspace_id
-         AND account.id = conversation.channel_account_id
-         AND account.provider = 'whatsapp'
-         AND account.unbound_at IS NULL
-        JOIN channels.chat_messages AS msg
-          ON msg.workspace_id = conversation.workspace_id
-         AND msg.conversation_id = conversation.id
-         AND msg.direction = 'incoming'
-        JOIN channels.chat_context_links AS link
-          ON link.workspace_id = conversation.workspace_id
-         AND link.conversation_id = conversation.id
-         AND link.kind = 'lead'
-         AND LOWER(link.reference_id) = LOWER($2)
-        LEFT JOIN channels.personal_conversations AS personal
-          ON personal.workspace_id = conversation.workspace_id
-         AND personal.channel_id = conversation.channel_account_id
-         AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
-       WHERE conversation.workspace_id = $1
-       GROUP BY conversation.id
-       ORDER BY last_inbound_at DESC
-       LIMIT 1
-    `, [workspaceId, leadId]);
+      for (const leadRow of leadRows) {
+        if (seen.has(leadRow.conversation_id)) continue;
+        seen.add(leadRow.conversation_id);
+        const at =
+          leadRow.last_inbound_at instanceof Date
+            ? leadRow.last_inbound_at
+            : new Date(leadRow.last_inbound_at);
+        candidates.push({
+          matchedByPhone: false,
+          conversationId: leadRow.conversation_id,
+          lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
+          inboundPhoneDigits: extractWhatsappInboundPhoneDigits(leadRow.sender_identifier),
+          linkedLeadIds: Array.isArray(leadRow.linked_lead_ids) ? leadRow.linked_lead_ids : [leadId],
+        });
+      }
+    }
 
-    if (!leadRow) return null;
-    const at =
-      leadRow.last_inbound_at instanceof Date
-        ? leadRow.last_inbound_at
-        : new Date(leadRow.last_inbound_at);
+    return candidates;
+  }
+
+  async findVerifiedInboundWhatsapp(
+    workspaceId: string,
+    input: { leadId?: string | null; phoneDigits?: string | null },
+  ): Promise<{
+    matchedByPhone: boolean;
+    conversationId: string;
+    lastInboundAt: Date;
+    inboundPhoneDigits: string | null;
+  } | null> {
+    const candidates = await this.listVerifiedInboundWhatsappCandidates(workspaceId, input);
+    const first = candidates[0];
+    if (!first) return null;
     return {
-      matchedByPhone: false,
-      conversationId: leadRow.conversation_id,
-      lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
-      inboundPhoneDigits: extractWhatsappInboundPhoneDigits(leadRow.sender_identifier),
+      matchedByPhone: first.matchedByPhone,
+      conversationId: first.conversationId,
+      lastInboundAt: first.lastInboundAt,
+      inboundPhoneDigits: first.inboundPhoneDigits,
     };
   }
 }

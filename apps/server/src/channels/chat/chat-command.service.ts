@@ -3,6 +3,7 @@ import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { digest, draftReference } from '../../content-evidence/content-evidence.service.js';
 import {
   computeRecipientBindingHash,
+  normalizeDeliveryLineEndings,
   WhatsappContentGuardService,
 } from '../../content-evidence/whatsapp-content-guard.js';
 import { PurchaseQuoteService } from '../../purchases/purchase-quote.service.js';
@@ -128,13 +129,11 @@ export class ChatCommandService {
       if (existing.requestHash !== requestHash) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
       if (existing.conversationId !== conversationId) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同会话');
       if (existing.quoteDispatchId) {
-        await this.whatsappGuard.attachCommandToQuoteDispatch({
-          workspaceId: actor.workspaceId,
-          dispatchId: existing.quoteDispatchId,
-          channelCommandId: existing.id,
-        }).catch((err) => {
-          this.logger.warn('幂等重放回填报价命令 ID 失败 ' + (err instanceof Error ? err.message : ''));
-        });
+        await this.reconcileQuoteDispatchOnReplay(
+          actor.workspaceId,
+          existing.id,
+          existing.quoteDispatchId,
+        );
       }
       return {
         commandId: existing.id,
@@ -237,7 +236,7 @@ export class ChatCommandService {
     // 若为单客报价发送，先在主库按幂等键登记 prepared 意图，再写渠道命令并回填 channelCommandId。
     let quoteDispatchId: string | null = null;
     if (parsed.quoteVersionId) {
-      const actualBodyHash = digest(parsed.content.trim());
+      const actualBodyHash = digest(normalizeDeliveryLineEndings(parsed.content));
       const attachmentManifestHash = digest(attachmentSha256s);
 
       const prepared = await this.whatsappGuard.prepareQuoteDispatch({
@@ -332,13 +331,11 @@ export class ChatCommandService {
         const raced = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
         if (raced && raced.requestHash === requestHash && raced.conversationId === conversationId) {
           if (raced.quoteDispatchId) {
-            await this.whatsappGuard.attachCommandToQuoteDispatch({
-              workspaceId: actor.workspaceId,
-              dispatchId: raced.quoteDispatchId,
-              channelCommandId: raced.id,
-            }).catch((err) => {
-              this.logger.warn('竞态重放回填报价命令 ID 失败 ' + (err instanceof Error ? err.message : ''));
-            });
+            await this.reconcileQuoteDispatchOnReplay(
+              actor.workspaceId,
+              raced.id,
+              raced.quoteDispatchId,
+            );
           }
           return {
             commandId: raced.id,
@@ -382,6 +379,78 @@ export class ChatCommandService {
       updatedAt: command.updated_at.toISOString(),
       resourceVersion: Number(command.resource_version),
     };
+  }
+
+  /**
+   * P1-03 幂等重放跨库补偿：先单调补填 channelCommandId，再读取渠道侧最新终态（投递或命令）修复主库报价发送记录。
+   */
+  private async reconcileQuoteDispatchOnReplay(
+    workspaceId: string,
+    commandId: string,
+    quoteDispatchId: string,
+  ): Promise<void> {
+    await this.whatsappGuard.attachCommandToQuoteDispatch({
+      workspaceId,
+      dispatchId: quoteDispatchId,
+      channelCommandId: commandId,
+    }).catch((err) => {
+      this.logger.warn('幂等重放回填报价命令 ID 失败 ' + (err instanceof Error ? err.message : ''));
+    });
+
+    const details = await this.repository.commandStatusDetails(workspaceId, commandId).catch(() => null);
+    if (!details) return;
+
+    const deliveryStatus = details.deliveryStatus;
+    let mappedState: 'device_submitted' | 'partial' | 'unknown' | 'action_required' | 'failed' | null = null;
+    let failureCode: string | null = null;
+    if (deliveryStatus === 'submitted' || deliveryStatus === 'submitted_to_device') {
+      mappedState = 'device_submitted';
+    } else if (deliveryStatus === 'partially_submitted') {
+      mappedState = 'partial';
+      failureCode = details.deliveryErrorCode ?? 'DELIVERY_PARTIALLY_SUBMITTED';
+    } else if (deliveryStatus === 'action_required') {
+      mappedState = 'action_required';
+      failureCode = details.deliveryErrorCode ?? details.command.error_code ?? null;
+    } else if (deliveryStatus === 'failed') {
+      mappedState = 'failed';
+      failureCode = details.deliveryErrorCode ?? details.command.error_code ?? null;
+    } else if (deliveryStatus === 'result_unknown') {
+      mappedState = 'unknown';
+      failureCode = details.deliveryErrorCode ?? details.command.error_code ?? 'DELIVERY_RESULT_UNKNOWN';
+    } else if (details.command.status === 'failed') {
+      mappedState = 'failed';
+      failureCode = details.command.error_code ?? null;
+    } else if (details.command.status === 'result_unknown') {
+      mappedState = 'unknown';
+      failureCode = details.command.error_code ?? 'DELIVERY_RESULT_UNKNOWN';
+    }
+
+    if (!mappedState) return;
+
+    const itemsPayload = details.deliveryItems.length > 0
+      ? details.deliveryItems.map((it) => ({
+          itemIndex: it.item_index,
+          kind: it.item_kind,
+          filename: it.filename ?? null,
+          status: it.status,
+          platformMessageId: it.platform_message_id ?? null,
+          errorCode: it.error_code ?? null,
+        }))
+      : undefined;
+
+    await this.whatsappGuard.syncQuoteDispatchFromWorker({
+      workspaceId,
+      channelCommandId: commandId,
+      dispatchId: quoteDispatchId,
+      state: mappedState,
+      deliveryItems: itemsPayload,
+      lastFailureCode: mappedState === 'device_submitted' ? null : failureCode,
+      deviceSubmittedAt: mappedState === 'device_submitted'
+        ? (details.deliveryUpdatedAt ?? details.command.updated_at)
+        : null,
+    }).catch((err) => {
+      this.logger.warn('幂等重放补偿主库报价终态失败 ' + (err instanceof Error ? err.message : ''));
+    });
   }
 }
 

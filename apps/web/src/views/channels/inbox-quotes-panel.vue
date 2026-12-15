@@ -568,7 +568,6 @@ async function submitExternalDispatch() {
     await purchaseQuotesApi.externalDispatch(target.id, {
       idempotencyKey: externalIdempotencyKey.value,
       conversationId,
-      channelAccountId: props.conversation.channelAccountId,
       recipientBindingHash: recipientBindingHash.value,
       externalChannelNote: externalNote.value.trim(),
     });

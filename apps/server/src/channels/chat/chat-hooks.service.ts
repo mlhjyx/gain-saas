@@ -553,13 +553,40 @@ export class ChatHooksService {
 
     // A2/P1-04 高危回环硬阻断与竞态保护：
     // 1) wa:device: 来源或本地 origin === 'other_device' 绝不再次入队；
-    // 2) 无对应 chat_commands 的非系统出站消息也绝不入队（若确为系统命令但回调缺 source_id 且早到，
-    //    由 ChatCommandWorkerService.markCommandAccepted 补写 command_id 并幂等入队）；
+    // 2) 若缺失 source_id 且写入 chat_messages 前未命中 commandMeta，写入后立即再查一次 upstream_message_id，
+    //    彻底关闭“回调先查空 -> Worker markCommandAccepted 后查消息空 -> 回调落消息直接返回”的双边错失窗口；
     // 3) 若识别到 wa:cmd:<commandId> 但命令尚未 accepted，仍允许先落消息与入队（失败/待确认命令不入队），
-    //    并由 claimDelivery 严格要求 command.status = 'accepted' AND upstream_message_id = chatwoot_message_id，
-    //    避免提前领取导致误判 action_required。
+    //    并由 claimDelivery 严格要求 command.status = 'accepted' AND upstream_message_id = chatwoot_message_id。
     if (direction === 'outgoing') {
-      if (isOtherDevice || !commandMeta) {
+      if (isOtherDevice) {
+        return 'projected';
+      }
+      if (!commandMeta) {
+        const lateCommand = await this.deliveries.commandMetaForUpstreamMessage(workspaceId, messageId);
+        if (!lateCommand || lateCommand.status === 'failed' || lateCommand.status === 'result_unknown') {
+          return 'projected';
+        }
+        const account = await this.deliveries.channelAccountMeta(workspaceId, mapping.channel_account_id);
+        if (account?.provider === 'whatsapp' && account.status === 'connected'
+          && await this.deliveries.workspaceChatActive(workspaceId)) {
+          const reconciled = await this.deliveries.reconcileEarlyProjectedOutgoingMessage({
+            workspaceId,
+            conversationId: projected.id,
+            channelAccountId: mapping.channel_account_id,
+            chatwootMessageId: messageId,
+            commandId: lateCommand.id,
+            actorId: lateCommand.actor_id,
+            commandGeneration: lateCommand.connection_generation,
+            activeGeneration: Number(account.generation),
+          });
+          if (reconciled?.message) {
+            this.changes.chatMessage(workspaceId, {
+              id: reconciled.message.id,
+              status: reconciled.message.delivery_status,
+              resourceVersion: Number(reconciled.message.resource_version),
+            });
+          }
+        }
         return 'projected';
       }
       if (commandMeta.status === 'failed' || commandMeta.status === 'result_unknown') {

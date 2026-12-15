@@ -232,6 +232,8 @@ export class ChatCommandRepository {
     command: ChatCommandRow;
     messageId: string | null;
     deliveryStatus: string | null;
+    deliveryErrorCode: string | null;
+    deliveryUpdatedAt: Date | null;
     deliveryItems: ChatCommandDeliveryItemRow[];
   } | null> {
     const command = await this.commandById(workspaceId, commandId);
@@ -247,8 +249,14 @@ export class ChatCommandRepository {
        LIMIT 1
     `, [workspaceId, command.id, command.upstream_message_id]);
 
-    const { rows: [delivery] } = await this.database.query<{ id: string; status: string; message_id: string }>(`
-      SELECT id, status, message_id
+    const { rows: [delivery] } = await this.database.query<{
+      id: string;
+      status: string;
+      message_id: string;
+      error_code: string | null;
+      updated_at: Date;
+    }>(`
+      SELECT id, status, message_id, error_code, updated_at
         FROM channels.chat_platform_deliveries
        WHERE workspace_id = $1
          AND (command_id = $2::uuid OR ($3::uuid IS NOT NULL AND message_id = $3::uuid))
@@ -270,6 +278,10 @@ export class ChatCommandRepository {
       command,
       messageId: msg?.id ?? delivery?.message_id ?? null,
       deliveryStatus: delivery?.status ?? msg?.delivery_status ?? null,
+      deliveryErrorCode: delivery?.error_code ?? null,
+      deliveryUpdatedAt: delivery?.updated_at
+        ? (delivery.updated_at instanceof Date ? delivery.updated_at : new Date(delivery.updated_at))
+        : null,
       deliveryItems: items,
     };
   }
