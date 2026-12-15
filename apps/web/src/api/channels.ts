@@ -437,14 +437,16 @@ export const channelsApi = {
     ...(evidenceDraftId ? { evidenceDraftId } : {}),
     content: { text, assetIds: [] }, targetAccountIds: accountIds, platformAssetIds, platformOptions,
   }, idempotent(key)),
-  batch: (batchId: string) => requestClient.get<PublishBatch>(batches + '/' + id(batchId), silent),
-  task: (taskId: string) => requestClient.get<PublishTask>(tasks + '/' + id(taskId), silent),
+  batch: (batchId: string, options?: { signal?: AbortSignal }) =>
+    requestClient.get<PublishBatch>(batches + '/' + id(batchId), { ...silent, signal: options?.signal }),
+  task: (taskId: string, options?: { signal?: AbortSignal }) =>
+    requestClient.get<PublishTask>(tasks + '/' + id(taskId), { ...silent, signal: options?.signal }),
   reconcile: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/reconcile', {}, silent),
   withdraw: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/withdraw', {}, silent),
   deletePost: (taskId: string) => requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/delete', {}, silent),
   setManualDeleted: (taskId: string, deleted: boolean) =>
     requestClient.post<PublishTask>(tasks + '/' + id(taskId) + '/manual-delete', { deleted }, silent),
-  async history(input: null | PublishHistoryQuery | string) {
+  async history(input: null | PublishHistoryQuery | string, options?: { signal?: AbortSignal }) {
     const query: PublishHistoryQuery = typeof input === 'string' || input === null
       ? { cursor: input }
       : input;
@@ -459,6 +461,7 @@ export const channelsApi = {
     const response = await baseRequestClient.get<unknown>(tasks, {
       headers: { 'Accept-Language': preferences.app.locale },
       params,
+      signal: options?.signal,
     });
     const envelope = (response as { data: { data: PublishTask[]; page: { next_cursor: null | string } } }).data;
     return { items: envelope.data, nextCursor: envelope.page.next_cursor };
@@ -561,6 +564,11 @@ export function authorizationPath(value: ConnectionAttempt): null | string {
 export function channelErrorCode(error: unknown): string | undefined {
   const code = (error as { response?: { data?: { error?: { code?: unknown } } } })?.response?.data?.error?.code;
   return typeof code === 'string' ? code : undefined;
+}
+
+export function isAbortError(error: unknown): boolean {
+  const err = error as { code?: unknown; name?: unknown } | null | undefined;
+  return err?.code === 'ERR_CANCELED' || err?.name === 'AbortError' || err?.name === 'CanceledError';
 }
 
 export function channelError(error: unknown): string {

@@ -6,6 +6,7 @@ import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { PersonalWhatsappService } from '../whatsapp/personal-whatsapp.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../persistence/channel-database.js';
+import { MAX_BATCH_TARGETS, providerTargetLimit } from '../publishing/publish-batch-policy.js';
 import { AccountAccess, type AccountActor } from './account-access.service.js';
 import { accountPlatform } from './account-platforms.js';
 import {
@@ -159,7 +160,7 @@ export class ChannelAccountsService {
     const key = idempotencyKey(rawKey);
     const { snapshotVersion, destinationIds } = input;
     if (typeof snapshotVersion !== 'number' || !Number.isSafeInteger(snapshotVersion) || snapshotVersion < 1
-      || !Array.isArray(destinationIds) || destinationIds.length < 1 || destinationIds.length > 2
+      || !Array.isArray(destinationIds) || destinationIds.length < 1 || destinationIds.length > MAX_BATCH_TARGETS
       || destinationIds.some((value) => typeof value !== 'string' || !uuid.test(value))) {
       throw accountError(422, 'CONNECTION_OPTIONS_INVALID', '请选择当前候选快照中的发布目标');
     }
@@ -172,10 +173,10 @@ export class ChannelAccountsService {
       const attempt = await this.connections.requireAttempt(client, actor, attemptId);
       const multiPage = attempt.provider === 'facebook'
         && await this.connections.multiPageEnabled(client, actor.workspaceId);
-      const limit = multiPage ? 2 : 1;
+      const limit = providerTargetLimit(attempt.provider, multiPage);
       if (ids.length > limit) {
         throw accountError(422, 'CONNECTION_OPTIONS_INVALID',
-          limit === 1 ? '当前空间仅允许选择一个发布目标' : '当前空间最多选择 2 个发布目标');
+          limit === 1 ? '当前空间仅允许选择一个发布目标' : `当前空间最多选择 ${limit} 个发布目标`);
       }
       return this.connections.select(client, actor, attemptId, { ids, snapshotVersion, key, requestHash });
     });
