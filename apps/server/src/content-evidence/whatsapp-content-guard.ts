@@ -115,9 +115,9 @@ const OUR_SIDE_ASSERTION_PATTERNS: RegExp[] = [
 const QUOTE_CONTROLLED_EXTRA_TERM_RE =
   /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|delivery|ship(?:ping|ment)?|dispatch|freight|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*%\s*off\b|(?:付款|账期|预付|定金|尾款|结算方式|贸易条款|有效期|质保|保修|起订量|交期|货期|发货|交货|运费|包邮|含运费|折扣|特价|报价|单价|总价))/iu;
 
-// 非物流地址类受控词：剥离纯收货地址/目的港名词短语后，若句中其余部分仍含任何受控商业词、运费承担方式或时效表达，一律拒绝
+// 非物流地址类受控词：剥离纯收货地址/目的港名词短语后，若句中其余部分仍含任何受控商业词、运费承担方式或时效表达（含 5days / ETA 等无空格写法），一律拒绝；不误拦地理范围表达如 within London
 const QUOTE_NON_LOGISTICS_CONTROLLED_RE =
-  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|freight|free|included|prepaid|collect|expense|cost|charge|fee|within|business\s+days?|days?|weeks?|months?|hours?|years?|discount|rebate|price|unit\s+price|total\s+price)\b|\d+(?:\.\d+)?\s*%|(?:付款|账期|预付|定金|尾款|贸易条款|有效期|质保|保修|起订量|交期|货期|运费|包邮|含运费|到付|预付运费|免费|费用|工作日|天内|周内|折扣|特价|报价|单价|总价))/iu;
+  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|eta|arrival|freight|free|included|prepaid|collect|expense|cost|charge|fee|business\s+days?|days?|weeks?|months?|hours?|years?|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*%|\b\d+(?:\.\d+)?\s*(?:hours?|days?|weeks?|months?|years?)\b|\bwithin\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b|(?:付款|账期|预付|定金|尾款|贸易条款|有效期|质保|保修|起订量|交期|货期|运费|包邮|含运费|到付|预付运费|免费|费用|工作日|天内|周内|折扣|特价|报价|单价|总价))/iu;
 
 const LOGISTICS_INFO_NOUN_PHRASE_RE =
   /(?:\b(?:delivery|shipping)\s+(?:address|port|city|location|destination|details?|info|contact|consignee)\b|(?:收货地址|送货地址|目的港|收货人|收件信息))/giu;
