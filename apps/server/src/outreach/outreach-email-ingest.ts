@@ -804,6 +804,8 @@ function complianceClauses(email: ParsedEmail): string[] {
     text.normalize('NFKC').toLowerCase().replace(/[‘’‚‛`´]/gu, "'")
       // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
       .replace(/\b(to|not|never|don't|nicht|pas|no|reply|send|sending|sending me|sending us|please|from)\s*\n[ \t]*/gu, '$1 ')
+      // Join a single wrapped line inside a mailing-list name or a negated contact verb.
+      .replace(/\b(your|the|our|my|ihr(?:em|er|en)|votre|de votre|ne plus me|ne plus nous|ne pas me|ne pas nous)[ \t]*\r?\n[ \t]*(?=(?:mailing list|distribution list|verteiler|liste de diffusion|contacter|ecrire)\b)/gu, '$1 ')
       .replace(/(不要|不用|不必|无需|不需要|不是)[ \t]*\n[ \t]*/gu, '$1')
       // A quoted footer can span several sentences before its opt-out link.
       .split(/(?:写道|原文|引用|示例|\b(?:wrote|reads|says|example|quoted text|footer))[ \t]*:[ \t]*\r?\n/u, 1)[0]!
@@ -993,6 +995,17 @@ function unwrapPoliteFraming(folded: string): string {
 // Shared grammatical families for explicit personal opt-out / contact refusal across 9 languages.
 const CORE_STOP_PATTERNS: readonly RegExp[] = [
   // ---- Family 1: Explicit unsubscribe & mailing-list removal ----
+  // Require a first-person withdrawal and the communication it concerns.
+  /^(?:i|we) (?:hereby )?(?:withdraw|revoke) (?:my|our) consent (?:to receive|for) (?:your |any |further )?(?:marketing|promotional|commercial|sales) (?:e-?mails?|messages?|communications?)$/u,
+  /^(?:i|we) (?:hereby )?object to (?:any |all )?(?:further )?direct marketing$/u,
+  /^(?:i|we) (?:hereby )?opt out of (?:all |your )?(?:marketing |promotional |commercial )?(?:e-?mails?|mailings?|newsletters?)$/u,
+  /^(?:cease|stop) (?:all )?(?:further )?(?:contact|communication|correspondence) with (?:me|us)$/u,
+  /^(?:take|remove) (?:me|us|(?:my|our|this) (?:e-?mail )?address) (?:off|from) (?:your |the )?(?:distribution|mailing|marketing) lists?$/u,
+  /^(?:ich widerspreche|hiermit widerspreche ich) der (?:nutzung|verarbeitung|verwendung) meiner (?:personenbezogenen )?daten (?:fur|zu) (?:werbezwecken?|direktmarketing)$/u,
+  /^(?:ich widerrufe|hiermit widerrufe ich) meine einwilligung (?:zum erhalt|zur zusendung) von (?:werbung|werbe-?e-?mails)$/u,
+  /^(?:je retire mon|nous retirons notre) consentement a recevoir (?:vos |des )?(?:courriels|e-?mails|messages publicitaires)$/u,
+  /^(?:me|nous) (?:retirer|supprimer) de (?:votre liste|vos listes) de diffusion$/u,
+  /^cesser (?:tout contact|toute communication) avec (?:moi|nous)$/u,
   /^(?:(?:i|we) (?:want|wish|would like) to )?(?:unsubscribe(?: (?:me|us|(?:my|our|this) (?:e-?mail )?address))?|opt(?: (?:me|us))? out)(?: (?:from|of) (?:all |any |your |the |this )?(?:[\w-]+ ){0,2}(?:lists?|e-?mails?|mailings?|newsletters?|communications?))?$/u,
   /^(?:(?:ich mochte|wir mochten) (?:mich|uns) )?(?:abmelden|austragen)|^(?:melden|tragen) sie (?:mich|uns) (?:ab|aus)$|^(?:loschen|entfernen|streichen|nehmen|tragen) sie (?:mich|uns|meine (?:e-?mail-?)?adresse) (?:aus|von) ihr(?:em|er|en) (?:[\w-]*verteiler\w*|mailingliste|liste)(?: aus)?$/u,
   /^(?:(?:quiero|queremos|deseo|deseamos|quisiera|solicito) )?(?:(?:dar(?:me|nos)?|denme|dennos|dame|den|da) de baja(?: (?:mi|nuestro) (?:correo|direccion|e-?mail)| de (?:su|la|tu|vuestra) lista(?: de [\w ]+)?)?|desuscrib(?:irme|irnos|anme)|(?:elimin|borr|quit|saqu)(?:en|e|a)?(?:me|nos)? de (?:su|la|tu|vuestra) (?:lista(?: de [\w ]+)?|base de datos de (?:marketing|contactos)))$/u,
