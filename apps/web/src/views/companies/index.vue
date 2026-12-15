@@ -57,6 +57,8 @@ import {
   gainosApi,
   type CompanyClaim,
   type CompanyClaimGroup,
+  type RetrySellerDocumentOptions,
+  type VisualReviewOptions,
   type CompanyCompleteness,
   type CompanyConflict,
   type CompanyOffering,
@@ -704,7 +706,7 @@ const claims = ref<CompanyClaim[]>([]);
 const claimsLoading = ref(false);
 const claimsError = ref<ReturnType<typeof failureText> | null>(null);
 const claimTab = ref<ClaimTab>('NEEDS_REVIEW');
-const claimViewMode = ref<'flat' | 'page' | 'series'>('page');
+const claimViewMode = ref<'flat' | CompanyClaimGroup['groupBy']>('page');
 const claimGroupsData = ref<CompanyClaimGroup[]>([]);
 const claimGroupsBusy = ref(false);
 const approvingGroupKey = ref<string | null>(null);
@@ -1086,7 +1088,7 @@ function isVisualClaim(claim: CompanyClaim): boolean {
   return /(?:^|:)(?:src=(?:vision_ocr|ocr_force)|via=(?:vision_transcribed|ocr_transcribed))(?::|$)/i.test(url);
 }
 
-function buildFallbackClaimGroups(list: CompanyClaim[], mode: 'page' | 'series'): CompanyClaimGroup[] {
+function buildFallbackClaimGroups(list: CompanyClaim[], mode: CompanyClaimGroup['groupBy']): CompanyClaimGroup[] {
   const map = new Map<string, CompanyClaimGroup>();
   for (const claim of list) {
     const ds = claim.documentSource;
@@ -1202,7 +1204,7 @@ async function loadClaimGroups(silent = false): Promise<void> {
     }
     claimGroupsData.value = Array.isArray(raw)
       ? raw
-      : ((raw as unknown as { data?: CompanyClaimGroup[] })?.data ?? []);
+      : (raw?.data ?? []);
   } catch {
     if (claimsCompany.value?.id === companyId && claimsEpoch === epoch) {
       claimGroupsData.value = [];
@@ -1214,7 +1216,7 @@ async function loadClaimGroups(silent = false): Promise<void> {
   }
 }
 
-function switchClaimViewMode(mode: 'flat' | 'page' | 'series'): void {
+function switchClaimViewMode(mode: 'flat' | CompanyClaimGroup['groupBy']): void {
   if (claimViewMode.value === mode) return;
   claimViewMode.value = mode;
   if (mode !== 'flat') {
@@ -1260,7 +1262,7 @@ function closeVisualGroupApproveModal(): void {
 async function runGroupApprove(
   group: CompanyClaimGroup,
   targets: CompanyClaim[],
-  options: { visualReviewConfirmed?: boolean } = {},
+  options: VisualReviewOptions = {},
 ): Promise<void> {
   if (!isAdmin.value || claimsRecoveryReadOnly.value || claimBusy.value || approvingGroupKey.value) return;
   if (targets.length === 0) return;
@@ -2455,7 +2457,7 @@ async function searchDocuments(): Promise<void> {
   }
 }
 
-async function retryDocument(row: SellerDocument, mode?: 'failed_pages' | 'full_reparse'): Promise<void> {
+async function retryDocument(row: SellerDocument, mode?: RetrySellerDocumentOptions['mode']): Promise<void> {
   if (!isAdmin.value) return;
   try {
     await gainosApi.retrySellerDocument(row.id, mode ? { mode } : undefined);

@@ -44,41 +44,27 @@ export interface PresignSellerDocumentResult {
   uploadUrl: string;
 }
 
-export interface SellerDocumentPagePreview {
-  page: number;
-  topic: string;
-  hasTextLayer: boolean;
-  productsCount: number;
-  factsCount: number;
-  sampleModels: string[];
-  sampleFacts: string[];
-  visuals?: Array<'certificate' | 'diagram' | 'photo'>;
-  hasImage?: boolean;
-  status: 'done' | 'failed';
-  failureReason?: string;
-}
+export type SellerDocumentPagePreview = components['schemas']['SellerDocumentPagePreviewDto'];
+export type SellerDocumentManualSpotCheckPage = components['schemas']['SellerDocumentManualSpotCheckPageDto'];
+export type SellerDocumentPageProgress = Pick<
+  components['schemas']['SellerDocumentDto'],
+  | 'autoRecoveryAt'
+  | 'autoRecoveryPending'
+  | 'failedPages'
+  | 'manualSpotCheckPages'
+  | 'pagePreviews'
+  | 'recoveryInProgress'
+  | 'storedPageImages'
+>;
 
-export interface SellerDocumentManualSpotCheckPage {
-  page: number;
-  reason: string;
-  note: string;
-}
-
-export interface SellerDocumentParsedMeta {
+export interface SellerDocumentParsedMeta extends SellerDocumentPageProgress {
   aiClaimsCount?: number | null;
   aiProductsCount?: number | null;
-  autoRecoveryAt?: string | null;
-  autoRecoveryPending?: boolean;
   completedPages?: number | null;
-  failedPages?: number[];
   fullParsePending?: boolean;
-  manualSpotCheckPages?: SellerDocumentManualSpotCheckPage[];
   mode?: 'full' | 'priority_pages' | string;
   pageFailures?: Record<string, string>;
-  pagePreviews?: SellerDocumentPagePreview[];
   parsedPages?: number | null;
-  recoveryInProgress?: boolean;
-  storedPageImages?: number[];
   totalPages?: number | null;
   tailParsePartial?: boolean;
   visionUsed?: boolean;
