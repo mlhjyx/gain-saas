@@ -1,7 +1,7 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
--- B3-3: 纯入站多轮会话归属记录（如实标记站外首次来询，不虚构来源与引擎采纳，支持销售纠偏并留审计）。
+-- B3-3: 纯入站/待认领多轮会话归属记录（区分站外首次来询、疑似外发回信、未匹配退信与历史待认领，不虚构来源与引擎采纳，支持销售纠偏并留审计）。
 CREATE TABLE public."followup_thread_attribution" (
   "thread_id" UUID NOT NULL,
   "workspace_id" UUID NOT NULL,
@@ -13,6 +13,8 @@ CREATE TABLE public."followup_thread_attribution" (
   "purchase_buyer_id" UUID,
   "customer_label" VARCHAR(200),
   "sender_address_key" TEXT,
+  "from_address_key" TEXT,
+  "is_shared_sender" BOOLEAN NOT NULL DEFAULT false,
   "encrypted_meta" TEXT,
   "assigned_via" VARCHAR(32) NOT NULL DEFAULT 'auto_inbound',
   "inherited_from_thread_id" UUID,
@@ -20,23 +22,25 @@ CREATE TABLE public."followup_thread_attribution" (
   "assigned_by_user_id" UUID,
   "assigned_at" TIMESTAMPTZ,
   "last_reason" VARCHAR(500),
+  "last_message_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "created_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "updated_at" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
   CONSTRAINT "followup_thread_attribution_pkey" PRIMARY KEY ("workspace_id", "thread_id")
 );
 
+CREATE INDEX "followup_thread_attr_ws_activity_idx"
+  ON public."followup_thread_attribution"("workspace_id", "last_message_at" DESC, "thread_id" DESC);
 CREATE INDEX "followup_thread_attr_ws_updated_idx"
   ON public."followup_thread_attribution"("workspace_id", "updated_at" DESC, "thread_id");
 CREATE INDEX "followup_thread_attr_ws_sender_idx"
-  ON public."followup_thread_attribution"("workspace_id", "sender_address_key")
-  WHERE "sender_address_key" IS NOT NULL;
+  ON public."followup_thread_attribution"("workspace_id", "sender_address_key");
+CREATE INDEX "followup_thread_attr_ws_from_idx"
+  ON public."followup_thread_attribution"("workspace_id", "from_address_key");
 CREATE INDEX "followup_thread_attr_ws_lead_idx"
-  ON public."followup_thread_attribution"("workspace_id", "lead_id")
-  WHERE "lead_id" IS NOT NULL;
+  ON public."followup_thread_attribution"("workspace_id", "lead_id");
 CREATE INDEX "followup_thread_attr_ws_buyer_idx"
-  ON public."followup_thread_attribution"("workspace_id", "purchase_buyer_id")
-  WHERE "purchase_buyer_id" IS NOT NULL;
+  ON public."followup_thread_attribution"("workspace_id", "purchase_buyer_id");
 
 ALTER TABLE public."followup_thread_attribution"
   ADD CONSTRAINT "followup_thread_attribution_workspace_id_fkey"
@@ -61,7 +65,7 @@ ALTER TABLE public."followup_thread_attribution"
 ALTER TABLE public."followup_thread_attribution"
   ADD CONSTRAINT "followup_thread_attribution_shape"
   CHECK (
-    "origin_kind" = 'offsite_first_inquiry'
+    "origin_kind" IN ('offsite_first_inquiry', 'possible_outbound_reply', 'unmatched_bounce', 'unmatched_complaint', 'legacy_pending')
     AND "target_kind" IN ('unassigned', 'qualified_lead', 'purchase_buyer', 'offsite_customer')
     AND "assigned_via" IN ('auto_inbound', 'inherited_sender', 'sales_manual')
     AND "version" > 0

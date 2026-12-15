@@ -45,11 +45,11 @@ export async function expireFollowupInbox(
       workspaceId,
       retentionUntil: { lte: now },
       encryptedPendingContent: { not: null },
-      // 已由销售归属或继承精确发件人归属的纯入站会话不再按未归属待认领摘录清理。
+      // 已归属（含继承）或曾由销售人工归属/解除过的会话不进入 90 天未认领清理，避免解除归属后历史邮件立刻被粉碎。
       OR: [
         { thread: { is: null } },
         { thread: { attribution: { is: null } } },
-        { thread: { attribution: { targetKind: 'unassigned' } } },
+        { thread: { attribution: { targetKind: 'unassigned', assignedVia: 'auto_inbound' } } },
       ],
     },
     take: 250,

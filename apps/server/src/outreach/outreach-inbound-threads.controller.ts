@@ -27,7 +27,7 @@ export class OutreachInboundThreadsController {
   @Get()
   @Header('Cache-Control', 'private, no-store')
   async list(@Req() req: Request, @Query() query: Record<string, unknown>) {
-    return { data: await this.inboundThreads.list(req.tenant!, query) };
+    return { data: await this.inboundThreads.listPage(req.tenant!, query) };
   }
 
   @Get(':threadId')

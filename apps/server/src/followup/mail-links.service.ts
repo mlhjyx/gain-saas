@@ -54,7 +54,11 @@ export interface InboundReferenceMatch {
     touchId: string | null;
     mailboxId: string | null;
     mailboxScope: string;
-    attribution: { senderAddressKey: string | null } | null;
+    attribution: {
+      senderAddressKey: string | null;
+      originKind: string;
+      isSharedSender: boolean;
+    } | null;
   } | null;
   subjects: Array<{ subjectId: string }>;
 }
@@ -203,7 +207,7 @@ export class FollowupMailLinksService {
             touchId: true,
             mailboxId: true,
             mailboxScope: true,
-            attribution: { select: { senderAddressKey: true } },
+            attribution: { select: { senderAddressKey: true, originKind: true, isSharedSender: true } },
           },
         },
         subjects: {

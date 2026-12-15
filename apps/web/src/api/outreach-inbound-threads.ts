@@ -1,5 +1,12 @@
 import { requestClient } from './request';
 
+export type InboundOriginKind =
+  | 'legacy_pending'
+  | 'offsite_first_inquiry'
+  | 'possible_outbound_reply'
+  | 'unmatched_bounce'
+  | 'unmatched_complaint';
+
 export type InboundAttributionTargetKind =
   | 'offsite_customer'
   | 'purchase_buyer'
@@ -23,31 +30,56 @@ export interface InboundThreadAttributionView {
   inheritedFromThreadId: string | null;
   lastReason: string | null;
   leadId: string | null;
+  linkedSendId: string | null;
   purchaseBuyerId: string | null;
   qualifiedLeadId: string | null;
   targetKind: InboundAttributionTargetKind;
   version: number;
 }
 
+export interface InboundOutboundCandidateView {
+  buyerCompanyId: string | null;
+  canLink: boolean;
+  companyName: string | null;
+  leadId: string | null;
+  mailboxAddress: string;
+  qualifiedLeadId: string | null;
+  sendId: string;
+  sentAt: string | null;
+  subject: string | null;
+}
+
 export interface InboundThreadSummaryView {
   attribution: InboundThreadAttributionView;
   firstMessageAt: string;
-  hasDiscoveryTask: false;
+  hasDiscoveryTask: boolean | null;
   hasEngineAdoption: false;
-  hasOutboundHistory: false;
+  hasOutboundHistory: boolean | null;
   headerRefMismatch: boolean;
   headerRefThreadId: string | null;
   id: string;
+  isSharedSender: boolean;
   latestClassification: 'DELETION_REQUEST' | 'NEGATIVE' | 'NEUTRAL' | 'OUT_OF_OFFICE' | 'POSITIVE' | 'UNKNOWN';
   latestKind: 'BOUNCE' | 'COMPLAINT' | 'REPLY' | 'UNSUBSCRIBE';
   latestMessageAt: string;
   latestSnippet: string | null;
   mailboxAddress: string | null;
   messageCount: number;
-  originKind: 'offsite_first_inquiry';
+  originKind: InboundOriginKind;
+  outboundCandidateCount: number;
+  relayFromEmail: string | null;
   senderEmail: string | null;
   senderName: string | null;
   subject: string | null;
+  workspaceSuppressed: boolean;
+}
+
+export interface InboundThreadListPageView {
+  hasMore: boolean;
+  items: InboundThreadSummaryView[];
+  limit: number;
+  offset: number;
+  total: number;
 }
 
 export interface InboundThreadMessageView {
@@ -57,16 +89,20 @@ export interface InboundThreadMessageView {
   id: string;
   kind: 'BOUNCE' | 'COMPLAINT' | 'REPLY' | 'UNSUBSCRIBE';
   matchedBy: InboundMessageMatchedBy;
+  relayFromEmail: string | null;
   replyIntent: string | null;
   senderEmail: string | null;
   senderName: string | null;
   subject: string | null;
+  workspaceSuppressed: boolean;
 }
 
 export interface InboundThreadAuditEntryView {
   action:
     | 'outreach.inbound_thread.attributed'
+    | 'outreach.inbound_thread.inherited'
     | 'outreach.inbound_thread.reassigned'
+    | 'outreach.inbound_thread.suppressed'
     | 'outreach.inbound_thread.unassigned';
   actorEmail: string | null;
   actorId: string;
@@ -83,8 +119,10 @@ export interface InboundThreadAuditEntryView {
 
 export interface InboundThreadDetailView extends InboundThreadSummaryView {
   auditHistory: InboundThreadAuditEntryView[];
+  cannotReassignReason: string | null;
   canReassign: boolean;
   messages: InboundThreadMessageView[];
+  outboundCandidates: InboundOutboundCandidateView[];
   relatedPurchaseProjects: Array<{
     buyerName: string | null;
     id: string;
@@ -117,6 +155,7 @@ export interface InboundAttributionTargetsView {
 export interface UpdateInboundAttributionBody {
   customerLabel?: string;
   expectedVersion: number;
+  linkedSendId?: string;
   purchaseBuyerId?: string;
   qualifiedLeadId?: string;
   reason: string;
@@ -124,11 +163,21 @@ export interface UpdateInboundAttributionBody {
 }
 
 export const outreachInboundThreadsApi = {
-  list: (params: { limit?: number; q?: string; status?: 'all' | 'attributed' | 'unassigned' } = {}) =>
-    requestClient.get<InboundThreadSummaryView[]>('/outreach/inbound-threads', {
+  list: (
+    params: {
+      limit?: number;
+      offset?: number;
+      origin?: 'all' | 'legacy_pending' | 'offsite_first_inquiry' | 'possible_outbound_reply';
+      q?: string;
+      status?: 'all' | 'attributed' | 'unassigned';
+    } = {},
+  ) =>
+    requestClient.get<InboundThreadListPageView>('/outreach/inbound-threads', {
       params: {
-        limit: params.limit ?? 50,
+        limit: params.limit ?? 20,
+        offset: params.offset ?? 0,
         status: params.status ?? 'all',
+        origin: params.origin ?? 'all',
         ...(params.q ? { q: params.q } : {}),
       },
     }),

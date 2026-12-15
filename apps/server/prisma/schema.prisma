@@ -2062,7 +2062,7 @@ model FollowupThread {
   @@map("followup_thread")
 }
 
-/// 纯入站多轮会话归属记录：如实保留站外首次来询来历，支持销售纠偏改挂并留审计。
+/// 纯入站/待认领多轮会话归属记录：如实区分站外首次来询、疑似外发回信、未匹配退信与历史待认领，支持销售纠偏改挂并留审计。
 model FollowupThreadAttribution {
   threadId              String    @map("thread_id") @db.Uuid
   workspaceId           String    @map("workspace_id") @db.Uuid
@@ -2074,6 +2074,8 @@ model FollowupThreadAttribution {
   purchaseBuyerId       String?   @map("purchase_buyer_id") @db.Uuid
   customerLabel         String?   @map("customer_label") @db.VarChar(200)
   senderAddressKey      String?   @map("sender_address_key")
+  fromAddressKey        String?   @map("from_address_key")
+  isSharedSender        Boolean   @default(false) @map("is_shared_sender")
   encryptedMeta         String?   @map("encrypted_meta")
   assignedVia           String    @default("auto_inbound") @map("assigned_via") @db.VarChar(32)
   inheritedFromThreadId String?   @map("inherited_from_thread_id") @db.Uuid
@@ -2081,6 +2083,7 @@ model FollowupThreadAttribution {
   assignedByUserId      String?   @map("assigned_by_user_id") @db.Uuid
   assignedAt            DateTime? @map("assigned_at") @db.Timestamptz
   lastReason            String?   @map("last_reason") @db.VarChar(500)
+  lastMessageAt         DateTime  @default(now()) @map("last_message_at") @db.Timestamptz
   createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -2090,7 +2093,12 @@ model FollowupThreadAttribution {
   purchaseBuyer PurchaseBuyer? @relation(fields: [workspaceId, purchaseBuyerId], references: [workspaceId, id], onDelete: Restrict)
 
   @@id([workspaceId, threadId])
-  @@index([workspaceId, updatedAt, threadId], map: "followup_thread_attr_ws_updated_idx")
+  @@index([workspaceId, lastMessageAt(sort: Desc), threadId(sort: Desc)], map: "followup_thread_attr_ws_activity_idx")
+  @@index([workspaceId, updatedAt(sort: Desc), threadId], map: "followup_thread_attr_ws_updated_idx")
+  @@index([workspaceId, senderAddressKey], map: "followup_thread_attr_ws_sender_idx")
+  @@index([workspaceId, fromAddressKey], map: "followup_thread_attr_ws_from_idx")
+  @@index([workspaceId, leadId], map: "followup_thread_attr_ws_lead_idx")
+  @@index([workspaceId, purchaseBuyerId], map: "followup_thread_attr_ws_buyer_idx")
   @@map("followup_thread_attribution")
 }
 

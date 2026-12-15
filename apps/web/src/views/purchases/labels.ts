@@ -119,6 +119,9 @@ export function sourceSummary(s: Source) {
     if (s.summary === 'OFFSITE_FIRST_INQUIRY') {
       return tr('站外首次来询', 'Off-site first inquiry');
     }
+    if (s.summary === 'PENDING_OUTBOUND_LINK') {
+      return tr('可能是对外发的回复（待关联）', 'Possible outbound reply (pending link)');
+    }
     if (s.summary === 'MANUAL_MAIL_REVIEW') {
       return tr('人工导入邮件（待核）', 'Manual email import (pending review)');
     }

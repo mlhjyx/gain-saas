@@ -12,7 +12,7 @@ export async function receivePurchaseMail(
   messageId: string,
   verified: boolean,
   pasted = false,
-  mode: 'outbound_reply' | 'offsite_first_inquiry' = 'outbound_reply',
+  mode: 'outbound_reply' | 'offsite_first_inquiry' | 'possible_outbound_reply' = 'outbound_reply',
 ) {
   const scope = await tx.purchaseMode.findUnique({ where: { workspaceId }, include: {
     workspace: { select: { onboardingCompanyId: true, status: true } },
@@ -25,16 +25,19 @@ export async function receivePurchaseMail(
   if (!message) return;
   const summary = pasted
     ? 'MANUAL_MAIL_REVIEW'
-    : mode === 'offsite_first_inquiry'
-      ? (verified ? 'OFFSITE_FIRST_INQUIRY' : 'PENDING_SENDER_VERIFICATION')
-      : (verified ? 'INBOUND_MESSAGE' : 'PENDING_SENDER_VERIFICATION');
+    : mode === 'possible_outbound_reply'
+      ? 'PENDING_OUTBOUND_LINK'
+      : mode === 'offsite_first_inquiry'
+        ? (verified ? 'OFFSITE_FIRST_INQUIRY' : 'PENDING_SENDER_VERIFICATION')
+        : (verified ? 'INBOUND_MESSAGE' : 'PENDING_SENDER_VERIFICATION');
+  const allowThreadLink = !pasted && verified && mode !== 'possible_outbound_reply';
   const source = await ingestSource(tx, workspaceId, scope.sellerCompanyId, {
     kind: 'email', origin: 'mail', account: message.mailboxId ?? 'shared', externalId: message.id,
-    threadId: !pasted && verified ? message.threadId : null, revision: 1, occurredAt: message.arrivedAt,
+    threadId: allowThreadLink ? message.threadId : null, revision: 1, occurredAt: message.arrivedAt,
     summary,
   });
-  // Pasted MIME can corroborate a thread but cannot attest a sender.
-  if (pasted || !verified || !message.threadId) return;
+  // Pasted MIME or ambiguous outbound replies cannot auto-link a purchase project.
+  if (!allowThreadLink || !message.threadId) return;
   const keys = [...new Set([message.inReplyToKey, ...message.referenceKeys].filter((v): v is string => !!v))];
   if (!keys.length) return;
   // Outbound replies hash references with outbound:, while pure-inbound threads hash references with inbound:.
