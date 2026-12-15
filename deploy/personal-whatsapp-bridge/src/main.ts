@@ -1,14 +1,31 @@
 import 'dotenv/config';
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import express from 'express';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import pino from 'pino';
-import makeWASocket, { DisconnectReason, downloadMediaMessage, extractMessageContent, isLidUser, jidDecode, jidNormalizedUser } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, downloadMediaMessage, isLidUser, jidDecode, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { EncryptedEchoRegistry } from './echo-registry.js';
 import { useEncryptedAuthState } from './encrypted-auth-state.js';
-import { BridgeDeliveryPayload, EncryptedDeliveryOutbox } from './encrypted-delivery-outbox.js';
-import { isAudioAttachment, isImageAttachment, isVideoAttachment, MessageAttachment, normalizeMimeType, parseMessageAttachments } from './message-attachments.js';
+import { BridgeDeliveryPayload, DeliveryResult, EncryptedDeliveryOutbox } from './encrypted-delivery-outbox.js';
+import {
+  buildMessageEventId,
+  isFilteredJid,
+  parseInboundMessageContent,
+  parseMessageTimestampIso,
+  resolvePeerAddressing,
+} from './inbound-message.js';
+import { EncryptedMediaRetryCache, sanitizeMessageForRetry } from './media-retry-cache.js';
+import {
+  InboundAttachmentPayload,
+  inspectInboundMediaBuffer,
+  MAX_MESSAGE_ATTACHMENT_BYTES,
+  MessageAttachment,
+  MissingAttachment,
+  parseMessageAttachments,
+} from './message-attachments.js';
+import { buildSendPlan, executeSendPlan } from './send-plan.js';
 
 type SessionStatus = 'awaiting_qr' | 'connected' | 'disconnected' | 'error';
 type Session = {
@@ -46,6 +63,8 @@ app.use(express.json({ limit: '32mb' }));
 const baileysLogger = pino({ level: 'silent' });
 
 const deliveryOutbox = new EncryptedDeliveryOutbox(deliverToIntegration);
+const echoRegistry = new EncryptedEchoRegistry({ root: sessionRoot });
+const mediaRetryCache = new EncryptedMediaRetryCache({ root: sessionRoot });
 
 function whatsappProxyAgent() {
   // Baileys' WebSocket client does not automatically inherit HTTP(S)_PROXY.
@@ -82,9 +101,16 @@ function jidEncodePn(user: string): string {
   return user + '@s.whatsapp.net';
 }
 
+function validWorkspaceId(workspaceId: unknown): workspaceId is string {
+  return typeof workspaceId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(workspaceId);
+}
+
+function validChannelId(channelId: unknown): channelId is string {
+  return typeof channelId === 'string' && /^[A-Za-z0-9-]{1,120}$/.test(channelId);
+}
+
 function validIdentity(workspaceId: unknown, channelId: unknown): workspaceId is string {
-  return typeof workspaceId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(workspaceId) &&
-    typeof channelId === 'string' && /^[A-Za-z0-9-]{1,120}$/.test(channelId);
+  return validWorkspaceId(workspaceId) && validChannelId(channelId);
 }
 
 function keyOf(workspaceId: string, channelId: string) {
@@ -120,6 +146,19 @@ function sessionFor(workspaceId: string, channelId: string) {
   return sessions.get(keyOf(workspaceId, channelId));
 }
 
+function resolveSessionFromBody(body: Record<string, unknown>): { valid: boolean; session?: Session } {
+  const workspaceId = body.workspaceId;
+  const effectiveChannelId = body.channelId ?? body.accountId;
+  if (workspaceId !== undefined) {
+    if (!validIdentity(workspaceId, effectiveChannelId)) return { valid: false };
+    return { valid: true, session: sessionFor(workspaceId, effectiveChannelId as string) };
+  }
+  if (!validChannelId(effectiveChannelId)) return { valid: false };
+  const matches = [...sessions.values()].filter((entry) => entry.channelId === effectiveChannelId);
+  if (matches.length !== 1) return { valid: true, session: undefined };
+  return { valid: true, session: matches[0] };
+}
+
 function safeStatus(session: Session) {
   const delivery = deliveryOutbox.health(session.workspaceId, session.channelId);
   // Operational diagnostics deliberately exclude sender identifiers, message
@@ -130,10 +169,12 @@ function safeStatus(session: Session) {
     ignoredOwnMessageCount: session.ignoredOwnMessageCount, unsupportedInboundMessageCount: session.unsupportedInboundMessageCount,
     inboundMessageCount: session.inboundMessageCount, lastMessageEventAt: session.lastMessageEventAt, lastInboundAt: session.lastInboundAt,
     lastWebhookStatus: delivery.lastWebhookStatus ?? session.lastWebhookStatus,
+    ...(delivery.lastWebhookErrorCode ? { lastWebhookErrorCode: delivery.lastWebhookErrorCode } : {}),
     lastWebhookAt: delivery.lastWebhookAt ?? session.lastWebhookAt,
     webhookFailureCount: delivery.webhookFailureCount + session.webhookFailureCount,
     pendingDeliveryCount: delivery.pendingDeliveryCount,
     expiredDeliveryCount: delivery.expiredDeliveryCount,
+    rejectedDeliveryCount: delivery.rejectedDeliveryCount,
   };
 }
 
@@ -152,37 +193,45 @@ function accountProfile(session: Session) {
   } : undefined;
 }
 
-function messageEventId(session: Session, messageId: string) {
-  // Baileys may redeliver the same message after a reconnect. Keep its bridge
-  // event id stable so the integration-service receipt table rejects repeats.
-  return createHash('sha256').update(`${session.workspaceId}:${session.channelId}:${messageId}`).digest('base64url');
+function extractSafeWebhookErrorCode(body: unknown, status: number): string {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const record = body as Record<string, unknown>;
+    const nested = record.error && typeof record.error === 'object' && !Array.isArray(record.error)
+      ? (record.error as Record<string, unknown>).code
+      : undefined;
+    const candidate = typeof nested === 'string'
+      ? nested
+      : typeof record.code === 'string'
+        ? record.code
+        : typeof record.error === 'string'
+          ? record.error
+          : undefined;
+    if (candidate && /^[A-Z0-9_:-]{2,64}$/i.test(candidate)) {
+      return candidate;
+    }
+  }
+  return `HTTP_${status}`;
 }
 
-function attachmentExtension(mimeType: MessageAttachment['mimeType']) {
-  const extensions: Record<MessageAttachment['mimeType'], string> = {
-    'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
-    'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/mp4': 'm4a',
-    'application/pdf': 'pdf', 'application/msword': 'doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
-    'application/vnd.ms-excel': 'xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
-    'application/vnd.ms-powerpoint': 'ppt', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
-    'text/plain': 'txt', 'text/csv': 'csv', 'application/zip': 'zip',
-  };
-  return extensions[mimeType];
-}
-
-async function deliverToIntegration(payload: BridgeDeliveryPayload) {
+async function deliverToIntegration(payload: BridgeDeliveryPayload): Promise<DeliveryResult> {
   const destination = process.env.INTEGRATION_WEBHOOK_URL ?? '';
-  if (!destination || !secret) return { ok: false };
+  if (!destination || !secret) return { ok: false, errorCode: 'WEBHOOK_NOT_CONFIGURED' };
   const timestamp = String(Math.floor(Date.now() / 1000));
   const body = Buffer.from(JSON.stringify(payload));
   try {
     const response = await fetch(destination, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-bridge-timestamp': timestamp, 'x-bridge-signature': signed(body, timestamp) }, body,
     });
-    return { ok: response.ok, status: response.status };
+    if (response.ok) return { ok: true, status: response.status };
+    const parsed = await response.json().catch(() => null);
+    return {
+      ok: false,
+      status: response.status,
+      errorCode: extractSafeWebhookErrorCode(parsed, response.status),
+    };
   } catch {
     // Deliberately avoid logging message bodies, QR strings, access tokens, or phone identifiers.
-    return { ok: false };
+    return { ok: false, errorCode: 'WEBHOOK_NETWORK_ERROR' };
   }
 }
 
@@ -190,7 +239,15 @@ async function notify(session: Session, event: 'connected' | 'disconnected' | 'm
   // Persist before the first network attempt. The encrypted outbox makes a
   // service restart or a temporary Chatwoot/API outage recoverable instead of
   // losing a WhatsApp event after a few in-memory retries.
-  await deliveryOutbox.enqueue({ workspaceId: session.workspaceId, channelId: session.channelId, generation: session.generation, eventId, event, ...extra });
+  await deliveryOutbox.enqueue({
+    workspaceId: session.workspaceId,
+    channelId: session.channelId,
+    accountId: session.channelId,
+    generation: session.generation,
+    eventId,
+    event,
+    ...extra,
+  });
 }
 
 function loggedOut(update: any) {
@@ -249,45 +306,145 @@ async function startSafely(session: Session) {
       }
     });
     socket.ev.on('messages.upsert', async (event) => {
+      const upsertType = event.type === 'notify' || event.type === 'append' ? event.type : undefined;
       for (const message of event.messages) {
         session.messageUpsertCount += 1;
         session.lastMessageEventAt = new Date().toISOString();
-        if (message.key.fromMe) {
-          session.ignoredOwnMessageCount += 1;
+
+        const messageId = typeof message.key?.id === 'string' ? message.key.id : '';
+        const sender = typeof message.key?.remoteJid === 'string' ? message.key.remoteJid : '';
+        if (!messageId || !sender || isFilteredJid(sender)) {
+          session.unsupportedInboundMessageCount += 1;
           continue;
         }
-        const messageContent = extractMessageContent(message.message);
-        const media = messageContent?.imageMessage ?? messageContent?.videoMessage ?? messageContent?.audioMessage ?? messageContent?.documentMessage;
-        const content = messageContent?.conversation ?? messageContent?.extendedTextMessage?.text ?? messageContent?.imageMessage?.caption ?? messageContent?.videoMessage?.caption ?? messageContent?.documentMessage?.caption;
-        let attachments: MessageAttachment[] = [];
-        const mediaMimeType = normalizeMimeType(media?.mimetype);
-        if (media && mediaMimeType) {
-          try {
-            const bytes = await downloadMediaMessage(message, 'buffer', { options: { httpsAgent: whatsappProxyAgent() } } as any, { logger: baileysLogger, reuploadRequest: socket.updateMediaMessage });
-            const filename = `whatsapp-${message.key.id}.${attachmentExtension(mediaMimeType)}`;
-            attachments = parseMessageAttachments([{ mimeType: mediaMimeType, filename, dataBase64: bytes.toString('base64') }]);
-          } catch {
-            // Do not leak media URLs, message IDs, or device details in logs.
+
+        const fromMe = Boolean(message.key?.fromMe);
+        const parsed = parseInboundMessageContent(message.message);
+        if (parsed.isProtocolOnly) {
+          session.unsupportedInboundMessageCount += 1;
+          continue;
+        }
+
+        const echoCandidate = fromMe
+          ? echoRegistry.lookup(session.workspaceId, session.channelId, messageId)
+          : undefined;
+        const echoHit = echoCandidate && echoCandidate.generation === session.generation
+          ? echoCandidate
+          : undefined;
+        const remoteJidAlt = typeof message.key.remoteJidAlt === 'string' ? message.key.remoteJidAlt : null;
+        const { senderAlt, peerPhoneJid, peerLid } = await resolvePeerAddressing(
+          sender,
+          remoteJidAlt,
+          socket.signalRepository?.lidMapping,
+        );
+        const sentAt = parseMessageTimestampIso(message.messageTimestamp);
+        const senderName = !fromMe && /@(?:s\.whatsapp\.net|c\.us|lid)$/i.test(sender)
+          ? (message.pushName?.trim().slice(0, 240) || null)
+          : null;
+
+        const attachments: InboundAttachmentPayload[] = [];
+        const missingAttachments: MissingAttachment[] = [];
+
+        if (parsed.media) {
+          if (parsed.media.declaredByteLength !== null && parsed.media.declaredByteLength > MAX_MESSAGE_ATTACHMENT_BYTES) {
+            missingAttachments.push({
+              kind: parsed.media.kind,
+              declaredMimeType: parsed.media.declaredMimeType,
+              filename: parsed.media.sanitizedFilename,
+              byteLength: parsed.media.declaredByteLength,
+              reason: 'MEDIA_TOO_LARGE',
+              retryable: false,
+            });
+          } else {
+            try {
+              const bytes = await downloadMediaMessage(
+                message,
+                'buffer',
+                { options: { httpsAgent: whatsappProxyAgent() } } as any,
+                { logger: baileysLogger, reuploadRequest: socket.updateMediaMessage },
+              );
+              const inspected = inspectInboundMediaBuffer(bytes, {
+                kind: parsed.media.kind,
+                declaredMimeType: parsed.media.declaredMimeType,
+                filename: parsed.media.sanitizedFilename,
+                messageId,
+              });
+              if (inspected.ok) {
+                attachments.push(inspected.attachment);
+              } else {
+                missingAttachments.push(inspected.missing);
+                if (inspected.missing.retryable) {
+                  mediaRetryCache.put(session.workspaceId, session.channelId, messageId, {
+                    generation: session.generation,
+                    message: sanitizeMessageForRetry(message, parsed.media.messageKey, parsed.media.rawMedia),
+                    media: {
+                      kind: parsed.media.kind,
+                      declaredMimeType: parsed.media.declaredMimeType,
+                      filename: parsed.media.sanitizedFilename,
+                      declaredByteLength: parsed.media.declaredByteLength,
+                    },
+                  });
+                }
+              }
+            } catch {
+              // Do not leak media URLs, message IDs, or device details in logs.
+              missingAttachments.push({
+                kind: parsed.media.kind,
+                declaredMimeType: parsed.media.declaredMimeType,
+                filename: parsed.media.sanitizedFilename,
+                byteLength: parsed.media.declaredByteLength,
+                reason: 'MEDIA_DOWNLOAD_FAILED',
+                retryable: true,
+              });
+              mediaRetryCache.put(session.workspaceId, session.channelId, messageId, {
+                generation: session.generation,
+                message: sanitizeMessageForRetry(message, parsed.media.messageKey, parsed.media.rawMedia),
+                media: {
+                  kind: parsed.media.kind,
+                  declaredMimeType: parsed.media.declaredMimeType,
+                  filename: parsed.media.sanitizedFilename,
+                  declaredByteLength: parsed.media.declaredByteLength,
+                },
+              });
+            }
           }
         }
-        const sender = message.key.remoteJid;
-        if ((content || attachments.length) && sender && message.key.id) {
-          session.inboundMessageCount += 1;
-          session.lastInboundAt = new Date().toISOString();
-          const senderName = /@(?:s\.whatsapp\.net|c\.us|lid)$/i.test(sender) ? message.pushName?.trim().slice(0, 240) : undefined;
-          const isGroup = /@g\.us$/i.test(sender);
-          await notify(session, 'message', {
-            messageId: message.key.id,
-            sender,
-            chatType: isGroup ? 'group' : 'direct',
-            isGroup,
-            ...(senderName ? { senderName } : {}),
-            ...(content ? { content } : {}),
-            ...(attachments.length ? { attachments: attachments.map((attachment) => ({ mimeType: attachment.mimeType, filename: attachment.filename, dataBase64: attachment.bytes.toString('base64') })) } : {}),
-          }, messageEventId(session, message.key.id));
-        } else {
-          session.unsupportedInboundMessageCount += 1;
+
+        if (parsed.placeholderMissing) {
+          missingAttachments.push(parsed.placeholderMissing);
         }
+
+        if (!parsed.content && !attachments.length && !missingAttachments.length) {
+          session.unsupportedInboundMessageCount += 1;
+          continue;
+        }
+
+        session.inboundMessageCount += 1;
+        session.lastInboundAt = new Date().toISOString();
+        await notify(
+          session,
+          'message',
+          {
+            messageId,
+            fromMe,
+            ...(upsertType ? { upsertType } : {}),
+            sender,
+            senderAlt,
+            peerPhoneJid,
+            peerLid,
+            senderName,
+            sentAt,
+            ...(sentAt ? { timestamp: sentAt } : {}),
+            chatType: 'direct',
+            isGroup: false,
+            content: parsed.content,
+            echoDeliveryId: echoHit?.deliveryId ?? null,
+            echoItemIndex: echoHit ? echoHit.itemIndex : null,
+            attachments,
+            missingAttachments,
+          },
+          buildMessageEventId(session.channelId, session.generation, fromMe, messageId),
+        );
       }
     });
   } catch {
@@ -306,10 +463,12 @@ async function stop(session: Session, clearCredentials: boolean) {
   session.socket = undefined;
   session.status = 'disconnected';
   if (clearCredentials) {
+    await Promise.all([
+      echoRegistry.clearSession(session.workspaceId, session.channelId),
+      mediaRetryCache.clearSession(session.workspaceId, session.channelId),
+      deliveryOutbox.clearSession(session.workspaceId, session.channelId),
+    ]);
     await rm(authDirectory(session.workspaceId, session.channelId), { recursive: true, force: true });
-    // A deliberate logout/rescan is a user choice to discard the linked-device
-    // state. Do not retain its temporary encrypted message queue afterwards.
-    await deliveryOutbox.clearSession(session.workspaceId, session.channelId);
   }
 }
 
@@ -321,6 +480,10 @@ async function createSession(workspaceId: string, channelId: string, generation 
   };
   sessions.set(keyOf(workspaceId, channelId), session);
   await persistGeneration(workspaceId, channelId, generation);
+  await Promise.all([
+    echoRegistry.restore(workspaceId, channelId),
+    mediaRetryCache.restore(workspaceId, channelId),
+  ]);
   await startSafely(session);
   return session;
 }
@@ -386,14 +549,17 @@ app.post('/v1/sessions/:workspaceId/:channelId/rescan', async (request, response
   const generation = Math.max(requestedGeneration, priorGeneration + 1);
   if (prior) await stop(prior, true);
   else {
+    await Promise.all([
+      echoRegistry.clearSession(workspaceId, channelId),
+      mediaRetryCache.clearSession(workspaceId, channelId),
+      deliveryOutbox.clearSession(workspaceId, channelId),
+    ]);
     await rm(authDirectory(workspaceId, channelId), { recursive: true, force: true });
-    await deliveryOutbox.clearSession(workspaceId, channelId);
   }
   sessions.delete(key);
   const session = await createSession(workspaceId, channelId, generation);
   return response.status(202).json({ data: { ...safeStatus(session), risk: 'non_official_personal_whatsapp' } });
 });
-
 
 app.post('/v1/contacts/resolve', async (request, response) => {
   if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
@@ -420,46 +586,126 @@ app.post('/v1/contacts/resolve', async (request, response) => {
 
 app.post('/v1/messages', async (request, response) => {
   if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
-  const { workspaceId, channelId, generation, recipient, content, attachments: attachmentsInput } = request.body ?? {};
-  if (!validIdentity(workspaceId, channelId)) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
-  const session = sessionFor(workspaceId, channelId);
-  if (!session?.socket || session.status !== 'connected') return response.status(409).json({ error: 'personal WhatsApp session is not connected; delivery state is unknown' });
-  if (Number.isSafeInteger(generation) && generation > 0 && generation !== session.generation) {
+  const body = (request.body ?? {}) as Record<string, unknown>;
+  const { generation, recipient, content, attachments: attachmentsInput, deliveryId } = body;
+  const resolved = resolveSessionFromBody(body);
+  if (!resolved.valid) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
+  const session = resolved.session;
+  if (!session?.socket || session.status !== 'connected') {
+    return response.status(409).json({ error: 'personal WhatsApp session is not connected; delivery state is unknown' });
+  }
+  if (Number.isSafeInteger(generation) && (generation as number) > 0 && generation !== session.generation) {
     return response.status(409).json({ error: 'personal WhatsApp session generation is stale' });
   }
-  let attachments: MessageAttachment[];
-  try { attachments = parseMessageAttachments(attachmentsInput); } catch { return response.status(422).json({ error: 'attachments must be supported files, at most 3 items, 10 MB each and 20 MB in total' }); }
-  if (typeof recipient !== 'string' || typeof content !== 'string' || (!content.trim() && !attachments.length) || content.length > 20_000) return response.status(422).json({ error: 'recipient and message content are invalid' });
-  let caption = content.trim() === '[附件]' ? '' : content.trim();
-  try {
-    // WhatsApp 新账号使用 LID 寻址；发送前按 Baileys LID 映射换回手机号 JID。
-    let target = recipient;
-    if (isLidUser(recipient)) {
-      const mapped = await session.socket.signalRepository.lidMapping.getPNForLID(recipient).catch(() => null);
-      if (mapped) target = mapped;
-    }
-    if (!attachments.length) {
-      await session.socket.sendMessage(target, { text: caption });
-    } else {
-      for (const attachment of attachments) {
-        if (isImageAttachment(attachment)) {
-          await session.socket.sendMessage(target, { image: attachment.bytes, ...(caption ? { caption } : {}) });
-        } else if (isVideoAttachment(attachment)) {
-          await session.socket.sendMessage(target, { video: attachment.bytes, mimetype: attachment.mimeType, ...(caption ? { caption } : {}) });
-        } else if (isAudioAttachment(attachment)) {
-          if (caption) await session.socket.sendMessage(target, { text: caption });
-          await session.socket.sendMessage(target, { audio: attachment.bytes, mimetype: attachment.mimeType, ptt: attachment.mimeType === 'audio/ogg' });
-        } else {
-          await session.socket.sendMessage(target, { document: attachment.bytes, mimetype: attachment.mimeType, fileName: attachment.filename, ...(caption ? { caption } : {}) });
-        }
-        caption = '';
-      }
-    }
-    return response.status(202).json({ data: { status: 'submitted_to_device', attachmentCount: attachments.length } });
-  } catch (error) {
-    console.error('BRIDGE_SEND_ERROR', error instanceof Error ? error.message.slice(0, 120) : 'unknown');
-    return response.status(500).json({ error: 'send failed; delivery state is unknown' });
+  if (deliveryId !== undefined && (typeof deliveryId !== 'string' || !deliveryId.trim() || deliveryId.length > 128)) {
+    return response.status(422).json({ error: 'deliveryId is invalid' });
   }
+  const normalizedDeliveryId = typeof deliveryId === 'string' ? deliveryId.trim() : undefined;
+
+  let attachments: MessageAttachment[];
+  try {
+    attachments = parseMessageAttachments(attachmentsInput);
+  } catch {
+    return response.status(422).json({ error: 'attachments must be supported files, at most 3 items, 10 MB each and 20 MB in total' });
+  }
+  if (
+    typeof recipient !== 'string'
+    || !recipient.trim()
+    || typeof content !== 'string'
+    || (!content.trim() && !attachments.length)
+    || content.length > 20_000
+  ) {
+    return response.status(422).json({ error: 'recipient and message content are invalid' });
+  }
+
+  // WhatsApp 新账号使用 LID 寻址；发送前按 Baileys LID 映射换回手机号 JID。
+  let target = recipient;
+  if (isLidUser(recipient)) {
+    const mapped = await session.socket.signalRepository?.lidMapping?.getPNForLID(recipient).catch(() => null);
+    if (mapped) target = mapped;
+  }
+
+  const plan = buildSendPlan(content, attachments);
+  const result = await executeSendPlan(plan, attachments.length, {
+    isConnected: () => Boolean(session.socket && session.status === 'connected' && !session.closing),
+    send: (payload) => session.socket!.sendMessage(target, payload),
+    onSubmitted: (itemIndex, platformMessageId) => {
+      if (!normalizedDeliveryId) return;
+      // Record synchronously in memory before returning HTTP response so
+      // an immediate `messages.upsert` (fromMe=true) echoes with deliveryId + itemIndex.
+      echoRegistry.record(session.workspaceId, session.channelId, platformMessageId, {
+        deliveryId: normalizedDeliveryId,
+        itemIndex,
+        generation: session.generation,
+      });
+    },
+  });
+
+  if (normalizedDeliveryId) {
+    await echoRegistry.flush(session.workspaceId, session.channelId).catch(() => undefined);
+  }
+
+  return response.status(200).json({ data: result });
+});
+
+app.post('/v1/messages/media-retry', async (request, response) => {
+  if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
+  const body = (request.body ?? {}) as Record<string, unknown>;
+  const { generation, messageId } = body;
+  const resolved = resolveSessionFromBody(body);
+  if (!resolved.valid || typeof messageId !== 'string' || !messageId.trim() || messageId.length > 200) {
+    return response.status(422).json({ error: 'INVALID_MEDIA_RETRY_REQUEST', code: 'INVALID_MEDIA_RETRY_REQUEST' });
+  }
+  const session = resolved.session;
+  if (!session?.socket || session.status !== 'connected' || session.closing) {
+    return response.status(409).json({ error: 'SESSION_NOT_CONNECTED', code: 'SESSION_NOT_CONNECTED' });
+  }
+  if (Number.isSafeInteger(generation) && (generation as number) > 0 && generation !== session.generation) {
+    return response.status(409).json({ error: 'SESSION_GENERATION_STALE', code: 'SESSION_GENERATION_STALE' });
+  }
+
+  const trimmedMessageId = messageId.trim();
+  const cached = mediaRetryCache.get(session.workspaceId, session.channelId, trimmedMessageId);
+  if (!cached) {
+    return response.status(404).json({ error: 'MEDIA_RETRY_CACHE_MISS', code: 'MEDIA_RETRY_CACHE_MISS' });
+  }
+  if (cached.generation !== session.generation) {
+    return response.status(409).json({ error: 'SESSION_GENERATION_STALE', code: 'SESSION_GENERATION_STALE' });
+  }
+
+  let bytes: Buffer;
+  try {
+    const refreshed = await session.socket.updateMediaMessage(cached.message).catch(() => cached.message);
+    bytes = await downloadMediaMessage(
+      refreshed,
+      'buffer',
+      { options: { httpsAgent: whatsappProxyAgent() } } as any,
+      { logger: baileysLogger, reuploadRequest: session.socket.updateMediaMessage },
+    );
+  } catch {
+    return response.status(502).json({ error: 'MEDIA_DOWNLOAD_FAILED', code: 'MEDIA_DOWNLOAD_FAILED' });
+  }
+
+  const inspected = inspectInboundMediaBuffer(bytes, {
+    kind: cached.media.kind,
+    declaredMimeType: cached.media.declaredMimeType,
+    filename: cached.media.filename,
+    messageId: trimmedMessageId,
+  });
+  if (!inspected.ok) {
+    if (!inspected.missing.retryable) {
+      mediaRetryCache.delete(session.workspaceId, session.channelId, trimmedMessageId);
+    }
+    return response.status(422).json({ error: inspected.missing.reason, code: inspected.missing.reason });
+  }
+
+  mediaRetryCache.delete(session.workspaceId, session.channelId, trimmedMessageId);
+  return response.status(200).json({
+    data: {
+      status: 'downloaded',
+      attachment: inspected.attachment,
+    },
+  });
 });
 
 app.post('/v1/platform/disable', async (request, response) => {
@@ -467,7 +713,11 @@ app.post('/v1/platform/disable', async (request, response) => {
   enabled = false;
   await Promise.all([...sessions.values()].map((session) => stop(session, true)));
   sessions.clear();
-  await deliveryOutbox.clearAll();
+  await Promise.all([
+    echoRegistry.clearAll(),
+    mediaRetryCache.clearAll(),
+    deliveryOutbox.clearAll(),
+  ]);
   return response.json({ data: { enabled: false } });
 });
 
@@ -479,8 +729,12 @@ app.post('/v1/sessions/:workspaceId/:channelId/disconnect', async (request, resp
   const session = sessions.get(key);
   if (session) await stop(session, true);
   else {
+    await Promise.all([
+      echoRegistry.clearSession(workspaceId, channelId),
+      mediaRetryCache.clearSession(workspaceId, channelId),
+      deliveryOutbox.clearSession(workspaceId, channelId),
+    ]);
     await rm(authDirectory(workspaceId, channelId), { recursive: true, force: true });
-    await deliveryOutbox.clearSession(workspaceId, channelId);
   }
   sessions.delete(key);
   return response.json({ data: { status: 'disconnected' } });

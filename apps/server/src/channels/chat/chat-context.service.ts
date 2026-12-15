@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { PoolClient } from 'pg';
+import { resolveMemberLeadAssignment } from '../../followup/member-lead-access.js';
 import { APP_CONFIG } from '../../shared/config.module.js';
 import type { AppConfig } from '../../config/configuration.js';
 import { PrismaService } from '../../shared/prisma.service.js';
@@ -70,9 +71,9 @@ export class ChatContextService {
     return { ...linksPayload(conversationId, visible, version), buyerLead };
   }
 
-  async buyerChoices(workspaceId: string, conversationId: string, search: string) {
+  async buyerChoices(workspaceId: string, conversationId: string, search: string, actor?: ChatContextActor) {
     if (!(await this.conversationExists(workspaceId, conversationId))) return null;
-    return this.buyers.list(workspaceId, search);
+    return this.buyers.list(workspaceId, search, actor);
   }
 
   async createBuyer(
@@ -242,6 +243,12 @@ export class ChatContextService {
   private async buyerLead(workspaceId: string, actor: ChatContextActor, leadRef: string): Promise<BuyerLeadChoice | null> {
     const manual = await this.buyers.findManual(workspaceId, leadRef);
     if (manual) return manual;
+    if (actor.role !== 'admin') {
+      const access = await this.prisma.withWorkspace(workspaceId, (tx) =>
+        resolveMemberLeadAssignment(tx, workspaceId, actor.userId, { leadId: leadRef }),
+      );
+      if (!access.canAccessLead) return null;
+    }
     try {
       const token = await this.signer.mint({
         subjectId: actor.userId, workspaceId,

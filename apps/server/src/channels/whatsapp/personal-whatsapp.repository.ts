@@ -291,11 +291,14 @@ export class PersonalWhatsappRepository {
         `, [workspaceId, accountId, generation, identity.displayName, identity.masked,
           identity.fingerprint, identity.keyVersion, restoredInboxId]);
         if (restoredFromId) {
-          // 迁移同工作空间历史会话、联系人和个人对话映射到新活动账号（chat_platform_deliveries 随外键级联）。
+          // 迁移同工作空间历史会话、联系人和个人对话映射到新活动账号（chat_platform_deliveries 与 chat_conversation_peer_aliases 随外键级联）。
+          // 首次重绑前若 origin_channel_account_id 为空则补填原账号，之后重绑不再覆写；
           // 刻意保留 chat_conversations.updated_at 原排序时间，避免重绑后所有会话落到同一时间戳影响列表排序与翻页。
           await client.query(`
             UPDATE channels.chat_conversations
-               SET channel_account_id = $3, resource_version = resource_version + 1
+               SET origin_channel_account_id = COALESCE(origin_channel_account_id, $2),
+                   channel_account_id = $3,
+                   resource_version = resource_version + 1
              WHERE workspace_id = $1 AND channel_account_id = $2
           `, [workspaceId, restoredFromId, accountId]);
           await client.query(`
@@ -308,6 +311,25 @@ export class PersonalWhatsappRepository {
                SET channel_account_id = $3, resource_version = resource_version + 1, updated_at = now()
              WHERE workspace_id = $1 AND channel_account_id = $2
           `, [workspaceId, restoredFromId, accountId]);
+          await client.query(`
+            INSERT INTO channels.channel_account_rebind_links
+              (workspace_id, previous_account_id, current_account_id, account_fingerprint, proof_kind)
+            VALUES ($1, $2, $3, $4, 'verified_same_fingerprint')
+            ON CONFLICT (workspace_id, previous_account_id) DO UPDATE
+              SET current_account_id = EXCLUDED.current_account_id,
+                  account_fingerprint = EXCLUDED.account_fingerprint,
+                  proof_kind = EXCLUDED.proof_kind,
+                  migrated_at = now()
+          `, [workspaceId, restoredFromId, accountId, identity.fingerprint]);
+          await client.query(`
+            UPDATE channels.channel_account_rebind_links
+               SET current_account_id = $3, migrated_at = now()
+             WHERE workspace_id = $1
+               AND current_account_id = $2
+               AND previous_account_id <> $3
+               AND account_fingerprint = $4
+               AND proof_kind = 'verified_same_fingerprint'
+          `, [workspaceId, restoredFromId, accountId, identity.fingerprint]);
           await this.audit(client, workspaceId, actorId, 'personal_whatsapp.history_restored', accountId);
         }
         await client.query('RELEASE SAVEPOINT personal_whatsapp_connect_apply');
@@ -515,14 +537,74 @@ export class PersonalWhatsappRepository {
            AND connection_generation = $4 AND unbound_at IS NULL AND status = 'connected'
       `, [workspaceId, accountId, inboxId, generation, expectedInboxId]);
       // 当原 Chatwoot Inbox 被外部删除并替换为新 Inbox 时，清理绑定到失效 Inbox 的个人会话映射，
-      // 以便后续入站消息在新 Inbox 自动建立可用会话，同时历史 chat_conversations 保持只读可查。
+      // 并停用旧账号的对端别名映射，以便后续入站消息在新 Inbox 自动建立可用会话，同时历史 chat_conversations 保持只读可查。
       if (updated.rowCount === 1 && expectedInboxId !== null && expectedInboxId !== inboxId) {
         await client.query(`
           DELETE FROM channels.personal_conversations
            WHERE workspace_id = $1 AND channel_id = $2
         `, [workspaceId, accountId]);
+        await client.query(`
+          UPDATE channels.chat_conversation_peer_aliases
+             SET active = false, updated_at = now()
+           WHERE workspace_id = $1 AND channel_account_id = $2 AND active = true
+        `, [workspaceId, accountId]);
       }
     });
+  }
+
+  /**
+   * 返回同工作空间内通过 verified_same_fingerprint 连续重绑链关联的历史及当前账号 ID（绝不跨号、绝不跨空间）。
+   */
+  async listVerifiedAccountChain(workspaceId: string, accountId: string): Promise<string[]> {
+    if (!this.database.configured) return [];
+    const { rows } = await this.database.query<{ account_id: string }>(`
+      WITH RECURSIVE seed AS (
+        SELECT a.id,
+               COALESCE(
+                 a.account_fingerprint,
+                 (SELECT l.account_fingerprint
+                    FROM channels.channel_account_rebind_links AS l
+                   WHERE l.workspace_id = a.workspace_id
+                     AND l.previous_account_id = a.id
+                     AND l.proof_kind = 'verified_same_fingerprint'
+                   LIMIT 1)
+               ) AS fingerprint
+          FROM channels.channel_accounts AS a
+         WHERE a.workspace_id = $1 AND a.id = $2
+      ),
+      chain(account_id, fingerprint, visited) AS (
+        SELECT s.id, s.fingerprint, ARRAY[s.id]
+          FROM seed AS s
+        UNION
+        SELECT CASE
+                 WHEN link.previous_account_id = c.account_id THEN link.current_account_id
+                 ELSE link.previous_account_id
+               END AS account_id,
+               link.account_fingerprint AS fingerprint,
+               c.visited || CASE
+                 WHEN link.previous_account_id = c.account_id THEN link.current_account_id
+                 ELSE link.previous_account_id
+               END
+          FROM chain AS c
+          JOIN channels.channel_account_rebind_links AS link
+            ON link.workspace_id = $1
+           AND link.proof_kind = 'verified_same_fingerprint'
+           AND c.fingerprint IS NOT NULL
+           AND link.account_fingerprint = c.fingerprint
+           AND (link.previous_account_id = c.account_id OR link.current_account_id = c.account_id)
+         WHERE NOT (
+           (CASE
+             WHEN link.previous_account_id = c.account_id THEN link.current_account_id
+             ELSE link.previous_account_id
+           END) = ANY(c.visited)
+         )
+           AND array_length(c.visited, 1) < 64
+      )
+      SELECT account_id
+        FROM (SELECT DISTINCT account_id FROM chain) AS dedup
+       ORDER BY (account_id = $2) DESC, account_id
+    `, [workspaceId, accountId]);
+    return rows.map((row) => row.account_id);
   }
 
   private async lockBinding(client: PoolClient, workspaceId: string): Promise<void> {

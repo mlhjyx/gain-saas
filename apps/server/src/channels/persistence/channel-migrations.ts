@@ -11,7 +11,9 @@ const runtimeDataTables = [
   'publish_tasks', 'publish_attempts', 'account_runtime_leases', 'idempotency_records',
   'webhook_receipts', 'worker_heartbeats',
   'chat_conversations', 'chat_messages', 'chat_attachments', 'chat_participants', 'chat_commands',
-  'chat_command_attachments', 'chat_platform_deliveries', 'conversation_links', 'personal_conversations',
+  'chat_command_attachments', 'chat_platform_deliveries', 'chat_platform_delivery_items',
+  'chat_conversation_read_states', 'chat_conversation_peer_aliases', 'chat_manual_notes',
+  'channel_account_rebind_links', 'conversation_links', 'personal_conversations',
   'channel_device_sessions', 'chat_staging_orphans', 'chat_context_links', 'chat_context_revisions', 'chat_buyer_leads',
   'post_sync_state', 'post_metrics_current', 'post_metrics_history', 'post_comments', 'upstream_quota_usage',
 ];

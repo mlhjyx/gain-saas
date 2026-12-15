@@ -289,4 +289,243 @@ export class PurchaseService {
       throw e;
     }
   }
+
+  /**
+   * A5：在单个主库事务中将一条或多条已由渠道服务核实的入站聊天消息归入已有采购项目或新建项目。
+   * - 按 commandId 幂等，重复提交返回原结果；
+   * - 多条来源共用同一事务，自动维护单调递增的项目版本；
+   * - 不假定已购买、已接手或已授权联系，严格保留卖家一致性与买方冲突校验。
+   */
+  async assignVerifiedChatSources(
+    ctx: TenantRequestContext,
+    input: {
+      commandId: string;
+      conversationId: string;
+      sources: Array<{
+        account: string;
+        externalId: string;
+        summary: string;
+        occurredAt: Date;
+      }>;
+      existingSourceIds?: string[];
+      target:
+        | { mode: 'existing'; projectId: string; expectedVersion?: number }
+        | {
+            mode: 'new';
+            title: string;
+            products?: string[];
+            participants?: string[];
+            nextStep?: string;
+            buyerName?: string;
+            buyerId?: string;
+          };
+    },
+  ): Promise<{ projectId: string; sourceIds: string[]; projectVersion: number; createdProject: boolean }> {
+    const { workspaceId, userId } = ctx;
+    if (input.sources.length === 0 && (!input.existingSourceIds || input.existingSourceIds.length === 0)) {
+      invalid();
+    }
+    const requestDigest = canonicalDigest({
+      userId,
+      commandId: input.commandId,
+      conversationId: input.conversationId,
+      sources: input.sources.map((s) => ({
+        account: s.account,
+        externalId: s.externalId,
+        occurredAt: s.occurredAt.toISOString(),
+      })),
+      existingSourceIds: input.existingSourceIds ?? [],
+      target: input.target,
+    });
+
+    return this.db.withWorkspace(workspaceId, async (tx) => {
+      const space = await lockScope(tx, workspaceId);
+      const actor = await actorForWrite(tx, ctx);
+      requireActive(space.purchaseMode?.mode);
+      if (!space.onboardingCompanyId) conflict('PURCHASE_SELLER_REQUIRED', '请先完成卖家建档');
+
+      const prior = await tx.purchaseEvent.findUnique({
+        where: { workspaceId_commandId: { workspaceId, commandId: input.commandId } },
+        select: { projectId: true, sourceId: true, digest: true, version: true, detail: true },
+      });
+      if (prior) {
+        if (prior.digest !== requestDigest) {
+          conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号不能更换归单内容或用户');
+        }
+        const detail = (prior.detail ?? {}) as { sourceIds?: string[]; createdProject?: boolean };
+        return {
+          projectId: prior.projectId!,
+          sourceIds: Array.isArray(detail.sourceIds)
+            ? detail.sourceIds
+            : prior.sourceId
+              ? [prior.sourceId]
+              : [],
+          projectVersion: prior.version ?? 1,
+          createdProject: Boolean(detail.createdProject),
+        };
+      }
+
+      const sellerCompanyId = await intakeSeller(
+        tx,
+        workspaceId,
+        space.onboardingCompanyId,
+        input.target.mode === 'existing' ? input.target.projectId : undefined,
+      );
+
+      // 1. 登记或复用每条已核实的入站消息来源
+      const resolvedSources: PurchaseSource[] = [];
+      for (const item of input.sources) {
+        const src = await ingestSource(tx, workspaceId, sellerCompanyId, {
+          kind: 'whatsapp',
+          origin: 'chat',
+          account: item.account,
+          externalId: item.externalId,
+          summary: item.summary,
+          occurredAt: item.occurredAt,
+          threadId: input.conversationId,
+          revision: 1,
+        });
+        if (!resolvedSources.some((existing) => existing.id === src.id)) {
+          resolvedSources.push(src);
+        }
+      }
+
+      // 续办场景：支持引用此前已经登记成功但尚未关联项目的 sourceIds
+      if (input.existingSourceIds?.length) {
+        const existingRows = await tx.purchaseSource.findMany({
+          where: {
+            workspaceId,
+            id: { in: input.existingSourceIds },
+            sellerCompanyId,
+          },
+        });
+        if (existingRows.length !== new Set(input.existingSourceIds).size) {
+          missing();
+        }
+        for (const row of existingRows) {
+          if (!resolvedSources.some((existing) => existing.id === row.id)) {
+            resolvedSources.push(row);
+          }
+        }
+      }
+
+      if (resolvedSources.length === 0) invalid();
+      const sourceIds = resolvedSources.map((s) => s.id);
+
+      // 2. 新建或归入已有项目
+      if (input.target.mode === 'new') {
+        const title = input.target.title.trim();
+        if (!title || title.length > 120) invalid();
+        let buyerId: string | null = null;
+        if (input.target.buyerId) {
+          const buyer = await tx.purchaseBuyer.findFirst({
+            where: { workspaceId, sellerCompanyId, id: input.target.buyerId },
+            select: { id: true },
+          });
+          if (!buyer) missing();
+          buyerId = buyer.id;
+        }
+        const project = await tx.purchaseProject.create({
+          data: {
+            workspaceId,
+            sellerCompanyId,
+            buyerId,
+            ownerMembershipId: actor.id,
+            title,
+            products: input.target.products ?? [],
+            participants: input.target.participants ?? [],
+            nextStep: input.target.nextStep ?? '',
+          },
+        });
+        for (const src of resolvedSources) {
+          await linkSource(tx, workspaceId, project.id, src.id);
+        }
+        await tx.purchaseEvent.create({
+          data: {
+            workspaceId,
+            projectId: project.id,
+            sourceId: sourceIds[0]!,
+            commandId: input.commandId,
+            actorId: userId,
+            digest: requestDigest,
+            kind: 'open',
+            version: 1,
+            occurredAt: new Date(),
+            detail: {
+              title,
+              products: project.products,
+              participants: project.participants,
+              nextStep: project.nextStep,
+              sourceId: sourceIds[0]!,
+              sourceIds,
+              createdProject: true,
+            },
+          },
+        });
+        return { projectId: project.id, sourceIds, projectVersion: 1, createdProject: true };
+      }
+
+      // 归入已有项目
+      const project = await tx.purchaseProject.findFirst({
+        where: { workspaceId, id: input.target.projectId },
+        include: {
+          buyer: true,
+          owner: { select: { status: true, user: { select: { status: true } } } },
+          links: { where: { active: true }, include: { source: true } },
+        },
+      });
+      if (!project) missing();
+      const activeOwner =
+        project.owner?.status === 'active' && project.owner.user.status === 'active'
+          ? project.ownerMembershipId
+          : null;
+      if (!actor.admin && activeOwner && activeOwner !== actor.id) forbidden();
+      if (input.target.expectedVersion !== undefined && project.version !== input.target.expectedVersion) {
+        conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后核对');
+      }
+      if (resolvedSources.some((s) => s.sellerCompanyId !== project.sellerCompanyId)) {
+        conflict('PURCHASE_SELLER_CHANGED', '来源卖家与目标采购项目不一致');
+      }
+      const existingSources = project.links.map((l) => l.source);
+      const company = await matchBuyer(tx, workspaceId, [...existingSources, ...resolvedSources]);
+      if (company && project.buyer) {
+        const other = await buyerForCanonical(tx, workspaceId, project.sellerCompanyId, company);
+        await checkBuyerLinks(tx, workspaceId, project.buyer.id, company);
+        if (
+          (other && other.id !== project.buyerId) ||
+          (project.buyer.canonicalId && company !== project.buyer.canonicalId)
+        ) {
+          conflict('PURCHASE_BUYER_CONFLICT', '请先核对该采购主体');
+        }
+      }
+
+      for (const src of resolvedSources) {
+        await linkSource(tx, workspaceId, project.id, src.id);
+      }
+
+      const nextVersion = project.version + 1;
+      const updated = await tx.purchaseProject.updateMany({
+        where: { workspaceId, id: project.id, version: project.version },
+        data: { version: nextVersion },
+      });
+      if (updated.count !== 1) conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后重试');
+
+      await tx.purchaseEvent.create({
+        data: {
+          workspaceId,
+          projectId: project.id,
+          sourceId: sourceIds[0]!,
+          commandId: input.commandId,
+          actorId: userId,
+          digest: requestDigest,
+          kind: 'link',
+          version: nextVersion,
+          occurredAt: new Date(),
+          detail: { sourceId: sourceIds[0]!, sourceIds, createdProject: false },
+        },
+      });
+
+      return { projectId: project.id, sourceIds, projectVersion: nextVersion, createdProject: false };
+    });
+  }
 }

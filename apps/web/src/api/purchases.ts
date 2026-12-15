@@ -114,6 +114,238 @@ export interface PurchaseData {
   };
 }
 
+export interface PurchaseQuoteAttachmentView {
+  id: string;
+  ordinal: number;
+  filename: string;
+  mimeType: string;
+  byteLength: number;
+  sha256: string;
+}
+
+export interface PurchaseQuoteDeliveryItemView {
+  itemIndex: number;
+  itemKind?: string;
+  kind?: string;
+  filename?: string | null;
+  status: 'pending' | 'submitted' | 'failed' | 'result_unknown' | 'not_attempted' | string;
+  platformMessageId?: string | null;
+  errorCode?: string | null;
+  submittedAt?: string | null;
+}
+
+export type PurchaseQuoteDispatchState =
+  | 'prepared'
+  | 'accepted'
+  | 'device_submitted'
+  | 'partial'
+  | 'unknown'
+  | 'action_required'
+  | 'failed'
+  | 'external_recorded';
+
+export interface PurchaseQuoteDispatchView {
+  id: string;
+  state: PurchaseQuoteDispatchState | string;
+  channelCommandId: string | null;
+  deliveryItems: PurchaseQuoteDeliveryItemView[] | null;
+  lastFailureCode: string | null;
+  lastObservedAt: string | null;
+  deviceSubmittedAt: string | null;
+  customerConfirmedAt: string | null;
+  purchaseEventId: string | null;
+  externalChannelNote: string | null;
+  createdAt: string;
+}
+
+export type PurchaseQuoteStatus =
+  | 'draft'
+  | 'confirmed'
+  | 'pending_approval'
+  | 'approved'
+  | 'superseded'
+  | 'revoked';
+
+export interface PurchaseQuoteQuantityTerms {
+  min: string;
+  max?: string;
+  unit: string;
+  note?: string;
+}
+
+export interface PurchaseQuotePriceTerms {
+  unitPrice: string;
+  totalPrice?: string;
+  basis?: string;
+  note?: string;
+}
+
+export interface PurchaseQuoteLeadTimeTerms {
+  value: number;
+  unit: 'days' | 'business_days' | 'weeks';
+  startEvent: string;
+}
+
+export interface PurchaseQuoteVersionView {
+  id: string;
+  quoteId: string;
+  revision: number;
+  projectId: string;
+  projectTitle: string;
+  projectState: string;
+  sellerCompanyId: string;
+  buyerId: string;
+  buyerName: string;
+  conversationId: string;
+  channelAccountId: string | null;
+  recipientBindingHash: string;
+  modelOrOfferingRefs: string[];
+  quantityTerms: PurchaseQuoteQuantityTerms;
+  currency: string;
+  priceTerms: PurchaseQuotePriceTerms;
+  incoterm: string;
+  namedPlace: string;
+  leadTimeTerms: PurchaseQuoteLeadTimeTerms;
+  paymentTerms: string;
+  validUntil: string;
+  expired: boolean;
+  specialDiscount: boolean;
+  specialDiscountReason: string | null;
+  pendingFields: string[];
+  renderedSummary: string;
+  status: PurchaseQuoteStatus;
+  supersededById: string | null;
+  createdByMembershipId: string;
+  confirmedAt: string | null;
+  approvedAt: string | null;
+  revokedAt: string | null;
+  revokeReason: string | null;
+  createdAt: string;
+  attachments: PurchaseQuoteAttachmentView[];
+  dispatches: PurchaseQuoteDispatchView[];
+}
+
+export interface PurchaseQuoteListResult {
+  canApproveSpecialDiscount: boolean;
+  quotes: PurchaseQuoteVersionView[];
+}
+
+export interface CreatePurchaseQuotePayload {
+  quoteId?: string;
+  projectId: string;
+  conversationId: string;
+  channelAccountId?: string;
+  recipientBindingHash: string;
+  modelOrOfferingRefs: string[];
+  quantityTerms: PurchaseQuoteQuantityTerms;
+  currency: string;
+  priceTerms: PurchaseQuotePriceTerms;
+  incoterm: string;
+  namedPlace: string;
+  leadTimeTerms: PurchaseQuoteLeadTimeTerms;
+  paymentTerms: string;
+  validUntil: string;
+  specialDiscount?: boolean;
+  specialDiscountReason?: string;
+  pendingFields?: string[];
+  renderedSummary?: string;
+  attachments?: Array<{
+    filename: string;
+    mimeType: string;
+    contentBase64: string;
+  }>;
+  confirmImmediately?: boolean;
+}
+
+export interface CreatePurchaseQuoteResult {
+  id: string;
+  quoteId: string;
+  revision: number;
+  status: PurchaseQuoteStatus;
+  specialDiscount: boolean;
+  requiresAdminApproval: boolean;
+  renderedSummary: string;
+  attachmentCount: number;
+}
+
+export interface ExternalQuoteDispatchPayload {
+  idempotencyKey: string;
+  conversationId: string;
+  channelAccountId: string;
+  connectionGeneration?: number;
+  recipientBindingHash: string;
+  externalChannelNote: string;
+}
+
+export interface RecordQuoteOutcomePayload {
+  commandId: string;
+  dispatchId: string;
+  evidence: string;
+  reminder?: {
+    commandId: string;
+    dueAt: string;
+    timeZone: string;
+    note: string;
+    messageId?: string;
+    messageExcerpt?: string;
+  };
+}
+
+const quoteSilent = { silentErrorToast: true } as Record<string, unknown>;
+const quoteBase = '/purchases/quotes';
+const enc = encodeURIComponent;
+
+export const purchaseQuotesApi = {
+  list: (params: { projectId?: string; conversationId?: string } = {}) =>
+    requestClient.get<PurchaseQuoteListResult>(quoteBase, {
+      ...quoteSilent,
+      params: {
+        ...(params.projectId ? { projectId: params.projectId } : {}),
+        ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+      },
+    }),
+  create: (payload: CreatePurchaseQuotePayload) =>
+    requestClient.post<CreatePurchaseQuoteResult>(quoteBase, payload, quoteSilent),
+  confirm: (quoteVersionId: string) =>
+    requestClient.post<{ id: string; status: PurchaseQuoteStatus; requiresAdminApproval: boolean }>(
+      `${quoteBase}/${enc(quoteVersionId)}/confirm`,
+      {},
+      quoteSilent,
+    ),
+  approve: (quoteVersionId: string) =>
+    requestClient.post<{ id: string; status: 'approved'; approvedAt: string }>(
+      `${quoteBase}/${enc(quoteVersionId)}/approve`,
+      {},
+      quoteSilent,
+    ),
+  revoke: (quoteVersionId: string, reason: string) =>
+    requestClient.post<{ id: string; status: 'revoked'; revokedAt?: string }>(
+      `${quoteBase}/${enc(quoteVersionId)}/revoke`,
+      { reason },
+      quoteSilent,
+    ),
+  externalDispatch: (quoteVersionId: string, payload: ExternalQuoteDispatchPayload) =>
+    requestClient.post<{ id: string; state: PurchaseQuoteDispatchState | string }>(
+      `${quoteBase}/${enc(quoteVersionId)}/external-dispatch`,
+      payload,
+      quoteSilent,
+    ),
+  recordOutcome: (quoteVersionId: string, payload: RecordQuoteOutcomePayload) =>
+    requestClient.post<{ projectId: string; eventId: string; reminderId: string | null }>(
+      `${quoteBase}/${enc(quoteVersionId)}/record-outcome`,
+      payload,
+      quoteSilent,
+    ),
+  markCustomerConfirmed: (dispatchId: string) =>
+    requestClient.post<{ id: string; customerConfirmedAt: string }>(
+      `${quoteBase}/dispatches/${enc(dispatchId)}/customer-confirmed`,
+      {},
+      quoteSilent,
+    ),
+  attachmentUrl: (quoteVersionId: string, attachmentId: string) =>
+    `/api${quoteBase}/${enc(quoteVersionId)}/attachments/${enc(attachmentId)}`,
+};
+
 export const purchases = {
   read: (
     params: {
@@ -135,4 +367,5 @@ export const purchases = {
     ),
   act: (body: { commandId: string; kind: string }) =>
     requestClient.post<{ projectId: string | null; sourceId: string | null }>('/purchases/actions', body),
+  quotes: purchaseQuotesApi,
 };

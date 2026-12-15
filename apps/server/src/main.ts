@@ -62,8 +62,13 @@ async function bootstrap(): Promise<void> {
   // 分片 PUT .../parts/:partNumber 走 6MB raw parser；同时在下方跳过全局 JSON/form 解析，避免消费上传原始流。
   registerSellerDocumentUploadMiddleware(expressInstance, app.get(SessionService));
   // CH-20: 渠道回调必须在全局 JSON 解析前保留原始字节用于 HMAC 验签。
+  // 个人 WhatsApp Bridge 回调可携带最多 3 件/20MiB Base64 媒体，单独放宽至 32mb；其余渠道回调维持 1mb。
+  const parsePersonalWhatsappHookRaw = expressLib.raw({ type: '*/*', limit: '32mb' });
   const parseChannelHookRaw = expressLib.raw({ type: '*/*', limit: '1mb' });
   expressInstance.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/channels/hooks/personal-whatsapp' || req.path.startsWith('/api/channels/hooks/personal-whatsapp/')) {
+      return parsePersonalWhatsappHookRaw(req, res, next);
+    }
     if (req.path.startsWith('/api/channels/hooks/')) return parseChannelHookRaw(req, res, next);
     return next();
   });

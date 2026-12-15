@@ -194,6 +194,22 @@ export class ChatwootClient {
     return id;
   }
 
+  async getContact(accountId: number, token: string, contactId: number): Promise<Record<string, unknown> | null> {
+    try {
+      const body = await this.request(`/api/v1/accounts/${accountId}/contacts/${contactId}`, {}, token);
+      const record = recordFrom(body);
+      const payload = recordFrom(record?.payload);
+      if (payload) {
+        const nested = recordFrom(payload.contact);
+        return nested ?? payload;
+      }
+      return record ?? null;
+    } catch (error) {
+      if (error instanceof ChatwootError && error.code === 'CHATWOOT_RESOURCE_NOT_FOUND') return null;
+      throw error;
+    }
+  }
+
   async searchContacts(accountId: number, token: string, query: string): Promise<Record<string, unknown>[]> {
     const body = await this.request(
       `/api/v1/accounts/${accountId}/contacts/search?q=${encodeURIComponent(query)}`, {}, token,
@@ -217,8 +233,9 @@ export class ChatwootClient {
     conversationId: number,
     content: string,
     attachments: ReadonlyArray<{ filename: string; mimeType: string; bytes: Buffer }> = [],
+    sourceId?: string,
   ): Promise<number> {
-    return this.createMessage(accountId, token, conversationId, content, attachments, 'outgoing');
+    return this.createMessage(accountId, token, conversationId, content, attachments, 'outgoing', sourceId);
   }
 
   async createIncomingMessage(

@@ -5,13 +5,14 @@ import { CHANNEL_SUBMISSION_APP_DATABASE } from '../channels/submission/workspac
 import { PrismaService } from '../shared/prisma.service.js';
 import { ContentEvidenceController } from './content-evidence.controller.js';
 import { ContentEvidenceService } from './content-evidence.service.js';
+import { WhatsappContentGuardService } from './whatsapp-content-guard.js';
 
 @Global()
 @Module({
   imports: [TenantModule],
   controllers: [ContentEvidenceController],
-  providers: [ContentEvidenceService],
-  exports: [ContentEvidenceService],
+  providers: [ContentEvidenceService, WhatsappContentGuardService],
+  exports: [ContentEvidenceService, WhatsappContentGuardService],
 })
 export class ContentEvidenceModule {}
 
@@ -22,7 +23,8 @@ export class ContentEvidenceModule {}
   providers: [
     { provide: PrismaService, useExisting: CHANNEL_SUBMISSION_APP_DATABASE },
     ContentEvidenceService,
+    WhatsappContentGuardService,
   ],
-  exports: [ContentEvidenceService],
+  exports: [ContentEvidenceService, WhatsappContentGuardService],
 })
 export class ContentEvidenceWorkerModule {}

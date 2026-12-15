@@ -1,21 +1,135 @@
-import { Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { normalizePhoneDigits } from '@gain-saas/shared';
+import { z } from 'zod';
+import { computeRecipientBindingHash } from '../../content-evidence/whatsapp-content-guard.js';
+import { resolveMemberLeadAssignment } from '../../followup/member-lead-access.js';
+import { conflict, forbidden, invalid, missing, uuid } from '../../purchases/purchase-command.js';
+import { PurchaseService } from '../../purchases/purchase.service.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
+import { PrismaService } from '../../shared/prisma.service.js';
+import type { TenantRequestContext } from '../../tenant/tenant.guard.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
+import { ChannelChanges } from '../events/channel-changes.service.js';
+import {
+  CHANNEL_WHATSAPP_BRIDGE_CLIENT,
+  PersonalWhatsappBridgeClient,
+} from '../whatsapp/personal-whatsapp-bridge.client.js';
+import { PersonalWhatsappRepository } from '../whatsapp/personal-whatsapp.repository.js';
+import {
+  buildContentDisposition,
+  inspectAttachmentBytes,
+  normalizeChatAttachmentMimeType,
+  sanitizeAttachmentFilename,
+} from './chat-attachment-policy.js';
+import {
+  canonicalPeerKeyFor,
+  derivePeerIdentity,
+  LAST_MESSAGE_PREVIEW_PURPOSE,
+  MANUAL_NOTE_SUMMARY_PURPOSE,
+  maskMemberDisplayName,
+  mediaKindLabel,
+  normalizeMissingAttachmentPlaceholders,
+  resolveAttachmentMimeAndCategory,
+} from './chat-peer-identity.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
-import { ChatReadRepository, type ChatConversationRow, type ChatMessageRow } from './chat-read.repository.js';
+import {
+  ChatReadRepository,
+  type ChatAttachmentRow,
+  type ChatConversationRow,
+  type ChatDeliveryItemRow,
+  type ChatManualNoteRow,
+  type ChatMessageRow,
+} from './chat-read.repository.js';
 import { CHANNEL_CHATWOOT_CLIENT, ChatwootClient } from './chatwoot-client.js';
 
 const attachmentUrlPurpose = 'channels:chat:attachment-url';
 const defaultLimit = 20;
 const maxLimit = 100;
 const maxAttachmentBytes = 20 * 1024 * 1024;
+const MAX_LAZY_CONTACT_HYDRATIONS_PER_PAGE = 3;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+const markReadSchema = z.strictObject({
+  messageId: uuid.optional(),
+  readAt: z.iso.datetime({ offset: true }).optional(),
+});
+
+const createManualNoteSchema = z.strictObject({
+  occurredAt: z.iso.datetime({ offset: true }),
+  summary: z.string().trim().min(1).max(2000).refine((s) => !/[\u0000-\u0008\u000b-\u001f\u007f]/u.test(s)),
+});
+
+const assignPurchaseSchema = z.strictObject({
+  commandId: uuid,
+  messageIds: z.array(uuid).max(50).default([]),
+  existingSourceIds: z.array(uuid).max(50).optional(),
+  target: z.discriminatedUnion('mode', [
+    z.strictObject({
+      mode: z.literal('existing'),
+      projectId: uuid,
+      expectedVersion: z.number().int().positive().optional(),
+    }),
+    z.strictObject({
+      mode: z.literal('new'),
+      title: z.string().trim().min(1).max(120),
+      products: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+      participants: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+      nextStep: z.string().trim().max(500).optional(),
+      buyerId: uuid.optional(),
+      buyerName: z.string().trim().max(120).optional(),
+    }),
+  ]),
+});
 
 export type ChatAttachmentStream = {
   body: Buffer;
   contentType: string;
   filename: string;
+  contentDisposition: string;
   contentLength: number;
+};
+
+export type ChatConversationView = {
+  id: string;
+  channelAccountId: string;
+  originChannelAccountId: string | null;
+  verifiedAccountIds: string[];
+  channelDisplayName: string;
+  channelExternalIdentifier: string | null;
+  connectionStatus: string;
+  peer: {
+    title: string;
+    titleSource: 'confirmed_buyer' | 'manual_buyer' | 'push_name_unverified' | 'masked_identifier' | 'short_code';
+    unverified: boolean;
+    companyName: string | null;
+    pushName: string | null;
+    maskedIdentifier: string | null;
+    stableShortCode: string;
+    recipientBindingHash: string;
+  };
+  lastMessage: {
+    direction: 'incoming' | 'outgoing' | null;
+    origin: 'unknown' | 'inbound_peer' | 'saas_web' | 'other_device' | 'manual_phone_note' | null;
+    preview: string | null;
+    mediaKind: string | null;
+    at: string | null;
+  };
+  unreadCount: number;
+  hasDeliveryIssue: boolean;
+  relatedProjects: Array<{ id: string; title: string; state: string; buyerName: string | null }>;
+  status: string;
+  lastMessageAt: string | null;
+  updatedAt: string;
+  version: number;
+  resourceVersion: number;
 };
 
 @Injectable()
@@ -29,7 +143,12 @@ export class ChatQueryService {
     private readonly repository: ChatReadRepository,
     private readonly chat: ChatProvisioningService,
     private readonly crypto: PiiCryptoService,
+    private readonly prisma: PrismaService,
+    private readonly whatsappAccounts: PersonalWhatsappRepository,
+    private readonly purchases: PurchaseService,
+    private readonly changes: ChannelChanges,
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
+    @Inject(CHANNEL_WHATSAPP_BRIDGE_CLIENT) private readonly bridge: PersonalWhatsappBridgeClient | null,
     @Inject(CHANNEL_CONFIG) config: ChannelConfig,
   ) {
     this.allowedOrigins = new Set();
@@ -43,14 +162,73 @@ export class ChatQueryService {
     }
   }
 
-  async listConversations(workspaceId: string, query: { limit?: unknown; before?: unknown }) {
+  async listConversations(
+    tenant: TenantRequestContext,
+    query: { limit?: unknown; before?: unknown; q?: unknown; filter?: unknown },
+  ) {
     const limit = clampLimit(query.limit);
     const before = parseConversationCursor(query.before);
-    const rows = await this.repository.listConversations(workspaceId, limit + 1, before);
+    const filter = parseFilter(query.filter);
+    const search = typeof query.q === 'string' ? query.q.trim().slice(0, 120) : '';
+
+    // 搜索时先对少量尚未惰性派生短号/脱敏号的存量会话做纯本地回填（不调 Chatwoot），保证短号/脱敏号可搜。
+    let matchedConversationIds: string[] = [];
+    if (search) {
+      await this.backfillUnhydratedShortCodes(tenant.workspaceId);
+      matchedConversationIds = await this.findPermittedConversationIdsForSearch(tenant, search);
+    }
+
+    const rows = await this.repository.listConversations(tenant.workspaceId, limit + 1, before, {
+      userId: tenant.userId,
+      filter,
+      search: search || null,
+      matchedConversationIds,
+    });
     const page = rows.slice(0, limit);
+    const items = await this.buildConversationViews(tenant, page);
+    const nextBefore = rows.length > limit ? encodeConversationCursor(page[page.length - 1] ?? null) : null;
     return {
-      conversations: page.map(conversationView),
-      nextCursor: rows.length > limit ? encodeConversationCursor(page[page.length - 1] ?? null) : null,
+      items,
+      conversations: items,
+      nextBefore,
+      nextCursor: nextBefore,
+    };
+  }
+
+  async getConversation(tenant: TenantRequestContext, conversationId: string): Promise<ChatConversationView> {
+    if (!UUID_RE.test(conversationId)) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    const row = await this.repository.getConversation(tenant.workspaceId, conversationId, tenant.userId);
+    if (!row) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    const [view] = await this.buildConversationViews(tenant, [row]);
+    return view!;
+  }
+
+  async markRead(tenant: TenantRequestContext, conversationId: string, rawBody: unknown) {
+    if (!UUID_RE.test(conversationId)) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    const parsed = markReadSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new BadRequestException({ error: { code: 'CHAT_READ_INPUT_INVALID', message: '已读参数格式无效' } });
+    }
+    const readAt = parsed.data.readAt ? new Date(parsed.data.readAt) : undefined;
+    if (readAt && Number.isNaN(readAt.getTime())) {
+      throw new BadRequestException({ error: { code: 'CHAT_READ_INPUT_INVALID', message: '已读时间格式无效' } });
+    }
+    const updated = await this.repository.markConversationRead(tenant.workspaceId, conversationId, tenant.userId, {
+      messageId: parsed.data.messageId,
+      readAt,
+    });
+    if (!updated) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    return {
+      conversationId: updated.conversationId,
+      lastReadMessageAt: updated.lastReadMessageAt.toISOString(),
     };
   }
 
@@ -98,8 +276,6 @@ export class ChatQueryService {
           mismatchReason: null,
         };
       }
-      // 线索关联到了原会话，但来信号码与当前选中号码不一致（或未记录来信号码）：
-      // 严禁放行对未联系号码发起 wa.me，仅返回原会话 ID 与脱敏号码提示。
       return {
         verified: false,
         phoneMatched: false,
@@ -114,31 +290,425 @@ export class ChatQueryService {
     }
   }
 
-  async listMessages(workspaceId: string, conversationId: string, query: { limit?: unknown; before?: unknown }) {
-    const conversation = await this.repository.getConversation(workspaceId, conversationId);
-    if (!conversation) throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+  async listMessages(
+    tenant: TenantRequestContext,
+    conversationId: string,
+    query: { limit?: unknown; before?: unknown },
+  ) {
+    if (!UUID_RE.test(conversationId)) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    const conversation = await this.repository.getConversation(tenant.workspaceId, conversationId, tenant.userId);
+    if (!conversation) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
     const limit = clampLimit(query.limit);
     const before = parseMessageCursor(query.before);
-    const rows = await this.repository.listMessages(workspaceId, conversationId, limit + 1, before);
+    const rows = await this.repository.listMessages(tenant.workspaceId, conversationId, limit + 1, before);
     const page = rows.slice(0, limit);
-    const attachments = await this.repository.listAttachments(workspaceId, page.map((message) => message.id));
-    const attachmentsByMessage = new Map<string, typeof attachments>();
+    const messageIds = page.map((m) => m.id);
+
+    const [attachments, deliveryItems, manualNotes, upstreamMessages, [conversationView]] = await Promise.all([
+      this.repository.listAttachments(tenant.workspaceId, messageIds),
+      this.repository.listDeliveryItemsForMessages(tenant.workspaceId, messageIds),
+      this.repository.listManualNotes(tenant.workspaceId, conversationId),
+      this.fetchUpstreamMessagesForPage(tenant.workspaceId, conversation, page).catch(() => []),
+      this.buildConversationViews(tenant, [conversation]),
+    ]);
+
+    const userIds = new Set<string>();
+    for (const msg of page) {
+      if (msg.origin === 'saas_web' && msg.author_user_id) userIds.add(msg.author_user_id);
+    }
+    for (const note of manualNotes) {
+      if (note.actor_user_id) userIds.add(note.actor_user_id);
+    }
+    const memberNames = await this.resolveMemberDisplayNames(tenant.workspaceId, [...userIds]);
+
+    const attachmentsByMessage = new Map<string, ChatAttachmentRow[]>();
     for (const attachment of attachments) {
       const list = attachmentsByMessage.get(attachment.message_id) ?? [];
       list.push(attachment);
       attachmentsByMessage.set(attachment.message_id, list);
     }
-    // CH-R05：按本页本地消息 ID 向上游定位正文，避免只取 Chatwoot 最新窗口。
-    const upstreamMessages = await this.fetchUpstreamMessagesForPage(workspaceId, conversation, page).catch(() => []);
+    const deliveryItemsByMessage = new Map<string, ChatDeliveryItemRow[]>();
+    for (const item of deliveryItems) {
+      const list = deliveryItemsByMessage.get(item.message_id) ?? [];
+      list.push(item);
+      deliveryItemsByMessage.set(item.message_id, list);
+    }
     const upstreamById = new Map(upstreamMessages.map((message) => [String(message.id), message]));
+
+    const nextBefore = rows.length > limit ? encodeMessageCursor(page[page.length - 1] ?? null) : null;
     return {
-      conversation: conversationView(conversation),
-      messages: page.map((message) => messageView(
+      conversation: conversationView!,
+      messages: page.map((message) => this.buildMessageView(
         message,
         upstreamById.get(message.chatwoot_message_id),
         attachmentsByMessage.get(message.id) ?? [],
+        deliveryItemsByMessage.get(message.id) ?? [],
+        memberNames,
       )),
-      nextCursor: rows.length > limit ? encodeMessageCursor(page[page.length - 1] ?? null) : null,
+      manualNotes: manualNotes.map((note) => this.buildManualNoteView(tenant.workspaceId, note, memberNames)),
+      nextBefore,
+      nextCursor: nextBefore,
+    };
+  }
+
+  async createManualNote(tenant: TenantRequestContext, conversationId: string, rawBody: unknown) {
+    if (!UUID_RE.test(conversationId)) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    const parsed = createManualNoteSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new BadRequestException({ error: { code: 'CHAT_MANUAL_NOTE_INVALID', message: '补记内容或时间无效' } });
+    }
+    const conv = await this.repository.getConversation(tenant.workspaceId, conversationId);
+    if (!conv) {
+      throw new NotFoundException({ error: { code: 'CHAT_CONVERSATION_NOT_FOUND', message: '会话不存在' } });
+    }
+    const occurredAt = new Date(parsed.data.occurredAt);
+    if (Number.isNaN(occurredAt.getTime())) {
+      throw new BadRequestException({ error: { code: 'CHAT_MANUAL_NOTE_INVALID', message: '补记时间无效' } });
+    }
+    const summaryCipher = this.crypto.encryptSecret(
+      tenant.workspaceId,
+      parsed.data.summary,
+      MANUAL_NOTE_SUMMARY_PURPOSE,
+    ).ciphertext;
+    const saved = await this.repository.createManualNote({
+      workspaceId: tenant.workspaceId,
+      conversationId,
+      actorUserId: tenant.userId,
+      occurredAt,
+      summaryCipher,
+    });
+    const memberNames = await this.resolveMemberDisplayNames(tenant.workspaceId, [tenant.userId]);
+    return this.buildManualNoteView(tenant.workspaceId, saved, memberNames);
+  }
+
+  /**
+   * A3：重取入站下载失败的媒体，校验真实字节后上传到原 Chatwoot 会话并回写至原消息附件记录，
+   * 同步清除对应占位项。
+   */
+  async retryInboundAttachment(tenant: TenantRequestContext, conversationId: string, messageId: string) {
+    if (!UUID_RE.test(conversationId) || !UUID_RE.test(messageId)) {
+      throw new NotFoundException({ error: { code: 'CHAT_MESSAGE_NOT_FOUND', message: '消息不存在' } });
+    }
+    const info = await this.repository.findMessageForMediaRetry(tenant.workspaceId, conversationId, messageId);
+    if (!info || info.message.direction !== 'incoming') {
+      throw new NotFoundException({ error: { code: 'CHAT_MESSAGE_NOT_FOUND', message: '入站消息不存在' } });
+    }
+    const placeholders = normalizeMissingAttachmentPlaceholders(info.message.media_placeholder_json);
+    const retryableIndex = placeholders.findIndex((p) => p.retryable);
+    if (retryableIndex === -1 || !info.message.platform_message_id) {
+      return {
+        retried: false as const,
+        reason: 'NO_RETRYABLE_ATTACHMENT',
+        message: '该消息没有可重取的缺失媒体，可请客户重新发送原文件。',
+      };
+    }
+    if (!this.bridge || !this.chatwoot) {
+      throw new ServiceUnavailableException({ error: { code: 'CHAT_MEDIA_RETRY_UNAVAILABLE', message: '媒体重取服务暂不可用' } });
+    }
+    if (info.accountStatus !== 'connected') {
+      return {
+        retried: false as const,
+        reason: 'SESSION_RECONNECT_REQUIRED',
+        message: '个人 WhatsApp 当前未连接，请重新连接后再尝试重取。',
+      };
+    }
+
+    const generation = Number(info.accountGeneration);
+    const retryResult = await this.bridge.retryInboundMedia({
+      workspaceId: tenant.workspaceId,
+      channelId: info.channelAccountId,
+      accountId: info.channelAccountId,
+      generation,
+      messageId: info.message.platform_message_id,
+    });
+
+    if (retryResult.status !== 'downloaded') {
+      // 缓存已失效或不可重试时将占位标为 retryable=false，避免前端反复点击无效重试。
+      if (['MEDIA_RETRY_CACHE_MISS', 'MEDIA_TOO_LARGE', 'MEDIA_TYPE_UNSUPPORTED', 'MEDIA_CONTENT_MISMATCH'].includes(retryResult.errorCode)) {
+        const updatedPlaceholders = placeholders.map((p, idx) =>
+          idx === retryableIndex ? { ...p, reason: retryResult.errorCode, retryable: false } : p,
+        );
+        await this.repository.updateMessageMediaPlaceholders(tenant.workspaceId, info.message.id, updatedPlaceholders);
+      }
+      return {
+        retried: false as const,
+        reason: retryResult.errorCode,
+        message: '原媒体暂无法从设备重取，可请客户重新发送原文件。',
+      };
+    }
+
+    const bytes = Buffer.from(retryResult.attachment.contentBase64, 'base64');
+    const inspected = inspectAttachmentBytes(
+      bytes,
+      retryResult.attachment.mimeType,
+      retryResult.attachment.filename,
+    );
+    if (!inspected.ok) {
+      const updatedPlaceholders = placeholders.map((p, idx) =>
+        idx === retryableIndex ? { ...p, reason: inspected.reason, retryable: false } : p,
+      );
+      await this.repository.updateMessageMediaPlaceholders(tenant.workspaceId, info.message.id, updatedPlaceholders);
+      return {
+        retried: false as const,
+        reason: inspected.reason,
+        message: '重取的文件格式不受支持或内容与声明类型不符。',
+      };
+    }
+
+    const context = await this.chat.accountChatContext(tenant.workspaceId);
+    const chatwootConversationId = Number(info.chatwootConversationId);
+    const digestPrefix = createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+    const helperSourceId = `wa:media-retry:${info.message.id}:${digestPrefix}`;
+    const helperMessageId = await this.chatwoot.createIncomingMessage(
+      context.accountId,
+      context.token,
+      chatwootConversationId,
+      '',
+      [{ filename: inspected.filename, mimeType: inspected.mimeType, bytes }],
+      helperSourceId,
+    );
+    const upstreamMsg = await this.chatwoot.findMessageById(
+      context.accountId,
+      context.token,
+      chatwootConversationId,
+      helperMessageId,
+    );
+    const upstreamAttachments = Array.isArray(upstreamMsg?.attachments)
+      ? upstreamMsg.attachments as Array<Record<string, unknown>>
+      : [];
+    const uploadedEntry = upstreamAttachments.find((entry) => positiveInteger(entry.id) !== undefined);
+    const chatwootAttachmentId = positiveInteger(uploadedEntry?.id);
+    const dataUrl = typeof uploadedEntry?.data_url === 'string'
+      ? uploadedEntry.data_url
+      : typeof uploadedEntry?.url === 'string' ? uploadedEntry.url : null;
+    if (!chatwootAttachmentId || !dataUrl) {
+      throw new ServiceUnavailableException({ error: { code: 'CHAT_MEDIA_RETRY_UPLOAD_FAILED', message: '附件补回存储失败，请稍后重试' } });
+    }
+
+    const savedAttachment = await this.repository.upsertAttachment({
+      workspaceId: tenant.workspaceId,
+      messageId: info.message.id,
+      chatwootAttachmentId,
+      mimeType: inspected.mimeType,
+      fileSize: bytes.length,
+      upstreamUrlCiphertext: this.crypto.encryptSecret(tenant.workspaceId, dataUrl, attachmentUrlPurpose).ciphertext,
+      originalFilename: inspected.filename,
+      detectedMimeType: inspected.mimeType,
+      mediaCategory: inspected.mediaCategory,
+      availabilityStatus: 'available',
+      failureCode: null,
+      retryable: false,
+      platformMessageId: info.message.platform_message_id,
+    });
+
+    const remainingPlaceholders = placeholders.filter((_, idx) => idx !== retryableIndex);
+    const updatedMsg = await this.repository.updateMessageMediaPlaceholders(
+      tenant.workspaceId,
+      info.message.id,
+      remainingPlaceholders,
+    );
+    if (updatedMsg) {
+      this.changes.chatMessage(tenant.workspaceId, {
+        id: updatedMsg.id,
+        status: updatedMsg.delivery_status,
+        resourceVersion: Number(updatedMsg.resource_version),
+      });
+    }
+
+    return {
+      retried: true as const,
+      attachment: {
+        id: savedAttachment.id,
+        filename: savedAttachment.original_filename ?? inspected.filename,
+        mimeType: savedAttachment.detected_mime_type ?? inspected.mimeType,
+        mediaCategory: inspected.mediaCategory,
+        fileSize: bytes.length,
+        availabilityStatus: 'available' as const,
+        failureCode: null,
+        retryable: false,
+      },
+    };
+  }
+
+  /**
+   * A5：多条已核实入站消息一步归入已有或新建采购项目。
+   */
+  async assignMessagesToPurchase(
+    tenant: TenantRequestContext,
+    conversationId: string,
+    rawBody: unknown,
+  ) {
+    if (!UUID_RE.test(conversationId)) missing();
+    const parsed = assignPurchaseSchema.safeParse(rawBody);
+    if (!parsed.success) invalid();
+    const input = parsed.data;
+    const uniqueMsgIds = [...new Set(input.messageIds)];
+    if (uniqueMsgIds.length === 0 && (!input.existingSourceIds || input.existingSourceIds.length === 0)) {
+      invalid();
+    }
+
+    const conversation = await this.repository.getConversation(tenant.workspaceId, conversationId);
+    if (!conversation) missing();
+
+    const sources: Array<{ account: string; externalId: string; summary: string; occurredAt: Date }> = [];
+    if (uniqueMsgIds.length > 0) {
+      const messages = await this.repository.getMessagesByIds(tenant.workspaceId, conversationId, uniqueMsgIds);
+      if (messages.length !== uniqueMsgIds.length) missing();
+      if (messages.some((m) => m.direction !== 'incoming')) {
+        conflict('CHAT_PURCHASE_SOURCE_INBOUND_ONLY', '仅已核实的客户入站消息可归入采购来源');
+      }
+      const upstreamList = await this.fetchUpstreamMessagesForPage(tenant.workspaceId, conversation, messages).catch(() => []);
+      const upstreamById = new Map(upstreamList.map((m) => [String(m.id), m]));
+      const attachments = await this.repository.listAttachments(tenant.workspaceId, uniqueMsgIds);
+      const attachmentsByMsg = new Map<string, ChatAttachmentRow[]>();
+      for (const att of attachments) {
+        const list = attachmentsByMsg.get(att.message_id) ?? [];
+        list.push(att);
+        attachmentsByMsg.set(att.message_id, list);
+      }
+
+      for (const msg of messages) {
+        const upstream = upstreamById.get(msg.chatwoot_message_id);
+        const text = typeof upstream?.content === 'string' ? upstream.content.replace(/\s+/g, ' ').trim() : '';
+        const msgAttachments = attachmentsByMsg.get(msg.id) ?? [];
+        const placeholders = normalizeMissingAttachmentPlaceholders(msg.media_placeholder_json);
+        let summary = text;
+        if (!summary && msgAttachments.length > 0) {
+          const names = msgAttachments
+            .map((a) => a.original_filename ?? `[${mediaKindLabel(a.media_category)}]`)
+            .join(', ');
+          summary = `客户附件：${names}`;
+        } else if (!summary && placeholders.length > 0) {
+          summary = `客户媒体：${mediaKindLabel(placeholders[0]!.kind)}`;
+        }
+        if (!summary) summary = 'WHATSAPP_INBOUND';
+        const truncated = [...summary].length > 400 ? [...summary].slice(0, 400).join('') + '…' : summary;
+        sources.push({
+          account: conversation.channel_account_id,
+          externalId: msg.id,
+          summary: truncated,
+          occurredAt: msg.sent_at ?? msg.created_at,
+        });
+      }
+    }
+
+    return this.purchases.assignVerifiedChatSources(tenant, {
+      commandId: input.commandId,
+      conversationId,
+      sources,
+      existingSourceIds: input.existingSourceIds,
+      target: input.target,
+    });
+  }
+
+  /**
+   * A5：采购来源安全回看 WhatsApp 原消息，严格核实同号重绑连续性证明（换号或无证明一律拒绝）。
+   */
+  async readPurchaseSourceMessage(tenant: TenantRequestContext, sourceId: string) {
+    if (!UUID_RE.test(sourceId)) invalid();
+
+    const source = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId: tenant.workspaceId,
+          userId: tenant.userId,
+          status: 'active',
+          user: { status: 'active' },
+          workspace: { status: 'ACTIVE' },
+        },
+        select: { id: true, role: true },
+      });
+      if (!me) forbidden();
+      const row = await tx.purchaseSource.findFirst({
+        where: { workspaceId: tenant.workspaceId, id: sourceId },
+        include: {
+          links: {
+            where: { active: true },
+            include: { project: { select: { id: true, ownerMembershipId: true } } },
+          },
+        },
+      });
+      if (!row) missing();
+      const isAdmin = me.role === 'admin';
+      if (!isAdmin && row.links.length > 0) {
+        const canReadAny = row.links.some(
+          (l) => l.project.ownerMembershipId === null || l.project.ownerMembershipId === me.id,
+        );
+        if (!canReadAny) forbidden();
+      }
+      return row;
+    });
+
+    if (source.origin !== 'chat' || source.kind !== 'whatsapp' || !UUID_RE.test(source.externalId)) {
+      return {
+        verified: false as const,
+        reason: 'MESSAGE_NOT_FOUND' as const,
+        message: '未找到对应的 WhatsApp 聊天原消息。',
+      };
+    }
+
+    const found = await this.repository.findMessageWithConversation(tenant.workspaceId, source.externalId);
+    if (!found || found.message.direction !== 'incoming') {
+      return {
+        verified: false as const,
+        reason: 'MESSAGE_NOT_FOUND' as const,
+        message: '未找到对应的已核实客户入站消息。',
+      };
+    }
+    if (source.threadId && source.threadId !== found.conversation.id) {
+      return {
+        verified: false as const,
+        reason: 'MESSAGE_NOT_FOUND' as const,
+        message: '来源记录与原会话不匹配，已阻止回看。',
+      };
+    }
+
+    let accountContinuity: 'exact' | 'verified_rebind';
+    if (source.account === found.conversation.channel_account_id) {
+      accountContinuity = 'exact';
+    } else {
+      const verifiedChain = await this.whatsappAccounts.listVerifiedAccountChain(
+        tenant.workspaceId,
+        found.conversation.channel_account_id,
+      );
+      if (verifiedChain.includes(source.account)) {
+        accountContinuity = 'verified_rebind';
+      } else {
+        const sourceAccountKnown = await this.repository.accountExistsInWorkspace(tenant.workspaceId, source.account);
+        return {
+          verified: false as const,
+          reason: sourceAccountKnown ? ('ACCOUNT_MISMATCH' as const) : ('REBIND_PROOF_MISSING' as const),
+          message: sourceAccountKnown
+            ? '当前会话已绑定不同业务号码，与原采购来源账号不一致，禁止回看。'
+            : '缺少同号重绑连续性证明，无法核实原采购来源与当前账号的一致性。',
+        };
+      }
+    }
+
+    const [attachments, deliveryItems, upstreamList] = await Promise.all([
+      this.repository.listAttachments(tenant.workspaceId, [found.message.id]),
+      this.repository.listDeliveryItemsForMessages(tenant.workspaceId, [found.message.id]),
+      this.fetchUpstreamMessagesForPage(tenant.workspaceId, found.conversation, [found.message]).catch(() => []),
+    ]);
+    const upstream = upstreamList.find((m) => String(m.id) === found.message.chatwoot_message_id);
+
+    return {
+      verified: true as const,
+      conversationId: found.conversation.id,
+      accountContinuity,
+      message: this.buildMessageView(
+        found.message,
+        upstream,
+        attachments,
+        deliveryItems,
+        new Map(),
+      ),
     };
   }
 
@@ -147,6 +717,7 @@ export class ChatQueryService {
     conversationId: string,
     messageId: string,
     attachmentId: string,
+    forceDownload = false,
   ): Promise<ChatAttachmentStream> {
     const attachment = await this.repository.getAttachment(workspaceId, conversationId, messageId, attachmentId);
     if (!attachment?.upstream_url_ciphertext) {
@@ -159,6 +730,7 @@ export class ChatQueryService {
     } catch {
       throw new ServiceUnavailableException({ error: { code: 'CHAT_ATTACHMENT_UNAVAILABLE', message: '附件暂不可用' } });
     }
+    const acceptHeader = normalizeChatAttachmentMimeType(attachment.detected_mime_type ?? attachment.mime_type) ?? '*/*';
     for (let hop = 0; hop < 3; hop += 1) {
       // Chatwoot 本地 ActiveStorage 以 FRONTEND_URL 生成附件地址，容器内部需改写为 API origin。
       if (this.chatwootFrontendOrigin && this.chatwootBaseOrigin && current.origin === this.chatwootFrontendOrigin) {
@@ -169,7 +741,7 @@ export class ChatQueryService {
       }
       const response = await fetch(current, {
         redirect: 'manual', signal: AbortSignal.timeout(15_000),
-        headers: { accept: attachment.mime_type ?? 'application/octet-stream' },
+        headers: { accept: acceptHeader },
       });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
@@ -185,14 +757,618 @@ export class ChatQueryService {
       if (length > maxAttachmentBytes) throw this.attachmentUnavailable();
       const body = Buffer.from(await response.arrayBuffer());
       if (!body.length || body.length > maxAttachmentBytes) throw this.attachmentUnavailable();
+
+      const headerMime = normalizeChatAttachmentMimeType(response.headers.get('content-type'));
+      const storedMime = normalizeChatAttachmentMimeType(attachment.detected_mime_type)
+        ?? normalizeChatAttachmentMimeType(attachment.mime_type);
+      const inspected = inspectAttachmentBytes(body, storedMime ?? headerMime, attachment.original_filename);
+
+      const contentType = inspected.ok
+        ? inspected.mimeType
+        : (storedMime ?? headerMime ?? 'application/octet-stream');
+      const fallbackBase = 'attachment-' + attachment.chatwoot_attachment_id.replace(/[^0-9]/g, '').slice(0, 20);
+      const filename = attachment.original_filename
+        ? sanitizeAttachmentFilename(attachment.original_filename, contentType, fallbackBase)
+        : inspected.ok
+          ? sanitizeAttachmentFilename(inspected.filename, contentType, fallbackBase)
+          : sanitizeAttachmentFilename(null, contentType, fallbackBase);
+      const contentDisposition = buildContentDisposition(filename, contentType, forceDownload);
+
       return {
         body,
-        contentType: response.headers.get('content-type') ?? attachment.mime_type ?? 'application/octet-stream',
-        filename: safeFilename(attachment.mime_type, attachment.chatwoot_attachment_id),
+        contentType,
+        filename,
+        contentDisposition,
         contentLength: body.length,
       };
     }
     throw this.attachmentUnavailable();
+  }
+
+  private async backfillUnhydratedShortCodes(workspaceId: string): Promise<void> {
+    const unhydrated = await this.repository.listUnhydratedConversations(workspaceId, 100);
+    for (const row of unhydrated) {
+      const identity = derivePeerIdentity(workspaceId, {
+        sender: row.personal_sender_identifier,
+        peerPhoneJid: row.primary_pn_jid,
+        peerLid: row.primary_lid_jid,
+        conversationId: row.id,
+      });
+      await this.repository.hydrateConversationPeer(workspaceId, row.id, row.primary_participant_id, {
+        maskedIdentifier: identity.maskedIdentifier,
+        stableShortCode: identity.stableShortCode,
+        markHydrated: false,
+      }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * WA-A1 搜索隔离：只在当前成员有权访问的线索、跟进客户、采购项目及手工买家里匹配关键词，
+   * 绝不通过搜索泄露无权访问记录的存在性。
+   */
+  private async findPermittedConversationIdsForSearch(
+    tenant: TenantRequestContext,
+    search: string,
+  ): Promise<string[]> {
+    const { workspaceId, userId } = tenant;
+    const matchedLeadIds = new Set<string>();
+    const matchedEngagementIds = new Set<string>();
+    const matchedConversationIds = new Set<string>();
+
+    await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: { workspaceId, userId, status: 'active', user: { status: 'active' } },
+        select: { id: true, role: true },
+      });
+      if (!me) return;
+      const isAdmin = me.role === 'admin';
+
+      // 1) 当前成员有权访问的采购项目（按项目名或买方名匹配）-> 取关联 chat/whatsapp 来源的 threadId
+      const projects = await tx.purchaseProject.findMany({
+        where: {
+          workspaceId,
+          AND: [
+            ...(isAdmin ? [] : [{ OR: [{ ownerMembershipId: null }, { ownerMembershipId: me.id }] }]),
+            {
+              OR: [
+                { title: { contains: search, mode: 'insensitive' } },
+                { buyer: { name: { contains: search, mode: 'insensitive' } } },
+              ],
+            },
+          ],
+        },
+        select: {
+          id: true,
+          links: {
+            where: { active: true, source: { origin: 'chat', kind: 'whatsapp' } },
+            select: { source: { select: { threadId: true } } },
+          },
+        },
+        take: 100,
+      });
+      for (const proj of projects) {
+        for (const link of proj.links) {
+          if (link.source.threadId) matchedConversationIds.add(link.source.threadId);
+        }
+      }
+
+      // 2) 当前成员有权访问的 QualifiedLead（按公司名/域名/国家匹配，非管理员必须经 resolveMemberLeadAssignment 过滤）
+      const leadCandidates = await tx.$queryRaw<Array<{ id: string; buyer_company_id: string | null }>>`
+        WITH latest AS (
+          SELECT DISTINCT ON (lead_id) lead_id AS id, snapshot, created_at
+            FROM public.qualified_lead
+           WHERE workspace_id = ${workspaceId}::uuid
+             AND lead_id ~ '^[0-9a-fA-F-]{36}$'
+           ORDER BY lead_id, created_at DESC, qualified_lead.id DESC
+        )
+        SELECT id, snapshot #>> '{company_ref,id}' AS buyer_company_id
+          FROM latest
+         WHERE snapshot->'redacted' IS DISTINCT FROM 'true'::jsonb
+           AND NULLIF(snapshot #>> '{company_ref,name}', '') IS NOT NULL
+           AND strpos(lower(concat_ws(' ', snapshot #>> '{company_ref,name}',
+                 snapshot #>> '{company_ref,domain}', snapshot #>> '{company_ref,country}')), lower(${search})) > 0
+         ORDER BY created_at DESC, id
+         LIMIT 120
+      `;
+      const matchedBuyerCompanyIds = new Set<string>();
+      for (const candidate of leadCandidates) {
+        if (isAdmin) {
+          matchedLeadIds.add(candidate.id);
+          if (candidate.buyer_company_id && UUID_RE.test(candidate.buyer_company_id)) {
+            matchedBuyerCompanyIds.add(candidate.buyer_company_id);
+          }
+        } else {
+          const access = await resolveMemberLeadAssignment(tx, workspaceId, userId, { leadId: candidate.id });
+          if (access.canAccessLead) {
+            matchedLeadIds.add(candidate.id);
+            if (candidate.buyer_company_id && UUID_RE.test(candidate.buyer_company_id)) {
+              matchedBuyerCompanyIds.add(candidate.buyer_company_id);
+            }
+          }
+        }
+      }
+
+      // 3) PurchaseBuyer 按名称匹配到的 buyerCompanyId -> 查当前成员有权看到的 FollowupEngagement
+      const matchingBuyers = await tx.purchaseBuyer.findMany({
+        where: { workspaceId, name: { contains: search, mode: 'insensitive' }, canonicalId: { not: null } },
+        select: { canonicalId: true },
+        take: 100,
+      });
+      for (const b of matchingBuyers) {
+        if (b.canonicalId) matchedBuyerCompanyIds.add(b.canonicalId);
+      }
+
+      if (matchedBuyerCompanyIds.size > 0) {
+        const engagements = await tx.followupEngagement.findMany({
+          where: {
+            workspaceId,
+            buyerCompanyId: { in: [...matchedBuyerCompanyIds] },
+            ...(isAdmin ? {} : { ownerMembershipId: me.id }),
+          },
+          select: { id: true },
+          take: 100,
+        });
+        for (const eng of engagements) matchedEngagementIds.add(eng.id);
+      }
+    });
+
+    const contextMatched = await this.repository.findConversationIdsByContextRefs(workspaceId, {
+      leadRefs: [...matchedLeadIds],
+      customerRefs: [...matchedEngagementIds],
+      manualSearch: search,
+    });
+    for (const id of contextMatched) matchedConversationIds.add(id);
+
+    return [...matchedConversationIds];
+  }
+
+  private async buildConversationViews(
+    tenant: TenantRequestContext,
+    rows: ChatConversationRow[],
+  ): Promise<ChatConversationView[]> {
+    if (rows.length === 0) return [];
+    const { workspaceId, userId } = tenant;
+
+    // 1. 存量会话惰性对端补全（本地短号/脱敏号 + 低频至多 3 条 Chatwoot getContact 补查）
+    let contactHydrations = 0;
+    let chatContext: { accountId: number; token: string } | null = null;
+    for (const row of rows) {
+      const identity = derivePeerIdentity(workspaceId, {
+        sender: row.personal_sender_identifier,
+        peerPhoneJid: row.primary_pn_jid,
+        peerLid: row.primary_lid_jid,
+        conversationId: row.id,
+      });
+      let hydratedPushName = row.peer_push_name;
+      const needsContactHydration =
+        !hydratedPushName
+        && !row.primary_peer_hydrated_at
+        && Boolean(row.primary_chatwoot_contact_id)
+        && Boolean(this.chatwoot)
+        && contactHydrations < MAX_LAZY_CONTACT_HYDRATIONS_PER_PAGE;
+
+      if (needsContactHydration && this.chatwoot) {
+        contactHydrations += 1;
+        try {
+          if (!chatContext) chatContext = await this.chat.accountChatContext(workspaceId);
+          const contact = await this.chatwoot.getContact(
+            chatContext.accountId,
+            chatContext.token,
+            Number(row.primary_chatwoot_contact_id),
+          );
+          const rawName = typeof contact?.name === 'string' ? contact.name.trim() : '';
+          if (rawName && !looksLikeRawIdentifier(rawName)) {
+            hydratedPushName = rawName.slice(0, 120);
+          }
+        } catch {
+          // 补查失败不阻断列表展示
+        }
+        await this.repository.hydrateConversationPeer(workspaceId, row.id, row.primary_participant_id, {
+          pushName: hydratedPushName,
+          maskedIdentifier: row.peer_masked_identifier ?? identity.maskedIdentifier,
+          stableShortCode: row.peer_stable_short_code ?? identity.stableShortCode,
+          markHydrated: true,
+        }).catch(() => undefined);
+      } else if (!row.peer_masked_identifier || !row.peer_stable_short_code) {
+        await this.repository.hydrateConversationPeer(workspaceId, row.id, row.primary_participant_id, {
+          maskedIdentifier: row.peer_masked_identifier ?? identity.maskedIdentifier,
+          stableShortCode: row.peer_stable_short_code ?? identity.stableShortCode,
+          markHydrated: false,
+        }).catch(() => undefined);
+      }
+
+      if (!row.peer_push_name && hydratedPushName) row.peer_push_name = hydratedPushName;
+      if (!row.peer_masked_identifier) row.peer_masked_identifier = identity.maskedIdentifier;
+      if (!row.peer_stable_short_code) row.peer_stable_short_code = identity.stableShortCode;
+    }
+
+    // 2. 批量查询同号重绑验证链（按 distinct channelAccountId）
+    const distinctAccountIds = [...new Set(rows.map((r) => r.channel_account_id))];
+    const verifiedChainsByAccount = new Map<string, string[]>();
+    await Promise.all(
+      distinctAccountIds.map(async (accountId) => {
+        const chain = await this.whatsappAccounts.listVerifiedAccountChain(workspaceId, accountId).catch(() => [accountId]);
+        verifiedChainsByAccount.set(accountId, chain.length > 0 ? chain : [accountId]);
+      }),
+    );
+
+    // 3. 批量查询会话上下文关联（手动买家 / 线索 / 跟进客户）与主库权限过滤后的项目/公司名
+    const conversationIds = rows.map((r) => r.id);
+    const contextLinks = await this.repository.listContextLinksForConversations(workspaceId, conversationIds);
+    const leadRefByConv = new Map<string, string>();
+    const customerRefByConv = new Map<string, string>();
+    const manualBuyerByConv = new Map<string, { name: string | null; company: string | null }>();
+    const candidateLeadIds = new Set<string>();
+    const candidateCustomerIds = new Set<string>();
+
+    for (const link of contextLinks) {
+      if (link.kind === 'lead') {
+        if (link.manual_buyer_name || link.manual_company_name) {
+          manualBuyerByConv.set(link.conversation_id, {
+            name: link.manual_buyer_name,
+            company: link.manual_company_name,
+          });
+        } else if (UUID_RE.test(link.reference_id)) {
+          leadRefByConv.set(link.conversation_id, link.reference_id);
+          candidateLeadIds.add(link.reference_id);
+        }
+      } else if (link.kind === 'customer' && UUID_RE.test(link.reference_id)) {
+        customerRefByConv.set(link.conversation_id, link.reference_id);
+        candidateCustomerIds.add(link.reference_id);
+      }
+    }
+
+    const permittedLeadCompany = new Map<string, string>();
+    const permittedEngagementCompany = new Map<string, string>();
+    const relatedProjectsByConv = new Map<string, Array<{ id: string; title: string; state: string; buyerName: string | null }>>();
+
+    await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: { workspaceId, userId, status: 'active', user: { status: 'active' } },
+        select: { id: true, role: true },
+      });
+      if (!me) return;
+      const isAdmin = me.role === 'admin';
+
+      // 3a) 关联采购项目（非管理员仅返回 ownerMembershipId === null || ownerMembershipId === me.id）
+      const sources = await tx.purchaseSource.findMany({
+        where: {
+          workspaceId,
+          origin: 'chat',
+          kind: 'whatsapp',
+          threadId: { in: conversationIds },
+        },
+        select: {
+          threadId: true,
+          links: {
+            where: { active: true },
+            select: {
+              project: {
+                select: {
+                  id: true,
+                  title: true,
+                  state: true,
+                  ownerMembershipId: true,
+                  buyer: { select: { name: true } },
+                },
+              },
+            },
+          },
+        },
+      });
+      for (const src of sources) {
+        if (!src.threadId) continue;
+        const list = relatedProjectsByConv.get(src.threadId) ?? [];
+        for (const link of src.links) {
+          const proj = link.project;
+          if (!isAdmin && proj.ownerMembershipId !== null && proj.ownerMembershipId !== me.id) continue;
+          if (!list.some((existing) => existing.id === proj.id)) {
+            list.push({
+              id: proj.id,
+              title: proj.title,
+              state: proj.state,
+              buyerName: proj.buyer?.name ?? null,
+            });
+          }
+        }
+        relatedProjectsByConv.set(src.threadId, list);
+      }
+
+      // 3b) QualifiedLead（非管理员严格走 resolveMemberLeadAssignment）
+      if (candidateLeadIds.size > 0) {
+        const idsArr = [...candidateLeadIds];
+        const leads = await tx.$queryRaw<Array<{ id: string; company_name: string | null }>>`
+          WITH latest AS (
+            SELECT DISTINCT ON (lead_id) lead_id AS id, snapshot
+              FROM public.qualified_lead
+             WHERE workspace_id = ${workspaceId}::uuid
+               AND lead_id = ANY(${idsArr}::text[])
+             ORDER BY lead_id, created_at DESC, qualified_lead.id DESC
+          )
+          SELECT id, snapshot #>> '{company_ref,name}' AS company_name
+            FROM latest
+           WHERE snapshot->'redacted' IS DISTINCT FROM 'true'::jsonb
+        `;
+        for (const lead of leads) {
+          if (!lead.company_name) continue;
+          if (isAdmin) {
+            permittedLeadCompany.set(lead.id, lead.company_name);
+          } else {
+            const access = await resolveMemberLeadAssignment(tx, workspaceId, userId, { leadId: lead.id });
+            if (access.canAccessLead) {
+              permittedLeadCompany.set(lead.id, lead.company_name);
+            }
+          }
+        }
+      }
+
+      // 3c) FollowupEngagement（非管理员仅 ownerMembershipId === me.id）
+      if (candidateCustomerIds.size > 0) {
+        const engagements = await tx.followupEngagement.findMany({
+          where: {
+            workspaceId,
+            id: { in: [...candidateCustomerIds] },
+            ...(isAdmin ? {} : { ownerMembershipId: me.id }),
+          },
+          select: { id: true, buyerCompanyId: true },
+        });
+        const buyerCompanyIds = [...new Set(engagements.map((e) => e.buyerCompanyId))];
+        if (buyerCompanyIds.length > 0) {
+          const buyers = await tx.purchaseBuyer.findMany({
+            where: { workspaceId, canonicalId: { in: buyerCompanyIds } },
+            select: { canonicalId: true, name: true },
+          });
+          const companyByCanonical = new Map<string, string>();
+          for (const b of buyers) {
+            if (b.canonicalId && b.name) companyByCanonical.set(b.canonicalId, b.name);
+          }
+          const missingCanonicals = buyerCompanyIds.filter((cid) => !companyByCanonical.has(cid));
+          if (missingCanonicals.length > 0) {
+            const snapRows = await tx.$queryRaw<Array<{ company_id: string; company_name: string | null }>>`
+              SELECT DISTINCT ON (snapshot #>> '{company_ref,id}')
+                     snapshot #>> '{company_ref,id}' AS company_id,
+                     snapshot #>> '{company_ref,name}' AS company_name
+                FROM public.qualified_lead
+               WHERE workspace_id = ${workspaceId}::uuid
+                 AND snapshot->'redacted' IS DISTINCT FROM 'true'::jsonb
+                 AND (snapshot #>> '{company_ref,id}') = ANY(${missingCanonicals}::text[])
+               ORDER BY snapshot #>> '{company_ref,id}', created_at DESC, id DESC
+            `;
+            for (const snap of snapRows) {
+              if (snap.company_id && snap.company_name) {
+                companyByCanonical.set(snap.company_id, snap.company_name);
+              }
+            }
+          }
+          for (const eng of engagements) {
+            const name = companyByCanonical.get(eng.buyerCompanyId);
+            if (name) permittedEngagementCompany.set(eng.id, name);
+          }
+        }
+      }
+    });
+
+    // 4. 组装严格对齐 CONTRACT §五.1 的 ChatConversationView
+    return rows.map((row) => {
+      const canonicalKey = canonicalPeerKeyFor({
+        peerPhoneJid: row.primary_pn_jid,
+        peerLid: row.primary_lid_jid,
+        sender: row.personal_sender_identifier,
+        conversationId: row.id,
+      });
+      const recipientBindingHash = computeRecipientBindingHash({
+        workspaceId,
+        conversationId: row.id,
+        peerCanonicalKey: canonicalKey,
+      });
+      const leadRef = leadRefByConv.get(row.id);
+      const customerRef = customerRefByConv.get(row.id);
+      const manualBuyer = manualBuyerByConv.get(row.id);
+      const relatedProjects = relatedProjectsByConv.get(row.id) ?? [];
+
+      const confirmedLeadName = leadRef ? permittedLeadCompany.get(leadRef) ?? null : null;
+      const confirmedCustomerName = customerRef ? permittedEngagementCompany.get(customerRef) ?? null : null;
+      const projectBuyerName = relatedProjects.find((p) => p.buyerName)?.buyerName ?? null;
+      const confirmedTitle = confirmedLeadName ?? confirmedCustomerName ?? projectBuyerName;
+
+      const manualTitle = manualBuyer?.name || manualBuyer?.company || null;
+      const pushName = row.peer_push_name ?? null;
+      const maskedIdentifier = row.peer_masked_identifier ?? null;
+      const stableShortCode = row.peer_stable_short_code ?? derivePeerIdentity(workspaceId, {
+        sender: row.personal_sender_identifier,
+        peerPhoneJid: row.primary_pn_jid,
+        peerLid: row.primary_lid_jid,
+        conversationId: row.id,
+      }).stableShortCode;
+
+      let title: string;
+      let titleSource: ChatConversationView['peer']['titleSource'];
+      let unverified: boolean;
+      if (confirmedTitle) {
+        title = confirmedTitle;
+        titleSource = 'confirmed_buyer';
+        unverified = false;
+      } else if (manualTitle) {
+        title = manualTitle;
+        titleSource = 'manual_buyer';
+        unverified = false;
+      } else if (pushName) {
+        title = pushName;
+        titleSource = 'push_name_unverified';
+        unverified = true;
+      } else if (maskedIdentifier) {
+        title = maskedIdentifier;
+        titleSource = 'masked_identifier';
+        unverified = true;
+      } else {
+        title = stableShortCode;
+        titleSource = 'short_code';
+        unverified = true;
+      }
+
+      const companyName = confirmedLeadName ?? confirmedCustomerName ?? manualBuyer?.company ?? projectBuyerName ?? null;
+
+      let preview: string | null = null;
+      if (row.last_message_preview_cipher) {
+        try {
+          preview = this.crypto.decryptSecret(
+            workspaceId,
+            row.last_message_preview_cipher,
+            LAST_MESSAGE_PREVIEW_PURPOSE,
+          );
+        } catch {
+          preview = null;
+        }
+      }
+
+      return {
+        id: row.id,
+        channelAccountId: row.channel_account_id,
+        originChannelAccountId: row.origin_channel_account_id ?? null,
+        verifiedAccountIds: verifiedChainsByAccount.get(row.channel_account_id) ?? [row.channel_account_id],
+        channelDisplayName: row.channel_display_name ?? '',
+        channelExternalIdentifier: row.channel_external_identifier ?? null,
+        connectionStatus: row.channel_status ?? 'unknown',
+        peer: {
+          title,
+          titleSource,
+          unverified,
+          companyName,
+          pushName,
+          maskedIdentifier,
+          stableShortCode,
+          recipientBindingHash,
+        },
+        lastMessage: {
+          direction: row.last_message_direction ?? null,
+          origin: row.last_message_origin ?? null,
+          preview,
+          mediaKind: row.last_message_media_kind ?? null,
+          at: row.last_message_at?.toISOString() ?? null,
+        },
+        unreadCount: Number(row.unread_count ?? 0),
+        hasDeliveryIssue: Boolean(row.has_delivery_issue),
+        relatedProjects,
+        status: row.status,
+        lastMessageAt: row.last_message_at?.toISOString() ?? null,
+        updatedAt: row.updated_at.toISOString(),
+        version: Number(row.resource_version),
+        resourceVersion: Number(row.resource_version),
+      };
+    });
+  }
+
+  private async resolveMemberDisplayNames(workspaceId: string, userIds: string[]): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const validIds = userIds.filter((id) => UUID_RE.test(id));
+    if (validIds.length === 0) return result;
+    await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const rows = await tx.membership.findMany({
+        where: { workspaceId, userId: { in: validIds } },
+        include: { user: { select: { id: true, email: true } } },
+      });
+      for (const row of rows) {
+        result.set(row.user.id, maskMemberDisplayName(row.user.email));
+      }
+    }).catch(() => undefined);
+    return result;
+  }
+
+  private buildMessageView(
+    row: ChatMessageRow,
+    upstream: Record<string, unknown> | undefined,
+    attachments: ChatAttachmentRow[],
+    deliveryItems: ChatDeliveryItemRow[],
+    memberNames: Map<string, string>,
+  ) {
+    const upstreamAttachments = Array.isArray(upstream?.attachments)
+      ? upstream.attachments as Array<Record<string, unknown>>
+      : [];
+    const upstreamByAttId = new Map<string, Record<string, unknown>>();
+    for (const att of upstreamAttachments) {
+      if (att.id !== undefined) upstreamByAttId.set(String(att.id), att);
+    }
+
+    const mappedAttachments = attachments.map((local) => {
+      const up = upstreamByAttId.get(local.chatwoot_attachment_id);
+      const { mimeType, mediaCategory } = resolveAttachmentMimeAndCategory({
+        detectedMimeType: local.detected_mime_type,
+        legacyMimeType: local.mime_type ?? (typeof up?.content_type === 'string' ? up.content_type : typeof up?.file_type === 'string' ? up.file_type : null),
+        mediaCategory: local.media_category,
+      });
+      const fallbackBase = 'attachment-' + local.chatwoot_attachment_id.replace(/[^0-9]/g, '').slice(0, 20);
+      const rawName = local.original_filename ?? (typeof up?.file_name === 'string' ? up.file_name : null);
+      const filename = sanitizeAttachmentFilename(rawName, mimeType, fallbackBase);
+      return {
+        id: local.id,
+        filename,
+        mimeType,
+        mediaCategory,
+        fileSize: local.file_size === null ? null : Number(local.file_size),
+        availabilityStatus: (local.availability_status || 'available') as
+          'available' | 'missing' | 'download_failed' | 'unsupported' | 'oversize',
+        failureCode: local.failure_code ?? null,
+        retryable: Boolean(local.retryable),
+      };
+    });
+
+    const mappedDeliveryItems = deliveryItems.map((item) => ({
+      itemIndex: item.item_index,
+      itemKind: item.item_kind,
+      filename: item.filename ?? null,
+      status: (item.status === 'queued' || item.status === 'submitting' ? 'pending' : item.status) as
+        'pending' | 'submitted' | 'failed' | 'result_unknown' | 'not_attempted',
+      platformMessageId: item.platform_message_id ?? null,
+      errorCode: item.error_code ?? null,
+      submittedAt: item.submitted_at?.toISOString() ?? null,
+    }));
+
+    const authorDisplayName = row.origin === 'saas_web' && row.author_user_id
+      ? (memberNames.get(row.author_user_id) ?? '空间成员')
+      : null;
+
+    return {
+      id: row.id,
+      direction: row.direction as 'incoming' | 'outgoing',
+      origin: row.origin,
+      authorDisplayName,
+      commandId: row.command_id ?? null,
+      platformMessageId: row.platform_message_id ?? null,
+      content: typeof upstream?.content === 'string' ? upstream.content : '',
+      contentStatus: upstream ? 'available' : 'unavailable',
+      contentRetryable: !upstream,
+      deliveryStatus: row.delivery_status,
+      status: row.delivery_status,
+      deliveryItems: mappedDeliveryItems,
+      attachments: mappedAttachments,
+      missingAttachments: normalizeMissingAttachmentPlaceholders(row.media_placeholder_json),
+      sentAt: row.sent_at?.toISOString() ?? null,
+      createdAt: (row.sent_at ?? row.created_at).toISOString(),
+      version: Number(row.resource_version),
+      resourceVersion: Number(row.resource_version),
+    };
+  }
+
+  private buildManualNoteView(
+    workspaceId: string,
+    note: ChatManualNoteRow,
+    memberNames: Map<string, string>,
+  ) {
+    let summary = '';
+    try {
+      summary = this.crypto.decryptSecret(workspaceId, note.summary_cipher, MANUAL_NOTE_SUMMARY_PURPOSE);
+    } catch {
+      summary = '[补记摘要暂不可读取]';
+    }
+    return {
+      id: note.id,
+      actorUserId: note.actor_user_id,
+      actorDisplayName: memberNames.get(note.actor_user_id) ?? '空间成员',
+      occurredAt: note.occurred_at.toISOString(),
+      summary,
+      reconciledMessageId: note.reconciled_message_id ?? null,
+      createdAt: note.created_at.toISOString(),
+    };
   }
 
   private async fetchUpstreamMessagesForPage(
@@ -222,8 +1398,8 @@ export class ChatQueryService {
         if (!collected.has(id)) { collected.set(id, row); added += 1; }
       }
       if (wanted.size > 0 && [...wanted.keys()].every((id) => collected.has(id))) break;
-      const missing = [...wanted.keys()].filter((id) => !collected.has(id));
-      const candidate = missing.length ? Math.max(...missing) : Math.min(...batch.map((row) => positiveInteger(row.id) ?? 0).filter(Boolean));
+      const missingIds = [...wanted.keys()].filter((id) => !collected.has(id));
+      const candidate = missingIds.length ? Math.max(...missingIds) : Math.min(...batch.map((row) => positiveInteger(row.id) ?? 0).filter(Boolean));
       if (!Number.isSafeInteger(candidate) || candidate <= 0 || seenBefore.has(candidate)) break;
       seenBefore.add(candidate);
       beforeId = candidate;
@@ -244,57 +1420,13 @@ export class ChatQueryService {
   }
 }
 
-function conversationView(row: ChatConversationRow) {
-  return {
-    id: row.id,
-    channelAccountId: row.channel_account_id,
-    channelDisplayName: row.channel_display_name ?? null,
-    connectionStatus: row.channel_status ?? 'unknown',
-    status: row.status,
-    resourceVersion: Number(row.resource_version),
-    lastMessageAt: row.last_message_at?.toISOString() ?? null,
-    updatedAt: row.updated_at.toISOString(),
-  };
+function parseFilter(value: unknown): 'all' | 'unread' | 'issue' {
+  if (value === 'unread' || value === 'issue') return value;
+  return 'all';
 }
 
-function messageView(
-  row: ChatMessageRow,
-  upstream: Record<string, unknown> | undefined,
-  attachments: Array<{ id: string; chatwoot_attachment_id: string; mime_type: string | null; file_size: string | null }>,
-) {
-  const upstreamAttachments = Array.isArray(upstream?.attachments) ? upstream.attachments as Array<Record<string, unknown>> : [];
-  const byUpstreamId = new Map(attachments.map((attachment) => [attachment.chatwoot_attachment_id, attachment]));
-  const mergedAttachments = upstreamAttachments.flatMap((attachment) => {
-    const local = byUpstreamId.get(String(attachment.id));
-    if (!local) return [];
-    return [{
-      id: local.id,
-      mimeType: local.mime_type ?? (typeof attachment.file_type === 'string' ? attachment.file_type : null),
-      fileSize: local.file_size === null ? null : Number(local.file_size),
-      filename: typeof attachment.file_name === 'string' ? attachment.file_name : null,
-    }];
-  });
-  if (upstreamAttachments.length === 0) {
-    for (const local of attachments) {
-      mergedAttachments.push({
-        id: local.id,
-        mimeType: local.mime_type,
-        fileSize: local.file_size === null ? null : Number(local.file_size),
-        filename: null,
-      });
-    }
-  }
-  return {
-    id: row.id,
-    direction: row.direction,
-    status: row.delivery_status,
-    content: typeof upstream?.content === 'string' ? upstream.content : null,
-    contentStatus: upstream ? 'available' : 'unavailable',
-    contentRetryable: !upstream,
-    createdAt: (row.sent_at ?? row.created_at).toISOString(),
-    resourceVersion: Number(row.resource_version),
-    attachments: mergedAttachments,
-  };
+function looksLikeRawIdentifier(name: string): boolean {
+  return /@(?:s\.whatsapp\.net|c\.us|lid)$/iu.test(name) || /^\+?[0-9\s\-*()]{5,}$/u.test(name);
 }
 
 function clampLimit(value: unknown): number {
@@ -320,34 +1452,34 @@ function parseConversationCursor(value: unknown): { updatedAtText: string; id: s
 
 function encodeConversationCursor(row: ChatConversationRow | null): string | null {
   if (!row) return null;
-  const timestamp = row.updated_at_cursor || row.updated_at.toISOString();
+  const timestamp = row.sort_at_cursor || row.updated_at_cursor || (row.last_message_at ?? row.updated_at).toISOString();
   return `${timestamp}|${row.id}`;
 }
 
-function parseMessageCursor(value: unknown): { createdAt: Date; id: string | null } | null {
+function parseMessageCursor(value: unknown): { sortAtText: string; id: string | null } | null {
   if (typeof value !== 'string' || !value) return null;
   const divider = value.indexOf('|');
-  const dateText = divider === -1 ? value : value.slice(0, divider);
-  const date = new Date(dateText);
-  if (Number.isNaN(date.getTime())) return null;
+  const dateText = (divider === -1 ? value : value.slice(0, divider)).trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(dateText)) {
+    const date = new Date(dateText);
+    if (Number.isNaN(date.getTime())) return null;
+    const id = divider === -1 ? null : value.slice(divider + 1);
+    return { sortAtText: date.toISOString(), id: id && /^[0-9a-f-]{36}$/i.test(id) ? id : null };
+  }
+  if (Number.isNaN(new Date(dateText).getTime())) return null;
   const id = divider === -1 ? null : value.slice(divider + 1);
-  return { createdAt: date, id: id && /^[0-9a-f-]{36}$/i.test(id) ? id : null };
+  return { sortAtText: dateText, id: id && /^[0-9a-f-]{36}$/i.test(id) ? id : null };
 }
 
 function encodeMessageCursor(row: ChatMessageRow | null): string | null {
   if (!row) return null;
-  return `${row.created_at.toISOString()}|${row.id}`;
+  const timestamp = row.sort_at_cursor || (row.sent_at ?? row.created_at).toISOString();
+  return `${timestamp}|${row.id}`;
 }
 
 function positiveInteger(value: unknown): number | undefined {
   const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-function safeFilename(mimeType: string | null, upstreamId: string): string {
-  const extension = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp'
-    : mimeType === 'image/gif' ? 'gif' : mimeType === 'application/pdf' ? 'pdf' : 'jpg';
-  return 'attachment-' + upstreamId.replace(/[^0-9]/g, '').slice(0, 20) + '.' + extension;
 }
 
 function maskPhoneDigits(digits: string | null): string | null {

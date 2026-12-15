@@ -1,12 +1,17 @@
 import { Injectable } from '@nestjs/common';
 import { ChannelDatabase } from '../persistence/channel-database.js';
+import type { BridgeSendItemResult } from '../whatsapp/personal-whatsapp-bridge.client.js';
 
 export type ClaimedCommand = {
   workspace_id: string;
   id: string;
   conversation_id: string;
+  actor_id: string;
   content_cipher: string;
   connection_generation: string | null;
+  reply_mode: string;
+  quote_version_id: string | null;
+  quote_dispatch_id: string | null;
   attempt_count: number;
 };
 
@@ -36,6 +41,15 @@ export type DeliveryMessageView = {
   chatwoot_message_id: string;
   delivery_status: string;
   resource_version: string;
+};
+
+export type PrecreateDeliveryItemInput = {
+  itemIndex: number;
+  itemKind: 'text' | 'image' | 'audio' | 'video' | 'document';
+  commandAttachmentId?: string | null;
+  filename?: string | null;
+  mimeType?: string | null;
+  sha256?: string | null;
 };
 
 @Injectable()
@@ -87,7 +101,9 @@ export class ChatDeliveryRepository {
         FROM candidate
        WHERE command.workspace_id = candidate.workspace_id AND command.id = candidate.id
        RETURNING command.workspace_id, command.id, command.conversation_id,
-                 command.content_cipher, command.connection_generation::text, command.attempt_count
+                 command.actor_id, command.content_cipher, command.connection_generation::text,
+                 command.reply_mode, command.quote_version_id, command.quote_dispatch_id,
+                 command.attempt_count
     `, [workerId, leaseSeconds]);
     return row ?? null;
   }
@@ -100,6 +116,61 @@ export class ChatDeliveryRepository {
        ORDER BY position
     `, [workspaceId, commandId]);
     return rows;
+  }
+
+  /** 读取命令提交时记录的全部附件元数据（不受 staging cleanup_status 影响，供出站投递准确还原 MIME 与原名）。 */
+  async commandAttachmentsAll(workspaceId: string, commandId: string): Promise<CommandAttachment[]> {
+    const { rows } = await this.database.query<CommandAttachment>(`
+      SELECT id, object_key, filename, mime_type, byte_length::text, sha256
+        FROM channels.chat_command_attachments
+       WHERE workspace_id = $1 AND command_id = $2
+       ORDER BY position
+    `, [workspaceId, commandId]);
+    return rows;
+  }
+
+  async conversationCanonicalPeerHints(workspaceId: string, conversationId: string): Promise<{
+    pnJid: string | null;
+    lidJid: string | null;
+    personalSender: string | null;
+  }> {
+    const { rows: [row] } = await this.database.query<{
+      pn_jid: string | null;
+      lid_jid: string | null;
+      personal_sender: string | null;
+    }>(`
+      SELECT pn_alias.alias_value AS pn_jid,
+             lid_alias.alias_value AS lid_jid,
+             personal.sender_identifier AS personal_sender
+        FROM channels.chat_conversations AS conversation
+        LEFT JOIN LATERAL (
+          SELECT alias_value FROM channels.chat_conversation_peer_aliases AS a
+           WHERE a.workspace_id = conversation.workspace_id
+             AND a.conversation_id = conversation.id
+             AND a.active = true AND a.alias_kind = 'pn_jid'
+           ORDER BY a.updated_at DESC LIMIT 1
+        ) AS pn_alias ON true
+        LEFT JOIN LATERAL (
+          SELECT alias_value FROM channels.chat_conversation_peer_aliases AS a
+           WHERE a.workspace_id = conversation.workspace_id
+             AND a.conversation_id = conversation.id
+             AND a.active = true AND a.alias_kind = 'lid_jid'
+           ORDER BY a.updated_at DESC LIMIT 1
+        ) AS lid_alias ON true
+        LEFT JOIN LATERAL (
+          SELECT sender_identifier FROM channels.personal_conversations AS p
+           WHERE p.workspace_id = conversation.workspace_id
+             AND p.channel_id = conversation.channel_account_id
+             AND p.chatwoot_conversation_id = conversation.chatwoot_conversation_id
+           ORDER BY p.updated_at DESC LIMIT 1
+        ) AS personal ON true
+       WHERE conversation.workspace_id = $1 AND conversation.id = $2
+    `, [workspaceId, conversationId]);
+    return {
+      pnJid: row?.pn_jid ?? null,
+      lidJid: row?.lid_jid ?? null,
+      personalSender: row?.personal_sender ?? null,
+    };
   }
 
   async commandPeer(workspaceId: string, conversationId: string): Promise<string | null> {
@@ -184,15 +255,15 @@ export class ChatDeliveryRepository {
   }
 
   /** 崩溃前未写提交标记的命令可重新领取；已写标记的过期命令转结果待确认。 */
-  async recoverExpiredCommands(): Promise<Array<{ workspace_id: string; id: string; status: string }>> {
+  async recoverExpiredCommands(): Promise<Array<{ workspace_id: string; id: string; status: string; quote_dispatch_id: string | null }>> {
     return this.database.transaction(async (client) => {
-      const { rows } = await client.query<{ workspace_id: string; id: string; status: string }>(`
+      const { rows } = await client.query<{ workspace_id: string; id: string; status: string; quote_dispatch_id: string | null }>(`
         UPDATE channels.chat_commands
            SET status = 'result_unknown', error_code = 'DELIVERY_RESULT_UNKNOWN', result_unknown_at = now(),
                lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                resource_version = resource_version + 1, updated_at = now()
          WHERE status = 'processing' AND submission_started_at IS NOT NULL AND lease_expires_at < now()
-         RETURNING workspace_id, id, status
+         RETURNING workspace_id, id, status, quote_dispatch_id
       `);
       return rows;
     });
@@ -292,6 +363,49 @@ export class ChatDeliveryRepository {
     return row?.id ?? null;
   }
 
+  async commandMetaForUpstreamMessage(workspaceId: string, upstreamMessageId: number): Promise<{
+    id: string;
+    actor_id: string;
+    connection_generation: string | null;
+    status: string;
+  } | null> {
+    const { rows: [row] } = await this.database.query<{
+      id: string;
+      actor_id: string;
+      connection_generation: string | null;
+      status: string;
+    }>(`
+      SELECT id, actor_id, connection_generation::text, status
+        FROM channels.chat_commands
+       WHERE workspace_id = $1 AND upstream_message_id = $2 AND status = 'accepted'
+       ORDER BY accepted_at DESC LIMIT 1
+    `, [workspaceId, upstreamMessageId]);
+    return row ?? null;
+  }
+
+  async commandMetaById(workspaceId: string, commandId: string): Promise<{
+    id: string;
+    conversation_id: string;
+    actor_id: string;
+    connection_generation: string | null;
+    status: string;
+  } | null> {
+    if (!/^[0-9a-f-]{36}$/i.test(commandId)) return null;
+    const { rows: [row] } = await this.database.query<{
+      id: string;
+      conversation_id: string;
+      actor_id: string;
+      connection_generation: string | null;
+      status: string;
+    }>(`
+      SELECT id, conversation_id, actor_id, connection_generation::text, status
+        FROM channels.chat_commands
+       WHERE workspace_id = $1 AND id = $2::uuid
+       LIMIT 1
+    `, [workspaceId, commandId]);
+    return row ?? null;
+  }
+
   async claimDelivery(workerId: string, leaseSeconds = 90): Promise<ClaimedDelivery | null> {
     const { rows: [row] } = await this.database.query<ClaimedDelivery>(`
       WITH candidate AS (
@@ -347,37 +461,156 @@ export class ChatDeliveryRepository {
     return rowCount === 1;
   }
 
-  /** 已写设备提交标记却宕机的投递转结果待确认，并同步消息显示。 */
-  async recoverExpiredDeliveries(): Promise<Array<{ workspace_id: string; id: string; message: DeliveryMessageView | null }>> {
+  async precreateDeliveryItems(
+    workspaceId: string,
+    deliveryId: string,
+    commandId: string | null,
+    items: ReadonlyArray<PrecreateDeliveryItemInput>,
+  ): Promise<void> {
+    for (const item of items) {
+      await this.database.query(`
+        INSERT INTO channels.chat_platform_delivery_items
+          (id, workspace_id, delivery_id, command_id, item_index, item_kind,
+           command_attachment_id, filename, mime_type, sha256, status)
+        VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, 'submitting')
+        ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
+      `, [
+        workspaceId,
+        deliveryId,
+        commandId,
+        item.itemIndex,
+        item.itemKind,
+        item.commandAttachmentId ?? null,
+        item.filename ?? null,
+        item.mimeType ?? null,
+        item.sha256 ?? null,
+      ]);
+    }
+  }
+
+  async updateDeliveryItemResults(
+    workspaceId: string,
+    deliveryId: string,
+    commandId: string | null,
+    items: ReadonlyArray<BridgeSendItemResult>,
+  ): Promise<void> {
+    for (const item of items) {
+      const updated = await this.database.query(`
+        UPDATE channels.chat_platform_delivery_items
+           SET status = CASE WHEN status = 'submitted' THEN 'submitted' ELSE $4 END,
+               platform_message_id = COALESCE(platform_message_id, $5),
+               error_code = CASE WHEN status = 'submitted' THEN NULL ELSE $6 END,
+               submitted_at = CASE
+                 WHEN status = 'submitted' OR $4 = 'submitted' THEN COALESCE(submitted_at, now())
+                 ELSE submitted_at
+               END,
+               updated_at = now()
+         WHERE workspace_id = $1 AND delivery_id = $2 AND item_index = $3
+      `, [
+        workspaceId,
+        deliveryId,
+        item.itemIndex,
+        item.status,
+        item.platformMessageId ?? null,
+        item.errorCode ?? null,
+      ]);
+      if (updated.rowCount === 0) {
+        await this.database.query(`
+          INSERT INTO channels.chat_platform_delivery_items
+            (id, workspace_id, delivery_id, command_id, item_index, item_kind,
+             filename, status, platform_message_id, error_code, submitted_at)
+          VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'submitted' THEN now() ELSE NULL END)
+          ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
+        `, [
+          workspaceId,
+          deliveryId,
+          commandId,
+          item.itemIndex,
+          item.kind,
+          item.filename ?? null,
+          item.status,
+          item.platformMessageId ?? null,
+          item.errorCode ?? null,
+        ]);
+      }
+    }
+  }
+
+  async markSubmittingItemsResultUnknown(
+    workspaceId: string,
+    deliveryId: string,
+    errorCode: string,
+  ): Promise<void> {
+    await this.database.query(`
+      UPDATE channels.chat_platform_delivery_items
+         SET status = 'result_unknown', error_code = COALESCE(error_code, $3), updated_at = now()
+       WHERE workspace_id = $1 AND delivery_id = $2 AND status IN ('queued', 'submitting')
+    `, [workspaceId, deliveryId, errorCode]);
+  }
+
+  /** 已写设备提交标记却宕机的投递转结果待确认，并同步消息显示与会话异常标记。 */
+  async recoverExpiredDeliveries(): Promise<Array<{
+    workspace_id: string;
+    id: string;
+    command_id: string | null;
+    message: DeliveryMessageView | null;
+  }>> {
     return this.database.transaction(async (client) => {
-      const { rows: deliveries } = await client.query<{ workspace_id: string; id: string; message_id: string }>(`
+      const { rows: deliveries } = await client.query<{
+        workspace_id: string;
+        id: string;
+        conversation_id: string;
+        message_id: string;
+        command_id: string | null;
+      }>(`
         UPDATE channels.chat_platform_deliveries
            SET status = 'result_unknown', error_code = 'DELIVERY_RESULT_UNKNOWN',
                lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
                resource_version = resource_version + 1, updated_at = now()
          WHERE status = 'submitting' AND submission_started_at IS NOT NULL AND lease_expires_at < now()
-         RETURNING workspace_id, id, message_id
+         RETURNING workspace_id, id, conversation_id, message_id, command_id
       `);
       const result = [];
       for (const delivery of deliveries) {
+        await client.query(`
+          UPDATE channels.chat_platform_delivery_items
+             SET status = 'result_unknown', error_code = COALESCE(error_code, 'DELIVERY_RESULT_UNKNOWN'),
+                 updated_at = now()
+           WHERE workspace_id = $1 AND delivery_id = $2 AND status IN ('queued', 'submitting')
+        `, [delivery.workspace_id, delivery.id]);
         const { rows: [message] } = await client.query<DeliveryMessageView>(`
           UPDATE channels.chat_messages
              SET delivery_status = 'result_unknown', resource_version = resource_version + 1, updated_at = now()
            WHERE workspace_id = $1 AND id = $2
            RETURNING id, conversation_id, chatwoot_message_id::text, delivery_status, resource_version::text
         `, [delivery.workspace_id, delivery.message_id]);
-        result.push({ workspace_id: delivery.workspace_id, id: delivery.id, message: message ?? null });
+        await client.query(`
+          UPDATE channels.chat_conversations
+             SET has_delivery_issue = true, resource_version = resource_version + 1, updated_at = now()
+           WHERE workspace_id = $1 AND id = $2
+        `, [delivery.workspace_id, delivery.conversation_id]);
+        result.push({
+          workspace_id: delivery.workspace_id,
+          id: delivery.id,
+          command_id: delivery.command_id,
+          message: message ?? null,
+        });
       }
       return result;
     });
   }
 
   async markDeliveryTerminal(
-    workspaceId: string, deliveryId: string, workerId: string, attemptCount: number,
-    status: 'submitted' | 'failed' | 'action_required' | 'result_unknown', errorCode?: string,
+    workspaceId: string,
+    deliveryId: string,
+    workerId: string,
+    attemptCount: number,
+    status: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown',
+    errorCode?: string,
+    firstPlatformMessageId?: string | null,
   ): Promise<DeliveryMessageView | null> {
     return this.database.transaction(async (client) => {
-      const { rows: [delivery] } = await client.query<{ message_id: string }>(`
+      const { rows: [delivery] } = await client.query<{ message_id: string; conversation_id: string }>(`
         UPDATE channels.chat_platform_deliveries
            SET status = $5, error_code = $6, lease_owner = NULL, lease_expires_at = NULL,
                heartbeat_at = NULL, resource_version = resource_version + 1, updated_at = now()
@@ -385,33 +618,78 @@ export class ChatDeliveryRepository {
            AND lease_expires_at > clock_timestamp()
            AND ((status = 'preparing' AND submission_started_at IS NULL AND $5 IN ('failed','action_required'))
              OR (status = 'submitting' AND submission_started_at IS NOT NULL))
-         RETURNING message_id
+         RETURNING message_id, conversation_id
       `, [workspaceId, deliveryId, workerId, attemptCount, status, errorCode ?? null]);
       if (!delivery) return null;
       const messageStatus = status === 'submitted' ? 'submitted_to_device'
-        : status === 'action_required' ? 'action_required'
-          : status === 'failed' ? 'failed' : 'result_unknown';
+        : status === 'partially_submitted' ? 'partially_submitted'
+          : status === 'action_required' ? 'action_required'
+            : status === 'failed' ? 'failed' : 'result_unknown';
       const { rows: [message] } = await client.query<DeliveryMessageView>(`
         UPDATE channels.chat_messages
-           SET delivery_status = $3, resource_version = resource_version + 1, updated_at = now()
+           SET delivery_status = $3,
+               platform_message_id = COALESCE(platform_message_id, $4),
+               resource_version = resource_version + 1,
+               updated_at = now()
          WHERE workspace_id = $1 AND id = $2
          RETURNING id, conversation_id, chatwoot_message_id::text, delivery_status, resource_version::text
-      `, [workspaceId, delivery.message_id, messageStatus]);
+      `, [workspaceId, delivery.message_id, messageStatus, firstPlatformMessageId ?? null]);
+
+      if (status === 'submitted') {
+        await client.query(`
+          UPDATE channels.chat_conversations
+             SET has_delivery_issue = EXISTS (
+                   SELECT 1 FROM channels.chat_messages
+                    WHERE workspace_id = $1 AND conversation_id = $2
+                      AND delivery_status IN ('failed', 'action_required', 'result_unknown', 'partially_submitted')
+                 ),
+                 updated_at = now()
+           WHERE workspace_id = $1 AND id = $2
+        `, [workspaceId, delivery.conversation_id]);
+      } else {
+        await client.query(`
+          UPDATE channels.chat_conversations
+             SET has_delivery_issue = true,
+                 resource_version = resource_version + 1,
+                 updated_at = now()
+           WHERE workspace_id = $1 AND id = $2
+        `, [workspaceId, delivery.conversation_id]);
+      }
+
       return message ?? null;
     });
   }
 
   async deliveryUpstream(workspaceId: string, deliveryId: string): Promise<{
-    conversation_id: string; message_id: string; chatwoot_conversation_id: string; chatwoot_message_id: string;
-      verified_command_id: string; verified_content_cipher: string;
+    conversation_id: string;
+    message_id: string;
+    chatwoot_conversation_id: string;
+    chatwoot_message_id: string;
+    verified_command_id: string;
+    verified_content_cipher: string;
+    verified_actor_id: string;
+    verified_reply_mode: string;
+    verified_quote_version_id: string | null;
+    verified_quote_dispatch_id: string | null;
   } | null> {
     const { rows } = await this.database.query<{
-      conversation_id: string; message_id: string; chatwoot_conversation_id: string; chatwoot_message_id: string;
-      verified_command_id: string; verified_content_cipher: string;
+      conversation_id: string;
+      message_id: string;
+      chatwoot_conversation_id: string;
+      chatwoot_message_id: string;
+      verified_command_id: string;
+      verified_content_cipher: string;
+      verified_actor_id: string;
+      verified_reply_mode: string;
+      verified_quote_version_id: string | null;
+      verified_quote_dispatch_id: string | null;
     }>(`
       SELECT delivery.conversation_id, delivery.message_id,
              conversation.chatwoot_conversation_id::text, message.chatwoot_message_id::text,
-             command.id AS verified_command_id, command.content_cipher AS verified_content_cipher
+             command.id AS verified_command_id, command.content_cipher AS verified_content_cipher,
+             command.actor_id AS verified_actor_id, command.reply_mode AS verified_reply_mode,
+             command.quote_version_id AS verified_quote_version_id,
+             command.quote_dispatch_id AS verified_quote_dispatch_id
         FROM channels.chat_platform_deliveries AS delivery
         JOIN channels.chat_conversations AS conversation
           ON conversation.workspace_id = delivery.workspace_id AND conversation.id = delivery.conversation_id

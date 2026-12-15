@@ -26,7 +26,14 @@ export class ChannelChatCommandController {
     const raw = await readJsonBody(req);
     const result = await this.commands.submit(req.tenant!, conversationId, raw, idempotencyKey ?? '');
     res.status(202);
-    return { data: { commandId: result.commandId, replayed: result.replayed } };
+    return {
+      data: {
+        commandId: result.commandId,
+        replayed: result.replayed,
+        replyMode: result.replyMode,
+        ...(result.quoteDispatchId ? { quoteDispatchId: result.quoteDispatchId } : {}),
+      },
+    };
   }
 
   @Get('commands/:commandId')

@@ -81,6 +81,7 @@ model Workspace {
   outreachRecipientReviews OutreachRecipientReview[]
   purchaseMode PurchaseMode?
   evidenceDrafts ContentEvidenceDraft[]
+  chatPersonalReminders ChatPersonalReminder[]
   qgos        Qgo[]
   saos        Sao[]
   opportunityOutcomes OpportunityOutcome[]
@@ -1436,6 +1437,12 @@ model Membership {
 
   followupEngagements FollowupEngagement[]
   purchaseProjects PurchaseProject[]
+  createdQuoteVersions PurchaseQuoteVersion[] @relation("QuoteVersionCreatedBy")
+  confirmedQuoteVersions PurchaseQuoteVersion[] @relation("QuoteVersionConfirmedBy")
+  approvedQuoteVersions PurchaseQuoteVersion[] @relation("QuoteVersionApprovedBy")
+  revokedQuoteVersions PurchaseQuoteVersion[] @relation("QuoteVersionRevokedBy")
+  quoteDispatches PurchaseQuoteDispatch[]
+  chatPersonalReminders ChatPersonalReminder[]
 
   @@unique([userId, workspaceId])
   @@unique([workspaceId, id])
@@ -2284,6 +2291,7 @@ model PurchaseMode {
   projects        PurchaseProject[]
   sources         PurchaseSource[]
   events          PurchaseEvent[]
+  quoteVersions   PurchaseQuoteVersion[]
 
   @@unique([workspaceId, sellerCompanyId])
   @@map("purchase_mode")
@@ -2299,6 +2307,7 @@ model PurchaseBuyer {
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
   scope           PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   projects        PurchaseProject[]
+  quoteVersions   PurchaseQuoteVersion[]
   inboundThreadAttributions FollowupThreadAttribution[]
 
   @@unique([workspaceId,id])
@@ -2327,6 +2336,8 @@ model PurchaseProject {
   buyer              PurchaseBuyer? @relation(fields: [workspaceId,sellerCompanyId,buyerId], references: [workspaceId,sellerCompanyId,id], onDelete: Restrict)
   links              PurchaseLink[]
   events             PurchaseEvent[]
+  quoteVersions      PurchaseQuoteVersion[]
+  personalReminders  ChatPersonalReminder[]
 
   @@unique([workspaceId,id])
   @@unique([workspaceId,transactionRef])
@@ -2469,4 +2480,150 @@ model ContactLookupRequest {
   @@index([workspaceId, status, createdAt], map: "contact_lookup_ws_status_at_idx")
   @@index([workspaceId, requesterUserId, createdAt], map: "contact_lookup_ws_req_at_idx")
   @@map("contact_lookup_request")
+}
+
+/// 采购项目单客报价版本（A4/A5）：不可原地改写商业条款，新条款创建新版本；特价需管理员批准。
+model PurchaseQuoteVersion {
+  id                       String    @id @default(uuid()) @db.Uuid
+  workspaceId              String    @map("workspace_id") @db.Uuid
+  quoteId                  String    @map("quote_id") @db.Uuid
+  revision                 Int
+  projectId                String    @map("project_id") @db.Uuid
+  sellerCompanyId          String    @map("seller_company_id") @db.Uuid
+  buyerId                  String    @map("buyer_id") @db.Uuid
+  conversationId           String    @map("conversation_id") @db.Uuid
+  channelAccountId         String?   @map("channel_account_id") @db.Uuid
+  recipientBindingHash     String    @map("recipient_binding_hash") @db.Char(64)
+  modelOrOfferingRefs      Json      @default("[]") @map("model_or_offering_refs")
+  quantityTerms            Json      @map("quantity_terms")
+  currency                 String    @db.VarChar(3)
+  priceTerms               Json      @map("price_terms")
+  incoterm                 String
+  namedPlace               String    @map("named_place")
+  leadTimeTerms            Json      @map("lead_time_terms")
+  paymentTerms             String    @map("payment_terms")
+  validUntil               DateTime  @map("valid_until") @db.Timestamptz
+  specialDiscount          Boolean   @default(false) @map("special_discount")
+  specialDiscountReason    String?   @map("special_discount_reason")
+  pendingFields            Json      @default("[]") @map("pending_fields")
+  renderedSummary          String    @default("") @map("rendered_summary")
+  termsDigest              String    @map("terms_digest") @db.Char(64)
+  attachmentManifestDigest String    @map("attachment_manifest_digest") @db.Char(64)
+  status                   String    @default("draft")
+  supersededById           String?   @map("superseded_by_id") @db.Uuid
+  createdByMembershipId    String    @map("created_by_membership_id") @db.Uuid
+  confirmedByMembershipId  String?   @map("confirmed_by_membership_id") @db.Uuid
+  confirmedAt              DateTime? @map("confirmed_at") @db.Timestamptz
+  approvedByMembershipId   String?   @map("approved_by_membership_id") @db.Uuid
+  approvedAt               DateTime? @map("approved_at") @db.Timestamptz
+  revokedByMembershipId    String?   @map("revoked_by_membership_id") @db.Uuid
+  revokedAt                DateTime? @map("revoked_at") @db.Timestamptz
+  revokeReason             String?   @map("revoke_reason")
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  scope       PurchaseMode              @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
+  project     PurchaseProject           @relation(fields: [workspaceId, projectId], references: [workspaceId, id], onDelete: Restrict)
+  buyer       PurchaseBuyer             @relation(fields: [workspaceId, sellerCompanyId, buyerId], references: [workspaceId, sellerCompanyId, id], onDelete: Restrict)
+  createdBy   Membership                @relation("QuoteVersionCreatedBy", fields: [workspaceId, createdByMembershipId], references: [workspaceId, id], onDelete: Restrict)
+  confirmedBy Membership?               @relation("QuoteVersionConfirmedBy", fields: [workspaceId, confirmedByMembershipId], references: [workspaceId, id], onDelete: Restrict)
+  approvedBy  Membership?               @relation("QuoteVersionApprovedBy", fields: [workspaceId, approvedByMembershipId], references: [workspaceId, id], onDelete: Restrict)
+  revokedBy   Membership?               @relation("QuoteVersionRevokedBy", fields: [workspaceId, revokedByMembershipId], references: [workspaceId, id], onDelete: Restrict)
+  attachments PurchaseQuoteAttachment[]
+  dispatches  PurchaseQuoteDispatch[]
+  reminders   ChatPersonalReminder[]
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, quoteId, revision])
+  @@index([workspaceId, projectId, createdAt])
+  @@index([workspaceId, conversationId, createdAt])
+  @@index([workspaceId, status, validUntil])
+  @@map("purchase_quote_version")
+}
+
+/// 单客报价专属附件：加密保存于主库租户隔离域，绝不进入通用资料库，不依赖渠道短期暂存清理。
+model PurchaseQuoteAttachment {
+  id                String   @id @default(uuid()) @db.Uuid
+  workspaceId       String   @map("workspace_id") @db.Uuid
+  quoteVersionId    String   @map("quote_version_id") @db.Uuid
+  ordinal           Int
+  originalFilename  String   @map("original_filename")
+  verifiedMimeType  String   @map("verified_mime_type")
+  byteLength        Int      @map("byte_length")
+  sha256            String   @db.Char(64)
+  contentCiphertext String   @map("content_ciphertext")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  quoteVersion PurchaseQuoteVersion @relation(fields: [workspaceId, quoteVersionId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, quoteVersionId, ordinal])
+  @@index([workspaceId, quoteVersionId])
+  @@map("purchase_quote_attachment")
+}
+
+/// 单客报价发送意图与渠道命令回执关联：双库无跨库事务，按 idempotencyKey 幂等恢复。
+model PurchaseQuoteDispatch {
+  id                     String    @id @default(uuid()) @db.Uuid
+  workspaceId            String    @map("workspace_id") @db.Uuid
+  quoteVersionId         String    @map("quote_version_id") @db.Uuid
+  actorMembershipId      String    @map("actor_membership_id") @db.Uuid
+  conversationId         String    @map("conversation_id") @db.Uuid
+  channelAccountId       String    @map("channel_account_id") @db.Uuid
+  connectionGeneration   BigInt    @map("connection_generation")
+  recipientBindingHash   String    @map("recipient_binding_hash") @db.Char(64)
+  actualBodyHash         String    @map("actual_body_hash") @db.Char(64)
+  attachmentManifestHash String    @map("attachment_manifest_hash") @db.Char(64)
+  evidenceDraftId        String?   @map("evidence_draft_id") @db.Uuid
+  idempotencyKey         String    @map("idempotency_key")
+  requestDigest          String    @map("request_digest") @db.Char(64)
+  channelCommandId       String?   @map("channel_command_id") @db.Uuid
+  state                  String    @default("prepared")
+  deliveryItemsJson      Json?     @map("delivery_items_json")
+  lastFailureCode        String?   @map("last_failure_code")
+  lastObservedAt         DateTime? @map("last_observed_at") @db.Timestamptz
+  deviceSubmittedAt      DateTime? @map("device_submitted_at") @db.Timestamptz
+  customerConfirmedAt    DateTime? @map("customer_confirmed_at") @db.Timestamptz
+  purchaseEventId        String?   @map("purchase_event_id") @db.Uuid
+  externalChannelNote    String?   @map("external_channel_note")
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  quoteVersion PurchaseQuoteVersion @relation(fields: [workspaceId, quoteVersionId], references: [workspaceId, id], onDelete: Restrict)
+  actor        Membership           @relation(fields: [workspaceId, actorMembershipId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, idempotencyKey])
+  @@index([workspaceId, quoteVersionId, createdAt])
+  @@index([workspaceId, conversationId, createdAt])
+  @@map("purchase_quote_dispatch")
+}
+
+/// 个人消息提醒（A5）：不依赖采购开通，按成员隔离可见，记录时间、时区、原话引用与完成状态。
+model ChatPersonalReminder {
+  id             String    @id @default(uuid()) @db.Uuid
+  workspaceId    String    @map("workspace_id") @db.Uuid
+  membershipId   String    @map("membership_id") @db.Uuid
+  conversationId String    @map("conversation_id") @db.Uuid
+  messageId      String?   @map("message_id") @db.Uuid
+  messageExcerpt String?   @map("message_excerpt")
+  projectId      String?   @map("project_id") @db.Uuid
+  quoteVersionId String?   @map("quote_version_id") @db.Uuid
+  dueAt          DateTime  @map("due_at") @db.Timestamptz
+  timeZone       String    @map("time_zone")
+  note           String
+  status         String    @default("open")
+  completedAt    DateTime? @map("completed_at") @db.Timestamptz
+  version        Int       @default(1)
+  commandId      String    @map("command_id") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace    Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  membership   Membership            @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict)
+  project      PurchaseProject?      @relation(fields: [workspaceId, projectId], references: [workspaceId, id], onDelete: Restrict)
+  quoteVersion PurchaseQuoteVersion? @relation(fields: [workspaceId, quoteVersionId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@unique([workspaceId, membershipId, commandId])
+  @@index([workspaceId, membershipId, status, dueAt])
+  @@index([workspaceId, membershipId, conversationId])
+  @@map("chat_personal_reminder")
 }

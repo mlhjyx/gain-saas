@@ -21,14 +21,16 @@ interface Work {
 // CH-R07：整空间清理按实际外键顺序从聊天子表清到账号。
 const dependentWorkspaceTables = [
   'chat_context_revisions', 'chat_context_links', 'chat_buyer_leads', 'conversation_links',
-  'chat_command_attachments', 'chat_platform_deliveries', 'chat_commands',
+  'chat_conversation_read_states', 'chat_manual_notes', 'chat_conversation_peer_aliases',
+  'chat_command_attachments', 'chat_platform_delivery_items', 'chat_platform_deliveries', 'chat_commands',
   'chat_attachments', 'chat_messages', 'personal_conversations', 'channel_device_sessions',
   'chat_conversations', 'chat_participants', 'chat_staging_orphans', 'webhook_receipts',
   'idempotency_records', 'post_comments', 'post_metrics_history', 'post_metrics_current', 'post_sync_state',
   'publish_attempts', 'publish_tasks',
   'publish_batches', 'publish_assets', 'account_runtime_leases', 'platform_account_destination_mappings',
   'platform_account_upstream_mappings', 'platform_authorization_destination_candidates',
-  'platform_account_connection_attempts', 'channel_accounts', 'platform_authorization_upstream_mappings',
+  'platform_account_connection_attempts', 'channel_account_rebind_links', 'channel_accounts',
+  'platform_authorization_upstream_mappings',
   'platform_authorizations', 'platform_flags',
 ] as const;
 

@@ -1,0 +1,999 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { z } from 'zod';
+import {
+  inspectAttachmentBytes,
+  MAX_CHAT_ATTACHMENT_BYTES,
+  MAX_CHAT_ATTACHMENTS,
+  MAX_CHAT_TOTAL_ATTACHMENT_BYTES,
+} from '../channels/chat/chat-attachment-policy.js';
+import { analyzeWhatsappText } from '../content-evidence/whatsapp-content-guard.js';
+import { digest } from '../content-evidence/content-evidence.service.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { PrismaService } from '../shared/prisma.service.js';
+import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { conflict, forbidden, invalid, missing, uuid } from './purchase-command.js';
+import { actorForWrite, lockScope, requireActive, type Tx } from './purchase-scope.js';
+
+const MAX_QUOTE_ATTACHMENTS = MAX_CHAT_ATTACHMENTS;
+const MAX_QUOTE_ATTACHMENT_BYTES = MAX_CHAT_ATTACHMENT_BYTES;
+const MAX_QUOTE_TOTAL_ATTACHMENT_BYTES = MAX_CHAT_TOTAL_ATTACHMENT_BYTES;
+const QUOTE_ATTACHMENT_PURPOSE = 'purchase_quote_attachment';
+
+const safeText = (max = 500) =>
+  z.string().trim().min(1).max(max).refine((s) => !/[\u0000-\u0008\u000b-\u001f\u007f]/u.test(s));
+
+const decimalString = z
+  .string()
+  .trim()
+  .regex(/^\d+(?:\.\d{1,6})?$/, '金额或数量须为有效十进制数字');
+
+const attachmentInputSchema = z.strictObject({
+  filename: safeText(180),
+  mimeType: safeText(120),
+  contentBase64: z.string().min(1).max(16 * 1024 * 1024),
+});
+
+const createQuoteSchema = z.strictObject({
+  quoteId: uuid.optional(),
+  projectId: uuid,
+  conversationId: uuid,
+  channelAccountId: uuid.optional(),
+  recipientBindingHash: z.string().regex(/^[0-9a-f]{64}$/),
+  modelOrOfferingRefs: z.array(safeText(160)).max(20).default([]),
+  quantityTerms: z.strictObject({
+    min: decimalString,
+    max: decimalString.optional(),
+    unit: safeText(32),
+    note: safeText(200).optional(),
+  }),
+  currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/),
+  priceTerms: z.strictObject({
+    unitPrice: decimalString,
+    totalPrice: decimalString.optional(),
+    basis: safeText(120).optional(),
+    note: safeText(300).optional(),
+  }),
+  incoterm: safeText(40),
+  namedPlace: safeText(160),
+  leadTimeTerms: z.strictObject({
+    value: z.number().int().positive().max(3650),
+    unit: z.enum(['days', 'business_days', 'weeks']),
+    startEvent: safeText(120),
+  }),
+  paymentTerms: safeText(300),
+  validUntil: z.iso.datetime({ offset: true }),
+  specialDiscount: z.boolean().default(false),
+  specialDiscountReason: safeText(300).optional(),
+  pendingFields: z.array(safeText(120)).max(20).default([]),
+  renderedSummary: z.string().trim().max(4000).default(''),
+  attachments: z.array(attachmentInputSchema).max(MAX_QUOTE_ATTACHMENTS).default([]),
+  confirmImmediately: z.boolean().default(false),
+});
+
+const revokeQuoteSchema = z.strictObject({
+  reason: safeText(300),
+});
+
+const externalRecordSchema = z.strictObject({
+  idempotencyKey: safeText(120),
+  conversationId: uuid,
+  channelAccountId: uuid,
+  connectionGeneration: z.number().int().positive().default(1),
+  recipientBindingHash: z.string().regex(/^[0-9a-f]{64}$/),
+  externalChannelNote: safeText(300),
+});
+
+const recordOutcomeSchema = z.strictObject({
+  commandId: uuid,
+  dispatchId: uuid,
+  evidence: safeText(500),
+  reminder: z
+    .strictObject({
+      commandId: uuid,
+      dueAt: z.iso.datetime({ offset: true }),
+      timeZone: safeText(80),
+      note: safeText(400),
+      messageId: uuid.optional(),
+      messageExcerpt: safeText(300).optional(),
+    })
+    .optional(),
+});
+
+const ALLOWED_QUOTE_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/plain',
+  'text/csv',
+]);
+
+function buildDefaultQuoteSummary(input: z.infer<typeof createQuoteSchema>): string {
+  const models = input.modelOrOfferingRefs.length > 0 ? input.modelOrOfferingRefs.join(', ') : '指定型号';
+  const qty = input.quantityTerms.max
+    ? `${input.quantityTerms.min}-${input.quantityTerms.max} ${input.quantityTerms.unit}`
+    : `${input.quantityTerms.min} ${input.quantityTerms.unit}`;
+  const leadUnit =
+    input.leadTimeTerms.unit === 'business_days'
+      ? '个工作日'
+      : input.leadTimeTerms.unit === 'weeks'
+        ? '周'
+        : '天';
+  const validDate = input.validUntil.slice(0, 10);
+  return [
+    `单客报价：${models}`,
+    `数量：${qty}`,
+    `单价：${input.currency} ${input.priceTerms.unitPrice}${input.priceTerms.totalPrice ? `（总价 ${input.currency} ${input.priceTerms.totalPrice}）` : ''}`,
+    `贸易条款：${input.incoterm} ${input.namedPlace}`,
+    `交期：${input.leadTimeTerms.startEvent}后 ${input.leadTimeTerms.value} ${leadUnit}`,
+    `付款方式：${input.paymentTerms}`,
+    `有效期至：${validDate}`,
+  ].join('\n');
+}
+
+function assertValidTimeZone(tz: string): void {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+  } catch {
+    invalid();
+  }
+}
+
+async function appendProjectAuditEvent(
+  tx: Tx,
+  workspaceId: string,
+  projectId: string,
+  actorUserId: string,
+  kind: string,
+  detail: Prisma.InputJsonObject,
+): Promise<string> {
+  const project = await tx.purchaseProject.findFirst({
+    where: { workspaceId, id: projectId },
+    select: { id: true, version: true },
+  });
+  if (!project) missing();
+  const nextVersion = project.version + 1;
+  const updated = await tx.purchaseProject.updateMany({
+    where: { workspaceId, id: projectId, version: project.version },
+    data: { version: nextVersion },
+  });
+  if (updated.count !== 1) conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后重试');
+  const commandId = randomUUID();
+  const event = await tx.purchaseEvent.create({
+    data: {
+      workspaceId,
+      projectId,
+      commandId,
+      digest: digest([kind, projectId, detail, commandId]),
+      actorId: actorUserId,
+      kind,
+      version: nextVersion,
+      occurredAt: new Date(),
+      detail,
+    },
+    select: { id: true },
+  });
+  return event.id;
+}
+
+@Injectable()
+export class PurchaseQuoteService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly crypto: PiiCryptoService,
+  ) {}
+
+  private canReadProject(
+    member: { id: string; admin: boolean },
+    project: { ownerMembershipId: string | null },
+  ): boolean {
+    return member.admin || project.ownerMembershipId === null || project.ownerMembershipId === member.id;
+  }
+
+  private canWriteProject(
+    member: { id: string; admin: boolean },
+    project: {
+      ownerMembershipId: string | null;
+      owner: { status: string; user: { status: string } } | null;
+    },
+  ): boolean {
+    const activeOwner =
+      project.owner?.status === 'active' && project.owner.user.status === 'active'
+        ? project.ownerMembershipId
+        : null;
+    return member.admin || activeOwner === member.id;
+  }
+
+  async listQuotes(
+    ctx: TenantRequestContext,
+    query: { projectId?: string; conversationId?: string },
+  ) {
+    const projectId = query.projectId ? uuid.safeParse(query.projectId) : null;
+    const conversationId = query.conversationId ? uuid.safeParse(query.conversationId) : null;
+    if ((projectId && !projectId.success) || (conversationId && !conversationId.success)) {
+      invalid();
+    }
+
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          status: 'active',
+          user: { status: 'active' },
+          workspace: { status: 'ACTIVE' },
+        },
+        select: { id: true, role: true },
+      });
+      if (!me) forbidden();
+      const member = { id: me.id, admin: me.role === 'admin' };
+
+      const rows = await tx.purchaseQuoteVersion.findMany({
+        where: {
+          workspaceId: ctx.workspaceId,
+          ...(projectId?.success ? { projectId: projectId.data } : {}),
+          ...(conversationId?.success ? { conversationId: conversationId.data } : {}),
+        },
+        orderBy: [{ createdAt: 'desc' }, { revision: 'desc' }],
+        take: 100,
+        include: {
+          project: { select: { id: true, title: true, ownerMembershipId: true, state: true } },
+          buyer: { select: { id: true, name: true } },
+          attachments: {
+            orderBy: { ordinal: 'asc' },
+            select: {
+              id: true,
+              ordinal: true,
+              originalFilename: true,
+              verifiedMimeType: true,
+              byteLength: true,
+              sha256: true,
+              createdAt: true,
+            },
+          },
+          dispatches: {
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+            select: {
+              id: true,
+              state: true,
+              channelCommandId: true,
+              deliveryItemsJson: true,
+              lastFailureCode: true,
+              lastObservedAt: true,
+              deviceSubmittedAt: true,
+              customerConfirmedAt: true,
+              purchaseEventId: true,
+              externalChannelNote: true,
+              createdAt: true,
+            },
+          },
+        },
+      });
+
+      const visible = rows.filter((row) => this.canReadProject(member, row.project));
+      const nowMs = Date.now();
+      return {
+        canApproveSpecialDiscount: member.admin,
+        quotes: visible.map((q) => ({
+          id: q.id,
+          quoteId: q.quoteId,
+          revision: q.revision,
+          projectId: q.projectId,
+          projectTitle: q.project.title,
+          projectState: q.project.state,
+          sellerCompanyId: q.sellerCompanyId,
+          buyerId: q.buyerId,
+          buyerName: q.buyer.name,
+          conversationId: q.conversationId,
+          channelAccountId: q.channelAccountId,
+          recipientBindingHash: q.recipientBindingHash,
+          modelOrOfferingRefs: q.modelOrOfferingRefs,
+          quantityTerms: q.quantityTerms,
+          currency: q.currency,
+          priceTerms: q.priceTerms,
+          incoterm: q.incoterm,
+          namedPlace: q.namedPlace,
+          leadTimeTerms: q.leadTimeTerms,
+          paymentTerms: q.paymentTerms,
+          validUntil: q.validUntil.toISOString(),
+          expired: q.validUntil.getTime() <= nowMs,
+          specialDiscount: q.specialDiscount,
+          specialDiscountReason: q.specialDiscountReason,
+          pendingFields: q.pendingFields,
+          renderedSummary: q.renderedSummary,
+          status: q.status,
+          supersededById: q.supersededById,
+          createdByMembershipId: q.createdByMembershipId,
+          confirmedAt: q.confirmedAt?.toISOString() ?? null,
+          approvedAt: q.approvedAt?.toISOString() ?? null,
+          revokedAt: q.revokedAt?.toISOString() ?? null,
+          revokeReason: q.revokeReason,
+          createdAt: q.createdAt.toISOString(),
+          attachments: q.attachments.map((a) => ({
+            id: a.id,
+            ordinal: a.ordinal,
+            filename: a.originalFilename,
+            mimeType: a.verifiedMimeType,
+            byteLength: a.byteLength,
+            sha256: a.sha256,
+          })),
+          dispatches: q.dispatches.map((d) => ({
+            id: d.id,
+            state: d.state,
+            channelCommandId: d.channelCommandId,
+            deliveryItems: d.deliveryItemsJson,
+            lastFailureCode: d.lastFailureCode,
+            lastObservedAt: d.lastObservedAt?.toISOString() ?? null,
+            deviceSubmittedAt: d.deviceSubmittedAt?.toISOString() ?? null,
+            customerConfirmedAt: d.customerConfirmedAt?.toISOString() ?? null,
+            purchaseEventId: d.purchaseEventId,
+            externalChannelNote: d.externalChannelNote,
+            createdAt: d.createdAt.toISOString(),
+          })),
+        })),
+      };
+    });
+  }
+
+  async createQuoteVersion(ctx: TenantRequestContext, raw: unknown) {
+    const parsed = createQuoteSchema.safeParse(raw);
+    if (!parsed.success) invalid();
+    const input = parsed.data;
+    const validUntil = new Date(input.validUntil);
+    if (Number.isNaN(validUntil.getTime()) || validUntil.getTime() <= Date.now()) {
+      conflict('WHATSAPP_QUOTE_INVALID_VALIDITY', '报价有效期必须晚于当前时间');
+    }
+
+    // 解码并经魔数校验报价附件（加密存储于主库隔离域，绝不进入通用资料库）
+    let totalBytes = 0;
+    const preparedAttachments = input.attachments.map((att, ordinal) => {
+      const bytes = Buffer.from(att.contentBase64, 'base64');
+      if (bytes.length === 0 || bytes.length > MAX_QUOTE_ATTACHMENT_BYTES) {
+        conflict('WHATSAPP_QUOTE_ATTACHMENT_SIZE_INVALID', '单个报价附件须小于 10 MiB 且不能为空');
+      }
+      const inspected = inspectAttachmentBytes(bytes, att.mimeType, att.filename);
+      if (!inspected.ok || !ALLOWED_QUOTE_MIME_TYPES.has(inspected.mimeType)) {
+        conflict(
+          'WHATSAPP_QUOTE_ATTACHMENT_TYPE_INVALID',
+          `报价附件格式未通过内容校验（${att.filename}）`,
+        );
+      }
+      totalBytes += bytes.length;
+      if (totalBytes > MAX_QUOTE_TOTAL_ATTACHMENT_BYTES) {
+        conflict('WHATSAPP_QUOTE_ATTACHMENT_SIZE_INVALID', '单次报价附件总大小不能超过 20 MiB');
+      }
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const { ciphertext } = this.crypto.encryptSecret(
+        ctx.workspaceId,
+        bytes.toString('base64'),
+        QUOTE_ATTACHMENT_PURPOSE,
+      );
+      return {
+        ordinal,
+        originalFilename: inspected.filename,
+        verifiedMimeType: inspected.mimeType,
+        byteLength: bytes.length,
+        sha256,
+        contentCiphertext: ciphertext,
+      };
+    });
+
+    const renderedSummary = input.renderedSummary.trim() || buildDefaultQuoteSummary(input);
+    const textAnalysis = analyzeWhatsappText(renderedSummary, {
+      attachmentCount: preparedAttachments.length,
+    });
+    const effectiveSpecialDiscount = input.specialDiscount || textAnalysis.hasSpecialDiscount;
+    if (effectiveSpecialDiscount && !input.specialDiscountReason?.trim() && input.specialDiscount) {
+      conflict('WHATSAPP_SPECIAL_DISCOUNT_REASON_REQUIRED', '特价或特殊折扣报价须说明申请原因');
+    }
+
+    const termsDigest = digest({
+      modelOrOfferingRefs: input.modelOrOfferingRefs,
+      quantityTerms: input.quantityTerms,
+      currency: input.currency,
+      priceTerms: input.priceTerms,
+      incoterm: input.incoterm,
+      namedPlace: input.namedPlace,
+      leadTimeTerms: input.leadTimeTerms,
+      paymentTerms: input.paymentTerms,
+      validUntil: validUntil.toISOString(),
+      specialDiscount: effectiveSpecialDiscount,
+      pendingFields: input.pendingFields,
+      renderedSummary,
+    });
+    const attachmentManifestDigest = digest(
+      preparedAttachments.map((a) => ({
+        ordinal: a.ordinal,
+        filename: a.originalFilename,
+        mime: a.verifiedMimeType,
+        sha256: a.sha256,
+      })),
+    );
+
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+
+      const project = await tx.purchaseProject.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: input.projectId },
+        include: {
+          buyer: true,
+          owner: { select: { status: true, user: { select: { status: true } } } },
+        },
+      });
+      if (!project) missing();
+      if (!this.canWriteProject(actor, project)) forbidden();
+      if (!project.buyerId || !project.buyer) {
+        conflict('WHATSAPP_QUOTE_BUYER_REQUIRED', '请先在采购项目中确认买方主体，再创建单客报价');
+      }
+
+      let quoteId = input.quoteId ?? randomUUID();
+      let revision = 1;
+      if (input.quoteId) {
+        const latest = await tx.purchaseQuoteVersion.findFirst({
+          where: { workspaceId: ctx.workspaceId, quoteId: input.quoteId },
+          orderBy: { revision: 'desc' },
+          select: { revision: true, projectId: true, buyerId: true },
+        });
+        if (!latest) missing();
+        if (latest.projectId !== project.id || latest.buyerId !== project.buyerId) {
+          conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '报价修订版必须属于原采购项目和买方');
+        }
+        revision = latest.revision + 1;
+      }
+
+      const now = new Date();
+      let initialStatus: 'draft' | 'confirmed' | 'pending_approval' = 'draft';
+      if (input.confirmImmediately) {
+        if (input.pendingFields.length > 0) {
+          conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '存在待确认条款时只能保存草稿，无法直接确认生效');
+        }
+        initialStatus = effectiveSpecialDiscount ? 'pending_approval' : 'confirmed';
+      }
+
+      const created = await tx.purchaseQuoteVersion.create({
+        data: {
+          workspaceId: ctx.workspaceId,
+          quoteId,
+          revision,
+          projectId: project.id,
+          sellerCompanyId: project.sellerCompanyId,
+          buyerId: project.buyerId,
+          conversationId: input.conversationId,
+          channelAccountId: input.channelAccountId ?? null,
+          recipientBindingHash: input.recipientBindingHash,
+          modelOrOfferingRefs: input.modelOrOfferingRefs,
+          quantityTerms: input.quantityTerms,
+          currency: input.currency,
+          priceTerms: input.priceTerms,
+          incoterm: input.incoterm,
+          namedPlace: input.namedPlace,
+          leadTimeTerms: input.leadTimeTerms,
+          paymentTerms: input.paymentTerms,
+          validUntil,
+          specialDiscount: effectiveSpecialDiscount,
+          specialDiscountReason: input.specialDiscountReason ?? null,
+          pendingFields: input.pendingFields,
+          renderedSummary,
+          termsDigest,
+          attachmentManifestDigest,
+          status: initialStatus,
+          createdByMembershipId: actor.id,
+          confirmedByMembershipId: initialStatus === 'confirmed' ? actor.id : null,
+          confirmedAt: initialStatus === 'confirmed' ? now : null,
+        },
+      });
+
+      if (preparedAttachments.length > 0) {
+        await tx.purchaseQuoteAttachment.createMany({
+          data: preparedAttachments.map((att) => ({
+            workspaceId: ctx.workspaceId,
+            quoteVersionId: created.id,
+            ...att,
+          })),
+        });
+      }
+
+      if (initialStatus === 'confirmed') {
+        await tx.purchaseQuoteVersion.updateMany({
+          where: {
+            workspaceId: ctx.workspaceId,
+            quoteId,
+            id: { not: created.id },
+            status: { in: ['confirmed', 'approved'] },
+          },
+          data: { status: 'superseded', supersededById: created.id },
+        });
+      }
+
+      await appendProjectAuditEvent(tx, ctx.workspaceId, project.id, ctx.userId, 'quote_version_created', {
+        quoteVersionId: created.id,
+        quoteId,
+        revision,
+        currency: created.currency,
+        specialDiscount: effectiveSpecialDiscount,
+        status: initialStatus,
+      });
+
+      return {
+        id: created.id,
+        quoteId: created.quoteId,
+        revision: created.revision,
+        status: created.status,
+        specialDiscount: created.specialDiscount,
+        requiresAdminApproval: effectiveSpecialDiscount && created.status !== 'approved',
+        renderedSummary: created.renderedSummary,
+        attachmentCount: preparedAttachments.length,
+      };
+    });
+  }
+
+  async confirmQuoteVersion(ctx: TenantRequestContext, quoteVersionId: string) {
+    if (!uuid.safeParse(quoteVersionId).success) invalid();
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
+        include: {
+          project: {
+            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+          },
+        },
+      });
+      if (!quote) missing();
+      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      if (quote.status !== 'draft') {
+        conflict('WHATSAPP_QUOTE_INVALID_TRANSITION', `当前状态（${quote.status}）不可执行确认操作`);
+      }
+      if (quote.validUntil.getTime() <= Date.now()) {
+        conflict('WHATSAPP_QUOTE_EXPIRED', '该报价已过有效期，请新建版本');
+      }
+      if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
+        conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，请补齐后新建版本再确认');
+      }
+
+      const now = new Date();
+      const nextStatus = quote.specialDiscount ? 'pending_approval' : 'confirmed';
+      await tx.purchaseQuoteVersion.updateMany({
+        where: { workspaceId: ctx.workspaceId, id: quote.id, status: 'draft' },
+        data: {
+          status: nextStatus,
+          ...(nextStatus === 'confirmed'
+            ? { confirmedByMembershipId: actor.id, confirmedAt: now }
+            : {}),
+        },
+      });
+
+      if (nextStatus === 'confirmed') {
+        await tx.purchaseQuoteVersion.updateMany({
+          where: {
+            workspaceId: ctx.workspaceId,
+            quoteId: quote.quoteId,
+            id: { not: quote.id },
+            status: { in: ['confirmed', 'approved'] },
+          },
+          data: { status: 'superseded', supersededById: quote.id },
+        });
+      }
+
+      await appendProjectAuditEvent(
+        tx,
+        ctx.workspaceId,
+        quote.projectId,
+        ctx.userId,
+        nextStatus === 'confirmed' ? 'quote_version_confirmed' : 'quote_approval_requested',
+        { quoteVersionId: quote.id, quoteId: quote.quoteId, revision: quote.revision, status: nextStatus },
+      );
+
+      return { id: quote.id, status: nextStatus, requiresAdminApproval: nextStatus === 'pending_approval' };
+    });
+  }
+
+  async approveQuoteVersion(ctx: TenantRequestContext, quoteVersionId: string) {
+    if (!uuid.safeParse(quoteVersionId).success) invalid();
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+      if (!actor.admin) forbidden();
+
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
+      });
+      if (!quote) missing();
+      if (quote.status !== 'pending_approval') {
+        conflict('WHATSAPP_QUOTE_INVALID_TRANSITION', '仅待管理员批准的报价可执行批准');
+      }
+      if (quote.validUntil.getTime() <= Date.now()) {
+        conflict('WHATSAPP_QUOTE_EXPIRED', '该报价已过有效期，请新建版本');
+      }
+      if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
+        conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能批准');
+      }
+
+      const now = new Date();
+      await tx.purchaseQuoteVersion.updateMany({
+        where: { workspaceId: ctx.workspaceId, id: quote.id, status: 'pending_approval' },
+        data: {
+          status: 'approved',
+          approvedByMembershipId: actor.id,
+          approvedAt: now,
+        },
+      });
+      await tx.purchaseQuoteVersion.updateMany({
+        where: {
+          workspaceId: ctx.workspaceId,
+          quoteId: quote.quoteId,
+          id: { not: quote.id },
+          status: { in: ['confirmed', 'approved'] },
+        },
+        data: { status: 'superseded', supersededById: quote.id },
+      });
+
+      await appendProjectAuditEvent(tx, ctx.workspaceId, quote.projectId, ctx.userId, 'quote_version_approved', {
+        quoteVersionId: quote.id,
+        quoteId: quote.quoteId,
+        revision: quote.revision,
+        approvedByMembershipId: actor.id,
+      });
+
+      return { id: quote.id, status: 'approved', approvedAt: now.toISOString() };
+    });
+  }
+
+  async revokeQuoteVersion(ctx: TenantRequestContext, quoteVersionId: string, raw: unknown) {
+    if (!uuid.safeParse(quoteVersionId).success) invalid();
+    const parsed = revokeQuoteSchema.safeParse(raw);
+    if (!parsed.success) invalid();
+
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
+        include: {
+          project: {
+            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+          },
+        },
+      });
+      if (!quote) missing();
+      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      if (quote.status === 'revoked') {
+        return { id: quote.id, status: 'revoked' };
+      }
+
+      const now = new Date();
+      await tx.purchaseQuoteVersion.updateMany({
+        where: { workspaceId: ctx.workspaceId, id: quote.id },
+        data: {
+          status: 'revoked',
+          revokedByMembershipId: actor.id,
+          revokedAt: now,
+          revokeReason: parsed.data.reason,
+        },
+      });
+
+      await appendProjectAuditEvent(tx, ctx.workspaceId, quote.projectId, ctx.userId, 'quote_version_revoked', {
+        quoteVersionId: quote.id,
+        quoteId: quote.quoteId,
+        revision: quote.revision,
+        reason: parsed.data.reason,
+      });
+
+      return { id: quote.id, status: 'revoked', revokedAt: now.toISOString() };
+    });
+  }
+
+  async readQuoteAttachmentForSend(
+    workspaceId: string,
+    quoteVersionId: string,
+  ): Promise<Array<{ filename: string; mimeType: string; bytes: Buffer; sha256: string }>> {
+    const rows = await this.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.purchaseQuoteAttachment.findMany({
+        where: { workspaceId, quoteVersionId },
+        orderBy: { ordinal: 'asc' },
+      }),
+    );
+    return rows.map((row) => {
+      const base64 = this.crypto.decryptSecret(
+        workspaceId,
+        row.contentCiphertext,
+        QUOTE_ATTACHMENT_PURPOSE,
+      );
+      return {
+        filename: row.originalFilename,
+        mimeType: row.verifiedMimeType,
+        bytes: Buffer.from(base64, 'base64'),
+        sha256: row.sha256,
+      };
+    });
+  }
+
+  async downloadQuoteAttachment(
+    ctx: TenantRequestContext,
+    quoteVersionId: string,
+    attachmentId: string,
+  ) {
+    if (!uuid.safeParse(quoteVersionId).success || !uuid.safeParse(attachmentId).success) invalid();
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          status: 'active',
+          user: { status: 'active' },
+          workspace: { status: 'ACTIVE' },
+        },
+        select: { id: true, role: true },
+      });
+      if (!me) forbidden();
+      const attachment = await tx.purchaseQuoteAttachment.findFirst({
+        where: { workspaceId: ctx.workspaceId, quoteVersionId, id: attachmentId },
+        include: {
+          quoteVersion: { include: { project: { select: { ownerMembershipId: true } } } },
+        },
+      });
+      if (!attachment) missing();
+      if (!this.canReadProject({ id: me.id, admin: me.role === 'admin' }, attachment.quoteVersion.project)) {
+        forbidden();
+      }
+      const base64 = this.crypto.decryptSecret(
+        ctx.workspaceId,
+        attachment.contentCiphertext,
+        QUOTE_ATTACHMENT_PURPOSE,
+      );
+      return {
+        filename: attachment.originalFilename,
+        mimeType: attachment.verifiedMimeType,
+        bytes: Buffer.from(base64, 'base64'),
+      };
+    });
+  }
+
+  async recordExternalDispatch(ctx: TenantRequestContext, quoteVersionId: string, raw: unknown) {
+    if (!uuid.safeParse(quoteVersionId).success) invalid();
+    const parsed = externalRecordSchema.safeParse(raw);
+    if (!parsed.success) invalid();
+    const input = parsed.data;
+
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
+        include: {
+          project: {
+            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+          },
+        },
+      });
+      if (!quote) missing();
+      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      if (quote.status !== 'confirmed' && quote.status !== 'approved') {
+        conflict('WHATSAPP_QUOTE_NOT_CONFIRMED', '仅已确认或已批准的报价版本可补记外部发送');
+      }
+
+      const existing = await tx.purchaseQuoteDispatch.findUnique({
+        where: {
+          workspaceId_idempotencyKey: {
+            workspaceId: ctx.workspaceId,
+            idempotencyKey: input.idempotencyKey,
+          },
+        },
+      });
+      if (existing) {
+        return { id: existing.id, state: existing.state };
+      }
+
+      const created = await tx.purchaseQuoteDispatch.create({
+        data: {
+          workspaceId: ctx.workspaceId,
+          quoteVersionId: quote.id,
+          actorMembershipId: actor.id,
+          conversationId: input.conversationId,
+          channelAccountId: input.channelAccountId,
+          connectionGeneration: BigInt(input.connectionGeneration),
+          recipientBindingHash: input.recipientBindingHash,
+          actualBodyHash: quote.termsDigest,
+          attachmentManifestHash: quote.attachmentManifestDigest,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest: digest(['external', quote.id, input.externalChannelNote]),
+          state: 'external_recorded',
+          externalChannelNote: input.externalChannelNote,
+          lastObservedAt: new Date(),
+        },
+      });
+
+      await appendProjectAuditEvent(
+        tx,
+        ctx.workspaceId,
+        quote.projectId,
+        ctx.userId,
+        'quote_external_recorded',
+        { quoteVersionId: quote.id, dispatchId: created.id, note: input.externalChannelNote },
+      );
+
+      return { id: created.id, state: created.state };
+    });
+  }
+
+  async markCustomerConfirmed(ctx: TenantRequestContext, dispatchId: string) {
+    if (!uuid.safeParse(dispatchId).success) invalid();
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+
+      const dispatch = await tx.purchaseQuoteDispatch.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: dispatchId },
+        include: {
+          quoteVersion: {
+            include: {
+              project: {
+                include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+              },
+            },
+          },
+        },
+      });
+      if (!dispatch) missing();
+      if (!this.canWriteProject(actor, dispatch.quoteVersion.project)) forbidden();
+      if (dispatch.state !== 'device_submitted' && dispatch.state !== 'external_recorded') {
+        conflict('WHATSAPP_QUOTE_DISPATCH_NOT_SENT', '仅明确已发出或已补记外部发出的报价可标记客户确认收到');
+      }
+
+      const now = dispatch.customerConfirmedAt ?? new Date();
+      if (!dispatch.customerConfirmedAt) {
+        await tx.purchaseQuoteDispatch.updateMany({
+          where: { workspaceId: ctx.workspaceId, id: dispatch.id },
+          data: { customerConfirmedAt: now, lastObservedAt: now },
+        });
+      }
+      return { id: dispatch.id, customerConfirmedAt: now.toISOString() };
+    });
+  }
+
+  async recordQuoteOutcome(ctx: TenantRequestContext, quoteVersionId: string, raw: unknown) {
+    if (!uuid.safeParse(quoteVersionId).success) invalid();
+    const parsed = recordOutcomeSchema.safeParse(raw);
+    if (!parsed.success) invalid();
+    const input = parsed.data;
+    if (input.reminder) {
+      assertValidTimeZone(input.reminder.timeZone);
+    }
+
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const space = await lockScope(tx, ctx.workspaceId);
+      requireActive(space.purchaseMode?.mode);
+      const actor = await actorForWrite(tx, ctx);
+
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
+        include: {
+          project: {
+            include: { owner: { select: { status: true, user: { select: { status: true } } } } },
+          },
+        },
+      });
+      if (!quote) missing();
+      if (!this.canWriteProject(actor, quote.project)) forbidden();
+
+      const dispatch = await tx.purchaseQuoteDispatch.findFirst({
+        where: { workspaceId: ctx.workspaceId, id: input.dispatchId, quoteVersionId: quote.id },
+      });
+      if (!dispatch) missing();
+      if (dispatch.state !== 'device_submitted' && dispatch.state !== 'external_recorded') {
+        conflict(
+          'WHATSAPP_QUOTE_RESULT_NOT_CONFIRMED',
+          '该次报价发送结果尚未确认成功（未知/部分失败/待处理），不能登记为已报价。请先核对实际发送结果。',
+        );
+      }
+
+      // 幂等重放检查
+      const existingEvent = await tx.purchaseEvent.findUnique({
+        where: { workspaceId_commandId: { workspaceId: ctx.workspaceId, commandId: input.commandId } },
+        select: { id: true, projectId: true },
+      });
+      let eventId = existingEvent?.id ?? dispatch.purchaseEventId;
+
+      if (!eventId) {
+        const nextVersion = quote.project.version + 1;
+        const nextState =
+          quote.project.state === 'accepted' || quote.project.state === 'pending' || quote.project.state === 'review'
+            ? 'quoted'
+            : quote.project.state;
+        const updated = await tx.purchaseProject.updateMany({
+          where: { workspaceId: ctx.workspaceId, id: quote.projectId, version: quote.project.version },
+          data: { version: nextVersion, state: nextState },
+        });
+        if (updated.count !== 1) conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后重试');
+
+        // 绝不计入成交额（严禁携带 amount / transactionRef）
+        const event = await tx.purchaseEvent.create({
+          data: {
+            workspaceId: ctx.workspaceId,
+            projectId: quote.projectId,
+            commandId: input.commandId,
+            digest: digest(['outcome_quote', quote.id, dispatch.id, input.evidence]),
+            actorId: ctx.userId,
+            kind: 'outcome',
+            version: nextVersion,
+            occurredAt: dispatch.deviceSubmittedAt ?? dispatch.createdAt,
+            detail: {
+              outcome: 'quote',
+              evidence: input.evidence,
+              quoteVersionId: quote.id,
+              quoteRevision: quote.revision,
+              dispatchId: dispatch.id,
+              sourceKind: dispatch.state === 'external_recorded' ? 'external' : 'whatsapp_device',
+            },
+          },
+          select: { id: true },
+        });
+        eventId = event.id;
+        await tx.purchaseQuoteDispatch.updateMany({
+          where: { workspaceId: ctx.workspaceId, id: dispatch.id },
+          data: { purchaseEventId: eventId, lastObservedAt: new Date() },
+        });
+      }
+
+      let reminderId: string | null = null;
+      if (input.reminder) {
+        const dueAt = new Date(input.reminder.dueAt);
+        if (Number.isNaN(dueAt.getTime())) invalid();
+        const existingReminder = await tx.chatPersonalReminder.findUnique({
+          where: {
+            workspaceId_membershipId_commandId: {
+              workspaceId: ctx.workspaceId,
+              membershipId: actor.id,
+              commandId: input.reminder.commandId,
+            },
+          },
+          select: { id: true },
+        });
+        if (existingReminder) {
+          reminderId = existingReminder.id;
+        } else {
+          const createdReminder = await tx.chatPersonalReminder.create({
+            data: {
+              workspaceId: ctx.workspaceId,
+              membershipId: actor.id,
+              conversationId: quote.conversationId,
+              messageId: input.reminder.messageId ?? null,
+              messageExcerpt: input.reminder.messageExcerpt ?? null,
+              projectId: quote.projectId,
+              quoteVersionId: quote.id,
+              dueAt,
+              timeZone: input.reminder.timeZone,
+              note: input.reminder.note,
+              commandId: input.reminder.commandId,
+            },
+            select: { id: true },
+          });
+          reminderId = createdReminder.id;
+        }
+      }
+
+      return { projectId: quote.projectId, eventId, reminderId };
+    });
+  }
+}

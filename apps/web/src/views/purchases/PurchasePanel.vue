@@ -20,7 +20,7 @@ const props = defineProps<{
   buttonSize?: 'large' | 'middle' | 'small';
   chat?: { conversationId: string; messages: { id: string; createdAt: string; content: string | null }[] };
 }>();
-const emit = defineEmits<{ legacy: [allowed: boolean] }>();
+const emit = defineEmits<{ legacy: [allowed: boolean]; updated: [] }>();
 const compact = !!props.leadId || !!props.conversationId;
 const visible = ref(!compact || !!props.initiallyOpen);
 const data = ref<PurchaseData>();
@@ -252,7 +252,9 @@ async function saved(result: { projectId: string | null; sourceId: string | null
   if (result.projectId) selection.value = result.projectId;
   if (result.sourceId && !result.projectId) origin.value = 'source:' + result.sourceId;
   await load();
+  emit('updated');
 }
+defineExpose({ load });
 onMounted(() => void load());
 </script>
 

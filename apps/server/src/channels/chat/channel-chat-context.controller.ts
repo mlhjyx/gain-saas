@@ -30,7 +30,12 @@ export class ChannelChatContextController {
   async buyerLeads(@Req() req: Request, @Param('conversationId') conversationId: string, @Query('q') search = '') {
     if (!UUID.test(conversationId)) throw notFound();
     if (typeof search !== 'string' || search.length > 160) throw invalidInput();
-    const choices = await this.context.buyerChoices(req.tenant!.workspaceId, conversationId, search.trim());
+    const choices = await this.context.buyerChoices(
+      req.tenant!.workspaceId,
+      conversationId,
+      search.trim(),
+      { userId: req.tenant!.userId, role: req.tenant!.role },
+    );
     if (!choices) throw notFound();
     return { data: choices };
   }

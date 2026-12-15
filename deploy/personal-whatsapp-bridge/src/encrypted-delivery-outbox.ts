@@ -23,12 +23,14 @@ type PendingDelivery = {
 export type DeliveryHealth = {
   pendingDeliveryCount: number;
   expiredDeliveryCount: number;
+  rejectedDeliveryCount: number;
   lastWebhookStatus?: number;
+  lastWebhookErrorCode?: string;
   lastWebhookAt?: string;
   webhookFailureCount: number;
 };
 
-type DeliveryResult = { ok: boolean; status?: number };
+export type DeliveryResult = { ok: boolean; status?: number; errorCode?: string };
 type DeliveryHealthState = DeliveryHealth & { pendingFiles: Set<string> };
 
 // Keep recovery visible to an operator: a healthy service that comes back
@@ -51,6 +53,14 @@ function parseRetentionHours(value: string | undefined) {
   // zero-length queue or accidentally retain personal message payloads forever.
   if (!Number.isFinite(hours)) return 24;
   return Math.min(168, Math.max(1, hours));
+}
+
+function isNonRetryableClientError(status: number | undefined): boolean {
+  return typeof status === 'number'
+    && status >= 400
+    && status < 500
+    && status !== 408
+    && status !== 429;
 }
 
 /**
@@ -79,7 +89,9 @@ export class EncryptedDeliveryOutbox {
     return {
       pendingDeliveryCount: health?.pendingFiles.size ?? 0,
       expiredDeliveryCount: health?.expiredDeliveryCount ?? 0,
+      rejectedDeliveryCount: health?.rejectedDeliveryCount ?? 0,
       ...(health?.lastWebhookStatus ? { lastWebhookStatus: health.lastWebhookStatus } : {}),
+      ...(health?.lastWebhookErrorCode ? { lastWebhookErrorCode: health.lastWebhookErrorCode } : {}),
       ...(health?.lastWebhookAt ? { lastWebhookAt: health.lastWebhookAt } : {}),
       webhookFailureCount: health?.webhookFailureCount ?? 0,
     };
@@ -210,7 +222,13 @@ export class EncryptedDeliveryOutbox {
     const id = keyOf(record.payload.workspaceId, record.payload.channelId);
     let state = this.healthBySession.get(id);
     if (!state) {
-      state = { pendingDeliveryCount: 0, expiredDeliveryCount: 0, webhookFailureCount: 0, pendingFiles: new Set() };
+      state = {
+        pendingDeliveryCount: 0,
+        expiredDeliveryCount: 0,
+        rejectedDeliveryCount: 0,
+        webhookFailureCount: 0,
+        pendingFiles: new Set(),
+      };
       this.healthBySession.set(id, state);
     }
     return state;
@@ -252,16 +270,33 @@ export class EncryptedDeliveryOutbox {
         this.markComplete(record, file);
         return;
       }
-      const result: DeliveryResult = await this.deliver(record.payload).catch((): DeliveryResult => ({ ok: false }));
+      const result: DeliveryResult = await this.deliver(record.payload).catch((): DeliveryResult => ({
+        ok: false,
+        errorCode: 'WEBHOOK_NETWORK_ERROR',
+      }));
       const state = this.state(record);
       state.lastWebhookAt = new Date().toISOString();
       if (typeof result.status === 'number') state.lastWebhookStatus = result.status;
       if (result.ok) {
+        state.lastWebhookErrorCode = undefined;
         await unlink(file).catch(() => undefined);
         this.markComplete(record, file);
         return;
       }
       state.webhookFailureCount += 1;
+      state.lastWebhookErrorCode = result.errorCode
+        ?? (typeof result.status === 'number' ? `HTTP_${result.status}` : 'WEBHOOK_DELIVERY_FAILED');
+
+      // Permanent 4xx client errors (except 408 Request Timeout and 429 Too Many Requests)
+      // will not succeed on retry (e.g. 413 Payload Too Large, 422 Unprocessable Entity).
+      // Drop from the retry queue immediately to prevent silent 24h retry loops.
+      if (isNonRetryableClientError(result.status)) {
+        await unlink(file).catch(() => undefined);
+        state.rejectedDeliveryCount += 1;
+        this.markComplete(record, file);
+        return;
+      }
+
       record.attemptCount += 1;
       const delay = retryDelaysMs[Math.min(record.attemptCount - 1, retryDelaysMs.length - 1)];
       record.nextAttemptAt = new Date(Date.now() + delay).toISOString();
