@@ -71,6 +71,9 @@
   "call": "Call",
   "open": "Open channel",
   "review": {
+    "draft": "Draft email",
+    "verifyForm": "Verify the form address in Contacts first.",
+    "draftOnly": "You can draft now. Verify the address before sending.",
     "title": "Review company contacts",
     "image": "Image recognition · Pending review",
     "valid": "Verified",

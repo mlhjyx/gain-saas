@@ -1,4 +1,4 @@
-import type { LeadPackage } from '#/api/gainos';
+import type { CompanyChannelItem, LeadPackage } from '#/api/gainos';
 
 import { evaluateT0Channels, isSafeLinkedinUrl, normalizePhoneDigits } from '@gain-saas/shared';
 
@@ -63,6 +63,12 @@ export function contactEmailHref(lead: LeadPackage, value: string): string {
   }).channels.mailto.allowed;
   if (!allowed) return '';
   return 'mailto:' + encodeURIComponent(email).replace('%40', '@');
+}
+
+export function canDialCompanyPhone(row: CompanyChannelItem): boolean {
+  return row.channel === 'phone' && Boolean(contactPhoneHref(row.value)) &&
+    row.review !== 'PENDING' && row.outreach_mode !== 'BLOCKED' &&
+    canVerifyOrDraftContactPoint(row.status) && !row.suppression?.suppressed;
 }
 
 export function contactPhoneHref(value: string): string {

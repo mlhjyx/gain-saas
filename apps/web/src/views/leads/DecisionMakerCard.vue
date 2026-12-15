@@ -57,6 +57,7 @@ import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
 import LeadPublishedNumbers from './lead-published-numbers.vue';
 import {
+  canDialCompanyPhone,
   canVerifyOrDraftContactPoint,
   contactEmailHref,
   contactPhoneHref,
@@ -328,7 +329,7 @@ const officialChannels = computed(() => {
   const seenSocials = new Set<string>();
 
   for (const ch of detail.value?.contactChannels ?? []) {
-    if (ch.review || ch.status !== 'VALID' || ch.suppression?.suppressed) continue;
+    if (ch.channel === 'phone' ? !canDialCompanyPhone(ch) : ch.review || ch.status !== 'VALID' || ch.suppression?.suppressed) continue;
     const val = ch.value?.trim();
     if (!val) continue;
     if (ch.channel === 'email') {
@@ -354,7 +355,8 @@ const officialChannels = computed(() => {
   for (const pt of detail.value?.contactPoints ?? []) {
     const val = pt.value?.trim();
     if (!val) continue;
-    if (pt.status === 'VALID' && safePublicUrl(val) && !seenForms.has(val)) {
+    if (pt.kind === 'contact_form' ? pt.status !== 'VALID' : !canVerifyOrDraftContactPoint(pt.status)) continue;
+    if (safePublicUrl(val) && !seenForms.has(val)) {
       seenForms.add(val);
       forms.push(val);
     }

@@ -96,6 +96,7 @@ import {
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import { leadQualificationBadges } from './qualification-reasons';
 import {
+  canDialCompanyPhone,
   canUseContactPoint,
   canVerifyOrDraftContactPoint,
   deliveredCompanyPackage,
@@ -796,7 +797,8 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
   const lead = channelPackage.value;
   if (!lead || contactRestricted.value) return [];
   return (lead.company_channels ?? [])
-    .filter((item) => item.channel === kind && item.value && !item.review && item.status === 'VALID')
+    .filter((item) => item.channel === kind && item.value && (kind === 'phone'
+      ? canDialCompanyPhone(item) : !item.review && item.status === 'VALID'))
     .map((item) => ({
       href:
         !item.suppression?.suppressed && item.outreach_mode !== 'BLOCKED' && canVerifyOrDraftContactPoint(item.status)

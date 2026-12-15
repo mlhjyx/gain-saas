@@ -72,7 +72,7 @@ import {
   publishedNumberActionReason,
   t0TouchChannelLabel as channelLabel,
 } from './published-number-actions';
-import { companyContactPaths, hasPublicContactAccess } from './public-contact-paths';
+import { canDialCompanyPhone, contactPhoneHref, companyContactPaths, hasPublicContactAccess } from './public-contact-paths';
 
 defineOptions({ name: 'T0OutreachPanel' });
 
@@ -109,6 +109,7 @@ interface TargetOption {
   linkedinUrl: string;
   nameDerivedPendingReview: boolean;
   phone: string;
+  needsEmailReview?: boolean;
   publishedNumber?: CompanyPublishedNumber;
   phoneSuppression: ChannelSuppressionStatus | null;
   recipientKind: 'contact' | 'company_channel';
@@ -199,6 +200,8 @@ const companyWhatsappSuppression = computed(
   () => companyWhatsappProfile.value?.suppression ?? null,
 );
 
+const hasUnverifiedForm = computed(() => props.pkg.company_channels?.some(row =>
+  row.channel === 'form_url' && row.status === 'UNVERIFIED' && !row.suppression?.suppressed));
 const primaryFormUrl = computed(() => {
   const paths = companyContactPaths(props.pkg);
   const form = paths.find(path => props.pkg.company_channels?.some(ch =>
@@ -209,16 +212,14 @@ const primaryFormUrl = computed(() => {
 });
 
 const companyPhoneChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'phone' && item.value && !item.review && item.status === 'VALID'),
+  (props.pkg.company_channels ?? []).filter(canDialCompanyPhone),
 );
-const primaryCompanyPhone = computed(() =>
-  companyPhoneChannels.value.find((item) => !item.suppression?.suppressed) ??
-  companyPhoneChannels.value[0] ??
-  null,
-);
+const primaryCompanyPhone = computed(() => companyPhoneChannels.value[0] ?? null);
 
 const companyEmailChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value && !item.review && item.status === 'VALID'),
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value &&
+    !item.review && item.outreach_mode !== 'BLOCKED' && item.outreach_mode !== 'PROFILE_VIEW_ONLY' &&
+    !['BLOCKED', 'INVALID'].includes(item.status)),
 );
 
 const targetOptions = computed<TargetOption[]>(() => {
@@ -308,6 +309,7 @@ const targetOptions = computed<TargetOption[]>(() => {
       : '';
     options.push({
       key: `company-email:${email}`,
+      needsEmailReview: ch.status !== 'VALID',
       contactRef: props.pkg.company.canonical_company_id || props.pkg.lead_id,
       contactPointId: null,
       recipientKind: 'company_channel',
@@ -677,6 +679,9 @@ const canOpenEmailOutreach = computed(() =>
 
 const emailOutreachDesc = computed(() => {
   if (evaluation.value.blockedAll) return reasonCopy(evaluation.value.blockCode);
+  if (activeTarget.value.needsEmailReview && evaluation.value.channels.mailto.allowed) {
+    return $t('gainosContactOverview.review.draftOnly');
+  }
   if (canDraftInternalLead.value) return $t('gainos.outreach.internalDraftHint');
   if (!isLeadConfirmed.value) return $t('gainos.leads.t0.mailtoNotConfirmed');
   if (evaluation.value.channels.mailto.allowed) return $t('gainos.leads.t0.mailtoDesc');
@@ -948,7 +953,7 @@ function openEmailOutreach(): void {
         contactRef: activeTarget.value.contactRef || undefined,
         contactPointId: activeTarget.value.contactPointId,
         recipientKind: activeTarget.value.recipientKind,
-        ...(canDraftInternalLead.value ? { internalDraft: true } : {}),
+        ...(canDraftInternalLead.value || activeTarget.value.needsEmailReview ? { internalDraft: true } : {}),
         subject: subject.value,
         body: body.value,
       })
@@ -1367,10 +1372,17 @@ onBeforeUnmount(() => {
 
       <!-- 4 条合规轻外联动作 -->
       <div v-else class="grid gap-3 @min-[680px]:grid-cols-2">
+        <div v-if="!interactionBlocked && activeTarget.phone && !serverCheck?.channelSuppressions?.phone?.suppressed &&
+          !activeTarget.phoneSuppression?.suppressed &&
+          companyPhoneChannels.some(row => row.value === activeTarget.phone)" class="flex items-center gap-2 @min-[680px]:col-span-2">
+          <a :href="contactPhoneHref(activeTarget.phone)" data-gs="t0-company-call">
+            {{ $t('gainosContactOverview.call') }} · {{ activeTarget.phone }}
+          </a>
+        </div>
         <!-- 1. 邮箱触达（原本地邮箱，跳转至外发草稿弹窗并自动填充主题与正文） -->
         <div class="t0-tile" :class="{ 'is-disabled': !canOpenEmailOutreach || checking }" data-gs="t0-tile-mailto">
           <div class="t0-tile__head">
-            <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.mailto') }}</span>
+            <span class="t0-tile__title">{{ activeTarget.needsEmailReview ? $t('gainosContactOverview.review.draft') : $t('gainos.leads.t0.channel.mailto') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
               {{ activeTarget.email || $t('gainos.leads.t0.noTarget') }}
             </Tag>
@@ -1389,7 +1401,7 @@ onBeforeUnmount(() => {
             type="primary"
             @click="openEmailOutreach"
           >
-            {{ $t('gainos.leads.t0.mailtoBtn') }}
+            {{ activeTarget.needsEmailReview ? $t('gainosContactOverview.review.draft') : $t('gainos.leads.t0.mailtoBtn') }}
           </Button>
         </div>
 
@@ -1523,7 +1535,9 @@ onBeforeUnmount(() => {
             {{
               evaluation.channels.form.allowed
                 ? $t('gainos.leads.t0.formDesc')
-                : reasonCopy(evaluation.channels.form.reasonCode)
+                : hasUnverifiedForm && !evaluation.blockedAll && !primaryFormUrl
+                  ? $t('gainosContactOverview.review.verifyForm')
+                  : reasonCopy(evaluation.channels.form.reasonCode)
             }}
           </p>
           <Button
