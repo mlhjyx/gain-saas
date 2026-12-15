@@ -425,9 +425,11 @@ const acceptedLeadCount = computed(() => {
 });
 
 const currentStep = computed(() => {
-  if (loading.value || companies.value.length === 0) return 1;
-  if (!profileApproved.value) return 1;
-  if (icps.value.length === 0 || !activeIcpIsActive.value) return 2;
+  if (loading.value) return 1;
+  if (!activeIcpIsActive.value) {
+    if (companies.value.length === 0 || !profileApproved.value) return 1;
+    return 2;
+  }
   const plan = latestPlan.value;
   if (!plan || plan.status === 'DRAFT') return 3;
   if (!latestRunLink.value) return plan.status === 'READY' ? 4 : 5;

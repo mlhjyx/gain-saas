@@ -1,7 +1,7 @@
 /**
  * D3 法域合规多通道外联规则与 T0 轻外联纯函数（server 与 web 共用，零漂移）。
  * 与引擎 multi-channel-playbook.ts 对齐：
- * - DE / AT / CH / CA / AE / SA：严格同意制（CONSENT_REQUIRED），无显式 OPT_IN 禁止冷邮；
+ * - DE / AT / CH / CA / AE / SA 使用 OPT_OUT，德奥瑞保留公开来源与退订告知。
  * - GB / UK：缺少可核验的订阅者和本次用途依据，营销邮件待核，送达风险另判；
  * - US / FR / 其余 EU / 合法 ISO 国家：OPT_OUT（SMTP 发送门仍按 US 地址 / FR 来源告知校验页脚）；
  * - 缺失/非法国家代码或禁运国（KP / IR / SY / CU）：REVIEW_REQUIRED（fail-closed）；
@@ -94,16 +94,6 @@ export function publishedNumberActionValue(
   }
 }
 
-
-export const STRICT_CONSENT_COUNTRIES: ReadonlySet<string> = new Set([
-  'DE',
-  'AT',
-  'CH',
-  'CA',
-  'AE',
-  'SA',
-]);
-
 export const EMBARGOED_COUNTRIES: ReadonlySet<string> = new Set(['KP', 'IR', 'SY', 'CU']);
 
 export const EU_EEA_COUNTRIES: ReadonlySet<string> = new Set([
@@ -177,9 +167,6 @@ export function resolveD3JurisdictionPolicy(
   // 现有营销入口没有绑定收件目标、来源、时间和本次用途的独立证据。
   // OPT_IN、公司名或曾有来询均不能证明这封邮件是对所请求内容的答复。
   if (country === 'GB' || country === 'UK') return 'REVIEW_REQUIRED';
-  if (STRICT_CONSENT_COUNTRIES.has(country)) {
-    return 'CONSENT_REQUIRED';
-  }
   if (KNOWN_ISO_COUNTRIES.has(country)) {
     return 'OPT_OUT';
   }
@@ -520,6 +507,15 @@ export interface T0EvaluationResult {
   };
 }
 
+function outreachComplianceTag(country: string): string {
+  if (country === 'CH') return 'CH:B2B_LI+ART14';
+  if (country === 'DE' || country === 'AT') return `${country}:GDPR_LI+ART14`;
+  if (EU_EEA_COUNTRIES.has(country)) return `${country}:GDPR_LI`;
+  if (country === 'US') return 'US:CAN_SPAM_FOOTER';
+  if (WARM_MANUAL_WHATSAPP_COUNTRIES.has(country)) return `${country}:B2B_FOOTER+WA_MANUAL_4GUARD`;
+  return `${country}:B2B_FOOTER`;
+}
+
 export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0EvaluationResult {
   const countryCode = normalizeCountryCode(input.countryCode);
   const consentStatus = input.consentStatus ?? 'MISSING';
@@ -671,13 +667,7 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
       ? 'GB:ADVISORY'
       : advisoryCode === 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY'
         ? `${countryCode || 'UNKNOWN'}:ADVISORY`
-        : EU_EEA_COUNTRIES.has(countryCode)
-          ? `${countryCode}:GDPR_LI`
-          : countryCode === 'US'
-            ? 'US:CAN_SPAM_FOOTER'
-            : WARM_MANUAL_WHATSAPP_COUNTRIES.has(countryCode)
-              ? `${countryCode}:B2B_FOOTER+WA_MANUAL_4GUARD`
-              : `${countryCode}:B2B_FOOTER`;
+        : outreachComplianceTag(countryCode);
 
   return {
     countryCode,

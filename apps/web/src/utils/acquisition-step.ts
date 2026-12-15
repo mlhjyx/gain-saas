@@ -9,8 +9,7 @@ export interface AcquisitionProgress {
 
 const byNewestPlan = (a: QueryPlan, b: QueryPlan) =>
   Date.parse(b.createdAt ?? '') - Date.parse(a.createdAt ?? '');
-const byLatestRun = (a: TaskRunView, b: TaskRunView) =>
-  Date.parse(b.startedAt ?? '') - Date.parse(a.startedAt ?? '');
+const PRODUCED_RUN_STATUSES = new Set(['COMPLETED', 'DONE', 'PARTIAL']);
 
 /**
  * 主链路步骤条当前在第几步（从 1 起）：
@@ -31,7 +30,8 @@ export function acquisitionStep(progress: AcquisitionProgress | undefined): numb
   const runs = (progress.runs ?? []).filter(
     (run) => !run.planId || run.planId === plan.id,
   );
-  const run = runs.sort(byLatestRun)[0];
-  if (run && (run.status === 'DONE' || run.status === 'PARTIAL')) return 5;
+  if (runs.some((run) => PRODUCED_RUN_STATUSES.has(String(run.status ?? '').toUpperCase()))) {
+    return 5;
+  }
   return 4;
 }
