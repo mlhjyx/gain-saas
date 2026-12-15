@@ -4,7 +4,8 @@
  *
  * - 挂载于 BasicLayout（脱离 <RouterView>），确认发布后立即关闭弹窗并释放页面焦点；
  * - 用户可继续编写下一条内容或自由切换至系统任意页面，上传与建批在后台静默推进；
- * - 若文档上传队列托盘（UploadQueueTray）同时可见，自动保持清晰间距，互不遮挡。
+ * - 失败稿件受 beforeunload 保护且禁止静默关闭，提供原幂等键重试、恢复编辑与二次确认放弃；
+ * - 若文档上传队列托盘（UploadQueueTray）同时可见，桌面横向并排、窄屏协同折叠避免重叠。
  */
 import type { GainosUserInfo } from '#/api/core/user';
 import type { SocialPublishJob } from '#/stores/social-publish-queue';
@@ -14,12 +15,15 @@ import { useRouter } from 'vue-router';
 import { Button } from 'ant-design-vue';
 
 import { IconifyIcon } from '@vben/icons';
+import { useMediaQuery } from '@vueuse/core';
 import { useUserStore } from '@vben/stores';
 
 import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
+import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
 import { useUploadQueueStore } from '#/stores/upload-queue';
+import { setPublishPrefill } from '#/views/channels/publish-shared';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 
 defineOptions({ name: 'SocialPublishTray' });
@@ -28,13 +32,14 @@ const router = useRouter();
 const userStore = useUserStore();
 const queue = useSocialPublishQueueStore();
 const uploadQueue = useUploadQueueStore();
+const isNarrowViewport = useMediaQuery('(max-width: 820px)');
 
 function onCrossTabAuthChange(event: StorageEvent): void {
   if (event.key === AUTH_SESSION_CHANGING_KEY && event.newValue) queue.invalidateSession();
 }
 
 function onBeforeUnload(event: BeforeUnloadEvent): void {
-  if (!queue.hasActiveJobs) return;
+  if (!queue.needsUnloadGuard) return;
   event.preventDefault();
   event.returnValue = '';
 }
@@ -64,6 +69,15 @@ watch(
 
 const shouldRender = computed(() => queue.jobs.length > 0);
 const uploadTrayVisible = computed(() => uploadQueue.items.length > 0 && !uploadQueue.trayDismissed);
+
+// 窄屏同时展开两个托盘时自动收起文档上传托盘，避免视觉遮挡（N3）。
+watch([isNarrowViewport, () => queue.collapsed, uploadTrayVisible], ([narrow, collapsed, hasUpload]) => {
+  if (narrow && !collapsed && hasUpload && !uploadQueue.trayCollapsed) {
+    uploadQueue.setTrayCollapsed(true);
+  }
+});
+
+const canCloseTray = computed(() => !queue.hasActiveJobs && queue.failedCount === 0);
 
 const headerTone = computed<'active' | 'done' | 'failed'>(() => {
   if (queue.hasActiveJobs) return 'active';
@@ -97,9 +111,47 @@ function stageLabel(job: SocialPublishJob): string {
   return $t('gainosChannels.publishing.bgStageFailed');
 }
 
-function goHistory(jobId: string) {
-  queue.dismiss(jobId);
-  void router.push('/publishing/history');
+function isDeterminateUpload(job: SocialPublishJob): boolean {
+  return job.stage === 'uploading' && job.totalFiles > 0;
+}
+
+function uploadPercent(job: SocialPublishJob): number {
+  return Math.max(12, Math.round((job.uploadedFiles / Math.max(1, job.totalFiles)) * 80));
+}
+
+/** 先等待路由导航真正成功后再清除已受理回执，避免在离开确认框点取消后回执丢失（N2）。 */
+async function goHistory(jobId: string) {
+  await router.push('/publishing/history');
+  if (router.currentRoute.value.path === '/publishing/history') {
+    queue.dismiss(jobId);
+  }
+}
+
+/** 失败稿件恢复到内容发布页继续编辑（不静默清除失败任务，保留原幂等键重试能力直到用户显式放弃）。 */
+async function recoverToEditor(job: SocialPublishJob) {
+  const textToRestore = job.commonText || job.previewText;
+  setPublishPrefill({
+    provider: job.providers[0],
+    text: textToRestore,
+  });
+  await router.push('/publishing');
+  if (router.currentRoute.value.path === '/publishing') {
+    feedback.message.info($t('gainosChannels.publishing.bgRecoverHint'));
+  }
+}
+
+/** 放弃失败稿件前弹出明确二次确认，防止误关永久丢稿（B2）。 */
+function askDiscardFailed(job: SocialPublishJob) {
+  feedback.confirm({
+    cancelText: $t('gainosChannels.cancel'),
+    content: $t('gainosChannels.publishing.bgDiscardConfirmContent'),
+    okText: $t('gainosChannels.publishing.bgDiscard'),
+    okType: 'danger',
+    title: $t('gainosChannels.publishing.bgDiscardConfirmTitle'),
+    onOk: () => {
+      queue.dismiss(job.id, true);
+    },
+  });
 }
 </script>
 
@@ -142,12 +194,12 @@ function goHistory(jobId: string) {
             <IconifyIcon icon="lucide:chevron-down" class="size-4" />
           </button>
           <button
-            v-if="!queue.hasActiveJobs"
+            v-if="canCloseTray"
             type="button"
             class="spt-icon-btn"
             :title="$t('gainosChannels.publishing.bgTrayClose')"
             :aria-label="$t('gainosChannels.publishing.bgTrayClose')"
-            @click="queue.clearFinished()"
+            @click="queue.clearAccepted()"
           >
             <IconifyIcon icon="lucide:x" class="size-4" />
           </button>
@@ -180,20 +232,20 @@ function goHistory(jobId: string) {
             </div>
           </div>
 
+          <!-- 无障碍进度条：不确定阶段不报固定百分比，提供清晰 aria-label（N4） -->
           <div
             v-if="job.stage === 'uploading' || job.stage === 'submitting'"
             class="spt-progress"
             role="progressbar"
-            :aria-valuenow="job.stage === 'submitting' ? 85 : Math.round((job.uploadedFiles / Math.max(1, job.totalFiles)) * 75)"
-            aria-valuemin="0"
-            aria-valuemax="100"
+            :aria-label="stageLabel(job)"
+            :aria-valuenow="isDeterminateUpload(job) ? uploadPercent(job) : undefined"
+            :aria-valuemin="isDeterminateUpload(job) ? 0 : undefined"
+            :aria-valuemax="isDeterminateUpload(job) ? 100 : undefined"
           >
             <span
               class="spt-progress__bar"
-              :class="{ 'is-indeterminate': job.stage === 'submitting' || job.totalFiles === 0 }"
-              :style="job.stage === 'uploading' && job.totalFiles > 0
-                ? { width: `${Math.max(12, Math.round((job.uploadedFiles / job.totalFiles) * 80))}%` }
-                : undefined"
+              :class="{ 'is-indeterminate': !isDeterminateUpload(job) }"
+              :style="isDeterminateUpload(job) ? { width: `${uploadPercent(job)}%` } : undefined"
             />
           </div>
 
@@ -201,9 +253,8 @@ function goHistory(jobId: string) {
             {{ job.errorText }}
           </p>
 
-          <div v-if="job.stage === 'accepted' || job.stage === 'failed'" class="spt-item__actions">
+          <div v-if="job.stage === 'accepted'" class="spt-item__actions">
             <Button
-              v-if="job.stage === 'accepted'"
               size="small"
               type="link"
               @click="goHistory(job.id)"
@@ -211,7 +262,16 @@ function goHistory(jobId: string) {
               {{ $t('gainosChannels.publishing.bgViewHistory') }}
             </Button>
             <Button
-              v-if="job.stage === 'failed'"
+              size="small"
+              type="text"
+              @click="queue.dismiss(job.id)"
+            >
+              {{ $t('gainosChannels.publishing.bgTrayClose') }}
+            </Button>
+          </div>
+
+          <div v-else-if="job.stage === 'failed'" class="spt-item__actions">
+            <Button
               size="small"
               type="primary"
               @click="queue.retry(job.id)"
@@ -220,10 +280,17 @@ function goHistory(jobId: string) {
             </Button>
             <Button
               size="small"
-              type="text"
-              @click="queue.dismiss(job.id)"
+              @click="recoverToEditor(job)"
             >
-              {{ $t('gainosChannels.publishing.bgTrayClose') }}
+              {{ $t('gainosChannels.publishing.bgRecover') }}
+            </Button>
+            <Button
+              size="small"
+              type="text"
+              danger
+              @click="askDiscardFailed(job)"
+            >
+              {{ $t('gainosChannels.publishing.bgDiscard') }}
             </Button>
           </div>
         </li>
@@ -489,5 +556,6 @@ function goHistory(jobId: string) {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+  flex-wrap: wrap;
 }
 </style>

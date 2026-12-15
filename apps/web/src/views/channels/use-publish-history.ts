@@ -18,6 +18,7 @@ export function usePublishHistory() {
   const rows = shallowRef<PublishTask[]>([]);
   const batch = shallowRef<null | PublishBatch>(null);
   const loading = ref(false);
+  const pendingFilter = ref(false);
   const batchLoading = ref(false);
   const listError = ref('');
   const detailError = ref('');
@@ -53,13 +54,15 @@ export function usePublishHistory() {
   let inFlightBatchId: null | string = null;
   let filterDebounceTimer: null | ReturnType<typeof setTimeout> = null;
   let sseRefreshTimer: null | ReturnType<typeof setTimeout> = null;
-  const inFlightTasks = new Set<string>();
+  /** 记录在途单任务请求已见最高版本，请求返回落后时自动补查一次（N1）。 */
+  const inFlightTaskTargetVersion = new Map<string, number>();
 
   function clearPendingFilterTimer() {
     if (filterDebounceTimer !== null) {
       clearTimeout(filterDebounceTimer);
       filterDebounceTimer = null;
     }
+    pendingFilter.value = false;
   }
 
   function clearSseRefreshTimer() {
@@ -84,12 +87,12 @@ export function usePublishHistory() {
     return query;
   }
 
-  async function load(options: { background?: boolean } = {}) {
+  async function load(options: { background?: boolean; rollbackCursors?: Array<null | string> } = {}) {
     const query = buildQuery();
     const queryKey = JSON.stringify(query);
 
     // 后台刷新遇到相同条件的在途请求直接复用，避免打断或重复并发。
-    if (options.background && loading.value && inFlightListKey === queryKey) {
+    if (options.background && (loading.value || pendingFilter.value) && (inFlightListKey === queryKey || pendingFilter.value)) {
       return;
     }
 
@@ -113,7 +116,10 @@ export function usePublishHistory() {
       listError.value = '';
     } catch (error) {
       if (controller.signal.aborted || isAbortError(error)) return;
-      if (request === listRequest) listError.value = channelError(error);
+      if (request === listRequest) {
+        if (options.rollbackCursors) cursors.value = options.rollbackCursors;
+        listError.value = channelError(error);
+      }
     } finally {
       if (request === listRequest) {
         loading.value = false;
@@ -123,14 +129,25 @@ export function usePublishHistory() {
     }
   }
 
+  /**
+   * 筛选变化时立即中止旧请求、递增值版本号并重置游标，防止防抖窗口内旧响应回写列表或游标（B3）。
+   */
   function resetAndLoad(options: { debounceMs?: number } = {}) {
     clearPendingFilterTimer();
+    listController?.abort();
+    listController = null;
+    inFlightListKey = null;
+    listRequest += 1;
+    loading.value = false;
     cursors.value = [null];
     nextCursor.value = null;
+
     const delay = options.debounceMs ?? 0;
     if (delay > 0) {
+      pendingFilter.value = true;
       filterDebounceTimer = setTimeout(() => {
         filterDebounceTimer = null;
+        pendingFilter.value = false;
         void load();
       }, delay);
       return;
@@ -183,12 +200,12 @@ export function usePublishHistory() {
   }
 
   function move(direction: -1 | 1) {
-    if (loading.value) return;
-    clearPendingFilterTimer();
-    if (direction === -1 && page.value > 1) cursors.value.pop();
-    else if (direction === 1 && nextCursor.value) cursors.value.push(nextCursor.value);
+    if (loading.value || pendingFilter.value) return;
+    const previousCursors = [...cursors.value];
+    if (direction === -1 && page.value > 1) cursors.value = previousCursors.slice(0, -1);
+    else if (direction === 1 && nextCursor.value) cursors.value = [...previousCursors, nextCursor.value];
     else return;
-    void load();
+    void load({ rollbackCursors: previousCursors });
   }
 
   function showBatch(id: null | string) {
@@ -208,8 +225,36 @@ export function usePublishHistory() {
     if (page.value !== 1 || sseRefreshTimer !== null) return;
     sseRefreshTimer = setTimeout(() => {
       sseRefreshTimer = null;
-      if (page.value === 1) void load({ background: true });
+      if (page.value === 1 && !pendingFilter.value) void load({ background: true });
     }, 350);
+  }
+
+  async function fetchTaskWithVersionCatchup(taskId: string, initialVersion: number, previousRow?: PublishTask) {
+    inFlightTaskTargetVersion.set(taskId, initialVersion);
+    try {
+      let remainingRetries = 2;
+      while (remainingRetries > 0) {
+        remainingRetries -= 1;
+        const targetVersion = inFlightTaskTargetVersion.get(taskId) ?? initialVersion;
+        const task = await channelsApi.task(taskId);
+        updateRow(task);
+        if (task.batchId === batchId.value) void loadBatch({ background: true });
+        if (
+          page.value === 1
+          && previousRow
+          && (previousRow.status !== task.status || previousRow.deletedAt !== task.deletedAt)
+          && (quickView.value === 'attention' || Boolean(statusFilter.value))
+        ) {
+          scheduleSseListRefresh();
+        }
+        const latestWanted = inFlightTaskTargetVersion.get(taskId) ?? targetVersion;
+        if (task.resourceVersion >= latestWanted) break;
+      }
+    } catch {
+      // The visible page is refreshed by the REST fallback.
+    } finally {
+      inFlightTaskTargetVersion.delete(taskId);
+    }
   }
 
   async function change(event: ChannelChange) {
@@ -237,25 +282,14 @@ export function usePublishHistory() {
       ) {
         return;
       }
-      if (inFlightTasks.has(event.resourceId)) return;
-      inFlightTasks.add(event.resourceId);
-      try {
-        const task = await channelsApi.task(event.resourceId);
-        updateRow(task);
-        if (task.batchId === batchId.value) void loadBatch({ background: true });
-        if (
-          page.value === 1
-          && visibleRow
-          && (visibleRow.status !== task.status || visibleRow.deletedAt !== task.deletedAt)
-          && (quickView.value === 'attention' || Boolean(statusFilter.value))
-        ) {
-          scheduleSseListRefresh();
+      const existingWanted = inFlightTaskTargetVersion.get(event.resourceId);
+      if (existingWanted !== undefined) {
+        if (event.version > existingWanted) {
+          inFlightTaskTargetVersion.set(event.resourceId, event.version);
         }
-      } catch {
-        // The visible page is refreshed by the REST fallback.
-      } finally {
-        inFlightTasks.delete(event.resourceId);
+        return;
       }
+      await fetchTaskWithVersionCatchup(event.resourceId, event.version, visibleRow);
     }
   }
 
@@ -343,7 +377,7 @@ export function usePublishHistory() {
     clearSseRefreshTimer();
     listController?.abort();
     batchController?.abort();
-    inFlightTasks.clear();
+    inFlightTaskTargetVersion.clear();
   });
 
   return {
@@ -365,6 +399,7 @@ export function usePublishHistory() {
     move,
     nextCursor,
     page,
+    pendingFilter,
     providerFilter,
     quickView,
     reconcile,

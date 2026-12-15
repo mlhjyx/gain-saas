@@ -82,6 +82,8 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
   const acceptedCount = computed(() =>
     jobs.value.filter((job) => job.stage === 'accepted').length,
   );
+  /** 存在进行中上传/提交，或存在尚未恢复/放弃的失败稿件时，阻止浏览器静默关闭丢稿。 */
+  const needsUnloadGuard = computed(() => hasActiveJobs.value || failedCount.value > 0);
 
   function setSessionScope(next: null | string) {
     if (sessionScope.value === next) return;
@@ -94,6 +96,12 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     jobs.value = [];
     metaByJobId.clear();
     collapsed.value = false;
+  }
+
+  /** Pinia Setup Store 必须实现 $reset()，供退出登录 resetAllStores() 安全调用（B1）。 */
+  function $reset() {
+    sessionScope.value = null;
+    invalidateSession();
   }
 
   function setCollapsed(value: boolean) {
@@ -240,7 +248,7 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     };
 
     metaByJobId.set(job.id, { sessionGeneration, uploads });
-    // 控制最多保留 6 条近期后台任务，自动清理最旧的已完成项
+    // 控制最多保留 6 条近期后台任务，仅自动清理最旧的已受理项，绝不静默丢弃失败稿件。
     const trimmed = [job, ...jobs.value];
     while (trimmed.length > 6) {
       const oldestDoneIdx = trimmed.findLastIndex((item) => item.stage === 'accepted');
@@ -261,26 +269,30 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     void executeJob(jobId);
   }
 
-  function dismiss(jobId: string) {
+  /** 移除已受理回执；失败稿件必须显式传 allowFailed=true（经二次确认后放弃）。 */
+  function dismiss(jobId: string, allowFailed = false) {
     const job = jobs.value.find((item) => item.id === jobId);
     if (!job || job.stage === 'uploading' || job.stage === 'submitting') return;
+    if (job.stage === 'failed' && !allowFailed) return;
     jobs.value = jobs.value.filter((item) => item.id !== jobId);
     metaByJobId.delete(jobId);
   }
 
-  function clearFinished() {
+  /** 仅清除已明确受理成功的回执，绝不静默清除失败稿件（B2）。 */
+  function clearAccepted() {
     for (const job of jobs.value) {
-      if (job.stage === 'accepted' || job.stage === 'failed') {
+      if (job.stage === 'accepted') {
         metaByJobId.delete(job.id);
       }
     }
-    jobs.value = jobs.value.filter((item) => item.stage === 'uploading' || item.stage === 'submitting');
+    jobs.value = jobs.value.filter((item) => item.stage !== 'accepted');
   }
 
   return {
+    $reset,
     acceptedCount,
     activeCount,
-    clearFinished,
+    clearAccepted,
     collapsed,
     dismiss,
     enqueue,
@@ -288,6 +300,7 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     hasActiveJobs,
     invalidateSession,
     jobs,
+    needsUnloadGuard,
     retry,
     setCollapsed,
     setSessionScope,

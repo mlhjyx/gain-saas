@@ -188,7 +188,12 @@
     "bgStageAccepted": "已受理，正在发布",
     "bgStageFailed": "提交失败",
     "bgViewHistory": "查看发布记录",
-    "bgRetry": "重试"
+    "bgRetry": "重试",
+    "bgRecover": "恢复编辑",
+    "bgRecoverHint": "已将失败稿件正文填回编辑器；如只是网络波动，建议优先点击托盘里的「重试」以避免重复发帖。",
+    "bgDiscard": "放弃稿件",
+    "bgDiscardConfirmTitle": "放弃这条提交失败的稿件？",
+    "bgDiscardConfirmContent": "放弃后会清除本地保存的正文、素材和防重凭证，无法再一键重试。请确认不再需要或已到发布记录核实。"
   },
   "history": {
     "title": "发布记录",

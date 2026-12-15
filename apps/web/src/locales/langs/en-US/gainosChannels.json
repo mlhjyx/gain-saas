@@ -188,7 +188,12 @@
     "bgStageAccepted": "Accepted · delivering",
     "bgStageFailed": "Failed",
     "bgViewHistory": "View history",
-    "bgRetry": "Retry"
+    "bgRetry": "Retry",
+    "bgRecover": "Restore to editor",
+    "bgRecoverHint": "Restored the draft text to the editor. For transient network errors, prefer clicking Retry in the tray first to avoid duplicate posts.",
+    "bgDiscard": "Discard draft",
+    "bgDiscardConfirmTitle": "Discard this failed submission?",
+    "bgDiscardConfirmContent": "Discarding clears the saved text, media, and idempotency key so one-click retry will no longer be available."
   },
   "history": {
     "title": "Publish history",

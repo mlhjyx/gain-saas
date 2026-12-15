@@ -76,6 +76,7 @@ const {
   loading,
   nextCursor,
   page,
+  pendingFilter,
   providerFilter,
   quickView,
   rows,
@@ -901,11 +902,11 @@ onMounted(() => {
       class="ph-pager"
       :aria-label="$t('gainosChannels.history.pages')"
     >
-      <Button size="small" :disabled="loading || page <= 1" @click="history.move(-1)">
+      <Button size="small" :disabled="loading || pendingFilter || page <= 1" @click="history.move(-1)">
         {{ $t('gainosChannels.history.previous') }}
       </Button>
       <span class="ph-pager__num tabular-nums">{{ page }}</span>
-      <Button size="small" :disabled="loading || !nextCursor" @click="history.move(1)">
+      <Button size="small" :disabled="loading || pendingFilter || !nextCursor" @click="history.move(1)">
         {{ $t('gainosChannels.history.next') }}
       </Button>
     </nav>
