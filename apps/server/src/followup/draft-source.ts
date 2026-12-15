@@ -6,9 +6,11 @@ import type { EngineHttp } from '../bff/engine-http.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
 import { EngineOutreachDncChecker } from '../outreach/outreach-dnc.checker.js';
 import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js';
+import type { AuditService } from '../shared/audit.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
+import { resolveMemberLeadAssignment } from './member-lead-access.js';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const draftSourceSchema = z.strictObject({
@@ -215,6 +217,37 @@ async function readEngine(engine: EngineHttp, tenant: OutreachTenant, path: stri
   }
 }
 
+async function readAssignedLeadCompany(
+  prisma: PrismaService,
+  engine: EngineHttp,
+  tenant: OutreachTenant,
+  target: { leadId: string; engagementId: string; buyerCompanyId: string },
+): Promise<{ status: 'ok'; company: Row } | { status: 'conflict' } | { status: 'forbidden' } | { status: 'unavailable' }> {
+  try {
+    const result = await engine.readAssignedLeadContacts(prisma, tenant, target);
+    if (result.status !== 200) return { status: 'unavailable' };
+    const leadDetail = followupRecord(followupRecord(result.body)?.data);
+    const company = followupRecord(leadDetail?.company);
+    if (!leadDetail || !company) return { status: 'unavailable' };
+    if (
+      followupUuid(leadDetail.id) !== target.leadId ||
+      followupUuid(company.id) !== target.buyerCompanyId ||
+      company.status === 'SUPPRESSED'
+    ) {
+      return { status: 'conflict' };
+    }
+    return { status: 'ok', company };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message === 'ASSIGNED_LEAD_OWNERSHIP_REQUIRED' || error.message === 'ASSIGNED_LEAD_MEMBER_ONLY')
+    ) {
+      return { status: 'forbidden' };
+    }
+    return { status: 'unavailable' };
+  }
+}
+
 interface Candidate {
   kind: 'contact' | 'company_channel';
   contactRef: string;
@@ -226,7 +259,18 @@ interface Candidate {
 }
 
 function usable(row: Row) {
-  return row.status === 'VALID' && row.subject_verified !== false && !row.review &&
+  const verificationState = text(row.verificationState).toUpperCase();
+  const outreachMode = text(row.outreachMode).toUpperCase();
+  const pendingImageOcr =
+    row.pageLocation === 'image_ocr' &&
+    verificationState !== 'VALID' &&
+    (verificationState !== '' && verificationState !== 'UNKNOWN' ? true : row.status !== 'VALID');
+  return row.status === 'VALID' &&
+    verificationState !== 'INVALID' &&
+    outreachMode !== 'BLOCKED' &&
+    !pendingImageOcr &&
+    row.subject_verified !== false &&
+    !row.review &&
     followupRecord(row.suppression)?.suppressed !== true;
 }
 
@@ -248,7 +292,17 @@ function isPrivacyNoticeMailbox(email: string) {
   return /^aviso[._-]?(?:de[._-]?)?privacidad(?:\+[^@]*)?@/.test(email);
 }
 
-function collectTargets(delivery: Delivery, pkg: Row, company: Row | null) {
+function matchesDeliveredAttribution(item: Row, buyerId: string) {
+  const itemCompanyId = followupUuid(item.company_id ?? item.companyId);
+  return item.subject_verified !== false && (!itemCompanyId || itemCompanyId === buyerId);
+}
+
+function collectTargets(
+  delivery: Delivery,
+  pkg: Row,
+  company: Row | null,
+  contactInspection: 'full' | 'member_assigned' | 'skip' = 'full',
+) {
   const snapshot = followupRecord(delivery.qualifiedLead.snapshot)!;
   const buyerId = delivery.engagement.buyerCompanyId;
   const candidates: Candidate[] = [];
@@ -263,47 +317,63 @@ function collectTargets(delivery: Delivery, pkg: Row, company: Row | null) {
   const sameUrl = (left: unknown, right: unknown) =>
     /^https?:\/\//i.test(text(left)) && text(left).replace(/\/$/, '') === text(right).replace(/\/$/, '');
   if (forms.length) {
-    checks.add(forms.some(form => usable(form) && delivered.some(item =>
-      item.channel === 'form' && usable(item) && sameUrl(item.value, form.value))) ? 'form' : 'verifyForm');
+    checks.add(forms.some(form => usable(form) && matchesDeliveredAttribution(form, buyerId) && delivered.some(item =>
+      item.channel === 'form' && matchesDeliveredAttribution(item, buyerId) &&
+      sameUrl(item.value, form.value))) ? 'form' : 'verifyForm');
   } else if (followupRecord(pkg.company)?.domain || rows(pkg.contact_points).length) checks.add('website');
   if (channels.some(item => item.channel === 'phone' && item.review) ||
       Number(followupRecord(pkg.published_number_summary)?.unverified_count) > 0) checks.add('verifyNumber');
-  if (channels.some(item => item.channel === 'phone' && usable(item) &&
-      delivered.some(previous => previous.channel === 'phone' && usable(previous) && previous.value === item.value))) {
+  if (channels.some(item => item.channel === 'phone' && usable(item) && matchesDeliveredAttribution(item, buyerId) &&
+      delivered.some(previous => previous.channel === 'phone' && matchesDeliveredAttribution(previous, buyerId) &&
+        text(previous.value) === text(item.value)))) {
     checks.add('phone');
   }
-  for (const ref of rows(snapshot.contact_refs)) {
-    const contactId = followupUuid(ref.contact_id);
-    const contact = contacts.find(item => followupUuid(item.id) === contactId);
-    if (!contactId || !contact || (contact.companyId != null && followupUuid(contact.companyId) !== buyerId) ||
-        (text(ref.title) && normalized(ref.title) !== normalized(contact.title)) ||
-        (text(ref.department) && normalized(ref.department) !== normalized(contact.department)) ||
-        ref.has_verified_contact_point !== true) {
-      checks.add('verifyPerson');
-      continue;
-    }
-    const emails = rows(contact.contactPoints).filter(point => point.type === 'email');
-    if (!emails.length) checks.add('verifyPerson');
-    for (const point of emails) {
-      const email = text(point.value).toLowerCase();
-      if (isPrivacyNoticeMailbox(email)) continue;
-      const contactPointId = followupUuid(point.id);
-      if (blocksEmail(contact, point) || !usable(point) || !contactPointId || !z.email().safeParse(email).success ||
-          (point.contactId != null && followupUuid(point.contactId) !== contactId)) {
-        checks.add('verifyEmail');
+  if (contactInspection === 'full' || contactInspection === 'member_assigned') {
+    // full（管理员）与 member_assigned（本跟进显式负责人）都只按交付快照 contact_refs 筛选，
+    // 绝不透传全量联系人列表、非邮箱联系点或未核实个人点；member_assigned 仅在已取得线索详情时提取已核实个人邮箱。
+    for (const ref of rows(snapshot.contact_refs)) {
+      const contactId = followupUuid(ref.contact_id);
+      if (!contactId || ref.has_verified_contact_point !== true) {
+        checks.add('verifyPerson');
         continue;
       }
-      candidates.push({
-        kind: 'contact', contactRef: contactId, contactPointId, email, name: text(contact.fullName),
-        title: text(contact.title) || text(ref.title), nameDerivedPendingReview: contact.nameDerivedPendingReview === true,
-      });
+      if (!company) {
+        if (contactInspection === 'full') checks.add('verifyPerson');
+        continue;
+      }
+      const contact = contacts.find(item => followupUuid(item.id) === contactId);
+      if (!contact || (contact.companyId != null && followupUuid(contact.companyId) !== buyerId) ||
+          (text(ref.title) && normalized(ref.title) !== normalized(contact.title)) ||
+          (text(ref.department) && normalized(ref.department) !== normalized(contact.department))) {
+        checks.add('verifyPerson');
+        continue;
+      }
+      const emails = rows(contact.contactPoints).filter(point => point.type === 'email');
+      if (!emails.length) checks.add('verifyPerson');
+      for (const point of emails) {
+        const email = text(point.value).toLowerCase();
+        if (isPrivacyNoticeMailbox(email)) continue;
+        const contactPointId = followupUuid(point.id);
+        if (blocksEmail(contact, point) || !usable(point) || !contactPointId || !z.email().safeParse(email).success ||
+            (point.contactId != null && followupUuid(point.contactId) !== contactId)) {
+          checks.add('verifyEmail');
+          continue;
+        }
+        candidates.push({
+          kind: 'contact', contactRef: contactId, contactPointId, email, name: text(contact.fullName),
+          title: text(contact.title) || text(ref.title), nameDerivedPendingReview: contact.nameDerivedPendingReview === true,
+        });
+      }
     }
   }
   for (const channel of channels.filter(item => item.channel === 'email')) {
     const email = text(channel.value).toLowerCase();
     if (isPrivacyNoticeMailbox(email)) continue;
-    if (!usable(channel) || channel.email_type === 'personal' || !z.email().safeParse(email).success ||
-        !delivered.some(item => item.channel === 'email' && usable(item) && text(item.value).toLowerCase() === email)) {
+    // 以实时渠道的当前核验状态为准；快照仅用于比对同一渠道（值与归属一致），不再要求快照本身为 VALID。
+    if (!usable(channel) || !matchesDeliveredAttribution(channel, buyerId) ||
+        channel.email_type === 'personal' || !z.email().safeParse(email).success ||
+        !delivered.some(item => item.channel === 'email' && item.email_type !== 'personal' &&
+          matchesDeliveredAttribution(item, buyerId) && text(item.value).toLowerCase() === email)) {
       checks.add('verifyEmail');
       continue;
     }
@@ -350,9 +420,10 @@ export async function readDraftHandoff(
   prisma: PrismaService, engine: EngineHttp, tenant: OutreachTenant, leadId: string,
   requested: string | null, linksEnabled: boolean, crypto?: PiiCryptoService,
   bound?: { contactRef: string; contactPointId: string; email: string },
+  audit?: AuditService,
 ) {
   const { workspaceId, userId, role } = tenant;
-  const { options, selected, issue } = await prisma.withWorkspace(workspaceId, async tx => {
+  const { options, selected, issue, memberAssigned } = await prisma.withWorkspace(workspaceId, async tx => {
     const options = await tx.qualifiedLead.findMany({
       where: { workspaceId, leadId }, select: { id: true, createdAt: true, icpId: true },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -366,12 +437,20 @@ export async function readDraftHandoff(
       const issue = received.some(event => event.projectionStatus === 'QUARANTINED')
         ? 'projectionFailed' : received.some(event => event.projectionStatus === 'APPLIED')
           ? 'unlinked' : received.length ? 'received' : 'unreceived';
-      return { options, selected: null, issue };
+      return { options, selected: null, issue, memberAssigned: false };
     }
-    if (!qualifiedLeadId) return { options, selected: null, issue: 'choose' };
-    if (!options.some(row => row.id === qualifiedLeadId)) return { options, selected: null, issue: 'conflict' };
+    if (!qualifiedLeadId) return { options, selected: null, issue: 'choose', memberAssigned: false };
+    if (!options.some(row => row.id === qualifiedLeadId)) return { options, selected: null, issue: 'conflict', memberAssigned: false };
     const selected = await localDraftSource(tx, workspaceId, leadId, qualifiedLeadId);
-    return { options, selected, issue: selected ? selected.issue : 'unlinked' };
+    let memberAssigned = false;
+    if (selected && role !== 'admin' && !tenant.senderActor) {
+      const assignment = await resolveMemberLeadAssignment(tx, workspaceId, userId, {
+        leadId: selected.delivery.leadId,
+        buyerCompanyId: selected.delivery.engagement.buyerCompanyId,
+      });
+      memberAssigned = assignment.assigned && assignment.engagementIds.includes(selected.delivery.engagementId);
+    }
+    return { options, selected, issue: selected ? selected.issue : 'unlinked', memberAssigned };
   }, { isolationLevel: 'RepeatableRead' });
 
   const delivery = selected?.delivery;
@@ -437,21 +516,53 @@ export async function readDraftHandoff(
   if (result.liveValidUntil.getTime() <= Date.now()) return { ...result, issue: 'expired' };
   const canDraftAsAssignee =
     (role === 'admin' && !tenant.senderActor) ||
-    (!tenant.senderActor && result.selected?.ownerState === 'mine');
-  const hasPeople = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs).length > 0;
-  const company = hasPeople && canDraftAsAssignee ? followupRecord((await readEngine(
-    engine, tenant, '/canonical-companies/' + delivery.engagement.buyerCompanyId,
-  ))?.company) : null;
-  if (company && (followupUuid(company.id) !== delivery.engagement.buyerCompanyId || company.status === 'SUPPRESSED')) {
-    return { ...result, issue: 'conflict' };
+    (!tenant.senderActor && memberAssigned);
+  const canReadFullCompany = role === 'admin' && !tenant.senderActor;
+  const canReadAssignedPersonalEmail = role !== 'admin' && !tenant.senderActor && memberAssigned;
+  const contactRefs = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs);
+  const hasPeople = contactRefs.length > 0;
+  const hasVerifiedPersonalContact = contactRefs.some(
+    ref => Boolean(followupUuid(ref.contact_id)) && ref.has_verified_contact_point === true,
+  );
+  let company: Row | null = null;
+  if (hasPeople && canReadFullCompany) {
+    company = followupRecord((await readEngine(
+      engine, tenant, '/canonical-companies/' + delivery.engagement.buyerCompanyId,
+    ))?.company);
+    if (company && (followupUuid(company.id) !== delivery.engagement.buyerCompanyId || company.status === 'SUPPRESSED')) {
+      return { ...result, issue: 'conflict' };
+    }
+  } else if (hasVerifiedPersonalContact && canReadAssignedPersonalEmail) {
+    // 负责人 2026-12-15 决定：仅对本人显式负责的当前跟进（resolveMemberLeadAssignment.assigned 且含 engagementId）
+    // 经 readAssignedLeadContacts（内部再次核验成员身份与跟进归属）读取该交付快照中联系人的姓名与当前有效个人邮箱；
+    // 未分配成员、管理员、后台身份与他人的线索不走此路径，引擎专用窄接口上线后撤掉对 saas-event-consumer 的借用。
+    const assignedLead = await readAssignedLeadCompany(prisma, engine, tenant, {
+      leadId: delivery.leadId,
+      engagementId: delivery.engagementId,
+      buyerCompanyId: delivery.engagement.buyerCompanyId,
+    });
+    if (assignedLead.status === 'forbidden') {
+      return { ...result, issue: 'admin' };
+    }
+    if (assignedLead.status === 'conflict') {
+      return { ...result, issue: 'conflict' };
+    }
+    if (assignedLead.status === 'ok') {
+      company = assignedLead.company;
+    }
   }
-  const { candidates, checks } = collectTargets(delivery, pkg, company);
+  const contactInspection = canReadFullCompany
+    ? 'full'
+    : canReadAssignedPersonalEmail
+      ? 'member_assigned'
+      : 'skip';
+  const { candidates, checks } = collectTargets(delivery, pkg, company, contactInspection);
   result.checks = [...checks];
   if (!linksEnabled) return { ...result, issue: 'disabled' };
-  // S-160 + #408：获分配成员（ownerState === 'mine'）可为其名下线索撰写私有草稿并提审，后台发信服务身份保留绑定校验。
+  // S-160 + #408：获分配成员（resolveMemberLeadAssignment.assigned 且负责本跟进）可为其名下线索撰写私有草稿并提审，后台发信服务身份保留绑定校验。
   if (!canDraftAsAssignee && !tenant.senderActor) return { ...result, issue: 'admin' };
   if (tenant.senderActor && bound) {
-    const ref = rows(followupRecord(delivery.qualifiedLead.snapshot)?.contact_refs)
+    const ref = contactRefs
       .find(row => row.contact_id === bound.contactRef && row.has_verified_contact_point === true);
     if (!ref || isPrivacyNoticeMailbox(bound.email)) return { ...result, issue: 'conflict' };
     const resultCheck = await engine.call(tenant, 'POST', '/outreach/dnc/check', {
@@ -466,7 +577,13 @@ export async function readDraftHandoff(
     candidates.push({ kind: 'contact', ...bound, name: '', title: text(ref.title), nameDerivedPendingReview: false });
   }
   if (result.selected?.ownerState === 'inactive') return { ...result, issue: 'inactiveOwner' };
-  if (!candidates.length) return { ...result, issue: hasPeople && !company ? 'unavailable' : 'noEmail' };
+  if (!candidates.length) {
+    if ((canReadFullCompany && hasPeople && !company) ||
+        (canReadAssignedPersonalEmail && hasVerifiedPersonalContact && !company)) {
+      return { ...result, issue: 'unavailable' };
+    }
+    return { ...result, issue: 'noEmail' };
+  }
   try {
     const blocked = await new EngineOutreachDncChecker(engine).check(tenant, candidates.map(item => item.email));
     const consents = await prisma.withWorkspace(workspaceId, tx => tx.outreachConsent.findMany({
@@ -484,6 +601,40 @@ export async function readDraftHandoff(
     if (!result.candidates.length) return { ...result, issue: 'suppressed' };
   } catch {
     return { ...result, issue: 'checkFailed' };
+  }
+  if (contactInspection === 'member_assigned') {
+    const personalCount = result.candidates.filter(item => item.kind === 'contact').length;
+    if (personalCount > 0) {
+      let auditFailed = !audit;
+      if (audit) {
+        try {
+          await audit.record(
+            {
+              realm: 'tenant',
+              actorId: userId,
+              workspaceId,
+              action: 'followup.assigned_personal_email.read',
+              target: delivery.id,
+              detail: {
+                leadId: delivery.leadId,
+                engagementId: delivery.engagementId,
+                buyerCompanyId: delivery.engagement.buyerCompanyId,
+                contactCandidateCount: personalCount,
+              },
+            },
+            () => {
+              auditFailed = true;
+            },
+          );
+        } catch {
+          auditFailed = true;
+        }
+      }
+      if (auditFailed) {
+        result.candidates = result.candidates.filter(item => item.kind !== 'contact');
+        if (!result.candidates.length) return { ...result, issue: 'checkFailed' };
+      }
+    }
   }
   result.legacyOfferingIds = scope.legacyOfferingIds;
   result.source = sourceIdentity(delivery, seller, {

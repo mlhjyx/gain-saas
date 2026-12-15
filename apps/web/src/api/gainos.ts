@@ -1581,6 +1581,12 @@ export const gainosApi = {
       { ownerMembershipId },
       { silentErrorToast: true } as Record<string, unknown>,
     ),
+  claimEngagementOwner: (engagementId: string) =>
+    requestClient.post<{ id: string; ownerMembershipId: string | null; updatedAt: string }>(
+      `/followup/engagements/${encodeURIComponent(engagementId)}/claim`,
+      {},
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
   getMemberWeeklySummary: (params: { icpId?: string; week?: string } = {}) =>
     requestClient.get<MemberWeeklySummaryView>(
       '/followup/reports/weekly-summary',

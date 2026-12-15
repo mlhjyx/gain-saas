@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import type { DraftHandoff, OutreachDraftView } from '#/api/gainos';
+import type { DraftHandoff, MembersResponse, OutreachDraftView } from '#/api/gainos';
 import type { DraftChoice, PreferredRecipientMatch } from './draft-handoff';
 
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { formatDateTime } from '@gain-saas/shared';
 import { Alert, Button, Checkbox, Select, Skeleton } from 'ant-design-vue';
+import { failureText, gainosApi } from '#/api/gainos';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import { feedback } from '#/feedback';
 import { GROWTH_PAGE_HIDDEN } from '#/feature-flags';
 import { $t } from '#/locales';
 import { loadDraftHandoff, outreachRoute } from './draft-handoff';
@@ -23,8 +26,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   change: [choice: DraftChoice | null];
   delivery: [qualifiedLeadId: string | undefined];
+  ownerChanged: [ownerMembershipId: string | null];
 }>();
+const route = useRoute();
 const router = useRouter();
+const { isAdmin, ensureLoaded } = useWorkspaceAccess();
 const handoff = ref<DraftHandoff | null>(null);
 const requested = ref<string>();
 const recipientIndex = ref<number>();
@@ -33,8 +39,45 @@ const needsConfirmation = computed(() => handoff.value?.source?.productIcpVersio
 const loading = ref(false);
 const error = ref('');
 const preferredRecipientMismatch = ref(false);
+const members = ref<MembersResponse['members']>([]);
+const membersLoaded = ref(false);
+const membersLoading = ref(false);
+const ownerBusy = ref(false);
+const ownerError = ref('');
+const assignOpen = ref(false);
+const assignTargetId = ref<string | undefined>(undefined);
 const selected = computed(() => handoff.value?.selected);
 const issue = computed(() => error.value || handoff.value?.issue);
+const canClaim = computed(() =>
+  !props.locked &&
+  handoff.value?.issue !== 'paused' &&
+  Boolean(selected.value?.engagementId) &&
+  (selected.value?.ownerState === 'unassigned' || selected.value?.ownerState === 'inactive'),
+);
+const canAssign = computed(() =>
+  !props.locked && isAdmin.value && Boolean(selected.value?.engagementId),
+);
+const ownerMemberLabel = computed(() => {
+  const id = selected.value?.ownerMembershipId;
+  if (!id) return '';
+  return members.value.find((m) => m.id === id)?.email ?? id.slice(0, 8);
+});
+const memberOptions = computed(() =>
+  members.value.map((m) => ({
+    value: m.id,
+    label: m.role === 'admin' ? `${m.email} (${$t('gainos.members.roleAdmin')})` : m.email,
+  })),
+);
+const issueMessage = computed(() => {
+  const code = issue.value;
+  if (!code) return '';
+  if (code === 'admin') {
+    const state = selected.value?.ownerState;
+    if (state === 'unassigned' || state === 'inactive') return $t('followup.claimOrAssignToDraft');
+    if (state === 'assigned') return $t('followup.assignedToOther');
+  }
+  return $t('followup.' + code);
+});
 const options = computed(() => handoff.value?.options.map(item => ({
   value: item.id, label: [formatDateTime(item.createdAt), item.icpId?.slice(0, 8), item.id.slice(0, 8)].filter(Boolean).join(' · '),
 })) ?? []);
@@ -119,8 +162,13 @@ async function load(qualifiedLeadId?: string, first = false) {
       return;
     }
     handoff.value = data;
+    ownerError.value = '';
+    assignOpen.value = false;
     requested.value = data.selected?.qualifiedLeadId ?? qualifiedLeadId ?? (data.options.length === 1 ? data.options[0]?.id : undefined);
     emit('delivery', requested.value);
+    if (data.selected?.ownerState === 'assigned' && !membersLoaded.value) {
+      void loadMembers();
+    }
     if (!props.pickRecipient || data.issue || !data.source) return;
     const draft = props.fixedDraft;
     if (draft?.followupTouch) {
@@ -154,9 +202,79 @@ async function load(qualifiedLeadId?: string, first = false) {
   }
 }
 
+async function loadMembers(force = false) {
+  if (membersLoading.value || (membersLoaded.value && !force)) return;
+  membersLoading.value = true;
+  try {
+    const res = await gainosApi.members();
+    members.value = Array.isArray(res?.members) ? res.members : [];
+    membersLoaded.value = true;
+  } catch {
+    // 成员列表拉取失败不阻断交付卡片展示，指派时可再试。
+  } finally {
+    membersLoading.value = false;
+  }
+}
+
+async function claimOwner() {
+  const engagementId = selected.value?.engagementId;
+  if (!engagementId || ownerBusy.value || props.locked) return;
+  ownerBusy.value = true;
+  ownerError.value = '';
+  try {
+    const updated = await gainosApi.claimEngagementOwner(engagementId);
+    assignOpen.value = false;
+    feedback.message.success($t('followup.ownerActions.claimed'));
+    emit('ownerChanged', updated.ownerMembershipId);
+    await load(requested.value);
+  } catch (cause) {
+    const failure = failureText(cause);
+    ownerError.value = failure.title;
+    if (failure.code === 'ENGAGEMENT_ALREADY_ASSIGNED') {
+      await load(requested.value);
+    }
+  } finally {
+    ownerBusy.value = false;
+  }
+}
+
+function openAssign() {
+  if (!canAssign.value || ownerBusy.value) return;
+  ownerError.value = '';
+  assignTargetId.value = selected.value?.ownerMembershipId ?? undefined;
+  assignOpen.value = true;
+  void loadMembers(true);
+}
+
+async function submitAssign(targetId: string | null) {
+  const engagementId = selected.value?.engagementId;
+  if (!engagementId || !canAssign.value || ownerBusy.value) return;
+  ownerBusy.value = true;
+  ownerError.value = '';
+  try {
+    const updated = await gainosApi.assignEngagementOwner(engagementId, targetId);
+    assignOpen.value = false;
+    feedback.message.success($t(targetId ? 'followup.ownerActions.assigned' : 'followup.ownerActions.cleared'));
+    emit('ownerChanged', updated.ownerMembershipId);
+    await load(requested.value);
+  } catch (cause) {
+    ownerError.value = failureText(cause).title;
+  } finally {
+    ownerBusy.value = false;
+  }
+}
+
+onMounted(() => {
+  void ensureLoaded();
+});
 watch(() => [props.leadId, props.qualifiedLeadId, props.refreshKey] as const,
   (_, prior) => void load(prior && prior[0] === props.leadId && prior[1] === props.qualifiedLeadId
     ? requested.value : props.qualifiedLeadId, !prior), { immediate: true });
+watch(() => route.query.tab, (nextTab, prevTab) => {
+  if (!props.pickRecipient && prevTab === 'people' && nextTab !== 'people') {
+    void load(requested.value);
+  }
+});
 onBeforeUnmount(() => { sequence++; });
 </script>
 
@@ -191,7 +309,80 @@ onBeforeUnmount(() => { sequence++; });
         <span v-if="handoff.source?.buyerRoles?.length">{{ $t('followup.targetRoles', { roles: handoff.source.buyerRoles.join(' · ') }) }}</span>
         <span v-if="handoff.source?.productRefs?.length === 0">{{ $t('followup.historical') }}</span>
         <span v-if="selected.roles.length">{{ $t('followup.roles', { roles: selected.roles.join(' · ') }) }}</span>
-        <span>{{ $t('followup.owner.' + selected.ownerState, { member: selected.ownerMembershipId?.slice(0, 8) }) }}</span>
+        <div class="flex flex-wrap items-center gap-2" data-gs="delivery-owner-row">
+          <span data-gs="delivery-owner-status">
+            {{ $t('followup.owner.' + selected.ownerState, { member: ownerMemberLabel }) }}
+          </span>
+          <Button
+            v-if="canClaim"
+            size="small"
+            type="primary"
+            :loading="ownerBusy"
+            data-gs="claim-engagement-owner"
+            @click="claimOwner"
+          >
+            {{ $t('followup.ownerActions.claim') }}
+          </Button>
+          <Button
+            v-if="canAssign && !assignOpen"
+            size="small"
+            :disabled="ownerBusy"
+            data-gs="open-assign-engagement-owner"
+            @click="openAssign"
+          >
+            {{ $t(selected.ownerState === 'unassigned' || selected.ownerState === 'inactive'
+              ? 'followup.ownerActions.assign'
+              : 'followup.ownerActions.reassign') }}
+          </Button>
+        </div>
+        <div
+          v-if="canAssign && assignOpen"
+          class="flex flex-wrap items-center gap-2 rounded border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-2"
+          data-gs="assign-owner-panel"
+        >
+          <Select
+            v-model:value="assignTargetId"
+            class="min-w-[180px] flex-1"
+            size="small"
+            :loading="membersLoading"
+            :options="memberOptions"
+            :placeholder="$t('followup.ownerActions.selectMember')"
+            :aria-label="$t('followup.ownerActions.selectMember')"
+            show-search
+            option-filter-prop="label"
+            data-gs="assign-owner-select"
+          />
+          <Button
+            size="small"
+            type="primary"
+            :disabled="!assignTargetId"
+            :loading="ownerBusy"
+            data-gs="confirm-assign-engagement-owner"
+            @click="submitAssign(assignTargetId ?? null)"
+          >
+            {{ $t('followup.ownerActions.confirmAssign') }}
+          </Button>
+          <Button
+            v-if="selected.ownerMembershipId"
+            size="small"
+            :disabled="ownerBusy"
+            data-gs="clear-engagement-owner"
+            @click="submitAssign(null)"
+          >
+            {{ $t('followup.ownerActions.clearOwner') }}
+          </Button>
+          <Button size="small" :disabled="ownerBusy" @click="assignOpen = false">
+            {{ $t('followup.ownerActions.cancel') }}
+          </Button>
+        </div>
+        <Alert
+          v-if="ownerError"
+          :message="ownerError"
+          type="error"
+          role="alert"
+          show-icon
+          data-gs="owner-action-error"
+        />
         <span>{{ $t('followup.expiry', { date: formatDateTime(selected.validUntil) || '—', revision: selected.contactRevision ?? $t('followup.original') }) }}</span>
         <span v-if="handoff.liveValidUntil && handoff.liveValidUntil !== selected.validUntil">
           {{ $t('followup.liveExpiry', { date: formatDateTime(handoff.liveValidUntil) }) }}
@@ -213,7 +404,7 @@ onBeforeUnmount(() => { sequence++; });
       <span v-else-if="requested" class="text-[var(--gs-fg-muted)]">
         {{ $t('followup.requested', { id: requested.slice(0, 8) }) }}
       </span>
-      <Alert v-if="issue" :message="$t('followup.' + issue)" type="warning" role="status" show-icon data-gs="delivery-reason" />
+      <Alert v-if="issue" :message="issueMessage" type="warning" role="status" show-icon data-gs="delivery-reason" />
       <template v-if="!issue && handoff?.source && recipients.length">
         <Checkbox
           v-if="pickRecipient && needsConfirmation" :checked="confirmed" :disabled="locked"

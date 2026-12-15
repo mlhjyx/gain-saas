@@ -1,7 +1,8 @@
-import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { EngineHttp } from '../bff/engine-http.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
+import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -81,9 +82,30 @@ function emailValue(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
-function containsCompanyEmail(value: unknown, email: string): boolean {
-  return records(value).some(channel => channel.channel === 'email' &&
-    channel.status === 'VALID' && emailValue(channel.value) === email);
+function containsCompanyEmail(value: unknown, buyerCompanyId: string, email: string): boolean {
+  return records(value).some(channel => {
+    const itemCompanyId = followupUuid(channel.company_id ?? channel.companyId);
+    return channel.channel === 'email' &&
+      channel.email_type !== 'personal' &&
+      channel.status === 'VALID' &&
+      channel.subject_verified !== false &&
+      (!itemCompanyId || itemCompanyId === buyerCompanyId) &&
+      !channel.review &&
+      followupRecord(channel.suppression)?.suppressed !== true &&
+      emailValue(channel.value) === email;
+  });
+}
+
+/** 快照仅核对是否为同一公司邮箱（值与归属一致），核验状态以实时包为准。 */
+function containsDeliveredCompanyEmail(value: unknown, buyerCompanyId: string, email: string): boolean {
+  return records(value).some(channel => {
+    const itemCompanyId = followupUuid(channel.company_id ?? channel.companyId);
+    return channel.channel === 'email' &&
+      channel.email_type !== 'personal' &&
+      channel.subject_verified !== false &&
+      (!itemCompanyId || itemCompanyId === buyerCompanyId) &&
+      emailValue(channel.value) === email;
+  });
 }
 
 function hasDeliveredContact(snapshot: Record<string, unknown>, id: string): boolean {
@@ -110,6 +132,7 @@ export class FollowupDraftEvidenceService {
     private readonly signer: EngineTokenSigner,
     private readonly crypto: PiiCryptoService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly audit?: AuditService,
   ) {}
 
   async select(
@@ -134,7 +157,8 @@ export class FollowupDraftEvidenceService {
     const keyring = this.crypto.requireKeyring();
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
       original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto,
-      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined);
+      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined,
+      this.audit);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     // S-160：成员仅能为自己获分配（ownerState === 'mine'）的跟进交付写草稿；保留 #408 后台发信服务身份。
@@ -335,14 +359,14 @@ export class FollowupDraftEvidenceService {
       companyName: draft.companyName, countryCode: draft.countryCode,
     }, draft.contactRef, email, touch.delivery);
     const pkg = await this.readPackage(touch.delivery);
-    if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, email)) rejectLink();
+    if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, touch.delivery.engagement.buyerCompanyId, email)) rejectLink();
     return { ...verified, touchId: touch.id };
   }
 
   requireCurrentLink(selection: Selection & { delivery: ProjectedDelivery }, email: string) {
     const snapshot = checkedSnapshot(selection.delivery);
     if (selection.contactId ? !hasDeliveredContact(snapshot, selection.contactId)
-      : !containsCompanyEmail(snapshot.company_channels, email)) rejectLink();
+      : !containsDeliveredCompanyEmail(snapshot.company_channels, selection.delivery.engagement.buyerCompanyId, email)) rejectLink();
   }
 
   async recheckDraft(tx: Prisma.TransactionClient, workspaceId: string, selection: VerifiedSelection) {
