@@ -213,11 +213,6 @@ function triggerMediaPicker() {
           :placeholder="$t('gainosChannels.publishing.textRequired')"
           @input="(e) => emit('inputCustomText', (e.target as HTMLTextAreaElement).value)"
         ></textarea>
-        <div class="flex justify-end">
-          <Button size="small" type="link" :disabled="busy" @click="emit('toggleCustomText', false)">
-            {{ $t('gainosChannels.publishing.restoreSharedText') }}
-          </Button>
-        </div>
       </template>
     </div>
 

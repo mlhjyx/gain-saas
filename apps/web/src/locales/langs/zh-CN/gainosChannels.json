@@ -174,7 +174,21 @@
     "reviewInvalid": "内容或设置已变化，请检查后再确认发布。",
     "tiktokAccountRequired": "该 TikTok 账号尚未连接，请先在渠道账号设置中连接或重新授权。",
     "moveUp": "上移",
-    "moveDown": "下移"
+    "moveDown": "下移",
+    "bgStarted": "已转入后台发布，你可以继续其他操作。",
+    "bgTrayTitle": "后台发布队列",
+    "bgTrayActive": "后台发布中（{count}）",
+    "bgTrayDone": "已提交发布（{count}）",
+    "bgTrayFailed": "发布提交失败（{count}）",
+    "bgTrayCollapse": "收起",
+    "bgTrayClose": "关闭",
+    "bgJobTargets": "{count} 个发布目标",
+    "bgStageUploading": "上传素材 {done}/{total}",
+    "bgStageSubmitting": "正在提交发布任务…",
+    "bgStageAccepted": "已受理，正在发布",
+    "bgStageFailed": "提交失败",
+    "bgViewHistory": "查看发布记录",
+    "bgRetry": "重试"
   },
   "history": {
     "title": "发布记录",
@@ -240,7 +254,13 @@
     "contentTypeVideo": "视频",
     "errorReason": "错误原因：{reason}",
     "deleteErrorReason": "删帖失败原因：{reason}",
-    "warning": "供应商警告：{warning}"
+    "warning": "供应商警告：{warning}",
+    "deletePost": "删除帖子",
+    "dateRangeSep": "至",
+    "metricViewsLabel": "浏览",
+    "metricLikesLabel": "赞",
+    "metricCommentsLabel": "评论",
+    "metricSharesLabel": "分享"
   },
   "settings": {
     "title": "渠道账号",

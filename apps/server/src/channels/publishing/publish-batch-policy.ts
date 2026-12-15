@@ -20,11 +20,11 @@ export {
 
 export const PUBLISH_BATCH_POLICY = Symbol('PUBLISH_BATCH_POLICY');
 export const MAX_BATCH_TARGETS = 20;
-export const FACEBOOK_MULTI_PAGE_TARGET_LIMIT = 2;
+export const FACEBOOK_MULTI_PAGE_TARGET_LIMIT = MAX_BATCH_TARGETS;
 
-/** 空间能力开启 Facebook 多 Page 时该平台允许 2 个目标；其余平台仍为单目标。 */
-export function providerTargetLimit(provider: string, facebookMultiPage: boolean): number {
-  return provider === 'facebook' && facebookMultiPage ? FACEBOOK_MULTI_PAGE_TARGET_LIMIT : 1;
+/** Facebook 默认开放多 Page 同发（上限与单批总目标一致）；其余平台当前仍为单目标。 */
+export function providerTargetLimit(provider: string, _facebookMultiPage = true): number {
+  return provider === 'facebook' ? FACEBOOK_MULTI_PAGE_TARGET_LIMIT : 1;
 }
 
 export const TIKTOK_PRIVACY_LEVELS = Object.freeze([

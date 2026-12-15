@@ -174,7 +174,21 @@
     "reviewInvalid": "The content or settings changed. Check them and confirm again.",
     "tiktokAccountRequired": "This TikTok account is not connected. Connect or reauthorize it in channel settings first.",
     "moveUp": "Move up",
-    "moveDown": "Move down"
+    "moveDown": "Move down",
+    "bgStarted": "Publishing in the background. You can keep working.",
+    "bgTrayTitle": "Background publishing",
+    "bgTrayActive": "Publishing ({count})",
+    "bgTrayDone": "Submitted ({count})",
+    "bgTrayFailed": "Submission failed ({count})",
+    "bgTrayCollapse": "Collapse",
+    "bgTrayClose": "Close",
+    "bgJobTargets": "{count} targets",
+    "bgStageUploading": "Uploading media {done}/{total}",
+    "bgStageSubmitting": "Submitting publish batch…",
+    "bgStageAccepted": "Accepted · delivering",
+    "bgStageFailed": "Failed",
+    "bgViewHistory": "View history",
+    "bgRetry": "Retry"
   },
   "history": {
     "title": "Publish history",
@@ -240,7 +254,13 @@
     "contentTypeVideo": "Video",
     "errorReason": "Reason: {reason}",
     "deleteErrorReason": "Delete failed: {reason}",
-    "warning": "Provider warning: {warning}"
+    "warning": "Provider warning: {warning}",
+    "deletePost": "Delete post",
+    "dateRangeSep": "to",
+    "metricViewsLabel": "Views",
+    "metricLikesLabel": "Likes",
+    "metricCommentsLabel": "Comments",
+    "metricSharesLabel": "Shares"
   },
   "settings": {
     "title": "Channel accounts",

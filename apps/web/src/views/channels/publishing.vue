@@ -33,6 +33,7 @@ import { useChannelRefresh } from '#/composables/use-channel-refresh';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 
@@ -63,6 +64,7 @@ const route = useRoute();
 const router = useRouter();
 const { ensureLoaded, isAdmin } = useWorkspaceAccess();
 const { capabilities, maxTargetsOf, providers, publishing, refresh: refreshCapabilities } = useChannelCapabilities();
+const socialPublishQueue = useSocialPublishQueueStore();
 
 interface PlatformIntent {
   accountIds: string[];
@@ -137,7 +139,6 @@ let tiktokRequest = 0;
 let sharedProbeToken = 0;
 let igCropRenderSeq = 0;
 let igProbeSeq = 0;
-let justPublished = false;
 const probeTokens: Partial<Record<PublishingProvider, number>> = {};
 
 const publishingProviders: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
@@ -233,11 +234,6 @@ function localError(message: string): LocalError {
   const error: LocalError = new Error(message);
   error.local = true;
   return error;
-}
-
-function localMessage(error: unknown): string {
-  const value = error as LocalError | undefined;
-  return value?.local === true && error instanceof Error ? error.message : '';
 }
 
 function publishingProvider(provider: string): provider is PublishingProvider {
@@ -1573,37 +1569,6 @@ function review() {
   confirming.value = true;
 }
 
-async function sha256Hex(file: File) {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
-  return [...digest].map((part) => part.toString(16).padStart(2, '0')).join('');
-}
-
-async function uploadMediaOnce(
-  uploads: Map<File, { id: string; verified: boolean }>,
-  item: SelectedMedia,
-): Promise<string> {
-  let record = uploads.get(item.file);
-  if (!record) {
-    const sha = await sha256Hex(item.file);
-    const metadata = item.kind === 'video'
-      ? {
-        ...(item.durationSec === undefined ? {} : { durationMs: Math.round(item.durationSec * 1000) }),
-        ...(item.height === undefined ? {} : { height: item.height }),
-        ...(item.width === undefined ? {} : { width: item.width }),
-      }
-      : {};
-    const asset = await channelsApi.declareAsset(item.file, sha, item.kind, metadata);
-    record = { id: asset.id, verified: false };
-    uploads.set(item.file, record);
-  }
-  if (!record.verified) {
-    const uploaded = await channelsApi.uploadAsset(record.id, item.file);
-    if (uploaded.status !== 'verified') throw localError($t('gainosChannels.errors.asset'));
-    record.verified = true;
-  }
-  return record.id;
-}
-
 function resetAfterPublish() {
   text.value = '';
   clearAllMedia();
@@ -1611,10 +1576,12 @@ function resetAfterPublish() {
   selectedForms.value = {};
   pinnedForms.value = {};
   providerOptions.value = {};
+  reviewed.clear();
   intent.value = null;
 }
 
-async function confirmPublish() {
+/** 冻结发布意图并交由全局后台发布队列执行：立即关闭弹窗释放焦点，不阻断用户继续操作。 */
+function confirmPublish() {
   const value = intent.value;
   if (!value || busy.value) return;
   if (!canReview.value || !sameIntent(value, currentPlatforms())) {
@@ -1622,53 +1589,42 @@ async function confirmPublish() {
     actionError.value = $t('gainosChannels.publishing.reviewInvalid');
     return;
   }
-  busy.value = true;
+  const previewText = value.commonText || value.platforms.find((p) => p.text)?.text || '';
+  socialPublishQueue.enqueue({
+    commonText: value.commonText,
+    evidenceDraftId: value.evidenceDraftId,
+    idempotencyKey: value.key,
+    platforms: value.platforms.map((platform) => ({
+      accountIds: [...platform.accountIds],
+      media: platform.media.map((item) => ({
+        durationSec: item.durationSec,
+        file: item.file,
+        height: item.height,
+        kind: item.kind,
+        width: item.width,
+      })),
+      options: { ...platform.options },
+      provider: platform.provider,
+    })),
+    previewText,
+    uploads: value.uploads,
+  });
+  confirming.value = false;
   actionError.value = '';
-  try {
-    const platformAssetIds: Record<string, string[]> = {};
-    const platformOptions: Record<string, PublishOptionsMap> = {};
-    for (const platform of value.platforms) {
-      const ids: string[] = [];
-      for (const item of platform.media) {
-        ids.push(await uploadMediaOnce(value.uploads, item));
-      }
-      platformAssetIds[platform.provider] = ids;
-      platformOptions[platform.provider] = platform.options;
-    }
-    const accountIds = value.platforms.flatMap((platform) => platform.accountIds);
-    if (intent.value !== value || !sameIntent(value, currentPlatforms())) {
-      throw localError($t('gainosChannels.publishing.reviewInvalid'));
-    }
-    const receipt = await channelsApi.publish(
-      accountIds,
-      value.commonText,
-      platformAssetIds,
-      platformOptions,
-      value.key,
-      value.evidenceDraftId,
-    );
-    confirming.value = false;
-    justPublished = true;
-    resetAfterPublish();
-    feedback.message.success($t('gainosChannels.publishing.accepted'));
-    await router.push({ path: '/publishing/history', query: { batchId: receipt.batchId } });
-  } catch (error) {
-    actionError.value = localMessage(error) || channelError(error);
-  } finally {
-    busy.value = false;
-  }
+  resetAfterPublish();
+  feedback.message.success($t('gainosChannels.publishing.bgStarted'));
 }
 
 // —— 防丢稿保护（路由离开 + 浏览器关闭提示） ——
 
 function onBeforeUnload(event: BeforeUnloadEvent) {
-  if (!isDirty.value || justPublished) return;
+  if (!isDirty.value) return;
   event.preventDefault();
   event.returnValue = '';
 }
 
 onBeforeRouteLeave(() => {
-  if (!isDirty.value || justPublished) return true;
+  if (!isDirty.value) return true;
   return new Promise<boolean>((resolve) => {
     feedback.confirm({
       cancelText: $t('gainosChannels.publishing.unsavedLeaveCancel'),
