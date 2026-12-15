@@ -1407,6 +1407,16 @@ export const ENGINE_ERROR_COPY = {
       next: 'Refresh to view the current owner, or ask a workspace administrator to reassign it.',
     },
   },
+  ENGAGEMENT_NOT_CLAIMABLE: {
+    title: '当前跟进状态不可领取',
+    why: '该跟进已暂停或已关闭，不能直接自助领取。',
+    next: '请先核查跟进档案状态或联系空间管理员处理。',
+    en: {
+      title: 'This follow-up cannot be claimed',
+      why: 'The engagement is paused or closed and cannot be self-claimed.',
+      next: 'Check the engagement status or contact a workspace administrator.',
+    },
+  },
   LOOKUP_ALREADY_EXECUTING: {
     title: '该联系人查找请求正在执行中',
     why: '已有管理员触发了本次付费查找，系统已锁定请求以防重复扣费。',

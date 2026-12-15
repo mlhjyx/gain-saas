@@ -866,7 +866,14 @@ export class OutreachEmailsService {
         target: created.id,
         detail: {
           batchId: created.batchId,
-          ...(selection ? { deliveryId: selection.deliveryId } : { unbound: true }),
+          ...(selection
+            ? {
+                deliveryId: selection.deliveryId,
+                ...(selection.contactPointId
+                  ? { recipientKind: 'contact', contactPointId: selection.contactPointId }
+                  : { recipientKind: 'company_channel' }),
+              }
+            : { unbound: true }),
           ...(visibility === 'private' ? { visibility } : {}),
         },
       });

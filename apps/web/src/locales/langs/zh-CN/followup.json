@@ -57,7 +57,6 @@
   "admin": "请由管理员核验收件人并关联草稿。",
   "claimOrAssignToDraft": "请先领取本条跟进，或由管理员指派负责人后再建稿。",
   "assignedToOther": "该跟进已由其他成员负责，仅负责人或管理员可建稿。",
-  "personalContactAdminOnly": "当前交付仅含具名个人邮箱，请由管理员核验收件人并建稿。",
   "inactiveOwner": "请先核对本空间内的负责人。",
   "noEmail": "暂无已核实的收件邮箱。请先核验联系人或公司渠道。",
   "suppressed": "有收件地址已退订或停联，不能选用。",

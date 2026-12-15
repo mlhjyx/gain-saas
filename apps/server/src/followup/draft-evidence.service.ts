@@ -1,7 +1,8 @@
-import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { EngineHttp } from '../bff/engine-http.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
+import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -131,6 +132,7 @@ export class FollowupDraftEvidenceService {
     private readonly signer: EngineTokenSigner,
     private readonly crypto: PiiCryptoService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly audit?: AuditService,
   ) {}
 
   async select(
@@ -155,7 +157,8 @@ export class FollowupDraftEvidenceService {
     const keyring = this.crypto.requireKeyring();
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
       original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto,
-      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined);
+      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined,
+      this.audit);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     // S-160：成员仅能为自己获分配（ownerState === 'mine'）的跟进交付写草稿；保留 #408 后台发信服务身份。

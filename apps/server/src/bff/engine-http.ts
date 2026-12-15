@@ -8,6 +8,7 @@ import type { SaasRole } from '../service/engine-token.signer.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { publicErrorCode, publicRequestId } from '../shared/http-error.js';
+import { followupUuid } from '../followup/delivery-projection.js';
 
 /**
  * 引擎调用(SD7):BFF 内现铸 ≤60s RS256 token(workspace claim + 角色),调 /api/v1/*。
@@ -124,6 +125,39 @@ export class EngineHttp {
       cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5_000),
     });
     return { status: res.status, body: await res.json().catch(() => null), headers: res.headers };
+  }
+
+  /**
+   * 负责人 2026-12-15 决定：仅在 SaaS 服务端已核实成员为该跟进显式负责人
+   * （resolveMemberLeadAssignment.assigned 且包含当前 engagementId）后，调用引擎单线索读接口
+   * 读取该交付快照内已核实个人邮箱候选项；使用只读 saas-event-consumer 角色并记录实际成员 subjectId，
+   * 绝不授予 admin/contact-discovery scope 或放开公司联系人全列表代理。
+   */
+  async readAssignedLeadContacts(
+    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
+    leadId: string,
+  ): Promise<EngineCallResult> {
+    if (!followupUuid(leadId)) {
+      throw new Error('ASSIGNED_LEAD_ID_INVALID');
+    }
+    const token = await this.signer.mint({
+      subjectId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      roles: ['saas-event-consumer'],
+    });
+    const url = new URL(`/api/v1/leads/${encodeURIComponent(leadId.toLowerCase())}`, this.config.ENGINE_ORIGIN);
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'error',
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    const contentType = res.headers.get('content-type') ?? 'application/json';
+    const headers = Object.fromEntries(res.headers.entries());
+    if (contentType.includes('application/json')) {
+      return { status: res.status, body: await res.json().catch(() => ({})), contentType, headers };
+    }
+    return { status: res.status, body: {}, contentType, headers };
   }
 
   async openStream(

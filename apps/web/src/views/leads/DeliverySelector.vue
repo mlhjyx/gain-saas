@@ -50,6 +50,7 @@ const selected = computed(() => handoff.value?.selected);
 const issue = computed(() => error.value || handoff.value?.issue);
 const canClaim = computed(() =>
   !props.locked &&
+  handoff.value?.issue !== 'paused' &&
   Boolean(selected.value?.engagementId) &&
   (selected.value?.ownerState === 'unassigned' || selected.value?.ownerState === 'inactive'),
 );
@@ -74,7 +75,6 @@ const issueMessage = computed(() => {
     const state = selected.value?.ownerState;
     if (state === 'unassigned' || state === 'inactive') return $t('followup.claimOrAssignToDraft');
     if (state === 'assigned') return $t('followup.assignedToOther');
-    if (state === 'mine') return $t('followup.personalContactAdminOnly');
   }
   return $t('followup.' + code);
 });

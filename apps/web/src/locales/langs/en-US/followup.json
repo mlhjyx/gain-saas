@@ -57,7 +57,6 @@
   "admin": "An administrator must verify the recipient and link the draft.",
   "claimOrAssignToDraft": "Claim this follow-up or ask an administrator to assign an owner before drafting.",
   "assignedToOther": "This follow-up is owned by another member. Only the owner or an administrator can draft.",
-  "personalContactAdminOnly": "Only named personal email contacts are available for this delivery. Ask an administrator to verify and draft.",
   "inactiveOwner": "Check the engagement owner in this workspace.",
   "noEmail": "No verified email is available. Review the contact or company channels.",
   "suppressed": "An address has opted out or is blocked and cannot be used.",
