@@ -21,6 +21,30 @@ export interface ErrorCopy {
 
 export const ENGINE_ERROR_COPY = {
   ...SAAS_ERROR_COPY,
+  IMAGE_REVIEW_INVALID: {
+    title: '无法提交核验', why: '核验依据或状态不匹配。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Cannot submit review', why: 'The evidence or status is inconsistent.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_REVIEW_FORBIDDEN: {
+    title: '没有核验权限', why: '需要管理员或当前线索的负责人处理。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Review not allowed', why: 'Only the administrator or the assigned owner can review this contact.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_CONTACT_NOT_FOUND: {
+    title: '未找到可核验的渠道', why: '此渠道已更新或不可见。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Contact unavailable', why: 'This channel changed or is no longer visible.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_REVIEW_CONFLICT: {
+    title: '渠道状态已变化', why: '此渠道可能已由其他人核验。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Contact changed', why: 'Another reviewer may have changed this contact.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  TOKEN_SCOPE_INVALID: {
+    title: '本次授权不可用', why: '操作与授权范围不符。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Authorization unavailable', why: 'The action is outside the granted scope.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_REVIEW_UNCERTAIN: {
+    title: '尚未确认保存结果', why: '未收到完整的核验结果。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Review result unknown', why: 'The response was incomplete.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
   UNKNOWN: {
     title: '操作没有成功',
     why: '系统暂时无法完成请求。',

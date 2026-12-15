@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
-import { conflict, forbidden } from './purchase-command.js';
+import { conflict, forbidden, missing } from './purchase-command.js';
 
 export type Tx = Prisma.TransactionClient;
 
@@ -42,6 +42,16 @@ export async function actorForWrite(tx: Tx, ctx: TenantRequestContext) {
       FOR SHARE`;
   if (session.length !== 1) forbidden();
   return { id: member.id, admin: member.role === 'admin' };
+}
+
+// Resolve only from a persisted project under the caller's workspace lock.
+export async function intakeSeller(tx: Tx, workspaceId: string, defaultSeller: string, projectId?: string) {
+  if (!projectId) return defaultSeller;
+  const project = await tx.purchaseProject.findFirst({
+    where: { workspaceId, id: projectId }, select: { sellerCompanyId: true },
+  });
+  if (!project) missing();
+  return project.sellerCompanyId;
 }
 
 export function requireActive(mode: string | undefined) {

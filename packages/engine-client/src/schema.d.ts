@@ -332,7 +332,7 @@ export interface paths {
         put?: never;
         /**
          * 批量查询邮箱的四态与可触达动作（服务令牌）
-         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
+         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；目标市场规则由 d3Policy 返回，发送端另行检查退订与禁联。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
          */
         post: operations["ContactEligibilityController_check_v1"];
         delete?: never;
@@ -500,8 +500,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）
-         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
+         * 写入建档事实或更新已生效档案的产品选择
+         * @description ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -1640,6 +1640,26 @@ export interface paths {
         get: operations["DiscoveryController_getCompany_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/leads/{leadId}/image-contacts/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工核对本线索的公司渠道和图片联系方式，不调用外部验真服务
+         * @description 成员须持 SaaS 核实本人负责后签发的单次操作授权。公布号码只可标无效，确认归属请使用 assign-contact。
+         */
+        post: operations["DiscoveryController_reviewImageContact_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3396,6 +3416,8 @@ export interface components {
             force: boolean;
         };
         OnboardingFactsDto: {
+            /** @description 读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。 */
+            expectedVersion?: number;
             /** @description 企业名称 */
             name?: string;
             /**
@@ -3769,7 +3791,9 @@ export interface components {
             } | null;
             /** @description 最近一次重新解析作废并由新结果替换的旧版待审条数 */
             retiredDraftCount?: number;
-            /** @description 重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」） */
+            /** @description 最近一次重新解析作废的升级前（B1-12 上线前）旧链路遗留待审条数 */
+            legacyRetiredDraftCount?: number;
+            /** @description 重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换，其中 M 条为升级前旧版待审」） */
             retiredDraftNotice?: string | null;
             /** Format: date-time */
             factsExtractedAt?: string | null;
@@ -8941,6 +8965,11 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
                                 /** @enum {string} */
                                 review?: "PENDING";
                                 /** @enum {string} */
@@ -8970,6 +8999,17 @@ export interface operations {
                                 };
                             }[];
                             publishedNumbers?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PUBLISHED_NUMBER";
                                 /** Format: uuid */
@@ -9035,6 +9075,17 @@ export interface operations {
                             }[];
                             /** @description 公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出 */
                             unifiedContactMethods?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PERSON" | "COMPANY";
                                 /** Format: uuid */
@@ -9100,6 +9151,76 @@ export interface operations {
                         };
                     };
                 };
+            };
+        };
+    };
+    DiscoveryController_reviewImageContact_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    targetId: string;
+                    /** @enum {string} */
+                    kind: "company" | "personal" | "published";
+                    /** @enum {string} */
+                    decision: "VALID" | "INVALID";
+                    /** @enum {string} */
+                    expectedStatus: "PENDING" | "VALID";
+                    /** @enum {string} */
+                    basis: "official_image" | "independent_source" | "direct_confirmation" | "incorrect_reading" | "no_longer_valid";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            status: "VALID" | "INVALID";
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description 复核依据或操作无效 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 缺少负责人授权或管理权限 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 线索或同公司可复核渠道不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 渠道状态已变化，请刷新 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -10900,6 +11021,11 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
                                 /** @enum {string} */
                                 review?: "PENDING";
                                 /** @enum {string} */
@@ -10930,6 +11056,17 @@ export interface operations {
                             }[];
                             /** @description 公司级全渠道统一读视图（仅 COMPANY 级，不含任何具名联系人 PII） */
                             unifiedContactMethods?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PERSON" | "COMPANY";
                                 /** Format: uuid */
