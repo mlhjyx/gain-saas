@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import CompanyReviewList from './company-review-list.vue';
 /**
  * 线索快审抽屉（PR-UI2：520px 右侧 GsDrawer）：
  * 在 /leads 列表页点击任意买家行滑出，不跳页即可查看：
@@ -24,6 +26,8 @@ import DeliverySelector from './DeliverySelector.vue';
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadReviewPane from './lead-review-pane.vue';
 import {
+  canDialCompanyPhone,
+  contactPhoneHref,
   deliveredCompanyPackage,
   companyContactPaths,
   companyPublicProfiles,
@@ -67,6 +71,7 @@ const emit = defineEmits<{
 const pkg = ref<LeadPackage | null>(null);
 const pkgLoading = ref(false);
 const pkgError = ref<string | null>(null);
+const { isAdmin } = useWorkspaceAccess();
 const contactSummaryAllowed = computed(() => Boolean(
   pkg.value && !['sanctions_hold', 'suppressed'].includes(props.lead?.queue ?? '') &&
   hasPublicContactAccess(pkg.value),
@@ -202,9 +207,9 @@ const channels = computed(() => {
   if (!record || !contactSummaryAllowed.value) {
     return { emails: [], forms: [], phones: [], socials: [] };
   }
-  const values = record.company_channels ?? [];
+  const values = (record.company_channels ?? []).filter(row => !row.review && row.status === 'VALID' && !row.suppression?.suppressed);
   const emails = new Set(values.filter((item) => item.channel === 'email' && item.value).map((item) => item.value));
-  const phones = new Set(values.filter((item) => item.channel === 'phone' && item.value).map((item) => item.value));
+  const phones = new Set((record.company_channels ?? []).filter(canDialCompanyPhone).map((item) => item.value));
   return {
     emails: [...emails].slice(0, 3),
     forms: companyContactPaths(record).slice(0, 2).map((item) => item.url),
@@ -354,12 +359,13 @@ const hasChannels = computed(
             {{ $t('gainos.leads.namedContactEmailStatus', { status: namedEmailStatus }) }}
           </GsTag>
         </div>
+        <CompanyReviewList v-if="pkg && contactSummaryAllowed" :lead="pkg" :admin="isAdmin" @refresh="loadPackage" />
         <div v-if="hasChannels" class="qd-channels">
           <Tag v-for="email in channels.emails" :key="email" :bordered="false" class="qd-chip">
             {{ email }}
           </Tag>
           <Tag v-for="phone in channels.phones" :key="phone" :bordered="false" class="qd-chip">
-            {{ phone }}
+            <a :href="contactPhoneHref(phone)">{{ phone }}</a>
           </Tag>
           <a
             v-for="social in channels.socials"

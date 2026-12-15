@@ -4,7 +4,7 @@ import { type Readable, Transform } from 'node:stream';
 import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
-import type { SaasRole } from '../service/engine-token.signer.js';
+import type { ImageContactReview, SaasRole } from '../service/engine-token.signer.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { publicErrorCode, publicRequestId } from '../shared/http-error.js';
@@ -116,6 +116,24 @@ export class EngineHttp {
     // 非 JSON(周报 CSV)按原始字节透传:res.text() 按 fetch 规范吞掉 UTF-8 BOM,
     // 浏览器下载的 CSV 在 Excel 里会中文乱码。Buffer 原样交给 res.send。
     return { status: res.status, body: Buffer.from(await res.arrayBuffer()), contentType, headers };
+  }
+
+  async reviewImageContact(tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
+    leadId: string, input: ImageContactReview): Promise<EngineCallResult> {
+    const path = '/leads/' + encodeURIComponent(leadId) + '/image-contacts/review';
+    if (tenant.role === 'admin') {
+      return this.call(tenant, 'POST', path, { body: input, redirect: 'error', timeoutMs: 10_000 });
+    }
+    const token = await this.signer.mintAssignedImageReview(tenant.workspaceId, tenant.userId, leadId, input);
+    const response = await fetch(new URL('/api/v1' + path, this.config.ENGINE_ORIGIN), {
+      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000),
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    return {
+      status: response.status, body: await response.json().catch(() => null),
+      headers: Object.fromEntries(response.headers.entries()), contentType: 'application/json',
+    };
   }
 
   async executionAdmission(workspaceId: string, planId: string, attemptId: string, digest: string) {

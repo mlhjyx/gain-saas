@@ -36,7 +36,7 @@ export function publishedNumberActionAvailable(
   action: PublishedNumberAction,
 ): boolean {
   return hasPublicContactAccess(lead) && row.companyId.toLowerCase() === lead.company.canonical_company_id.toLowerCase() &&
-    row.outreachMode === 'MANUAL_DIRECT' && !row.suppression.suppressed &&
+    !row.review && row.outreachMode === 'MANUAL_DIRECT' && !row.suppression.suppressed &&
     (row.publishedCategory !== 'UNVERIFIED' || Boolean(safePublicUrl(row.sourceUrl))) &&
     publishedNumberActionValue(row, action) !== null;
 }

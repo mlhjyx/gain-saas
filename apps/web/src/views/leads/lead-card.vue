@@ -423,23 +423,12 @@ function onMenu(info: MenuClickInfo): void {
         <Tag v-if="channelSummary.decisionMakerCount > 0" :bordered="false" class="lead-channel-chip">
           {{ $t('gainos.leads.channelDecisionMakers', { count: channelSummary.decisionMakerCount }) }}
         </Tag>
-        <a
-          v-if="channelSummary.emails.length > 0 && t0CardVerdict.channels.mailto.allowed"
-          class="lead-channel-link"
-          :href="`mailto:${channelSummary.emails[0]}`"
-          :title="channelSummary.emails.join(', ')"
-        >
+        <!-- Summary values have no per-address verification or delivery status. -->
+        <span v-if="channelSummary.emails.length" class="lead-channel-muted" :title="channelSummary.emails.join(', ')">
           {{ channelSummary.emails[0] }}
           <span v-if="channelSummary.emails.length > 1" class="lead-channel-more">
             +{{ channelSummary.emails.length - 1 }}
           </span>
-        </a>
-        <span
-          v-else-if="channelSummary.emails.length > 0"
-          class="lead-channel-muted"
-          :title="$t('gainos.leads.t0.cardMailtoRestricted')"
-        >
-          {{ channelSummary.emails[0] }}
         </span>
         <a
           v-if="channelSummary.phones.length > 0"
@@ -463,16 +452,9 @@ function onMenu(info: MenuClickInfo): void {
         >
           {{ social.label }}
         </a>
-        <a
-          v-if="channelSummary.forms.length > 0 && channelPrimaryForm"
-          class="lead-channel-link"
-          :href="channelPrimaryForm"
-          rel="noreferrer"
-          target="_blank"
-          :title="channelSummary.forms.join(', ')"
-        >
+        <span v-if="channelPrimaryForm" class="lead-channel-muted" :title="channelSummary.forms.join(', ')">
           {{ $t('gainos.leads.channelFormCount', { count: channelSummary.forms.length }) }}
-        </a>
+        </span>
         <RouterLink
           class="lead-channel-t0"
           data-gs="lead-quick-outreach"
