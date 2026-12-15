@@ -2,15 +2,14 @@
  * GainOS 业务 API(BFF 路由表透传；错误已由 request.ts 统一解包/映射,PRD §14)。
  * 字段命名跟随引擎 OpenAPI(packages/engine-client);未知字段一律防御性可选。
  */
-import type { operations } from '@gain-saas/engine-client';
+import type { components, operations } from '@gain-saas/engine-client';
 import type {
   ChannelSuppressionStatus,
   WorkspaceSuppressionChannelType,
 } from '@gain-saas/shared';
 
 import type {
-  SellerDocumentManualSpotCheckPage,
-  SellerDocumentPagePreview,
+  SellerDocumentPageProgress,
   SellerDocumentParsedMeta,
 } from './seller-documents-upload';
 
@@ -95,20 +94,12 @@ export interface CompanyClaimDocumentSource {
   pageImageAvailable?: boolean;
 }
 
-export interface CompanyClaimGroup {
-  groupKey: string;
-  groupBy: 'page' | 'series';
-  label: string;
-  documentId: string | null;
-  documentFilename: string | null;
-  pageNumber: number | null;
-  pages: number[];
-  pageImageUrl: string | null;
-  pageImageAvailable: boolean;
-  totalCount: number;
-  visualCount: number;
+// ClaimDto.documentSource 在合同中仍是空对象，保留页面使用的来源详情。
+export type CompanyClaimGroup = Omit<components['schemas']['ClaimGroupDto'], 'claims'> & {
   claims: CompanyClaim[];
-}
+};
+export type RetrySellerDocumentOptions = components['schemas']['RetrySellerDocumentDto'];
+export type VisualReviewOptions = Pick<components['schemas']['ClaimTransitionDto'], 'visualReviewConfirmed'>;
 
 /** 企业事实（引擎 Claim）：只有「已通过」的事实会进入买家画像设计。 */
 export interface CompanyClaim {
@@ -1279,7 +1270,8 @@ export interface CompanyProfileSuggestion {
   createdAt: string;
 }
 
-export interface SellerDocument {
+export interface SellerDocument extends SellerDocumentPageProgress,
+  Pick<components['schemas']['SellerDocumentDto'], 'retiredDraftCount' | 'retiredDraftNotice'> {
   id: string;
   companyId?: string;
   filename: string;
@@ -1290,15 +1282,6 @@ export interface SellerDocument {
   chunkCount?: number;
   processingErrorCode?: string | null;
   parsedMeta?: Record<string, unknown> | null;
-  failedPages?: number[];
-  manualSpotCheckPages?: SellerDocumentManualSpotCheckPage[];
-  pagePreviews?: SellerDocumentPagePreview[];
-  storedPageImages?: number[];
-  autoRecoveryPending?: boolean;
-  autoRecoveryAt?: string | null;
-  recoveryInProgress?: boolean;
-  retiredDraftCount?: number;
-  retiredDraftNotice?: string | null;
   createdAt?: string;
 }
 
@@ -1619,7 +1602,7 @@ export const gainosApi = {
       `/companies/${companyId}/seller-documents/search`,
       { params: { q, limit }, silentErrorToast: true } as Record<string, unknown>,
     ),
-  retrySellerDocument: (documentId: string, options?: { mode?: 'failed_pages' | 'full_reparse' }) =>
+  retrySellerDocument: (documentId: string, options?: RetrySellerDocumentOptions) =>
     requestClient.post<SellerDocument>(
       `/seller-documents/${documentId}/retry`,
       options?.mode ? { mode: options.mode } : {},
@@ -1694,8 +1677,8 @@ export const gainosApi = {
     requestClient.get<CompanyClaim[]>(`/companies/${companyId}/claims`, {
       params: status ? { status } : {},
     }),
-  claimGroups: (companyId: string, groupBy: 'page' | 'series' = 'page', status?: string) =>
-    requestClient.get<CompanyClaimGroup[]>(`/companies/${companyId}/claims/groups`, {
+  claimGroups: (companyId: string, groupBy: CompanyClaimGroup['groupBy'] = 'page', status?: string) =>
+    requestClient.get<CompanyClaimGroup[] | { data: CompanyClaimGroup[] }>(`/companies/${companyId}/claims/groups`, {
       params: { groupBy, ...(status ? { status } : {}) },
     }),
   /** P5：从公司档案（注册引导字段/产品）生成待审事实草稿（幂等）。 */
@@ -1707,7 +1690,7 @@ export const gainosApi = {
   approveClaim: (
     claimId: string,
     expectedVersion?: number,
-    options?: { silentErrorToast?: boolean; visualReviewConfirmed?: boolean },
+    options?: VisualReviewOptions & { silentErrorToast?: boolean },
   ) =>
     requestClient.post<CompanyClaim>(
       `/claims/${claimId}/approve`,

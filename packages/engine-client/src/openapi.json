@@ -6631,7 +6631,7 @@
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF/Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。"
+        "description": "为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。"
       }
     },
     "/api/v1/companies/{companyId}/seller-documents/{documentId}/commit": {
@@ -6745,7 +6745,7 @@
             "bearer": []
           }
         ],
-        "summary": "浏览器直传：把文件字节经引擎写入暂存对象（presign 主机对浏览器不可达时的中转）",
+        "summary": "浏览器直传：流式写入暂存对象（不把 200MB 文件整段读进 API 内存）",
         "tags": [
           "Seller Documents"
         ],
@@ -7363,6 +7363,67 @@
         "description": "流式代理下载资料原文件：校验 workspace 隔离与状态（ready/queued/processing；未完成返回 409 SELLER_DOCUMENT_NOT_READY，缺失或跨租户 404，对象存储不可用 503），不暴露内网 MinIO 地址。需要 acquisition:read。"
       }
     },
+    "/api/v1/seller-documents/{documentId}/pages/{pageNumber}/image": {
+      "get": {
+        "operationId": "SellerDocumentsController_getPageImage_v1",
+        "parameters": [
+          {
+            "name": "documentId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "pageNumber",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "渲染后的单页 JPEG 图片字节流",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "页码不合法（INVALID_PAGE_NUMBER）"
+          },
+          "404": {
+            "description": "资料不存在、已软删、属其他 workspace 或该页未保存图片"
+          },
+          "503": {
+            "description": "对象存储暂时不可用（SELLER_DOCUMENTS_STORAGE_UNAVAILABLE）"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "流式读取已渲染的 PDF 原页图片（租户隔离，供成组审核与预览对照）",
+        "tags": [
+          "Seller Documents"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ],
+        "description": "按页流式读取已渲染存档的 PDF 原页图片（image/jpeg），供成组审核与已完成页预览对照原页使用。强制校验 workspace 隔离、文档未软删及页码范围（跨租户、已删除或该页未存档均返回 404，非法页码返回 400），文档删除后随清理管线一并物理擦除。需要 acquisition:read。"
+      }
+    },
     "/api/v1/seller-documents/{documentId}/retry": {
       "post": {
         "operationId": "SellerDocumentsController_retry_v1",
@@ -7376,6 +7437,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrySellerDocumentDto"
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "",
@@ -7401,14 +7472,14 @@
             "bearer": []
           }
         ],
-        "summary": "重试失败或排队中的资料解析",
+        "summary": "重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析",
         "tags": [
           "Seller Documents"
         ],
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "重试解析：仅 failed_terminal 或 queued 状态可调用，重置错误码后重新入队（202）。需要 acquisition:write。"
+        "description": "重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。"
       }
     },
     "/api/v1/companies/{companyId}/seller-documents/{documentId}/chunks/{seq}": {
@@ -7727,6 +7798,77 @@
           "acquisition:review"
         ],
         "description": "手工录入一条企业事实（KNW-001 手工路径）。它与自动抽取的事实走同一套审批生命周期，初始状态为待审。"
+      }
+    },
+    "/api/v1/companies/{companyId}/claims/groups": {
+      "get": {
+        "operationId": "ClaimController_listGroups_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "groupBy",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "page",
+                "series"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ClaimGroupDto"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "按页或按系列分组列出企业事实（附原页图片引用与识图待核计数）",
+        "tags": [
+          "Claims"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ],
+        "description": "按页（groupBy=page，默认）或按产品系列/事实分类（groupBy=series）成组返回企业事实，附带原页图接口引用、是否已存档可用与组内识图待核条目数；支持 ?status=NEEDS_REVIEW 等过滤，非法 groupBy 返回 400 VALIDATION_ERROR。需要 acquisition:read。"
       }
     },
     "/api/v1/claims/{claimId}/approve": {
@@ -27424,15 +27566,95 @@
           },
           "size": {
             "type": "number",
-            "description": "字节数（≤50MB，txt/md ≤10MB）",
+            "description": "字节数（PDF ≤200MB，Office ≤50MB，txt/md ≤10MB）",
             "minimum": 1,
-            "maximum": 52428800
+            "maximum": 209715200
           }
         },
         "required": [
           "filename",
           "mime",
           "size"
+        ]
+      },
+      "SellerDocumentPagePreviewDto": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "number",
+            "minimum": 1
+          },
+          "topic": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "hasTextLayer": {
+            "type": "boolean"
+          },
+          "productsCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "factsCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "sampleModels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sampleFacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hasImage": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "done",
+              "failed"
+            ]
+          },
+          "failureReason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page",
+          "topic",
+          "hasTextLayer",
+          "productsCount",
+          "factsCount",
+          "sampleModels",
+          "sampleFacts",
+          "status"
+        ]
+      },
+      "SellerDocumentManualSpotCheckPageDto": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "number",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "page",
+          "reason"
         ]
       },
       "SellerDocumentDto": {
@@ -27487,10 +27709,75 @@
           "chunkCount": {
             "type": "number"
           },
+          "totalPages": {
+            "type": "number"
+          },
+          "completedPages": {
+            "type": "number"
+          },
+          "failedPages": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "pageStatus": {
+            "type": "string",
+            "enum": [
+              "reading",
+              "analyzing",
+              "partial",
+              "complete",
+              "failed"
+            ]
+          },
+          "pagePreviews": {
+            "description": "已完成页的只读抽取预览（非正式待审事实；整份读完后才生成正式待审）",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SellerDocumentPagePreviewDto"
+            }
+          },
+          "manualSpotCheckPages": {
+            "description": "读取失败且需人工抽检的页码及原因（文档级状态，不生成可审批待审事实）",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SellerDocumentManualSpotCheckPageDto"
+            }
+          },
+          "storedPageImages": {
+            "description": "已保存渲染原页图片的页码列表（供预览与成组审核展示）",
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "autoRecoveryPending": {
+            "type": "boolean",
+            "description": "是否已安排延时自动补读瞬时失败页"
+          },
+          "autoRecoveryAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "recoveryInProgress": {
+            "type": "boolean",
+            "description": "是否正在执行失败页增量补读"
+          },
           "parsedMeta": {
             "type": "object",
             "additionalProperties": true,
             "nullable": true
+          },
+          "retiredDraftCount": {
+            "type": "number",
+            "description": "最近一次重新解析作废并由新结果替换的旧版待审条数"
+          },
+          "retiredDraftNotice": {
+            "type": "string",
+            "nullable": true,
+            "description": "重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」）"
           },
           "factsExtractedAt": {
             "type": "string",
@@ -27592,6 +27879,19 @@
           "uploadId",
           "parts"
         ]
+      },
+      "RetrySellerDocumentDto": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "failed_pages",
+              "full_reparse"
+            ],
+            "description": "已就绪 PDF 的重读模式：failed_pages 仅增量补读失败页（不改动已批准事实与版本）；full_reparse 整份重新解析（保留已批准事实存档，生成新版待审）"
+          }
+        }
       },
       "DocumentChunkViewDto": {
         "type": "object",
@@ -27955,6 +28255,88 @@
           "createdAt"
         ]
       },
+      "ClaimGroupDto": {
+        "type": "object",
+        "properties": {
+          "groupKey": {
+            "type": "string",
+            "description": "稳定分组键（按页或按系列）"
+          },
+          "groupBy": {
+            "type": "string",
+            "enum": [
+              "page",
+              "series"
+            ],
+            "description": "分组方式"
+          },
+          "label": {
+            "type": "string",
+            "description": "分组显示标题（页码或产品系列/事实分类）"
+          },
+          "documentId": {
+            "type": "string",
+            "nullable": true,
+            "format": "uuid",
+            "description": "来源文档 ID（非文档事实为 null）"
+          },
+          "documentFilename": {
+            "type": "string",
+            "nullable": true,
+            "description": "来源文档文件名"
+          },
+          "pageNumber": {
+            "type": "number",
+            "nullable": true,
+            "description": "主展示页码（用于加载原页图片）"
+          },
+          "pages": {
+            "description": "该组涉及的全部页码（升序去重）",
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "pageImageUrl": {
+            "type": "string",
+            "nullable": true,
+            "description": "原页图片接口路径（有存档页图时返回）"
+          },
+          "pageImageAvailable": {
+            "type": "boolean",
+            "description": "原页图片是否已存档可用"
+          },
+          "totalCount": {
+            "type": "number",
+            "description": "组内事实总条数"
+          },
+          "visualCount": {
+            "type": "number",
+            "description": "组内识图待核（vision_ocr / vision_transcribed）条目数"
+          },
+          "claims": {
+            "description": "组内事实列表",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClaimDto"
+            }
+          }
+        },
+        "required": [
+          "groupKey",
+          "groupBy",
+          "label",
+          "documentId",
+          "documentFilename",
+          "pageNumber",
+          "pages",
+          "pageImageUrl",
+          "pageImageAvailable",
+          "totalCount",
+          "visualCount",
+          "claims"
+        ]
+      },
       "ClaimTransitionDto": {
         "type": "object",
         "properties": {
@@ -27962,6 +28344,10 @@
             "type": "number",
             "description": "乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本）",
             "minimum": 1
+          },
+          "visualReviewConfirmed": {
+            "type": "boolean",
+            "description": "成组通过含识图条目时，管理员已完成对照原页图片的二次确认标记（记入审批审计记录）"
           }
         }
       },

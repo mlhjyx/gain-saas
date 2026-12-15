@@ -693,7 +693,7 @@ export interface paths {
         put?: never;
         /**
          * 为卖家资料上传签发短时 presigned PUT（校验类型与配额）
-         * @description 为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF/Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。
+         * @description 为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。
          */
         post: operations["SellerCompanyDocumentsController_presign_v1"];
         delete?: never;
@@ -731,7 +731,7 @@ export interface paths {
         };
         get?: never;
         /**
-         * 浏览器直传：把文件字节经引擎写入暂存对象（presign 主机对浏览器不可达时的中转）
+         * 浏览器直传：流式写入暂存对象（不把 200MB 文件整段读进 API 内存）
          * @description 仅 pending_upload 状态可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小。写入后照常调用 commit 校验并入队。
          */
         put: operations["SellerCompanyDocumentsController_uploadContent_v1"];
@@ -906,6 +906,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/seller-documents/{documentId}/pages/{pageNumber}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 流式读取已渲染的 PDF 原页图片（租户隔离，供成组审核与预览对照）
+         * @description 按页流式读取已渲染存档的 PDF 原页图片（image/jpeg），供成组审核与已完成页预览对照原页使用。强制校验 workspace 隔离、文档未软删及页码范围（跨租户、已删除或该页未存档均返回 404，非法页码返回 400），文档删除后随清理管线一并物理擦除。需要 acquisition:read。
+         */
+        get: operations["SellerDocumentsController_getPageImage_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/seller-documents/{documentId}/retry": {
         parameters: {
             query?: never;
@@ -916,8 +936,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 重试失败或排队中的资料解析
-         * @description 重试解析：仅 failed_terminal 或 queued 状态可调用，重置错误码后重新入队（202）。需要 acquisition:write。
+         * 重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析
+         * @description 重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。
          */
         post: operations["SellerDocumentsController_retry_v1"];
         delete?: never;
@@ -1004,6 +1024,26 @@ export interface paths {
          * @description 手工录入一条企业事实（KNW-001 手工路径）。它与自动抽取的事实走同一套审批生命周期，初始状态为待审。
          */
         post: operations["ClaimController_createManual_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/claims/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按页或按系列分组列出企业事实（附原页图片引用与识图待核计数）
+         * @description 按页（groupBy=page，默认）或按产品系列/事实分类（groupBy=series）成组返回企业事实，附带原页图接口引用、是否已存档可用与组内识图待核条目数；支持 ?status=NEEDS_REVIEW 等过滤，非法 groupBy 返回 400 VALIDATION_ERROR。需要 acquisition:read。
+         */
+        get: operations["ClaimController_listGroups_v1"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3670,8 +3710,27 @@ export interface components {
              * @example application/pdf
              */
             mime: string;
-            /** @description 字节数（≤50MB，txt/md ≤10MB） */
+            /** @description 字节数（PDF ≤200MB，Office ≤50MB，txt/md ≤10MB） */
             size: number;
+        };
+        SellerDocumentPagePreviewDto: {
+            page: number;
+            topic: string;
+            summary?: string;
+            hasTextLayer: boolean;
+            productsCount: number;
+            factsCount: number;
+            sampleModels: string[];
+            sampleFacts: string[];
+            hasImage?: boolean;
+            /** @enum {string} */
+            status: "done" | "failed";
+            failureReason?: string;
+        };
+        SellerDocumentManualSpotCheckPageDto: {
+            page: number;
+            reason: string;
+            note?: string;
         };
         SellerDocumentDto: {
             /** Format: uuid */
@@ -3688,9 +3747,30 @@ export interface components {
             status: "pending_upload" | "committing" | "queued" | "processing" | "ready" | "failed_terminal" | "rejected" | "deleted";
             processingErrorCode?: string | null;
             chunkCount: number;
+            totalPages?: number;
+            completedPages?: number;
+            failedPages?: number[];
+            /** @enum {string} */
+            pageStatus?: "reading" | "analyzing" | "partial" | "complete" | "failed";
+            /** @description 已完成页的只读抽取预览（非正式待审事实；整份读完后才生成正式待审） */
+            pagePreviews?: components["schemas"]["SellerDocumentPagePreviewDto"][];
+            /** @description 读取失败且需人工抽检的页码及原因（文档级状态，不生成可审批待审事实） */
+            manualSpotCheckPages?: components["schemas"]["SellerDocumentManualSpotCheckPageDto"][];
+            /** @description 已保存渲染原页图片的页码列表（供预览与成组审核展示） */
+            storedPageImages?: number[];
+            /** @description 是否已安排延时自动补读瞬时失败页 */
+            autoRecoveryPending?: boolean;
+            /** Format: date-time */
+            autoRecoveryAt?: string | null;
+            /** @description 是否正在执行失败页增量补读 */
+            recoveryInProgress?: boolean;
             parsedMeta?: {
                 [key: string]: unknown;
             } | null;
+            /** @description 最近一次重新解析作废并由新结果替换的旧版待审条数 */
+            retiredDraftCount?: number;
+            /** @description 重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」） */
+            retiredDraftNotice?: string | null;
             /** Format: date-time */
             factsExtractedAt?: string | null;
             /** Format: date-time */
@@ -3722,6 +3802,13 @@ export interface components {
             uploadId: string;
             /** @description 已上传分片清单 */
             parts: components["schemas"]["MultipartCompletedPartDto"][];
+        };
+        RetrySellerDocumentDto: {
+            /**
+             * @description 已就绪 PDF 的重读模式：failed_pages 仅增量补读失败页（不改动已批准事实与版本）；full_reparse 整份重新解析（保留已批准事实存档，生成新版待审）
+             * @enum {string}
+             */
+            mode?: "failed_pages" | "full_reparse";
         };
         DocumentChunkViewDto: {
             /** Format: uuid */
@@ -3838,9 +3925,43 @@ export interface components {
             /** @description 文档来源当前可用性；非文档 Claim 为 null。UNAVAILABLE 时不返回历史原句。 */
             documentSource?: Record<string, never> | null;
         };
+        ClaimGroupDto: {
+            /** @description 稳定分组键（按页或按系列） */
+            groupKey: string;
+            /**
+             * @description 分组方式
+             * @enum {string}
+             */
+            groupBy: "page" | "series";
+            /** @description 分组显示标题（页码或产品系列/事实分类） */
+            label: string;
+            /**
+             * Format: uuid
+             * @description 来源文档 ID（非文档事实为 null）
+             */
+            documentId: string | null;
+            /** @description 来源文档文件名 */
+            documentFilename: string | null;
+            /** @description 主展示页码（用于加载原页图片） */
+            pageNumber: number | null;
+            /** @description 该组涉及的全部页码（升序去重） */
+            pages: number[];
+            /** @description 原页图片接口路径（有存档页图时返回） */
+            pageImageUrl: string | null;
+            /** @description 原页图片是否已存档可用 */
+            pageImageAvailable: boolean;
+            /** @description 组内事实总条数 */
+            totalCount: number;
+            /** @description 组内识图待核（vision_ocr / vision_transcribed）条目数 */
+            visualCount: number;
+            /** @description 组内事实列表 */
+            claims: components["schemas"]["ClaimDto"][];
+        };
         ClaimTransitionDto: {
             /** @description 乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本） */
             expectedVersion?: number;
+            /** @description 成组通过含识图条目时，管理员已完成对照原页图片的二次确认标记（记入审批审计记录） */
+            visualReviewConfirmed?: boolean;
         };
         CreateManualClaimDto: {
             /**
@@ -7117,6 +7238,50 @@ export interface operations {
             };
         };
     };
+    SellerDocumentsController_getPageImage_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                documentId: string;
+                pageNumber: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 渲染后的单页 JPEG 图片字节流 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": string;
+                };
+            };
+            /** @description 页码不合法（INVALID_PAGE_NUMBER） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 资料不存在、已软删、属其他 workspace 或该页未保存图片 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 对象存储暂时不可用（SELLER_DOCUMENTS_STORAGE_UNAVAILABLE） */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     SellerDocumentsController_retry_v1: {
         parameters: {
             query?: never;
@@ -7126,7 +7291,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RetrySellerDocumentDto"];
+            };
+        };
         responses: {
             202: {
                 headers: {
@@ -7268,6 +7437,32 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["ClaimDto"];
+                    };
+                };
+            };
+        };
+    };
+    ClaimController_listGroups_v1: {
+        parameters: {
+            query?: {
+                groupBy?: "page" | "series";
+                status?: string;
+            };
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ClaimGroupDto"][];
                     };
                 };
             };
