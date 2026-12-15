@@ -77,7 +77,7 @@ import { isRunInProgress } from '../runs/sourcing-navigation';
 
 import DecisionMakerCard from './DecisionMakerCard.vue';
 import DeliverySelector from './DeliverySelector.vue';
-import { outreachRoute } from './draft-handoff';
+import { draftStaleLabels, outreachRoute } from './draft-handoff';
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadCompanyChannels from './lead-company-channels.vue';
 import LeadContactCompany from './lead-contact-company.vue';
@@ -1105,7 +1105,7 @@ async function load(options: { background?: boolean } = {}): Promise<void> {
     if (!background) {
       draftError.value = null;
       draft.value = null;
-      if (outreachVisible.value) void loadDraft();
+      if (outreachVisible.value || tab.value === 'outcomes') void loadDraft();
       void loadCompanyIntel(leadPackage?.company?.canonical_company_id);
     }
     void loadInspectorContacts({ silent: background });
@@ -1133,7 +1133,9 @@ async function loadDraft(): Promise<void> {
   draftLoading.value = true;
   draftError.value = null;
   try {
-    const existing = await gainosApi.outreachDrafts(leadId.value).catch(() => null);
+    const id = leadId.value;
+    const existing = await gainosApi.outreachDrafts(id);
+    if (id !== leadId.value || disposed) return;
     if (existing && typeof existing === 'object') {
       draft.value = existing;
       draftOriginalOpen.value = false;
@@ -1151,7 +1153,10 @@ async function generateDraft(): Promise<void> {
   draftLoading.value = true;
   draftError.value = null;
   try {
-    draft.value = await gainosApi.outreachDraft(leadId.value);
+    const id = leadId.value;
+    const generated = await gainosApi.outreachDraft(id);
+    if (id !== leadId.value || disposed) return;
+    draft.value = generated;
     draftOriginalOpen.value = false;
   } catch (err) {
     draftError.value = failureText(err);
@@ -1187,14 +1192,7 @@ const canPreviewDraft = computed(
 const draftIsPreview = computed(() => draft.value?.preview === true);
 const draftTranslationPending = computed(() => draft.value?.translationStatus === 'pending_review');
 const draftIsStale = computed(() => draft.value?.stale === true && !draftIsPreview.value);
-const draftStaleReasonLabels = computed(() => {
-  const reasons = Array.isArray(draft.value?.staleReasons) ? draft.value.staleReasons : [];
-  return reasons.map((reason) => {
-    const key = `gainos.leads.draftStaleReasons.${reason}` as Parameters<typeof $t>[0];
-    const translated = $t(key);
-    return translated === key ? reason : translated;
-  });
-});
+const draftStaleReasonLabels = computed(() => draftStaleLabels(draft.value?.staleReasons));
 
 function sanitizeDraftPart(part: string): string {
   const pendingNames = derivedPendingContactNames.value;
@@ -1242,7 +1240,30 @@ function openDraftOriginal(): void {
   draftOriginalOpen.value = true;
 }
 
+async function currentDraft(checkPanel = false): Promise<boolean> {
+  if (draftLoading.value || draftIsStale.value) return false;
+  if (!checkPanel && (!draft.value || draftIsPreview.value)) return true;
+  const id = leadId.value;
+  const previous = draft.value;
+  try {
+    const latest = await gainosApi.outreachDrafts(id);
+    if (disposed || leadId.value !== id || draft.value !== previous) return false;
+    if (checkPanel && (!previous || previous.preview) && !latest) return true;
+    if (!latest || !previous || latest.stale || latest.id !== previous.id || latest.version !== previous.version ||
+        latest.body !== previous.body || latest.subject !== previous.subject) {
+      draft.value = latest;
+      if (!latest?.stale) draftError.value = { title: $t('gainos.leads.draftRecheck') };
+      return false;
+    }
+    return true;
+  } catch {
+    draftError.value = { title: $t('gainos.leads.draftRecheck') };
+    return false;
+  }
+}
+
 async function copyDraft(): Promise<void> {
+  if (!(await currentDraft())) return;
   try {
     await navigator.clipboard.writeText(draftText.value);
     copied.value = true;
@@ -1385,7 +1406,8 @@ async function reviewSanctions(kind: 'cleared_false_positive' | 'confirmed_true_
 }
 
 const selectedQualification = ref<string>();
-function goOutreach(): void {
+async function goOutreach(): Promise<void> {
+  if (!(await currentDraft())) return;
   void router.push(outreachRoute(leadId.value, selectedQualification.value));
 }
 
@@ -1648,7 +1670,7 @@ onUnmounted(() => {
 });
 
 watch(tab, (next) => {
-  if (outreachVisible.value && !draft.value) void loadDraft();
+  if ((outreachVisible.value || next === 'outcomes') && !draft.value && !draftLoading.value) void loadDraft();
   if (!pkg.value) return;
   void load({ background: true });
   if (next === 'people') {
@@ -2342,7 +2364,7 @@ watch(leadId, () => {
                       <pre class="lead-draft">{{ draftText }}</pre>
                     </template>
                     <div class="mt-3 flex flex-wrap items-center gap-2">
-                      <Button @click="copyDraft">
+                      <Button :disabled="draftIsStale || draftLoading" @click="copyDraft">
                         {{ copied ? $t('gainos.leads.copied') : $t('gainos.leads.copy') }}
                       </Button>
                       <Button
@@ -2385,7 +2407,7 @@ watch(leadId, () => {
                     <Button size="small" @click="router.push('/opportunities')">
                       {{ $t('gainos.leads.outcomesQgos') }}
                     </Button>
-                    <Button v-if="!GROWTH_PAGE_HIDDEN" size="small" @click="goOutreach">
+                    <Button v-if="!GROWTH_PAGE_HIDDEN" size="small" :disabled="draftIsStale || draftLoading" @click="goOutreach">
                       {{ $t('gainos.leads.outcomesOutreach') }}
                     </Button>
                   </Space>
@@ -2395,6 +2417,17 @@ watch(leadId, () => {
                   {{ $t('gainosB4.leadsDetail.outcomes.timelineSubtitle') }}
                 </p>
 
+                <Alert
+                  v-if="draftIsStale"
+                  :message="draftStaleReasonLabels.join('；') || $t('gainos.leads.draftStaleDesc')"
+                  class="mt-3"
+                  type="warning"
+                  show-icon
+                >
+                  <template #action>
+                    <Button size="small" @click="tab = 'draft'">{{ $t('gainos.leads.draftRegenerateAction') }}</Button>
+                  </template>
+                </Alert>
                 <Alert
                   v-if="outcomesPartialError"
                   :message="$t('gainosB4.leadsDetail.outcomes.partialNotice')"
@@ -2443,7 +2476,11 @@ watch(leadId, () => {
             ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
-            :draft="draftIsPreview ? null : draft"
+            :draft="draftIsPreview || draftIsStale ? null : draft"
+            :check-draft="currentDraft"
+            :draft-stale="draftIsStale"
+            :draft-busy="draftLoading"
+            @show-draft="tab = 'draft'"
             :is-admin="isAdmin"
             :pkg="channelPackage ?? pkg"
             :show-company-review="tab !== 'package'"

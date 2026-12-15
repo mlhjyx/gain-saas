@@ -2,6 +2,24 @@ import type { DraftHandoff, HandoffRecipient, Lead, OutreachDraftInput } from '#
 import { failureText, gainosApi } from '#/api/gainos';
 import { $t } from '#/locales';
 
+export function draftStaleLabels(reasons: unknown): string[] {
+  const labels = new Set<string>();
+  for (const reason of Array.isArray(reasons) ? reasons : []) {
+    switch (reason) {
+      case 'draft_rules_updated':
+      case 'referenced_claim_updated':
+      case 'referenced_claim_changed_or_revoked':
+      case 'referenced_offering_updated':
+      case 'referenced_offering_changed_or_removed':
+        labels.add($t(`gainos.leads.draftStaleReasons.${reason}` as Parameters<typeof $t>[0]));
+        break;
+      default:
+        labels.add($t('gainos.leads.draftStaleDesc'));
+    }
+  }
+  return [...labels];
+}
+
 export const CONFIRMED_RECOMMENDED_STATUSES = ['QUALIFIED', 'CONTACTED', 'CONVERTED'] as const;
 const CONFIRMED_STATUS_SET = new Set<string>(CONFIRMED_RECOMMENDED_STATUSES);
 

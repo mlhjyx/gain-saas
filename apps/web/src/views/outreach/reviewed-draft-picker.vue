@@ -25,7 +25,7 @@ const names = { email: '邮件', whatsapp: 'WhatsApp 回复', social: '公开社
       </article>
     </details>
     <p v-if="active" role="status">已选 {{ active.products.join('、') || '公司资料' }} · 版本 {{ active.versions.join('、') }} · 稿件 {{ active.id.slice(-8) }}</p>
-    <p v-if="edited" role="alert">内容已改，原复核失效。请到公司资料重新核对，或清空后手写。</p>
+    <p v-if="edited" role="alert">收件人、渠道或内容已变更，原复核失效。请重新核对后选稿。</p>
     <button v-if="active || edited" type="button" :disabled="disabled" @click="emit('clear')">清空稿件</button>
   </section>
 </template>

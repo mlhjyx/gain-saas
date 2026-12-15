@@ -599,12 +599,17 @@ export class OutreachBatchService {
     input: OutreachDraftInput,
     contactRef: string,
     email: string,
+    draftId?: string,
   ) {
     if (input.origin !== 'delivery' || !input.source || !input.deliveryId || !input.engagementId) {
       conflict('FOLLOWUP_SOURCE_REQUIRED', '请从已采纳的买家线索选择交付和收件人');
     }
     if (!this.followup) conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
-    return this.followup.select(tenant, input, contactRef, email);
+    const selection = await this.followup.select(tenant, input, contactRef, email);
+    const review = input.evidenceDraftId ? undefined :
+      await this.followup.reviewEmail(tenant, selection, input.body.trim(),
+        draftId ? await this.evidence.previousEmailClaims(tenant.workspaceId, draftId) : []);
+    return { ...selection, review };
   }
 
   /** S-18：可选来源核验。未关联线索草稿返回 null（允许保存草稿，提交/发送前仍强检来源）。 */
@@ -613,9 +618,10 @@ export class OutreachBatchService {
     input: OutreachDraftInput,
     contactRef: string,
     email: string,
+    draftId?: string,
   ) {
     if (!isBoundDraftInput(input)) return null;
-    return this.selectFollowup(tenant, input, contactRef, email);
+    return this.selectFollowup(tenant, input, contactRef, email, draftId);
   }
 
   /** S-160：成员仅能修改/删除/提交自己的私有草稿；管理员可操作工作空间草稿及已提审草稿。 */
@@ -697,7 +703,7 @@ export class OutreachBatchService {
         const clear = this.decryptDraft(tenant.workspaceId, created);
         const attachments = validatedAttachments ?? [];
         if (selection) {
-          await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds);
+          await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds, selection.review);
         }
         return clear;
       });
@@ -739,6 +745,7 @@ export class OutreachBatchService {
       input,
       normalized.contactRef,
       normalized.recipientEmail,
+      draftId,
     );
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockFollowupProjection(tx, tenant.workspaceId);
@@ -826,7 +833,7 @@ export class OutreachBatchService {
       const clear = this.decryptDraft(tenant.workspaceId, saved);
       const attachments = validatedAttachments ?? await emailAttachments(tx, tenant.workspaceId, batchId, draftId);
       if (selection) {
-        await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds);
+        await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds, selection.review);
       }
       return clear;
     });

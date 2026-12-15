@@ -76,6 +76,10 @@ export function useReviewedComposer(
     if (active.value && active.value.text !== value) invalidate();
     if (!value.trim()) edited.value = false;
   }, { flush: 'sync' });
-  watch([identity, seller, target], clear, { flush: 'sync' });
-  return { identity, options, active, edited, evidenceDraftId, choose, clear, invalidate };
+  watch([identity, seller], clear, { flush: 'sync' });
+  watch(target, () => {
+    if (companyId?.() && seller.value && seller.value !== companyId()) clear();
+    else invalidate();
+  }, { flush: 'sync' });
+  return { identity, options, active, edited, evidenceDraftId, choose, clear, invalidate, seller: computed(() => seller.value) };
 }
