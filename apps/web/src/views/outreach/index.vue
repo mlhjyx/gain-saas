@@ -57,6 +57,7 @@ import {
   canCreateInternalDraftLead,
   CONFIRMED_RECOMMENDED_STATUSES,
   consumeOutreachComposeHandoff,
+  draftStaleLabels,
   isConfirmedRecommendedLead,
   sourceDraftFailure,
   sourceDraftFields,
@@ -108,6 +109,8 @@ const loading = ref(true);
 const loadingMore = ref(false);
 const error = ref<{ title: string; why?: string; next?: string } | null>(null);
 const notice = ref<string | null>(null);
+const regenerateLead = ref<string>();
+watch(notice, () => { regenerateLead.value = undefined; }, { flush: 'sync' });
 const noticeTone = ref<'success' | 'warning'>('success');
 const preselectBlockedMessage = ref<string | null>(null);
 const busy = ref<string | null>(null);
@@ -267,6 +270,7 @@ interface PreselectedLeadContext {
   confirmed: boolean;
   internalDraftEligible?: boolean;
   icebreakers: SignalIcebreakerSuggestion[];
+  staleReason: string;
   draftSubject: string;
   draftBody: string;
 }
@@ -283,6 +287,7 @@ type DraftDialog =
   | { mode: 'create'; draft?: never; clientRequestId: string }
   | { mode: 'edit'; draft: OutreachEmailView; clientRequestId?: never };
 const draftDialog = ref<DraftDialog | null>(null);
+const staleReason = ref('');
 const pickerQualification = ref<string>();
 const preferredRecipient = ref<PreferredRecipientMatch | null>(null);
 const sourceChoice = ref<DraftChoice | null>(null);
@@ -554,6 +559,7 @@ async function loadBrochures(sellerId?: string) {
 function translateErrorCode(code: string | undefined): string {
   if (!code) return '';
   const cleanCode = code.split(':')[0]?.trim() || code;
+  if (cleanCode === 'CONTENT_EVIDENCE_REVIEW_REQUIRED') return $t('gainos.leads.draftStaleDesc');
   if (cleanCode === 'OUTREACH_RECIPIENT_REVIEW_HOLD') {
     return $t('gainos.recipientReview.errors.hold');
   }
@@ -688,7 +694,9 @@ async function runEmailsSendRequest(
         failed: summary.failed,
       }) +
       (notAttempted > 0 ? $t('gainos.outreach.queueNotAttemptedSuffix', { count: notAttempted }) : '');
-    const firstIssue = summary.results.find(
+    const blocked = summary.results.find(item => item.error === 'CONTENT_EVIDENCE_REVIEW_REQUIRED');
+    const lead = blocked && emailList.value.items.find(item => item.id === blocked.draftId)?.followupTouch?.delivery.leadId;
+    const firstIssue = blocked ?? summary.results.find(
       (item) => item.status !== 'SENT' && item.status !== 'SHADOWED' && item.error,
     );
     const reasonText = firstIssue?.error ? translateErrorCode(firstIssue.error) : '';
@@ -698,8 +706,9 @@ async function runEmailsSendRequest(
       (summary.deferred > 0 || summary.skipped > 0 || summary.failed > 0 || notAttempted > 0);
     selectedDraftIds.value = [];
     await loadEmails({ preserveNotice: true });
-    noticeTone.value = hasBlockedOnly || summary.failed > 0 || notAttempted > 0 ? 'warning' : 'success';
+    noticeTone.value = blocked || hasBlockedOnly || summary.failed > 0 || notAttempted > 0 ? 'warning' : 'success';
     notice.value = reasonText ? `${base} · ${reasonText}` : base;
+    regenerateLead.value = lead;
   } catch (err) {
     error.value = failureText(err);
   } finally {
@@ -1072,11 +1081,10 @@ const draftJurisdictionAlert = computed<{
 async function resolveLeadContext(
   leadId: string,
   qualifiedLeadId?: string,
-  options: { skipDraftFetch?: boolean } = {},
 ): Promise<PreselectedLeadContext> {
   const [pkg, existingDraft] = await Promise.all([
     gainosApi.leadPackage(leadId).catch(() => null),
-    options.skipDraftFetch ? Promise.resolve(null) : gainosApi.outreachDrafts(leadId).catch(() => null),
+    gainosApi.outreachDrafts(leadId).catch(() => undefined),
   ]);
   // M7：以服务端权威队列与状态联合校验（queue === 'recommended' 且 status ∈ QUALIFIED|CONTACTED|CONVERTED），
   // 绝不伪造 queue='recommended' 候选行。
@@ -1091,10 +1099,13 @@ async function resolveLeadContext(
         })
       : { confirmed: false, lead: null };
 
-  const draftObj =
-    existingDraft && typeof existingDraft === 'object'
-      ? (existingDraft as Record<string, unknown>)
-      : null;
+  const reasons = existingDraft?.staleReasons;
+  const staleReason = existingDraft === undefined
+    ? $t('gainos.leads.draftRecheck')
+    : existingDraft?.stale
+      ? draftStaleLabels(reasons).join('；') || $t('gainos.leads.draftStaleDesc')
+      : '';
+  const draftObj = staleReason ? null : existingDraft;
   const draftSubject =
     typeof draftObj?.subject === 'string' && draftObj.subject.trim()
       ? draftObj.subject.trim()
@@ -1118,6 +1129,7 @@ async function resolveLeadContext(
     companyName: pkg?.company?.name ?? verified.lead?.company?.name ?? '',
     countryCode: (pkg?.company?.country ?? verified.lead?.company?.country ?? '').trim().toUpperCase(),
     icebreakers: pkg ? normalizeIcebreakerSuggestions(pkg) : [],
+    staleReason,
     draftSubject,
     draftBody,
   };
@@ -1148,6 +1160,7 @@ function openDraft(
   preferred: PreferredRecipientMatch | null = null,
 ): void {
   reviewed.clear();
+  staleReason.value = context?.staleReason ?? '';
   draftForm.value = form;
   pickerQualification.value =
     context?.qualifiedLeadId ?? dialog.draft?.followupTouch?.delivery.qualifiedLeadId;
@@ -1218,6 +1231,7 @@ function keepDraftOpenOnPickerEscape(event: KeyboardEvent): void {
 
 function selectPickerLead(value: unknown): void {
   const leadId = typeof value === 'string' ? value : undefined;
+  staleReason.value = '';
   draftForm.value.leadId = leadId;
   pickerQualification.value = undefined;
   preferredRecipient.value = null;
@@ -1362,6 +1376,9 @@ async function saveDraft(): Promise<void> {
         : $t('gainos.outreach.queueDraftUpdatedNotice');
   } catch (err) {
     const failure = failureText(err);
+    if (failure.code === 'CONTENT_EVIDENCE_STALE') {
+      staleReason.value = $t('gainos.leads.draftRecheck');
+    }
     draftError.value =
       failure.code === 'VALIDATION_ERROR'
         ? $t('gainos.outreach.draftValidationFallback')
@@ -1515,8 +1532,7 @@ async function hydrateLeadFromRoute(): Promise<void> {
 
   const qualifiedLeadId =
     handoff?.qualifiedLeadId ?? (typeof rawQualified === 'string' ? rawQualified.trim() : undefined);
-  const hasHandoffCopy = Boolean(handoff && (handoff.subject.trim() || handoff.body.trim()));
-  const ctx = await resolveLeadContext(leadId, qualifiedLeadId, { skipDraftFetch: hasHandoffCopy });
+  const ctx = await resolveLeadContext(leadId, qualifiedLeadId);
   if (request !== hydrationSequence) return;
 
   await clearComposeQueryParams();
@@ -1569,8 +1585,8 @@ async function hydrateLeadFromRoute(): Promise<void> {
           }
         : {}),
       ...(routeCampaignId ? { campaignId: routeCampaignId } : {}),
-      subject: handoff?.subject?.trim() ? handoff.subject : ctx.draftSubject,
-      body: handoff?.body?.trim() ? handoff.body : ctx.draftBody,
+      subject: !ctx.staleReason && handoff?.subject?.trim() ? handoff.subject : ctx.draftSubject,
+      body: !ctx.staleReason && handoff?.body?.trim() ? handoff.body : ctx.draftBody,
     },
     ctx,
     restoredPreferred,
@@ -1669,7 +1685,13 @@ onMounted(async () => {
       data-gs="outreach-notice"
       role="status"
       show-icon
-    />
+    >
+      <template v-if="regenerateLead" #action>
+        <Button size="small" @click="router.push({ path: '/leads/' + regenerateLead, query: { tab: 'draft' } })">
+          {{ $t('gainos.leads.draftRegenerateAction') }}
+        </Button>
+      </template>
+    </Alert>
 
     <Alert
       v-if="batchFilterId"
@@ -2065,6 +2087,13 @@ onMounted(async () => {
       @cancel="draftDialog = null"
       @ok="saveDraft"
     >
+      <Alert v-if="staleReason" :message="staleReason" show-icon type="warning" data-gs="draft-stale-banner">
+        <template #action>
+          <Button size="small" @click="router.push({ path: '/leads/' + draftForm.leadId, query: { tab: 'draft' } })">
+            {{ $t('gainos.leads.draftRegenerateAction') }}
+          </Button>
+        </template>
+      </Alert>
       <Form
         ref="draftFormRef"
         :model="draftForm"

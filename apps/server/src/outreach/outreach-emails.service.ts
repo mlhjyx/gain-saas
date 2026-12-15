@@ -811,6 +811,7 @@ export class OutreachEmailsService {
             selection.source,
             tx,
             selection.legacyOfferingIds,
+            selection.review,
           );
         }
 
