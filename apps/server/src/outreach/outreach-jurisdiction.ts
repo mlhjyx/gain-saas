@@ -103,9 +103,9 @@ function cleanSourceLabel(raw: string | null | undefined): string | null {
 }
 
 /**
- * L-S1-F：生成法国与欧盟/欧洲经济区邮件末尾的公开来源与反对/退订说明。
+ * L-S1-F：生成欧盟、欧洲经济区和瑞士邮件末尾的公开来源与退订说明。
  * 优先级：租户自定义模板 → 平台全局兜底（OUTREACH_FR_SOURCE_NOTICE）→ 内置法语+英语双语通用模板。
- * 任何情况下均能产出合法页脚，不再因未配全局环境变量拦截法国发信。
+ * 未配置模板时使用内置说明。
  */
 export function renderFrEuSourceNotice(options: {
   customTemplate?: string | null;
@@ -140,8 +140,7 @@ export function renderFrEuSourceNotice(options: {
 
 /**
  * 外联法域矩阵（第 5 章 §5.3.1.1 + L-S1 人工单封放宽）：
- * - DE/AT/CH/CA/AE/SA：S-01 不再要求事先明示同意（CONSENT_REQUIRED 改为放行，同意记录照常可记，OPT_OUT 仍永久拦截；
- *   其中 DE/AT 等 EU/EEA 国家仍附公开来源与退订告知页脚）；
+ * - DE/AT/CH/CA/AE/SA 使用 OPT_OUT 策略，已退订的收件人始终拦截。德奥瑞附公开来源与退订告知。
  * - US：CAN-SPAM opt-out 模型，可发，页脚需有真实物理邮政地址；
  * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，页脚需告知数据来源与反对方式；
  * - GB/UK（S-02）与未知国家（S-03）：改为合规提示不拦截；
@@ -164,7 +163,7 @@ export function normalizeCountry(countryCode: unknown): string {
 export interface EmailJurisdictionConfig {
   /** CAN-SPAM 要求的物理邮政地址（工作空间配置优先，OUTREACH_US_POSTAL_ADDRESS 兜底）。 */
   usPostalAddress?: string;
-  /** 租户自定义的法国/欧盟来源说明模板（可含 {source} 占位符）。 */
+  /** 租户自定义的欧盟、欧洲经济区和瑞士来源说明模板（可含 {source} 占位符）。 */
   frSourceNotice?: string;
   /** 平台全局兜底来源说明（OUTREACH_FR_SOURCE_NOTICE）。 */
   globalFrSourceNotice?: string;
@@ -239,7 +238,6 @@ export function evaluateConsentPolicy(input: {
       advisoryMessage: '未识别收件人国家，建议发前核对目标市场合规要求（提示不拦截）',
     };
   }
-  // S-01：DE/AT/CH/CA/AE/SA（CONSENT_REQUIRED）不再要求事先 OPT_IN，同意记录仍照常可记。
   return { allowed: true, policy };
 }
 
@@ -278,7 +276,7 @@ export function evaluateEmailJurisdiction(input: {
     }
     return { allowed: true, policy: decision.policy, ...advisory, footerLines: [address] };
   }
-  if (country === 'FR' || EU_EEA_COUNTRIES.has(country)) {
+  if (country === 'CH' || EU_EEA_COUNTRIES.has(country)) {
     const footerLines = renderFrEuSourceNotice({
       customTemplate: input.frSourceNotice,
       globalFallback: input.globalFrSourceNotice,

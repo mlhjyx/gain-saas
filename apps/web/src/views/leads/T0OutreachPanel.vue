@@ -597,7 +597,8 @@ function complianceTagLabel(tag: string | null | undefined): string {
     case 'PECR_CORPORATE_LI': {
       return $t('gainosP0.t0Compliance.b2bLi', { country });
     }
-    case 'GDPR_LI': {
+    case 'GDPR_LI':
+    case 'GDPR_LI+ART14': {
       return $t('gainosP0.t0Compliance.gdprLi', { country });
     }
     case 'CAN_SPAM_FOOTER': {

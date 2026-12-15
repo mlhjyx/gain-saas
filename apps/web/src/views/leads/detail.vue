@@ -166,6 +166,13 @@ const registryLabels: Record<string, string> = {
   gb_crn: 'Companies House', ie_cro: 'CRO', ch_uid: 'Zefix', nl_kvk: 'AFM / IND', lei: 'GLEIF',
 };
 const pkg = ref<LeadPackage | null>(null);
+// Only replace the retired boilerplate in the view. Keep the delivered snapshot intact.
+const contactPathNote = computed(() => {
+  const note = pkg.value?.suggested_contact_path?.legal_note;
+  return note === '官网公开入口，未验证投递；首次联系请用询盘表单或电话说明来意，邮件广告需事先同意'
+    ? '这是官网公开的联系入口，尚未验证能否送达。发邮件前请查看发信资格。'
+    : note;
+});
 const suppressionVersion = ref(0);
 const channelPackage = computed(() => pkg.value && deliveredCompanyPackage(pkg.value));
 const contactRestricted = computed(() => pkg.value ? !hasPublicContactAccess(pkg.value) : false);
@@ -1998,7 +2005,7 @@ watch(leadId, () => {
                       :can-manage-suppression="isAdmin"
                       :methods="methods"
                       :groups="companyChannelGroups"
-                      :legal-note="pkg.suggested_contact_path?.legal_note"
+                      :legal-note="contactPathNote"
                       :restricted="contactRestricted"
                       @suppression-updated="onSuppressionUpdated"
                     />
@@ -2177,7 +2184,7 @@ watch(leadId, () => {
                   <LeadCompanyChannels
                     :can-manage-suppression="isAdmin"
                     :groups="companyChannelGroups"
-                    :legal-note="pkg.suggested_contact_path?.legal_note"
+                    :legal-note="contactPathNote"
                     :restricted="contactRestricted"
                     @suppression-updated="onSuppressionUpdated"
                   />
@@ -2713,7 +2720,7 @@ watch(leadId, () => {
               v-if="pkg.suggested_contact_path"
               class="m-0 text-[11.5px] text-[var(--gs-fg-subtle)]"
             >
-              {{ pkg.suggested_contact_path.legal_note }}
+              {{ contactPathNote }}
             </p>
           </section>
 
