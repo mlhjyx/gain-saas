@@ -32,8 +32,13 @@ export const TIKTOK_PRIVACY_LEVELS = Object.freeze([
 ] as const);
 export type TikTokPrivacyLevel = typeof TIKTOK_PRIVACY_LEVELS[number];
 
+export const X_REPLY_SETTINGS = Object.freeze([
+  'everyone', 'following', 'mentionedUsers', 'subscribers', 'verified',
+] as const);
+export type XReplySetting = typeof X_REPLY_SETTINGS[number];
+
 export type BatchContentType = 'text' | 'photos' | 'video';
-type OptionValue = string | number | boolean | null;
+type OptionValue = string | number | boolean | null | readonly string[];
 export type PlatformOptions = Readonly<Record<string, OptionValue>>;
 
 /** 素材冻结元数据；durationMs/width/height/videoCodec/audioCodec 只在可得时存在。 */
@@ -384,16 +389,73 @@ function platformOptions(provider: string, value: unknown, keys: readonly string
 // 平台定义。
 // ---------------------------------------------------------------------------
 
+const FACEBOOK_COUNTRY_RE = /^[A-Z]{2}$/;
+const FACEBOOK_SPONSOR_ID_RE = /^[0-9]{1,32}$/;
+const MAX_FACEBOOK_TARGET_COUNTRIES = 25;
+
+function normalizeCountryList(raw: unknown, label: string): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw platformConstraint(`${label} 必须是国家代码列表`);
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') throw platformConstraint(`${label} 包含无效的国家代码`);
+    const code = item.trim().toUpperCase();
+    if (!FACEBOOK_COUNTRY_RE.test(code)) throw platformConstraint(`${label} 需使用两位 ISO 国家代码`);
+    if (!seen.has(code)) {
+      seen.add(code);
+      unique.push(code);
+    }
+  }
+  if (unique.length > MAX_FACEBOOK_TARGET_COUNTRIES) {
+    throw platformConstraint(`${label} 最多选择 ${MAX_FACEBOOK_TARGET_COUNTRIES} 个国家`);
+  }
+  return unique.length ? unique : undefined;
+}
+
+function normalizeFacebookSponsorId(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw platformConstraint('Facebook 品牌合作赞助方编号无效');
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!FACEBOOK_SPONSOR_ID_RE.test(trimmed)) {
+    throw publishFormError('PUBLISH_SETTINGS_CONFLICT', 'Facebook 品牌合作赞助方编号必须是纯数字 Page ID');
+  }
+  return trimmed;
+}
+
+const facebookOptionKeys = Object.freeze([
+  'form', 'text', 'targetCountries', 'feedTargetCountries', 'sponsorId',
+] as const);
+
+function buildFacebookOptions(source: PlatformOptions): PlatformOptions {
+  const result: Record<string, OptionValue> = {};
+  if (typeof source.form === 'string') result.form = source.form;
+  const targetCountries = normalizeCountryList(source.targetCountries, 'Facebook 限定受众国家');
+  if (targetCountries) result.targetCountries = targetCountries;
+  const feedTargetCountries = normalizeCountryList(source.feedTargetCountries, 'Facebook 优先推送国家');
+  if (feedTargetCountries) result.feedTargetCountries = feedTargetCountries;
+  const sponsorId = normalizeFacebookSponsorId(source.sponsorId);
+  if (sponsorId) result.sponsorId = sponsorId;
+  return result;
+}
+
 export const facebookPublishDefinition: PublishPlatformDefinition = Object.freeze({
   provider: 'facebook',
   executionAdapter: 'upload_post',
   constraintVersion: 'facebook-publish-v1',
   normalizeOptions(value: unknown): PlatformOptions {
-    const source = platformOptions('Facebook', value, ['form', 'text']);
-    return {
-      ...(typeof source.form === 'string' ? { form: source.form } : {}),
-      ...(typeof source.text === 'string' ? { text: normalizePublishText(source.text) } : {}),
-    };
+    const source = platformOptions('Facebook', value, facebookOptionKeys);
+    const normalized: Record<string, OptionValue> = {};
+    if (typeof source.form === 'string') normalized.form = source.form;
+    if (typeof source.text === 'string') normalized.text = normalizePublishText(source.text);
+    const targetCountries = normalizeCountryList(source.targetCountries, 'Facebook 限定受众国家');
+    if (targetCountries) normalized.targetCountries = targetCountries;
+    const feedTargetCountries = normalizeCountryList(source.feedTargetCountries, 'Facebook 优先推送国家');
+    if (feedTargetCountries) normalized.feedTargetCountries = feedTargetCountries;
+    const sponsorId = normalizeFacebookSponsorId(source.sponsorId);
+    if (sponsorId) normalized.sponsorId = sponsorId;
+    return normalized;
   },
   validate(input: PublishTargetInput): PreparedPublishTarget {
     return platformPrepare('facebook', input, (form) => {
@@ -404,8 +466,8 @@ export const facebookPublishDefinition: PublishPlatformDefinition = Object.freez
       if (!input.linksReleased && urlLike.test(text)) {
         throw publishBatchError(422, 'PUBLISH_LINKS_NOT_RELEASED', 'Facebook 带链接分发暂未开放');
       }
-      // Facebook 执行器沿用旧任务体：正文在 task.body，options 保持为空。
-      return { text, options: {} };
+      const options = buildFacebookOptions(input.options);
+      return { text, options };
     }, false);
   },
   prepare(input: PublishTargetInput): PreparedPublishTarget {
@@ -417,21 +479,45 @@ export const facebookPublishDefinition: PublishPlatformDefinition = Object.freez
       if (!input.linksReleased && urlLike.test(text)) {
         throw publishBatchError(422, 'PUBLISH_LINKS_NOT_RELEASED', 'Facebook 带链接分发暂未开放');
       }
-      return { text, options: {} };
+      const options = buildFacebookOptions(input.options);
+      return { text, options };
     }, true);
   },
 });
+
+const xOptionKeys = Object.freeze([
+  'form', 'text', 'replySettings', 'isAiGenerated', 'paidPartnership',
+] as const);
 
 export const xPublishDefinition: PublishPlatformDefinition = Object.freeze({
   provider: 'x',
   executionAdapter: 'upload_post',
   constraintVersion: 'x-publish-v1',
   normalizeOptions(value: unknown): PlatformOptions {
-    const source = platformOptions('X', value, ['form', 'text']);
-    return {
-      ...(typeof source.form === 'string' ? { form: source.form } : {}),
-      ...(typeof source.text === 'string' ? { text: normalizePublishText(source.text) } : {}),
-    };
+    const source = platformOptions('X', value, xOptionKeys);
+    if (source.replySettings !== undefined
+      && (typeof source.replySettings !== 'string'
+        || !(X_REPLY_SETTINGS as readonly string[]).includes(source.replySettings))) {
+      throw platformConstraint('X 回复范围参数无效');
+    }
+    for (const key of ['isAiGenerated', 'paidPartnership'] as const) {
+      if (source[key] !== undefined && typeof source[key] !== 'boolean') {
+        throw platformConstraint('X 分发参数无效');
+      }
+    }
+    const normalized: Record<string, OptionValue> = {};
+    if (typeof source.form === 'string') normalized.form = source.form;
+    if (typeof source.text === 'string') normalized.text = normalizePublishText(source.text);
+    if (typeof source.replySettings === 'string' && source.replySettings !== 'everyone') {
+      normalized.replySettings = source.replySettings;
+    }
+    if (typeof source.isAiGenerated === 'boolean' && source.isAiGenerated) {
+      normalized.isAiGenerated = true;
+    }
+    if (typeof source.paidPartnership === 'boolean' && source.paidPartnership) {
+      normalized.paidPartnership = true;
+    }
+    return normalized;
   },
   validate(input: PublishTargetInput): PreparedPublishTarget {
     return platformPrepare('x', input, (form) => prepareXTarget(form, input, false), false);
@@ -464,7 +550,21 @@ function prepareXTarget(form: PublishForm, input: PublishTargetInput, enforceOff
       throw publishBatchError(422, 'X_LINK_LIMIT_EXCEEDED', 'X 正文最多允许包含 1 个企业官网链接');
     }
   }
-  return { text, options: { form } };
+  const replySettings = input.options.replySettings;
+  if (replySettings !== undefined
+    && (typeof replySettings !== 'string' || !(X_REPLY_SETTINGS as readonly string[]).includes(replySettings))) {
+    throw platformConstraint('X 回复范围参数无效');
+  }
+  const isAiGenerated = input.options.isAiGenerated === true;
+  if (isAiGenerated && form === 'x_text') {
+    throw publishFormError('PUBLISH_SETTINGS_CONFLICT', 'X 纯文本帖不支持 AI 标识，仅图片或视频帖可用');
+  }
+  const paidPartnership = input.options.paidPartnership === true;
+  const options: Record<string, OptionValue> = { form };
+  if (typeof replySettings === 'string' && replySettings !== 'everyone') options.replySettings = replySettings;
+  if (isAiGenerated) options.isAiGenerated = true;
+  if (paidPartnership) options.paidPartnership = true;
+  return { text, options };
 }
 
 const tiktokOptionKeys = Object.freeze([
@@ -537,25 +637,27 @@ function prepareTikTokTarget(form: PublishForm, input: PublishTargetInput): Prep
       || !(TIKTOK_PRIVACY_LEVELS as readonly string[]).includes(input.options.privacyLevel))) {
     throw platformConstraint('TikTok 隐私选项无效');
   }
+  // R5 (D1)：图片帖与视频帖均要求显式选择可见范围；仅兼容未带 form 的历史旧任务回放。
+  if (input.options.privacyLevel === undefined) {
+    throw publishFormError('PUBLISH_SETTINGS_REQUIRED', 'TikTok 发布需要先选择可见范围');
+  }
+  const privacyLevel = input.options.privacyLevel as TikTokPrivacyLevel;
+  if (booleans.brandContent && privacyLevel === 'SELF_ONLY') {
+    throw publishFormError('PUBLISH_SETTINGS_CONFLICT', '第三方品牌披露不能使用仅自己可见');
+  }
   if (form === 'tiktok_video') {
-    if (input.options.privacyLevel === undefined) {
-      throw publishFormError('PUBLISH_SETTINGS_REQUIRED', 'TikTok 视频发布需要先选择可见范围');
-    }
-    const privacyLevel = input.options.privacyLevel as TikTokPrivacyLevel;
-    if (booleans.brandContent && privacyLevel === 'SELF_ONLY') {
-      throw publishFormError('PUBLISH_SETTINGS_CONFLICT', '第三方品牌披露不能使用仅自己可见');
-    }
     return { text: caption, options: { form, privacyLevel, ...booleans } };
   }
-  if (booleans.brandContent || booleans.brandOrganic) {
-    throw platformConstraint('TikTok 商业内容披露仅用于视频发布');
-  }
+  // R5 (D2/D3)：图片帖支持商业披露，不发送视频专用的合拍与拼接开关。
   return {
     text: caption,
     options: {
       form,
-      privacyLevel: (input.options.privacyLevel as TikTokPrivacyLevel | undefined) ?? 'PUBLIC_TO_EVERYONE',
-      ...booleans,
+      privacyLevel,
+      disableComment: booleans.disableComment,
+      isAiGenerated: booleans.isAiGenerated,
+      brandContent: booleans.brandContent,
+      brandOrganic: booleans.brandOrganic,
     },
   };
 }

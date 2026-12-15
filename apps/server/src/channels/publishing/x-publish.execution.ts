@@ -71,12 +71,21 @@ export class XPublishExecution implements PublishExecution {
         : form === 'x_video' ? images.length === 0 && Boolean(video) : false;
     if (!mediaOk) throw new PublishPreparationError('PUBLISH_WORK_ITEM_INVALID', 'failed');
     const target = this.decodeTarget(work.workspaceId, work.frozenTarget);
-    const fields = {
+    const options = isRecord(work.platformOptions) ? work.platformOptions : {};
+    const replySettings = typeof options.replySettings === 'string' && options.replySettings !== 'everyone'
+      ? options.replySettings
+      : null;
+    const isAiGenerated = form !== 'x_text' && options.isAiGenerated === true;
+    const paidPartnership = options.paidPartnership === true;
+    const fields: Record<string, string> = {
       user: target.profile,
       'platform[]': this.route.provider,
       title: work.body,
       async_upload: 'true',
       x_title: work.body,
+      ...(replySettings ? { reply_settings: replySettings } : {}),
+      ...(isAiGenerated ? { made_with_ai: 'true' } : {}),
+      ...(paidPartnership ? { x_paid_partnership: 'true' } : {}),
     };
     return {
       submit: async (requestId: string, signal: AbortSignal): Promise<PublishCompletion> => {

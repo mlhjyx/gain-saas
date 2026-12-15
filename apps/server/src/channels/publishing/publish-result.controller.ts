@@ -1,7 +1,6 @@
-import { Controller, Get, Header, HttpCode, Optional, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Optional, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
-import { AdminGuard } from '../../tenant/admin.guard.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
@@ -15,9 +14,20 @@ export class PublishResultController {
   @Get()
   @Header('Cache-Control', 'private, no-store')
   async list(
-    @Req() req: Request, @Query('batchId') batchId: unknown, @Query('cursor') cursor: unknown, @Query('limit') limit: unknown,
+    @Req() req: Request,
+    @Query('batchId') batchId: unknown,
+    @Query('mine') mine: unknown,
+    @Query('provider') provider: unknown,
+    @Query('accountId') accountId: unknown,
+    @Query('status') status: unknown,
+    @Query('from') from: unknown,
+    @Query('to') to: unknown,
+    @Query('cursor') cursor: unknown,
+    @Query('limit') limit: unknown,
   ) {
-    const page = await this.results.list(req.tenant!.workspaceId, batchId, cursor, limit);
+    const page = await this.results.list(req.tenant!.workspaceId, req.tenant!.userId, {
+      batchId, mine, provider, accountId, status, from, to, cursor, limit,
+    });
     return { data: page.items, page: { next_cursor: page.nextCursor, has_more: page.nextCursor !== null } };
   }
 
@@ -28,13 +38,45 @@ export class PublishResultController {
   }
 
   @Post(':taskId/reconcile')
-  @UseGuards(AdminGuard)
   @OwnsRequestIdempotency()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
   async reconcile(@Req() req: Request, @Param('taskId') taskId: string) {
     requireChannelSameOrigin(req);
     const data = await this.results.reconcile(req.tenant!, taskId);
+    this.changes?.task(req.tenant!.workspaceId, data.taskId);
+    return { data };
+  }
+
+  @Post(':taskId/withdraw')
+  @OwnsRequestIdempotency()
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async withdraw(@Req() req: Request, @Param('taskId') taskId: string) {
+    requireChannelSameOrigin(req);
+    const data = await this.results.withdraw(req.tenant!, taskId);
+    this.changes?.task(req.tenant!.workspaceId, data.taskId);
+    return { data };
+  }
+
+  @Post(':taskId/delete')
+  @OwnsRequestIdempotency()
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async deletePost(@Req() req: Request, @Param('taskId') taskId: string) {
+    requireChannelSameOrigin(req);
+    const data = await this.results.deletePost(req.tenant!, taskId);
+    this.changes?.task(req.tenant!.workspaceId, data.taskId);
+    return { data };
+  }
+
+  @Post(':taskId/manual-delete')
+  @OwnsRequestIdempotency()
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async setManualDeleted(@Req() req: Request, @Param('taskId') taskId: string, @Body() body?: unknown) {
+    requireChannelSameOrigin(req);
+    const data = await this.results.setManualDeleted(req.tenant!, taskId, body);
     this.changes?.task(req.tenant!.workspaceId, data.taskId);
     return { data };
   }

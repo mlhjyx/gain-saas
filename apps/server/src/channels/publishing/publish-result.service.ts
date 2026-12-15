@@ -1,27 +1,73 @@
-import { HttpException, Injectable, Logger } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { AuditService } from '../../shared/audit.service.js';
+import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
+import {
+  CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT,
+  UploadPostEngagementClient,
+  UploadPostEngagementError,
+  classifyUpstreamError,
+} from '../engagement/upload-post-engagement.client.js';
 import { channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { publishBatchError, publishBatchNotFound } from './publish-batch-errors.js';
+import { displayActorName } from './publish-batch.service.js';
 import { PublishExecutionRegistry } from './publish-execution.registry.js';
 import type { PublishStatusInspection } from './publish-execution.types.js';
-import { PublishResultRepository } from './publish-result.repository.js';
+import {
+  PublishResultRepository,
+  type PublishHistoryStatusFilter,
+} from './publish-result.repository.js';
 
 const defaultLimit = 20;
 const maximumLimit = 100;
 const statusTimeoutMs = 10_000;
+const deleteTimeoutMs = 15_000;
+const ALLOWED_PROVIDERS = new Set(['facebook', 'instagram', 'tiktok', 'x']);
+const ALLOWED_STATUS_FILTERS = new Set<PublishHistoryStatusFilter>([
+  'queued', 'preparing', 'uploading', 'submitting', 'succeeded', 'failed',
+  'action_required', 'result_unknown', 'cancelled', 'attention', 'deleted',
+]);
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
-function optionalTaskId(value: unknown, name: string): string | null {
-  if (value === undefined) return null;
+function optionalUuid(value: unknown, name: string): string | null {
+  if (value === undefined || value === '') return null;
   const id = typeof value === 'string' ? channelWorkspaceId(value) : null;
   if (!id) throw publishBatchError(400, 'VALIDATION_ERROR', name + ' 需要有效的公开 ID');
   return id;
+}
+
+function optionalDate(value: unknown, boundary: 'from' | 'to'): Date | null {
+  if (value === undefined || value === '') return null;
+  if (typeof value !== 'string') throw publishBatchError(400, 'VALIDATION_ERROR', `${boundary} 日期格式无效`);
+  const trimmed = value.trim();
+  const parsed = new Date(
+    DATE_ONLY.test(trimmed)
+      ? `${trimmed}T${boundary === 'from' ? '00:00:00.000Z' : '23:59:59.999Z'}`
+      : trimmed,
+  );
+  if (Number.isNaN(parsed.getTime())) {
+    throw publishBatchError(400, 'VALIDATION_ERROR', `${boundary} 日期格式无效`);
+  }
+  return parsed;
 }
 
 function taskId(value: string): string {
   const id = channelWorkspaceId(value);
   if (!id) throw publishBatchNotFound();
   return id;
+}
+
+export interface PublishTaskListQuery {
+  batchId?: unknown;
+  mine?: unknown;
+  provider?: unknown;
+  accountId?: unknown;
+  status?: unknown;
+  from?: unknown;
+  to?: unknown;
+  cursor?: unknown;
+  limit?: unknown;
 }
 
 @Injectable()
@@ -32,33 +78,74 @@ export class PublishResultService {
     private readonly repository: PublishResultRepository,
     private readonly tenantWrite: ChannelTenantWrite,
     private readonly executions: PublishExecutionRegistry,
+    @Optional() @Inject(CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT)
+    private readonly uploadPostClient?: UploadPostEngagementClient | null,
+    @Optional() private readonly prisma?: PrismaService,
+    @Optional() private readonly audit?: AuditService,
   ) {}
 
-  async list(workspaceId: string, rawBatchId: unknown, rawCursor: unknown, rawLimit: unknown) {
-    const batchId = optionalTaskId(rawBatchId, 'batchId');
-    const cursor = optionalTaskId(rawCursor, 'cursor');
-    const limit = rawLimit === undefined ? defaultLimit
+  async list(workspaceId: string, currentUserId: string, query: PublishTaskListQuery) {
+    const batchId = optionalUuid(query.batchId, 'batchId');
+    const accountId = optionalUuid(query.accountId, 'accountId');
+    const cursor = optionalUuid(query.cursor, 'cursor');
+    const mine = query.mine === 'true' || query.mine === true;
+    const provider = typeof query.provider === 'string' && query.provider.trim()
+      ? query.provider.trim().toLowerCase()
+      : null;
+    if (provider && !ALLOWED_PROVIDERS.has(provider)) {
+      throw publishBatchError(400, 'VALIDATION_ERROR', 'provider 参数无效');
+    }
+    const rawStatus = typeof query.status === 'string' && query.status.trim()
+      ? query.status.trim().toLowerCase()
+      : null;
+    if (rawStatus && !ALLOWED_STATUS_FILTERS.has(rawStatus as PublishHistoryStatusFilter)) {
+      throw publishBatchError(400, 'VALIDATION_ERROR', 'status 参数无效');
+    }
+    const from = optionalDate(query.from, 'from');
+    const to = optionalDate(query.to, 'to');
+    const rawLimit = query.limit;
+    const limit = rawLimit === undefined || rawLimit === '' ? defaultLimit
       : typeof rawLimit === 'string' && /^[1-9][0-9]{0,2}$/.test(rawLimit) ? Number(rawLimit) : Number.NaN;
     if (!Number.isInteger(limit) || limit < 1 || limit > maximumLimit) {
       throw publishBatchError(400, 'VALIDATION_ERROR', 'limit 需要 1–100 的整数');
     }
-    return this.read(() => this.repository.list(workspaceId, { batchId, cursor, limit }));
+
+    const page = await this.read(() => this.repository.list(workspaceId, {
+      batchId,
+      actorId: mine ? currentUserId : null,
+      provider,
+      accountId,
+      status: rawStatus as PublishHistoryStatusFilter | null,
+      from,
+      to,
+      cursor,
+      limit,
+    }));
+    const items = await this.hydrateTaskActors(workspaceId, page.items);
+    return { items, nextCursor: page.nextCursor };
   }
 
   async get(workspaceId: string, rawId: string) {
     const id = taskId(rawId);
     const task = await this.read(() => this.repository.get(workspaceId, id));
     if (!task) throw publishBatchNotFound();
-    return task;
+    const [hydrated] = await this.hydrateTaskActors(workspaceId, [task]);
+    return hydrated!;
   }
 
+  /**
+   * R1：成员可核对自己发起的待确认任务，管理员可核对全空间任务。
+   */
   async reconcile(actor: ChannelWriteActor, rawId: string) {
     const id = taskId(rawId);
     const { workspaceId, userId } = actor;
-    const access = { requireAdmin: true, disabled: publishBatchNotFound };
-    const prepared = await this.tenantWrite.run(actor, async (client) => {
+    const access = { requireAdmin: false, disabled: publishBatchNotFound };
+    const prepared = await this.tenantWrite.run(actor, async (client, binding) => {
       const task = await this.repository.get(workspaceId, id, client);
       if (!task) throw publishBatchNotFound();
+      if (binding.actorRole !== 'admin' && task.actorId !== userId) {
+        throw publishBatchError(403, 'FORBIDDEN', '只能核对自己发起的发布任务');
+      }
       if (task.status === 'succeeded') return { kind: 'complete', task } as const;
       if (task.status !== 'result_unknown') throw this.notReconcilable();
 
@@ -66,7 +153,10 @@ export class PublishResultService {
       if (!original) throw this.notReconcilable();
       return { kind: 'inspect', original } as const;
     }, access);
-    if (prepared.kind === 'complete') return prepared.task;
+    if (prepared.kind === 'complete') {
+      const [hydrated] = await this.hydrateTaskActors(workspaceId, [prepared.task]);
+      return hydrated!;
+    }
     const { original } = prepared;
     const execution = this.executions.find(original);
     if (!execution?.inspectResult) {
@@ -83,17 +173,198 @@ export class PublishResultService {
       result = null;
     }
 
+    let promoted = false;
     const current = await this.tenantWrite.run(actor, async (client) => {
       if (result?.kind === 'succeeded') {
         await this.repository.promote(client, workspaceId, id, userId, original, result.referenceCiphertext, result.publicUrl ?? null);
+        promoted = true;
       }
       const task = await this.repository.get(workspaceId, id, client);
       if (!task) throw publishBatchNotFound();
       return task;
     }, access);
-    if (current.status === 'succeeded') return current;
+    if (promoted) {
+      await this.audit?.record({
+        realm: 'tenant',
+        actorId: userId,
+        workspaceId,
+        action: 'publish_task.reconciled',
+        target: id,
+        detail: { provider: original.provider },
+      });
+    }
+    if (current.status === 'succeeded') {
+      const [hydrated] = await this.hydrateTaskActors(workspaceId, [current]);
+      return hydrated!;
+    }
     if (!result) throw publishBatchError(503, 'UPSTREAM_UNAVAILABLE', '渠道暂时无法查询原提交，请稍后重试');
     throw publishBatchError(409, 'PUBLISH_RESULT_STILL_UNKNOWN', '原提交仍缺少明确的发布成功记录');
+  }
+
+  /**
+   * R4：撤回尚未开始向平台提交的发布任务（成员限本人，管理员全空间）。
+   */
+  async withdraw(actor: ChannelWriteActor, rawId: string) {
+    const id = taskId(rawId);
+    const { workspaceId, userId } = actor;
+    const outcome = await this.tenantWrite.run(actor, async (client, binding) => {
+      return this.repository.withdrawTask(client, workspaceId, id, userId, binding.actorRole === 'admin');
+    }, { requireAdmin: false, disabled: publishBatchNotFound });
+
+    if (!outcome.alreadyCancelled) {
+      await this.audit?.record({
+        realm: 'tenant',
+        actorId: userId,
+        workspaceId,
+        action: 'publish_task.withdrawn',
+        target: id,
+        detail: { provider: outcome.task.provider },
+      });
+    }
+    const [hydrated] = await this.hydrateTaskActors(workspaceId, [outcome.task]);
+    return hydrated!;
+  }
+
+  /**
+   * R3：从目标平台删除已发布的帖子（Facebook / X 支持远程删除，成员限本人，管理员全空间）。
+   */
+  async deletePost(actor: ChannelWriteActor, rawId: string) {
+    const id = taskId(rawId);
+    const { workspaceId, userId } = actor;
+    const access = { requireAdmin: false, disabled: publishBatchNotFound };
+
+    const prepared = await this.tenantWrite.run(actor, async (client, binding) => {
+      return this.repository.beginDeleteTask(client, workspaceId, id, userId, binding.actorRole === 'admin');
+    }, access);
+    if (prepared.kind === 'already_deleted') {
+      const [hydrated] = await this.hydrateTaskActors(workspaceId, [prepared.task]);
+      return hydrated!;
+    }
+
+    if (!this.uploadPostClient) {
+      await this.tenantWrite.run(actor, (client) => this.repository.failDeleteTask(client, workspaceId, id, 'CHANNEL_PROVIDER_UNAVAILABLE'), access)
+        .catch(() => undefined);
+      throw publishBatchError(503, 'CHANNEL_PROVIDER_UNAVAILABLE', '渠道删除服务暂未配置');
+    }
+
+    const { target } = prepared;
+    let outcome: 'deleted' | 'deleted_missing' | null = null;
+    let failureStatus = 503;
+    let failureCode = 'UPSTREAM_UNAVAILABLE';
+    let failureMessage = '暂时无法连接平台完成删帖，请稍后重试';
+
+    try {
+      const reply = await this.uploadPostClient.unpublishPost({
+        platform: target.provider,
+        user: target.profileUsername,
+        postId: target.upstreamPostId,
+      }, AbortSignal.timeout(deleteTimeoutMs));
+
+      if (reply.status >= 200 && reply.status < 300 && reply.body.success !== false) {
+        outcome = 'deleted';
+      } else {
+        const classified = classifyUpstreamError(reply.status, reply.body, reply.rateLimit);
+        if (classified.code === 'UPSTREAM_POST_NOT_FOUND') {
+          outcome = 'deleted_missing';
+        } else {
+          failureCode = classified.code;
+          failureStatus = classified.status >= 400 && classified.status < 600 ? classified.status : 502;
+          failureMessage = deleteFailureMessage(classified.code);
+        }
+      }
+    } catch (error) {
+      if (error instanceof UploadPostEngagementError) {
+        failureCode = error.code;
+        failureStatus = error.status >= 400 && error.status < 600 ? error.status : 503;
+        failureMessage = deleteFailureMessage(error.code);
+      }
+    }
+
+    if (outcome) {
+      const updated = await this.tenantWrite.run(
+        actor,
+        (client) => this.repository.completeDeleteTask(client, workspaceId, id, userId, outcome!),
+        access,
+      );
+      await this.audit?.record({
+        realm: 'tenant',
+        actorId: userId,
+        workspaceId,
+        action: 'publish_task.deleted',
+        target: id,
+        detail: { provider: target.provider, outcome },
+      });
+      const [hydrated] = await this.hydrateTaskActors(workspaceId, [updated]);
+      return hydrated!;
+    }
+
+    await this.tenantWrite.run(
+      actor,
+      (client) => this.repository.failDeleteTask(client, workspaceId, id, failureCode),
+      access,
+    ).catch(() => undefined);
+    throw publishBatchError(failureStatus, failureCode, failureMessage);
+  }
+
+  /**
+   * R3：手动删除确认或误标撤销（Instagram / TikTok 等不支持远程删除的平台）。
+   */
+  async setManualDeleted(actor: ChannelWriteActor, rawId: string, body: unknown) {
+    const id = taskId(rawId);
+    const deleted = body && typeof body === 'object' && 'deleted' in body
+      ? (body as { deleted?: unknown }).deleted
+      : true;
+    if (typeof deleted !== 'boolean') {
+      throw publishBatchError(400, 'VALIDATION_ERROR', 'deleted 必须为布尔值');
+    }
+
+    const { workspaceId, userId } = actor;
+    const result = await this.tenantWrite.run(actor, async (client, binding) => {
+      return this.repository.setManualDeleteTask(client, workspaceId, id, userId, binding.actorRole === 'admin', deleted);
+    }, { requireAdmin: false, disabled: publishBatchNotFound });
+
+    if (result.changed) {
+      await this.audit?.record({
+        realm: 'tenant',
+        actorId: userId,
+        workspaceId,
+        action: deleted ? 'publish_task.marked_deleted' : 'publish_task.unmarked_deleted',
+        target: id,
+        detail: { provider: result.task.provider },
+      });
+    }
+    const [hydrated] = await this.hydrateTaskActors(workspaceId, [result.task]);
+    return hydrated!;
+  }
+
+  private async hydrateTaskActors<T extends {
+    actorId: string | null;
+    deletedBy: string | null;
+    cancelledBy: string | null;
+  }>(workspaceId: string, tasks: T[]): Promise<T[]> {
+    if (!this.prisma || !tasks.length) return tasks;
+    const ids = new Set<string>();
+    for (const task of tasks) {
+      if (task.actorId) ids.add(task.actorId);
+      if (task.deletedBy) ids.add(task.deletedBy);
+      if (task.cancelledBy) ids.add(task.cancelledBy);
+    }
+    if (!ids.size) return tasks;
+    try {
+      const memberships = await this.prisma.withWorkspace(workspaceId, (tx) => tx.membership.findMany({
+        where: { workspaceId, userId: { in: [...ids] } },
+        select: { userId: true, user: { select: { email: true } } },
+      }));
+      const names = new Map(memberships.map((m) => [m.userId, displayActorName(null, m.user.email)]));
+      return tasks.map((task) => ({
+        ...task,
+        actorName: task.actorId ? (names.get(task.actorId) ?? null) : null,
+        deletedByName: task.deletedBy ? (names.get(task.deletedBy) ?? null) : null,
+        cancelledByName: task.cancelledBy ? (names.get(task.cancelledBy) ?? null) : null,
+      }));
+    } catch {
+      return tasks;
+    }
   }
 
   private notReconcilable() {
@@ -108,5 +379,21 @@ export class PublishResultService {
       this.logger.warn('渠道发布结果读取失败 ' + channelDatabaseErrorCode(error));
       throw publishBatchError(503, 'CHANNEL_STORAGE_UNAVAILABLE', '渠道分发记录暂不可用');
     }
+  }
+}
+
+function deleteFailureMessage(code: string): string {
+  switch (code) {
+    case 'ACCOUNT_REAUTH_REQUIRED':
+    case 'X_RECONNECT_REQUIRED':
+    case 'TIKTOK_RECONNECT_REQUIRED':
+      return '该渠道账号授权已失效，请重新连接后再删除';
+    case 'UPSTREAM_ACTION_FORBIDDEN':
+      return '当前账号无权删除该平台帖子，请前往平台后台处理';
+    case 'UPSTREAM_RATE_LIMITED':
+    case 'X_DAILY_WRITE_LIMIT':
+      return '平台接口调用频率受限，请稍后再试';
+    default:
+      return '平台删帖未能完成，请稍后重试或前往平台确认';
   }
 }

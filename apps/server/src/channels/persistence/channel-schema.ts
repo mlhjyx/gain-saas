@@ -27,6 +27,7 @@ import { workspaceAssetPurgeMigration } from './workspace-asset-purge-migration.
 import { postEngagementMigration } from './post-engagement-migration.js';
 import { postTrendPointsMigration } from './post-trend-points-migration.js';
 import { channelRebindCascadeMigration } from './channel-rebind-cascade-migration.js';
+import { publishTaskDeletionMigration } from './publish-task-deletion-migration.js';
 
 export const channelMigrations = [
   {
@@ -163,6 +164,11 @@ export const channelMigrations = [
     version: 27,
     sql: channelRebindCascadeMigration,
     checksum: createHash('sha256').update(channelRebindCascadeMigration).digest('hex'),
+  },
+  {
+    version: 28,
+    sql: publishTaskDeletionMigration,
+    checksum: createHash('sha256').update(publishTaskDeletionMigration).digest('hex'),
   },
 ] as const;
 

@@ -153,6 +153,11 @@ export class PostAnalyticsService {
     if (!target || target.provider !== 'x') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
     }
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
+    }
     const cached = readCachedXEngagementBucket(target, kind);
     const nextSyncAllowedAt = cached.cachedAt && (Date.now() - cached.cachedAt.getTime()) < X_ENGAGEMENTS_CACHE_TTL_MS
       ? new Date(cached.cachedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString()
@@ -190,6 +195,11 @@ export class PostAnalyticsService {
 
     if (prepared.kind === 'not_found') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
+    }
+    if (prepared.kind === 'deleted') {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
     }
     if (prepared.kind === 'cooldown') {
       const retryAfterSec = Math.max(1, Math.ceil((prepared.cooldownUntil.getTime() - Date.now()) / 1000));
@@ -354,6 +364,11 @@ export class PostAnalyticsService {
     if (!target || target.provider !== 'facebook') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 Facebook 发布记录');
     }
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
+    }
     if (!target.facebookPageId || !target.upstreamPostId) {
       return this.getAnalytics(actor.workspaceId, taskId);
     }
@@ -417,6 +432,11 @@ export class PostAnalyticsService {
       return { target: t, parent: p };
     }, access);
     if (!target) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在');
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止评论同步' },
+      }, 409);
+    }
     if (!parent) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
 
     if (target.upstreamPostId && target.provider !== 'x') {
@@ -472,6 +492,11 @@ export class PostAnalyticsService {
     }, access);
     if (!target || target.provider !== 'x') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
+    }
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
     }
     if (!target.upstreamPostId) {
       return { kind, data: [], cachedAt: null, nextSyncAllowedAt: null, fromCache: true, nextCursor: null, hasMore: false };
