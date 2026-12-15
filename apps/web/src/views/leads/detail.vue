@@ -76,7 +76,7 @@ import { isRunInProgress } from '../runs/sourcing-navigation';
 
 import DecisionMakerCard from './DecisionMakerCard.vue';
 import DeliverySelector from './DeliverySelector.vue';
-import { outreachRoute } from './draft-handoff';
+import { draftStaleLabels, outreachRoute } from './draft-handoff';
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadCompanyChannels from './lead-company-channels.vue';
 import LeadContactCompany from './lead-contact-company.vue';
@@ -1189,14 +1189,7 @@ const canPreviewDraft = computed(
 const draftIsPreview = computed(() => draft.value?.preview === true);
 const draftTranslationPending = computed(() => draft.value?.translationStatus === 'pending_review');
 const draftIsStale = computed(() => draft.value?.stale === true && !draftIsPreview.value);
-const draftStaleReasonLabels = computed(() => {
-  const reasons = Array.isArray(draft.value?.staleReasons) ? draft.value.staleReasons : [];
-  return reasons.map((reason) => {
-    const key = `gainos.leads.draftStaleReasons.${reason}` as Parameters<typeof $t>[0];
-    const translated = $t(key);
-    return translated === key ? reason : translated;
-  });
-});
+const draftStaleReasonLabels = computed(() => draftStaleLabels(draft.value?.staleReasons));
 
 function sanitizeDraftPart(part: string): string {
   const pendingNames = derivedPendingContactNames.value;

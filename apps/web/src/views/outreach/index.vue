@@ -57,6 +57,7 @@ import {
   canCreateInternalDraftLead,
   CONFIRMED_RECOMMENDED_STATUSES,
   consumeOutreachComposeHandoff,
+  draftStaleLabels,
   isConfirmedRecommendedLead,
   sourceDraftFailure,
   sourceDraftFields,
@@ -1102,9 +1103,7 @@ async function resolveLeadContext(
   const staleReason = existingDraft === undefined
     ? $t('gainos.leads.draftRecheck')
     : existingDraft?.stale
-      ? (Array.isArray(reasons) ? reasons.map(reason =>
-          $t(`gainos.leads.draftStaleReasons.${reason}` as Parameters<typeof $t>[0])).join('；') : '') ||
-        $t('gainos.leads.draftStaleDesc')
+      ? draftStaleLabels(reasons).join('；') || $t('gainos.leads.draftStaleDesc')
       : '';
   const draftObj = staleReason ? null : existingDraft;
   const draftSubject =

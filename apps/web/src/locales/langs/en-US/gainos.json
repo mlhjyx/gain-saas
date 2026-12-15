@@ -1465,11 +1465,12 @@
     "draftViewOriginalAction": "View original",
     "draftOriginalHeading": "Original outreach draft",
     "draftStaleTitle": "Draft expired. Copy and autofill are disabled.",
-    "draftStaleDesc": "The facts or product details changed. Regenerate and review the draft before sending.",
+    "draftStaleDesc": "This draft has expired. Regenerate and review it before sending.",
     "replaceDraftCopy": "Replace edits with the latest draft",
     "draftRecheck": "Cannot confirm this draft is current. Refresh and review it again.",
     "draftRegenerateAction": "Regenerate draft",
     "draftStaleReasons": {
+      "draft_rules_updated": "The drafting rules have changed. Please regenerate this draft.",
       "referenced_claim_updated": "Referenced company fact was updated",
       "referenced_claim_changed_or_revoked": "Referenced company fact changed or was revoked",
       "referenced_offering_updated": "Referenced product specification was updated",
