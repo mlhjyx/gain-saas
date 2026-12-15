@@ -28,7 +28,10 @@ export async function ingestSource(tx: Tx, workspaceId: string, sellerCompanyId:
   return tx.purchaseSource.create({ data: { ...input, workspaceId, sellerCompanyId, digest } });
 }
 
-export type SellerProof = { deliveryId: string; icpId: string; sellerId: string };
+export type SellerProof = {
+  workspaceId: string; deliveryId: string; icpId: string; sellerId: string;
+  qualificationEventId: string; icpVersion: number | null; contactRevision: number | null;
+};
 
 // Older follow-up records often do not have a seller. Resolve the actual ICP
 // under the current user before taking the workspace lock, then compare the
@@ -46,33 +49,43 @@ export async function readSellerProof(db: PrismaService, engine: EngineHttp, ten
     }))?.deliveryId);
     if (!id) return;
     return tx.followupDelivery.findFirst({ where: { workspaceId, id }, select: {
-      id: true, icpId: true, engagement: { select: { sellerCompanyId: true } },
+      id: true, icpId: true, qualificationEventId: true, icpVersion: true, contactRevision: true,
     } });
   });
-  if (!delivery || delivery.engagement.sellerCompanyId) return;
+  if (!delivery) return;
   const response = await engine.call(tenant, 'GET', '/icps/' + delivery.icpId, {
     timeoutMs: 5000, redirect: 'error',
   }).catch(() => null);
   const profile = response?.status === 200 ? followupRecord(followupRecord(response.body)?.data) : null;
   const sellerId = followupUuid(profile?.companyId);
   if (!sellerId || followupUuid(profile?.id) !== delivery.icpId) return;
-  return { deliveryId: delivery.id, icpId: delivery.icpId, sellerId };
+  if (delivery.icpVersion !== null && (typeof profile?.version !== 'number' ||
+      !Number.isSafeInteger(profile.version) || profile.version < delivery.icpVersion)) return;
+  const { id, ...revision } = delivery;
+  return { workspaceId, ...revision, deliveryId: id, sellerId };
 }
 
-async function deliverySource(tx: Tx, workspaceId: string, sellerCompanyId: string, deliveryId: string, proof?: SellerProof) {
+async function deliverySource(tx: Tx, workspaceId: string, expectedSeller: string | undefined, deliveryId: string, proof?: SellerProof) {
   const delivery = await tx.followupDelivery.findFirst({
     where: { workspaceId, id: deliveryId }, include: { qualifiedLead: true, engagement: true },
   });
   if (!delivery) missing();
-  const seller = delivery.engagement.sellerCompanyId ??
-    (proof?.deliveryId === delivery.id && proof.icpId === delivery.icpId ? proof.sellerId : null);
+  const sellerCompanyId = expectedSeller ?? proof?.sellerId;
   const basis = followupDeliveryInput(delivery.qualifiedLead);
-  if (typeof basis === 'string' || basis.suppressed || basis.leadId !== delivery.leadId ||
+  if (!sellerCompanyId || typeof basis === 'string' || basis.suppressed || basis.leadId !== delivery.leadId ||
       delivery.qualificationEventId !== delivery.qualifiedLead.eventId ||
       basis.buyerCompanyId !== delivery.engagement.buyerCompanyId || basis.icpId !== delivery.icpId ||
       basis.evidenceDigest !== delivery.evidenceDigest || basis.icpVersion !== delivery.icpVersion ||
       basis.contactRevision !== delivery.contactRevision || basis.snapshotVersion !== delivery.snapshotVersion ||
-      seller !== sellerCompanyId) {
+      basis.candidateBatchRef !== delivery.candidateBatchRef ||
+      basis.validUntil?.getTime() !== delivery.validUntil?.getTime() ||
+      delivery.qualifiedLead.workspaceId !== workspaceId || delivery.engagement.workspaceId !== workspaceId ||
+      delivery.engagement.productLineId !== delivery.icpId ||
+      (delivery.engagement.sellerCompanyId !== null && delivery.engagement.sellerCompanyId !== sellerCompanyId) ||
+      !proof || proof.workspaceId !== workspaceId || proof.sellerId !== sellerCompanyId ||
+      proof.deliveryId !== delivery.id || proof.icpId !== delivery.icpId ||
+      proof.qualificationEventId !== delivery.qualificationEventId ||
+      proof.icpVersion !== delivery.icpVersion || proof.contactRevision !== delivery.contactRevision) {
     conflict('PURCHASE_DELIVERY_CHANGED', '请核对原交付、卖家和停联状态');
   }
   return ingestSource(tx, workspaceId, sellerCompanyId, {
@@ -81,13 +94,17 @@ async function deliverySource(tx: Tx, workspaceId: string, sellerCompanyId: stri
   });
 }
 
-export async function resolveSource(tx: Tx, workspaceId: string, sellerCompanyId: string,
+export async function resolveSource(tx: Tx, workspaceId: string, sellerCompanyId: string | undefined,
   key: { sourceId?: string; deliveryId?: string }, proof?: SellerProof) {
   if (key.deliveryId) return deliverySource(tx, workspaceId, sellerCompanyId, key.deliveryId, proof);
   if (!key.sourceId) missing();
   const source = await tx.purchaseSource.findFirst({ where: { id: key.sourceId, workspaceId, sellerCompanyId } });
   if (!source) missing();
-  if (source.deliveryId) return deliverySource(tx, workspaceId, sellerCompanyId, source.deliveryId, proof);
+  if (source.deliveryId) {
+    const verified = await deliverySource(tx, workspaceId, source.sellerCompanyId, source.deliveryId, proof);
+    if (verified.id !== source.id) conflict('PURCHASE_SOURCE_CONFLICT', '交付来源与所选修订不一致');
+    return verified;
+  }
   return source;
 }
 

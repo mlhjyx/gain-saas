@@ -1691,6 +1691,8 @@ export const gainosApi = {
   companyDetail: (companyId: string) => requestClient.get<CompanyProfile>(`/companies/${companyId}`),
   companyCompleteness: (companyId: string) =>
     requestClient.get<CompanyCompleteness>(`/companies/${companyId}/completeness`),
+  updateCompanyProducts: (companyId: string, expectedVersion: number, products: string[]) =>
+    requestClient.post<CompanyProfile>(`/onboarding/companies/${companyId}/products`, { expectedVersion, products }),
   companyOfferings: (companyId: string) =>
     requestClient.get<CompanyOffering[]>(`/companies/${companyId}/offerings`),
   createClaim: (companyId: string, input: { type: string; statement: string; evidence?: string }) =>

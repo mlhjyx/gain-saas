@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { Button, Collapse, Drawer, Select, Skeleton, Space, Tag } from 'ant-design-vue';
 import { formatDateTime } from '@gain-saas/shared';
 
@@ -103,14 +103,16 @@ const overview = computed(() =>
     .slice(0, 4),
 );
 const origins = computed(() => [
-  ...(data.value?.deliveries.map((d) => ({
-    value: 'delivery:' + d.id,
-    label: [tr('交付', 'Delivery'), d.companyName, discoverySourceShort(d.discoverySource), d.id.slice(0, 8)]
-      .filter(Boolean)
-      .join(' · '),
-  })) ?? []),
+  ...(data.value?.deliveries
+    .filter((d) => !project.value || !d.sellerCompanyId || d.sellerCompanyId === project.value.sellerCompanyId)
+    .map((d) => ({
+      value: 'delivery:' + d.id,
+      label: [tr('交付', 'Delivery'), d.companyName, discoverySourceShort(d.discoverySource), d.id.slice(0, 8)]
+        .filter(Boolean)
+        .join(' · '),
+    })) ?? []),
   ...(data.value?.sources
-    .filter((s) => s.kind !== 'delivery')
+    .filter((s) => s.kind !== 'delivery' && (!project.value || s.sellerCompanyId === project.value.sellerCompanyId))
     .map((s) => ({
       value: 'source:' + s.id,
       label: [
@@ -124,6 +126,9 @@ const origins = computed(() => [
     })) ?? []),
 ]);
 const originLabel = computed(() => origins.value.find((row) => row.value === origin.value)?.label);
+watch(selection, () => {
+  if (!originLabel.value) origin.value = undefined;
+});
 function sourceName(id?: string | null) {
   const source = data.value?.sources.find((s) => s.id === id);
   return source ? sourceLabel(source) : id || tr('未知', 'Unknown');
@@ -580,7 +585,7 @@ onMounted(() => void load());
           :data="data"
           :related="related"
           :chat="chat"
-          :project="['mode', 'intake', 'open', 'importChat'].includes(action) ? undefined : project"
+          :project="['mode', 'open'].includes(action) ? undefined : project"
           :origin="origin"
           :selected-label="originLabel"
           @close="action = ''"

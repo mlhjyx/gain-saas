@@ -1,10 +1,11 @@
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
 import { PrismaService } from '../../shared/prisma.service.js';
-import { actorForWrite, lockScope, requireActive } from '../../purchases/purchase-scope.js';
+import { actorForWrite, intakeSeller, lockScope, requireActive } from '../../purchases/purchase-scope.js';
 import { ingestSource } from '../../purchases/purchase-sources.js';
 import { conflict, invalid, missing, uuid } from '../../purchases/purchase-command.js';
 import { ChatReadRepository } from './chat-read.repository.js';
-import { Controller, Get, Header, HttpCode, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { z } from 'zod';
+import { Body, Controller, Get, Header, HttpCode, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { ChatHooksService } from './chat-hooks.service.js';
@@ -36,7 +37,9 @@ export class ChannelChatQueryController {
   @Post('conversations/:conversationId/messages/:messageId/purchase-source')
   @OwnsRequestIdempotency()
   async purchaseSource(@Req() req: Request, @Param('conversationId') conversationId: string,
-    @Param('messageId') messageId: string) {
+    @Param('messageId') messageId: string, @Body() raw: unknown = {}) {
+    const input = z.strictObject({ projectId: uuid.optional() }).safeParse(raw);
+    if (!input.success) invalid();
     const { workspaceId } = req.tenant!;
     if (!uuid.safeParse(conversationId).success || !uuid.safeParse(messageId).success) invalid();
     const conversation = await this.repository.getConversation(workspaceId, conversationId);
@@ -47,17 +50,18 @@ export class ChannelChatQueryController {
       await actorForWrite(tx, req.tenant!);
       if (!space.purchaseMode) missing();
       requireActive(space.purchaseMode.mode);
+      const seller = await intakeSeller(tx, workspaceId, space.purchaseMode.sellerCompanyId, input.data.projectId);
       const existing = await tx.purchaseSource.findFirst({
         where: { workspaceId, origin: 'chat', kind: 'whatsapp', externalId: message.id, revision: 1 },
         orderBy: { createdAt: 'asc' },
       });
       if (existing) {
-        if (existing.sellerCompanyId !== space.purchaseMode.sellerCompanyId) {
+        if (existing.sellerCompanyId !== seller) {
           conflict('PURCHASE_SOURCE_CONFLICT', '同一来源版本已有不同内容，请核对原件或登记新修订');
         }
         return existing;
       }
-      return ingestSource(tx, workspaceId, space.purchaseMode.sellerCompanyId, {
+      return ingestSource(tx, workspaceId, seller, {
         origin: 'chat', kind: 'whatsapp', externalId: message.id, account: conversation.channel_account_id,
         threadId: conversation.id, occurredAt: message.sent_at ?? message.created_at, revision: 1,
         summary: 'WHATSAPP_INBOUND',

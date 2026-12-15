@@ -1,0 +1,12 @@
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+ALTER TABLE purchase_buyer VALIDATE CONSTRAINT purchase_buyer_workspace_id_fkey;
+ALTER TABLE purchase_project VALIDATE CONSTRAINT purchase_project_workspace_id_fkey;
+ALTER TABLE purchase_source VALIDATE CONSTRAINT purchase_source_workspace_id_fkey;
+ALTER TABLE purchase_project VALIDATE CONSTRAINT purchase_project_workspace_id_seller_company_id_buyer_id_fkey;
+ALTER TABLE purchase_buyer DROP CONSTRAINT purchase_buyer_workspace_id_seller_company_id_fkey;
+ALTER TABLE purchase_project DROP CONSTRAINT purchase_project_workspace_id_seller_company_id_fkey;
+ALTER TABLE purchase_source DROP CONSTRAINT purchase_source_workspace_id_seller_company_id_fkey;
+ALTER TABLE purchase_project DROP CONSTRAINT purchase_project_workspace_id_buyer_id_fkey;
+DROP INDEX purchase_buyer_workspace_id_canonical_id_key;
+COMMIT;

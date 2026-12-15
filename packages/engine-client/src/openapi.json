@@ -4708,7 +4708,7 @@
     },
     "/api/v1/outreach/contact-eligibility": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；目标市场规则由 d3Policy 返回，发送端另行检查退订与禁联。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。",
         "operationId": "ContactEligibilityController_check_v1",
         "parameters": [
           {
@@ -5784,7 +5784,7 @@
     },
     "/api/v1/companies/{companyId}/onboarding-facts": {
       "post": {
-        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
+        "description": "ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
         "operationId": "CompanyController_applyOnboardingFacts_v1",
         "parameters": [
           {
@@ -5831,7 +5831,7 @@
             "bearer": []
           }
         ],
-        "summary": "注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）",
+        "summary": "写入建档事实或更新已生效档案的产品选择",
         "tags": [
           "Companies"
         ],
@@ -11703,7 +11703,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -11859,7 +11859,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -12164,7 +12164,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -12525,7 +12525,7 @@
             "description": "缺少负责人授权或管理权限"
           },
           "404": {
-            "description": "线索或同公司图片渠道不存在"
+            "description": "线索或同公司可复核渠道不存在"
           },
           "409": {
             "description": "渠道状态已变化，请刷新"
@@ -12536,7 +12536,7 @@
             "bearer": []
           }
         ],
-        "summary": "人工核对本线索公司的图片联系方式，不调用外部验真服务",
+        "summary": "人工核对本线索的公司渠道和图片联系方式，不调用外部验真服务",
         "tags": [
           "Discovery"
         ],
@@ -18298,7 +18298,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -18441,7 +18441,7 @@
                               "imageReviewId": {
                                 "type": "string",
                                 "format": "uuid",
-                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                                "description": "联系方式复核目标 ID，须同时指定线索及类型"
                               },
                               "review": {
                                 "type": "string",
@@ -26801,6 +26801,11 @@
       "OnboardingFactsDto": {
         "type": "object",
         "properties": {
+          "expectedVersion": {
+            "type": "number",
+            "minimum": 1,
+            "description": "读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。"
+          },
           "name": {
             "type": "string",
             "minLength": 1,

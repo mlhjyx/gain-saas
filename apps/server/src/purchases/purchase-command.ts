@@ -18,7 +18,7 @@ export const sourceInput = z.strictObject({
 
 export const commandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...command, kind: z.literal('mode'), mode: z.enum(['active', 'paused']) }),
-  z.strictObject({ ...command, kind: z.literal('intake'), source: sourceInput }),
+  z.strictObject({ ...command, kind: z.literal('intake'), projectId: uuid.optional(), source: sourceInput }),
   z.strictObject({ ...command, kind: z.literal('open'), ...keys, ...info, nextStep: text().optional() }).refine(origin),
   z.strictObject({ ...target, kind: z.literal('claim') }),
   z.strictObject({ ...target, kind: z.literal('assign'), ownerMembershipId: uuid }),

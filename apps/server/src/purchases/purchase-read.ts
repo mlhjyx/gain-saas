@@ -31,14 +31,16 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
         outcomes: { select: { outcome: true, occurredAt: true }, orderBy: { occurredAt: 'asc' } } } } },
     });
     const deliveries = await tx.followupDelivery.findMany({
-      where: { workspaceId, ...(leadId && { leadId }), engagement: { OR: [
-        { sellerCompanyId: null }, { sellerCompanyId: space.onboardingCompanyId },
-      ] } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
+      where: { workspaceId, ...(leadId && { leadId }) }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
       select: { id: true, ...DELIVERY_DISCOVERY_SELECT,
+        purchaseSources: { where: { workspaceId, origin: 'delivery', kind: 'delivery' },
+          select: { sellerCompanyId: true, externalId: true } },
         contactPlans: { orderBy: { revision: 'desc' }, take: 1, select: { status: true, missingReason: true } } },
     });
+    const sellerOf = (d: (typeof deliveries)[number]) => d.engagement.sellerCompanyId ??
+      d.purchaseSources.find(s => s.externalId === d.qualificationEventId)?.sellerCompanyId ?? null;
     const projectQuery = {
-      select: { id: true, title: true, version: true, state: true, buyerId: true, ownerMembershipId: true,
+      select: { id: true, sellerCompanyId: true, title: true, version: true, state: true, buyerId: true, ownerMembershipId: true,
         products: true, participants: true, nextStep: true, createdAt: true, buyer: { select: { name: true } },
         links: { where: { active: true }, select: { sourceId: true, source: { select: { deliveryId: true } } } },
         events: { orderBy: { version: 'asc' }, select: { id: true, kind: true, occurredAt: true, recordedAt: true,
@@ -63,9 +65,10 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
         } else relatedConversation.add(l.projectId);
       }
       if (leadId) {
-        const buyers = await tx.purchaseBuyer.findMany({ where: { workspaceId, canonicalId: {
-          in: deliveries.map(d => d.engagement.buyerCompanyId),
-        } }, select: { id: true } });
+        const buyers = await tx.purchaseBuyer.findMany({ where: { workspaceId, OR: deliveries.flatMap(d => {
+          const sellerCompanyId = sellerOf(d);
+          return sellerCompanyId ? [{ sellerCompanyId, canonicalId: d.engagement.buyerCompanyId }] : [];
+        }) }, select: { id: true } });
         for (const b of buyers) relatedBuyers.add(b.id);
       }
     }
@@ -99,7 +102,7 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
     const sources = await tx.purchaseSource.findMany({
       where: { workspaceId, id: { in: [...sourceIds, ...recent.slice(0, 100).map(s => s.id), ...conversation.map(s => s.id)] } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      select: { id: true, kind: true, origin: true, threadId: true, account: true, externalId: true, revision: true,
+      select: { id: true, sellerCompanyId: true, kind: true, origin: true, threadId: true, account: true, externalId: true, revision: true,
         occurredAt: true, summary: true, links: { where: { active: true }, select: { projectId: true } },
         delivery: { select: DELIVERY_DISCOVERY_SELECT } },
     });
@@ -131,9 +134,9 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
       mode: mode?.mode ?? 'legacy', canManage: me.role === 'admin', membershipId: me.id,
       sellerCompanyId: space.onboardingCompanyId, members: members.map(m => ({ id: m.id, name: m.user.email })),
       deliveries: deliveries.flatMap(d => {
-        const inspected = inspectDeliveryForPurchase(workspaceId, space.onboardingCompanyId, d);
+        const inspected = inspectDeliveryForPurchase(workspaceId, sellerOf(d), d);
         if (!inspected) return [];
-        return [{ id: d.id, leadId: d.leadId, buyerCompanyId: d.engagement.buyerCompanyId,
+        return [{ id: d.id, sellerCompanyId: sellerOf(d), leadId: d.leadId, buyerCompanyId: d.engagement.buyerCompanyId,
           companyName: inspected.companyName,
           planStatus: d.contactPlans[0]?.status ?? null, planMissingReason: d.contactPlans[0]?.missingReason ?? null,
           sourceCount: inspected.discoverySource.status === 'recorded' ? 1 : 0,
@@ -143,7 +146,7 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
         ...s,
         projectIds: links.map(l => l.projectId),
         ...(s.origin === 'delivery' || s.kind === 'delivery'
-          ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, space.onboardingCompanyId, delivery, s.externalId) }
+          ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, s.sellerCompanyId, delivery, s.externalId) }
           : {}),
       })),
       projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null })),

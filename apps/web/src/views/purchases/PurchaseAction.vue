@@ -63,7 +63,7 @@ const draft = reactive({
 });
 const buyers = new Map<string, string>();
 for (const row of data.projects) {
-  if (row.buyerId && row.buyerName) buyers.set(row.buyerId, row.buyerName);
+  if (row.sellerCompanyId === project?.sellerCompanyId && row.buyerId && row.buyerName) buyers.set(row.buyerId, row.buyerName);
 }
 const buyer = computed(() => buyers.get(draft.buyerId) ?? draft.buyerName.trim());
 const directSources = computed(() => {
@@ -140,6 +140,7 @@ function command() {
     const { channel, account, externalId, revision, summary, occurredAt } = draft;
     return {
       kind,
+      ...(project && { projectId: project.id }),
       source: {
         kind: channel,
         account: account.trim(),
@@ -203,7 +204,7 @@ async function save() {
   try {
     const result =
       kind === 'importChat'
-        ? await purchases.importChat(props.chat!.conversationId, draft.externalId)
+        ? await purchases.importChat(props.chat!.conversationId, draft.externalId, project?.id)
         : await purchases.act(attempt(command()));
     emit('saved', result);
   } catch (cause) {

@@ -2297,12 +2297,13 @@ model PurchaseBuyer {
   canonicalId     String? @map("canonical_id") @db.Uuid
   name            String
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
-  scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  scope           PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   projects        PurchaseProject[]
   inboundThreadAttributions FollowupThreadAttribution[]
 
   @@unique([workspaceId,id])
-  @@unique([workspaceId,canonicalId])
+  @@unique([workspaceId,sellerCompanyId,canonicalId])
+  @@unique([workspaceId,sellerCompanyId,id])
   @@map("purchase_buyer")
 }
 
@@ -2321,9 +2322,9 @@ model PurchaseProject {
   transactionRef     String? @map("transaction_ref")
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz
-  scope              PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  scope              PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   owner              Membership? @relation(fields: [workspaceId,ownerMembershipId], references: [workspaceId,id], onDelete: Restrict)
-  buyer              PurchaseBuyer? @relation(fields: [workspaceId,buyerId], references: [workspaceId,id], onDelete: Restrict)
+  buyer              PurchaseBuyer? @relation(fields: [workspaceId,sellerCompanyId,buyerId], references: [workspaceId,sellerCompanyId,id], onDelete: Restrict)
   links              PurchaseLink[]
   events             PurchaseEvent[]
 
@@ -2350,7 +2351,7 @@ model PurchaseSource {
   threadId        String? @map("thread_id") @db.Uuid
   occurredAt      DateTime @map("occurred_at") @db.Timestamptz
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
-  scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  scope           PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   delivery        FollowupDelivery? @relation(fields: [workspaceId,deliveryId], references: [workspaceId,id], onDelete: Restrict)
   links           PurchaseLink[]
   events          PurchaseEvent[]
