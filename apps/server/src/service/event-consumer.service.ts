@@ -142,7 +142,7 @@ export class EventConsumerService implements OnModuleInit {
     return this.signer.mint({ subjectId: 'saas-event-consumer', workspaceId, roles: ['saas-event-consumer'] });
   }
 
-  /** 消费一轮。返回统计;任何 workspace 失败只记日志,不阻断其余 workspace。 */
+  /** 消费一轮。返回统计;单空间失败独立重试，引擎不可达时停止领取新空间。 */
   async consumeOnce(): Promise<{ workspaces: number; pulled: number; acked: number; skipped?: string }> {
     if (!this.config.EVENT_CONSUMER_ENABLED) {
       return { workspaces: 0, pulled: 0, acked: 0, skipped: 'EVENT_CONSUMER_ENABLED=false' };
@@ -154,20 +154,29 @@ export class EventConsumerService implements OnModuleInit {
     let acked = 0;
     // Workers take the next space as soon as they finish. Within a space retry,
     // projection, ACK and cursor updates stay ordered. observeJob prevents overlapping ticks.
-    const queue = registry.values();
+    let next = 0;
+    let endpointUnavailable = false;
     const consumeNext = async () => {
-      for (const { workspace_id: workspaceId, cursor } of queue) {
+      while (!endpointUnavailable && next < registry.length) {
+        const { workspace_id: workspaceId, cursor } = registry[next++]!;
         try {
           await this.retryPendingProjections(workspaceId);
           const result = await this.consumeWorkspace(workspaceId, cursor);
           pulled += result.pulled;
           acked += result.acked;
         } catch (err) {
+          if (err instanceof TypeError) {
+            endpointUnavailable = true;
+            return;
+          }
           this.logger.warn(`workspace ${workspaceId} 消费失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(WORKSPACE_CONCURRENCY, registry.length) }, consumeNext));
+    if (endpointUnavailable) {
+      this.logger.warn(`引擎事件端点暂不可达(TypeError)，本轮跳过剩余 ${registry.length - next} 个工作空间，下轮重试`);
+    }
     try {
       await this.settleBlockedReplays(new Set(registry.map((row) => row.workspace_id.toLowerCase())));
     } catch {
