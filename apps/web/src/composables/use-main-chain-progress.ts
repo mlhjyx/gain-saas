@@ -9,7 +9,7 @@
  */
 import { ref } from 'vue';
 
-import { gainosApi } from '#/api/gainos';
+import { gainosApi, type AcquisitionTaskView, type CompanyCompleteness, type TaskRunView } from '#/api/gainos';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { acquisitionStep, type AcquisitionProgress } from '#/utils/acquisition-step';
 
@@ -24,6 +24,8 @@ export const STEP_PATHS = ['/companies', '/find-buyers', '/find-buyers', '/tasks
 /** 运行还没到终态的状态：这些之外（RUNNING、排队中……）都算还在跑。 */
 const TERMINAL_RUN_STATUSES = new Set(['CANCELLED', 'CANCELED', 'COMPLETED', 'DONE', 'FAILED', 'PARTIAL', 'TIMEOUT']);
 const FALLBACK_DISCONNECTED_INTERVAL = 60_000;
+const MAX_ACTIVE_ICPS_TO_INSPECT = 10;
+const MAX_COMPANIES_FOR_COMPLETENESS = 5;
 
 export function isFlowPath(path: string): boolean {
   return FLOW_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
@@ -50,44 +52,126 @@ function asArray<T>(value: T[] | { data?: T[] } | null | undefined): T[] {
   return Array.isArray(inner) ? inner : [];
 }
 
+function unwrap<T>(value: T | { data?: T } | null | undefined): T | null {
+  if (!value || typeof value !== 'object') return null;
+  if ('data' in value && value.data !== undefined) return value.data ?? null;
+  return value as T;
+}
+
+function isRunningStatus(status?: string | null): boolean {
+  return !TERMINAL_RUN_STATUSES.has(String(status ?? '').toUpperCase());
+}
+
 async function refresh(): Promise<void> {
   const request = ++requestSeq;
-  const [companies, icps] = await Promise.allSettled([
+  const [companiesRes, icpsRes] = await Promise.allSettled([
     gainosApi.companies({ silentErrorToast: true }),
     gainosApi.icps(),
   ]);
   if (request !== requestSeq) return;
-  // 第 1 步：还没有一份确认过的公司档案。
-  if (!asArray(companies.status === 'fulfilled' ? companies.value : null).some((company) => company.status === 'ACTIVE')) {
-    setProgress(1, null, null, false);
+  const companyRows = asArray(companiesRes.status === 'fulfilled' ? companiesRes.value : null);
+  const icpRows = asArray(icpsRes.status === 'fulfilled' ? icpsRes.value : null);
+  const activeIcps = icpRows.filter((icp) => icp.status === 'ACTIVE');
+
+  // 只要工作空间内已有生效中的买家画像（包括通过关联卖家建档并激活的画像），就直接进入第 3–5 步判定，
+  // 不因主建档或关联卖家仍处于 DRAFT/REVIEW 而误停在第 1 步。
+  if (activeIcps.length > 0) {
+    const scopedIcps = activeIcps.slice(0, MAX_ACTIVE_ICPS_TO_INSPECT);
+    const [tasksRes, ...planResults] = await Promise.allSettled([
+      gainosApi.acquisitionTasks(),
+      ...scopedIcps.map((icp) => gainosApi.queryPlans(icp.id)),
+    ]);
+    if (request !== requestSeq) return;
+
+    const allTasks: AcquisitionTaskView[] =
+      tasksRes.status === 'fulfilled' ? asArray(tasksRes.value) : [];
+    const tasksReady = tasksRes.status === 'fulfilled';
+    const runsByIcp = new Map<string, TaskRunView[]>();
+    const activeIcpIds = new Set(scopedIcps.map((icp) => icp.id));
+    for (const task of allTasks) {
+      const targetIcpId =
+        task.icpId && activeIcpIds.has(task.icpId)
+          ? task.icpId
+          : !task.icpId && scopedIcps.length === 1
+            ? scopedIcps[0]!.id
+            : null;
+      if (!targetIcpId) continue;
+      const bucket = runsByIcp.get(targetIcpId) ?? [];
+      bucket.push(...(task.runs ?? []));
+      runsByIcp.set(targetIcpId, bucket);
+    }
+
+    let bestStep = 3;
+    let bestIcpId = scopedIcps[0]!.id;
+    let bestIcpLatestAt = -1;
+    const allActiveRuns: TaskRunView[] = [];
+
+    scopedIcps.forEach((icp, index) => {
+      const planRes = planResults[index];
+      const icpRuns = runsByIcp.get(icp.id) ?? [];
+      allActiveRuns.push(...icpRuns);
+      const progress: AcquisitionProgress = {
+        plans: planRes?.status === 'fulfilled' ? asArray(planRes.value) : undefined,
+        runs: tasksReady ? icpRuns : undefined,
+      };
+      const candidateStep = acquisitionStep(progress);
+      const latestAt = icpRuns.reduce(
+        (max, run) => Math.max(max, Date.parse(run.startedAt ?? '') || 0),
+        0,
+      );
+      if (
+        candidateStep > bestStep ||
+        (candidateStep === bestStep && latestAt > bestIcpLatestAt)
+      ) {
+        bestStep = candidateStep;
+        bestIcpId = icp.id;
+        bestIcpLatestAt = latestAt;
+      }
+    });
+
+    const sortedRuns = [...allActiveRuns].sort(
+      (a, b) => (Date.parse(b.startedAt ?? '') || 0) - (Date.parse(a.startedAt ?? '') || 0),
+    );
+    const activeRunning = sortedRuns.find((run) => isRunningStatus(run?.status));
+    const latestRun = activeRunning ?? sortedRuns[0];
+    setProgress(
+      bestStep,
+      bestIcpId,
+      latestRun?.runId ?? null,
+      Boolean(activeRunning),
+    );
     return;
   }
-  // 第 2 步：档案确认了，还没有生效中的买家画像。
-  const active = asArray(icps.status === 'fulfilled' ? icps.value : null).find((icp) => icp.status === 'ACTIVE');
-  if (!active) {
+
+  // 第 1–2 步：任一公司档案已确认、已创建过画像初稿，或已有已核准事实即视为跨过第 1 步。
+  const hasReadyProfile =
+    companyRows.some((company) => company.status === 'ACTIVE') || icpRows.length > 0;
+  if (hasReadyProfile) {
     setProgress(2, null, null, false);
     return;
   }
-  // 第 3–5 步：看生效画像的最新方案和最近一次寻源（和买家画像、买家线索两页原来的判定一致）。
-  const [plans, tasks] = await Promise.allSettled([
-    gainosApi.queryPlans(active.id),
-    gainosApi.acquisitionTasks(active.id),
-  ]);
-  if (request !== requestSeq) return;
-  const runs = tasks.status === 'fulfilled'
-    ? asArray(tasks.value).flatMap((task) => task.runs ?? [])
-    : [];
-  const progress: AcquisitionProgress = {
-    plans: plans.status === 'fulfilled' ? asArray(plans.value) : undefined,
-    runs: tasks.status === 'fulfilled' ? runs : undefined,
-  };
-  const latest = [...runs].sort((a, b) => Date.parse(b.startedAt ?? '') - Date.parse(a.startedAt ?? ''))[0];
-  setProgress(
-    acquisitionStep(progress),
-    active.id,
-    latest?.runId ?? null,
-    runs.some((run) => !TERMINAL_RUN_STATUSES.has(String(run?.status ?? '').toUpperCase())),
-  );
+
+  const companyIds = companyRows
+    .map((company) => company.id)
+    .filter((id): id is string => Boolean(id))
+    .slice(0, MAX_COMPANIES_FOR_COMPLETENESS);
+  if (companyIds.length > 0) {
+    const completenessRes = await Promise.allSettled(
+      companyIds.map((id) => gainosApi.companyCompleteness(id)),
+    );
+    if (request !== requestSeq) return;
+    const anyApprovedFacts = completenessRes.some(
+      (res) =>
+        res.status === 'fulfilled' &&
+        (unwrap<CompanyCompleteness>(res.value)?.approvedClaims ?? 0) > 0,
+    );
+    if (anyApprovedFacts) {
+      setProgress(2, null, null, false);
+      return;
+    }
+  }
+
+  setProgress(1, null, null, false);
 }
 
 function setProgress(next: number, icpId: null | string, runId: null | string, isRunning: boolean): void {
