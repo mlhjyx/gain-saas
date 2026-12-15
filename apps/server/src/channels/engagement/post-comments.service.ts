@@ -484,6 +484,9 @@ function dailyWriteQuota(provider: EngagementProvider, channelAccountId: string)
 }
 
 function assertAccountWritable(target: SyncTarget): void {
+  if (target.isDeleted) {
+    throw conflict('PUBLISH_POST_DELETED', '该帖子已从平台删除，已停止评论互动');
+  }
   if (target.accountStatus !== 'connected') {
     throw conflict('ACCOUNT_NOT_CONNECTED', '目标社媒账号当前未连接，请先在渠道设置中恢复授权');
   }

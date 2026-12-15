@@ -191,6 +191,11 @@ export class PostAnalyticsService {
     if (prepared.kind === 'not_found') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
     }
+    if (prepared.kind === 'deleted') {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
+    }
     if (prepared.kind === 'cooldown') {
       const retryAfterSec = Math.max(1, Math.ceil((prepared.cooldownUntil.getTime() - Date.now()) / 1000));
       throw new HttpException({
@@ -274,8 +279,8 @@ export class PostAnalyticsService {
         ? normalized.nextRefreshAt
         : new Date(now.getTime() + minCooldownMs);
 
-      await tenantWrite.run(actor, async (client) => {
-        await this.repository.saveMetricsSnapshot({
+      const refreshApplied = await tenantWrite.run(actor, async (client) => {
+        const metricsApplied = await this.repository.saveMetricsSnapshot({
           workspaceId: target.workspaceId,
           taskId: target.taskId,
           provider: target.provider,
@@ -293,9 +298,10 @@ export class PostAnalyticsService {
           nextCommentsFallbackAt: computeNextCommentsFallbackAt(target.provider, ageMs, now),
           leaseToken,
         }, client);
+        if (!metricsApplied) return false;
 
         if (fetchedComments) {
-          await this.repository.upsertComments({
+          const commentRes = await this.repository.upsertComments({
             workspaceId: target.workspaceId,
             taskId: target.taskId,
             provider: target.provider,
@@ -314,13 +320,17 @@ export class PostAnalyticsService {
               : computeNextCommentsFallbackAt(target.provider, ageMs, now),
             updateNextCommentsSyncAt: true,
           }, client);
+          if (!commentRes.applied) return false;
         }
 
         await this.repository.writeAudit(actor.workspaceId, actor.userId, 'publish_task.analytics_refreshed', taskId, 'OK', client);
+        return true;
       }, access);
       leaseOwned = false;
 
-      this.changes?.task(actor.workspaceId, taskId);
+      if (refreshApplied) {
+        this.changes?.task(actor.workspaceId, taskId);
+      }
       const updated = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
       if (!updated) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在');
       return updated;
@@ -353,6 +363,11 @@ export class PostAnalyticsService {
     }, access);
     if (!target || target.provider !== 'facebook') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 Facebook 发布记录');
+    }
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
     }
     if (!target.facebookPageId || !target.upstreamPostId) {
       return this.getAnalytics(actor.workspaceId, taskId);
@@ -417,6 +432,11 @@ export class PostAnalyticsService {
       return { target: t, parent: p };
     }, access);
     if (!target) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在');
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止评论同步' },
+      }, 409);
+    }
     if (!parent) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
 
     if (target.upstreamPostId && target.provider !== 'x') {
@@ -472,6 +492,11 @@ export class PostAnalyticsService {
     }, access);
     if (!target || target.provider !== 'x') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
+    }
+    if (target.isDeleted) {
+      throw new HttpException({
+        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
+      }, 409);
     }
     if (!target.upstreamPostId) {
       return { kind, data: [], cachedAt: null, nextSyncAllowedAt: null, fromCache: true, nextCursor: null, hasMore: false };
@@ -719,7 +744,7 @@ export class PostAnalyticsService {
         ? null
         : computeNextCommentsFallbackAt(target.provider, ageMs, now);
 
-    const { written } = await this.repository.upsertComments({
+    const { written, applied } = await this.repository.upsertComments({
       workspaceId: target.workspaceId,
       taskId: target.taskId,
       provider: target.provider,
@@ -738,6 +763,9 @@ export class PostAnalyticsService {
       leaseToken: target.leaseToken,
       releaseLease: true,
     });
+    if (!applied) {
+      return { ok: false, rateLimit: fetchResult.rateLimit };
+    }
 
     // 非 X 平台：在剩余自动调用预算内，为带有子回复的前 3 条一级评论补采二级回复（每请求计入限流预算）。
     if (target.provider !== 'x') {
@@ -747,13 +775,14 @@ export class PostAnalyticsService {
         if (options.rateController && !options.rateController.canSpend()) break;
         const replies = await this.fetchRepliesPages(target, parent.externalCommentId, options.signal, options.rateController);
         if (replies.length > 0) {
-          await this.repository.upsertComments({
+          const replyRes = await this.repository.upsertComments({
             workspaceId: target.workspaceId,
             taskId: target.taskId,
             provider: target.provider,
             comments: replies,
             source: 'poll',
           });
+          if (!replyRes.applied) break;
         }
       }
     }

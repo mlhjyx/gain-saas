@@ -47,6 +47,7 @@ export interface SyncTarget {
   readonly accountCapabilities: readonly string[];
   readonly accountStatus: string;
   readonly leaseToken: string | null;
+  readonly isDeleted: boolean;
 }
 
 export interface QuotaStatus {
@@ -128,6 +129,7 @@ interface RawSyncTargetRow {
   upstream_capabilities: unknown;
   account_status: string;
   lease_token: string | null;
+  is_deleted?: boolean | null;
 }
 
 interface BackfillCandidateRow {
@@ -160,13 +162,15 @@ export class PostEngagementRepository {
    */
   async backfillMissingSyncStates(limit = 50): Promise<number> {
     if (!this.database.configured) return 0;
+    const hasV28 = await this.database.hasMigration(28);
+    const notDeleted = hasV28 ? 'AND task.deleted_at IS NULL' : '';
     const { rows } = await this.database.query<BackfillCandidateRow>(`
       SELECT sub.workspace_id, sub.task_id, sub.provider, sub.channel_account_id,
              sub.upstream_request_id, sub.result_reference_ciphertext, sub.published_at
         FROM (
           SELECT DISTINCT ON (task.workspace_id, task.id)
                  task.workspace_id, task.id AS task_id, task.provider, task.channel_account_id,
-                 attempt.upstream_request_id, task.result_reference_ciphertext, task.updated_at AS published_at
+                 attempt.upstream_request_id, task.result_reference_ciphertext, attempt.updated_at AS published_at
             FROM channels.publish_tasks AS task
             JOIN channels.publish_attempts AS attempt
               ON attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
@@ -174,6 +178,7 @@ export class PostEngagementRepository {
             JOIN channels.channel_accounts AS account
               ON account.workspace_id = task.workspace_id AND account.id = task.channel_account_id
            WHERE task.status = 'succeeded'
+             ${notDeleted}
              AND task.execution_adapter = 'upload_post'
              AND task.provider IN ('facebook', 'instagram', 'tiktok', 'x')
              AND NOT EXISTS (
@@ -193,13 +198,15 @@ export class PostEngagementRepository {
    */
   async backfillMissingSyncStatesForProfile(profileUsername: string, limit = 20): Promise<number> {
     if (!this.database.configured) return 0;
+    const hasV28 = await this.database.hasMigration(28);
+    const notDeleted = hasV28 ? 'AND task.deleted_at IS NULL' : '';
     const { rows } = await this.database.query<BackfillCandidateRow>(`
       SELECT sub.workspace_id, sub.task_id, sub.provider, sub.channel_account_id,
              sub.upstream_request_id, sub.result_reference_ciphertext, sub.published_at
         FROM (
           SELECT DISTINCT ON (task.workspace_id, task.id)
                  task.workspace_id, task.id AS task_id, task.provider, task.channel_account_id,
-                 attempt.upstream_request_id, task.result_reference_ciphertext, task.updated_at AS published_at
+                 attempt.upstream_request_id, task.result_reference_ciphertext, attempt.updated_at AS published_at
             FROM channels.publish_tasks AS task
             JOIN channels.publish_attempts AS attempt
               ON attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
@@ -215,6 +222,7 @@ export class PostEngagementRepository {
              AND mapping.deleted_at IS NULL
              AND mapping.upstream_profile_username = $1
            WHERE task.status = 'succeeded'
+             ${notDeleted}
              AND task.execution_adapter = 'upload_post'
              AND task.provider IN ('facebook', 'instagram', 'tiktok', 'x')
              AND NOT EXISTS (
@@ -267,11 +275,16 @@ export class PostEngagementRepository {
    */
   async claimNextDueMetric(workerId: string, leaseToken: string, skipX: boolean): Promise<SyncTarget | null> {
     if (!this.database.configured) return null;
+    const hasV28 = await this.database.hasMigration(28);
+    const taskJoin = hasV28
+      ? `JOIN channels.publish_tasks AS task ON task.workspace_id = state.workspace_id AND task.id = state.task_id AND task.deleted_at IS NULL`
+      : '';
     return this.database.transaction(async (client) => {
       const { rows: [row] } = await client.query<RawSyncTargetRow>(`
         WITH picked AS (
           SELECT state.workspace_id, state.task_id
             FROM channels.post_sync_state AS state
+            ${taskJoin}
             JOIN channels.channel_accounts AS account
               ON account.workspace_id = state.workspace_id AND account.id = state.channel_account_id
             JOIN channels.workspace_bindings AS binding
@@ -327,11 +340,16 @@ export class PostEngagementRepository {
    */
   async claimNextDueComment(workerId: string, leaseToken: string, skipX: boolean): Promise<SyncTarget | null> {
     if (!this.database.configured) return null;
+    const hasV28 = await this.database.hasMigration(28);
+    const taskJoin = hasV28
+      ? `JOIN channels.publish_tasks AS task ON task.workspace_id = state.workspace_id AND task.id = state.task_id AND task.deleted_at IS NULL`
+      : '';
     return this.database.transaction(async (client) => {
       const { rows: [row] } = await client.query<RawSyncTargetRow>(`
         WITH picked AS (
           SELECT state.workspace_id, state.task_id
             FROM channels.post_sync_state AS state
+            ${taskJoin}
             JOIN channels.channel_accounts AS account
               ON account.workspace_id = state.workspace_id AND account.id = state.channel_account_id
             JOIN channels.workspace_bindings AS binding
@@ -406,10 +424,18 @@ export class PostEngagementRepository {
     leaseToken: string,
   ): Promise<
     | { kind: 'not_found' }
+    | { kind: 'deleted' }
     | { kind: 'cooldown'; cooldownUntil: Date }
     | { kind: 'busy' }
     | { kind: 'ready'; target: SyncTarget }
   > {
+    const hasV28 = await this.database.hasMigration(28, client);
+    if (hasV28) {
+      const { rows: [taskState] } = await client.query<{ deleted_at: Date | null }>(`
+        SELECT deleted_at FROM channels.publish_tasks WHERE workspace_id = $1 AND id = $2
+      `, [workspaceId, taskId]);
+      if (taskState?.deleted_at) return { kind: 'deleted' };
+    }
     await this.ensureSingleSyncStateInTx(client, workspaceId, taskId);
     const { rows: [locked] } = await client.query<{
       metrics_cooldown_until: Date | null;
@@ -458,6 +484,8 @@ export class PostEngagementRepository {
     workspaceId: string,
     taskId: string,
   ): Promise<SyncTarget | null> {
+    const hasV28 = await this.database.hasMigration(28);
+    const deletedExpr = hasV28 ? '(task.deleted_at IS NOT NULL)' : 'false';
     const { rows: [row] } = await executor.query<RawSyncTargetRow>(`
       SELECT state.workspace_id, state.task_id, state.provider, state.channel_account_id,
              mapping.upstream_profile_username, dest.destination_ref_ciphertext,
@@ -467,8 +495,11 @@ export class PostEngagementRepository {
              state.fb_insights_json, state.fb_insights_cached_at,
              state.x_engagements_json, state.x_engagements_cached_at,
              state.consecutive_failures, account.upstream_capabilities, account.status AS account_status,
-             state.lease_token::text
+             state.lease_token::text,
+             ${deletedExpr} AS is_deleted
         FROM channels.post_sync_state AS state
+        JOIN channels.publish_tasks AS task
+          ON task.workspace_id = state.workspace_id AND task.id = state.task_id
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = state.workspace_id AND account.id = state.channel_account_id
         JOIN channels.platform_authorization_upstream_mappings AS mapping
@@ -494,6 +525,10 @@ export class PostEngagementRepository {
     profileUsername: string,
   ): Promise<{ workspaceId: string; taskId: string; channelAccountId: string } | null> {
     if (!this.database.configured) return null;
+    const hasV28 = await this.database.hasMigration(28);
+    const taskJoin = hasV28
+      ? `JOIN channels.publish_tasks AS task ON task.workspace_id = state.workspace_id AND task.id = state.task_id AND task.deleted_at IS NULL`
+      : '';
     const { rows } = await this.database.query<{
       workspace_id: string;
       task_id: string;
@@ -501,6 +536,7 @@ export class PostEngagementRepository {
     }>(`
       SELECT state.workspace_id, state.task_id, state.channel_account_id
         FROM channels.post_sync_state AS state
+        ${taskJoin}
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = state.workspace_id AND account.id = state.channel_account_id
          AND account.unbound_at IS NULL
@@ -574,6 +610,14 @@ export class PostEngagementRepository {
     preserveLease?: boolean;
   }>, externalClient?: PoolClient): Promise<boolean> {
     const run = async (client: PoolClient): Promise<boolean> => {
+      const hasV28 = await this.database.hasMigration(28, client);
+      if (hasV28) {
+        const { rows: [taskRow] } = await client.query<{ deleted_at: Date | null }>(`
+          SELECT deleted_at FROM channels.publish_tasks
+           WHERE workspace_id = $1 AND id = $2 FOR SHARE
+        `, [params.workspaceId, params.taskId]);
+        if (!taskRow || taskRow.deleted_at) return false;
+      }
       const hasV26 = await this.database.hasMigration(26, client);
       const { rows: [stateRow] } = await client.query<{ published_at: Date; lease_token: string | null }>(`
         SELECT published_at, lease_token
@@ -796,6 +840,10 @@ export class PostEngagementRepository {
     leaseToken?: string | null;
   }>): Promise<void> {
     const column = params.kind === 'metrics' ? 'metrics_next_sync_at' : 'comments_next_sync_at';
+    const hasV28 = await this.database.hasMigration(28);
+    const notDeleted = hasV28
+      ? ` AND NOT EXISTS (SELECT 1 FROM channels.publish_tasks AS t WHERE t.workspace_id = $1 AND t.id = $2 AND t.deleted_at IS NOT NULL)`
+      : '';
     await this.database.query(`
       UPDATE channels.post_sync_state
          SET ${column} = $3,
@@ -807,7 +855,7 @@ export class PostEngagementRepository {
              lease_expires_at = NULL,
              updated_at = now()
        WHERE workspace_id = $1 AND task_id = $2
-         AND ($6::uuid IS NULL OR lease_token = $6::uuid)
+         AND ($6::uuid IS NULL OR lease_token = $6::uuid)${notDeleted}
     `, [params.workspaceId, params.taskId, params.nextRetryAt, params.status, params.errorCode, params.leaseToken ?? null]);
   }
 
@@ -827,15 +875,37 @@ export class PostEngagementRepository {
     updateNextCommentsSyncAt?: boolean;
     leaseToken?: string | null;
     releaseLease?: boolean;
-  }>, externalClient?: PoolClient): Promise<{ written: number; insertedCount: number }> {
-    const run = async (client: PoolClient): Promise<{ written: number; insertedCount: number }> => {
+  }>, externalClient?: PoolClient): Promise<{
+    written: number;
+    insertedCount: number;
+    applied: boolean;
+    skippedReason?: 'deleted' | 'lease_lost';
+  }> {
+    const run = async (client: PoolClient): Promise<{
+      written: number;
+      insertedCount: number;
+      applied: boolean;
+      skippedReason?: 'deleted' | 'lease_lost';
+    }> => {
+      const hasV28 = await this.database.hasMigration(28, client);
+      if (hasV28) {
+        const { rows: [taskRow] } = await client.query<{ deleted_at: Date | null }>(`
+          SELECT deleted_at FROM channels.publish_tasks
+           WHERE workspace_id = $1 AND id = $2 FOR SHARE
+        `, [params.workspaceId, params.taskId]);
+        if (!taskRow || taskRow.deleted_at) {
+          return { written: 0, insertedCount: 0, applied: false, skippedReason: 'deleted' };
+        }
+      }
       if (params.leaseToken) {
         const { rows: [owned] } = await client.query<{ ok: number }>(`
           SELECT 1 AS ok FROM channels.post_sync_state
            WHERE workspace_id = $1 AND task_id = $2 AND lease_token = $3::uuid
            FOR UPDATE
         `, [params.workspaceId, params.taskId, params.leaseToken]);
-        if (!owned) return { written: 0, insertedCount: 0 };
+        if (!owned) {
+          return { written: 0, insertedCount: 0, applied: false, skippedReason: 'lease_lost' };
+        }
       }
 
       let written = 0;
@@ -929,7 +999,7 @@ export class PostEngagementRepository {
           params.leaseToken ?? null,
         ]);
       }
-      return { written, insertedCount };
+      return { written, insertedCount, applied: true };
     };
 
     return externalClient ? run(externalClient) : this.database.transaction(run);
@@ -953,6 +1023,17 @@ export class PostEngagementRepository {
     nextCommentsFallbackAt: Date | null;
   }>): Promise<'processed' | 'duplicate'> {
     return this.database.transaction(async (client) => {
+      const hasV28 = await this.database.hasMigration(28, client);
+      if (hasV28) {
+        const { rows: [taskRow] } = await client.query<{ deleted_at: Date | null }>(`
+          SELECT deleted_at FROM channels.publish_tasks
+           WHERE workspace_id = $1 AND id = $2 FOR SHARE
+        `, [params.workspaceId, params.taskId]);
+        if (!taskRow || taskRow.deleted_at) {
+          await recordWebhookReceiptInTx(client, params.workspaceId, params.eventId, 'post_analytics_updated', 'ignored');
+          return 'duplicate';
+        }
+      }
       const inserted = await recordWebhookReceiptInTx(
         client,
         params.workspaceId,
@@ -995,6 +1076,17 @@ export class PostEngagementRepository {
     comment: NormalizedComment;
   }>): Promise<'processed' | 'duplicate'> {
     return this.database.transaction(async (client) => {
+      const hasV28 = await this.database.hasMigration(28, client);
+      if (hasV28) {
+        const { rows: [taskRow] } = await client.query<{ deleted_at: Date | null }>(`
+          SELECT deleted_at FROM channels.publish_tasks
+           WHERE workspace_id = $1 AND id = $2 FOR SHARE
+        `, [params.workspaceId, params.taskId]);
+        if (!taskRow || taskRow.deleted_at) {
+          await recordWebhookReceiptInTx(client, params.workspaceId, params.eventId, 'comment_received', 'ignored');
+          return 'duplicate';
+        }
+      }
       const inserted = await recordWebhookReceiptInTx(
         client,
         params.workspaceId,
@@ -1100,6 +1192,14 @@ export class PostEngagementRepository {
     externalClient?: PoolClient,
   ): Promise<void> {
     const run = async (client: PoolClient) => {
+      const hasV28 = await this.database.hasMigration(28, client);
+      if (hasV28) {
+        const { rows: [taskRow] } = await client.query<{ deleted_at: Date | null }>(`
+          SELECT deleted_at FROM channels.publish_tasks
+           WHERE workspace_id = $1 AND id = $2 FOR SHARE
+        `, [workspaceId, taskId]);
+        if (!taskRow || taskRow.deleted_at) return;
+      }
       const hasV26 = await this.database.hasMigration(26, client);
       const { rows: [stateRow] } = await client.query<{ published_at: Date }>(`
         UPDATE channels.post_sync_state
@@ -1194,12 +1294,16 @@ export class PostEngagementRepository {
     externalClient?: PoolClient,
   ): Promise<void> {
     const executor: QueryExecutor = externalClient ?? this.database;
+    const hasV28 = await this.database.hasMigration(28, externalClient);
+    const notDeletedClause = hasV28
+      ? ` AND NOT EXISTS (SELECT 1 FROM channels.publish_tasks AS t WHERE t.workspace_id = $1 AND t.id = $2 AND t.deleted_at IS NOT NULL)`
+      : '';
     await executor.query(`
       UPDATE channels.post_sync_state
          SET x_engagements_json = COALESCE(x_engagements_json, '{}'::jsonb) || jsonb_build_object($3::text, $4::jsonb),
              x_engagements_cached_at = now(),
              updated_at = now()
-       WHERE workspace_id = $1 AND task_id = $2
+       WHERE workspace_id = $1 AND task_id = $2${notDeletedClause}
     `, [workspaceId, taskId, kind, JSON.stringify(payload)]);
   }
 
@@ -1334,7 +1438,15 @@ export class PostEngagementRepository {
       fb_insights_cached_at: Date | null;
     }>(`
       SELECT task.id AS task_id, task.provider, task.content_type, task.status, task.result_public_url,
-             COALESCE(state.published_at, task.updated_at) AS published_at,
+             COALESCE(
+               state.published_at,
+               (SELECT MAX(attempt.updated_at)
+                  FROM channels.publish_attempts AS attempt
+                 WHERE attempt.workspace_id = task.workspace_id
+                   AND attempt.task_id = task.id
+                   AND attempt.status = 'succeeded'),
+               task.created_at
+             ) AS published_at,
              task.channel_account_id, account.display_name, account.status AS account_status,
              account.upstream_capabilities, state.upstream_post_id,
              metrics.views_count::text, metrics.reach_count::text, metrics.likes_count::text,
@@ -1877,15 +1989,18 @@ export class PostEngagementRepository {
   }
 
   private async ensureSingleSyncStateInTx(client: PoolClient, workspaceId: string, taskId: string): Promise<void> {
+    const hasV28 = await this.database.hasMigration(28, client);
+    const deletedCol = hasV28 ? ', task.deleted_at' : '';
     const { rows: [row] } = await client.query<{
       provider: EngagementProvider;
       channel_account_id: string;
       upstream_request_id: string;
       result_reference_ciphertext: string | null;
       published_at: Date;
+      deleted_at?: Date | null;
     }>(`
       SELECT task.provider, task.channel_account_id, attempt.upstream_request_id,
-             task.result_reference_ciphertext, task.updated_at AS published_at
+             task.result_reference_ciphertext, attempt.updated_at AS published_at${deletedCol}
         FROM channels.publish_tasks AS task
         JOIN channels.publish_attempts AS attempt
           ON attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
@@ -1904,14 +2019,15 @@ export class PostEngagementRepository {
     const upstreamPostId = this.extractStoredPostId(
       workspaceId, row.provider, row.result_reference_ciphertext, row.upstream_request_id,
     );
+    const nextSyncAt = row.deleted_at ? null : new Date();
     await client.query(`
       INSERT INTO channels.post_sync_state (
         workspace_id, task_id, provider, channel_account_id,
         upstream_request_id, upstream_post_id, published_at, metrics_next_sync_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       ON CONFLICT (workspace_id, task_id) DO NOTHING
-    `, [workspaceId, taskId, row.provider, row.channel_account_id, row.upstream_request_id, upstreamPostId, row.published_at]);
+    `, [workspaceId, taskId, row.provider, row.channel_account_id, row.upstream_request_id, upstreamPostId, row.published_at, nextSyncAt]);
   }
 
   private mapSyncTarget(row: RawSyncTargetRow): SyncTarget {
@@ -1942,6 +2058,7 @@ export class PostEngagementRepository {
       accountCapabilities: parseCapabilities(row.upstream_capabilities),
       accountStatus: row.account_status,
       leaseToken: row.lease_token,
+      isDeleted: row.is_deleted === true,
     };
   }
 

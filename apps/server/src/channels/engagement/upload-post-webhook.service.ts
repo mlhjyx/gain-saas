@@ -109,7 +109,7 @@ export class UploadPostWebhookService {
     if (!owner) return { status: 'ignored' };
 
     const target = await this.repository.getSyncTarget(owner.workspaceId, owner.taskId);
-    if (!target) return { status: 'ignored' };
+    if (!target || target.isDeleted) return { status: 'ignored' };
 
     const now = new Date();
     const asOf = parseTimestamp(payload.as_of ?? payload.created_at) ?? now;

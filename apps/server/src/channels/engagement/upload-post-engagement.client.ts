@@ -261,6 +261,20 @@ export class UploadPostEngagementClient {
     return this.requestJson('DELETE', '/api/uploadposts/comments/delete', body, signal);
   }
 
+  /**
+   * 从目标平台删除已发布的帖子（Upload-Post 仅支持 Facebook、X 等平台，Instagram/TikTok 返回 400）。
+   */
+  unpublishPost(
+    params: Readonly<{ platform: 'facebook' | 'x'; user: string; postId: string }>,
+    signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    return this.requestJson('POST', '/api/uploadposts/posts/unpublish', {
+      platform: params.platform,
+      user: params.user,
+      post_id: params.postId,
+    }, signal);
+  }
+
   private async get(path: string, signal?: AbortSignal): Promise<UploadPostHttpResult> {
     return this.send('GET', path, undefined, signal);
   }

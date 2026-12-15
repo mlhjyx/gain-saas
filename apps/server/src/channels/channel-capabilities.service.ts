@@ -90,10 +90,11 @@ export class ChannelCapabilitiesService {
 
   async getCapabilities(context: Pick<TenantRequestContext, 'workspaceId' | 'userId'>) {
     try {
-      const [enabledProviders, facebookMultiPage, personalWhatsApp] = await Promise.all([
+      const [enabledProviders, facebookMultiPage, personalWhatsApp, hasHistory] = await Promise.all([
         this.repository.enabledProviders(context.workspaceId),
         this.repository.facebookMultiPageEnabled(context.workspaceId),
         this.repository.personalWhatsAppStatus(context.workspaceId),
+        this.repository.hasPublishHistory(context.workspaceId),
       ]);
       const enabled = new Set<string>(enabledProviders);
       const xOfficialWebsiteHosts = enabled.has('x') && xOfficialLinkVerified()
@@ -104,7 +105,11 @@ export class ChannelCapabilitiesService {
         .map((provider) => platformCapability(provider, facebookMultiPage, xOfficialWebsiteHosts))
         .filter((capability): capability is PlatformCapability => Boolean(capability));
       return {
-        publishing: { enabled: capabilities.length > 0, providers: capabilities },
+        publishing: {
+          enabled: capabilities.length > 0,
+          historyAvailable: capabilities.length > 0 || hasHistory,
+          providers: capabilities,
+        },
         personalWhatsApp: { enabled: personalWhatsApp.enabled, state: personalWhatsApp.state },
       };
     } catch (error) {

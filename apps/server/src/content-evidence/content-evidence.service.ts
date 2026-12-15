@@ -149,7 +149,6 @@ export class ContentEvidenceService {
         status: 'active',
         user: { status: 'active' },
         workspace: { status: 'ACTIVE' },
-        ...(purpose === 'social' ? { role: 'admin' } : {}),
       },
       select: { id: true, role: true },
     });
@@ -261,7 +260,16 @@ export class ContentEvidenceService {
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
       if (!row) return null;
-      await this.assertActorAuthorized(tx, workspaceId, row.actorId, purpose, id);
+      if (purpose === 'social') {
+        // 社媒任务在受理时已验证发布人成员资格；执行期核验空间仍有效，避免成员离职中断已受理任务（R1 #6）。
+        const workspace = await tx.workspace.findFirst({
+          where: { id: workspaceId, status: 'ACTIVE' },
+          select: { id: true },
+        });
+        if (!workspace) invalid();
+      } else {
+        await this.assertActorAuthorized(tx, workspaceId, row.actorId, purpose, id);
+      }
       return row;
     });
     // Legacy unbound emails and plain edit markers cannot prove a current revision.

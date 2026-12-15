@@ -3,7 +3,7 @@ import { decryptPii, encryptPii, type PiiKeyring } from '../../shared/pii-crypto
 import { destinationPurpose } from '../accounts/channel-account.models.js';
 import { isPublishImageMime } from '../assets/publish-asset-media.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
-import { facebookPublishDefinition } from './publish-batch-policy.js';
+import { facebookPublishDefinition, type PlatformOptions } from './publish-batch-policy.js';
 import {
   PublishPreparationError, type FrozenPublishAsset, type PublishCompletion, type PublishExecution,
   type PublishExecutionRoute, type PublishStatusInspection, type PublishStatusRequest, type PublishWork,
@@ -31,7 +31,7 @@ export class FacebookPublishExecution implements PublishExecution {
     const isText = work.contentType === 'text';
     const isPhoto = work.contentType === 'photos';
     const isVideo = work.contentType === 'video';
-    if (!isRecord(work.platformOptions) || Object.keys(work.platformOptions).length !== 0
+    if (!isRecord(work.platformOptions)
       || (isText && assets.length !== 0)
       || ((isPhoto || isVideo) && assets.length !== 1)) {
       throw new PublishPreparationError('PUBLISH_WORK_ITEM_INVALID', 'failed');
@@ -53,8 +53,8 @@ export class FacebookPublishExecution implements PublishExecution {
       }
     }
     try {
-      facebookPublishDefinition.prepare({
-        text: work.body, contentType: work.contentType, options: {}, linksReleased: true,
+      facebookPublishDefinition.validate({
+        text: work.body, contentType: work.contentType, options: work.platformOptions as PlatformOptions, linksReleased: true,
         assets: assets.map((asset) => ({
           kind: asset.role === 'video' ? 'video' : 'image',
           mimeType: asset.mimeType!,
@@ -70,7 +70,13 @@ export class FacebookPublishExecution implements PublishExecution {
   prepare(work: PublishWork, images: readonly VerifiedPublishImage[], video?: VerifiedPublishVideo) {
     const target = this.decodeTarget(work.workspaceId, work.frozenTarget);
     const [image] = images;
-    const fields = {
+    const options = isRecord(work.platformOptions) ? work.platformOptions : {};
+    const targetCountries = stringArray(options.targetCountries);
+    const feedTargetCountries = stringArray(options.feedTargetCountries);
+    const sponsorId = typeof options.sponsorId === 'string' && /^[0-9]{1,32}$/.test(options.sponsorId)
+      ? options.sponsorId
+      : null;
+    const fields: Record<string, string> = {
       user: target.profile,
       'platform[]': this.route.provider,
       title: work.body,
@@ -82,6 +88,13 @@ export class FacebookPublishExecution implements PublishExecution {
         facebook_media_type: 'VIDEO',
         video_state: 'PUBLISHED',
       } : image ? { facebook_media_type: 'POSTS' } : {}),
+      ...(targetCountries.length
+        ? { facebook_targeting: JSON.stringify({ geo_locations: { countries: targetCountries } }) }
+        : {}),
+      ...(feedTargetCountries.length
+        ? { facebook_feed_targeting: JSON.stringify({ geo_locations: { countries: feedTargetCountries } }) }
+        : {}),
+      ...(sponsorId ? { facebook_sponsor_id: sponsorId } : {}),
     };
     return {
       submit: async (requestId: string, signal: AbortSignal): Promise<PublishCompletion> => {
@@ -190,4 +203,9 @@ function matchesPage(data: Record<string, unknown>, destination: string): boolea
   return [data.facebook_page_id, data.page_id].every((value) =>
     value === undefined || value === null || value === destination
     || (typeof value === 'number' && Number.isSafeInteger(value) && String(value) === destination));
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && /^[A-Z]{2}$/.test(item));
 }

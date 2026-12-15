@@ -6,7 +6,7 @@ import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { ChannelDatabase, channelDatabaseErrorCode } from './persistence/channel-database.js';
 
 export type ChannelWriteActor = Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'jti' | 'exp'>;
-type ActiveBinding = { publishing_enabled: boolean; status: string };
+export type ActiveBinding = { publishing_enabled: boolean; status: string; actorRole: string };
 
 @Injectable()
 export class ChannelTenantWrite {
@@ -61,11 +61,11 @@ export class ChannelTenantWrite {
         }
 
         return this.database.transaction(async (client) => {
-          const { rows: [binding] } = await client.query<ActiveBinding>(`
+          const { rows: [binding] } = await client.query<{ publishing_enabled: boolean; status: string }>(`
             SELECT status, publishing_enabled FROM channels.workspace_bindings WHERE workspace_id = $1 FOR UPDATE
           `, [actor.workspaceId]);
           if (binding?.status !== 'active') throw options.disabled();
-          return write(client, binding);
+          return write(client, { ...binding, actorRole: membership.role });
         });
       }, { requireTopLevel: true, timeout: 12_000 });
     } catch (error) {
