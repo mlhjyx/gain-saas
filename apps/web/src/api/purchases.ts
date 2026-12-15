@@ -13,6 +13,7 @@ export type DeliveryDiscoverySource =
     };
 
 export interface Source {
+  sellerCompanyId: string;
   id: string;
   origin: 'manual' | 'form' | 'mail' | 'chat' | 'delivery';
   kind: 'site' | 'whatsapp' | 'email' | 'phone' | 'social' | 'fair' | 'manual' | 'delivery';
@@ -27,6 +28,7 @@ export interface Source {
 }
 
 export interface Project {
+  sellerCompanyId: string;
   id: string;
   title: string;
   version: number;
@@ -76,6 +78,7 @@ export interface PurchaseData {
   members: { id: string; name: string }[];
   sellerCompanyId: string | null;
   deliveries: {
+    sellerCompanyId: string | null;
     id: string;
     leadId: string;
     buyerCompanyId: string;
@@ -121,14 +124,14 @@ export const purchases = {
       focusId?: string;
     } = {},
   ) => requestClient.get<PurchaseData>('/purchases', { params }),
-  importChat: (conversationId: string, messageId: string) =>
+  importChat: (conversationId: string, messageId: string, projectId?: string) =>
     requestClient.post<{ projectId: null; sourceId: string }>(
       '/channels/chat/conversations/' +
         encodeURIComponent(conversationId) +
         '/messages/' +
         encodeURIComponent(messageId) +
         '/purchase-source',
-      {},
+      projectId ? { projectId } : {},
     ),
   act: (body: { commandId: string; kind: string }) =>
     requestClient.post<{ projectId: string | null; sourceId: string | null }>('/purchases/actions', body),

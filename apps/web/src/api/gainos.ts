@@ -171,7 +171,11 @@ export interface WorkspaceChannelCheckResult extends ChannelSuppressionStatus {
   reasons: string[];
 }
 
-export interface CompanyChannelItem {
+type ReviewOperation = operations['DiscoveryController_reviewImageContact_v1'];
+export type ContactReviewInput = ReviewOperation['requestBody']['content']['application/json'];
+type ReviewFields = Pick<NonNullable<EngineLeadPackage['company_channels']>[number],
+  'imageReviewId' | 'review' | 'review_reason' | 'source' | 'outreach_mode'>;
+export interface CompanyChannelItem extends ReviewFields {
   phone_ext?: string | null;
   channel: 'email' | 'phone' | 'form_url' | string;
   value: string;
@@ -256,7 +260,13 @@ export interface LeadOutreachDraft {
 /** 联系方式状态（引擎 contact_point.status；BLOCKED 是验证时合规门拦截的结果，也会回写状态）。 */
 export type ContactPointStatus = 'UNVERIFIED' | 'VALID' | 'RISKY' | 'INVALID' | 'BLOCKED' | string;
 
+export function pendingImagePoint(point: CanonicalContactPoint): boolean {
+  return point.pageLocation === 'image_ocr' && point.status !== 'INVALID' && point.verificationState !== 'INVALID' &&
+    (point.verificationState && point.verificationState !== 'UNKNOWN' ? point.verificationState : point.status) !== 'VALID';
+}
+
 export interface CanonicalContactPoint {
+  verificationState?: string | null;
   rawLabel?: string | null;
   pageLocation?: string | null;
   alsoCompanyHotline?: boolean;
@@ -556,6 +566,7 @@ export interface LeadPackage {
   valid_until?: string | null;
   /** S-154：服务端返回的成员权限元信息（公司公开渠道对全空间成员开放，不因未分配收窄）。 */
   memberContactAccess?: {
+    mayReviewImageContacts?: boolean;
     assigned: boolean;
     hasAssignedOwner?: boolean;
     canAccessLead?: boolean;
@@ -650,7 +661,7 @@ export interface MemberLeadContactsView {
   personalContactsAllowed: boolean;
   roles: MemberPublicRoleView[];
   sources: MemberPublicSourceView[];
-  companyChannels: Array<{
+  companyChannels: Array<ReviewFields & {
     channel: string;
     value: string;
     status: string;
@@ -1499,6 +1510,11 @@ export const gainosApi = {
       input,
       { silentErrorToast: true } as Record<string, unknown>,
     ),
+  reviewContact: (leadId: string, input: ContactReviewInput) =>
+    requestClient.post<ReviewOperation['responses'][200]['content']['application/json']['data']>(
+      `/followup/leads/${encodeURIComponent(leadId)}/image-contacts/review`, input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
   memberLeadContacts: (leadId: string) =>
     requestClient.get<MemberLeadContactsView>(
       `/followup/leads/${encodeURIComponent(leadId)}/member-contacts`,
@@ -1675,6 +1691,8 @@ export const gainosApi = {
   companyDetail: (companyId: string) => requestClient.get<CompanyProfile>(`/companies/${companyId}`),
   companyCompleteness: (companyId: string) =>
     requestClient.get<CompanyCompleteness>(`/companies/${companyId}/completeness`),
+  updateCompanyProducts: (companyId: string, expectedVersion: number, products: string[]) =>
+    requestClient.post<CompanyProfile>(`/onboarding/companies/${companyId}/products`, { expectedVersion, products }),
   companyOfferings: (companyId: string) =>
     requestClient.get<CompanyOffering[]>(`/companies/${companyId}/offerings`),
   createClaim: (companyId: string, input: { type: string; statement: string; evidence?: string }) =>

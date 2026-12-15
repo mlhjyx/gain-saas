@@ -611,6 +611,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/leads/{leadId}/image-contacts/review",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact",
       "sources": [
         "apps/server/src/bff/routes.ts"
