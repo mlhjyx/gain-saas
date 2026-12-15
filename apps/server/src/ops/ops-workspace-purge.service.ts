@@ -337,6 +337,7 @@ export class OpsWorkspacePurgeService {
         ['outreach_recipient_review', () => tx.outreachRecipientReview.deleteMany({ where })],
         ['purchase_event', () => tx.purchaseEvent.deleteMany({ where })],
         ['purchase_link', () => tx.purchaseLink.deleteMany({ where })],
+        ['followup_thread_attribution', () => tx.followupThreadAttribution.deleteMany({ where })],
         ['purchase_source', () => tx.purchaseSource.deleteMany({ where })],
         ['purchase_project', () => tx.purchaseProject.deleteMany({ where })],
         ['purchase_buyer', () => tx.purchaseBuyer.deleteMany({ where })],

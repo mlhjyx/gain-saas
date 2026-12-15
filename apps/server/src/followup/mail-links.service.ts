@@ -7,7 +7,8 @@ import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 
 const MESSAGE_PURPOSE = 'followup.message_id';
 const ADDRESS_PURPOSE = 'followup.participant_email';
-const CONTENT_PURPOSE = 'followup.pending_excerpt';
+export const PENDING_CONTENT_PURPOSE = 'followup.pending_excerpt';
+export const THREAD_META_PURPOSE = 'followup.thread_meta';
 const PENDING_RETENTION_MS = 90 * 24 * 60 * 60_000;
 
 export interface FollowupImapSource {
@@ -33,11 +34,38 @@ export interface InboundKeys extends MailboxScope {
   messageKeys: string[];
   inReplyToKey: string | null;
   referenceKeys: string[];
+  inboundInReplyToKey: string | null;
+  inboundReferenceKeys: string[];
   folderKey: string | null;
   folderKeys: string[];
   uidValidity: bigint | null;
   uid: bigint | null;
 }
+
+export interface InboundReferenceMatch {
+  id: string;
+  threadId: string | null;
+  messageKey: string;
+  arrivedAt: Date;
+  thread: {
+    id: string;
+    claimState: string;
+    engagementId: string | null;
+    touchId: string | null;
+    mailboxId: string | null;
+    mailboxScope: string;
+    attribution: {
+      senderAddressKey: string | null;
+      originKind: string;
+      isSharedSender: boolean;
+    } | null;
+  } | null;
+  subjects: Array<{ subjectId: string }>;
+}
+
+export type RecordInboundMatchedThread =
+  | Prisma.FollowupThreadGetPayload<{ include: typeof threadContext }>
+  | { id: string; touch?: null };
 
 export const threadContext = {
   touch: { include: { delivery: { include: { engagement: { select: { buyerCompanyId: true, productLineId: true } } } } } },
@@ -65,6 +93,38 @@ export class FollowupMailLinksService {
     return computeAllPiiBlindIndexes(this.crypto.requireKeyring(), workspaceId, email.trim().toLowerCase(), ADDRESS_PURPOSE);
   }
 
+  primaryAddressKey(workspaceId: string, email: string): string {
+    return this.key(workspaceId, email.trim().toLowerCase(), ADDRESS_PURPOSE);
+  }
+
+  encryptThreadMeta(workspaceId: string, meta: Record<string, unknown>): string {
+    return this.crypto.encryptSecret(workspaceId, JSON.stringify(meta), THREAD_META_PURPOSE).ciphertext;
+  }
+
+  decryptThreadMeta(workspaceId: string, ciphertext: string | null | undefined): Record<string, unknown> | null {
+    if (!ciphertext) return null;
+    try {
+      const parsed = JSON.parse(this.crypto.decryptSecret(workspaceId, ciphertext, THREAD_META_PURPOSE));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  decryptPendingContent(workspaceId: string, ciphertext: string | null | undefined): Record<string, unknown> | null {
+    if (!ciphertext) return null;
+    try {
+      const parsed = JSON.parse(this.crypto.decryptSecret(workspaceId, ciphertext, PENDING_CONTENT_PURPOSE));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   keys(workspaceId: string, messageId: string | null, raw: string | Buffer, candidates: string[], inReplyTo: string | null,
     source?: FollowupImapSource): InboundKeys {
     const keyring = this.crypto.requireKeyring();
@@ -83,6 +143,8 @@ export class FollowupMailLinksService {
       messageKeys: computeAllPiiBlindIndexes(keyring, workspaceId, identity, MESSAGE_PURPOSE),
       inReplyToKey: inReplyTo ? this.key(workspaceId, `outbound:${inReplyTo}`, MESSAGE_PURPOSE) : null,
       referenceKeys: candidates.slice(0, 40).map(ref => this.key(workspaceId, `outbound:${ref}`, MESSAGE_PURPOSE)),
+      inboundInReplyToKey: inReplyTo ? this.key(workspaceId, `inbound:${inReplyTo}`, MESSAGE_PURPOSE) : null,
+      inboundReferenceKeys: candidates.slice(0, 40).map(ref => this.key(workspaceId, `inbound:${ref}`, MESSAGE_PURPOSE)),
       folderKey: folderName ? this.key(workspaceId, folderName, 'followup.imap_folder') : null,
       folderKeys: folderName ? computeAllPiiBlindIndexes(keyring, workspaceId, folderName, 'followup.imap_folder') : [],
       uidValidity: source?.uidValidity ?? null,
@@ -113,20 +175,57 @@ export class FollowupMailLinksService {
     });
   }
 
+  /** Locate non-erased inbound messages referenced by In-Reply-To / References within this isolated mailbox scope.
+   * Shared legacy mailboxes (`mailboxScope === 'legacy'`) never auto-link across messages. */
+  async findInboundReferenceMatches(
+    tx: Prisma.TransactionClient, workspaceId: string, keys: InboundKeys, references: string[],
+  ): Promise<InboundReferenceMatch[]> {
+    if (keys.mailboxScope === 'legacy' || !references.length) return [];
+    const keyring = this.crypto.requireKeyring();
+    const ids = references.slice(0, 41).flatMap(ref =>
+      computeAllPiiBlindIndexes(keyring, workspaceId, `inbound:${ref}`, MESSAGE_PURPOSE),
+    );
+    if (!ids.length) return [];
+    return tx.followupMessage.findMany({
+      where: {
+        workspaceId,
+        mailboxScope: keys.mailboxScope,
+        direction: 'inbound',
+        erasedAt: null,
+        messageKey: { in: ids },
+      },
+      select: {
+        id: true,
+        threadId: true,
+        messageKey: true,
+        arrivedAt: true,
+        thread: {
+          select: {
+            id: true,
+            claimState: true,
+            engagementId: true,
+            touchId: true,
+            mailboxId: true,
+            mailboxScope: true,
+            attribution: { select: { senderAddressKey: true, originKind: true, isSharedSender: true } },
+          },
+        },
+        subjects: {
+          where: { workspaceId, subjectKind: 'address', role: 'sender' },
+          select: { subjectId: true },
+        },
+      },
+      take: 25,
+    });
+  }
+
   /** An explicit inbound reference beats an unrelated send with a matching subject.
    * Existence alone cannot authorize a link. The pending thread is checked separately. */
   async referencesInbound(
     tx: Prisma.TransactionClient, workspaceId: string, keys: InboundKeys, references: string[],
   ): Promise<boolean> {
     if (!keys.mailboxId || !references.length) return false;
-    const keyring = this.crypto.requireKeyring();
-    const ids = references.slice(0, 41).flatMap(ref =>
-      computeAllPiiBlindIndexes(keyring, workspaceId, `inbound:${ref}`, MESSAGE_PURPOSE),
-    );
-    const matches = await tx.followupMessage.findMany({
-      where: { workspaceId, mailboxScope: keys.mailboxScope, direction: 'inbound', messageKey: { in: ids } },
-      select: { id: true }, take: 1,
-    });
+    const matches = await this.findInboundReferenceMatches(tx, workspaceId, keys, references);
     return matches.length > 0;
   }
 
@@ -216,11 +315,12 @@ export class FollowupMailLinksService {
 
   async recordInbound(
     tx: Prisma.TransactionClient, workspaceId: string, keys: InboundKeys, participants: MessageParticipant[],
-    matched: Prisma.FollowupThreadGetPayload<{ include: typeof threadContext }> | null,
+    matched: RecordInboundMatchedThread | null,
     replyId: string | null, pendingExcerpt: string | null,
     legacyContext: Array<{ subjectKind: string; subjectId: string; role: string }> = [],
-  ) {
-    const { messageKeys, folderKeys, ...identity } = keys;
+  ): Promise<{ messageId: string; threadId: string }> {
+    const { messageKeys, folderKeys, inboundInReplyToKey, inboundReferenceKeys, ...identity } = keys;
+    const isPureInbound = replyId === null;
     const thread = matched ?? await tx.followupThread.create({
       data: {
         workspaceId, mailboxId: keys.mailboxId, mailboxScope: keys.mailboxScope,
@@ -230,14 +330,28 @@ export class FollowupMailLinksService {
     });
     const now = new Date();
     const message = await tx.followupMessage.create({
-      data: { ...identity, workspaceId, threadId: thread.id, direction: 'inbound', replyId,
-        encryptedPendingContent: pendingExcerpt === null ? null : this.crypto.encryptSecret(workspaceId, pendingExcerpt, CONTENT_PURPOSE).ciphertext,
+      data: {
+        ...identity,
+        ...(isPureInbound ? { inReplyToKey: inboundInReplyToKey, referenceKeys: inboundReferenceKeys } : {}),
+        workspaceId,
+        threadId: thread.id,
+        direction: 'inbound',
+        replyId,
+        encryptedPendingContent: pendingExcerpt === null
+          ? null
+          : this.crypto.encryptSecret(workspaceId, pendingExcerpt, PENDING_CONTENT_PURPOSE).ciphertext,
         retentionUntil: pendingExcerpt === null ? null : new Date(now.getTime() + PENDING_RETENTION_MS),
       },
       select: { id: true },
     });
-    await this.writeSubjects(tx, workspaceId, message.id, participants, matched?.touch ? generatedIds(matched.touch) : legacyContext);
-    return message.id;
+    await this.writeSubjects(
+      tx,
+      workspaceId,
+      message.id,
+      participants,
+      matched?.touch ? generatedIds(matched.touch) : legacyContext,
+    );
+    return { messageId: message.id, threadId: thread.id };
   }
 
   private async writeSubjects(
