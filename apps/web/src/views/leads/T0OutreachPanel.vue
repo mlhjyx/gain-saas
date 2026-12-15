@@ -1,4 +1,7 @@
 <script lang="ts" setup>
+import ContactReview from './contact-review.vue';
+import { pendingImagePoint } from '#/api/gainos';
+import CompanyReviewList from './company-review-list.vue';
 /**
  * T0 四通道轻外联工作台（Phase 1）：
  * 无需配置企业发信邮箱，直接基于公司官方渠道与联系人发起 4 条合规轻触达动作：
@@ -33,7 +36,6 @@ import {
   evaluateT0Channels,
   formatDateTime,
   insertIcebreakerIntoBody,
-  isSafeHttpUrl,
   isSafeLinkedinUrl,
   normalizeCountryCode,
   normalizeIcebreakerSuggestions,
@@ -70,7 +72,7 @@ import {
   publishedNumberActionReason,
   t0TouchChannelLabel as channelLabel,
 } from './published-number-actions';
-import { hasPublicContactAccess } from './public-contact-paths';
+import { companyContactPaths, hasPublicContactAccess } from './public-contact-paths';
 
 defineOptions({ name: 'T0OutreachPanel' });
 
@@ -80,6 +82,7 @@ const props = defineProps<{
   pkg: LeadPackage;
   qualifiedLeadId?: string;
   suppressionVersion?: number;
+  showCompanyReview?: boolean;
 }>();
 
 const router = useRouter();
@@ -90,6 +93,7 @@ const verifyingLeadQueue = ref<boolean>(true);
 let queueVerifySeq = 0;
 
 const emit = defineEmits<{
+  'contact-reviewed': [];
   'touches-updated': [touches: T0TouchRecord[]];
 }>();
 
@@ -196,22 +200,16 @@ const companyWhatsappSuppression = computed(
 );
 
 const primaryFormUrl = computed(() => {
-  for (const ch of props.pkg.company_channels ?? []) {
-    if (ch.channel === 'form_url' && isSafeHttpUrl(ch.value)) return ch.value;
-  }
-  // An explicit delivery (including []) is authoritative for written company channels.
+  const paths = companyContactPaths(props.pkg);
+  const form = paths.find(path => props.pkg.company_channels?.some(ch =>
+    ch.channel === 'form_url' && ch.value === path.url));
+  if (form) return form.url;
   if (props.pkg.qualifiedDelivery?.company_channels !== undefined) return '';
-  for (const pt of props.pkg.contact_points ?? []) {
-    if (isSafeHttpUrl(pt.url)) return pt.url;
-  }
-  if (props.pkg.suggested_contact_path && isSafeHttpUrl(props.pkg.suggested_contact_path.url)) {
-    return props.pkg.suggested_contact_path.url;
-  }
-  return '';
+  return paths[0]?.url ?? '';
 });
 
 const companyPhoneChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'phone' && item.value),
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'phone' && item.value && !item.review && item.status === 'VALID'),
 );
 const primaryCompanyPhone = computed(() =>
   companyPhoneChannels.value.find((item) => !item.suppression?.suppressed) ??
@@ -220,7 +218,7 @@ const primaryCompanyPhone = computed(() =>
 );
 
 const companyEmailChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value),
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value && !item.review && item.status === 'VALID'),
 );
 
 const targetOptions = computed<TargetOption[]>(() => {
@@ -228,13 +226,12 @@ const targetOptions = computed<TargetOption[]>(() => {
   const seenEmails = new Set<string>();
 
   for (const contact of namedContacts.value) {
-    const points = contact.contactPoints ?? [];
+    const points = (contact.contactPoints ?? []).filter(pt =>
+      !pendingImagePoint(pt) && pt.status !== 'INVALID' && pt.status !== 'BLOCKED' && pt.verificationState !== 'INVALID');
     const usableEmails = points.filter(
       (pt) =>
         String(pt.type ?? '').toLowerCase() === 'email' &&
-        pt.value &&
-        pt.status !== 'INVALID' &&
-        pt.status !== 'BLOCKED',
+        pt.value,
     );
     const activeEmails = usableEmails.filter((pt) => !pt.suppression?.suppressed);
     const bestEmail =
@@ -328,7 +325,7 @@ const targetOptions = computed<TargetOption[]>(() => {
     });
   }
 
-  const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.map((row) => ({
+  const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.filter(row => !row.review).map((row) => ({
     key: `published:${row.id}`,
     contactRef: props.pkg.lead_id,
     contactPointId: null,
@@ -1127,6 +1124,20 @@ onBeforeUnmount(() => {
     </template>
 
     <div class="grid gap-4">
+      <CompanyReviewList v-if="showCompanyReview !== false" :lead="pkg" :admin="isAdmin" @refresh="emit('contact-reviewed')" />
+      <template v-if="canReadContacts">
+        <div v-for="point in namedContacts.flatMap(c => c.contactPoints ?? []).filter(pendingImagePoint)" :key="point.id" class="flex flex-wrap items-center gap-2">
+          <span>{{ point.value }}</span>
+          <ContactReview :lead-id="pkg.lead_id" :target-id="point.id" :pending="true" :allowed="!point.suppression?.suppressed"
+            kind="personal" :value="point.value" :status="point.status" @refresh="emit('contact-reviewed')" />
+        </div>
+        <div v-for="number in publishedNumbers.filter(n => n.review === 'PENDING')" :key="number.id" class="flex flex-wrap items-center gap-2">
+          <span>{{ number.value }}</span>
+          <ContactReview :lead-id="pkg.lead_id" :target-id="number.id" :pending="true" :allowed="!number.suppression.suppressed"
+            kind="published" :value="number.value" status="RISKY" @refresh="emit('contact-reviewed')" />
+          <Button size="small" @click="router.push({ path: '/leads/' + pkg.lead_id, query: { tab: 'people' } })">{{ $t('gainosContactOverview.published.assign') }}</Button>
+        </div>
+      </template>
       <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
         {{ $t('gainos.leads.t0.subtitle') }}
       </p>

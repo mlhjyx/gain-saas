@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import CompanyReviewList from './company-review-list.vue';
 /**
  * 线索快审抽屉（PR-UI2：520px 右侧 GsDrawer）：
  * 在 /leads 列表页点击任意买家行滑出，不跳页即可查看：
@@ -67,6 +69,7 @@ const emit = defineEmits<{
 const pkg = ref<LeadPackage | null>(null);
 const pkgLoading = ref(false);
 const pkgError = ref<string | null>(null);
+const { isAdmin } = useWorkspaceAccess();
 const contactSummaryAllowed = computed(() => Boolean(
   pkg.value && !['sanctions_hold', 'suppressed'].includes(props.lead?.queue ?? '') &&
   hasPublicContactAccess(pkg.value),
@@ -202,7 +205,7 @@ const channels = computed(() => {
   if (!record || !contactSummaryAllowed.value) {
     return { emails: [], forms: [], phones: [], socials: [] };
   }
-  const values = record.company_channels ?? [];
+  const values = (record.company_channels ?? []).filter(row => !row.review && row.status === 'VALID' && !row.suppression?.suppressed);
   const emails = new Set(values.filter((item) => item.channel === 'email' && item.value).map((item) => item.value));
   const phones = new Set(values.filter((item) => item.channel === 'phone' && item.value).map((item) => item.value));
   return {
@@ -354,6 +357,7 @@ const hasChannels = computed(
             {{ $t('gainos.leads.namedContactEmailStatus', { status: namedEmailStatus }) }}
           </GsTag>
         </div>
+        <CompanyReviewList v-if="pkg && contactSummaryAllowed" :lead="pkg" :admin="isAdmin" @refresh="loadPackage" />
         <div v-if="hasChannels" class="qd-channels">
           <Tag v-for="email in channels.emails" :key="email" :bordered="false" class="qd-chip">
             {{ email }}

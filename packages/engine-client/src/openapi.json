@@ -11700,6 +11700,11 @@
                                   }
                                 }
                               },
+                              "imageReviewId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                              },
                               "review": {
                                 "type": "string",
                                 "enum": [
@@ -11851,6 +11856,29 @@
                               "id"
                             ],
                             "properties": {
+                              "imageReviewId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                              },
+                              "review": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING"
+                                ]
+                              },
+                              "review_reason": {
+                                "type": "string",
+                                "enum": [
+                                  "IMAGE_OCR"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "image_ocr"
+                                ]
+                              },
                               "scope": {
                                 "type": "string",
                                 "enum": [
@@ -12133,6 +12161,29 @@
                               "outreachMode"
                             ],
                             "properties": {
+                              "imageReviewId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                              },
+                              "review": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING"
+                                ]
+                              },
+                              "review_reason": {
+                                "type": "string",
+                                "enum": [
+                                  "IMAGE_OCR"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "image_ocr"
+                                ]
+                              },
                               "scope": {
                                 "type": "string",
                                 "enum": [
@@ -12360,6 +12411,138 @@
           "contact-discovery:read"
         ],
         "description": "公司详情：canonical 视图 + 联系人 + 字段级 Evidence（每个字段值来自哪一页、哪段原文）。需要 contact-discovery:read（只覆盖联系人数据面，不等于 personal-data:read）。"
+      }
+    },
+    "/api/v1/leads/{leadId}/image-contacts/review": {
+      "post": {
+        "description": "成员须持 SaaS 核实本人负责后签发的单次操作授权。公布号码只可标无效，确认归属请使用 assign-contact。",
+        "operationId": "DiscoveryController_reviewImageContact_v1",
+        "parameters": [
+          {
+            "name": "leadId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "targetId",
+                  "kind",
+                  "decision",
+                  "expectedStatus",
+                  "basis"
+                ],
+                "properties": {
+                  "targetId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "company",
+                      "personal",
+                      "published"
+                    ]
+                  },
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "VALID",
+                      "INVALID"
+                    ]
+                  },
+                  "expectedStatus": {
+                    "type": "string",
+                    "enum": [
+                      "PENDING",
+                      "VALID"
+                    ]
+                  },
+                  "basis": {
+                    "type": "string",
+                    "enum": [
+                      "official_image",
+                      "independent_source",
+                      "direct_confirmation",
+                      "incorrect_reading",
+                      "no_longer_valid"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "status",
+                        "changed"
+                      ],
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "VALID",
+                            "INVALID"
+                          ]
+                        },
+                        "changed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "复核依据或操作无效"
+          },
+          "403": {
+            "description": "缺少负责人授权或管理权限"
+          },
+          "404": {
+            "description": "线索或同公司图片渠道不存在"
+          },
+          "409": {
+            "description": "渠道状态已变化，请刷新"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "人工核对本线索公司的图片联系方式，不调用外部验真服务",
+        "tags": [
+          "Discovery"
+        ],
+        "x-required-scopes": [
+          "acquisition:write"
+        ]
       }
     },
     "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact": {
@@ -18112,6 +18295,11 @@
                                   }
                                 }
                               },
+                              "imageReviewId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                              },
                               "review": {
                                 "type": "string",
                                 "enum": [
@@ -18250,6 +18438,29 @@
                               "outreachMode"
                             ],
                             "properties": {
+                              "imageReviewId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "description": "图片渠道复核目标 ID，须同时指定线索及类型"
+                              },
+                              "review": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING"
+                                ]
+                              },
+                              "review_reason": {
+                                "type": "string",
+                                "enum": [
+                                  "IMAGE_OCR"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "image_ocr"
+                                ]
+                              },
                               "scope": {
                                 "type": "string",
                                 "enum": [
@@ -27774,10 +27985,14 @@
             "type": "number",
             "description": "最近一次重新解析作废并由新结果替换的旧版待审条数"
           },
+          "legacyRetiredDraftCount": {
+            "type": "number",
+            "description": "最近一次重新解析作废的升级前（B1-12 上线前）旧链路遗留待审条数"
+          },
           "retiredDraftNotice": {
             "type": "string",
             "nullable": true,
-            "description": "重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」）"
+            "description": "重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换，其中 M 条为升级前旧版待审」）"
           },
           "factsExtractedAt": {
             "type": "string",

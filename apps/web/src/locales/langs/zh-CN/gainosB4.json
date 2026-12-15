@@ -2,7 +2,7 @@
   "leadsDetail": {
     "publicChannelsTitle": "公司公开联系渠道",
     "publicChannelsDesc": "以下渠道来自企业官网及公开资料，工作空间所有成员均可查看与联系。",
-    "publicChannelsEmpty": "暂未采集到该公司的公开邮箱、电话、表单或社媒链接。",
+    "publicChannelsEmpty": "暂无可直接使用的公开渠道。",
     "decisionMakersAdminTitle": "具名决策人与联系人补强",
     "decisionMakersAdminNote": "企业公开渠道已在上方展示；具名决策人个人联系点及联系人补强功能仅向工作空间管理员开放，请联系管理员查看或发起补强。",
     "enrichment": {

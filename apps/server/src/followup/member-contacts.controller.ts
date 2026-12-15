@@ -1,3 +1,4 @@
+import type { ImageContactReview } from '../service/engine-token.signer.js';
 import {
   BadRequestException,
   Body,
@@ -41,6 +42,14 @@ import {
   resolveIsoWeekRange,
   resolveMemberLeadAssignment,
 } from './member-lead-access.js';
+
+const reviewBody = z.strictObject({
+  targetId: z.uuid().transform(id => id.toLowerCase()),
+  kind: z.enum(['company', 'personal', 'published']),
+  decision: z.enum(['VALID', 'INVALID']),
+  expectedStatus: z.enum(['PENDING', 'VALID']),
+  basis: z.enum(['official_image', 'independent_source', 'direct_confirmation', 'incorrect_reading', 'no_longer_valid']),
+}) satisfies z.ZodType<ImageContactReview>;
 
 const lookupRequestBodySchema = z.strictObject({
   actionKind: z.enum(['discover', 'enrich', 'verify']).default('discover'),
@@ -177,6 +186,48 @@ export class MemberContactsController {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '该线索档案不存在' } });
     }
     return pkg;
+  }
+
+  @Post('leads/:leadId/image-contacts/review')
+  @Header('Cache-Control', 'no-store')
+  async reviewImageContact(@Req() req: Request, @Param('leadId') rawId: string, @Body() raw: unknown) {
+    const { workspaceId, userId } = req.tenant!;
+    const leadId = followupUuid(rawId) ?? invalid('leadId 必须是有效的 UUID');
+    const parsed = reviewBody.safeParse(raw);
+    if (!parsed.success || (parsed.data.decision === 'VALID' && (parsed.data.kind === 'published' ||
+        parsed.data.expectedStatus !== 'PENDING' || ['incorrect_reading', 'no_longer_valid'].includes(parsed.data.basis)))) {
+      throw new BadRequestException({ error: { code: 'IMAGE_REVIEW_INVALID' } });
+    }
+    const input = parsed.data;
+    const access = await this.prisma.withWorkspace(workspaceId, tx =>
+      resolveMemberLeadAssignment(tx, workspaceId, userId, { leadId }));
+    if (!access.isAdmin && (!access.assigned || input.kind !== 'company')) {
+      throw new ForbiddenException({ error: { code: 'IMAGE_REVIEW_FORBIDDEN' } });
+    }
+    if (!access.isAdmin) {
+      const pkg = await this.fetchLiveLeadPackage(req.tenant!, leadId);
+      const row = filterCompliantCompanyChannels(pkg).companyChannels.find(ch => ch.imageReviewId === input.targetId);
+      if (!row) throw new NotFoundException({ error: { code: 'IMAGE_CONTACT_NOT_FOUND' } });
+      if ((row.status === 'VALID' ? 'VALID' : 'PENDING') !== input.expectedStatus) {
+        throw new ConflictException({ error: { code: 'IMAGE_REVIEW_CONFLICT' } });
+      }
+      const current = await this.prisma.withWorkspace(workspaceId, tx =>
+        resolveMemberLeadAssignment(tx, workspaceId, userId, { leadId }));
+      if (!current.assigned || current.isAdmin) throw new ForbiddenException({ error: { code: 'IMAGE_REVIEW_FORBIDDEN' } });
+    }
+    const actor = { workspaceId, userId, role: access.isAdmin ? 'admin' as const : 'member' as const };
+    let result;
+    try {
+      result = await this.engine.reviewImageContact(actor, leadId, input);
+    } catch {
+      throw new GatewayTimeoutException({ error: { code: 'IMAGE_REVIEW_UNCERTAIN' } });
+    }
+    if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
+    const data = followupRecord(followupRecord(result.body)?.data);
+    if (data?.status !== input.decision || typeof data.changed !== 'boolean') {
+      throw new GatewayTimeoutException({ error: { code: 'IMAGE_REVIEW_UNCERTAIN' } });
+    }
+    return { data: { status: input.decision, changed: data.changed } };
   }
 
   /** S-153 & S-154：获分配成员读取决策人已公开职务、来源与合规公开公司渠道（零个人 PII）。 */
