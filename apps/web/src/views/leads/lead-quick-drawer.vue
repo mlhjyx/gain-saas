@@ -44,7 +44,7 @@ import {
   scoreGrade,
   shortRationale,
 } from './judge';
-import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
+import { dimName, evidenceLabel, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import { leadQualificationBadges } from './qualification-reasons';
 
 defineOptions({ name: 'LeadQuickDrawer' });
@@ -329,9 +329,9 @@ const hasChannels = computed(
                 rel="noreferrer"
                 target="_blank"
               >
-                {{ item.field }}
+                {{ evidenceLabel(item.field) }}
               </a>
-              <span v-else class="qd-evidence__text">{{ item.field }}</span>
+              <span v-else class="qd-evidence__text">{{ evidenceLabel(item.field) }}</span>
             </div>
             <span v-if="item.fetchedAt" class="qd-evidence__date">
               {{ formatDate(item.fetchedAt) }}

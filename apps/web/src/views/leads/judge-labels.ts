@@ -63,3 +63,9 @@ export function verdictTone(value?: null | string): GsTone {
     }
   }
 }
+
+export function evidenceLabel(field: string): string {
+  if (field === 'attributes') return $t('gainos.leads.attributeEvidence');
+  if (field === 'streaming_extraction.company_profile') return $t('gainos.leads.profileEvidence');
+  return field;
+}
