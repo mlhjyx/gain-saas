@@ -1,5 +1,7 @@
 import { ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { digest } from '../content-evidence/content-evidence.service.js';
+import { reviewContent, unavailable } from '../content-evidence/review.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -134,6 +136,32 @@ export class FollowupDraftEvidenceService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() private readonly audit?: AuditService,
   ) {}
+
+  // Resolve references before taking draft locks. Only the server's current
+  // generated copy can supply claim IDs for a translated/paraphrased body.
+  async reviewEmail(tenant: OutreachTenant, selection: VerifiedSelection, body: string) {
+    const { source, legacyOfferingIds } = selection;
+    const result = await this.engine.call(tenant, 'GET', '/leads/' + source.leadId + '/outreach-drafts',
+      { timeoutMs: 5000, redirect: 'error' }).catch(unavailable);
+    const raw = followupRecord(result.body)?.data;
+    const latest = followupRecord(raw);
+    if (result.status !== 200 || (raw !== null && !latest)) unavailable();
+    const generated = latest && typeof latest.body === 'string' && latest.body.trim() === body;
+    const reject = () => new ConflictException({ error: {
+      code: 'CONTENT_EVIDENCE_REQUIRED',
+      message: '原稿已过期或无法核实正文依据。请在线索页重新生成，或在公司产品资料中复核后选稿。',
+    } });
+    if (generated && latest.stale !== false) throw reject();
+    const claims = generated && Array.isArray(latest.usedFacts)
+      ? latest.usedFacts.flatMap(key => typeof key === 'string' && key.startsWith('seller.claim:')
+          ? [key.slice('seller.claim:'.length)] : [])
+      : [];
+    const offeringIds = source.productRefs.length ? source.productRefs.map(ref => ref.offeringId) : legacyOfferingIds;
+    const { snapshot } = await reviewContent(this.engine, tenant, source.sellerCompanyId,
+      { offeringIds, purpose: 'email', text: body }, claims);
+    if (!snapshot.allowed || snapshot.evidenceIds.length > 100) throw reject();
+    return { ...snapshot, allowed: true as const, reviewedTextHash: digest(body) };
+  }
 
   async select(
     tenant: OutreachTenant, choice: DraftChoice, contactRef: string, email: string,

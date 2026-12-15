@@ -1464,8 +1464,9 @@
     "draftTranslationPendingDesc": "正文已通过事实验证并保留，自动重译一次未成功，可先查看原文核对。",
     "draftViewOriginalAction": "查看原文",
     "draftOriginalHeading": "开发信原文",
-    "draftStaleTitle": "依据已更新，建议重拟",
-    "draftStaleDesc": "该草稿所依据的企业事实或产品信息已发生变化，建议点击重拟生成新版本。",
+    "draftStaleTitle": "草稿已过期，已停用复制和预填",
+    "draftStaleDesc": "引用的事实或产品资料已变更。请重新生成草稿并核对后再发送。",
+    "draftRecheck": "无法确认原稿仍有效，请刷新并重新核对。",
     "draftRegenerateAction": "重拟草稿",
     "draftStaleReasons": {
       "referenced_claim_updated": "草稿引用的企业事实已更新",

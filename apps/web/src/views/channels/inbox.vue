@@ -139,7 +139,7 @@ const incomingMessages = computed(() =>
 );
 const selectedId = computed(() => selected.value?.id ?? null);
 const disconnected = computed(() => selected.value !== null && selected.value.connectionStatus !== 'connected');
-const drafts = new Map<string, string>();
+const drafts = new Map<string, { text: string; needsReview: boolean }>();
 const conversationKey = () => JSON.stringify([selectedId.value, selected.value?.channelAccountId]);
 const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
 const sendDisabled = computed(
@@ -149,6 +149,10 @@ const sendDisabled = computed(
     sending.value ||
     (!replyText.value.trim() && !selectedFiles.value.length),
 );
+
+watch(reviewed.seller, () => {
+  for (const [key, draft] of drafts) if (draft.needsReview) drafts.delete(key);
+}, { flush: 'sync' });
 
 watch(reviewed.identity, () => {
   drafts.clear();
@@ -229,11 +233,15 @@ async function selectConversation(conversationId: string, navigate = true) {
     return;
   }
   if (selectedId.value !== conversationId || selected.value?.channelAccountId !== conversation.channelAccountId) {
-    if (selectedId.value && !reviewed.active.value && !reviewed.edited.value) drafts.set(conversationKey(), replyText.value);
+    if (selectedId.value) drafts.set(conversationKey(), {
+      text: replyText.value, needsReview: !!reviewed.active.value || reviewed.edited.value,
+    });
     selected.value = conversation;
     selectedFiles.value = [];
     fileError.value = null;
-    replyText.value = drafts.get(conversationKey()) ?? '';
+    const saved = drafts.get(conversationKey());
+    replyText.value = saved?.text ?? '';
+    reviewed.edited.value = saved?.needsReview ?? false;
     if (!drafts.has(conversationKey())) {
       // Legacy manual replies can still be recovered. New text stays in memory.
       try { replyText.value = localStorage.getItem(`gainos:inbox:draft:${conversationId}`) ?? ''; } catch { /* storage disabled */ }

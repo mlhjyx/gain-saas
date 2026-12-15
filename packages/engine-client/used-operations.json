@@ -349,7 +349,8 @@
       "method": "GET",
       "path": "/api/v1/leads/{leadId}/outreach-drafts",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts"
       ]
     },
     {
@@ -669,7 +670,7 @@
       "method": "POST",
       "path": "/api/v1/companies/{companyId}/content-evidence",
       "sources": [
-        "apps/server/src/content-evidence/content-evidence.controller.ts"
+        "apps/server/src/content-evidence/review.ts"
       ]
     },
     {

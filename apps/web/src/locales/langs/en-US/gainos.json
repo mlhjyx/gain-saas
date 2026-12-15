@@ -1464,8 +1464,9 @@
     "draftTranslationPendingDesc": "The original draft passed fact verification, but automatic translation retry failed. Open the original text to review.",
     "draftViewOriginalAction": "View original",
     "draftOriginalHeading": "Original outreach draft",
-    "draftStaleTitle": "Underlying facts updated — regenerate recommended",
-    "draftStaleDesc": "Company facts or product specs referenced by this draft have changed. Regenerate to produce an updated version.",
+    "draftStaleTitle": "Draft expired. Copy and autofill are disabled.",
+    "draftStaleDesc": "The facts or product details changed. Regenerate and review the draft before sending.",
+    "draftRecheck": "Cannot confirm this draft is current. Refresh and review it again.",
     "draftRegenerateAction": "Regenerate draft",
     "draftStaleReasons": {
       "referenced_claim_updated": "Referenced company fact was updated",
