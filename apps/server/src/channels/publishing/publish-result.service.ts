@@ -254,7 +254,10 @@ export class PublishResultService {
         user: target.profileUsername,
         postId: target.upstreamPostId,
       }, AbortSignal.timeout(deleteTimeoutMs));
-      classification = classifyUnpublishResponse(reply.status, reply.body, reply.rateLimit);
+      classification = classifyUnpublishResponse(reply.status, reply.body, reply.rateLimit, {
+        provider: target.provider,
+        postId: target.upstreamPostId,
+      });
     } catch (error) {
       if (error instanceof UploadPostEngagementError) {
         const httpStatus = error.status === 401 ? 409 : error.status >= 400 && error.status < 600 ? error.status : 503;
@@ -405,10 +408,36 @@ const POST_NOT_FOUND_CODES = new Set([
   'post_already_deleted',
 ]);
 const STRICT_POST_ABSENT_TEXT_RE = /^(?:(?:the\s+)?(?:post|tweet)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|has\s+been\s+deleted|(?:is\s+)?already\s+deleted)|no\s+(?:post|tweet)\s+found)[.!]?$/i;
+export interface UnpublishTargetIdentity {
+  readonly provider: string;
+  readonly postId: string;
+}
+
 const SAFE_404_CODE_KEYS = new Set(['error_code', 'code']);
 const SAFE_404_TEXT_KEYS = new Set(['message', 'error', 'detail', 'error_message']);
-const SAFE_404_META_KEYS = new Set(['platform', 'post_id', 'postId', 'request_id', 'requestId', 'timestamp', 'path']);
+const SAFE_404_META_KEYS = new Set(['request_id', 'requestId', 'timestamp', 'path']);
 const SAFE_404_STATUS_VALUES = new Set(['not_found', 'deleted', '404']);
+
+function matchesExpectedProvider(raw: unknown, expectedProvider: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return false;
+  const expected = expectedProvider.trim().toLowerCase();
+  if (normalized === expected) return true;
+  if (expected === 'x' && normalized === 'twitter') return true;
+  return false;
+}
+
+function normalizeIdentityPostId(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+    return String(raw);
+  }
+  return null;
+}
 
 function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string[] {
   const codes: string[] = [];
@@ -423,10 +452,15 @@ function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string
 
 /**
  * 封闭世界 404 正向白名单：遍历响应体全部字段，任何未知字段、非字符串错误码、
- * 权限/状态冲突或空白/null 异常字段一律返回 false（走可恢复失败），彻底杜绝误标永久删除。
+ * 权限/状态冲突、空白/null 异常字段或目标平台/帖子编号不一致一律返回 false（走可恢复失败），
+ * 彻底杜绝误标永久删除。
  */
-function isStrictPostAbsent404(body: Readonly<Record<string, unknown>>): boolean {
+function isStrictPostAbsent404(
+  body: Readonly<Record<string, unknown>>,
+  expected?: UnpublishTargetIdentity,
+): boolean {
   let positiveEvidence = 0;
+  let seenPostId: string | null = null;
 
   for (const [key, val] of Object.entries(body)) {
     if (SAFE_404_CODE_KEYS.has(key)) {
@@ -446,6 +480,21 @@ function isStrictPostAbsent404(body: Readonly<Record<string, unknown>>): boolean
         return false;
       }
       positiveEvidence += 1;
+      continue;
+    }
+
+    if (key === 'platform') {
+      if (typeof val !== 'string' || !val.trim()) return false;
+      if (expected && !matchesExpectedProvider(val, expected.provider)) return false;
+      continue;
+    }
+
+    if (key === 'post_id' || key === 'postId') {
+      const id = normalizeIdentityPostId(val);
+      if (!id) return false;
+      if (seenPostId !== null && seenPostId !== id) return false;
+      if (expected && id !== expected.postId) return false;
+      seenPostId = id;
       continue;
     }
 
@@ -490,13 +539,14 @@ function hasNonEmptyErrorField(body: Readonly<Record<string, unknown>>): boolean
  * R3 专用删帖返回分类（不与通用互动错误分类混用）：
  * 1. 先判鉴权/授权失效、403、限流，杜绝把 401/403 误标为已删除，且上游 401 转为 409 防止浏览器误判登录失效；
  * 2. 仅在 200 且 body.success === true、无 pending/错误字段/deleted:false 且 status 为空或处于终态成功白名单时判 deleted；
- * 3. 仅在 404 且全部错误码与说明字段均为字符串并严格匹配明确原帖不存在正向白名单时判 deleted_missing；
- * 4. 空正文、非字符串/结构化错误、未知错误码、权限或任意附加冲突说明均归为可恢复失败。
+ * 3. 仅在 404 且全部错误码与说明字段均为字符串并严格匹配明确原帖不存在正向白名单、且身份字段与目标一致时判 deleted_missing；
+ * 4. 空正文、非字符串/结构化错误、未知错误码、身份不一致或任意附加冲突说明均归为可恢复失败。
  */
 export function classifyUnpublishResponse(
   status: number,
   body: Readonly<Record<string, unknown>>,
   _rateLimit?: UploadPostRateLimitInfo,
+  expected?: UnpublishTargetIdentity,
 ): UnpublishClassification {
   const codes = extractNormalizedCodes(body);
   const hasCode = (c: string) => codes.includes(c);
@@ -537,6 +587,20 @@ export function classifyUnpublishResponse(
     if (body.pending === true || body.deleted === false || hasNonEmptyErrorField(body)) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
+    if (expected) {
+      if (body.platform !== undefined && !matchesExpectedProvider(body.platform, expected.provider)) {
+        return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+      }
+      let seen200PostId: string | null = null;
+      for (const key of ['post_id', 'postId'] as const) {
+        if (body[key] === undefined) continue;
+        const id = normalizeIdentityPostId(body[key]);
+        if (!id || id !== expected.postId || (seen200PostId !== null && seen200PostId !== id)) {
+          return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+        }
+        seen200PostId = id;
+      }
+    }
     if (body.status !== undefined && body.status !== null) {
       if (typeof body.status !== 'string') {
         return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
@@ -550,7 +614,7 @@ export function classifyUnpublishResponse(
   }
 
   if (status === 404) {
-    if (isStrictPostAbsent404(body)) {
+    if (isStrictPostAbsent404(body, expected)) {
       return { kind: 'deleted_missing' };
     }
     return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
