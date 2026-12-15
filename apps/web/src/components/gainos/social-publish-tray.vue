@@ -23,7 +23,6 @@ import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
 import { useUploadQueueStore } from '#/stores/upload-queue';
-import { setPublishPrefill } from '#/views/channels/publish-shared';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 
 defineOptions({ name: 'SocialPublishTray' });
@@ -70,12 +69,25 @@ watch(
 const shouldRender = computed(() => queue.jobs.length > 0);
 const uploadTrayVisible = computed(() => uploadQueue.items.length > 0 && !uploadQueue.trayDismissed);
 
-// 窄屏同时展开两个托盘时自动收起文档上传托盘，避免视觉遮挡（N3）。
-watch([isNarrowViewport, () => queue.collapsed, uploadTrayVisible], ([narrow, collapsed, hasUpload]) => {
-  if (narrow && !collapsed && hasUpload && !uploadQueue.trayCollapsed) {
-    uploadQueue.setTrayCollapsed(true);
-  }
-});
+// 窄屏双向协同：任一托盘展开时自动收起另一托盘，避免重叠遮挡（N3）。
+watch(
+  [isNarrowViewport, shouldRender, () => queue.collapsed, uploadTrayVisible],
+  ([narrow, visible, collapsed, hasUpload]) => {
+    if (narrow && visible && !collapsed && hasUpload && !uploadQueue.trayCollapsed) {
+      uploadQueue.setTrayCollapsed(true);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => uploadQueue.trayCollapsed,
+  (uploadCollapsed) => {
+    if (isNarrowViewport.value && !uploadCollapsed && shouldRender.value && !queue.collapsed) {
+      queue.setCollapsed(true);
+    }
+  },
+);
 
 const canCloseTray = computed(() => !queue.hasActiveJobs && queue.failedCount === 0);
 
@@ -127,16 +139,15 @@ async function goHistory(jobId: string) {
   }
 }
 
-/** 失败稿件恢复到内容发布页继续编辑（不静默清除失败任务，保留原幂等键重试能力直到用户显式放弃）。 */
+/** 失败稿件恢复到内容发布页继续编辑（同页由发布页响应式消费，跨页导航取消时自动清理待恢复状态，B2）。 */
 async function recoverToEditor(job: SocialPublishJob) {
-  const textToRestore = job.commonText || job.previewText;
-  setPublishPrefill({
-    provider: job.providers[0],
-    text: textToRestore,
-  });
-  await router.push('/publishing');
-  if (router.currentRoute.value.path === '/publishing') {
-    feedback.message.info($t('gainosChannels.publishing.bgRecoverHint'));
+  const req = queue.requestRecovery(job.id);
+  if (!req) return;
+  if (router.currentRoute.value.path !== '/publishing') {
+    await router.push('/publishing');
+    if (router.currentRoute.value.path !== '/publishing') {
+      queue.clearRecovery(req.seq);
+    }
   }
 }
 

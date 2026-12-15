@@ -191,6 +191,9 @@
     "bgRetry": "Retry",
     "bgRecover": "Restore to editor",
     "bgRecoverHint": "Restored the draft text to the editor. For transient network errors, prefer clicking Retry in the tray first to avoid duplicate posts.",
+    "bgRecoverOverwriteTitle": "Replace current editor text with the failed draft?",
+    "bgRecoverOverwriteContent": "You have unsaved text in the editor. Continuing will replace the shared text.",
+    "bgRecoverOverwriteOk": "Replace text",
     "bgDiscard": "Discard draft",
     "bgDiscardConfirmTitle": "Discard this failed submission?",
     "bgDiscardConfirmContent": "Discarding clears the saved text, media, and idempotency key so one-click retry will no longer be available."

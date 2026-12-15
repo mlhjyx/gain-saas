@@ -1638,6 +1638,40 @@ onBeforeRouteLeave(() => {
   });
 });
 
+// —— 响应后台托盘的「恢复编辑」请求（支持同页原地恢复与跨页进入，有未发布内容时先确认覆盖，B2） ——
+
+watch(
+  () => socialPublishQueue.pendingRecovery,
+  (req) => {
+    if (!req) return;
+    const applyRecovery = () => {
+      const consumed = socialPublishQueue.consumeRecovery(req.seq);
+      if (!consumed) return;
+      text.value = consumed.text;
+      if (consumed.provider && panels.value.some((p) => p.provider === consumed.provider)) {
+        activeProvider.value = consumed.provider;
+      }
+      notice.value = $t('gainosChannels.publishing.bgRecoverHint');
+    };
+    if (!isDirty.value) {
+      applyRecovery();
+      return;
+    }
+    feedback.confirm({
+      cancelText: $t('gainosChannels.cancel'),
+      content: $t('gainosChannels.publishing.bgRecoverOverwriteContent'),
+      okText: $t('gainosChannels.publishing.bgRecoverOverwriteOk'),
+      okType: 'danger',
+      title: $t('gainosChannels.publishing.bgRecoverOverwriteTitle'),
+      onCancel: () => {
+        socialPublishQueue.clearRecovery(req.seq);
+      },
+      onOk: applyRecovery,
+    });
+  },
+  { immediate: true },
+);
+
 // —— 历史深链兼容：/publishing?batchId=... 自动跳转至 /publishing/history ——
 
 watch(

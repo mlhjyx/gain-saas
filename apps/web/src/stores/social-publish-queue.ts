@@ -62,12 +62,21 @@ async function sha256Hex(file: File): Promise<string> {
   return [...digest].map((part) => part.toString(16).padStart(2, '0')).join('');
 }
 
+export interface PendingRecoveryRequest {
+  jobId: string;
+  provider?: PublishingProvider;
+  seq: number;
+  text: string;
+}
+
 export const useSocialPublishQueueStore = defineStore('gainos-social-publish-queue', () => {
   const jobs = ref<SocialPublishJob[]>([]);
   const collapsed = ref(false);
   const sessionScope = ref<null | string>(null);
+  const pendingRecovery = ref<null | PendingRecoveryRequest>(null);
 
   let sessionGeneration = 0;
+  let recoverySeq = 0;
   const metaByJobId = new Map<string, InternalJobMeta>();
 
   const hasActiveJobs = computed(() =>
@@ -95,7 +104,35 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     sessionGeneration += 1;
     jobs.value = [];
     metaByJobId.clear();
+    pendingRecovery.value = null;
     collapsed.value = false;
+  }
+
+  /** 将失败稿件正文请求恢复到编辑器（绑定当前会话生命周期，切会话或退出登录自动清空）。 */
+  function requestRecovery(jobId: string): null | PendingRecoveryRequest {
+    const job = jobs.value.find((item) => item.id === jobId && item.stage === 'failed');
+    if (!job) return null;
+    const req: PendingRecoveryRequest = {
+      jobId: job.id,
+      provider: job.providers[0],
+      seq: ++recoverySeq,
+      text: job.commonText || job.previewText,
+    };
+    pendingRecovery.value = req;
+    return req;
+  }
+
+  function consumeRecovery(seq: number): null | PendingRecoveryRequest {
+    const current = pendingRecovery.value;
+    if (!current || current.seq !== seq) return null;
+    pendingRecovery.value = null;
+    return current;
+  }
+
+  function clearRecovery(seq?: number) {
+    if (seq === undefined || pendingRecovery.value?.seq === seq) {
+      pendingRecovery.value = null;
+    }
   }
 
   /** Pinia Setup Store 必须实现 $reset()，供退出登录 resetAllStores() 安全调用（B1）。 */
@@ -293,7 +330,9 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     acceptedCount,
     activeCount,
     clearAccepted,
+    clearRecovery,
     collapsed,
+    consumeRecovery,
     dismiss,
     enqueue,
     failedCount,
@@ -301,6 +340,8 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     invalidateSession,
     jobs,
     needsUnloadGuard,
+    pendingRecovery,
+    requestRecovery,
     retry,
     setCollapsed,
     setSessionScope,
