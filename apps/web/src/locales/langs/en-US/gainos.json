@@ -1466,6 +1466,7 @@
     "draftOriginalHeading": "Original outreach draft",
     "draftStaleTitle": "Draft expired. Copy and autofill are disabled.",
     "draftStaleDesc": "The facts or product details changed. Regenerate and review the draft before sending.",
+    "replaceDraftCopy": "Replace edits with the latest draft",
     "draftRecheck": "Cannot confirm this draft is current. Refresh and review it again.",
     "draftRegenerateAction": "Regenerate draft",
     "draftStaleReasons": {

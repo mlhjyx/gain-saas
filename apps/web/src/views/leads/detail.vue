@@ -1244,15 +1244,16 @@ function openDraftOriginal(): void {
   draftOriginalOpen.value = true;
 }
 
-async function currentDraft(): Promise<boolean> {
+async function currentDraft(checkPanel = false): Promise<boolean> {
   if (draftLoading.value || draftIsStale.value) return false;
-  if (!draft.value || draftIsPreview.value) return true;
+  if (!checkPanel && (!draft.value || draftIsPreview.value)) return true;
   const id = leadId.value;
   const previous = draft.value;
   try {
     const latest = await gainosApi.outreachDrafts(id);
     if (disposed || leadId.value !== id || draft.value !== previous) return false;
-    if (!latest || latest.stale || latest.id !== previous.id || latest.version !== previous.version ||
+    if (checkPanel && (!previous || previous.preview) && !latest) return true;
+    if (!latest || !previous || latest.stale || latest.id !== previous.id || latest.version !== previous.version ||
         latest.body !== previous.body || latest.subject !== previous.subject) {
       draft.value = latest;
       if (!latest?.stale) draftError.value = { title: $t('gainos.leads.draftRecheck') };
@@ -2478,6 +2479,10 @@ watch(leadId, () => {
             v-show="outreachVisible"
             :key="pkg.lead_id"
             :draft="draftIsPreview || draftIsStale ? null : draft"
+            :check-draft="currentDraft"
+            :draft-stale="draftIsStale"
+            :draft-busy="draftLoading"
+            @show-draft="tab = 'draft'"
             :is-admin="isAdmin"
             :pkg="channelPackage ?? pkg"
             :qualified-lead-id="selectedQualification"

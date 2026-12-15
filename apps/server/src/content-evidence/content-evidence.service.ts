@@ -67,6 +67,25 @@ export async function emailAttachments(tx: Prisma.TransactionClient, workspaceId
   return parsed.data.attachments;
 }
 
+export function staleEvidence(): never {
+  throw new ConflictException({ error: {
+    code: 'CONTENT_EVIDENCE_STALE',
+    message: '草稿依赖的事实或产品版本已失效。请重新生成并新建邮件，原稿仍保留。',
+  } });
+}
+
+async function emailBinding(tx: Prisma.TransactionClient, workspaceId: string, id: string) {
+  const row = await tx.contentEvidenceDraft.findFirst({
+    where: { workspaceId, actionKey: 'email:' + id },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { companyId: true, snapshot: true },
+  });
+  if (!row) return null;
+  const parsed = snapshotSchema.safeParse(row.snapshot);
+  if (!parsed.success) staleEvidence();
+  return { companyId: row.companyId, ...parsed.data };
+}
+
 function invalid(): never {
   throw new ConflictException({ error: {
     code: 'CONTENT_EVIDENCE_REQUIRED',
@@ -157,6 +176,11 @@ export class ContentEvidenceService {
     }
   }
 
+  async previousEmailClaims(workspaceId: string, draftId: string) {
+    const prior = await this.prisma.withWorkspace(workspaceId, tx => emailBinding(tx, workspaceId, draftId));
+    return prior?.evidenceIds ?? [];
+  }
+
   async bind(
     actor: Actor, action: Action, reference?: string, source?: DraftSource,
     transaction?: Prisma.TransactionClient, legacyOfferingIds: readonly string[] = [],
@@ -169,10 +193,19 @@ export class ContentEvidenceService {
     const save = async (tx: Prisma.TransactionClient) => {
       await this.assertActorAuthorized(tx, workspaceId, userId, purpose, id);
       if (!plainSubjectSupported(action.subject ?? '', text)) invalid();
+      // Re-read under the caller's batch lock, including explicit picker edits.
+      // A concurrent edit or a re-approved version must not replace old proof.
+      const prior = purpose === 'email' ? await emailBinding(tx, workspaceId, id) : null;
+      const preserve = (companyId: string, next: z.infer<typeof snapshotSchema>) => {
+        if (prior && (prior.companyId !== companyId || prior.evidenceIds.some(key =>
+          !next.evidenceIds.includes(key) || prior.versions[key] !== next.versions[key] ||
+          prior.fingerprints[key] !== next.fingerprints[key]))) staleEvidence();
+      };
       if (purpose === 'email' && !reference) {
         if (!source || source.workspaceId !== workspaceId || !review || review.reviewedTextHash !== textHash ||
             !snapshotSchema.safeParse(review).success ||
             review.scopeHash !== digest([source.sellerCompanyId, [...review.offeringIds].sort()])) invalid();
+        preserve(source.sellerCompanyId, review);
         await tx.contentEvidenceDraft.create({ data: {
           workspaceId, actorId: userId, companyId: source.sellerCompanyId, purpose, textHash, actionKey,
           snapshot: { ...review, targetHash: digest(target), attachmentHash: digest(attachments) },
@@ -200,6 +233,7 @@ export class ContentEvidenceService {
       const parsed = snapshotSchema.safeParse(draft.snapshot);
       if (!parsed.success) invalid();
       const snapshot = parsed.data;
+      preserve(draft.companyId, snapshot);
       // A pasted body can be identical for two sellers or two models.
       // Do not select a product by recency when the scope is ambiguous.
       if (!reference && await tx.contentEvidenceDraft.findFirst({

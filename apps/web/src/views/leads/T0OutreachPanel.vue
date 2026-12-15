@@ -76,6 +76,9 @@ defineOptions({ name: 'T0OutreachPanel' });
 
 const props = defineProps<{
   draft?: Record<string, unknown> | null;
+  draftStale: boolean;
+  draftBusy: boolean;
+  checkDraft: (checkPanel: true) => Promise<boolean>;
   isAdmin?: boolean;
   pkg: LeadPackage;
   qualifiedLeadId?: string;
@@ -90,6 +93,7 @@ const verifyingLeadQueue = ref<boolean>(true);
 let queueVerifySeq = 0;
 
 const emit = defineEmits<{
+  'show-draft': [];
   'touches-updated': [touches: T0TouchRecord[]];
 }>();
 
@@ -124,6 +128,35 @@ const subject = ref('');
 const body = ref('');
 const icebreaker = ref('');
 const copyDirty = ref(false);
+const checkingDraft = ref(false);
+const draftIssue = ref(false);
+const needsRefresh = ref(false);
+const copyBlocked = computed(() => props.draftStale || props.draftBusy || checkingDraft.value || needsRefresh.value);
+watch(() => props.draft, (next, previous) => {
+  if (copyDirty.value && previous && next !== previous) needsRefresh.value = true;
+  whatsappFallbackHref.value = null;
+});
+function replaceCopy() {
+  copyDirty.value = false;
+  needsRefresh.value = false;
+  draftIssue.value = false;
+  hydrateCopy(true);
+}
+async function checkCopy() {
+  if (interactionBlocked.value || copyBlocked.value) return false;
+  checkingDraft.value = true;
+  const seq = complianceCheckSeq;
+  const content = [subject.value, body.value, icebreaker.value];
+  try {
+    const valid = await props.checkDraft(true);
+    if (!mountedReady.value || seq !== complianceCheckSeq || interactionBlocked.value) return false;
+    draftIssue.value = !valid;
+    return valid && !props.draftStale && !needsRefresh.value &&
+      content.every((part, i) => part === [subject.value, body.value, icebreaker.value][i]);
+  } finally {
+    checkingDraft.value = false;
+  }
+}
 
 const serverCheck = ref<T0CheckResult | null>(null);
 const checking = ref(true);
@@ -936,8 +969,8 @@ async function saveTouch(
   }
 }
 
-function openEmailOutreach(): void {
-  if (!canOpenEmailOutreach.value) return;
+async function openEmailOutreach(): Promise<void> {
+  if (!canOpenEmailOutreach.value || !(await checkCopy()) || !canOpenEmailOutreach.value) return;
   const info = userStore.userInfo as { workspaceId?: string } | null | undefined;
   const workspaceId = typeof info?.workspaceId === 'string' && info.workspaceId.trim()
     ? info.workspaceId.trim()
@@ -963,6 +996,7 @@ function openEmailOutreach(): void {
 async function openLinkedinCopilot(): Promise<void> {
   if (interactionBlocked.value || activePublishedNumber.value || !linkedinHref.value) return;
   const seq = complianceCheckSeq;
+  if (!(await checkCopy())) return;
   touchChannel.value = 'linkedin';
   const copiedOk = await copyText(icebreaker.value);
   if (seq !== complianceCheckSeq || !linkedinHref.value) return;
@@ -975,6 +1009,7 @@ async function openLinkedinCopilot(): Promise<void> {
 
 async function copyIcebreakerOnly(): Promise<void> {
   if (interactionBlocked.value) return;
+  if (!(await checkCopy())) return;
   const ok = await copyText(icebreaker.value);
   if (ok) feedback.message.success($t('gainos.leads.copied'));
 }
@@ -989,6 +1024,10 @@ async function openWhatsapp(): Promise<void> {
   // 同步在用户点击事件内打开占位窗口，避免 await 服务端核实后被 Safari / Chrome 弹窗拦截。
   // 不在 windowFeatures 中传 noopener（按规范传 noopener 会使返回值恒为 null），核实通过后再置 w.opener = null。
   const w = window.open('', '_blank');
+  if (!(await checkCopy()) || href !== whatsappHref.value) {
+    w?.close();
+    return;
+  }
   // S-114：先由服务端核实并落库触达记录；拒绝或出错时关闭占位窗口并提示原因。
   const result = await saveTouch('whatsapp', 'OPENED', undefined, true);
   if (!result.ok) {
@@ -1024,9 +1063,16 @@ async function openWhatsapp(): Promise<void> {
   feedback.message.warning($t('gainos.leads.t0.whatsappPopupBlocked'));
 }
 
+async function retryWhatsappWindow() {
+  const href = whatsappFallbackHref.value;
+  if (!href || href !== whatsappHref.value || !(await checkCopy())) return;
+  window.open(href, '_blank', 'noopener,noreferrer');
+}
+
 async function openFormWithCopy(): Promise<void> {
   if (interactionBlocked.value || activePublishedNumber.value || !formHref.value) return;
   const seq = complianceCheckSeq;
+  if (!(await checkCopy())) return;
   touchChannel.value = 'form';
   const copiedOk = await copyText(body.value);
   if (seq !== complianceCheckSeq || !formHref.value) return;
@@ -1267,6 +1313,20 @@ onBeforeUnmount(() => {
         </ul>
       </div>
 
+      <Alert
+        v-if="draftStale || draftIssue || needsRefresh"
+        :message="draftStale ? $t('gainos.leads.draftStaleDesc') : $t('gainos.leads.draftRecheck')"
+        data-gs="t0-draft-warning"
+        show-icon
+        type="warning"
+      >
+        <template #action>
+          <Button v-if="needsRefresh && draft && !draftStale" size="small" @click="replaceCopy">
+            {{ $t('gainos.leads.replaceDraftCopy') }}
+          </Button>
+          <Button v-else size="small" @click="emit('show-draft')">{{ $t('gainos.leads.draftRegenerateAction') }}</Button>
+        </template>
+      </Alert>
       <!-- 可编辑外联话术 -->
       <div class="grid gap-3 @min-[760px]:grid-cols-2">
         <div class="grid gap-2">
@@ -1316,7 +1376,7 @@ onBeforeUnmount(() => {
           />
           <div class="flex justify-end">
             <Button
-              :disabled="interactionBlocked || !icebreaker.trim()"
+              :disabled="copyBlocked || interactionBlocked || !icebreaker.trim()"
               size="small"
               @click="copyIcebreakerOnly"
             >
@@ -1374,7 +1434,7 @@ onBeforeUnmount(() => {
             {{ emailOutreachDesc }}
           </p>
           <Button
-            :disabled="!canOpenEmailOutreach"
+            :disabled="copyBlocked || !canOpenEmailOutreach"
             data-gs="t0-action-mailto"
             type="primary"
             @click="openEmailOutreach"
@@ -1403,7 +1463,7 @@ onBeforeUnmount(() => {
             }}
           </p>
           <Button
-            :disabled="!linkedinHref || interactionBlocked"
+            :disabled="copyBlocked || !linkedinHref || interactionBlocked"
             data-gs="t0-action-linkedin"
             @click="openLinkedinCopilot"
           >
@@ -1461,7 +1521,7 @@ onBeforeUnmount(() => {
               {{ $t('gainos.leads.t0.whatsappOpenThreadBtn') }}
             </Button>
             <Button
-              :disabled="!whatsappHref || interactionBlocked || recordingTouch"
+              :disabled="copyBlocked || !whatsappHref || interactionBlocked || recordingTouch"
               :loading="recordingTouch && touchChannel === 'whatsapp'"
               data-gs="t0-action-whatsapp"
               @click="openWhatsapp"
@@ -1488,15 +1548,14 @@ onBeforeUnmount(() => {
             type="warning"
           >
             <template #description>
-              <a
-                :href="whatsappFallbackHref"
-                class="font-medium underline"
+              <Button
+                type="link"
+                :disabled="copyBlocked || interactionBlocked"
                 data-gs="t0-whatsapp-manual-link"
-                rel="noopener noreferrer"
-                target="_blank"
+                @click="retryWhatsappWindow"
               >
                 {{ $t('gainos.leads.t0.whatsappManualOpenLink') }}
-              </a>
+              </Button>
             </template>
           </Alert>
         </div>
@@ -1517,7 +1576,7 @@ onBeforeUnmount(() => {
             }}
           </p>
           <Button
-            :disabled="!formHref || interactionBlocked"
+            :disabled="copyBlocked || !formHref || interactionBlocked"
             data-gs="t0-action-form"
             @click="openFormWithCopy"
           >

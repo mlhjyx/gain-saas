@@ -599,6 +599,7 @@ export class OutreachBatchService {
     input: OutreachDraftInput,
     contactRef: string,
     email: string,
+    draftId?: string,
   ) {
     if (input.origin !== 'delivery' || !input.source || !input.deliveryId || !input.engagementId) {
       conflict('FOLLOWUP_SOURCE_REQUIRED', '请从已采纳的买家线索选择交付和收件人');
@@ -606,7 +607,8 @@ export class OutreachBatchService {
     if (!this.followup) conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
     const selection = await this.followup.select(tenant, input, contactRef, email);
     const review = input.evidenceDraftId ? undefined :
-      await this.followup.reviewEmail(tenant, selection, input.body.trim());
+      await this.followup.reviewEmail(tenant, selection, input.body.trim(),
+        draftId ? await this.evidence.previousEmailClaims(tenant.workspaceId, draftId) : []);
     return { ...selection, review };
   }
 
@@ -616,9 +618,10 @@ export class OutreachBatchService {
     input: OutreachDraftInput,
     contactRef: string,
     email: string,
+    draftId?: string,
   ) {
     if (!isBoundDraftInput(input)) return null;
-    return this.selectFollowup(tenant, input, contactRef, email);
+    return this.selectFollowup(tenant, input, contactRef, email, draftId);
   }
 
   /** S-160：成员仅能修改/删除/提交自己的私有草稿；管理员可操作工作空间草稿及已提审草稿。 */
@@ -742,6 +745,7 @@ export class OutreachBatchService {
       input,
       normalized.contactRef,
       normalized.recipientEmail,
+      draftId,
     );
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockFollowupProjection(tx, tenant.workspaceId);

@@ -1377,7 +1377,7 @@ async function saveDraft(): Promise<void> {
         : $t('gainos.outreach.queueDraftUpdatedNotice');
   } catch (err) {
     const failure = failureText(err);
-    if (failure.code === 'CONTENT_EVIDENCE_REQUIRED') {
+    if (failure.code === 'CONTENT_EVIDENCE_STALE') {
       staleReason.value = $t('gainos.leads.draftRecheck');
     }
     draftError.value =

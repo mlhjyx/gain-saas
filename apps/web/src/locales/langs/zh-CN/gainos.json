@@ -1466,6 +1466,7 @@
     "draftOriginalHeading": "开发信原文",
     "draftStaleTitle": "草稿已过期，已停用复制和预填",
     "draftStaleDesc": "引用的事实或产品资料已变更。请重新生成草稿并核对后再发送。",
+    "replaceDraftCopy": "用最新稿替换当前编辑内容",
     "draftRecheck": "无法确认原稿仍有效，请刷新并重新核对。",
     "draftRegenerateAction": "重拟草稿",
     "draftStaleReasons": {

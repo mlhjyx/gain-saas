@@ -1,6 +1,6 @@
 import { ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { digest } from '../content-evidence/content-evidence.service.js';
+import { digest, staleEvidence } from '../content-evidence/content-evidence.service.js';
 import { reviewContent, unavailable } from '../content-evidence/review.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
@@ -50,6 +50,34 @@ export type VerifiedSelection = Selection & {
 type ProjectedDelivery = Prisma.FollowupDeliveryGetPayload<{
   include: { engagement: { select: { buyerCompanyId: true } }; qualifiedLead: { select: { snapshot: true } } };
 }>;
+
+// Compare the substantive paragraph, excluding the greeting and sign-off.
+// A changed name, inserted opener or small wording edit keeps the provenance;
+// replacing the message with a greeting alone cannot borrow the old claims.
+function retainsGeneratedBody(original: unknown, body: string): boolean {
+  if (typeof original !== 'string' || !original.trim()) return false;
+  if (original.trim() === body) return true;
+  // The platform appends its own reply footer. Matching just that footer
+  // must not grant an unrelated message the generated draft's references.
+  const lines = original.split('\n—\n')[0].split('\n').map(line => line.trim()).filter(Boolean);
+  const core = (lines.length > 1 ? lines.slice(1) : lines).sort((a, b) => b.length - a.length)[0];
+  if (!core) return false;
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+  const words = (text: string) => Array.from(segmenter.segment(text.normalize('NFKC').toLowerCase()))
+    .filter(part => part.isWordLike).map(part => part.segment);
+  const source = words(core);
+  const current = words(body);
+  // Preserve word order. Require at least half the paragraph even on short drafts.
+  let cursor = 0;
+  let retained = 0;
+  for (const word of source) {
+    const at = current.indexOf(word, cursor);
+    if (at < 0) continue;
+    cursor = at + 1;
+    retained++;
+  }
+  return retained > source.length / 2 && retained >= source.length - 2;
+}
 
 function rejectLink(): never {
   throw new ConflictException({ error: { code: 'FOLLOWUP_DELIVERY_NOT_VERIFIED', message: '无法确认交付与收件地址的归属或有效期' } });
@@ -137,29 +165,32 @@ export class FollowupDraftEvidenceService {
     @Optional() private readonly audit?: AuditService,
   ) {}
 
-  // Resolve references before taking draft locks. Only the server's current
-  // generated copy can supply claim IDs for a translated/paraphrased body.
-  async reviewEmail(tenant: OutreachTenant, selection: VerifiedSelection, body: string) {
+  // Review the actual submitted text. Additional references are obligations,
+  // never a substitute for a body that no longer contains the generated copy.
+  async reviewEmail(tenant: OutreachTenant, selection: VerifiedSelection, body: string, previous: string[]) {
     const { source, legacyOfferingIds } = selection;
     const result = await this.engine.call(tenant, 'GET', '/leads/' + source.leadId + '/outreach-drafts',
       { timeoutMs: 5000, redirect: 'error' }).catch(unavailable);
     const raw = followupRecord(result.body)?.data;
     const latest = followupRecord(raw);
     if (result.status !== 200 || (raw !== null && !latest)) unavailable();
-    const generated = latest && typeof latest.body === 'string' && latest.body.trim() === body;
-    const reject = () => new ConflictException({ error: {
-      code: 'CONTENT_EVIDENCE_REQUIRED',
-      message: '原稿已过期或无法核实正文依据。请在线索页重新生成，或在公司产品资料中复核后选稿。',
-    } });
-    if (generated && latest.stale !== false) throw reject();
-    const claims = generated && Array.isArray(latest.usedFacts)
+    if (latest && latest.stale !== false) staleEvidence();
+    const claims = Array.isArray(latest?.usedFacts)
       ? latest.usedFacts.flatMap(key => typeof key === 'string' && key.startsWith('seller.claim:')
           ? [key.slice('seller.claim:'.length)] : [])
       : [];
+    const required = [...new Set([...claims, ...previous])];
     const offeringIds = source.productRefs.length ? source.productRefs.map(ref => ref.offeringId) : legacyOfferingIds;
-    const { snapshot } = await reviewContent(this.engine, tenant, source.sellerCompanyId,
-      { offeringIds, purpose: 'email', text: body }, claims);
-    if (!snapshot.allowed || snapshot.evidenceIds.length > 100) throw reject();
+    const { snapshot, review } = await reviewContent(this.engine, tenant, source.sellerCompanyId,
+      { offeringIds, purpose: 'email', text: body }, required);
+    if (required.some(id => !snapshot.evidenceIds.includes(id))) staleEvidence();
+    if (!snapshot.allowed || snapshot.evidenceIds.length > 100 ||
+        (!review.matchedFactIds.length && !(claims.length && retainsGeneratedBody(latest?.body, body)))) {
+      throw new ConflictException({ error: {
+        code: 'CONTENT_EVIDENCE_REQUIRED',
+        message: '正文未能关联有效的已批事实。请补充已核实的产品事实或选择已复核稿件。',
+      } });
+    }
     return { ...snapshot, allowed: true as const, reviewedTextHash: digest(body) };
   }
 
