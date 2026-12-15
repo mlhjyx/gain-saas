@@ -25,6 +25,7 @@ const props = defineProps<{
   busy: boolean;
   formLabelOf: (form: PlatformPublishForm | null) => string;
   hasSharedMedia: boolean;
+  igNeedsCrop?: boolean;
   mediaHint: string;
   multipleMedia: boolean;
   panel: PanelView;
@@ -37,6 +38,7 @@ const emit = defineEmits<{
   chooseMedia: [event: Event];
   inputCustomText: [value: string];
   moveMedia: [index: number, delta: -1 | 1];
+  openIgCrop: [];
   refreshTikTokSettings: [];
   removeMedia: [index: number];
   restoreSharedMedia: [];
@@ -54,6 +56,7 @@ const xReplyChoices = computed(() => [
   { label: $t('gainosChannels.publishing.xReplyFollowing'), value: 'following' },
   { label: $t('gainosChannels.publishing.xReplyMentioned'), value: 'mentionedUsers' },
   { label: $t('gainosChannels.publishing.xReplyVerified'), value: 'verified' },
+  { label: $t('gainosChannels.publishing.xReplySubscribers'), value: 'subscribers' },
 ]);
 
 /** 折叠栏上展示的高级设置摘要（不包含已常显的 TikTok 可见范围）。 */
@@ -129,7 +132,14 @@ function triggerMediaPicker() {
     </div>
 
     <!-- 阻塞错误 / 待补全提示（永远外显） -->
-    <Alert v-if="panel.problem" :message="panel.problem" type="error" show-icon />
+    <div v-if="panel.problem" class="grid gap-2">
+      <Alert :message="panel.problem" type="error" show-icon />
+      <div v-if="panel.provider === 'instagram' && igNeedsCrop" class="flex justify-start">
+        <Button size="small" type="primary" :disabled="busy" @click="emit('openIgCrop')">
+          {{ $t('gainosChannels.publishing.igOpenCropPreview') }}
+        </Button>
+      </div>
+    </div>
     <Alert v-else-if="panel.requirement" :message="panel.requirement" type="warning" show-icon />
 
     <!-- X 链接提示（官网白名单或禁止链接提示） -->
@@ -172,7 +182,6 @@ function triggerMediaPicker() {
           :options="panel.privacyChoices"
           :disabled="busy || panel.settings?.mode === 'loading' || panel.settings?.mode === 'blocked'"
           :placeholder="$t('gainosChannels.publishing.privacyRequired')"
-          class="w-full"
           @change="onPrivacyChange"
         />
       </div>
@@ -435,40 +444,41 @@ function triggerMediaPicker() {
         <!-- Facebook Page 高级设置 -->
         <template v-else-if="panel.provider === 'facebook'">
           <div class="psp-field">
-            <label class="psp-sublabel">{{ $t('gainosChannels.publishing.fbTargetCountries') }}</label>
+            <label for="fb-target-countries" class="psp-sublabel">{{ $t('gainosChannels.publishing.fbTargetCountries') }}</label>
             <div class="psp-select-wrap">
               <Select
+                id="fb-target-countries"
                 mode="tags"
                 :value="fbTargetCountries"
                 :options="countryChoices"
                 :disabled="busy"
                 :placeholder="$t('gainosChannels.publishing.fbTargetCountriesPlaceholder')"
                 allow-clear
-                class="w-full"
                 @change="(v) => onCountriesChange('targetCountries', v)"
               />
             </div>
           </div>
 
           <div class="psp-field">
-            <label class="psp-sublabel">{{ $t('gainosChannels.publishing.fbFeedTargetCountries') }}</label>
+            <label for="fb-feed-target-countries" class="psp-sublabel">{{ $t('gainosChannels.publishing.fbFeedTargetCountries') }}</label>
             <div class="psp-select-wrap">
               <Select
+                id="fb-feed-target-countries"
                 mode="tags"
                 :value="fbFeedTargetCountries"
                 :options="countryChoices"
                 :disabled="busy"
                 :placeholder="$t('gainosChannels.publishing.fbFeedTargetCountriesPlaceholder')"
                 allow-clear
-                class="w-full"
                 @change="(v) => onCountriesChange('feedTargetCountries', v)"
               />
             </div>
           </div>
 
           <div class="psp-field">
-            <label class="psp-sublabel">{{ $t('gainosChannels.publishing.fbSponsorId') }}</label>
+            <label for="fb-sponsor-id" class="psp-sublabel">{{ $t('gainosChannels.publishing.fbSponsorId') }}</label>
             <Input
+              id="fb-sponsor-id"
               :value="fbSponsorValue"
               :disabled="busy"
               :maxlength="32"
@@ -486,13 +496,13 @@ function triggerMediaPicker() {
         <!-- X 高级设置 -->
         <template v-else-if="panel.provider === 'x'">
           <div class="psp-field">
-            <label class="psp-sublabel">{{ $t('gainosChannels.publishing.xReplySettings') }}</label>
+            <label for="x-reply-settings" class="psp-sublabel">{{ $t('gainosChannels.publishing.xReplySettings') }}</label>
             <div class="psp-select-wrap">
               <Select
+                id="x-reply-settings"
                 :value="xReplyValue"
                 :options="xReplyChoices"
                 :disabled="busy"
-                class="w-full"
                 @change="onXReplyChange"
               />
             </div>
@@ -644,6 +654,10 @@ function triggerMediaPicker() {
 .psp-select-wrap {
   width: 100%;
   min-width: 0;
+}
+
+.psp-select-wrap :deep(.ant-select) {
+  width: 100%;
 }
 
 .psp-textarea {

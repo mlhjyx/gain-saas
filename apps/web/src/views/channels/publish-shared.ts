@@ -149,17 +149,23 @@ export function tiktokPrivacyLabel(value: string): string {
 
 export function xReplySettingsLabel(value: string): string {
   switch (value) {
+    case 'everyone': {
+      return $t('gainosChannels.publishing.xReplyEveryone');
+    }
     case 'following': {
       return $t('gainosChannels.publishing.xReplyFollowing');
     }
     case 'mentionedUsers': {
       return $t('gainosChannels.publishing.xReplyMentioned');
     }
+    case 'subscribers': {
+      return $t('gainosChannels.publishing.xReplySubscribers');
+    }
     case 'verified': {
       return $t('gainosChannels.publishing.xReplyVerified');
     }
     default: {
-      return $t('gainosChannels.publishing.xReplyEveryone');
+      return value;
     }
   }
 }

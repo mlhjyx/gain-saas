@@ -123,12 +123,20 @@ const draggingShared = ref(false);
 const sharedImageInputRef = ref<HTMLInputElement | null>(null);
 const sharedVideoInputRef = ref<HTMLInputElement | null>(null);
 const intent = shallowRef<Intent | null>(null);
+interface IgComplianceState {
+  error?: string;
+  file: File;
+  status: 'checking' | 'compliant' | 'error' | 'needs_crop';
+}
+
 const igCropSession = ref<IgCropSession | null>(null);
+const igCompliance = shallowRef<null | IgComplianceState>(null);
 
 let accountRequest = 0;
 let tiktokRequest = 0;
 let sharedProbeToken = 0;
 let igCropRenderSeq = 0;
+let igProbeSeq = 0;
 let justPublished = false;
 const probeTokens: Partial<Record<PublishingProvider, number>> = {};
 
@@ -289,11 +297,23 @@ const selectedAccounts = computed(() => connected.value.filter(({ id }) => selec
 const content = computed(() => text.value.normalize('NFC').trim());
 const commonCount = computed(() => [...content.value].length);
 
+function hasNonDefaultOptions(): boolean {
+  for (const provider of Object.keys(providerOptions.value) as PublishingProvider[]) {
+    const current = providerOptions.value[provider];
+    if (!current) continue;
+    const defaults = defaultOptions(provider);
+    if (JSON.stringify(current) !== JSON.stringify(defaults)) return true;
+  }
+  return false;
+}
+
 const isDirty = computed(() =>
   content.value.length > 0
   || sharedMedia.value.length > 0
   || Object.keys(mediaOverrides.value).length > 0
-  || Object.keys(customText.value).length > 0,
+  || Object.keys(customText.value).length > 0
+  || Object.keys(pinnedForms.value).length > 0
+  || hasNonDefaultOptions(),
 );
 
 function hasCustomText(provider: PublishingProvider) {
@@ -735,8 +755,12 @@ function panelViews(): PanelView[] {
 
     if (!problem && provider === 'facebook') {
       const sponsor = typeof options.sponsorId === 'string' ? options.sponsorId : '';
+      const targets = Array.isArray(options.targetCountries) ? options.targetCountries : [];
+      const feedTargets = Array.isArray(options.feedTargetCountries) ? options.feedTargetCountries : [];
       if (sponsor && !/^\d{1,32}$/.test(sponsor)) {
         problem = $t(prefix + 'fbSponsorIdInvalid');
+      } else if (targets.length > 25 || feedTargets.length > 25) {
+        problem = $t(prefix + 'fbCountriesLimitExceeded');
       }
     }
 
@@ -745,6 +769,21 @@ function panelViews(): PanelView[] {
       if (mediaProblem) {
         if (mediaList.length) problem = mediaProblem;
         else requirement = mediaProblem;
+      }
+    }
+
+    // B4：Instagram 静态图必须经过合规校验或裁剪确认后才允许提交（取消裁剪后继续阻止 IG 提交）
+    if (!problem && provider === 'instagram' && draftForm.contentType === 'photos' && mediaList.length > 0) {
+      const firstImg = mediaList[0]!;
+      if (!firstImg.igCropped) {
+        const comp = igCompliance.value;
+        if (!comp || comp.file !== firstImg.file || comp.status === 'checking') {
+          requirement = $t(prefix + 'igChecking');
+        } else if (comp.status === 'needs_crop') {
+          problem = $t(prefix + 'igCropRequired');
+        } else if (comp.status === 'error') {
+          problem = comp.error || $t(prefix + 'igCropLoadFailed');
+        }
       }
     }
 
@@ -838,10 +877,6 @@ function toggleAccount(accountId: string) {
   selected.value = [...selected.value, accountId];
   if (publishingProvider(account.provider)) {
     activeProvider.value = account.provider;
-    if (account.provider === 'instagram' && sharedMedia.value.length > 0 && !hasCustomMedia('instagram')) {
-      const firstImage = sharedMedia.value.find((m) => m.kind === 'image');
-      if (firstImage) void inspectInstagramImage(firstImage.file, true);
-    }
   }
 }
 
@@ -1060,11 +1095,6 @@ async function handleSharedFiles(files: File[]) {
   if (accepted.length) {
     sharedMedia.value = [...existing, ...accepted];
     autoAlignFormsForSharedMedia('image');
-    // 若已勾选 Instagram 且未单独覆盖，自动检查首图合规性；不合规时弹裁剪确认，仅作用于 Instagram
-    const igSelected = selectedAccounts.value.some((a) => a.provider === 'instagram');
-    if (igSelected && !hasCustomMedia('instagram') && sharedMedia.value[0]) {
-      void inspectInstagramImage(sharedMedia.value[0].file, true);
-    }
   }
 }
 
@@ -1209,30 +1239,42 @@ async function regenerateIgCropPreview(preset: InstagramCropPresetKey, anchor: I
   }
 }
 
-async function inspectInstagramImage(file: File, fromShared: boolean) {
+async function inspectInstagramImage(file: File, fromShared: boolean, autoOpenCrop = true) {
+  const seq = ++igProbeSeq;
   if (file.size < 1) {
+    igCompliance.value = { error: $t('gainosChannels.publishing.mediaEmpty'), file, status: 'error' };
     setMediaError('instagram', $t('gainosChannels.publishing.mediaEmpty'));
     return;
   }
   clearMediaError('instagram');
+  igCompliance.value = { file, status: 'checking' };
   probing.value = { ...probing.value, instagram: true };
   try {
     const probed = await probeImageFile(file);
+    if (seq !== igProbeSeq) {
+      URL.revokeObjectURL(probed.objectUrl);
+      return;
+    }
     const assessment = assessInstagramImage(file.type, file.size, probed.width, probed.height);
     if (assessment.compliant) {
+      igCompliance.value = { file, status: 'compliant' };
       if (fromShared) {
-        // 原图已经合规，直接继承共用素材，释放临时探查 URL
         URL.revokeObjectURL(probed.objectUrl);
       } else {
         clearMediaOverride('instagram');
         setMediaOverride('instagram', [{
           file,
+          height: probed.height,
           kind: 'image',
           url: probed.objectUrl,
           width: probed.width,
-          height: probed.height,
         }]);
       }
+      return;
+    }
+    igCompliance.value = { file, status: 'needs_crop' };
+    if (!autoOpenCrop) {
+      URL.revokeObjectURL(probed.objectUrl);
       return;
     }
     // 不合规时弹出预览确认，只为 Instagram 生成合规裁剪副本，绝不静默改动共用原图
@@ -1251,10 +1293,50 @@ async function inspectInstagramImage(file: File, fromShared: boolean) {
     };
     await regenerateIgCropPreview(initialPreset, 'center');
   } catch {
-    setMediaError('instagram', $t('gainosChannels.publishing.igCropLoadFailed'));
+    if (seq !== igProbeSeq) return;
+    const msg = $t('gainosChannels.publishing.igCropLoadFailed');
+    igCompliance.value = { error: msg, file, status: 'error' };
+    setMediaError('instagram', msg);
   } finally {
-    probing.value = { ...probing.value, instagram: false };
+    if (seq === igProbeSeq) {
+      probing.value = { ...probing.value, instagram: false };
+    }
   }
+}
+
+/** 统一响应 Instagram 当前实际生效图片（含先传图再全选、删首图补位、恢复共享等所有入口）。 */
+const activeInstagramImage = computed<null | SelectedMedia>(() => {
+  const hasIg = selectedAccounts.value.some((a) => a.provider === 'instagram');
+  if (!hasIg) return null;
+  const cap = capabilityOf('instagram');
+  if (!cap) return null;
+  const form = currentFormOf('instagram', enabledForms(cap));
+  if (!form || form.contentType !== 'photos') return null;
+  const list = resolvedMediaFor('instagram', form);
+  return list[0]?.kind === 'image' ? list[0]! : null;
+});
+
+watch(activeInstagramImage, (item) => {
+  if (!item) {
+    igProbeSeq += 1;
+    igCompliance.value = null;
+    probing.value = { ...probing.value, instagram: false };
+    return;
+  }
+  if (item.igCropped) {
+    igCompliance.value = { file: item.file, status: 'compliant' };
+    return;
+  }
+  if (igCompliance.value?.file === item.file && igCompliance.value.status !== 'error') {
+    return;
+  }
+  void inspectInstagramImage(item.file, !hasCustomMedia('instagram'), true);
+}, { immediate: true });
+
+function reopenInstagramCrop() {
+  const item = activeInstagramImage.value;
+  if (!item || item.igCropped) return;
+  void inspectInstagramImage(item.file, !hasCustomMedia('instagram'), true);
 }
 
 function confirmIgCropCopy() {
@@ -1272,6 +1354,7 @@ function confirmIgCropCopy() {
     url: copy.previewUrl,
     width: copy.width,
   }]);
+  igCompliance.value = { file: copy.file, status: 'compliant' };
   clearMediaError('instagram');
 }
 
@@ -1594,6 +1677,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('beforeunload', onBeforeUnload);
+  igProbeSeq += 1;
   disposeIgCropSession();
   clearAllMedia();
   tiktokRequest += 1;
@@ -1814,6 +1898,7 @@ onUnmounted(() => {
                 :raw-custom-text="customText[activePanel.provider] ?? ''"
                 :raw-options="optionsFor(activePanel.provider)"
                 :has-shared-media="sharedMedia.length > 0"
+                :ig-needs-crop="activePanel.provider === 'instagram' && igCompliance?.status === 'needs_crop'"
                 :accept-mimes="acceptFor(activePanel)"
                 :allows-images="allowsImages(activePanel)"
                 :multiple-media="multipleMedia(activePanel)"
@@ -1825,6 +1910,7 @@ onUnmounted(() => {
                 @input-custom-text="(val) => inputCustomText(activePanel!.provider, val)"
                 @set-option="(k, v) => setOption(activePanel!.provider, k, v)"
                 @refresh-tik-tok-settings="refreshTikTokSettings"
+                @open-ig-crop="reopenInstagramCrop"
                 @choose-media="(e) => choosePlatformMedia(activePanel!, e)"
                 @restore-shared-media="clearMediaOverride(activePanel!.provider)"
                 @remove-media="(idx) => removePlatformMedia(activePanel!.provider, idx)"
@@ -1947,14 +2033,14 @@ onUnmounted(() => {
         <div class="grid grid-cols-2 gap-3">
           <div class="grid gap-1.5">
             <span class="text-xs font-medium text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.igCropOriginal') }}</span>
-            <img :src="igCropSession.originalUrl" alt="original" class="max-h-56 w-full rounded-lg border border-[var(--gs-border)] object-contain" />
+            <img :src="igCropSession.originalUrl" :alt="$t('gainosChannels.publishing.igCropOriginal')" class="max-h-56 w-full rounded-lg border border-[var(--gs-border)] object-contain" />
           </div>
           <div class="grid gap-1.5">
             <span class="text-xs font-medium text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.igCropCompliantCopy') }}</span>
             <img
               v-if="igCropSession.rendered"
               :src="igCropSession.rendered.previewUrl"
-              alt="cropped"
+              :alt="$t('gainosChannels.publishing.igCropCompliantCopy')"
               class="max-h-56 w-full rounded-lg border border-[var(--gs-border)] object-contain"
             />
             <div v-else class="grid h-44 place-items-center rounded-lg border border-[var(--gs-border)] text-xs text-[var(--gs-fg-muted)]">

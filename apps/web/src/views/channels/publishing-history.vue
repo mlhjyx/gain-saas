@@ -61,7 +61,10 @@ const {
 
 const accounts = shallowRef<ChannelAccount[]>([]);
 const engagementOpen = ref(false);
-const engagementTask = shallowRef<null | PublishTask>(null);
+const engagementTaskId = ref<null | string>(null);
+const fetchedDrawerTask = shallowRef<null | PublishTask>(null);
+const drawerTaskLoading = ref(false);
+const drawerTaskError = ref('');
 const engagementInitialTab = ref<'analytics' | 'comments' | 'details'>('analytics');
 const engagementRefreshSignal = ref(0);
 const deleteTarget = shallowRef<null | PublishTask>(null);
@@ -70,6 +73,19 @@ const deleteBusy = ref(false);
 const deleteModalError = ref('');
 
 let accountRequest = 0;
+let drawerTaskRequest = 0;
+
+/** 始终按 taskId 取最新版本的任务，确保跨窗口删除/SSE 刷新实时进入只读态（B3）。 */
+const engagementTask = computed<null | PublishTask>(() => {
+  const id = engagementTaskId.value;
+  if (!id) return null;
+  const fromList = rows.value.find((r) => r.taskId === id) ?? null;
+  const fromFetch = fetchedDrawerTask.value?.taskId === id ? fetchedDrawerTask.value : null;
+  if (fromList && fromFetch) {
+    return fromFetch.resourceVersion >= fromList.resourceVersion ? fromFetch : fromList;
+  }
+  return fromFetch ?? fromList;
+});
 
 const currentUserId = computed(() => {
   const info = userStore.userInfo as GainosUserInfo | null;
@@ -100,7 +116,10 @@ const accountChoices = computed(() => [
 const statusChoices = computed(() => [
   { label: $t('gainosChannels.history.filterStatus'), value: '' },
   { label: $t('gainosChannels.state.succeeded'), value: 'succeeded' },
-  { label: $t('gainosChannels.state.running'), value: 'running' },
+  { label: $t('gainosChannels.state.queued'), value: 'queued' },
+  { label: $t('gainosChannels.state.preparing'), value: 'preparing' },
+  { label: $t('gainosChannels.state.uploading'), value: 'uploading' },
+  { label: $t('gainosChannels.state.submitting'), value: 'submitting' },
   { label: $t('gainosChannels.state.failed'), value: 'failed' },
   { label: $t('gainosChannels.state.action_required'), value: 'action_required' },
   { label: $t('gainosChannels.state.result_unknown'), value: 'result_unknown' },
@@ -228,9 +247,31 @@ function onProviderChange(val: unknown) {
   onFilterChange();
 }
 
+async function loadDrawerTaskDetail(taskId: string) {
+  const req = ++drawerTaskRequest;
+  drawerTaskLoading.value = true;
+  drawerTaskError.value = '';
+  try {
+    const fresh = await channelsApi.task(taskId);
+    if (req !== drawerTaskRequest || engagementTaskId.value !== taskId) return;
+    if (!fetchedDrawerTask.value || fetchedDrawerTask.value.taskId !== taskId || fresh.resourceVersion >= fetchedDrawerTask.value.resourceVersion) {
+      fetchedDrawerTask.value = fresh;
+    }
+  } catch (error) {
+    if (req === drawerTaskRequest && engagementTaskId.value === taskId) {
+      drawerTaskError.value = channelError(error);
+    }
+  } finally {
+    if (req === drawerTaskRequest) drawerTaskLoading.value = false;
+  }
+}
+
 function openDrawer(task: PublishTask, tab: 'analytics' | 'comments' | 'details' = 'analytics') {
   engagementInitialTab.value = tab;
-  engagementTask.value = task;
+  engagementTaskId.value = task.taskId;
+  fetchedDrawerTask.value = task;
+  drawerTaskError.value = '';
+  drawerTaskLoading.value = false;
   engagementOpen.value = true;
 }
 
@@ -240,14 +281,12 @@ function openBatchTaskDrawer(row: PublishRow) {
     openDrawer(existing, 'analytics');
     return;
   }
-  openDrawer({
-    ...row,
-    assetIds: [],
-    batchId: batch.value?.batchId ?? '',
-    createdAt: batch.value?.createdAt ?? new Date().toISOString(),
-    text: '',
-    updatedAt: batch.value?.updatedAt ?? new Date().toISOString(),
-  }, 'analytics');
+  // B5：非当前页任务按 taskId 拉取真实详情，不伪造空正文与空素材
+  engagementInitialTab.value = 'analytics';
+  engagementTaskId.value = row.taskId;
+  fetchedDrawerTask.value = null;
+  engagementOpen.value = true;
+  void loadDrawerTaskDetail(row.taskId);
 }
 
 function editWithContent(task: PublishTask) {
@@ -304,7 +343,7 @@ async function confirmRemoteDelete() {
     } else {
       feedback.message.success($t('gainosChannels.history.deleteSuccess'));
     }
-    if (engagementTask.value?.taskId === updated.taskId) engagementTask.value = updated;
+    if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
   } finally {
     deleteBusy.value = false;
   }
@@ -328,7 +367,7 @@ async function confirmManualDelete() {
     }
     manualDeleteTarget.value = null;
     feedback.message.success($t('gainosChannels.history.manualDeleteSuccess'));
-    if (engagementTask.value?.taskId === updated.taskId) engagementTask.value = updated;
+    if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
   } finally {
     deleteBusy.value = false;
   }
@@ -346,7 +385,7 @@ function askUndoManualDelete(task: PublishTask) {
       const updated = await history.setManualDeleted(task.taskId, false);
       if (updated) {
         feedback.message.success($t('gainosChannels.history.undoManualDeleteSuccess'));
-        if (engagementTask.value?.taskId === updated.taskId) engagementTask.value = updated;
+        if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
       } else if (detailError.value) {
         feedback.message.error(detailError.value);
       }
@@ -381,7 +420,8 @@ useChannelRefresh(refreshAll, (event) => {
     void refreshAccounts();
   } else {
     void history.change(event);
-    if (event.resourceType === 'publish_task' && engagementOpen.value && engagementTask.value?.taskId === event.resourceId) {
+    if (event.resourceType === 'publish_task' && engagementOpen.value && engagementTaskId.value === event.resourceId) {
+      void loadDrawerTaskDetail(event.resourceId);
       engagementRefreshSignal.value += 1;
     }
   }
@@ -423,8 +463,8 @@ onMounted(() => {
           <Select
             :value="providerFilter"
             :options="platformChoices"
+            :aria-label="$t('gainosChannels.history.filterPlatform')"
             size="small"
-            class="w-full"
             @change="onProviderChange"
           />
         </div>
@@ -432,8 +472,8 @@ onMounted(() => {
           <Select
             :value="accountFilter"
             :options="accountChoices"
+            :aria-label="$t('gainosChannels.history.filterAccount')"
             size="small"
-            class="w-full"
             @change="(v) => { accountFilter = typeof v === 'string' ? v : ''; onFilterChange(); }"
           />
         </div>
@@ -441,9 +481,9 @@ onMounted(() => {
           <Select
             :value="statusFilter"
             :options="statusChoices"
+            :aria-label="$t('gainosChannels.history.filterStatus')"
             :disabled="quickView === 'attention'"
             size="small"
-            class="w-full"
             @change="(v) => { statusFilter = typeof v === 'string' ? v : ''; onFilterChange(); }"
           />
         </div>
@@ -851,6 +891,8 @@ onMounted(() => {
     <PostEngagementDrawer
       v-model:open="engagementOpen"
       :task="engagementTask"
+      :task-loading="drawerTaskLoading"
+      :task-load-error="drawerTaskError"
       :initial-tab="engagementInitialTab"
       :account-name="engagementTask ? accountLabel(engagementTask.channelAccountId) : ''"
       :is-admin="isAdmin"
@@ -880,6 +922,10 @@ onMounted(() => {
 
 .ph-filter-item {
   width: 126px;
+}
+
+.ph-filter-item :deep(.ant-select) {
+  width: 100%;
 }
 
 .ph-filter-item--wide {
