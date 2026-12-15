@@ -13,8 +13,8 @@ import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { ChannelReadinessService } from '../runtime/channel-readiness.service.js';
 import { publishBatchError, publishBatchNotFound, publishingDisabled, rejectedAssets } from './publish-batch-errors.js';
 import {
-  normalizePublishBatch, providerTargetLimit, publishBatchRequestHash, publishContentType, PUBLISH_BATCH_POLICY,
-  xOfficialLinkVerified, type PublishBatchPolicy, type NormalizedPublishBatch,
+  normalizePublishBatch, providerTargetLimit, publishBatchLegacyRequestHashes, publishBatchRequestHash,
+  publishContentType, PUBLISH_BATCH_POLICY, xOfficialLinkVerified, type PublishBatchPolicy, type NormalizedPublishBatch,
 } from './publish-batch-policy.js';
 import { normalizeWebsiteHost, xTextHasLink } from './publish-platform-contracts.js';
 import {
@@ -51,15 +51,21 @@ export class PublishBatchService {
     const intent = normalizePublishBatch(body, this.policy);
     const evidenceDraftId = draftReference(body);
     const hash = publishBatchRequestHash(intent);
-    const requestHash = evidenceDraftId ? createHash('sha256').update(hash + ':' + evidenceDraftId).digest('hex') : hash;
-    const early = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
+    const withDraft = (base: string) =>
+      evidenceDraftId ? createHash('sha256').update(base + ':' + evidenceDraftId).digest('hex') : base;
+    const requestHash = withDraft(hash);
+    const acceptedHashes = [
+      requestHash,
+      ...publishBatchLegacyRequestHashes(body, intent).map(withDraft),
+    ];
+    const early = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), acceptedHashes);
     if (early) return this.hydrateBatchActors(actor.workspaceId, early);
 
     // Check storage outside the short database transaction. Existing receipts remain readable during an outage.
     try {
       await this.readiness.requirePublishingReady(actor.workspaceId);
     } catch (error) {
-      const raced = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
+      const raced = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), acceptedHashes);
       if (raced) return this.hydrateBatchActors(actor.workspaceId, raced);
       throw error;
     }
@@ -72,7 +78,7 @@ export class PublishBatchService {
       : [];
 
     const created = await this.tenantWrite.run(actor, async (client, binding) => {
-      const existing = this.replay(await this.repository.findByKey(actor.workspaceId, keyHash, client), requestHash);
+      const existing = this.replay(await this.repository.findByKey(actor.workspaceId, keyHash, client), acceptedHashes);
       if (existing) return { batch: existing, replayed: true };
       if (!binding.publishing_enabled) throw publishingDisabled();
       if (intent.targetAccountIds.length > this.policy.maximumTargets) {
@@ -258,9 +264,12 @@ export class PublishBatchService {
     }
   }
 
-  private replay(found: Awaited<ReturnType<PublishBatchRepository['findByKey']>>, requestHash: string) {
+  private replay(
+    found: Awaited<ReturnType<PublishBatchRepository['findByKey']>>,
+    acceptedHashes: readonly string[],
+  ) {
     if (!found) return undefined;
-    if (found.requestHash !== requestHash) {
+    if (!acceptedHashes.includes(found.requestHash)) {
       throw publishBatchError(409, 'IDEMPOTENCY_KEY_REUSED', '同一 Idempotency-Key 已用于不同的分发批次内容');
     }
     return found.batch;

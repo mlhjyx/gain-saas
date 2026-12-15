@@ -875,15 +875,27 @@ export class PostEngagementRepository {
     updateNextCommentsSyncAt?: boolean;
     leaseToken?: string | null;
     releaseLease?: boolean;
-  }>, externalClient?: PoolClient): Promise<{ written: number; insertedCount: number }> {
-    const run = async (client: PoolClient): Promise<{ written: number; insertedCount: number }> => {
+  }>, externalClient?: PoolClient): Promise<{
+    written: number;
+    insertedCount: number;
+    applied: boolean;
+    skippedReason?: 'deleted' | 'lease_lost';
+  }> {
+    const run = async (client: PoolClient): Promise<{
+      written: number;
+      insertedCount: number;
+      applied: boolean;
+      skippedReason?: 'deleted' | 'lease_lost';
+    }> => {
       const hasV28 = await this.database.hasMigration(28, client);
       if (hasV28) {
         const { rows: [taskRow] } = await client.query<{ deleted_at: Date | null }>(`
           SELECT deleted_at FROM channels.publish_tasks
            WHERE workspace_id = $1 AND id = $2 FOR SHARE
         `, [params.workspaceId, params.taskId]);
-        if (!taskRow || taskRow.deleted_at) return { written: 0, insertedCount: 0 };
+        if (!taskRow || taskRow.deleted_at) {
+          return { written: 0, insertedCount: 0, applied: false, skippedReason: 'deleted' };
+        }
       }
       if (params.leaseToken) {
         const { rows: [owned] } = await client.query<{ ok: number }>(`
@@ -891,7 +903,9 @@ export class PostEngagementRepository {
            WHERE workspace_id = $1 AND task_id = $2 AND lease_token = $3::uuid
            FOR UPDATE
         `, [params.workspaceId, params.taskId, params.leaseToken]);
-        if (!owned) return { written: 0, insertedCount: 0 };
+        if (!owned) {
+          return { written: 0, insertedCount: 0, applied: false, skippedReason: 'lease_lost' };
+        }
       }
 
       let written = 0;
@@ -985,7 +999,7 @@ export class PostEngagementRepository {
           params.leaseToken ?? null,
         ]);
       }
-      return { written, insertedCount };
+      return { written, insertedCount, applied: true };
     };
 
     return externalClient ? run(externalClient) : this.database.transaction(run);
@@ -1424,7 +1438,15 @@ export class PostEngagementRepository {
       fb_insights_cached_at: Date | null;
     }>(`
       SELECT task.id AS task_id, task.provider, task.content_type, task.status, task.result_public_url,
-             COALESCE(state.published_at, task.updated_at) AS published_at,
+             COALESCE(
+               state.published_at,
+               (SELECT MAX(attempt.updated_at)
+                  FROM channels.publish_attempts AS attempt
+                 WHERE attempt.workspace_id = task.workspace_id
+                   AND attempt.publish_task_id = task.id
+                   AND attempt.status = 'succeeded'),
+               task.created_at
+             ) AS published_at,
              task.channel_account_id, account.display_name, account.status AS account_status,
              account.upstream_capabilities, state.upstream_post_id,
              metrics.views_count::text, metrics.reach_count::text, metrics.likes_count::text,

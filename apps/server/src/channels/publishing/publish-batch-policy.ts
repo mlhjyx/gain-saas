@@ -762,6 +762,40 @@ export function publishBatchRequestHash(intent: NormalizedPublishBatch): string 
   return createHash('sha256').update(JSON.stringify(canonical(intent))).digest('hex');
 }
 
+/**
+ * 兼容旧版（0435bd03 及之前）不含 `form` 的 TikTok 幂等摘要：
+ * 旧版会在 `tiktokOptions()` 中自动补全 `privacyLevel: 'PUBLIC_TO_EVERYONE'` 与 4 个布尔默认值。
+ * 仅用于重放已受理的旧幂等键比对，绝不改变新批次的必填校验与落库逻辑。
+ */
+export function publishBatchLegacyRequestHashes(
+  body: unknown,
+  intent: NormalizedPublishBatch,
+): readonly string[] {
+  if (!isRecord(body) || !isRecord(body.platformOptions) || !Object.hasOwn(body.platformOptions, 'tiktok')) {
+    return [];
+  }
+  const rawTikTok = body.platformOptions.tiktok;
+  if (!isRecord(rawTikTok) || typeof rawTikTok.form === 'string') return [];
+  const currentTikTok = intent.platformOptions.tiktok ?? {};
+  const legacyTikTok: Record<string, OptionValue> = {
+    ...currentTikTok,
+    privacyLevel: typeof currentTikTok.privacyLevel === 'string'
+      ? currentTikTok.privacyLevel
+      : 'PUBLIC_TO_EVERYONE',
+    disableComment: currentTikTok.disableComment === true,
+    disableDuet: currentTikTok.disableDuet === true,
+    disableStitch: currentTikTok.disableStitch === true,
+    isAiGenerated: currentTikTok.isAiGenerated === true,
+  };
+  const legacyIntent: NormalizedPublishBatch = {
+    ...intent,
+    platformOptions: { ...intent.platformOptions, tiktok: legacyTikTok },
+  };
+  const legacyHash = publishBatchRequestHash(legacyIntent);
+  const currentHash = publishBatchRequestHash(intent);
+  return legacyHash === currentHash ? [] : [legacyHash];
+}
+
 export function publishContentType(assets: readonly PublishTargetMedia[]): BatchContentType {
   if (!assets.length) return 'text';
   if (assets.every((asset) => asset.kind === 'image')) return 'photos';

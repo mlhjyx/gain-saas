@@ -151,9 +151,7 @@ export class PublishResultService {
     const prepared = await this.tenantWrite.run(actor, async (client, binding) => {
       const task = await this.repository.get(workspaceId, id, client);
       if (!task) throw publishBatchNotFound();
-      if (binding.actorRole !== 'admin' && task.actorId !== userId) {
-        throw publishBatchError(403, 'FORBIDDEN', '只能核对自己发起的发布任务');
-      }
+      assertTaskActor(binding.actorRole, task.actorId, userId, '只能核对自己发起的发布任务');
       if (task.status === 'succeeded') return { kind: 'complete', task } as const;
       if (task.status !== 'result_unknown') throw this.notReconcilable();
 
@@ -182,7 +180,10 @@ export class PublishResultService {
     }
 
     let promoted = false;
-    const current = await this.tenantWrite.run(actor, async (client) => {
+    const current = await this.tenantWrite.run(actor, async (client, binding) => {
+      const before = await this.repository.get(workspaceId, id, client);
+      if (!before) throw publishBatchNotFound();
+      assertTaskActor(binding.actorRole, before.actorId, userId, '只能核对自己发起的发布任务');
       if (result?.kind === 'succeeded') {
         promoted = await this.repository.promote(
           client, workspaceId, id, userId, original, result.referenceCiphertext, result.publicUrl ?? null,
@@ -372,21 +373,56 @@ export class PublishResultService {
   }
 }
 
+function assertTaskActor(
+  actorRole: string,
+  taskActorId: string | null,
+  userId: string,
+  message: string,
+): void {
+  if (actorRole !== 'admin' && taskActorId !== userId) {
+    throw publishBatchError(403, 'FORBIDDEN', message);
+  }
+}
+
 type UnpublishClassification =
   | { kind: 'deleted' }
   | { kind: 'deleted_missing' }
   | { kind: 'failed'; httpStatus: number; code: string };
 
-const PENDING_UNPUBLISH_STATUSES = new Set(['pending', 'queued', 'processing', 'in_progress']);
-const POST_NOT_FOUND_CODES = new Set(['facebook_object_not_found', 'post_not_found', 'not_found']);
-const POST_NOT_FOUND_TEXT_RE = /\b(?:not\s+found|does\s+not\s+exist|already\s+deleted|no\s+post\s+found|unknown\s+post)\b/i;
+const TERMINAL_UNPUBLISH_SUCCESS_STATUSES = new Set([
+  'deleted',
+  'unpublished',
+  'completed',
+  'succeeded',
+  'success',
+  'ok',
+  'removed',
+]);
+const POST_NOT_FOUND_CODES = new Set([
+  'facebook_object_not_found',
+  'post_not_found',
+  'tweet_not_found',
+  'post_already_deleted',
+]);
+const NON_POST_CONFLICT_CODE_RE = /(?:user|profile|account|page|route|endpoint|auth|token|permission|forbidden|unauthorized)/i;
+const NON_POST_CONFLICT_TEXT_RE = /\b(?:profile|user|account|page|route|endpoint|permission|unauthorized|forbidden|invalid\s+token|access\s+token|expired\s+token)\b/i;
+const POST_NOT_FOUND_TEXT_RE = /\b(?:(?:post|tweet|media|status|object)\s+(?:not\s+found|was\s+not\s+found|could\s+not\s+be\s+found|does\s+not\s+exist|has\s+been\s+deleted|is\s+already\s+deleted|already\s+deleted)|no\s+(?:post|tweet)\s+found|unknown\s+(?:post|tweet)|unsupported\s+get\s+request\.\s+object\s+with\s+id)\b/i;
+
+function hasNonEmptyErrorField(body: Readonly<Record<string, unknown>>): boolean {
+  for (const key of ['error', 'error_code', 'code'] as const) {
+    const val = body[key];
+    if (typeof val === 'string' && val.trim().length > 0) return true;
+    if (val !== undefined && val !== null && val !== false && typeof val !== 'string') return true;
+  }
+  return false;
+}
 
 /**
  * R3 专用删帖返回分类（不与通用互动错误分类混用）：
  * 1. 先判鉴权/授权失效、403、限流，杜绝把 401/403 误标为已删除，且上游 401 转为 409 防止浏览器误判登录失效；
- * 2. 仅在 200 且 body.success === true 且非 pending 时判 deleted；
- * 3. 仅在 404 且具备明确原帖不存在证据（错误码或明确说明）时判 deleted_missing；
- * 4. 空正文、非 JSON、pending 或未知状态全部归为可恢复失败。
+ * 2. 仅在 200 且 body.success === true、无 pending/错误字段/deleted:false 且 status 为空或处于终态成功白名单时判 deleted；
+ * 3. 仅在 404 且能明确证明原帖不存在（专用错误码或明确帖子缺失文案）且不含账号/权限/路由歧义时判 deleted_missing；
+ * 4. 空正文、泛化 404、非 JSON、pending、矛盾成功响应或未知状态全部归为可恢复失败。
  */
 export function classifyUnpublishResponse(
   status: number,
@@ -431,17 +467,28 @@ export function classifyUnpublishResponse(
   }
 
   if (status === 200 && body.success === true) {
-    const bodyStatus = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
-    if (!bodyStatus || !PENDING_UNPUBLISH_STATUSES.has(bodyStatus)) {
-      return { kind: 'deleted' };
+    if (body.pending === true || body.deleted === false || hasNonEmptyErrorField(body)) {
+      return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
-    return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+    if (body.status !== undefined && body.status !== null) {
+      if (typeof body.status !== 'string') {
+        return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+      }
+      const normalizedStatus = body.status.trim().toLowerCase();
+      if (normalizedStatus && !TERMINAL_UNPUBLISH_SUCCESS_STATUSES.has(normalizedStatus)) {
+        return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+      }
+    }
+    return { kind: 'deleted' };
   }
 
   if (status === 404) {
     const detailText = [body.message, body.error, body.detail]
       .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       .join(' ');
+    if (NON_POST_CONFLICT_CODE_RE.test(upstreamCode) || NON_POST_CONFLICT_TEXT_RE.test(detailText)) {
+      return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+    }
     if (POST_NOT_FOUND_CODES.has(upstreamCode) || POST_NOT_FOUND_TEXT_RE.test(detailText)) {
       return { kind: 'deleted_missing' };
     }
