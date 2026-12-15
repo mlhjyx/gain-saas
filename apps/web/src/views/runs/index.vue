@@ -89,6 +89,26 @@ const resultsError = ref(false);
 const recentTasks = ref<AcquisitionTaskView[]>([]);
 const historyLoading = ref(true);
 const historyError = ref<ReturnType<typeof failureText> | null>(null);
+/** 左侧「最近运行」与右侧引擎实态对齐：当引擎已返回该 runId 终态或最新状态时，立即同步左侧展示，避免等待事件回写期间左右不一致。 */
+const syncedRecentTasks = computed<AcquisitionTaskView[]>(() => {
+  const current = run.value;
+  if (!current) return recentTasks.value;
+  return recentTasks.value.map((task) => {
+    if (!task.runs?.some((entry) => entry.runId === current.id)) return task;
+    return {
+      ...task,
+      runs: task.runs.map((entry) => {
+        if (entry.runId !== current.id || isDispatchPending(entry.dispatchState)) return entry;
+        if (entry.status === current.status && (entry.finishedAt || !current.completedAt)) return entry;
+        return {
+          ...entry,
+          status: current.status,
+          finishedAt: current.completedAt ?? entry.finishedAt,
+        };
+      }),
+    };
+  });
+});
 const profileNames = ref(new Map<string, string>());
 const plan = ref<QueryPlan | null>(null);
 const planLoading = ref(false);
@@ -1053,6 +1073,7 @@ async function load(): Promise<void> {
     if (disposed) return;
     if (!data || data.id !== runId) throw new Error('Invalid run');
     const initial = !run.value;
+    const prevStatus = run.value?.status;
     run.value = data;
     error.value = null;
     if (activeTab.value !== 'progress' && streamingDto.value && !isStreamingL2InProgress(null, data)) {
@@ -1062,6 +1083,11 @@ async function load(): Promise<void> {
     if (activeTab.value === 'progress') await loadProgress();
     if (activeTab.value === 'plan' && !plan.value) void loadPlan();
     if (initial && data.taskRef?.taskId) void loadTaskAttempts(data.taskRef.taskId);
+    if (prevStatus && prevStatus !== data.status) {
+      void loadHistory();
+      if (data.taskRef?.taskId) void loadTaskAttempts(data.taskRef.taskId);
+      if (!isRunInProgress(data.status)) notifyChainChanged();
+    }
   } catch (err) {
     error.value = failureText(err);
   } finally {
@@ -1074,6 +1100,7 @@ async function load(): Promise<void> {
 function refreshRun(): void {
   if (diagnosticsOpen.value) void loadJobs();
   void load();
+  void loadHistory();
 }
 
 function stopRealtimeSync(): void {
@@ -1137,7 +1164,7 @@ onUnmounted(() => {
     :load-error="historyError"
     :loading="historyLoading"
     :profiles="profileNames"
-    :tasks="recentTasks"
+    :tasks="syncedRecentTasks"
     @retry="loadHistory"
   >
     <template #rail>

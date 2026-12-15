@@ -40,7 +40,7 @@ export interface EngineEligibilityResult {
   score: number | null;
   /** 仅在当前联系点、核验状态、法域及送达风险策略均一致时接受 outreach。 */
   allowedActions: string[];
-  /** Batch 1.4-C：需事先同意或被抑制的 Catch-All 且有领英时引擎建议 linkedin_first。 */
+  /** 引擎根据市场和邮箱核验结果推荐的首选渠道。 */
   recommendedChannel?: EngineRecommendedChannel;
   /** 全市场 catch-all 送达控量策略（非 CATCH_ALL_RISKY 时为 null；旧镜像不返回时为 undefined）。 */
   catchAllPolicy?: EngineEligibilityCatchAllPolicy | null;
@@ -70,9 +70,8 @@ export function allowsEmailOutreach(
   if (contactPointId && result.contactPointId !== contactPointId) return false;
   if (isEmbargoedEnginePolicy(result)) return false;
 
-  // S-01 / S-02 / S-03：若引擎仅因旧版非禁运 D3 策略（DE/AT/CH/CA/AE/SA 事先同意或 GB/未知待核）剥离了 outreach，
-  // 仍按联系点实际可投递状态（VALID 或送达风险控量允许的 CATCH_ALL_RISKY）判定放行；
-  // INVALID、UNKNOWN、受抑 Catch-All 及禁运国始终拦截。
+  // 兼容仍返回旧版 D3 限制的引擎。收件目标和禁运检查在上方执行，
+  // 邮箱仍须通过下方的有效性与全收域风险检查。禁联和退订由发送端单独核对。
   const strippedOnlyByRelaxedD3 =
     !result.allowedActions.includes('outreach') &&
     Boolean(result.d3Policy) &&
