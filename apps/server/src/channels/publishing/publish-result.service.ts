@@ -404,9 +404,19 @@ const POST_NOT_FOUND_CODES = new Set([
   'tweet_not_found',
   'post_already_deleted',
 ]);
-const NON_POST_CONFLICT_CODE_RE = /(?:user|profile|account|page|route|endpoint|auth|token|permission|forbidden|unauthorized)/i;
-const NON_POST_CONFLICT_TEXT_RE = /\b(?:profile|user|account|page|route|endpoint|permission|unauthorized|forbidden|invalid\s+token|access\s+token|expired\s+token)\b/i;
-const POST_NOT_FOUND_TEXT_RE = /\b(?:(?:post|tweet|media|status|object)\s+(?:not\s+found|was\s+not\s+found|could\s+not\s+be\s+found|does\s+not\s+exist|has\s+been\s+deleted|is\s+already\s+deleted|already\s+deleted)|no\s+(?:post|tweet)\s+found|unknown\s+(?:post|tweet)|unsupported\s+get\s+request\.\s+object\s+with\s+id)\b/i;
+const AMBIGUOUS_404_TEXT_RE = /\b(?:profile|user|account|page|route|endpoint|permissions?|access|denied|unauthorized|forbidden|auth|token|cannot\s+be\s+loaded|does\s+not\s+support|insufficient)\b/i;
+const STRICT_POST_ABSENT_TEXT_RE = /^(?:the\s+)?(?:post|tweet)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|has\s+been\s+deleted|(?:is\s+)?already\s+deleted)[.!]?$|^no\s+(?:post|tweet)\s+found[.!]?$/i;
+
+function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string[] {
+  const codes: string[] = [];
+  for (const key of ['error_code', 'code'] as const) {
+    const val = body[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      codes.push(val.trim().toLowerCase());
+    }
+  }
+  return codes;
+}
 
 function hasNonEmptyErrorField(body: Readonly<Record<string, unknown>>): boolean {
   for (const key of ['error', 'error_code', 'code'] as const) {
@@ -421,29 +431,27 @@ function hasNonEmptyErrorField(body: Readonly<Record<string, unknown>>): boolean
  * R3 专用删帖返回分类（不与通用互动错误分类混用）：
  * 1. 先判鉴权/授权失效、403、限流，杜绝把 401/403 误标为已删除，且上游 401 转为 409 防止浏览器误判登录失效；
  * 2. 仅在 200 且 body.success === true、无 pending/错误字段/deleted:false 且 status 为空或处于终态成功白名单时判 deleted；
- * 3. 仅在 404 且能明确证明原帖不存在（专用错误码或明确帖子缺失文案）且不含账号/权限/路由歧义时判 deleted_missing；
- * 4. 空正文、泛化 404、非 JSON、pending、矛盾成功响应或未知状态全部归为可恢复失败。
+ * 3. 仅在 404 且全部错误码与文案均明确指向原帖不存在、无权限/账号/泛化对象歧义时判 deleted_missing；
+ * 4. 空正文、泛化 404、权限歧义、非 JSON、pending、矛盾成功响应或未知状态全部归为可恢复失败。
  */
 export function classifyUnpublishResponse(
   status: number,
   body: Readonly<Record<string, unknown>>,
   _rateLimit?: UploadPostRateLimitInfo,
 ): UnpublishClassification {
-  const rawCode = typeof body.error_code === 'string'
-    ? body.error_code
-    : typeof body.code === 'string' ? body.code : '';
-  const upstreamCode = rawCode.trim().toLowerCase();
+  const codes = extractNormalizedCodes(body);
+  const hasCode = (c: string) => codes.includes(c);
 
   if (
     status === 401
     || body.reauth_required === true
     || body.needs_reconnect === true
-    || upstreamCode === 'facebook_reconnect_required'
-    || upstreamCode === 'x_reconnect_required'
-    || upstreamCode === 'x_reauth_required'
-    || upstreamCode === 'account_reauth_required'
+    || hasCode('facebook_reconnect_required')
+    || hasCode('x_reconnect_required')
+    || hasCode('x_reauth_required')
+    || hasCode('account_reauth_required')
   ) {
-    const code = upstreamCode === 'x_reconnect_required' || upstreamCode === 'x_reauth_required'
+    const code = hasCode('x_reconnect_required') || hasCode('x_reauth_required')
       ? 'X_RECONNECT_REQUIRED'
       : 'ACCOUNT_REAUTH_REQUIRED';
     return { kind: 'failed', httpStatus: 409, code };
@@ -455,14 +463,14 @@ export function classifyUnpublishResponse(
 
   if (
     status === 429
-    || upstreamCode === 'x_daily_write_limit'
-    || upstreamCode === 'facebook_rate_limited'
-    || upstreamCode === 'x_rate_limited'
+    || hasCode('x_daily_write_limit')
+    || hasCode('facebook_rate_limited')
+    || hasCode('x_rate_limited')
   ) {
     return {
       kind: 'failed',
       httpStatus: 429,
-      code: upstreamCode === 'x_daily_write_limit' ? 'X_DAILY_WRITE_LIMIT' : 'UPSTREAM_RATE_LIMITED',
+      code: hasCode('x_daily_write_limit') ? 'X_DAILY_WRITE_LIMIT' : 'UPSTREAM_RATE_LIMITED',
     };
   }
 
@@ -483,13 +491,23 @@ export function classifyUnpublishResponse(
   }
 
   if (status === 404) {
-    const detailText = [body.message, body.error, body.detail]
+    const textFields = [body.message, body.error, body.detail]
       .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      .join(' ');
-    if (NON_POST_CONFLICT_CODE_RE.test(upstreamCode) || NON_POST_CONFLICT_TEXT_RE.test(detailText)) {
+      .map((v) => v.trim());
+    const combinedText = textFields.join(' ');
+    // 任何文本字段含权限/账号/路由等歧义词，绝不判永久已删
+    if (AMBIGUOUS_404_TEXT_RE.test(combinedText)) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
-    if (POST_NOT_FOUND_CODES.has(upstreamCode) || POST_NOT_FOUND_TEXT_RE.test(detailText)) {
+    // 只要存在任一错误码字段，必须全部属于明确原帖不存在错误码白名单
+    if (codes.length > 0) {
+      if (codes.every((c) => POST_NOT_FOUND_CODES.has(c))) {
+        return { kind: 'deleted_missing' };
+      }
+      return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+    }
+    // 无错误码时，仅接受整句明确指向原帖/推文不存在的文本
+    if (textFields.length > 0 && textFields.every((t) => STRICT_POST_ABSENT_TEXT_RE.test(t))) {
       return { kind: 'deleted_missing' };
     }
     return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };

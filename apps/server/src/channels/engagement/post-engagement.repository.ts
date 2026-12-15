@@ -1443,7 +1443,7 @@ export class PostEngagementRepository {
                (SELECT MAX(attempt.updated_at)
                   FROM channels.publish_attempts AS attempt
                  WHERE attempt.workspace_id = task.workspace_id
-                   AND attempt.publish_task_id = task.id
+                   AND attempt.task_id = task.id
                    AND attempt.status = 'succeeded'),
                task.created_at
              ) AS published_at,
