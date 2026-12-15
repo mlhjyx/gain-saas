@@ -3388,7 +3388,7 @@ onUnmounted(() => {
                 :key="companyOverview.id" :company-id="companyOverview.id" @saved="productsSaved"
               />
               <ContentEvidence v-if="claimsCompany?.id" :key="claimsCompany.id"
-                :company-id="claimsCompany.id" :offerings="offerings" />
+                :company-id="claimsCompany.id" :offerings="offerings.filter(item => item.attributes?.selectedByUser !== false)" />
             </div>
 
             <div

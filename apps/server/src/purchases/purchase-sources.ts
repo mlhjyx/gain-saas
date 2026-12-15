@@ -65,13 +65,14 @@ export async function readSellerProof(db: PrismaService, engine: EngineHttp, ten
   return { workspaceId, ...revision, deliveryId: id, sellerId };
 }
 
-async function deliverySource(tx: Tx, workspaceId: string, sellerCompanyId: string, deliveryId: string, proof?: SellerProof) {
+async function deliverySource(tx: Tx, workspaceId: string, expectedSeller: string | undefined, deliveryId: string, proof?: SellerProof) {
   const delivery = await tx.followupDelivery.findFirst({
     where: { workspaceId, id: deliveryId }, include: { qualifiedLead: true, engagement: true },
   });
   if (!delivery) missing();
+  const sellerCompanyId = expectedSeller ?? proof?.sellerId;
   const basis = followupDeliveryInput(delivery.qualifiedLead);
-  if (typeof basis === 'string' || basis.suppressed || basis.leadId !== delivery.leadId ||
+  if (!sellerCompanyId || typeof basis === 'string' || basis.suppressed || basis.leadId !== delivery.leadId ||
       delivery.qualificationEventId !== delivery.qualifiedLead.eventId ||
       basis.buyerCompanyId !== delivery.engagement.buyerCompanyId || basis.icpId !== delivery.icpId ||
       basis.evidenceDigest !== delivery.evidenceDigest || basis.icpVersion !== delivery.icpVersion ||
@@ -93,14 +94,14 @@ async function deliverySource(tx: Tx, workspaceId: string, sellerCompanyId: stri
   });
 }
 
-export async function resolveSource(tx: Tx, workspaceId: string, sellerCompanyId: string,
+export async function resolveSource(tx: Tx, workspaceId: string, sellerCompanyId: string | undefined,
   key: { sourceId?: string; deliveryId?: string }, proof?: SellerProof) {
   if (key.deliveryId) return deliverySource(tx, workspaceId, sellerCompanyId, key.deliveryId, proof);
   if (!key.sourceId) missing();
   const source = await tx.purchaseSource.findFirst({ where: { id: key.sourceId, workspaceId, sellerCompanyId } });
   if (!source) missing();
   if (source.deliveryId) {
-    const verified = await deliverySource(tx, workspaceId, sellerCompanyId, source.deliveryId, proof);
+    const verified = await deliverySource(tx, workspaceId, source.sellerCompanyId, source.deliveryId, proof);
     if (verified.id !== source.id) conflict('PURCHASE_SOURCE_CONFLICT', '交付来源与所选修订不一致');
     return verified;
   }

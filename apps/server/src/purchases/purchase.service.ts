@@ -6,7 +6,7 @@ import { canonicalDigest } from '../followup/followup-outcome.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { commandSchema, conflict, forbidden, invalid, missing, type PurchaseCommand } from './purchase-command.js';
-import { actorForWrite, lockScope, requireActive, type Tx } from './purchase-scope.js';
+import { actorForWrite, intakeSeller, lockScope, requireActive, type Tx } from './purchase-scope.js';
 import { ingestSource, linkSource, resolveSource, readSellerProof, type SellerProof } from './purchase-sources.js';
 import { PurchaseResultError, replayPurchase } from './purchase-results.js';
 
@@ -236,14 +236,15 @@ async function apply(tx: Tx, workspaceId: string, sellerCompanyId: string, actor
     return { ...base, detail: { previous: previous?.mode ?? 'legacy', mode: action.mode } };
   }
   if (action.kind === 'intake') {
-    const source = await ingestSource(tx, workspaceId, sellerCompanyId, {
+    const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, action.projectId);
+    const source = await ingestSource(tx, workspaceId, seller, {
       ...action.source, origin: 'manual', occurredAt: new Date(action.source.occurredAt),
     });
     return { ...base, sourceId: source.id, detail: { origin: 'manual' } };
   }
   if (action.kind === 'open') {
-    // Only a workspace-scoped ICP lookup may override the default intake seller.
-    const source = await resolveSource(tx, workspaceId, proof?.sellerId ?? sellerCompanyId, action, proof);
+    // A new project inherits its verified delivery or persisted inquiry seller.
+    const source = await resolveSource(tx, workspaceId, undefined, action, proof);
     const { title, products, participants, nextStep = '' } = action;
     const info = { title, products, participants, nextStep };
     const project = await tx.purchaseProject.create({ data: { workspaceId, sellerCompanyId: source.sellerCompanyId, ...info } });
