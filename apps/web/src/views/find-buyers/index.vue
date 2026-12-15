@@ -8,6 +8,7 @@ import type {
 
 import type {
   Backtest,
+  CompanyOffering,
   CompanyProfile,
   Icp,
   IcpFeedbackReport,
@@ -87,6 +88,7 @@ type LoadError = ReturnType<typeof failureText>;
 const RULE_KINDS = ['MUST_HAVE', 'NICE_TO_HAVE', 'EXCLUSION'] as const;
 const RULE_OPERATORS = ['eq', 'neq', 'in', 'not_in', 'contains', 'not_contains', 'gte', 'lte', 'matches'] as const;
 const MAX_CREATE_MARKETS = 20;
+const MAX_CREATE_PRODUCTS = 10;
 
 const icps = ref<Icp[]>([]);
 const companies = ref<CompanyProfile[]>([]);
@@ -98,6 +100,9 @@ const createOpen = ref(false);
 const selectedCompanyId = ref('');
 const createName = ref('');
 const createProductLines = ref('');
+const createOfferings = ref<CompanyOffering[]>([]);
+const selectedCreateOfferingIds = ref<string[]>([]);
+const offeringsCheckError = ref(false);
 const createTargetMarkets = ref('');
 const createBuyerRoles = ref<string[]>([]);
 const createScenario = ref<'' | ProcurementScenarioCode>('');
@@ -603,6 +608,8 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
   approvedClaimCount.value = null;
   pendingClaimCount.value = null;
   productSelection.value = 'unknown';
+  createOfferings.value = [];
+  offeringsCheckError.value = false;
   claimsCheckError.value = null;
   if (!companyId) {
     claimsChecking.value = false;
@@ -629,6 +636,13 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
     pendingClaimCount.value = rows.length;
   }
   if (offerings.status === 'fulfilled' && Array.isArray(offerings.value)) {
+    createOfferings.value = offerings.value;
+    const validIds = new Set(
+      offerings.value
+        .filter((product) => Boolean(product.id) && product.attributes?.selectedByUser !== false)
+        .map((product) => product.id),
+    );
+    selectedCreateOfferingIds.value = selectedCreateOfferingIds.value.filter((id) => validIds.has(id));
     const selections = offerings.value
       .map((product) => product.attributes?.selectedByUser)
       .filter((marked) => typeof marked === 'boolean');
@@ -637,6 +651,8 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
     } else {
       productSelection.value = offerings.value.length > 0 ? 'available' : 'empty';
     }
+  } else if (offerings.status === 'rejected') {
+    offeringsCheckError.value = true;
   }
 }
 async function loadCreateComtrade(companyId: string): Promise<void> {
@@ -688,8 +704,36 @@ function companyMarketSeed(companyId: string): string {
   return Array.isArray(markets) ? markets.filter((market) => typeof market === 'string').join(', ') : '';
 }
 
-watch([createOpen, selectedCompanyId], ([open, companyId]) => {
+const selectableCreateOfferings = computed(() =>
+  createOfferings.value.filter(
+    (product) => Boolean(product.id) && product.attributes?.selectedByUser !== false,
+  ),
+);
+
+const createOfferingOptions = computed(() => {
+  const nameCounts = new Map<string, number>();
+  for (const row of selectableCreateOfferings.value) {
+    const key = row.name.trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const limitReached = selectedCreateOfferingIds.value.length >= MAX_CREATE_PRODUCTS;
+  const selectedSet = new Set(selectedCreateOfferingIds.value);
+  return selectableCreateOfferings.value.map((row) => {
+    const duplicateName = (nameCounts.get(row.name.trim().toLowerCase()) ?? 0) > 1;
+    return {
+      disabled: limitReached && !selectedSet.has(row.id),
+      label: duplicateName ? `${row.name} · ${row.id.slice(-8)}` : row.name,
+      value: row.id,
+    };
+  });
+});
+
+watch([createOpen, selectedCompanyId], ([open, companyId], [, prevCompanyId]) => {
   if (open) {
+    if (companyId !== prevCompanyId) {
+      selectedCreateOfferingIds.value = [];
+      createProductLines.value = '';
+    }
     const nextSeed = companyMarketSeed(companyId);
     if (createTargetMarkets.value === createMarketSeed) createTargetMarkets.value = nextSeed;
     createMarketSeed = nextSeed;
@@ -700,7 +744,9 @@ watch([createOpen, selectedCompanyId], ([open, companyId]) => {
 
 const missingProduct = computed(() =>
   productSelection.value === 'cleared' ||
-  (productSelection.value === 'empty' && commas(createProductLines.value).length === 0),
+  (productSelection.value === 'empty' &&
+    selectedCreateOfferingIds.value.length === 0 &&
+    commas(createProductLines.value).length === 0),
 );
 const selectedCreateCompany = computed(() =>
   orderedCompanies.value.find((company) => company.id === selectedCompanyId.value) ?? null,
@@ -717,6 +763,7 @@ const canCreateIcp = computed(() =>
   Boolean(selectedCompanyId.value) &&
   !creating.value &&
   confirmedCreateMarkets.value.length <= MAX_CREATE_MARKETS &&
+  selectedCreateOfferingIds.value.length <= MAX_CREATE_PRODUCTS &&
   !claimsChecking.value &&
   approvedClaimCount.value !== null &&
   ((approvedClaimCount.value > 0 && !missingProduct.value) ||
@@ -731,6 +778,9 @@ function openCreate(presetCompanyId?: string): void {
   selectedCompanyId.value = defaultId;
   createName.value = '';
   createProductLines.value = '';
+  createOfferings.value = [];
+  selectedCreateOfferingIds.value = [];
+  offeringsCheckError.value = false;
   createBuyerRoles.value = [];
   createScenario.value = '';
   createMarketSeed = companyMarketSeed(defaultId);
@@ -791,7 +841,11 @@ async function createIcp(): Promise<void> {
   createError.value = null;
   try {
     const markets = confirmedCreateMarkets.value;
-    const productLines = commas(createProductLines.value);
+    const hasStructuredOfferings = selectableCreateOfferings.value.length > 0;
+    // 复用现有 offering ID 与引擎显式 ID 绑定合同（productLines 传入 offering UUID，由引擎冻结至 product_scope.confirmedOfferingIds）。
+    const productLines = hasStructuredOfferings
+      ? selectedCreateOfferingIds.value.slice(0, MAX_CREATE_PRODUCTS)
+      : commas(createProductLines.value);
     const icp = await gainosApi.createIcp(selectedCompanyId.value, {
       attemptId: mintAttemptId(),
       ...(markets.length > 0 ? { confirmedTargetMarkets: markets } : {}),
@@ -1757,14 +1811,54 @@ onMounted(() => {
             data-gs="icp-create-name"
           />
         </label>
-        <label v-if="orderedCompanies.length > 0" class="fb-field">
-          <span>{{ $t('gainos.findBuyers.createProductLines') }}</span>
-          <Input
-            v-model:value="createProductLines"
-            :placeholder="$t('gainos.findBuyers.createProductLinesHint')"
+        <div v-if="orderedCompanies.length > 0" class="fb-field">
+          <span>
+            {{
+              selectableCreateOfferings.length > 0
+                ? $t('gainos.findBuyers.createProductsSelect')
+                : $t('gainos.findBuyers.createProductLines')
+            }}
+          </span>
+          <div
+            v-if="selectableCreateOfferings.length > 0"
+            class="w-full"
             data-gs="icp-create-products"
-          />
-        </label>
+          >
+            <GsSelect
+              v-model="selectedCreateOfferingIds"
+              :ariaLabel="$t('gainos.findBuyers.createProductsSelect')"
+              :disabled="creating || !canManage"
+              :options="createOfferingOptions"
+              :placeholder="$t('gainos.findBuyers.createProductsSelectHint')"
+              allow-clear
+              class="w-full"
+              max-tag-count="responsive"
+              mode="multiple"
+              option-filter-prop="label"
+              show-search
+            />
+          </div>
+          <template v-else>
+            <div v-if="offeringsCheckError" class="fb-comtrade-chips">
+              <span class="fb-muted" role="alert">{{ $t('gainos.findBuyers.createProductsLoadError') }}</span>
+              <Button size="small" @click="checkApprovedClaims(selectedCompanyId)">
+                {{ $t('gainos.common.retry') }}
+              </Button>
+            </div>
+            <Input
+              v-model:value="createProductLines"
+              :placeholder="$t('gainos.findBuyers.createProductLinesHint')"
+              data-gs="icp-create-products"
+            />
+          </template>
+          <p
+            v-if="selectableCreateOfferings.length > 0 && selectedCreateOfferingIds.length >= MAX_CREATE_PRODUCTS"
+            class="fb-muted"
+            role="status"
+          >
+            {{ $t('gainos.findBuyers.createProductsLimit', { limit: MAX_CREATE_PRODUCTS }) }}
+          </p>
+        </div>
         <label v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ $t('gainos.findBuyers.createTargetMarkets') }}</span>
           <Input
