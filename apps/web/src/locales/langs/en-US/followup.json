@@ -26,7 +26,7 @@
   "requested": "Selected record {id}",
   "ready": "Ready to draft · {count} addresses",
   "review": "Review in Contacts",
-  "unreceived": "No delivery received. Check the engine for pending or parked events.",
+  "unreceived": "Delivery is processing. Refresh shortly. If the delay persists, ask your administrator to check the delivery status.",
   "received": "Received in the inbox. Check again after processing.",
   "projectionFailed": "Processing failed. Ask an administrator to inspect the quarantined event.",
   "unlinked": "The acceptance has no linked engagement. Ask an administrator to check the record.",
