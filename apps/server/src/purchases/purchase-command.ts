@@ -11,14 +11,14 @@ const info = { title: text(120), products: list.default([]), participants: list.
 const keys = { sourceId: uuid.optional(), deliveryId: uuid.optional() };
 const origin = (a: { sourceId?: string; deliveryId?: string }) => !!a.sourceId !== !!a.deliveryId;
 export const sourceInput = z.strictObject({
-  kind: z.enum(['site', 'fair', 'whatsapp', 'manual', 'email']),
+  kind: z.enum(['site', 'fair', 'whatsapp', 'phone', 'social', 'manual', 'email']),
   account: text(120), externalId: text(120), summary: text(), occurredAt: at,
   revision: z.number().int().positive().max(2147483647).default(1),
 });
 
 export const commandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...command, kind: z.literal('mode'), mode: z.enum(['active', 'paused']) }),
-  z.strictObject({ ...command, kind: z.literal('intake'), source: sourceInput }),
+  z.strictObject({ ...command, kind: z.literal('intake'), projectId: uuid.optional(), source: sourceInput }),
   z.strictObject({ ...command, kind: z.literal('open'), ...keys, ...info, nextStep: text().optional() }).refine(origin),
   z.strictObject({ ...target, kind: z.literal('claim') }),
   z.strictObject({ ...target, kind: z.literal('assign'), ownerMembershipId: uuid }),

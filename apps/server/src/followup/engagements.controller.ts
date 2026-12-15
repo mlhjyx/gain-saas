@@ -1,12 +1,16 @@
 import {
   BadRequestException,
+  Body,
+  ConflictException,
   Controller,
+  ForbiddenException,
   Get,
   Header,
   Inject,
   NotFoundException,
   Optional,
   Param,
+  Post,
   Query,
   Req,
   UseGuards,
@@ -15,10 +19,13 @@ import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { EngineHttp } from '../bff/engine-http.js';
 import { readDraftHandoff } from './draft-source.js';
+import { verifyLeadHandoff } from './lead-handoff-verify.js';
 import type { AppConfig } from '../config/configuration.js';
+import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { followupUuid } from './delivery-projection.js';
 
@@ -72,7 +79,18 @@ export class FollowupEngagementsController {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly engine: EngineHttp,
     @Optional() private readonly crypto?: PiiCryptoService,
+    @Optional() private readonly audit?: AuditService,
   ) {}
+
+  /** S-186：按线索 ID 走服务端真实队列核验与公司级禁联判断，绝不伪造 queue='recommended'。 */
+  @Get('by-lead/:leadId/verify-handoff')
+  @Header('Cache-Control', 'no-store')
+  async verifyHandoff(@Req() req: Request, @Param('leadId') id: string) {
+    const leadId = followupUuid(id) ?? invalid();
+    return {
+      data: await verifyLeadHandoff(this.prisma, this.engine, req.tenant!, leadId, this.crypto),
+    };
+  }
 
   @Get('by-lead/:leadId')
   @Header('Cache-Control', 'no-store')
@@ -84,7 +102,7 @@ export class FollowupEngagementsController {
     const qualifiedLeadId = requested === undefined ? null : followupUuid(requested) ?? invalid();
     return { data: await readDraftHandoff(
       this.prisma, this.engine, req.tenant!, leadId, qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED,
-      this.crypto,
+      this.crypto, undefined, this.audit,
     ) };
   }
 
@@ -104,6 +122,154 @@ export class FollowupEngagementsController {
     @Query() query: SummaryQuery,
   ) {
     return this.detail(req.tenant!.workspaceId, { engagementId: followupUuid(id) ?? invalid() }, query);
+  }
+
+  /** 管理员为跟进档案指派或取消负责人（供成员按分配范围查看决策人公开职务与公司渠道）。 */
+  @Post(':engagementId/owner')
+  @UseGuards(AdminGuard)
+  async assignOwner(
+    @Req() req: Request,
+    @Param('engagementId') rawId: string,
+    @Body() rawBody: unknown,
+  ) {
+    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+    const tenant = req.tenant!;
+    const engagementId = followupUuid(rawId) ?? invalid();
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) invalid();
+    const rawOwner = (rawBody as Record<string, unknown>).ownerMembershipId;
+    const ownerMembershipId = rawOwner === null
+      ? null
+      : typeof rawOwner === 'string'
+        ? followupUuid(rawOwner) ?? invalid()
+        : invalid();
+
+    const { updated, previousOwnerMembershipId } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string; owner_membership_id: string | null }>>`
+        SELECT id, owner_membership_id
+        FROM public.followup_engagement
+        WHERE workspace_id = ${tenant.workspaceId}::uuid AND id = ${engagementId}::uuid
+        FOR UPDATE
+      `;
+      const engagement = locked[0];
+      if (!engagement) notFound();
+      if (ownerMembershipId !== null) {
+        const target = await tx.membership.findFirst({
+          where: {
+            workspaceId: tenant.workspaceId,
+            id: ownerMembershipId,
+            status: 'active',
+            user: { status: 'active' },
+          },
+          select: { id: true },
+        });
+        if (!target) {
+          throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '目标成员不在当前活跃工作空间内' } });
+        }
+      }
+      const next = await tx.followupEngagement.update({
+        where: { id: engagement.id },
+        data: { ownerMembershipId },
+        select: { id: true, ownerMembershipId: true, updatedAt: true },
+      });
+      return { updated: next, previousOwnerMembershipId: engagement.owner_membership_id };
+    });
+
+    await this.audit?.record({
+      realm: 'tenant',
+      actorId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      action: 'followup.engagement.assign_owner',
+      target: engagementId,
+      detail: { ownerMembershipId, previousOwnerMembershipId },
+    });
+
+    return {
+      data: {
+        id: updated.id,
+        ownerMembershipId: updated.ownerMembershipId,
+        updatedAt: updated.updatedAt.toISOString(),
+      },
+    };
+  }
+
+  /** 活跃成员（或管理员）自助领取当前没有有效负责人的跟进档案，不能抢占已有有效负责人的线索。 */
+  @Post(':engagementId/claim')
+  async claimOwner(
+    @Req() req: Request,
+    @Param('engagementId') rawId: string,
+  ) {
+    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+    const tenant = req.tenant!;
+    const engagementId = followupUuid(rawId) ?? invalid();
+
+    const { updated, previousOwnerMembershipId } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const caller = await tx.membership.findFirst({
+        where: {
+          workspaceId: tenant.workspaceId,
+          userId: tenant.userId,
+          status: 'active',
+          user: { status: 'active' },
+        },
+        select: { id: true },
+      });
+      if (!caller) {
+        throw new ForbiddenException({ error: { code: 'FORBIDDEN', message: '当前账号不是本空间的有效成员' } });
+      }
+      const locked = await tx.$queryRaw<Array<{ id: string; owner_membership_id: string | null; state: string }>>`
+        SELECT id, owner_membership_id, state
+        FROM public.followup_engagement
+        WHERE workspace_id = ${tenant.workspaceId}::uuid AND id = ${engagementId}::uuid
+        FOR UPDATE
+      `;
+      const engagement = locked[0];
+      if (!engagement) notFound();
+      if (['paused', 'closed'].includes(engagement.state)) {
+        throw new ConflictException({
+          error: { code: 'ENGAGEMENT_NOT_CLAIMABLE', message: '该跟进已暂停或已关闭，当前不能领取' },
+        });
+      }
+
+      if (engagement.owner_membership_id) {
+        const currentOwner = await tx.membership.findFirst({
+          where: {
+            workspaceId: tenant.workspaceId,
+            id: engagement.owner_membership_id,
+            status: 'active',
+            user: { status: 'active' },
+          },
+          select: { id: true },
+        });
+        if (currentOwner) {
+          throw new ConflictException({
+            error: { code: 'ENGAGEMENT_ALREADY_ASSIGNED', message: '该跟进已有负责人，不能重复领取' },
+          });
+        }
+      }
+
+      const fresh = await tx.followupEngagement.update({
+        where: { id: engagement.id },
+        data: { ownerMembershipId: caller.id },
+        select: { id: true, ownerMembershipId: true, updatedAt: true },
+      });
+      return { updated: fresh, previousOwnerMembershipId: engagement.owner_membership_id };
+    });
+
+    await this.audit?.record({
+      realm: 'tenant',
+      actorId: tenant.userId,
+      workspaceId: tenant.workspaceId,
+      action: 'followup.engagement.claim_owner',
+      target: engagementId,
+      detail: { ownerMembershipId: updated.ownerMembershipId, previousOwnerMembershipId },
+    });
+
+    return {
+      data: {
+        id: updated.id,
+        ownerMembershipId: updated.ownerMembershipId,
+        updatedAt: updated.updatedAt.toISOString(),
+      },
+    };
   }
 
   private async detail(

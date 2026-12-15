@@ -107,7 +107,7 @@ export class OutreachMetricsService {
           tx.outreachReply.count({
             where: {
               workspaceId: tenant.workspaceId,
-              kind: 'BOUNCE',
+              kind: 'BOUNCE', bounceType: 'HARD',
               receivedAt: { gte: windowStart, lt: windowEnd },
             },
           }),

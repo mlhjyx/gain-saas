@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ChannelChatReadModule } from '../channels/chat/channel-chat-read.module.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { CampaignModule } from '../campaign/campaign.module.js';
 import { ConfigModule } from '../shared/config.module.js';
@@ -7,11 +8,14 @@ import { ServiceModule } from '../service/service.module.js';
 import { TenantModule } from '../tenant/tenant.module.js';
 import { OutreachBatchController } from './outreach-batch.controller.js';
 import { OutreachBatchService } from './outreach-batch.service.js';
+import { OutreachFooterService } from './outreach-footer.service.js';
 import { OutreachEmailsController } from './outreach-emails.controller.js';
 import { OutreachEmailsService } from './outreach-emails.service.js';
 import { OutreachPublicController } from './outreach-public.controller.js';
 import { OutreachReplyController } from './outreach-reply.controller.js';
 import { OutreachReplyService } from './outreach-reply.service.js';
+import { OutreachInboundThreadsController } from './outreach-inbound-threads.controller.js';
+import { OutreachInboundThreadsService } from './outreach-inbound-threads.service.js';
 import { OutreachAuthorizationConsumer } from './outreach-authorization.consumer.js';
 import {
   OUTREACH_BATCH_LOCK,
@@ -95,13 +99,14 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
  * 11-2/11-3 复用 OutreachConsentService；审批链仍走 M2.0 CampaignModule。
  */
 @Module({
-  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule],
+  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule, ChannelChatReadModule],
   controllers: [
     OutreachController,
     OutreachBatchController,
     OutreachEmailsController,
     OutreachSendController,
     OutreachReplyController,
+    OutreachInboundThreadsController,
     OutreachRecipientReviewController,
     OutreachPublicController,
     OutreachMailboxController,
@@ -129,6 +134,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachGlobalSuppressionService,
     OutreachUnsubscribeService,
     OutreachBatchService,
+    OutreachFooterService,
     OutreachEmailsService,
     OutreachSendGate,
     OutreachSendControls,
@@ -137,6 +143,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachSeedTestService,
     OutreachWarmupService,
     OutreachIngestService,
+    OutreachInboundThreadsService,
     OutreachRecipientReviewService,
     ImapFlowClient,
     { provide: OUTREACH_IMAP_CLIENT, useExisting: ImapFlowClient },
@@ -169,6 +176,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachConsentService,
     OutreachUnsubscribeService,
     OutreachBatchService,
+    OutreachFooterService,
     OutreachEmailsService,
     OutreachSendGate,
     OutreachSendService,

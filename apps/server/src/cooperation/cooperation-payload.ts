@@ -30,6 +30,6 @@ export function parseCooperationIntentPayload(body: unknown): CooperationIntentI
     contact: cleanText('contact', record.contact, { max: 300 }),
     industry: cleanText('industry', record.industry, { max: 100 }),
     region: cleanText('region', record.region, { max: 100 }),
-    message: cleanText('message', record.message, { max: 500, multiline: true }),
+    message: cleanText('message', record.message, { max: 2000, multiline: true }),
   };
 }

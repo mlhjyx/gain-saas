@@ -6,10 +6,20 @@ import type {
   PersonalWhatsAppDevice,
   PersonalWhatsAppSession,
 } from '#/api/channels';
+import type { ConnectablePlatformOption } from './channel-connect-grid.vue';
 
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { Alert, Button, Modal, Tag } from 'ant-design-vue';
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Modal,
+  Skeleton,
+  Tag,
+} from 'ant-design-vue';
+
+import { IconifyIcon } from '@vben/icons';
 
 import {
   authorizationPath,
@@ -19,16 +29,31 @@ import {
   personalWhatsAppError,
 } from '#/api/channels';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
+import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useChannelRefresh } from '#/composables/use-channel-refresh';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { $t } from '#/locales';
 
+import ChannelConnectGrid from './channel-connect-grid.vue';
+import ChannelPlatformIcon from './channel-platform-icon.vue';
+
 defineOptions({ name: 'SettingsChannels' });
 
-type ConfirmAction = 'disable' | 'disconnect' | 'logout' | 'rescan' | 'unbind';
+type ConfirmAction = 'unbind';
+type ConnectModalStep =
+  | 'checking'
+  | 'choose'
+  | 'error'
+  | 'incomplete'
+  | 'redirecting'
+  | 'select_pages'
+  | 'success';
+type PlatformFilter = 'all' | ChannelProvider;
 type ScanMode = 'bind' | 'reconnect' | 'rescan';
 type ScanPhase = 'awaiting' | 'connected' | 'device' | 'error' | 'expired' | 'starting' | 'waiting';
+type StatusTone = 'danger' | 'info' | 'neutral' | 'success' | 'warning';
+
 interface ScanState {
   session: number;
   accountId: string;
@@ -43,6 +68,8 @@ interface ScanState {
   device: PersonalWhatsAppDevice | null;
 }
 
+const KNOWN_PROVIDERS: ChannelProvider[] = ['facebook', 'instagram', 'x', 'tiktok', 'whatsapp'];
+
 const route = useRoute();
 const router = useRouter();
 const { ensureLoaded, isAdmin, loaded } = useWorkspaceAccess();
@@ -54,6 +81,7 @@ const {
   publishing,
   refresh: refreshCapabilities,
 } = useChannelCapabilities();
+
 const accounts = shallowRef<ChannelAccount[]>([]);
 const connection = shallowRef<ConnectionAttempt | null>(null);
 const picked = ref<string[]>([]);
@@ -61,99 +89,218 @@ const notice = ref('');
 const errorText = ref('');
 const busy = ref(false);
 const loading = ref(false);
+const initialLoaded = ref(false);
 const ask = shallowRef<{ action: ConfirmAction; account: ChannelAccount } | null>(null);
 const scan = shallowRef<ScanState | null>(null);
 const now = ref(Date.now());
+
+// 频道管理视图状态：筛选、统一连接与 OAuth 弹窗、批量解绑
+const selectedPlatform = ref<PlatformFilter>('all');
+const connectModalOpen = ref(false);
+const connectStep = ref<ConnectModalStep>('choose');
+const connectProvider = ref<ChannelProvider | null>(null);
+const connectReauthorizeAccountId = ref<string | null>(null);
+const connectError = ref('');
+const connectErrorCode = ref<string | undefined>(undefined);
+const connectSuccessAccounts = shallowRef<ChannelAccount[]>([]);
+const bulkMode = ref(false);
+const bulkSelectedIds = ref<string[]>([]);
+const bulkAskOpen = ref(false);
+
 const validId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const attemptId = computed(() => typeof route.query.attemptId === 'string' && validId.test(route.query.attemptId)
-  ? route.query.attemptId.toLowerCase() : null);
-const authLink = computed(() => connection.value ? authorizationPath(connection.value) : null);
-const attemptPlatform = computed(() => platformLabel(connection.value?.provider));
+const attemptId = computed(() =>
+  typeof route.query.attemptId === 'string' && validId.test(route.query.attemptId)
+    ? route.query.attemptId.toLowerCase()
+    : null,
+);
+const authLink = computed(() => (connection.value ? authorizationPath(connection.value) : null));
+const activeConnectProvider = computed<ChannelProvider | null>(
+  () => connection.value?.provider ?? connectProvider.value,
+);
+const attemptPlatform = computed(() => platformLabel(activeConnectProvider.value ?? undefined));
 const attemptMaxTargets = computed(() => maxTargetsOf(connection.value?.provider));
 const multipleTargets = computed(() => attemptMaxTargets.value > 1);
+const connectModalWidth = computed(() => (connectStep.value === 'choose' ? 680 : 520));
+const connectModalLocked = computed(() => busy.value || connectStep.value === 'redirecting');
+const connectModalTitle = computed(() => {
+  switch (connectStep.value) {
+    case 'select_pages': {
+      return $t('gainosChannels.settings.selectPageModalTitle', { provider: attemptPlatform.value });
+    }
+    case 'redirecting':
+    case 'checking':
+    case 'incomplete': {
+      return activeConnectProvider.value
+        ? $t('gainosChannels.settings.authorization', { provider: attemptPlatform.value })
+        : $t('gainosChannels.settings.connectNewChannel');
+    }
+    default: {
+      return $t('gainosChannels.settings.connectNewChannel');
+    }
+  }
+});
 const pickedSingle = computed({
   get: () => picked.value[0] ?? '',
   set: (value: string) => {
     picked.value = value ? [value] : [];
   },
 });
-const publishAccounts = computed(() => accounts.value.filter((account) => account.provider !== 'whatsapp'));
+
+const enabledPublishProviders = computed(() => new Set(providers.value.map(({ provider }) => provider)));
 const instagramAccounts = computed(() => accounts.value.filter((account) => account.provider === 'instagram'));
-const instagramAvailable = computed(() => providers.value.some(({ provider }) => provider === 'instagram'));
-const instagramNeedsReconnect = computed(() => instagramAccounts.value.some((account) =>
-  account.connectionStatus === 'action_required' || account.healthStatus === 'degraded'));
-const whatsappAccounts = computed(() => accounts.value.filter((account) => account.provider === 'whatsapp'));
-const whatsappUnavailable = computed(() => personalWhatsApp.value.state === 'active'
-  ? $t('gainosChannels.personalWhatsApp.notEnabled')
-  : $t('gainosChannels.personalWhatsApp.unavailable'));
+const instagramNeedsReconnect = computed(() =>
+  instagramAccounts.value.some(
+    (account) => account.connectionStatus === 'action_required' || account.healthStatus === 'degraded',
+  ),
+);
+const whatsappUnavailable = computed(() =>
+  personalWhatsApp.value.state === 'active'
+    ? $t('gainosChannels.personalWhatsApp.notEnabled')
+    : $t('gainosChannels.personalWhatsApp.unavailable'),
+);
+
+const platformCounts = computed(() => {
+  const counts = new Map<ChannelProvider, number>();
+  for (const account of accounts.value) {
+    counts.set(account.provider, (counts.get(account.provider) ?? 0) + 1);
+  }
+  return counts;
+});
+
+function isProviderAvailable(provider: ChannelProvider) {
+  if (provider === 'whatsapp') return personalWhatsApp.value.enabled;
+  return publishing.value && enabledPublishProviders.value.has(provider);
+}
+
+function providerDisabledReason(provider: ChannelProvider) {
+  if (provider === 'whatsapp') return whatsappUnavailable.value;
+  return $t('gainosChannels.publishing.unavailable');
+}
+
+const connectablePlatforms = computed<ConnectablePlatformOption[]>(() => {
+  const items: ConnectablePlatformOption[] = KNOWN_PROVIDERS.map((provider) => {
+    const available = isProviderAvailable(provider);
+    let badge: string | undefined;
+    let hint: string | undefined;
+    if (!available) {
+      badge = $t('gainosChannels.settings.unavailableBadge');
+    } else if (provider === 'instagram') {
+      badge = $t('gainosChannels.settings.proAccountBadge');
+      hint = $t('gainosChannels.settings.instagramHint');
+    } else if (provider === 'whatsapp') {
+      badge = $t('gainosChannels.settings.qrBindBadge');
+    }
+    return {
+      provider,
+      label: platformLabel(provider),
+      available,
+      boundCount: platformCounts.value.get(provider) ?? 0,
+      badge,
+      hint,
+      disabledReason: available ? undefined : providerDisabledReason(provider),
+    };
+  });
+  return items.sort((a, b) => Number(b.available) - Number(a.available));
+});
+
+const hasAnyConnectablePlatform = computed(() => connectablePlatforms.value.some((item) => item.available));
+const boundPlatforms = computed(() => connectablePlatforms.value.filter((item) => item.boundCount > 0));
+
+const filteredAccounts = computed(() => {
+  if (selectedPlatform.value === 'all') return accounts.value;
+  return accounts.value.filter((account) => account.provider === selectedPlatform.value);
+});
+
+const selectableAccounts = computed(() =>
+  filteredAccounts.value.filter((account) => !account.unbindPending),
+);
+
+const bulkSelectedAccounts = computed(() => {
+  const idSet = new Set(bulkSelectedIds.value);
+  return accounts.value.filter((account) => idSet.has(account.id) && !account.unbindPending);
+});
+
+const bulkIncludesWhatsApp = computed(() =>
+  bulkSelectedAccounts.value.some((account) => account.provider === 'whatsapp'),
+);
+
+const allFilteredSelected = computed(
+  () =>
+    selectableAccounts.value.length > 0
+    && selectableAccounts.value.every((account) => bulkSelectedIds.value.includes(account.id)),
+);
+
+const someFilteredSelected = computed(
+  () =>
+    selectableAccounts.value.some((account) => bulkSelectedIds.value.includes(account.id))
+    && !allFilteredSelected.value,
+);
+
+const currentHeading = computed(() =>
+  selectedPlatform.value === 'all'
+    ? $t('gainosChannels.settings.allChannels')
+    : platformLabel(selectedPlatform.value),
+);
+
+const showInstagramReconnectHint = computed(
+  () =>
+    instagramNeedsReconnect.value
+    && (selectedPlatform.value === 'all' || selectedPlatform.value === 'instagram'),
+);
+
+const showWhatsAppRiskNotice = computed(
+  () => selectedPlatform.value === 'whatsapp' && personalWhatsApp.value.enabled,
+);
+
 const qrRemaining = computed<null | number>(() => {
   const current = scan.value;
   if (!current?.expiresAt) return null;
   const expires = Date.parse(current.expiresAt);
   return Number.isFinite(expires) ? Math.max(0, Math.ceil((expires - now.value) / 1000)) : null;
 });
-const deviceName = computed(() => scan.value?.device?.accountProfile?.name
-  ?? scan.value?.device?.displayName ?? '');
-const devicePhone = computed(() => scan.value?.device?.accountProfile?.phoneLast4
-  ?? scan.value?.device?.externalIdentifier ?? '');
+const deviceName = computed(
+  () => scan.value?.device?.accountProfile?.name ?? scan.value?.device?.displayName ?? '',
+);
+const devicePhone = computed(
+  () => scan.value?.device?.accountProfile?.phoneLast4 ?? scan.value?.device?.externalIdentifier ?? '',
+);
 const scanTitle = computed(() => {
   const current = scan.value;
   if (!current) return '';
   switch (current.mode) {
-    case 'bind':
+    case 'bind': {
       return $t('gainosChannels.personalWhatsApp.scan.bindTitle');
-    case 'rescan':
+    }
+    case 'rescan': {
       return $t('gainosChannels.personalWhatsApp.scan.rescanTitle');
-    default:
+    }
+    default: {
       return $t('gainosChannels.personalWhatsApp.scan.reconnectTitle');
+    }
   }
 });
 const askTitle = computed(() => {
   const prompt = ask.value;
   if (!prompt) return '';
-  switch (prompt.action) {
-    case 'disable':
-      return $t('gainosChannels.settings.disable');
-    case 'rescan':
-      return $t('gainosChannels.personalWhatsApp.actions.rescan');
-    case 'logout':
-      return $t('gainosChannels.personalWhatsApp.actions.logout');
-    case 'disconnect':
-      return $t('gainosChannels.personalWhatsApp.actions.disconnect');
-    default:
-      return ask.value?.account.provider === 'whatsapp'
-        ? $t('gainosChannels.personalWhatsApp.actions.unbind')
-        : $t('gainosChannels.settings.unbind');
-  }
+  return prompt.account.provider === 'whatsapp'
+    ? $t('gainosChannels.personalWhatsApp.actions.unbind')
+    : $t('gainosChannels.settings.unbind');
 });
 const askImpact = computed(() => {
   const prompt = ask.value;
   if (!prompt) return '';
-  const account = prompt.account.displayName || prompt.account.externalIdentifier
-    || $t('gainosChannels.targetUnknown');
-  switch (prompt.action) {
-    case 'disable':
-      return $t('gainosChannels.settings.disableImpact', {
+  const account = accountDisplayName(prompt.account);
+  return prompt.account.provider === 'whatsapp'
+    ? $t('gainosChannels.personalWhatsApp.unbindImpact', { account })
+    : $t('gainosChannels.settings.unbindImpact', {
         account,
         platform: platformLabel(prompt.account.provider),
       });
-    case 'rescan':
-      return $t('gainosChannels.personalWhatsApp.rescanImpact');
-    case 'logout':
-      return $t('gainosChannels.personalWhatsApp.logoutImpact');
-    case 'disconnect':
-      return $t('gainosChannels.personalWhatsApp.disconnectImpact');
-    default:
-      return prompt.account.provider === 'whatsapp'
-        ? $t('gainosChannels.personalWhatsApp.unbindImpact', { account })
-        : $t('gainosChannels.settings.unbindImpact', {
-          account,
-          platform: platformLabel(prompt.account.provider),
-        });
-  }
 });
-const askDanger = computed(() => ask.value?.action === 'unbind');
+const askDanger = computed(() => Boolean(ask.value));
+
 const startKeys = new Map<ChannelProvider, string>();
+const unbindKeys = new Map<string, string>();
 let selection: { key: string; signature: string } | undefined;
 let accountRequest = 0;
 let attemptRequest = 0;
@@ -182,22 +329,68 @@ async function refreshAccounts() {
   } catch (error) {
     if (request === accountRequest) errorText.value = channelError(error);
   } finally {
-    if (request === accountRequest) loading.value = false;
+    if (request === accountRequest) {
+      loading.value = false;
+      initialLoaded.value = true;
+    }
   }
 }
 
-async function loadAttempt(force = false) {
+async function applyAttemptState(next: ConnectionAttempt) {
+  if (connection.value?.snapshotVersion !== next.snapshotVersion) picked.value = [];
+  connection.value = next;
+  connectProvider.value = next.provider;
+  if (next.accountId) connectReauthorizeAccountId.value = next.accountId;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+
+  if (next.status === 'connected') {
+    connectSuccessAccounts.value = next.account ? [next.account] : [];
+    connectStep.value = 'success';
+    await refreshAccounts();
+    return;
+  }
+  if (next.status === 'destination_selection_required') {
+    connectStep.value = 'select_pages';
+    return;
+  }
+  if (next.status === 'authorization_required' && authorizationPath(next)) {
+    connectStep.value = 'incomplete';
+    return;
+  }
+  connectError.value = $t('gainosChannels.settings.attemptEnded', {
+    provider: platformLabel(next.provider),
+  });
+  connectStep.value = 'error';
+}
+
+async function loadAttempt(force = false, openModal = false) {
   const id = attemptId.value;
   if (!id || !isAdmin.value) return;
   const request = ++attemptRequest;
+  if (openModal) {
+    connectModalOpen.value = true;
+    connectStep.value = 'checking';
+    connectError.value = '';
+    connectErrorCode.value = undefined;
+  }
+  busy.value = true;
   try {
-    const next = force ? await channelsApi.refreshAttempt(id) : await channelsApi.attempt(id);
+    let next = force ? await channelsApi.refreshAttempt(id) : await channelsApi.attempt(id);
+    // 重新授权回跳时服务端 GET 不触发主动发现，自动补一次 refresh 完成核验。
+    if (!force && next.status === 'authorization_required' && next.accountId) {
+      next = await channelsApi.refreshAttempt(id);
+    }
     if (request !== attemptRequest || attemptId.value !== id) return;
-    if (connection.value?.snapshotVersion !== next.snapshotVersion) picked.value = [];
-    connection.value = next;
-    if (next.status === 'connected') await refreshAccounts();
+    await applyAttemptState(next);
   } catch (error) {
-    if (request === attemptRequest) errorText.value = channelError(error);
+    if (request !== attemptRequest) return;
+    connectError.value = channelError(error);
+    connectErrorCode.value = channelErrorCode(error);
+    connectStep.value = 'error';
+    connectModalOpen.value = true;
+  } finally {
+    if (request === attemptRequest) busy.value = false;
   }
 }
 
@@ -212,7 +405,60 @@ async function setAttempt(next: ConnectionAttempt | null) {
   await router.replace({ query });
 }
 
-async function perform(work: () => Promise<void>, errorCopy: (error: unknown) => string = channelError) {
+function openConnectModal() {
+  if (busy.value) return;
+  connectStep.value = 'choose';
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  connectModalOpen.value = true;
+}
+
+async function backToChoosePlatform() {
+  if (connectModalLocked.value) return;
+  if (connection.value && ['authorization_required', 'destination_selection_required'].includes(connection.value.status)) {
+    await channelsApi.cancelAttempt(connection.value.id).catch(() => undefined);
+  }
+  await setAttempt(null);
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  connectStep.value = 'choose';
+}
+
+async function closeConnectModal(cancelActive = false) {
+  if (connectModalLocked.value) return;
+  const active = connection.value;
+  if (cancelActive && active && ['authorization_required', 'destination_selection_required'].includes(active.status)) {
+    busy.value = true;
+    try {
+      await channelsApi.cancelAttempt(active.id);
+    } catch {
+      // 取消失败不阻断关闭弹窗，尝试本身会按服务端 TTL 自动过期。
+    } finally {
+      busy.value = false;
+    }
+  }
+  connectModalOpen.value = false;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  if (attemptId.value || connection.value) {
+    await setAttempt(null);
+  }
+  connectStep.value = 'choose';
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
+}
+
+async function perform(
+  work: () => Promise<void>,
+  errorCopy: (error: unknown) => string = channelError,
+) {
   if (busy.value || !isAdmin.value) return;
   busy.value = true;
   errorText.value = '';
@@ -228,35 +474,207 @@ async function perform(work: () => Promise<void>, errorCopy: (error: unknown) =>
 
 function platformLabel(provider: string | undefined) {
   switch (provider) {
-    case 'facebook':
+    case 'facebook': {
       return $t('gainosChannels.platform.facebook');
-    case 'instagram':
+    }
+    case 'instagram': {
       return $t('gainosChannels.platform.instagram');
-    case 'x':
+    }
+    case 'x': {
       return $t('gainosChannels.platform.x');
-    case 'tiktok':
+    }
+    case 'tiktok': {
       return $t('gainosChannels.platform.tiktok');
-    case 'whatsapp':
+    }
+    case 'whatsapp': {
       return $t('gainosChannels.platform.whatsapp');
-    default:
+    }
+    default: {
       return $t('gainosChannels.platform.unknown');
+    }
   }
 }
 
-function start(provider: ChannelProvider) {
-  void perform(async () => {
+function accountDisplayName(account: ChannelAccount) {
+  if (account.provider === 'whatsapp') {
+    return (
+      account.displayName
+      || account.externalIdentifier
+      || $t('gainosChannels.personalWhatsApp.accountFallback')
+    );
+  }
+  return account.displayName || account.externalIdentifier || $t('gainosChannels.targetUnknown');
+}
+
+function accountStatusText(account: ChannelAccount) {
+  if (account.unbindPending) return $t('gainosChannels.settings.unbindPending');
+  if (account.provider === 'whatsapp') {
+    switch (account.connectionStatus) {
+      case 'pending': {
+        return $t('gainosChannels.personalWhatsApp.status.pending');
+      }
+      case 'connected': {
+        return $t('gainosChannels.personalWhatsApp.status.connected');
+      }
+      case 'disconnected': {
+        return $t('gainosChannels.personalWhatsApp.status.disconnected');
+      }
+      case 'disabled': {
+        return $t('gainosChannels.personalWhatsApp.status.disabled');
+      }
+      default: {
+        return $t('gainosChannels.personalWhatsApp.status.actionRequired');
+      }
+    }
+  }
+  return $t(`gainosChannels.state.${account.connectionStatus}`);
+}
+
+function accountStatusTone(account: ChannelAccount): StatusTone {
+  if (account.unbindPending) return 'neutral';
+  switch (account.connectionStatus) {
+    case 'connected': {
+      return account.healthStatus === 'degraded' ? 'warning' : 'success';
+    }
+    case 'pending': {
+      return 'info';
+    }
+    case 'action_required': {
+      return 'warning';
+    }
+    default: {
+      return 'neutral';
+    }
+  }
+}
+
+function isAccountMuted(account: ChannelAccount) {
+  return (
+    account.unbindPending
+    || account.connectionStatus === 'disabled'
+    || account.connectionStatus === 'disconnected'
+  );
+}
+
+function needsSocialReauthorize(account: ChannelAccount) {
+  return (
+    publishing.value
+    && account.provider !== 'whatsapp'
+    && !account.unbindPending
+    && account.connectionStatus !== 'disabled'
+    && (account.connectionStatus !== 'connected' || account.healthStatus === 'degraded')
+  );
+}
+
+function handleConnectPlatform(provider: ChannelProvider) {
+  if (!isProviderAvailable(provider) || busy.value) return;
+  if (provider === 'whatsapp') {
+    connectModalOpen.value = false;
+    bindPersonalWhatsApp();
+    return;
+  }
+  void startOAuthRedirect(provider);
+}
+
+async function startOAuthRedirect(provider: ChannelProvider) {
+  if (busy.value || !isAdmin.value) return;
+  connectModalOpen.value = true;
+  connectProvider.value = provider;
+  connectReauthorizeAccountId.value = null;
+  connectStep.value = 'redirecting';
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  busy.value = true;
+  let navigating = false;
+  try {
     const key = startKeys.get(provider) ?? crypto.randomUUID();
     startKeys.set(provider, key);
     const result = await channelsApi.start(provider, key);
     startKeys.delete(provider);
     await setAttempt(result);
-  });
+    const href = authorizationPath(result);
+    if (href) {
+      navigating = true;
+      window.location.assign(href);
+      return;
+    }
+    await applyAttemptState(result);
+  } catch (error) {
+    connectError.value = channelError(error);
+    connectErrorCode.value = channelErrorCode(error);
+    connectStep.value = 'error';
+  } finally {
+    if (!navigating) busy.value = false;
+  }
+}
+
+async function startReauthorizeRedirect(accountId: string, provider: ChannelProvider) {
+  if (busy.value || !isAdmin.value) return;
+  connectModalOpen.value = true;
+  connectProvider.value = provider;
+  connectReauthorizeAccountId.value = accountId;
+  connectStep.value = 'redirecting';
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  connectSuccessAccounts.value = [];
+  busy.value = true;
+  let navigating = false;
+  try {
+    const result = await channelsApi.reauthorize(accountId);
+    await setAttempt(result);
+    const href = authorizationPath(result);
+    if (href) {
+      navigating = true;
+      window.location.assign(href);
+      return;
+    }
+    await applyAttemptState(result);
+  } catch (error) {
+    connectError.value = channelError(error);
+    connectErrorCode.value = channelErrorCode(error);
+    connectStep.value = 'error';
+  } finally {
+    if (!navigating) busy.value = false;
+  }
 }
 
 function reconnect(account: ChannelAccount) {
-  // Instagram 复用通用授权/回读核验流程；Facebook 需重新选择 Page。
-  if (account.provider !== 'facebook' && account.provider !== 'instagram') return;
-  void perform(async () => setAttempt(await channelsApi.reauthorize(account.id)));
+  // 服务端 reauthorize 支持全部非停用社媒发布平台（Facebook / Instagram / X / TikTok）。
+  if (account.provider === 'whatsapp' || account.connectionStatus === 'disabled') return;
+  void startReauthorizeRedirect(account.id, account.provider);
+}
+
+function continueAuthorizationRedirect() {
+  const href = authLink.value;
+  if (!href || busy.value) return;
+  connectStep.value = 'redirecting';
+  connectError.value = '';
+  window.location.assign(href);
+}
+
+function retryConnectFlow() {
+  if (busy.value) return;
+  if (connectReauthorizeAccountId.value && activeConnectProvider.value) {
+    void startReauthorizeRedirect(connectReauthorizeAccountId.value, activeConnectProvider.value);
+    return;
+  }
+  const current = connection.value;
+  const expiredOrMissing =
+    !current
+    || current.status === 'expired'
+    || current.status === 'failed'
+    || connectErrorCode.value === 'CONNECTION_OPTIONS_EXPIRED'
+    || connectErrorCode.value === 'NO_DESTINATIONS_AVAILABLE';
+  if (!expiredOrMissing && attemptId.value) {
+    void loadAttempt(true, true);
+    return;
+  }
+  if (activeConnectProvider.value && activeConnectProvider.value !== 'whatsapp') {
+    void startOAuthRedirect(activeConnectProvider.value);
+    return;
+  }
+  void backToChoosePlatform();
 }
 
 function candidateDisabled(candidate: { availability: string; id: string }) {
@@ -266,75 +684,123 @@ function candidateDisabled(candidate: { availability: string; id: string }) {
   return picked.value.length >= attemptMaxTargets.value && !picked.value.includes(candidate.id);
 }
 
-function select() {
+async function select() {
   const current = connection.value;
   const destinationIds = [...picked.value].sort();
-  if (!current?.snapshotVersion || !destinationIds.length || destinationIds.length > attemptMaxTargets.value) return;
-  const provider = platformLabel(current.provider);
-  void perform(async () => {
-    const signature = [current.id, current.snapshotVersion!, ...destinationIds].join(':');
+  if (!current?.snapshotVersion || !destinationIds.length || destinationIds.length > attemptMaxTargets.value)
+    return;
+  if (busy.value || !isAdmin.value) return;
+  busy.value = true;
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  try {
+    const signature = [current.id, current.snapshotVersion, ...destinationIds].join(':');
     if (selection?.signature !== signature) selection = { signature, key: crypto.randomUUID() };
-    await channelsApi.select(current.id, current.snapshotVersion!, destinationIds, selection.key);
+    const bound = await channelsApi.select(current.id, current.snapshotVersion, destinationIds, selection.key);
+    connectProvider.value = current.provider;
+    connectSuccessAccounts.value = Array.isArray(bound) ? bound.map((item) => item.account) : [];
     await setAttempt(null);
-    notice.value = $t('gainosChannels.settings.bound', { provider });
     await refreshAccounts();
-  });
-}
-
-function cancel() {
-  const current = connection.value;
-  if (!current) return;
-  void perform(async () => {
-    await channelsApi.cancelAttempt(current.id);
-    await setAttempt(null);
-  });
-}
-
-function whatsappLabel(account: ChannelAccount) {
-  return account.displayName || account.externalIdentifier
-    || $t('gainosChannels.personalWhatsApp.accountFallback');
-}
-
-function whatsappStatus(account: ChannelAccount) {
-  if (account.unbindPending) return $t('gainosChannels.settings.unbindPending');
-  switch (account.connectionStatus) {
-    case 'pending':
-      return $t('gainosChannels.personalWhatsApp.status.pending');
-    case 'connected':
-      return $t('gainosChannels.personalWhatsApp.status.connected');
-    case 'disconnected':
-      return $t('gainosChannels.personalWhatsApp.status.disconnected');
-    case 'disabled':
-      return $t('gainosChannels.personalWhatsApp.status.disabled');
-    default:
-      return $t('gainosChannels.personalWhatsApp.status.actionRequired');
-  }
-}
-
-function whatsappStatusColor(account: ChannelAccount) {
-  if (account.unbindPending) return 'default';
-  switch (account.connectionStatus) {
-    case 'connected':
-      return 'success';
-    case 'pending':
-      return 'processing';
-    case 'action_required':
-      return 'warning';
-    default:
-      return 'default';
+    connectStep.value = 'success';
+  } catch (error) {
+    const code = channelErrorCode(error);
+    connectError.value = channelError(error);
+    connectErrorCode.value = code;
+    if (code === 'CONNECTION_OPTIONS_EXPIRED') {
+      connectStep.value = 'error';
+    }
+  } finally {
+    busy.value = false;
   }
 }
 
 function canRestartScan(account: ChannelAccount) {
-  return account.connectionStatus === 'action_required'
+  return (
+    account.connectionStatus === 'action_required'
     || account.connectionStatus === 'disconnected'
-    || account.connectionStatus === 'pending';
+    || account.connectionStatus === 'pending'
+  );
 }
 
 function restartScanLabel(account: ChannelAccount) {
   return account.connectionStatus === 'pending'
     ? $t('gainosChannels.personalWhatsApp.actions.continueScan')
     : $t('gainosChannels.personalWhatsApp.actions.reconnect');
+}
+
+function enterBulkMode() {
+  if (busy.value || !selectableAccounts.value.length) return;
+  bulkMode.value = true;
+  bulkSelectedIds.value = [];
+}
+
+function exitBulkMode() {
+  bulkMode.value = false;
+  bulkSelectedIds.value = [];
+  bulkAskOpen.value = false;
+  unbindKeys.clear();
+}
+
+function toggleBulkItem(accountId: string, checked: boolean) {
+  if (checked) {
+    if (!bulkSelectedIds.value.includes(accountId)) {
+      bulkSelectedIds.value = [...bulkSelectedIds.value, accountId];
+    }
+  } else {
+    bulkSelectedIds.value = bulkSelectedIds.value.filter((id) => id !== accountId);
+  }
+}
+
+function toggleSelectAllFiltered(checked: boolean) {
+  const filteredIds = selectableAccounts.value.map((account) => account.id);
+  if (checked) {
+    const merged = new Set([...bulkSelectedIds.value, ...filteredIds]);
+    bulkSelectedIds.value = [...merged];
+  } else {
+    const filteredSet = new Set(filteredIds);
+    bulkSelectedIds.value = bulkSelectedIds.value.filter((id) => !filteredSet.has(id));
+  }
+}
+
+function confirmBulkUnbind() {
+  const targets = [...bulkSelectedAccounts.value];
+  if (!targets.length) return;
+  void perform(async () => {
+    let succeeded = 0;
+    const failedIds: string[] = [];
+    const failedDetails: string[] = [];
+
+    for (const account of targets) {
+      const keySlot = `${account.id}:${account.resourceVersion}`;
+      const key = unbindKeys.get(keySlot) ?? crypto.randomUUID();
+      unbindKeys.set(keySlot, key);
+      try {
+        await channelsApi.unbind(account.id, account.resourceVersion, key);
+        unbindKeys.delete(keySlot);
+        succeeded += 1;
+      } catch (error) {
+        failedIds.push(account.id);
+        const reason =
+          account.provider === 'whatsapp' ? personalWhatsAppError(error) : channelError(error);
+        failedDetails.push(`${accountDisplayName(account)}（${reason}）`);
+      }
+    }
+
+    bulkAskOpen.value = false;
+    await refreshAccounts();
+
+    if (failedIds.length === 0) {
+      exitBulkMode();
+      notice.value = $t('gainosChannels.settings.bulkUnboundAll', { count: succeeded });
+    } else {
+      bulkSelectedIds.value = failedIds;
+      errorText.value = $t('gainosChannels.settings.bulkUnboundPartial', {
+        succeeded,
+        failed: failedIds.length,
+        details: failedDetails.join('；'),
+      });
+    }
+  });
 }
 
 function stopQrPolling() {
@@ -449,7 +915,6 @@ async function pollQr(session: number) {
         stopCountdown();
         mutateScan(session, { phase: 'expired', retryable: true, message: '' });
       } else {
-        // 二维码可能仍在生成：保留轮询，同时提示可刷新。
         mutateScan(session, { message: personalWhatsAppError(error) });
       }
       return;
@@ -494,18 +959,23 @@ async function pollDevice(session: number) {
       phase: 'error',
       device,
       retryable: false,
-      message: $t(device.status === 'disconnected'
-        ? 'gainosChannels.personalWhatsApp.scan.deviceDisconnected'
-        : 'gainosChannels.personalWhatsApp.scan.deviceError'),
+      message: $t(
+        device.status === 'disconnected'
+          ? 'gainosChannels.personalWhatsApp.scan.deviceDisconnected'
+          : 'gainosChannels.personalWhatsApp.scan.deviceError',
+      ),
     });
     await refreshAccounts();
   } catch (error) {
     if (scan.value?.session !== session) return;
     const code = channelErrorCode(error);
     stopDevicePolling();
-    mutateScan(session, code === 'QR_NOT_AVAILABLE'
-      ? { phase: 'expired', retryable: true, message: personalWhatsAppError(error) }
-      : { phase: 'error', retryable: false, message: personalWhatsAppError(error) });
+    mutateScan(
+      session,
+      code === 'QR_NOT_AVAILABLE'
+        ? { phase: 'expired', retryable: true, message: personalWhatsAppError(error) }
+        : { phase: 'error', retryable: false, message: personalWhatsAppError(error) },
+    );
     if (code === 'ACCOUNT_OCCUPIED') {
       errorText.value = personalWhatsAppError(error);
       await refreshAccounts();
@@ -534,7 +1004,6 @@ async function applyLaunch(session: number, launch: PersonalWhatsAppSession) {
     return;
   }
   if (launch.status !== 'awaiting_qr') {
-    // 桥接返回 error/disconnected 等终态时不进入扫码轮询，直接提示重试。
     mutateScan(session, {
       phase: 'error',
       retryable: true,
@@ -599,7 +1068,6 @@ function bindPersonalWhatsApp() {
   if (!personalWhatsApp.value.enabled) return;
   void perform(async () => {
     const created = await channelsApi.createPersonalWhatsAppAccount();
-    // 契约返回 { accountId }；兼容直接返回渠道账号对象（含 id）的后端实现。
     const accountId = created.accountId || created.id;
     if (!accountId) {
       errorText.value = $t('gainosChannels.errors.retry');
@@ -609,7 +1077,7 @@ function bindPersonalWhatsApp() {
     const account = accounts.value.find((item) => item.id === accountId);
     await openSession(
       accountId,
-      account ? whatsappLabel(account) : $t('gainosChannels.personalWhatsApp.accountFallback'),
+      account ? accountDisplayName(account) : $t('gainosChannels.personalWhatsApp.accountFallback'),
       'bind',
       false,
     );
@@ -618,7 +1086,7 @@ function bindPersonalWhatsApp() {
 
 function reconnectPersonalWhatsApp(account: ChannelAccount) {
   void perform(
-    () => openSession(account.id, whatsappLabel(account), 'reconnect', false),
+    () => openSession(account.id, accountDisplayName(account), 'reconnect', false),
     personalWhatsAppError,
   );
 }
@@ -635,51 +1103,60 @@ function retryScan() {
 function confirmAction() {
   const prompt = ask.value;
   if (!prompt) return;
-  if (prompt.action === 'rescan') {
-    ask.value = null;
-    void perform(
-      () => openSession(prompt.account.id, whatsappLabel(prompt.account), 'rescan', true),
-      personalWhatsAppError,
-    );
-    return;
-  }
-  void perform(async () => {
-    if (prompt.action === 'disable') {
-      await channelsApi.disable(prompt.account.id);
-      notice.value = $t('gainosChannels.settings.disabled');
-    } else if (prompt.action === 'logout') {
-      await channelsApi.logoutPersonalWhatsApp(prompt.account.id);
-      notice.value = $t('gainosChannels.personalWhatsApp.loggedOut');
-    } else if (prompt.action === 'disconnect') {
-      await channelsApi.disconnectPersonalWhatsApp(prompt.account.id);
-      notice.value = $t('gainosChannels.personalWhatsApp.disconnectedNotice');
-    } else {
-      const response = await channelsApi.unbind(prompt.account.id);
-      notice.value = prompt.account.provider === 'whatsapp'
-        ? $t('gainosChannels.personalWhatsApp.unbound')
-        : $t(response.unbindPending
-          ? 'gainosChannels.settings.unbindPending'
-          : 'gainosChannels.settings.unbound');
-    }
-    ask.value = null;
-    await refreshAccounts();
-  }, prompt.account.provider === 'whatsapp' ? personalWhatsAppError : channelError);
-}
-
-function accountStatus(account: ChannelAccount) {
-  return account.unbindPending ? $t('gainosChannels.settings.unbindPending')
-    : $t('gainosChannels.state.' + account.connectionStatus);
+  void perform(
+    async () => {
+      const keySlot = `${prompt.account.id}:${prompt.account.resourceVersion}`;
+      const key = unbindKeys.get(keySlot) ?? crypto.randomUUID();
+      unbindKeys.set(keySlot, key);
+      const response = await channelsApi.unbind(
+        prompt.account.id,
+        prompt.account.resourceVersion,
+        key,
+      );
+      unbindKeys.delete(keySlot);
+      notice.value = response.unbindPending
+        ? $t('gainosChannels.settings.unbindPending')
+        : $t(
+            prompt.account.provider === 'whatsapp'
+              ? 'gainosChannels.personalWhatsApp.unbound'
+              : 'gainosChannels.settings.unbound',
+          );
+      ask.value = null;
+      await refreshAccounts();
+    },
+    prompt.account.provider === 'whatsapp' ? personalWhatsAppError : channelError,
+  );
 }
 
 async function refresh() {
   await Promise.all([refreshCapabilities(true), refreshAccounts()]);
-  if (attemptId.value && !busy.value) await loadAttempt();
+  if (attemptId.value && !busy.value && connectStep.value !== 'redirecting') {
+    await loadAttempt(false, true);
+  }
 }
 
 useChannelRefresh(refresh, (event) => {
   const known = accounts.value.find(({ id }) => id === event.resourceId);
   if (event.resourceType === 'channel_account' && (!known || event.version > known.resourceVersion)) {
     void refreshAccounts();
+  }
+});
+
+watch(accounts, (next) => {
+  // 筛选中的平台若已无账号，自动回到全部频道视图
+  if (
+    selectedPlatform.value !== 'all'
+    && !next.some((account) => account.provider === selectedPlatform.value)
+  ) {
+    selectedPlatform.value = 'all';
+  }
+  // 同步清理已不存在或进入解绑中状态的勾选 ID
+  if (bulkSelectedIds.value.length) {
+    const validIds = new Set(next.filter((account) => !account.unbindPending).map((account) => account.id));
+    bulkSelectedIds.value = bulkSelectedIds.value.filter((id) => validIds.has(id));
+  }
+  if (!next.length && bulkMode.value) {
+    exitBulkMode();
   }
 });
 
@@ -692,7 +1169,8 @@ watch(attemptId, (id) => {
     connection.value = null;
     return;
   }
-  if (connection.value?.id !== id) void loadAttempt();
+  if (connectStep.value === 'redirecting') return;
+  if (connection.value?.id !== id) void loadAttempt(false, true);
 });
 
 onMounted(async () => {
@@ -707,220 +1185,734 @@ onUnmounted(() => {
 
 <template>
   <SettingsShell :title="$t('gainosChannels.settings.title')">
-    <template v-if="isAdmin && publishing" #actions>
-      <Button v-for="capability in providers" :key="capability.provider" type="primary" :loading="busy"
-        @click="start(capability.provider)">
-        {{ $t('gainosChannels.settings.connect', { provider: platformLabel(capability.provider) }) }}
-      </Button>
+    <template v-if="!loaded || (!initialLoaded && loading && isAdmin)">
+      <div class="scm-surface rounded-[10px] border p-5" role="status" :aria-label="$t('gainosChannels.loading')">
+        <Skeleton active :paragraph="{ rows: 4 }" />
+      </div>
     </template>
-    <template v-if="!loaded">
-      <p role="status">{{ $t('gainosChannels.loading') }}</p>
-    </template>
-    <Alert v-else-if="!isAdmin" :message="$t('gainosChannels.settings.adminRequired')" type="warning" show-icon />
-    <template v-else>
-      <Alert v-if="errorText" :message="errorText" type="error" show-icon />
-      <Alert v-if="notice" :message="notice" type="success" show-icon />
-      <Alert v-if="capabilities && !publishing" :message="$t('gainosChannels.publishing.unavailable')" type="info" show-icon />
 
-      <section v-if="connection" class="settings-channel-card grid min-w-0 gap-3 rounded-xl border p-4 sm:p-5" aria-live="polite">
-        <h2 class="m-0 text-base font-semibold">{{ $t('gainosChannels.settings.authorization', { provider: attemptPlatform }) }}</h2>
-        <template v-if="authLink">
-          <p class="m-0 settings-channel-muted">{{ $t('gainosChannels.settings.authorizationHelp', { provider: attemptPlatform }) }}</p>
-          <div class="flex flex-wrap gap-2">
-            <a class="settings-channel-link" :href="authLink">{{ $t('gainosChannels.settings.openAuthorization') }}</a>
-            <Button :loading="busy" @click="perform(() => loadAttempt(true))">{{ $t('gainosChannels.refresh') }}</Button>
-            <Button :disabled="busy" @click="cancel">{{ $t('gainosChannels.cancel') }}</Button>
+    <Alert
+      v-else-if="!isAdmin"
+      :message="$t('gainosChannels.settings.adminRequired')"
+      type="warning"
+      show-icon
+    />
+
+    <template v-else>
+      <Alert v-if="errorText" :message="errorText" type="error" show-icon closable @close="errorText = ''" />
+      <Alert v-if="notice" :message="notice" type="success" show-icon closable @close="notice = ''" />
+      <Alert
+        v-if="capabilities && !publishing && !personalWhatsApp.enabled"
+        :message="$t('gainosChannels.publishing.unavailable')"
+        type="info"
+        show-icon
+      />
+
+      <!-- 状态 1：尚未绑定任何渠道 → 页内直接展示「连接新频道」平台卡片网格 -->
+      <section
+        v-if="!accounts.length"
+        class="scm-surface @container grid min-w-0 gap-4 rounded-[10px] border p-5"
+        data-gs="channel-connect-empty"
+      >
+        <header class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0">
+            <h2 class="m-0 text-[16px] font-semibold leading-6 text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.connectNewChannel') }}
+            </h2>
+            <p class="mt-1 mb-0 text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.connectSubtitle') }}
+            </p>
+          </div>
+          <Button size="small" :loading="loading" @click="refresh">
+            <template #icon>
+              <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
+            </template>
+            {{ $t('gainosChannels.refresh') }}
+          </Button>
+        </header>
+
+        <ChannelConnectGrid
+          :platforms="connectablePlatforms"
+          :busy="busy"
+          @select="handleConnectPlatform"
+        />
+      </section>
+
+      <!-- 状态 2：已有绑定渠道 → 页内展示「频道管理」双栏视图 -->
+      <div
+        v-else
+        class="@container grid min-w-0 gap-4"
+        data-gs="channel-manager"
+      >
+        <div class="grid min-w-0 grid-cols-1 items-start gap-4 @min-[760px]:grid-cols-[224px_minmax(0,1fr)]">
+          <!-- 左栏：全部频道 + 已绑定平台筛选 + 可连接平台快捷授权 + 底部连接新频道 -->
+          <aside
+            class="scm-surface flex min-w-0 flex-col overflow-hidden rounded-[10px] border"
+            data-gs="channel-manager-sidebar"
+          >
+            <div class="grid gap-1 p-2.5">
+              <button
+                type="button"
+                class="scm-rail-item flex h-10 w-full cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors duration-150"
+                :class="selectedPlatform === 'all' ? 'scm-rail-item--active' : ''"
+                :aria-pressed="selectedPlatform === 'all'"
+                data-gs="channel-filter-all"
+                @click="selectedPlatform = 'all'"
+              >
+                <span class="scm-rail-icon flex size-6 shrink-0 items-center justify-center rounded-[6px]">
+                  <IconifyIcon icon="lucide:layers" class="size-3.5" aria-hidden="true" />
+                </span>
+                <span class="min-w-0 flex-1 truncate text-left font-medium">
+                  {{ $t('gainosChannels.settings.allChannels') }}
+                </span>
+                <span class="scm-rail-count rounded-full px-2 py-0.5 text-[12px] font-medium tabular-nums">
+                  {{ accounts.length }}
+                </span>
+              </button>
+
+              <div v-if="boundPlatforms.length" class="scm-divider my-1 border-t" />
+
+              <button
+                v-for="item in boundPlatforms"
+                :key="item.provider"
+                type="button"
+                class="scm-rail-item flex h-10 w-full cursor-pointer items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] transition-colors duration-150"
+                :class="selectedPlatform === item.provider ? 'scm-rail-item--active' : ''"
+                :aria-pressed="selectedPlatform === item.provider"
+                :data-gs="`channel-filter-${item.provider}`"
+                @click="selectedPlatform = item.provider"
+              >
+                <ChannelPlatformIcon :provider="item.provider" size="sm" />
+                <span class="min-w-0 flex-1 truncate text-left font-medium">{{ item.label }}</span>
+                <span class="scm-rail-count rounded-full px-2 py-0.5 text-[12px] font-medium tabular-nums">
+                  {{ item.boundCount }}
+                </span>
+              </button>
+            </div>
+
+            <div class="scm-divider border-t p-2.5">
+              <Button
+                type="primary"
+                block
+                :disabled="!hasAnyConnectablePlatform || busy"
+                data-gs="channel-sidebar-connect-btn"
+                @click="openConnectModal"
+              >
+                <template #icon>
+                  <IconifyIcon icon="lucide:plus" class="size-3.5" aria-hidden="true" />
+                </template>
+                {{ $t('gainosChannels.settings.connectNewChannel') }}
+              </Button>
+            </div>
+          </aside>
+
+          <!-- 右栏：频道列表与操作栏（不含分组管理与刷新粉丝数） -->
+          <section
+            class="scm-surface min-w-0 overflow-hidden rounded-[10px] border"
+            data-gs="channel-manager-panel"
+          >
+            <header class="scm-divider flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3.5 sm:px-5">
+              <template v-if="!bulkMode">
+                <div class="flex min-w-0 items-center gap-2.5">
+                  <ChannelPlatformIcon
+                    v-if="selectedPlatform !== 'all'"
+                    :provider="selectedPlatform"
+                    size="sm"
+                  />
+                  <h2 class="m-0 truncate text-[16px] font-semibold leading-6 text-[var(--gs-fg)]">
+                    {{ currentHeading }}
+                  </h2>
+                  <span class="text-[13px] font-normal tabular-nums text-[var(--gs-fg-2)]">
+                    {{ $t('gainosChannels.settings.channelCount', { count: filteredAccounts.length }) }}
+                  </span>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button size="middle" :loading="loading" @click="refresh">
+                    <template #icon>
+                      <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
+                    </template>
+                    {{ $t('gainosChannels.refresh') }}
+                  </Button>
+                  <Button
+                    danger
+                    :disabled="!selectableAccounts.length || busy"
+                    data-gs="channel-bulk-toggle"
+                    @click="enterBulkMode"
+                  >
+                    <template #icon>
+                      <IconifyIcon icon="lucide:trash-2" class="size-3.5" aria-hidden="true" />
+                    </template>
+                    {{ $t('gainosChannels.settings.bulkDelete') }}
+                  </Button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="flex flex-wrap items-center gap-3">
+                  <Checkbox
+                    :checked="allFilteredSelected"
+                    :indeterminate="someFilteredSelected"
+                    :disabled="!selectableAccounts.length || busy"
+                    @change="(event) => toggleSelectAllFiltered(Boolean(event.target.checked))"
+                  >
+                    {{ $t('gainosChannels.settings.bulkSelectAll') }}
+                  </Checkbox>
+                  <span class="text-[13px] font-medium tabular-nums text-[var(--gs-fg-2)]">
+                    {{ $t('gainosChannels.settings.bulkSelectedCount', { count: bulkSelectedAccounts.length }) }}
+                  </span>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="primary"
+                    danger
+                    :disabled="!bulkSelectedAccounts.length || busy"
+                    data-gs="channel-bulk-confirm-trigger"
+                    @click="bulkAskOpen = true"
+                  >
+                    {{ $t('gainosChannels.settings.bulkUnbind', { count: bulkSelectedAccounts.length }) }}
+                  </Button>
+                  <Button :disabled="busy" @click="exitBulkMode">
+                    {{ $t('gainosChannels.cancel') }}
+                  </Button>
+                </div>
+              </template>
+            </header>
+
+            <div
+              v-if="showInstagramReconnectHint || showWhatsAppRiskNotice"
+              class="scm-divider grid gap-2.5 border-b px-4 py-3 sm:px-5"
+            >
+              <Alert
+                v-if="showInstagramReconnectHint"
+                :message="$t('gainosChannels.settings.instagramReconnectHint')"
+                type="warning"
+                show-icon
+              />
+              <Alert
+                v-if="showWhatsAppRiskNotice"
+                :message="$t('gainosChannels.personalWhatsApp.risk')"
+                type="warning"
+                show-icon
+              />
+            </div>
+
+            <ul class="m-0 grid list-none p-0" data-gs="channel-account-list">
+              <li
+                v-for="(account, index) in filteredAccounts"
+                :key="account.id"
+                class="scm-row flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors duration-150 sm:px-5"
+                :class="[
+                  index > 0 && 'scm-divider border-t',
+                  isAccountMuted(account) && 'scm-row--muted',
+                ]"
+                data-gs="channel-account-row"
+              >
+                <div class="flex min-w-0 flex-1 items-center gap-3">
+                  <Checkbox
+                    v-if="bulkMode"
+                    :checked="bulkSelectedIds.includes(account.id)"
+                    :disabled="account.unbindPending || busy"
+                    :aria-label="accountDisplayName(account)"
+                    @change="(event) => toggleBulkItem(account.id, Boolean(event.target.checked))"
+                  />
+
+                  <ChannelPlatformIcon
+                    :provider="account.provider"
+                    :muted="isAccountMuted(account)"
+                    size="md"
+                  />
+
+                  <div class="min-w-0 flex-1">
+                    <p class="m-0 truncate text-[14px] font-semibold leading-5 text-[var(--gs-fg)]">
+                      {{ accountDisplayName(account) }}
+                    </p>
+                    <div class="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--gs-fg-2)]">
+                      <span>{{ platformLabel(account.provider) }}</span>
+                      <GsTag :tone="accountStatusTone(account)">
+                        {{ accountStatusText(account) }}
+                      </GsTag>
+                      <span
+                        v-if="account.provider === 'whatsapp' && account.externalIdentifier"
+                        class="break-all tabular-nums"
+                      >
+                        {{ account.externalIdentifier }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  v-if="!bulkMode && !account.unbindPending"
+                  class="flex flex-wrap items-center gap-2"
+                >
+                  <!-- 社媒发布账号操作：正常在线仅展示解绑；异常/过期/断连按需浮现重新授权 -->
+                  <template v-if="account.provider !== 'whatsapp'">
+                    <Button
+                      v-if="needsSocialReauthorize(account)"
+                      size="small"
+                      type="primary"
+                      ghost
+                      :disabled="busy"
+                      @click="reconnect(account)"
+                    >
+                      {{ $t('gainosChannels.settings.reconnect') }}
+                    </Button>
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      :disabled="busy"
+                      @click="ask = { action: 'unbind', account }"
+                    >
+                      {{ $t('gainosChannels.settings.unbind') }}
+                    </Button>
+                  </template>
+
+                  <!-- 个人 WhatsApp 操作：正常在线仅展示解绑；掉线/待扫码按需浮现重新授权或继续扫码 -->
+                  <template v-else>
+                    <Button
+                      v-if="canRestartScan(account)"
+                      size="small"
+                      type="primary"
+                      ghost
+                      :disabled="busy"
+                      @click="reconnectPersonalWhatsApp(account)"
+                    >
+                      {{ restartScanLabel(account) }}
+                    </Button>
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      :disabled="busy"
+                      @click="ask = { action: 'unbind', account }"
+                    >
+                      {{ $t('gainosChannels.personalWhatsApp.actions.unbind') }}
+                    </Button>
+                  </template>
+                </div>
+
+                <span
+                  v-else-if="account.unbindPending"
+                  class="text-[12px] text-[var(--gs-fg-2)]"
+                >
+                  {{ $t('gainosChannels.settings.unbindPending') }}
+                </span>
+              </li>
+            </ul>
+          </section>
+        </div>
+      </div>
+    </template>
+
+    <!-- 统一连接新频道 / OAuth 授权结果 / Facebook 选主页弹窗 -->
+    <Modal
+      :open="connectModalOpen"
+      :title="connectModalTitle"
+      :footer="null"
+      :width="connectModalWidth"
+      :closable="!connectModalLocked"
+      :mask-closable="!connectModalLocked && connectStep === 'choose'"
+      :keyboard="!connectModalLocked"
+      :destroy-on-close="true"
+      root-class-name="gs-modal"
+      @cancel="closeConnectModal(false)"
+    >
+      <div
+        class="@container grid gap-4 pt-1"
+        data-gs="channel-connect-modal"
+        :data-gs-step="connectStep"
+      >
+        <!-- 步骤 1：选择要连接的第三方平台 -->
+        <template v-if="connectStep === 'choose'">
+          <p class="m-0 text-[13px] text-[var(--gs-fg-2)]">
+            {{ $t('gainosChannels.settings.connectSubtitle') }}
+          </p>
+          <ChannelConnectGrid
+            :platforms="connectablePlatforms"
+            :busy="busy"
+            compact
+            @select="handleConnectPlatform"
+          />
+        </template>
+
+        <!-- 步骤 2：正在准备并直接跳转至第三方授权页 -->
+        <template v-else-if="connectStep === 'redirecting'">
+          <div class="grid justify-items-center gap-3 py-6 text-center" role="status" aria-live="polite">
+            <div class="relative flex items-center justify-center">
+              <ChannelPlatformIcon v-if="activeConnectProvider" :provider="activeConnectProvider" size="lg" />
+              <span class="scm-modal-spinner-badge flex size-6 items-center justify-center rounded-full">
+                <IconifyIcon icon="lucide:loader-2" class="size-3.5 animate-spin" aria-hidden="true" />
+              </span>
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.redirectingTitle', { provider: attemptPlatform }) }}
+            </h3>
+            <p class="m-0 max-w-sm text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.redirectingHint', { provider: attemptPlatform }) }}
+            </p>
           </div>
         </template>
-        <template v-else-if="connection.status === 'destination_selection_required'">
-          <fieldset class="m-0 grid min-w-0 gap-2 border-0 p-0">
-            <legend class="font-medium">
-              {{ multipleTargets
-                ? $t('gainosChannels.settings.choosePages', { provider: attemptPlatform, max: attemptMaxTargets })
-                : $t('gainosChannels.settings.choosePage', { provider: attemptPlatform }) }}
-            </legend>
-            <label v-for="candidate in connection.destinations" :key="candidate.id"
-              class="settings-channel-line flex min-w-0 items-center gap-2 rounded-lg border p-3">
-              <input v-if="multipleTargets" v-model="picked" :value="candidate.id" type="checkbox"
-                :disabled="candidateDisabled(candidate)" />
-              <input v-else v-model="pickedSingle" :value="candidate.id" type="radio" name="channel-candidate"
-                :disabled="candidateDisabled(candidate)" />
-              <span class="min-w-0 flex-1 break-words">{{ candidate.displayName }}</span>
+
+        <!-- 步骤 3：从授权页回跳后自动核验绑定结果 -->
+        <template v-else-if="connectStep === 'checking'">
+          <div class="grid justify-items-center gap-3 py-6 text-center" role="status" aria-live="polite">
+            <div class="scm-status-icon scm-status-icon--info flex size-12 items-center justify-center rounded-full">
+              <IconifyIcon icon="lucide:loader-2" class="size-5 animate-spin" aria-hidden="true" />
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.checkingTitle') }}
+            </h3>
+            <p class="m-0 max-w-sm text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{
+                activeConnectProvider
+                  ? $t('gainosChannels.settings.checkingHint', { provider: attemptPlatform })
+                  : $t('gainosChannels.settings.checkingGenericHint')
+              }}
+            </p>
+          </div>
+        </template>
+
+        <!-- 步骤 4：Facebook 选择要绑定的主页 -->
+        <template v-else-if="connectStep === 'select_pages' && connection">
+          <div class="flex items-center gap-2.5">
+            <ChannelPlatformIcon :provider="connection.provider" size="sm" />
+            <p class="m-0 text-[14px] font-medium text-[var(--gs-fg)]">
+              {{
+                multipleTargets
+                  ? $t('gainosChannels.settings.choosePages', {
+                      provider: attemptPlatform,
+                      max: attemptMaxTargets,
+                    })
+                  : $t('gainosChannels.settings.choosePage', { provider: attemptPlatform })
+              }}
+            </p>
+          </div>
+
+          <Alert v-if="connectError" :message="connectError" type="error" show-icon />
+
+          <fieldset class="m-0 grid max-h-72 min-w-0 gap-2 overflow-y-auto border-0 p-0" data-gs="channel-page-picker">
+            <label
+              v-for="candidate in connection.destinations"
+              :key="candidate.id"
+              class="scm-line flex min-w-0 cursor-pointer items-center gap-2.5 rounded-[8px] border px-3 py-2.5 transition-colors duration-150"
+              :class="candidateDisabled(candidate) ? 'cursor-not-allowed opacity-60' : ''"
+            >
+              <input
+                v-if="multipleTargets"
+                v-model="picked"
+                :value="candidate.id"
+                type="checkbox"
+                :disabled="candidateDisabled(candidate)"
+              />
+              <input
+                v-else
+                v-model="pickedSingle"
+                :value="candidate.id"
+                type="radio"
+                name="channel-candidate"
+                :disabled="candidateDisabled(candidate)"
+              />
+              <span class="min-w-0 flex-1 break-words text-[14px] text-[var(--gs-fg)]">
+                {{ candidate.displayName }}
+              </span>
               <Tag v-if="candidate.availability !== 'available'" class="m-0">
-                {{ $t('gainosChannels.availability.' + candidate.availability) }}
+                {{ $t(`gainosChannels.availability.${candidate.availability}`) }}
               </Tag>
             </label>
           </fieldset>
-          <div class="flex flex-wrap gap-2">
-            <Button type="primary" :disabled="!picked.length || picked.length > attemptMaxTargets" :loading="busy" @click="select">
-              {{ multipleTargets
-                ? $t('gainosChannels.settings.bindPages', { max: attemptMaxTargets })
-                : $t('gainosChannels.settings.bind', { provider: attemptPlatform }) }}
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <Button size="middle" :disabled="busy" @click="loadAttempt(true, true)">
+              <template #icon>
+                <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
+              </template>
+              {{ $t('gainosChannels.refresh') }}
             </Button>
-            <Button :disabled="busy" @click="perform(() => loadAttempt(true))">{{ $t('gainosChannels.refresh') }}</Button>
-            <Button :disabled="busy" @click="cancel">{{ $t('gainosChannels.cancel') }}</Button>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button :disabled="busy" @click="closeConnectModal(true)">
+                {{ $t('gainosChannels.cancel') }}
+              </Button>
+              <Button
+                type="primary"
+                :disabled="!picked.length || picked.length > attemptMaxTargets"
+                :loading="busy"
+                data-gs="channel-bind-pages-btn"
+                @click="select"
+              >
+                {{
+                  multipleTargets
+                    ? $t('gainosChannels.settings.bindPages', { max: picked.length || attemptMaxTargets })
+                    : $t('gainosChannels.settings.bind', { provider: attemptPlatform })
+                }}
+              </Button>
+            </div>
           </div>
         </template>
-        <template v-else-if="connection.status === 'connected'">
-          <p class="m-0 settings-channel-muted">{{ $t('gainosChannels.settings.connected', { provider: attemptPlatform }) }}</p>
-          <div><Button size="small" @click="setAttempt(null)">{{ $t('gainosChannels.dismiss') }}</Button></div>
-        </template>
-        <template v-else>
-          <p class="m-0 settings-channel-muted">{{ $t('gainosChannels.settings.attemptEnded', { provider: attemptPlatform }) }}</p>
-          <div><Button size="small" @click="setAttempt(null)">{{ $t('gainosChannels.dismiss') }}</Button></div>
-        </template>
-      </section>
 
-      <section class="settings-channel-card min-w-0 rounded-xl border p-4 sm:p-5">
-        <header class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 class="m-0 text-base font-semibold">{{ $t('gainosChannels.settings.publishingAccounts') }}</h2>
-          <Button size="small" :loading="loading" @click="refresh">{{ $t('gainosChannels.refresh') }}</Button>
-        </header>
-        <Alert v-if="instagramAvailable && !instagramAccounts.length" class="mb-3"
-          :message="$t('gainosChannels.settings.instagramHint')" type="info" show-icon />
-        <Alert v-else-if="instagramNeedsReconnect" class="mb-3"
-          :message="$t('gainosChannels.settings.instagramReconnectHint')" type="warning" show-icon />
-        <p v-if="!publishAccounts.length" class="m-0 settings-channel-muted" role="status">
-          {{ $t(loading ? 'gainosChannels.loading' : 'gainosChannels.settings.publishingEmpty') }}
-        </p>
-        <ul v-else class="m-0 grid list-none p-0">
-          <li v-for="account in publishAccounts" :key="account.id" class="settings-channel-line flex min-w-0 flex-wrap items-center justify-between gap-3 border-t py-3">
-            <div class="min-w-0">
-              <p class="m-0 break-words font-medium">{{ account.displayName }}</p>
-              <div class="mt-1 flex items-center gap-2 text-sm settings-channel-muted">
-                <span>{{ platformLabel(account.provider) }}</span>
-                <Tag class="m-0" :color="account.connectionStatus === 'connected' && !account.unbindPending ? 'success' : 'default'">
-                  {{ accountStatus(account) }}
-                </Tag>
-              </div>
-            </div>
-            <div v-if="!account.unbindPending" class="flex flex-wrap items-center gap-2">
-              <Button v-if="publishing && (account.provider === 'facebook' || account.provider === 'instagram')" size="small" :disabled="busy"
-                @click="reconnect(account)">{{ $t('gainosChannels.settings.reconnect') }}</Button>
-              <Button v-if="account.connectionStatus !== 'disabled'" size="small" :disabled="busy"
-                @click="ask = { action: 'disable', account }">{{ $t('gainosChannels.settings.disable') }}</Button>
-              <Button size="small" danger :disabled="busy" @click="ask = { action: 'unbind', account }">{{ $t('gainosChannels.settings.unbind') }}</Button>
-            </div>
-          </li>
-        </ul>
-      </section>
-
-      <section class="settings-channel-card grid min-w-0 gap-3 rounded-xl border p-4 sm:p-5">
-        <header class="flex flex-wrap items-start justify-between gap-3">
-          <div class="min-w-0">
-            <h2 class="m-0 text-base font-semibold">{{ $t('gainosChannels.personalWhatsApp.title') }}</h2>
-            <p class="mt-1 mb-0 settings-channel-muted text-sm">{{ $t('gainosChannels.personalWhatsApp.description') }}</p>
-          </div>
-          <Button v-if="personalWhatsApp.enabled" type="primary" :loading="busy" :disabled="busy"
-            @click="bindPersonalWhatsApp">
-            {{ $t('gainosChannels.personalWhatsApp.bind') }}
-          </Button>
-        </header>
-        <template v-if="capabilities">
-          <Alert v-if="!personalWhatsApp.enabled" :message="whatsappUnavailable" type="info" show-icon />
-          <template v-else>
-            <Alert :message="$t('gainosChannels.personalWhatsApp.risk')" type="warning" show-icon />
-            <template v-if="whatsappAccounts.length">
-              <h3 class="m-0 text-sm font-medium">{{ $t('gainosChannels.personalWhatsApp.accounts') }}</h3>
-              <ul class="m-0 grid list-none gap-2 p-0">
-                <li v-for="account in whatsappAccounts" :key="account.id"
-                  class="settings-channel-line flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
-                  <div class="min-w-0">
-                    <p class="m-0 break-words font-medium">{{ whatsappLabel(account) }}</p>
-                    <div class="mt-1 flex flex-wrap items-center gap-2 text-sm settings-channel-muted">
-                      <Tag class="m-0" :color="whatsappStatusColor(account)">{{ whatsappStatus(account) }}</Tag>
-                      <span v-if="account.externalIdentifier" class="break-all">{{ account.externalIdentifier }}</span>
-                    </div>
-                  </div>
-                  <div v-if="!account.unbindPending" class="flex flex-wrap items-center gap-2">
-                    <template v-if="account.connectionStatus === 'connected'">
-                      <Button size="small" :disabled="busy" @click="ask = { action: 'rescan', account }">
-                        {{ $t('gainosChannels.personalWhatsApp.actions.rescan') }}
-                      </Button>
-                      <Button size="small" :disabled="busy" @click="ask = { action: 'logout', account }">
-                        {{ $t('gainosChannels.personalWhatsApp.actions.logout') }}
-                      </Button>
-                      <Button size="small" :disabled="busy" @click="ask = { action: 'disconnect', account }">
-                        {{ $t('gainosChannels.personalWhatsApp.actions.disconnect') }}
-                      </Button>
-                    </template>
-                    <Button v-else-if="canRestartScan(account)" size="small" type="primary" :disabled="busy"
-                      @click="reconnectPersonalWhatsApp(account)">
-                      {{ restartScanLabel(account) }}
-                    </Button>
-                    <Button size="small" danger :disabled="busy" @click="ask = { action: 'unbind', account }">
-                      {{ $t('gainosChannels.personalWhatsApp.actions.unbind') }}
-                    </Button>
-                  </div>
-                  <p v-else class="m-0 text-sm settings-channel-muted">{{ $t('gainosChannels.settings.unbindPending') }}</p>
-                </li>
-              </ul>
-            </template>
-            <p v-else class="m-0 settings-channel-muted" role="status">
-              {{ $t('gainosChannels.personalWhatsApp.empty') }}
+        <!-- 步骤 5：用户提前返回、尚未在第三方页完成授权 -->
+        <template v-else-if="connectStep === 'incomplete'">
+          <div class="grid justify-items-center gap-3 py-3 text-center" aria-live="polite">
+            <ChannelPlatformIcon v-if="activeConnectProvider" :provider="activeConnectProvider" size="lg" />
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.incompleteTitle', { provider: attemptPlatform }) }}
+            </h3>
+            <p class="m-0 max-w-sm text-[13px] leading-5 text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.incompleteHint', { provider: attemptPlatform }) }}
             </p>
-          </template>
+          </div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <Button :disabled="busy" @click="closeConnectModal(true)">
+              {{ $t('gainosChannels.cancel') }}
+            </Button>
+            <Button :loading="busy" @click="loadAttempt(true, true)">
+              {{ $t('gainosChannels.settings.recheckResult') }}
+            </Button>
+            <Button
+              v-if="authLink"
+              type="primary"
+              :disabled="busy"
+              data-gs="channel-continue-auth-btn"
+              @click="continueAuthorizationRedirect"
+            >
+              <template #icon>
+                <IconifyIcon icon="lucide:external-link" class="size-3.5" aria-hidden="true" />
+              </template>
+              {{ $t('gainosChannels.settings.openAuthorization') }}
+            </Button>
+          </div>
         </template>
-      </section>
-    </template>
 
-    <Modal :open="!!ask" :title="askTitle" :ok-text="$t('gainosChannels.confirm')"
-      :cancel-text="$t('gainosChannels.cancel')" :ok-type="askDanger ? 'danger' : 'primary'"
-      :confirm-loading="busy" :closable="!busy" :mask-closable="!busy" :keyboard="!busy"
-      :cancel-button-props="{ disabled: busy }" @ok="confirmAction" @cancel="ask = null">
-      <Alert v-if="errorText" class="mb-3" :message="errorText" type="error" show-icon />
-      <p v-if="ask" class="m-0 break-words">{{ askImpact }}</p>
+        <!-- 步骤 6：绑定 / 重新授权成功 -->
+        <template v-else-if="connectStep === 'success'">
+          <div class="grid justify-items-center gap-3 py-3 text-center" aria-live="polite" data-gs="channel-connect-success">
+            <div class="scm-status-icon scm-status-icon--success flex size-12 items-center justify-center rounded-full">
+              <IconifyIcon icon="lucide:check" class="size-6" aria-hidden="true" />
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.connectSuccessTitle') }}
+            </h3>
+            <p class="m-0 text-[13.5px] text-[var(--gs-fg-2)]">
+              {{ $t('gainosChannels.settings.connected', { provider: attemptPlatform }) }}
+            </p>
+            <ul
+              v-if="connectSuccessAccounts.length"
+              class="scm-line m-0 grid w-full list-none gap-1.5 rounded-[8px] border p-2.5 text-left"
+            >
+              <li
+                v-for="account in connectSuccessAccounts"
+                :key="account.id"
+                class="flex items-center gap-2.5 text-[13.5px] text-[var(--gs-fg)]"
+              >
+                <ChannelPlatformIcon :provider="account.provider" size="sm" />
+                <span class="min-w-0 flex-1 truncate font-medium">{{ accountDisplayName(account) }}</span>
+                <GsTag tone="success">{{ $t('gainosChannels.state.connected') }}</GsTag>
+              </li>
+            </ul>
+          </div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <Button
+              v-if="hasAnyConnectablePlatform"
+              @click="backToChoosePlatform"
+            >
+              {{ $t('gainosChannels.settings.connectAnother') }}
+            </Button>
+            <Button type="primary" data-gs="channel-connect-done-btn" @click="closeConnectModal(false)">
+              {{ $t('gainosChannels.settings.done') }}
+            </Button>
+          </div>
+        </template>
+
+        <!-- 步骤 7：发起 / 回跳核验 / 授权过期失败（提供清晰原因与一键重试） -->
+        <template v-else-if="connectStep === 'error'">
+          <div class="grid justify-items-center gap-3 py-3 text-center" role="alert" data-gs="channel-connect-error">
+            <div class="scm-status-icon scm-status-icon--danger flex size-12 items-center justify-center rounded-full">
+              <IconifyIcon icon="lucide:alert-circle" class="size-6" aria-hidden="true" />
+            </div>
+            <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+              {{ $t('gainosChannels.settings.connectFailedTitle') }}
+            </h3>
+            <p class="m-0 max-w-sm break-words text-[13.5px] leading-5 text-[var(--gs-fg-2)]">
+              {{ connectError || $t('gainosChannels.errors.retry') }}
+            </p>
+          </div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <Button :disabled="busy" @click="closeConnectModal(false)">
+              {{ $t('gainosChannels.personalWhatsApp.scan.close') }}
+            </Button>
+            <Button
+              v-if="hasAnyConnectablePlatform && !connectReauthorizeAccountId"
+              :disabled="busy"
+              @click="backToChoosePlatform"
+            >
+              {{ $t('gainosChannels.settings.chooseAnotherPlatform') }}
+            </Button>
+            <Button
+              type="primary"
+              :loading="busy"
+              data-gs="channel-connect-retry-btn"
+              @click="retryConnectFlow"
+            >
+              {{ $t('gainosChannels.settings.retryConnect') }}
+            </Button>
+          </div>
+        </template>
+      </div>
     </Modal>
 
-    <Modal :open="!!scan" :title="scanTitle" :footer="null" :mask-closable="false" @cancel="closeScan">
+    <!-- 单账号二次确认弹窗 -->
+    <Modal
+      :open="!!ask"
+      :title="askTitle"
+      :ok-text="$t('gainosChannels.confirm')"
+      :cancel-text="$t('gainosChannels.cancel')"
+      :ok-type="askDanger ? 'danger' : 'primary'"
+      :confirm-loading="busy"
+      :closable="!busy"
+      :mask-closable="!busy"
+      :keyboard="!busy"
+      :cancel-button-props="{ disabled: busy }"
+      root-class-name="gs-modal"
+      @ok="confirmAction"
+      @cancel="ask = null"
+    >
+      <Alert v-if="errorText" class="mb-3" :message="errorText" type="error" show-icon />
+      <p v-if="ask" class="m-0 break-words text-[14px] leading-6 text-[var(--gs-fg)]">
+        {{ askImpact }}
+      </p>
+    </Modal>
+
+    <!-- 批量解除绑定二次确认弹窗 -->
+    <Modal
+      :open="bulkAskOpen"
+      :title="$t('gainosChannels.settings.bulkConfirmTitle')"
+      :ok-text="$t('gainosChannels.confirm')"
+      :cancel-text="$t('gainosChannels.cancel')"
+      ok-type="danger"
+      :confirm-loading="busy"
+      :closable="!busy"
+      :mask-closable="!busy"
+      :keyboard="!busy"
+      :cancel-button-props="{ disabled: busy }"
+      root-class-name="gs-modal"
+      @ok="confirmBulkUnbind"
+      @cancel="bulkAskOpen = false"
+    >
+      <div class="grid gap-3">
+        <p class="m-0 text-[14px] leading-6 text-[var(--gs-fg)]">
+          {{ $t('gainosChannels.settings.bulkConfirmImpact', { count: bulkSelectedAccounts.length }) }}
+        </p>
+        <Alert
+          v-if="bulkIncludesWhatsApp"
+          :message="$t('gainosChannels.settings.bulkConfirmWhatsAppNote')"
+          type="warning"
+          show-icon
+        />
+        <ul class="scm-line m-0 grid max-h-48 list-none gap-1.5 overflow-y-auto rounded-[8px] border p-2.5">
+          <li
+            v-for="account in bulkSelectedAccounts"
+            :key="account.id"
+            class="flex items-center gap-2 text-[13px] text-[var(--gs-fg)]"
+          >
+            <ChannelPlatformIcon :provider="account.provider" size="sm" />
+            <span class="min-w-0 flex-1 truncate font-medium">{{ accountDisplayName(account) }}</span>
+            <span class="shrink-0 text-[12px] text-[var(--gs-fg-2)]">{{ platformLabel(account.provider) }}</span>
+          </li>
+        </ul>
+      </div>
+    </Modal>
+
+    <!-- 个人 WhatsApp 扫码绑定弹窗 -->
+    <Modal
+      :open="!!scan"
+      :title="scanTitle"
+      :footer="null"
+      :mask-closable="false"
+      root-class-name="gs-modal"
+      @cancel="closeScan"
+    >
       <div v-if="scan" class="grid gap-3">
+        <Alert
+          v-if="scan.phase === 'starting' || scan.phase === 'waiting' || scan.phase === 'awaiting'"
+          :message="$t('gainosChannels.personalWhatsApp.risk')"
+          type="warning"
+          show-icon
+        />
         <Alert v-if="scan.phase === 'error'" :message="scan.message" type="error" show-icon />
-        <p v-else-if="scan.phase === 'expired'" class="m-0" role="alert">
+        <p v-else-if="scan.phase === 'expired'" class="m-0 text-[14px] text-[var(--gs-fg)]" role="alert">
           {{ $t('gainosChannels.personalWhatsApp.scan.expired') }}
         </p>
         <template v-if="scan.phase === 'starting' || scan.phase === 'waiting'">
-          <p class="m-0 settings-channel-muted" role="status">
-            {{ $t(scan.phase === 'starting'
-              ? 'gainosChannels.personalWhatsApp.scan.starting'
-              : 'gainosChannels.personalWhatsApp.scan.waiting') }}
+          <p class="m-0 text-[14px] text-[var(--gs-fg-2)]" role="status">
+            {{
+              $t(
+                scan.phase === 'starting'
+                  ? 'gainosChannels.personalWhatsApp.scan.starting'
+                  : 'gainosChannels.personalWhatsApp.scan.waiting',
+              )
+            }}
           </p>
-          <p v-if="scan.message" class="m-0 text-sm settings-channel-muted">{{ scan.message }}</p>
+          <p v-if="scan.message" class="m-0 text-[13px] text-[var(--gs-fg-2)]">{{ scan.message }}</p>
         </template>
         <template v-else-if="scan.phase === 'awaiting'">
-          <p class="m-0 settings-channel-muted">{{ $t('gainosChannels.personalWhatsApp.scan.scanHelp') }}</p>
-          <div class="flex justify-center">
-            <img :src="scan.qrDataUrl" :alt="$t('gainosChannels.personalWhatsApp.scan.qrAlt')"
-              class="size-60 max-w-full rounded-lg border bg-white p-2" />
-          </div>
-          <p class="m-0 text-center text-sm font-medium" aria-live="polite">
-            {{ qrRemaining === null
-              ? $t('gainosChannels.personalWhatsApp.scan.shortLived')
-              : $t('gainosChannels.personalWhatsApp.scan.expiresIn', { seconds: qrRemaining }) }}
+          <p class="m-0 text-[14px] text-[var(--gs-fg-2)]">
+            {{ $t('gainosChannels.personalWhatsApp.scan.scanHelp') }}
           </p>
-          <p v-if="scan.message" class="m-0 text-center text-sm settings-channel-muted">{{ scan.message }}</p>
+          <div class="flex justify-center">
+            <img
+              :src="scan.qrDataUrl"
+              :alt="$t('gainosChannels.personalWhatsApp.scan.qrAlt')"
+              class="size-60 max-w-full rounded-[10px] border border-[var(--gs-border)] bg-white p-2"
+            />
+          </div>
+          <p class="m-0 text-center text-[13px] font-medium tabular-nums text-[var(--gs-fg)]" aria-live="polite">
+            {{
+              qrRemaining === null
+                ? $t('gainosChannels.personalWhatsApp.scan.shortLived')
+                : $t('gainosChannels.personalWhatsApp.scan.expiresIn', { seconds: qrRemaining })
+            }}
+          </p>
+          <p v-if="scan.message" class="m-0 text-center text-[13px] text-[var(--gs-fg-2)]">{{ scan.message }}</p>
         </template>
         <template v-else-if="scan.phase === 'device'">
-          <p class="m-0 settings-channel-muted" role="status">{{ $t('gainosChannels.personalWhatsApp.scan.devicePending') }}</p>
+          <p class="m-0 text-[14px] text-[var(--gs-fg-2)]" role="status">
+            {{ $t('gainosChannels.personalWhatsApp.scan.devicePending') }}
+          </p>
         </template>
         <template v-else-if="scan.phase === 'connected'">
-          <h3 class="m-0 text-base font-semibold">{{ $t('gainosChannels.personalWhatsApp.scan.connectedTitle') }}</h3>
-          <p class="m-0">{{ $t('gainosChannels.personalWhatsApp.scan.connected') }}</p>
-          <p v-if="deviceName" class="m-0 settings-channel-muted">
+          <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
+            {{ $t('gainosChannels.personalWhatsApp.scan.connectedTitle') }}
+          </h3>
+          <p class="m-0 text-[14px] text-[var(--gs-fg)]">
+            {{ $t('gainosChannels.personalWhatsApp.scan.connected') }}
+          </p>
+          <p v-if="deviceName" class="m-0 text-[13px] text-[var(--gs-fg-2)]">
             {{ $t('gainosChannels.personalWhatsApp.scan.deviceName', { name: deviceName }) }}
           </p>
-          <p v-if="devicePhone" class="m-0 settings-channel-muted">
+          <p v-if="devicePhone" class="m-0 text-[13px] text-[var(--gs-fg-2)]">
             {{ $t('gainosChannels.personalWhatsApp.scan.devicePhone', { phone: devicePhone }) }}
           </p>
         </template>
         <div class="flex flex-wrap justify-end gap-2">
-          <Button v-if="scan.phase === 'expired' || (scan.phase === 'error' && scan.retryable)"
-            type="primary" :loading="busy" :disabled="busy" @click="retryScan">
+          <Button
+            v-if="scan.phase === 'expired' || (scan.phase === 'error' && scan.retryable)"
+            type="primary"
+            :loading="busy"
+            :disabled="busy"
+            @click="retryScan"
+          >
             {{ $t('gainosChannels.personalWhatsApp.scan.refreshQr') }}
           </Button>
           <Button @click="closeScan">
-            {{ $t(scan.phase === 'connected'
-              ? 'gainosChannels.personalWhatsApp.scan.done'
-              : 'gainosChannels.personalWhatsApp.scan.close') }}
+            {{
+              $t(
+                scan.phase === 'connected'
+                  ? 'gainosChannels.personalWhatsApp.scan.done'
+                  : 'gainosChannels.personalWhatsApp.scan.close',
+              )
+            }}
           </Button>
         </div>
       </div>
@@ -929,10 +1921,99 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.settings-channel-card { border-color: var(--gs-border); background: var(--gs-surface); color: var(--gs-fg); box-shadow: var(--gs-shadow-xs); }
-.settings-channel-line { border-color: var(--gs-border); }
-.settings-channel-line:focus-within { outline: 2px solid var(--gs-accent); outline-offset: 3px; }
-.settings-channel-muted { color: var(--gs-fg-2); }
-.settings-channel-link { display: inline-flex; align-items: center; color: var(--gs-accent); text-decoration: underline; text-underline-offset: 2px; }
-.settings-channel-link:focus-visible { outline: 2px solid var(--gs-accent); outline-offset: 3px; }
+.scm-surface {
+  border-color: var(--gs-border);
+  background: var(--gs-surface);
+  color: var(--gs-fg);
+  box-shadow: var(--gs-shadow-xs);
+}
+
+.scm-divider {
+  border-color: var(--gs-divider);
+}
+
+.scm-line {
+  border-color: var(--gs-border);
+}
+
+.scm-line:focus-within {
+  border-color: var(--gs-accent);
+  box-shadow: var(--gs-shadow-focus);
+}
+
+.scm-modal-spinner-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  border: 1px solid var(--gs-border);
+  background: var(--gs-surface);
+  color: var(--gs-accent);
+  box-shadow: var(--gs-shadow-xs);
+}
+
+.scm-status-icon--info {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent);
+}
+
+.scm-status-icon--success {
+  background: color-mix(in srgb, #16a34a 12%, transparent);
+  color: #16a34a;
+}
+
+.scm-status-icon--danger {
+  background: color-mix(in srgb, #dc2626 12%, transparent);
+  color: #dc2626;
+}
+
+.scm-rail-item {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--gs-fg-2);
+}
+
+.scm-rail-item:hover:not(:disabled) {
+  background: var(--gs-surface-2);
+  color: var(--gs-fg);
+}
+
+.scm-rail-item:focus-visible {
+  outline: none;
+  box-shadow: var(--gs-shadow-focus);
+}
+
+.scm-rail-item--active,
+.scm-rail-item--active:hover {
+  border-color: var(--gs-accent-soft-border);
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-fg);
+}
+
+.scm-rail-icon {
+  background: var(--gs-surface-2);
+  color: var(--gs-fg-2);
+}
+
+.scm-rail-item--active .scm-rail-icon {
+  background: var(--gs-surface);
+  color: var(--gs-accent-fg);
+}
+
+.scm-rail-count {
+  background: var(--gs-surface-2);
+  color: var(--gs-fg-2);
+}
+
+.scm-rail-item--active .scm-rail-count {
+  background: var(--gs-surface);
+  color: var(--gs-accent-fg);
+}
+
+.scm-row:hover {
+  background: var(--gs-surface-3);
+}
+
+.scm-row--muted {
+  opacity: 0.72;
+}
 </style>

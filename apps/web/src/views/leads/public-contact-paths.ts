@@ -1,4 +1,4 @@
-import type { LeadPackage } from '#/api/gainos';
+import type { CompanyChannelItem, LeadPackage } from '#/api/gainos';
 
 import { evaluateT0Channels, isSafeLinkedinUrl, normalizePhoneDigits } from '@gain-saas/shared';
 
@@ -18,6 +18,15 @@ export function hasPublicContactAccess(pkg: LeadPackage): boolean {
 
 export function canUseContactPoint(status?: string): boolean {
   return !['BLOCKED', 'INVALID', 'RISKY'].includes(status?.toUpperCase() ?? '');
+}
+
+/** S-155：风险地址（RISKY）允许查证和保存草稿（实际发送前仍走完整投递性核验），BLOCKED 与 INVALID 仍禁止。 */
+export function canVerifyOrDraftContactPoint(status?: string): boolean {
+  return !['BLOCKED', 'INVALID'].includes(status?.toUpperCase() ?? '');
+}
+
+export function isRiskyContactPoint(status?: string): boolean {
+  return (status?.toUpperCase() ?? '') === 'RISKY';
 }
 
 export function safePublicUrl(value?: string | null): string {
@@ -45,6 +54,8 @@ export function publicSocialUrl(platform: string, value: string): string {
 export function contactEmailHref(lead: LeadPackage, value: string): string {
   if (!hasPublicContactAccess(lead)) return '';
   const email = value.trim();
+  if (lead.company_channels?.some(ch => ch.channel === 'email' && ch.value.trim().toLowerCase() === email.toLowerCase() &&
+    (ch.status !== 'VALID' || ch.review || ch.suppression?.suppressed))) return '';
   const allowed = evaluateT0Channels({
     companyName: lead.company.name,
     countryCode: lead.company.country,
@@ -52,6 +63,12 @@ export function contactEmailHref(lead: LeadPackage, value: string): string {
   }).channels.mailto.allowed;
   if (!allowed) return '';
   return 'mailto:' + encodeURIComponent(email).replace('%40', '@');
+}
+
+export function canDialCompanyPhone(row: CompanyChannelItem): boolean {
+  return row.channel === 'phone' && Boolean(contactPhoneHref(row.value)) &&
+    row.review !== 'PENDING' && row.outreach_mode !== 'BLOCKED' &&
+    canVerifyOrDraftContactPoint(row.status) && !row.suppression?.suppressed;
 }
 
 export function contactPhoneHref(value: string): string {
@@ -71,11 +88,13 @@ export function companyContactPaths(pkg: LeadPackage) {
   if (!hasPublicContactAccess(pkg)) return [];
   const paths = new Map<string, { sourceUrl?: string; status?: string; url: string }>();
   for (const item of pkg.company_channels ?? []) {
-    if (item.channel !== 'form_url' || ['BLOCKED', 'INVALID'].includes(item.status)) continue;
+    if (item.channel !== 'form_url' || item.status !== 'VALID' || item.review || item.suppression?.suppressed) continue;
     const url = safePublicUrl(item.value);
     if (url) paths.set(url, { sourceUrl: safePublicUrl(item.source_url), status: item.status, url });
   }
   for (const item of pkg.contact_points ?? []) {
+    if (item.kind === 'contact_form' && (item.status !== 'VALID' || pkg.company_channels?.some(ch =>
+        ch.channel === 'form_url' && ch.value === item.url && (ch.status !== 'VALID' || ch.suppression?.suppressed)))) continue;
     if (!websiteContactKinds.has(item.kind) || ['BLOCKED', 'INVALID'].includes(item.status)) continue;
     const url = safePublicUrl(item.url);
     if (url && !paths.has(url)) paths.set(url, { status: item.status, url });
@@ -123,12 +142,12 @@ export function companyPublicProfiles(pkg: LeadPackage) {
 export function hasCompanyWrittenContact(pkg: LeadPackage): boolean {
   if (!hasPublicContactAccess(pkg)) return false;
   const hasCompanyChannel = pkg.company_channels?.some((item) => {
-    if (!canUseContactPoint(item.status)) return false;
+    if (item.review || item.status !== 'VALID' || item.suppression?.suppressed) return false;
     if (item.channel === 'email') return Boolean(contactEmailHref(pkg, item.value));
     return item.channel === 'form_url' && Boolean(safePublicUrl(item.value));
   });
   const hasExplicitForm = pkg.contact_points?.some((item) =>
-    item.kind === 'contact_form' && canUseContactPoint(item.status) && Boolean(safePublicUrl(item.url)),
+    item.kind === 'contact_form' && item.status === 'VALID' && Boolean(safePublicUrl(item.url)),
   );
   return Boolean(hasCompanyChannel || hasExplicitForm || companyPublicProfiles(pkg).some((profile) => {
     if (profile.platform !== 'whatsapp') return false;
@@ -142,12 +161,6 @@ export function hasCompanyWrittenContact(pkg: LeadPackage): boolean {
 export function deliveredCompanyPackage(pkg: LeadPackage): LeadPackage {
   const delivery = pkg.qualifiedDelivery;
   if (!delivery) return pkg;
-  const liveChannelSuppressions = new Map<string, import('@gain-saas/shared').ChannelSuppressionStatus>();
-  for (const ch of pkg.company_channels ?? []) {
-    if (ch.suppression?.suppressed) {
-      liveChannelSuppressions.set(`${ch.channel.toLowerCase()}\n${ch.value.trim().toLowerCase()}`, ch.suppression);
-    }
-  }
   const liveProfileSuppressions = new Map<string, import('@gain-saas/shared').ChannelSuppressionStatus>();
   for (const profile of pkg.social_profiles ?? []) {
     if (profile.suppression?.suppressed) {
@@ -156,13 +169,11 @@ export function deliveredCompanyPackage(pkg: LeadPackage): LeadPackage {
   }
   const channels = delivery.company_channels;
   const profiles = delivery.social_profiles;
-  const mergedCompanyChannels = channels
-    ?.filter((c) => c.channel !== 'whatsapp')
-    .map((c) => {
-      const mappedChannel = c.channel === 'form' ? 'form_url' : c.channel;
-      const liveSup = liveChannelSuppressions.get(`${mappedChannel.toLowerCase()}\n${c.value.trim().toLowerCase()}`);
-      return { ...c, channel: mappedChannel, ...(liveSup ? { suppression: liveSup } : {}) };
-    }) ?? pkg.company_channels;
+  // A historical delivery must never resurrect an invalidated address or override live review status.
+  const mergedCompanyChannels = (pkg.company_channels ?? []).filter(ch =>
+    ch.imageReviewId || !channels || channels.some(snapshot =>
+      (snapshot.channel === 'form' ? 'form_url' : snapshot.channel) === ch.channel &&
+      snapshot.value.trim().toLowerCase() === ch.value.trim().toLowerCase()));
   const mergedProfiles = [
     ...(profiles ?? pkg.social_profiles ?? []).map((p) => {
       const liveSup = liveProfileSuppressions.get(`${p.platform.toLowerCase()}\n${p.url.trim().toLowerCase()}`);

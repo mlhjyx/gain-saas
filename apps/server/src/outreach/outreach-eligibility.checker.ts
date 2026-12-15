@@ -40,7 +40,7 @@ export interface EngineEligibilityResult {
   score: number | null;
   /** 仅在当前联系点、核验状态、法域及送达风险策略均一致时接受 outreach。 */
   allowedActions: string[];
-  /** Batch 1.4-C：需事先同意或被抑制的 Catch-All 且有领英时引擎建议 linkedin_first。 */
+  /** 引擎根据市场和邮箱核验结果推荐的首选渠道。 */
   recommendedChannel?: EngineRecommendedChannel;
   /** 全市场 catch-all 送达控量策略（非 CATCH_ALL_RISKY 时为 null；旧镜像不返回时为 undefined）。 */
   catchAllPolicy?: EngineEligibilityCatchAllPolicy | null;
@@ -48,10 +48,17 @@ export interface EngineEligibilityResult {
   d3Policy?: EngineEligibilityD3Policy | null;
 }
 
-/** 引擎仍返回旧英国标签时，草稿上的其他国家也不能把它覆盖成可发。 */
-export function requiresEngineReview(result: EngineEligibilityResult | undefined): boolean {
+const ENGINE_EMBARGOED_TAG_RE = /^(KP|IR|SY|CU):/iu;
+
+/** 引擎标记为禁运国（KP/IR/SY/CU）时始终拦截。 */
+export function isEmbargoedEnginePolicy(result: EngineEligibilityResult | undefined): boolean {
   const d3 = result?.d3Policy;
-  return !!d3 && (d3.emailPolicy === 'REVIEW_REQUIRED' || /^(GB|UK):/iu.test(d3.complianceTag));
+  return Boolean(d3 && ENGINE_EMBARGOED_TAG_RE.test(d3.complianceTag));
+}
+
+/** S-02 / S-03：英国与国家不明已改为提示不拦；仅引擎禁运国标记继续硬拦截。 */
+export function requiresEngineReview(result: EngineEligibilityResult | undefined): boolean {
+  return isEmbargoedEnginePolicy(result);
 }
 
 /** 预检、资格查询与发送共用。已绑定的草稿不能借用同邮箱另一联系点的资格。 */
@@ -59,9 +66,20 @@ export function allowsEmailOutreach(
   result: EngineEligibilityResult | undefined,
   contactPointId?: string | null,
 ): boolean {
-  if (!result?.found || !result.allowedActions.includes('outreach')) return false;
+  if (!result?.found) return false;
   if (contactPointId && result.contactPointId !== contactPointId) return false;
-  if (requiresEngineReview(result) || result.d3Policy?.emailAllowedNow === false) return false;
+  if (isEmbargoedEnginePolicy(result)) return false;
+
+  // 兼容仍返回旧版 D3 限制的引擎。收件目标和禁运检查在上方执行，
+  // 邮箱仍须通过下方的有效性与全收域风险检查。禁联和退订由发送端单独核对。
+  const strippedOnlyByRelaxedD3 =
+    !result.allowedActions.includes('outreach') &&
+    Boolean(result.d3Policy) &&
+    result.d3Policy!.emailAllowedNow === false &&
+    (result.d3Policy!.emailPolicy === 'CONSENT_REQUIRED' || result.d3Policy!.emailPolicy === 'REVIEW_REQUIRED');
+
+  if (!result.allowedActions.includes('outreach') && !strippedOnlyByRelaxedD3) return false;
+
   if (result.state === 'VALID') return !result.catchAllPolicy;
   const risk = result.catchAllPolicy;
   return result.state === 'CATCH_ALL_RISKY' && !!risk?.allowed &&

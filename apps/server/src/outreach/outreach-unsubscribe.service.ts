@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { GoneException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -20,7 +20,17 @@ function invalidToken(): never {
   throw new NotFoundException({
     error: {
       code: 'OUTREACH_UNSUBSCRIBE_TOKEN_INVALID',
-      message: '退订链接无效或已过期',
+      message: '退订链接无效',
+    },
+  });
+}
+
+function expiredToken(): never {
+  throw new GoneException({
+    error: {
+      code: 'OUTREACH_UNSUBSCRIBE_TOKEN_EXPIRED',
+      message: '退订链接已过期，可点击重新发起退订',
+      reissuePath: '/api/public/outreach/unsubscribe/reissue',
     },
   });
 }
@@ -72,7 +82,7 @@ export class OutreachUnsubscribeService {
       }),
     );
     await this.audit.record({
-      realm: 'tenant',
+      realm: tenant.senderActor ? 'service' : 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'outreach.unsubscribe_token.issued',
@@ -82,7 +92,40 @@ export class OutreachUnsubscribeService {
     return { token, expiresAt, tokenId: row.id };
   }
 
+  /** S-40：只读检查退订链接状态（绝不泄露邮箱或工作空间信息），便于过期链接提供重新发起退订入口。 */
+  async inspectToken(token: unknown): Promise<'valid' | 'used' | 'expired' | 'invalid'> {
+    if (typeof token !== 'string' || token.length < 16 || token.length > 128) return 'invalid';
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const [found] = await this.prisma.$queryRaw<Array<{
+      id: string;
+      workspace_id: string;
+      contact_ref: string;
+      expires_at: Date;
+      used_at: Date | null;
+    }>>`SELECT id, workspace_id, contact_ref, expires_at, used_at FROM public.app_lookup_unsubscribe_token(${tokenHash}::char(64))`;
+    if (!found) return 'invalid';
+    if (found.used_at) return 'used';
+    if (found.expires_at.getTime() <= Date.now()) return 'expired';
+    return 'valid';
+  }
+
   async consume(token: unknown): Promise<{ alreadyUsed: boolean }> {
+    return this.executeUnsubscribe(token, { allowExpired: false });
+  }
+
+  /**
+   * S-40：超过 90 天原有效期的退订链接仍允许收件人重新发起退订，
+   * 写入 OPT_OUT、产出退订事件并排队同步工作空间禁联（幂等且不泄露任何 PII）。
+   */
+  async reinitiateFromExpired(token: unknown): Promise<{ alreadyUsed: boolean; reinitiated: boolean }> {
+    const res = await this.executeUnsubscribe(token, { allowExpired: true });
+    return { alreadyUsed: res.alreadyUsed, reinitiated: res.reinitiated };
+  }
+
+  private async executeUnsubscribe(
+    token: unknown,
+    options: { allowExpired: boolean },
+  ): Promise<{ alreadyUsed: boolean; reinitiated: boolean }> {
     if (typeof token !== 'string' || token.length < 16 || token.length > 128) invalidToken();
     const tokenHash = createHash('sha256').update(token).digest('hex');
     const [found] = await this.prisma.$queryRaw<Array<{
@@ -92,8 +135,10 @@ export class OutreachUnsubscribeService {
       expires_at: Date;
       used_at: Date | null;
     }>>`SELECT id, workspace_id, contact_ref, expires_at, used_at FROM public.app_lookup_unsubscribe_token(${tokenHash}::char(64))`;
-    if (!found || found.expires_at.getTime() <= Date.now()) invalidToken();
-    if (found.used_at) return { alreadyUsed: true };
+    if (!found) invalidToken();
+    if (found.used_at) return { alreadyUsed: true, reinitiated: false };
+    const isExpired = found.expires_at.getTime() <= Date.now();
+    if (isExpired && !options.allowExpired) expiredToken();
 
     const workspaceId = found.workspace_id;
     const result = await this.prisma.withWorkspace(workspaceId, async tx => {
@@ -120,13 +165,19 @@ export class OutreachUnsubscribeService {
       const consent = await tx.outreachConsent.create({
         data: {
           workspaceId, contactRef: found.contact_ref, channel: 'email', status: 'OPT_OUT',
-          source: 'unsubscribe', lawfulBasis: 'consent_withdrawal',
-          evidence: { tokenId: found.id, ...(localOnly ? { localOnly: true } : {}) },
+          source: isExpired ? 'unsubscribe:reinitiated' : 'unsubscribe',
+          lawfulBasis: 'consent_withdrawal',
+          evidence: {
+            tokenId: found.id,
+            ...(isExpired ? { expiredTokenReinitiated: true } : {}),
+            ...(localOnly ? { localOnly: true } : {}),
+          },
         },
       });
       const audit = { workspaceId, realm: 'service', actorId: found.id, target: found.id };
       await tx.auditLog.create({ data: {
-        ...audit, action: 'outreach.consent.opted_out', detail: { reason: 'public_unsubscribe_token' },
+        ...audit, action: 'outreach.consent.opted_out',
+        detail: { reason: isExpired ? 'public_unsubscribe_token_reinitiated' : 'public_unsubscribe_token' },
       } });
       if (previous?.status !== 'OPT_OUT') {
         const send = await tx.outreachSend.findUnique({
@@ -156,6 +207,6 @@ export class OutreachUnsubscribeService {
       return { alreadyUsed: false, queueId: queued.id };
     });
     if (result.queueId) await this.globalSuppression.syncQueued(result.queueId);
-    return { alreadyUsed: result.alreadyUsed };
+    return { alreadyUsed: result.alreadyUsed, reinitiated: isExpired && !result.alreadyUsed };
   }
 }

@@ -8,6 +8,7 @@ import type {
 
 import type {
   Backtest,
+  CompanyOffering,
   CompanyProfile,
   Icp,
   IcpFeedbackReport,
@@ -28,6 +29,7 @@ import {
   glossaryStatus,
   normalizeComtradeBundle,
   normalizeIcpFeedbackSummary,
+  normalizeOutreachReferences,
   PROCUREMENT_SCENARIO_CODES,
 } from '@gain-saas/shared';
 import { ChevronRight, Globe, RotateCw, Search } from '@vben/icons';
@@ -86,6 +88,7 @@ type LoadError = ReturnType<typeof failureText>;
 const RULE_KINDS = ['MUST_HAVE', 'NICE_TO_HAVE', 'EXCLUSION'] as const;
 const RULE_OPERATORS = ['eq', 'neq', 'in', 'not_in', 'contains', 'not_contains', 'gte', 'lte', 'matches'] as const;
 const MAX_CREATE_MARKETS = 20;
+const MAX_CREATE_PRODUCTS = 10;
 
 const icps = ref<Icp[]>([]);
 const companies = ref<CompanyProfile[]>([]);
@@ -97,6 +100,9 @@ const createOpen = ref(false);
 const selectedCompanyId = ref('');
 const createName = ref('');
 const createProductLines = ref('');
+const createOfferings = ref<CompanyOffering[]>([]);
+const selectedCreateOfferingIds = ref<string[]>([]);
+const offeringsCheckError = ref(false);
 const createTargetMarkets = ref('');
 const createBuyerRoles = ref<string[]>([]);
 const createScenario = ref<'' | ProcurementScenarioCode>('');
@@ -109,9 +115,11 @@ const confirmedCreateMarkets = computed(() => [...new Set(
   commas(createTargetMarkets.value).map((item) => item.toUpperCase()).filter((code) => /^[A-Z]{2}$/.test(code)),
 )]);
 const keepExistingActive = ref(true);
+const replaceSameProductOnly = ref(false);
 const creating = ref(false);
 const createError = ref<ReturnType<typeof failureText> | null>(null);
 const approvedClaimCount = ref<number | null>(null);
+const pendingClaimCount = ref<number | null>(null);
 const productSelection = ref<'available' | 'cleared' | 'empty' | 'unknown'>('unknown');
 const claimsChecking = ref(false);
 const claimsCheckError = ref<string | null>(null);
@@ -155,6 +163,39 @@ function learnedReasonLabel(code: string): string {
   const key = `gainos.findBuyers.learnedReason.${code}`;
   const translated = $t(key);
   return translated === key ? $t('gainos.findBuyers.learnedReason.unspecified') : translated;
+}
+
+const outreachReferences = computed(() =>
+  feedbackSummary.value?.outreachReferences ??
+  normalizeOutreachReferences(feedback.value?.outreachReferences) ??
+  null,
+);
+
+function outreachRefEventLabel(eventType: string): string {
+  const key = `gainos.findBuyers.outreachRefEvents.${eventType}` as Parameters<typeof $t>[0];
+  const translated = $t(key);
+  return translated === key ? eventType : translated;
+}
+
+function outreachRefSourceLabel(sourceCategory: string): string {
+  const key = `gainos.findBuyers.outreachRefSources.${sourceCategory}` as Parameters<typeof $t>[0];
+  const translated = $t(key);
+  return translated === key ? sourceCategory : translated;
+}
+
+function sanitizeOutreachDetail(summary?: string | null): string {
+  if (!summary) return '';
+  return summary.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[redacted]');
+}
+
+function onKeepExistingActiveChange(checked: boolean): void {
+  keepExistingActive.value = checked;
+  if (checked) replaceSameProductOnly.value = false;
+}
+
+function onReplaceSameProductChange(checked: boolean): void {
+  replaceSameProductOnly.value = checked;
+  if (checked) keepExistingActive.value = false;
 }
 
 async function loadFeedback(icpId: string): Promise<void> {
@@ -528,6 +569,7 @@ async function openDetail(icp: Icp): Promise<void> {
   feedbackLoading.value = false;
   feedbackError.value = false;
   keepExistingActive.value = true;
+  replaceSameProductOnly.value = false;
   selected.value = icp;
   try {
     const detail = await gainosApi.icp(icp.id);
@@ -564,15 +606,19 @@ function switchProfile(id: string): void {
 async function checkApprovedClaims(companyId: string): Promise<void> {
   const token = ++claimsCheckToken;
   approvedClaimCount.value = null;
+  pendingClaimCount.value = null;
   productSelection.value = 'unknown';
+  createOfferings.value = [];
+  offeringsCheckError.value = false;
   claimsCheckError.value = null;
   if (!companyId) {
     claimsChecking.value = false;
     return;
   }
   claimsChecking.value = true;
-  const [claims, offerings] = await Promise.allSettled([
+  const [claims, pendingClaims, offerings] = await Promise.allSettled([
     gainosApi.claims(companyId, 'APPROVED'),
+    gainosApi.claims(companyId, 'NEEDS_REVIEW'),
     gainosApi.companyOfferings(companyId),
   ]);
   if (token !== claimsCheckToken) return;
@@ -584,7 +630,19 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
   } else {
     claimsCheckError.value = failureText(claims.reason).title;
   }
+  if (pendingClaims.status === 'fulfilled') {
+    const data = pendingClaims.value;
+    const rows = Array.isArray(data) ? data : ((data as unknown as { data?: unknown[] })?.data ?? []);
+    pendingClaimCount.value = rows.length;
+  }
   if (offerings.status === 'fulfilled' && Array.isArray(offerings.value)) {
+    createOfferings.value = offerings.value;
+    const validIds = new Set(
+      offerings.value
+        .filter((product) => Boolean(product.id) && product.attributes?.selectedByUser !== false)
+        .map((product) => product.id),
+    );
+    selectedCreateOfferingIds.value = selectedCreateOfferingIds.value.filter((id) => validIds.has(id));
     const selections = offerings.value
       .map((product) => product.attributes?.selectedByUser)
       .filter((marked) => typeof marked === 'boolean');
@@ -593,6 +651,8 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
     } else {
       productSelection.value = offerings.value.length > 0 ? 'available' : 'empty';
     }
+  } else if (offerings.status === 'rejected') {
+    offeringsCheckError.value = true;
   }
 }
 async function loadCreateComtrade(companyId: string): Promise<void> {
@@ -644,8 +704,36 @@ function companyMarketSeed(companyId: string): string {
   return Array.isArray(markets) ? markets.filter((market) => typeof market === 'string').join(', ') : '';
 }
 
-watch([createOpen, selectedCompanyId], ([open, companyId]) => {
+const selectableCreateOfferings = computed(() =>
+  createOfferings.value.filter(
+    (product) => Boolean(product.id) && product.attributes?.selectedByUser !== false,
+  ),
+);
+
+const createOfferingOptions = computed(() => {
+  const nameCounts = new Map<string, number>();
+  for (const row of selectableCreateOfferings.value) {
+    const key = row.name.trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const limitReached = selectedCreateOfferingIds.value.length >= MAX_CREATE_PRODUCTS;
+  const selectedSet = new Set(selectedCreateOfferingIds.value);
+  return selectableCreateOfferings.value.map((row) => {
+    const duplicateName = (nameCounts.get(row.name.trim().toLowerCase()) ?? 0) > 1;
+    return {
+      disabled: limitReached && !selectedSet.has(row.id),
+      label: duplicateName ? `${row.name} · ${row.id.slice(-8)}` : row.name,
+      value: row.id,
+    };
+  });
+});
+
+watch([createOpen, selectedCompanyId], ([open, companyId], [, prevCompanyId]) => {
   if (open) {
+    if (companyId !== prevCompanyId) {
+      selectedCreateOfferingIds.value = [];
+      createProductLines.value = '';
+    }
     const nextSeed = companyMarketSeed(companyId);
     if (createTargetMarkets.value === createMarketSeed) createTargetMarkets.value = nextSeed;
     createMarketSeed = nextSeed;
@@ -656,17 +744,30 @@ watch([createOpen, selectedCompanyId], ([open, companyId]) => {
 
 const missingProduct = computed(() =>
   productSelection.value === 'cleared' ||
-  (productSelection.value === 'empty' && commas(createProductLines.value).length === 0),
+  (productSelection.value === 'empty' &&
+    selectedCreateOfferingIds.value.length === 0 &&
+    commas(createProductLines.value).length === 0),
+);
+const selectedCreateCompany = computed(() =>
+  orderedCompanies.value.find((company) => company.id === selectedCompanyId.value) ?? null,
+);
+const isHypothesisPreviewCreate = computed(() => approvedClaimCount.value === 0);
+const hasHypothesisPreviewBasis = computed(() =>
+  (pendingClaimCount.value ?? 0) > 0 ||
+  !missingProduct.value ||
+  Boolean(selectedCreateCompany.value?.industry?.trim()) ||
+  Boolean(selectedCreateCompany.value?.summary?.trim()),
 );
 const canCreateIcp = computed(() =>
   canManage.value &&
   Boolean(selectedCompanyId.value) &&
   !creating.value &&
   confirmedCreateMarkets.value.length <= MAX_CREATE_MARKETS &&
+  selectedCreateOfferingIds.value.length <= MAX_CREATE_PRODUCTS &&
   !claimsChecking.value &&
-  !missingProduct.value &&
   approvedClaimCount.value !== null &&
-  approvedClaimCount.value > 0);
+  ((approvedClaimCount.value > 0 && !missingProduct.value) ||
+    (approvedClaimCount.value === 0 && hasHypothesisPreviewBasis.value)));
 
 function openCreate(presetCompanyId?: string): void {
   const defaultId =
@@ -677,6 +778,9 @@ function openCreate(presetCompanyId?: string): void {
   selectedCompanyId.value = defaultId;
   createName.value = '';
   createProductLines.value = '';
+  createOfferings.value = [];
+  selectedCreateOfferingIds.value = [];
+  offeringsCheckError.value = false;
   createBuyerRoles.value = [];
   createScenario.value = '';
   createMarketSeed = companyMarketSeed(defaultId);
@@ -737,7 +841,11 @@ async function createIcp(): Promise<void> {
   createError.value = null;
   try {
     const markets = confirmedCreateMarkets.value;
-    const productLines = commas(createProductLines.value);
+    const hasStructuredOfferings = selectableCreateOfferings.value.length > 0;
+    // 复用现有 offering ID 与引擎显式 ID 绑定合同（productLines 传入 offering UUID，由引擎冻结至 product_scope.confirmedOfferingIds）。
+    const productLines = hasStructuredOfferings
+      ? selectedCreateOfferingIds.value.slice(0, MAX_CREATE_PRODUCTS)
+      : commas(createProductLines.value);
     const icp = await gainosApi.createIcp(selectedCompanyId.value, {
       attemptId: mintAttemptId(),
       ...(markets.length > 0 ? { confirmedTargetMarkets: markets } : {}),
@@ -765,10 +873,14 @@ async function activate(): Promise<void> {
   activating.value = true;
   activationError.value = null;
   try {
-    const updated = await gainosApi.activateIcp(
-      profile.id,
-      hasSiblingActive.value && keepExistingActive.value ? { keepExistingActive: true } : undefined,
-    );
+    const activateOptions = !hasSiblingActive.value
+      ? undefined
+      : replaceSameProductOnly.value
+        ? { replaceScope: 'same_product' as const }
+        : keepExistingActive.value
+          ? { keepExistingActive: true }
+          : undefined;
+    const updated = await gainosApi.activateIcp(profile.id, activateOptions);
     icps.value = icps.value.map((item) => item.id === updated.id ? updated : item);
     if (selected.value?.id === updated.id) {
       selected.value = updated;
@@ -982,6 +1094,16 @@ async function runBacktest(): Promise<void> {
 
 const statusOfSelected = computed(() => icpStatus(selected.value?.status));
 const selectedActive = computed(() => selected.value?.status === 'ACTIVE');
+const isHypothesisPreviewIcp = computed(() => {
+  if (!selected.value) return false;
+  if (selected.value.status === 'HYPOTHESIS') return true;
+  const attrs = selected.value.companyAttributes as Record<string, unknown> | undefined;
+  const preview = attrs?.hypothesis_preview;
+  return Boolean(preview && typeof preview === 'object' && !Array.isArray(preview) && (preview as Record<string, unknown>).enabled === true);
+});
+const canPreviewQueryPlanForSelected = computed(() =>
+  Boolean(selected.value && ['DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(selected.value.status)),
+);
 const versionOfSelected = computed(() => {
   const version = Number(selected.value?.version);
   return Number.isSafeInteger(version) && version > 0 ? version : null;
@@ -1248,6 +1370,14 @@ onMounted(() => {
               type="primary"
               @click="activate"
             >{{ $t('gainosBuyerJourney.profile.activate') }}</Button>
+            <RouterLink
+              v-if="canPreviewQueryPlanForSelected && selected"
+              class="profile-link"
+              :to="profilePlans()"
+              data-gs="icp-preview-query-plan"
+            >
+              {{ $t('gainos.findBuyers.previewQueryPlanAction') }} <ChevronRight :size="15" aria-hidden="true" />
+            </RouterLink>
             <RouterLink v-if="nextSourcing" class="profile-primary" :to="nextSourcing.to" data-gs="icp-next-button">
               {{ nextSourcing.label }} <ChevronRight :size="16" aria-hidden="true" />
             </RouterLink>
@@ -1260,10 +1390,45 @@ onMounted(() => {
           <Button class="justify-self-start" @click="openDetail(selected)">{{ $t('gainos.common.retry') }}</Button>
         </div>
         <template v-else>
+          <Alert
+            v-if="isHypothesisPreviewIcp"
+            :description="$t('gainos.findBuyers.hypothesisPreviewBannerDesc')"
+            :message="$t('gainos.findBuyers.previewNoSaveNoSend')"
+            data-gs="icp-hypothesis-preview-banner"
+            show-icon
+            type="info"
+          >
+            <template #action>
+              <RouterLink
+                v-if="selected"
+                :to="profilePlans()"
+                data-gs="icp-hypothesis-preview-plan-btn"
+              >
+                {{ $t('gainos.findBuyers.previewQueryPlanAction') }}
+              </RouterLink>
+            </template>
+          </Alert>
           <ErrorNotice v-if="activationError" v-bind="activationError" />
-          <Checkbox v-if="canManage && canActivate(selected) && hasSiblingActive" v-model:checked="keepExistingActive" data-gs="keep-existing-active">
-            {{ $t('gainos.findBuyers.keepExistingActive') }}
-          </Checkbox>
+          <div
+            v-if="canManage && canActivate(selected) && hasSiblingActive"
+            class="grid gap-1.5"
+            data-gs="icp-activate-scope-options"
+          >
+            <Checkbox
+              :checked="keepExistingActive"
+              data-gs="keep-existing-active"
+              @change="(e: { target?: { checked?: boolean } }) => onKeepExistingActiveChange(Boolean(e?.target?.checked))"
+            >
+              {{ $t('gainos.findBuyers.keepExistingActive') }}
+            </Checkbox>
+            <Checkbox
+              :checked="replaceSameProductOnly"
+              data-gs="replace-same-product-only"
+              @change="(e: { target?: { checked?: boolean } }) => onReplaceSameProductChange(Boolean(e?.target?.checked))"
+            >
+              {{ $t('gainos.findBuyers.replaceSameProductOnly') }}
+            </Checkbox>
+          </div>
           <p v-if="accessLoaded && !canManage && canActivate(selected)" class="fb-muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
           <Tabs :active-key="profileTab" @change="selectTab">
             <TabPane key="overview" :tab="$t('gainosBuyerJourney.profile.overview')">
@@ -1522,6 +1687,71 @@ onMounted(() => {
                       </ul>
                     </div>
                   </div>
+                  <div
+                    v-if="outreachReferences"
+                    class="profile-stack rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-4"
+                    data-gs="icp-outreach-references-card"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <h3>{{ $t('gainos.findBuyers.outreachRefsTitle') }}</h3>
+                        <GsTag tone="neutral">{{ $t('gainos.findBuyers.outreachRefsReadonlyTag') }}</GsTag>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-2 text-xs">
+                        <GsTag data-gs="outreach-refs-positive-count" tone="success">
+                          {{ $t('gainos.findBuyers.outreachRefsPositiveCount', { count: outreachReferences.positiveCount }) }}
+                        </GsTag>
+                        <GsTag data-gs="outreach-refs-negative-count" tone="danger">
+                          {{ $t('gainos.findBuyers.outreachRefsNegativeCount', { count: outreachReferences.negativeCount }) }}
+                        </GsTag>
+                      </div>
+                    </div>
+                    <p class="fb-muted">{{ $t('gainos.findBuyers.outreachRefsDesc') }}</p>
+                    <ul
+                      v-if="outreachReferences.items.length > 0"
+                      class="m-0 grid list-none gap-2 p-0"
+                      data-gs="outreach-refs-list"
+                    >
+                      <li
+                        v-for="item in outreachReferences.items"
+                        :key="item.eventId || `${item.eventType}-${item.occurredAt}`"
+                        class="grid gap-1 rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-3 py-2 text-xs"
+                        data-gs="outreach-ref-item"
+                      >
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <span class="flex flex-wrap items-center gap-1.5">
+                            <GsTag :tone="item.sentiment === 'positive' ? 'success' : 'danger'">
+                              {{
+                                item.sentiment === 'positive'
+                                  ? $t('gainos.findBuyers.outreachRefPositive')
+                                  : $t('gainos.findBuyers.outreachRefNegative')
+                              }}
+                            </GsTag>
+                            <strong>{{ item.companyName || item.domain || $t('gainos.leads.unknownCompany') }}</strong>
+                            <span v-if="item.domain && item.companyName" class="text-[var(--gs-fg-muted)]">
+                              ({{ item.domain }})
+                            </span>
+                          </span>
+                          <span v-if="item.occurredAt" class="text-[var(--gs-fg-subtle)] tabular-nums">
+                            {{ formatDateTime(item.occurredAt) }}
+                          </span>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2 text-[var(--gs-fg-muted)]">
+                          <span>{{ outreachRefEventLabel(item.eventType) }}</span>
+                          <span v-if="item.country">· {{ regionName(item.country) }}</span>
+                          <span v-if="item.industry">· {{ item.industry }}</span>
+                          <span v-if="item.sourceCategory">· {{ outreachRefSourceLabel(item.sourceCategory) }}</span>
+                          <span>· {{ $t('gainos.findBuyers.outreachRefsEvidenceCount', { count: item.evidenceCount }) }}</span>
+                        </div>
+                        <p v-if="sanitizeOutreachDetail(item.detailSummary)" class="m-0 text-[var(--gs-fg-subtle)]">
+                          {{ sanitizeOutreachDetail(item.detailSummary) }}
+                        </p>
+                      </li>
+                    </ul>
+                    <p v-else class="fb-muted" data-gs="outreach-refs-empty">
+                      {{ $t('gainos.findBuyers.outreachRefsEmpty') }}
+                    </p>
+                  </div>
                   <div v-if="feedback?.suggestions?.length" class="profile-stack" data-gs="icp-suggestions">
                     <h3>{{ $t('gainos.findBuyers.suggestionsTitle') }}</h3>
                     <p class="fb-muted">{{ $t('gainos.findBuyers.suggestionsDesc') }}</p>
@@ -1529,7 +1759,7 @@ onMounted(() => {
                       <li v-for="(card, index) in feedback.suggestions" :key="index">{{ card.message }}</li>
                     </ul>
                   </div>
-                  <p v-else-if="!feedbackError && !feedbackSummary?.stats.totalRecorded && !feedbackCounts?.human_accept && !feedbackCounts?.human_reject" class="fb-muted">{{ $t('gainosBuyerJourney.profile.feedbackEmpty') }}</p>
+                  <p v-else-if="!feedbackError && !feedbackSummary?.stats.totalRecorded && !feedbackCounts?.human_accept && !feedbackCounts?.human_reject && !(outreachReferences?.items.length)" class="fb-muted">{{ $t('gainosBuyerJourney.profile.feedbackEmpty') }}</p>
                   <RouterLink :to="{ name: 'Leads', query: { icp: selected.id } }" class="profile-link">
                     {{ $t('gainosBuyerJourney.profile.needsReview') }} <ChevronRight :size="15" aria-hidden="true" />
                   </RouterLink>
@@ -1541,12 +1771,12 @@ onMounted(() => {
       </section>
     </div>
 
-    <!-- 设定买家画像（从公司档案生成初稿） -->
+    <!-- 设定买家画像（从公司档案生成初稿 / E-179 支持无已批事实时用待审事实生成假设预览画像） -->
     <Modal
       v-model:open="createOpen"
       :confirm-loading="creating"
       :ok-button-props="{ disabled: !canCreateIcp }"
-      :ok-text="$t('gainos.findBuyers.generate')"
+      :ok-text="isHypothesisPreviewCreate ? $t('gainos.findBuyers.generateHypothesisPreview') : $t('gainos.findBuyers.generate')"
       :title="$t('gainos.findBuyers.createTitle')"
       :width="680"
       data-gs="icp-create-modal"
@@ -1581,14 +1811,54 @@ onMounted(() => {
             data-gs="icp-create-name"
           />
         </label>
-        <label v-if="orderedCompanies.length > 0" class="fb-field">
-          <span>{{ $t('gainos.findBuyers.createProductLines') }}</span>
-          <Input
-            v-model:value="createProductLines"
-            :placeholder="$t('gainos.findBuyers.createProductLinesHint')"
+        <div v-if="orderedCompanies.length > 0" class="fb-field">
+          <span>
+            {{
+              selectableCreateOfferings.length > 0
+                ? $t('gainos.findBuyers.createProductsSelect')
+                : $t('gainos.findBuyers.createProductLines')
+            }}
+          </span>
+          <div
+            v-if="selectableCreateOfferings.length > 0"
+            class="w-full"
             data-gs="icp-create-products"
-          />
-        </label>
+          >
+            <GsSelect
+              v-model="selectedCreateOfferingIds"
+              :ariaLabel="$t('gainos.findBuyers.createProductsSelect')"
+              :disabled="creating || !canManage"
+              :options="createOfferingOptions"
+              :placeholder="$t('gainos.findBuyers.createProductsSelectHint')"
+              allow-clear
+              class="w-full"
+              max-tag-count="responsive"
+              mode="multiple"
+              option-filter-prop="label"
+              show-search
+            />
+          </div>
+          <template v-else>
+            <div v-if="offeringsCheckError" class="fb-comtrade-chips">
+              <span class="fb-muted" role="alert">{{ $t('gainos.findBuyers.createProductsLoadError') }}</span>
+              <Button size="small" @click="checkApprovedClaims(selectedCompanyId)">
+                {{ $t('gainos.common.retry') }}
+              </Button>
+            </div>
+            <Input
+              v-model:value="createProductLines"
+              :placeholder="$t('gainos.findBuyers.createProductLinesHint')"
+              data-gs="icp-create-products"
+            />
+          </template>
+          <p
+            v-if="selectableCreateOfferings.length > 0 && selectedCreateOfferingIds.length >= MAX_CREATE_PRODUCTS"
+            class="fb-muted"
+            role="status"
+          >
+            {{ $t('gainos.findBuyers.createProductsLimit', { limit: MAX_CREATE_PRODUCTS }) }}
+          </p>
+        </div>
         <label v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ $t('gainos.findBuyers.createTargetMarkets') }}</span>
           <Input
@@ -1680,6 +1950,11 @@ onMounted(() => {
         </Alert>
         <Alert
           v-else-if="approvedClaimCount === 0"
+          :description="
+            hasHypothesisPreviewBasis
+              ? $t('gainos.findBuyers.hypothesisPreviewCreateHint', { pendingCount: pendingClaimCount ?? 0 })
+              : undefined
+          "
           :message="
             isAdmin
               ? $t('gainos.findBuyers.noApprovedFacts')

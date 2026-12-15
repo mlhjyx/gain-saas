@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ComtradeRecommendationBundle } from '@gain-saas/shared';
 
-import { computed, useId } from 'vue';
+import { computed, ref, useId, watch } from 'vue';
 
 import { Check, Plus } from '@vben/icons';
 import { usePreferences } from '@vben/preferences';
@@ -16,9 +16,15 @@ const props = withDefaults(defineProps<{
   anchorPrefix?: string;
   bundle: ComtradeRecommendationBundle | null;
   disabled?: boolean;
+  initialVisible?: number;
   limitReached?: boolean;
   selectedMarkets: readonly string[];
-}>(), { anchorPrefix: 'comtrade' });
+}>(), { anchorPrefix: 'comtrade', initialVisible: 8 });
+
+const expanded = ref(false);
+watch(() => props.bundle, () => {
+  expanded.value = false;
+});
 
 const emit = defineEmits<{
   add: [code: string];
@@ -109,6 +115,13 @@ const rows = computed(() => recommendations.value.map((market) => {
   };
 }));
 
+const visibleRows = computed(() =>
+  expanded.value || props.initialVisible <= 0 ? rows.value : rows.value.slice(0, props.initialVisible),
+);
+const hiddenCount = computed(() =>
+  props.initialVisible > 0 ? Math.max(0, rows.value.length - props.initialVisible) : 0,
+);
+
 function add(code: string): void {
   if (canAdd.value && !selected.value.has(code)) emit('add', code);
 }
@@ -151,7 +164,7 @@ function addAll(): void {
         </p>
         <div class="grid min-w-0 gap-2 @min-[390px]:grid-cols-2 @min-[660px]:grid-cols-3">
           <Button
-            v-for="row in rows"
+            v-for="row in visibleRows"
             :key="row.code"
             :aria-disabled="row.selected || undefined"
             :aria-pressed="row.selected"
@@ -172,6 +185,20 @@ function addAll(): void {
                 <span>{{ row.growth }}</span>
               </span>
             </span>
+          </Button>
+        </div>
+        <div v-if="hiddenCount > 0" class="flex items-center">
+          <Button
+            :data-gs="anchorPrefix + '-expand-more'"
+            size="small"
+            type="link"
+            @click="expanded = !expanded"
+          >
+            {{
+              expanded
+                ? $t('gainosComtrade.collapseMore', { count: initialVisible })
+                : $t('gainosComtrade.expandMore', { count: hiddenCount, total: rows.length })
+            }}
           </Button>
         </div>
         <p class="m-0 text-xs text-[var(--gs-fg-muted)]">{{ $t('gainos.onboarding.comtradeHint') }}</p>

@@ -20,6 +20,7 @@ const QuickConfirmBodySchema = z
   .object({
     sendNow: z.boolean().optional(),
     mailboxId: z.string().uuid().optional(),
+    draftIds: z.array(z.string().uuid()).min(1).max(200).optional(),
   })
   .strict();
 
@@ -125,6 +126,7 @@ export class OutreachSendController {
 
     const confirmation = await this.batches.quickConfirmBatch(req.tenant!, batchId, {
       mailboxId: parsed.data.mailboxId,
+      ...(parsed.data.draftIds ? { draftIds: parsed.data.draftIds } : {}),
     });
     const sendResult = parsed.data.sendNow
       ? await this.sends.sendBatch(req.tenant!, batchId)

@@ -5,11 +5,14 @@ import { type CanActivate, type ExecutionContext, ForbiddenException, Inject, In
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
+import { MemberContactsController } from '../followup/member-contacts.controller.js';
+import { applyMemberLeadPackageAccess } from '../followup/member-lead-access.js';
 import { attachRegistry } from './registry-reference.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
 import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
 import { DiscoveryDispatchWorker } from './discovery-dispatch-worker.js';
-import { EngineHttp } from './engine-http.js';
+import { EngineHttp, UploadStreamTooLargeError } from './engine-http.js';
+import { SELLER_DOCUMENT_MAX_BYTES } from './seller-document-upload.middleware.js';
 import { OnboardingController } from './onboarding.controller.js';
 import { AcquisitionTasksController } from './acquisition-tasks.controller.js';
 import { BFF_ROUTES, PLATFORM_LAWFUL_BASIS, engineRequestBody, injectPlatformLawfulBasis, type BffRoute } from './routes.js';
@@ -170,6 +173,56 @@ export class BffHandler {
     const idempotencyKey = req.get('idempotency-key');
     if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
 
+    if (route.streamUpload) {
+      const abortController = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      res.on?.('close', onResClose);
+      try {
+        const result = await this.engine.uploadStream(
+          tenant,
+          route.method === 'POST' ? 'POST' : 'PUT',
+          fillParams(route.enginePath, params),
+          req,
+          {
+            query,
+            contentType: req.get('content-type') ?? undefined,
+            contentLength: req.get('content-length') ?? undefined,
+            maxBytes: SELLER_DOCUMENT_MAX_BYTES,
+            headers,
+            timeoutMs: route.timeoutMs,
+            signal: abortController.signal,
+          },
+        );
+        if (result.status >= 400) {
+          res.setHeader('Connection', 'close');
+          writeHttpException(req, res, this.engine.clientException(result.status, result.body, result.headers));
+          return;
+        }
+        void this.audit.record({
+          realm: 'tenant',
+          actorId: tenant.userId,
+          workspaceId: tenant.workspaceId,
+          action: 'bff.request',
+          target: route.saasPath,
+          detail: { method: req.method, workspaceId: tenant.workspaceId },
+        });
+        this.publishRealtimeMutation(tenant.workspaceId, route.saasPath, matched.params);
+        res.status(result.status).json(result.body);
+      } catch (err) {
+        if (err instanceof UploadStreamTooLargeError) {
+          res.setHeader('Connection', 'close');
+          writeHttpError(req, res, 413, { error: { code: 'PAYLOAD_TOO_LARGE' } });
+          return;
+        }
+        writeHttpError(req, res, 502);
+      } finally {
+        res.removeListener?.('close', onResClose);
+      }
+      return;
+    }
+
     if (route.stream) {
       const abortController = new AbortController();
       const onResClose = () => {
@@ -196,6 +249,8 @@ export class BffHandler {
         if (disposition) res.setHeader('Content-Disposition', disposition);
         const contentLength = result.headers.get('content-length');
         if (contentLength) res.setHeader('Content-Length', contentLength);
+        const etag = result.headers.get('etag');
+        if (etag) res.setHeader('ETag', etag);
         res.setHeader('Cache-Control', result.headers.get('cache-control') ?? 'no-store');
         res.setHeader('X-Content-Type-Options', result.headers.get('x-content-type-options') ?? 'nosniff');
         if (!result.bodyStream) {
@@ -272,7 +327,12 @@ export class BffHandler {
         return;
       }
       const response = route.saasPath === 'leads/:leadId/package'
-        ? attachRegistry(await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body), params.leadId)
+        ? await applyMemberLeadPackageAccess(
+            this.prisma,
+            tenant,
+            params.leadId,
+            attachRegistry(await withQualifiedDelivery(this.prisma, tenant.workspaceId, params.leadId, result.body), params.leadId),
+          )
         : result.body;
       res.status(result.status).json(response);
     } catch {
@@ -286,7 +346,7 @@ export class BffHandler {
     saasPath: string,
     params: Record<string, string>,
   ): void {
-    if (!this.realtime) return;
+    if (!this.realtime || saasPath.endsWith('/preview')) return;
     if (saasPath.includes('seller-documents')) {
       this.realtime.publish(
         workspaceId,
@@ -339,8 +399,8 @@ export function registerBffMiddleware(
       /^\/api\/purchases(?:\/actions)?\/?$/.test(req.path) ||
       /^\/api\/purchase-forms\/?$/.test(req.path) ||
       /^\/api\/companies\/[^/]+\/content-evidence\/?$/.test(req.path) ||
-      req.path === '/api/followup/engagements' ||
-      req.path.startsWith('/api/followup/engagements/') ||
+      req.path === '/api/followup' ||
+      req.path.startsWith('/api/followup/') ||
       req.path === '/api/channels' ||
       req.path.startsWith('/api/channels/')
     ) {
@@ -374,7 +434,7 @@ export function registerBffMiddleware(
 
 @Module({
   imports: [ConfigModule, PiiCryptoModule, TenantModule, ServiceModule],
-  controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController],
+  controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController, MemberContactsController],
   providers: [
     EngineHttp,
     DiscoveryDispatchService, DiscoveryDispatchWorker,

@@ -25,6 +25,8 @@ import {
 } from './outreach-jurisdiction.js';
 
 export interface OutreachTenant {
+  /** Set only after validating the worker's claimed jobs and workspace principal. */
+  readonly senderActor?: import('../followup/service-principals.service.js').FollowupServiceActor<'outreach_send'>;
   userId: string;
   workspaceId: string;
   role: 'admin' | 'member';
@@ -206,7 +208,7 @@ export class OutreachConsentService {
     if (requiresEngineReview(result)) {
       return {
         allowed: false, jurisdictionPolicy: 'REVIEW_REQUIRED', consentStatus,
-        code: 'JURISDICTION_REVIEW_REQUIRED', message: '当前联系点的收件人及本次用途依据待核，暂不发送',
+        code: 'JURISDICTION_EMBARGOED', message: '该收件人位于制裁禁运国家或地区，禁止发信',
       };
     }
     if (!allowsEmailOutreach(result)) {

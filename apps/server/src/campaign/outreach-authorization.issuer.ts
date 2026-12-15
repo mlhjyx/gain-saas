@@ -74,7 +74,7 @@ export class OutreachAuthorizationIssuer {
   async issue(
     tenant: OutreachIssuerTenant,
     batchId: string,
-    options: { forSend?: boolean } = {},
+    options: { forSend?: boolean; manualSingle?: boolean } = {},
   ) {
     requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
@@ -82,7 +82,7 @@ export class OutreachAuthorizationIssuer {
       const foundBatch = await tx.outreachBatch.findFirst({
         where: { id: batchId, workspaceId: tenant.workspaceId },
         include: {
-          drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
+          drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } }, orderBy: { createdAt: 'asc' } },
           approvals: {
             where: { state: 'APPROVED' },
             orderBy: { decidedAt: 'desc' },
@@ -104,7 +104,10 @@ export class OutreachAuthorizationIssuer {
     if (!batch.contentHash || !approvals.length) {
       conflict('OUTREACH_APPROVAL_MISSING', '批次缺少与当前内容匹配的批准，不能签发授权');
     }
-    const approval = approvals.find((row) => row.expiresAt.getTime() > Date.now());
+    const allowExpiredForManualSingle = options.manualSingle === true;
+    const approval =
+      approvals.find((row) => row.expiresAt.getTime() > Date.now()) ??
+      (allowExpiredForManualSingle ? approvals[0] : undefined);
     if (!approval) {
       conflict('OUTREACH_APPROVAL_EXPIRED', '批准已过期，需重新审批后才能签发授权');
     }
@@ -206,8 +209,12 @@ export class OutreachAuthorizationIssuer {
       const current = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId },
       });
-      if (current?.status !== 'QUEUED' || current.authorizationId !== batch.authorizationId ||
-        current.contentHash !== batch.contentHash || approval.expiresAt.getTime() <= Date.now()) {
+      if (
+        current?.status !== 'QUEUED' ||
+        current.authorizationId !== batch.authorizationId ||
+        current.contentHash !== batch.contentHash ||
+        (!allowExpiredForManualSingle && approval.expiresAt.getTime() <= Date.now())
+      ) {
         conflict('OUTREACH_APPROVAL_CHANGED', '批次的状态、批准或授权已变化，请重新读取后签发');
       }
       if (options.forSend && current.authorizationId) {
@@ -274,7 +281,7 @@ export class OutreachAuthorizationIssuer {
     tx: Prisma.TransactionClient,
     tenant: OutreachIssuerTenant,
     batchId: string,
-    options: { forSend?: boolean } = {},
+    options: { forSend?: boolean; manualSingle?: boolean } = {},
   ) {
     requireOutreachUser(tenant);
     if (!UUID_RE.test(batchId)) notFound();
@@ -283,7 +290,7 @@ export class OutreachAuthorizationIssuer {
     const batch = await tx.outreachBatch.findFirst({
       where: { id: batchId, workspaceId: tenant.workspaceId },
       include: {
-        drafts: { where: { status: { not: 'REJECTED' } }, orderBy: { createdAt: 'asc' } },
+        drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } }, orderBy: { createdAt: 'asc' } },
         approvals: {
           where: { state: 'APPROVED' },
           orderBy: { decidedAt: 'desc' },
@@ -304,7 +311,10 @@ export class OutreachAuthorizationIssuer {
     if (!batch.contentHash || !approvals.length) {
       conflict('OUTREACH_APPROVAL_MISSING', '批次缺少与当前内容匹配的批准，不能签发授权');
     }
-    const approval = approvals.find((row) => row.expiresAt.getTime() > Date.now());
+    const allowExpiredForManualSingle = options.manualSingle === true;
+    const approval =
+      approvals.find((row) => row.expiresAt.getTime() > Date.now()) ??
+      (allowExpiredForManualSingle ? approvals[0] : undefined);
     if (!approval) {
       conflict('OUTREACH_APPROVAL_EXPIRED', '批准已过期，需重新审批后才能签发授权');
     }

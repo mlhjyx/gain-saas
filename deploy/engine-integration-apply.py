@@ -59,8 +59,9 @@ SAAS_ROLE_MAP = {
         "contact-discovery:read",
         "profile:write:formal", "claims:review:formal",
     ],
+    "saas-outreach-reader": ["outreach:dnc:read"],
     "saas-member": [
-        "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write",
+        "outreach:dnc:read", "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write",
     ],
     "saas-discovery-reconciler": ["acquisition:admission:read"],
     "saas-event-consumer": [

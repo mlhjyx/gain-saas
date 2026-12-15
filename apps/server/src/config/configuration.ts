@@ -58,7 +58,7 @@ const schema = z.object({
   COOPERATION_INTENT_RETENTION_ENABLED: z.string().optional(),
   // SD6:design partner 阶段的注册邀请码;不配置 = 不校验(开发期)
   INVITE_CODE: z.string().optional(),
-  JOIN_REQUEST_PENDING_LIMIT: z.coerce.number().int().min(1).max(1000).default(20),
+  JOIN_REQUEST_PENDING_LIMIT: z.coerce.number().int().min(1).max(1000).default(100),
   REGISTER_RATE_LIMIT_IP: z.coerce.number().int().min(1).max(1000).default(5),
   REGISTER_RATE_LIMIT_EMAIL: z.coerce.number().int().min(1).max(1000).default(3),
   REGISTER_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(86_400).default(3600),
@@ -76,7 +76,7 @@ const schema = z.object({
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
   // 触达批次审批 TTL（M2 步 11-2）：超时=拒绝，默认 72h。
-  OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
+  OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(168),
   // 触达发送总开关（M2 步 11-2/11-3）：默认 false，代码级 fail-closed；只有显式打开才允许执行器发送。
   OUTREACH_SEND_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   // 触达 SMTP 出口（M2 步 11-3）：未配置 host/from 时执行器拒绝发送；默认端口/STARTTLS 只是建议值。

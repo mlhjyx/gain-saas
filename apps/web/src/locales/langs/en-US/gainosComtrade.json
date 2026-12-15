@@ -15,5 +15,7 @@
   "import": "Imports {value}",
   "monthlyImport": "Monthly imports {value}",
   "importUnavailable": "Imports unavailable",
-  "growthUnavailable": "YoY unavailable"
+  "growthUnavailable": "YoY unavailable",
+  "expandMore": "Show {count} more markets ({total} total)",
+  "collapseMore": "Show first {count}"
 }

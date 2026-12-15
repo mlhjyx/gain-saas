@@ -50,6 +50,8 @@
   "t0Compliance": {
     "consentRequired": "{country} · Prior opt-in required for cold e-mail",
     "reviewRequired": "{country} · Regional compliance review required",
+    "ukAdvisory": "UK · Allowed to send; please confirm B2B relevance to corporate role",
+    "unknownAdvisory": "Unknown region · Allowed to send; please verify jurisdiction compliance",
     "b2bLi": "{country} · B2B legitimate-interest outreach allowed (opt-out notice required)",
     "ukCorporate": "UK · B2B legitimate-interest outreach allowed (opt-out notice required)",
     "gdprLi": "{country} · EU B2B outreach (opt-out notice required)",

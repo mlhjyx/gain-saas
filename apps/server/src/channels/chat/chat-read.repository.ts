@@ -1,7 +1,28 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { normalizePhoneDigits } from '@gain-saas/shared';
 import type { PoolClient } from 'pg';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
+
+const WHATSAPP_PN_JID_RE = /^([1-9]\d{6,14})(?::[0-9]+)?@(?:s\.whatsapp\.net|c\.us)$/iu;
+const WHATSAPP_LID_JID_RE = /@lid$/iu;
+
+/**
+ * S-114 共用号码解析：从 WhatsApp `sender_identifier` 提取可核对的纯数字手机号。
+ * - 先去掉 JID `@...` 与 `:设备后缀`（如 `49301111111:12@s.whatsapp.net` → `49301111111`），再比纯数字；
+ * - 严格拒绝 `@lid`（不透明 LID 不是手机号，绝不当作手机号匹配）。
+ */
+export function extractWhatsappInboundPhoneDigits(
+  senderIdentifier: string | null | undefined,
+): string | null {
+  if (typeof senderIdentifier !== 'string') return null;
+  const trimmed = senderIdentifier.trim();
+  if (!trimmed || WHATSAPP_LID_JID_RE.test(trimmed)) return null;
+  const jid = WHATSAPP_PN_JID_RE.exec(trimmed);
+  if (jid) return jid[1]!;
+  if (trimmed.includes('@')) return null;
+  return normalizePhoneDigits(trimmed);
+}
 
 export type ChatInboxMapping = {
   workspace_id: string;
@@ -9,6 +30,7 @@ export type ChatInboxMapping = {
   display_name: string;
   connection_status: string;
   chatwoot_inbox_id: string;
+  account_fingerprint?: string | null;
 };
 
 export type ChatConversationRow = {
@@ -20,6 +42,7 @@ export type ChatConversationRow = {
   resource_version: string;
   created_at: Date;
   updated_at: Date;
+  updated_at_cursor?: string;
   last_message_at: Date | null;
   channel_display_name?: string;
   channel_status?: string;
@@ -80,7 +103,8 @@ export class ChatReadRepository {
   async findAccountInbox(workspaceId: string, channelAccountId: string, generation: number): Promise<ChatInboxMapping | null> {
     const { rows: [row] } = await this.database.query<ChatInboxMapping>(`
       SELECT account.workspace_id, account.id AS channel_account_id, account.display_name,
-             account.status AS connection_status, account.chatwoot_inbox_id::text
+             account.status AS connection_status, account.chatwoot_inbox_id::text,
+             account.account_fingerprint
         FROM channels.channel_accounts AS account
        WHERE account.workspace_id = $1 AND account.id = $2
          AND account.provider = 'whatsapp' AND account.connection_generation = $3
@@ -97,6 +121,138 @@ export class ChatReadRepository {
          )
     `, [workspaceId, channelAccountId, generation]);
     return row ?? null;
+  }
+
+  async hasProjectedInboundMessage(workspaceId: string, stableSourceId: string): Promise<boolean> {
+    const { rows: [row] } = await this.database.query<{ exists: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM channels.webhook_receipts
+         WHERE workspace_id = $1 AND source = 'personal_whatsapp_message'
+           AND event_id = $2 AND status = 'projected'
+      ) AS exists
+    `, [workspaceId, stableSourceId]);
+    return row?.exists === true;
+  }
+
+  /**
+   * 原子提交个人 WhatsApp 入站投影：按与解绑/重绑一致的 workspace_bindings 锁顺序重新核对
+   * 账号世代或当前同 Inbox 活动归属，避免并发重绑时将新会话误写到已解绑旧账号。
+   */
+  async commitInboundConversation(input: {
+    workspaceId: string;
+    channelAccountId: string;
+    generation: number;
+    inboxId: number;
+    sender: string;
+    chatwootContactId: number;
+    chatwootConversationId: number;
+    chatwootMessageId: number;
+    sentAt: Date;
+    stableSourceId: string | null;
+  }): Promise<{ conversation: ChatConversationRow; message: ChatMessageRow; resolvedAccountId: string } | null> {
+    return this.database.transaction(async (client) => {
+      const { rows: [binding] } = await client.query<{ status: string; personal_whatsapp_enabled: boolean }>(`
+        SELECT status, personal_whatsapp_enabled
+          FROM channels.workspace_bindings
+         WHERE workspace_id = $1 FOR UPDATE
+      `, [input.workspaceId]);
+      if (!binding || binding.status !== 'active' || !binding.personal_whatsapp_enabled) return null;
+
+      // 优先核对原账号与同代会话；若等待上游期间已完成同空间重绑，则切到当前持有同一 Inbox 的活动账号。
+      const { rows: [current] } = await client.query<{ id: string }>(`
+        SELECT account.id
+          FROM channels.channel_accounts AS account
+         WHERE account.workspace_id = $1 AND account.id = $2
+           AND account.provider = 'whatsapp' AND account.connection_generation = $3
+           AND account.chatwoot_inbox_id = $4 AND account.status = 'connected'
+           AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+           AND EXISTS (
+             SELECT 1 FROM channels.channel_device_sessions
+              WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
+                AND status = 'connected' AND revoked_at IS NULL
+           )
+      `, [input.workspaceId, input.channelAccountId, input.generation, input.inboxId]);
+      let resolvedAccountId = current?.id ?? null;
+      if (!resolvedAccountId) {
+        const { rows: [owner] } = await client.query<{ id: string }>(`
+          SELECT account.id
+            FROM channels.channel_accounts AS account
+           WHERE account.workspace_id = $1 AND account.provider = 'whatsapp'
+             AND account.chatwoot_inbox_id = $2 AND account.status = 'connected'
+             AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+           LIMIT 1
+        `, [input.workspaceId, input.inboxId]);
+        resolvedAccountId = owner?.id ?? null;
+      }
+      if (!resolvedAccountId) return null;
+
+      await client.query(`
+        INSERT INTO channels.personal_conversations
+          (workspace_id, channel_id, sender_identifier, chatwoot_contact_id, chatwoot_conversation_id)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (workspace_id, channel_id, sender_identifier) DO UPDATE
+          SET chatwoot_contact_id = EXCLUDED.chatwoot_contact_id,
+              chatwoot_conversation_id = EXCLUDED.chatwoot_conversation_id,
+              updated_at = now()
+      `, [input.workspaceId, resolvedAccountId, input.sender, input.chatwootContactId, input.chatwootConversationId]);
+
+      const { rows: [conversation] } = await client.query<ChatConversationRow>(`
+        INSERT INTO channels.chat_conversations
+          (id, workspace_id, channel_account_id, chatwoot_conversation_id, inbox_id, status, last_message_at)
+        VALUES (gen_random_uuid(), $1, $2, $3, $4, 'open', $5)
+        ON CONFLICT (workspace_id, chatwoot_conversation_id) DO UPDATE
+          SET channel_account_id = EXCLUDED.channel_account_id,
+              status = EXCLUDED.status,
+              inbox_id = COALESCE(EXCLUDED.inbox_id, channels.chat_conversations.inbox_id),
+              last_message_at = GREATEST(
+                COALESCE(channels.chat_conversations.last_message_at, EXCLUDED.last_message_at),
+                COALESCE(EXCLUDED.last_message_at, channels.chat_conversations.last_message_at)
+              ),
+              resource_version = channels.chat_conversations.resource_version + 1,
+              updated_at = now()
+        RETURNING id, channel_account_id, chatwoot_conversation_id::text, inbox_id::text, status,
+                  resource_version::text, created_at, updated_at, last_message_at
+      `, [input.workspaceId, resolvedAccountId, input.chatwootConversationId, input.inboxId, input.sentAt]);
+      if (!conversation) throw new Error('CHAT_CONVERSATION_UPSERT_FAILED');
+
+      await client.query(`
+        INSERT INTO channels.chat_participants
+          (id, workspace_id, channel_account_id, chatwoot_contact_id, participant_fingerprint,
+           identifier_cipher, key_version)
+        VALUES (gen_random_uuid(), $1, $2, $3, NULL, NULL, NULL)
+        ON CONFLICT (workspace_id, chatwoot_contact_id) DO UPDATE
+          SET channel_account_id = EXCLUDED.channel_account_id,
+              resource_version = channels.chat_participants.resource_version + 1,
+              updated_at = now()
+      `, [input.workspaceId, resolvedAccountId, input.chatwootContactId]);
+
+      const { rows: [message] } = await client.query<ChatMessageRow>(`
+        INSERT INTO channels.chat_messages
+          (id, workspace_id, conversation_id, chatwoot_message_id, direction, delivery_status, sent_at)
+        VALUES (gen_random_uuid(), $1, $2, $3, 'incoming', 'received', $4)
+        ON CONFLICT (workspace_id, chatwoot_message_id) DO UPDATE
+          SET delivery_status = EXCLUDED.delivery_status,
+              direction = EXCLUDED.direction,
+              sent_at = COALESCE(EXCLUDED.sent_at, channels.chat_messages.sent_at),
+              resource_version = channels.chat_messages.resource_version + 1,
+              updated_at = now()
+        RETURNING id, conversation_id, chatwoot_message_id::text, direction, delivery_status,
+                  resource_version::text, sent_at, created_at
+      `, [input.workspaceId, conversation.id, input.chatwootMessageId, input.sentAt]);
+      if (!message) throw new Error('CHAT_MESSAGE_UPSERT_FAILED');
+
+      if (input.stableSourceId) {
+        await client.query(`
+          INSERT INTO channels.webhook_receipts
+            (workspace_id, source, event_id, status, processed_at)
+          VALUES ($1, 'personal_whatsapp_message', $2, 'projected', now())
+          ON CONFLICT (workspace_id, source, event_id) DO UPDATE
+            SET status = 'projected', processed_at = now(), updated_at = now()
+        `, [input.workspaceId, input.stableSourceId]);
+      }
+
+      return { conversation, message, resolvedAccountId };
+    });
   }
 
   async claimReceipt(input: {
@@ -231,7 +387,8 @@ export class ChatReadRepository {
         (id, workspace_id, channel_account_id, chatwoot_conversation_id, inbox_id, status, last_message_at)
       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
       ON CONFLICT (workspace_id, chatwoot_conversation_id) DO UPDATE
-        SET status = EXCLUDED.status,
+        SET channel_account_id = EXCLUDED.channel_account_id,
+            status = EXCLUDED.status,
             inbox_id = COALESCE(EXCLUDED.inbox_id, channels.chat_conversations.inbox_id),
             last_message_at = GREATEST(
               COALESCE(channels.chat_conversations.last_message_at, EXCLUDED.last_message_at),
@@ -289,7 +446,8 @@ export class ChatReadRepository {
          identifier_cipher, key_version)
       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
       ON CONFLICT (workspace_id, chatwoot_contact_id) DO UPDATE
-        SET resource_version = channels.chat_participants.resource_version + 1, updated_at = now()
+        SET channel_account_id = EXCLUDED.channel_account_id,
+            resource_version = channels.chat_participants.resource_version + 1, updated_at = now()
     `, [input.workspaceId, input.channelAccountId, input.chatwootContactId,
       input.fingerprint, input.identifierCipher, input.keyVersion]);
   }
@@ -317,20 +475,28 @@ export class ChatReadRepository {
     `, [workspaceId, conversationId, sentAt]);
   }
 
-  async listConversations(workspaceId: string, limit: number, before: Date | null): Promise<ChatConversationRow[]> {
+  async listConversations(
+    workspaceId: string,
+    limit: number,
+    before: { updatedAtText: string; id: string | null } | null,
+  ): Promise<ChatConversationRow[]> {
     const { rows } = await this.database.query<ChatConversationRow>(`
       SELECT conversation.id, conversation.channel_account_id, conversation.chatwoot_conversation_id::text,
              conversation.inbox_id::text, conversation.status, conversation.resource_version::text,
-             conversation.created_at, conversation.updated_at, conversation.last_message_at,
+             conversation.created_at, conversation.updated_at,
+             to_char(conversation.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_cursor,
+             conversation.last_message_at,
              account.display_name AS channel_display_name, account.status AS channel_status
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id
        WHERE conversation.workspace_id = $1
-         AND ($3::timestamptz IS NULL OR conversation.updated_at < $3)
+         AND ($3::timestamptz IS NULL
+           OR conversation.updated_at < $3::timestamptz
+           OR (conversation.updated_at = $3::timestamptz AND $4::uuid IS NOT NULL AND conversation.id < $4::uuid))
        ORDER BY conversation.updated_at DESC, conversation.id DESC
        LIMIT $2
-    `, [workspaceId, limit, before]);
+    `, [workspaceId, limit, before?.updatedAtText ?? null, before?.id ?? null]);
     return rows;
   }
 
@@ -458,16 +624,20 @@ export class ChatReadRepository {
   async conversationPeerMapping(workspaceId: string, conversationId: string): Promise<{
     channel_account_id: string; connection_generation: string; account_status: string;
     session_status: string | null; peer_identifier: string | null;
+    conversation_inbox_id: string | null; account_inbox_id: string | null;
   } | null> {
     const { rows: [row] } = await this.database.query<{
       channel_account_id: string; connection_generation: string; account_status: string;
       session_status: string | null; peer_identifier: string | null;
+      conversation_inbox_id: string | null; account_inbox_id: string | null;
     }>(`
       SELECT conversation.channel_account_id,
              account.connection_generation::text,
              account.status AS account_status,
              session.status AS session_status,
-             personal.sender_identifier AS peer_identifier
+             personal.sender_identifier AS peer_identifier,
+             conversation.inbox_id::text AS conversation_inbox_id,
+             account.chatwoot_inbox_id::text AS account_inbox_id
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id
@@ -484,6 +654,126 @@ export class ChatReadRepository {
        WHERE conversation.workspace_id = $1 AND conversation.id = $2
     `, [workspaceId, conversationId]);
     return row ?? null;
+  }
+
+  /**
+   * S-114：核实当前工作空间内是否存在客户主动发来的 WhatsApp 原会话（至少一条 incoming 消息），
+   * 严格绑定到真正发来消息的来信号码与会话：
+   * 1) 只有来信会话的 sender_identifier 规范数字与目标 phoneDigits 完全一致时，matchedByPhone 才为 true；
+   * 2) 若号码未命中，但该线索确实关联了一条已有来信的 WhatsApp 原会话，则仅返回 matchedByPhone=false
+   *    及原会话来信号码，供上层明确禁用对外发起并提示号码不一致，绝不对未联系过的号码放行首条消息。
+   */
+  async findVerifiedInboundWhatsapp(
+    workspaceId: string,
+    input: { leadId?: string | null; phoneDigits?: string | null },
+  ): Promise<{
+    matchedByPhone: boolean;
+    conversationId: string;
+    lastInboundAt: Date;
+    inboundPhoneDigits: string | null;
+  } | null> {
+    if (!this.configured) return null;
+    const leadId = input.leadId?.trim() || null;
+    const phoneDigits = input.phoneDigits?.trim() || null;
+    if (!leadId && !phoneDigits) return null;
+
+    if (phoneDigits) {
+      const { rows } = await this.database.query<{
+        conversation_id: string;
+        last_inbound_at: Date | string;
+        sender_identifier: string;
+      }>(`
+        SELECT conversation.id AS conversation_id,
+               MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
+               personal.sender_identifier AS sender_identifier
+          FROM channels.chat_conversations AS conversation
+          JOIN channels.channel_accounts AS account
+            ON account.workspace_id = conversation.workspace_id
+           AND account.id = conversation.channel_account_id
+           AND account.provider = 'whatsapp'
+           AND account.unbound_at IS NULL
+          JOIN channels.chat_messages AS msg
+            ON msg.workspace_id = conversation.workspace_id
+           AND msg.conversation_id = conversation.id
+           AND msg.direction = 'incoming'
+          JOIN channels.personal_conversations AS personal
+            ON personal.workspace_id = conversation.workspace_id
+           AND personal.channel_id = conversation.channel_account_id
+           AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
+           AND personal.sender_identifier !~* '@lid$'
+           AND regexp_replace(
+                 split_part(split_part(personal.sender_identifier, '@', 1), ':', 1),
+                 '[^0-9]', '', 'g'
+               ) = $2
+         WHERE conversation.workspace_id = $1
+         GROUP BY conversation.id, personal.sender_identifier
+         ORDER BY last_inbound_at DESC
+         LIMIT 10
+      `, [workspaceId, phoneDigits]);
+
+      for (const phoneRow of rows) {
+        const extracted = extractWhatsappInboundPhoneDigits(phoneRow.sender_identifier);
+        if (extracted && extracted === phoneDigits) {
+          const at =
+            phoneRow.last_inbound_at instanceof Date
+              ? phoneRow.last_inbound_at
+              : new Date(phoneRow.last_inbound_at);
+          return {
+            matchedByPhone: true,
+            conversationId: phoneRow.conversation_id,
+            lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
+            inboundPhoneDigits: extracted,
+          };
+        }
+      }
+    }
+
+    if (!leadId) return null;
+
+    const { rows: [leadRow] } = await this.database.query<{
+      conversation_id: string;
+      last_inbound_at: Date | string;
+      sender_identifier: string | null;
+    }>(`
+      SELECT conversation.id AS conversation_id,
+             MAX(COALESCE(msg.sent_at, msg.created_at)) AS last_inbound_at,
+             MAX(personal.sender_identifier) AS sender_identifier
+        FROM channels.chat_conversations AS conversation
+        JOIN channels.channel_accounts AS account
+          ON account.workspace_id = conversation.workspace_id
+         AND account.id = conversation.channel_account_id
+         AND account.provider = 'whatsapp'
+         AND account.unbound_at IS NULL
+        JOIN channels.chat_messages AS msg
+          ON msg.workspace_id = conversation.workspace_id
+         AND msg.conversation_id = conversation.id
+         AND msg.direction = 'incoming'
+        JOIN channels.chat_context_links AS link
+          ON link.workspace_id = conversation.workspace_id
+         AND link.conversation_id = conversation.id
+         AND link.kind = 'lead'
+         AND LOWER(link.reference_id) = LOWER($2)
+        LEFT JOIN channels.personal_conversations AS personal
+          ON personal.workspace_id = conversation.workspace_id
+         AND personal.channel_id = conversation.channel_account_id
+         AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
+       WHERE conversation.workspace_id = $1
+       GROUP BY conversation.id
+       ORDER BY last_inbound_at DESC
+       LIMIT 1
+    `, [workspaceId, leadId]);
+
+    if (!leadRow) return null;
+    const at =
+      leadRow.last_inbound_at instanceof Date
+        ? leadRow.last_inbound_at
+        : new Date(leadRow.last_inbound_at);
+    return {
+      matchedByPhone: false,
+      conversationId: leadRow.conversation_id,
+      lastInboundAt: Number.isNaN(at.getTime()) ? new Date(0) : at,
+      inboundPhoneDigits: extractWhatsappInboundPhoneDigits(leadRow.sender_identifier),
+    };
   }
 }
 

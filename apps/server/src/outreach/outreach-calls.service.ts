@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -48,6 +49,30 @@ export const CALL_OBJECTION_CODES = [
 ] as const;
 
 const MAX_BASIS_VALID_DAYS = 90;
+export const CALL_LONG_DURATION_THRESHOLD_SECONDS = 7200;
+export const CALL_MAX_DURATION_SECONDS = 86400;
+
+export function buildCallRelevancePrefill(input: {
+  companyName: string;
+  contactRole?: string | null;
+  triggerType: string;
+  triggerEvidence?: Record<string, unknown> | null;
+}): string {
+  const parts = [input.companyName.trim()];
+  if (input.contactRole?.trim()) parts.push(input.contactRole.trim());
+  parts.push(`触发依据: ${input.triggerType}`);
+  const evidence = input.triggerEvidence ?? {};
+  const source =
+    typeof evidence.summary === 'string' && evidence.summary.trim()
+      ? evidence.summary.trim()
+      : typeof evidence.url === 'string' && evidence.url.trim()
+        ? evidence.url.trim()
+        : typeof evidence.booth === 'string' && evidence.booth.trim()
+          ? `展位 ${evidence.booth.trim()}`
+          : '';
+  if (source) parts.push(source);
+  return parts.join(' / ').slice(0, 2000);
+}
 
 export interface CallBasisInput {
   contactRef: unknown;
@@ -56,7 +81,9 @@ export interface CallBasisInput {
   contactRole?: unknown;
   triggerType: unknown;
   triggerEvidence: unknown;
-  relevanceStatement: unknown;
+  relevanceStatement?: unknown;
+  prefilledFromFacts?: unknown;
+  relevanceConfirmed?: unknown;
   collectedSourceUrl: unknown;
   collectedAt: unknown;
   validUntil?: unknown;
@@ -70,6 +97,7 @@ export interface CallAttemptInput {
   startedAt?: unknown;
   endedAt?: unknown;
   durationSeconds?: unknown;
+  confirmLongDuration?: unknown;
   outcome: unknown;
   objectionCode?: unknown;
   notesHash?: unknown;
@@ -150,10 +178,23 @@ export class OutreachCallsService {
     ) {
       invalid('triggerEvidence 必须是非空对象（url/capturedAt/booth/formSubmissionId 等）');
     }
-    const relevanceStatement =
+    let relevanceStatement =
       typeof input.relevanceStatement === 'string' ? input.relevanceStatement.trim() : '';
-    if (relevanceStatement.length < 20 || relevanceStatement.length > 2000) {
-      invalid('relevanceStatement 必须逐条手写（20–2000 字），不能用模板句');
+    const prefilledFromFacts = input.prefilledFromFacts === true;
+    const relevanceConfirmed = input.relevanceConfirmed === true;
+    if (!relevanceStatement && prefilledFromFacts) {
+      if (!relevanceConfirmed) {
+        invalid('使用线索事实预填相关性说明时，必须经人工确认（relevanceConfirmed=true）');
+      }
+      relevanceStatement = buildCallRelevancePrefill({
+        companyName,
+        contactRole,
+        triggerType,
+        triggerEvidence: input.triggerEvidence as Record<string, unknown>,
+      });
+    }
+    if (!relevanceStatement || relevanceStatement.length > 2000) {
+      invalid('relevanceStatement 必填且不超过 2000 字');
     }
     const collectedSourceUrl =
       typeof input.collectedSourceUrl === 'string' ? input.collectedSourceUrl.trim() : '';
@@ -365,8 +406,20 @@ export class OutreachCallsService {
     let durationSeconds: number | null = null;
     if (input.durationSeconds !== undefined && input.durationSeconds !== null) {
       const parsed = Number(input.durationSeconds);
-      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 7200) {
-        invalid('durationSeconds 必须是 0..7200 的整数');
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > CALL_MAX_DURATION_SECONDS) {
+        invalid(`durationSeconds 必须是 0..${CALL_MAX_DURATION_SECONDS} 的整数`);
+      }
+      if (parsed > CALL_LONG_DURATION_THRESHOLD_SECONDS && input.confirmLongDuration !== true) {
+        throw new UnprocessableEntityException({
+          error: {
+            code: 'OUTREACH_CALL_DURATION_CONFIRMATION_REQUIRED',
+            message: '通话时长超过 2 小时（7200 秒），请二次确认无误后携带 confirmLongDuration=true 提交',
+            details: {
+              durationSeconds: parsed,
+              thresholdSeconds: CALL_LONG_DURATION_THRESHOLD_SECONDS,
+            },
+          },
+        });
       }
       durationSeconds = parsed;
     }

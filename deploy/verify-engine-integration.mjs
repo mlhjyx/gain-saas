@@ -60,27 +60,40 @@ function getJson(url, caPath) {
 
 async function mint(role, workspaceId) {
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ workspace: workspaceId, roles: [role] })
+  // saas-outreach-reader 是后台发送作业的服务身份：引擎要求 service_kind=outreach_send、sub 为 UUID（与 engine-token.signer.ts 的 mintDncReader 一致）。
+  const isDncReader = role === 'saas-outreach-reader';
+  const claims = isDncReader
+    ? { workspace: workspaceId, roles: [role], service_kind: 'outreach_send' }
+    : { workspace: workspaceId, roles: [role] };
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'RS256', kid })
     .setIssuer(issuer)
     .setAudience(audience)
-    .setSubject(role)
+    .setSubject(isDncReader ? crypto.randomUUID() : role)
     .setJti(crypto.randomUUID())
     .setIssuedAt(now)
     .setExpirationTime(now + 60)
     .sign(privateKey);
 }
 
-async function call(role, path, workspaceId) {
+async function call(role, path, workspaceId, init = {}) {
   const token = await mint(role, workspaceId);
+  const headers = { authorization: `Bearer ${token}` };
+  let body;
+  if (init.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    body = JSON.stringify(init.body);
+  }
   const response = await fetch(`${ENGINE}${path}`, {
-    headers: { authorization: `Bearer ${token}` },
+    method: init.method ?? 'GET',
+    headers,
+    body,
     signal: AbortSignal.timeout(15_000),
   });
   const text = await response.text();
-  let body;
-  try { body = JSON.parse(text); } catch { body = text.slice(0, 200); }
-  return { status: response.status, body };
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = text.slice(0, 200); }
+  return { status: response.status, body: parsed };
 }
 
 const PRIVATE_JWK_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k'];
@@ -137,6 +150,27 @@ if (workspaceId) {
   const memberAck = await call('saas-member', '/api/v1/events?limit=1', workspaceId);
   report('saas-member 无 personal-data:read(应被拒)', memberAck.status === 403,
     `HTTP ${memberAck.status} ${memberAck.body?.error?.code ?? ''}`);
+
+  const memberDnc = await call('saas-member', '/api/v1/outreach/dnc/check', workspaceId, {
+    method: 'POST',
+    body: { emails: ['verify-probe@example.invalid'] },
+  });
+  report('saas-member 以 outreach:dnc:read 只读查询禁联', memberDnc.status === 200,
+    `HTTP ${memberDnc.status}${memberDnc.body?.error ? ` ${memberDnc.body.error.code}` : ''}`);
+
+  const readerDnc = await call('saas-outreach-reader', '/api/v1/outreach/dnc/check', workspaceId, {
+    method: 'POST',
+    body: { emails: ['verify-probe@example.invalid'] },
+  });
+  report('saas-outreach-reader 以 outreach:dnc:read 只读查询禁联', readerDnc.status === 200,
+    `HTTP ${readerDnc.status}${readerDnc.body?.error ? ` ${readerDnc.body.error.code}` : ''}`);
+
+  const readerWrite = await call('saas-outreach-reader', '/api/v1/outreach/dnc/workspace/suppress', workspaceId, {
+    method: 'POST',
+    body: { type: 'email', value: 'verify-probe@example.invalid' },
+  });
+  report('saas-outreach-reader 写入禁联应被拒', readerWrite.status === 403,
+    `HTTP ${readerWrite.status} ${readerWrite.body?.error?.code ?? ''}`);
 
   // M4: saas-admin 的窄 scope contact-discovery:read 必须能读 canonical 公司详情；
   // 该断言在引擎发布 scope 并应用 role map 后才应转绿。

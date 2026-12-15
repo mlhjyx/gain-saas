@@ -110,14 +110,29 @@ function primaryStatusText(item: UploadQueueItem): string {
       return $t('gainosOb.uploadQueue.statusInterrupted');
     case 'committing':
       return $t('gainosOb.uploadQueue.statusCommitting');
-    case 'parsing_priority':
+    case 'parsing_priority': {
+      const total = item.parsedMeta?.totalPages;
+      const completed = item.parsedMeta?.completedPages ?? item.parsedMeta?.parsedPages;
+      if (typeof total === 'number' && total > 0 && typeof completed === 'number' && completed >= 0) {
+        return $t('gainosOb.uploadQueue.statusReadingPages', {
+          completed: Math.min(completed, total),
+          total,
+        });
+      }
       if (item.parseQueueState === 'retrying') return $t('gainosOb.uploadQueue.statusParseRetryQueued');
       if (item.parseQueueState === 'waiting') return $t('gainosOb.uploadQueue.statusParseQueued');
       return $t('gainosOb.uploadQueue.statusParsingPriority');
+    }
     case 'priority_ready': {
-      const parsed = item.parsedMeta?.parsedPages ?? 15;
-      const total = item.parsedMeta?.totalPages ?? parsed;
-      return $t('gainosOb.uploadQueue.statusPriorityReady', { parsed, total });
+      const total = item.parsedMeta?.totalPages;
+      const completed = item.parsedMeta?.completedPages ?? item.parsedMeta?.parsedPages ?? 15;
+      if (typeof total === 'number' && total > 0) {
+        return $t('gainosOb.uploadQueue.statusReadingPages', {
+          completed: Math.min(completed, total),
+          total,
+        });
+      }
+      return $t('gainosOb.uploadQueue.statusPriorityReady', { parsed: completed, total: completed });
     }
     case 'ready': {
       const total = item.parsedMeta?.totalPages;
@@ -422,18 +437,35 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
             v-if="
               item.status === 'uploading' ||
               item.status === 'committing' ||
+              item.status === 'priority_ready' ||
               (item.status === 'parsing_priority' && item.parseQueueState === null)
             "
             class="gs-uq-bar"
           >
             <div
               :class="{
-                'is-indeterminate': item.status === 'committing' || item.status === 'parsing_priority',
+                'is-indeterminate':
+                  item.status === 'committing' ||
+                  (item.status === 'parsing_priority' && !(item.parsedMeta?.totalPages && item.parsedMeta.totalPages > 0)),
               }"
               :style="
                 item.status === 'uploading'
                   ? { width: `${Math.max(4, item.percent)}%` }
-                  : undefined
+                  : item.parsedMeta?.totalPages && item.parsedMeta.totalPages > 0
+                    ? {
+                        width: `${Math.max(
+                          6,
+                          Math.min(
+                            100,
+                            Math.round(
+                              (((item.parsedMeta.completedPages ?? item.parsedMeta.parsedPages ?? 0) /
+                                item.parsedMeta.totalPages) *
+                                100),
+                            ),
+                          ),
+                        )}%`,
+                      }
+                    : undefined
               "
               class="gs-uq-bar__fill"
             ></div>

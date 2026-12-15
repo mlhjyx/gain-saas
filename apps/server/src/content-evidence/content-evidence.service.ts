@@ -3,6 +3,7 @@ import { ConflictException, Injectable, ServiceUnavailableException } from '@nes
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { PrismaService } from '../shared/prisma.service.js';
+import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 import type { DraftSource } from '../followup/draft-source.js';
 
 const snapshotSchema = z.object({
@@ -66,6 +67,25 @@ export async function emailAttachments(tx: Prisma.TransactionClient, workspaceId
   return parsed.data.attachments;
 }
 
+export function staleEvidence(): never {
+  throw new ConflictException({ error: {
+    code: 'CONTENT_EVIDENCE_STALE',
+    message: '草稿依赖的事实或产品版本已失效。请重新生成并新建邮件，原稿仍保留。',
+  } });
+}
+
+async function emailBinding(tx: Prisma.TransactionClient, workspaceId: string, id: string) {
+  const row = await tx.contentEvidenceDraft.findFirst({
+    where: { workspaceId, actionKey: 'email:' + id },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { companyId: true, snapshot: true },
+  });
+  if (!row) return null;
+  const parsed = snapshotSchema.safeParse(row.snapshot);
+  if (!parsed.success) staleEvidence();
+  return { companyId: row.companyId, ...parsed.data };
+}
+
 function invalid(): never {
   throw new ConflictException({ error: {
     code: 'CONTENT_EVIDENCE_REQUIRED',
@@ -115,12 +135,83 @@ function plainSubjectSupported(subject: string, body: string) {
 export class ContentEvidenceService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async bind(actor: Actor, action: Action, reference?: string, source?: DraftSource, transaction?: Prisma.TransactionClient, legacyOfferingIds: readonly string[] = []) {
+  private async assertActorAuthorized(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    actorId: string,
+    purpose: Action['purpose'],
+    actionId: string,
+  ) {
+    const member = await tx.membership.findFirst({
+      where: {
+        workspaceId,
+        userId: actorId,
+        status: 'active',
+        user: { status: 'active' },
+        workspace: { status: 'ACTIVE' },
+        ...(purpose === 'social' ? { role: 'admin' } : {}),
+      },
+      select: { id: true, role: true },
+    });
+    if (!member) invalid();
+    if (purpose === 'email' && member.role !== 'admin') {
+      const touch = await tx.followupTouch.findUnique({
+        where: { workspaceId_draftId: { workspaceId, draftId: actionId } },
+        select: {
+          engagementId: true,
+          delivery: {
+            select: {
+              leadId: true,
+              engagement: { select: { buyerCompanyId: true } },
+            },
+          },
+        },
+      });
+      if (!touch) invalid();
+      const assignment = await resolveMemberLeadAssignment(tx, workspaceId, actorId, {
+        leadId: touch.delivery.leadId,
+        buyerCompanyId: touch.delivery.engagement.buyerCompanyId,
+      });
+      if (!assignment.assigned || !assignment.engagementIds.includes(touch.engagementId)) invalid();
+    }
+  }
+
+  async previousEmailClaims(workspaceId: string, draftId: string) {
+    const prior = await this.prisma.withWorkspace(workspaceId, tx => emailBinding(tx, workspaceId, draftId));
+    return prior?.evidenceIds ?? [];
+  }
+
+  async bind(
+    actor: Actor, action: Action, reference?: string, source?: DraftSource,
+    transaction?: Prisma.TransactionClient, legacyOfferingIds: readonly string[] = [],
+    review?: z.infer<typeof snapshotSchema> & { reviewedTextHash: string },
+  ) {
     const { workspaceId, userId } = actor;
     const { purpose, text, id, target, attachments } = action;
     const actionKey = purpose + ':' + id;
     const textHash = digest(text.trim());
     const save = async (tx: Prisma.TransactionClient) => {
+      await this.assertActorAuthorized(tx, workspaceId, userId, purpose, id);
+      if (!plainSubjectSupported(action.subject ?? '', text)) invalid();
+      // Re-read under the caller's batch lock, including explicit picker edits.
+      // A concurrent edit or a re-approved version must not replace old proof.
+      const prior = purpose === 'email' ? await emailBinding(tx, workspaceId, id) : null;
+      const preserve = (companyId: string, next: z.infer<typeof snapshotSchema>) => {
+        if (prior && (prior.companyId !== companyId || prior.evidenceIds.some(key =>
+          !next.evidenceIds.includes(key) || prior.versions[key] !== next.versions[key] ||
+          prior.fingerprints[key] !== next.fingerprints[key]))) staleEvidence();
+      };
+      if (purpose === 'email' && !reference) {
+        if (!source || source.workspaceId !== workspaceId || !review || review.reviewedTextHash !== textHash ||
+            !snapshotSchema.safeParse(review).success ||
+            review.scopeHash !== digest([source.sellerCompanyId, [...review.offeringIds].sort()])) invalid();
+        preserve(source.sellerCompanyId, review);
+        await tx.contentEvidenceDraft.create({ data: {
+          workspaceId, actorId: userId, companyId: source.sellerCompanyId, purpose, textHash, actionKey,
+          snapshot: { ...review, targetHash: digest(target), attachmentHash: digest(attachments) },
+        } });
+        return true;
+      }
       const query = { workspaceId, actorId: userId, purpose, actionKey: null, textHash };
       const allowed = { path: ['allowed'], equals: true };
       const findDraft = (hash: string) => tx.contentEvidenceDraft.findFirst({
@@ -130,31 +221,19 @@ export class ContentEvidenceService {
       const paragraph = withoutSalutation(text);
       const draft = await findDraft(textHash) ??
         (purpose === 'email' && paragraph && paragraph !== text.trim() ? await findDraft(digest(paragraph)) : null);
-      if (!plainSubjectSupported(action.subject ?? '', text)) invalid();
       if (!draft) {
         if (reference || material(text, purpose) ||
             await tx.contentEvidenceDraft.findFirst({
               where: { workspaceId, actionKey: null, textHash },
               select: { id: true },
             })) invalid();
-        const prior = await tx.contentEvidenceDraft.findFirst({
-          where: { workspaceId, actionKey }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        });
-        if (prior) {
-          if (purpose !== 'email' || !transaction || attachments == null ||
-              !Array.isArray(attachments) || attachments.length > 0 || material(action.subject ?? '')) invalid();
-          // An explicit draft edit may remove all product content. Retain a
-          // record invalidating the old binding instead of erasing its history.
-          await tx.contentEvidenceDraft.create({ data: {
-            workspaceId, actorId: userId, companyId: prior.companyId, purpose, textHash, actionKey,
-            snapshot: { plain: true, previousId: prior.id, targetHash: digest(target), attachmentHash: digest(attachments) },
-          } });
-        }
+        if (await tx.contentEvidenceDraft.findFirst({ where: { workspaceId, actionKey } })) invalid();
         return;
       }
       const parsed = snapshotSchema.safeParse(draft.snapshot);
       if (!parsed.success) invalid();
       const snapshot = parsed.data;
+      preserve(draft.companyId, snapshot);
       // A pasted body can be identical for two sellers or two models.
       // Do not select a product by recency when the scope is ambiguous.
       if (!reference && await tx.contentEvidenceDraft.findFirst({
@@ -182,26 +261,12 @@ export class ContentEvidenceService {
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
       if (!row) return null;
-      const member = await tx.membership.findFirst({
-        where: { workspaceId, userId: row.actorId, status: 'active', user: { status: 'active' },
-          workspace: { status: 'ACTIVE' }, ...(purpose === 'whatsapp' ? {} : { role: 'admin' }) },
-        select: { id: true },
-      });
-      if (!member) invalid();
+      await this.assertActorAuthorized(tx, workspaceId, row.actorId, purpose, id);
       return row;
     });
-    // Apply the same claim checks to historical outreach emails as to new plain drafts.
+    // Legacy unbound emails and plain edit markers cannot prove a current revision.
     if (!binding) {
-      if (action.required || (purpose === 'email' &&
-          (material(text, purpose) || !plainSubjectSupported(action.subject ?? '', text)))) invalid();
-      return;
-    }
-    const plain = z.object({ plain: z.literal(true), previousId: z.uuid(), targetHash: z.string(), attachmentHash: z.string() })
-      .safeParse(binding.snapshot);
-    if (plain.success) {
-      if (purpose !== 'email' || binding.purpose !== purpose || material(text) || material(action.subject ?? '') ||
-          digest(text.trim()) !== binding.textHash || plain.data.targetHash !== digest(target) ||
-          plain.data.attachmentHash !== digest(attachments)) invalid();
+      if (action.required || purpose === 'email') invalid();
       return;
     }
     const parsed = snapshotSchema.safeParse(binding.snapshot);

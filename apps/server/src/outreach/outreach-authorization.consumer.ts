@@ -117,6 +117,7 @@ export class OutreachAuthorizationConsumer {
     batch: OutreachAuthorizationBatch,
     drafts: ReadonlyArray<OutreachAuthorizationDraft>,
     pendingDraftIds: ReadonlyArray<string>,
+    options: { ignoreExpiry?: boolean } = {},
   ): Promise<OutreachAuthorizationGrant> {
     const pendingCount = pendingDraftIds.length;
     if (!batch.authorizationId || !UUID_RE.test(batch.authorizationId)) {
@@ -140,7 +141,7 @@ export class OutreachAuthorizationConsumer {
       reject('CAMPAIGN_AUTHORIZATION_INVALID', `执行授权状态为 ${row.state}，不可用`);
     }
     const now = Date.now();
-    if (row.expiresAt.getTime() <= now) {
+    if (!options.ignoreExpiry && row.expiresAt.getTime() <= now) {
       reject('CAMPAIGN_AUTHORIZATION_EXPIRED', '执行授权已过期，需重新签发');
     }
     if (batch.campaignId && row.campaignId !== batch.campaignId) {
@@ -194,7 +195,7 @@ export class OutreachAuthorizationConsumer {
         `批次规模超过授权 caps.batchMax ${action.caps.batchMax}`,
       );
     }
-    if (action.schedule) {
+    if (action.schedule && !options.ignoreExpiry) {
       const notBefore = Date.parse(action.schedule.notBefore);
       const notAfter = Date.parse(action.schedule.notAfter);
       if (now < notBefore || now >= notAfter) {
@@ -276,6 +277,7 @@ export class OutreachAuthorizationConsumer {
     tenant: OutreachTenant,
     grant: OutreachAuthorizationGrant,
     draftId: string,
+    options: { ignoreExpiry?: boolean } = {},
   ): Promise<number> {
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await tx.$executeRaw?.(Prisma.sql`
@@ -293,10 +295,10 @@ export class OutreachAuthorizationConsumer {
         reject('CAMPAIGN_AUTHORIZATION_INVALID', '执行授权已不可用，拒绝发送');
       }
       const now = Date.now();
-      if (Math.min(grant.expiresAt.getTime(), current.expiresAt.getTime()) <= now) {
+      if (!options.ignoreExpiry && Math.min(grant.expiresAt.getTime(), current.expiresAt.getTime()) <= now) {
         reject('CAMPAIGN_AUTHORIZATION_EXPIRED', '执行授权在发送过程中过期，拒绝继续发送');
       }
-      if (grant.action.schedule && (
+      if (!options.ignoreExpiry && grant.action.schedule && (
         now < Date.parse(grant.action.schedule.notBefore) ||
         now >= Date.parse(grant.action.schedule.notAfter)
       )) {
@@ -320,7 +322,7 @@ export class OutreachAuthorizationConsumer {
           id: grant.authorizationId,
           workspaceId: tenant.workspaceId,
           state: 'ISSUED',
-          expiresAt: { gt: new Date(now) },
+          ...(options.ignoreExpiry ? {} : { expiresAt: { gt: new Date(now) } }),
           uses: { lt: current.maxUses },
         },
         data: { uses: { increment: 1 } },

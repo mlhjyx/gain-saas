@@ -48,6 +48,7 @@ import LeadCard from './lead-card.vue';
 import LeadCompactTable from './lead-compact-table.vue';
 import LeadQuickDrawer from './lead-quick-drawer.vue';
 import LeadReviewQueue from './lead-review-queue.vue';
+import { leadNeedsContact } from './qualification-reasons';
 
 defineOptions({ name: 'Leads' });
 
@@ -188,8 +189,21 @@ const REJECT_CODES = [
 ] as const;
 const ACCEPT_CODES = ['GOOD_FIT', 'WILL_FOLLOW_UP', 'OTHER'] as const;
 
+function missingContactFromRoute(): boolean {
+  const raw = route.query.missingContact;
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  return val === '1' || val === 'true';
+}
+
 const activeQueue = ref<string>(queueFromRoute() ?? 'needs_review');
+const explicitQueueChosen = ref<boolean>(queueFromRoute() !== null);
 const activeStatus = ref<string>(statusFromRoute());
+const missingContactOnly = ref<boolean>(activeQueue.value === 'needs_review' && missingContactFromRoute());
+
+function selectQueue(next: string): void {
+  explicitQueueChosen.value = true;
+  activeQueue.value = next;
+}
 const leads = ref<Lead[]>([]);
 const searchQuery = ref(queryTextFromRoute());
 
@@ -206,12 +220,15 @@ function syncFiltersToUrl(): void {
   if (activeView.value !== 'list') return;
   const nextQuery: Record<string, string> = {};
   for (const [k, v] of Object.entries(route.query)) {
-    if (['icp', 'q', 'queue', 'status'].includes(k)) continue;
+    if (['icp', 'missingContact', 'q', 'queue', 'status'].includes(k)) continue;
     const single = Array.isArray(v) ? v[0] : v;
     if (typeof single === 'string' && single) nextQuery[k] = single;
   }
   if (activeQueue.value && (activeQueue.value !== 'needs_review' || route.query.queue !== undefined)) {
     nextQuery.queue = activeQueue.value;
+  }
+  if (activeQueue.value === 'needs_review' && missingContactOnly.value) {
+    nextQuery.missingContact = '1';
   }
   const trimmedQ = searchQuery.value.trim();
   if (trimmedQ) nextQuery.q = trimmedQ;
@@ -229,10 +246,14 @@ function syncFiltersToUrl(): void {
   }
 }
 
+const missingContactCount = computed(() => leads.value.filter(leadNeedsContact).length);
+
 const filteredLeads = computed(() => {
   const query = searchQuery.value.trim().toLowerCase();
-  if (!query) return leads.value;
+  const filterMissingContact = activeQueue.value === 'needs_review' && missingContactOnly.value;
   return leads.value.filter((lead) => {
+    if (filterMissingContact && !leadNeedsContact(lead)) return false;
+    if (!query) return true;
     const haystack = [lead.company?.name, lead.company?.domain, lead.company?.country]
       .filter(Boolean)
       .join(' ')
@@ -688,9 +709,8 @@ async function openPromote(lead: Lead) {
 }
 
 function addEvidenceRow(): void {
-  if (promoteEvidence.value.length < 10) {
-    promoteEvidence.value.push({ type: 'other', url: '', support: '' });
-  }
+  // S-245：取消 10 条证据上限，保留全部录入来源。
+  promoteEvidence.value.push({ type: 'other', url: '', support: '' });
 }
 
 function removeEvidenceRow(index: number): void {
@@ -793,8 +813,31 @@ const decisionOpen = computed({
 
 function openSanctionsQueue(): void {
   if (!isAdmin.value) return;
-  activeQueue.value = 'sanctions_hold';
+  selectQueue('sanctions_hold');
 }
+
+const activeQueueLabel = computed(
+  () => QUEUES.value.find((queue) => queue.key === activeQueue.value)?.label ?? '',
+);
+
+const alternativeQueue = computed<{ count: number; key: string; label: string } | null>(() => {
+  if (activeStatus.value) return null;
+  const counts = queueCounts.value;
+  if (!counts) return null;
+  const candidates =
+    activeQueue.value === 'recommended'
+      ? (['needs_review'] as const)
+      : (['recommended', 'needs_review'] as const);
+  for (const key of candidates) {
+    if (key === activeQueue.value) continue;
+    const count = queueCount(key) ?? 0;
+    if (count > 0) {
+      const label = QUEUES.value.find((queue) => queue.key === key)?.label ?? '';
+      if (label) return { key, count, label };
+    }
+  }
+  return null;
+});
 
 function queueCount(key: string): number | undefined {
   const counts = queueCounts.value;
@@ -853,15 +896,18 @@ async function loadIcps(): Promise<void> {
 let leadLoadSeq = 0;
 let countsIcpId = '';
 
-async function loadQueueCounts(icpId: string, seq: number): Promise<void> {
+async function loadQueueCounts(icpId: string, seq: number): Promise<LeadQueueCounts | null> {
   try {
     const data = await gainosApi.leadQueues(icpId);
+    const parsed = (data as unknown as { data?: LeadQueueCounts })?.data ?? data;
     if (seq === leadLoadSeq && icpId === activeIcpId.value) {
       countsIcpId = icpId;
-      queueCounts.value = (data as unknown as { data?: LeadQueueCounts })?.data ?? data;
+      queueCounts.value = parsed;
     }
+    return parsed ?? null;
   } catch {
     if (seq === leadLoadSeq && icpId === activeIcpId.value) queueCounts.value = null;
+    return null;
   }
 }
 
@@ -882,15 +928,32 @@ async function load(): Promise<void> {
   }
   loading.value = true;
   loadError.value = null;
-  void loadQueueCounts(icpId, seq);
+  const countsPromise = loadQueueCounts(icpId, seq);
+  const shouldAutoFallback =
+    !explicitQueueChosen.value &&
+    queue === 'needs_review' &&
+    !status &&
+    !missingContactOnly.value;
   try {
-    const data = await gainosApi.leads({
-      icpId,
-      queue,
-      ...(status ? { status } : {}),
-      limit: pageLimit.value,
-    });
+    const [data, counts] = await Promise.all([
+      gainosApi.leads({
+        icpId,
+        queue,
+        ...(status ? { status } : {}),
+        limit: pageLimit.value,
+      }),
+      shouldAutoFallback ? countsPromise : Promise.resolve(null),
+    ]);
     if (!isCurrent()) return;
+    if (
+      shouldAutoFallback &&
+      counts &&
+      (counts.needs_review ?? 0) === 0 &&
+      (counts.recommended ?? 0) > 0
+    ) {
+      activeQueue.value = 'recommended';
+      return;
+    }
     leads.value = Array.isArray(data) ? data : ((data as { data?: Lead[] })?.data ?? []);
     // 清理已不在当前结果集中的勾选项
     const validIds = new Set(leads.value.map((lead) => lead.id));
@@ -1010,6 +1073,13 @@ watch(searchQuery, () => {
   if (!leadsInitialized.value) return;
   syncFiltersToUrl();
 });
+function onIcpChange(): void {
+  if (activeQueue.value === 'needs_review') {
+    explicitQueueChosen.value = false;
+  }
+  void refreshStreamingAndLeads();
+}
+
 watch(activeIcpId, () => {
   if (!leadsInitialized.value) return;
   clearSelection();
@@ -1020,15 +1090,30 @@ watch(activeView, (next) => {
     void initLeadsView();
   }
 });
+watch(activeQueue, (next) => {
+  if (next !== 'needs_review' && missingContactOnly.value) {
+    missingContactOnly.value = false;
+  }
+});
+watch(missingContactOnly, () => {
+  if (!leadsInitialized.value) return;
+  clearSelection();
+  syncFiltersToUrl();
+});
 watch(
-  () => [route.query.queue, route.query.q, route.query.status],
+  () => [route.query.queue, route.query.q, route.query.status, route.query.missingContact],
   () => {
     const queue = queueFromRoute();
-    if (queue && queue !== activeQueue.value) activeQueue.value = queue;
+    if (queue && queue !== activeQueue.value) {
+      explicitQueueChosen.value = true;
+      activeQueue.value = queue;
+    }
     const q = queryTextFromRoute();
     if (q !== searchQuery.value) searchQuery.value = q;
     const st = statusFromRoute();
     if (st !== activeStatus.value) activeStatus.value = st;
+    const mc = activeQueue.value === 'needs_review' && missingContactFromRoute();
+    if (mc !== missingContactOnly.value) missingContactOnly.value = mc;
   },
 );
 function onEscape(event: KeyboardEvent): void {
@@ -1135,10 +1220,11 @@ onUnmounted(() => {
       <div class="leads-bar" data-gs="queue-toolbar">
         <div class="leads-bar__queues">
           <GsSegmented
-            v-model="activeQueue"
             :ariaLabel="$t('gainos.leads.statusLabel')"
-            data-gs="queue-switch"
+            :model-value="activeQueue"
             :options="queueOptions"
+            data-gs="queue-switch"
+            @update:model-value="selectQueue"
           />
         </div>
         <div class="leads-bar__filters">
@@ -1154,7 +1240,7 @@ onUnmounted(() => {
               :options="icps.map((icp) => ({ label: icp.name, value: icp.id }))"
               class="w-full"
               size="small"
-              @change="refreshStreamingAndLeads()"
+              @change="onIcpChange()"
             />
           </div>
           <div
@@ -1169,6 +1255,17 @@ onUnmounted(() => {
               size="small"
             />
           </div>
+          <Button
+            v-if="activeQueue === 'needs_review'"
+            :aria-pressed="missingContactOnly"
+            :type="missingContactOnly ? 'primary' : 'default'"
+            data-gs="filter-missing-contact"
+            size="small"
+            @click="missingContactOnly = !missingContactOnly"
+          >
+            {{ $t('gainos.leads.filterMissingContact') }}
+            <template v-if="missingContactCount > 0"> ({{ missingContactCount }})</template>
+          </Button>
           <div
             class="w-[184px] @max-[640px]:min-w-0 @max-[640px]:flex-1 @max-[640px]:basis-[calc(60%-4px)]"
             data-gs="lead-search"
@@ -1267,14 +1364,41 @@ onUnmounted(() => {
 
       <GsEmpty
         v-else-if="leads.length === 0"
-        :description="$t('gainos.leads.emptyDesc')"
-        :title="$t('gainos.leads.emptyTitle')"
+        :description="
+          alternativeQueue
+            ? $t('gainos.leads.emptyQueueHasOtherDesc', {
+                count: alternativeQueue.count,
+                target: alternativeQueue.label,
+              })
+            : $t('gainos.leads.emptyDesc')
+        "
+        :title="
+          alternativeQueue
+            ? $t('gainos.leads.emptyQueueHasOtherTitle', { queue: activeQueueLabel })
+            : $t('gainos.leads.emptyTitle')
+        "
       >
         <template #actions>
-          <Button type="primary" @click="$router.push('/find-buyers')">
+          <Button
+            v-if="alternativeQueue"
+            data-gs="empty-switch-queue"
+            type="primary"
+            @click="selectQueue(alternativeQueue.key)"
+          >
+            {{
+              $t('gainos.leads.emptySwitchQueue', {
+                count: alternativeQueue.count,
+                target: alternativeQueue.label,
+              })
+            }}
+          </Button>
+          <Button
+            :type="alternativeQueue ? 'default' : 'primary'"
+            @click="$router.push('/find-buyers')"
+          >
             {{ $t('gainos.leads.emptyCta') }}
           </Button>
-          <Button @click="$router.push('/companies')">
+          <Button v-if="!alternativeQueue" @click="$router.push('/companies')">
             {{ $t('gainos.companies.title') }}
           </Button>
           <Button @click="$router.push('/tasks')">

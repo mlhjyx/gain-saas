@@ -2,13 +2,16 @@
  * GainOS 业务 API(BFF 路由表透传；错误已由 request.ts 统一解包/映射,PRD §14)。
  * 字段命名跟随引擎 OpenAPI(packages/engine-client);未知字段一律防御性可选。
  */
-import type { operations } from '@gain-saas/engine-client';
+import type { components, operations } from '@gain-saas/engine-client';
 import type {
   ChannelSuppressionStatus,
   WorkspaceSuppressionChannelType,
 } from '@gain-saas/shared';
 
-import type { SellerDocumentParsedMeta } from './seller-documents-upload';
+import type {
+  SellerDocumentPageProgress,
+  SellerDocumentParsedMeta,
+} from './seller-documents-upload';
 
 import { useAppConfig } from '@vben/hooks';
 import { preferences } from '@vben/preferences';
@@ -80,7 +83,23 @@ export interface CompanyClaimDocumentSource {
   status: 'CURRENT' | 'UNAVAILABLE';
   documentId: string | null;
   parseRevision: number | null;
+  documentFilename?: string | null;
+  pageNumber?: number | null;
+  pages?: number[];
+  seriesKey?: string | null;
+  seriesLabel?: string | null;
+  sourceKind?: string | null;
+  extractionSource?: string | null;
+  pageImageUrl?: string | null;
+  pageImageAvailable?: boolean;
 }
+
+// ClaimDto.documentSource 在合同中仍是空对象，保留页面使用的来源详情。
+export type CompanyClaimGroup = Omit<components['schemas']['ClaimGroupDto'], 'claims'> & {
+  claims: CompanyClaim[];
+};
+export type RetrySellerDocumentOptions = components['schemas']['RetrySellerDocumentDto'];
+export type VisualReviewOptions = Pick<components['schemas']['ClaimTransitionDto'], 'visualReviewConfirmed'>;
 
 /** 企业事实（引擎 Claim）：只有「已通过」的事实会进入买家画像设计。 */
 export interface CompanyClaim {
@@ -152,7 +171,11 @@ export interface WorkspaceChannelCheckResult extends ChannelSuppressionStatus {
   reasons: string[];
 }
 
-export interface CompanyChannelItem {
+type ReviewOperation = operations['DiscoveryController_reviewImageContact_v1'];
+export type ContactReviewInput = ReviewOperation['requestBody']['content']['application/json'];
+type ReviewFields = Pick<NonNullable<EngineLeadPackage['company_channels']>[number],
+  'imageReviewId' | 'review' | 'review_reason' | 'source' | 'outreach_mode'>;
+export interface CompanyChannelItem extends ReviewFields {
   phone_ext?: string | null;
   channel: 'email' | 'phone' | 'form_url' | string;
   value: string;
@@ -183,6 +206,12 @@ export interface LeadChannelSummary {
 export type PublishedNumberSummary = NonNullable<EngineLeadPackage['published_number_summary']>;
 
 type LeadListItem = operations['LeadController_list_v1']['responses'][200]['content']['application/json']['data'][number];
+export interface LeadScoreDetail {
+  reasonCodes?: string[];
+  missingFields?: string[];
+  [key: string]: unknown;
+}
+
 export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'hasNamedContactEmail'> {
   id: string;
   icpId?: string;
@@ -191,8 +220,10 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
   queue?: string;
   fitVerdict?: string | null;
   fitReasons?: unknown;
+  fitReasonCodes?: string[];
   totalScore?: number | null;
   scores?: Record<string, unknown> | null;
+  scoreDetail?: LeadScoreDetail | null;
   scored?: boolean;
   queueBasis?: string;
   createdAt?: string;
@@ -202,10 +233,40 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
   channelSummary?: LeadChannelSummary | null;
 }
 
+export interface LeadOutreachDraft {
+  id?: string;
+  leadId?: string;
+  version?: number;
+  language?: string;
+  subject?: string;
+  body?: string;
+  bodyZh?: string;
+  body_zh?: string;
+  translation?: string;
+  text?: string;
+  usedFacts?: string[];
+  model?: string;
+  createdAt?: string;
+  translationStatus?: 'pending_review' | 'ready' | string;
+  stale?: boolean;
+  staleReasons?: string[];
+  superseded?: boolean;
+  preview?: boolean;
+  delivered?: boolean;
+  sent?: boolean;
+  [key: string]: unknown;
+}
+
 /** 联系方式状态（引擎 contact_point.status；BLOCKED 是验证时合规门拦截的结果，也会回写状态）。 */
 export type ContactPointStatus = 'UNVERIFIED' | 'VALID' | 'RISKY' | 'INVALID' | 'BLOCKED' | string;
 
+export function pendingImagePoint(point: CanonicalContactPoint): boolean {
+  return point.pageLocation === 'image_ocr' && point.status !== 'INVALID' && point.verificationState !== 'INVALID' &&
+    (point.verificationState && point.verificationState !== 'UNKNOWN' ? point.verificationState : point.status) !== 'VALID';
+}
+
 export interface CanonicalContactPoint {
+  verificationState?: string | null;
   rawLabel?: string | null;
   pageLocation?: string | null;
   alsoCompanyHotline?: boolean;
@@ -503,6 +564,148 @@ export interface LeadPackage {
   evidence?: Array<{ field: string; source_url: string; fetched_at: string }>;
   sanctions?: { status: string; screened_at: string | null };
   valid_until?: string | null;
+  /** S-154：服务端返回的成员权限元信息（公司公开渠道对全空间成员开放，不因未分配收窄）。 */
+  memberContactAccess?: {
+    mayReviewImageContacts?: boolean;
+    assigned: boolean;
+    hasAssignedOwner?: boolean;
+    canAccessLead?: boolean;
+    channelsRestrictedByAssignment: boolean;
+  };
+}
+
+export interface OnboardingSuggestionPayload {
+  name?: string;
+  website?: string;
+  industry?: string;
+  industryCode?: string;
+  targetMarkets?: string[];
+  products?: string[];
+  productDescription?: string;
+  businessEmail?: string;
+}
+
+export interface OnboardingSuggestionInput extends OnboardingSuggestionPayload {
+  companyId?: string | null;
+  expectedVersion?: number;
+  kind?: 'onboarding' | 'profile_update';
+  note?: string;
+}
+
+export interface OnboardingSuggestionView {
+  id: string;
+  companyId: string | null;
+  baseVersion?: number | null;
+  kind: 'onboarding' | 'profile_update' | string;
+  payload: OnboardingSuggestionPayload;
+  note: string | null;
+  status: 'PENDING' | 'APPLYING' | 'APPROVED' | 'REJECTED' | string;
+  submitterUserId: string;
+  decidedByUserId: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberPublicRoleView {
+  id: string;
+  title: string | null;
+  department: string | null;
+  seniority: string | null;
+  hasVerifiedContactPoint: boolean;
+}
+
+export interface MemberPublicSourceView {
+  field: string;
+  sourceUrl: string;
+  fetchedAt: string | null;
+}
+
+export interface ContactLookupRequestView {
+  id: string;
+  leadId: string;
+  canonicalCompanyId: string;
+  companyName: string | null;
+  requesterUserId: string;
+  actionKind: 'discover' | 'enrich' | 'verify' | string;
+  note: string | null;
+  status:
+    | 'REUSED_EXISTING'
+    | 'PENDING_APPROVAL'
+    | 'EXECUTING'
+    | 'APPROVED'
+    | 'EXECUTED'
+    | 'EXECUTION_UNCERTAIN'
+    | 'VERIFIED_CLOSED'
+    | 'REJECTED'
+    | string;
+  reusedCount: number;
+  reusedSummary: { publicRoleCount?: number; companyChannelCount?: number } | null;
+  requiresPaidExecution: boolean;
+  decidedByUserId: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  executedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberLeadContactsView {
+  leadId: string;
+  canonicalCompanyId: string | null;
+  assigned: boolean;
+  hasAssignedOwner?: boolean;
+  canAccessLead?: boolean;
+  restricted: boolean;
+  personalContactsAllowed: boolean;
+  roles: MemberPublicRoleView[];
+  sources: MemberPublicSourceView[];
+  companyChannels: Array<ReviewFields & {
+    channel: string;
+    value: string;
+    status: string;
+    sourceUrl: string | null;
+    phoneExt: string | null;
+  }>;
+  socialProfiles: Array<{
+    platform: string;
+    url: string;
+    source: string | null;
+  }>;
+  publishedNumberSummary: PublishedNumberSummary | null;
+  lookupRequests: ContactLookupRequestView[];
+}
+
+export interface MemberWeeklySummaryItem {
+  leadId: string;
+  icpId: string;
+  companyName: string;
+  domain: string | null;
+  country: string | null;
+  engagementState: string;
+  deliveredAt: string;
+  publicRoleCount: number;
+  hasCompanyChannel: boolean;
+  contacted: boolean;
+}
+
+export interface MemberWeeklySummaryView {
+  week: string;
+  rangeStart: string;
+  rangeEnd: string;
+  scope: 'assigned_member' | 'workspace';
+  desensitized: boolean;
+  exportAllowed: boolean;
+  summary: {
+    assignedEngagementsTotal: number;
+    activeEngagementsCount: number;
+    assignedLeadsTotal: number;
+    weekDeliveredCount: number;
+    weekContactedCount: number;
+    weekPurchaseProjectsCount: number;
+  };
+  items: MemberWeeklySummaryItem[];
 }
 
 export interface LeadQueueCounts {
@@ -741,6 +944,10 @@ export interface OutreachReplyView {
 export interface OutreachReplyBodyView {
   format: 'text' | 'html' | 'excerpt' | 'unavailable';
   body: string | null;
+  truncated?: boolean;
+  truncationReasons?: Array<'bytes' | 'mime_depth'>;
+  canLoadFull?: boolean;
+  fullReview?: boolean;
 }
 
 export interface OutreachReplyCopilotView {
@@ -866,6 +1073,7 @@ export interface IcpFeedbackReport {
   }>;
   families: Array<{ queryFamily: string; samples: number; accepted: number; qualityEma: number }>;
   suggestions: IcpSuggestion[];
+  outreachReferences?: import('@gain-saas/shared').IcpOutreachHumanReferenceSummary;
 }
 
 /** M0⑤：run 进度事件（按 seq 增量拉取）。 */
@@ -1073,7 +1281,8 @@ export interface CompanyProfileSuggestion {
   createdAt: string;
 }
 
-export interface SellerDocument {
+export interface SellerDocument extends SellerDocumentPageProgress,
+  Pick<components['schemas']['SellerDocumentDto'], 'retiredDraftCount' | 'retiredDraftNotice'> {
   id: string;
   companyId?: string;
   filename: string;
@@ -1273,6 +1482,116 @@ export const gainosApi = {
       {},
       { silentErrorToast: true } as Record<string, unknown>,
     ),
+  submitOnboardingSuggestion: (input: OnboardingSuggestionInput) =>
+    requestClient.post<OnboardingSuggestionView>(
+      '/onboarding/suggestions',
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  onboardingSuggestions: (params: { companyId?: string; status?: 'APPROVED' | 'PENDING' | 'REJECTED' } = {}) =>
+    requestClient.get<OnboardingSuggestionView[]>(
+      '/onboarding/suggestions',
+      { params, silentErrorToast: true } as Record<string, unknown>,
+    ),
+  reviewOnboardingSuggestion: (
+    suggestionId: string,
+    decision: 'approve' | 'reject',
+    input: { decisionNote?: string; expectedVersion?: number } = {},
+  ) =>
+    requestClient.post<
+      OnboardingSuggestionView & {
+        appliedToEngine?: boolean;
+        requiresManualOnboarding?: boolean;
+        unappliedFields?: string[];
+        updatedCompanyVersion?: number;
+      }
+    >(
+      `/onboarding/suggestions/${encodeURIComponent(suggestionId)}/${decision}`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  reviewContact: (leadId: string, input: ContactReviewInput) =>
+    requestClient.post<ReviewOperation['responses'][200]['content']['application/json']['data']>(
+      `/followup/leads/${encodeURIComponent(leadId)}/image-contacts/review`, input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  memberLeadContacts: (leadId: string) =>
+    requestClient.get<MemberLeadContactsView>(
+      `/followup/leads/${encodeURIComponent(leadId)}/member-contacts`,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  createContactLookupRequest: (
+    leadId: string,
+    input: { actionKind?: 'discover' | 'enrich' | 'verify'; note?: string; requestFreshPaid?: boolean } = {},
+  ) =>
+    requestClient.post<{
+      deduplicated: boolean;
+      request: ContactLookupRequestView;
+      reusedExisting: boolean;
+      roles: MemberPublicRoleView[];
+    }>(
+      `/followup/leads/${encodeURIComponent(leadId)}/contact-lookup-requests`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  listContactLookupRequests: (params: { leadId?: string; status?: string } = {}) =>
+    requestClient.get<ContactLookupRequestView[]>(
+      '/followup/contact-lookup-requests',
+      { params, silentErrorToast: true } as Record<string, unknown>,
+    ),
+  approveContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string; executeNow?: boolean } = {},
+  ) =>
+    requestClient.post<{ executionResult?: unknown; request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/approve`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  rejectContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/reject`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  closeUncertainContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/close`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  retryUncertainContactLookupRequest: (
+    requestId: string,
+    input: { decisionNote?: string } = {},
+  ) =>
+    requestClient.post<{ executionResult?: unknown; request: ContactLookupRequestView }>(
+      `/followup/contact-lookup-requests/${encodeURIComponent(requestId)}/retry`,
+      input,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  assignEngagementOwner: (engagementId: string, ownerMembershipId: string | null) =>
+    requestClient.post<{ id: string; ownerMembershipId: string | null; updatedAt: string }>(
+      `/followup/engagements/${encodeURIComponent(engagementId)}/owner`,
+      { ownerMembershipId },
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  claimEngagementOwner: (engagementId: string) =>
+    requestClient.post<{ id: string; ownerMembershipId: string | null; updatedAt: string }>(
+      `/followup/engagements/${encodeURIComponent(engagementId)}/claim`,
+      {},
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
+  getMemberWeeklySummary: (params: { icpId?: string; week?: string } = {}) =>
+    requestClient.get<MemberWeeklySummaryView>(
+      '/followup/reports/weekly-summary',
+      { params, silentErrorToast: true } as Record<string, unknown>,
+    ),
   /** 只读获取企业官网理解预览（含受控行业词表与 partial 标记；不触发模型调用）。 */
   companyUnderstandingPreview: (companyId: string) =>
     requestClient.get<OnboardingPreview>(
@@ -1305,10 +1624,17 @@ export const gainosApi = {
       `/companies/${companyId}/seller-documents/search`,
       { params: { q, limit }, silentErrorToast: true } as Record<string, unknown>,
     ),
-  retrySellerDocument: (documentId: string) =>
-    requestClient.post<SellerDocument>(`/seller-documents/${documentId}/retry`, {}),
+  retrySellerDocument: (documentId: string, options?: RetrySellerDocumentOptions) =>
+    requestClient.post<SellerDocument>(
+      `/seller-documents/${documentId}/retry`,
+      options?.mode ? { mode: options.mode } : {},
+    ),
   deleteSellerDocument: (documentId: string) =>
     requestClient.delete<{ id: string }>(`/seller-documents/${documentId}`),
+  sellerDocumentPageImageUrl: (documentId: string, pageNumber: number): string => {
+    const base = (apiURL || '/api').replace(/\/$/, '');
+    return `${base}/seller-documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/image`;
+  },
   sellerDocumentDownloadUrl: (documentId: string) =>
     requestClient.get<{ url: string; expiresAt: string }>(`/seller-documents/${documentId}/download-url`),
   downloadSellerDocument: async (documentId: string, fallbackFilename?: string): Promise<string> => {
@@ -1365,6 +1691,8 @@ export const gainosApi = {
   companyDetail: (companyId: string) => requestClient.get<CompanyProfile>(`/companies/${companyId}`),
   companyCompleteness: (companyId: string) =>
     requestClient.get<CompanyCompleteness>(`/companies/${companyId}/completeness`),
+  updateCompanyProducts: (companyId: string, expectedVersion: number, products: string[]) =>
+    requestClient.post<CompanyProfile>(`/onboarding/companies/${companyId}/products`, { expectedVersion, products }),
   companyOfferings: (companyId: string) =>
     requestClient.get<CompanyOffering[]>(`/companies/${companyId}/offerings`),
   createClaim: (companyId: string, input: { type: string; statement: string; evidence?: string }) =>
@@ -1372,6 +1700,10 @@ export const gainosApi = {
   claims: (companyId: string, status?: string) =>
     requestClient.get<CompanyClaim[]>(`/companies/${companyId}/claims`, {
       params: status ? { status } : {},
+    }),
+  claimGroups: (companyId: string, groupBy: CompanyClaimGroup['groupBy'] = 'page', status?: string) =>
+    requestClient.get<CompanyClaimGroup[] | { data: CompanyClaimGroup[] }>(`/companies/${companyId}/claims/groups`, {
+      params: { groupBy, ...(status ? { status } : {}) },
     }),
   /** P5：从公司档案（注册引导字段/产品）生成待审事实草稿（幂等）。 */
   synthesizeClaimDrafts: (companyId: string) =>
@@ -1382,12 +1714,17 @@ export const gainosApi = {
   approveClaim: (
     claimId: string,
     expectedVersion?: number,
-    options?: { silentErrorToast?: boolean },
+    options?: VisualReviewOptions & { silentErrorToast?: boolean },
   ) =>
     requestClient.post<CompanyClaim>(
       `/claims/${claimId}/approve`,
-      typeof expectedVersion === 'number' ? { expectedVersion } : {},
-      options as Record<string, unknown> | undefined,
+      {
+        ...(typeof expectedVersion === 'number' ? { expectedVersion } : {}),
+        ...(options?.visualReviewConfirmed === true ? { visualReviewConfirmed: true } : {}),
+      },
+      options?.silentErrorToast !== undefined
+        ? ({ silentErrorToast: options.silentErrorToast } as Record<string, unknown>)
+        : undefined,
     ),
   rejectClaim: (
     claimId: string,
@@ -1471,6 +1808,16 @@ export const gainosApi = {
     requestClient.get<DraftHandoff>('/followup/engagements/by-lead/' + encodeURIComponent(leadId), {
       params: qualifiedLeadId ? { qualifiedLeadId } : {},
     }),
+  verifyLeadHandoff: (leadId: string) =>
+    requestClient.get<{
+      confirmed: boolean;
+      lead: Lead | null;
+      reason: string;
+      sanctionsHold: boolean;
+      suppressed: boolean;
+    }>('/followup/engagements/by-lead/' + encodeURIComponent(leadId) + '/verify-handoff', {
+      silentErrorToast: true,
+    } as Record<string, unknown>),
   leadOutcome: (leadId: string, input: LeadOutcomeInput) =>
     requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outcomes`, input),
   leadQueues: (icpId: string) =>
@@ -1499,14 +1846,17 @@ export const gainosApi = {
     `/leads/${leadId}/sanctions-review`,
     { decision, ...(note ? { note } : {}) },
   ),
-  outreachDraft: (leadId: string) =>
-    requestClient.post<Record<string, unknown>>(`/leads/${leadId}/outreach-drafts`, {}),
+  outreachDraft: (leadId: string, body: { attemptId?: string; preview?: boolean } = {}) =>
+    requestClient.post<LeadOutreachDraft>(`/leads/${leadId}/outreach-drafts`, body),
+  /** E-183：未采纳线索单条手动预览开发信（不落库、不交付、不发送）。 */
+  previewOutreachDraft: (leadId: string, body: { attemptId?: string } = {}) =>
+    requestClient.post<LeadOutreachDraft>(`/leads/${leadId}/outreach-drafts/preview`, body),
   // 草稿读取是可选增强：旧引擎没有该端点时返回 404，不能弹全局错误。
-  outreachDrafts: async (leadId: string) => {
-    const response = await baseRequestClient.get<{ data?: Record<string, unknown> | null }>(
+  outreachDrafts: async (leadId: string): Promise<LeadOutreachDraft | null> => {
+    const response = await baseRequestClient.get<{ data?: LeadOutreachDraft | null }>(
       `/leads/${leadId}/outreach-drafts`,
     );
-    return response?.data?.data ?? null;
+    return (response?.data?.data ?? null) as LeadOutreachDraft | null;
   },
   // ── M2 步 10：商机域（QGO/SAO/Outcome）──
   qgos: (params: { state?: string; campaignId?: string; limit?: number; cursor?: string } = {}) =>
@@ -1515,7 +1865,11 @@ export const gainosApi = {
   promoteQgo: (input: PromoteQgoInput) =>
     requestClient.post<{ qgo: QgoView; created: boolean }>('/qgos', input),
   acceptQgo: (id: string) => requestClient.post<QgoView>(`/qgos/${id}/accept`, {}),
-  declineQgo: (id: string, reason: string) => requestClient.post<QgoView>(`/qgos/${id}/decline`, { reason }),
+  declineQgo: (id: string, reason: string, reasonCode?: string) =>
+    requestClient.post<QgoView>(`/qgos/${id}/decline`, {
+      ...(reason ? { reason } : {}),
+      ...(reasonCode ? { reasonCode } : {}),
+    }),
   addQgoOutcome: (
     saoId: string,
     input: { outcome: QgoOutcomeValue; occurredAt?: string; note?: string; evidenceRef?: string },
@@ -1581,7 +1935,10 @@ export const gainosApi = {
   },
   updateIcp: (icpId: string, input: IcpUpdateInput) =>
     requestClient.request<Icp>(`/icps/${icpId}`, { data: input, method: 'PATCH' }),
-  activateIcp: (icpId: string, options?: { keepExistingActive?: boolean }) =>
+  activateIcp: (
+    icpId: string,
+    options?: { keepExistingActive?: boolean; replaceScope?: 'all' | 'none' | 'same_product' },
+  ) =>
     requestClient.post<Icp>(`/icps/${icpId}/activate`, options ?? {}),
   createIcpRule: (icpId: string, input: IcpRuleInput) =>
     requestClient.post<IcpRule>(`/icps/${icpId}/rules`, input),
@@ -1631,6 +1988,14 @@ export const gainosApi = {
   /** Run 2.0（M0②）：任务列表（含最近运行）。 */
   acquisitionTasks: (icpId?: string) =>
     requestClient.get<AcquisitionTaskView[]>('/tasks', { params: icpId ? { icpId } : {} }),
+  /** S-235：工作台服务端精确任务与运行计数。 */
+  acquisitionTaskSummary: (icpId?: string) =>
+    requestClient.get<{
+      activeTasks: number;
+      runningRuns: number;
+      totalRuns: number;
+      totalTasks: number;
+    }>('/tasks/summary', { params: icpId ? { icpId } : {}, silentErrorToast: true } as Record<string, unknown>),
   getTask: (taskId: string) =>
     requestClient.get<AcquisitionTaskView>(`/tasks/${encodeURIComponent(taskId)}`),
   updateTask: (taskId: string, body: UpdateAcquisitionTaskInput) =>
@@ -1667,8 +2032,10 @@ export const gainosApi = {
       {},
       (options?.silentErrorToast ? { silentErrorToast: true } : undefined) as Record<string, unknown>,
     ),
-  outreachReplyBody: (replyId: string) =>
-    requestClient.get<OutreachReplyBodyView>(`/outreach/replies/${encodeURIComponent(replyId)}/body`),
+  outreachReplyBody: (replyId: string, options?: { full?: boolean }) =>
+    requestClient.get<OutreachReplyBodyView>(
+      `/outreach/replies/${encodeURIComponent(replyId)}/body${options?.full ? '?full=true' : ''}`,
+    ),
   /** 回复建议与可复制的草稿。 */
   outreachReplyCopilot: (replyId: string) =>
     requestClient.get<{ data: OutreachReplyCopilotView }>(
@@ -1815,6 +2182,10 @@ export const gainosApi = {
     ),
   preflightOutreachEmails: (payload: { draftIds: string[]; mailboxId?: string }) =>
     requestClient.post<OutreachEmailsPreflightView>('/outreach/emails/preflight', payload),
+  outreachFooterSettings: () =>
+    requestClient.get<OutreachFooterSettingsView>('/outreach/footer-settings'),
+  updateOutreachFooterSettings: (payload: UpdateOutreachFooterSettingsPayload) =>
+    requestClient.patch<OutreachFooterSettingsView>('/outreach/footer-settings', payload),
   sendOutreachEmails: (payload: {
     draftIds: string[];
     mailboxId?: string;
@@ -2092,6 +2463,7 @@ export interface T0CheckResult {
   jurisdictionPolicy: 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQUIRED';
   blockedAll: boolean;
   blockCode: 'SUPPRESSED' | 'SANCTIONS_HOLD' | 'DNC_UNAVAILABLE' | null;
+  advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY' | null;
   complianceTag: string;
   recommendedSequence: Array<'mailto' | 'linkedin' | 'whatsapp' | 'form'>;
   consentStatus: 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
@@ -2105,7 +2477,14 @@ export interface T0CheckResult {
   channels: {
     mailto: { allowed: boolean; reasonCode: string | null };
     linkedin: { allowed: boolean; reasonCode: string | null; mode: 'direct' | 'search'; url: string | null };
-    whatsapp: { allowed: boolean; reasonCode: string | null; normalizedPhone: string | null };
+    whatsapp: {
+      allowed: boolean;
+      reasonCode: string | null;
+      normalizedPhone: string | null;
+      replyOnly?: boolean;
+      verifiedConversationId?: string | null;
+      verifiedLastInboundAt?: string | null;
+    };
     form: { allowed: boolean; reasonCode: string | null; url: string | null };
   };
 }
@@ -2195,13 +2574,13 @@ export interface DraftHandoff {
 
 export interface OutreachDraftInput {
   evidenceDraftId?: string;
-  origin: 'delivery';
+  origin?: 'delivery' | 'unbound';
   confirmedProductDigest?: string;
-  source: DraftSource;
-  deliveryId: string;
-  engagementId: string;
+  source?: DraftSource;
+  deliveryId?: string;
+  engagementId?: string;
   contactId?: string;
-  contactRef: string;
+  contactRef?: string;
   /** 引擎 contact_point id（email 通讯点）；退信回写寻址用。 */
   contactPointId?: string | null;
   recipientEmail: string;
@@ -2299,6 +2678,35 @@ export interface OutreachEmailsListView {
   handoffReviewBatchIds: string[];
 }
 
+export interface OutreachFooterSettingsView {
+  usPostalAddress: string | null;
+  usPostalAddressSource: 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
+  savedUsPostalAddress: string | null;
+  engineAutoAddress: string | null;
+  engineAutoField: 'legal_entity_address' | 'company_claim' | null;
+  suggestedUsPostalAddress: string | null;
+  suggestedUsPostalAddressField:
+    | 'legal_entity_review'
+    | 'company_claim_unverified'
+    | 'company_summary'
+    | 'incomplete_address'
+    | null;
+  hasGlobalUsFallback: boolean;
+  frSourceNoticeTemplate: string | null;
+  frSourceNoticeSource: 'manual' | 'global_fallback' | 'default';
+  hasGlobalFrFallback: boolean;
+  frPreviewWithSource: string[];
+  frPreviewFallback: string[];
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface UpdateOutreachFooterSettingsPayload {
+  usPostalAddress?: string | null;
+  resetUsPostalAddressToAuto?: boolean;
+  frSourceNoticeTemplate?: string | null;
+}
+
 export interface OutreachEmailsPreflightView {
   totalDrafts: number;
   readyCount: number;
@@ -2310,6 +2718,7 @@ export interface OutreachEmailsPreflightView {
   shadowMode: boolean;
   mailbox: OutreachBatchPreflightView['mailbox'];
   health: OutreachBatchPreflightView['health'];
+  footer?: OutreachBatchPreflightView['footer'];
   drafts: Array<
     OutreachBatchPreflightView['drafts'][number] & {
       batchId: string;
@@ -2358,6 +2767,19 @@ export interface OutreachBatchPreflightView {
     ok: boolean;
     error?: string;
   };
+  footer?: {
+    usPostalAddress: string | null;
+    usPostalAddressSource: 'manual' | 'engine_auto' | 'global_fallback' | 'missing';
+    suggestedUsPostalAddress: string | null;
+    suggestedUsPostalAddressField:
+      | 'legal_entity_review'
+      | 'company_claim_unverified'
+      | 'company_summary'
+      | 'incomplete_address'
+      | null;
+    needsUsPostalAddress: boolean;
+    frSourceNoticeCustomized: boolean;
+  };
   drafts: Array<{
     draftId: string;
     contactRef: string;
@@ -2366,6 +2788,7 @@ export interface OutreachBatchPreflightView {
     allowed: boolean;
     skipCode?: string;
     skipMessage?: string;
+    needsUsPostalAddress?: boolean;
     windowBlocked?: boolean;
     windowReasonKind?: 'non_workday' | 'outside_hours';
     windowLocalTime?: string;
@@ -2373,7 +2796,11 @@ export interface OutreachBatchPreflightView {
     windowBlockReason?: string;
     sanctionsCode?: 'OUTREACH_SANCTIONS_HOLD' | 'OUTREACH_SANCTIONS_NOT_SCREENED';
     sanctionsMessage?: string;
+    advisoryCode?: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
+    advisoryMessage?: string;
+    timezoneWarning?: string;
     footerLinesCount: number;
+    footerLines?: string[];
   }>;
 }
 

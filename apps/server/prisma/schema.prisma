@@ -88,10 +88,14 @@ model Workspace {
   followupServicePrincipals FollowupServicePrincipal[]
   followupTouches FollowupTouch[]
   followupThreads FollowupThread[]
+  followupThreadAttributions FollowupThreadAttribution[]
   followupMessages FollowupMessage[]
   followupMessageSubjects FollowupMessageSubject[]
 
   followupOutcomeEvents FollowupOutcomeEvent[]
+  onboardingSuggestions CompanyOnboardingSuggestion[]
+  contactLookupRequests ContactLookupRequest[]
+  outreachFooterConfig  OutreachWorkspaceFooterConfig?
 
   @@map("workspace")
 }
@@ -476,6 +480,8 @@ model OutreachBatch {
   id           String              @id @default(uuid()) @db.Uuid
   workspaceId  String              @map("workspace_id") @db.Uuid
   campaignId   String?             @map("campaign_id") @db.Uuid
+  /// S-32：显式声明参试的实验 ID；仅参试批次受 holdout 留出约束，独立人工发信不受影响。
+  experimentId String?             @map("experiment_id") @db.Uuid
   /// 绑定的 Campaign ExecutionAuthorization（P4-03：无有效授权不发；由签发方写入，执行器只读消费）。
   authorizationId String?          @map("authorization_id") @db.Uuid
   /// M9-PR2：可选绑定的租户 BYO 发信箱（为空时自动选取工作空间默认活跃 BYO 发信箱或兼容配置）。
@@ -508,6 +514,7 @@ model OutreachBatch {
 
   @@index([workspaceId, status])
   @@index([workspaceId, campaignId])
+  @@index([workspaceId, experimentId])
   @@map("outreach_batch")
 }
 
@@ -533,6 +540,10 @@ model OutreachDraft {
   rejectionReason String?             @map("rejection_reason") @db.VarChar(500)
   /// 同联系人回信入库时写入，在途草稿的停发依据。
   contactReplyStopId String?           @map("contact_reply_stop_id") @db.Uuid
+  /// S-160：草稿创建人（用于成员私有草稿隔离）；历史存量为空。
+  createdBy       String?             @map("created_by") @db.VarChar(256)
+  /// S-160：草稿可见性（workspace=工作空间共享；private=仅作者私有，提交审批后转为 workspace）。
+  visibility      String              @default("workspace") @db.VarChar(16)
   createdAt       DateTime            @default(now()) @map("created_at")
   updatedAt       DateTime            @updatedAt @map("updated_at")
 
@@ -543,9 +554,11 @@ model OutreachDraft {
 
   @@unique([workspaceId, id])
 
-  @@unique([batchId, contactRef])
+  // S-21：草稿态允许同批同联系人保留多版本；提交/批准/已发唯一性由 SQL 部分唯一索引 outreach_draft_batch_contact_active_key 强制。
+  @@index([batchId, contactRef])
   @@index([workspaceId, batchId, status])
   @@index([workspaceId, contactRef])
+  @@index([workspaceId, visibility, createdBy])
   @@map("outreach_draft")
 }
 
@@ -913,7 +926,7 @@ model OutreachDomain {
   kind          String    @default("cold_outbound") @db.VarChar(16)
   state         String    @default("WARMING") @db.VarChar(16)
   healthState   String    @default("CLOSED") @map("health_state") @db.VarChar(16)
-  dkimSelector  String    @default("google") @map("dkim_selector") @db.VarChar(63)
+  dkimSelector  String?   @map("dkim_selector") @db.VarChar(63)
   dnsVerifiedAt DateTime? @map("dns_verified_at") @db.Timestamptz(6)
   dnsReady      Boolean   @default(false) @map("dns_ready")
   dnsReport     Json?     @map("dns_report")
@@ -984,6 +997,22 @@ model OutreachMailbox {
 
   @@unique([workspaceId, address])
   @@map("outreach_mailbox")
+}
+
+/// 工作空间级外联页脚配置（L-S1-F）：美国 CAN-SPAM 公司邮寄地址与法国/欧盟来源说明模板。
+model OutreachWorkspaceFooterConfig {
+  workspaceId            String   @id @map("workspace_id") @db.Uuid
+  usPostalAddress        String?  @map("us_postal_address") @db.Text
+  /// manual | engine_auto
+  usPostalAddressSource  String?  @map("us_postal_address_source") @db.VarChar(32)
+  frSourceNoticeTemplate String?  @map("fr_source_notice_template") @db.Text
+  updatedBy              String?  @map("updated_by") @db.VarChar(200)
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("outreach_workspace_footer_config")
 }
 
 /// 信箱日配额计数（P4-02 落库版；发送成功后原子递增，供日/周上限读取）。
@@ -1083,6 +1112,8 @@ enum OutreachReplyClassification {
 /// 幂等：(workspace_id, external_id) 的部分唯一索引（external_id 非空）由迁移
 /// 20261109220000_outreach_reply_external_id_unique 管理；Prisma 不支持部分索引，勿加 @@unique。
 model OutreachReply {
+  bounceType String? @map("bounce_type") @db.VarChar(8)
+  sourceMailbox String? @map("source_mailbox") @db.VarChar(320)
   commandId String? @map("command_id") @db.Uuid
   commandDigest String? @map("command_digest") @db.Char(64)
   id             String                     @id @default(uuid()) @db.Uuid
@@ -1569,6 +1600,7 @@ model QualifiedLead {
   createdAt   DateTime @default(now()) @map("created_at")
 
   followupDelivery FollowupDelivery?
+  inboundThreadAttributions FollowupThreadAttribution[]
 
   @@unique([workspaceId, id])
   @@index([workspaceId])
@@ -1868,7 +1900,7 @@ model CooperationIntent {
   contact   String?                  @db.VarChar(300)
   industry  String?                  @db.VarChar(100)
   region    String?                  @db.VarChar(100)
-  message   String?                  @db.VarChar(500)
+  message   String?                  @db.VarChar(2000)
   status    CooperationIntentStatus  @default(NEW)
   /// 运营跟进备注（只在运营台可见）。
   note      String?                  @db.VarChar(1000)
@@ -2019,6 +2051,7 @@ model FollowupThread {
   /// SQL migration sets only mailbox_id to NULL, preserving workspace_id and mailbox_scope.
   mailbox   OutreachMailbox?  @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: SetNull)
   messages  FollowupMessage[]
+  attribution FollowupThreadAttribution?
 
   @@unique([workspaceId, id])
   @@unique([workspaceId, id, mailboxScope])
@@ -2027,6 +2060,46 @@ model FollowupThread {
   @@index([workspaceId, claimState, createdAt, id], map: "followup_thread_claim_created_idx")
   @@index([workspaceId, mailboxId], map: "followup_thread_mailbox_idx")
   @@map("followup_thread")
+}
+
+/// 纯入站/待认领多轮会话归属记录：如实区分站外首次来询、疑似外发回信、未匹配退信与历史待认领，支持销售纠偏改挂并留审计。
+model FollowupThreadAttribution {
+  threadId              String    @map("thread_id") @db.Uuid
+  workspaceId           String    @map("workspace_id") @db.Uuid
+  originKind            String    @default("offsite_first_inquiry") @map("origin_kind") @db.VarChar(32)
+  targetKind            String    @default("unassigned") @map("target_kind") @db.VarChar(32)
+  qualifiedLeadId       String?   @map("qualified_lead_id") @db.Uuid
+  leadId                String?   @map("lead_id") @db.Uuid
+  buyerCompanyId        String?   @map("buyer_company_id") @db.Uuid
+  purchaseBuyerId       String?   @map("purchase_buyer_id") @db.Uuid
+  customerLabel         String?   @map("customer_label") @db.VarChar(200)
+  senderAddressKey      String?   @map("sender_address_key")
+  fromAddressKey        String?   @map("from_address_key")
+  isSharedSender        Boolean   @default(false) @map("is_shared_sender")
+  encryptedMeta         String?   @map("encrypted_meta")
+  assignedVia           String    @default("auto_inbound") @map("assigned_via") @db.VarChar(32)
+  inheritedFromThreadId String?   @map("inherited_from_thread_id") @db.Uuid
+  version               Int       @default(1)
+  assignedByUserId      String?   @map("assigned_by_user_id") @db.Uuid
+  assignedAt            DateTime? @map("assigned_at") @db.Timestamptz
+  lastReason            String?   @map("last_reason") @db.VarChar(500)
+  lastMessageAt         DateTime  @default(now()) @map("last_message_at") @db.Timestamptz
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  thread        FollowupThread @relation(fields: [workspaceId, threadId], references: [workspaceId, id], onDelete: Cascade)
+  qualifiedLead QualifiedLead? @relation(fields: [workspaceId, qualifiedLeadId], references: [workspaceId, id], onDelete: Restrict)
+  purchaseBuyer PurchaseBuyer? @relation(fields: [workspaceId, purchaseBuyerId], references: [workspaceId, id], onDelete: Restrict)
+
+  @@id([workspaceId, threadId])
+  @@index([workspaceId, lastMessageAt(sort: Desc), threadId(sort: Desc)], map: "followup_thread_attr_ws_activity_idx")
+  @@index([workspaceId, updatedAt(sort: Desc), threadId], map: "followup_thread_attr_ws_updated_idx")
+  @@index([workspaceId, senderAddressKey], map: "followup_thread_attr_ws_sender_idx")
+  @@index([workspaceId, fromAddressKey], map: "followup_thread_attr_ws_from_idx")
+  @@index([workspaceId, leadId], map: "followup_thread_attr_ws_lead_idx")
+  @@index([workspaceId, purchaseBuyerId], map: "followup_thread_attr_ws_buyer_idx")
+  @@map("followup_thread_attribution")
 }
 
 model FollowupMessage {
@@ -2224,11 +2297,13 @@ model PurchaseBuyer {
   canonicalId     String? @map("canonical_id") @db.Uuid
   name            String
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
-  scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  scope           PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   projects        PurchaseProject[]
+  inboundThreadAttributions FollowupThreadAttribution[]
 
   @@unique([workspaceId,id])
-  @@unique([workspaceId,canonicalId])
+  @@unique([workspaceId,sellerCompanyId,canonicalId])
+  @@unique([workspaceId,sellerCompanyId,id])
   @@map("purchase_buyer")
 }
 
@@ -2247,9 +2322,9 @@ model PurchaseProject {
   transactionRef     String? @map("transaction_ref")
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz
-  scope              PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  scope              PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   owner              Membership? @relation(fields: [workspaceId,ownerMembershipId], references: [workspaceId,id], onDelete: Restrict)
-  buyer              PurchaseBuyer? @relation(fields: [workspaceId,buyerId], references: [workspaceId,id], onDelete: Restrict)
+  buyer              PurchaseBuyer? @relation(fields: [workspaceId,sellerCompanyId,buyerId], references: [workspaceId,sellerCompanyId,id], onDelete: Restrict)
   links              PurchaseLink[]
   events             PurchaseEvent[]
 
@@ -2276,7 +2351,7 @@ model PurchaseSource {
   threadId        String? @map("thread_id") @db.Uuid
   occurredAt      DateTime @map("occurred_at") @db.Timestamptz
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
-  scope           PurchaseMode @relation(fields: [workspaceId,sellerCompanyId], references: [workspaceId,sellerCompanyId], onDelete: Restrict)
+  scope           PurchaseMode @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict)
   delivery        FollowupDelivery? @relation(fields: [workspaceId,deliveryId], references: [workspaceId,id], onDelete: Restrict)
   links           PurchaseLink[]
   events          PurchaseEvent[]
@@ -2339,4 +2414,59 @@ model ContentEvidenceDraft {
   @@index([workspaceId,purpose,textHash])
   @@index([workspaceId,actionKey])
   @@map("content_evidence_draft")
+}
+
+/// 成员提交的建档与企业资料修改建议（S-150），最终确认归管理员。
+model CompanyOnboardingSuggestion {
+  id              String    @id @default(uuid()) @db.Uuid
+  workspaceId     String    @map("workspace_id") @db.Uuid
+  companyId       String?   @map("company_id") @db.Uuid
+  baseVersion     Int?      @map("base_version")
+  kind            String    @db.VarChar(32)
+  payload         Json
+  note            String?   @db.VarChar(500)
+  status          String    @default("PENDING") @db.VarChar(32)
+  submitterUserId String    @map("submitter_user_id") @db.Uuid
+  decidedByUserId String?   @map("decided_by_user_id") @db.Uuid
+  decisionNote    String?   @map("decision_note") @db.VarChar(500)
+  decidedAt       DateTime? @map("decided_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, status, createdAt], map: "co_onboard_sug_ws_status_at_idx")
+  @@index([workspaceId, companyId, status], map: "co_onboard_sug_ws_company_idx")
+  @@index([workspaceId, submitterUserId, createdAt], map: "co_onboard_sug_ws_submitter_idx")
+  @@map("company_onboarding_suggestion")
+}
+
+/// 获分配成员发起的联系人查找/补强请求（S-156）：自动复用已有结果，新增费用需管理员授权。
+model ContactLookupRequest {
+  id                    String    @id @default(uuid()) @db.Uuid
+  workspaceId           String    @map("workspace_id") @db.Uuid
+  leadId                String    @map("lead_id") @db.Uuid
+  canonicalCompanyId    String    @map("canonical_company_id") @db.Uuid
+  companyName           String?   @map("company_name") @db.VarChar(200)
+  requesterUserId       String    @map("requester_user_id") @db.Uuid
+  requesterMembershipId String    @map("requester_membership_id") @db.Uuid
+  actionKind            String    @map("action_kind") @db.VarChar(32)
+  note                  String?   @db.VarChar(500)
+  status                String    @default("PENDING_APPROVAL") @db.VarChar(32)
+  reusedCount           Int       @default(0) @map("reused_count")
+  reusedSummary         Json?     @map("reused_summary")
+  requiresPaidExecution Boolean   @default(false) @map("requires_paid_execution")
+  decidedByUserId       String?   @map("decided_by_user_id") @db.Uuid
+  decisionNote          String?   @map("decision_note") @db.VarChar(500)
+  decidedAt             DateTime? @map("decided_at") @db.Timestamptz
+  executedAt            DateTime? @map("executed_at") @db.Timestamptz
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, leadId, createdAt], map: "contact_lookup_ws_lead_at_idx")
+  @@index([workspaceId, status, createdAt], map: "contact_lookup_ws_status_at_idx")
+  @@index([workspaceId, requesterUserId, createdAt], map: "contact_lookup_ws_req_at_idx")
+  @@map("contact_lookup_request")
 }

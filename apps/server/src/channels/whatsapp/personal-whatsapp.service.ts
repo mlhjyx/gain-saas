@@ -204,22 +204,60 @@ export class PersonalWhatsappService {
     return deviceView(updated);
   }
 
-  async unbind(actor: WhatsappAccountActor, accountId: string) {
-    const account = await this.requireAccount(actor.workspaceId, accountId);
-    const bridge = this.requireBridge();
+  async unbind(
+    actor: WhatsappAccountActor,
+    accountId: string,
+    guard?: { expectedResourceVersion?: number; idempotencyKey?: string; requestHash?: string },
+  ) {
+    const requested = await this.repository.requestUnbind(actor.workspaceId, accountId, actor.userId, guard);
+    if (requested.kind === 'not_found') throw whatsappError(404, 'ACCOUNT_NOT_FOUND', '渠道账号不存在');
+    if (requested.kind === 'version_conflict') {
+      throw whatsappError(409, 'ACCOUNT_VERSION_CONFLICT', '渠道账号状态已变化，请刷新后再试');
+    }
+    if (requested.kind === 'idempotency_conflict') {
+      throw whatsappError(409, 'IDEMPOTENCY_KEY_REUSED', '同一请求键已经用于另一项操作');
+    }
+    if (requested.kind === 'replayed') return requested.snapshot;
+    const account = requested.account;
+    if (account.unbound_at) return publicAccount(account);
+
+    // 两阶段解绑：本地已立即禁发并关闭会话；仅在 Bridge 确认断开（或 404 已无会话）后才落 unbound_at 释放号码占用。
+    // 若 Bridge 暂不可达，保留 unbind_requested_at 由后台 Worker 与整空间清理持续重试确认。
+    const bridge = this.bridge;
+    if (!bridge) {
+      this.logger.warn('个人 WhatsApp 桥接未配置，解绑保持待确认状态');
+      return publicAccount(account);
+    }
     try {
       await bridge.disconnect(actor.workspaceId, account.id);
     } catch (error) {
-      if (!(error instanceof PersonalWhatsappBridgeError && error.code === 'PERSONAL_WHATSAPP_BRIDGE_UNAVAILABLE')) {
-        throw bridgeError(error);
+      if ((error as { status?: number })?.status !== 404) {
+        this.logger.warn('个人 WhatsApp 解绑断开待后台确认 ' + errorName(error));
+        return publicAccount(account);
       }
     }
-    const inboxId = account.chatwoot_inbox_id ? Number(account.chatwoot_inbox_id) : null;
-    if (inboxId) {
-      await this.chat.deleteApiInbox(actor.workspaceId, inboxId);
+    const completed = await this.repository.completeUnbind(actor.workspaceId, account.id, actor.userId);
+    return publicAccount(completed ?? account);
+  }
+
+  /** 后台清理：对 Bridge 断开未确认的个人 WhatsApp 解绑请求重试断开并完成释放。 */
+  async recoverPendingUnbinds(limit = 5): Promise<number> {
+    if (!this.bridge) return 0;
+    const pending = await this.repository.listPendingUnbinds(limit);
+    let completedCount = 0;
+    for (const target of pending) {
+      try {
+        await this.bridge.disconnect(target.workspace_id, target.id);
+      } catch (error) {
+        if ((error as { status?: number })?.status !== 404) {
+          this.logger.warn('个人 WhatsApp 后台解绑确认失败 ' + errorName(error));
+          continue;
+        }
+      }
+      const updated = await this.repository.completeUnbind(target.workspace_id, target.id, 'channel_whatsapp_unbind_cleanup');
+      if (updated) completedCount += 1;
     }
-    const updated = await this.repository.unbind(actor.workspaceId, account.id, actor.userId);
-    return publicAccount(updated);
+    return completedCount;
   }
 
   private async beginSession(
@@ -305,7 +343,7 @@ export class PersonalWhatsappService {
         existingInboxId,
       });
       if (!existingInboxId || inbox.inboxId !== existingInboxId) {
-        await this.repository.recordInbox(actor.workspaceId, connected.id, inbox.inboxId, generation);
+        await this.repository.recordInbox(actor.workspaceId, connected.id, inbox.inboxId, generation, existingInboxId);
       }
     } catch (error) {
       // 邮箱创建失败不撤销连接；后续轮询/重试按稳定名称收编。

@@ -21,6 +21,30 @@ export interface ErrorCopy {
 
 export const ENGINE_ERROR_COPY = {
   ...SAAS_ERROR_COPY,
+  IMAGE_REVIEW_INVALID: {
+    title: '无法提交核验', why: '核验依据或状态不匹配。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Cannot submit review', why: 'The evidence or status is inconsistent.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_REVIEW_FORBIDDEN: {
+    title: '没有核验权限', why: '需要管理员或当前线索的负责人处理。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Review not allowed', why: 'Only the administrator or the assigned owner can review this contact.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_CONTACT_NOT_FOUND: {
+    title: '未找到可核验的渠道', why: '此渠道已更新或不可见。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Contact unavailable', why: 'This channel changed or is no longer visible.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_REVIEW_CONFLICT: {
+    title: '渠道状态已变化', why: '此渠道可能已由其他人核验。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Contact changed', why: 'Another reviewer may have changed this contact.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  TOKEN_SCOPE_INVALID: {
+    title: '本次授权不可用', why: '操作与授权范围不符。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Authorization unavailable', why: 'The action is outside the granted scope.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
+  IMAGE_REVIEW_UNCERTAIN: {
+    title: '尚未确认保存结果', why: '未收到完整的核验结果。', next: '请刷新联系人状态，核对后再操作。',
+    en: { title: 'Review result unknown', why: 'The response was incomplete.', next: 'Refresh Contacts and check the current status before proceeding.' },
+  },
   UNKNOWN: {
     title: '操作没有成功',
     why: '系统暂时无法完成请求。',
@@ -725,6 +749,36 @@ export const ENGINE_ERROR_COPY = {
       next: "Record consent (form or fair opt-in) before sending, or remove this contact from the batch.",
     },
   },
+  JURISDICTION_EMBARGOED: {
+    title: '禁运国家或地区禁止发信',
+    why: '该收件人位于制裁禁运国家或地区（朝鲜、伊朗、叙利亚、古巴），系统禁止任何外联发送。',
+    next: '请勿向禁运国家或地区发信，并从待发列表中移除该草稿。',
+    en: {
+      title: 'Outreach to embargoed countries is prohibited',
+      why: 'This recipient is in an embargoed jurisdiction (KP, IR, SY, CU), where outreach is strictly blocked.',
+      next: 'Remove this recipient from your outreach list.',
+    },
+  },
+  OUTREACH_RECIPIENT_SUPPRESSION_PENDING: {
+    title: '该收件人的退订/投诉正在同步，暂不发信',
+    why: '该收件人刚产生退订或投诉记录，禁联同步尚未完成，仅暂停发往该邮箱，不影响其他收件人。',
+    next: '请勿再向该邮箱发信；等待后台同步完成后状态会自动更新。',
+    en: {
+      title: 'Suppression sync pending for this recipient',
+      why: 'An unsubscribe or complaint for this address is still syncing; only this recipient is paused.',
+      next: 'Do not send to this address; other unaffected recipients can continue normally.',
+    },
+  },
+  OUTREACH_BATCH_ALREADY_EXECUTED: {
+    title: '该批次已进入发送或已有投递记录，不能撤回重编',
+    why: '批次已开始投递或产生发送尝试，为保持发信与回执台账一致，不支持直接撤回。',
+    next: '如需重新写信，请新建草稿。',
+    en: {
+      title: 'Batch has already been executed and cannot be withdrawn',
+      why: 'Sending has started or delivery attempts already exist, so the batch can no longer be withdrawn for editing.',
+      next: 'Create a new draft if you need to compose a revised email.',
+    },
+  },
   JURISDICTION_REVIEW_REQUIRED: {
     title: '该收件人国家暂未开放发送',
     why: '系统的法域策略默认只覆盖 US/FR/DE/AT；该国别（或草稿缺少收件人国家）需要运营先启用。',
@@ -736,13 +790,13 @@ export const ENGINE_ERROR_COPY = {
     },
   },
   JURISDICTION_US_POSTAL_ADDRESS_REQUIRED: {
-    title: '缺少美国法定的物理地址页脚',
-    why: 'CAN-SPAM 要求营销邮件包含真实物理邮政地址；系统尚未配置该地址，因此不会发出这封邮件。',
-    next: '联系运营配置发件物理地址（OUTREACH_US_POSTAL_ADDRESS）后重试。',
+    title: '缺少美国发信所需的公司邮寄地址',
+    why: '美国 CAN-SPAM 法规要求商业邮件末尾包含真实的公司邮寄地址；当前工作空间尚未填写邮寄地址，因此暂未发出。',
+    next: '在发信弹窗或「设置 → 发信邮箱与域名自检 → 合规页脚」中补填本公司邮寄地址后即可发送。',
     en: {
-      title: "The U.S. physical postal address footer is missing",
-      why: "CAN-SPAM requires a real physical postal address in marketing e-mail; none is configured, so this message is not sent.",
-      next: "Ask operations to configure the sender postal address (OUTREACH_US_POSTAL_ADDRESS), then retry.",
+      title: 'Company postal address required for U.S. recipients',
+      why: 'CAN-SPAM requires a real physical postal address in commercial emails; no workspace postal address is configured yet.',
+      next: 'Fill in your company postal address in the send prompt or Outreach Settings, then retry.',
     },
   },
   JURISDICTION_FR_SOURCE_NOTICE_REQUIRED: {
@@ -1228,12 +1282,22 @@ export const ENGINE_ERROR_COPY = {
   },
   PAYLOAD_TOO_LARGE: {
     title: '上传文件超出大小上限',
-    why: '单份资料大小超过了平台允许的 50 MB 上限。',
+    why: 'PDF 画册单文件上限为 200 MB，Office 文档为 50 MB，纯文本为 10 MB。',
     next: '压缩文件或拆分成多个较小文档后重新上传。',
     en: {
       title: 'File exceeds the size limit',
-      why: 'A single document cannot exceed the 50 MB upload limit.',
+      why: 'Upload limits are 200 MB for PDF catalogs, 50 MB for Office documents, and 10 MB for text files.',
       next: 'Compress the file or split it into smaller documents before uploading again.',
+    },
+  },
+  SELLER_DOCUMENT_ALREADY_PROCESSING: {
+    title: '该资料正在读取中，暂不能重复发起重读',
+    why: '后台已有读取任务正在处理这份资料，重复触发会造成额外开销或版本冲突。',
+    next: '等待当前读取进度完成后再查看结果或发起重读。',
+    en: {
+      title: 'This document is already being read',
+      why: 'A parsing job is already running for this document; starting another now could cause conflicts.',
+      next: 'Wait for the current reading progress to finish before retrying.',
     },
   },
   UNSUPPORTED_CONTENT_ENCODING: {
@@ -1317,6 +1381,26 @@ export const ENGINE_ERROR_COPY = {
       next: 'Try again later. Contact support if the issue persists.',
     },
   },
+  ONBOARDING_PRODUCTS_ENGINE_LIMIT: {
+    title: '当前引擎版本暂仅支持最多保存 5 项主营产品',
+    why: '前端已支持选择最多 20 项主营产品，但当前连接的后端引擎版本尚未升级到 20 项上限。',
+    next: '请先将已选主营产品保留在 5 项以内再保存，或待后端引擎升级上线后重试。',
+    en: {
+      title: 'The current engine version supports saving up to 5 main products',
+      why: 'The interface allows selecting up to 20 products, but the connected backend engine is still limited to 5.',
+      next: 'Keep 5 or fewer products to save now, or retry after the backend engine upgrade is deployed.',
+    },
+  },
+  OUTREACH_CALL_DURATION_CONFIRMATION_REQUIRED: {
+    title: '通话时长超过 2 小时，需要二次确认',
+    why: '录入的通话时长超过 7200 秒，为避免单位填错（如将分钟当成秒），系统要求人工二次确认后再保存。',
+    next: '核对通话时长无误后勾选确认并重新提交。',
+    en: {
+      title: 'Call duration exceeds 2 hours — confirmation required',
+      why: 'Recorded call duration is over 7,200 seconds; confirm to avoid unit entry mistakes.',
+      next: 'Verify the duration and resubmit with confirmation.',
+    },
+  },
   WORKSPACE_PURGE_NOT_CONFIGURED: {
     title: '整空间物理清理服务尚未配置',
     why: '服务端未配置内部清理服务令牌，按安全默认策略拒绝执行物理清理。',
@@ -1325,6 +1409,106 @@ export const ENGINE_ERROR_COPY = {
       title: 'Workspace physical purge is not configured',
       why: 'The internal purge service token is not configured, so physical purge fails closed.',
       next: 'Ask platform operations to configure the internal purge service token and retry.',
+    },
+  },
+  LEAD_ASSIGNMENT_REQUIRED: {
+    title: '该线索已由其他成员负责',
+    why: '线索已有负责人时，决策人公开职务、来源与联系人查找请求仅负责人和空间管理员可用；公司公开渠道仍可正常查看。',
+    next: '如需查看或跟进，请联系管理员调整负责人。',
+    en: {
+      title: 'Lead is assigned to another member',
+      why: 'When a lead has an assigned owner, public decision-maker roles, sources, and contact lookup requests are limited to the owner and admins. Public company channels remain visible.',
+      next: 'Ask a workspace admin to reassign the lead if you need access.',
+    },
+  },
+  ENGAGEMENT_ALREADY_ASSIGNED: {
+    title: '该跟进已有负责人',
+    why: '其他成员已先领取或被指派负责该条跟进，不能覆盖已有负责人。',
+    next: '请刷新查看最新负责人；如需调整请联系空间管理员指派。',
+    en: {
+      title: 'This follow-up already has an owner',
+      why: 'Another active member already owns this follow-up engagement and cannot be overwritten by claiming.',
+      next: 'Refresh to view the current owner, or ask a workspace administrator to reassign it.',
+    },
+  },
+  ENGAGEMENT_NOT_CLAIMABLE: {
+    title: '当前跟进状态不可领取',
+    why: '该跟进已暂停或已关闭，不能直接自助领取。',
+    next: '请先核查跟进档案状态或联系空间管理员处理。',
+    en: {
+      title: 'This follow-up cannot be claimed',
+      why: 'The engagement is paused or closed and cannot be self-claimed.',
+      next: 'Check the engagement status or contact a workspace administrator.',
+    },
+  },
+  LOOKUP_ALREADY_EXECUTING: {
+    title: '该联系人查找请求正在执行中',
+    why: '已有管理员触发了本次付费查找，系统已锁定请求以防重复扣费。',
+    next: '请稍后刷新联系人面板查看执行结果，不要重复点击。',
+    en: {
+      title: 'This contact lookup request is already running',
+      why: 'Another admin already started this paid lookup, and the request is locked to prevent duplicate charges.',
+      next: 'Refresh the contacts panel shortly instead of clicking again.',
+    },
+  },
+  LOOKUP_EXECUTION_UNCERTAIN: {
+    title: '付费联系人查找超时或结果未确认',
+    why: '上游执行超时或服务中途重启，系统已将其标记为结果待核实以防自动重复扣费。',
+    next: '请先刷新并核实是否已经返回联系人结果；如已有结果请选择「核实后关闭」，确认未执行时可用同一防重复标识重新执行。',
+    en: {
+      title: 'Paid contact lookup timed out or returned an uncertain state',
+      why: 'The previous execution timed out or was interrupted, so the request is marked uncertain to prevent automatic duplicate billing.',
+      next: 'Refresh and verify whether contacts were already returned. Choose Verify & close if handled, or retry with the same idempotency key.',
+    },
+  },
+  SUGGESTION_ALREADY_APPLYING: {
+    title: '该资料建议正在写入中',
+    why: '另一位管理员正在将这条建议写入企业档案。',
+    next: '请稍后刷新页面查看最新档案；若超过 10 分钟仍未完成，可重新点击采纳。',
+    en: {
+      title: 'This profile suggestion is already being applied',
+      why: 'Another admin is currently writing this suggestion to the company profile.',
+      next: 'Refresh shortly to see the updated profile. If it stays stuck for over 10 minutes, you can approve it again.',
+    },
+  },
+  CONTACT_ACCESS_RESTRICTED: {
+    title: '该线索处于受限状态，不能查找联系人',
+    why: '该线索已被禁联或命中制裁复核限制。',
+    next: '请先联系管理员核查禁联或制裁状态。',
+    en: {
+      title: 'Contact lookup is restricted for this lead',
+      why: 'This lead is currently suppressed or on a sanctions hold.',
+      next: 'Ask an admin to review its suppression or sanctions status first.',
+    },
+  },
+  REQUEST_ALREADY_DECIDED: {
+    title: '该联系人查找请求已处理',
+    why: '请求已经被批准、执行或驳回。',
+    next: '请刷新列表查看最新状态。',
+    en: {
+      title: 'This contact lookup request was already decided',
+      why: 'The request has already been approved, executed, or declined.',
+      next: 'Refresh the list to view the latest status.',
+    },
+  },
+  SUGGESTION_ALREADY_DECIDED: {
+    title: '该资料修改建议已处理',
+    why: '建议已经被管理员确认或驳回。',
+    next: '请刷新列表查看最新状态。',
+    en: {
+      title: 'This profile suggestion was already decided',
+      why: 'An admin has already approved or declined this suggestion.',
+      next: 'Refresh the list to see the latest status.',
+    },
+  },
+  COMPANY_REFERENCE_MISSING: {
+    title: '线索缺少买家主体编号',
+    why: '该线索尚未绑定有效的买家企业档案，暂时无法发起联系人查找。',
+    next: '请稍后刷新线索档案包，或联系管理员核对线索数据。',
+    en: {
+      title: 'Missing buyer company reference',
+      why: 'This lead does not have a valid buyer company reference yet.',
+      next: 'Refresh the lead package later or ask an admin to check the lead record.',
     },
   },
 } as const satisfies Record<string, ErrorCopy>;

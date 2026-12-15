@@ -11,6 +11,7 @@ import {
   type FeedbackResult,
   type Generation,
   type Latest,
+  type MarketCandidatePreviewResult,
   type Revision,
   type RevisionPage,
 } from "#/api/market-candidates";
@@ -33,9 +34,12 @@ const STORAGE = "gainos-market-candidate-pending-v1";
 export function useMarketCandidates(company: Ref<string>, context: Ref<string>) {
   const latest = ref<Latest | null>(null),
     selected = ref<Revision | null>(null),
-    generation = ref<Generation | null>(null);
+    generation = ref<Generation | null>(null),
+    previewResult = ref<MarketCandidatePreviewResult | null>(null);
   const loading = ref(false),
     busy = ref(false),
+    previewBusy = ref(false),
+    previewError = ref(""),
     error = ref(""),
     errorWhy = ref(""),
     errorNext = ref(""),
@@ -741,6 +745,27 @@ export function useMarketCandidates(company: Ref<string>, context: Ref<string>) 
       if (e === epoch) feedbackBusy.value = false;
     }
   }
+  function clearPreview() {
+    previewResult.value = null;
+    previewError.value = "";
+  }
+  async function runPreview() {
+    if (previewBusy.value || busy.value || writeDenied.value || !uuid(company.value)) return;
+    const e = epoch;
+    previewBusy.value = true;
+    previewError.value = "";
+    try {
+      const result = await api.preview(company.value, {}, controller.signal);
+      if (e !== epoch) return;
+      previewResult.value = result;
+    } catch (err) {
+      if (e !== epoch || (err as Error)?.name === "AbortError") return;
+      previewError.value = errorMessage(err);
+      if (denied(err)) writeDenied.value = true;
+    } finally {
+      if (e === epoch) previewBusy.value = false;
+    }
+  }
   function dispose() {
     epoch++;
     generationIdentity = null;
@@ -754,6 +779,9 @@ export function useMarketCandidates(company: Ref<string>, context: Ref<string>) 
       readSeq = 0;
       clearReadable();
       generation.value = null;
+      previewResult.value = null;
+      previewBusy.value = false;
+      previewError.value = "";
       pending.value = null;
       receipt.value = null;
       closeFeedback();
@@ -792,6 +820,9 @@ export function useMarketCandidates(company: Ref<string>, context: Ref<string>) 
     latest,
     selected,
     generation,
+    previewResult,
+    previewBusy,
+    previewError,
     loading,
     busy,
     error,
@@ -825,6 +856,8 @@ export function useMarketCandidates(company: Ref<string>, context: Ref<string>) 
     newIntent,
     refresh,
     prepare,
+    runPreview,
+    clearPreview,
     execute,
     query,
     history,

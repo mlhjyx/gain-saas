@@ -66,7 +66,7 @@ const updateStorageQuotaSchema = z
     maxDocumentsPerWorkspace: positiveIntField(1, 100_000, 'maxDocumentsPerWorkspace'),
     maxDocumentsPerCompany: positiveIntField(1, 50_000, 'maxDocumentsPerCompany'),
     maxBytesPerWorkspace: positiveBigIntField(1_048_576n, 1_099_511_627_776n, 'maxBytesPerWorkspace'),
-    maxExportsPerDay: positiveIntField(1, 1_000, 'maxExportsPerDay'),
+    maxExportsPerDay: positiveIntField(1, 1_000, 'maxExportsPerDay').optional(),
   })
   .refine((v) => v.maxDocumentsPerCompany <= v.maxDocumentsPerWorkspace, {
     path: ['maxDocumentsPerCompany'],
@@ -944,6 +944,7 @@ export class OpsService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
       }
       const prev = await tx.workspaceStorageQuota.findUnique({ where: { workspaceId } });
+      const resolvedMaxExports = data.maxExportsPerDay ?? prev?.maxExportsPerDay ?? DEFAULT_STORAGE_QUOTA.maxExportsPerDay;
       const saved = await tx.workspaceStorageQuota.upsert({
         where: { workspaceId },
         create: {
@@ -951,14 +952,14 @@ export class OpsService {
           maxDocumentsPerWorkspace: data.maxDocumentsPerWorkspace,
           maxDocumentsPerCompany: data.maxDocumentsPerCompany,
           maxBytesPerWorkspace: data.maxBytesPerWorkspace,
-          maxExportsPerDay: data.maxExportsPerDay,
+          maxExportsPerDay: resolvedMaxExports,
           updatedBy: actorId,
         },
         update: {
           maxDocumentsPerWorkspace: data.maxDocumentsPerWorkspace,
           maxDocumentsPerCompany: data.maxDocumentsPerCompany,
           maxBytesPerWorkspace: data.maxBytesPerWorkspace,
-          maxExportsPerDay: data.maxExportsPerDay,
+          ...(data.maxExportsPerDay !== undefined ? { maxExportsPerDay: data.maxExportsPerDay } : {}),
           updatedBy: actorId,
         },
       });

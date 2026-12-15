@@ -1,4 +1,7 @@
 <script lang="ts" setup>
+import ContactReview from './contact-review.vue';
+import { pendingImagePoint } from '#/api/gainos';
+import CompanyReviewList from './company-review-list.vue';
 /**
  * T0 四通道轻外联工作台（Phase 1）：
  * 无需配置企业发信邮箱，直接基于公司官方渠道与联系人发起 4 条合规轻触达动作：
@@ -33,10 +36,11 @@ import {
   evaluateT0Channels,
   formatDateTime,
   insertIcebreakerIntoBody,
-  isSafeHttpUrl,
   isSafeLinkedinUrl,
+  normalizeCountryCode,
   normalizeIcebreakerSuggestions,
   replaceDerivedNameGreeting,
+  WARM_MANUAL_WHATSAPP_COUNTRIES,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 import { useUserStore } from '@vben/stores';
@@ -47,11 +51,13 @@ import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { failureText, gainosApi } from '#/api/gainos';
+import { channelsApi, type VerifiedInboundWhatsappResult } from '#/api/channels';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { suppressionReasonLabel } from '#/utils/suppression';
 
 import {
+  canCreateInternalDraftLead,
   CONFIRMED_RECOMMENDED_STATUSES,
   outreachRoute,
   saveOutreachComposeHandoff,
@@ -66,16 +72,20 @@ import {
   publishedNumberActionReason,
   t0TouchChannelLabel as channelLabel,
 } from './published-number-actions';
-import { hasPublicContactAccess } from './public-contact-paths';
+import { canDialCompanyPhone, contactPhoneHref, companyContactPaths, hasPublicContactAccess } from './public-contact-paths';
 
 defineOptions({ name: 'T0OutreachPanel' });
 
 const props = defineProps<{
   draft?: Record<string, unknown> | null;
+  draftStale: boolean;
+  draftBusy: boolean;
+  checkDraft: (checkPanel: true) => Promise<boolean>;
   isAdmin?: boolean;
   pkg: LeadPackage;
   qualifiedLeadId?: string;
   suppressionVersion?: number;
+  showCompanyReview?: boolean;
 }>();
 
 const router = useRouter();
@@ -86,6 +96,8 @@ const verifyingLeadQueue = ref<boolean>(true);
 let queueVerifySeq = 0;
 
 const emit = defineEmits<{
+  'contact-reviewed': [];
+  'show-draft': [];
   'touches-updated': [touches: T0TouchRecord[]];
 }>();
 
@@ -101,6 +113,7 @@ interface TargetOption {
   linkedinUrl: string;
   nameDerivedPendingReview: boolean;
   phone: string;
+  needsEmailReview?: boolean;
   publishedNumber?: CompanyPublishedNumber;
   phoneSuppression: ChannelSuppressionStatus | null;
   recipientKind: 'contact' | 'company_channel';
@@ -120,10 +133,50 @@ const subject = ref('');
 const body = ref('');
 const icebreaker = ref('');
 const copyDirty = ref(false);
+const checkingDraft = ref(false);
+const draftIssue = ref(false);
+const needsRefresh = ref(false);
+const copyBlocked = computed(() => props.draftStale || props.draftBusy || checkingDraft.value || needsRefresh.value);
+watch(() => props.draft, (next, previous) => {
+  if (copyDirty.value && previous && next !== previous) needsRefresh.value = true;
+  whatsappFallbackHref.value = null;
+});
+function replaceCopy() {
+  copyDirty.value = false;
+  needsRefresh.value = false;
+  draftIssue.value = false;
+  hydrateCopy(true);
+}
+async function checkCopy() {
+  if (interactionBlocked.value || copyBlocked.value) return false;
+  checkingDraft.value = true;
+  const seq = complianceCheckSeq;
+  const content = [subject.value, body.value, icebreaker.value];
+  try {
+    const valid = await props.checkDraft(true);
+    if (!mountedReady.value || seq !== complianceCheckSeq || interactionBlocked.value) return false;
+    draftIssue.value = !valid;
+    return valid && !props.draftStale && !needsRefresh.value &&
+      content.every((part, i) => part === [subject.value, body.value, icebreaker.value][i]);
+  } finally {
+    checkingDraft.value = false;
+  }
+}
 
 const serverCheck = ref<T0CheckResult | null>(null);
 const checking = ref(true);
 let complianceCheckSeq = 0;
+/** S-114：非 13 个温热国家时，核实当前空间是否存在与选中号码一致的已核实来询 WhatsApp 原会话。 */
+const EMPTY_VERIFIED_INBOUND: VerifiedInboundWhatsappResult = {
+  verified: false,
+  phoneMatched: false,
+  conversationId: null,
+  inboundPhoneDigits: null,
+  inboundPhoneMasked: null,
+  lastInboundAt: null,
+  mismatchReason: null,
+};
+const verifiedInboundWhatsapp = ref<VerifiedInboundWhatsappResult>({ ...EMPTY_VERIFIED_INBOUND });
 const mountedReady = ref(false);
 
 const touches = ref<T0TouchRecord[]>([]);
@@ -132,6 +185,8 @@ const touchChannel = ref<T0ChannelKey>('mailto');
 const touchOutcome = ref<'OPENED' | 'REPLIED' | 'SENT'>('SENT');
 const touchNote = ref('');
 const recordingTouch = ref(false);
+const whatsappError = ref<string | null>(null);
+const whatsappFallbackHref = ref<string | null>(null);
 
 const companyName = computed(() => props.pkg.company.name || '');
 const countryCode = computed(() => props.pkg.company.country ?? '');
@@ -178,32 +233,26 @@ const companyWhatsappSuppression = computed(
   () => companyWhatsappProfile.value?.suppression ?? null,
 );
 
+const hasUnverifiedForm = computed(() => props.pkg.company_channels?.some(row =>
+  row.channel === 'form_url' && row.status === 'UNVERIFIED' && !row.suppression?.suppressed));
 const primaryFormUrl = computed(() => {
-  for (const ch of props.pkg.company_channels ?? []) {
-    if (ch.channel === 'form_url' && isSafeHttpUrl(ch.value)) return ch.value;
-  }
-  // An explicit delivery (including []) is authoritative for written company channels.
+  const paths = companyContactPaths(props.pkg);
+  const form = paths.find(path => props.pkg.company_channels?.some(ch =>
+    ch.channel === 'form_url' && ch.value === path.url));
+  if (form) return form.url;
   if (props.pkg.qualifiedDelivery?.company_channels !== undefined) return '';
-  for (const pt of props.pkg.contact_points ?? []) {
-    if (isSafeHttpUrl(pt.url)) return pt.url;
-  }
-  if (props.pkg.suggested_contact_path && isSafeHttpUrl(props.pkg.suggested_contact_path.url)) {
-    return props.pkg.suggested_contact_path.url;
-  }
-  return '';
+  return paths[0]?.url ?? '';
 });
 
 const companyPhoneChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'phone' && item.value),
+  (props.pkg.company_channels ?? []).filter(canDialCompanyPhone),
 );
-const primaryCompanyPhone = computed(() =>
-  companyPhoneChannels.value.find((item) => !item.suppression?.suppressed) ??
-  companyPhoneChannels.value[0] ??
-  null,
-);
+const primaryCompanyPhone = computed(() => companyPhoneChannels.value[0] ?? null);
 
 const companyEmailChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value),
+  (props.pkg.company_channels ?? []).filter((item) => item.channel === 'email' && item.value &&
+    !item.review && item.outreach_mode !== 'BLOCKED' && item.outreach_mode !== 'PROFILE_VIEW_ONLY' &&
+    !['BLOCKED', 'INVALID'].includes(item.status)),
 );
 
 const targetOptions = computed<TargetOption[]>(() => {
@@ -211,13 +260,12 @@ const targetOptions = computed<TargetOption[]>(() => {
   const seenEmails = new Set<string>();
 
   for (const contact of namedContacts.value) {
-    const points = contact.contactPoints ?? [];
+    const points = (contact.contactPoints ?? []).filter(pt =>
+      !pendingImagePoint(pt) && pt.status !== 'INVALID' && pt.status !== 'BLOCKED' && pt.verificationState !== 'INVALID');
     const usableEmails = points.filter(
       (pt) =>
         String(pt.type ?? '').toLowerCase() === 'email' &&
-        pt.value &&
-        pt.status !== 'INVALID' &&
-        pt.status !== 'BLOCKED',
+        pt.value,
     );
     const activeEmails = usableEmails.filter((pt) => !pt.suppression?.suppressed);
     const bestEmail =
@@ -238,10 +286,12 @@ const targetOptions = computed<TargetOption[]>(() => {
     const phoneSuppression = phonePt
       ? (phonePt.suppression ?? null)
       : (primaryCompanyPhone.value?.suppression ?? null);
-    const whatsappUrl = waPt?.value ?? companyWhatsappUrl.value;
+    const whatsappUrl = waPt?.value ?? (phonePt ? '' : companyWhatsappUrl.value);
     const whatsappSuppression = waPt
       ? (waPt.suppression ?? null)
-      : companyWhatsappSuppression.value;
+      : phonePt
+        ? (phonePt.suppression ?? null)
+        : companyWhatsappSuppression.value;
     const derivedPending = Boolean(contact.nameDerivedPendingReview);
     const derivedSuffix = derivedPending
       ? ` [${$t('gainos.contacts.derivedNamePendingTag')}]`
@@ -292,6 +342,7 @@ const targetOptions = computed<TargetOption[]>(() => {
       : '';
     options.push({
       key: `company-email:${email}`,
+      needsEmailReview: ch.status !== 'VALID',
       contactRef: props.pkg.company.canonical_company_id || props.pkg.lead_id,
       contactPointId: null,
       recipientKind: 'company_channel',
@@ -309,7 +360,7 @@ const targetOptions = computed<TargetOption[]>(() => {
     });
   }
 
-  const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.map((row) => ({
+  const publishedOptions: TargetOption[] = canReadContacts.value ? publishedNumbers.value.filter(row => !row.review).map((row) => ({
     key: `published:${row.id}`,
     contactRef: props.pkg.lead_id,
     contactPointId: null,
@@ -393,10 +444,32 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
     phoneSuppressed: Boolean(activeTarget.value.phoneSuppression?.suppressed),
     whatsappSuppressed: Boolean(activeTarget.value.whatsappSuppression?.suppressed),
     sanctionsHold: sanctionsHold.value,
+    verifiedInboundConversation: false,
   }),
 );
 
+// S-114：WhatsApp 来信回复核实完全以服务端共用判定（serverCheck）为唯一权威，前端不做本地覆写。
 const evaluation = computed<T0EvaluationResult>(() => serverCheck.value ?? localEvaluation.value);
+const isWhatsappVerifiedInboundReply = computed(
+  () =>
+    evaluation.value.channels.whatsapp.allowed &&
+    (evaluation.value.channels.whatsapp.replyOnly === true ||
+      evaluation.value.channels.whatsapp.reasonCode === 'WHATSAPP_VERIFIED_INBOUND_REPLY'),
+);
+const verifiedWhatsappConversationId = computed(
+  () =>
+    evaluation.value.channels.whatsapp.verifiedConversationId ||
+    verifiedInboundWhatsapp.value.conversationId ||
+    null,
+);
+const whatsappInboundPhoneMismatch = computed(() =>
+  Boolean(
+    !isWhatsappVerifiedInboundReply.value &&
+    verifiedInboundWhatsapp.value.conversationId &&
+    (verifiedInboundWhatsapp.value.mismatchReason === 'PHONE_MISMATCH' ||
+      verifiedInboundWhatsapp.value.mismatchReason === 'NO_INBOUND_PHONE'),
+  ),
+);
 const interactionBlocked = computed(() => checking.value || contactsLoading.value || evaluation.value.blockedAll);
 const suppressionReasons = computed(() => serverCheck.value?.suppressionReasons ?? []);
 const formattedSuppressionReasons = computed(() =>
@@ -546,12 +619,19 @@ function complianceTagLabel(tag: string | null | undefined): string {
     case 'REVIEW_REQUIRED': {
       return $t('gainosP0.t0Compliance.reviewRequired', { country });
     }
+    case 'ADVISORY': {
+      if (regionCode === 'GB' || regionCode === 'UK') {
+        return $t('gainosP0.t0Compliance.ukAdvisory');
+      }
+      return $t('gainosP0.t0Compliance.unknownAdvisory');
+    }
     case 'B2B_LI':
     case 'B2B_LI+ART14':
     case 'PECR_CORPORATE_LI': {
       return $t('gainosP0.t0Compliance.b2bLi', { country });
     }
-    case 'GDPR_LI': {
+    case 'GDPR_LI':
+    case 'GDPR_LI+ART14': {
       return $t('gainosP0.t0Compliance.gdprLi', { country });
     }
     case 'CAN_SPAM_FOOTER': {
@@ -610,20 +690,34 @@ const isLeadConfirmed = computed(
     verifiedRecommendedQueue.value,
 );
 
+/** S-43：待核线索（未确认但非拒绝/禁联/制裁命中）允许进入内部草稿撰写。 */
+const canDraftInternalLead = computed(
+  () =>
+    !isLeadConfirmed.value &&
+    !sanctionsHold.value &&
+    !leadSuppressed.value &&
+    canCreateInternalDraftLead({
+      status: props.pkg.status,
+      sanctions: props.pkg.sanctions,
+    }),
+);
+
 const canOpenEmailOutreach = computed(() =>
   !interactionBlocked.value &&
   !verifyingLeadQueue.value &&
   !activePublishedNumber.value &&
-  isLeadConfirmed.value &&
-  props.isAdmin === true &&
+  (isLeadConfirmed.value || canDraftInternalLead.value) &&
   evaluation.value.channels.mailto.allowed &&
   Boolean(activeTarget.value.email),
 );
 
 const emailOutreachDesc = computed(() => {
   if (evaluation.value.blockedAll) return reasonCopy(evaluation.value.blockCode);
+  if (activeTarget.value.needsEmailReview && evaluation.value.channels.mailto.allowed) {
+    return $t('gainosContactOverview.review.draftOnly');
+  }
+  if (canDraftInternalLead.value) return $t('gainos.outreach.internalDraftHint');
   if (!isLeadConfirmed.value) return $t('gainos.leads.t0.mailtoNotConfirmed');
-  if (props.isAdmin !== true) return $t('gainos.leads.t0.mailtoAdminOnly');
   if (evaluation.value.channels.mailto.allowed) return $t('gainos.leads.t0.mailtoDesc');
   if (mailtoBlockedByRecipientReview.value) return $t('gainos.recipientReview.errors.hold');
   return reasonCopy(evaluation.value.channels.mailto.reasonCode);
@@ -631,6 +725,12 @@ const emailOutreachDesc = computed(() => {
 
 const whatsappHref = computed(() => {
   if (!evaluation.value.channels.whatsapp.allowed) return null;
+  // S-114：非 13 国仅允许回复服务端核实过的原号码，绝不回落到其他未核实号码。
+  if (evaluation.value.channels.whatsapp.replyOnly) {
+    const verifiedPhone = evaluation.value.channels.whatsapp.normalizedPhone;
+    if (!verifiedPhone) return null;
+    return buildWhatsappHref(verifiedPhone, body.value);
+  }
   const phone =
     evaluation.value.channels.whatsapp.normalizedPhone ??
     activeTarget.value.whatsappUrl ??
@@ -667,6 +767,9 @@ async function runComplianceCheck(): Promise<void> {
   checking.value = true;
   serverCheck.value = null;
   publishedCheck.value = null;
+  whatsappError.value = null;
+  whatsappFallbackHref.value = null;
+  verifiedInboundWhatsapp.value = { ...EMPTY_VERIFIED_INBOUND };
   if (contactsLoading.value) return;
 
   const publishedNumber = activePublishedNumber.value;
@@ -680,23 +783,53 @@ async function runComplianceCheck(): Promise<void> {
     return;
   }
 
+  const normalizedCc = normalizeCountryCode(countryCode.value);
+  const candidateWhatsapp = activeTarget.value.whatsappUrl || activeTarget.value.phone || companyWhatsappUrl.value;
+  const shouldCheckInbound =
+    Boolean(candidateWhatsapp || props.pkg.lead_id) &&
+    !WARM_MANUAL_WHATSAPP_COUNTRIES.has(normalizedCc) &&
+    !leadSuppressed.value &&
+    !sanctionsHold.value;
+  const inboundPromise: Promise<VerifiedInboundWhatsappResult> = shouldCheckInbound
+    ? channelsApi
+        .verifiedInboundWhatsapp({
+          leadId: props.pkg.lead_id,
+          phone: candidateWhatsapp || undefined,
+        })
+        .catch(() => ({ ...EMPTY_VERIFIED_INBOUND }))
+    : Promise.resolve({ ...EMPTY_VERIFIED_INBOUND });
+
   try {
-    const res = await gainosApi.checkT0Outreach({
-      leadId: props.pkg.lead_id,
-      contactRef: activeTarget.value.contactRef,
-      countryCode: countryCode.value || undefined,
-      companyName: companyName.value || undefined,
-      contactName: activeTarget.value.contactName || undefined,
-      nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
-      email: activeTarget.value.email || undefined,
-      phone: activeTarget.value.phone || undefined,
-      whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value || undefined,
-      linkedinUrl: activeTarget.value.linkedinUrl || undefined,
-      formUrl: primaryFormUrl.value || undefined,
-      leadStatus: props.pkg.status,
-      sanctionsHold: sanctionsHold.value,
-    });
+    const [res, inbound] = await Promise.all([
+      gainosApi.checkT0Outreach({
+        leadId: props.pkg.lead_id,
+        contactRef: activeTarget.value.contactRef,
+        countryCode: countryCode.value || undefined,
+        companyName: companyName.value || undefined,
+        contactName: activeTarget.value.contactName || undefined,
+        nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
+        email: activeTarget.value.email || undefined,
+        phone: activeTarget.value.phone || undefined,
+        whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value || undefined,
+        linkedinUrl: activeTarget.value.linkedinUrl || undefined,
+        formUrl: primaryFormUrl.value || undefined,
+        leadStatus: props.pkg.status,
+        sanctionsHold: sanctionsHold.value,
+      }),
+      inboundPromise,
+    ]);
     if (seq !== complianceCheckSeq) return;
+    verifiedInboundWhatsapp.value = inbound
+      ? {
+          verified: Boolean(inbound.verified && inbound.phoneMatched),
+          phoneMatched: Boolean(inbound.phoneMatched),
+          conversationId: inbound.conversationId ?? null,
+          inboundPhoneDigits: inbound.phoneMatched ? (inbound.inboundPhoneDigits ?? null) : null,
+          inboundPhoneMasked: inbound.inboundPhoneMasked ?? null,
+          lastInboundAt: inbound.lastInboundAt ?? null,
+          mismatchReason: inbound.mismatchReason ?? null,
+        }
+      : { ...EMPTY_VERIFIED_INBOUND };
     serverCheck.value =
       res && typeof res === 'object' && res.channels && typeof res.channels.mailto?.allowed === 'boolean'
         ? res
@@ -772,7 +905,24 @@ async function actOnPublishedNumber(action: PublishedNumberAction): Promise<void
 function targetForChannel(channel: T0ChannelKey): string | undefined {
   if (channel === 'mailto') return activeTarget.value.email || undefined;
   if (channel === 'linkedin') return linkedinHref.value || undefined;
-  if (channel === 'whatsapp') return activeTarget.value.phone || companyWhatsappUrl.value || undefined;
+  if (channel === 'whatsapp') {
+    if (evaluation.value.channels.whatsapp.replyOnly) {
+      return (
+        evaluation.value.channels.whatsapp.normalizedPhone ||
+        activeTarget.value.whatsappUrl ||
+        activeTarget.value.phone ||
+        companyWhatsappUrl.value ||
+        undefined
+      );
+    }
+    return (
+      activeTarget.value.whatsappUrl ||
+      activeTarget.value.phone ||
+      companyWhatsappUrl.value ||
+      evaluation.value.channels.whatsapp.normalizedPhone ||
+      undefined
+    );
+  }
   return formHref.value || undefined;
 }
 
@@ -781,8 +931,10 @@ async function saveTouch(
   outcome: 'COPIED' | 'OPENED' | 'REPLIED' | 'SENT',
   note?: string,
   silent = false,
-): Promise<void> {
-  if (interactionBlocked.value || activePublishedNumber.value) return;
+): Promise<{ ok: boolean; errorMessage?: string }> {
+  if (interactionBlocked.value || activePublishedNumber.value) {
+    return { ok: false };
+  }
   const leadId = props.pkg.lead_id;
   recordingTouch.value = true;
   try {
@@ -793,7 +945,7 @@ async function saveTouch(
       note: note?.trim() || undefined,
       outcome,
     });
-    if (!mountedReady.value || props.pkg.lead_id !== leadId) return;
+    if (!mountedReady.value || props.pkg.lead_id !== leadId) return { ok: false };
     touches.value = [created, ...touches.value.filter((item) => item.id !== created.id)];
     emit('touches-updated', touches.value);
     if (props.pkg.status === 'QUALIFIED') {
@@ -807,17 +959,20 @@ async function saveTouch(
     if (!silent) {
       feedback.message.success($t('gainos.leads.t0.touchSaved'));
     }
+    return { ok: true };
   } catch (err) {
+    const message = failureText(err).title;
     if (!silent) {
-      feedback.message.error(failureText(err).title);
+      feedback.message.error(message);
     }
+    return { ok: false, errorMessage: message };
   } finally {
     recordingTouch.value = false;
   }
 }
 
-function openEmailOutreach(): void {
-  if (!canOpenEmailOutreach.value) return;
+async function openEmailOutreach(): Promise<void> {
+  if (!canOpenEmailOutreach.value || !(await checkCopy()) || !canOpenEmailOutreach.value) return;
   const info = userStore.userInfo as { workspaceId?: string } | null | undefined;
   const workspaceId = typeof info?.workspaceId === 'string' && info.workspaceId.trim()
     ? info.workspaceId.trim()
@@ -832,6 +987,7 @@ function openEmailOutreach(): void {
         contactRef: activeTarget.value.contactRef || undefined,
         contactPointId: activeTarget.value.contactPointId,
         recipientKind: activeTarget.value.recipientKind,
+        ...(canDraftInternalLead.value || activeTarget.value.needsEmailReview ? { internalDraft: true } : {}),
         subject: subject.value,
         body: body.value,
       })
@@ -842,6 +998,7 @@ function openEmailOutreach(): void {
 async function openLinkedinCopilot(): Promise<void> {
   if (interactionBlocked.value || activePublishedNumber.value || !linkedinHref.value) return;
   const seq = complianceCheckSeq;
+  if (!(await checkCopy())) return;
   touchChannel.value = 'linkedin';
   const copiedOk = await copyText(icebreaker.value);
   if (seq !== complianceCheckSeq || !linkedinHref.value) return;
@@ -854,21 +1011,70 @@ async function openLinkedinCopilot(): Promise<void> {
 
 async function copyIcebreakerOnly(): Promise<void> {
   if (interactionBlocked.value) return;
+  if (!(await checkCopy())) return;
   const ok = await copyText(icebreaker.value);
   if (ok) feedback.message.success($t('gainos.leads.copied'));
 }
 
-function openWhatsapp(): void {
-  if (interactionBlocked.value || activePublishedNumber.value || !whatsappHref.value) return;
+async function openWhatsapp(): Promise<void> {
+  if (interactionBlocked.value || activePublishedNumber.value || recordingTouch.value || !whatsappHref.value) return;
+  const href = whatsappHref.value;
+  const seq = complianceCheckSeq;
+  whatsappError.value = null;
+  whatsappFallbackHref.value = null;
   touchChannel.value = 'whatsapp';
-  window.open(whatsappHref.value, '_blank', 'noopener,noreferrer');
-  void saveTouch('whatsapp', 'OPENED', undefined, true);
-  feedback.message.success($t('gainos.leads.t0.whatsappOpened'));
+  // 同步在用户点击事件内打开占位窗口，避免 await 服务端核实后被 Safari / Chrome 弹窗拦截。
+  // 不在 windowFeatures 中传 noopener（按规范传 noopener 会使返回值恒为 null），核实通过后再置 w.opener = null。
+  const w = window.open('', '_blank');
+  if (!(await checkCopy()) || href !== whatsappHref.value) {
+    w?.close();
+    return;
+  }
+  // S-114：先由服务端核实并落库触达记录；拒绝或出错时关闭占位窗口并提示原因。
+  const result = await saveTouch('whatsapp', 'OPENED', undefined, true);
+  if (!result.ok) {
+    try {
+      w?.close();
+    } catch {
+      // ignore close errors
+    }
+    const reason = result.errorMessage || $t('gainos.leads.t0.reason.whatsappBlocked');
+    whatsappError.value = reason;
+    feedback.message.error(reason);
+    return;
+  }
+  if (!mountedReady.value || seq !== complianceCheckSeq) {
+    try {
+      w?.close();
+    } catch {
+      // ignore close errors
+    }
+    return;
+  }
+  if (w && !w.closed) {
+    try {
+      w.opener = null;
+      w.location.href = href;
+      feedback.message.success($t('gainos.leads.t0.whatsappOpened'));
+      return;
+    } catch {
+      // 若浏览器禁止脚本改写新窗口地址，降级为展示手动点击链接。
+    }
+  }
+  whatsappFallbackHref.value = href;
+  feedback.message.warning($t('gainos.leads.t0.whatsappPopupBlocked'));
+}
+
+async function retryWhatsappWindow() {
+  const href = whatsappFallbackHref.value;
+  if (!href || href !== whatsappHref.value || !(await checkCopy())) return;
+  window.open(href, '_blank', 'noopener,noreferrer');
 }
 
 async function openFormWithCopy(): Promise<void> {
   if (interactionBlocked.value || activePublishedNumber.value || !formHref.value) return;
   const seq = complianceCheckSeq;
+  if (!(await checkCopy())) return;
   touchChannel.value = 'form';
   const copiedOk = await copyText(body.value);
   if (seq !== complianceCheckSeq || !formHref.value) return;
@@ -957,7 +1163,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <span>{{ $t('gainos.leads.t0.title') }}</span>
         <span :title="evaluation.complianceTag" data-gs="t0-compliance-tag">
-          <GsTag :tone="evaluation.blockedAll ? 'danger' : evaluation.channels.mailto.allowed ? 'success' : 'warning'">
+          <GsTag :tone="evaluation.blockedAll ? 'danger' : evaluation.advisoryCode ? 'warning' : evaluation.channels.mailto.allowed ? 'success' : 'warning'">
             {{ complianceTagLabel(evaluation.complianceTag) }}
           </GsTag>
         </span>
@@ -970,6 +1176,20 @@ onBeforeUnmount(() => {
     </template>
 
     <div class="grid gap-4">
+      <CompanyReviewList v-if="showCompanyReview !== false" :lead="pkg" :admin="isAdmin" @refresh="emit('contact-reviewed')" />
+      <template v-if="canReadContacts">
+        <div v-for="point in namedContacts.flatMap(c => c.contactPoints ?? []).filter(pendingImagePoint)" :key="point.id" class="flex flex-wrap items-center gap-2">
+          <span>{{ point.value }}</span>
+          <ContactReview :lead-id="pkg.lead_id" :target-id="point.id" :pending="true" :allowed="!point.suppression?.suppressed"
+            kind="personal" :value="point.value" :status="point.status" @refresh="emit('contact-reviewed')" />
+        </div>
+        <div v-for="number in publishedNumbers.filter(n => n.review === 'PENDING')" :key="number.id" class="flex flex-wrap items-center gap-2">
+          <span>{{ number.value }}</span>
+          <ContactReview :lead-id="pkg.lead_id" :target-id="number.id" :pending="true" :allowed="!number.suppression.suppressed"
+            kind="published" :value="number.value" status="RISKY" @refresh="emit('contact-reviewed')" />
+          <Button size="small" @click="router.push({ path: '/leads/' + pkg.lead_id, query: { tab: 'people' } })">{{ $t('gainosContactOverview.published.assign') }}</Button>
+        </div>
+      </template>
       <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
         {{ $t('gainos.leads.t0.subtitle') }}
       </p>
@@ -982,6 +1202,19 @@ onBeforeUnmount(() => {
         role="alert"
         show-icon
         type="error"
+      />
+
+      <Alert
+        v-else-if="!activePublishedNumber && evaluation.advisoryCode"
+        :message="
+          evaluation.advisoryCode === 'JURISDICTION_UK_ADVISORY'
+            ? $t('gainos.outreach.advisoryUk')
+            : $t('gainos.outreach.advisoryCountryUnknown')
+        "
+        data-gs="t0-jurisdiction-advisory"
+        role="status"
+        show-icon
+        type="warning"
       />
 
       <Alert
@@ -1096,6 +1329,20 @@ onBeforeUnmount(() => {
         </ul>
       </div>
 
+      <Alert
+        v-if="draftStale || draftIssue || needsRefresh"
+        :message="draftStale ? $t('gainos.leads.draftStaleDesc') : $t('gainos.leads.draftRecheck')"
+        data-gs="t0-draft-warning"
+        show-icon
+        type="warning"
+      >
+        <template #action>
+          <Button v-if="needsRefresh && draft && !draftStale" size="small" @click="replaceCopy">
+            {{ $t('gainos.leads.replaceDraftCopy') }}
+          </Button>
+          <Button v-else size="small" @click="emit('show-draft')">{{ $t('gainos.leads.draftRegenerateAction') }}</Button>
+        </template>
+      </Alert>
       <!-- 可编辑外联话术 -->
       <div class="grid gap-3 @min-[760px]:grid-cols-2">
         <div class="grid gap-2">
@@ -1145,7 +1392,7 @@ onBeforeUnmount(() => {
           />
           <div class="flex justify-end">
             <Button
-              :disabled="interactionBlocked || !icebreaker.trim()"
+              :disabled="copyBlocked || interactionBlocked || !icebreaker.trim()"
               size="small"
               @click="copyIcebreakerOnly"
             >
@@ -1186,10 +1433,17 @@ onBeforeUnmount(() => {
 
       <!-- 4 条合规轻外联动作 -->
       <div v-else class="grid gap-3 @min-[680px]:grid-cols-2">
+        <div v-if="!interactionBlocked && activeTarget.phone && !serverCheck?.channelSuppressions?.phone?.suppressed &&
+          !activeTarget.phoneSuppression?.suppressed &&
+          companyPhoneChannels.some(row => row.value === activeTarget.phone)" class="flex items-center gap-2 @min-[680px]:col-span-2">
+          <a :href="contactPhoneHref(activeTarget.phone)" data-gs="t0-company-call">
+            {{ $t('gainosContactOverview.call') }} · {{ activeTarget.phone }}
+          </a>
+        </div>
         <!-- 1. 邮箱触达（原本地邮箱，跳转至外发草稿弹窗并自动填充主题与正文） -->
         <div class="t0-tile" :class="{ 'is-disabled': !canOpenEmailOutreach || checking }" data-gs="t0-tile-mailto">
           <div class="t0-tile__head">
-            <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.mailto') }}</span>
+            <span class="t0-tile__title">{{ activeTarget.needsEmailReview ? $t('gainosContactOverview.review.draft') : $t('gainos.leads.t0.channel.mailto') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
               {{ activeTarget.email || $t('gainos.leads.t0.noTarget') }}
             </Tag>
@@ -1203,12 +1457,12 @@ onBeforeUnmount(() => {
             {{ emailOutreachDesc }}
           </p>
           <Button
-            :disabled="!canOpenEmailOutreach"
+            :disabled="copyBlocked || !canOpenEmailOutreach"
             data-gs="t0-action-mailto"
             type="primary"
             @click="openEmailOutreach"
           >
-            {{ $t('gainos.leads.t0.mailtoBtn') }}
+            {{ activeTarget.needsEmailReview ? $t('gainosContactOverview.review.draft') : $t('gainos.leads.t0.mailtoBtn') }}
           </Button>
         </div>
 
@@ -1232,7 +1486,7 @@ onBeforeUnmount(() => {
             }}
           </p>
           <Button
-            :disabled="!linkedinHref || interactionBlocked"
+            :disabled="copyBlocked || !linkedinHref || interactionBlocked"
             data-gs="t0-action-linkedin"
             @click="openLinkedinCopilot"
           >
@@ -1241,7 +1495,11 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 3. Compliant wa.me -->
-        <div class="t0-tile" :class="{ 'is-disabled': !evaluation.channels.whatsapp.allowed || checking }" data-gs="t0-tile-whatsapp">
+        <div
+          class="t0-tile"
+          :class="{ 'is-disabled': (!evaluation.channels.whatsapp.allowed && !whatsappInboundPhoneMismatch) || checking }"
+          data-gs="t0-tile-whatsapp"
+        >
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.whatsapp') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
@@ -1253,20 +1511,76 @@ onBeforeUnmount(() => {
             :status="effectiveWhatsappSuppression"
             data-gs="t0-whatsapp-suppression-badge"
           />
-          <p class="t0-tile__desc">
+          <div v-if="isWhatsappVerifiedInboundReply" class="flex flex-wrap items-center gap-1.5" data-gs="t0-whatsapp-verified-inbound">
+            <GsTag tone="info">{{ $t('gainos.leads.t0.whatsappVerifiedInboundBadge') }}</GsTag>
+          </div>
+          <div
+            v-else-if="whatsappInboundPhoneMismatch && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed"
+            class="flex flex-wrap items-center gap-1.5"
+            data-gs="t0-whatsapp-phone-mismatch"
+          >
+            <GsTag tone="warning">{{ $t('gainos.leads.t0.whatsappPhoneMismatchBadge') }}</GsTag>
+          </div>
+          <p class="t0-tile__desc" data-gs="t0-whatsapp-desc">
             {{
-              evaluation.channels.whatsapp.allowed
-                ? $t('gainos.leads.t0.whatsappDesc')
-                : reasonCopy(evaluation.channels.whatsapp.reasonCode)
+              isWhatsappVerifiedInboundReply
+                ? $t('gainos.leads.t0.whatsappVerifiedInboundDesc')
+                : whatsappInboundPhoneMismatch && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed
+                  ? verifiedInboundWhatsapp.inboundPhoneMasked
+                    ? $t('gainos.leads.t0.whatsappPhoneMismatchDesc', { phone: verifiedInboundWhatsapp.inboundPhoneMasked })
+                    : $t('gainos.leads.t0.whatsappPhoneMismatchNoPhoneDesc')
+                  : evaluation.channels.whatsapp.allowed
+                    ? $t('gainos.leads.t0.whatsappDesc')
+                    : reasonCopy(evaluation.channels.whatsapp.reasonCode)
             }}
           </p>
-          <Button
-            :disabled="!whatsappHref || interactionBlocked"
-            data-gs="t0-action-whatsapp"
-            @click="openWhatsapp"
+          <Space wrap>
+            <Button
+              v-if="(isWhatsappVerifiedInboundReply || whatsappInboundPhoneMismatch) && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed && verifiedWhatsappConversationId"
+              data-gs="t0-action-whatsapp-thread"
+              type="primary"
+              @click="router.push(`/inbox/${encodeURIComponent(verifiedWhatsappConversationId)}`)"
+            >
+              {{ $t('gainos.leads.t0.whatsappOpenThreadBtn') }}
+            </Button>
+            <Button
+              :disabled="copyBlocked || !whatsappHref || interactionBlocked || recordingTouch"
+              :loading="recordingTouch && touchChannel === 'whatsapp'"
+              data-gs="t0-action-whatsapp"
+              @click="openWhatsapp"
+            >
+              {{ isWhatsappVerifiedInboundReply || whatsappInboundPhoneMismatch ? $t('gainos.leads.t0.whatsappReplyBtn') : $t('gainos.leads.t0.whatsappBtn') }}
+            </Button>
+          </Space>
+          <Alert
+            v-if="whatsappError"
+            :message="whatsappError"
+            class="mt-2"
+            data-gs="t0-whatsapp-error"
+            role="alert"
+            show-icon
+            type="error"
+          />
+          <Alert
+            v-else-if="whatsappFallbackHref"
+            :message="$t('gainos.leads.t0.whatsappPopupBlocked')"
+            class="mt-2"
+            data-gs="t0-whatsapp-popup-blocked"
+            role="status"
+            show-icon
+            type="warning"
           >
-            {{ $t('gainos.leads.t0.whatsappBtn') }}
-          </Button>
+            <template #description>
+              <Button
+                type="link"
+                :disabled="copyBlocked || interactionBlocked"
+                data-gs="t0-whatsapp-manual-link"
+                @click="retryWhatsappWindow"
+              >
+                {{ $t('gainos.leads.t0.whatsappManualOpenLink') }}
+              </Button>
+            </template>
+          </Alert>
         </div>
 
         <!-- 4. Website Contact Form -->
@@ -1281,11 +1595,13 @@ onBeforeUnmount(() => {
             {{
               evaluation.channels.form.allowed
                 ? $t('gainos.leads.t0.formDesc')
-                : reasonCopy(evaluation.channels.form.reasonCode)
+                : hasUnverifiedForm && !evaluation.blockedAll && !primaryFormUrl
+                  ? $t('gainosContactOverview.review.verifyForm')
+                  : reasonCopy(evaluation.channels.form.reasonCode)
             }}
           </p>
           <Button
-            :disabled="!formHref || interactionBlocked"
+            :disabled="copyBlocked || !formHref || interactionBlocked"
             data-gs="t0-action-form"
             @click="openFormWithCopy"
           >

@@ -5,15 +5,17 @@ import type {
   DiscoveryRun,
   DiscoveryRunLink,
   Icp,
+  OnboardingSuggestionView,
   WorkspaceContextView,
 } from '#/api/gainos';
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { Alert, Button, Spin } from 'ant-design-vue';
+import { Alert, Button, Form, Input, Modal, Space, Spin, Tag } from 'ant-design-vue';
 
 import { failureText, gainosApi } from '#/api/gainos';
+import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
 import CompanySetupForm from './company-setup-form.vue';
@@ -41,6 +43,125 @@ const contextError = ref('');
 const selectedMarketsAfterSave = ref<string[] | null>(null);
 const dismissed = ref(false);
 
+// S-150：普通成员提交建档建议，管理员审核确认
+const suggestOpen = ref(false);
+const suggestSubmitting = ref(false);
+const suggestError = ref('');
+const suggestNotice = ref('');
+const suggestForm = reactive({
+  name: '',
+  website: '',
+  industry: '',
+  products: '',
+  targetMarkets: '',
+  businessEmail: '',
+  note: '',
+});
+const onboardingSuggestions = ref<OnboardingSuggestionView[]>([]);
+const reviewingSuggestionId = ref<string | null>(null);
+
+async function loadOnboardingSuggestions(): Promise<void> {
+  if (!context.value?.workspace?.id) return;
+  try {
+    const rows = await gainosApi.onboardingSuggestions(member.value ? {} : { status: 'PENDING' });
+    onboardingSuggestions.value = Array.isArray(rows) ? rows : [];
+  } catch {
+    onboardingSuggestions.value = [];
+  }
+}
+
+function parseListInput(raw: string): string[] {
+  return [...new Set(raw.split(/[\n,，;；]+/).map((item) => item.trim()).filter(Boolean))];
+}
+
+async function submitMemberOnboardingSuggestion(): Promise<void> {
+  if (suggestSubmitting.value) return;
+  suggestError.value = '';
+  const products = parseListInput(suggestForm.products).slice(0, 20);
+  const targetMarkets = parseListInput(suggestForm.targetMarkets)
+    .map((code) => code.toUpperCase())
+    .filter((code) => /^[A-Z]{2}$/.test(code))
+    .slice(0, 20);
+  const payload = {
+    kind: (companyId.value ? 'profile_update' : 'onboarding') as 'onboarding' | 'profile_update',
+    ...(companyId.value ? { companyId: companyId.value } : {}),
+    ...(companyId.value && primaryCompany.value?.version !== undefined
+      ? { expectedVersion: primaryCompany.value.version }
+      : {}),
+    ...(suggestForm.name.trim() ? { name: suggestForm.name.trim() } : {}),
+    ...(suggestForm.website.trim() ? { website: suggestForm.website.trim() } : {}),
+    ...(suggestForm.industry.trim() ? { industry: suggestForm.industry.trim() } : {}),
+    ...(products.length ? { products } : {}),
+    ...(targetMarkets.length ? { targetMarkets } : {}),
+    ...(suggestForm.businessEmail.trim() ? { businessEmail: suggestForm.businessEmail.trim() } : {}),
+    ...(suggestForm.note.trim() ? { note: suggestForm.note.trim() } : {}),
+  };
+  if (
+    !payload.name &&
+    !payload.website &&
+    !payload.industry &&
+    !payload.products?.length &&
+    !payload.targetMarkets?.length &&
+    !payload.businessEmail &&
+    !payload.note
+  ) {
+    suggestError.value = $t('gainosOb.setup.memberSuggestEmptyError');
+    return;
+  }
+  suggestSubmitting.value = true;
+  try {
+    await gainosApi.submitOnboardingSuggestion(payload);
+    suggestOpen.value = false;
+    suggestForm.name = '';
+    suggestForm.website = '';
+    suggestForm.industry = '';
+    suggestForm.products = '';
+    suggestForm.targetMarkets = '';
+    suggestForm.businessEmail = '';
+    suggestForm.note = '';
+    suggestNotice.value = $t('gainosOb.setup.memberSuggestSubmitted');
+    feedback.message.success(suggestNotice.value);
+    await loadOnboardingSuggestions();
+  } catch (err) {
+    suggestError.value = failureText(err).title;
+  } finally {
+    suggestSubmitting.value = false;
+  }
+}
+
+async function reviewMemberSuggestion(item: OnboardingSuggestionView, decision: 'approve' | 'reject'): Promise<void> {
+  if (reviewingSuggestionId.value) return;
+  reviewingSuggestionId.value = item.id;
+  try {
+    const res = await gainosApi.reviewOnboardingSuggestion(item.id, decision, {
+      ...(decision === 'approve' && item.companyId && primaryCompany.value?.version !== undefined
+        ? { expectedVersion: primaryCompany.value.version }
+        : {}),
+    });
+    if (decision === 'reject') {
+      feedback.message.success($t('gainosOb.setup.suggestionReviewedRejected'));
+    } else if (res.appliedToEngine) {
+      feedback.message.success($t('gainos.companies.profileSuggestionApproved'));
+      emit('companySaved');
+    } else if (res.requiresManualOnboarding) {
+      feedback.message.info($t('gainosOb.setup.suggestionApprovedManualOnboarding'));
+    } else {
+      feedback.message.success($t('gainosOb.setup.suggestionReviewedApproved'));
+    }
+    await loadOnboardingSuggestions();
+  } catch (err) {
+    feedback.message.error(failureText(err).title);
+  } finally {
+    reviewingSuggestionId.value = null;
+  }
+}
+
+function suggestionStatusLabel(status: string): string {
+  if (status === 'APPROVED') return $t('gainosOb.setup.suggestionStatusApproved');
+  if (status === 'REJECTED') return $t('gainosOb.setup.suggestionStatusRejected');
+  return $t('gainosOb.setup.suggestionStatusPending');
+}
+
 let contextRequest = 0;
 
 async function loadContext(): Promise<void> {
@@ -58,6 +179,7 @@ async function loadContext(): Promise<void> {
       selectedMarketsAfterSave.value = null;
     }
     context.value = response;
+    void loadOnboardingSuggestions();
   } catch (error) {
     if (request === contextRequest) contextError.value = failureText(error).title;
   } finally {
@@ -291,6 +413,37 @@ const buyerProfiles = computed(() => ({
       @draft="updateDraft"
       @saved="onSaved"
     />
+    <div v-else-if="member && needsSetup" class="setup-card__member-suggest" data-gs="member-onboarding-suggest-box">
+      <Alert v-if="suggestNotice" :message="suggestNotice" class="mb-3" show-icon type="success" />
+      <div class="setup-card__actions">
+        <Button data-gs="member-onboarding-suggest-btn" type="primary" @click="suggestOpen = true">
+          {{ $t('gainosOb.setup.memberSuggestBtn') }}
+        </Button>
+        <RouterLink v-if="companyId" :to="companyFacts" class="setup-card__link">
+          {{ $t('gainosOb.setup.companyFacts') }}
+        </RouterLink>
+      </div>
+      <div v-if="onboardingSuggestions.length > 0" class="mt-3 grid gap-2" data-gs="member-onboarding-suggestions-list">
+        <p class="m-0 text-xs font-medium text-[var(--gs-fg-muted)]">
+          {{ $t('gainosOb.setup.memberMySuggestionsTitle') }}
+        </p>
+        <ul class="m-0 grid list-none gap-2 p-0">
+          <li
+            v-for="item in onboardingSuggestions.slice(0, 5)"
+            :key="item.id"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--gs-border)] px-3 py-2 text-xs"
+          >
+            <span class="min-w-0 break-words">
+              {{ item.payload.name || item.payload.website || item.payload.industry || item.note || '—' }}
+              <template v-if="item.payload.products?.length"> · {{ item.payload.products.join(' / ') }}</template>
+            </span>
+            <Tag :bordered="false" :color="item.status === 'APPROVED' ? 'green' : item.status === 'REJECTED' ? 'red' : 'blue'">
+              {{ suggestionStatusLabel(item.status) }}
+            </Tag>
+          </li>
+        </ul>
+      </div>
+    </div>
     <div v-else-if="!mature && companyId && !member" class="setup-card__actions">
       <RouterLink :to="companyFacts" class="setup-card__link">{{ $t('gainosOb.setup.companyFacts') }}</RouterLink>
       <RouterLink :to="companyMarkets" class="setup-card__link">{{ $t('gainosOb.setup.companyMarkets') }}</RouterLink>
@@ -301,10 +454,122 @@ const buyerProfiles = computed(() => ({
     <div v-else-if="!mature && activeProfile" class="setup-card__actions">
       <RouterLink :to="buyerProfiles" class="setup-card__primary">{{ $t('gainosOb.setup.viewProfile') }}</RouterLink>
     </div>
+    <div
+      v-if="!member && onboardingSuggestions.length > 0"
+      class="mt-4 grid gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-3"
+      data-gs="admin-onboarding-suggestions"
+    >
+      <p class="m-0 text-xs font-semibold">
+        {{ $t('gainosOb.setup.adminPendingSuggestionsTitle', { count: onboardingSuggestions.length }) }}
+      </p>
+      <ul class="m-0 grid list-none gap-2 p-0">
+        <li
+          v-for="item in onboardingSuggestions.slice(0, 5)"
+          :key="item.id"
+          class="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--gs-border)] bg-[var(--gs-surface)] px-3 py-2 text-xs"
+        >
+          <div class="min-w-0 grid gap-0.5">
+            <strong>{{ item.payload.name || item.payload.website || $t('gainosOb.setup.memberSuggestTitle') }}</strong>
+            <span v-if="item.payload.products?.length" class="text-[var(--gs-fg-muted)]">
+              {{ item.payload.products.join(' / ') }}
+            </span>
+            <span v-if="item.note" class="text-[var(--gs-fg-muted)]">{{ item.note }}</span>
+          </div>
+          <Space :size="6">
+            <Button
+              :loading="reviewingSuggestionId === item.id"
+              size="small"
+              type="primary"
+              @click="reviewMemberSuggestion(item, 'approve')"
+            >
+              {{ $t('gainosOb.setup.suggestionApprove') }}
+            </Button>
+            <Button
+              :disabled="Boolean(reviewingSuggestionId)"
+              size="small"
+              @click="reviewMemberSuggestion(item, 'reject')"
+            >
+              {{ $t('gainosOb.setup.suggestionReject') }}
+            </Button>
+          </Space>
+        </li>
+      </ul>
+    </div>
     <p v-else-if="lightDashboard && !member && companiesStatus === 'loading'" class="setup-card__status" role="status">
       {{ $t('gainosOb.setup.loadingSources') }}
     </p>
   </section>
+
+  <Modal
+    :open="suggestOpen"
+    :title="$t('gainosOb.setup.memberSuggestTitle')"
+    :confirm-loading="suggestSubmitting"
+    :ok-text="$t('gainosOb.setup.memberSuggestSubmit')"
+    :cancel-text="$t('gainos.common.cancel')"
+    data-gs="member-onboarding-suggest-modal"
+    @cancel="suggestOpen = false"
+    @ok="submitMemberOnboardingSuggestion"
+  >
+    <p class="mb-3 text-xs text-[var(--gs-fg-muted)]">{{ $t('gainosOb.setup.memberSuggestDesc') }}</p>
+    <Alert v-if="suggestError" :message="suggestError" class="mb-3" show-icon type="error" />
+    <Form layout="vertical">
+      <Form.Item :label="$t('gainosOb.setup.memberSuggestCompanyName')">
+        <Input
+          v-model:value="suggestForm.name"
+          :maxlength="200"
+          :placeholder="$t('gainosOb.setup.memberSuggestCompanyNamePlaceholder')"
+          data-gs="suggest-company-name"
+        />
+      </Form.Item>
+      <Form.Item :label="$t('gainosOb.setup.websiteOptional')">
+        <Input
+          v-model:value="suggestForm.website"
+          :maxlength="2000"
+          placeholder="https://example.com"
+          data-gs="suggest-company-website"
+        />
+      </Form.Item>
+      <Form.Item :label="$t('gainosOb.setup.memberSuggestIndustry')">
+        <Input
+          v-model:value="suggestForm.industry"
+          :maxlength="120"
+          :placeholder="$t('gainosOb.setup.memberSuggestIndustryPlaceholder')"
+          data-gs="suggest-company-industry"
+        />
+      </Form.Item>
+      <Form.Item :label="$t('gainosOb.setup.memberSuggestProducts')">
+        <Input.TextArea
+          v-model:value="suggestForm.products"
+          :rows="2"
+          :placeholder="$t('gainosOb.setup.memberSuggestProductsPlaceholder')"
+          data-gs="suggest-company-products"
+        />
+      </Form.Item>
+      <Form.Item :label="$t('gainosOb.setup.memberSuggestMarkets')">
+        <Input
+          v-model:value="suggestForm.targetMarkets"
+          placeholder="DE, US, GB"
+          data-gs="suggest-company-markets"
+        />
+      </Form.Item>
+      <Form.Item :label="$t('gainosOb.setup.memberSuggestEmail')">
+        <Input
+          v-model:value="suggestForm.businessEmail"
+          placeholder="sales@example.com"
+          data-gs="suggest-company-email"
+        />
+      </Form.Item>
+      <Form.Item :label="$t('gainosOb.setup.memberSuggestNote')">
+        <Input.TextArea
+          v-model:value="suggestForm.note"
+          :maxlength="500"
+          :rows="2"
+          :placeholder="$t('gainosOb.setup.memberSuggestNotePlaceholder')"
+          data-gs="suggest-company-note"
+        />
+      </Form.Item>
+    </Form>
+  </Modal>
   <section v-if="lightDashboard" class="setup-card setup-card--quick" aria-labelledby="workspace-setup-quick-title" data-gs="workspace-setup-quick">
     <h2 id="workspace-setup-quick-title">{{ $t('gainosOb.setup.quickLinks') }}</h2>
     <div class="setup-card__actions">

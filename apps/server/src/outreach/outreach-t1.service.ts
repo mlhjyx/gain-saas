@@ -21,7 +21,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
+import { heldBounceAddressKeys, heldReviewDrafts, reviewAddressKey, ADDRESS_BLOCKING } from './outreach-recipient-review.store.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -192,14 +192,77 @@ export class OutreachT1Service {
     if (!isValidPublicDomain(domain)) {
       invalid('VALIDATION_ERROR', '请输入合法的公网发信域名（例如 mail.example.com）');
     }
-    const selector = (rawSelector ?? 'google').trim() || 'google';
-    if (!DKIM_SELECTOR_RE.test(selector)) {
+    const selector = rawSelector?.trim() ?? '';
+    if (selector && !DKIM_SELECTOR_RE.test(selector)) {
       invalid('VALIDATION_ERROR', 'DKIM selector 格式不合法');
     }
     const report = await inspectSenderDomain(domain, this.dns, { dkimSelector: selector });
     const advice = evaluateDomainDnsAdvice(report);
     const template = dnsRecordTemplate(domain, { dkimSelector: selector });
     return { report, advice, template };
+  }
+
+  /**
+   * S-95：为 BOUNCE 回复识别已确认的软退信（bounce_temporary / soft_bounce），
+   * 硬退或未确认类型的退信保持 HARD（永久停发）。
+   */
+  private async resolveSoftBounceReplyIds(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    replies: ReadonlyArray<{ id: string; kind: string; followupMessage?: { id: string } | null }>,
+  ): Promise<Set<string>> {
+    const bounceReplies = replies.filter((r) => r.kind === 'BOUNCE');
+    if (bounceReplies.length === 0) return new Set();
+    const bounceIds = bounceReplies.map((r) => r.id);
+    const msgIdToReplyId = new Map<string, string>();
+    for (const r of bounceReplies) {
+      if (r.followupMessage?.id) msgIdToReplyId.set(r.followupMessage.id, r.id);
+    }
+    const [writebacks, outcomes] = await Promise.all([
+      tx.outreachBounceWriteback.findMany({
+        where: { workspaceId, originKind: 'reply', originId: { in: bounceIds } },
+        select: { originId: true, event: true },
+      }),
+      tx.followupOutcomeEvent.findMany({
+        where: {
+          workspaceId,
+          OR: [
+            { originKind: 'reply', originId: { in: bounceIds } },
+            ...(msgIdToReplyId.size > 0
+              ? [{ originKind: 'inbound_message', originId: { in: [...msgIdToReplyId.keys()] } }]
+              : []),
+          ],
+        },
+        select: { originKind: true, originId: true, eventType: true, details: true },
+      }),
+    ]);
+    const confirmedSoft = new Set<string>();
+    const confirmedHard = new Set<string>();
+    for (const wb of writebacks) {
+      if (!wb.originId) continue;
+      if (wb.event === 'soft_bounce') confirmedSoft.add(wb.originId);
+      else if (wb.event === 'hard_bounce') confirmedHard.add(wb.originId);
+    }
+    for (const ev of outcomes) {
+      const replyId =
+        ev.originKind === 'reply'
+          ? ev.originId
+          : ev.originKind === 'inbound_message' && ev.originId
+            ? msgIdToReplyId.get(ev.originId) ?? null
+            : null;
+      if (!replyId) continue;
+      const bounceClass =
+        ev.details && typeof ev.details === 'object' && !Array.isArray(ev.details)
+          ? (ev.details as { bounceClass?: unknown }).bounceClass
+          : null;
+      if (ev.eventType === 'bounce_temporary' && bounceClass === 'temporary') {
+        confirmedSoft.add(replyId);
+      } else if (ev.eventType === 'bounce_invalid_address' || ev.eventType === 'bounce_policy') {
+        confirmedHard.add(replyId);
+      }
+    }
+    for (const id of confirmedHard) confirmedSoft.delete(id);
+    return confirmedSoft;
   }
 
   async planSequence(
@@ -290,7 +353,7 @@ export class OutreachT1Service {
       dncCheckFailed = true;
     }
 
-    const { latestConsent, replies, recipientReviewHeld } = await this.prisma.withWorkspace(
+    const { latestConsent, replies, softBounceIds, recipientReviewHeld } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
         const [consentRow, replyRows] = await Promise.all([
@@ -309,11 +372,13 @@ export class OutreachT1Service {
             },
             orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
             take: 20,
+            include: { followupMessage: { select: { id: true } } },
           }),
         ]);
+        const softIds = await this.resolveSoftBounceReplyIds(tx, tenant.workspaceId, replyRows);
         // 新建跟进计划与发送预检使用相同的地址和公司范围。
         const held = await heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, companyName }], this.crypto);
-        return { latestConsent: consentRow, replies: replyRows, recipientReviewHeld: held.size > 0 };
+        return { latestConsent: consentRow, replies: replyRows, softBounceIds: softIds, recipientReviewHeld: held.size > 0 };
       },
     );
 
@@ -336,6 +401,9 @@ export class OutreachT1Service {
         kind: r.kind,
         classification: r.classification,
         receivedAt: r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
+        ...(r.kind === 'BOUNCE'
+          ? { bounceType: softBounceIds.has(r.id) ? ('SOFT' as const) : ('HARD' as const) }
+          : {}),
       })),
     }, recipientReviewHeld);
 
@@ -404,10 +472,13 @@ export class OutreachT1Service {
       // 只按创建时保存的空间内索引核对。旧记录只有掩码，不能靠掩码猜收件人。
       const keys = rows.map(row => (row.detail as Record<string, unknown> | null)?.reviewKey)
         .filter((key): key is string => typeof key === 'string');
-      const holds = new Set(keys.length ? (await tx.outreachRecipientReview.findMany({
+      const holds = new Set<string>(keys.length ? (await tx.outreachRecipientReview.findMany({
         where: { workspaceId: tenant.workspaceId, addressKey: { in: keys }, ...ADDRESS_BLOCKING },
         select: { addressKey: true },
       })).map(row => row.addressKey) : []);
+      if (keys.length) {
+        for (const key of await heldBounceAddressKeys(tx, tenant.workspaceId, keys)) holds.add(key);
+      }
       // The masked address retains the domain, never use its masked local part as an identity.
       const companyHolds = await heldReviewDrafts(tx, tenant.workspaceId, rows.map(row => {
         const detail = row.detail as Record<string, unknown> | null;
@@ -432,8 +503,10 @@ export class OutreachT1Service {
             where: { workspaceId: tenant.workspaceId, contactRef },
             orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
             take: 20,
+            include: { followupMessage: { select: { id: true } } },
           }),
         ]);
+        const softIds = await this.resolveSoftBounceReplyIds(tx, tenant.workspaceId, replies);
         const consentStatus: T0ConsentState =
           (latestConsent?.status as T0ConsentState | undefined) ?? 'MISSING';
         const countryCode = String(detail.countryCode ?? '');
@@ -461,6 +534,9 @@ export class OutreachT1Service {
             classification: r.classification,
             receivedAt:
               r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
+            ...(r.kind === 'BOUNCE'
+              ? { bounceType: softIds.has(r.id) ? ('SOFT' as const) : ('HARD' as const) }
+              : {}),
           })),
         }, held);
         const blockedOtherChannels = Array.isArray(detail.blockedOtherChannels)

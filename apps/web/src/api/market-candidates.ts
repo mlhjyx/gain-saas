@@ -11,6 +11,27 @@ export type Correction = Schemas["MarketCandidateCorrectionDto"];
 export type FeedbackInput = Schemas["MarketCandidateFeedbackInputDto"];
 export type FeedbackResult = Schemas["MarketCandidateFeedbackResultDto"];
 export type RevisionPage = Schemas["MarketCandidateRevisionPageDto"];
+export interface MarketCandidatePreviewCandidate {
+  candidateId?: string;
+  proposal?: Candidate["proposal"];
+  [key: string]: unknown;
+}
+export interface MarketCandidatePreviewResult {
+  preview: true;
+  requiresApprovedClaimsForExecution: boolean;
+  companyId: string;
+  inputMaterialDigest: string;
+  basisSummary: {
+    offeringsCount: number;
+    approvedClaimsCount: number;
+    unapprovedClaimsCount: number;
+  };
+  draft: {
+    generationOutcome?: string;
+    candidates?: MarketCandidatePreviewCandidate[];
+    [key: string]: unknown;
+  };
+}
 export type RevisionQuery =
   paths["/api/v1/market-candidate-sets/{setId}/revisions"]["get"]["parameters"]["query"];
 export const phases: readonly Generation["phase"][] = [
@@ -274,6 +295,26 @@ export const marketCandidatesApi = {
         prepareCfg(signal),
       ),
     ),
+  async preview(
+    company: string,
+    body: { offeringIds?: string[]; claimIds?: string[] } = {},
+    signal?: AbortSignal,
+  ): Promise<MarketCandidatePreviewResult> {
+    const v: unknown = await requestClient.post(
+      `/companies/${id(company)}/market-candidate-generations/preview`,
+      body,
+      cfg(signal),
+    );
+    ensure(
+      object(v) &&
+        v.preview === true &&
+        typeof v.requiresApprovedClaimsForExecution === "boolean" &&
+        uuid(v.companyId) &&
+        object(v.basisSummary) &&
+        object(v.draft),
+    );
+    return v as unknown as MarketCandidatePreviewResult;
+  },
   generation: (generation: string, signal?: AbortSignal) =>
     gen(requestClient.get(`/market-candidate-generations/${id(generation)}`, cfg(signal))),
   execute: (

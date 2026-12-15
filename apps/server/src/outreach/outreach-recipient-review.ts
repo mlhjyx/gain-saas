@@ -9,11 +9,23 @@
  * 休假自动回复不产生待核。
  * 待核暂停向原发送地址发信，明确全公司请求还限制原公司，裁决权在管理员。本文件只产出规则编号与位置，不做任何写入。
  */
-import { deletionRequest, possibleContactRefusal, complianceHtmlText, hasBuyerRequest, stripQuotedReplyText, type ParsedEmail } from './outreach-email-ingest.js';
+import {
+  deletionRequest,
+  possibleContactRefusal,
+  complianceHtmlText,
+  hasBuyerRequest,
+  stripQuotedReplyText,
+  stripSignatureFooterControls,
+  foldMatchText,
+  TEMPORAL_PAUSE_RE,
+  REPORTED_SPEECH_RE,
+  type ParsedEmail,
+} from './outreach-email-ingest.js';
 
 export const RECIPIENT_REVIEW_HOLD = 'OUTREACH_RECIPIENT_REVIEW_HOLD';
 export const RECIPIENT_REVIEW_EXCERPT_LIMIT = 4000;
 const SCAN_LIMIT = 20_000;
+const TAIL_SCAN_LIMIT = 4_000;
 const LONG_REPLY_CHARS = 400;
 const LONG_REPLY_SEGMENTS = 4;
 
@@ -50,7 +62,8 @@ export function normalizeReviewAddress(email: string | null | undefined): string
 const HEADER_START = /^(?:from|von|de|da|van|od|från|fra|发件人|寄件者|差出人)\s*[:：]/iu;
 const HEADER_FOLLOW = /^(?:sent|date|gesendet|datum|envoy[ée]|enviado|fecha|inviato|data|verzonden|skickat|sendt|发送时间|日期|送信日時|to|an|à|para|a|aan|收件人)\s*[:：]/iu;
 const ON_WROTE_START = /^(?:on|am|le|el|il|em|op|den|w dniu)\b.{0,160}$/iu;
-const WROTE_END = /(?:wrote|schrieb|a écrit|escribió|ha scritto|escreveu|schreef|skrev|napisał|写道)\s*[:：]\s*$/iu;
+const CJK_DATE_QUOTE_START = /^\d{4}年\d{1,2}月\d{1,2}日.{0,80}$/u;
+const WROTE_END = /(?:wrote|schrieb|a écrit|escribió|ha scritto|escreveu|schreef|skrev|napisał|写道|<[^<>\s]+@[^<>\s]+>)\s*[:：]\s*$/iu;
 
 /** 在现有引用剥离之外，再截掉两行式“On … wrote:”和无地址的 Outlook 引用头。 */
 function cutLooseQuotes(text: string): string {
@@ -61,20 +74,16 @@ function cutLooseQuotes(text: string): string {
     if (HEADER_START.test(line) && lines.slice(i + 1, i + 5).some((next) => HEADER_FOLLOW.test(next.trim()))) {
       return lines.slice(0, i).join('\n');
     }
-    if (ON_WROTE_START.test(line) && !WROTE_END.test(line) && lines.slice(i + 1, i + 3).some((next) => WROTE_END.test(next.trim()))) {
+    if ((ON_WROTE_START.test(line) || CJK_DATE_QUOTE_START.test(line)) && !WROTE_END.test(line) && lines.slice(i + 1, i + 3).some((next) => WROTE_END.test(next.trim()))) {
       return lines.slice(0, i).join('\n');
     }
   }
   return text;
 }
 
-/** 拉丁字母去重音并统一小写；中日韩不受影响。长度可能变化，只用于匹配，不用于定位。 */
+/** 拉丁字母去重音并统一小写、繁体归一；保留假名浊点。长度可能变化，只用于匹配，不用于定位。 */
 function fold(text: string): string {
-  return text.normalize('NFKC').toLowerCase()
-    .replace(/[‘’‚‛`´]/gu, "'")
-    .normalize('NFKD').replace(/(?<=[a-z])\p{M}+/gu, '').normalize('NFC')
-    .replace(/\s+/gu, ' ')
-    .trim();
+  return foldMatchText(text);
 }
 
 // 我方外发页脚的固定句式（退订链接、来源告知、分隔线）。
@@ -125,6 +134,8 @@ const NEUTRALIZE: readonly RegExp[] = [
   /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella|map)\b/gu,
   /\b(?:in|into|to|im|in den|dans|en|nella|na)\s+(?:the |my |our |mein |meinem |den |le |mon |el |mi |la |il |mia |a |o )?(?:spam|junk|indesirables|correo no deseado)\b/gu,
   /\b(?:not|no|isn't|is not|wasn't|kein|keine|pas (?:du|un)|no es|non e|nao e)\s+(?:a\s+)?spam\b/gu,
+  /\b(?:emergency[- ]stop(?:\s+(?:switch|button|circuit|valve|device|relay|control)\w*)?|(?:one|non|full|auto|back|hard|end|door|bus|pit)[- ]stop|not-aus(?:-[\p{L}\d]+)?)\b/gu,
+  /(?:请)?(?:不要|别|不用)(?:发|用)邮件[，,]\s*(?:请|麻烦|直接)?(?:加(?:我)?微信|用?微信|发微信|whatsapp)/gu,
   /\b(?:do not|don't|dont|never|please don't)\s+hesitate\b/gu,
   /\bn'hesitez pas\b|\bzogern sie nicht\b|\bno dude\w*\b|\bnon esit\w*\b|\bnao hesite\w*\b/gu,
   /\bif (?:you|u) (?:are|'re|re) not interested\b/gu,
@@ -161,10 +172,10 @@ const RULES: readonly Rule[] = [
   ['refusal.remove', /\b(?:eliminarme|borrarme|quitarme|sacarme|eliminarnos|borrarnos)\b|\b(?:eliminen|elimine|borren|borre|quiten|quite|saquen)(?:me|nos)?\b.*\b(?:lista|base de datos|registro)\b|\b(?:rimuovete|rimuovermi|rimuoverci|cancellatemi|cancellarmi|toglietemi)\b|\b(?:remova|removam|retire|retirem|exclua|excluam)(?:-me|-nos)\b|\bverwijder (?:mij|me|ons|mijn|onze)\b|\buit (?:uw|jullie|de|het) (?:\w+ )?(?:lijst|bestand|database|mailinglijst|verzendlijst)\b/u],
   ['refusal.remove', /(?:移除|删除|删掉|去掉|剔除)(?:我|我们|我的|本人|这个邮箱|此邮箱|该邮箱)|从(?:你们|贵司|贵公司|您)?的?[^，。！？\s]{0,6}(?:名单|列表|数据库|通讯录)(?:中|里)?(?:移除|删除|去掉)|リストから(?:削除|外して)|アドレスを削除/u],
   // ---- 拒联：不要再联系 ----
-  ['refusal.stop_contact', /\b(?:stop|cease|quit|halt|discontinue)\s+(?:all\s+|any\s+|further\s+)*(?:e-?mailing|mailing|sending|contacting|messaging|writing|spamming|bothering|pestering|harassing|reaching out|calling|pitching|soliciting)\b|\b(?:do not|don't|dont|never|please don't)\s+(?:ever\s+)?(?:e-?mail|contact|write(?: to)?|message|bother|reach out(?: to)?|send)\s+(?:me|us|this (?:e-?mail )?address|anyone)\b|\b(?:do not|don't|dont|never)\s+(?:send|e-?mail)\s+(?:me\s+|us\s+)?(?:any\s+)?(?:more|further|again|anymore|another)\b|\bno (?:more|further)\s+(?:e-?mails?|mails?|messages?|contact|solicitations?|marketing|offers)\b|\bleave (?:me|us) alone\b|\b(?:i|we) (?:do not|don't) (?:want|wish) to (?:receive|get|hear)\b|^stop\W*$/u],
-  ['refusal.stop_contact', /\bnicht mehr (?:kontaktieren|anschreiben|schreiben|anrufen|mailen|zuschicken|senden)\b|\bkeine (?:weiteren |weitere )?(?:e-?mails|mails|nachrichten|werbung|angebote|zusendungen|kontaktaufnahme)\b|\bhoren sie auf\b|\bunterlassen sie\b|\bne (?:me|nous) (?:contactez|ecrivez|envoyez|sollicitez|relancez) plus\b|\bne plus (?:me |nous )?(?:contacter|ecrire|envoyer|solliciter|relancer)\b|\b(?:arretez|cessez) (?:de|d')|\bplus (?:de|d') (?:e-?mails?|mails?|messages?|sollicitations?|courriels?)\b/u],
-  ['refusal.stop_contact', /\bno (?:me|nos) (?:contacten|contacte|escriban|escriba|envien|envie|manden|molesten)\b|\b(?:dejen|deje) de (?:enviar|escribir|contactar|mandar|molestar)\b|\bno (?:quiero|queremos) (?:recibir|mas)\b|\bno mas (?:correos|mensajes|e-?mails)\b|\bnon (?:mi|ci) (?:contattate|contatti|scrivete|scriva|inviate|mandate|disturbate)\b|\b(?:smettete|smetta) di\b|\bnon (?:voglio|vogliamo) (?:piu|ricevere)\b|\bnao (?:me|nos) (?:contate|contatem|contacte|escreva|escrevam|envie|enviem|mandem|incomode)\b|\b(?:parem|pare) de (?:enviar|escrever|contatar|mandar)\b|\bnao (?:quero|queremos) (?:receber|mais)\b|\bniet meer (?:mailen|e-?mailen|benaderen|contacteren|sturen)\b|\bgeen (?:e-?mails|mails|berichten) meer\b|\b(?:stop|stopt) met (?:mailen|e-?mailen|sturen|benaderen)\b/u],
-  ['refusal.stop_contact', /(?:不要|别|勿|请勿|不用|无需|不必)再(?:给我|给我们|向我|向我们|跟我|跟我们)?(?:联系|发|发送|打扰|来信|写信|推销|骚扰)|(?:不要|别|请勿|勿)(?:给我|给我们|向我|向我们)?(?:联系|打扰|骚扰|推销)|(?:不要|别|请勿|勿)(?:给我|给我们|向我|向我们)(?:发|发送)|停止(?:发送|联系|打扰|推送|骚扰|发信|发邮件)|不再(?:接收|联系|收到)|拒收|送らないで|連絡しないで|メール不要|今後(?:の)?(?:連絡|メール)は不要/u],
+  ['refusal.stop_contact', /\b(?:stop|cease|quit|halt|discontinue)\s+(?:all\s+|any\s+|further\s+)*(?:e-?mailing|mailing|sending|contacting|messaging|writing|spamming|bothering|pestering|harassing|reaching out|calling|pitching|soliciting)\b|\b(?:do not|don't|dont|never|please don't)\s+(?:ever\s+)?(?:e-?mail|contact|write(?: to)?|message|bother|reach out(?: to)?|send)\s+(?:me|us|this (?:e-?mail )?address|anyone)\b|\b(?:do not|don't|dont|never)\s+(?:send|e-?mail)\s+(?:me\s+|us\s+)?(?:any\s+)?(?:more|further|again|anymore|another)\b|\bno (?:more|further)\s+(?:e-?mails?|mails?|messages?|contact|solicitations?|marketing|offers)\b|\bleave (?:me|us) alone\b|\b(?:i|we) (?:do not|don't|dont|no longer) (?:want|wish) to (?:receive|get|hear)(?:\s+(?:any\s+|more\s+|further\s+|your\s+|these\s+)*(?:marketing\s+|promotional\s+|sales\s+|commercial\s+)?(?:e-?mails?|mails?|messages?|newsletters?|communications?|correspondence|solicitations?|offers?|calls?)\b|\s+from\s+you\b|\s*$)|^stop\W*$/u],
+  ['refusal.stop_contact', /\bnicht(?: mehr)? (?:kontaktieren|anschreiben|schreiben|anrufen|mailen|zuschicken|senden)\b|\bkeinen? (?:weiteren? )?(?:e-?mails?|mails?|nachrichten|werbung|angebote|zusendungen|kontakt(?:aufnahme)?)\b|\bhoren sie (?:bitte )?auf\b|\bunterlassen sie\b|\bne (?:me|nous) (?:contactez|recontactez|ecrivez|envoyez|sollicitez|relancez) (?:plus|pas)\b|\bne (?:plus|pas) (?:me |nous |m')?(?:contacter|recontacter|ecrire|envoyer|solliciter|relancer)\b|\b(?:arretez|cessez) (?:de|d')|(?:^|[,，]\s*)(?:plus de |plus d')(?:e-?mails?|mails?|messages?|sollicitations?|courriels?)\b/u],
+  ['refusal.stop_contact', /\b(?:ya |nunca (?:mas )?)?no (?:me|nos) (?:contacten|contacte|escriban|escriba|envien|envie|manden|molesten)\b|\b(?:dejen|deje) de (?:enviar|escribir|contactar|mandar|molestar)\b|\bno (?:quiero|queremos|deseo|deseamos) (?:(?:mas )?recibir (?:mas )?|mas )(?:(?:sus|vuestros|estos) )?(?:e-?mails?|correos?|mensajes?|publicidad|comunicaciones|contacto\w*)\b|\bno mas (?:correos|mensajes|e-?mails|contacto)\b|\bnon (?:(?:mi|ci) (?:(?:ri)?contattate|(?:ri)?contatti|scrivete|scriva|inviate|mandate|disturbate)|(?:(?:ri)?contattate|scrivete|inviate|mandate)(?:mi|ci))\b|\b(?:smettete|smetta) di\b|\bnon (?:voglio|vogliamo|desidero|desideriamo) (?:(?:piu )?ricevere (?:piu )?|piu )(?:(?:le vostre|vostre|altre|queste) )?(?:e-?mails?|messaggi|pubblicita|comunicazioni|contatt[oi])\b|\bnao (?:me|nos) (?:contate|contatem|contacte|escreva|escrevam|envie|enviem|mandem|incomode)\b|\b(?:parem|pare) de (?:(?:me |nos )?(?:enviar|escrever|contatar|mandar)|entrar em contac?to)\b|\bnao (?:quero|queremos|desejo|desejamos) (?:(?:mais )?receber (?:mais )?|mais )(?:(?:os seus|seus|vossos|esses|estes) )?(?:e-?mails?|mensagens?|publicidade|comunicacoes|contac?tos?)\b|\bniet meer (?:mailen|e-?mailen|benaderen|contacteren|sturen)\b|\bgeen (?:verdere )?(?:contact|e-?mails?|mails?|berichten) meer\b|\b(?:stop|stopt) met (?:mailen|e-?mailen|sturen|benaderen|contacteren)\b/u],
+  ['refusal.stop_contact', /(?:不要|别|勿|请勿|不用|无需|不必)(?:再|老|老是)(?:给我|给我们|向我|向我们|跟我|跟我们)?(?:联系|发|发送|打扰|来信|写信|推销|骚扰)|(?:不要|别|请勿|勿)(?:给我|给我们|向我|向我们)?(?:联系|打扰|骚扰|推销)|(?:不要|别|请勿|勿)(?:给我|给我们|向我|向我们)(?:发|发送)|停止(?:发送|联系|打扰|推送|骚扰|发信|发邮件)|不再(?:接收|联系|收到)|拒收|送らないで|連絡(?:を|して)?(?:しないで|こないで)|メール(?:を)?しないで|メール不要|(?:営業|案内)?(?:メール|ご連絡|連絡)[はを]?(?:不要|お控え|控えて|ご遠慮|お断り)/u],
   // ---- 拒联：不感兴趣、不需要 ----
   ['refusal.decline', /\bnot interested\b|\bno interest\b|\bno,? thanks?\b(?! for)|\bno thank you\b(?! for)|\bnot (?:a )?(?:good )?fit\b|\b(?:do not|don't|dont) need (?:your|this|these|any)\b|\bno need for (?:your|this|these)\b|\bnot looking for (?:any|new|a new|another)\b|\bnot relevant (?:to|for) (?:us|me)\b|\bwrong (?:person|contact)\b|\bnot the right (?:person|contact)\b/u],
   ['refusal.decline', /\bkein(?:e)? interesse\b|\bnicht interessiert\b|\bkein bedarf\b|\bnein,? danke\b|\bpas interesse\w*|\baucun interet\b|\bnon merci\b|\bno (?:me|nos) interesa\b|\bno (?:estoy|estamos) interesad\w*|\bsin interes\b|\bno,? gracias\b|\bnon (?:sono|siamo) interessat\w*|\bnon (?:mi|ci) interessa\b|\bno,? grazie\b|\bnessun interesse\b|\bnao (?:tenho|temos) interesse\b|\bnao (?:estou|estamos) interessad\w*|\bnao,? obrigad\w*|\bsem interesse\b|\bgeen interesse\b|\bniet geinteresseerd\b|\bgeen behoefte\b/u],
@@ -233,7 +244,11 @@ export function assessRecipientReview(
   opts: { outbound?: { subject?: string | null; body?: string | null }; automatic?: boolean } = {},
 ): RecipientReviewAssessment {
   const base = email.textBody.trim() ? email.textBody : complianceHtmlText(email.htmlBody ?? '');
-  const own = cutLooseQuotes(stripQuotedReplyText(base.replace(/\r\n/gu, '\n')).slice(0, SCAN_LIMIT));
+  // S-91：去引文后超过 20,000 字的长回复，除前 20,000 字外补扫末尾 4,000 字，避免长信尾部拒联/投诉漏判。
+  const strippedOwn = stripSignatureFooterControls(cutLooseQuotes(stripQuotedReplyText(base.replace(/\r\n/gu, '\n'))));
+  const own = strippedOwn.length > SCAN_LIMIT
+    ? `${strippedOwn.slice(0, SCAN_LIMIT)}\n${strippedOwn.slice(Math.max(SCAN_LIMIT, strippedOwn.length - TAIL_SCAN_LIMIT))}`
+    : strippedOwn;
   const ours = outboundLines(opts.outbound);
   const kept = own.split('\n').filter((line) => {
     const value = fold(line);
@@ -270,7 +285,8 @@ export function assessRecipientReview(
   const mixed = routing || hasBuyerRequest(kept) || hasBuyerRequest(foldedBody) || /\b(?:but|however|aber|sondern|mais|pero|tuttavia)\b|但是|不过|然而/u.test(foldedBody);
   const companyRequest = COMPANY_REQUESTS.some(pattern => pattern.test(foldedBody));
   // A question, quotation, negation or limited pause cannot establish a permanent prohibition.
-  const qualified = /\b(?:if|unless|until|temporarily|for example|said|asked|not asking|do not remove|don't remove|not to|for now|bis zum|jusqu|hasta|fino a)\b|[?？“”"]|暂时|期间|示例|不是要/u.test(foldedBody);
+  const qualified = TEMPORAL_PAUSE_RE.test(foldedBody) || REPORTED_SPEECH_RE.test(foldedBody) ||
+    /\b(?:if|unless|for example|asked|not asking|do not remove|don't remove|not to)\b|[?？“”"]|示例|不是要/u.test(foldedBody);
   if (mixed && /\b(?:no need for|(?:we|i) (?:do not|don't) need)\b/u.test(foldedBody)) {
     found.set('refusal.decline', { id: 'refusal.decline', source: 'body', at: null });
   }

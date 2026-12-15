@@ -2,7 +2,7 @@
   "leadsDetail": {
     "publicChannelsTitle": "Public Company Channels",
     "publicChannelsDesc": "Collected from the official website and public listings. Visible to all workspace members.",
-    "publicChannelsEmpty": "No public email, phone, contact form, or social link has been collected for this company yet.",
+    "publicChannelsEmpty": "No public channels are available for direct contact.",
     "decisionMakersAdminTitle": "Named Decision Makers & Contact Enrichment",
     "decisionMakersAdminNote": "Public company channels are available above. Personal contact details for named decision makers and contact enrichment actions are restricted to workspace admins.",
     "enrichment": {

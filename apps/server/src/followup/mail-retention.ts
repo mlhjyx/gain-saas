@@ -41,7 +41,17 @@ export async function expireFollowupInbox(
   now: Date,
 ): Promise<number> {
   const expired = await tx.followupMessage.findMany({
-    where: { workspaceId, retentionUntil: { lte: now }, encryptedPendingContent: { not: null } },
+    where: {
+      workspaceId,
+      retentionUntil: { lte: now },
+      encryptedPendingContent: { not: null },
+      // 已归属（含继承）或曾由销售人工归属/解除过的会话不进入 90 天未认领清理，避免解除归属后历史邮件立刻被粉碎。
+      OR: [
+        { thread: { is: null } },
+        { thread: { attribution: { is: null } } },
+        { thread: { attribution: { targetKind: 'unassigned', assignedVia: 'auto_inbound' } } },
+      ],
+    },
     take: 250,
     orderBy: [{ retentionUntil: 'asc' }, { id: 'asc' }],
     select: { id: true },

@@ -15,7 +15,12 @@ import type { AppConfig } from '../config/configuration.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { mailCheckFailure, resolveAndAssertSafeMailHost, retryableMailConnectError } from './outreach-host-guard.js';
-import { MAX_RAW_EMAIL_BYTES, parseEmail } from './outreach-email-ingest.js';
+import {
+  MAX_FULL_REVIEW_EMAIL_BYTES,
+  MAX_FULL_REVIEW_MIME_DEPTH,
+  MAX_RAW_EMAIL_BYTES,
+  parseEmail,
+} from './outreach-email-ingest.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
@@ -108,6 +113,10 @@ export interface OutreachImapMessage {
   folder: string;
   /** 原始邮件字节（保留 charset，交给解析层按 Content-Type / RFC 2047 声明解码）。 */
   raw: Buffer;
+  /** S-98：拉取时是否因单封字节上限发生截断。 */
+  truncated?: boolean;
+  /** S-98：服务器声明的完整邮件大小（字节）。 */
+  fullSize?: number;
 }
 
 export interface OutreachImapCursor {
@@ -156,6 +165,8 @@ export interface OutreachImapCallOptions {
   readonly expectedUidValidity?: bigint;
   readonly expectedFolder?: string;
   readonly readOnly?: boolean;
+  /** S-98：受控完整复核时放宽读取字节上限（最高 2MiB）。 */
+  readonly maxBytes?: number;
 }
 
 /**
@@ -683,13 +694,17 @@ export class ImapFlowClient implements OutreachImapClient {
     credentials: OutreachImapCredentials,
     options: OutreachImapCallOptions,
   ): Promise<OutreachImapMessage | null> {
+    const maxBytes = Math.min(
+      Math.max(options.maxBytes ?? MAX_RAW_EMAIL_BYTES, MAX_RAW_EMAIL_BYTES),
+      MAX_FULL_REVIEW_EMAIL_BYTES,
+    );
     return this.withClient(credentials, async (client) => {
       const mailbox = client.mailbox;
       if (!mailbox || mailbox.uidValidity !== options.expectedUidValidity) return null;
       let message: { uid?: number; size?: number; source?: Buffer } | false = false;
       try {
         message = await client.fetchOne(uid, {
-          uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES + 1 },
+          uid: true, size: true, source: { maxLength: maxBytes + 1 },
         }, { uid: true });
       } catch (err) {
         if (!isImapRefusalError(err)) throw err;
@@ -703,21 +718,28 @@ export class ImapFlowClient implements OutreachImapClient {
           : await client.fetchOne(uid, { uid: true, size: true }, { uid: true });
         if (!meta || meta.uid !== uid || typeof meta.size !== 'number') return null;
         trustedSize = meta.size;
-        if (trustedSize < 0 || trustedSize > MAX_RAW_EMAIL_BYTES) return null;
+        if (trustedSize < 0 || trustedSize > MAX_FULL_FALLBACK_BYTES) return null;
         message = await client.fetchOne(uid, { uid: true, size: true, source: true }, { uid: true });
         if (message && typeof message.size === 'number' && message.size !== trustedSize) return null;
       }
       const effectiveSize = trustedSize ?? (message && typeof message.size === 'number' ? message.size : undefined);
-      if (
-        !message ||
-        message.uid !== uid ||
-        !Buffer.isBuffer(message.source) ||
-        message.source.length > MAX_RAW_EMAIL_BYTES ||
-        (effectiveSize !== undefined && (effectiveSize > MAX_RAW_EMAIL_BYTES || message.source.length !== effectiveSize))
-      ) {
+      if (!message || message.uid !== uid || !Buffer.isBuffer(message.source)) {
         return null;
       }
-      return { uid, uidValidity: mailbox.uidValidity, folder: canonicalImapFolder(mailbox.path), raw: message.source };
+      // S-98：默认 256KiB 预览若原信更大，保留前 maxBytes 字节并标记 truncated=true，供受控完整复核（最高 2MiB）。
+      const exceedsLimit =
+        message.source.length > maxBytes || (effectiveSize !== undefined && effectiveSize > maxBytes);
+      if (!exceedsLimit && effectiveSize !== undefined && message.source.length !== effectiveSize) {
+        return null;
+      }
+      const raw = message.source.length > maxBytes ? message.source.subarray(0, maxBytes) : message.source;
+      return {
+        uid,
+        uidValidity: mailbox.uidValidity,
+        folder: canonicalImapFolder(mailbox.path),
+        raw,
+        ...(exceedsLimit ? { truncated: true, ...(effectiveSize !== undefined ? { fullSize: effectiveSize } : {}) } : {}),
+      };
     }, { ...options, readOnly: true });
   }
 
@@ -890,9 +912,17 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     return row.id ? `id:${row.id}` : `${row.workspace_id}:${row.address.toLowerCase()}`;
   }
 
-  async readReplyBody(workspaceId: string, replyId: string, options?: { includeEmptyBodySubject?: boolean }): Promise<{
+  async readReplyBody(
+    workspaceId: string,
+    replyId: string,
+    options?: { includeEmptyBodySubject?: boolean; full?: boolean },
+  ): Promise<{
     format: 'text' | 'html' | 'excerpt' | 'unavailable';
     body: string | null;
+    truncated?: boolean;
+    truncationReasons?: Array<'bytes' | 'mime_depth'>;
+    canLoadFull?: boolean;
+    fullReview?: boolean;
   }> {
     const reply = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachReply.findFirst({
       where: { workspaceId, id: replyId },
@@ -926,6 +956,8 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       mailboxId, accountAddress: mailbox.address, folder: mailbox.imapMailbox || 'INBOX',
       uidValidity: source.uidValidity, uid,
     };
+    const isFullReview = options?.full === true;
+    const maxBytes = isFullReview ? MAX_FULL_REVIEW_EMAIL_BYTES : MAX_RAW_EMAIL_BYTES;
     try {
       const folder = this.mailLinks.keys(workspaceId, null, '', [], null, expected);
       if (!folder.folderKeys.includes(source.folderKey)) return fallback;
@@ -937,15 +969,31 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         });
         if (!credentials || signal.aborted) return null;
         return this.client.fetchOriginal!(uid, credentials, {
-          signal, timeoutMs: this.mailboxTimeoutMs(), expectedUidValidity: source.uidValidity!,
+          signal,
+          timeoutMs: this.mailboxTimeoutMs(),
+          expectedUidValidity: source.uidValidity!,
+          maxBytes,
         });
       }, { label: 'IMAP reply preview' });
       if (!message) return fallback;
-      const parsed = parseEmail(message.raw);
+      const parsed = parseEmail(message.raw, {
+        maxBytes,
+        ...(isFullReview ? { maxMimeDepth: MAX_FULL_REVIEW_MIME_DEPTH } : {}),
+      });
       const keys = this.mailLinks.keys(workspaceId, parsed.messageId, message.raw, [], null, {
         ...expected, folder: message.folder, uidValidity: message.uidValidity, uid: message.uid,
       });
-      if (!keys.folderKeys.includes(source.folderKey) || !keys.messageKeys.includes(source.messageKey) ||
+      // S-98：若原信无 Message-ID 且入库时按 256KiB 截断，完整复核同时比对 256KiB 前缀的指纹。
+      const prefixKeys =
+        message.raw.length > MAX_RAW_EMAIL_BYTES
+          ? this.mailLinks.keys(workspaceId, parsed.messageId, message.raw.subarray(0, MAX_RAW_EMAIL_BYTES), [], null, {
+              ...expected, folder: message.folder, uidValidity: message.uidValidity, uid: message.uid,
+            })
+          : null;
+      const keyMatched =
+        keys.messageKeys.includes(source.messageKey) ||
+        Boolean(prefixKeys?.messageKeys.includes(source.messageKey));
+      if (!keys.folderKeys.includes(source.folderKey) || !keyMatched ||
         keys.uid !== source.uid || keys.uidValidity !== source.uidValidity) return fallback;
 
       const retained = await this.prisma.withWorkspace(workspaceId, (tx) => tx.followupMessage.findFirst({
@@ -956,9 +1004,19 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         select: { id: true },
       }));
       if (!retained) return unavailable;
-      if (parsed.htmlBody?.trim()) return { format: 'html', body: parsed.htmlBody };
-      if (parsed.textBody.trim()) return { format: 'text', body: parsed.textBody };
-      if (options?.includeEmptyBodySubject && parsed.subject?.trim()) return { format: 'text', body: parsed.subject };
+      const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(parsed.truncationReasons ?? [])];
+      if (message.truncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
+      const truncated = truncationReasons.length > 0;
+      const meta = {
+        ...(truncated ? { truncated: true, truncationReasons } : {}),
+        ...(truncated && !isFullReview ? { canLoadFull: true } : {}),
+        ...(isFullReview ? { fullReview: true } : {}),
+      };
+      if (parsed.htmlBody?.trim()) return { format: 'html', body: parsed.htmlBody, ...meta };
+      if (parsed.textBody.trim()) return { format: 'text', body: parsed.textBody, ...meta };
+      if (options?.includeEmptyBodySubject && parsed.subject?.trim()) {
+        return { format: 'text', body: parsed.subject, ...meta };
+      }
       return fallback;
     } catch {
       return fallback;

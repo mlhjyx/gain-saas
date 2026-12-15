@@ -4,12 +4,13 @@ import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { publishBatchError, platformConstraint } from './publish-batch-errors.js';
 import {
   assertFacebookMedia, assertInstagramMedia, assertTikTokMedia, assertXMedia,
-  INSTAGRAM_IMAGE_MIMES, MAX_CONTRACT_VIDEO_BYTES, MAX_FACEBOOK_TEXT_CODE_POINTS,
+  extractTextLinks, INSTAGRAM_IMAGE_MIMES, MAX_CONTRACT_VIDEO_BYTES, MAX_FACEBOOK_TEXT_CODE_POINTS,
   MAX_INSTAGRAM_CAPTION_CODE_POINTS, MAX_SOCIAL_IMAGE_BYTES, MAX_TIKTOK_CAPTION_CODE_POINTS,
   MAX_TIKTOK_IMAGE_BYTES,
   MAX_VIDEO_DURATION_MS, MAX_X_IMAGE_BYTES, MAX_X_TEXT_CODE_POINTS, MIN_VIDEO_DURATION_MS,
-  normalizeInstagramCaption, normalizeTikTokCaption, normalizeXText, TIKTOK_IMAGE_MIMES,
-  VIDEO_MIMES, X_IMAGE_MIMES, xTextHasLink, type ContractMedia,
+  normalizeInstagramCaption, normalizeTikTokCaption, normalizeXText, PlatformContractError,
+  TIKTOK_IMAGE_MIMES, validateXOfficialWebsiteLink, VIDEO_MIMES, X_IMAGE_MIMES, xTextHasLink,
+  type ContractMedia,
 } from './publish-platform-contracts.js';
 
 export {
@@ -53,6 +54,8 @@ export interface PublishTargetInput {
   assets: readonly PublishTargetMedia[];
   options: PlatformOptions;
   linksReleased: boolean;
+  /** S-126：当前工作空间已登记的企业官网域名列表，用于在 X 开启链接验证后校验唯一官网链接。 */
+  allowedOfficialWebsiteHosts?: readonly string[];
 }
 
 export interface PreparedPublishTarget {
@@ -115,6 +118,12 @@ export interface PublishFormCapability {
 }
 
 export const PUBLISH_FORM_FLAG_ENV = 'CHANNEL_PUBLISH_FORMS';
+/** S-126：X 渠道实测验证支持外链后的发布开关（默认 false，未验证前维持禁止链接）。 */
+export const X_OFFICIAL_LINK_FLAG_ENV = 'CHANNEL_X_OFFICIAL_LINK_VERIFIED';
+
+export function xOfficialLinkVerified(): boolean {
+  return process.env[X_OFFICIAL_LINK_FLAG_ENV]?.trim().toLowerCase() === 'true';
+}
 
 /** 已验收并默认开放的旧形态；新形态默认关闭，需显式加入环境变量。 */
 export const LEGACY_PUBLISH_FORMS: readonly PublishForm[] = Object.freeze([
@@ -425,19 +434,36 @@ export const xPublishDefinition: PublishPlatformDefinition = Object.freeze({
     };
   },
   validate(input: PublishTargetInput): PreparedPublishTarget {
-    return platformPrepare('x', input, (form) => prepareXTarget(form, input), false);
+    return platformPrepare('x', input, (form) => prepareXTarget(form, input, false), false);
   },
   prepare(input: PublishTargetInput): PreparedPublishTarget {
-    return platformPrepare('x', input, (form) => prepareXTarget(form, input), true);
+    return platformPrepare('x', input, (form) => prepareXTarget(form, input, true), true);
   },
 });
 
-function prepareXTarget(form: PublishForm, input: PublishTargetInput): PreparedPublishTarget {
+function prepareXTarget(form: PublishForm, input: PublishTargetInput, enforceOfficialHost: boolean): PreparedPublishTarget {
   const text = normalizeXText(typeof input.options.text === 'string' ? input.options.text : input.text);
   const kind = assertXMedia(contractMediaList(input.assets));
   assertFormKind(form, kind, 'X');
   if (kind === 'text' && !text) throw platformConstraint('X 纯文本分发需要正文');
-  if (xTextHasLink(text)) throw publishBatchError(422, 'X_LINKS_NOT_SUPPORTED', 'X 分发不支持包含链接');
+  if (xTextHasLink(text)) {
+    // S-126：经渠道验证支持时，X 允许携带最多 1 个当前空间已登记的企业官网链接。
+    if (!input.linksReleased) {
+      throw publishBatchError(422, 'X_LINKS_NOT_SUPPORTED', 'X 分发当前不支持包含链接，需经渠道验证开启');
+    }
+    if (enforceOfficialHost) {
+      try {
+        validateXOfficialWebsiteLink(text, input.allowedOfficialWebsiteHosts ?? []);
+      } catch (error) {
+        if (error instanceof PlatformContractError) {
+          throw publishBatchError(422, error.code, error.message);
+        }
+        throw error;
+      }
+    } else if (extractTextLinks(text).length > 1) {
+      throw publishBatchError(422, 'X_LINK_LIMIT_EXCEEDED', 'X 正文最多允许包含 1 个企业官网链接');
+    }
+  }
   return { text, options: { form } };
 }
 

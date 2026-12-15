@@ -15,5 +15,7 @@
   "import": "进口额 {value}",
   "monthlyImport": "月进口额 {value}",
   "importUnavailable": "进口额暂无",
-  "growthUnavailable": "同比暂无"
+  "growthUnavailable": "同比暂无",
+  "expandMore": "展开其余 {count} 个市场（共 {total} 个）",
+  "collapseMore": "收起至前 {count} 个"
 }

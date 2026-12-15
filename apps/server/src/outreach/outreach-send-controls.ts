@@ -84,6 +84,127 @@ export const COUNTRY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze(
 });
 const DEFAULT_TIMEZONE = 'Europe/Berlin';
 
+/** S-50：优先按已知城市匹配 IANA 时区（覆盖多时区大市场主要商业城市）。 */
+export const CITY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze({
+  // United States
+  'US:new york': 'America/New_York',
+  'US:boston': 'America/New_York',
+  'US:miami': 'America/New_York',
+  'US:atlanta': 'America/New_York',
+  'US:philadelphia': 'America/New_York',
+  'US:washington': 'America/New_York',
+  'US:detroit': 'America/Detroit',
+  'US:charlotte': 'America/New_York',
+  'US:chicago': 'America/Chicago',
+  'US:houston': 'America/Chicago',
+  'US:dallas': 'America/Chicago',
+  'US:austin': 'America/Chicago',
+  'US:minneapolis': 'America/Chicago',
+  'US:denver': 'America/Denver',
+  'US:salt lake city': 'America/Denver',
+  'US:phoenix': 'America/Phoenix',
+  'US:los angeles': 'America/Los_Angeles',
+  'US:san francisco': 'America/Los_Angeles',
+  'US:san jose': 'America/Los_Angeles',
+  'US:san diego': 'America/Los_Angeles',
+  'US:seattle': 'America/Los_Angeles',
+  'US:portland': 'America/Los_Angeles',
+  'US:las vegas': 'America/Los_Angeles',
+  'US:anchorage': 'America/Anchorage',
+  'US:honolulu': 'Pacific/Honolulu',
+  // Canada
+  'CA:toronto': 'America/Toronto',
+  'CA:montreal': 'America/Toronto',
+  'CA:ottawa': 'America/Toronto',
+  'CA:halifax': 'America/Halifax',
+  'CA:winnipeg': 'America/Winnipeg',
+  'CA:calgary': 'America/Edmonton',
+  'CA:edmonton': 'America/Edmonton',
+  'CA:vancouver': 'America/Vancouver',
+  // Australia
+  'AU:sydney': 'Australia/Sydney',
+  'AU:melbourne': 'Australia/Melbourne',
+  'AU:brisbane': 'Australia/Brisbane',
+  'AU:adelaide': 'Australia/Adelaide',
+  'AU:perth': 'Australia/Perth',
+  // Mexico & Brazil
+  'MX:mexico city': 'America/Mexico_City',
+  'MX:monterrey': 'America/Monterrey',
+  'MX:guadalajara': 'America/Mexico_City',
+  'MX:tijuana': 'America/Tijuana',
+  'MX:cancun': 'America/Cancun',
+  'BR:sao paulo': 'America/Sao_Paulo',
+  'BR:rio de janeiro': 'America/Sao_Paulo',
+  'BR:manaus': 'America/Manaus',
+  // Indonesia & Russia
+  'ID:jakarta': 'Asia/Jakarta',
+  'ID:surabaya': 'Asia/Jakarta',
+  'ID:bali': 'Asia/Makassar',
+  'ID:denpasar': 'Asia/Makassar',
+  'RU:moscow': 'Europe/Moscow',
+  'RU:saint petersburg': 'Europe/Moscow',
+  'RU:novosibirsk': 'Asia/Novosibirsk',
+  'RU:vladivostok': 'Asia/Vladivostok',
+});
+
+const CITY_ONLY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(CITY_TIMEZONE).map(([key, tz]) => [key.slice(key.indexOf(':') + 1), tz]),
+  ),
+);
+
+function normalizeCityKey(city: unknown): string {
+  if (typeof city !== 'string') return '';
+  return city
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function isValidIanaTimezone(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  try {
+    formatterFor(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface RecipientTimezoneResolution {
+  timezone: string | null;
+  source: 'explicit' | 'city' | 'country' | 'unknown';
+}
+
+export function resolveRecipientTimezone(input: {
+  countryCode?: unknown;
+  city?: string | null;
+  timeZone?: string | null;
+}): RecipientTimezoneResolution {
+  if (isValidIanaTimezone(input.timeZone)) {
+    return { timezone: input.timeZone.trim(), source: 'explicit' };
+  }
+  const cc = normalizeCountry(input.countryCode);
+  const cityKey = normalizeCityKey(input.city);
+  if (cityKey) {
+    const byCountryCity = cc ? CITY_TIMEZONE[`${cc}:${cityKey}`] : undefined;
+    if (byCountryCity) return { timezone: byCountryCity, source: 'city' };
+    const byCityOnly = CITY_ONLY_TIMEZONE[cityKey];
+    if (byCityOnly && (!cc || COUNTRY_TIMEZONE[cc] === undefined || byCityOnly.startsWith(COUNTRY_TIMEZONE[cc]!.split('/')[0] + '/'))) {
+      return { timezone: byCityOnly, source: 'city' };
+    }
+  }
+  if (cc && COUNTRY_TIMEZONE[cc]) {
+    return { timezone: COUNTRY_TIMEZONE[cc]!, source: 'country' };
+  }
+  return { timezone: null, source: 'unknown' };
+}
+
 const WEEKDAY_INDEX: Record<string, number> = {
   Mon: 1,
   Tue: 2,
@@ -94,12 +215,17 @@ const WEEKDAY_INDEX: Record<string, number> = {
   Sun: 7,
 };
 
+function previousWeekday(weekday: number): number {
+  return weekday === 1 ? 7 : weekday - 1;
+}
+
 export interface RecipientLocalTime {
   timezone: string;
   /** 1=周一 … 7=周日 */
   weekday: number;
   /** 当地小时 × 60 + 分钟 */
   minutes: number;
+  source?: 'explicit' | 'city' | 'country' | 'unknown';
 }
 
 // Intl.DateTimeFormat 构造昂贵；时区集合是闭集，按解析后的 IANA 名缓存。
@@ -120,19 +246,38 @@ function formatterFor(timezone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-export function recipientLocalTime(countryCode: unknown, now: Date): RecipientLocalTime {
-  const timezone = COUNTRY_TIMEZONE[normalizeCountry(countryCode)] ?? DEFAULT_TIMEZONE;
+export function localTimeInTimezone(timezone: string, now: Date, source?: RecipientLocalTime['source']): RecipientLocalTime {
   const parts = formatterFor(timezone).formatToParts(now);
   const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
   const hour = Number(get('hour')) % 24;
   const minute = Number(get('minute'));
-  return { timezone, weekday: WEEKDAY_INDEX[get('weekday')] ?? 0, minutes: hour * 60 + minute };
+  return { timezone, weekday: WEEKDAY_INDEX[get('weekday')] ?? 0, minutes: hour * 60 + minute, source };
+}
+
+export function recipientLocalTime(
+  countryCode: unknown,
+  now: Date,
+  options?: { city?: string | null; timeZone?: string | null },
+): RecipientLocalTime {
+  const resolved = resolveRecipientTimezone({
+    countryCode,
+    city: options?.city,
+    timeZone: options?.timeZone,
+  });
+  const timezone = resolved.timezone ?? DEFAULT_TIMEZONE;
+  return localTimeInTimezone(timezone, now, resolved.source);
 }
 
 export interface DraftControlInput {
   recipientEmail: string;
   countryCode: unknown;
   now: Date;
+  /** S-50：收件公司/联系人已知城市，优先用于时区解析。 */
+  city?: string | null;
+  /** S-50：显式 IANA 时区（若有）。 */
+  timeZone?: string | null;
+  /** S-51 / S-52 + 人工单封免限：人工单封发送不受时段/星期以及邮箱日/周/同域小时上限限制（自动任务与多封批量仍保留）。 */
+  manualSingle?: boolean;
   /** 经管理员二次确认跳过收件国家非工作日/非发送时段限制（其余日/周上限与同域限速仍严格执行）。 */
   overrideSendWindow?: boolean;
   /** 引擎判定为 CATCH_ALL_RISKY 时置 true，触发全市场统一的送达风险控量。 */
@@ -147,10 +292,18 @@ export interface SendWindowCheck {
   allowed: boolean;
   reasonKind?: 'non_workday' | 'outside_hours';
   reason?: string;
+  /** S-50：无法识别收件人时区时放行并给出提示，不再按柏林时区硬拦截。 */
+  timezoneUnknown?: boolean;
+  warning?: string;
   countryCode: string;
   localTime?: string;
   windowRange?: string;
   local: RecipientLocalTime;
+}
+
+export interface HealthCheckScope {
+  mailboxAddress?: string | null;
+  domain?: string | null;
 }
 
 export type DraftControlVerdict =
@@ -169,6 +322,10 @@ export interface BatchControlState {
   domainHourlyCap: number;
   /** 本小时各收件域用量（含交接待核）。 */
   hourlyByDomain: Map<string, number>;
+  /** S-77：各收件域本小时最早发送时间（用于推算下次可发时刻）。 */
+  oldestHourlyByDomain?: Map<string, number>;
+  /** S-77：本周窗口内最早发送时间（用于推算周限额恢复时刻）。 */
+  oldestWeeklyAtMs?: number | null;
   /** 今日发件信箱的 catch-all 用量（含交接待核）。 */
   catchAllDailySent: number;
   /** 发件信箱每日 catch-all 上限（送达风险控量）。 */
@@ -255,66 +412,157 @@ export class OutreachSendControls {
   }
 
   /**
-   * 批次级熔断检查：滚动窗口内退信率/投诉率超阈值即整批停发（fail-closed）。
-   * 退信口径（P4-04 回灌）：DSN 退信（outreach_reply BOUNCE）+ SMTP 5xx 硬拒（bounceType=HARD），
-   * 分母 = 已发送 + 硬拒。SMTP 遥测在发送时即落台账，不等 DSN 回灌就能触发熔断。
-   * 恢复不是自动的：阈值按时间窗口自然滚动消解，人工解除见 P4-08 完整熔断器。
+   * 实时熔断检查（S-81 放宽版）：
+   * - 传入目标信箱/发件域时：优先仅按目标信箱与目标发件域分别核算退信率与投诉率，坏箱/坏域不连坐健康信箱；
+   * - 存在无法归属到具体信箱/发件域的退信/投诉，或调用方未提供目标信箱范围时：保留工作空间级兜底保护。
    */
-  async assertHealthy(tenant: OutreachTenant, now: Date = new Date()): Promise<void> {
+  async assertHealthy(
+    tenant: OutreachTenant,
+    now: Date = new Date(),
+    scope?: HealthCheckScope,
+  ): Promise<void> {
     const since = new Date(now.getTime() - this.bounceWindowDays * 86_400_000);
-    const [sends, dsnBounces, hardRejects, complaints] = await this.prisma.withWorkspace(
+    const targetMailbox = scope?.mailboxAddress?.trim().toLowerCase() || null;
+    const targetDomain =
+      scope?.domain?.trim().toLowerCase() ||
+      (targetMailbox && targetMailbox.includes('@') ? targetMailbox.split('@')[1]!.toLowerCase() : null);
+
+    const { sends, hardRejects, replies } = await this.prisma.withWorkspace(
       tenant.workspaceId,
-      (tx) =>
-        Promise.all([
-          tx.outreachSend.count({
+      async (tx) => {
+        const [sendRows, rejectRows, replyRows] = await Promise.all([
+          tx.outreachSend.findMany({
             where: {
               workspaceId: tenant.workspaceId,
               status: 'SENT',
               sentAt: { gte: since },
             },
+            select: { mailboxAddress: true },
           }),
-          tx.outreachReply.count({
-            where: {
-              workspaceId: tenant.workspaceId,
-              kind: 'BOUNCE',
-              receivedAt: { gte: since },
-            },
-          }),
-          tx.outreachSend.count({
+          tx.outreachSend.findMany({
             where: {
               workspaceId: tenant.workspaceId,
               status: 'FAILED',
               bounceType: 'HARD',
               createdAt: { gte: since },
             },
+            select: { mailboxAddress: true },
           }),
-          tx.outreachReply.count({
+          // 沿用 #408 口径：DSN 退信仅统计已确认硬退（bounceType = 'HARD'），软退信不计入熔断。
+          tx.outreachReply.findMany({
             where: {
               workspaceId: tenant.workspaceId,
-              kind: 'COMPLAINT',
+              OR: [
+                { kind: 'BOUNCE', bounceType: 'HARD' },
+                { kind: 'COMPLAINT' },
+              ],
               receivedAt: { gte: since },
             },
+            select: {
+              kind: true,
+              followupMessage: {
+                select: {
+                  mailbox: { select: { address: true } },
+                  thread: { select: { mailbox: { select: { address: true } } } },
+                },
+              },
+            },
           }),
-        ]),
+        ]);
+        return { sends: sendRows, hardRejects: rejectRows, replies: replyRows };
+      },
     );
-    const attempts = sends + hardRejects;
-    const bounces = dsnBounces + hardRejects;
-    if (attempts >= this.bounceMinSample && bounces / attempts >= this.bounceRateHalt) {
-      throw new ConflictException({
-        error: {
-          code: 'OUTREACH_MAILBOX_PAUSED',
-          message: `滚动 ${this.bounceWindowDays} 天退信率 ${(bounces / attempts * 100).toFixed(1)}% 超过 ${(this.bounceRateHalt * 100).toFixed(1)}% 熔断线，整批停发`,
-        },
-      });
+
+    const domainOf = (addr: string | null | undefined): string | null => {
+      const clean = addr?.trim().toLowerCase() ?? '';
+      const at = clean.indexOf('@');
+      return at > 0 && at < clean.length - 1 ? clean.slice(at + 1) : null;
+    };
+
+    const replyMailbox = (row: (typeof replies)[number]): string | null => {
+      const addr =
+        row.followupMessage?.mailbox?.address ??
+        row.followupMessage?.thread?.mailbox?.address ??
+        null;
+      return addr ? addr.trim().toLowerCase() : null;
+    };
+
+    const checkThresholds = (
+      sendsCount: number,
+      hardRejectsCount: number,
+      dsnBouncesCount: number,
+      complaintsCount: number,
+      label: string,
+    ) => {
+      const attempts = sendsCount + hardRejectsCount;
+      const bounces = dsnBouncesCount + hardRejectsCount;
+      if (attempts >= this.bounceMinSample && bounces / attempts >= this.bounceRateHalt) {
+        throw new ConflictException({
+          error: {
+            code: 'OUTREACH_MAILBOX_PAUSED',
+            message: `${label}滚动 ${this.bounceWindowDays} 天退信率 ${(bounces / attempts * 100).toFixed(1)}% 超过 ${(this.bounceRateHalt * 100).toFixed(1)}% 熔断线，已暂停发信`,
+          },
+        });
+      }
+      if (sendsCount >= this.complaintMinSample && complaintsCount / sendsCount >= this.complaintRateHalt) {
+        throw new ConflictException({
+          error: {
+            code: 'OUTREACH_DOMAIN_PAUSED',
+            message: `${label}滚动 ${this.bounceWindowDays} 天投诉率 ${(complaintsCount / sendsCount * 100).toFixed(2)}% 超过 ${(this.complaintRateHalt * 100).toFixed(2)}% 红线，已暂停发信`,
+          },
+        });
+      }
+    };
+
+    if (targetMailbox || targetDomain) {
+      let unattributedBounces = 0;
+      let unattributedComplaints = 0;
+      let mbBounces = 0;
+      let mbComplaints = 0;
+      let domBounces = 0;
+      let domComplaints = 0;
+      for (const r of replies) {
+        const mb = replyMailbox(r);
+        const dom = domainOf(mb);
+        if (!mb) {
+          if (r.kind === 'BOUNCE') unattributedBounces += 1;
+          else if (r.kind === 'COMPLAINT') unattributedComplaints += 1;
+          continue;
+        }
+        if (targetMailbox && mb === targetMailbox) {
+          if (r.kind === 'BOUNCE') mbBounces += 1;
+          else if (r.kind === 'COMPLAINT') mbComplaints += 1;
+        }
+        if (targetDomain && dom === targetDomain) {
+          if (r.kind === 'BOUNCE') domBounces += 1;
+          else if (r.kind === 'COMPLAINT') domComplaints += 1;
+        }
+      }
+
+      if (targetMailbox) {
+        const mbSends = sends.filter((s) => s.mailboxAddress?.trim().toLowerCase() === targetMailbox).length;
+        const mbHardRejects = hardRejects.filter((s) => s.mailboxAddress?.trim().toLowerCase() === targetMailbox).length;
+        checkThresholds(mbSends, mbHardRejects, mbBounces, mbComplaints, `信箱 ${targetMailbox} `);
+      }
+      if (targetDomain) {
+        const domSends = sends.filter((s) => domainOf(s.mailboxAddress) === targetDomain).length;
+        const domHardRejects = hardRejects.filter((s) => domainOf(s.mailboxAddress) === targetDomain).length;
+        checkThresholds(domSends, domHardRejects, domBounces, domComplaints, `发件域 ${targetDomain} `);
+      }
+
+      // 存在来源不明的退信或投诉（含缺信箱归属的历史记录）时，保留空间级兜底保护。
+      const unattributedRejects = hardRejects.filter((s) => !s.mailboxAddress?.trim()).length;
+      if (unattributedBounces > 0 || unattributedComplaints > 0 || unattributedRejects > 0) {
+        const totalDsnBounces = replies.filter((r) => r.kind === 'BOUNCE').length;
+        const totalComplaints = replies.filter((r) => r.kind === 'COMPLAINT').length;
+        checkThresholds(sends.length, hardRejects.length, totalDsnBounces, totalComplaints, '本空间（含来源未明记录）');
+      }
+      return;
     }
-    if (sends >= this.complaintMinSample && complaints / sends >= this.complaintRateHalt) {
-      throw new ConflictException({
-        error: {
-          code: 'OUTREACH_DOMAIN_PAUSED',
-          message: `滚动 ${this.bounceWindowDays} 天投诉率 ${(complaints / sends * 100).toFixed(2)}% 超过 ${(this.complaintRateHalt * 100).toFixed(2)}% 红线，整批停发`,
-        },
-      });
-    }
+
+    const totalDsnBounces = replies.filter((r) => r.kind === 'BOUNCE').length;
+    const totalComplaints = replies.filter((r) => r.kind === 'COMPLAINT').length;
+    checkThresholds(sends.length, hardRejects.length, totalDsnBounces, totalComplaints, '本空间');
   }
 
   /**
@@ -367,14 +615,19 @@ export class OutreachSendControls {
         { deliveryState: null, sentAt: { gte: since } },
       ],
     });
-    const [ledgerDaily, ledgerWeekly, hourlyRows, unconfirmed, catchAllEvents, released] =
+    const [ledgerDaily, ledgerWeekly, oldestWeeklyRow, hourlyRows, unconfirmed, catchAllEvents, released] =
       await this.prisma.withWorkspace(workspaceId, (tx) =>
         Promise.all([
           tx.outreachSend.count({ where: acceptedSince(dayStart) }),
           tx.outreachSend.count({ where: acceptedSince(weekStart) }),
+          tx.outreachSend.findFirst({
+            where: acceptedSince(weekStart),
+            orderBy: { createdAt: 'asc' },
+            select: { createdAt: true, sentAt: true },
+          }),
           tx.outreachSend.findMany({
             where: acceptedSince(hourStart),
-            select: { recipientEmail: true },
+            select: { recipientEmail: true, createdAt: true, sentAt: true },
           }),
           tx.outreachSend.findMany({
             where: {
@@ -401,6 +654,7 @@ export class OutreachSendControls {
       unconfirmed.filter((row) => row.createdAt >= dayStart).length;
     const weeklySent = Math.max(options.usage?.weeklySent ?? 0, ledgerWeekly) + unconfirmed.length;
     const hourlyByDomain = new Map<string, number>();
+    const oldestHourlyByDomain = new Map<string, number>();
     for (const row of [...hourlyRows, ...unconfirmed.filter((row) => row.createdAt >= hourStart)]) {
       const email = this.crypto
         ? this.crypto.decryptField(
@@ -412,7 +666,15 @@ export class OutreachSendControls {
       const domain = email.split('@')[1]?.trim().toLowerCase();
       if (!domain) continue;
       hourlyByDomain.set(domain, (hourlyByDomain.get(domain) ?? 0) + 1);
+      const ts = (('sentAt' in row && row.sentAt instanceof Date) ? row.sentAt : row.createdAt).getTime();
+      const prev = oldestHourlyByDomain.get(domain);
+      if (prev === undefined || ts < prev) oldestHourlyByDomain.set(domain, ts);
     }
+    const oldestWeeklyCandidates = [
+      oldestWeeklyRow ? (oldestWeeklyRow.sentAt ?? oldestWeeklyRow.createdAt).getTime() : null,
+      ...unconfirmed.map((row) => row.createdAt.getTime()),
+    ].filter((ts): ts is number => ts !== null);
+    const oldestWeeklyAtMs = oldestWeeklyCandidates.length ? Math.min(...oldestWeeklyCandidates) : null;
     const catchAllDailyByDomain = new Map<string, number>();
     let catchAllDailySent = 0;
     // 新事件与准发同事务写入，同一次尝试只占一次。未确认一直占位，只有明确未发才释放。
@@ -446,6 +708,8 @@ export class OutreachSendControls {
       weeklyCap,
       domainHourlyCap,
       hourlyByDomain,
+      oldestHourlyByDomain,
+      oldestWeeklyAtMs,
       catchAllDailySent,
       catchAllMailboxDailyCap,
       catchAllDomainDailyCap,
@@ -460,58 +724,238 @@ export class OutreachSendControls {
     return `${h}:${m}`;
   }
 
-  /** 只读检查目标国家当前是否处于允许发送的工作日与时段，并返回面向用户的具体说明与结构化字段。 */
-  checkSendWindow(countryCode: unknown, now: Date): SendWindowCheck {
+  /**
+   * 只读检查目标国家/城市当前是否处于允许发送的工作日与时段（S-50 / S-85）：
+   * - S-50：优先用已知城市时区，其次国家默认时区；时区不明时放行并给出提示，不再按柏林硬拦；
+   * - S-85：支持跨午夜时段（windowStart > windowEnd）；起止相等仍视为无效配置拒绝。
+   */
+  checkSendWindow(
+    countryCode: unknown,
+    now: Date,
+    options?: { city?: string | null; timeZone?: string | null },
+  ): SendWindowCheck {
     const cc = normalizeCountry(countryCode) || '';
     const displayCc = cc || '目标国家';
-    const local = recipientLocalTime(countryCode, now);
-    const localTime = this.formatMinutes(local.minutes);
+    const resolved = resolveRecipientTimezone({
+      countryCode,
+      city: options?.city,
+      timeZone: options?.timeZone,
+    });
     const windowRange = `${this.formatMinutes(this.windowStart)}–${this.formatMinutes(this.windowEnd)}`;
-    if (!this.weekdays.has(local.weekday)) {
-      return {
-        allowed: false,
-        reasonKind: 'non_workday',
-        reason: `邮件目标国家（${displayCc}）当前非工作日，已延缓推送`,
-        countryCode: cc,
-        localTime,
-        windowRange,
-        local,
-      };
-    }
-    if (this.windowStart >= this.windowEnd || local.minutes < this.windowStart || local.minutes >= this.windowEnd) {
+    if (this.windowStart === this.windowEnd) {
+      const local = localTimeInTimezone(resolved.timezone ?? DEFAULT_TIMEZONE, now, resolved.source);
       return {
         allowed: false,
         reasonKind: 'outside_hours',
-        reason: `邮件目标国家（${displayCc}）当前非发送时段（当地 ${localTime}，默认窗口 ${windowRange}），已延缓推送`,
+        reason: `发送窗口配置无效（起止时间相同：${windowRange}），已暂停自动推送`,
         countryCode: cc,
-        localTime,
+        localTime: this.formatMinutes(local.minutes),
         windowRange,
         local,
       };
     }
-    return { allowed: true, countryCode: cc, localTime, windowRange, local };
+    if (!resolved.timezone) {
+      const local = localTimeInTimezone(DEFAULT_TIMEZONE, now, 'unknown');
+      return {
+        allowed: true,
+        timezoneUnknown: true,
+        warning: `无法识别收件人所在时区（${displayCc}），已跳过发送时段拦截，请人工核对当地作息`,
+        countryCode: cc,
+        localTime: this.formatMinutes(local.minutes),
+        windowRange,
+        local,
+      };
+    }
+    const local = localTimeInTimezone(resolved.timezone, now, resolved.source);
+    const localTime = this.formatMinutes(local.minutes);
+    const crossesMidnight = this.windowStart > this.windowEnd;
+    if (!crossesMidnight) {
+      if (!this.weekdays.has(local.weekday)) {
+        return {
+          allowed: false,
+          reasonKind: 'non_workday',
+          reason: `邮件目标国家（${displayCc}）当前非工作日，已延缓推送`,
+          countryCode: cc,
+          localTime,
+          windowRange,
+          local,
+        };
+      }
+      if (local.minutes < this.windowStart || local.minutes >= this.windowEnd) {
+        return {
+          allowed: false,
+          reasonKind: 'outside_hours',
+          reason: `邮件目标国家（${displayCc}）当前非发送时段（当地 ${localTime}，默认窗口 ${windowRange}），已延缓推送`,
+          countryCode: cc,
+          localTime,
+          windowRange,
+          local,
+        };
+      }
+      return { allowed: true, countryCode: cc, localTime, windowRange, local };
+    }
+
+    // S-85：跨午夜窗口（如 22:00–06:00）：午夜前段看当天星期，午夜后段看前一天星期。
+    if (local.minutes >= this.windowStart) {
+      if (!this.weekdays.has(local.weekday)) {
+        return {
+          allowed: false,
+          reasonKind: 'non_workday',
+          reason: `邮件目标国家（${displayCc}）当前非工作日，已延缓推送`,
+          countryCode: cc,
+          localTime,
+          windowRange,
+          local,
+        };
+      }
+      return { allowed: true, countryCode: cc, localTime, windowRange, local };
+    }
+    if (local.minutes < this.windowEnd) {
+      if (!this.weekdays.has(previousWeekday(local.weekday))) {
+        return {
+          allowed: false,
+          reasonKind: 'non_workday',
+          reason: `邮件目标国家（${displayCc}）当前非工作日，已延缓推送`,
+          countryCode: cc,
+          localTime,
+          windowRange,
+          local,
+        };
+      }
+      return { allowed: true, countryCode: cc, localTime, windowRange, local };
+    }
+    return {
+      allowed: false,
+      reasonKind: 'outside_hours',
+      reason: `邮件目标国家（${displayCc}）当前非发送时段（当地 ${localTime}，跨午夜窗口 ${windowRange}），已延缓推送`,
+      countryCode: cc,
+      localTime,
+      windowRange,
+      local,
+    };
+  }
+
+  /**
+   * S-77：按顺延原因计算下次可发时刻（支持普通窗口、跨午夜窗口、UTC 日限、滚动小时/周限），
+   * 避免固定 30 分钟空轮询或错过窗口开启时刻。
+   */
+  computeNextSendableAt(
+    code: string,
+    ctx: {
+      now: Date;
+      countryCode?: unknown;
+      city?: string | null;
+      timeZone?: string | null;
+      recipientEmail?: string;
+      state?: BatchControlState;
+      fallbackSeconds?: number;
+    },
+  ): Date {
+    const nowMs = ctx.now.getTime();
+    const minWakeMs = nowMs + 60_000;
+    const fallbackMs = nowMs + Math.max(60, ctx.fallbackSeconds ?? 1800) * 1000;
+
+    if (
+      code === 'OUTREACH_MAILBOX_DAILY_CAP' ||
+      code === 'OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP' ||
+      code === 'OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP'
+    ) {
+      const nextUtcMidnight = Date.UTC(
+        ctx.now.getUTCFullYear(),
+        ctx.now.getUTCMonth(),
+        ctx.now.getUTCDate() + 1,
+        0,
+        1,
+        0,
+      );
+      return new Date(Math.max(minWakeMs, nextUtcMidnight));
+    }
+
+    if (code === 'OUTREACH_DOMAIN_RATE_LIMITED') {
+      const domain = ctx.recipientEmail?.split('@')[1]?.trim().toLowerCase() ?? '';
+      const oldest = domain ? ctx.state?.oldestHourlyByDomain?.get(domain) : undefined;
+      if (oldest !== undefined) {
+        return new Date(Math.max(minWakeMs, oldest + 3_600_000 + 60_000));
+      }
+      return new Date(Math.max(minWakeMs, nowMs + 3_600_000));
+    }
+
+    if (code === 'OUTREACH_MAILBOX_WEEKLY_CAP') {
+      const oldest = ctx.state?.oldestWeeklyAtMs;
+      if (typeof oldest === 'number' && Number.isFinite(oldest)) {
+        return new Date(Math.max(minWakeMs, oldest + 7 * 86_400_000 + 60_000));
+      }
+      return new Date(fallbackMs);
+    }
+
+    if (code === 'OUTREACH_WINDOW_CLOSED') {
+      if (this.windowStart === this.windowEnd) return new Date(fallbackMs);
+      const resolved = resolveRecipientTimezone({
+        countryCode: ctx.countryCode,
+        city: ctx.city,
+        timeZone: ctx.timeZone,
+      });
+      if (!resolved.timezone) return new Date(minWakeMs);
+      // 最多向前扫描 8 天，每次精确跳至当天/次日 windowStart 并校准夏令时偏移。
+      let probeMs = Math.ceil(minWakeMs / 60_000) * 60_000;
+      const maxHorizonMs = nowMs + 8 * 86_400_000;
+      for (let guard = 0; guard < 32 && probeMs <= maxHorizonMs; guard += 1) {
+        const probeDate = new Date(probeMs);
+        const check = this.checkSendWindow(ctx.countryCode, probeDate, {
+          city: ctx.city,
+          timeZone: resolved.timezone,
+        });
+        if (check.allowed) return probeDate;
+        const minutesNow = check.local.minutes;
+        let deltaMinutes: number;
+        if (minutesNow < this.windowStart) {
+          deltaMinutes = this.windowStart - minutesNow;
+        } else {
+          deltaMinutes = 1440 - minutesNow + this.windowStart;
+        }
+        // DST 切换日可能偏移 60 分钟，保守少跳一步再精调。
+        const candidateMs = probeMs + Math.max(1, deltaMinutes) * 60_000;
+        const candidateLocal = localTimeInTimezone(resolved.timezone, new Date(candidateMs), resolved.source);
+        const diff = this.windowStart - candidateLocal.minutes;
+        if (Math.abs(diff) <= 120 && diff !== 0) {
+          probeMs = Math.max(probeMs + 60_000, candidateMs + diff * 60_000);
+        } else {
+          probeMs = candidateMs;
+        }
+      }
+      return new Date(fallbackMs);
+    }
+
+    return new Date(fallbackMs);
   }
 
   /**
    * 逐封校验：信箱上限 → 发送窗口 → 同收件域限速 → catch-all 送达控量（收件域/信箱每日上限）。
-   * 全部返回顺延（DEFER）：上限/窗口/限速都是临时的，草稿保持待发，等额度或窗口恢复；
-   * 永久性拒绝（OPT_OUT/DNC/法域）在发送服务的预检里已先行判定，不经过这里。
+   * - S-51 / S-52 + 人工单封免限：manualSingle=true（人工单封发送）跳过发送时段、星期、邮箱日/周上限与同域小时上限；
+   *   自动队列任务（worker）与多封批量发信仍严格执行全部限额与发送窗口；
+   * - catch-all 送达风险控量与永久性合规门禁（OPT_OUT/DNC/禁运/制裁/熔断）始终严格保留。
    */
   checkDraft(state: BatchControlState, input: DraftControlInput): DraftControlVerdict {
-    if (state.dailySent >= state.dailyCap) {
-      return { action: 'DEFER', code: 'OUTREACH_MAILBOX_DAILY_CAP' };
-    }
-    if (state.weeklySent >= state.weeklyCap) {
-      return { action: 'DEFER', code: 'OUTREACH_MAILBOX_WEEKLY_CAP' };
-    }
-    if (input.overrideSendWindow !== true) {
-      const windowCheck = this.checkSendWindow(input.countryCode, input.now);
-      if (!windowCheck.allowed) {
-        return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
+    const manualSingle = input.manualSingle === true;
+    if (!manualSingle) {
+      if (state.dailySent >= state.dailyCap) {
+        return { action: 'DEFER', code: 'OUTREACH_MAILBOX_DAILY_CAP' };
+      }
+      if (state.weeklySent >= state.weeklyCap) {
+        return { action: 'DEFER', code: 'OUTREACH_MAILBOX_WEEKLY_CAP' };
+      }
+      if (input.overrideSendWindow !== true) {
+        const windowCheck = this.checkSendWindow(input.countryCode, input.now, {
+          city: input.city,
+          timeZone: input.timeZone,
+        });
+        if (!windowCheck.allowed) {
+          return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
+        }
       }
     }
     const domain = input.recipientEmail.split('@')[1]?.trim().toLowerCase() ?? '';
-    if (domain && (state.hourlyByDomain.get(domain) ?? 0) >= state.domainHourlyCap) {
+    if (!manualSingle && domain && (state.hourlyByDomain.get(domain) ?? 0) >= state.domainHourlyCap) {
       return { action: 'DEFER', code: 'OUTREACH_DOMAIN_RATE_LIMITED' };
     }
     if (input.isCatchAll) {

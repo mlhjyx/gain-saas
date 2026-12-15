@@ -175,7 +175,7 @@ export interface paths {
         put?: never;
         /**
          * 检查邮箱是否命中本空间有效禁联、租户制裁隔离或平台全局硬退信
-         * @description 任一命中即 suppressed=true；调用方必须 fail closed。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。
+         * @description 任一命中即 suppressed=true；调用方必须 fail closed。需 outreach:dnc:read 或 compliance:manage，空间仅取自签名。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。
          */
         post: operations["OutreachDncController_check_v1"];
         delete?: never;
@@ -312,7 +312,7 @@ export interface paths {
         put?: never;
         /**
          * 多通道外联前禁联检查（email / phone / whatsapp）
-         * @description 检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），返回禁联原因、操作人、时间与可否撤回。
+         * @description 检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），需 outreach:dnc:read 或 compliance:manage。只读身份仅返回匹配摘要、命中与原因，操作人和时间置空，不可撤回。
          */
         post: operations["OutreachDncController_checkChannels_v1"];
         delete?: never;
@@ -332,7 +332,7 @@ export interface paths {
         put?: never;
         /**
          * 批量查询邮箱的四态与可触达动作（服务令牌）
-         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；法域同意门（如 DE/AT/CH/CA/AE/SA）仍独立拦截。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
+         * @description 服务间端点（gain-saas 控制面，x-service-token）：按规范化邮箱的确定性密文匹配 contact_point，返回 emailHash（sha256，与 DNC 端点同口径）、found、四态（VALID/INVALID/CATCH_ALL_RISKY/UNKNOWN）、confidence 与 allowedActions。个人联系点未找到时为 UNKNOWN，不能视为已核实。公司渠道和独立手工输入另作判断。CATCH_ALL_RISKY 按全市场统一的送达风险策略判定（默认 mode=LIMITED、minScore=40、同收件域 1 封/天、单信箱 5 封/天，env 可调或置 OFF 停发），具体限流与退信熔断由发送端叠加执行；目标市场规则由 d3Policy 返回，发送端另行检查退订与禁联。批量 ≤50；非法邮箱/超限返回 400，令牌未配置 503，令牌不符 403。多租户不跨域匹配（RLS 强制）。
          */
         post: operations["ContactEligibilityController_check_v1"];
         delete?: never;
@@ -412,8 +412,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 启动或重试企业官网理解（支持更换官网；stage=deep 预留待两段式工作流开启后放开）
-         * @description 默认对 DRAFT 档案重新入队理解工作流；传入新 website 时可在 DRAFT/REVIEW 期更换官网并取消上一轮在途深度分析；stage=deep 为两段式后台深度重试预留字段，工作流未开启前返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED。
+         * 启动或重试企业官网理解（支持更换官网及仅重试失败/超时的后台深度分析）
+         * @description 默认对 DRAFT 档案重新入队；ENRICHING 超过看门狗时限且核实工作流已结束或历史不存在时也可重试或换站；REVIEW 换站会取消上一轮在途深度分析；两段式开关开启时，传入 stage=deep 可在 REVIEW/ACTIVE 档案上仅重试失败或超时的后台深度分析（不改动档案状态），开关关闭时返回 409 UNDERSTANDING_DEEP_RETRY_NOT_ENABLED。
          */
         post: operations["CompanyController_retryUnderstanding_v1"];
         delete?: never;
@@ -500,8 +500,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）
-         * @description 只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
+         * 写入建档事实或更新已生效档案的产品选择
+         * @description ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -693,7 +693,7 @@ export interface paths {
         put?: never;
         /**
          * 为卖家资料上传签发短时 presigned PUT（校验类型与配额）
-         * @description 为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF/Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。
+         * @description 为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。
          */
         post: operations["SellerCompanyDocumentsController_presign_v1"];
         delete?: never;
@@ -731,7 +731,7 @@ export interface paths {
         };
         get?: never;
         /**
-         * 浏览器直传：把文件字节经引擎写入暂存对象（presign 主机对浏览器不可达时的中转）
+         * 浏览器直传：流式写入暂存对象（不把 200MB 文件整段读进 API 内存）
          * @description 仅 pending_upload 状态可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小。写入后照常调用 commit 校验并入队。
          */
         put: operations["SellerCompanyDocumentsController_uploadContent_v1"];
@@ -906,6 +906,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/seller-documents/{documentId}/pages/{pageNumber}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 流式读取已渲染的 PDF 原页图片（租户隔离，供成组审核与预览对照）
+         * @description 按页流式读取已渲染存档的 PDF 原页图片（image/jpeg），供成组审核与已完成页预览对照原页使用。强制校验 workspace 隔离、文档未软删及页码范围（跨租户、已删除或该页未存档均返回 404，非法页码返回 400），文档删除后随清理管线一并物理擦除。需要 acquisition:read。
+         */
+        get: operations["SellerDocumentsController_getPageImage_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/seller-documents/{documentId}/retry": {
         parameters: {
             query?: never;
@@ -916,8 +936,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 重试失败或排队中的资料解析
-         * @description 重试解析：仅 failed_terminal 或 queued 状态可调用，重置错误码后重新入队（202）。需要 acquisition:write。
+         * 重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析
+         * @description 重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。
          */
         post: operations["SellerDocumentsController_retry_v1"];
         delete?: never;
@@ -1004,6 +1024,26 @@ export interface paths {
          * @description 手工录入一条企业事实（KNW-001 手工路径）。它与自动抽取的事实走同一套审批生命周期，初始状态为待审。
          */
         post: operations["ClaimController_createManual_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/claims/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按页或按系列分组列出企业事实（附原页图片引用与识图待核计数）
+         * @description 按页（groupBy=page，默认）或按产品系列/事实分类（groupBy=series）成组返回企业事实，附带原页图接口引用、是否已存档可用与组内识图待核条目数；支持 ?status=NEEDS_REVIEW 等过滤，非法 groupBy 返回 400 VALIDATION_ERROR。需要 acquisition:read。
+         */
+        get: operations["ClaimController_listGroups_v1"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1204,7 +1244,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 激活 ICP（→ ACTIVE；默认同企业旧 ACTIVE → SUPERSEDED，keepExistingActive=true 支持多 ICP 并行），发 ICPActivated 事件
+         * 激活 ICP（→ ACTIVE；空参或 keepExistingActive=false 保持整体替换，传 replaceScope=same_product 仅替换同产品并允许不同产品并行，keepExistingActive=true/replaceScope=none 保留全部），发 ICPActivated 事件
          * @description 激活 ICP：→ ACTIVE；同一企业原先 ACTIVE 的 ICP 置 SUPERSEDED，并发出 ICPActivated 事件。需要 acquisition:review。
          */
         post: operations["IcpController_activate_v1"];
@@ -1296,7 +1336,7 @@ export interface paths {
         get: operations["IcpController_listQueryPlans_v1"];
         put?: never;
         /**
-         * 从 ACTIVE ICP 生成多源查询计划（AI，DRAFT 状态，需人工确认）
+         * 从 ICP 生成多源查询计划（AI，DRAFT 状态；未激活 ICP 可生成假设预览计划，确认与执行仍需 ACTIVE + 已核准事实）
          * @description 只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划。
          */
         post: operations["IcpController_generateQueryPlan_v1"];
@@ -1600,6 +1640,26 @@ export interface paths {
         get: operations["DiscoveryController_getCompany_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/leads/{leadId}/image-contacts/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工核对本线索的公司渠道和图片联系方式，不调用外部验真服务
+         * @description 成员须持 SaaS 核实本人负责后签发的单次操作授权。公布号码只可标无效，确认归属请使用 assign-contact。
+         */
+        post: operations["DiscoveryController_reviewImageContact_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2245,10 +2305,47 @@ export interface paths {
         get: operations["LeadController_latestOutreachDraft_v1"];
         put?: never;
         /**
-         * 生成首次联系开发信草稿（BI-15）：目标国语言 + 中文译文，只存储不发送
-         * @description 按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。幂等：该线索已有草稿时直接返回最新一版，不调用模型、不消耗预算授权（浏览器超时/关页后的重试不会重复付费）；读取已有草稿请用 GET 同路径。平台不发送、不提供发送按钮。模型网关结算了调用却没有可用答案时返回 502 MODEL_UPSTREAM_UNUSABLE；草稿引用了未提供的事实键（或主题/正文/译文为空）时返回 422 OUTREACH_DRAFT_UNGROUNDED 并丢弃草稿——这两种情况授权已消耗且当前不提供重新生成，需要重新评估后再调用。
+         * 生成首次联系开发信草稿（BI-15 / E-183 / E-184 / E-186）：目标国语言 + 中文译文，只存储不发送
+         * @description 按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本不消耗授权；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。
          */
         post: operations["LeadController_outreachDraft_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/leads/{leadId}/outreach-drafts/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 读取该线索全部开发信草稿版本历史（E-184：旧版本标过期/已替代） */
+        get: operations["LeadController_listOutreachDrafts_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/leads/{leadId}/outreach-drafts/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 单条手动预览开发信（E-183）：无需先采纳线索，不落库、不交付、不发送
+         * @description 对任意未禁联、未制裁隔离且具备核准产品事实的线索生成单条开发信预览；不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。
+         */
+        post: operations["LeadController_previewOutreachDraft_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2775,6 +2872,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/companies/{companyId}/market-candidate-generations/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 预览市场候选假设版本（E-180：未审批事实也可预览，不落库不执行）
+         * @description 基于企业产品与待审批/已审批事实生成即时市场候选假设预览，不写入 market_candidate_generation 或 market_candidate_set。正式准备与落库执行仍需已核准事实。
+         */
+        post: operations["MarketCandidateGenerationsController_preview_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/companies/{companyId}/market-candidate-generations": {
         parameters: {
             query?: never;
@@ -3023,7 +3140,24 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        BoundRecipientDto: {
+            /** Format: uuid */
+            companyId: string;
+            /** Format: uuid */
+            contactId: string;
+            /** Format: uuid */
+            contactPointId: string;
+            title?: string;
+            department?: string;
+        };
         CheckOutreachDncDto: {
+            /**
+             * Format: uuid
+             * @description 可选空间断言，必须与签名空间相同
+             */
+            workspaceId?: string;
+            /** @description 仅后台发信主体校验单封已绑定收件人，身份变化按禁联返回 */
+            binding?: components["schemas"]["BoundRecipientDto"];
             /** @description 待检查的收件邮箱（≤50，调用方必须是已审批的 outreach 批次） */
             emails: string[];
         };
@@ -3096,6 +3230,11 @@ export interface components {
             value: string;
         };
         CheckWorkspaceChannelsDto: {
+            /**
+             * Format: uuid
+             * @description 可选空间断言，必须与签名空间相同
+             */
+            workspaceId?: string;
             /** @description 待检查的多通道联系方式（email / phone / whatsapp，≤50） */
             channels: components["schemas"]["CheckChannelItemDto"][];
         };
@@ -3227,7 +3366,7 @@ export interface components {
              *     ]
              */
             targetMarkets?: string[];
-            /** @description 主营产品关键词 1~5 个（落 Offering，source=onboarding） */
+            /** @description 主营产品关键词 1~20 个（落 Offering，source=onboarding） */
             products?: string[];
             /**
              * @description 业务邮箱（公司级询盘接收缺省值）
@@ -3254,7 +3393,7 @@ export interface components {
             stage: "full" | "deep";
             /**
              * Format: uri
-             * @description 更换官网重跑时传入新官网 URL（允许在 DRAFT 或 REVIEW 期更换，自动取消上一轮在途深度分析）
+             * @description 更换官网重跑时传入新官网 URL（适用于 DRAFT、REVIEW 或已核实停止的超时 ENRICHING 档案）
              */
             website?: string;
         };
@@ -3277,6 +3416,8 @@ export interface components {
             force: boolean;
         };
         OnboardingFactsDto: {
+            /** @description 读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。 */
+            expectedVersion?: number;
             /** @description 企业名称 */
             name?: string;
             /**
@@ -3297,7 +3438,7 @@ export interface components {
              *     ]
              */
             targetMarkets?: string[];
-            /** @description 主营产品关键词 0~5 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。 */
+            /** @description 主营产品关键词 0~20 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。 */
             products?: string[];
             /**
              * @description 业务邮箱（公司级询盘接收缺省值）
@@ -3591,8 +3732,27 @@ export interface components {
              * @example application/pdf
              */
             mime: string;
-            /** @description 字节数（≤50MB，txt/md ≤10MB） */
+            /** @description 字节数（PDF ≤200MB，Office ≤50MB，txt/md ≤10MB） */
             size: number;
+        };
+        SellerDocumentPagePreviewDto: {
+            page: number;
+            topic: string;
+            summary?: string;
+            hasTextLayer: boolean;
+            productsCount: number;
+            factsCount: number;
+            sampleModels: string[];
+            sampleFacts: string[];
+            hasImage?: boolean;
+            /** @enum {string} */
+            status: "done" | "failed";
+            failureReason?: string;
+        };
+        SellerDocumentManualSpotCheckPageDto: {
+            page: number;
+            reason: string;
+            note?: string;
         };
         SellerDocumentDto: {
             /** Format: uuid */
@@ -3609,9 +3769,32 @@ export interface components {
             status: "pending_upload" | "committing" | "queued" | "processing" | "ready" | "failed_terminal" | "rejected" | "deleted";
             processingErrorCode?: string | null;
             chunkCount: number;
+            totalPages?: number;
+            completedPages?: number;
+            failedPages?: number[];
+            /** @enum {string} */
+            pageStatus?: "reading" | "analyzing" | "partial" | "complete" | "failed";
+            /** @description 已完成页的只读抽取预览（非正式待审事实；整份读完后才生成正式待审） */
+            pagePreviews?: components["schemas"]["SellerDocumentPagePreviewDto"][];
+            /** @description 读取失败且需人工抽检的页码及原因（文档级状态，不生成可审批待审事实） */
+            manualSpotCheckPages?: components["schemas"]["SellerDocumentManualSpotCheckPageDto"][];
+            /** @description 已保存渲染原页图片的页码列表（供预览与成组审核展示） */
+            storedPageImages?: number[];
+            /** @description 是否已安排延时自动补读瞬时失败页 */
+            autoRecoveryPending?: boolean;
+            /** Format: date-time */
+            autoRecoveryAt?: string | null;
+            /** @description 是否正在执行失败页增量补读 */
+            recoveryInProgress?: boolean;
             parsedMeta?: {
                 [key: string]: unknown;
             } | null;
+            /** @description 最近一次重新解析作废并由新结果替换的旧版待审条数 */
+            retiredDraftCount?: number;
+            /** @description 最近一次重新解析作废的升级前（B1-12 上线前）旧链路遗留待审条数 */
+            legacyRetiredDraftCount?: number;
+            /** @description 重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换，其中 M 条为升级前旧版待审」） */
+            retiredDraftNotice?: string | null;
             /** Format: date-time */
             factsExtractedAt?: string | null;
             /** Format: date-time */
@@ -3643,6 +3826,13 @@ export interface components {
             uploadId: string;
             /** @description 已上传分片清单 */
             parts: components["schemas"]["MultipartCompletedPartDto"][];
+        };
+        RetrySellerDocumentDto: {
+            /**
+             * @description 已就绪 PDF 的重读模式：failed_pages 仅增量补读失败页（不改动已批准事实与版本）；full_reparse 整份重新解析（保留已批准事实存档，生成新版待审）
+             * @enum {string}
+             */
+            mode?: "failed_pages" | "full_reparse";
         };
         DocumentChunkViewDto: {
             /** Format: uuid */
@@ -3759,9 +3949,43 @@ export interface components {
             /** @description 文档来源当前可用性；非文档 Claim 为 null。UNAVAILABLE 时不返回历史原句。 */
             documentSource?: Record<string, never> | null;
         };
+        ClaimGroupDto: {
+            /** @description 稳定分组键（按页或按系列） */
+            groupKey: string;
+            /**
+             * @description 分组方式
+             * @enum {string}
+             */
+            groupBy: "page" | "series";
+            /** @description 分组显示标题（页码或产品系列/事实分类） */
+            label: string;
+            /**
+             * Format: uuid
+             * @description 来源文档 ID（非文档事实为 null）
+             */
+            documentId: string | null;
+            /** @description 来源文档文件名 */
+            documentFilename: string | null;
+            /** @description 主展示页码（用于加载原页图片） */
+            pageNumber: number | null;
+            /** @description 该组涉及的全部页码（升序去重） */
+            pages: number[];
+            /** @description 原页图片接口路径（有存档页图时返回） */
+            pageImageUrl: string | null;
+            /** @description 原页图片是否已存档可用 */
+            pageImageAvailable: boolean;
+            /** @description 组内事实总条数 */
+            totalCount: number;
+            /** @description 组内识图待核（vision_ocr / vision_transcribed）条目数 */
+            visualCount: number;
+            /** @description 组内事实列表 */
+            claims: components["schemas"]["ClaimDto"][];
+        };
         ClaimTransitionDto: {
             /** @description 乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本） */
             expectedVersion?: number;
+            /** @description 成组通过含识图条目时，管理员已完成对照原页图片的二次确认标记（记入审批审计记录） */
+            visualReviewConfirmed?: boolean;
         };
         CreateManualClaimDto: {
             /**
@@ -3855,10 +4079,15 @@ export interface components {
         };
         ActivateIcpDto: {
             /**
-             * @description 为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；默认 false 保持旧单活语义。
+             * @description 为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；未传或 false（且未传 replaceScope）时保持旧单活整体替换语义。
              * @default false
              */
             keepExistingActive: boolean;
+            /**
+             * @description 显式指定激活时的旧画像替换范围：all=替换同公司全部已激活 ICP；same_product=仅替换同产品范围旧 ICP、不同产品并行保留（E-259）；none=全部保留。未传时沿用 keepExistingActive 语义。
+             * @enum {string}
+             */
+            replaceScope?: "all" | "same_product" | "none";
         };
         UpdateIcpDto: {
             name?: string;
@@ -4492,6 +4721,12 @@ export interface components {
             reason?: string | null;
             /** @description 仅 CORRECT 接受非空且有实质变更的白名单补丁。 */
             correction?: components["schemas"]["MarketCandidateCorrectionDto"];
+        };
+        MarketCandidateGenerationPreviewDto: {
+            /** @description 可选 Offering UUID；省略读取当前企业全部合法产品。 */
+            offeringIds?: string[];
+            /** @description 可选 Claim UUID（允许未审批 NEEDS_REVIEW 事实用于假设预览）。 */
+            claimIds?: string[];
         };
         MarketCandidateGenerationSetReferenceDto: {
             /** Format: uuid */
@@ -6866,6 +7101,8 @@ export interface operations {
                             seq: number;
                             text: string;
                             score: number;
+                            /** @description false 表示智能核对暂不可用，仅供人工查阅原文。 */
+                            answerabilityVerified: boolean;
                         }[];
                     };
                 };
@@ -7025,6 +7262,50 @@ export interface operations {
             };
         };
     };
+    SellerDocumentsController_getPageImage_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                documentId: string;
+                pageNumber: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 渲染后的单页 JPEG 图片字节流 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": string;
+                };
+            };
+            /** @description 页码不合法（INVALID_PAGE_NUMBER） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 资料不存在、已软删、属其他 workspace 或该页未保存图片 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 对象存储暂时不可用（SELLER_DOCUMENTS_STORAGE_UNAVAILABLE） */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     SellerDocumentsController_retry_v1: {
         parameters: {
             query?: never;
@@ -7034,7 +7315,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RetrySellerDocumentDto"];
+            };
+        };
         responses: {
             202: {
                 headers: {
@@ -7176,6 +7461,32 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["ClaimDto"];
+                    };
+                };
+            };
+        };
+    };
+    ClaimController_listGroups_v1: {
+        parameters: {
+            query?: {
+                groupBy?: "page" | "series";
+                status?: string;
+            };
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ClaimGroupDto"][];
                     };
                 };
             };
@@ -7885,6 +8196,30 @@ export interface operations {
                                     /** Format: date-time */
                                     lastRecordedAt: string | null;
                                 };
+                                /** @description E-280：有证据的明确正反外联反馈（仅人工参考，不含个人 PII，自动改画像保持关闭） */
+                                outreachReferences?: {
+                                    autoApplyIcpChanges: boolean;
+                                    positiveCount: number;
+                                    negativeCount: number;
+                                    items: {
+                                        /** Format: uuid */
+                                        eventId: string;
+                                        eventType: string;
+                                        /** @enum {string} */
+                                        sentiment: "positive" | "negative";
+                                        sourceCategory: string;
+                                        /** Format: date-time */
+                                        occurredAt: string | null;
+                                        evidenceCount: number;
+                                        /** Format: uuid */
+                                        companyId: string | null;
+                                        companyName: string | null;
+                                        domain: string | null;
+                                        country: string | null;
+                                        industry: string | null;
+                                        detailSummary: string | null;
+                                    }[];
+                                };
                             };
                         };
                     };
@@ -7948,6 +8283,30 @@ export interface operations {
                                 };
                                 /** Format: date-time */
                                 lastRecordedAt: string | null;
+                            };
+                            /** @description E-280：有证据的明确正反外联反馈（仅人工参考，不含个人 PII，自动改画像保持关闭） */
+                            outreachReferences?: {
+                                autoApplyIcpChanges: boolean;
+                                positiveCount: number;
+                                negativeCount: number;
+                                items: {
+                                    /** Format: uuid */
+                                    eventId: string;
+                                    eventType: string;
+                                    /** @enum {string} */
+                                    sentiment: "positive" | "negative";
+                                    sourceCategory: string;
+                                    /** Format: date-time */
+                                    occurredAt: string | null;
+                                    evidenceCount: number;
+                                    /** Format: uuid */
+                                    companyId: string | null;
+                                    companyName: string | null;
+                                    domain: string | null;
+                                    country: string | null;
+                                    industry: string | null;
+                                    detailSummary: string | null;
+                                }[];
                             };
                         };
                     };
@@ -8606,6 +8965,11 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
                                 /** @enum {string} */
                                 review?: "PENDING";
                                 /** @enum {string} */
@@ -8635,6 +8999,17 @@ export interface operations {
                                 };
                             }[];
                             publishedNumbers?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PUBLISHED_NUMBER";
                                 /** Format: uuid */
@@ -8700,6 +9075,17 @@ export interface operations {
                             }[];
                             /** @description 公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出 */
                             unifiedContactMethods?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PERSON" | "COMPANY";
                                 /** Format: uuid */
@@ -8765,6 +9151,76 @@ export interface operations {
                         };
                     };
                 };
+            };
+        };
+    };
+    DiscoveryController_reviewImageContact_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    targetId: string;
+                    /** @enum {string} */
+                    kind: "company" | "personal" | "published";
+                    /** @enum {string} */
+                    decision: "VALID" | "INVALID";
+                    /** @enum {string} */
+                    expectedStatus: "PENDING" | "VALID";
+                    /** @enum {string} */
+                    basis: "official_image" | "independent_source" | "direct_confirmation" | "incorrect_reading" | "no_longer_valid";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            status: "VALID" | "INVALID";
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description 复核依据或操作无效 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 缺少负责人授权或管理权限 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 线索或同公司可复核渠道不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 渠道状态已变化，请刷新 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -10565,6 +11021,11 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
                                 /** @enum {string} */
                                 review?: "PENDING";
                                 /** @enum {string} */
@@ -10595,6 +11056,17 @@ export interface operations {
                             }[];
                             /** @description 公司级全渠道统一读视图（仅 COMPANY 级，不含任何具名联系人 PII） */
                             unifiedContactMethods?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 联系方式复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PERSON" | "COMPANY";
                                 /** Format: uuid */
@@ -10831,7 +11303,7 @@ export interface operations {
                             subject: string;
                             /** @description 正文（目标国语言），末尾附卖方自己的回复入口 */
                             body: string;
-                            /** @description 中文译文（运营审阅用） */
+                            /** @description 中文译文（运营审阅用；重译失败时给出待补占位说明） */
                             bodyZh: string;
                             /** @description 草稿引用的事实键 */
                             usedFacts: string[];
@@ -10839,6 +11311,23 @@ export interface operations {
                             model: string;
                             /** Format: date-time */
                             createdAt: string;
+                            /**
+                             * @description E-186：中文译文状态
+                             * @enum {string}
+                             */
+                            translationStatus?: "ready" | "pending_review";
+                            /** @description E-184：相关事实已变更或已有更新版本时为 true */
+                            stale?: boolean;
+                            /** @description E-184：草稿过期原因列表 */
+                            staleReasons?: string[];
+                            /** @description E-184：是否已被新版本替代 */
+                            superseded?: boolean;
+                            /** @description E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送） */
+                            preview?: boolean;
+                            /** @description 预览响应恒为 false */
+                            delivered?: boolean;
+                            /** @description 预览响应恒为 false */
+                            sent?: boolean;
                         } | null;
                     };
                 };
@@ -10877,7 +11366,7 @@ export interface operations {
                             subject: string;
                             /** @description 正文（目标国语言），末尾附卖方自己的回复入口 */
                             body: string;
-                            /** @description 中文译文（运营审阅用） */
+                            /** @description 中文译文（运营审阅用；重译失败时给出待补占位说明） */
                             bodyZh: string;
                             /** @description 草稿引用的事实键 */
                             usedFacts: string[];
@@ -10885,6 +11374,23 @@ export interface operations {
                             model: string;
                             /** Format: date-time */
                             createdAt: string;
+                            /**
+                             * @description E-186：中文译文状态
+                             * @enum {string}
+                             */
+                            translationStatus?: "ready" | "pending_review";
+                            /** @description E-184：相关事实已变更或已有更新版本时为 true */
+                            stale?: boolean;
+                            /** @description E-184：草稿过期原因列表 */
+                            staleReasons?: string[];
+                            /** @description E-184：是否已被新版本替代 */
+                            superseded?: boolean;
+                            /** @description E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送） */
+                            preview?: boolean;
+                            /** @description 预览响应恒为 false */
+                            delivered?: boolean;
+                            /** @description 预览响应恒为 false */
+                            sent?: boolean;
                         };
                     };
                 };
@@ -10948,7 +11454,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description 线索尚未被运营接受（最新裁决不是 accept），或草稿引用了未提供的事实键/关键字段为空而被丢弃 */
+            /** @description 线索尚未被运营接受（非预览模式），或草稿引用了未提供的事实键/主体字段为空而被丢弃 */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -10961,6 +11467,204 @@ export interface operations {
                             message: string;
                         } & {
                             [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "MODEL_UPSTREAM_UNUSABLE";
+                            message: string;
+                            details: {
+                                /** @description 模型网关的原因码，例如 CHAT_COMPLETIONS_CONTENT_FILTERED、STRUCTURED_OUTPUT_TRUNCATED、CHAT_COMPLETIONS_STREAM_TRUNCATED；不含模型文本 */
+                                reasonCode: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    LeadController_listOutreachDrafts_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            id: string;
+                            /** Format: uuid */
+                            leadId: string;
+                            version: number;
+                            /** @description 目标国语言（BCP-47 主标签） */
+                            language: string;
+                            /** @description 主题（目标国语言） */
+                            subject: string;
+                            /** @description 正文（目标国语言），末尾附卖方自己的回复入口 */
+                            body: string;
+                            /** @description 中文译文（运营审阅用；重译失败时给出待补占位说明） */
+                            bodyZh: string;
+                            /** @description 草稿引用的事实键 */
+                            usedFacts: string[];
+                            /** @description 实际产出该草稿的模型身份 */
+                            model: string;
+                            /** Format: date-time */
+                            createdAt: string;
+                            /**
+                             * @description E-186：中文译文状态
+                             * @enum {string}
+                             */
+                            translationStatus?: "ready" | "pending_review";
+                            /** @description E-184：相关事实已变更或已有更新版本时为 true */
+                            stale?: boolean;
+                            /** @description E-184：草稿过期原因列表 */
+                            staleReasons?: string[];
+                            /** @description E-184：是否已被新版本替代 */
+                            superseded?: boolean;
+                            /** @description E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送） */
+                            preview?: boolean;
+                            /** @description 预览响应恒为 false */
+                            delivered?: boolean;
+                            /** @description 预览响应恒为 false */
+                            sent?: boolean;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    LeadController_previewOutreachDraft_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description SaaS signed authority bound to this exact workspace mutation */
+                "X-Execution-Budget-Grant": string;
+            };
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            id: string;
+                            /** Format: uuid */
+                            leadId: string;
+                            version: number;
+                            /** @description 目标国语言（BCP-47 主标签） */
+                            language: string;
+                            /** @description 主题（目标国语言） */
+                            subject: string;
+                            /** @description 正文（目标国语言），末尾附卖方自己的回复入口 */
+                            body: string;
+                            /** @description 中文译文（运营审阅用；重译失败时给出待补占位说明） */
+                            bodyZh: string;
+                            /** @description 草稿引用的事实键 */
+                            usedFacts: string[];
+                            /** @description 实际产出该草稿的模型身份 */
+                            model: string;
+                            /** Format: date-time */
+                            createdAt: string;
+                            /**
+                             * @description E-186：中文译文状态
+                             * @enum {string}
+                             */
+                            translationStatus?: "ready" | "pending_review";
+                            /** @description E-184：相关事实已变更或已有更新版本时为 true */
+                            stale?: boolean;
+                            /** @description E-184：草稿过期原因列表 */
+                            staleReasons?: string[];
+                            /** @description E-184：是否已被新版本替代 */
+                            superseded?: boolean;
+                            /** @description E-183：是否为未采纳线索的单条手动预览（不交付、不落库、不发送） */
+                            preview?: boolean;
+                            /** @description 预览响应恒为 false */
+                            delivered?: boolean;
+                            /** @description 预览响应恒为 false */
+                            sent?: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EXECUTION_BUDGET_GRANT_REUSED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
                         };
                     };
                 };
@@ -12704,6 +13408,131 @@ export interface operations {
                             details?: {
                                 [key: string]: unknown;
                             };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    MarketCandidateGenerationsController_preview_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MarketCandidateGenerationPreviewDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            preview: boolean;
+                            requiresApprovedClaimsForExecution: boolean;
+                            /** Format: uuid */
+                            companyId: string;
+                            inputMaterialDigest: string;
+                            basisSummary: {
+                                offeringsCount: number;
+                                approvedClaimsCount: number;
+                                unapprovedClaimsCount: number;
+                            };
+                            draft: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR：严格输入、依据或输出合同不合法。 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 需要有效的普通 SaaS 用户身份。 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 缺少当前 workspace 读取/写入权限或不是本意图请求者。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 生成意图或公司不存在、已删除或不属于当前 workspace。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description VERSION_CONFLICT 或 IDEMPOTENCY_CONFLICT；保留原账，不覆盖后发意图或反馈。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 运行准入关闭或执行/存储验证暂不可用，不能据此重发模型。 */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
                         };
                     };
                 };

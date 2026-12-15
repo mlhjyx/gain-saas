@@ -78,12 +78,21 @@
       "path": "/api/v1/companies/{companyId}",
       "sources": [
         "apps/server/src/bff/onboarding.controller.ts",
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/outreach-footer.service.ts"
       ]
     },
     {
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/claims",
+      "sources": [
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/outreach-footer.service.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/companies/{companyId}/claims/groups",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
@@ -106,7 +115,8 @@
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/legal-links",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/outreach-footer.service.ts"
       ]
     },
     {
@@ -330,9 +340,17 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/leads/{leadId}",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/leads/{leadId}/outreach-drafts",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts"
       ]
     },
     {
@@ -487,6 +505,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/seller-documents/{documentId}/pages/{pageNumber}/image",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/source-channels",
       "sources": [
         "apps/server/src/ops/ops-channels.service.ts"
@@ -586,6 +611,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/leads/{leadId}/image-contacts/review",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -645,7 +677,7 @@
       "method": "POST",
       "path": "/api/v1/companies/{companyId}/content-evidence",
       "sources": [
-        "apps/server/src/content-evidence/content-evidence.controller.ts"
+        "apps/server/src/content-evidence/review.ts"
       ]
     },
     {
@@ -665,6 +697,13 @@
     {
       "method": "POST",
       "path": "/api/v1/companies/{companyId}/market-candidate-generations",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companies/{companyId}/market-candidate-generations/preview",
       "sources": [
         "apps/server/src/bff/routes.ts"
       ]
@@ -924,6 +963,13 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/leads/{leadId}/outreach-drafts/preview",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/leads/{leadId}/reject",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -975,6 +1021,7 @@
       "method": "POST",
       "path": "/api/v1/outreach/dnc/check",
       "sources": [
+        "apps/server/src/followup/draft-source.ts",
         "apps/server/src/outreach/outreach-dnc.checker.ts"
       ]
     },

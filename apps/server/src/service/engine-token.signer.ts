@@ -1,3 +1,4 @@
+import type { operations } from '@gain-saas/engine-client';
 /**
  * 引擎 JWT 铸造(PRD §2.3 / SD7):BFF 对引擎的每一次调用都现铸短 TTL token。
  *
@@ -22,6 +23,8 @@ export type SaasRole = 'saas-admin' | 'saas-member' | 'saas-event-consumer' | 's
  * 在哨兵下都选不到行（fail-closed）。租户角色永远不带 ops:* scope。
  */
 export const OPS_ENGINE_WORKSPACE = '00000000-0000-4000-8000-000000000000';
+
+export type ImageContactReview = operations['DiscoveryController_reviewImageContact_v1']['requestBody']['content']['application/json'];
 
 export interface MintInput {
   readonly subjectId: string;
@@ -58,10 +61,31 @@ export class EngineTokenSigner {
     return this.sign(input.subjectId, { workspace: input.workspaceId, roles: [...input.roles] }, ttlSeconds);
   }
 
+  async mintAssignedImageReview(workspaceId: string, userId: string, leadId: string, input: ImageContactReview) {
+    if (input.kind !== 'company' || ![workspaceId, userId, leadId, input.targetId].every(id => followupUuid(id))) {
+      throw new Error('IMAGE_REVIEW_FORBIDDEN');
+    }
+    return this.sign(userId, {
+      workspace: workspaceId, roles: ['saas-member'],
+      imageContactReview: {
+        ownerUserId: userId, leadId, targetId: input.targetId, kind: input.kind,
+        decision: input.decision, expectedStatus: input.expectedStatus, basis: input.basis,
+      },
+    }, 60);
+  }
+
   async mintDiscoveryReconciler(workspaceId: string): Promise<string> {
     if (!followupUuid(workspaceId)) throw new Error('DISPATCH_WORKSPACE_INVALID');
     const role: SaasRole = 'saas-discovery-reconciler';
     return this.sign(role, { workspace: workspaceId.toLowerCase(), roles: [role] }, 60);
+  }
+
+  async mintDncReader(actor: FollowupServiceActor<'outreach_send'>): Promise<string> {
+    if (actor.kind !== 'service' || actor.jobCode !== 'outreach_send' ||
+        !followupUuid(actor.principalId) || !followupUuid(actor.workspaceId)) throw new Error('DNC_READER_INVALID');
+    return this.sign(actor.principalId, {
+      workspace: actor.workspaceId, roles: ['saas-outreach-reader'], service_kind: 'outreach_send',
+    }, 60);
   }
 
   async mintOutcomeWriter(actor: FollowupServiceActor<'outcome_dispatch'>): Promise<string> {

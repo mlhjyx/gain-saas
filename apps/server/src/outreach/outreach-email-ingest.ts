@@ -32,6 +32,9 @@ export interface ParsedEmail {
   parts: EmailPart[];
   textBody: string;
   htmlBody?: string;
+  /** S-98：默认 256KiB 或 MIME 深度 6 发生截断时置 true，提示可触发受控完整复核。 */
+  truncated?: boolean;
+  truncationReasons?: Array<'bytes' | 'mime_depth'>;
 }
 
 function splitHeaderBlock(block: string): EmailHeaders {
@@ -198,7 +201,9 @@ export function normalizeMessageId(value: string | null | undefined): string | n
 }
 
 export const MAX_RAW_EMAIL_BYTES = 256 * 1024;
+export const MAX_FULL_REVIEW_EMAIL_BYTES = 2 * 1024 * 1024;
 const MAX_MIME_DEPTH = 6;
+export const MAX_FULL_REVIEW_MIME_DEPTH = 12;
 
 function decodeRfc2047Word(charset: string, encoding: string, encoded: string): string {
   const enc = encoding.toUpperCase();
@@ -247,13 +252,23 @@ export function decodeRfc2047Header(value: string | null): string | null {
   return decoded;
 }
 
-function collectMultipartParts(body: string, boundary: string, depth: number, acc: EmailPart[]): void {
-  if (depth >= MAX_MIME_DEPTH) return;
+function collectMultipartParts(
+  body: string,
+  boundary: string,
+  depth: number,
+  maxDepth: number,
+  acc: EmailPart[],
+  state: { depthTruncated: boolean },
+): void {
+  if (depth >= maxDepth) {
+    state.depthTruncated = true;
+    return;
+  }
   for (const segment of splitMultipart(body, boundary)) {
     const parsed = splitHeadersAndBody(segment);
     const partType = parseContentType(headerValue(parsed.headers, 'content-type'));
     if (partType.mediaType.startsWith('multipart/') && partType.params.boundary) {
-      collectMultipartParts(parsed.body, partType.params.boundary, depth + 1, acc);
+      collectMultipartParts(parsed.body, partType.params.boundary, depth + 1, maxDepth, acc, state);
       continue;
     }
     const bytes = decodeTransferEncoding(
@@ -269,19 +284,31 @@ function collectMultipartParts(body: string, boundary: string, depth: number, ac
   }
 }
 
-export function parseEmail(raw: string | Buffer): ParsedEmail {
+export interface ParseEmailOptions {
+  maxBytes?: number;
+  maxMimeDepth?: number;
+}
+
+export function parseEmail(raw: string | Buffer, options: ParseEmailOptions = {}): ParsedEmail {
   // 入站字节：IMAP 直接传 Buffer；HTTP 粘贴登记入口传 UTF-8 字符串。统一收敛为字节后，
   // 用 latin1 字符串做 MIME 结构解析（每字符 1 字节），文本再按 Content-Type 的 charset 解码。
+  const maxBytes = options.maxBytes ?? MAX_RAW_EMAIL_BYTES;
+  const maxMimeDepth = options.maxMimeDepth ?? MAX_MIME_DEPTH;
   const input = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8');
-  const safeBytes =
-    input.length > MAX_RAW_EMAIL_BYTES ? input.subarray(0, MAX_RAW_EMAIL_BYTES) : input;
+  const bytesTruncated = input.length > maxBytes;
+  const safeBytes = bytesTruncated ? input.subarray(0, maxBytes) : input;
   const safeRaw = safeBytes.toString('latin1');
   const top = splitHeadersAndBody(safeRaw);
   const contentType = parseContentType(headerValue(top.headers, 'content-type'));
   const parts: EmailPart[] = [];
+  const mimeState = { depthTruncated: false };
   if (contentType.mediaType.startsWith('multipart/') && contentType.params.boundary) {
-    collectMultipartParts(top.body, contentType.params.boundary, 0, parts);
+    collectMultipartParts(top.body, contentType.params.boundary, 0, maxMimeDepth, parts, mimeState);
   }
+  const truncationReasons: Array<'bytes' | 'mime_depth'> = [];
+  if (bytesTruncated) truncationReasons.push('bytes');
+  if (mimeState.depthTruncated) truncationReasons.push('mime_depth');
+  const truncated = truncationReasons.length > 0;
   const displayParts = parts.filter((part) =>
     !/^attachment\b/i.test(headerValue(part.headers, 'content-disposition') ?? ''),
   );
@@ -311,6 +338,7 @@ export function parseEmail(raw: string | Buffer): ParsedEmail {
     parts,
     textBody,
     ...(htmlBody !== undefined ? { htmlBody } : {}),
+    ...(truncated ? { truncated: true, truncationReasons } : {}),
   };
 }
 
@@ -331,10 +359,193 @@ function extractAddress(value: string | null): string | null {
   return bare ? bare[0].toLowerCase() : null;
 }
 
+const BOUNCE_SYSTEM_LOCAL_RE =
+  /^(?:mailer-daemon|postmaster|mail-delivery|bounce|daemon|auto-?mailer|no[-_.]?reply|do[-_.]?not[-_.]?reply|abuse)$/i;
+const PLAIN_BOUNCE_CONTEXT_RE =
+  /(?:delivery|undeliver|return(?:ed)?\s*mail|mail\s+system|user\s+unknown|no\s+such\s+user|unknown\s+user|not\s+found|mailbox|recipient|rejected|permanent\s+error|failed|投递失败|退信|无法投递|邮箱不存在|查无此人)/iu;
+const BOUNCE_ORIGINAL_SEPARATOR_RE =
+  /^(?:-{2,}\s*(?:original\s+message|ursprüngliche\s+nachricht|messaggio\s+originale|原始邮件|原邮件|forwarded\s+message|转发邮件|below\s+this\s+line\b.*|undelivered\s+message\b.*|message\s+headers\s+follow\b.*)|_{5,})/iu;
+const BOUNCE_RECIPIENT_LINE_RE =
+  /^\s*(?:final-recipient|original-recipient|failed\s+recipient|recipient|rcpt\s+to|to|target|address|收件人|退信地址|目标邮箱|无法投递至)\s*[:：]\s*(.+)$/iu;
+const BOUNCE_SENDER_LINE_RE =
+  /^\s*(?:from|sender|return-path|发件人|寄件人|原始发件人)\s*[:：]/iu;
+const BOUNCE_ASSISTANCE_LINE_RE =
+  /(?:for\s+(?:further\s+)?assistance|please\s+send\s+mail\s+to|contact\s+(?:your\s+)?(?:administrator|postmaster|support)|如需帮助|联系管理员)/iu;
+const SMTP_ENHANCED_PAIR_RE =
+  /(?:^|[\s:：(\[])([45]\d\d)(?:[ -]+#?|\s*\(\s*#?)(\1\.\d{1,3}\.\d{1,3})\)?\b/mu;
+const SMTP_STANDALONE_ENHANCED_RE =
+  /(?:^|[\s:：(<#])([45]\.\d{1,3}\.\d{1,3})(?=$|[\s):;,\]])/mu;
+const SMTP_BARE_REPLY_CODE_RE =
+  /(?:^|[\s:：(\[])((?:55[0-6]|521|50[0-4]|421|45[0-5]))(?=[ -]+\S|\s*$)/mu;
+
+function extractBounceDiagnostic(
+  text: string,
+): { hard: boolean; status: string; diagnostic: string } | null {
+  const pair = SMTP_ENHANCED_PAIR_RE.exec(text);
+  if (pair) {
+    return { hard: pair[1]![0] === '5', status: pair[2]!, diagnostic: pair[0] };
+  }
+  const enhanced = SMTP_STANDALONE_ENHANCED_RE.exec(text);
+  if (enhanced) {
+    return { hard: enhanced[1]![0] === '5', status: enhanced[1]!, diagnostic: enhanced[1]! };
+  }
+  const bare = SMTP_BARE_REPLY_CODE_RE.exec(text);
+  if (bare) {
+    return { hard: bare[1]![0] === '5', status: bare[1]!, diagnostic: bare[1]! };
+  }
+  return null;
+}
+
+function splitBounceReportSection(rawFullBody: string): string {
+  const lines = rawFullBody.replace(/\r\n/g, '\n').split('\n');
+  const kept: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (BOUNCE_ORIGINAL_SEPARATOR_RE.test(trimmed)) break;
+    kept.push(line);
+  }
+  return kept.join('\n').trim();
+}
+
+function extractInlineEmails(text: string): string[] {
+  return Array.from(text.matchAll(INLINE_EMAIL_RE), (m) => m[1]!.toLowerCase());
+}
+
+function extractBounceRecipient(email: ParsedEmail, reportSection: string): string | null {
+  const excluded = new Set<string>();
+  for (const raw of [
+    email.from,
+    ...headerValues(email.headers, 'to'),
+    ...headerValues(email.headers, 'delivered-to'),
+    ...headerValues(email.headers, 'x-original-to'),
+  ]) {
+    if (!raw) continue;
+    for (const addr of extractInlineEmails(raw)) excluded.add(addr);
+  }
+  const lines = reportSection.split('\n');
+  for (const line of lines) {
+    if (BOUNCE_SENDER_LINE_RE.test(line)) {
+      for (const addr of extractInlineEmails(line)) excluded.add(addr);
+    }
+  }
+  const isCandidate = (addr: string): boolean => {
+    if (excluded.has(addr)) return false;
+    const at = addr.indexOf('@');
+    if (at <= 0) return false;
+    return !BOUNCE_SYSTEM_LOCAL_RE.test(addr.slice(0, at));
+  };
+
+  const diagnosticTargets = new Set<string>();
+  const explicitTargets = new Set<string>();
+  const bodyTargets = new Set<string>();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (BOUNCE_SENDER_LINE_RE.test(line) || BOUNCE_ASSISTANCE_LINE_RE.test(line)) continue;
+    const lineEmails = extractInlineEmails(line).filter(isCandidate);
+    for (const addr of lineEmails) bodyTargets.add(addr);
+
+    const recipMatch = BOUNCE_RECIPIENT_LINE_RE.exec(line);
+    if (recipMatch) {
+      for (const addr of extractInlineEmails(recipMatch[1]!).filter(isCandidate)) {
+        explicitTargets.add(addr);
+      }
+    }
+    const hasDiag = extractBounceDiagnostic(line) !== null;
+    const anglePrefix = /^\s*<([^<>\s]+@[^<>\s]+)>\s*:/u.exec(line);
+    if (hasDiag) {
+      for (const addr of lineEmails) diagnosticTargets.add(addr);
+      if (i > 0) {
+        const prev = lines[i - 1]!;
+        if (!BOUNCE_SENDER_LINE_RE.test(prev) && !BOUNCE_ASSISTANCE_LINE_RE.test(prev)) {
+          for (const addr of extractInlineEmails(prev).filter(isCandidate)) {
+            diagnosticTargets.add(addr);
+          }
+        }
+      }
+    } else if (anglePrefix) {
+      const addr = anglePrefix[1]!.toLowerCase();
+      if (isCandidate(addr)) diagnosticTargets.add(addr);
+    }
+  }
+
+  if (diagnosticTargets.size === 1) return [...diagnosticTargets][0]!;
+  if (explicitTargets.size === 1) return [...explicitTargets][0]!;
+  if (diagnosticTargets.size > 0 && explicitTargets.size > 0) {
+    const intersection = [...diagnosticTargets].filter((addr) => explicitTargets.has(addr));
+    if (intersection.length === 1) return intersection[0]!;
+  }
+  if (bodyTargets.size === 1) return [...bodyTargets][0]!;
+  return null;
+}
+
+function extractEmbeddedOriginalMessageId(email: ParsedEmail, rawFullBody: string): string | null {
+  const selfId = email.messageId?.toLowerCase() ?? null;
+  const accept = (raw: string | null | undefined): string | null => {
+    const normalized = normalizeMessageId(raw);
+    if (!normalized) return null;
+    if (selfId && normalized.toLowerCase() === selfId) return null;
+    return normalized;
+  };
+  for (const part of email.parts) {
+    if (part.contentType === 'message/rfc822' || part.contentType === 'text/rfc822-headers') {
+      const headers = splitHeadersAndBody(part.body).headers;
+      const found =
+        accept(headerValue(headers, 'original-message-id')) ??
+        accept(headerValue(headers, 'message-id'));
+      if (found) return found;
+    }
+  }
+  const sources = [rawFullBody];
+  if (email.htmlBody) {
+    sources.push(
+      email.htmlBody
+        .replace(/<(?:br\s*\/?|\/(?:p|div|li|tr|h[1-6]))>/giu, '\n')
+        .replace(/<[^>]*>/gu, ' ')
+        .replace(/&lt;/giu, '<')
+        .replace(/&gt;/giu, '>')
+        .replace(/&amp;/giu, '&'),
+    );
+  }
+  for (const source of sources) {
+    const normalizedText = source.replace(/\r\n/g, '\n');
+    const origMatch = /^[ \t>]*original-message-id\s*:\s*(<[^<>\s]+>|[^\s<>]+@[^\s<>]+)/imu.exec(normalizedText);
+    const origId = accept(origMatch?.[1]);
+    if (origId) return origId;
+    for (const match of normalizedText.matchAll(/^[ \t>]*message-id\s*:\s*(<[^<>\s]+>|[^\s<>]+@[^\s<>]+)/gimu)) {
+      const id = accept(match[1]);
+      if (id) return id;
+    }
+  }
+  return null;
+}
+
 /** 解析 DSN；非退信返回 null。 */
 export function parseDsn(email: ParsedEmail): ParsedBounce | null {
   const dsnPart = email.parts.find((part) => part.contentType === 'message/delivery-status');
-  if (!dsnPart && email.reportType !== 'delivery-status') return null;
+  const rawFullBody = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+  if (!dsnPart && email.reportType !== 'delivery-status') {
+    if (!BOUNCE_FROM_RE.test(email.from ?? '')) return null;
+    const reportSection = splitBounceReportSection(rawFullBody);
+    const diagnostic = extractBounceDiagnostic(reportSection);
+    if (!diagnostic || !PLAIN_BOUNCE_CONTEXT_RE.test(`${email.subject ?? ''} ${reportSection}`)) {
+      return null;
+    }
+    const recipient = extractBounceRecipient(email, reportSection);
+    if (!recipient) return null;
+    const messageId =
+      email.inReplyTo ??
+      email.references.at(-1) ??
+      extractEmbeddedOriginalMessageId(email, rawFullBody);
+    return {
+      hard: diagnostic.hard,
+      status: diagnostic.status,
+      action: 'failed',
+      recipient,
+      messageId,
+      diagnostic: diagnostic.diagnostic,
+    };
+  }
   const blocks = (dsnPart?.body ?? '')
     .split(/\n\s*\n/)
     .map((block) => splitHeaderBlock(block))
@@ -346,7 +557,9 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
     }
   }
   const status = headerValue(merged, 'status');
-  const originalRfc822 = email.parts.find((part) => part.contentType === 'message/rfc822');
+  const originalRfc822 = email.parts.find(
+    (part) => part.contentType === 'message/rfc822' || part.contentType === 'text/rfc822-headers',
+  );
   const originalHeaders = originalRfc822
     ? splitHeadersAndBody(originalRfc822.body).headers
     : {};
@@ -355,9 +568,9 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
     normalizeMessageId(headerValue(originalHeaders, 'message-id')) ??
     email.inReplyTo ??
     email.references[0] ??
-    null;
+    extractEmbeddedOriginalMessageId(email, rawFullBody);
   return {
-    hard: /^5\./.test(status ?? ''),
+    hard: /^5(?:\.|\d\d$)/.test(status ?? ''),
     status,
     action: headerValue(merged, 'action'),
     recipient:
@@ -397,22 +610,22 @@ export function parseArf(email: ParsedEmail): ParsedComplaint | null {
 }
 
 const QUOTE_SEPARATOR_PATTERNS: readonly RegExp[] = [
-  /^-{2,}\s*(?:原始邮件|转发邮件|Forwarded message)\s*-{2,}/i,
-  /^(?:发件人|寄件者)[:：]\s*.+@.+$/,
-  /^在.+写道[:：]$/,
-  /^-{2,}\s*Original Message\s*-{2,}/i,
-  /^-{2,}\s*Ursprüngliche Nachricht\s*-{2,}/i,
-  /^-{2,}\s*Messaggio originale\s*-{2,}/i,
-  /^(?:begin forwarded message|forwarded message|original message|message transféré|mensaje reenviado|转发邮件|原始邮件)\s*[:：]$/i,
-  /^On .+ wrote:\s*$/i,
-  /^Am .+ schrieb .+:\s*$/i,
-  /^Le .+ a écrit\s*:\s*$/i,
-  /^Il giorno .+ ha scritto:\s*$/i,
-  /^El .+ escribió:\s*$/i,
-  /^Em .+ escreveu:\s*$/i,
-  /^From:\s+.+@.+$/i,
-  /^Von:\s+.+@.+$/i,
-  /^_{5,}$/,
+  /^-{2,}\s*(?:原始邮件|原邮件|转发邮件|轉發郵件|Forwarded message|Original Message|Urspr[üu]ngliche Nachricht|Weitergeleitete Nachricht|Mensaje (?:original|reenviado)|Message (?:original|transf[ée]r[ée])|Messaggio (?:originale|inoltrato)|Mensagem (?:original|encaminhada)|Oorspronkelijk bericht|Doorgestuurd bericht|元のメッセージ|転送されたメッセージ)\s*-{2,}/iu,
+  /^(?:发件人|寄件者|差出人)[:：]\s*.+@.+$/u,
+  /^在.+写道[:：]$/u,
+  /^\d{4}年\d{1,2}月\d{1,2}日.{0,65}(?:<[^<>\s]+@[^<>\s]+>|様|さん)\s*[:：]\s*$/u,
+  /^\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}.{0,80}<[^<>\s]+@[^<>\s]+>\s*[:：]\s*$/u,
+  /^(?:begin forwarded message|forwarded message|original message|weitergeleitete nachricht|urspr[üu]ngliche nachricht|message (?:original|transf[ée]r[ée])|mensaje (?:original|reenviado)|messaggio (?:originale|inoltrato)|mensagem (?:original|encaminhada)|oorspronkelijk bericht|doorgestuurd bericht|转发邮件|轉發郵件|原始邮件|元のメッセージ|転送されたメッセージ)\s*[:：]$/iu,
+  /^On .+ wrote:\s*$/iu,
+  /^Am .+ schrieb .+:\s*$/iu,
+  /^Le .+ a [ée]crit\s*:\s*$/iu,
+  /^Il giorno .+ ha scritto:\s*$/iu,
+  /^El .+ escribi[óo]:\s*$/iu,
+  /^Em .+ escreveu:\s*$/iu,
+  /^Op .+ schreef .+:\s*$/iu,
+  /^From:\s+.+@.+$/iu,
+  /^Von:\s+.+@.+$/iu,
+  /^_{5,}$/u,
 ];
 
 /**
@@ -451,7 +664,8 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   // A vacation sentence alone cannot silence a human request elsewhere in the message.
   // Ignore only absence-scoped instructions and automatic unsubscribe footer controls.
   const rest = own.replace(/(?:please )?(?:do not|don't) (?:contact|email) me (?:during my (?:leave|absence)|while i am away)|期间请勿联系|回复\s*stop\s*退订|reply stop to unsubscribe/giu, ' ');
-  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest);
+  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) &&
+    !complianceClauses({ ...email, subject: null, textBody: rest, htmlBody: undefined }).some(explicitStop);
 }
 
 // 仅识别本人对本次来信的断言或举报动作。单独的 spam、投诉、产品质量异议均不足以停联。
@@ -551,24 +765,57 @@ export function complianceHtmlText(html: string): string {
   return htmlReplyToText(chunks.join('') + html.slice(kept));
 }
 
+const SIGNATURE_LINK_LABEL_RE =
+  /^(?:unsubscribe|opt[- ]?out|abmelden|d[ée]sabonnement|d[ée]sinscription|darse de baja|annulla iscrizione|uitschrijven|afmelden|descadastrar|manage (?:your )?preferences|退订|退訂|取消订阅|取消訂閱|配信停止)$/iu;
+
+export function stripSignatureFooterControls(text: string): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let sawContent = false;
+  let inSignoff = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (sawContent && SIGNOFF_LINE_RE.test(trimmed)) {
+      inSignoff = true;
+      out.push(line);
+      continue;
+    }
+    if (trimmed) sawContent = true;
+    if (inSignoff && trimmed) {
+      const folded = foldLine(trimmed);
+      if (SIGNATURE_LINK_LABEL_RE.test(trimmed) || OUR_OUTBOUND_FOOTER_RE.test(folded) || DISCLAIMER_LINE_RE.test(folded)) {
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 function complianceClauses(email: ParsedEmail): string[] {
   const subject = email.subject ?? '';
   const ownSubject = REPLY_PREFIX_RE.test(subject.trim()) ? '' : subject;
   // A linked footer control is not a request written by the recipient.
-  const ownBody = email.textBody.trim() ? cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody))
+  const rawOwnBody = email.textBody.trim()
+    ? cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody))
     : cutLooseQuotesAndSignatures(stripQuotedReplyText(complianceHtmlText(email.htmlBody ?? '')));
+  const ownBody = stripSignatureFooterControls(rawOwnBody);
   return [ownSubject, ownBody].flatMap((text) =>
-    text.normalize('NFKC').toLowerCase().replaceAll('’', "'")
+    text.normalize('NFKC').toLowerCase().replace(/[‘’‚‛`´]/gu, "'")
       // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
       .replace(/\b(to|not|never|don't|nicht|pas|no|reply|send|sending|sending me|sending us|please|from)\s*\n[ \t]*/gu, '$1 ')
       .replace(/(不要|不用|不必|无需|不需要|不是)[ \t]*\n[ \t]*/gu, '$1')
       // A quoted footer can span several sentences before its opt-out link.
-      .split(/(?:写道|原文|引用|示例|\b(?:wrote|reads|says|example|quoted text|footer))[ \t]*:[ \t]*\r?\n/u, 1)[0]
-      .replace(/\b(art|abs|sec)\.(?=\s*\d)/gu, '$1')
-      .split(/[.!。！;；\n]+/u)
+      .split(/(?:写道|原文|引用|示例|\b(?:wrote|reads|says|example|quoted text|footer))[ \t]*:[ \t]*\r?\n/u, 1)[0]!
+      // Protect dots inside URLs, email addresses, abbreviations and numeric/ordinal dates before splitting sentences.
+      .replace(/https?:\/\/\S{1,2048}|\bwww\.\S{1,2048}|[^\s@<>]{1,64}@[^\s@.<>]{1,63}(?:\.[^\s@.<>]{1,63}){1,8}/gu, (v) => v.replaceAll('.', '\u00b7'))
+      .replace(/\b(art|abs|sec|no|nr|mr|ms|mrs|dr|prof)\.(?=\s*[\p{L}\d])/gu, '$1')
+      .replace(/\b(\d{1,2})\.(\d{1,2})\.?/gu, '$1/$2')
+      .replace(/\b(\d{1,2})\.(?=\s*(?:,|januar|februar|märz|maerz|april|mai|juni|juli|august|september|oktober|november|dezember)\b)/gu, '$1')
+      .split(/(?:[.!。！;；\n]+|(?<=[?？])\s+)/u)
       .flatMap((line) => {
         const parts = /^(this is spam|not interested|stop contacting (?:me|us))(?:,\s*| and )(.+)$/u.exec(line.trim());
-        return parts ? [parts[1], parts[2]] : [line];
+        return parts ? [parts[1]!, parts[2]!] : [line];
       })
       .map((line) => line.trim().replace(/\s+/gu, ' ')
         .replace(/^(?:hi|hello|thanks|no thanks|thank you|please|您好|谢谢|你好),\s*/u, '')
@@ -579,73 +826,290 @@ function complianceClauses(email: ParsedEmail): string[] {
   );
 }
 
-function preferenceText(text: string): string {
-  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('’', "'").replace(/\s+/gu, ' ').trim();
+const TRAD_TO_SIMP_MAP: Readonly<Record<string, string>> = {
+  請: '请', 聯: '联', 繫: '系', 絡: '络', 郵: '邮', 發: '发', 刪: '删', 退: '退', 訂: '订', 閱: '阅',
+  騷: '骚', 擾: '扰', 單: '单', 資: '资', 訊: '讯', 個: '个', 們: '们', 貴: '贵', 後: '后', 暫: '暂',
+  時: '时', 號: '号', 週: '周', 轉: '转', 報: '报', 價: '价', 樣: '样', 購: '购', 採: '采', 經: '经',
+  業: '业', 務: '务', 電: '电', 話: '话', 謝: '谢', 煩: '烦', 勞: '劳', 駕: '驾', 關: '关', 係: '系',
+  續: '续', 絕: '绝', 訴: '诉', 舉: '举', 騙: '骗', 釣: '钓', 魚: '鱼', 師: '师', 違: '违', 規: '规',
+  權: '权', 許: '许', 讓: '让', 給: '给', 與: '与', 對: '对', 從: '从', 裡: '里', 這: '这', 麼: '么',
+  還: '还', 沒: '没', 無: '无', 須: '须', 慮: '虑', 興: '兴', 專: '专', 屬: '属', 網: '网', 賬: '账',
+  戶: '户', 檔: '档', 錄: '录', 庫: '库', 來: '来', 寫: '写', 說: '说', 問: '问', 題: '题', 認: '认',
+  識: '识', 處: '处', 廣: '广', 銷: '销', 營: '营', 遞: '递', 達: '达', 遲: '迟', 貨: '货', 確: '确',
+};
+const TRAD_RE = new RegExp(`[${Object.keys(TRAD_TO_SIMP_MAP).join('')}]`, 'gu');
+const HAS_JAPANESE_KANA_RE = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+/** 拉丁字母去重音并统一小写、非日语文本繁体常用字归一；保留假名浊点与日语汉字，只用于匹配不用于偏移定位。 */
+export function foldMatchText(text: string): string {
+  const normalized = text.normalize('NFKC').toLowerCase()
+    .replace(/[‘’‚‛`´]/gu, "'")
+    .normalize('NFKD').replace(/(?<=[a-z])\p{M}+/gu, '').normalize('NFC');
+  const cjkNormalized = HAS_JAPANESE_KANA_RE.test(normalized)
+    ? normalized
+    : normalized.replace(TRAD_RE, (ch) => TRAD_TO_SIMP_MAP[ch] ?? ch);
+  return cjkNormalized.replace(/\s+/gu, ' ').trim();
 }
 
-const ERASE_ACTION = /\b(?:delete|erase|purge|remove|erasure|entfern\w*|losch\w*|supprim\w*|effac\w*|elim(?:in|inier)\w*|borr\w*|suprim\w*|cancell\w*|rimuov\w*)\b|删除|删掉|清除|抹去|移除/u;
-const PERSONAL_OBJECT = /\b(?:my|our|meine\w*|unsere\w*|mes|mon|nos|notre|mi|mis|nuestros?|miei|nostri|mio|nostro)\b.{0,42}\b(?:data|information|details|records|e-?mail|address|(?:kontakt|personen)?daten|adresse|donnees|coordonnees|datos|correo|direccion|dati|recapiti|indirizzo)\b|(?:我|我们|本人|此|该|这个)(?:在[^，。]{1,15})?的?(?:个人|联系)?(?:信息|资料|数据|联系方式|方式|邮箱|地址|记录)/u;
+function preferenceText(text: string): string {
+  return foldMatchText(text);
+}
+
+const BENIGN_STOP_COMPOUND_RE =
+  /\b(?:emergency[- ]stop(?:\s+(?:switch|button|circuit|valve|device|relay|control)\w*)?|(?:one|non|full|auto|back|hard|end|door|bus|pit)[- ]stop|not-aus(?:-[\p{L}\d]+)?)\b/giu;
+const PAST_NON_RECEIPT_RE =
+  /\b(?:(?:never|not|n't|didn't|did not|have not|haven't)\s+(?:yet\s+|ever\s+)?(?:received?|got|gotten)|nicht\s+erhalten|pas\s+(?:encore\s+)?re[cç]u|no\s+(?:hemos\s+|he\s+)?recibido|non\s+(?:abbiamo\s+|ho\s+)?(?:ancora\s+)?ricevuto|n[aã]o\s+(?:(?:me|nos)\s+)?(?:chegou|receb\w+|mandou|enviou)|niet\s+ontvangen)\b|(?:没|未)(?:有)?收到|届いて(?:いない|おりません)/iu;
+const CHANNEL_SWITCH_INQUIRY_RE =
+  /(?:不要|别|不用)(?:发|用)邮件[，,]\s*(?:请|麻烦|直接)?(?:加(?:我)?微信|用?微信|发微信|whatsapp)/iu;
+
+const ERASE_ACTION =
+  /\b(?:delete|erase|purge|remove|erasure|entfern\w*|losch\w*|supprim\w*|effac\w*|elim(?:in|inier)\w*|borr\w*|suprim\w*|cancell\w*|rimuov\w*|apag\w*|exclu\w*|remov\w*|verwijder\w*|wis\w*)\b|删除|删掉|清除|抹去|移除|削除|消去/u;
+const PERSONAL_OBJECT =
+  /\b(?:my|our|meine\w*|unsere\w*|mes|mon|nos|notre|mi|mis|nuestros?|miei|nostri|mio|nostro|(?:os\s+)?(?:meus?|minhas?|nossos?|nossas?)|(?:al\s+)?(?:mijn|onze))\b.{0,42}\b(?:data|information|details|records|e-?mail|address|(?:kontakt|personen)?daten|adresse|donnees|coordonnees|datos|correo|direccion|dati|recapiti|indirizzo|dados(?:\s+pessoais)?|informacoes|(?:persoons|persoonlijke\s+)?gegevens)\b|(?:我|我们|本人|此|该|这个)(?:在[^，。]{1,15})?的?(?:个人|联系)?(?:信息|资料|数据|联系方式|方式|邮箱|地址|记录)|(?:私|弊社|当社|自分)?の?個人情報/u;
 const PRODUCT_LIST = /\b(?:price|product|parts?|packing|shopping|stock|order|material|spare|exclusion|block) lists?\b|价目表|报价单|产品清单|黑名单/u;
-const MAILING_LIST = /\b(?:lists?|mailings?|distribution list|verteiler\w*|mailingliste|listes?|listas?)\b|名单|列表|通讯录/u;
-const CONTACT_ACTION = /\b(?:contact\w*|e-?mail\w*|writ\w*|send\w*|messag\w*|correspondence|inbox|campaigns?|korrespondenz|schreib\w*|kontakt\w*|anschreib\w*|envoy\w*|recevoir|courriels?|ecri\w*|escrib\w*|envi\w*|correos?|scriv\w*|contatt\w*|messaggi)\b|联系|发信|发邮件|发送|打扰|来信|投递|再发|别发|推送|寄送/u;
-const PROHIBITION = /\b(?:no more|no further|never|do not|don't|refrain|avoid|stop|cease|exclude|out of (?:your |future |all )?(?:campaigns?|mailings?|outreach)|unterlassen|nie(?:mals)?|nicht mehr|keine weiteren|plus|jamais|no|mas|non|mai|piu)\b|不要|不再|勿|别|停止|拒收/u;
-const CONDITIONAL_OR_QUOTED = /^(?:if |unless |for example|example:|suppose |what if |wenn |si |se |假如|如果|例如)|[“”"？?]/u;
+const MAILING_LIST = /\b(?:lists?|mailings?|distribution list|verteiler\w*|mailingliste|listes?|listas?|mailinglijst|verzendlijst|lijst)\b|名单|列表|通讯录|配信リスト/u;
+const CONTACT_ACTION = /\b(?:contact\w*|recontact\w*|e-?mail\w*|mail(?:en|t)?|writ\w*|send\w*|messag\w*|correspondence|inbox|campaigns?|korrespondenz|schreib\w*|kontakt\w*|anschreib\w*|meld\w*|envoy\w*|recevoir|courriels?|ecri\w*|sollicit\w*|relanc\w*|escrib\w*|envi\w*|mand\w*|correos?|scriv\w*|contatt\w*|ricontatt\w*|invi\w*|messaggi|contat\w*|escrev\w*|receber|mensagens?|benader\w*|stuur\w*|berichten)\b|联系|发信|发邮件|发送|打扰|来信|投递|再发|别发|推送|寄送|連絡|メール/u;
+const PROHIBITION = /\b(?:no more(?! than)|no further (?=(?:contact|e-?mails?|mails?|messages?|correspondence|communications?|outreach|marketing|solicitations?|offers?|calls?|follow[- ]?ups?)\b)|never|do not|don't|dont|refrain|avoid|stop|cease|exclude|out of (?:your |future |all )?(?:campaigns?|mailings?|outreach)|unterlassen|nie(?:mals)?|nicht(?: mehr| wieder| erneut| weiter)?|keinen? (?:weiteren? )?(?:kontakt\w*|e-?mails?|werbung|nachrichten)|ne (?:pas|plus|jamais|(?:me |nous |m')\w+ (?:pas|plus|jamais))|(?:nunca mas|ya no)\b|no (?:(?:me |nos |se |te )?(?:vuelv\w*|volver|contact\w*|escrib\w*|envi\w*|pong\w*|comuniqu\w*|mand\w*)|(?:quiero|queremos|deseo|deseamos) (?:mas |recibir)|mas (?:correos?|mensajes?|e-?mails?|contacto\w*|publicidad|comunicaciones))|non (?:(?:mi |ci )?(?:contatt\w*|ricontatt\w*|scriv\w*|invi\w*|mand\w*|desider\w*|voglio|vogliamo)|(?:contatt\w*|scriv\w*|invi\w*|mand\w*)(?:mi|ci)|piu (?:contatt\w*|e-?mails?|messaggi))|nao (?:(?:me |nos )?(?:volte\w*|contac?t\w*|escrev\w*|envi\w*|mand\w*|entr\w*|incomod\w*)|(?:quero|queremos|desejo|desejamos) (?:mais |receber)|entrar (?:mais )?em contac?to|mais (?:receber|contac?t\w*|e-?mails?|mensagens?))|niet meer|nooit meer|geen (?:verdere )?(?:contact|e-?mails?|mails?|berichten) meer)\b|不要|不再|勿|别|停止|拒收|ご遠慮|お控え|控えて|お断り|送らないで|しないで|不要です/u;
+const CONDITIONAL_OR_QUOTED = /^(?:if |unless |for example|example:|suppose |what if |wenn |falls |si |se |als |indien |假如|如果|例如)|[“”"？?]/u;
+
+// Shared 9-language temporal/absence pause qualifier: blocks irreversible opt-out while keeping review/reply-stop holds.
+export const TEMPORAL_PAUSE_RE = new RegExp(
+  [
+    /\b(?:until|till)\s+[\p{L}\d]/u.source,
+    /\b(?:temporarily|for now|for the time being|during (?:my |our )?(?:leave|absence|vacation|holiday)|while (?:i(?:'m| am)|we are) (?:away|out|on (?:leave|vacation|holiday)))\b/u.source,
+    /\b(?:for|in|after)\s+(?:the\s+next\s+|another\s+|a\s+few\s+)?(?:\d+|one|two|three|four|five|six|couple\s+of)\s+(?:days?|weeks?|months?|quarters?|years?)\b/u.source,
+    /\b(?:reach out|contact (?:me|us)|check back|follow up|try again|get back)\b.{0,32}\b(?:later|next\s+(?:week|month|quarter|year)|in\s+q[1-4])\b/u.source,
+    /\bbis(?:\s+(?:zum|zur|einschliesslich|ende|anfang|mitte|nachste\w*|kommende\w*|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|januar|februar|marz|april|mai|juni|juli|august|september|oktober|november|dezember|\d))/u.source,
+    /\b(?:vorerst|vorlaufig|vorubergehend|im moment|fur den moment|wahrend mein\w* (?:urlaub\w*|abwesenheit))\b/u.source,
+    /\b(?:fur|in|nach)\s+(?:den\s+nachsten\s+)?(?:\d+|einigen|paar|zwei|drei|vier|funf|sechs)\s+(?:tagen?|wochen|monaten?|quartalen?)\b/u.source,
+    /\bhasta\s+(?:el|la|los|las|nuevo aviso|la proxima|que|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|lunes|martes|miercoles|jueves|viernes|sabado|domingo|\d)/u.source,
+    /\b(?:por ahora|por el momento|de momento|temporalmente|provisionalmente|mientras est\w+ fuera)\b/u.source,
+    /\b(?:por|durante|en|dentro de)\s+(?:los\s+proximos\s+)?(?:\d+|un|dos|tres|cuatro|cinco|seis|algunos|unos)\s+(?:dias|semanas|meses|trimestres)\b/u.source,
+    /\bjusqu(?:'|\s+)(?:a|au|aux|en)\b/u.source,
+    /\b(?:pour l'instant|pour le moment|temporairement|provisoirement|pendant mon absence|durant mes conges)\b/u.source,
+    /\b(?:pendant|durant|dans|d'ici)\s+(?:les\s+prochains\s+)?(?:\d+|un|deux|trois|quatre|cinq|six|quelques)\s+(?:jours|semaines|mois|trimestres)\b/u.source,
+    /\bfino\s+a(?:l|lla|llo|i|gli|lle|\s+[\p{L}\d]|\d)/u.source,
+    /\b(?:per ora|per il momento|al momento|temporaneamente|provvisoriamente|durante la mia assenza)\b/u.source,
+    /\b(?:per|tra|fra)\s+(?:i\s+prossimi\s+)?(?:\d+|un|due|tre|quattro|cinque|sei|alcuni|qualche)\s+(?:giorni|settimane|mesi|trimestri)\b/u.source,
+    /\bate\s+(?:segunda|terca|quarta|quinta|sexta|sabado|domingo|o\s+fim|o\s+proximo|a\s+proxima|que|janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|\d)/u.source,
+    /\b(?:por enquanto|por ora|no momento|temporariamente|provisoriamente|durante minha ausencia)\b/u.source,
+    /\b(?:por|durante|daqui a|em)\s+(?:os\s+proximos\s+)?(?:\d+|um|dois|tres|quatro|cinco|seis|alguns)\s+(?:dias|semanas|meses|trimestres)\b/u.source,
+    /\btot(?:dat)?\s+(?:maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|volgende|eind|begin|nader|\d)/u.source,
+    /\b(?:voorlopig|tijdelijk|voor nu|op dit moment|tijdens mijn (?:vakantie|afwezigheid))\b/u.source,
+    /\b(?:voor|gedurende|over|binnen)\s+(?:de\s+komende\s+)?(?:\d+|een|twee|drie|vier|vijf|zes|enkele|paar)\s+(?:dagen|weken|maanden|kwartalen)\b/u.source,
+    /(?:暂时(?:不要|别|不用|请勿|先不)|期间(?:请勿|不要|别)?|这(?:几|两|三|四|五|六|\d+)个?(?:天|周|星期|月|季度)|(?:休假|出差)期间|(?:(?:\d+|一|二|两|三|四|五|六|几|半)个?(?:天|周|星期|月|季度|年)|下个?(?:周|星期|月|季度)|明年|过段时间|晚些时候)(?:后|之后|以后)?再(?:联系|发|聊|谈|沟通))/u.source,
+    /(?:(?:来週|来月|来年|月末|年末|休み明け|帰社|\d+\s*(?:月|日|週))まで|(?:休暇|不在)中(?:は|につき|のため|ですので|なので)?|当面(?:の間)?は?|(?:\d+|[一二三四五六数])\s*(?:日|週間|ヶ月|か月|カ月|ケ月|四半期)(?:間|後))/u.source,
+  ].join('|'),
+  'u',
+);
+
+export const REPORTED_SPEECH_RE =
+  /\b(?:said|told (?:me|us)|sagte|sagten|schrieb|fragte|meinte|dijo|dijeron|escribio|(?:cliente|colega|companero|jefe)\s+(?:dice|pregunto|comento)|a dit|ont dit|disait|a ecrit|a demande|ha detto|hanno detto|diceva|ha scritto|ha chiesto|disse|disseram|escreveu|perguntou|zei|zeiden|schreef|vroeg)\b|(?:同事|客户|经理|老板|别人|对方|有人)(?:说|问|写道|提到)|(?:と(?:言っ|書い|聞い)(?:てい|た)|とのこと)/u;
+
+const TOPIC_SCOPED_REFUSAL_RE =
+  /\b(?:about|regarding|concerning|on) this (?:order|shipment|invoice|delivery|ticket|case|quote|project)\b/u;
+const SPANISH_PRETERITE_FIRST_PERSON_RE = /\bno\s+(?:contact|escrib|envi|mand|llam)[ée]\b/iu;
 
 function hasPreferenceCue(text: string): boolean {
-  const folded = preferenceText(text);
-  return /\b(?:unsubscribe|opt out|abmelden|desinscri\w*|darme de baja)\b|退订|取消订阅/u.test(folded) ||
-    (ERASE_ACTION.test(folded) && (PERSONAL_OBJECT.test(folded) || MAILING_LIST.test(folded))) ||
-    (CONTACT_ACTION.test(folded) && PROHIBITION.test(folded));
+  // Keep numeric dates in the same clause as the temporary contact restriction.
+  return text.replace(/\b(\d{1,2})\.(\d{1,2})\.?/gu, '$1/$2').split(/[.!。！;；\n]+/u).some((sentence) => {
+    const folded = preferenceText(sentence);
+    if (!folded || TEMPORAL_PAUSE_RE.test(folded)) return false;
+    return /\b(?:unsubscribe|opt out|abmelden|desinscri\w*|desabonn\w*|darme de baja|uitschrijv\w*|afmelden)\b|退订|取消订阅|配信停止/u.test(folded) ||
+      (ERASE_ACTION.test(folded) && (PERSONAL_OBJECT.test(folded) || MAILING_LIST.test(folded))) ||
+      (CONTACT_ACTION.test(folded) && PROHIBITION.test(folded));
+  });
+}
+
+function splitRefusalSubclauses(text: string): string[] {
+  return text.split(
+    /[,，、;；。.!！\n]|(?:并且|同时|以及|并|而且)|\s+(?:and|but|if|as|because|since|when|while|though|although|und|aber|wenn|falls|weil|da|sobald|et|mais(?= (?:ne |plus |veuillez |merci |svp |je |nous |d[eé]sabonn|d[eé]sinscri|arr[eê]t|cess|stop|retir|supprim|effac|enlev))|car|parce que|puisque|pero|y|porque|ya que|como|e|ma|perch[eé]|poich[eé]|pois|en(?= (?:neem\w*|stuur\w*|zend\w*|e-?mail\w*|mail\w*|schrijf\w*|meld\w*|verwijder\w*|stop\w*|benader\w*|contacteer\w*|gelieve|graag|alstublieft|wilt|kunt|zou|ik|wij|we|mij|me|ons|geen|niet|nooit)\b)|omdat|want|als|indien)\s+/iu,
+  );
 }
 
 // A possible communication restriction that falls short of an explicit
 // instruction must still reach the existing review queue, even alongside a decline.
 export function possibleContactRefusal(text: string): boolean {
-  return text.split(/[,，;；。.!！\n]/u).some(part => {
-    const clause = preferenceText(part);
-    if (PRODUCT_LIST.test(clause)) return false;
-    if (/\b(?:do not|don't|never) (?:unsubscribe|remove|delete|erase|stop)|(?:不要|不用|别)(?:退订|删除|移除|停止)/u.test(clause)) return false;
+  if (CHANNEL_SWITCH_INQUIRY_RE.test(text)) return false;
+  const cleaned = text.replace(BENIGN_STOP_COMPOUND_RE, ' ');
+  return splitRefusalSubclauses(cleaned).some((part) => {
+    if (!part.trim() || SPANISH_PRETERITE_FIRST_PERSON_RE.test(part)) return false;
+    const clause = preferenceText(part).replace(PAST_NON_RECEIPT_RE, ' ');
+    if (!clause || PRODUCT_LIST.test(clause)) return false;
+    if (/\b(?:do not|don't|dont|never) (?:unsubscribe|remove|delete|erase|stop)|(?:不要|不用|别)(?:退订|删除|移除|停止)/u.test(clause)) return false;
+    if (isCoreStopClause(part)) return true;
     return (CONTACT_ACTION.test(clause) && PROHIBITION.test(clause) &&
-      /\b(?:me|us|my|our|inbox|correspondence|campaigns?|korrespondenz|again|anymore|further|never|nicht mehr|nie|plus|jamais|mas|piu)\b|再|以后|今后|这个地址|此地址/u.test(clause)) ||
-      (MAILING_LIST.test(clause) && /\b(?:off|exclude|strike|take|drop|remove|delete|erase|quiten\w*|retir\w*)\b|删|移除|去掉|剔除/u.test(clause));
+      /\b(?:me|us|my|our|mich|mir|uns|moi|nous|conmigo|nosotr\w*|comigo|conosco|connosco|mi|ci|mij|ons|inbox|correspondence|campaigns?|korrespondenz|again|anymore|further|never|nicht|nie|plus|jamais|mas|nunca|piu|mais|niet meer|nooit meer|geen contact)\b|再|以后|今后|这个地址|此地址|ご?連絡|メール/u.test(clause)) ||
+      (MAILING_LIST.test(clause) && /\b(?:off|exclude|strike|take|drop|remove|delete|erase|quiten\w*|retir\w*|elimin\w*|borr\w*|cancell\w*|rimuov\w*|remov\w*|exclu\w*|verwijder\w*)\b|删|移除|去掉|剔除|削除|外して/u.test(clause));
   });
 }
 
 export function deletionRequest(line: string): boolean {
   const text = preferenceText(line);
-  if (/\b(?:do not|don't|not asking|never|nicht|ne pas|no borrar|non cancellare|if|unless)\b|不要|不用|别|无需|示例/u.test(text)) return false;
+  if (/\b(?:do not|don't|dont|not asking|never|nicht|ne pas|no borrar|non cancellare|nao apagar|niet verwijderen|if|unless)\b|不要|不用|别|无需|示例/u.test(text)) return false;
+  if (isCoreStopClause(line)) return false;
   const personal = PERSONAL_OBJECT.test(text) ||
     /\b(?:me|us) from (?:your |the )?(?:database|records|crm|system)\b/u.test(text);
   return ERASE_ACTION.test(text) && personal && !MAILING_LIST.test(text);
 }
 
+function unwrapModalRequestQuestion(line: string): string {
+  const trimmed = line.trim();
+  if (!/[?？]$/u.test(trimmed) || /[“”"]/u.test(trimmed)) return trimmed;
+  const folded = preferenceText(trimmed);
+  if (/^(?:if|when|unless|what|why|how|where|who|wenn|falls|si|se|als|indien)\b|\bwhat happens\b|如果|假如|什么|为什么/u.test(folded)) {
+    return trimmed;
+  }
+  const enModal = /^(?:(?:could|would|can|will) you(?: (?:please|kindly))?|konnten sie(?: bitte)?|wurden sie(?: bitte)?|pourriez-vous|pouvez-vous|¿?(?:podrian?|puede(?:n)?)(?: por favor)?|potrebbe(?:ro)?|potete|poderia(?:m)?)\s+(.+?)[?？]$/iu.exec(folded);
+  if (enModal) return enModal[1]!.trim();
+  if (/^(?:wilt|kunt|zou) u\s+.+[?？]$/iu.test(trimmed)) return trimmed.replace(/[?？]+$/u, '').trim();
+  return trimmed;
+}
+
+function unwrapPoliteFraming(folded: string): string {
+  let out = folded.trim();
+  // 1. Strip leading greetings, polite markers and 1st-person request/notification wrappers.
+  for (let i = 0; i < 4; i += 1) {
+    const prev = out;
+    out = out
+      .replace(/^(?:(?:hi|hello|hallo|guten tag|bonjour|bonsoir|salut|hola|buenos dias|buenas tardes|buongiorno|buonasera|salve|ola|bom dia|boa tarde|goedemorgen|goedemiddag)[,，!！]?\s+|(?:您好|你好|こんにちは|お世話になっております)[,，、!！]?\s*)/u, '')
+      .replace(/^(?:(?:please|kindly|also|bitte|por favor|favor|s'il vous plait|svp|merci de(?: bien vouloir)?|veuillez|per favore|per cortesia|cortesemente|alstublieft|graag|gelieve)[,，]?\s+|(?:请|麻烦|劳驾)[,，]?\s*)/u, '')
+      .replace(/^今後[、,]\s*/u, '今後')
+      .replace(/^(?:(?:i|we) (?:kindly )?(?:ask|request) (?:that )?you (?:to )?|(?:ich bitte|wir bitten) sie(?: darum)?,? |(?:ich mochte|wir mochten),? dass sie |(?:les?|te|os) (?:ruego|rogamos|pido|pedimos|solicito|solicitamos|agradeceria|informo|informamos)(?:,? por favor,?)?(?: que)? |je vous (?:prie|demande|remercie) de(?: bien vouloir)? |nous vous (?:prions|demandons) de |(?:vi|la|ti) (?:prego|preghiamo|chiedo|chiediamo) di |(?:vi|la) (?:scrivo|scriviamo|informo|informiamo) per (?:dir(?:vi|le)|comunicar(?:vi|le)|informar(?:vi|la)) che |(?:peco|pedimos)(?:-lhe|-lhes)?(?:,? por favor,?)? (?:que |para )?|ik verzoek u(?: vriendelijk)?(?: om)? |wij verzoeken u(?: vriendelijk)?(?: om)? )/u, '')
+      .trim();
+    if (out === prev) break;
+  }
+  // 2. Strip trailing thanks, politeness and urgency markers (with or without comma).
+  for (let i = 0; i < 3; i += 1) {
+    const prev = out;
+    out = out
+      .replace(/(?:[,，]?\s+(?:please|thanks(?: a lot)?|thank you(?: very much)?|many thanks|at all|immediately|asap|right now|right away|bitte|danke(?: schon| sehr)?|vielen dank|besten dank|umgehend|sofort|por favor|muchas gracias|gracias|inmediatamente|s'il vous plait|svp|merci(?: beaucoup| d'avance)?|definitivement|immediatement|per favore|per cortesia|grazie(?: mille)?|subito|obrigad[oa]|muito obrigad[oa]|imediatamente|alstublieft|a\.?u\.?b\.?|dank u(?: wel)?|bedankt|onmiddellijk)|[,，]?(?:谢谢|多谢|感谢))$/u, '')
+      .trim();
+    if (out === prev) break;
+  }
+  return out;
+}
+
+// Shared grammatical families for explicit personal opt-out / contact refusal across 9 languages.
+const CORE_STOP_PATTERNS: readonly RegExp[] = [
+  // ---- Family 1: Explicit unsubscribe & mailing-list removal ----
+  /^(?:(?:i|we) (?:want|wish|would like) to )?(?:unsubscribe(?: (?:me|us|(?:my|our|this) (?:e-?mail )?address))?|opt(?: (?:me|us))? out)(?: (?:from|of) (?:all |any |your |the |this )?(?:[\w-]+ ){0,2}(?:lists?|e-?mails?|mailings?|newsletters?|communications?))?$/u,
+  /^(?:(?:ich mochte|wir mochten) (?:mich|uns) )?(?:abmelden|austragen)|^(?:melden|tragen) sie (?:mich|uns) (?:ab|aus)$|^(?:loschen|entfernen|streichen|nehmen|tragen) sie (?:mich|uns|meine (?:e-?mail-?)?adresse) (?:aus|von) ihr(?:em|er|en) (?:[\w-]*verteiler\w*|mailingliste|liste)(?: aus)?$/u,
+  /^(?:(?:quiero|queremos|deseo|deseamos|quisiera|solicito) )?(?:(?:dar(?:me|nos)?|denme|dennos|dame|den|da) de baja(?: (?:mi|nuestro) (?:correo|direccion|e-?mail)| de (?:su|la|tu|vuestra) lista(?: de [\w ]+)?)?|desuscrib(?:irme|irnos|anme)|(?:elimin|borr|quit|saqu)(?:en|e|a)?(?:me|nos)? de (?:su|la|tu|vuestra) (?:lista(?: de [\w ]+)?|base de datos de (?:marketing|contactos)))$/u,
+  /^(?:(?:je (?:veux|souhaite|voudrais)|nous (?:voulons|souhaitons)) )?(?:(?:me |nous )?d?esabonn(?:er|ez)(?:-(?:moi|nous))?|d?esinscription|(?:me |nous )?d?esinscri(?:re|vez)(?:-(?:moi|nous))?|(?:supprim|retir|effac|enlev)(?:ez|er)(?:-(?:moi|nous)| (?:mon|notre) (?:adresse|e-?mail|courriel)) de (?:votre|vos) listes?(?: [\w']+){0,3})(?: de (?:votre|vos) (?:listes?(?: [\w']+){0,3}|courriels?(?: commerciaux)?))?$/u,
+  /^(?:(?:voglio|vorrei|desidero|chiedo di) )?(?:disiscriv(?:etemi|ermi|eteci|erci)|(?:cancell|rimuov|togli)(?:ate|ete|ere)?(?:mi|ci| il mio indirizzo) dalla vostra (?:mailing list|lista(?: [\w]+){0,2}))$/u,
+  /^(?:(?:quero|queremos|desejo|gostaria de) (?:me |nos )?)?(?:descadastr(?:ar|em?-me)|desinscrev(?:er|am?-me)|cancelar (?:a )?(?:minha )?inscricao|(?:remov|retir|exclu)(?:am?|er)(?:-me|-nos| (?:o )?meu (?:e-?mail|endereco)) da (?:sua|vossa) lista(?: de [\w -]+)?)$/u,
+  /^(?:(?:ik wil|wij willen) (?:mij|me|ons) )?(?:afmelden|uitschrijven)|^(?:(?:schrijf|meld)(?:t u)? (?:mij|me|ons) uit|verwijder(?:t u)? (?:mij|me|ons|mijn (?:e-?mail)?adres) uit (?:uw|jullie) (?:mailing|verzend)?lijst)$/u,
+  /^(?:帮我|给我|立即)?(?:退订|取消订阅)(?:所有)?(?:营销|推广)?(?:邮件)?$|^(?:把|将)?(?:我|我们|我的?(?:邮箱|地址)|此邮箱)从(?:你们|贵司|贵公司)?的?[^，。]{0,8}(?:名单|列表)[中里]?(?:删掉|删除|移除|去掉)$/u,
+  /^(?:メールの)?(?:配信(?:を)?(?:停止|解除)|購読解除)(?:して(?:ください)?|を?お願いします|願います)?$/u,
+
+  // ---- Family 2: Direct contact / email prohibition directed at sender ----
+  // English
+  /^(?:never|do not|don't|dont) (?:ever )?(?:reach out(?: to)?|get in touch(?: with)?|contact|message|write(?: to)?|e-?mail|send (?:(?:any |more |further )?(?:[\w-]+ )?(?:e-?mails?|messages?) to)) (?:me|us|this (?:e-?mail )?address)(?: at this address)?(?: ever)?(?: again| anymore| any more| any further| further| in (?:the )?future)?$/u,
+  /^(?:stop|cease|quit|refrain from) (?:ever |further )?(?:getting in touch(?: with)?|reaching out(?: to)?|contacting|e-?mailing|messaging|writing(?: to)?)(?: (?:me|us))?(?: again| anymore| any more| any further| in (?:the )?future)?$/u,
+  /^(?:(?:stop|cease) sending|(?:do not|don't|dont|never) send)(?: (?:me|us))? (?:any |any more |more |further |your )*(?:marketing |promotional |sales |commercial )?(?:e-?mails?|messages?|newsletters?)(?: to (?:me|us|this address))?(?: again| anymore| any more| any further)?$/u,
+  /^no (?:more|further) (?:marketing |promotional |sales |commercial )?(?:e-?mails?|mails?|messages?|contact|correspondence)$|^leave (?:me|us) alone$/u,
+  // German
+  /^(?:kontaktier(?:e|t|en sie)?|schreib(?:e|t|en sie)?|mail(?:e|t|en sie)?|benachrichtig(?:e|t|en sie)?|belastig(?:e|t|en sie)?) (?:mich|mir|uns) (?:nicht(?: mehr| wieder| erneut| weiter| noch einmal)?|nie(?:mals)?(?: wieder)?)(?: an| per e-?mail)?$|^lassen sie (?:mich|uns) in ruhe$/u,
+  /^(?:(?:mich|uns|mir) )?(?:nicht(?: mehr| wieder| erneut| weiter)?|nie(?:mals)?(?: wieder)?) (?:zu )?(?:kontaktieren|anschreiben|schreiben|mailen|anzuschreiben)$/u,
+  /^horen sie (?:bitte )?auf,? (?:mich|mir|uns) (?:weiter(?:hin)? )?(?:zu kontaktieren|anzuschreiben|zu schreiben|(?:werbe-?)?e-?mails zu (?:schicken|senden))$/u,
+  /^(?:nehmen sie |nimm |nehmt )?(?:(?:mit|zu) (?:mir|uns) )?(?:keinen (?:weiteren )?kontakt(?: mehr)?|nicht mehr kontakt)(?: (?:mit|zu) (?:mir|uns))?(?: mehr)? (?:auf|aufnehmen)$/u,
+  /^(?:nehmen sie |nimm |nehmt )?(?:nicht mehr|nie wieder|nicht erneut) (?:mit (?:mir|uns) (?:in kontakt treten|kontakt aufnehmen)|kontakt (?:mit|zu) (?:mir|uns) (?:auf|aufnehmen))$/u,
+  /^(?:melden sie sich|melde dich|meld dich|meldet euch) (?:bei (?:mir|uns) )?(?:nicht mehr|nie wieder|nicht wieder)(?: bei (?:mir|uns))?$/u,
+  /^(?:sehen sie )?(?:von (?:einer |jeder |jeglicher |allen )?(?:weiterer |weiteren )?(?:kontaktaufnahmen?|kontakt|e-?mails?|nachrichten|zusendungen) (?:ab|absehen)|davon ab,? (?:mich|uns) (?:weiterhin |erneut |wieder )?(?:zu kontaktieren|anzuschreiben))$/u,
+  /^unterlassen sie (?:jeden weiteren kontakt|(?:jede|jegliche|alle|weitere) (?:weitere[n]? )?(?:kontaktaufnahmen?|e-?mails?|werbe-?e-?mails?|werbemails?|nachrichten|zusendungen))$/u,
+  /^(?:(?:(?:senden|schicken|mailen|schreiben) sie (?:mir|uns)|(?:mir|uns)) )?keine (?:weiteren? )?(?:werbe-?)?(?:e-?mails?|mails?|nachrichten|werbung|zusendungen)(?: an (?:mich|uns))?(?: mehr)?(?: zu (?:senden|schicken|schreiben))?$/u,
+  // Spanish (requires 1st-person object or explicit repetition/cessation so preterite "no contacté" never matches)
+  /^(?:ya |nunca (?:mas )?)?no (?:(?:me|nos) (?:vuelv(?:as?|an|ais) a )?(?:contact(?:es?|en|eis|ar)|escrib(?:as?|an|ais|ir)|(?:envi|mand)(?:es?|en|eis|ar)(?: mas)? (?:(?:sus |estos )?(?:correos?(?: electronicos?)?|e-?mails?|mensajes?|publicidad)))|(?:vuelv(?:as?|an|ais) a |volver a )(?:contactar(?:me|nos| conmigo| con nosotr[oa]s)?|escribir(?:me|nos)?|(?:enviar|mandar)(?:me|nos)? (?:(?:mas |sus )?(?:correos?(?: electronicos?)?|e-?mails?|mensajes?|publicidad)))|(?:contact(?:es?|en|eis|ar)|escrib(?:as?|an|ais|ir))(?:me|nos)? (?:conmigo|con nosotr[oa]s|mas|nunca mas|de nuevo|otra vez|nuevamente)|contact(?:es?|en|eis) conmigo|(?:envi|mand)(?:es?|en|eis) mas (?:correos?(?: electronicos?)?|e-?mails?|mensajes?|publicidad)(?: a esta direccion)?)(?: (?:conmigo|con nosotr[oa]s))?(?: mas| nunca mas| de nuevo| otra vez| nuevamente)?$/u,
+  /^(?:nunca mas|ya no) (?:me|nos) (?:contact(?:es?|en|eis)|escrib(?:as?|an|ais)|(?:envi|mand)(?:es?|en|eis) (?:correos?|e-?mails?|mensajes?))(?: mas)?$/u,
+  /^no (?:(?:se|te|os) (?:vuelv(?:as?|an|ais) a )?(?:pong(?:as?|an|ais)|comuniqu(?:es?|en|eis)|poner|comunicar)|(?:vuelv(?:as?|an|ais) a )?(?:poner|comunicar)(?:se|te|os))(?: mas| nunca mas| de nuevo| nuevamente)? (?:en contacto )?(?:conmigo|con nosotr[oa]s)?(?: mas| nunca mas| de nuevo| otra vez| nuevamente)?$/u,
+  /^no (?:vuelv(?:as?|an|ais) a )?(?:poner(?:se|te|os)|(?:se|te) pong(?:an?|as)) en contacto(?: conmigo| con nosotr[oa]s)?(?: mas| de nuevo| nunca mas)?$/u,
+  /^(?:dej(?:a|e|en|ad)|absteng(?:ase|anse)) de (?:(?:volver a )?(?:contactar|escribir)(?:me|nos| conmigo| con nosotr[oa]s)?|(?:enviar|mandar)(?:me|nos)? (?:(?:mas |sus |estos )?(?:correos?(?: electronicos?)?|e-?mails?|mensajes?|publicidad|comunicaciones)))$/u,
+  // French (both ne...plus and ne...pas, conjugated and infinitive)
+  /^ne (?:(?:pas|plus(?: jamais)?) (?:me |nous |m')(?:contacter|recontacter|ecrire|relancer|solliciter|(?:envoyer|adresser) (?:d'|de |des |vos )?(?:e-?mails?|mails?|courriels?|messages?))|(?:me |nous |m')(?:contact(?:ez?|er)|recontact(?:ez?|er)|ecri(?:s|vez|re)|relanc(?:ez|er)|sollicit(?:ez|er)) (?:pas|plus(?: jamais)?)|(?:me |nous |m')(?:envoy(?:ez|er)|adress(?:ez|er)) (?:pas|plus(?: jamais)?) (?:d'|de |des |vos )?(?:e-?mails?|mails?|courriels?|messages?))$/u,
+  /^ne (?:(?:pas|plus(?: jamais)?) (?:prendre|reprendre)|(?:prenez|reprenez|prends|reprends) (?:pas|plus(?: jamais)?)) contact avec (?:moi|nous)$/u,
+  /^(?:arret(?:ez|er)|cess(?:ez|er)) (?:de |d')(?:(?:me |nous |m')?(?:contacter|recontacter|ecrire|relancer|solliciter)|(?:me |nous |m')?(?:envoyer|adresser) (?:des |vos |d'|de )?(?:e-?mails?|mails?|courriels?|messages?|publicites?))$/u,
+  /^plus (?:de |d')(?:e-?mails?|mails?|courriels?|messages?|sollicitations?|publicites?)$/u,
+  // Italian (proclitic and enclitic pronouns)
+  /^non (?:(?:mi|ci) (?:(?:ri)?contatt(?:i|ate|ino)|scriv(?:a|ete|ano)|(?:invi|mand)(?:i|ate|ino)(?: (?:mai )?piu)? (?:(?:le vostre )?(?:e-?mails?|messaggi|comunicazioni)))|(?:(?:ri)?contatt(?:ar|ate)|scriv(?:er|ete)|(?:invi|mand)(?:ar|ate))(?:mi|ci)(?: (?:mai )?piu)?(?: (?:le vostre )?(?:e-?mails?|messaggi|comunicazioni|promozionali))?)(?: (?:mai )?piu)?$/u,
+  /^non (?:scrivete|contattate|inviate) (?:mai )?piu$/u,
+  /^non (?:mettetevi|si metta|metterti|mettervi) (?:mai )?piu in contatto con (?:me|noi)$/u,
+  /^smett(?:ete|a|erla) di (?:(?:ri)?contattar(?:mi|ci)|scriver(?:mi|ci)|(?:inviar|mandar)(?:mi|ci)? (?:e-?mails?|messaggi|comunicazioni))$/u,
+  // Portuguese
+  /^nao (?:(?:me|nos) (?:voltem? a )?(?:contac?t(?:em?|e|ar)|escrev(?:am?|a|er)|(?:envi|mand)(?:em?|e|ar)(?: mais)? (?:(?:os seus |seus )?(?:e-?mails?|mensagens?|comunicacoes)))|(?:voltem? a )?(?:contac?tar|escrever)(?:-(?:me|nos))?|(?:entrem?|entrar|voltem? a entrar)(?: mais)? em contac?to (?:comigo|conosco|connosco))(?: mais| novamente| de novo| nunca mais)?$/u,
+  /^par(?:em|e) de (?:(?:me |nos )?(?:contac?tar|escrever|(?:enviar|mandar)(?:-(?:me|nos))? (?:e-?mails?|mensagens?))|entrar em contac?to (?:comigo|conosco|connosco))$/u,
+  // Dutch
+  /^(?:(?:wilt|kunt|zou) u )?(?:neem(?:t u)? )?(?:alstublieft )?(?:geen contact meer|niet meer contact|nooit meer contact)(?: met (?:mij|me|ons))?(?: (?:op|opnemen|op te nemen))?(?: met (?:mij|me|ons))?$/u,
+  /^(?:(?:wilt|kunt|zou) u )?(?:(?:mij|me|ons) (?:alstublieft )?(?:niet|nooit) meer (?:te )?(?:contacteren|benaderen|mailen|e-?mailen|schrijven)|(?:e-?mail|mail|benader|contacteer|schrijf)(?:t u)? (?:mij|me|ons) (?:alstublieft )?(?:niet|nooit) meer)$/u,
+  /^(?:(?:stuur|zend)(?:t u)? (?:mij|me|ons) (?:alstublieft )?geen (?:e-?mails?|mails?|berichten) meer|stop(?:t u)? met (?:e-?mailen|mailen|sturen|benaderen|contacteren))$/u,
+  // Chinese
+  /^(?:以后|今后|往后|再也)?(?:都)?(?:请|麻烦)?(?:(?:别|不要|勿|请勿|停止)(?:再|老|老是|总是)?|不用再)(?:(?:给|向|跟|与|和)我(?:们)?(?:取得)?)?(?:联系(?:我(?:们)?)?|打扰(?:我(?:们)?)?|骚扰(?:我(?:们)?)?|来信)(?:了)?$/u,
+  /^(?:(?:以后|今后|往后|再也)(?:都)?(?:请|麻烦)?(?:别|不要|勿|请勿|不用)再?|(?:请|麻烦)?(?:(?:别|不要|勿|请勿|不用)(?:再|老|老是|总是)|停止))(?:(?:给|向)我(?:们)?)?发(?:送|来)?(?:任何|所有|广告|营销|推广|促销)?(?:邮件|消息|信件|信)(?:了)?$/u,
+  /^(?:请|麻烦)?(?:别|不要|勿|请勿)(?:给|向)我(?:们)?发(?:送|来)?(?:任何|所有|广告|营销|推广|促销)?(?:邮件|消息|信件|信)(?:了)?$/u,
+  // Japanese
+  /^(?:今後[はの]?|もう|二度と|これ以上)?(?:一切)?(?:(?:営業|案内|宣伝|メルマガ)?(?:メール|ご連絡|連絡)(?:の送信|の配信)?[はを]?(?:ご遠慮(?:ください|願います|下さい)|お控え(?:ください|願います|下さい)|控えて(?:ください|下さい)?|不要です|お断り(?:いたします|します|申し上げます)|やめて(?:ください|下さい)|送らないで(?:ください|下さい)?|しないで(?:ください|下さい)?)|ご?連絡(?:を|して)?(?:しないで|こないで)(?:ください|下さい)?|メール(?:を)?(?:送らないで|しないで)(?:ください|下さい)?)$/u,
+
+  // ---- Family 3: First-person refusal of being contacted / receiving correspondence ----
+  /^(?:i|we) (?:no longer|do not|don't|dont) (?:wish|want) (?:to be contacted|(?:to (?:(?:keep|continue) )?(?:receive|receiving|get|getting) (?:any |any more |more |further |your )*(?:marketing |promotional |sales |commercial )?(?:e-?mails?|mails?|messages?|newsletters?|communications?|correspondence)))(?: from you)?(?: again| anymore| any more| at all)?$/u,
+  /^(?:(?:ich|wir) (?:mochte|mochten|will|wollen) (?:(?:nicht(?: mehr)?|nie(?:mals)?(?: wieder)?) (?:von ihnen )?(?:kontaktiert|angeschrieben) werden|keine (?:weiteren? )?(?:werbe-?)?(?:e-?mails?|nachrichten|werbung|zusendungen)(?: mehr)?(?: (?:erhalten|bekommen|empfangen))?)|(?:ich wunsche|wir wunschen) (?:keine (?:weiteren? )?(?:kontaktaufnahmen?|e-?mails?|nachrichten|werbung|zusendungen)(?: mehr)?|keinen (?:weiteren )?kontakt(?: mehr)?))$/u,
+  /^no (?:quiero|queremos|deseo|deseamos) (?:(?:volver a |mas )?ser contactad[oa]s?(?: mas| nunca mas| de nuevo| otra vez| nuevamente)?|que (?:(?:me|nos) (?:vuelvan? a )?(?:contact\w+|escrib\w+|envi\w+)|(?:se )?(?:vuelvan? a poner|pongan) en contacto(?: conmigo| con nosotr[oa]s)?)|(?:(?:mas )?(?:seguir recibiendo|recibir) (?:mas )?|mas )(?:(?:sus|vuestros|estos) )?(?:correos?(?: electronicos?)?|e-?mails?|mensajes?|comunicaciones|publicidad|contacto\w*))$/u,
+  /^(?:je ne (?:souhaite|veux)|nous ne (?:souhaitons|voulons)) (?:pas|plus) (?:etre contactee?s?|que vous (?:me|nous) contactiez|(?:continuer a )?recevoir (?:de |d'|des |vos )?(?:e-?mails?|mails?|courriels?|messages?|publicites?|sollicitations?))$/u,
+  /^non (?:voglio|vogliamo|desidero|desideriamo) (?:(?:piu )?essere contattat[oaie](?: da voi)?|(?:(?:piu )?(?:continuare a )?ricevere (?:piu )?|piu )(?:(?:le vostre|vostre|altre|queste) )?(?:e-?mails?|messaggi|comunicazioni|pubblicita|contatt[oi]))$/u,
+  /^nao (?:quero|queremos|desejo|desejamos) (?:(?:mais )?ser contac?tad[oa]s?|(?:(?:mais )?(?:continuar a receber|continuar recebendo|receber) (?:mais )?|mais )(?:(?:os seus|seus|os vossos|vossos|esses|estes) )?(?:e-?mails?|mensagens?|comunicacoes|publicidade|contac?tos?))$/u,
+  /^(?:(?:ik wil|wij willen|we willen|ik wens|wij wensen) (?:niet(?: meer)? (?:gecontacteerd|benaderd) worden|geen (?:verdere )?(?:contact|e-?mails?|mails?|berichten)(?: meer)?(?: te ontvangen)?))$/u,
+];
+
+function normalizeStopCommand(rawPart: string): string {
+  // Unwrap Japanese causal/concessive prefix clauses without temporal bounds (e.g. "興味がないのでもう連絡しないでください").
+  const jpStripped = rawPart.trim().replace(/^(?:興味が(?:ない|ありません)|不要(?:な|です)|関係(?:ない|ありません)|結構です)(?:ので|から|ため|が|けど)[、,\s]*/u, '');
+  let command = unwrapPoliteFraming(preferenceText(jpStripped))
+    .replace(/\b(?:bitte|alstublieft)\s+/gu, '')
+    .replace(/^no volvieran? a /u, 'no vuelvan a ')
+    .replace(/^no (me|nos) contactaran? /u, 'no $1 contacten ')
+    .replace(/\b(?:kunftig|zukunftig|in zukunft|ab sofort|weiterhin|in futuro|en el futuro|en adelante|doravante|voortaan) /u, '')
+    .replace(/ (?:kunftig|zukunftig|in zukunft|ab sofort|weiterhin|en el futuro|en adelante|in futuro|doravante|voortaan)$/u, '');
+  // Promotional qualifiers narrow the kind of mail, without changing the stop request.
+  command = unwrapPoliteFraming(command)
+    .replace(/\b(messaggi|comunicazioni) (?:promozionali|commerciali|pubblicitari[ei])$/u, '$1')
+    .replace(/\b(correos?(?: electronicos?)?|mensajes?|comunicaciones) (?:comerciales|promocionales|publicitarios)$/u, '$1');
+  return command;
+}
+
+function isCoreStopClause(rawPart: string): boolean {
+  if (SPANISH_PRETERITE_FIRST_PERSON_RE.test(rawPart)) return false;
+  const trimmedRaw = rawPart.trim().replace(/^(?:(?:please|kindly|bitte|also|por favor|veuillez|merci de|per favore|alstublieft|graag|gelieve)[,，]?\s+)+/iu, '');
+  if (OPT_OUT_REQUESTS.some((pattern) => pattern.test(trimmedRaw))) return true;
+  const command = normalizeStopCommand(rawPart);
+  if (!command) return false;
+  if (CORE_STOP_PATTERNS.some((pattern) => pattern.test(command))) return true;
+  if (MAILING_LIST.test(command) && !PRODUCT_LIST.test(command) && ERASE_ACTION.test(command) &&
+      !/\b(?:blacklist|exclusion|blocklist|do-not-contact)\b|黑名单/u.test(command)) {
+    return /^(?:remove|delete|erase|entfern\w*|losch\w*|streich\w*|nehm\w*|supprim\w*|retir\w*|borr\w*|elim\w*|quit\w*|cancell\w*|rimuov\w*|remov\w*|exclu\w*|verwijder\w*)\b.{0,48}\b(?:me|us|my|our|mich|uns|meine|moi|nous|mon|notre|mi|mis|nuestro|il mio|meu|mij|me|ons|mijn)\b|^(?:把|将|从|帮我|删除|移除).{0,40}(?:我|本人的?|此邮箱)/u.test(command);
+  }
+  return false;
+}
+
 // Evaluate independent requests in a mixed message. Do not split a condition,
 // reported request or negation into an unconditional command.
 function explicitStop(line: string): boolean {
-  if (CONDITIONAL_OR_QUOTED.test(line)) return false;
-  if (OPT_OUT_REQUESTS.some(pattern => pattern.test(line))) return true;
-  const text = preferenceText(line);
-  if (/\b(?:until|temporarily|for now|during|unless|if|said|example|not asking|do not remove|don't remove|do not unsubscribe|don't unsubscribe)\b|期间|暂时不要|暂时别|示例|原文|不要退订|不用退订/u.test(text)) return false;
-  const parts = text.split(/[,，、]|(?:并且|同时|以及|并|而且)|\s+(?:and|but|und|et|mais|pero|y|e|ma)\s+/u);
-  return parts.some(part => {
-    const request = part.trim().replace(/^(?:(?:please|kindly|bitte|also|por favor|veuillez|merci de|per favore)\s+)+/u, '');
-    if (OPT_OUT_REQUESTS.some(pattern => pattern.test(request))) return true;
-    if (MAILING_LIST.test(request) && !PRODUCT_LIST.test(request) && ERASE_ACTION.test(request) &&
-        !/\b(?:blacklist|exclusion|blocklist|do-not-contact)\b|黑名单/u.test(request)) {
-      return /^(?:remove|delete|erase|supprim\w*|retir\w*|borr\w*|elim\w*|cancell\w*|rimuov\w*)\b.{0,45}\b(?:me|us|my|our|moi|nous|mon|notre|mi|mis|il mio)\b|^(?:请|麻烦)?(?:把|将|从|帮我|删除|移除).{0,40}(?:我|本人的?|此邮箱)/u.test(request);
-    }
-    // Distinguish refusing future correspondence from declining a product.
-    const refusesMail = /^(?:(?:i|we) )?(?:do not|don't|no longer) (?:want|wish) to (?:receive|get)|^no (?:quiero|queremos|deseamos) (?:recibir|que)|^non (?:desidero|desideriamo|voglio|vogliamo) (?:piu )?ricevere|^(?:je ne (?:veux|souhaite)|nous ne (?:voulons|souhaitons)) plus recevoir/u;
-    const mailObject = /\b(?:courriels?|e-?mails?|messages?|messaggi|correos?|comunicaciones|newsletter|communications|pubblicita|publicidad)\b/u;
-    if (refusesMail.test(request) && mailObject.test(request)) return true;
-    return /^(?:no (?:more|further)|keine (?:weiteren? )?)(?:\s*)(?:marketing |promotional |werbe-?)?(?:e-?mails?|messages?|nachrichten|werbung)(?: an mich| an uns| mehr)?$/u.test(request) ||
-      /^(?:senden|schicken|mailen) sie (?:mir|uns) (?:bitte )?keine (?:weiteren? )?(?:werbe-?)?e-?mails?(?: mehr)?$/u.test(request) ||
-      /^(?:refrain from|cease|stop) (?:further )?(?:contacting|e-?mailing|writing to|messaging) (?:me|us)\b|^(?:never|do not|don't) (?:ever )?(?:contact|e-?mail|write to|message) (?:me|us)(?: again| anymore| any more| in (?:the )?future)?$/u.test(request) ||
-      /^(?:schreiben|mailen|kontaktieren|benachrichtigen) sie (?:mir|uns|mich) (?:bitte )?(?:nie wieder|nicht mehr|niemals wieder)$|^(?:mich|uns|mir) (?:bitte )?(?:nicht mehr|nie wieder) (?:anschreiben|kontaktieren|schreiben)$/u.test(request) ||
-      /^ne (?:m'|me |nous )(?:contactez|ecrivez|relancez|sollicitez) plus$|^ne plus (?:m'|me |nous )(?:contacter|ecrire|relancer|solliciter)$/u.test(request) ||
-      /^no (?:vuelvan? a )?(?:escribir|contactar|enviar)(?:me|nos)(?: mas| de nuevo)?$|^non (?:scrivete|contattate|inviate)(?:mi|ci) (?:mai )?piu(?: e-?mail| messaggi)?$/u.test(request) ||
-      /^(?:以后|今后|往后)?(?:请|麻烦)?(?:别|不要|勿|不用)再?(?:给我(?:们)?)?(?:发(?:送)?(?:任何|广告|营销|推广)?(?:邮件|消息|信)?|联系我(?:们)?|打扰我(?:们)?|来信)了?$/u.test(request);
-  });
+  const candidateLine = unwrapModalRequestQuestion(line);
+  if (CONDITIONAL_OR_QUOTED.test(candidateLine)) return false;
+  if (CHANNEL_SWITCH_INQUIRY_RE.test(candidateLine)) return false;
+  const text = preferenceText(candidateLine);
+  if (
+    TEMPORAL_PAUSE_RE.test(text) ||
+    REPORTED_SPEECH_RE.test(text) ||
+    TOPIC_SCOPED_REFUSAL_RE.test(text) ||
+    /\b(?:unless|if|example|not asking|do not remove|don't remove|dont remove|do not unsubscribe|don't unsubscribe|dont unsubscribe)\b|示例|原文|不要退订|不用退订/u.test(text)
+  ) {
+    return false;
+  }
+  if (isCoreStopClause(candidateLine)) return true;
+  // Portuguese "mais" expresses repetition. Split French "mais" and Dutch "en" only before clause starters.
+  const parts = candidateLine.split(
+    /[,，、]|(?:并且|同时|以及|并|而且)|\s+(?:and|but|und|et|mais(?= (?:ne |plus |veuillez |merci |svp |je |nous |d[eé]sabonn|d[eé]sinscri|arr[eê]t|cess|stop|retir|supprim|effac|enlev))|pero|y|e|ma|en(?= (?:neem\w*|stuur\w*|zend\w*|e-?mail\w*|mail\w*|schrijf\w*|meld\w*|verwijder\w*|stop\w*|benader\w*|contacteer\w*|gelieve|graag|alstublieft|wilt|kunt|zou|ik|wij|we|mij|me|ons|geen|niet|nooit)\b))\s+/iu,
+  );
+  return parts.some((part) => isCoreStopClause(part));
 }
 
 export function replyComplianceKind(email: ParsedEmail): 'COMPLAINT' | 'UNSUBSCRIBE' | 'REPLY' {
@@ -746,7 +1210,7 @@ const POSITIVE_INTEREST_RE =
   /\b(?:klingt\s+interessant|rufen\s+sie\s+(?:mich\s+|uns\s+)?an|sounds?\s+(?:interesting|good)|interested|let'?s\s+(?:talk|connect|discuss)|call\s+me|schedule\s+a\s+call|send\s+(?:more\s+)?info|tell\s+me\s+more|happy\s+to\s+discuss|ci\s+interessa|int[ée]ress[ée]|nos\s+interesa|temos\s+interesse)\b|(?:感兴趣|方便通话|发点资料|详细聊聊)/iu;
 
 const TIMING_LATER_RE =
-  /\b(?:next\s+(?:quarter|year|month)|in\s+(?:q[1-4]|\d+\s+months?)|reach\s+out\s+(?:later|again\s+in)|check\s+back|not\s+(?:right\s+now|at\s+the\s+moment)|n[äa]chstes\s+(?:quartal|jahr)|sp[äa]ter\s+(?:nochmal|wieder)|prossimo\s+trimestre|pi[ùu]\s+avanti|m[áa]s\s+adelante|pr[óo]ximo\s+trimestre|plus\s+tard|trimestre\s+prochain)\b|(?:下个?季度|明年再|过段时间|晚些时候再联系)/iu;
+  /\b(?:next\s+(?:quarter|year|month)|in\s+(?:q[1-4]|(?:\d+|one|two|three|four|five|six)\s+(?:months?|weeks?))|reach\s+out\s+(?:later|again\s+in)|check\s+back|not\s+(?:right\s+now|at\s+the\s+moment)|n[äa]chstes\s+(?:quartal|jahr)|sp[äa]ter\s+(?:nochmal|wieder)|in\s+(?:\d+|zwei|drei|vier|f[üu]nf|sechs)\s+monaten|en\s+(?:\d+|dos|tres|cuatro|cinco|seis)\s+meses|dans\s+(?:\d+|deux|trois|quatre|cinq|six)\s+mois|(?:tra|fra)\s+(?:\d+|due|tre|quattro|cinque|sei)\s+mesi|daqui\s+a\s+(?:\d+|dois|tr[êe]s|quatro|cinco|seis)\s+meses|over\s+(?:\d+|twee|drie|vier|vijf|zes)\s+maanden|prossimo\s+trimestre|pi[ùu]\s+avanti|m[áa]s\s+adelante|pr[óo]ximo\s+trimestre|plus\s+tard|trimestre\s+prochain)\b|(?:下个?季度|明年再|过段时间|晚些时候再联系|(?:\d+|一|二|两|三|四|五|六)个?月后再(?:联系|聊|谈)|(?:\d+|[一二三四五六])(?:ヶ月|か月|カ月)後に(?:また)?(?:ご?連絡|お話し))/iu;
 
 const EXPLICIT_DEFERRAL_RE =
   /\b(?:check\s+back|reach\s+out\s+(?:later|again)|revisit|circle\s+back|not\s+(?:right\s+now|at\s+the\s+moment|at\s+this\s+time|currently|for\s+now)|maybe\s+next\s+(?:quarter|year|month)|keep\s+(?:it|this|your\s+(?:info|details|email|catalog|brochure|quote|contact))\s+on\s+file|for\s+future\s+reference|sp[äa]ter\s+(?:nochmal|wieder)|melden\s+sie\s+sich\s+(?:n[äa]chstes|sp[äa]ter)|derzeit\s+nicht|plus\s+tard|pas\s+pour\s+le\s+moment|m[áa]s\s+adelante|no\s+por\s+ahora|pi[ùu]\s+avanti|non\s+al\s+momento)\b|(?:下个?季度(?:再|看)|明年再|过段时间|晚些时候再联系|暂不考虑|先留存|以后再说)/iu;
@@ -763,8 +1227,9 @@ const LOOSE_HEADER_START_RE = /^(?:from|von|de|da|van|od|fr[åa]n|fra|发件人|
 const LOOSE_HEADER_FOLLOW_RE =
   /^(?:sent|date|gesendet|datum|envoy[ée]|enviado|fecha|inviato|data|verzonden|skickat|sendt|发送时间|日期|送信日時|to|an|[àa]|para|aan|收件人)\s*[:：]/iu;
 const LOOSE_ON_WROTE_START_RE = /^(?:on|am|le|el|il|em|op|den|w\s+dniu)\b.{0,160}$/iu;
+const LOOSE_CJK_DATE_QUOTE_RE = /^\d{4}年\d{1,2}月\d{1,2}日.{0,80}$/u;
 const LOOSE_WROTE_END_RE =
-  /(?:wrote|schrieb|a\s+[ée]crit|escribi[óo]|ha\s+scritto|escreveu|schreef|skrev|napisa[łl]|写道)\s*[:：]\s*$/iu;
+  /(?:wrote|schrieb|a\s+[ée]crit|escribi[óo]|ha\s+scritto|escreveu|schreef|skrev|napisa[łl]|写道|<[^<>\s]+@[^<>\s]+>)\s*[:：]\s*$/iu;
 const MOBILE_FOOTER_RE =
   /^(?:sent\s+from\s+my\s+(?:iphone|ipad|android|samsung|galaxy|mobile)|get\s+outlook\s+for\b|von\s+meinem\s+\w+\s+gesendet|envoy[ée]\s+de\s+mon\b|发自我的)/iu;
 const SIGNOFF_LINE_RE =
@@ -784,6 +1249,8 @@ const PROMPT_INJECTION_RE =
 
 const BENIGN_PHRASE_NEUTRALIZE: readonly RegExp[] = [
   /能不能|方不方便|可不可以|有没有/gu,
+  BENIGN_STOP_COMPOUND_RE,
+  /\bif (?:you |there (?:are|is) )?(?:have )?no (?:further|more) questions?$/giu,
   /\bnot\s+(?:cif|fob|exw|ddp)\b|\bgdpr[- ]compliant\b/giu,
   /\b(?:spam|junk)[ -]?(?:folder|box|filter|ordner|mappe|dossier|carpeta|cartella)\b/giu,
   /\b(?:in|into|to|im|in\s+den|dans|en|nella|na)\s+(?:the\s+|my\s+|our\s+|mein\s+|meinem\s+)?(?:spam|junk|ind[ée]sirables|correo\s+no\s+deseado)\b/giu,
@@ -864,7 +1331,7 @@ function cutLooseQuotesAndSignatures(text: string): string {
       return lines.slice(0, i).join('\n');
     }
     if (
-      (LOOSE_ON_WROTE_START_RE.test(trimmed) || /^在.{1,160}$/u.test(trimmed)) &&
+      (LOOSE_ON_WROTE_START_RE.test(trimmed) || LOOSE_CJK_DATE_QUOTE_RE.test(trimmed) || /^在.{1,160}$/u.test(trimmed)) &&
       lines.slice(i, i + 3).some((next) => LOOSE_WROTE_END_RE.test(next.trim()))
     ) {
       return lines.slice(0, i).join('\n');
@@ -920,7 +1387,8 @@ function extractOwnReplyParts(
 }
 
 function neutralizeBenignPhrases(text: string): string {
-  let out = text.normalize('NFKC').replaceAll('’', "'");
+  let out = text.normalize('NFKC').replaceAll('’', "'")
+    .replace(/(?:不要|别|不用)(?:发|用)邮件,\s*(?:请|麻烦|直接)?(?:加(?:我)?微信|用?微信|发微信|whatsapp)(?=.{0,32}(?:报价|价格|目录|规格书))/giu, '请提供');
   for (const re of BENIGN_PHRASE_NEUTRALIZE) {
     out = out.replace(re, ' ');
   }
@@ -929,7 +1397,10 @@ function neutralizeBenignPhrases(text: string): string {
 
 function splitClauses(text: string): string[] {
   const out: string[] = [];
-  const normalized = text.replace(/\b(Mr|Ms|Dr|Mrs|Prof)\.(?=\s)/giu, '$1').replace(/，(?=麻烦|请发|请提供)/gu, '\n');
+  const normalized = text
+    .replace(/[ \t\u00a0]+/gu, ' ')
+    .replace(/\b(Mr|Ms|Dr|Mrs|Prof)\.(?=\s)/giu, '$1')
+    .replace(/，(?=麻烦|请发|请提供)/gu, '\n');
   for (const match of normalized.matchAll(/[^.!;。！；\n?？]+(?:\?|？)?/gu)) {
     const raw = match[0].trim();
     if (!raw) continue;
@@ -989,7 +1460,8 @@ function hasValidQuoteRequestClause(clauses: readonly string[]): boolean {
     const folded = preferenceText(clause);
     if (PRODUCT_LIST.test(folded) && ERASE_ACTION.test(folded)) continue;
     if (DIRECT_PRICE_REQUEST_RE.test(clause)) return true;
-    if (/\b(?:inviat\w*|mandat\w*|envien\w*|manden\w*|envoyez\w*|transmett\w*|senden|schicken|send|provide|quote)\b/u.test(folded) &&
+    if (/(?:見積(?:もり|書)?|価格表|仕様書|納期).{0,45}(?:送って|お送り|教えて|ご提示)(?:して)?(?:ください|頂けますか|いただけますか)/u.test(clause)) return true;
+    if (/\b(?:inviat\w*|mandat\w*|envien\w*|manden\w*|envoyez\w*|(?:pourriez|pouvez)-vous (?:nous |m')?envoyer|transmett\w*|senden|schicken|send|provide|quote)\b/u.test(folded) &&
         /\b(?:offert\w*|preventiv\w*|prezz\w*|preci\w*|cotizacion|devis|tarifs?|prix|angebot\w*|preis\w*|quotation|pricing|prices?)\b/u.test(folded)) return true;
     if (/\b(?:merci de (?:nous |m')?adresser\b.{0,35}\bdevis|(?:vi )?(?:richiediamo|chiediamo)\b.{0,40}\b(?:offerta|preventivo))\b/iu.test(clause)) return true;
     if (!DATASHEET_QUOTE_RE.test(clause)) continue;
@@ -1045,8 +1517,10 @@ export function hasBuyerRequest(body: string): boolean {
 
 export function isPlainDeliveryNotice(email: ParsedEmail): boolean {
   if (!BOUNCE_FROM_RE.test(email.from ?? '')) return false;
-  const body = stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? ''));
-  return NON_DSN_BOUNCE_RE.test(body) && /\b[45]\d\d[ -]+[45]\.\d{1,3}\.\d{1,3}\b/u.test(body);
+  const rawFullBody = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
+  const body = splitBounceReportSection(rawFullBody);
+  return (NON_DSN_BOUNCE_RE.test(body) || PLAIN_BOUNCE_CONTEXT_RE.test(`${email.subject ?? ''} ${body}`)) &&
+    extractBounceDiagnostic(body) !== null;
 }
 
 export function buildReplySnippet(snippet: string | null | undefined, referredEmails: readonly string[]): string | null {
