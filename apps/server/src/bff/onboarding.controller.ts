@@ -15,6 +15,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import type { components } from '@gain-saas/engine-client';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1036,7 +1037,7 @@ export class OnboardingController {
       throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '请核对档案版本及产品清单' } });
     }
     const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/onboarding-facts`, {
-      body: input.data,
+      body: input.data satisfies Required<Pick<components['schemas']['OnboardingFactsDto'], 'products' | 'expectedVersion'>>,
     });
     if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
     await this.audit.record({
