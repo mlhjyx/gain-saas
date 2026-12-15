@@ -10,6 +10,7 @@ const batchOperation = 'content.publish.batch.create';
 
 interface BatchRow {
   id: string;
+  actor_id: string;
   request_hash: string;
   status: string;
   resource_version: string;
@@ -243,13 +244,17 @@ export class PublishBatchRepository {
   }
 
   private async snapshot(query: QuerySource, workspaceId: string, by: 'id' | 'idempotency_key', value: string) {
+    const hasV28 = await this.database.hasMigration(28);
+    const v28Cols = hasV28
+      ? ', delete_state, deleted_at, deleted_by, delete_error_code, cancelled_at, cancelled_by'
+      : '';
     const { rows: [row] } = await query.query<BatchSnapshot>(`
-      SELECT batch.id, batch.request_hash, batch.status, batch.resource_version, batch.created_at, batch.updated_at,
+      SELECT batch.id, batch.actor_id, batch.request_hash, batch.status, batch.resource_version, batch.created_at, batch.updated_at,
              coalesce((
                SELECT jsonb_agg(to_jsonb(target) ORDER BY target.target_order NULLS LAST, target.created_at, target.id)
                  FROM (
-                   SELECT id, channel_account_id, provider, content_type, status, progress_stage, error_code,
-                          resource_version::text, result_public_url, target_order, created_at
+                   SELECT id, actor_id, channel_account_id, provider, content_type, status, progress_stage, error_code,
+                          resource_version::text, result_public_url, platform_options, target_order, created_at${v28Cols}
                      FROM channels.publish_tasks
                     WHERE workspace_id = batch.workspace_id AND batch_id = batch.id
                  ) AS target
@@ -263,6 +268,8 @@ export class PublishBatchRepository {
   private publicBatch(row: BatchSnapshot) {
     return {
       batchId: row.id,
+      actorId: row.actor_id,
+      actorName: null as string | null,
       status: row.status,
       resourceVersion: Number(row.resource_version),
       summary: summarizePublishResults(row.tasks),

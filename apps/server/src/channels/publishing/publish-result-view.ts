@@ -3,6 +3,8 @@ import type { BatchContentType } from './publish-batch-policy.js';
 export type PublishTaskStatus = 'queued' | 'preparing' | 'uploading' | 'submitting'
   | 'succeeded' | 'failed' | 'action_required' | 'result_unknown' | 'cancelled';
 
+export type PublishDeleteState = 'deleting' | 'deleted' | 'deleted_missing' | 'manual_deleted' | 'delete_failed';
+
 export interface PublishMetricsSummary {
   readonly viewsCount: number | null;
   readonly reachCount: number | null;
@@ -17,6 +19,7 @@ export interface PublishMetricsSummary {
 
 export interface PublishResultRow {
   id: string;
+  actor_id?: string | null;
   channel_account_id: string;
   provider: string;
   content_type: BatchContentType;
@@ -25,6 +28,13 @@ export interface PublishResultRow {
   error_code: string | null;
   resource_version: string;
   result_public_url: string | null;
+  platform_options?: Record<string, unknown> | null;
+  delete_state?: PublishDeleteState | null;
+  deleted_at?: Date | string | null;
+  deleted_by?: string | null;
+  delete_error_code?: string | null;
+  cancelled_at?: Date | string | null;
+  cancelled_by?: string | null;
   metrics_views_count?: string | null;
   metrics_reach_count?: string | null;
   metrics_likes_count?: string | null;
@@ -82,8 +92,15 @@ export function publicPublishResult(row: PublishResultRow) {
       syncStatus: row.metrics_sync_status ?? null,
     }
     : null;
+  const deletedAt = toOptionalIso(row.deleted_at);
+  const cancelledAt = toOptionalIso(row.cancelled_at);
+  const platformOptions = row.platform_options && typeof row.platform_options === 'object' && !Array.isArray(row.platform_options)
+    ? row.platform_options
+    : {};
   return {
     taskId: row.id,
+    actorId: row.actor_id ?? null,
+    actorName: null as string | null,
     channelAccountId: row.channel_account_id,
     provider: row.provider,
     contentType: row.content_type,
@@ -92,8 +109,24 @@ export function publicPublishResult(row: PublishResultRow) {
     errorCode: row.error_code,
     resourceVersion: Number(row.resource_version),
     resultUrl: row.status === 'succeeded' ? publicResultUrl(row.provider, row.result_public_url) : null,
+    platformOptions,
+    deleteState: row.delete_state ?? null,
+    deletedAt,
+    deletedBy: row.deleted_by ?? null,
+    deletedByName: null as string | null,
+    deleteErrorCode: row.delete_error_code ?? null,
+    cancelledAt,
+    cancelledBy: row.cancelled_by ?? null,
+    cancelledByName: null as string | null,
     metricsSummary,
   };
+}
+
+function toOptionalIso(value: Date | string | null | undefined): string | null {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString();
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 function parseOptionalCount(raw: string | null | undefined): number | null {

@@ -3,16 +3,18 @@ import { createHash } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { AppConfig } from '../../config/configuration.js';
 import { EngineTokenSigner } from '../../service/engine-token.signer.js';
+import { AuditService } from '../../shared/audit.service.js';
 import { APP_CONFIG } from '../../shared/config.module.js';
 import { IDEMPOTENCY_KEY_PATTERN } from '../../shared/idempotency.service.js';
+import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
 import { channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { ChannelReadinessService } from '../runtime/channel-readiness.service.js';
 import { publishBatchError, publishBatchNotFound, publishingDisabled, rejectedAssets } from './publish-batch-errors.js';
 import {
-  normalizePublishBatch, providerTargetLimit, publishBatchRequestHash, publishContentType, PUBLISH_BATCH_POLICY,
-  xOfficialLinkVerified, type PublishBatchPolicy, type NormalizedPublishBatch,
+  normalizePublishBatch, providerTargetLimit, publishBatchLegacyRequestHashes, publishBatchRequestHash,
+  publishContentType, PUBLISH_BATCH_POLICY, xOfficialLinkVerified, type PublishBatchPolicy, type NormalizedPublishBatch,
 } from './publish-batch-policy.js';
 import { normalizeWebsiteHost, xTextHasLink } from './publish-platform-contracts.js';
 import {
@@ -40,6 +42,8 @@ export class PublishBatchService {
     @Inject(PUBLISH_BATCH_POLICY) private readonly policy: PublishBatchPolicy,
     @Optional() private readonly signer?: EngineTokenSigner,
     @Optional() @Inject(APP_CONFIG) private readonly appConfig?: AppConfig,
+    @Optional() private readonly audit?: AuditService,
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   async accept(actor: ChannelWriteActor, body: unknown, rawKey: unknown) {
@@ -47,16 +51,22 @@ export class PublishBatchService {
     const intent = normalizePublishBatch(body, this.policy);
     const evidenceDraftId = draftReference(body);
     const hash = publishBatchRequestHash(intent);
-    const requestHash = evidenceDraftId ? createHash('sha256').update(hash + ':' + evidenceDraftId).digest('hex') : hash;
-    const early = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
-    if (early) return early;
+    const withDraft = (base: string) =>
+      evidenceDraftId ? createHash('sha256').update(base + ':' + evidenceDraftId).digest('hex') : base;
+    const requestHash = withDraft(hash);
+    const acceptedHashes = [
+      requestHash,
+      ...publishBatchLegacyRequestHashes(body, intent).map(withDraft),
+    ];
+    const early = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), acceptedHashes);
+    if (early) return this.hydrateBatchActors(actor.workspaceId, early);
 
     // Check storage outside the short database transaction. Existing receipts remain readable during an outage.
     try {
       await this.readiness.requirePublishingReady(actor.workspaceId);
     } catch (error) {
-      const raced = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
-      if (raced) return raced;
+      const raced = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), acceptedHashes);
+      if (raced) return this.hydrateBatchActors(actor.workspaceId, raced);
       throw error;
     }
 
@@ -67,9 +77,9 @@ export class PublishBatchService {
       ? await this.loadWorkspaceOfficialWebsiteHosts(actor)
       : [];
 
-    return this.tenantWrite.run(actor, async (client, binding) => {
-      const existing = this.replay(await this.repository.findByKey(actor.workspaceId, keyHash, client), requestHash);
-      if (existing) return existing;
+    const created = await this.tenantWrite.run(actor, async (client, binding) => {
+      const existing = this.replay(await this.repository.findByKey(actor.workspaceId, keyHash, client), acceptedHashes);
+      if (existing) return { batch: existing, replayed: true };
       if (!binding.publishing_enabled) throw publishingDisabled();
       if (intent.targetAccountIds.length > this.policy.maximumTargets) {
         throw publishBatchError(422, 'PUBLISH_TARGETS_NOT_RELEASED', '发布批次的单批目标数超出上限');
@@ -110,14 +120,32 @@ export class PublishBatchService {
         return this.prepareTarget(account, intent, targetAssets, officialWebsiteHosts);
       });
 
-      return this.repository.save(client, actor.workspaceId, {
+      const batch = await this.repository.save(client, actor.workspaceId, {
         actorId: actor.userId, evidenceDraftId,
         keyHash,
         requestHash,
         intent,
         targets,
       });
-    }, { requireAdmin: true, disabled: publishingDisabled });
+      return { batch, replayed: false };
+    }, { requireAdmin: false, disabled: publishingDisabled });
+
+    if (!created.replayed) {
+      await this.audit?.record({
+        realm: 'tenant',
+        actorId: actor.userId,
+        workspaceId: actor.workspaceId,
+        action: 'publish_batch.created',
+        target: created.batch.batchId,
+        detail: {
+          taskCount: created.batch.summary.total,
+          providers: [...new Set(created.batch.tasks.map((task) => task.provider))],
+        },
+      }, () => {
+        this.logger.warn(`租户审计写入失败 action=publish_batch.created workspace=${actor.workspaceId} target=${created.batch.batchId}`);
+      });
+    }
+    return this.hydrateBatchActors(actor.workspaceId, created.batch);
   }
 
   async get(workspaceId: string, rawId: string) {
@@ -125,7 +153,41 @@ export class PublishBatchService {
     if (!id) throw publishBatchNotFound();
     const batch = await this.read(() => this.repository.get(workspaceId, id));
     if (!batch) throw publishBatchNotFound();
-    return batch;
+    return this.hydrateBatchActors(workspaceId, batch);
+  }
+
+  private async hydrateBatchActors<T extends {
+    actorId: string | null;
+    tasks: Array<{ actorId: string | null; deletedBy: string | null; cancelledBy: string | null }>;
+  }>(workspaceId: string, batch: T): Promise<T & { actorName: string | null }> {
+    if (!this.prisma) return { ...batch, actorName: null };
+    const ids = new Set<string>();
+    if (batch.actorId) ids.add(batch.actorId);
+    for (const task of batch.tasks) {
+      if (task.actorId) ids.add(task.actorId);
+      if (task.deletedBy) ids.add(task.deletedBy);
+      if (task.cancelledBy) ids.add(task.cancelledBy);
+    }
+    if (!ids.size) return { ...batch, actorName: null };
+    try {
+      const memberships = await this.prisma.withWorkspace(workspaceId, (tx) => tx.membership.findMany({
+        where: { workspaceId, userId: { in: [...ids] } },
+        select: { userId: true, user: { select: { email: true } } },
+      }));
+      const names = new Map(memberships.map((m) => [m.userId, displayActorName(null, m.user.email)]));
+      return {
+        ...batch,
+        actorName: batch.actorId ? (names.get(batch.actorId) ?? null) : null,
+        tasks: batch.tasks.map((task) => ({
+          ...task,
+          actorName: task.actorId ? (names.get(task.actorId) ?? null) : null,
+          deletedByName: task.deletedBy ? (names.get(task.deletedBy) ?? null) : null,
+          cancelledByName: task.cancelledBy ? (names.get(task.cancelledBy) ?? null) : null,
+        })),
+      };
+    } catch {
+      return { ...batch, actorName: null };
+    }
   }
 
   private prepareTarget(
@@ -182,7 +244,7 @@ export class PublishBatchService {
       const token = await this.signer.mint({
         subjectId: actor.userId,
         workspaceId: actor.workspaceId,
-        roles: ['saas-admin'],
+        roles: ['saas-member'],
       });
       const response = await fetch(new URL('/api/v1/companies', this.appConfig.ENGINE_ORIGIN), {
         headers: { authorization: `Bearer ${token}` },
@@ -202,9 +264,12 @@ export class PublishBatchService {
     }
   }
 
-  private replay(found: Awaited<ReturnType<PublishBatchRepository['findByKey']>>, requestHash: string) {
+  private replay(
+    found: Awaited<ReturnType<PublishBatchRepository['findByKey']>>,
+    acceptedHashes: readonly string[],
+  ) {
     if (!found) return undefined;
-    if (found.requestHash !== requestHash) {
+    if (!acceptedHashes.includes(found.requestHash)) {
       throw publishBatchError(409, 'IDEMPOTENCY_KEY_REUSED', '同一 Idempotency-Key 已用于不同的分发批次内容');
     }
     return found.batch;
@@ -219,4 +284,11 @@ export class PublishBatchService {
       throw publishBatchError(503, 'CHANNEL_STORAGE_UNAVAILABLE', '渠道分发记录暂不可用');
     }
   }
+}
+
+export function displayActorName(name: string | null | undefined, email: string | null | undefined): string | null {
+  const trimmedName = name?.trim();
+  if (trimmedName) return trimmedName;
+  const trimmedEmail = email?.trim();
+  return trimmedEmail || null;
 }

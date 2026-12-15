@@ -127,8 +127,10 @@ export class TikTokPublishExecution implements PublishExecution {
       post_mode: 'DIRECT_POST',
       disable_inbox_fallback: 'true',
       privacy_level: privacyLevel,
-      ...booleans,
+      disable_comment: booleanField(options.disableComment),
       is_ai_generated: booleanField(options.isAiGenerated),
+      brand_content_toggle: booleanField(options.brandContent),
+      brand_organic_toggle: booleanField(options.brandOrganic),
     };
     return {
       submit: async (requestId: string, signal: AbortSignal): Promise<PublishCompletion> => {

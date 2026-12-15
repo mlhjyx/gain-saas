@@ -47,6 +47,17 @@ export class ChannelRepository {
     return rows.map((row) => row.provider);
   }
 
+  /** 当前工作空间是否存在任何社媒发布记录（用于在发帖开关关闭时仍允许查看历史与删帖）。 */
+  async hasPublishHistory(workspaceId: string): Promise<boolean> {
+    if (!this.database.configured) return false;
+    const { rows } = await this.database.query<{ exists: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM channels.publish_tasks WHERE workspace_id = $1 LIMIT 1
+      ) AS exists
+    `, [workspaceId]);
+    return rows[0]?.exists === true;
+  }
+
   /** 空间级 Facebook 多 Page 试点开关（P0 空间保持单目标）。 */
   async facebookMultiPageEnabled(workspaceId: string): Promise<boolean> {
     if (!this.database.configured) return false;

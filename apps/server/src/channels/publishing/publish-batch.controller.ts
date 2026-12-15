@@ -1,7 +1,6 @@
 import { Body, Controller, Get, Header, Headers, HttpCode, Optional, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
-import { AdminGuard } from '../../tenant/admin.guard.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
@@ -13,7 +12,6 @@ export class PublishBatchController {
   constructor(private readonly batches: PublishBatchService, @Optional() private readonly changes?: ChannelChanges) {}
 
   @Post()
-  @UseGuards(AdminGuard)
   @OwnsRequestIdempotency()
   @HttpCode(202)
   @Header('Cache-Control', 'private, no-store')
