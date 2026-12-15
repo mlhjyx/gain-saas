@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ContactReview from './contact-review.vue';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Alert, Button, Input, Modal, Radio, Select } from 'ant-design-vue';
 import type { ChannelSuppressionStatus, WorkspaceSuppressionChannelType } from '@gain-saas/shared';
@@ -149,6 +150,8 @@ watch(() => props.numbers, numbers => {
               <dt>{{ $t('gainosContactOverview.published.observed') }}</dt><dd>{{ row.firstSeenAt?.slice(0, 10) || '—' }} / {{ row.lastSeenAt?.slice(0, 10) || '—' }}</dd>
             </dl>
           </details>
+          <ContactReview v-if="row.review === 'PENDING'" :lead-id="lead.lead_id" :target-id="row.id"
+            kind="published" :pending="true" :allowed="!row.suppression.suppressed" :value="row.value" status="RISKY" @refresh="emit('assigned')" />
           <div class="pn-actions">
             <Button :disabled="!!pendingNumberReceipt(lead.lead_id, row.id)" v-if="publishedNumberActionAvailable(lead, row, 'copy')" size="small" :loading="performing === row.id" @click="act(row, 'copy')">{{ $t('gainosContactOverview.copy') }}</Button>
             <Button :disabled="!!pendingNumberReceipt(lead.lead_id, row.id)" v-if="publishedNumberActionAvailable(lead, row, 'open')" size="small" :loading="performing === row.id" @click="act(row, 'open')">{{ $t(row.channel === 'phone' ? 'gainosContactOverview.call' : 'gainosContactOverview.open') }}</Button>

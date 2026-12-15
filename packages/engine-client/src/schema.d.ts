@@ -1646,6 +1646,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/leads/{leadId}/image-contacts/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工核对本线索公司的图片联系方式，不调用外部验真服务
+         * @description 成员须持 SaaS 核实本人负责后签发的单次操作授权。公布号码只可标无效，确认归属请使用 assign-contact。
+         */
+        post: operations["DiscoveryController_reviewImageContact_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/canonical-companies/{id}/published-numbers/{numberId}/assign-contact": {
         parameters: {
             query?: never;
@@ -3769,7 +3789,9 @@ export interface components {
             } | null;
             /** @description 最近一次重新解析作废并由新结果替换的旧版待审条数 */
             retiredDraftCount?: number;
-            /** @description 重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换」） */
+            /** @description 最近一次重新解析作废的升级前（B1-12 上线前）旧链路遗留待审条数 */
+            legacyRetiredDraftCount?: number;
+            /** @description 重新解析替换旧版待审后的可读提示（如「重新解析后 N 条旧待审已由新结果替换，其中 M 条为升级前旧版待审」） */
             retiredDraftNotice?: string | null;
             /** Format: date-time */
             factsExtractedAt?: string | null;
@@ -8941,6 +8963,11 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                                /**
+                                 * Format: uuid
+                                 * @description 图片渠道复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
                                 /** @enum {string} */
                                 review?: "PENDING";
                                 /** @enum {string} */
@@ -8970,6 +8997,17 @@ export interface operations {
                                 };
                             }[];
                             publishedNumbers?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 图片渠道复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PUBLISHED_NUMBER";
                                 /** Format: uuid */
@@ -9035,6 +9073,17 @@ export interface operations {
                             }[];
                             /** @description 公司级与人级全渠道统一读视图（规格 §4.1.4），按归属、渠道、禁联联动与可否外联统一输出 */
                             unifiedContactMethods?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 图片渠道复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PERSON" | "COMPANY";
                                 /** Format: uuid */
@@ -9100,6 +9149,76 @@ export interface operations {
                         };
                     };
                 };
+            };
+        };
+    };
+    DiscoveryController_reviewImageContact_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    targetId: string;
+                    /** @enum {string} */
+                    kind: "company" | "personal" | "published";
+                    /** @enum {string} */
+                    decision: "VALID" | "INVALID";
+                    /** @enum {string} */
+                    expectedStatus: "PENDING" | "VALID";
+                    /** @enum {string} */
+                    basis: "official_image" | "independent_source" | "direct_confirmation" | "incorrect_reading" | "no_longer_valid";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            status: "VALID" | "INVALID";
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description 复核依据或操作无效 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 缺少负责人授权或管理权限 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 线索或同公司图片渠道不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 渠道状态已变化，请刷新 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -10900,6 +11019,11 @@ export interface operations {
                                     /** @enum {string|null} */
                                     scope: "workspace" | "global" | null;
                                 };
+                                /**
+                                 * Format: uuid
+                                 * @description 图片渠道复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
                                 /** @enum {string} */
                                 review?: "PENDING";
                                 /** @enum {string} */
@@ -10930,6 +11054,17 @@ export interface operations {
                             }[];
                             /** @description 公司级全渠道统一读视图（仅 COMPANY 级，不含任何具名联系人 PII） */
                             unifiedContactMethods?: {
+                                /**
+                                 * Format: uuid
+                                 * @description 图片渠道复核目标 ID，须同时指定线索及类型
+                                 */
+                                imageReviewId?: string;
+                                /** @enum {string} */
+                                review?: "PENDING";
+                                /** @enum {string} */
+                                review_reason?: "IMAGE_OCR";
+                                /** @enum {string} */
+                                source?: "image_ocr";
                                 /** @enum {string} */
                                 scope: "PERSON" | "COMPANY";
                                 /** Format: uuid */

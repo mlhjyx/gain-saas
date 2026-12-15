@@ -1,3 +1,4 @@
+import type { operations } from '@gain-saas/engine-client';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -35,7 +36,8 @@ export interface MemberPublicSource {
   fetchedAt: string | null;
 }
 
-export interface MemberPublicCompanyChannel {
+type EngineChannel = NonNullable<operations['LeadController_leadPackage_v1']['responses'][200]['content']['application/json']['data']['company_channels']>[number];
+export interface MemberPublicCompanyChannel extends Pick<EngineChannel, 'review' | 'review_reason' | 'source' | 'imageReviewId' | 'outreach_mode'> {
   channel: string;
   value: string;
   status: string;
@@ -257,6 +259,10 @@ export function filterCompliantCompanyChannels(pkg: Record<string, unknown>): {
       channel,
       value,
       status: status || 'UNVERIFIED',
+      ...(ch.review === 'PENDING' ? { review: 'PENDING', review_reason: 'IMAGE_OCR', source: 'image_ocr' } : {}),
+      ...(followupUuid(ch.imageReviewId) ? { imageReviewId: followupUuid(ch.imageReviewId)! } : {}),
+      ...(['BLOCKED', 'PROFILE_VIEW_ONLY', 'MANUAL_DIRECT', 'AUTO_EMAIL_ELIGIBLE'].includes(String(ch.outreach_mode))
+        ? { outreach_mode: ch.outreach_mode as EngineChannel['outreach_mode'] } : {}),
       sourceUrl: safeHttpUrl(ch.source_url),
       phoneExt: safeText(ch.phone_ext) || null,
     });
@@ -332,9 +338,11 @@ export async function applyMemberLeadPackageAccess(
 
   const company = followupRecord(pkg.company);
   const buyerCompanyId = followupUuid(company?.canonical_company_id);
-  const assignment = await prisma.withWorkspace(tenant.workspaceId, (tx) =>
-    resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId, buyerCompanyId }),
-  );
+  const { assignment, mayReview } = await prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const assignment = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId, buyerCompanyId });
+    const mayReview = assignment.assigned && (await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId })).assigned;
+    return { assignment, mayReview };
+  });
 
   // 所有活跃成员继续可见合规公开公司渠道，但过滤可能误混入的个人邮箱（email_type === 'personal'）。
   const sanitizedCompanyChannels = recordRows(pkg.company_channels).filter(
@@ -362,6 +370,7 @@ export async function applyMemberLeadPackageAccess(
       ...(nextQualifiedDelivery ? { qualifiedDelivery: nextQualifiedDelivery } : {}),
       memberContactAccess: {
         assigned: assignment.assigned,
+        mayReviewImageContacts: mayReview,
         hasAssignedOwner: assignment.hasAssignedOwner,
         canAccessLead: assignment.canAccessLead,
         channelsRestrictedByAssignment: false,

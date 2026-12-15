@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import { pendingImagePoint } from '#/api/gainos';
+import ContactReview from './contact-review.vue';
 /**
  * 联系人（线索档案包 →「联系人」页签，原名「决策人」，2026-11-25 改名；联系人挖掘 M4）。
  *
@@ -55,6 +57,7 @@ import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
 import LeadPublishedNumbers from './lead-published-numbers.vue';
 import {
+  canDialCompanyPhone,
   canVerifyOrDraftContactPoint,
   contactEmailHref,
   contactPhoneHref,
@@ -326,6 +329,7 @@ const officialChannels = computed(() => {
   const seenSocials = new Set<string>();
 
   for (const ch of detail.value?.contactChannels ?? []) {
+    if (ch.channel === 'phone' ? !canDialCompanyPhone(ch) : ch.review || ch.status !== 'VALID' || ch.suppression?.suppressed) continue;
     const val = ch.value?.trim();
     if (!val) continue;
     if (ch.channel === 'email') {
@@ -351,6 +355,7 @@ const officialChannels = computed(() => {
   for (const pt of detail.value?.contactPoints ?? []) {
     const val = pt.value?.trim();
     if (!val) continue;
+    if (pt.kind === 'contact_form' ? pt.status !== 'VALID' : !canVerifyOrDraftContactPoint(pt.status)) continue;
     if (safePublicUrl(val) && !seenForms.has(val)) {
       seenForms.add(val);
       forms.push(val);
@@ -360,7 +365,7 @@ const officialChannels = computed(() => {
   for (const sb of switchboardContacts.value) {
     for (const pt of sb.contactPoints ?? []) {
       const val = pt.value?.trim();
-      if (!val || pt.status === 'INVALID') continue;
+      if (!val || pt.status === 'INVALID' || pendingImagePoint(pt)) continue;
       if (pt.type === 'email') {
         const key = val.toLowerCase();
         if (!seenEmails.has(key)) {
@@ -492,7 +497,7 @@ const socialChannelKinds = new Set(['facebook', 'instagram', 'linkedin', 'whatsa
 function pointHref(kind: string, point: CanonicalContactPoint, evidence: ContactEvidence[]): string {
   if (point.suppression?.suppressed) return '';
   // S-155：RISKY 地址允许查证和起草（实际发送仍由发送门复核）；BLOCKED / INVALID 仍禁用。
-  if (!canVerifyOrDraftContactPoint(point.status)) return '';
+  if (pendingImagePoint(point) || !canVerifyOrDraftContactPoint(point.status)) return '';
   if (socialChannelKinds.has(kind)) return publicSocialUrl(kind, point.value);
   if (!['VALID', 'RISKY'].includes(point.status?.toUpperCase() ?? '') ||
       (point.status === 'VALID' && evidence.some((row) => row.allowedActions != null && !row.allowedActions.includes('outreach')))) {
@@ -680,7 +685,7 @@ function channelGroups(contact: CanonicalContact) {
         suppression,
         tone: pointTone(point),
         value: point.value,
-        verifiable: point.type === 'email' && point.status !== 'BLOCKED' && !suppression?.suppressed,
+        verifiable: !pendingImagePoint(point) && point.type === 'email' && point.status !== 'BLOCKED' && !suppression?.suppressed,
         verifiedAt: point.verifiedAt ? formatDate(point.verifiedAt) : '',
       };
     }),
@@ -1063,7 +1068,11 @@ defineExpose({
                 <template #status>
                   <div class="grid gap-1.5">
                     <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <GsTag :tone="point.tone">{{ point.label }}</GsTag>
+                      <ContactReview v-if="point.point.pageLocation === 'image_ocr' && point.point.type === 'email' && point.point.status !== 'INVALID'"
+                        :lead-id="lead.lead_id" :target-id="point.id" :pending="pendingImagePoint(point.point)"
+                        :allowed="isAdmin && !point.suppression?.suppressed" kind="personal" :value="point.value" :status="point.point.status"
+                        @refresh="emit('published-updated')" />
+                      <GsTag v-else :tone="point.tone">{{ point.label }}</GsTag>
                       <GsTag v-if="point.point.alsoCompanyHotline" tone="info">{{ $t('gainosContactOverview.published.alsoHotline') }}</GsTag>
                       <span v-if="point.verifiedAt" class="text-xs tabular-nums text-[var(--gs-fg-muted)]">{{ point.verifiedAt }}</span>
                     </div>

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import CompanyReviewList from './company-review-list.vue';
 /**
  * 线索档案包整页（v3.0 ch07 P5b-08）：/leads/:leadId?tab=package|people|draft|outcomes
  * 四个 tab 各自可分享；顶部固定操作条（接受/拒绝/提升商机/去触达）。
@@ -65,7 +66,7 @@ import GsRadar from '#/components/gainos/ui/gs-radar.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 
-import { failureText, gainosApi, type LeadOutreachDraft } from '#/api/gainos';
+import { failureText, gainosApi, pendingImagePoint, type LeadOutreachDraft } from '#/api/gainos';
 import { usePendingAction } from '#/composables/use-pending-action';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
@@ -95,6 +96,7 @@ import {
 import { dimName, humanizeRationale, verdictLabel, verdictTone } from './judge-labels';
 import { leadQualificationBadges } from './qualification-reasons';
 import {
+  canDialCompanyPhone,
   canUseContactPoint,
   canVerifyOrDraftContactPoint,
   deliveredCompanyPackage,
@@ -674,7 +676,7 @@ async function loadInspectorContacts(options: { silent?: boolean } = {}): Promis
 
 const inspectorContactPreview = computed(() =>
   inspectorContacts.value.slice(0, 3).map((contact) => {
-    const points = contact.contactPoints ?? [];
+    const points = (contact.contactPoints ?? []).filter(pt => !pendingImagePoint(pt));
     const validEmail = points.find(
       (pt) => pt.type === 'email' && pt.status === 'VALID' && !pt.suppression?.suppressed,
     );
@@ -802,10 +804,11 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
   const lead = channelPackage.value;
   if (!lead || contactRestricted.value) return [];
   return (lead.company_channels ?? [])
-    .filter((item) => item.channel === kind && item.value)
+    .filter((item) => item.channel === kind && item.value && (kind === 'phone'
+      ? canDialCompanyPhone(item) : !item.review && item.status === 'VALID'))
     .map((item) => ({
       href:
-        !item.suppression?.suppressed && canVerifyOrDraftContactPoint(item.status)
+        !item.suppression?.suppressed && item.outreach_mode !== 'BLOCKED' && canVerifyOrDraftContactPoint(item.status)
           ? (kind === 'email' ? contactEmailHref(lead, item.value) : contactPhoneHref(item.value))
           : '',
       sourceUrl: safePublicUrl(item.source_url),
@@ -1746,6 +1749,7 @@ watch(leadId, () => {
           >
             <TabPane key="package" :tab="$t('gainos.leads.tab.package')">
               <div class="grid gap-4">
+                <CompanyReviewList v-if="!contactRestricted" :lead="pkg" :admin="isAdmin" @refresh="refreshContactChannels" />
                 <!-- 五维判据与雷达图（细线整合，告别通栏空旷大卡） -->
                 <section class="ld-panel" data-gs="judge-dimensions">
                   <div class="ld-panel__head">
@@ -1964,6 +1968,7 @@ watch(leadId, () => {
 
             <TabPane key="people" :tab="$t('gainos.leads.tab.people')">
               <div class="grid gap-5">
+                <CompanyReviewList v-if="!contactRestricted" :lead="pkg" :admin="isAdmin" @refresh="refreshContactChannels" />
                 <DecisionMakerCard
                   v-if="canReadNamedContacts"
                   ref="decisionMakerRef"
@@ -2441,8 +2446,10 @@ watch(leadId, () => {
             :draft="draftIsPreview ? null : draft"
             :is-admin="isAdmin"
             :pkg="channelPackage ?? pkg"
+            :show-company-review="tab !== 'package'"
             :qualified-lead-id="selectedQualification"
             :suppression-version="suppressionVersion"
+            @contact-reviewed="refreshContactChannels"
             @touches-updated="onTouchesUpdated"
           />
         </div>
