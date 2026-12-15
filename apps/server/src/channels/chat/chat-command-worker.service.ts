@@ -21,7 +21,7 @@ type ProcessResult = 'handled' | 'idle';
 @Injectable()
 export class ChatCommandWorkerService {
   private readonly logger = new Logger(ChatCommandWorkerService.name);
-  private unqueuedCursor: { updatedAt: Date; id: string } | null = null;
+  private unqueuedCursor: { updatedAtIsoUs: string; id: string } | null = null;
 
   constructor(
     private readonly whatsappGuard: WhatsappContentGuardService,

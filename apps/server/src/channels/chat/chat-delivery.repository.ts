@@ -852,16 +852,17 @@ export class ChatDeliveryRepository {
   }
 
   /**
-   * P1-04 可恢复兜底（无队头阻塞）：
+   * P1-04 可恢复兜底（无队头阻塞，无损微秒游标）：
    * - 扫描 SQL 与实际可入队条件严格一致（工作空间活跃且启用 WhatsApp/Chat、账号已连接、连接代次一致）；
-   * - 支持按 (updated_at, id) 滚动游标分页推进，即使少数记录瞬时失败也绝不阻塞后续有效命令。
+   * - 游标时间通过 PostgreSQL `to_char(... AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')` 以无损微秒文本往返，
+   *   彻底避免 JS Date 毫秒截断导致同毫秒多行游标停滞。
    */
   async reconcileUnqueuedAcceptedCommands(
     limit = 10,
-    cursor?: { updatedAt: Date; id: string } | null,
+    cursor?: { updatedAtIsoUs: string; id: string } | null,
   ): Promise<{
     items: Array<{ workspaceId: string; message: DeliveryMessageView; enqueued: boolean }>;
-    nextCursor: { updatedAt: Date; id: string } | null;
+    nextCursor: { updatedAtIsoUs: string; id: string } | null;
   }> {
     const { rows: candidates } = await this.database.query<{
       workspace_id: string;
@@ -872,7 +873,7 @@ export class ChatDeliveryRepository {
       actor_id: string;
       connection_generation: string | null;
       active_generation: string;
-      command_updated_at: Date;
+      cursor_updated_at_us: string;
     }>(`
       SELECT c.workspace_id,
              c.conversation_id,
@@ -882,7 +883,7 @@ export class ChatDeliveryRepository {
              c.actor_id,
              c.connection_generation::text,
              acc.connection_generation::text AS active_generation,
-             c.updated_at AS command_updated_at
+             to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at_us
         FROM channels.chat_commands AS c
         JOIN channels.workspace_bindings AS binding
           ON binding.workspace_id = c.workspace_id
@@ -912,7 +913,7 @@ export class ChatDeliveryRepository {
          )
        ORDER BY c.updated_at ASC, c.id ASC
        LIMIT $1
-    `, [limit, cursor?.updatedAt ?? null, cursor?.id ?? null]);
+    `, [limit, cursor?.updatedAtIsoUs ?? null, cursor?.id ?? null]);
 
     const items: Array<{ workspaceId: string; message: DeliveryMessageView; enqueued: boolean }> = [];
     for (const row of candidates) {
@@ -933,7 +934,7 @@ export class ChatDeliveryRepository {
     const last = candidates[candidates.length - 1];
     const nextCursor = candidates.length >= limit && last
       ? {
-          updatedAt: last.command_updated_at instanceof Date ? last.command_updated_at : new Date(last.command_updated_at),
+          updatedAtIsoUs: last.cursor_updated_at_us,
           id: last.command_id,
         }
       : null;
@@ -941,12 +942,12 @@ export class ChatDeliveryRepository {
   }
 
   /**
-   * P1-03 跨库终态持续对账（支持滚动游标分页 + 7 天窗口 + 覆盖投递终态与命令阶段终态）：
-   * 即使主库短暂不可用期间产生 >20 条终态且 Worker 重启丢失内存队列，仍能按 (updated_at, sync_id) 游标逐批推进补偿全部记录。
+   * P1-03 跨库终态持续对账（无损微秒滚动游标 + 7 天窗口 + 覆盖投递终态与命令阶段终态）：
+   * 游标时间使用 PostgreSQL 微秒 UTC 文本 `cursor_updated_at_us` 无损往返，彻底避免同毫秒多行游标停滞。
    */
   async listTerminalQuoteSyncCandidates(
     limit = 20,
-    cursor?: { updatedAt: Date; syncId: string } | null,
+    cursor?: { updatedAtIsoUs: string; syncId: string } | null,
   ): Promise<{
     rows: Array<{
       syncId: string;
@@ -956,9 +957,10 @@ export class ChatDeliveryRepository {
       deliveryStatus: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
       errorCode: string | null;
       updatedAt: Date;
+      cursorUpdatedAtUs: string;
       items: BridgeSendItemResult[];
     }>;
-    nextCursor: { updatedAt: Date; syncId: string } | null;
+    nextCursor: { updatedAtIsoUs: string; syncId: string } | null;
   }> {
     const { rows } = await this.database.query<{
       sync_id: string;
@@ -969,6 +971,7 @@ export class ChatDeliveryRepository {
       status: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
       error_code: string | null;
       updated_at: Date;
+      cursor_updated_at_us: string;
     }>(`
       WITH unified AS (
         SELECT d.id AS sync_id,
@@ -1004,12 +1007,13 @@ export class ChatDeliveryRepository {
               WHERE d.workspace_id = c.workspace_id AND d.command_id = c.id
            )
       )
-      SELECT sync_id, workspace_id, delivery_id, command_id, quote_dispatch_id, status, error_code, updated_at
+      SELECT sync_id, workspace_id, delivery_id, command_id, quote_dispatch_id, status, error_code, updated_at,
+             to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at_us
         FROM unified
        WHERE ($2::timestamptz IS NULL OR (updated_at, sync_id) > ($2::timestamptz, $3::uuid))
        ORDER BY updated_at ASC, sync_id ASC
        LIMIT $1
-    `, [limit, cursor?.updatedAt ?? null, cursor?.syncId ?? null]);
+    `, [limit, cursor?.updatedAtIsoUs ?? null, cursor?.syncId ?? null]);
 
     const result: Array<{
       syncId: string;
@@ -1019,6 +1023,7 @@ export class ChatDeliveryRepository {
       deliveryStatus: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
       errorCode: string | null;
       updatedAt: Date;
+      cursorUpdatedAtUs: string;
       items: BridgeSendItemResult[];
     }> = [];
 
@@ -1048,6 +1053,7 @@ export class ChatDeliveryRepository {
         deliveryStatus: row.status,
         errorCode: row.error_code,
         updatedAt: row.updated_at instanceof Date ? row.updated_at : new Date(row.updated_at),
+        cursorUpdatedAtUs: row.cursor_updated_at_us,
         items: itemRows.map((it) => ({
           itemIndex: it.item_index,
           kind: it.item_kind,
@@ -1060,7 +1066,7 @@ export class ChatDeliveryRepository {
     }
     const last = result[result.length - 1];
     const nextCursor = result.length >= limit && last
-      ? { updatedAt: last.updatedAt, syncId: last.syncId }
+      ? { updatedAtIsoUs: last.cursorUpdatedAtUs, syncId: last.syncId }
       : null;
     return { rows: result, nextCursor };
   }

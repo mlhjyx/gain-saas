@@ -61,11 +61,11 @@ export interface WhatsappGuardAuthorizeResult {
 }
 
 // 特殊折扣/客户专属特价：无论是否以问号结尾，均需管理员批准的单客报价版本。
-// 注意：保留 `%` 前后空格可选（兼容 `20%off`、`20% off`、`Discount: 20%`、`Discount: 12.5%`、`Discount of 20%.`），不在 `%` 后误用 `\b` 或 `(?!\w)`。
+// 注意：支持 `%` 前后空格可选、以及无冒号/无介词空格写法（`20%off`、`20% off`、`Discount 20%`、`Discount 12.5%`、`Discount: 20%`、`Discount: 12.5%`、`Discount of 20%.`）。
 const SPECIAL_DISCOUNT_PATTERNS: RegExp[] = [
   /(?:客户特价|(?:客户|买家)专(?:属|享)|协议特价|保密报价|独家(?:折扣|特价|报价)|特殊折扣|特批价|额外折扣|打[一二三四五六七八九\d]+(?:\.\d+)?折|(?:优惠|减免|折扣)\s*[:：为是]?\s*\d+(?:\.\d+)?\s*%)/iu,
   /\b(?:special\s+price|exclusive\s+price|customer[- ]only\s+price|confidential\s+price|buyer[- ]specific\s+(?:price|quote|terms?)|extra\s+discount|special\s+discount)\b/iu,
-  /(?:\b\d+(?:\.\d+)?\s*(?:%\s*(?:off|discount|rebate)\b|\s*(?:percent|pct)\s*(?:off|discount|rebate)\b)|\b(?:discount|rebate|price\s+cut)\s*(?:of|at|is|up\s+to|[:=–-])\s*\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b))/iu,
+  /(?:\b\d+(?:\.\d+)?\s*(?:%\s*(?:off|discount|rebate)\b|\s*(?:percent|pct)\s*(?:off|discount|rebate)\b)|\b(?:discount|rebate|price\s+cut)(?:\s*(?:[:=–-]\s*|\b(?:of|at|is|up\s+to)\s+)|\s+)\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b))/iu,
   /\b(?:give|offer|grant|apply|accept|approve)\s+(?:you\s+)?(?:a|an|our|the)?\s*(?:\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b)\s*)?(?:discount|rebate|price\s+cut|special\s+price)\b/iu,
 ];
 
@@ -111,10 +111,13 @@ const OUR_SIDE_ASSERTION_PATTERNS: RegExp[] = [
   /(?:我(?:们|司|厂)(?:的|可以|能|支持|保证|承诺|提供|有现货)|该型号(?:支持|采用|具备|功率|电压|频率|可达|通过)|现货|质保\s*\d+)/u,
 ];
 
-// 报价正文附加行中的受控商业条款关键词（禁止在已获批报价之外私自追加付款方式、账期、贸易条款、交期、有效期、质保、MOQ、价格或折扣；
-// 单独区分买方收货地址/目的港/联系人确认问句，避免误拦正常沟通）。
+// 报价正文附加句中的受控商业条款关键词（完整覆盖交期、运费/发货、付款、账期、贸易条款、有效期、质保、MOQ、价格与折扣）
 const QUOTE_CONTROLLED_EXTRA_TERM_RE =
-  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|delivery\s+(?:time|date|term|terms|schedule|in|within|by|on)|free\s+(?:delivery|shipping)|ship(?:ping|ment)?\s+(?:date|time|term|terms|schedule|in|within|by|on)|dispatch|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*%\s*off\b|(?:付款|账期|预付|定金|尾款|结算方式|贸易条款|有效期|质保|保修|起订量|交期|货期|发货(?:时间|日期)|交货(?:时间|日期)|折扣|特价|报价|单价|总价))/iu;
+  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|delivery|ship(?:ping|ment)?|dispatch|freight|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*%\s*off\b|(?:付款|账期|预付|定金|尾款|结算方式|贸易条款|有效期|质保|保修|起订量|交期|货期|发货|交货|运费|包邮|含运费|折扣|特价|报价|单价|总价))/iu;
+
+// 非物流地址类受控词：即便出现在以问号结尾的句子里，也绝不能享受物流地址询问豁免
+const QUOTE_NON_LOGISTICS_CONTROLLED_RE =
+  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|freight|free|included|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*(?:%|days?|weeks?|months?|hours?|years?)\b|(?:付款|账期|预付|定金|尾款|贸易条款|有效期|质保|保修|起订量|交期|货期|运费|包邮|含运费|免费|折扣|特价|报价|单价|总价))/iu;
 
 const LOGISTICS_INFO_CLARIFICATION_RE =
   /(?:\b(?:delivery|shipping)\s+(?:address|port|city|location|destination|details?|info|contact|consignee)\b|(?:收货地址|送货地址|目的港|收货人|收件信息))/iu;
@@ -374,22 +377,26 @@ export function verifyQuoteBodyIntegrity(input: {
   if (extraAnalysis.hasCommercialCommitment || extraAnalysis.hasSpecialDiscount) {
     return { matchesQuote: false, extraText, extraAnalysis };
   }
+  // P0-03：按单个句子逐句核验所有附加行；单句物流地址确认问句不会豁免同行其他句子（如 "Could you confirm the delivery address? Warranty: lifetime."）。
   for (const line of remainingLines) {
-    if (matchesVerifiedClientQuote(line, input.verifiedQuotedClientText)) continue;
-    if (QUOTE_CONTROLLED_EXTRA_TERM_RE.test(line)) {
-      // 允许纯买方物流信息确认问句（如 "Could you confirm the delivery address?"），前提是不含任何商业承诺或折扣
-      const lineAnalysis = analyzeWhatsappText(line, {
-        verifiedQuotedClientText: input.verifiedQuotedClientText,
-        attachmentCount: input.attachmentCount,
-      });
-      if (
-        lineAnalysis.isPureClarification &&
-        !lineAnalysis.requiresEvidenceOrQuote &&
-        LOGISTICS_INFO_CLARIFICATION_RE.test(line)
-      ) {
-        continue;
+    for (const sentence of splitSentences(line)) {
+      if (matchesVerifiedClientQuote(sentence, input.verifiedQuotedClientText)) continue;
+      if (QUOTE_CONTROLLED_EXTRA_TERM_RE.test(sentence)) {
+        const sentenceAnalysis = analyzeWhatsappText(sentence, {
+          verifiedQuotedClientText: input.verifiedQuotedClientText,
+          attachmentCount: input.attachmentCount,
+        });
+        const isAllowedLogisticsClarification =
+          sentenceAnalysis.sentences.length === 1 &&
+          sentenceAnalysis.isPureClarification &&
+          !sentenceAnalysis.requiresEvidenceOrQuote &&
+          LOGISTICS_INFO_CLARIFICATION_RE.test(sentence) &&
+          !QUOTE_NON_LOGISTICS_CONTROLLED_RE.test(sentence);
+        if (isAllowedLogisticsClarification) {
+          continue;
+        }
+        return { matchesQuote: false, extraText, extraAnalysis };
       }
-      return { matchesQuote: false, extraText, extraAnalysis };
     }
   }
   return { matchesQuote: true, extraText, extraAnalysis };

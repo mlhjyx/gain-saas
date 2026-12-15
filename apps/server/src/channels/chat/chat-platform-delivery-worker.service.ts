@@ -59,7 +59,7 @@ export class ChatPlatformDeliveryWorkerService {
     deviceSubmittedAt?: Date | null;
   }>();
   private lastQuoteReconcileAt = 0;
-  private quoteReconcileCursor: { updatedAt: Date; syncId: string } | null = null;
+  private quoteReconcileCursor: { updatedAtIsoUs: string; syncId: string } | null = null;
 
   constructor(
     private readonly whatsappGuard: WhatsappContentGuardService,
