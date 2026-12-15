@@ -6,7 +6,7 @@ import {
   CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT,
   UploadPostEngagementClient,
   UploadPostEngagementError,
-  classifyUpstreamError,
+  type UploadPostRateLimitInfo,
 } from '../engagement/upload-post-engagement.client.js';
 import { channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
@@ -37,19 +37,26 @@ function optionalUuid(value: unknown, name: string): string | null {
   return id;
 }
 
-function optionalDate(value: unknown, boundary: 'from' | 'to'): Date | null {
+function optionalDate(value: unknown, boundary: 'from' | 'to'): { date: Date; exclusive: boolean } | null {
   if (value === undefined || value === '') return null;
   if (typeof value !== 'string') throw publishBatchError(400, 'VALIDATION_ERROR', `${boundary} 日期格式无效`);
   const trimmed = value.trim();
-  const parsed = new Date(
-    DATE_ONLY.test(trimmed)
-      ? `${trimmed}T${boundary === 'from' ? '00:00:00.000Z' : '23:59:59.999Z'}`
-      : trimmed,
-  );
+  if (DATE_ONLY.test(trimmed)) {
+    const base = new Date(`${trimmed}T00:00:00.000Z`);
+    if (Number.isNaN(base.getTime())) {
+      throw publishBatchError(400, 'VALIDATION_ERROR', `${boundary} 日期格式无效`);
+    }
+    if (boundary === 'to') {
+      base.setUTCDate(base.getUTCDate() + 1);
+      return { date: base, exclusive: true };
+    }
+    return { date: base, exclusive: false };
+  }
+  const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) {
     throw publishBatchError(400, 'VALIDATION_ERROR', `${boundary} 日期格式无效`);
   }
-  return parsed;
+  return { date: parsed, exclusive: false };
 }
 
 function taskId(value: string): string {
@@ -101,8 +108,8 @@ export class PublishResultService {
     if (rawStatus && !ALLOWED_STATUS_FILTERS.has(rawStatus as PublishHistoryStatusFilter)) {
       throw publishBatchError(400, 'VALIDATION_ERROR', 'status 参数无效');
     }
-    const from = optionalDate(query.from, 'from');
-    const to = optionalDate(query.to, 'to');
+    const fromParsed = optionalDate(query.from, 'from');
+    const toParsed = optionalDate(query.to, 'to');
     const rawLimit = query.limit;
     const limit = rawLimit === undefined || rawLimit === '' ? defaultLimit
       : typeof rawLimit === 'string' && /^[1-9][0-9]{0,2}$/.test(rawLimit) ? Number(rawLimit) : Number.NaN;
@@ -116,8 +123,9 @@ export class PublishResultService {
       provider,
       accountId,
       status: rawStatus as PublishHistoryStatusFilter | null,
-      from,
-      to,
+      from: fromParsed?.date ?? null,
+      to: toParsed?.date ?? null,
+      toExclusive: toParsed?.exclusive ?? false,
       cursor,
       limit,
     }));
@@ -176,22 +184,16 @@ export class PublishResultService {
     let promoted = false;
     const current = await this.tenantWrite.run(actor, async (client) => {
       if (result?.kind === 'succeeded') {
-        await this.repository.promote(client, workspaceId, id, userId, original, result.referenceCiphertext, result.publicUrl ?? null);
-        promoted = true;
+        promoted = await this.repository.promote(
+          client, workspaceId, id, userId, original, result.referenceCiphertext, result.publicUrl ?? null,
+        );
       }
       const task = await this.repository.get(workspaceId, id, client);
       if (!task) throw publishBatchNotFound();
       return task;
     }, access);
     if (promoted) {
-      await this.audit?.record({
-        realm: 'tenant',
-        actorId: userId,
-        workspaceId,
-        action: 'publish_task.reconciled',
-        target: id,
-        detail: { provider: original.provider },
-      });
+      await this.recordAudit(workspaceId, userId, 'publish_task.reconciled', id, { provider: original.provider });
     }
     if (current.status === 'succeeded') {
       const [hydrated] = await this.hydrateTaskActors(workspaceId, [current]);
@@ -212,14 +214,7 @@ export class PublishResultService {
     }, { requireAdmin: false, disabled: publishBatchNotFound });
 
     if (!outcome.alreadyCancelled) {
-      await this.audit?.record({
-        realm: 'tenant',
-        actorId: userId,
-        workspaceId,
-        action: 'publish_task.withdrawn',
-        target: id,
-        detail: { provider: outcome.task.provider },
-      });
+      await this.recordAudit(workspaceId, userId, 'publish_task.withdrawn', id, { provider: outcome.task.provider });
     }
     const [hydrated] = await this.hydrateTaskActors(workspaceId, [outcome.task]);
     return hydrated!;
@@ -236,74 +231,58 @@ export class PublishResultService {
     const prepared = await this.tenantWrite.run(actor, async (client, binding) => {
       return this.repository.beginDeleteTask(client, workspaceId, id, userId, binding.actorRole === 'admin');
     }, access);
-    if (prepared.kind === 'already_deleted') {
+    if (prepared.kind === 'already_deleted' || prepared.kind === 'in_progress') {
       const [hydrated] = await this.hydrateTaskActors(workspaceId, [prepared.task]);
       return hydrated!;
     }
 
+    const { target } = prepared;
     if (!this.uploadPostClient) {
-      await this.tenantWrite.run(actor, (client) => this.repository.failDeleteTask(client, workspaceId, id, 'CHANNEL_PROVIDER_UNAVAILABLE'), access)
-        .catch(() => undefined);
+      await this.tenantWrite.run(
+        actor,
+        (client) => this.repository.failDeleteTask(client, workspaceId, id, 'CHANNEL_PROVIDER_UNAVAILABLE', target.deletingVersion),
+        access,
+      ).catch(() => undefined);
       throw publishBatchError(503, 'CHANNEL_PROVIDER_UNAVAILABLE', '渠道删除服务暂未配置');
     }
 
-    const { target } = prepared;
-    let outcome: 'deleted' | 'deleted_missing' | null = null;
-    let failureStatus = 503;
-    let failureCode = 'UPSTREAM_UNAVAILABLE';
-    let failureMessage = '暂时无法连接平台完成删帖，请稍后重试';
-
+    let classification: UnpublishClassification;
     try {
       const reply = await this.uploadPostClient.unpublishPost({
         platform: target.provider,
         user: target.profileUsername,
         postId: target.upstreamPostId,
       }, AbortSignal.timeout(deleteTimeoutMs));
-
-      if (reply.status >= 200 && reply.status < 300 && reply.body.success !== false) {
-        outcome = 'deleted';
-      } else {
-        const classified = classifyUpstreamError(reply.status, reply.body, reply.rateLimit);
-        if (classified.code === 'UPSTREAM_POST_NOT_FOUND') {
-          outcome = 'deleted_missing';
-        } else {
-          failureCode = classified.code;
-          failureStatus = classified.status >= 400 && classified.status < 600 ? classified.status : 502;
-          failureMessage = deleteFailureMessage(classified.code);
-        }
-      }
+      classification = classifyUnpublishResponse(reply.status, reply.body, reply.rateLimit);
     } catch (error) {
       if (error instanceof UploadPostEngagementError) {
-        failureCode = error.code;
-        failureStatus = error.status >= 400 && error.status < 600 ? error.status : 503;
-        failureMessage = deleteFailureMessage(error.code);
+        const httpStatus = error.status === 401 ? 409 : error.status >= 400 && error.status < 600 ? error.status : 503;
+        classification = { kind: 'failed', httpStatus, code: error.code };
+      } else {
+        classification = { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
       }
     }
 
-    if (outcome) {
-      const updated = await this.tenantWrite.run(
+    if (classification.kind === 'deleted' || classification.kind === 'deleted_missing') {
+      const outcome = classification.kind;
+      const completed = await this.tenantWrite.run(
         actor,
-        (client) => this.repository.completeDeleteTask(client, workspaceId, id, userId, outcome!),
+        (client) => this.repository.completeDeleteTask(client, workspaceId, id, userId, outcome, target.deletingVersion),
         access,
       );
-      await this.audit?.record({
-        realm: 'tenant',
-        actorId: userId,
-        workspaceId,
-        action: 'publish_task.deleted',
-        target: id,
-        detail: { provider: target.provider, outcome },
-      });
-      const [hydrated] = await this.hydrateTaskActors(workspaceId, [updated]);
+      if (completed.applied) {
+        await this.recordAudit(workspaceId, userId, 'publish_task.deleted', id, { provider: target.provider, outcome });
+      }
+      const [hydrated] = await this.hydrateTaskActors(workspaceId, [completed.task]);
       return hydrated!;
     }
 
     await this.tenantWrite.run(
       actor,
-      (client) => this.repository.failDeleteTask(client, workspaceId, id, failureCode),
+      (client) => this.repository.failDeleteTask(client, workspaceId, id, classification.code, target.deletingVersion),
       access,
     ).catch(() => undefined);
-    throw publishBatchError(failureStatus, failureCode, failureMessage);
+    throw publishBatchError(classification.httpStatus, classification.code, deleteFailureMessage(classification.code));
   }
 
   /**
@@ -324,17 +303,28 @@ export class PublishResultService {
     }, { requireAdmin: false, disabled: publishBatchNotFound });
 
     if (result.changed) {
-      await this.audit?.record({
-        realm: 'tenant',
-        actorId: userId,
+      await this.recordAudit(
         workspaceId,
-        action: deleted ? 'publish_task.marked_deleted' : 'publish_task.unmarked_deleted',
-        target: id,
-        detail: { provider: result.task.provider },
-      });
+        userId,
+        deleted ? 'publish_task.marked_deleted' : 'publish_task.unmarked_deleted',
+        id,
+        { provider: result.task.provider },
+      );
     }
     const [hydrated] = await this.hydrateTaskActors(workspaceId, [result.task]);
     return hydrated!;
+  }
+
+  private async recordAudit(
+    workspaceId: string,
+    actorId: string,
+    action: string,
+    target: string,
+    detail: Record<string, unknown>,
+  ) {
+    await this.audit?.record({ realm: 'tenant', actorId, workspaceId, action, target, detail }, () => {
+      this.logger.warn(`租户审计写入失败 action=${action} workspace=${workspaceId} target=${target}`);
+    });
   }
 
   private async hydrateTaskActors<T extends {
@@ -380,6 +370,85 @@ export class PublishResultService {
       throw publishBatchError(503, 'CHANNEL_STORAGE_UNAVAILABLE', '渠道分发记录暂不可用');
     }
   }
+}
+
+type UnpublishClassification =
+  | { kind: 'deleted' }
+  | { kind: 'deleted_missing' }
+  | { kind: 'failed'; httpStatus: number; code: string };
+
+const PENDING_UNPUBLISH_STATUSES = new Set(['pending', 'queued', 'processing', 'in_progress']);
+const POST_NOT_FOUND_CODES = new Set(['facebook_object_not_found', 'post_not_found', 'not_found']);
+const POST_NOT_FOUND_TEXT_RE = /\b(?:not\s+found|does\s+not\s+exist|already\s+deleted|no\s+post\s+found|unknown\s+post)\b/i;
+
+/**
+ * R3 专用删帖返回分类（不与通用互动错误分类混用）：
+ * 1. 先判鉴权/授权失效、403、限流，杜绝把 401/403 误标为已删除，且上游 401 转为 409 防止浏览器误判登录失效；
+ * 2. 仅在 200 且 body.success === true 且非 pending 时判 deleted；
+ * 3. 仅在 404 且具备明确原帖不存在证据（错误码或明确说明）时判 deleted_missing；
+ * 4. 空正文、非 JSON、pending 或未知状态全部归为可恢复失败。
+ */
+export function classifyUnpublishResponse(
+  status: number,
+  body: Readonly<Record<string, unknown>>,
+  _rateLimit?: UploadPostRateLimitInfo,
+): UnpublishClassification {
+  const rawCode = typeof body.error_code === 'string'
+    ? body.error_code
+    : typeof body.code === 'string' ? body.code : '';
+  const upstreamCode = rawCode.trim().toLowerCase();
+
+  if (
+    status === 401
+    || body.reauth_required === true
+    || body.needs_reconnect === true
+    || upstreamCode === 'facebook_reconnect_required'
+    || upstreamCode === 'x_reconnect_required'
+    || upstreamCode === 'x_reauth_required'
+    || upstreamCode === 'account_reauth_required'
+  ) {
+    const code = upstreamCode === 'x_reconnect_required' || upstreamCode === 'x_reauth_required'
+      ? 'X_RECONNECT_REQUIRED'
+      : 'ACCOUNT_REAUTH_REQUIRED';
+    return { kind: 'failed', httpStatus: 409, code };
+  }
+
+  if (status === 403) {
+    return { kind: 'failed', httpStatus: 403, code: 'UPSTREAM_ACTION_FORBIDDEN' };
+  }
+
+  if (
+    status === 429
+    || upstreamCode === 'x_daily_write_limit'
+    || upstreamCode === 'facebook_rate_limited'
+    || upstreamCode === 'x_rate_limited'
+  ) {
+    return {
+      kind: 'failed',
+      httpStatus: 429,
+      code: upstreamCode === 'x_daily_write_limit' ? 'X_DAILY_WRITE_LIMIT' : 'UPSTREAM_RATE_LIMITED',
+    };
+  }
+
+  if (status === 200 && body.success === true) {
+    const bodyStatus = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+    if (!bodyStatus || !PENDING_UNPUBLISH_STATUSES.has(bodyStatus)) {
+      return { kind: 'deleted' };
+    }
+    return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+  }
+
+  if (status === 404) {
+    const detailText = [body.message, body.error, body.detail]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .join(' ');
+    if (POST_NOT_FOUND_CODES.has(upstreamCode) || POST_NOT_FOUND_TEXT_RE.test(detailText)) {
+      return { kind: 'deleted_missing' };
+    }
+    return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+  }
+
+  return { kind: 'failed', httpStatus: status >= 500 ? 503 : 502, code: 'UPSTREAM_UNAVAILABLE' };
 }
 
 function deleteFailureMessage(code: string): string {

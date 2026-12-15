@@ -39,13 +39,13 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS publish_tasks_workspace_actor_created_idx
-  ON channels.publish_tasks (workspace_id, actor_id, created_at DESC, id);
+  ON channels.publish_tasks (workspace_id, actor_id, created_at DESC, id DESC);
 
 CREATE INDEX IF NOT EXISTS publish_tasks_workspace_provider_created_idx
-  ON channels.publish_tasks (workspace_id, provider, created_at DESC, id);
+  ON channels.publish_tasks (workspace_id, provider, created_at DESC, id DESC);
 
 CREATE INDEX IF NOT EXISTS publish_tasks_workspace_status_created_idx
-  ON channels.publish_tasks (workspace_id, status, created_at DESC, id);
+  ON channels.publish_tasks (workspace_id, status, created_at DESC, id DESC);
 
 CREATE INDEX IF NOT EXISTS publish_tasks_workspace_deleted_idx
   ON channels.publish_tasks (workspace_id, deleted_at)

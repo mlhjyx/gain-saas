@@ -410,7 +410,9 @@ function normalizeCountryList(raw: unknown, label: string): readonly string[] | 
   if (unique.length > MAX_FACEBOOK_TARGET_COUNTRIES) {
     throw platformConstraint(`${label} 最多选择 ${MAX_FACEBOOK_TARGET_COUNTRIES} 个国家`);
   }
-  return unique.length ? unique : undefined;
+  if (!unique.length) return undefined;
+  unique.sort();
+  return unique;
 }
 
 function normalizeFacebookSponsorId(raw: unknown): string | undefined {
@@ -593,14 +595,6 @@ function tiktokOptions(value: unknown): PlatformOptions {
   for (const key of ['disableComment', 'disableDuet', 'disableStitch', 'isAiGenerated',
     'brandContent', 'brandOrganic'] as const) {
     if (typeof source[key] === 'boolean') normalized[key] = source[key];
-  }
-  if (typeof source.form !== 'string') {
-    // 旧请求（不带 form）保持历史归一化结果与幂等摘要，避免升级后同 key 重放 409。
-    normalized.privacyLevel = (normalized.privacyLevel as string | undefined) ?? 'PUBLIC_TO_EVERYONE';
-    normalized.disableComment = normalized.disableComment === true;
-    normalized.disableDuet = normalized.disableDuet === true;
-    normalized.disableStitch = normalized.disableStitch === true;
-    normalized.isAiGenerated = normalized.isAiGenerated === true;
   }
   return normalized;
 }

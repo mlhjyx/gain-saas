@@ -153,11 +153,6 @@ export class PostAnalyticsService {
     if (!target || target.provider !== 'x') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 X 发布记录');
     }
-    if (target.isDeleted) {
-      throw new HttpException({
-        error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
-      }, 409);
-    }
     const cached = readCachedXEngagementBucket(target, kind);
     const nextSyncAllowedAt = cached.cachedAt && (Date.now() - cached.cachedAt.getTime()) < X_ENGAGEMENTS_CACHE_TTL_MS
       ? new Date(cached.cachedAt.getTime() + X_ENGAGEMENTS_CACHE_TTL_MS).toISOString()

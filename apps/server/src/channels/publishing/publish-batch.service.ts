@@ -53,14 +53,14 @@ export class PublishBatchService {
     const hash = publishBatchRequestHash(intent);
     const requestHash = evidenceDraftId ? createHash('sha256').update(hash + ':' + evidenceDraftId).digest('hex') : hash;
     const early = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
-    if (early) return early;
+    if (early) return this.hydrateBatchActors(actor.workspaceId, early);
 
     // Check storage outside the short database transaction. Existing receipts remain readable during an outage.
     try {
       await this.readiness.requirePublishingReady(actor.workspaceId);
     } catch (error) {
       const raced = this.replay(await this.read(() => this.repository.findByKey(actor.workspaceId, keyHash)), requestHash);
-      if (raced) return raced;
+      if (raced) return this.hydrateBatchActors(actor.workspaceId, raced);
       throw error;
     }
 
@@ -135,6 +135,8 @@ export class PublishBatchService {
           taskCount: created.batch.summary.total,
           providers: [...new Set(created.batch.tasks.map((task) => task.provider))],
         },
+      }, () => {
+        this.logger.warn(`租户审计写入失败 action=publish_batch.created workspace=${actor.workspaceId} target=${created.batch.batchId}`);
       });
     }
     return this.hydrateBatchActors(actor.workspaceId, created.batch);
@@ -236,7 +238,7 @@ export class PublishBatchService {
       const token = await this.signer.mint({
         subjectId: actor.userId,
         workspaceId: actor.workspaceId,
-        roles: ['saas-admin'],
+        roles: ['saas-member'],
       });
       const response = await fetch(new URL('/api/v1/companies', this.appConfig.ENGINE_ORIGIN), {
         headers: { authorization: `Bearer ${token}` },
