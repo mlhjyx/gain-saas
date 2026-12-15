@@ -584,25 +584,38 @@ export class ChatDeliveryRepository {
     commandId: string | null,
     items: ReadonlyArray<PrecreateDeliveryItemInput>,
   ): Promise<void> {
-    for (const item of items) {
-      await this.database.query(`
-        INSERT INTO channels.chat_platform_delivery_items
-          (id, workspace_id, delivery_id, command_id, item_index, item_kind,
-           command_attachment_id, filename, mime_type, sha256, status)
-        VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, 'submitting')
-        ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
-      `, [
-        workspaceId,
-        deliveryId,
-        commandId,
-        item.itemIndex,
-        item.itemKind,
-        item.commandAttachmentId ?? null,
-        item.filename ?? null,
-        item.mimeType ?? null,
-        item.sha256 ?? null,
-      ]);
-    }
+    const planSnapshot = items.map((item) => ({
+      itemIndex: item.itemIndex,
+      itemKind: item.itemKind,
+      commandAttachmentId: item.commandAttachmentId ?? null,
+    }));
+    await this.database.transaction(async (client) => {
+      await client.query(`
+        UPDATE channels.chat_platform_deliveries
+           SET planned_item_plan_json = $3::jsonb,
+               updated_at = now()
+         WHERE workspace_id = $1 AND id = $2
+      `, [workspaceId, deliveryId, JSON.stringify(planSnapshot)]);
+      for (const item of items) {
+        await client.query(`
+          INSERT INTO channels.chat_platform_delivery_items
+            (id, workspace_id, delivery_id, command_id, item_index, item_kind,
+             command_attachment_id, filename, mime_type, sha256, status)
+          VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, 'submitting')
+          ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
+        `, [
+          workspaceId,
+          deliveryId,
+          commandId,
+          item.itemIndex,
+          item.itemKind,
+          item.commandAttachmentId ?? null,
+          item.filename ?? null,
+          item.mimeType ?? null,
+          item.sha256 ?? null,
+        ]);
+      }
+    });
   }
 
   /**
@@ -839,13 +852,17 @@ export class ChatDeliveryRepository {
   }
 
   /**
-   * P1-04 可恢复兜底：扫描近期已 accepted 且 Chatwoot 出站消息已投影但尚未入队设备投递的命令，幂等补建投递。
+   * P1-04 可恢复兜底（无队头阻塞）：
+   * - 扫描 SQL 与实际可入队条件严格一致（工作空间活跃且启用 WhatsApp/Chat、账号已连接、连接代次一致）；
+   * - 支持按 (updated_at, id) 滚动游标分页推进，即使少数记录瞬时失败也绝不阻塞后续有效命令。
    */
-  async reconcileUnqueuedAcceptedCommands(limit = 10): Promise<Array<{
-    workspaceId: string;
-    message: DeliveryMessageView;
-    enqueued: boolean;
-  }>> {
+  async reconcileUnqueuedAcceptedCommands(
+    limit = 10,
+    cursor?: { updatedAt: Date; id: string } | null,
+  ): Promise<{
+    items: Array<{ workspaceId: string; message: DeliveryMessageView; enqueued: boolean }>;
+    nextCursor: { updatedAt: Date; id: string } | null;
+  }> {
     const { rows: candidates } = await this.database.query<{
       workspace_id: string;
       conversation_id: string;
@@ -855,6 +872,7 @@ export class ChatDeliveryRepository {
       actor_id: string;
       connection_generation: string | null;
       active_generation: string;
+      command_updated_at: Date;
     }>(`
       SELECT c.workspace_id,
              c.conversation_id,
@@ -863,13 +881,20 @@ export class ChatDeliveryRepository {
              c.id AS command_id,
              c.actor_id,
              c.connection_generation::text,
-             acc.connection_generation::text AS active_generation
+             acc.connection_generation::text AS active_generation,
+             c.updated_at AS command_updated_at
         FROM channels.chat_commands AS c
+        JOIN channels.workspace_bindings AS binding
+          ON binding.workspace_id = c.workspace_id
+         AND binding.status = 'active'
+         AND binding.personal_whatsapp_enabled
+         AND binding.chat_provisioning_state = 'active'
         JOIN channels.chat_conversations AS conv
           ON conv.workspace_id = c.workspace_id AND conv.id = c.conversation_id
         JOIN channels.channel_accounts AS acc
           ON acc.workspace_id = conv.workspace_id AND acc.id = conv.channel_account_id
          AND acc.provider = 'whatsapp' AND acc.status = 'connected' AND acc.unbound_at IS NULL
+         AND (c.connection_generation IS NULL OR c.connection_generation = acc.connection_generation)
         JOIN channels.chat_messages AS m
           ON m.workspace_id = c.workspace_id
          AND m.conversation_id = c.conversation_id
@@ -879,16 +904,17 @@ export class ChatDeliveryRepository {
        WHERE c.status = 'accepted'
          AND c.upstream_message_id IS NOT NULL
          AND c.updated_at >= now() - interval '24 hours'
+         AND ($2::timestamptz IS NULL OR (c.updated_at, c.id) > ($2::timestamptz, $3::uuid))
          AND NOT EXISTS (
            SELECT 1 FROM channels.chat_platform_deliveries AS d
             WHERE d.workspace_id = c.workspace_id
               AND (d.message_id = m.id OR d.source_event_id = ('chatwoot:message:' || m.chatwoot_message_id::text))
          )
-       ORDER BY c.updated_at ASC
+       ORDER BY c.updated_at ASC, c.id ASC
        LIMIT $1
-    `, [limit]);
+    `, [limit, cursor?.updatedAt ?? null, cursor?.id ?? null]);
 
-    const results: Array<{ workspaceId: string; message: DeliveryMessageView; enqueued: boolean }> = [];
+    const items: Array<{ workspaceId: string; message: DeliveryMessageView; enqueued: boolean }> = [];
     for (const row of candidates) {
       const reconciled = await this.reconcileEarlyProjectedOutgoingMessage({
         workspaceId: row.workspace_id,
@@ -901,52 +927,92 @@ export class ChatDeliveryRepository {
         activeGeneration: Number(row.active_generation),
       }).catch(() => null);
       if (reconciled) {
-        results.push({ workspaceId: row.workspace_id, message: reconciled.message, enqueued: reconciled.enqueued });
+        items.push({ workspaceId: row.workspace_id, message: reconciled.message, enqueued: reconciled.enqueued });
       }
     }
-    return results;
+    const last = candidates[candidates.length - 1];
+    const nextCursor = candidates.length >= limit && last
+      ? {
+          updatedAt: last.command_updated_at instanceof Date ? last.command_updated_at : new Date(last.command_updated_at),
+          id: last.command_id,
+        }
+      : null;
+    return { items, nextCursor };
   }
 
   /**
-   * P1-03 跨库终态对账：列出近期已进入终态且关联报价发送记录的渠道投递，供 Worker 幂等补偿主库。
+   * P1-03 跨库终态持续对账（支持滚动游标分页 + 7 天窗口 + 覆盖投递终态与命令阶段终态）：
+   * 即使主库短暂不可用期间产生 >20 条终态且 Worker 重启丢失内存队列，仍能按 (updated_at, sync_id) 游标逐批推进补偿全部记录。
    */
-  async listRecentTerminalQuoteDeliveries(limit = 20): Promise<Array<{
-    workspaceId: string;
-    commandId: string;
-    quoteDispatchId: string;
-    deliveryStatus: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
-    errorCode: string | null;
-    updatedAt: Date;
-    items: BridgeSendItemResult[];
-  }>> {
+  async listTerminalQuoteSyncCandidates(
+    limit = 20,
+    cursor?: { updatedAt: Date; syncId: string } | null,
+  ): Promise<{
+    rows: Array<{
+      syncId: string;
+      workspaceId: string;
+      commandId: string;
+      quoteDispatchId: string;
+      deliveryStatus: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
+      errorCode: string | null;
+      updatedAt: Date;
+      items: BridgeSendItemResult[];
+    }>;
+    nextCursor: { updatedAt: Date; syncId: string } | null;
+  }> {
     const { rows } = await this.database.query<{
+      sync_id: string;
       workspace_id: string;
-      delivery_id: string;
+      delivery_id: string | null;
       command_id: string;
       quote_dispatch_id: string;
       status: 'submitted' | 'partially_submitted' | 'failed' | 'action_required' | 'result_unknown';
       error_code: string | null;
       updated_at: Date;
     }>(`
-      SELECT d.workspace_id,
-             d.id AS delivery_id,
-             c.id AS command_id,
-             c.quote_dispatch_id,
-             d.status,
-             d.error_code,
-             d.updated_at
-        FROM channels.chat_platform_deliveries AS d
-        JOIN channels.chat_commands AS c
-          ON c.workspace_id = d.workspace_id
-         AND c.id = d.command_id
-       WHERE c.quote_dispatch_id IS NOT NULL
-         AND d.status IN ('submitted', 'partially_submitted', 'failed', 'action_required', 'result_unknown')
-         AND d.updated_at >= now() - interval '15 minutes'
-       ORDER BY d.updated_at DESC
+      WITH unified AS (
+        SELECT d.id AS sync_id,
+               d.workspace_id,
+               d.id AS delivery_id,
+               c.id AS command_id,
+               c.quote_dispatch_id,
+               d.status,
+               d.error_code,
+               d.updated_at
+          FROM channels.chat_platform_deliveries AS d
+          JOIN channels.chat_commands AS c
+            ON c.workspace_id = d.workspace_id
+           AND c.id = d.command_id
+         WHERE c.quote_dispatch_id IS NOT NULL
+           AND d.status IN ('submitted', 'partially_submitted', 'failed', 'action_required', 'result_unknown')
+           AND d.updated_at >= now() - interval '7 days'
+        UNION ALL
+        SELECT c.id AS sync_id,
+               c.workspace_id,
+               NULL::uuid AS delivery_id,
+               c.id AS command_id,
+               c.quote_dispatch_id,
+               c.status,
+               c.error_code,
+               c.updated_at
+          FROM channels.chat_commands AS c
+         WHERE c.quote_dispatch_id IS NOT NULL
+           AND c.status IN ('failed', 'result_unknown')
+           AND c.updated_at >= now() - interval '7 days'
+           AND NOT EXISTS (
+             SELECT 1 FROM channels.chat_platform_deliveries AS d
+              WHERE d.workspace_id = c.workspace_id AND d.command_id = c.id
+           )
+      )
+      SELECT sync_id, workspace_id, delivery_id, command_id, quote_dispatch_id, status, error_code, updated_at
+        FROM unified
+       WHERE ($2::timestamptz IS NULL OR (updated_at, sync_id) > ($2::timestamptz, $3::uuid))
+       ORDER BY updated_at ASC, sync_id ASC
        LIMIT $1
-    `, [limit]);
+    `, [limit, cursor?.updatedAt ?? null, cursor?.syncId ?? null]);
 
     const result: Array<{
+      syncId: string;
       workspaceId: string;
       commandId: string;
       quoteDispatchId: string;
@@ -957,20 +1023,25 @@ export class ChatDeliveryRepository {
     }> = [];
 
     for (const row of rows) {
-      const { rows: itemRows } = await this.database.query<{
-        item_index: number;
-        item_kind: 'text' | 'image' | 'audio' | 'video' | 'document';
-        filename: string | null;
-        status: 'submitted' | 'failed' | 'result_unknown' | 'not_attempted';
-        platform_message_id: string | null;
-        error_code: string | null;
-      }>(`
-        SELECT item_index, item_kind, filename, status, platform_message_id, error_code
-          FROM channels.chat_platform_delivery_items
-         WHERE workspace_id = $1 AND delivery_id = $2
-         ORDER BY item_index ASC
-      `, [row.workspace_id, row.delivery_id]);
+      const itemRows = row.delivery_id
+        ? (
+            await this.database.query<{
+              item_index: number;
+              item_kind: 'text' | 'image' | 'audio' | 'video' | 'document';
+              filename: string | null;
+              status: 'submitted' | 'failed' | 'result_unknown' | 'not_attempted';
+              platform_message_id: string | null;
+              error_code: string | null;
+            }>(`
+              SELECT item_index, item_kind, filename, status, platform_message_id, error_code
+                FROM channels.chat_platform_delivery_items
+               WHERE workspace_id = $1 AND delivery_id = $2
+               ORDER BY item_index ASC
+            `, [row.workspace_id, row.delivery_id])
+          ).rows
+        : [];
       result.push({
+        syncId: row.sync_id,
         workspaceId: row.workspace_id,
         commandId: row.command_id,
         quoteDispatchId: row.quote_dispatch_id,
@@ -987,7 +1058,11 @@ export class ChatDeliveryRepository {
         })),
       });
     }
-    return result;
+    const last = result[result.length - 1];
+    const nextCursor = result.length >= limit && last
+      ? { updatedAt: last.updatedAt, syncId: last.syncId }
+      : null;
+    return { rows: result, nextCursor };
   }
 
   async commandAttachmentsForCleanup(workspaceId: string, commandId: string): Promise<CommandAttachment[]> {

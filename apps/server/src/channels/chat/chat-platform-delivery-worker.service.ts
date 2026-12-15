@@ -59,6 +59,7 @@ export class ChatPlatformDeliveryWorkerService {
     deviceSubmittedAt?: Date | null;
   }>();
   private lastQuoteReconcileAt = 0;
+  private quoteReconcileCursor: { updatedAt: Date; syncId: string } | null = null;
 
   constructor(
     private readonly whatsappGuard: WhatsappContentGuardService,
@@ -104,9 +105,10 @@ export class ChatPlatformDeliveryWorkerService {
     }
     await this.flushPendingQuoteSyncs();
     const nowMs = Date.now();
-    if (nowMs - this.lastQuoteReconcileAt >= 30_000) {
+    // 有未扫完游标时每 tick 持续分页推进；扫完一轮后隔 30 秒重新从头巡检。
+    if (this.quoteReconcileCursor !== null || nowMs - this.lastQuoteReconcileAt >= 30_000) {
       this.lastQuoteReconcileAt = nowMs;
-      await this.reconcileRecentTerminalQuoteDeliveries();
+      await this.reconcileTerminalQuoteSyncCandidates();
     }
     const heartbeat = setInterval(() => { void this.repository.renewLeases(workerId).catch(() => undefined); }, 15_000);
     try {
@@ -533,19 +535,29 @@ export class ChatPlatformDeliveryWorkerService {
     }
   }
 
-  private async reconcileRecentTerminalQuoteDeliveries(): Promise<void> {
-    const rows = await this.repository.listRecentTerminalQuoteDeliveries(20).catch(() => []);
-    for (const row of rows) {
+  private async reconcileTerminalQuoteSyncCandidates(): Promise<void> {
+    const page = await this.repository.listTerminalQuoteSyncCandidates(20, this.quoteReconcileCursor).catch(() => null);
+    if (!page) return;
+    let allSucceeded = true;
+    for (const row of page.rows) {
       const quoteState = mapDeliveryStatusToQuoteState(row.deliveryStatus);
-      await this.whatsappGuard.syncQuoteDispatchFromWorker({
-        workspaceId: row.workspaceId,
-        channelCommandId: row.commandId,
-        dispatchId: row.quoteDispatchId,
-        state: quoteState,
-        deliveryItems: row.items.length > 0 ? row.items : undefined,
-        lastFailureCode: row.deliveryStatus === 'submitted' ? null : row.errorCode,
-        deviceSubmittedAt: row.deliveryStatus === 'submitted' ? row.updatedAt : null,
-      }).catch(() => undefined);
+      try {
+        await this.whatsappGuard.syncQuoteDispatchFromWorker({
+          workspaceId: row.workspaceId,
+          channelCommandId: row.commandId,
+          dispatchId: row.quoteDispatchId,
+          state: quoteState,
+          deliveryItems: row.items.length > 0 ? row.items : undefined,
+          lastFailureCode: row.deliveryStatus === 'submitted' ? null : row.errorCode,
+          deviceSubmittedAt: row.deliveryStatus === 'submitted' ? row.updatedAt : null,
+        });
+      } catch {
+        allSucceeded = false;
+        break;
+      }
+    }
+    if (allSucceeded) {
+      this.quoteReconcileCursor = page.nextCursor;
     }
   }
 

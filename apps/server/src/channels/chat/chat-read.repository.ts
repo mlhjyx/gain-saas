@@ -451,8 +451,10 @@ export class ChatReadRepository {
         conversation_id: string;
         message_id: string;
         status: string;
+        planned_item_plan_json: unknown;
       }>(`
-        SELECT d.id, d.command_id, c.quote_dispatch_id, d.conversation_id, d.message_id, d.status
+        SELECT d.id, d.command_id, c.quote_dispatch_id, d.conversation_id, d.message_id, d.status,
+               d.planned_item_plan_json
           FROM channels.chat_platform_deliveries AS d
           LEFT JOIN channels.chat_commands AS c
             ON c.workspace_id = d.workspace_id AND c.id = d.command_id
@@ -491,28 +493,40 @@ export class ChatReadRepository {
          ORDER BY item_index ASC
       `, [workspaceId, deliveryId]);
 
-      // P1-06：回声推进父投递为 submitted 前，重新核验完整预期项集（连续索引 0..N-1、覆盖全部命令附件、每项均为 submitted 且具备非空 platform_message_id）。
-      let planComplete = allItems.length > 0
-        && allItems.every((it, idx) =>
-          it.item_index === idx
-          && it.status === 'submitted'
-          && typeof it.platform_message_id === 'string'
-          && it.platform_message_id.trim().length > 0,
-        );
+      // P1-06：回声推进父投递为 submitted 前，严格对照发送前落库的完整 planned_item_plan_json
+      // 逐项核验数量、连续索引 0..N-1、每项 item_kind、command_attachment_id（含音频前独立文本项）、
+      // submitted 状态与非空 platform_message_id；缺少发送计划快照时绝不自动推进为 submitted。
+      const plannedPlan = parsePlannedDeliveryItems(delivery.planned_item_plan_json);
+      let planComplete = plannedPlan !== null
+        && plannedPlan.length > 0
+        && allItems.length === plannedPlan.length
+        && plannedPlan.every((expected, idx) => {
+          const actual = allItems[idx];
+          return Boolean(
+            actual
+            && actual.item_index === expected.itemIndex
+            && actual.item_index === idx
+            && actual.item_kind === expected.itemKind
+            && (actual.command_attachment_id ?? null) === expected.commandAttachmentId
+            && actual.status === 'submitted'
+            && typeof actual.platform_message_id === 'string'
+            && actual.platform_message_id.trim().length > 0,
+          );
+        });
       if (planComplete && delivery.command_id) {
         const { rows: cmdAttachments } = await client.query<{ id: string }>(`
           SELECT id FROM channels.chat_command_attachments
            WHERE workspace_id = $1 AND command_id = $2
+           ORDER BY position ASC
         `, [workspaceId, delivery.command_id]);
-        if (cmdAttachments.length === 0) {
-          planComplete = allItems.length === 1 && allItems[0]!.item_kind === 'text';
-        } else {
-          const coveredAttachmentIds = new Set(
-            allItems
-              .map((it) => it.command_attachment_id)
-              .filter((id): id is string => Boolean(id)),
-          );
-          planComplete = cmdAttachments.every((att) => coveredAttachmentIds.has(att.id));
+        const expectedAttachmentIds = plannedPlan!
+          .map((it) => it.commandAttachmentId)
+          .filter((id): id is string => Boolean(id));
+        if (
+          expectedAttachmentIds.length !== cmdAttachments.length
+          || cmdAttachments.some((att, idx) => expectedAttachmentIds[idx] !== att.id)
+        ) {
+          planComplete = false;
         }
       }
 
@@ -2365,6 +2379,44 @@ export class ChatReadRepository {
       inboundPhoneDigits: first.inboundPhoneDigits,
     };
   }
+}
+
+function parsePlannedDeliveryItems(raw: unknown): Array<{
+  itemIndex: number;
+  itemKind: 'text' | 'image' | 'audio' | 'video' | 'document';
+  commandAttachmentId: string | null;
+}> | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const allowedKinds = new Set(['text', 'image', 'audio', 'video', 'document']);
+  const parsed: Array<{
+    itemIndex: number;
+    itemKind: 'text' | 'image' | 'audio' | 'video' | 'document';
+    commandAttachmentId: string | null;
+  }> = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') return null;
+    const rec = entry as Record<string, unknown>;
+    if (
+      typeof rec.itemIndex !== 'number'
+      || !Number.isSafeInteger(rec.itemIndex)
+      || rec.itemIndex !== i
+      || typeof rec.itemKind !== 'string'
+      || !allowedKinds.has(rec.itemKind)
+    ) {
+      return null;
+    }
+    const commandAttachmentId =
+      typeof rec.commandAttachmentId === 'string' && rec.commandAttachmentId.trim()
+        ? rec.commandAttachmentId.trim()
+        : null;
+    parsed.push({
+      itemIndex: rec.itemIndex,
+      itemKind: rec.itemKind as 'text' | 'image' | 'audio' | 'video' | 'document',
+      commandAttachmentId,
+    });
+  }
+  return parsed;
 }
 
 export type { PoolClient };

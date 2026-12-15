@@ -76,6 +76,9 @@ ALTER TABLE channels.chat_commands
   ADD COLUMN IF NOT EXISTS reply_mode text NOT NULL DEFAULT 'standard',
   ADD COLUMN IF NOT EXISTS quoted_source_message_id uuid;
 
+ALTER TABLE channels.chat_platform_deliveries
+  ADD COLUMN IF NOT EXISTS planned_item_plan_json jsonb;
+
 CREATE TABLE IF NOT EXISTS channels.chat_conversation_read_states (
   workspace_id text NOT NULL REFERENCES channels.workspace_bindings (workspace_id),
   conversation_id uuid NOT NULL,

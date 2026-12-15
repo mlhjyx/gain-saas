@@ -21,6 +21,7 @@ type ProcessResult = 'handled' | 'idle';
 @Injectable()
 export class ChatCommandWorkerService {
   private readonly logger = new Logger(ChatCommandWorkerService.name);
+  private unqueuedCursor: { updatedAt: Date; id: string } | null = null;
 
   constructor(
     private readonly whatsappGuard: WhatsappContentGuardService,
@@ -48,14 +49,17 @@ export class ChatCommandWorkerService {
         }).catch(() => undefined);
       }
     }
-    // P1-04：补偿任何早到回调或短暂异常遗漏的已接受出站命令投递入队。
-    const unqueuedReconciled = await this.repository.reconcileUnqueuedAcceptedCommands(10).catch(() => []);
-    for (const item of unqueuedReconciled) {
-      this.changes.chatMessage(item.workspaceId, {
-        id: item.message.id,
-        status: item.message.delivery_status,
-        resourceVersion: Number(item.message.resource_version),
-      });
+    // P1-04：按滚动游标补偿任何早到回调或短暂异常遗漏的已接受出站命令投递入队，无队头阻塞。
+    const unqueuedPage = await this.repository.reconcileUnqueuedAcceptedCommands(10, this.unqueuedCursor).catch(() => null);
+    if (unqueuedPage) {
+      this.unqueuedCursor = unqueuedPage.nextCursor;
+      for (const item of unqueuedPage.items) {
+        this.changes.chatMessage(item.workspaceId, {
+          id: item.message.id,
+          status: item.message.delivery_status,
+          resourceVersion: Number(item.message.resource_version),
+        });
+      }
     }
     const heartbeat = setInterval(() => { void this.repository.renewLeases(workerId).catch(() => undefined); }, 15_000);
     try {

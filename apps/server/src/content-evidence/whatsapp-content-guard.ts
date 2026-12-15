@@ -61,12 +61,12 @@ export interface WhatsappGuardAuthorizeResult {
 }
 
 // 特殊折扣/客户专属特价：无论是否以问号结尾，均需管理员批准的单客报价版本。
-// 注意：百分号 `%` 非单词字符，禁止在其后使用 `\b`，统一以 `(?!\w)` 界定。
+// 注意：保留 `%` 前后空格可选（兼容 `20%off`、`20% off`、`Discount: 20%`、`Discount: 12.5%`、`Discount of 20%.`），不在 `%` 后误用 `\b` 或 `(?!\w)`。
 const SPECIAL_DISCOUNT_PATTERNS: RegExp[] = [
   /(?:客户特价|(?:客户|买家)专(?:属|享)|协议特价|保密报价|独家(?:折扣|特价|报价)|特殊折扣|特批价|额外折扣|打[一二三四五六七八九\d]+(?:\.\d+)?折|(?:优惠|减免|折扣)\s*[:：为是]?\s*\d+(?:\.\d+)?\s*%)/iu,
   /\b(?:special\s+price|exclusive\s+price|customer[- ]only\s+price|confidential\s+price|buyer[- ]specific\s+(?:price|quote|terms?)|extra\s+discount|special\s+discount)\b/iu,
-  /(?:\b\d+(?:\.\d+)?\s*(?:%(?!\w)|(?:percent|pct)\b)\s*(?:off|discount|rebate)\b|\b(?:discount|rebate|price\s+cut)\s*(?:of|at|is|up\s+to|[:=–-])\s*\d+(?:\.\d+)?\s*(?:%(?!\w)|(?:percent|pct)\b))/iu,
-  /\b(?:give|offer|grant|apply|accept|approve)\s+(?:you\s+)?(?:a|an|our|the)?\s*(?:\d+(?:\.\d+)?\s*(?:%(?!\w)|(?:percent|pct)\b)\s*)?(?:discount|rebate|price\s+cut|special\s+price)\b/iu,
+  /(?:\b\d+(?:\.\d+)?\s*(?:%\s*(?:off|discount|rebate)\b|\s*(?:percent|pct)\s*(?:off|discount|rebate)\b)|\b(?:discount|rebate|price\s+cut)\s*(?:of|at|is|up\s+to|[:=–-])\s*\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b))/iu,
+  /\b(?:give|offer|grant|apply|accept|approve)\s+(?:you\s+)?(?:a|an|our|the)?\s*(?:\d+(?:\.\d+)?\s*(?:%|\s*(?:percent|pct)\b)\s*)?(?:discount|rebate|price\s+cut|special\s+price)\b/iu,
 ];
 
 // 产品认证/合规声明：只能由引擎核准的产品事实背书，不能仅靠单客报价绕过（兼容连字符/斜杠/空格写法如 CE-certified）。
@@ -80,8 +80,8 @@ const CERTIFICATION_PATTERNS: RegExp[] = [
 const COMMERCIAL_COMMITMENT_PATTERNS: RegExp[] = [
   /(?:[$€£¥]|\b(?:USD|EUR|CNY|RMB|GBP|JPY|AUD|CAD|CHF|HKD|SGD|MXN)\b)\s*\d|\d+(?:\.\d+)?\s*(?:USD|EUR|CNY|RMB|GBP|JPY|AUD|CAD|CHF|美元|欧元|人民币|英镑|日元|元\s*\/)/iu,
   /(?:现货.{0,4}发|(?:当天|立即|次日|明天|明日|周[一二三四五六日天]|星期[一二三四五六日天]|下周|本周)(?:发货|发出|送达|交货|出货)|保证.{0,15}(?:交货|交付|发货|到货|价格|质保)|承诺.{0,15}(?:交货|交付|发货|到货|价格|质保)|(?:交期|发货期|货期|交货期|质保期?|保修期?|有效期)\s*[:：为是]?\s*\d+\s*(?:个?工作日|天|日|周|个?月|年|小时)|(?:付款(?:方式|条件)|账期|结算方式)\s*[:：为是])/u,
-  /\b(?:guaranteed\s+delivery|we\s+(?:can|will|shall|do|usually|normally)?\s*(?:deliver|ship|dispatch|guarantee|offer|quote)\b|our\s+(?:price|unit\s+price|quote|moq|lead\s+time|payment\s+terms?|warranty|validity)\s+(?:is|are)|quoted\s+at|(?:deliver|delivery|ship|shipping|dispatch|arrives?)\s+(?:today|tomorrow|immediately|(?:on|by)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,4})|(?:in|within)\s+\d+\s*(?:hours?|days?|weeks?|months?))|lead\s+time\s*(?:is|of|:|=)?\s*\d+\s*(?:hours?|days?|weeks?|months?)|Lieferzeit.{0,12}\d+\s*(?:Tage[n]?|Wochen?))\b/iu,
-  /\b(?:payment(?:\s+terms?)?\s*[:=]|net\s+\d+(?:\s*days?)?|t\/t(?:\s+(?:\d+%|in\s+advance|net))?|l\/c\s+(?:at\s+sight|\d+)|o\/a\s*\d+|\d+(?:\.\d+)?\s*(?:%(?!\w)|percent\b)\s*(?:deposit|advance|down\s+payment|balance)|(?:FOB|CIF|DDP|EXW|FCA|DAP|CFR|CIP)\s+[A-Za-z0-9]|valid\s+(?:until|till|through|for\s+\d+)|warranty\s*(?:of|for|:|=|is)?\s*\d+\s*(?:months?|years?))\b/iu,
+  /\b(?:guaranteed\s+delivery|we\s+(?:can|will|shall|do|usually|normally)?\s*(?:deliver|ship|dispatch|guarantee|offer|quote)\b|our\s+(?:price|unit\s+price|quote|moq|lead\s+time|payment\s+terms?|warranty|validity)\s+(?:is|are)\b|quoted\s+at\b|(?:deliver|delivery|ship|shipping|dispatch|arrives?)\s+(?:today|tomorrow|immediately|(?:on|by)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,4})\b|(?:in|within)\s+\d+\s*(?:hours?|days?|weeks?|months?)\b)|lead\s+time\s*(?:is|of|[:=])?\s*\d+\s*(?:hours?|days?|weeks?|months?)\b|Lieferzeit.{0,12}\d+\s*(?:Tage[n]?|Wochen?)\b)/iu,
+  /(?:\bpayment(?:\s+terms?)?\s*[:=]|\b(?:cash\s+in\s+advance|net\s+\d+(?:\s*days?)?|t\/t(?:\s+(?:\d+%|in\s+advance|net))?|l\/c\s+(?:at\s+sight|\d+)|o\/a\s*\d+|d\/p|d\/a)\b|\b\d+(?:\.\d+)?\s*(?:%|\s*percent\b)\s*(?:deposit|advance|down\s+payment|balance)\b|\b(?:FOB|CIF|DDP|EXW|FCA|DAP|CFR|CIP)\s+[A-Za-z0-9]|\bvalid\s+(?:until|till|through|for\s+\d+)\b|\bwarranty\s*(?:of|for|[:=]|is)?\s*\d+\s*(?:months?|years?)\b)/iu,
   /(?:报价|单价|总价|出厂价|离岸价|到岸价|FOB|CIF|DDP|EXW|CFR|FCA|DAP)\s*[:：为是]?\s*(?:[$€£¥]|USD|EUR|CNY|RMB|GBP)?\s*\d/iu,
   /\d+\s*(?:个?工作日|天|日|周|小时).{0,6}(?:内)?(?:交货|发货|发出|出货|交付|到货)/u,
 ];
@@ -111,9 +111,13 @@ const OUR_SIDE_ASSERTION_PATTERNS: RegExp[] = [
   /(?:我(?:们|司|厂)(?:的|可以|能|支持|保证|承诺|提供|有现货)|该型号(?:支持|采用|具备|功率|电压|频率|可达|通过)|现货|质保\s*\d+)/u,
 ];
 
-// 报价正文附加行中的受控商业条款关键词（禁止在已获批报价之外私自追加付款方式、账期、贸易条款、交期、有效期、质保、MOQ、价格或折扣）
+// 报价正文附加行中的受控商业条款关键词（禁止在已获批报价之外私自追加付款方式、账期、贸易条款、交期、有效期、质保、MOQ、价格或折扣；
+// 单独区分买方收货地址/目的港/联系人确认问句，避免误拦正常沟通）。
 const QUOTE_CONTROLLED_EXTRA_TERM_RE =
-  /(?:\b(?:payment(?:\s+terms?)?|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|delivery|ship(?:ping|ment)?|dispatch|discount|rebate|price|unit\s+price|total\s+price)\b|(?:付款|账期|预付|定金|尾款|结算方式|贸易条款|有效期|质保|保修|起订量|交期|货期|发货|交货|折扣|特价|报价|单价|总价))/iu;
+  /(?:\b(?:payment(?:\s+terms?)?|cash\s+in\s+advance|net\s*\d+|deposit|balance|t\/t|l\/c|o\/a|fob|cif|ddp|exw|fca|dap|cfr|cip|incoterms?|valid(?:ity)?|expir(?:es?|ing|y)|warranty|guarantee|moq|lead\s*time|delivery\s+(?:time|date|term|terms|schedule|in|within|by|on)|free\s+(?:delivery|shipping)|ship(?:ping|ment)?\s+(?:date|time|term|terms|schedule|in|within|by|on)|dispatch|discount|rebate|price|unit\s+price|total\s+price)\b|\b\d+(?:\.\d+)?\s*%\s*off\b|(?:付款|账期|预付|定金|尾款|结算方式|贸易条款|有效期|质保|保修|起订量|交期|货期|发货(?:时间|日期)|交货(?:时间|日期)|折扣|特价|报价|单价|总价))/iu;
+
+const LOGISTICS_INFO_CLARIFICATION_RE =
+  /(?:\b(?:delivery|shipping)\s+(?:address|port|city|location|destination|details?|info|contact|consignee)\b|(?:收货地址|送货地址|目的港|收货人|收件信息))/iu;
 
 /**
  * 严格规范化出站正文换行与首尾空白（不做 NFKC 字符等价归一化，防止兼容字符被静默篡改）。
@@ -131,7 +135,8 @@ function splitSentences(normalized: string): string[] {
       result.push(line);
       continue;
     }
-    const parts = line.match(/[^.?!。？！]+(?:[.?!。？！]+|$)/gu) ?? [line];
+    // 保留数字内部小数点（如 12.5%、USD 100.00），避免把小数错误拆分成两句。
+    const parts = line.match(/(?:\d+\.\d+|[^.?!。？！])+(?:[.?!。？！]+|$)/gu) ?? [line];
     for (const part of parts) {
       const trimmed = part.trim();
       if (trimmed) result.push(trimmed);
@@ -372,6 +377,18 @@ export function verifyQuoteBodyIntegrity(input: {
   for (const line of remainingLines) {
     if (matchesVerifiedClientQuote(line, input.verifiedQuotedClientText)) continue;
     if (QUOTE_CONTROLLED_EXTRA_TERM_RE.test(line)) {
+      // 允许纯买方物流信息确认问句（如 "Could you confirm the delivery address?"），前提是不含任何商业承诺或折扣
+      const lineAnalysis = analyzeWhatsappText(line, {
+        verifiedQuotedClientText: input.verifiedQuotedClientText,
+        attachmentCount: input.attachmentCount,
+      });
+      if (
+        lineAnalysis.isPureClarification &&
+        !lineAnalysis.requiresEvidenceOrQuote &&
+        LOGISTICS_INFO_CLARIFICATION_RE.test(line)
+      ) {
+        continue;
+      }
       return { matchesQuote: false, extraText, extraAnalysis };
     }
   }
@@ -886,6 +903,20 @@ export class WhatsappContentGuardService {
         }
         return;
       }
+      // P1-03：已核实存在逐件部分成功的 partial 不允许被迟到的 unknown/failed/action_required/accepted 倒退覆盖
+      if (
+        existing.state === 'partial' &&
+        input.state !== 'device_submitted' &&
+        input.state !== 'partial'
+      ) {
+        if (!existing.channel_command_id) {
+          await tx.purchaseQuoteDispatch.updateMany({
+            where: { workspaceId: input.workspaceId, id: existing.id, channelCommandId: null },
+            data: { channelCommandId: input.channelCommandId, lastObservedAt: new Date() },
+          });
+        }
+        return;
+      }
       // 保护已进入更晚阶段的记录不被迟到的 accepted 倒退
       if (input.state === 'accepted' && existing.state !== 'prepared' && existing.state !== 'accepted') {
         if (!existing.channel_command_id) {
@@ -900,9 +931,14 @@ export class WhatsappContentGuardService {
       const statePredicate =
         input.state === 'device_submitted'
           ? { notIn: ['external_recorded'] }
-          : input.state === 'accepted'
-            ? { in: ['prepared', 'accepted'] }
-            : { notIn: ['device_submitted', 'external_recorded'] };
+          : input.state === 'partial'
+            ? { notIn: ['device_submitted', 'external_recorded'] }
+            : input.state === 'accepted'
+              ? { in: ['prepared', 'accepted'] }
+              : { notIn: ['partial', 'device_submitted', 'external_recorded'] };
+
+      const hasDeliveryItems =
+        Array.isArray(input.deliveryItems) ? input.deliveryItems.length > 0 : input.deliveryItems !== undefined;
 
       await tx.purchaseQuoteDispatch.updateMany({
         where: {
@@ -914,7 +950,7 @@ export class WhatsappContentGuardService {
         data: {
           ...(!existing.channel_command_id ? { channelCommandId: input.channelCommandId } : {}),
           state: input.state,
-          ...(input.deliveryItems !== undefined ? { deliveryItemsJson: input.deliveryItems as object } : {}),
+          ...(hasDeliveryItems ? { deliveryItemsJson: input.deliveryItems as object } : {}),
           lastFailureCode: input.state === 'device_submitted' ? null : (input.lastFailureCode ?? null),
           lastObservedAt: new Date(),
           ...(input.deviceSubmittedAt && !existing.device_submitted_at
