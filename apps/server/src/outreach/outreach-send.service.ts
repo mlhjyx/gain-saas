@@ -651,7 +651,13 @@ export class OutreachSendService {
     const { rows, sends, followupClass } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const [draftRows, sendRows, wsClass] = await Promise.all([
         tx.outreachDraft.findMany({
-          where: { workspaceId: tenant.workspaceId, id: { in: uniqueIds } },
+          where: {
+            workspaceId: tenant.workspaceId,
+            id: { in: uniqueIds },
+            ...(!tenant.senderActor
+              ? { OR: [{ visibility: 'workspace' }, { createdBy: tenant.userId }] }
+              : {}),
+          },
           include: {
             batch: {
               select: {

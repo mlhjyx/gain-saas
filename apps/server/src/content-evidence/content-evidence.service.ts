@@ -4,6 +4,7 @@ import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { DraftSource } from '../followup/draft-source.js';
+import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 
 const snapshotSchema = z.object({
   offeringIds: z.array(z.uuid()),
@@ -115,12 +116,54 @@ function plainSubjectSupported(subject: string, body: string) {
 export class ContentEvidenceService {
   constructor(private readonly prisma: PrismaService) {}
 
+  private async assertActorAuthorized(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    actorId: string,
+    purpose: Action['purpose'],
+    actionId: string,
+  ) {
+    const member = await tx.membership.findFirst({
+      where: {
+        workspaceId,
+        userId: actorId,
+        status: 'active',
+        user: { status: 'active' },
+        workspace: { status: 'ACTIVE' },
+        ...(purpose === 'social' ? { role: 'admin' } : {}),
+      },
+      select: { id: true, role: true },
+    });
+    if (!member) invalid();
+    if (purpose === 'email' && member.role !== 'admin') {
+      const touch = await tx.followupTouch.findUnique({
+        where: { workspaceId_draftId: { workspaceId, draftId: actionId } },
+        select: {
+          engagementId: true,
+          delivery: {
+            select: {
+              leadId: true,
+              engagement: { select: { buyerCompanyId: true } },
+            },
+          },
+        },
+      });
+      if (!touch) invalid();
+      const assignment = await resolveMemberLeadAssignment(tx, workspaceId, actorId, {
+        leadId: touch.delivery.leadId,
+        buyerCompanyId: touch.delivery.engagement.buyerCompanyId,
+      });
+      if (!assignment.assigned || !assignment.engagementIds.includes(touch.engagementId)) invalid();
+    }
+  }
+
   async bind(actor: Actor, action: Action, reference?: string, source?: DraftSource, transaction?: Prisma.TransactionClient, legacyOfferingIds: readonly string[] = []) {
     const { workspaceId, userId } = actor;
     const { purpose, text, id, target, attachments } = action;
     const actionKey = purpose + ':' + id;
     const textHash = digest(text.trim());
     const save = async (tx: Prisma.TransactionClient) => {
+      await this.assertActorAuthorized(tx, workspaceId, userId, purpose, id);
       const query = { workspaceId, actorId: userId, purpose, actionKey: null, textHash };
       const allowed = { path: ['allowed'], equals: true };
       const findDraft = (hash: string) => tx.contentEvidenceDraft.findFirst({
@@ -182,12 +225,7 @@ export class ContentEvidenceService {
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
       if (!row) return null;
-      const member = await tx.membership.findFirst({
-        where: { workspaceId, userId: row.actorId, status: 'active', user: { status: 'active' },
-          workspace: { status: 'ACTIVE' }, ...(purpose === 'whatsapp' ? {} : { role: 'admin' }) },
-        select: { id: true },
-      });
-      if (!member) invalid();
+      await this.assertActorAuthorized(tx, workspaceId, row.actorId, purpose, id);
       return row;
     });
     // Apply the same claim checks to historical outreach emails as to new plain drafts.
