@@ -31,8 +31,8 @@ async function matchBuyer(tx: Tx, workspaceId: string, sources: PurchaseSource[]
 // A confirmed inbound buyer may acquire a canonical ID only via a real,
 // still-linked delivery. Derive this relationship instead of permanently
 // mutating a buyer when the operator can later undo that link.
-async function buyerForCanonical(tx: Tx, workspaceId: string, canonicalId: string) {
-  const buyers = await tx.purchaseBuyer.findMany({ where: { workspaceId, OR: [
+async function buyerForCanonical(tx: Tx, workspaceId: string, sellerCompanyId: string, canonicalId: string) {
+  const buyers = await tx.purchaseBuyer.findMany({ where: { workspaceId, sellerCompanyId, OR: [
     { canonicalId }, { projects: { some: { workspaceId, state: { not: 'review' }, links: {
       some: { active: true, source: { delivery: { engagement: { buyerCompanyId: canonicalId } } } },
     } } } },
@@ -53,7 +53,7 @@ async function checkBuyerLinks(tx: Tx, workspaceId: string, buyerId: string, com
 async function confirmBuyer(tx: Tx, workspaceId: string, sellerCompanyId: string,
   sources: PurchaseSource[], action: Extract<Change, { kind: 'confirm' }>) {
   const canonicalId = await matchBuyer(tx, workspaceId, sources);
-  const linked = canonicalId ? await buyerForCanonical(tx, workspaceId, canonicalId) : null;
+  const linked = canonicalId ? await buyerForCanonical(tx, workspaceId, sellerCompanyId, canonicalId) : null;
   const existing = action.buyerId
     ? await tx.purchaseBuyer.findFirst({ where: { workspaceId, sellerCompanyId, id: action.buyerId } })
     : linked;
@@ -66,11 +66,11 @@ async function confirmBuyer(tx: Tx, workspaceId: string, sellerCompanyId: string
   return existing ?? tx.purchaseBuyer.create({ data: { workspaceId, sellerCompanyId, canonicalId, name: action.buyerName } });
 }
 
-async function changeProject(tx: Tx, workspaceId: string, sellerCompanyId: string, actor: Actor,
+async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
   action: Change, proof?: SellerProof): Promise<EventData> {
   const { projectId, version, kind } = action;
   const project = await tx.purchaseProject.findFirst({
-    where: { workspaceId, sellerCompanyId, id: projectId },
+    where: { workspaceId, id: projectId },
     include: {
       buyer: true, owner: { select: { status: true, user: { select: { status: true } } } },
       events: { orderBy: { version: 'asc' } },
@@ -78,6 +78,11 @@ async function changeProject(tx: Tx, workspaceId: string, sellerCompanyId: strin
     },
   });
   if (!project) missing();
+  const { sellerCompanyId } = project;
+  if ((project.buyer && project.buyer.sellerCompanyId !== sellerCompanyId) ||
+      project.links.some(link => link.source.sellerCompanyId !== sellerCompanyId)) {
+    conflict('PURCHASE_SELLER_CHANGED', '请核对项目的卖家和来源');
+  }
   if (project.version !== version) conflict('PURCHASE_VERSION_CONFLICT', '记录已经更新，请刷新后核对');
   const data: Prisma.PurchaseProjectUncheckedUpdateManyInput = { version: version + 1 };
   const owner = project.owner?.status === 'active' && project.owner.user.status === 'active'
@@ -107,7 +112,7 @@ async function changeProject(tx: Tx, workspaceId: string, sellerCompanyId: strin
     case 'link': {
       const src = await resolveSource(tx, workspaceId, sellerCompanyId, action, proof);
       const company = await matchBuyer(tx, workspaceId, [...sources, src]);
-      const other = company && project.buyer ? await buyerForCanonical(tx, workspaceId, company) : null;
+      const other = company && project.buyer ? await buyerForCanonical(tx, workspaceId, sellerCompanyId, company) : null;
       if (company && project.buyer) await checkBuyerLinks(tx, workspaceId, project.buyer.id, company);
       if ((other && other.id !== project.buyerId) ||
           (company && project.buyer?.canonicalId && company !== project.buyer.canonicalId)) {
@@ -237,14 +242,15 @@ async function apply(tx: Tx, workspaceId: string, sellerCompanyId: string, actor
     return { ...base, sourceId: source.id, detail: { origin: 'manual' } };
   }
   if (action.kind === 'open') {
-    const source = await resolveSource(tx, workspaceId, sellerCompanyId, action, proof);
+    // Only a workspace-scoped ICP lookup may override the default intake seller.
+    const source = await resolveSource(tx, workspaceId, proof?.sellerId ?? sellerCompanyId, action, proof);
     const { title, products, participants, nextStep = '' } = action;
     const info = { title, products, participants, nextStep };
-    const project = await tx.purchaseProject.create({ data: { workspaceId, sellerCompanyId, ...info } });
+    const project = await tx.purchaseProject.create({ data: { workspaceId, sellerCompanyId: source.sellerCompanyId, ...info } });
     await linkSource(tx, workspaceId, project.id, source.id);
     return { ...base, projectId: project.id, sourceId: source.id, version: 1, detail: { ...info, sourceId: source.id } };
   }
-  return changeProject(tx, workspaceId, sellerCompanyId, actor, action, proof);
+  return changeProject(tx, workspaceId, actor, action, proof);
 }
 
 @Injectable()

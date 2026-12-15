@@ -36,6 +36,7 @@ import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import GsToolbar from '#/components/gainos/ui/gs-toolbar.vue';
 import MarketCandidatesPanel from './market-candidates/market-candidates-panel.vue';
 import ProfileSuggestionsModal from './profile-suggestions-modal.vue';
+import ProductEditor from './product-editor.vue';
 import ContentEvidence from './content-evidence.vue';
 
 import {
@@ -741,6 +742,8 @@ const deepNotice = computed(() => {
 const companyUnderstandingPartial = ref(false);
 const completeness = ref<CompanyCompleteness | null>(null);
 const offerings = ref<CompanyOffering[]>([]);
+const hasProductSelection = computed(() =>
+  offerings.value.some(item => typeof item.attributes?.selectedByUser === 'boolean'));
 const overviewLoading = ref(false);
 const overviewError = ref<string | null>(null);
 const conflicts = ref<CompanyConflict[]>([]);
@@ -917,6 +920,11 @@ async function fetchIndustryTaxonomy(companyId: string): Promise<OnboardingIndus
     // ignore
   }
   return [];
+}
+
+async function productsSaved() {
+  notifyChainChanged();
+  await Promise.all([loadCompanyOverview(true), loadClaims(true), loadConflicts(true), loadClaimGroups(true)]);
 }
 
 async function loadCompanyOverview(silent = false): Promise<void> {
@@ -3363,6 +3371,7 @@ onUnmounted(() => {
                 <ul>
                   <li v-for="offering in offerings" :key="offering.id">
                     <strong>{{ offering.name }}</strong>
+                    <span v-if="hasProductSelection && offering.attributes?.selectedByUser !== true">{{ $t('gainos.companies.withdrawnProduct') }}</span>
                     <span v-if="offering.description"> · {{ offering.description }}</span>
                     <a
                       v-if="offering.sourceUrl"
@@ -3374,6 +3383,10 @@ onUnmounted(() => {
                 </ul>
               </details>
               <p v-else class="cp__muted">{{ $t('gainos.companies.offeringsEmpty') }}</p>
+              <ProductEditor
+                v-if="isAdmin && !claimsRecoveryReadOnly && companyOverview?.id && ['ACTIVE', 'REVIEW', 'DRAFT'].includes(companyOverview.status ?? '')"
+                :key="companyOverview.id" :company-id="companyOverview.id" @saved="productsSaved"
+              />
               <ContentEvidence v-if="claimsCompany?.id" :key="claimsCompany.id"
                 :company-id="claimsCompany.id" :offerings="offerings" />
             </div>

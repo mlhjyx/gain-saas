@@ -15,6 +15,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
@@ -1020,6 +1021,30 @@ export class OnboardingController {
     if (fetched.status >= 400) throw this.engine.clientException(fetched.status, fetched.body, fetched.headers);
     const preview = await this.fetchPreview(tenant, companyId);
     return { data: { started: true, preview } };
+  }
+
+  @Post('companies/:companyId/products')
+  async updateProducts(@Req() req: Request, @Param('companyId') rawId: string, @Body() raw: unknown) {
+    const tenant = req.tenant!;
+    this.assertAdmin(tenant);
+    const companyId = followupUuid(rawId);
+    const input = z.strictObject({
+      expectedVersion: z.int().positive(),
+      products: z.array(z.string().trim().min(1).max(120)).max(20),
+    }).safeParse(raw);
+    if (!companyId || !input.success) {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '请核对档案版本及产品清单' } });
+    }
+    const result = await this.callEngine(tenant, 'POST', `/companies/${companyId}/onboarding-facts`, {
+      body: input.data,
+    });
+    if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
+    await this.audit.record({
+      realm: 'tenant', actorId: tenant.userId, workspaceId: tenant.workspaceId,
+      action: 'company.products.updated', target: companyId,
+      detail: { previousVersion: input.data.expectedVersion, productCount: input.data.products.length },
+    });
+    return result.body;
   }
 
   /** 完成建档：有草稿档案时把勾选事实写回同一档案；否则走旧的一次性建档。 */
