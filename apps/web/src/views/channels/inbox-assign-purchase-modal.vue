@@ -289,7 +289,15 @@ async function handleSubmit() {
           <div v-if="targetMode === 'existing'" class="grid gap-1.5">
             <div class="flex items-center justify-between">
               <span class="text-xs font-medium text-[var(--gs-fg-muted)]">选择目标项目</span>
-              <Button type="link" size="small" :loading="loadingData" @click="loadPurchases">刷新项目</Button>
+              <Button
+                type="link"
+                size="small"
+                class="min-w-[68px] text-right"
+                :disabled="loadingData"
+                @click="loadPurchases"
+              >
+                {{ loadingData ? '刷新中…' : '刷新项目' }}
+              </Button>
             </div>
             <Select
               v-model:value="existingProjectId"

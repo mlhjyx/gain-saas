@@ -303,14 +303,41 @@ export async function evaluateAttachmentsAppend(
   return { accepted, rejected };
 }
 
+/**
+ * 主标题优先级：对方 WhatsApp 名称（pushName）最优先，缺失时再回退至系统已确认/脱敏标识。
+ */
 export function peerDisplayTitle(conv: ChatConversationView): string {
-  return conv.peer?.title?.trim() || conv.channelDisplayName?.trim() || 'WhatsApp 会话';
+  return (
+    conv.peer?.pushName?.trim() ||
+    conv.peer?.title?.trim() ||
+    conv.peer?.maskedIdentifier?.trim() ||
+    conv.peer?.stableShortCode?.trim() ||
+    conv.channelDisplayName?.trim() ||
+    'WhatsApp 会话'
+  );
 }
 
+/**
+ * 关联公司名（作为主标题下方的次级小字展示，严格去重避免与主标题重复）。
+ */
+export function peerCompanyLabel(conv: ChatConversationView): string {
+  const company = conv.peer?.companyName?.trim() || '';
+  if (!company) return '';
+  const primary = peerDisplayTitle(conv).trim().toLowerCase();
+  return company.toLowerCase() === primary ? '' : company;
+}
+
+/**
+ * 副标题优先级：优先关联公司名，其次脱敏标识或短号，均与主标题去重。
+ */
 export function peerSubLabel(conv: ChatConversationView): string {
-  if (conv.peer?.companyName) return conv.peer.companyName;
-  if (conv.peer?.maskedIdentifier) return conv.peer.maskedIdentifier;
-  if (conv.peer?.stableShortCode) return conv.peer.stableShortCode;
+  const primary = peerDisplayTitle(conv).trim().toLowerCase();
+  const company = peerCompanyLabel(conv);
+  if (company) return company;
+  const masked = conv.peer?.maskedIdentifier?.trim() || '';
+  if (masked && masked.toLowerCase() !== primary) return masked;
+  const shortCode = conv.peer?.stableShortCode?.trim() || '';
+  if (shortCode && shortCode.toLowerCase() !== primary) return shortCode;
   return '';
 }
 
@@ -431,6 +458,37 @@ export function formatMessageTime(raw: string | null | undefined): string {
   return `${dt.getFullYear()}/${pad(dt.getMonth() + 1)}/${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
 }
 
+export function formatBubbleClock(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+export function calendarDayKey(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return '';
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+export function formatDateDivider(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return '';
+  const now = new Date();
+  const todayKey = calendarDayKey(now.toISOString());
+  const targetKey = calendarDayKey(raw);
+  if (targetKey === todayKey) return '今天';
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (targetKey === calendarDayKey(yesterday.toISOString())) return '昨天';
+  if (dt.getFullYear() === now.getFullYear()) {
+    return `${dt.getMonth() + 1}月${dt.getDate()}日`;
+  }
+  return `${dt.getFullYear()}年${dt.getMonth() + 1}月${dt.getDate()}日`;
+}
+
 export function formatDateTimeInTz(raw: string, timeZone: string): string {
   const dt = new Date(raw);
   if (Number.isNaN(dt.getTime())) return raw;
@@ -540,6 +598,52 @@ export function hasUncertainOrPartialDelivery(
   const hasSubmitted = list.some((item) => item.status === 'submitted');
   const hasIncomplete = list.some((item) => item.status === 'failed' || item.status === 'not_attempted');
   return hasSubmitted && hasIncomplete;
+}
+
+export type BubbleDeliveryVisualState = 'none' | 'pending' | 'sent' | 'failed' | 'warning';
+
+export function bubbleDeliveryVisualState(message: ChatMessageView): BubbleDeliveryVisualState {
+  if (!isOutgoingMessage(message)) return 'none';
+  const st = messageDeliveryStatus(message);
+  if (hasUncertainOrPartialDelivery(null, st, message.deliveryItems)) {
+    return 'warning';
+  }
+  if (st === 'failed' || st === 'action_required') {
+    return 'failed';
+  }
+  const items = message.deliveryItems ?? [];
+  if (items.some((item) => item.status === 'failed')) {
+    return 'failed';
+  }
+  if (
+    st === 'submitted_to_device' ||
+    st === 'device_submitted' ||
+    st === 'submitted' ||
+    st === 'sent' ||
+    st === 'delivered' ||
+    st === 'read' ||
+    st === 'external_recorded'
+  ) {
+    return 'sent';
+  }
+  if (
+    st === 'accepted' ||
+    st === 'prepared' ||
+    st === 'pending' ||
+    st === 'queued' ||
+    st === 'processing' ||
+    st === 'submitting'
+  ) {
+    return 'pending';
+  }
+  return 'none';
+}
+
+export function shouldShowBubbleDeliveryItems(message: ChatMessageView): boolean {
+  if (!isOutgoingMessage(message)) return false;
+  const items = message.deliveryItems ?? [];
+  if (!items.length) return false;
+  return items.some((item) => item.status === 'failed' || item.status === 'result_unknown' || item.status === 'not_attempted');
 }
 
 export function missingAttachmentReasonLabel(reason: string | null | undefined): string {

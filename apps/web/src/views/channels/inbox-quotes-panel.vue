@@ -694,19 +694,18 @@ defineExpose({
 </script>
 
 <template>
-  <div class="grid gap-3" data-gs="inbox-quotes-panel">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex items-center gap-1.5">
-        <strong class="text-sm">单客报价</strong>
-        <Tag v-if="quotes.length">{{ quotes.length }}</Tag>
+  <div class="iqp" data-gs="inbox-quotes-panel">
+    <div class="iqp__head">
+      <div class="iqp__title-group">
+        <strong class="iqp__title">单客报价</strong>
+        <span v-if="quotes.length" class="iqp__badge">{{ quotes.length }}</span>
       </div>
-      <Space :size="4">
-        <Button size="small" type="primary" @click="openCreateModal()">新建报价</Button>
-        <Button size="small" :loading="loading" @click="loadQuotes">刷新</Button>
-      </Space>
+      <Button size="small" type="primary" class="iqp__create-btn" @click="openCreateModal()">
+        新建报价
+      </Button>
     </div>
 
-    <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
+    <p class="iqp__hint">
       单客报价强制绑定当前买方、采购项目、条款与有效期，仅用于当前客户，不进入通用资料库。特价需管理员批准。
     </p>
 
@@ -717,16 +716,15 @@ defineExpose({
       </template>
     </Alert>
 
-    <div v-else-if="quotes.length" class="grid gap-2.5">
+    <div v-else-if="quotes.length" class="iqp__list">
       <article
         v-for="quote in quotes"
         :key="quote.id"
-        class="grid gap-2 rounded-lg border p-3 text-xs"
-        :class="
-          activeQuoteVersionId === quote.id
-            ? 'border-[var(--gs-accent)] bg-[var(--gs-accent-soft)]'
-            : 'border-[var(--gs-border)] bg-[var(--gs-surface)]'
-        "
+        class="iqp__card"
+        :class="{
+          'is-active': activeQuoteVersionId === quote.id,
+          'is-busy': busyId === quote.id || busyId === latestDispatchOf(quote)?.id,
+        }"
       >
         <div class="flex flex-wrap items-center justify-between gap-1">
           <div class="flex flex-wrap items-center gap-1">
@@ -828,8 +826,7 @@ defineExpose({
             v-if="quote.status === 'draft' && !quote.expired"
             size="small"
             type="primary"
-            :disabled="quote.pendingFields.length > 0"
-            :loading="busyId === quote.id"
+            :disabled="quote.pendingFields.length > 0 || busyId === quote.id"
             @click="confirmQuote(quote)"
           >
             {{ quote.specialDiscount ? '提交管理员审批' : '确认生效' }}
@@ -839,7 +836,7 @@ defineExpose({
             v-if="quote.status === 'pending_approval' && canApproveSpecialDiscount && !quote.expired"
             size="small"
             type="primary"
-            :loading="busyId === quote.id"
+            :disabled="busyId === quote.id"
             @click="approveQuote(quote)"
           >
             管理员批准
@@ -870,7 +867,7 @@ defineExpose({
               !latestDispatchOf(quote)!.customerConfirmedAt
             "
             size="small"
-            :loading="busyId === latestDispatchOf(quote)!.id"
+            :disabled="busyId === latestDispatchOf(quote)!.id"
             @click="markCustomerConfirmed(latestDispatchOf(quote)!)"
           >
             标记客户确认收到
@@ -904,11 +901,8 @@ defineExpose({
       </article>
     </div>
 
-    <div
-      v-else
-      class="rounded-lg border border-dashed border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-4 text-center text-xs text-[var(--gs-fg-muted)]"
-    >
-      <p class="m-0 mb-2 font-medium text-[var(--gs-fg)]">暂无单客报价版本</p>
+    <div v-else class="iqp__empty">
+      <p class="m-0 mb-1.5 font-medium text-[var(--gs-fg)]">暂无单客报价版本</p>
       <p class="m-0 mb-3">在采购项目中确认买方后，可在此创建带版本、条款和专属附件的单客报价。</p>
       <Button size="small" type="primary" @click="openCreateModal()">新建单客报价</Button>
     </div>
@@ -1306,3 +1300,98 @@ defineExpose({
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.iqp {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.iqp__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.iqp__title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.iqp__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--gs-fg);
+}
+
+.iqp__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: var(--gs-surface-2);
+  color: var(--gs-fg-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.iqp__create-btn {
+  border-radius: 9999px;
+  padding-inline: 12px;
+}
+
+.iqp__hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-fg-muted);
+}
+
+.iqp__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.iqp__card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--gs-surface-2);
+  border: 1px solid transparent;
+  font-size: 12px;
+  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms cubic-bezier(0.2, 0, 0, 1), opacity 160ms ease;
+}
+
+.iqp__card:hover {
+  border-color: var(--gs-border);
+}
+
+.iqp__card.is-active {
+  background: var(--gs-accent-soft);
+  border-color: var(--gs-accent-soft-border);
+}
+
+.iqp__card.is-busy {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.iqp__empty {
+  padding: 20px 14px;
+  border-radius: 14px;
+  background: var(--gs-surface-2);
+  text-align: center;
+  font-size: 12px;
+  color: var(--gs-fg-muted);
+}
+</style>
