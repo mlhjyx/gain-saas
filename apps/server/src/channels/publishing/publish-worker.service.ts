@@ -116,8 +116,7 @@ export class PublishWorker {
         return;
       }
 
-      if (typeof this.repository.isPublishQuotaPaused === 'function'
-        && await this.repository.isPublishQuotaPaused(work.provider, work.accountId)) {
+      if (await this.repository.isPublishQuotaPaused(work.provider, work.accountId)) {
         await this.repository.finishUnsubmitted(work, 'failed', 'UPSTREAM_RATE_LIMITED');
         return;
       }
@@ -142,8 +141,7 @@ export class PublishWorker {
       } catch {
         outcome = unknownResult;
       }
-      if (outcome.kind === 'failed' && outcome.dailyQuotaTripped
-        && typeof this.repository.pauseDailyPublishQuota === 'function') {
+      if (outcome.kind === 'failed' && outcome.dailyQuotaTripped) {
         await this.repository.pauseDailyPublishQuota(work.provider, work.accountId).catch((error: unknown) => {
           this.logger.warn('发布日配额熔断记录失败 ' + (error instanceof Error ? error.message : 'UNKNOWN'));
         });

@@ -770,7 +770,8 @@ function checkPlatformContracts(ctx) {
   );
   const acceptInTxText = sameText(findMethod(findClass(batchSvcSf, 'PublishBatchService'), 'acceptInTransaction'), batchSvcSf);
   ctx.assert(
-    acceptInTxText.includes('this.repository.reservePublishQuotas(')
+    !acceptInTxText.includes('typeof this.repository.reservePublishQuotas')
+      && acceptInTxText.includes('this.repository.reservePublishQuotas(')
       && acceptInTxText.indexOf('this.repository.reservePublishQuotas(') < acceptInTxText.indexOf('this.repository.save('),
     rule,
     batchSvcFile,
@@ -795,7 +796,8 @@ function checkPlatformContracts(ctx) {
   );
   const workerExecText = sameText(findMethod(findClass(workerSvcSf, 'PublishWorker'), 'execute'), workerSvcSf);
   ctx.assert(
-    workerExecText.includes('this.repository.isPublishQuotaPaused(')
+    !/typeof this\.repository\.(?:isPublishQuotaPaused|pauseDailyPublishQuota)/.test(workerExecText)
+      && workerExecText.includes('this.repository.isPublishQuotaPaused(')
       && workerExecText.indexOf('this.repository.isPublishQuotaPaused(') < workerExecText.indexOf('this.submission.markStarted(')
       && workerExecText.includes('this.repository.pauseDailyPublishQuota('),
     rule,

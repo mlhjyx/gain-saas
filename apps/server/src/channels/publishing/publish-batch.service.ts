@@ -298,9 +298,7 @@ export class PublishBatchService {
       }
     }
 
-    if (typeof this.repository.reservePublishQuotas === 'function') {
-      await this.repository.reservePublishQuotas(client, targets);
-    }
+    await this.repository.reservePublishQuotas(client, targets);
 
     const batch = await this.repository.save(client, actor.workspaceId, {
       actorId: actor.userId, evidenceDraftId,
