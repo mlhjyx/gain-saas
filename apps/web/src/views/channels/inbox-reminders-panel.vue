@@ -587,7 +587,7 @@ defineExpose({
   font-weight: 500;
   color: var(--gs-fg-muted);
   cursor: pointer;
-  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), color 160ms cubic-bezier(0.2, 0, 0, 1);
+  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), color 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .irp__seg-btn.is-active {
@@ -622,7 +622,7 @@ defineExpose({
   background: var(--gs-surface-2);
   border: 1px solid transparent;
   font-size: 12px;
-  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms cubic-bezier(0.2, 0, 0, 1), opacity 160ms ease;
+  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), border-color 150ms cubic-bezier(0.2, 0, 0, 1), opacity 150ms ease;
 }
 
 .irp__card:hover {
@@ -730,5 +730,13 @@ defineExpose({
   text-align: center;
   font-size: 12px;
   color: var(--gs-fg-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .irp__seg-btn,
+  .irp__card,
+  .irp__act {
+    transition: none;
+  }
 }
 </style>

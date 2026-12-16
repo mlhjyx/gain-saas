@@ -1661,6 +1661,7 @@
         "JURISDICTION_REVIEW_REQUIRED": "缺少有效国家代码或该地区需人工复核，暂不开放直发邮箱。",
         "NO_LINKEDIN_TARGET": "缺少公司名称或领英主页，暂无法生成领英入口。",
         "JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED": "当前国家法规不支持主动外呼 WhatsApp（仅 13 个温热白名单市场开放冷启动；若已有核实来询原会话则允许原会话回复）。",
+        "whatsappBlocked": "未能确认触达记录，未打开 WhatsApp。请先核对记录再重试。",
         "WHATSAPP_VERIFIED_INBOUND_REPLY": "已核实存在客户来询原会话，仅限在原会话中回复。",
         "NO_PHONE_OR_WHATSAPP": "暂未采集到可用的公司电话或 WhatsApp 号码。",
         "NO_FORM_URL": "暂未在官网采集到公开联系表单链接。",

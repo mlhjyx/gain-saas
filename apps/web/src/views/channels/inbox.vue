@@ -2794,7 +2794,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease), transform 120ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease);
 }
 
 .m3-icon-btn:hover {
@@ -2803,7 +2803,7 @@ onBeforeUnmount(() => {
 }
 
 .m3-icon-btn:active {
-  transform: scale(0.94);
+  opacity: 0.85;
 }
 
 .m3-icon-btn:focus-visible {
@@ -2829,7 +2829,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease), transform 120ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease);
 }
 
 .m3-tonal-btn:hover:not(:disabled) {
@@ -2865,7 +2865,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--m3-outline-variant);
   background: var(--m3-surface);
   overflow: hidden;
-  transition: width 220ms var(--m3-ease), opacity 180ms var(--m3-ease), margin-right 220ms var(--m3-ease), border-color 180ms var(--m3-ease);
+  transition: opacity 150ms var(--m3-ease), border-color 150ms var(--m3-ease);
 }
 
 .inbox__sidebar.is-collapsed {
@@ -2995,7 +2995,7 @@ onBeforeUnmount(() => {
   font-weight: 500;
   color: var(--gs-fg-muted);
   cursor: pointer;
-  transition: background-color 160ms var(--m3-ease), color 160ms var(--m3-ease), box-shadow 160ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease), box-shadow 150ms var(--m3-ease);
 }
 
 .m3-segmented__item:hover:not(.is-active) {
@@ -3044,7 +3044,7 @@ onBeforeUnmount(() => {
   color: var(--gs-fg);
   text-align: left;
   cursor: pointer;
-  transition: background-color 160ms var(--m3-ease), transform 120ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease);
 }
 
 .inbox__conv:hover {
@@ -3052,7 +3052,7 @@ onBeforeUnmount(() => {
 }
 
 .inbox__conv:active {
-  transform: scale(0.99);
+  opacity: 0.85;
 }
 
 .inbox__conv.is-active {
@@ -3557,7 +3557,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: box-shadow 160ms var(--m3-ease), border-color 160ms var(--m3-ease);
+  transition: box-shadow 150ms var(--m3-ease), border-color 150ms var(--m3-ease);
 }
 
 .inbox__msg--in {
@@ -3716,11 +3716,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
   display: inline-block;
   width: fit-content;
-  transition: transform 160ms var(--m3-ease);
+  transition: opacity 150ms var(--m3-ease);
 }
 
 .inbox__img-btn:hover {
-  transform: scale(1.01);
+  opacity: 0.85;
 }
 
 .inbox__img {
@@ -3758,22 +3758,19 @@ onBeforeUnmount(() => {
   margin-top: 3px;
   padding: 0 2px;
   opacity: 0;
-  transform: translateY(-2px);
   pointer-events: none;
-  transition: opacity 150ms var(--m3-ease), transform 150ms var(--m3-ease);
+  transition: opacity 150ms var(--m3-ease);
 }
 
 .inbox__msg-row:hover .inbox__msg-actions,
 .inbox__msg-row:focus-within .inbox__msg-actions {
   opacity: 1;
-  transform: translateY(0);
   pointer-events: auto;
 }
 
 @media (hover: none) {
   .inbox__msg-actions {
     opacity: 1;
-    transform: none;
     pointer-events: auto;
   }
 }
@@ -3818,12 +3815,11 @@ onBeforeUnmount(() => {
   gap: 5px;
   cursor: pointer;
   box-shadow: 0 4px 14px rgba(51, 92, 255, 0.28);
-  transition: transform 150ms var(--m3-ease), background-color 150ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease);
 }
 
 .inbox__new-pill:hover {
   background: var(--gs-accent-strong);
-  transform: translateX(-50%) translateY(-1px);
 }
 
 /* ==========================================================================
@@ -3901,7 +3897,7 @@ onBeforeUnmount(() => {
   border-radius: 18px;
   background: var(--m3-surface-low);
   border: 1.5px solid var(--m3-outline-variant);
-  transition: border-color 160ms var(--m3-ease), background-color 160ms var(--m3-ease);
+  transition: border-color 150ms var(--m3-ease), background-color 150ms var(--m3-ease);
 }
 
 .inbox__composer-box:focus-within {
@@ -3998,7 +3994,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 6px;
   cursor: pointer;
-  transition: background-color 150ms var(--m3-ease), transform 120ms var(--m3-ease), opacity 150ms ease;
+  transition: background-color 150ms var(--m3-ease), opacity 150ms ease;
 }
 
 .m3-send-btn:hover:not(:disabled) {
@@ -4006,7 +4002,7 @@ onBeforeUnmount(() => {
 }
 
 .m3-send-btn:active:not(:disabled) {
-  transform: scale(0.97);
+  opacity: 0.85;
 }
 
 .m3-send-btn:disabled {
@@ -4036,7 +4032,6 @@ onBeforeUnmount(() => {
   border: 1px solid var(--m3-outline-variant);
   background: var(--m3-surface);
   overflow: hidden;
-  transition: width 220ms var(--m3-ease);
 }
 
 .inbox__right.is-collapsed {
@@ -4073,7 +4068,7 @@ onBeforeUnmount(() => {
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 160ms var(--m3-ease), color 160ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease);
 }
 
 .m3-tabs__btn:hover:not(.is-active) {
@@ -4191,7 +4186,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color 160ms var(--m3-ease), color 160ms var(--m3-ease), transform 120ms var(--m3-ease);
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease);
 }
 
 .m3-rail-btn:hover {
@@ -4205,7 +4200,7 @@ onBeforeUnmount(() => {
 }
 
 .m3-rail-btn:active {
-  transform: scale(0.94);
+  opacity: 0.85;
 }
 
 .m3-rail-btn:focus-visible {
@@ -4313,11 +4308,23 @@ onBeforeUnmount(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .inbox__sidebar,
-  .inbox__right,
   .inbox__msg-actions,
+  .inbox__load-more,
+  .inbox__older-btn,
+  .inbox__msg,
+  .inbox__retry-chip,
+  .inbox__img-btn,
+  .inbox__msg-act,
+  .inbox__new-pill,
+  .inbox__composer-box,
+  .inbox__conv,
+  .m3-tabs__btn,
+  .m3-rail-btn,
+  .m3-segmented__item,
+  .m3-search,
   .m3-icon-btn,
   .m3-tonal-btn,
-  .inbox__conv,
+  .m3-chip-btn,
   .m3-send-btn {
     transition: none;
   }
