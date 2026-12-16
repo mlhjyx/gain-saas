@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../shared/recovery-hold.js';
 import { observeJob } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -82,6 +83,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit(): void {
+    if (recoveryConfigured()) return;
     if (!this.config.OUTREACH_SENDER_ENABLED) return;
     if (!this.config.OUTREACH_SEND_ENABLED || this.config.CAMPAIGN_EXECUTION_SHADOW) {
       // job 队列只在真实发送模式下轮询；影子/关闭状态由人工触发 send 端点做演练。

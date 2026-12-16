@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../../shared/recovery-hold.js';
 import { Inject, Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import type Redis from 'ioredis';
 import { RealtimeEventsService } from '../../tenant/realtime-events.service.js';
@@ -17,6 +18,7 @@ export class ChannelRealtimeBridge implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
+    if (recoveryConfigured()) return;
     if (!this.config.redisUrl) return;
     const connection = channelRedisConnection(this.config.redisUrl, ChannelRealtimeBridge.name);
     if (!connection) return;

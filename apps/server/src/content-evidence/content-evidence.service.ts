@@ -1,3 +1,4 @@
+import { isRecoveryHeld } from '../shared/recovery-hold.js';
 import { createHash } from 'node:crypto';
 import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
@@ -253,6 +254,9 @@ export class ContentEvidenceService {
   }
 
   async verify(workspaceId: string, action: Action) {
+    if (isRecoveryHeld(workspaceId)) {
+      throw new ServiceUnavailableException({ error: { code: 'RECOVERY_HOLD', message: '恢复期间无法确认旧稿有效性' } });
+    }
     const { purpose, id, text, target, attachments } = action;
     const binding = await this.prisma.withWorkspace(workspaceId, async tx => {
       const row = await tx.contentEvidenceDraft.findFirst({

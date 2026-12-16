@@ -122,6 +122,87 @@ const QUOTE_NON_LOGISTICS_CONTROLLED_RE =
 const LOGISTICS_INFO_NOUN_PHRASE_RE =
   /(?:\b(?:delivery|shipping)\s+(?:address|port|city|location|destination|details?|info|contact|consignee)\b|(?:收货地址|送货地址|目的港|收货人|收件信息))/giu;
 
+const QUOTE_DISPATCH_ALREADY_ATTEMPTED_STATES = new Set([
+  'device_submitted',
+  'external_recorded',
+  'partial',
+  'unknown',
+]);
+
+const QUOTE_DISPATCH_ALLOWED_PRE_EXECUTION_STATES = new Set([
+  'prepared',
+  'accepted',
+]);
+
+/**
+ * 判断单客报价既有逐件投递记录中是否已出现交接、未知、进行中或不可证明安全的条目（fail-closed）。
+ * 仅读取既有 purchase_quote_dispatch.delivery_items_json，不增加长期留存。
+ */
+export function hasAttemptedQuoteDeliveryItems(deliveryItemsJson: unknown): boolean {
+  if (deliveryItemsJson === null || deliveryItemsJson === undefined) return false;
+  if (!Array.isArray(deliveryItemsJson)) return true;
+  return deliveryItemsJson.some((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+    const item = entry as Record<string, unknown>;
+    const status = typeof item.status === 'string' ? item.status.trim() : '';
+    const platformMessageId =
+      typeof item.platformMessageId === 'string'
+        ? item.platformMessageId.trim()
+        : typeof item.platform_message_id === 'string'
+          ? item.platform_message_id.trim()
+          : '';
+    if (platformMessageId.length > 0) return true;
+    if (status === 'failed' || status === 'not_attempted') return false;
+    return true;
+  });
+}
+
+/**
+ * 发前校验主库 purchase_quote_dispatch 状态与既有可证记录：
+ * 已交接（device_submitted / external_recorded）、部分发出（partial）、结果未知（unknown），
+ * 或已存在设备交接时间/客户确认/结果登记/逐件交接记录时，一律禁止自动再发。
+ */
+export function evaluateQuoteDispatchPreExecution(
+  dispatch: {
+    state: string;
+    channelCommandId?: string | null;
+    deviceSubmittedAt?: Date | string | null;
+    customerConfirmedAt?: Date | string | null;
+    purchaseEventId?: string | null;
+    deliveryItemsJson?: unknown;
+  },
+  commandId?: string,
+): { eligible: true } | { eligible: false; code: string; message: string } {
+  if (commandId && dispatch.channelCommandId && dispatch.channelCommandId !== commandId) {
+    return {
+      eligible: false,
+      code: 'WHATSAPP_QUOTE_DISPATCH_COMMAND_CONFLICT',
+      message: '报价发送记录已绑定另一条渠道命令，禁止自动外发。',
+    };
+  }
+  if (
+    QUOTE_DISPATCH_ALREADY_ATTEMPTED_STATES.has(dispatch.state) ||
+    (dispatch.deviceSubmittedAt !== null && dispatch.deviceSubmittedAt !== undefined) ||
+    (dispatch.customerConfirmedAt !== null && dispatch.customerConfirmedAt !== undefined) ||
+    (dispatch.purchaseEventId !== null && dispatch.purchaseEventId !== undefined) ||
+    hasAttemptedQuoteDeliveryItems(dispatch.deliveryItemsJson)
+  ) {
+    return {
+      eligible: false,
+      code: 'WHATSAPP_QUOTE_DISPATCH_ALREADY_ATTEMPTED',
+      message: '该单客报价已交接设备、部分发出或发送结果未知，已阻止自动重发。请先人工核对手机 WhatsApp 聊天记录后再决定后续处理。',
+    };
+  }
+  if (!QUOTE_DISPATCH_ALLOWED_PRE_EXECUTION_STATES.has(dispatch.state)) {
+    return {
+      eligible: false,
+      code: 'WHATSAPP_QUOTE_DISPATCH_NOT_ELIGIBLE',
+      message: '该单客报价发送记录已处于终态或待人工处理，不能自动继续外发。请核对原状态后如需发送请重新发起。',
+    };
+  }
+  return { eligible: true };
+}
+
 /**
  * 严格规范化出站正文换行与首尾空白（不做 NFKC 字符等价归一化，防止兼容字符被静默篡改）。
  */
@@ -636,6 +717,13 @@ export class WhatsappContentGuardService {
 
     let requireEvidence = Boolean(input.requireEvidenceBinding);
 
+    if (!input.quoteVersionId && input.quoteDispatchId) {
+      rejectGuard(
+        'WHATSAPP_QUOTE_DISPATCH_SNAPSHOT_MISMATCH',
+        '报价发送快照缺少关联的单客报价版本，已阻止外发。',
+      );
+    }
+
     if (input.quoteVersionId) {
       if (!input.recipientBindingHash) {
         rejectGuard(
@@ -652,7 +740,7 @@ export class WhatsappContentGuardService {
         );
       }
 
-      // 核对主库授权快照（实际正文哈希、附件清单哈希及是否组合绑定了产品证据稿）
+      // 核对主库授权快照（实际正文哈希、附件清单哈希、是否组合绑定产品证据稿，以及既有交接/部分/未知防重发状态）
       const dispatchSnapshot = await this.prisma.withWorkspace(input.workspaceId, async (tx) => {
         const dispatch = await tx.purchaseQuoteDispatch.findFirst({
           where: { workspaceId: input.workspaceId, id: input.quoteDispatchId! },
@@ -663,6 +751,12 @@ export class WhatsappContentGuardService {
             actualBodyHash: true,
             attachmentManifestHash: true,
             evidenceDraftId: true,
+            channelCommandId: true,
+            state: true,
+            deliveryItemsJson: true,
+            deviceSubmittedAt: true,
+            customerConfirmedAt: true,
+            purchaseEventId: true,
           },
         });
         const expectedBodyHash = digest(normalizeDeliveryLineEndings(input.text));
@@ -679,6 +773,14 @@ export class WhatsappContentGuardService {
             '实际发送内容或附件与报价授权快照不一致，已阻止外发。',
             { quoteVersionId: input.quoteVersionId ?? undefined },
           );
+        }
+        const eligibility = evaluateQuoteDispatchPreExecution(dispatch, input.commandId);
+        if (!eligibility.eligible) {
+          rejectGuard(eligibility.code, eligibility.message, {
+            quoteVersionId: input.quoteVersionId ?? undefined,
+            quoteStatus: dispatch.state,
+            recoveryActions: ['verify_device_chat_history'],
+          });
         }
         return dispatch;
       });
@@ -754,6 +856,10 @@ export class WhatsappContentGuardService {
           requestDigest: true,
           channelCommandId: true,
           state: true,
+          deliveryItemsJson: true,
+          deviceSubmittedAt: true,
+          customerConfirmedAt: true,
+          purchaseEventId: true,
         },
       });
       if (existing) {
@@ -766,6 +872,27 @@ export class WhatsappContentGuardService {
             'WHATSAPP_QUOTE_DISPATCH_IDEMPOTENCY_CONFLICT',
             '该发送请求编号已用于其他报价或内容，请重新发起发送。',
           );
+        }
+        if (!existing.channelCommandId) {
+          const eligibility = evaluateQuoteDispatchPreExecution(existing);
+          if (!eligibility.eligible) {
+            rejectGuard(eligibility.code, eligibility.message, {
+              quoteVersionId: input.quoteVersionId,
+              quoteStatus: existing.state,
+              recoveryActions: ['verify_device_chat_history'],
+            });
+          }
+          if (existing.state !== 'prepared') {
+            rejectGuard(
+              'WHATSAPP_QUOTE_DISPATCH_NOT_ELIGIBLE',
+              '该单客报价发送记录状态异常且未绑定原渠道命令，已阻止自动新建发送。请核对手机聊天记录后再处理。',
+              {
+                quoteVersionId: input.quoteVersionId,
+                quoteStatus: existing.state,
+                recoveryActions: ['verify_device_chat_history'],
+              },
+            );
+          }
         }
         return {
           dispatchId: existing.id,
@@ -873,12 +1000,23 @@ export class WhatsappContentGuardService {
         state: string;
         channel_command_id: string | null;
         device_submitted_at: Date | null;
+        customer_confirmed_at: Date | null;
+        purchase_event_id: string | null;
+        delivery_items_json: unknown;
       } | undefined;
 
       const byCommand = await tx.$queryRaw<
-        Array<{ id: string; state: string; channel_command_id: string | null; device_submitted_at: Date | null }>
+        Array<{
+          id: string;
+          state: string;
+          channel_command_id: string | null;
+          device_submitted_at: Date | null;
+          customer_confirmed_at: Date | null;
+          purchase_event_id: string | null;
+          delivery_items_json: unknown;
+        }>
       >`
-        SELECT id, state, channel_command_id, device_submitted_at
+        SELECT id, state, channel_command_id, device_submitted_at, customer_confirmed_at, purchase_event_id, delivery_items_json
           FROM purchase_quote_dispatch
          WHERE workspace_id = ${input.workspaceId}::uuid
            AND channel_command_id = ${input.channelCommandId}::uuid
@@ -888,9 +1026,17 @@ export class WhatsappContentGuardService {
 
       if (!existing && input.dispatchId) {
         const byId = await tx.$queryRaw<
-          Array<{ id: string; state: string; channel_command_id: string | null; device_submitted_at: Date | null }>
+          Array<{
+            id: string;
+            state: string;
+            channel_command_id: string | null;
+            device_submitted_at: Date | null;
+            customer_confirmed_at: Date | null;
+            purchase_event_id: string | null;
+            delivery_items_json: unknown;
+          }>
         >`
-          SELECT id, state, channel_command_id, device_submitted_at
+          SELECT id, state, channel_command_id, device_submitted_at, customer_confirmed_at, purchase_event_id, delivery_items_json
             FROM purchase_quote_dispatch
            WHERE workspace_id = ${input.workspaceId}::uuid
              AND id = ${input.dispatchId}::uuid
@@ -903,17 +1049,21 @@ export class WhatsappContentGuardService {
       }
       if (!existing) return;
 
+      const backfillCommandIdIfMissing = async () => {
+        if (!existing!.channel_command_id) {
+          await tx.purchaseQuoteDispatch.updateMany({
+            where: { workspaceId: input.workspaceId, id: existing!.id, channelCommandId: null },
+            data: { channelCommandId: input.channelCommandId, lastObservedAt: new Date() },
+          });
+        }
+      };
+
       // 保护终态：已 device_submitted 或 external_recorded 的记录不被迟到的非终态覆盖
       if (
         (existing.state === 'device_submitted' || existing.state === 'external_recorded') &&
         input.state !== 'device_submitted'
       ) {
-        if (!existing.channel_command_id) {
-          await tx.purchaseQuoteDispatch.updateMany({
-            where: { workspaceId: input.workspaceId, id: existing.id, channelCommandId: null },
-            data: { channelCommandId: input.channelCommandId, lastObservedAt: new Date() },
-          });
-        }
+        await backfillCommandIdIfMissing();
         return;
       }
       // P1-03：已核实存在逐件部分成功的 partial 不允许被迟到的 unknown/failed/action_required/accepted 倒退覆盖
@@ -922,22 +1072,39 @@ export class WhatsappContentGuardService {
         input.state !== 'device_submitted' &&
         input.state !== 'partial'
       ) {
-        if (!existing.channel_command_id) {
-          await tx.purchaseQuoteDispatch.updateMany({
-            where: { workspaceId: input.workspaceId, id: existing.id, channelCommandId: null },
-            data: { channelCommandId: input.channelCommandId, lastObservedAt: new Date() },
-          });
-        }
+        await backfillCommandIdIfMissing();
+        return;
+      }
+      // 恢复防重发保护：结果已进入 unknown 的记录不能被回滚重放拦截后的 failed/action_required/accepted 倒退覆盖，
+      // 仅允许被更高确定性的回执（device_submitted / partial）单调推进或保持 unknown。
+      if (
+        existing.state === 'unknown' &&
+        input.state !== 'device_submitted' &&
+        input.state !== 'partial' &&
+        input.state !== 'unknown'
+      ) {
+        await backfillCommandIdIfMissing();
+        return;
+      }
+      // 防御性保护：若既有字段已记录交接/确认/结果登记/逐件交接项，绝不被 failed/action_required/accepted 覆盖。
+      if (
+        (existing.device_submitted_at ||
+          existing.customer_confirmed_at ||
+          existing.purchase_event_id ||
+          hasAttemptedQuoteDeliveryItems(existing.delivery_items_json)) &&
+        (input.state === 'failed' || input.state === 'action_required' || input.state === 'accepted')
+      ) {
+        await backfillCommandIdIfMissing();
+        return;
+      }
+      // 保护已进入 action_required 的记录不被回滚后的阶段 1 failed 覆盖
+      if (existing.state === 'action_required' && input.state === 'failed') {
+        await backfillCommandIdIfMissing();
         return;
       }
       // 保护已进入更晚阶段的记录不被迟到的 accepted 倒退
       if (input.state === 'accepted' && existing.state !== 'prepared' && existing.state !== 'accepted') {
-        if (!existing.channel_command_id) {
-          await tx.purchaseQuoteDispatch.updateMany({
-            where: { workspaceId: input.workspaceId, id: existing.id, channelCommandId: null },
-            data: { channelCommandId: input.channelCommandId, lastObservedAt: new Date() },
-          });
-        }
+        await backfillCommandIdIfMissing();
         return;
       }
 
@@ -946,9 +1113,13 @@ export class WhatsappContentGuardService {
           ? { notIn: ['external_recorded'] }
           : input.state === 'partial'
             ? { notIn: ['device_submitted', 'external_recorded'] }
-            : input.state === 'accepted'
-              ? { in: ['prepared', 'accepted'] }
-              : { notIn: ['partial', 'device_submitted', 'external_recorded'] };
+            : input.state === 'unknown'
+              ? { notIn: ['partial', 'device_submitted', 'external_recorded'] }
+              : input.state === 'accepted'
+                ? { in: ['prepared', 'accepted'] }
+                : input.state === 'failed'
+                  ? { notIn: ['action_required', 'unknown', 'partial', 'device_submitted', 'external_recorded'] }
+                  : { notIn: ['unknown', 'partial', 'device_submitted', 'external_recorded'] };
 
       const hasDeliveryItems =
         Array.isArray(input.deliveryItems) ? input.deliveryItems.length > 0 : input.deliveryItems !== undefined;

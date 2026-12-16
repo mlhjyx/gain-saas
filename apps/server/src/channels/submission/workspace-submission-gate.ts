@@ -1,3 +1,4 @@
+import { isRecoveryHeld } from '../../shared/recovery-hold.js';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { lockFollowupClass } from '../../shared/followup-classification.js';
@@ -46,6 +47,7 @@ export class WorkspaceSubmissionGate {
   ): Promise<SubmissionDecision<T>> {
     const normalized = channelWorkspaceId(workspaceId);
     if (!normalized) return { status: 'denied', reason: 'invalid_workspace' };
+    if (isRecoveryHeld(normalized)) return { status: 'unavailable', reason: 'state_unconfirmed' };
     if (!this.prisma) return { status: 'unavailable', reason: 'state_unconfirmed' };
 
     try {
