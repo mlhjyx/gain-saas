@@ -90,6 +90,21 @@ function stripComments(text) {
   const emails = classNamed(parse(server('outreach/outreach-emails.service.ts')), 'OutreachEmailsService');
   const batches = classNamed(parse(server('outreach/outreach-batch.service.ts')), 'OutreachBatchService');
   const body = (klass, name) => methodNamed(klass, name).body.getText();
+  const sends = classNamed(parse(server('outreach/outreach-send.service.ts')), 'OutreachSendService');
+  for (const name of ['submitBatch', 'quickConfirmBatch']) {
+    const source = body(batches, name);
+    check(/assertDraftPoolWritable[\s\S]*outreachBatch\.findFirst[\s\S]*for \(const draft of draftPool\) this\.assertDraftWritable[\s\S]*decryptDraft/.test(source),
+      name + ' 须在取正文前检查整个草稿池，解密前逐条复核');
+  }
+  for (const [klass, name] of [[batches, 'getBatch'], [sends, 'preflightBatch'], [sends, 'assembleAuditPackageTx']]) {
+    check(body(klass, name).includes('visibleBatch(tenant)'), name + ' 须校验整批可见性');
+  }
+  check(body(sends, 'preflightDraftSelection').includes('visibleDraft(tenant)'), '按草稿预检须限制可见范围');
+  for (const name of ['runSendBatch', 'doSendBatch']) {
+    check(body(sends, name).includes('dispatchableBatchScope'), name + ' 须限制发送范围');
+  }
+  check(/currentDraft = await tx\.outreachDraft\.findFirst\(\{\s*where: [^}]*visibility: 'workspace'/.test(body(sends, 'prepareDispatch')),
+    '投递前须在锁内复核草稿已经公开');
   check(/assertDraftWritable\(/.test(body(batches, 'updateDraft')), 'OutreachBatchService.updateDraft 须调用 assertDraftWritable');
   check(/this\.batches\.updateDraft\(/.test(body(emails, 'updateEmail')), 'updateEmail 须委托 batches.updateDraft');
   check(/assertDraftWritable\(/.test(body(emails, 'deleteEmail')), 'deleteEmail 须调用 assertDraftWritable');

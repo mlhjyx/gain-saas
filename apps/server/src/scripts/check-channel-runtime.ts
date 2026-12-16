@@ -1,4 +1,4 @@
-import '../shared/load-env.js';
+import '../shared/channel-env.js';
 import { Logger } from '@nestjs/common';
 import { hasForbiddenChannelWorkerEnv, loadChannelConfig } from '../channels/channel-config.js';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../channels/persistence/channel-database.js';

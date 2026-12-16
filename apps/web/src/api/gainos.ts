@@ -2401,7 +2401,7 @@ export const gainosApi = {
     requestClient.get<JudgmentReviewStats>('/judgments/stats', { params: { window } }),
   // ── 度量（ch01 PR-04）：分页端点保留引擎 page 信封（游标/截断）──
   vricSeries: (
-    params: { from?: string; granularity?: 'daily' | 'weekly'; limit?: number; to?: string } = {},
+    params: { from?: string; granularity?: 'daily' | 'weekly'; limit?: number; to?: string; versions?: 'all' | 'latest' } = {},
   ) => pagedGet<VricBucket>('/metrics/vric', params),
   metricCatalog: () => pagedGet<MetricCatalogItem>('/metrics/catalog'),
   metricObservations: (

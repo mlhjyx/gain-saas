@@ -308,6 +308,7 @@ export const purchaseQuotesApi = {
     requestClient.get<PurchaseQuoteListResult>(quoteBase, {
       ...quoteSilent,
       params: {
+        includeFileDrafts: true,
         ...(params.projectId ? { projectId: params.projectId } : {}),
         ...(params.conversationId ? { conversationId: params.conversationId } : {}),
       },

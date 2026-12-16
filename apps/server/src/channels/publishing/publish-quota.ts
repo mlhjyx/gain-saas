@@ -16,10 +16,6 @@ export function publishAccountDailyQuotaScope(provider: string, accountId: strin
   return `upload_post:publish_daily:${provider}:${accountId}`;
 }
 
-export function nextUtcMidnight(now: Date = new Date()): Date {
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0));
-}
-
 const DAILY_QUOTA_OR_BUDGET_CODE_RE = /^(?:x_daily_write_limit|x_daily_budget|x_daily_limit|x_usage_limit|x_payment_required|daily_limit_exceeded|daily_publish_limit|payment_required)$/i;
 
 /**

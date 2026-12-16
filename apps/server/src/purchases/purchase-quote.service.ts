@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import {
   inspectAttachmentBytes,
@@ -314,7 +314,7 @@ export class PurchaseQuoteService {
 
   async listQuotes(
     ctx: TenantRequestContext,
-    query: { projectId?: string; conversationId?: string },
+    query: { projectId?: string; conversationId?: string; includeFileDrafts?: boolean },
   ) {
     const projectId = query.projectId ? uuid.safeParse(query.projectId) : null;
     const conversationId = query.conversationId ? uuid.safeParse(query.conversationId) : null;
@@ -339,6 +339,16 @@ export class PurchaseQuoteService {
       const rows = await tx.purchaseQuoteVersion.findMany({
         where: {
           workspaceId: ctx.workspaceId,
+          // Filter before pagination. Older clients expect every commercial term to be present.
+          ...(query.includeFileDrafts === true ? {} : {
+            quantityTerms: { not: Prisma.AnyNull },
+            currency: { not: null },
+            priceTerms: { not: Prisma.AnyNull },
+            incoterm: { not: null },
+            namedPlace: { not: null },
+            leadTimeTerms: { not: Prisma.AnyNull },
+            paymentTerms: { not: null },
+          }),
           ...(projectId?.success ? { projectId: projectId.data } : {}),
           ...(conversationId?.success ? { conversationId: conversationId.data } : {}),
         },
@@ -379,7 +389,8 @@ export class PurchaseQuoteService {
         },
       });
 
-      const visible = rows.filter((row) => this.canReadProject(member, row.project));
+      const visible = rows.filter((row) => this.canReadProject(member, row.project)
+        && (query.includeFileDrafts === true || listMissingCommercialTerms(row).length === 0));
       const nowMs = Date.now();
       return {
         canApproveSpecialDiscount: member.admin,

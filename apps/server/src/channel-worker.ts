@@ -1,4 +1,4 @@
-import './shared/load-env.js';
+import './shared/channel-env.js';
 import { recoveryConfigured } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { Logger, Module } from '@nestjs/common';

@@ -314,6 +314,7 @@ async function loadVric(): Promise<void> {
   vricError.value = null;
   try {
     const result = await gainosApi.vricSeries({
+      versions: 'all',
       from: windowDateBounds.value.from,
       granularity: granularity.value,
       limit: windowDays.value,

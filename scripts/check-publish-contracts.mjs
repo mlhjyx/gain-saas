@@ -794,6 +794,14 @@ function checkPlatformContracts(ctx) {
     workRepoFile,
     'PublishWorkRepository 必须按 paused_until > now() 拦截已熔断任务并将 X 熔断隔离在 X_PUBLISH_DAILY_QUOTA_SCOPE',
   );
+  ctx.assert(
+    pauseQuotaText.includes("(now() AT TIME ZONE 'UTC')::date AS utc_day")
+      && pauseQuotaText.includes("SELECT utc_day, $1, 0, 0, (utc_day + 1)::timestamp AT TIME ZONE 'UTC'")
+      && pauseQuotaText.includes('publishAccountDailyQuotaScope(provider, accountId)'),
+    rule,
+    workRepoFile,
+    '日熔断必须以同一 PostgreSQL UTC 日期写入配额日及次日零点，非 X 按账号隔离',
+  );
   const workerExecText = sameText(findMethod(findClass(workerSvcSf, 'PublishWorker'), 'execute'), workerSvcSf);
   ctx.assert(
     !/typeof this\.repository\.(?:isPublishQuotaPaused|pauseDailyPublishQuota)/.test(workerExecText)

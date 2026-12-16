@@ -6,7 +6,7 @@ import { publishLeaseTtlMs } from '../submission/publishing-submission.service.j
 import { WorkspaceSubmissionGate } from '../submission/workspace-submission-gate.js';
 import type { BatchContentType } from './publish-batch-policy.js';
 import { refreshPublishBatch } from './publish-batch-status.js';
-import { nextUtcMidnight, publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from './publish-quota.js';
+import { publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from './publish-quota.js';
 import { publicResultUrl } from './publish-result-view.js';
 import type { FrozenPublishAsset, PublishCompletion, PublishExecutionRoute, PublishWork } from './publish-execution.types.js';
 
@@ -285,22 +285,22 @@ export class PublishWorkRepository {
    * 真实上游返回日限额/402 预算拒收后，将对应发布作用域熔断至次日 UTC 零点；
    * X 仅熔断 `upload_post:x_publish_daily`，绝不影响 Facebook / Instagram / TikTok。
    */
-  async pauseDailyPublishQuota(provider: string, accountId: string, now: Date = new Date()): Promise<void> {
+  async pauseDailyPublishQuota(provider: string, accountId: string): Promise<void> {
     if (!await this.database.hasMigration(25)) return;
     const scopeKey = provider === 'x'
       ? X_PUBLISH_DAILY_QUOTA_SCOPE
       : publishAccountDailyQuotaScope(provider, accountId);
-    const pausedUntil = nextUtcMidnight(now);
     await this.database.query(`
       INSERT INTO channels.upstream_quota_usage (utc_date, scope_key, used_units, soft_limit, paused_until, updated_at)
-      VALUES ((now() AT TIME ZONE 'UTC')::date, $1, 0, 0, $2, now())
+      SELECT utc_day, $1, 0, 0, (utc_day + 1)::timestamp AT TIME ZONE 'UTC', now()
+        FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS utc_day) AS quota_clock
       ON CONFLICT (utc_date, scope_key) DO UPDATE SET
         paused_until = GREATEST(
           COALESCE(channels.upstream_quota_usage.paused_until, EXCLUDED.paused_until),
           EXCLUDED.paused_until
         ),
         updated_at = now()
-    `, [scopeKey, pausedUntil]);
+    `, [scopeKey]);
   }
 
   async recoverNextExpired(): Promise<{ workspaceId: string; taskId: string } | undefined> {

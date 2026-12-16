@@ -1,3 +1,4 @@
+import { dispatchableBatchScope, visibleBatch, visibleDraft } from './outreach-draft-access.js';
 import { currentMarketingEvidence } from './outreach-marketing-evidence.js';
 import type { ExactContact } from './outreach-eligibility.checker.js';
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
@@ -526,10 +527,10 @@ export class OutreachSendService {
     if (!UUID_RE.test(batchId)) notFound();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatch.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: batchId },
+        where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
         include: {
           drafts: {
-            where: { status: { not: 'REJECTED' } },
+            where: { status: { not: 'REJECTED' }, ...visibleDraft(tenant) },
             orderBy: { createdAt: 'asc' },
             include: {
               followupTouch: {
@@ -662,9 +663,7 @@ export class OutreachSendService {
           where: {
             workspaceId: tenant.workspaceId,
             id: { in: uniqueIds },
-            ...(!tenant.senderActor
-              ? { OR: [{ visibility: 'workspace' }, { createdBy: tenant.userId }] }
-              : {}),
+            ...visibleDraft(tenant),
           },
           include: {
             batch: {
@@ -1271,6 +1270,18 @@ export class OutreachSendService {
     if (isRecoveryHeld(tenant.workspaceId)) {
       return { batchId, status: 'RECOVERY_HOLD', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
     }
+    const allowed = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+      tx.outreachBatch.findFirst({
+        where: {
+          workspaceId: tenant.workspaceId,
+          id: batchId,
+          ...dispatchableBatchScope,
+          AND: { drafts: { some: { visibility: 'workspace', status: { notIn: ['DRAFT', 'REJECTED'] } } } },
+        },
+        select: { id: true },
+      }),
+    );
+    if (!allowed) notFound();
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
       return await this.doSendBatch(tenant, batchId, lock, options);
@@ -1316,10 +1327,10 @@ export class OutreachSendService {
     signal?.throwIfAborted();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatch.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: batchId },
+        where: { workspaceId: tenant.workspaceId, id: batchId, ...dispatchableBatchScope },
         include: {
           drafts: {
-            where: { status: { notIn: ['REJECTED', 'DRAFT'] } },
+            where: { visibility: 'workspace', status: { notIn: ['REJECTED', 'DRAFT'] } },
             orderBy: { createdAt: 'asc' },
             include: {
               followupTouch: {
@@ -2327,7 +2338,7 @@ export class OutreachSendService {
         conflict('OUTREACH_APPROVAL_CHANGED', '当前草稿的批准已变化或过期');
       }
       const currentDraft = await tx.outreachDraft.findFirst({
-        where: { id: draft.id, batchId, workspaceId },
+        where: { id: draft.id, batchId, workspaceId, visibility: 'workspace' },
       });
       if (currentDraft?.status === 'SKIPPED') {
         return { status: 'SKIPPED', code: 'OUTREACH_DRAFT_STOPPED' };
@@ -2592,7 +2603,7 @@ export class OutreachSendService {
     const { workspaceId } = tenant;
     return this.prisma.withWorkspace(workspaceId, async tx => {
       await requireReviewer(tx, tenant);
-      const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId },
+      const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId, ...dispatchableBatchScope },
         select: { legacyHandoffUnconfirmed: true } });
       if (!batch) notFound();
       const pending = await tx.outreachSend.findMany({
@@ -2627,8 +2638,8 @@ export class OutreachSendService {
       await lockOutreachBatch(tx, workspaceId, batchId);
       await lockOutreachReplyStop(tx, workspaceId);
       const batch = await tx.outreachBatch.findFirst({
-        where: { workspaceId, id: batchId },
-        include: { drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } } } },
+        where: { workspaceId, id: batchId, ...dispatchableBatchScope },
+        include: { drafts: { where: { visibility: 'workspace', status: { notIn: ['REJECTED', 'DRAFT'] } } } },
       });
       if (!batch || batch.legacyHandoffUnconfirmed || !batch.contentHash) mismatch();
       if (batch.sendLockToken && (!batch.sendLockedUntil || batch.sendLockedUntil > new Date())) {
@@ -3202,9 +3213,9 @@ export class OutreachSendService {
     batchId: string,
   ) {
     const batch = await tx.outreachBatch.findFirst({
-      where: { workspaceId: tenant.workspaceId, id: batchId },
+      where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
       include: {
-        drafts: { orderBy: { createdAt: 'asc' } },
+        drafts: { where: visibleDraft(tenant), orderBy: { createdAt: 'asc' } },
         approvals: { orderBy: { createdAt: 'desc' } },
         events: { orderBy: { createdAt: 'asc' } },
         sends: { orderBy: { createdAt: 'asc' } },
