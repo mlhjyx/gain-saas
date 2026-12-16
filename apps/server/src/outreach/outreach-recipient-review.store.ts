@@ -203,11 +203,12 @@ export async function createRecipientReviewTx(
   });
   const delayed = input.review.signals.some(s => s.id === 'refusal.advice_timeout');
   const refused = input.review.signals.some(s => s.id === 'personal.refused');
+  const paused = !company && !domain && !refused && input.review.signals.some(s => s.id === 'refusal.temporary_pause');
   await tx.notification.create({
     data: {
       workspaceId, type: 'outreach.recipient_review.pending', refId: row.id,
-      title: delayed ? '回信未能及时判定，已暂停向该地址发信，请管理员核对原信' : refused ? '对方已拒绝，已停发，可撤回。请管理员核对原信' : company || domain ? '收到公司拒联请求，已在本空间暂停向该公司发信，请管理员核对原信' : '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
-      titleEn: delayed ? 'Reply classification timed out. Sending to this address is paused for admin review.' : refused ? 'Recipient declined. Sending is blocked until an admin revokes the restriction.' : company || domain ? 'Company email paused in this workspace pending admin review' : 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
+      title: paused ? '对方要求暂缓联系，请管理员核对原信中的期限' : delayed ? '回信未能及时判定，已暂停向该地址发信，请管理员核对原信' : refused ? '对方已拒绝，已停发，可撤回。请管理员核对原信' : company || domain ? '收到公司拒联请求，已在本空间暂停向该公司发信，请管理员核对原信' : '有一封回信疑似拒绝联系，已暂停向该地址发信，请管理员核对原邮件',
+      titleEn: paused ? 'Contact paused pending admin review of the requested period' : delayed ? 'Reply classification timed out. Sending to this address is paused for admin review.' : refused ? 'Recipient declined. Sending is blocked until an admin revokes the restriction.' : company || domain ? 'Company email paused in this workspace pending admin review' : 'A reply may refuse contact. Sending to that address is paused until an admin reviews it',
     },
   });
   return { id: row.id, created: true };

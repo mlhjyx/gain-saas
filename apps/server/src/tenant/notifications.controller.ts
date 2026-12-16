@@ -30,6 +30,9 @@ const HIDDEN_QUOTA_TYPES = ['WorkspaceQuotaWarning', 'WorkspaceQuotaExceeded'];
 
 function linkFor(type: string, refId: string | null): string | undefined {
   // P5：不依赖 refId 的类型先判，避免 refId 为空时被上面的 run 兜底吞掉。
+  if (type === 'outreach.reply.data_deletion' || type === 'outreach.recipient_review.pending') {
+    return '/outreach?tab=replies';
+  }
   if (type === PLANNER_RECOVERY_NOTIFICATION && refId) {
     const [campaignId, jobId] = refId.split('/');
     if (campaignId && jobId) return `/outreach/campaigns/${encodeURIComponent(campaignId)}?job=${encodeURIComponent(jobId)}`;

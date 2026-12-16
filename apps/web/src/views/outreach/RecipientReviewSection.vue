@@ -101,6 +101,7 @@ const KNOWN_SIGNAL_IDS = new Set([
   'refusal.stop_contact',
   'refusal.advice_conflict',
   'refusal.advice_timeout',
+  'refusal.temporary_pause',
   'conflict.buyer_request',
   'refusal.decline',
   'refusal.company',

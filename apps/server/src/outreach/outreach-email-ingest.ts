@@ -673,11 +673,19 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   const own = cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? '')));
   const away = OOO_SUBJECT_RE.test(email.subject ?? '') || /^(?:自动回复|外出自动回复|休假通知)/u.test(email.subject ?? '') ||
     /^(?:je suis (?:actuellement )?en cong[ée]|estoy de vacaciones|sono in ferie|i am away on (?:holiday|vacation)|(?:automatische antwort[:：]\s*)?ich bin (?:derzeit |bis .{1,42} )?nicht im b[üu]ro|i(?: am|['’]m) (?:currently )?out of (?:the )?office|我(?:目前|正在)?(?:休假中?|外出办公))/iu.test(own.trim());
-  if (!away) return false;
+  // Recognize the sender's absence in the body even after a salutation.
+  // Keep the existing veto for independent business and opt-out requests.
+  const absent = /(?:^|[.!。！\n,，]\s*)(?:i(?: am|'m) (?:currently )?(?:on (?:annual |medical |parental )?leave|on vacation|out of (?:the )?office)|ich bin (?:derzeit |aktuell )?im urlaub|(?:estou|estamos) (?:fora do escritorio|de ferias)|(?:estoy|estamos) (?:fuera de la oficina|de vacaciones)|je suis (?:actuellement )?(?:absent[e]? du bureau|en conge)|sono (?:attualmente )?(?:assente|in ferie)|ik ben (?:momenteel )?(?:afwezig|met vakantie))\b|(?:^|[。！\n，])(?:只今|ただいま|現在)?(?:休暇中|不在にしており|休暇をいただいて)/u.test(foldMatchText(own.trim()));
+  const absenceNotice = /\b(?:out of (?:the )?office|away from (?:my|the) office|annual leave|on (?:vacation|holiday)|nicht im (?:haus|buro)|abwesend|en conges?|de vacaciones|de ferias|in ferie|met vakantie|afwezig)\b|休暇|不在|休假|外出/u;
+  const message = foldMatchText(own);
+  const datedAbsence = TEMPORAL_PAUSE_RE.test(message) && absenceNotice.test(message) &&
+    !REPORTED_SPEECH_RE.test(message) && !/[?？]/u.test(message) &&
+    /\b(?:i|my|ich|mein\w*|je|mon|estoy|estou|sono|ik|mijn)\b|本人|我|(?:いたします|しております|です|ます)/u.test(message);
+  if (!away && !absent && !datedAbsence) return false;
   // A vacation sentence alone cannot silence a human request elsewhere in the message.
   // Ignore only absence-scoped instructions and automatic unsubscribe footer controls.
   const rest = own.replace(/(?:please )?(?:do not|don't) (?:contact|email) me (?:during my (?:leave|absence)|while i am away)|期间请勿联系|回复\s*stop\s*退订|reply stop to unsubscribe/giu, ' ');
-  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) &&
+  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) && !deletionRequest(rest) &&
     !complianceClauses({ ...email, subject: null, textBody: rest, htmlBody: undefined }).some(explicitStop);
 }
 
@@ -979,9 +987,24 @@ export function deletionRequest(line: string): boolean {
   const text = preferenceText(line);
   if (/\b(?:do not|don't|dont|not asking|never|nicht|ne pas|no borrar|non cancellare|nao apagar|niet verwijderen|if|unless)\b|不要|不用|别|无需|示例/u.test(text)) return false;
   if (isCoreStopClause(line)) return false;
-  const personal = PERSONAL_OBJECT.test(text) ||
+  // A right of erasure may be exercised without a possessive before "data".
+  // Requiring both an explicit request and a privacy object avoids treating
+  // simple references to privacy policies as instructions.
+  const right = /\b(?:right to (?:be forgotten|erasure)|recht auf (?:vergessenwerden|loschung)|droit (?:a l'oubli|a l'effacement|d'effacement)|derecho (?:al olvido|de supresion)|diritto (?:all'oblio|alla cancellazione)|direito (?:ao esquecimento|de apagamento)|recht op gegevenswissing)\b|被遗忘权/u;
+  const exercise = /\b(?:exercise|invoke|exercising|request|exerce|demande|solicit\w*|ejerzo|esercito|richiedo|verlange|fordere|beantrage|mache|beroep|verzoek)\b|行使|申请/u;
+  if (right.test(text) && exercise.test(text)) return true;
+  const privacy = /\b(?:gdpr|dsgvo|rgpd|ccpa|avg|lgpd)\b|个人信息保护法/u;
+  const data = /\b(?:personal (?:data|information)|personenbezogene\w* daten|donnees personnelles|datos personales|dati personali|dados pessoais|persoonsgegevens)\b|个人(?:资料|数据|信息)|個人(?:情報|データ)/u;
+  const personal = PERSONAL_OBJECT.test(text) || (privacy.test(text) && data.test(text)) ||
+    /\b(?:personal data|personal information|datos personales|donnees personnelles|dati personali|dados pessoais|persoonsgegevens|personenbezogene[nr]? daten)\b.{0,48}\b(?:about me|on me|sobre (?:mi|mim)|me concernant|che mi riguardano|van mij|uber mich)\b|(?:私|弊社|本人)の個人データ/u.test(text) ||
+    /\b(?:my|our) (?:right to (?:erasure|be forgotten)|personal info|customer profile|contact record)\b/u.test(text) ||
     /\b(?:me|us) from (?:your |the )?(?:database|records|crm|system)\b/u.test(text);
-  return ERASE_ACTION.test(text) && personal && !MAILING_LIST.test(text);
+  const erase = ERASE_ACTION.test(text) || /\b(?:erasure|effacement|borrado|supresion|cancellazione|apagamento|verwijdering|loschung|right to be forgotten)\b/u.test(text);
+  return erase && personal && !MAILING_LIST.test(text);
+}
+
+export function requestsDataDeletion(email: ParsedEmail): boolean {
+  return complianceClauses({ ...email, subject: null }).some(deletionRequest);
 }
 
 function unwrapModalRequestQuestion(line: string): string {
@@ -1674,7 +1697,7 @@ export function classifyReplyIntent(
       .filter((addr): addr is string => Boolean(addr)),
   );
   // 单独要求删除资料仅标记给人工处理。明确退订已由入口优先处理。
-  if (complianceClauses({ ...email, subject: null }).some(deletionRequest)) {
+  if (requestsDataDeletion(email)) {
     return { intent: 'DELETION_REQUEST', classification: 'DELETION_REQUEST', referredEmails: [] };
   }
   const clauses = splitClauses([ownSubject, bodyBeforeSignoff].join('\n'));

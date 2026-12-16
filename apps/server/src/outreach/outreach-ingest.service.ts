@@ -21,7 +21,7 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, requestsDataDeletion, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
   MAX_FULL_REVIEW_EMAIL_BYTES, MAX_FULL_REVIEW_MIME_DEPTH, MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
@@ -568,7 +568,18 @@ export class OutreachIngestService {
           ...(kind === 'BOUNCE' ? bounceClass ? { details: { bounceClass } } : { held: 'FOLLOWUP_BOUNCE_CLASS_UNKNOWN' } : {}),
         });
       }
-      if (messageId && kind === 'REPLY' && !automatic) {
+      // Preserve a privacy request alongside a separate opt-out without
+      // authorizing deletion or turning a privacy-only message into a sales lead.
+      const privacyRequest = !baseAutomatic && !dsn && !arf && verifiedSender &&
+        (classification === 'DELETION_REQUEST' || requestsDataDeletion(email));
+      if (privacyRequest) {
+        await tx.notification.create({ data: {
+          workspaceId, type: 'outreach.reply.data_deletion', refId: reply.id,
+          title: '收到资料删除请求，请核对原信并人工处理。系统未自动删除资料。',
+          titleEn: 'Data deletion requested. Review the original reply and handle it manually. No data was automatically deleted.',
+        } });
+      }
+      if (messageId && kind === 'REPLY' && !automatic && !privacyRequest) {
         await receivePurchaseMail(tx, workspaceId, messageId, verifiedSender && (!opts.imap || !!opts.imap.mailboxId), !opts.imap);
       }
       // 仅服务态自动 IMAP 观测到的已绑定联系点退信才回写引擎联系点状态；

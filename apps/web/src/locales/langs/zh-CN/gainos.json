@@ -268,6 +268,7 @@
       "refusal_unsubscribe": "提到退订 / 取消订阅",
       "refusal_remove": "要求把自己移出名单或删除地址",
       "refusal_advice_conflict": "建议与本地判断不一致，请核对原信",
+      "refusal_temporary_pause": "暂缓联系，请核对原信中的期限。仅临时暂停时不要确认永久拒联。",
       "refusal_advice_timeout": "未能及时判定，请核对原信",
       "conflict_buyer_request": "采购请求与退订意图冲突",
       "refusal_stop_contact": "要求不要再联系 / 不要再发",

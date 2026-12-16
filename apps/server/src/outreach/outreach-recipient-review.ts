@@ -209,11 +209,28 @@ function possibleWithdrawal(text: string): boolean {
   return false;
 }
 
+// A request to pause correspondence is actionable even without an exact
+// restart date. Ordinary sales timing ("try again next quarter") is separate.
+function requestsContactPause(text: string): boolean {
+  if (REPORTED_SPEECH_RE.test(text) ||
+      /\b(?:if|unless|example|how (?:do|can) i|asked (?:me|us) to|do not pause|don't pause|not to pause|ne pas suspendre|nicht pausieren)\b|不要暂停|无需暂停|示例/u.test(text)) return false;
+  // Do not borrow the object from another instruction ("pause the meeting
+  // and email me"). Sending goods and postponing a project are separate.
+  const correspondence = /\b(?:outreach|correspondence|contact(?:ing)?|communications?|follow[ -]?ups?|e-?mail(?:s|ing)?|mailings?|nachrichten|kontakt\w*|envois?|courriels?|correos?|contact\w*|contatt\w*|mensagens|berichten|reach(?:ing)? out|writ(?:e|ing) to (?:me|us))\b|邮件|来信|联系|联络|連絡|メール/u;
+  const pause = /\b(?:pause|suspend|temporarily stop|hold off|put .{0,44}on hold|pausieren|aussetzen|suspendre|suspendez|interrompre|pausar|suspendan?|sospendere|sospendete|suspendam?|pauzeren|pauzeer)\b|暂停|暂缓|一時停止/u;
+  const restrict = /\b(?:do not|don't|not before|wait until|no further|no more|avoid|refrain from|defer|postpone|stop|keine|nicht|absehen|verzichten|pas de|ne pas|evitez|pas avant|no (?:me |nos )?(?:envien|contacten)|non (?:mi |ci )?contattate|geen|niet|nao)\b|不要|别再|请勿|暂不|お控え|ご遠慮/u;
+  return text.split(/\s+(?:and|but|und|et|pero|ma)\s+|[;；]/u).some(clause =>
+    correspondence.test(clause) && (pause.test(clause) ||
+      (TEMPORAL_PAUSE_RE.test(clause) && restrict.test(clause))) &&
+    !/\b(?:order|shipment|production|delivery|payment|project|subscription|account|lieferung|commande|pedido)\b|订单|交货|生产|付款/u.test(clause));
+}
+
 function matchSegment(folded: string): string[] {
   let text = folded;
   text = text.replace(/\bavg\.? (?=monthly|annual|order|daily|weekly)|\bgdpr[- ]compliant\b/gu, ' ');
   for (const re of NEUTRALIZE) text = text.replace(re, ' ');
   const hits: string[] = possibleContactRefusal(text) || (!deletionRequest(text) && possibleWithdrawal(text)) ? ['refusal.stop_contact'] : [];
+  if (requestsContactPause(text)) hits.push('refusal.temporary_pause');
   for (const [id, re] of RULES) if (!hits.includes(id) && re.test(text)) hits.push(id);
   return hits;
 }
@@ -405,7 +422,7 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
   // A request to erase personal information is a manual task, never consent
   // withdrawal by itself. Independent contact restrictions still require review.
   if (input.classification === 'DELETION_REQUEST' && !found.some(s =>
-    s.id === 'refusal.stop_contact' || s.id === 'refusal.unsubscribe' || s.id === 'report.spam')) return legacy;
+    s.id === 'refusal.temporary_pause' || s.id === 'refusal.stop_contact' || s.id === 'refusal.unsubscribe' || s.id === 'report.spam')) return legacy;
   if (input.senderVerified && found.every(s => s.id === 'refusal.decline' && s.source === 'body')) return legacy;
   if (!input.senderVerified && input.classification === 'NEGATIVE') add('explicit.unverified_sender');
   if (!found.length) return legacy;
