@@ -47,6 +47,7 @@ watch(
 
 async function handleSubmit() {
   if (saving.value) return;
+  const conversationId = props.conversationId;
   const trimmedSummary = summary.value.trim();
   if (!trimmedSummary) {
     errorText.value = '请填写手机端已处理的内容摘要。';
@@ -74,16 +75,17 @@ async function handleSubmit() {
   saving.value = true;
   errorText.value = '';
   try {
-    const note = await chatApi.createManualNote(props.conversationId, {
+    const note = await chatApi.createManualNote(conversationId, {
       occurredAt: occurredDate.toISOString(),
       summary: trimmedSummary,
     });
+    if (conversationId !== props.conversationId) return;
     let reminderCreated = false;
     if (addReminder.value && reminderDueDate) {
       try {
         await chatRemindersApi.create({
           commandId: crypto.randomUUID(),
-          conversationId: props.conversationId,
+          conversationId,
           dueAt: reminderDueDate.toISOString(),
           timeZone: reminderTimeZone.value,
           note: reminderNote.value.trim(),
@@ -93,10 +95,12 @@ async function handleSubmit() {
         feedback.message.warning('手工补记已保存，但顺带创建个人提醒失败，可在右侧「我的提醒」中重试。');
       }
     }
+    if (conversationId !== props.conversationId) return;
     feedback.message.success(reminderCreated ? '已记录手机处理摘要并创建个人提醒' : '已记录手机处理摘要');
     emit('created', { note, reminderCreated });
     emit('update:open', false);
   } catch (err) {
+    if (conversationId !== props.conversationId) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     errorText.value = serverMsg || '保存手工补记失败，请稍后重试。';
   } finally {
@@ -121,11 +125,11 @@ async function handleSubmit() {
       <Alert
         type="info"
         show-icon
-        message="仅用于手机未同步时的临时记录，不会向客户发消息，也不伪造平台发送回执。"
+        message="手机回复仅同步到已有业务会话，完整历史不会自动导入。补记只记录处理情况，不向客户发消息，也不代表平台回执。"
       />
 
       <label class="grid gap-1 text-sm">
-        <span class="font-medium">实际发生时间</span>
+        <span class="font-medium">实际发生时间（浏览器时间 {{ defaultTimeZone() }}）</span>
         <input
           v-model="occurredAtLocal"
           type="datetime-local"
@@ -152,7 +156,7 @@ async function handleSubmit() {
 
         <div v-if="addReminder" class="mt-3 grid gap-2.5">
           <label class="grid gap-1 text-xs">
-            <span class="font-medium">提醒时间</span>
+            <span class="font-medium">提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
             <input
               v-model="reminderDueLocal"
               type="datetime-local"
@@ -161,7 +165,7 @@ async function handleSubmit() {
             />
           </label>
           <label class="grid gap-1 text-xs">
-            <span class="font-medium">显示时区（IANA）</span>
+            <span class="font-medium">显示时区（仅调整显示，不改变提醒时刻）</span>
             <Select
               v-model:value="reminderTimeZone"
               show-search

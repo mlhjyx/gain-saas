@@ -183,7 +183,6 @@ const privacyLevels = [
   'PUBLIC_TO_EVERYONE',
   'SELF_ONLY',
 ] as const;
-const fallbackPrivacyLevels: readonly string[] = ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'SELF_ONLY'];
 const fallbackImageMimes = ['image/jpeg', 'image/png', 'image/webp'];
 const fallbackVideoMimes = ['video/mp4'];
 const defaultTikTokOptions: PublishOptionsMap = {
@@ -430,13 +429,22 @@ function defaultOptions(provider: PublishingProvider): PublishOptionsMap {
 }
 
 function optionsFor(provider: PublishingProvider): PublishOptionsMap {
-  return { ...defaultOptions(provider), ...(providerOptions.value[provider] ?? {}) };
+  const values = { ...defaultOptions(provider), ...providerOptions.value[provider] };
+  if (provider === 'tiktok') {
+    // 草稿或上一账号的选择不能替代当前账号返回的可见范围。
+    const settings = tiktokState.value;
+    if (settings?.mode !== 'ready' || settings.accountId !== tiktokSelectedAccount.value?.id
+      || typeof values.privacyLevel !== 'string' || !settings.options.includes(values.privacyLevel)) {
+      values.privacyLevel = '';
+    }
+  }
+  return values;
 }
 
 function setOption(provider: PublishingProvider, key: string, value: PublishOptionValue) {
   providerOptions.value = {
     ...providerOptions.value,
-    [provider]: { ...optionsFor(provider), [key]: value },
+    [provider]: { ...defaultOptions(provider), ...providerOptions.value[provider], [key]: value },
   };
 }
 
@@ -578,11 +586,6 @@ function sanitizeTikTokSettings(raw: TikTokAccountSettings): TikTokAccountSettin
   };
 }
 
-function channelHttpStatus(error: unknown): number | undefined {
-  const status = (error as { response?: { status?: unknown } })?.response?.status;
-  return typeof status === 'number' ? status : undefined;
-}
-
 /** R1 + D1：成员与管理员、图片与视频形态均读取 TikTok 账号发布设置。 */
 async function loadTikTokSettings(accountId: string, force = false) {
   const current = tiktokState.value;
@@ -606,21 +609,6 @@ async function loadTikTokSettings(accountId: string, force = false) {
   } catch (error) {
     if (request !== tiktokRequest) return;
     const code = channelErrorCode(error);
-    const status = channelHttpStatus(error);
-    const fallback = code === 'CHANNEL_RESOURCE_NOT_FOUND'
-      || code === 'CHANNEL_TIKTOK_SETTINGS_UNSUPPORTED'
-      || (code === undefined && (status === 404 || status === 405));
-    if (fallback) {
-      tiktokState.value = {
-        accountId,
-        data: null,
-        errorCode: code,
-        errorText: $t('gainosChannels.publishing.tiktokSettingsFallback'),
-        mode: 'fallback',
-        options: [...fallbackPrivacyLevels],
-      };
-      return;
-    }
     let errorText = $t('gainosChannels.publishing.tiktokSettingsUnavailable');
     if (code === 'TIKTOK_RECONNECT_REQUIRED') errorText = $t('gainosChannels.publishing.tiktokReconnectRequired');
     else if (code === 'ACCOUNT_NOT_CONNECTED') errorText = $t('gainosChannels.publishing.tiktokAccountRequired');
@@ -826,7 +814,9 @@ function panelViews(): PanelView[] {
       ? effectiveVideoMaxSeconds(provider, draftForm, capability)
       : null;
     const options = buildOptions(capability, provider, draftForm, publishText, custom);
-    const settings = provider === 'tiktok' ? tiktokState.value : null;
+    const settings = provider === 'tiktok' && tiktokState.value?.accountId === accountIds[0]
+      ? tiktokState.value
+      : null;
     const privacyChoices = (settings?.options ?? []).map((value) => ({
       label: tiktokPrivacyLabel(value),
       value,
@@ -888,12 +878,12 @@ function panelViews(): PanelView[] {
       const privacyLevel = typeof options.privacyLevel === 'string' ? options.privacyLevel : '';
       if (!settings || settings.mode === 'loading') {
         requirement = $t(prefix + 'tiktokSettingsLoading');
-      } else if (settings.mode === 'blocked') {
-        problem = settings.errorText;
+      } else if (settings.mode !== 'ready') {
+        problem = settings.errorText || $t(prefix + 'tiktokSettingsUnavailable');
+      } else if (!privacyLevel && providerOptions.value.tiktok?.privacyLevel) {
+        problem = $t(prefix + 'tiktokSettingsStale');
       } else if (!privacyLevel) {
         requirement = $t(prefix + 'privacyRequired');
-      } else if (!settings.options.includes(privacyLevel)) {
-        problem = $t(prefix + 'tiktokSettingsStale');
       } else if (options.brandContent === true && privacyLevel === 'SELF_ONLY') {
         problem = $t(prefix + 'brandConflict');
       }
@@ -2800,6 +2790,12 @@ onUnmounted(() => {
               {{ chip.label }}
             </GsTag>
           </div>
+          <Alert
+            v-if="platform.provider === 'instagram'"
+            :message="$t('gainosChannels.publishing.igAiImmutableHint')"
+            type="warning"
+            show-icon
+          />
         </div>
       </div>
     </Modal>

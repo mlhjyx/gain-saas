@@ -96,26 +96,35 @@ async function call(role, path, workspaceId, init = {}) {
   return { status: response.status, body: parsed };
 }
 
-const PRIVATE_JWK_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k'];
+// EngineTokenSigner.publicJwks publishes these fields. During rotation the
+// active signing key can be anywhere, and each advertised key must be public.
+const PUBLIC_JWK_MEMBERS = new Set(['kty', 'n', 'e', 'kid', 'alg', 'use']);
 
-// 1a. SaaS 本地 JWKS:密钥内容(与引擎最终看到的同一份)
-try {
-  const local = await getJson(`${URL_BASE}/.well-known/jwks.json`);
-  const key = local.body?.keys?.[0] ?? {};
-  const leaked = PRIVATE_JWK_MEMBERS.filter((member) => member in key);
-  report('SaaS JWKS 不含私钥成分', leaked.length === 0, leaked.length ? `泄露字段: ${leaked.join(',')}` : `kid=${key.kid}`);
-  report('签发合同与 JWKS 对齐', key.kid === kid, `iss=${issuer} aud=${audience} kid=${kid}`);
-} catch (error) {
-  report('SaaS 本地 JWKS', false, String(error.message ?? error));
+function matchesSigningContract(response) {
+  const keys = response.body?.keys;
+  if (response.status !== 200 || !Array.isArray(keys) || !keys.length) return false;
+  const ids = new Set();
+  for (const key of keys) {
+    if (!key || typeof key !== 'object' || Array.isArray(key) ||
+        Object.keys(key).some(field => !PUBLIC_JWK_MEMBERS.has(field)) ||
+        key.kty !== 'RSA' || key.alg !== 'RS256' || key.use !== 'sig' ||
+        ![key.kid, key.n, key.e].every(value => typeof value === 'string' && value.trim()) ||
+        ids.has(key.kid)) return false;
+    ids.add(key.kid);
+  }
+  return ids.has(kid);
 }
 
-// 1b. 引擎视角:https 回环端点(需 root 按文档 §1 配置)
-try {
-  const jwks = await getJson(jwksUrl, CA_PATH);
-  const key = jwks.body?.keys?.[0] ?? {};
-  report('引擎视角 JWKS 可达', jwks.status === 200 && key.kid === kid, `${jwksUrl} HTTP ${jwks.status} kid=${key.kid}`);
-} catch (error) {
-  report('引擎视角 JWKS 可达', false, `${jwksUrl} ${error.message}`);
+for (const [name, url, ca] of [
+  ['SaaS 本地 JWKS', `${URL_BASE}/.well-known/jwks.json`],
+  ['引擎视角 JWKS', jwksUrl, CA_PATH],
+]) {
+  try {
+    const response = await getJson(url, ca);
+    report(name, matchesSigningContract(response), `HTTP ${response.status}，检查全部公钥字段与当前签发标识`);
+  } catch {
+    report(name, false, '无法读取公钥清单');
+  }
 }
 
 // 2. 取一个已登记、启用的 workspace(事件消费凭据按 workspace 签发)

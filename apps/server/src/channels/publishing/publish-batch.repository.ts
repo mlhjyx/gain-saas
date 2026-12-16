@@ -4,6 +4,8 @@ import { Injectable } from '@nestjs/common';
 import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import type { BatchContentType, NormalizedPublishBatch, PlatformOptions, PublishTargetMedia } from './publish-batch-policy.js';
+import { publishBatchError } from './publish-batch-errors.js';
+import { publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from './publish-quota.js';
 import { publicPublishResult, summarizePublishResults, type PublishResultRow } from './publish-result-view.js';
 
 const batchOperation = 'content.publish.batch.create';
@@ -147,6 +149,71 @@ export class PublishBatchRepository {
       height: asset.height,
       durationMs: asset.duration_ms === null ? null : Number(asset.duration_ms),
     }));
+  }
+
+  /**
+   * 复用既有 v25 `channels.upstream_quota_usage` 核验并原子扣减已配置/已熔断的发布日配额。
+   * 仅当当日已存在运营按真实套餐登记的限额行或上游触发的熔断行时生效，绝不发明默认数额；
+   * 随外层渠道库事务提交或回滚，按字典序行锁（FOR UPDATE）防止并发超额与死锁。
+   */
+  async reservePublishQuotas(client: PoolClient, targets: readonly FrozenPublishTarget[]): Promise<void> {
+    if (!targets.length) return;
+    if (!await this.database.hasMigration(25, client)) return;
+
+    const demands = new Map<string, number>();
+    for (const target of targets) {
+      const accountScope = publishAccountDailyQuotaScope(target.provider, target.accountId);
+      demands.set(accountScope, (demands.get(accountScope) ?? 0) + 1);
+      if (target.provider === 'x') {
+        demands.set(X_PUBLISH_DAILY_QUOTA_SCOPE, (demands.get(X_PUBLISH_DAILY_QUOTA_SCOPE) ?? 0) + 1);
+      }
+    }
+    const scopes = [...demands.keys()].sort();
+    const { rows } = await client.query<{
+      scope_key: string;
+      used_units: string;
+      soft_limit: string;
+      paused_until: Date | null;
+      current_at: Date;
+    }>(`
+      SELECT scope_key, used_units::text, soft_limit::text, paused_until, now() AS current_at
+        FROM channels.upstream_quota_usage
+       WHERE utc_date = (now() AT TIME ZONE 'UTC')::date
+         AND scope_key = ANY($1::text[])
+       ORDER BY scope_key
+       FOR UPDATE
+    `, [scopes]);
+    if (!rows.length) return;
+
+    for (const row of rows) {
+      const units = demands.get(row.scope_key) ?? 0;
+      if (units <= 0) continue;
+      if (row.paused_until && row.paused_until.getTime() > row.current_at.getTime()) {
+        throw publishBatchError(429, 'UPSTREAM_RATE_LIMITED', '当前平台今日发布额度已触发保护熔断，请明日再试');
+      }
+      const usedUnits = Number(row.used_units);
+      const softLimit = Number(row.soft_limit);
+      if (!Number.isFinite(usedUnits) || !Number.isFinite(softLimit) || usedUnits + units > softLimit) {
+        throw publishBatchError(429, 'UPSTREAM_RATE_LIMITED', '当前平台今日发布配额已达上限，请明日再试');
+      }
+    }
+
+    for (const row of rows) {
+      const units = demands.get(row.scope_key) ?? 0;
+      if (units <= 0) continue;
+      const updated = await client.query(`
+        UPDATE channels.upstream_quota_usage
+           SET used_units = used_units + $2, updated_at = now()
+         WHERE utc_date = (now() AT TIME ZONE 'UTC')::date
+           AND scope_key = $1
+           AND (paused_until IS NULL OR paused_until <= now())
+           AND used_units + $2 <= soft_limit
+        RETURNING used_units::text
+      `, [row.scope_key, units]);
+      if (updated.rowCount !== 1) {
+        throw publishBatchError(429, 'UPSTREAM_RATE_LIMITED', '当前平台今日发布配额已达上限，请明日再试');
+      }
+    }
   }
 
   async save(client: PoolClient, workspaceId: string, input: AcceptedBatch) {

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 import type {
   OutreachReplyBodyView,
   OutreachReplyCopilotView,
@@ -197,7 +198,7 @@ async function openCopilot(row: OutreachReplyView): Promise<void> {
 async function copyCopilotText(text: string): Promise<void> {
   if (!text) return;
   try {
-    await navigator.clipboard.writeText(text);
+    await copyToClipboard(text);
     feedback.message.success($t('gainos.replies.copilotCopied'));
   } catch {
     feedback.message.warning($t('gainos.replies.copilotCopy'));
@@ -385,6 +386,9 @@ const columns = [
       destroy-on-close
       @cancel="closePreview"
     >
+      <p v-if="isAdmin && previewReply" class="rpl__sub">
+        {{ $t('gainos.outreach.marketingConsentReply') }} · <code>{{ previewReply.id }}</code>
+      </p>
       <Alert v-if="previewError" :message="previewError" role="alert" show-icon type="error" />
       <p v-else-if="!previewBody" role="status">{{ $t('gainos.common.loading') }}</p>
       <template v-else>

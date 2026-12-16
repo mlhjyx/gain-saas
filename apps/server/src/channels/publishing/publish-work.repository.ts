@@ -6,6 +6,7 @@ import { publishLeaseTtlMs } from '../submission/publishing-submission.service.j
 import { WorkspaceSubmissionGate } from '../submission/workspace-submission-gate.js';
 import type { BatchContentType } from './publish-batch-policy.js';
 import { refreshPublishBatch } from './publish-batch-status.js';
+import { publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from './publish-quota.js';
 import { publicResultUrl } from './publish-result-view.js';
 import type { FrozenPublishAsset, PublishCompletion, PublishExecutionRoute, PublishWork } from './publish-execution.types.js';
 
@@ -258,6 +259,48 @@ export class PublishWorkRepository {
       );
       return true;
     });
+  }
+
+  /**
+   * 仅检查当日是否已有生效中的日发布熔断（paused_until > now()）；不检查已由受理阶段预占的 used_units，
+   * 避免最后一个合法在途任务自我误拦。
+   */
+  async isPublishQuotaPaused(provider: string, accountId: string): Promise<boolean> {
+    if (!await this.database.hasMigration(25)) return false;
+    const scopes = [publishAccountDailyQuotaScope(provider, accountId)];
+    if (provider === 'x') scopes.push(X_PUBLISH_DAILY_QUOTA_SCOPE);
+    const { rows } = await this.database.query<{ paused: boolean }>(`
+      SELECT true AS paused
+        FROM channels.upstream_quota_usage
+       WHERE utc_date = (now() AT TIME ZONE 'UTC')::date
+         AND scope_key = ANY($1::text[])
+         AND paused_until IS NOT NULL
+         AND paused_until > now()
+       LIMIT 1
+    `, [scopes]);
+    return rows.length > 0;
+  }
+
+  /**
+   * 真实上游返回日限额/402 预算拒收后，将对应发布作用域熔断至次日 UTC 零点；
+   * X 仅熔断 `upload_post:x_publish_daily`，绝不影响 Facebook / Instagram / TikTok。
+   */
+  async pauseDailyPublishQuota(provider: string, accountId: string): Promise<void> {
+    if (!await this.database.hasMigration(25)) return;
+    const scopeKey = provider === 'x'
+      ? X_PUBLISH_DAILY_QUOTA_SCOPE
+      : publishAccountDailyQuotaScope(provider, accountId);
+    await this.database.query(`
+      INSERT INTO channels.upstream_quota_usage (utc_date, scope_key, used_units, soft_limit, paused_until, updated_at)
+      SELECT utc_day, $1, 0, 0, (utc_day + 1)::timestamp AT TIME ZONE 'UTC', now()
+        FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS utc_day) AS quota_clock
+      ON CONFLICT (utc_date, scope_key) DO UPDATE SET
+        paused_until = GREATEST(
+          COALESCE(channels.upstream_quota_usage.paused_until, EXCLUDED.paused_until),
+          EXCLUDED.paused_until
+        ),
+        updated_at = now()
+    `, [scopeKey]);
   }
 
   async recoverNextExpired(): Promise<{ workspaceId: string; taskId: string } | undefined> {

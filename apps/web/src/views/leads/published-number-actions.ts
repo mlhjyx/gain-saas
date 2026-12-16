@@ -9,7 +9,6 @@ import type {
 import { h, shallowReactive, watch } from 'vue';
 import { useUserStore } from '@vben/stores';
 import { publishedNumberActionValue } from '@gain-saas/shared';
-import { Modal } from 'ant-design-vue';
 
 import { gainosApi } from '#/api/gainos';
 import { feedback } from '#/feedback';
@@ -75,7 +74,7 @@ function confirmSource(sourceUrl: string, rawLabel: string | null, isCurrent: ()
       stop();
       resolve(confirmed);
     };
-    const modal = Modal.confirm({
+    const modal = feedback.confirm({
       title: $t('gainosPublishedActions.confirmTitle'),
       content: h('div', [
         h('p', $t('gainosPublishedActions.confirmText')),

@@ -1,4 +1,5 @@
 import { PlatformContractError } from './publish-platform-contracts.js';
+import { isDailyQuotaOrBudgetRejection } from './publish-quota.js';
 import { publicResultUrl } from './publish-result-view.js';
 import { PublishPreparationError } from './publish-execution.types.js';
 import { isRecord } from './upload-post-publish-client.js';
@@ -40,6 +41,9 @@ export function firstString(value: Readonly<Record<string, unknown>>, keys: read
 /** Upload-Post 拒绝/未授权/限流的统一映射。 */
 export function rejected(status: number, body: Readonly<Record<string, unknown>>) {
   const code = firstString(body, ['error_code', 'code'], 128) ?? '';
+  if (isDailyQuotaOrBudgetRejection(status, code)) {
+    return { kind: 'failed', errorCode: 'UPSTREAM_RATE_LIMITED', dailyQuotaTripped: true } as const;
+  }
   if (status === 429 || code === 'reached_active_user_cap') {
     return { kind: 'failed', errorCode: 'UPSTREAM_RATE_LIMITED' } as const;
   }

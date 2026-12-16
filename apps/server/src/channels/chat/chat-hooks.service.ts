@@ -28,6 +28,7 @@ import { ChatProvisioningRepository } from './chat-provisioning.repository.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
 import { ChatDeliveryRepository } from './chat-delivery.repository.js';
 import { ChatReadRepository } from './chat-read.repository.js';
+import { isPublicChatMessage } from './inbox-privacy.js';
 import { CHANNEL_CHATWOOT_CLIENT, ChatwootClient } from './chatwoot-client.js';
 
 const webhookSecretPurpose = 'channels:chat:webhook-secret';
@@ -407,7 +408,7 @@ export class ChatHooksService {
     const mapping = await this.repository.findInbox(workspaceId, inboxId);
     if (!mapping) return 'ignored';
     const status = typeof conversation?.status === 'string' ? conversation.status : 'open';
-    if (message?.private === true) return 'ignored';
+    if (message && !isPublicChatMessage(message)) return 'ignored';
     const lastActivity = toDate(conversation?.last_activity_at ?? message?.created_at);
     const projected = await this.repository.upsertConversation({
       workspaceId,
@@ -619,11 +620,11 @@ export class ChatHooksService {
     payload: Record<string, unknown>,
     idempotencyKey: string,
   ): Promise<ProjectionOutcome> {
-    const sender = typeof payload.sender === 'string' ? payload.sender.trim()
-      : typeof payload.from === 'string' ? payload.from.trim()
-        : typeof payload.senderIdentifier === 'string' ? payload.senderIdentifier.trim() : '';
-    if (!sender || sender.length > 200 || isFilteredJid(sender)) {
-      return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+    const sender = extractBridgeSender(payload);
+    if (isFilteredJid(sender)) return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+    if (!sender || sender.length > 200) {
+      // 无法归属的入站保留渠道诊断码，终态清空载荷。重放同一事件不能补全身份。
+      return { status: 'ignored', code: payload.fromMe === true ? 'CHAT_SENDER_FILTERED' : 'CHANNEL_PEER_UNRESOLVED' };
     }
 
     if (payload.fromMe === true) {

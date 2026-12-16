@@ -10,11 +10,13 @@ import type {
 } from '#/api/gainos';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { preferences } from '@vben/preferences';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Alert, Button, Form, Input, Modal, Space, Spin, Tag } from 'ant-design-vue';
 
 import { failureText, gainosApi } from '#/api/gainos';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
@@ -36,6 +38,11 @@ const emit = defineEmits<{
 
 const route = useRoute();
 const router = useRouter();
+const {
+  can,
+  ensureLoaded: ensureWorkspaceAccess,
+  isAdmin: accessIsAdmin,
+} = useWorkspaceAccess();
 const title = ref<HTMLElement | null>(null);
 const context = ref<WorkspaceContextView | null>(null);
 const contextLoading = ref(true);
@@ -63,7 +70,7 @@ const reviewingSuggestionId = ref<string | null>(null);
 async function loadOnboardingSuggestions(): Promise<void> {
   if (!context.value?.workspace?.id) return;
   try {
-    const rows = await gainosApi.onboardingSuggestions(member.value ? {} : { status: 'PENDING' });
+    const rows = await gainosApi.onboardingSuggestions(canManageCompany.value ? { status: 'PENDING' } : {});
     onboardingSuggestions.value = Array.isArray(rows) ? rows : [];
   } catch {
     onboardingSuggestions.value = [];
@@ -75,7 +82,7 @@ function parseListInput(raw: string): string[] {
 }
 
 async function submitMemberOnboardingSuggestion(): Promise<void> {
-  if (suggestSubmitting.value) return;
+  if (!canSuggestCompany.value || suggestSubmitting.value) return;
   suggestError.value = '';
   const products = parseListInput(suggestForm.products).slice(0, 20);
   const targetMarkets = parseListInput(suggestForm.targetMarkets)
@@ -129,13 +136,19 @@ async function submitMemberOnboardingSuggestion(): Promise<void> {
   }
 }
 
+const manualSuggestionText = computed(() => preferences.app.locale === 'en-US'
+  ? 'Suggestion pending. An administrator must review and update the company profile manually.'
+  : '建议仍待处理，请管理员核对目标企业档案并手动更新。');
+
 async function reviewMemberSuggestion(item: OnboardingSuggestionView, decision: 'approve' | 'reject'): Promise<void> {
-  if (reviewingSuggestionId.value) return;
+  if (!canManageCompany.value || reviewingSuggestionId.value) return;
   reviewingSuggestionId.value = item.id;
   try {
+    const target = props.companies.find(company => company.id === item.companyId);
+    const expectedVersion = target?.version ?? item.baseVersion;
     const res = await gainosApi.reviewOnboardingSuggestion(item.id, decision, {
-      ...(decision === 'approve' && item.companyId && primaryCompany.value?.version !== undefined
-        ? { expectedVersion: primaryCompany.value.version }
+      ...(decision === 'approve' && item.companyId && expectedVersion != null
+        ? { expectedVersion }
         : {}),
     });
     if (decision === 'reject') {
@@ -146,11 +159,12 @@ async function reviewMemberSuggestion(item: OnboardingSuggestionView, decision: 
     } else if (res.requiresManualOnboarding) {
       feedback.message.info($t('gainosOb.setup.suggestionApprovedManualOnboarding'));
     } else {
-      feedback.message.success($t('gainosOb.setup.suggestionReviewedApproved'));
+      feedback.message.warning(manualSuggestionText.value);
     }
     await loadOnboardingSuggestions();
   } catch (err) {
-    feedback.message.error(failureText(err).title);
+    const failure = failureText(err);
+    feedback.message.error(failure.code === 'PROFILE_SUGGESTION_MANUAL' ? manualSuggestionText.value : failure.title);
   } finally {
     reviewingSuggestionId.value = null;
   }
@@ -169,7 +183,10 @@ async function loadContext(): Promise<void> {
   contextLoading.value = true;
   contextError.value = '';
   try {
-    const response = await gainosApi.workspaceContext();
+    const [response] = await Promise.all([
+      gainosApi.workspaceContext(),
+      ensureWorkspaceAccess(true),
+    ]);
     if (!response?.workspace?.id || typeof response.onboarding?.complete !== 'boolean') {
       throw new Error('Incomplete workspace context');
     }
@@ -207,6 +224,21 @@ const primaryCompany = computed(() => {
 const companyId = computed(() => context.value?.onboarding.companyId ?? primaryCompany.value?.id);
 const markets = computed(() => selectedMarketsAfterSave.value ?? primaryCompany.value?.targetMarkets ?? []);
 const member = computed(() => context.value?.workspace.role === 'member');
+function hasAction(action: string): boolean {
+  if (!context.value) return false;
+  return (
+    Array.isArray(context.value.allowedActions) &&
+    context.value.allowedActions.includes(action) &&
+    can(action)
+  );
+}
+const canCompleteOnboarding = computed(
+  () => accessIsAdmin.value && hasAction('onboarding.complete') && hasAction('company.manage'),
+);
+const canManageCompany = computed(() => accessIsAdmin.value && hasAction('company.manage'));
+const canSuggestCompany = computed(() => hasAction('company.suggest'));
+const canUploadMaterials = computed(() => hasAction('company.materials.upload'));
+const canDraftClaims = computed(() => hasAction('company.claims.draft'));
 const explicit = computed(() => route.path === '/workspace' && route.query.setup === '1');
 const notificationsLink = computed(() => route.path === '/workspace' && route.query.panel === 'notifications');
 const activeProfile = computed(() => props.profiles.find((profile) => profile.status === 'ACTIVE'));
@@ -308,7 +340,7 @@ const lightDashboard = computed(() =>
   needsSetup.value && !factsReady.value && !activeProfile.value && !dismissed.value,
 );
 const formVisible = computed(() =>
-  needsSetup.value && !member.value && !factsReady.value && !activeProfile.value && (
+  needsSetup.value && canCompleteOnboarding.value && !factsReady.value && !activeProfile.value && (
     Boolean(context.value?.onboarding.companyId) ||
     (!companyId.value && props.companiesStatus === 'ready')
   ),
@@ -360,6 +392,10 @@ function collapse(): void {
 const companyFacts = computed(() => ({
   path: '/companies',
   query: { companyId: companyId.value, tab: 'facts' },
+}));
+const companyDocuments = computed(() => ({
+  path: '/companies',
+  query: { companyId: companyId.value, tab: 'documents' },
 }));
 const companyMarkets = computed(() => ({
   path: '/companies',
@@ -416,11 +452,14 @@ const buyerProfiles = computed(() => ({
     <div v-else-if="member && needsSetup" class="setup-card__member-suggest" data-gs="member-onboarding-suggest-box">
       <Alert v-if="suggestNotice" :message="suggestNotice" class="mb-3" show-icon type="success" />
       <div class="setup-card__actions">
-        <Button data-gs="member-onboarding-suggest-btn" type="primary" @click="suggestOpen = true">
+        <Button v-if="canSuggestCompany" data-gs="member-onboarding-suggest-btn" type="primary" @click="suggestOpen = true">
           {{ $t('gainosOb.setup.memberSuggestBtn') }}
         </Button>
-        <RouterLink v-if="companyId" :to="companyFacts" class="setup-card__link">
-          {{ $t('gainosOb.setup.companyFacts') }}
+        <RouterLink v-if="companyId && canUploadMaterials" :to="companyDocuments" class="setup-card__link" data-gs="member-upload-materials-link">
+          {{ $t('gainosOb.setup.uploadMaterials') }}
+        </RouterLink>
+        <RouterLink v-if="companyId" :to="companyFacts" class="setup-card__link" data-gs="member-company-facts-link">
+          {{ $t(canDraftClaims ? 'gainos.companies.suggestFact' : 'gainosOb.setup.companyFacts') }}
         </RouterLink>
       </div>
       <div v-if="onboardingSuggestions.length > 0" class="mt-3 grid gap-2" data-gs="member-onboarding-suggestions-list">
@@ -444,18 +483,47 @@ const buyerProfiles = computed(() => ({
         </ul>
       </div>
     </div>
-    <div v-else-if="!mature && companyId && !member" class="setup-card__actions">
-      <RouterLink :to="companyFacts" class="setup-card__link">{{ $t('gainosOb.setup.companyFacts') }}</RouterLink>
-      <RouterLink :to="companyMarkets" class="setup-card__link">{{ $t('gainosOb.setup.companyMarkets') }}</RouterLink>
-      <RouterLink v-if="factsReady || activeProfile" :to="buyerProfiles" class="setup-card__primary">
-        {{ $t(relevantProfile || activeProfile ? 'gainosOb.setup.viewProfile' : 'gainosOb.setup.createProfile') }}
-      </RouterLink>
+    <div v-else-if="!mature && companyId" class="setup-card__member-suggest">
+      <Alert v-if="member && suggestNotice" :message="suggestNotice" class="mb-3" show-icon type="success" />
+      <div class="setup-card__actions">
+        <Button v-if="member && canSuggestCompany" data-gs="member-profile-suggest-btn" @click="suggestOpen = true">
+          {{ $t('gainosOb.setup.suggestProfileBtn') }}
+        </Button>
+        <RouterLink v-if="canUploadMaterials" :to="companyDocuments" class="setup-card__link" data-gs="member-upload-materials-link">
+          {{ $t('gainosOb.setup.uploadMaterials') }}
+        </RouterLink>
+        <RouterLink :to="companyFacts" class="setup-card__link">{{ $t('gainosOb.setup.companyFacts') }}</RouterLink>
+        <RouterLink :to="companyMarkets" class="setup-card__link">{{ $t('gainosOb.setup.companyMarkets') }}</RouterLink>
+        <RouterLink v-if="factsReady || activeProfile" :to="buyerProfiles" class="setup-card__primary">
+          {{ $t(relevantProfile || activeProfile ? 'gainosOb.setup.viewProfile' : 'gainosOb.setup.createProfile') }}
+        </RouterLink>
+      </div>
+      <div v-if="member && onboardingSuggestions.length > 0" class="mt-3 grid gap-2" data-gs="member-onboarding-suggestions-list">
+        <p class="m-0 text-xs font-medium text-[var(--gs-fg-muted)]">
+          {{ $t('gainosOb.setup.memberMySuggestionsTitle') }}
+        </p>
+        <ul class="m-0 grid list-none gap-2 p-0">
+          <li
+            v-for="item in onboardingSuggestions.slice(0, 5)"
+            :key="item.id"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--gs-border)] px-3 py-2 text-xs"
+          >
+            <span class="min-w-0 break-words">
+              {{ item.payload.name || item.payload.website || item.payload.industry || item.note || '—' }}
+              <template v-if="item.payload.products?.length"> · {{ item.payload.products.join(' / ') }}</template>
+            </span>
+            <Tag :bordered="false" :color="item.status === 'APPROVED' ? 'green' : item.status === 'REJECTED' ? 'red' : 'blue'">
+              {{ suggestionStatusLabel(item.status) }}
+            </Tag>
+          </li>
+        </ul>
+      </div>
     </div>
     <div v-else-if="!mature && activeProfile" class="setup-card__actions">
       <RouterLink :to="buyerProfiles" class="setup-card__primary">{{ $t('gainosOb.setup.viewProfile') }}</RouterLink>
     </div>
     <div
-      v-if="!member && onboardingSuggestions.length > 0"
+      v-if="canManageCompany && onboardingSuggestions.length > 0"
       class="mt-4 grid gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-3"
       data-gs="admin-onboarding-suggestions"
     >
@@ -469,9 +537,11 @@ const buyerProfiles = computed(() => ({
           class="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--gs-border)] bg-[var(--gs-surface)] px-3 py-2 text-xs"
         >
           <div class="min-w-0 grid gap-0.5">
-            <strong>{{ item.payload.name || item.payload.website || $t('gainosOb.setup.memberSuggestTitle') }}</strong>
-            <span v-if="item.payload.products?.length" class="text-[var(--gs-fg-muted)]">
-              {{ item.payload.products.join(' / ') }}
+            <strong v-if="item.companyId">
+              {{ props.companies.find(company => company.id === item.companyId)?.name }} · {{ item.companyId }}
+            </strong>
+            <span v-for="(value, key) in item.payload" :key="key" class="break-words">
+              {{ key }} · {{ Array.isArray(value) ? value.join(' / ') : value }}
             </span>
             <span v-if="item.note" class="text-[var(--gs-fg-muted)]">{{ item.note }}</span>
           </div>
@@ -574,6 +644,9 @@ const buyerProfiles = computed(() => ({
     <h2 id="workspace-setup-quick-title">{{ $t('gainosOb.setup.quickLinks') }}</h2>
     <div class="setup-card__actions">
       <RouterLink :to="companyFacts" class="setup-card__link">{{ $t('gainosOb.setup.companyFacts') }}</RouterLink>
+      <RouterLink v-if="companyId && canUploadMaterials" :to="companyDocuments" class="setup-card__link" data-gs="setup-quick-upload-materials">
+        {{ $t('gainosOb.setup.uploadMaterials') }}
+      </RouterLink>
       <RouterLink to="/leads" class="setup-card__link">{{ $t('gainosNav.leads') }}</RouterLink>
       <RouterLink to="/settings/members" class="setup-card__link">{{ $t('gainosOb.setup.team') }}</RouterLink>
     </div>

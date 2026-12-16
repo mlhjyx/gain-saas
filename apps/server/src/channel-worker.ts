@@ -1,4 +1,4 @@
-import './shared/load-env.js';
+import './shared/channel-env.js';
 import { recoveryConfigured } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { Logger, Module } from '@nestjs/common';
@@ -9,7 +9,7 @@ import { PiiCryptoService } from './shared/pii-crypto.service.js';
 import { PrismaService } from './shared/prisma.service.js';
 import { UploadPostAccountsModule } from './channels/accounts/upload-post-accounts.module.js';
 import { ChannelAssetsModule } from './channels/assets/channel-assets.module.js';
-import { CHANNEL_CONFIG, ChannelConfigModule, type ChannelConfig } from './channels/channel-config.js';
+import { CHANNEL_CONFIG, ChannelConfigModule, hasForbiddenChannelWorkerEnv, type ChannelConfig } from './channels/channel-config.js';
 import { chatwootClientFactory } from './channels/chat/channel-chat.module.js';
 import { ChannelChatStagingStorage } from './channels/chat/channel-chat-staging.storage.js';
 import { ChatCommandRepository } from './channels/chat/chat-command.repository.js';
@@ -129,6 +129,9 @@ function startupErrorCode(error: unknown): string {
 
 async function bootstrap(): Promise<void> {
   if (recoveryConfigured()) throw new Error('RECOVERY_HOLD: automatic workers must stay stopped');
+  if (hasForbiddenChannelWorkerEnv()) {
+    throw new ChannelDatabaseError('CHANNEL_WORKER_FORBIDDEN_ENV');
+  }
   const app = await NestFactory.createApplicationContext(ChannelWorkerModule, {
     logger: ['log', 'warn', 'error'],
     abortOnError: false,

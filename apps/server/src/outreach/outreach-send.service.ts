@@ -1,3 +1,6 @@
+import { dispatchableBatchScope, visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
+import { currentMarketingEvidence } from './outreach-marketing-evidence.js';
+import type { ExactContact } from './outreach-eligibility.checker.js';
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
 import { ReplyAdviceStore } from './reply-advice.store.js';
 import {
@@ -28,7 +31,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
-import { hashDraftField, hashJson, hashOutreachDrafts } from './outreach-content.js';
+import { hashDraftField, hashJson, hashOutreachDrafts, validOutreachSubject } from './outreach-content.js';
 import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
@@ -223,8 +226,8 @@ export interface OutreachSendSummary {
 type SendEvidence = Awaited<ReturnType<FollowupDraftEvidenceService['verifySend']>> | null;
 
 interface DraftPreflight {
-  // 只有经精确查询转交了同意依据，才需要在准发锁内再次核实它。
-  requiresOptIn?: boolean;
+  marketingEvidence?: 'consent' | 'purpose';
+  checkedBuyerCompanyId?: string;
   skip?: {
     code: string;
     message: string;
@@ -243,6 +246,9 @@ interface DraftPreflight {
 }
 
 interface PreflightDraft {
+  subject: string;
+  body: string;
+  followupTouch?: { delivery: { engagement: { buyerCompanyId: string } } } | null;
   batchId: string;
   id: string;
   contactPointId: string | null;
@@ -521,14 +527,14 @@ export class OutreachSendService {
     if (!UUID_RE.test(batchId)) notFound();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatch.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: batchId },
+        where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
         include: {
           drafts: {
-            where: { status: { not: 'REJECTED' } },
+            where: { status: { not: 'REJECTED' }, ...visibleDraft(tenant) },
             orderBy: { createdAt: 'asc' },
             include: {
               followupTouch: {
-                select: { delivery: { select: { qualifiedLead: { select: { snapshot: true } } } } },
+                select: { delivery: { select: { qualifiedLead: { select: { snapshot: true } }, engagement: { select: { buyerCompanyId: true } } } } },
               },
             },
           },
@@ -657,9 +663,7 @@ export class OutreachSendService {
           where: {
             workspaceId: tenant.workspaceId,
             id: { in: uniqueIds },
-            ...(!tenant.senderActor
-              ? { OR: [{ visibility: 'workspace' }, { createdBy: tenant.userId }] }
-              : {}),
+            ...visibleDraft(tenant),
           },
           include: {
             batch: {
@@ -680,7 +684,7 @@ export class OutreachSendService {
             followupTouch: {
               select: {
                 id: true,
-                delivery: { select: { qualifiedLead: { select: { snapshot: true } } } },
+                delivery: { select: { qualifiedLead: { select: { snapshot: true } }, engagement: { select: { buyerCompanyId: true } } } },
               },
             },
           },
@@ -1266,6 +1270,18 @@ export class OutreachSendService {
     if (isRecoveryHeld(tenant.workspaceId)) {
       return { batchId, status: 'RECOVERY_HOLD', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
     }
+    const allowed = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+      tx.outreachBatch.findFirst({
+        where: {
+          workspaceId: tenant.workspaceId,
+          id: batchId,
+          ...dispatchableBatchScope,
+          AND: { drafts: { some: { visibility: 'workspace', status: { notIn: ['DRAFT', 'REJECTED'] } } } },
+        },
+        select: { id: true },
+      }),
+    );
+    if (!allowed) notFound();
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
       return await this.doSendBatch(tenant, batchId, lock, options);
@@ -1311,14 +1327,14 @@ export class OutreachSendService {
     signal?.throwIfAborted();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachBatch.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: batchId },
+        where: { workspaceId: tenant.workspaceId, id: batchId, ...dispatchableBatchScope },
         include: {
           drafts: {
-            where: { status: { notIn: ['REJECTED', 'DRAFT'] } },
+            where: { visibility: 'workspace', status: { notIn: ['REJECTED', 'DRAFT'] } },
             orderBy: { createdAt: 'asc' },
             include: {
               followupTouch: {
-                select: { delivery: { select: { qualifiedLead: { select: { snapshot: true } } } } },
+                select: { delivery: { select: { qualifiedLead: { select: { snapshot: true } }, engagement: { select: { buyerCompanyId: true } } } } },
               },
             },
           },
@@ -1430,6 +1446,9 @@ export class OutreachSendService {
     for (const draft of decryptedDrafts) {
       // 已按退订/DNC 跳过的草稿不再参与发送，也不再要求重新批准。
       if (draft.status === 'SKIPPED') continue;
+      if (!validOutreachSubject(draft.subject)) {
+        await reject('OUTREACH_CONTENT_CHANGED', '主题格式无效，请修改后重新审批');
+      }
       if (
         !SENDABLE_DRAFT_STATUSES.has(draft.status) ||
         !draft.approvedBy ||
@@ -1836,7 +1855,7 @@ export class OutreachSendService {
         }
         const verifiedTouchId = verified?.touchId ?? null;
         // 前一封等待交接或读取来源包期间可能退订或变更联系点。只复查原本拟发送的草稿。
-        if ((index > 0 || verifiedTouchId || !draft.contactPointId || plan.requiresOptIn) && !plan.skip) {
+        if ((index > 0 || verifiedTouchId || !draft.contactPointId || plan.marketingEvidence || plan.checkedBuyerCompanyId) && !plan.skip) {
           try {
             const refreshed = (await this.preflightDrafts(tenant, [draft], holdout, verified)).get(draft.id)!;
             // 本轮已识别的个人点消失后，不得以查无此点改走公司渠道。
@@ -2319,7 +2338,7 @@ export class OutreachSendService {
         conflict('OUTREACH_APPROVAL_CHANGED', '当前草稿的批准已变化或过期');
       }
       const currentDraft = await tx.outreachDraft.findFirst({
-        where: { id: draft.id, batchId, workspaceId },
+        where: { id: draft.id, batchId, workspaceId, visibility: 'workspace' },
       });
       if (currentDraft?.status === 'SKIPPED') {
         return { status: 'SKIPPED', code: 'OUTREACH_DRAFT_STOPPED' };
@@ -2329,7 +2348,7 @@ export class OutreachSendService {
         currentDraft.approvedAt?.getTime() !== draft.approvedAt?.getTime() ||
         currentDraft.contactRef !== draft.contactRef || currentDraft.contactPointId !== draft.contactPointId ||
         currentDraft.countryCode !== draft.countryCode || currentDraft.companyName !== draft.companyName ||
-        currentDraft.subject !== draft.subject || currentDraft.body !== draft.body ||
+        !validOutreachSubject(currentDraft.subject) || currentDraft.subject !== draft.subject || currentDraft.body !== draft.body ||
         this.decryptDraftEmail(workspaceId, currentDraft.recipientEmail) !== draft.recipientEmail) {
         conflict('OUTREACH_DRAFT_NOT_APPROVED', '草稿内容或批准已变化，拒绝发送');
       }
@@ -2365,7 +2384,9 @@ export class OutreachSendService {
         where: { workspaceId, contactRef: draft.contactRef, channel: 'email' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
+      const marketingEvidence = await currentMarketingEvidence(tx, workspaceId, draft, consent, this.crypto);
       const localDecision = evaluateEmailJurisdiction({
+        marketingEvidence,
         countryCode: draft.countryCode,
         companyName: draft.companyName,
         consentStatus: consent?.status ?? 'MISSING',
@@ -2423,7 +2444,7 @@ export class OutreachSendService {
         return { status: 'SKIPPED', code: skipCode };
       }
 
-      if (plan.requiresOptIn && consent?.status !== 'OPT_IN') {
+      if (plan.marketingEvidence !== marketingEvidence) {
         return { status: 'DEFERRED', code: 'OUTREACH_CONSENT_NOT_VERIFIED' };
       }
       if (!this.followupDraft) return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_NOT_VERIFIED' };
@@ -2435,6 +2456,10 @@ export class OutreachSendService {
       });
       if (!touch || touch.id !== followup.verifiedTouchId || !followup.verified) {
         return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_CHANGED' };
+      }
+      if ((normalizeCountry(currentDraft.countryCode) === 'FR' || plan.checkedBuyerCompanyId) &&
+          (!plan.checkedBuyerCompanyId || plan.checkedBuyerCompanyId !== touch.delivery.engagement.buyerCompanyId)) {
+        return { status: 'DEFERRED', code: 'FOLLOWUP_DELIVERY_NOT_VERIFIED' };
       }
       this.followupDraft.requireCurrentLink(touch, draft.recipientEmail);
       await this.followupDraft.recheckDraft(tx, workspaceId, followup.verified);
@@ -2578,7 +2603,7 @@ export class OutreachSendService {
     const { workspaceId } = tenant;
     return this.prisma.withWorkspace(workspaceId, async tx => {
       await requireReviewer(tx, tenant);
-      const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId },
+      const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId, ...dispatchableBatchScope },
         select: { legacyHandoffUnconfirmed: true } });
       if (!batch) notFound();
       const pending = await tx.outreachSend.findMany({
@@ -2613,8 +2638,8 @@ export class OutreachSendService {
       await lockOutreachBatch(tx, workspaceId, batchId);
       await lockOutreachReplyStop(tx, workspaceId);
       const batch = await tx.outreachBatch.findFirst({
-        where: { workspaceId, id: batchId },
-        include: { drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } } } },
+        where: { workspaceId, id: batchId, ...dispatchableBatchScope },
+        include: { drafts: { where: { visibility: 'workspace', status: { notIn: ['REJECTED', 'DRAFT'] } } } },
       });
       if (!batch || batch.legacyHandoffUnconfirmed || !batch.contentHash) mismatch();
       if (batch.sendLockToken && (!batch.sendLockedUntil || batch.sendLockedUntil > new Date())) {
@@ -2946,7 +2971,12 @@ export class OutreachSendService {
         });
         continue;
       }
+      const marketingEvidence = outreachJurisdictionPolicy(draft.countryCode) === 'OPT_OUT'
+        ? undefined
+        : await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+          currentMarketingEvidence(tx, tenant.workspaceId, draft, latest.get(draft.contactRef), this.crypto));
       const decision = evaluateEmailJurisdiction({
+        marketingEvidence,
         countryCode: draft.countryCode,
         companyName: draft.companyName,
         consentStatus: latest.get(draft.contactRef)?.status ?? 'MISSING',
@@ -2981,6 +3011,7 @@ export class OutreachSendService {
       } else {
         result.set(draft.id, {
           footerLines: decision.footerLines,
+          marketingEvidence,
           ...(decision.advisoryCode
             ? { advisoryCode: decision.advisoryCode, advisoryMessage: decision.advisoryMessage }
             : {}),
@@ -3022,7 +3053,7 @@ export class OutreachSendService {
     }
     const forCheck = drafts.filter((draft) => !result.get(draft.id)?.skip);
     const enabled = this.config.OUTREACH_ENGINE_ELIGIBILITY_ENABLED === true;
-    const check = async (emails: string[], exact?: { contactPointId: string; hasExplicitConsent?: boolean }) => {
+    const check = async (emails: string[], exact?: ExactContact) => {
       try {
         return await this.eligibility.check(tenant, emails, exact);
       } catch {
@@ -3031,8 +3062,12 @@ export class OutreachSendService {
         });
       }
     };
-    const outcomes = enabled && forCheck.length
-      ? await check(forCheck.map((draft) => draft.recipientEmail)) : undefined;
+    // 法国须精确核对公司的登记限制，用途和同意也只针对本封的目标转交。
+    const exactRequired = (draft: PreflightDraft) =>
+      normalizeCountry(draft.countryCode) === 'FR' || Boolean(result.get(draft.id)?.marketingEvidence);
+    const ordinary = forCheck.filter((draft) => !exactRequired(draft));
+    const outcomes = enabled && ordinary.length
+      ? await check(ordinary.map((draft) => draft.recipientEmail)) : undefined;
     for (const draft of forCheck) {
       const entry = result.get(draft.id)!;
       const countryCode = normalizeCountry(draft.countryCode);
@@ -3042,10 +3077,11 @@ export class OutreachSendService {
       const stop = (code: string, message: string) => {
         entry.skip = { code, message, countryCode, jurisdictionPolicy };
       };
-      if (draft.contactPointId && !enabled) {
+      if ((draft.contactPointId || countryCode === 'FR') && !enabled) {
         stop(ELIGIBILITY_DISABLED.code, ELIGIBILITY_DISABLED.message);
         continue;
       }
+      let buyerCompanyId = draft.followupTouch?.delivery.engagement.buyerCompanyId;
       // 同一地址可能属于多个联系点。禁止把另一人的资格套到本次交付。
       if (!draft.contactPointId) {
         try {
@@ -3057,20 +3093,49 @@ export class OutreachSendService {
               !verified.companyChannelRef || verified.contactPointId !== null) {
             throw new Error('交付与草稿不匹配');
           }
+          buyerCompanyId = verified.source.buyerCompanyId;
         } catch (error) {
           const safe = safeFollowupDeferReason(errorCodeOf(error, 'FOLLOWUP_DELIVERY_NOT_VERIFIED'));
           stop(safe.code, safe.reason);
           continue;
         }
       }
-      // 已核实的公司职能箱不要求存在个人联系点。未查询不能写为 VALID，
-      // 查询已开启时也只有明确查无此点才可单用上述依据。
-      if (!draft.contactPointId && (!enabled || outcome?.found === false)) continue;
-      if (draft.contactPointId && outcome?.found && outcome.contactPointId !== draft.contactPointId) {
+      if (exactRequired(draft)) {
+        if (!buyerCompanyId || buyerCompanyId !== draft.followupTouch?.delivery.engagement.buyerCompanyId) {
+          stop('FOLLOWUP_DELIVERY_NOT_VERIFIED', '无法核对买方登记来源，暂不发送');
+          continue;
+        }
+        entry.checkedBuyerCompanyId = buyerCompanyId;
+        // 公司邮箱即使不查个人点，也必须有本次交付绑定的同一买方。
+        if (!enabled) continue;
+        outcome = (await check([email], {
+          buyerCompanyId,
+          ...(draft.contactPointId ? { contactPointId: draft.contactPointId } : {}),
+          ...(entry.marketingEvidence === 'consent' ? { hasExplicitConsent: true } : {}),
+          ...(entry.marketingEvidence === 'purpose' ? { hasPurposeEvidence: true } : {}),
+        })).get(email);
+        if (!outcome || outcome.buyerCompanyId !== buyerCompanyId || outcome.diffusionCommerciale === undefined) {
+          stop('FOLLOWUP_DELIVERY_NOT_VERIFIED', '无法核对买方登记来源，暂不发送');
+          continue;
+        }
+      }
+      if (!exactRequired(draft) && draft.contactPointId && outcome?.found && outcome.contactPointId !== draft.contactPointId) {
         outcome = (await check([email], { contactPointId: draft.contactPointId })).get(email);
       }
-      // S-01 / S-02 / S-03：仅禁运国（KP/IR/SY/CU）触发引擎法域硬拦截；DE/AT/CH/CA/AE/SA、GB/UK 与未知国家
-      // 不再因引擎旧版 CONSENT_REQUIRED / REVIEW_REQUIRED 拦截，仍严格校验联系点匹配与送达状态（VALID/允许的 CATCH_ALL_RISKY）。
+      if (outcome?.diffusionCommerciale === false) {
+        stop('OUTREACH_COMMERCIAL_REFUSED', '登记来源明确拒绝商业推介，禁止营销发送');
+        continue;
+      }
+      // 公司渠道可能没有个人联系点。即使查无此点，登记地与本封适用的市场也不能冲突。
+      const registered = normalizeCountry(outcome?.countryCode);
+      if (registered && registered !== countryCode &&
+          !(['GB', 'UK'].includes(registered) && ['GB', 'UK'].includes(countryCode)) &&
+          (exactRequired(draft) || registered === 'FR' || outreachJurisdictionPolicy(registered) !== 'OPT_OUT')) {
+        stop('FOLLOWUP_DELIVERY_NOT_VERIFIED', '买方登记市场与邮件交付不一致，暂不发送');
+        continue;
+      }
+      // 未查询不能写为 VALID，查询已开启时也只有明确查无此点才可单用交付依据。
+      if (!draft.contactPointId && (!enabled || outcome?.found === false)) continue;
       if (requiresEngineReview(outcome)) {
         entry.skip = { code: 'JURISDICTION_EMBARGOED', message: '该收件人位于制裁禁运国家或地区，禁止发信',
           countryCode, jurisdictionPolicy: 'REVIEW_REQUIRED' };
@@ -3148,9 +3213,9 @@ export class OutreachSendService {
     batchId: string,
   ) {
     const batch = await tx.outreachBatch.findFirst({
-      where: { workspaceId: tenant.workspaceId, id: batchId },
+      where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
       include: {
-        drafts: { orderBy: { createdAt: 'asc' } },
+        drafts: { where: visibleDraft(tenant), orderBy: { createdAt: 'asc' } },
         approvals: { orderBy: { createdAt: 'desc' } },
         events: { orderBy: { createdAt: 'asc' } },
         sends: { orderBy: { createdAt: 'asc' } },
@@ -3324,7 +3389,7 @@ export class OutreachSendService {
             })),
         };
       }),
-      events: batch.events.map((event) => ({
+      events: visibleDraftEvents(batch.events, batch.drafts, batch.name).map((event) => ({
         type: event.type,
         actor: event.actor,
         detail: event.detail,

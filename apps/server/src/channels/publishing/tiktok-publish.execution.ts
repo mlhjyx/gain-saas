@@ -4,7 +4,8 @@ import { destinationPurpose } from '../accounts/channel-account.models.js';
 import { isPublishImageMime } from '../assets/publish-asset-media.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import {
-  inferPublishForm, tiktokPublishDefinition, type PlatformOptions, type TikTokPrivacyLevel,
+  inferPublishForm, MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS, TIKTOK_PRIVACY_LEVELS, tiktokPublishDefinition,
+  type PlatformOptions, type TikTokPrivacyLevel,
 } from './publish-batch-policy.js';
 import {
   containsInboxFallback, invalidResult, platformResult, preparedFailure, rejected, safeString,
@@ -77,9 +78,22 @@ export class TikTokPublishExecution implements PublishExecution {
       throw new PublishPreparationError('PUBLISH_WORK_ITEM_INVALID', 'failed');
     }
     const target = this.decodeTarget(work.workspaceId, work.frozenTarget);
-    const options = isRecord(work.platformOptions) ? work.platformOptions : {};
-    const privacyLevel = typeof options.privacyLevel === 'string'
-      ? options.privacyLevel as TikTokPrivacyLevel : 'PUBLIC_TO_EVERYONE';
+    if (!isRecord(work.platformOptions)) {
+      throw new PublishPreparationError('PUBLISH_WORK_ITEM_INVALID', 'failed');
+    }
+    const options = work.platformOptions;
+    const rawPrivacyLevel = options.privacyLevel;
+    if (rawPrivacyLevel === undefined) {
+      throw new PublishPreparationError('PUBLISH_SETTINGS_REQUIRED', 'failed');
+    }
+    if (typeof rawPrivacyLevel !== 'string'
+      || !(TIKTOK_PRIVACY_LEVELS as readonly string[]).includes(rawPrivacyLevel)) {
+      throw new PublishPreparationError('PLATFORM_CONSTRAINT_REJECTED', 'failed');
+    }
+    const privacyLevel = rawPrivacyLevel as TikTokPrivacyLevel;
+    if (options.brandContent === true && privacyLevel === 'SELF_ONLY') {
+      throw new PublishPreparationError('PUBLISH_SETTINGS_CONFLICT', 'failed');
+    }
     const booleans = {
       disable_comment: booleanField(options.disableComment),
       disable_duet: booleanField(options.disableDuet),
@@ -116,6 +130,10 @@ export class TikTokPublishExecution implements PublishExecution {
           }
         },
       };
+    }
+
+    if (form === 'tiktok_images' && work.body.length > MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS) {
+      throw new PublishPreparationError('PLATFORM_CONSTRAINT_REJECTED', 'failed');
     }
 
     const fields = {

@@ -17,10 +17,17 @@ async function readEngineWorkspaces(pool: Pool, workspaceId?: string) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN READ ONLY');
+    // An empty or partial result under row security cannot establish the import scope.
+    const visibility = await client.query<{ filtered: boolean }>(
+      "SELECT row_security_active('public.outbox_event'::regclass) AS filtered",
+    );
+    if (visibility.rows[0]?.filtered !== false) {
+      throw new Error('无法确认 outbox_event 的完整可见性，已停止回填。请核对获准的引擎只读连接。');
+    }
     const { rows } = await client.query<{ workspace_id: string; events: string; name: string | null }>(
       `SELECT e.workspace_id::text, count(*)::text AS events, w.name
-       FROM outbox_event e
-       LEFT JOIN workspace w ON w.id = e.workspace_id
+       FROM public.outbox_event e
+       LEFT JOIN public.workspace w ON w.id = e.workspace_id
        WHERE e.workspace_id IS NOT NULL AND ($1::uuid IS NULL OR e.workspace_id = $1::uuid)
        GROUP BY e.workspace_id, w.name
        ORDER BY count(*) DESC`,
@@ -60,7 +67,7 @@ async function main(): Promise<void> {
     const rows = await readEngineWorkspaces(pool, workspaceId);
     console.log(`引擎侧共 ${rows.length} 个有事件的工作空间`);
     if (rows.length === 0) {
-      console.warn('可见 0 个:若引擎确有存量事件,该连接多半被 outbox_event 的 RLS 过滤(app_user 即如此),换 owner/BYPASSRLS 连接重跑。');
+      console.warn('本次范围内没有包含引擎事件的工作空间。');
     }
     let created = 0;
     for (const row of rows) {

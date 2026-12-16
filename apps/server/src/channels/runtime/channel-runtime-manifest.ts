@@ -79,7 +79,7 @@ export function computeChannelLoopBackoffMs(
   return Math.min(maxBackoffMs, baseMs * factor);
 }
 
-export function channelWorkerLoopDefinitions(config: ChannelConfig): ChannelWorkerLoopDefinition[] {
+export function channelWorkerLoopDefinitions(config: ChannelConfig) {
   const { pollMs, heartbeatMs } = config.worker;
   const pollMax = computeChannelLoopMaxBackoffMs(pollMs, 'poll');
   return [
@@ -166,8 +166,26 @@ export function channelWorkerLoopDefinitions(config: ChannelConfig): ChannelWork
       purpose: '按退避重试恢复未投影的 Chatwoot/WhatsApp 签名回调',
       requires: ['channelDatabase', 'mainAppDatabase', 'publishingCrypto'],
     },
-  ];
+    {
+      name: 'post-engagement-sync',
+      kind: 'poll',
+      intervalMs: config.worker.engagementPollMs,
+      maxBackoffMs: computeChannelLoopMaxBackoffMs(config.worker.engagementPollMs, 'poll'),
+      purpose: '同步分发后的互动数据',
+      requires: ['channelDatabase', 'uploadPost.publish'],
+    },
+    {
+      name: 'personal-whatsapp-unbind-cleanup',
+      kind: 'poll',
+      intervalMs: pollMs,
+      maxBackoffMs: pollMax,
+      purpose: '恢复未完成的个人 WhatsApp 解绑',
+      requires: ['channelDatabase', 'personalWhatsapp'],
+    },
+  ] as const satisfies readonly ChannelWorkerLoopDefinition[];
 }
+
+export type ChannelLoopName = ReturnType<typeof channelWorkerLoopDefinitions>[number]['name'];
 
 function hasValidKeyring(config: ChannelConfig): boolean {
   try {
@@ -277,6 +295,6 @@ export function buildChannelRuntimeManifest(
         && cryptoConfigured,
       frozenProviders: ['xiaohongshu'],
     },
-    loops: channelWorkerLoopDefinitions(config),
+    loops: [...channelWorkerLoopDefinitions(config)],
   };
 }

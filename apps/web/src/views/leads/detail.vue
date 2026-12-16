@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 import CompanyReviewList from './company-review-list.vue';
 /**
  * 线索档案包整页（v3.0 ch07 P5b-08）：/leads/:leadId?tab=package|people|draft|outcomes
@@ -1265,7 +1266,7 @@ async function currentDraft(checkPanel = false): Promise<boolean> {
 async function copyDraft(): Promise<void> {
   if (!(await currentDraft())) return;
   try {
-    await navigator.clipboard.writeText(draftText.value);
+    await copyToClipboard(draftText.value);
     copied.value = true;
     setTimeout(() => (copied.value = false), 1500);
   } catch {

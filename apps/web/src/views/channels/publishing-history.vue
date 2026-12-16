@@ -337,14 +337,6 @@ function openDrawer(task: PublishTask, tab: 'analytics' | 'comments' | 'details'
   engagementOpen.value = true;
 }
 
-function handleDeleteEntry(row: DecoratedTaskRow) {
-  if (row.isRemoteDeletable) {
-    openDeleteModal(row.task);
-  } else if (row.isManualDeletable) {
-    openManualDeleteModal(row.task);
-  }
-}
-
 function editWithContent(task: PublishTask) {
   setPublishPrefill({ provider: task.provider, text: task.text });
   void router.push('/publishing');
@@ -769,6 +761,9 @@ onMounted(() => {
               <IconifyIcon icon="lucide:alert-triangle" class="size-4 shrink-0" aria-hidden="true" />
               <span>{{ $t('gainosChannels.history.deleteErrorReason', { reason: channelErrorText(row.task.deleteErrorCode) }) }}</span>
             </div>
+            <p v-if="row.isManualDeletable" class="m-0 text-xs leading-relaxed text-[var(--gs-fg-muted)]">
+              {{ $t('gainosChannels.history.manualDeleteHint', { platform: row.platformName }) }}
+            </p>
           </div>
 
           <!-- 底栏：结构化指标 + 层次统一的操作组 -->
@@ -867,16 +862,27 @@ onMounted(() => {
                 <span>{{ $t('gainosChannels.history.viewPost') }}</span>
               </a>
 
-              <!-- 统一视觉与文案的删除入口（Facebook/X 远程删与 IG/TikTok 平台指引删除自动分流至对应弹窗） -->
+              <!-- 仅 Facebook / X 支持远程删除。 -->
               <button
-                v-if="(row.isRemoteDeletable || row.isManualDeletable) && row.canManage"
+                v-if="row.isRemoteDeletable && row.canManage"
                 type="button"
                 class="ph-btn ph-btn--subtle-danger"
                 :disabled="actingOn === row.task.taskId"
-                @click="handleDeleteEntry(row)"
+                @click="openDeleteModal(row.task)"
               >
                 <IconifyIcon icon="lucide:trash-2" class="size-3.5" aria-hidden="true" />
                 <span>{{ $t('gainosChannels.history.deletePost') }}</span>
+              </button>
+
+              <button
+                v-if="row.isManualDeletable && row.canManage"
+                type="button"
+                class="ph-btn"
+                :disabled="actingOn === row.task.taskId"
+                @click="openManualDeleteModal(row.task)"
+              >
+                <IconifyIcon icon="lucide:check-check" class="size-3.5" aria-hidden="true" />
+                <span>{{ $t('gainosChannels.history.manualDeleteConfirm') }}</span>
               </button>
 
               <!-- R3 误标恢复（仅 manual_deleted） -->

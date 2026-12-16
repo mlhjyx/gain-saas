@@ -59,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -82,8 +83,20 @@ jobs:
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
 
       # 全新安装没有生成的 Prisma Client；server 的 tsc 依赖它的生成类型，先生成再构建。
+      - name: Verify migration and workspace changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE" =~ ^0+$ ]]; then BASE=$(git rev-parse HEAD^1); fi
+          node scripts/check-repository.mjs "$BASE"
+          node scripts/check-migration-policy.mjs --require-review --base "$BASE"
+          node scripts/check-web-conventions.mjs --base "$BASE"
+
       - name: Prisma generate (server client)
         run: pnpm --filter @gain-saas/server db:generate
+
+      - name: Prepare public web configuration
+        run: cp -n apps/web/.env.example apps/web/.env.production
 
       - name: Build (shared → ops-pg → server → web)
         run: pnpm build
@@ -94,6 +107,15 @@ jobs:
       # 离线校验固定合同、锁文件哈希与生成类型一致。
       - name: Engine contract pin（offline）
         run: node packages/engine-client/scripts/verify-pin.mjs
+
+      - name: Verify engine usage, service boundaries and web artifact
+        run: |
+          node packages/engine-client/scripts/verify-usage.mjs
+          node scripts/check-service-contracts.mjs
+          node scripts/check-outreach-contracts.mjs
+          node scripts/check-publish-contracts.mjs
+          node scripts/check-web-runtime.mjs --release
+          node scripts/check-cooperation-fields.mjs
 
       - name: Engine client types must match the pinned contract
         run: |

@@ -34,7 +34,8 @@
       "path": "/api/v1/canonical-companies/{id}",
       "sources": [
         "apps/server/src/bff/routes.ts",
-        "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/followup/draft-source.ts",
+        "apps/server/src/followup/lead-handoff-verify.ts",
         "apps/server/src/outreach/outreach-t0.service.ts"
       ]
     },
@@ -70,7 +71,9 @@
       "method": "GET",
       "path": "/api/v1/companies",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/channels/channel-capabilities.service.ts",
+        "apps/server/src/channels/publishing/publish-batch.service.ts"
       ]
     },
     {
@@ -137,7 +140,9 @@
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/offerings",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/onboarding.controller.ts",
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-source.ts"
       ]
     },
     {
@@ -151,7 +156,8 @@
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/seller-documents",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-evidence.service.ts"
       ]
     },
     {
@@ -265,6 +271,7 @@
       "path": "/api/v1/icps/{icpId}",
       "sources": [
         "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/draft-source.ts",
         "apps/server/src/purchases/purchase-sources.ts"
       ]
     },
@@ -335,7 +342,8 @@
       "method": "GET",
       "path": "/api/v1/leads",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/lead-handoff-verify.ts"
       ]
     },
     {
@@ -358,7 +366,11 @@
       "path": "/api/v1/leads/{leadId}/package",
       "sources": [
         "apps/server/src/bff/routes.ts",
+        "apps/server/src/channels/chat/chat-context.service.ts",
         "apps/server/src/followup/draft-evidence.service.ts",
+        "apps/server/src/followup/draft-source.ts",
+        "apps/server/src/followup/lead-handoff-verify.ts",
+        "apps/server/src/followup/member-contacts.controller.ts",
         "apps/server/src/outreach/outreach-t0.service.ts",
         "apps/server/src/scripts/backfill-followup-deliveries.ts"
       ]
@@ -593,14 +605,16 @@
       "method": "POST",
       "path": "/api/v1/canonical-companies/{id}/discover-contacts",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/member-contacts.controller.ts"
       ]
     },
     {
       "method": "POST",
       "path": "/api/v1/canonical-companies/{id}/enrich-contacts",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/followup/member-contacts.controller.ts"
       ]
     },
     {
@@ -1054,6 +1068,7 @@
       "path": "/api/v1/outreach/dnc/workspace/suppress",
       "sources": [
         "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/outreach-reply.service.ts",
         "apps/server/src/outreach/recovery-suppression.ts"
       ]
     },

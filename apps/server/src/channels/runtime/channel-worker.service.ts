@@ -19,7 +19,8 @@ import { PersonalWhatsappService } from '../whatsapp/personal-whatsapp.service.j
 import {
   buildChannelRuntimeManifest,
   computeChannelLoopBackoffMs,
-  computeChannelLoopMaxBackoffMs,
+  channelWorkerLoopDefinitions,
+  type ChannelLoopName,
   type ChannelRuntimeManifest,
 } from './channel-runtime-manifest.js';
 import { ChannelRuntimeRepository } from './channel-runtime.repository.js';
@@ -90,7 +91,7 @@ export class ChannelWorker {
     this.publishStop = publishStop;
 
     const manifest = this.getManifest();
-    const firstHeartbeat = this.schedule('heartbeat', 'heartbeat', this.config.worker.heartbeatMs, async () => {
+    const firstHeartbeat = this.schedule('heartbeat', async () => {
       await this.runtime.heartbeat(workerId, this.publishing.executionRoutes(), {
         chatDeliveryReadyByConfig: manifest.capabilities.chatDeliveryReadyByConfig,
         contentEvidenceConfigured: manifest.dependencies.contentEvidence.configured,
@@ -116,32 +117,32 @@ export class ChannelWorker {
   }
 
   private startPolling(workerId: string, publishStop: AbortController): void {
-    this.schedule('leases', 'poll', this.config.worker.pollMs, async () => {
+    this.schedule('leases', async () => {
       await this.runtime.reclaimExpiredAccountLeases();
     });
-    this.schedule('facebook-authorization-cleanup', 'poll', this.config.worker.pollMs, () => this.authorizationCleanup.tick());
-    this.schedule('publish-asset-cleanup', 'poll', this.config.worker.pollMs, () => this.assetCleanup.tick());
-    this.schedule('channel-cleanup-requests', 'poll', this.config.worker.pollMs, () => this.channelCleanup.tick());
-    this.schedule('publish-tasks', 'poll', this.config.worker.pollMs, () => this.publishing.tick(workerId, publishStop.signal));
-    this.schedule('chat-staging-cleanup', 'poll', this.config.worker.pollMs, async () => {
+    this.schedule('facebook-authorization-cleanup', () => this.authorizationCleanup.tick());
+    this.schedule('publish-asset-cleanup', () => this.assetCleanup.tick());
+    this.schedule('channel-cleanup-requests', () => this.channelCleanup.tick());
+    this.schedule('publish-tasks', () => this.publishing.tick(workerId, publishStop.signal));
+    this.schedule('chat-staging-cleanup', async () => {
       await this.chatStagingCleanup.tick();
     });
-    this.schedule('chat-commands', 'poll', this.config.worker.pollMs, async () => {
+    this.schedule('chat-commands', async () => {
       await this.chatCommands.tick(workerId);
     });
-    this.schedule('chat-deliveries', 'poll', this.config.worker.pollMs, async () => {
+    this.schedule('chat-deliveries', async () => {
       await this.chatDeliveries.tick(workerId);
     });
-    this.schedule('chat-webhook-recovery', 'poll', this.config.worker.pollMs, async () => {
+    this.schedule('chat-webhook-recovery', async () => {
       await this.chatHooks.recoverPendingReceipts('worker:' + workerId);
     });
     if (this.postEngagementSync) {
       const engagementSync = this.postEngagementSync;
-      this.schedule('post-engagement-sync', 'poll', this.config.worker.engagementPollMs, () => engagementSync.tick(workerId, publishStop.signal));
+      this.schedule('post-engagement-sync', () => engagementSync.tick(workerId, publishStop.signal));
     }
     if (this.personalWhatsapp) {
       const whatsapp = this.personalWhatsapp;
-      this.schedule('personal-whatsapp-unbind-cleanup', 'poll', this.config.worker.pollMs, async () => {
+      this.schedule('personal-whatsapp-unbind-cleanup', async () => {
         await whatsapp.recoverPendingUnbinds();
       });
     }
@@ -152,12 +153,16 @@ export class ChannelWorker {
   }
 
   getManifest(): ChannelRuntimeManifest {
-    return buildChannelRuntimeManifest(this.config, {
+    const manifest = buildChannelRuntimeManifest(this.config, {
       service: 'channel-worker',
       workerId: this.workerId || null,
       startedAt: this.startedAt,
       activePublishRoutes: this.publishing.executionRoutes(),
     });
+    manifest.loops = manifest.loops.filter(({ name }) =>
+      (name !== 'post-engagement-sync' || this.postEngagementSync) &&
+      (name !== 'personal-whatsapp-unbind-cleanup' || this.personalWhatsapp));
+    return manifest;
   }
 
   getStatus(): ChannelWorkerStatus {
@@ -214,16 +219,17 @@ export class ChannelWorker {
   }
 
   private schedule(
-    name: string,
-    kind: 'heartbeat' | 'poll',
-    everyMs: number,
+    name: ChannelLoopName,
     action: () => Promise<void>,
   ): Promise<void> {
+    const definition = channelWorkerLoopDefinitions(this.config).find(loop => loop.name === name);
+    if (!definition || this.loopStates.has(name)) throw new ChannelDatabaseError('CHANNEL_WORKER_LOOP_INVALID');
+    const { kind, intervalMs: everyMs, maxBackoffMs } = definition;
     const state: ChannelWorkerLoopState = {
       name,
       kind,
       intervalMs: everyMs,
-      maxBackoffMs: computeChannelLoopMaxBackoffMs(everyMs, kind),
+      maxBackoffMs,
       inFlight: false,
       runs: 0,
       successes: 0,

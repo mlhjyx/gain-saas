@@ -26,8 +26,11 @@ export class PurchaseQuoteController {
     @Req() request: Request,
     @Query('projectId') projectId?: string,
     @Query('conversationId') conversationId?: string,
+    @Query('includeFileDrafts') includeFileDrafts?: string,
   ) {
-    return { data: await this.service.listQuotes(request.tenant!, { projectId, conversationId }) };
+    return { data: await this.service.listQuotes(request.tenant!, {
+      projectId, conversationId, includeFileDrafts: includeFileDrafts === 'true',
+    }) };
   }
 
   @Post()

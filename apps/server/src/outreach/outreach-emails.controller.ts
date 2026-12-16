@@ -96,6 +96,12 @@ export class OutreachEmailsController {
     return { data: await this.emails.deleteEmail(req.tenant!, draftId) };
   }
 
+  @Post(':draftId/marketing-evidence')
+  @UseGuards(AdminGuard)
+  async marketingEvidence(@Req() req: Request, @Param('draftId') draftId: string, @Body() body: unknown) {
+    return { data: await this.emails.recordMarketingEvidence(req.tenant!, draftId, body) };
+  }
+
   @Post('preflight')
   async preflight(@Req() req: Request, @Body() body: unknown) {
     const parsed = preflightEmailsBody.safeParse(body ?? {});

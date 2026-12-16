@@ -174,6 +174,13 @@ export interface PurchaseQuoteQuantityTerms {
 }
 
 export interface PurchaseQuotePriceTerms {
+  unitPrice?: string;
+  totalPrice?: string;
+  basis?: string;
+  note?: string;
+}
+
+export interface PurchaseQuotePriceTermsInput {
   unitPrice: string;
   totalPrice?: string;
   basis?: string;
@@ -199,14 +206,15 @@ export interface PurchaseQuoteVersionView {
   conversationId: string;
   channelAccountId: string | null;
   recipientBindingHash: string;
+  termsComplete: boolean;
   modelOrOfferingRefs: string[];
-  quantityTerms: PurchaseQuoteQuantityTerms;
-  currency: string;
+  quantityTerms: PurchaseQuoteQuantityTerms | null;
+  currency: string | null;
   priceTerms: PurchaseQuotePriceTerms;
-  incoterm: string;
-  namedPlace: string;
-  leadTimeTerms: PurchaseQuoteLeadTimeTerms;
-  paymentTerms: string;
+  incoterm: string | null;
+  namedPlace: string | null;
+  leadTimeTerms: PurchaseQuoteLeadTimeTerms | null;
+  paymentTerms: string | null;
   validUntil: string;
   expired: boolean;
   specialDiscount: boolean;
@@ -237,13 +245,13 @@ export interface CreatePurchaseQuotePayload {
   channelAccountId?: string;
   recipientBindingHash: string;
   modelOrOfferingRefs: string[];
-  quantityTerms: PurchaseQuoteQuantityTerms;
-  currency: string;
-  priceTerms: PurchaseQuotePriceTerms;
-  incoterm: string;
-  namedPlace: string;
-  leadTimeTerms: PurchaseQuoteLeadTimeTerms;
-  paymentTerms: string;
+  quantityTerms?: PurchaseQuoteQuantityTerms;
+  currency?: string;
+  priceTerms?: PurchaseQuotePriceTermsInput;
+  incoterm?: string;
+  namedPlace?: string;
+  leadTimeTerms?: PurchaseQuoteLeadTimeTerms;
+  paymentTerms?: string;
   validUntil: string;
   specialDiscount?: boolean;
   specialDiscountReason?: string;
@@ -262,6 +270,8 @@ export interface CreatePurchaseQuoteResult {
   quoteId: string;
   revision: number;
   status: PurchaseQuoteStatus;
+  termsComplete: boolean;
+  pendingFields?: string[];
   specialDiscount: boolean;
   requiresAdminApproval: boolean;
   renderedSummary: string;
@@ -298,6 +308,7 @@ export const purchaseQuotesApi = {
     requestClient.get<PurchaseQuoteListResult>(quoteBase, {
       ...quoteSilent,
       params: {
+        includeFileDrafts: true,
         ...(params.projectId ? { projectId: params.projectId } : {}),
         ...(params.conversationId ? { conversationId: params.conversationId } : {}),
       },

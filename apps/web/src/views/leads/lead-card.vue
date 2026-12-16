@@ -118,6 +118,12 @@ const summary = computed(() => {
 
 const score = computed(() => displayLeadScore(props.lead.totalScore));
 const grade = computed(() => scoreGrade(score.value));
+const buyerRoleNote = computed(() => {
+  const status = props.lead.scoreDetail?.buyerRoleStatus;
+  if (status === 'unknown') return $t('gainos.findBuyers.strictBuyerRoleUnknown');
+  if (status === 'other') return $t('gainos.findBuyers.strictBuyerRoleOther');
+  return '';
+});
 
 /** 没有 logo 数据时用首字母牌位：3 个语义色按公司名散列（不用红，避免读成告警）。 */
 const LOGO_TONES = ['brand', 'success', 'warning'] as const;
@@ -301,6 +307,7 @@ function onMenu(info: MenuClickInfo): void {
         <p class="lead-block-label">{{ $t('gainos.leads.verdictTitle') }}</p>
         <div class="lead-verdict__row">
           <GsTag :tone="verdictTone(verdict)">{{ verdictLabel(verdict) }}</GsTag>
+          <GsTag v-if="buyerRoleNote" tone="warning">{{ buyerRoleNote }}</GsTag>
           <span v-if="basisLabel" class="lead-verdict__basis">{{ basisLabel }}</span>
         </div>
         <p class="lead-block-label lead-block-label--spaced">
@@ -376,6 +383,7 @@ function onMenu(info: MenuClickInfo): void {
           <Button
             class="lead-actions__btn"
             data-gs="lead-accept"
+            :disabled="!!buyerRoleNote"
             type="primary"
             @click="emit('accept')"
           >

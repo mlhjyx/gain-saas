@@ -434,7 +434,7 @@ export class ChatQueryService {
     const [attachments, deliveryItems, manualNotes, upstreamMessages, [conversationView]] = await Promise.all([
       this.repository.listAttachments(tenant.workspaceId, messageIds),
       this.repository.listDeliveryItemsForMessages(tenant.workspaceId, messageIds),
-      this.repository.listManualNotes(tenant.workspaceId, conversationId),
+      this.repository.listManualNotes(tenant.workspaceId, conversationId, tenant.userId),
       this.fetchUpstreamMessagesForPage(tenant.workspaceId, conversation, page).catch(() => []),
       this.buildConversationViews(tenant, [conversation]),
     ]);
@@ -1502,37 +1502,35 @@ export class ChatQueryService {
     workspaceId: string, conversation: ChatConversationRow, page: ChatMessageRow[],
   ): Promise<Record<string, unknown>[]> {
     if (page.length === 0) return [];
-    const wanted = new Map<number, string>();
+    const wanted = new Set<number>();
     for (const row of page) {
-      const id = Number(row.chatwoot_message_id);
-      if (Number.isSafeInteger(id) && id > 0) wanted.set(id, row.chatwoot_message_id);
+      const id = positiveInteger(row.chatwoot_message_id);
+      if (id) wanted.add(id);
     }
     if (wanted.size === 0) return [];
     const client = this.requireChatwoot();
     const context = await this.chat.accountChatContext(workspaceId);
     const collected = new Map<number, Record<string, unknown>>();
-    let beforeId: number | undefined;
-    const seenBefore = new Set<number>();
-    for (let iteration = 0; iteration < 12; iteration += 1) {
+    let requests = 0;
+    let oldestScannedId = Infinity;
+    // before 是排他上界。跳过整页已覆盖的编号区间，避免连续缺件耗尽回读次数。
+    for (const target of [...wanted].sort((a, b) => b - a)) {
+      if (target >= oldestScannedId) continue;
+      if (requests >= 12) break;
+      const beforeId = target < Number.MAX_SAFE_INTEGER ? target + 1 : undefined;
+      requests += 1;
       const batch = await client.conversationMessages(
         context.accountId, context.token, Number(conversation.chatwoot_conversation_id), beforeId,
       );
-      if (batch.length === 0) break;
-      let added = 0;
+      if (batch.length === 0) continue;
       for (const row of batch) {
         const id = positiveInteger(row.id);
         if (!id) continue;
-        if (!collected.has(id)) { collected.set(id, row); added += 1; }
+        oldestScannedId = Math.min(oldestScannedId, id);
+        if (wanted.has(id) && !collected.has(id)) collected.set(id, row);
       }
-      if (wanted.size > 0 && [...wanted.keys()].every((id) => collected.has(id))) break;
-      const missingIds = [...wanted.keys()].filter((id) => !collected.has(id));
-      const candidate = missingIds.length ? Math.max(...missingIds) : Math.min(...batch.map((row) => positiveInteger(row.id) ?? 0).filter(Boolean));
-      if (!Number.isSafeInteger(candidate) || candidate <= 0 || seenBefore.has(candidate)) break;
-      seenBefore.add(candidate);
-      beforeId = candidate;
-      if (!added) break;
     }
-    return wanted.size ? [...wanted.keys()].flatMap((id) => collected.get(id) ? [collected.get(id)!] : []) : [];
+    return [...wanted].map((id) => collected.get(id)).filter((row) => row !== undefined);
   }
 
   private requireChatwoot(): ChatwootClient {

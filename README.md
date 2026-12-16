@@ -88,15 +88,7 @@ pnpm build
 pnpm typecheck
 ```
 
-SaaS 使用固定版本的引擎合同，可与引擎主线不同步。以下检查离线执行，`gen:types` 会重写工作树中的类型文件。
-
-```bash
-pnpm --filter @gain-saas/engine-client verify:pin
-pnpm --filter @gain-saas/engine-client gen:types
-git diff --exit-code -- packages/engine-client/src/schema.d.ts
-```
-
-只有明确升级合同时才用 `pnpm gen:engine` 访问目标引擎，并按[升级说明](packages/engine-client/README.md)审查差异和更新锁文件。增改或停用接口时同步[调用清单](packages/engine-client/used-operations.json)。
+[引擎合同](packages/engine-client/README.md)固定在已确认的版本。日常校验离线运行，仅在升级时连接指定引擎。
 
 ## 服务器部署
 

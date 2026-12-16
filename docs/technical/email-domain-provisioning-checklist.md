@@ -47,10 +47,11 @@ _dmarc.<domain>.     TXT   "v=DMARC1; p=none; rua=mailto:dmarc@<domain>; ruf=mai
 核对命令（自助，只读，四项 `ready=true` 才算就绪）：
 
 ```bash
-# cwd=apps/server；检查 SPF/DKIM/DMARC/MX 并输出 JSON（任一域未就绪退出码 2）
-pnpm exec tsx src/scripts/outreach-domain-dns-check.ts try-gainos.com gainos-outreach.com
+# cwd=apps/server；检查 SPF/DKIM/DMARC/MX 并输出 JSON（任一域未就绪退出码 2，参数不合法退出码 1）
+# DKIM selector 以控制台为准；未传 --dkim-selector 时回退 OUTREACH_DKIM_SELECTOR，两者皆无则 DKIM 项恒为未就绪
+pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --dkim-selector google try-gainos.com gainos-outreach.com
 # 生成可直接粘贴到 DNS 服务商的记录模板（按本清单 §2，DMARC 阶段 1 生效）
-pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --template try-gainos.com
+pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --template --dkim-selector google try-gainos.com
 ```
 
 ## 3. 信箱与暖场阶梯
@@ -82,8 +83,8 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 1. mail-tester 10/10（免费 3 次/24h）；
 2. 种子测试（GlockApps/InboxAlly 免费档起步）→ `POST /api/outreach/seed-tests` 记录；
 3. DMARC rua 连续 4 周无未知发送源；
-4. `GET /api/outreach/warmup/checklist` 显示 `seedFresh` / `inboxOk` / `spamOk` / `mailboxesOk` 四项全绿；
-5. 走进程级 SMTP 出口时，在 `.env` 配置 `OUTREACH_SMTP_HOST`、`OUTREACH_SMTP_PORT`、`OUTREACH_SMTP_USER`、`OUTREACH_SMTP_PASSWORD`、`OUTREACH_SMTP_FROM_ADDRESS`，把目标主机加入 `OUTREACH_SMTP_ALLOWED_HOSTS`（默认只放行回环 `127.0.0.1,localhost,::1`），并配置 DKIM（`OUTREACH_DKIM_DOMAIN` / `OUTREACH_DKIM_SELECTOR` / `OUTREACH_DKIM_PRIVATE_KEY_PATH`，私钥文件权限 `0600`）。
+4. `GET /api/outreach/warmup/checklist` 显示 `seedFresh` / `inboxOk` / `spamOk` / `mailboxesOk` 四项全绿（`checks.ok` 要求 `inboxOk`、`spamOk` 严格为 `true`；种子记录缺 `inboxPct` 或 `spamPct` 时为 `null`，不算合格）；
+5. 走进程级 SMTP 出口时，在 `.env` 配置 `OUTREACH_SMTP_HOST`、`OUTREACH_SMTP_PORT`、`OUTREACH_SMTP_USER`、`OUTREACH_SMTP_PASSWORD`、`OUTREACH_SMTP_FROM_ADDRESS`，把目标主机加入 `OUTREACH_SMTP_ALLOWED_HOSTS`（默认只放行回环 `127.0.0.1,localhost,::1`），并配置 DKIM（`OUTREACH_DKIM_DOMAIN` / `OUTREACH_DKIM_SELECTOR` / `OUTREACH_DKIM_PRIVATE_KEY_PATH`）。私钥须为普通文件且权限 `0600` 或更严；同组或其他用户有任何权限时传输层拒绝发送。
 
 ## 5. 发车次序（授权后）
 
@@ -94,7 +95,7 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 
 ## 6. Catch-All（`CATCH_ALL_RISKY`）送达风险控量默认值
 
-德国、奥地利、瑞士、加拿大、阿联酋和沙特的邮件使用 `OPT_OUT` 策略。收件人已退订或明确拒联时始终拦截。欧盟、欧洲经济区和瑞士的邮件附公开来源与退订告知。英国仍按原有流程提示复核，不区分有限公司与个体户。
+按当前市场和发送用途复核可验证的依据。缺证仅保存草稿，退订和明确拒联始终拦截。准发条件见 [发送前检查](../../apps/server/src/outreach/outreach-jurisdiction.ts)。
 
 各市场的 `CATCH_ALL_RISKY` 邮箱统一按送达风险控量，禁联和退信检查继续生效。
 

@@ -91,6 +91,8 @@ const STRATUM_DIMENSIONS = [
   'verifier',
   'persona_role',
   'employee_band',
+  'review_state',
+  'disposition_code',
 ] as const;
 
 function stratumLabel(key: string): string {
@@ -145,7 +147,30 @@ const granularityOptions = computed(() => [
   { label: $t('gainos.metrics.weekly'), value: 'weekly' },
 ]);
 
-const strata = computed(() => [...new Set(vricBuckets.value.map((bucket) => bucket.stratumKey))].sort());
+// Keep the two sides of each series on the same definition, including the cutover week.
+const selectedVersion = ref<number>();
+const versions = computed(() =>
+  [...new Set(vricBuckets.value.flatMap(({ strict, plus }) =>
+    [strict?.metricVersion, plus?.metricVersion].filter(
+      (version): version is number => version !== undefined && Number.isSafeInteger(version) && version > 0,
+    ),
+  ))].sort((left, right) => right - left),
+);
+const activeVersion = computed(() =>
+  versions.value.find((version) => selectedVersion.value === version) ?? versions.value[0],
+);
+const versionOptions = computed(() =>
+  versions.value.map((value) => ({ label: `v${value}`, value })),
+);
+const versionBuckets = computed(() =>
+  vricBuckets.value.map((bucket) => ({
+    ...bucket,
+    strict: bucket.strict?.metricVersion === activeVersion.value ? bucket.strict : null,
+    plus: bucket.plus?.metricVersion === activeVersion.value ? bucket.plus : null,
+    actionReview: bucket.plus?.metricVersion === 3 && activeVersion.value === 3 ? bucket.actionReview : null,
+  })).filter((bucket) => bucket.strict || bucket.plus),
+);
+const strata = computed(() => [...new Set(versionBuckets.value.map((bucket) => bucket.stratumKey))].sort());
 const stratumOptions = computed(() =>
   strata.value.map((key) => ({ label: stratumLabel(key), value: key })),
 );
@@ -172,12 +197,22 @@ function pickDefaultStratum(list: string[]): string {
 }
 
 const chartBuckets = computed(() =>
-  vricBuckets.value
+  versionBuckets.value
     .filter((bucket) => bucket.stratumKey === stratum.value)
     .slice()
     .sort((left, right) => left.bucket.localeCompare(right.bucket)),
 );
 const latestBucket = computed(() => chartBuckets.value[chartBuckets.value.length - 1] ?? null);
+const actionDetails = computed(() => {
+  const review = latestBucket.value?.actionReview;
+  if (!review) return $t('gainosUi2.analytics.actionReach');
+  return $t('gainosUi2.analytics.actionPending', {
+    held: review.held,
+    role: review.missingRole,
+    basis: review.missingBasis,
+    checks: review.pendingChecks,
+  });
+});
 const strictLabel = computed(() => $t('gainosUi2.analytics.strictShort'));
 const plusLabel = computed(() => $t('gainosUi2.analytics.plusShort'));
 
@@ -279,6 +314,7 @@ async function loadVric(): Promise<void> {
   vricError.value = null;
   try {
     const result = await gainosApi.vricSeries({
+      versions: 'all',
       from: windowDateBounds.value.from,
       granularity: granularity.value,
       limit: windowDays.value,
@@ -286,6 +322,7 @@ async function loadVric(): Promise<void> {
     });
     vricBuckets.value = Array.isArray(result.data) ? result.data : [];
     vricHasMore.value = Boolean(result.page?.has_more);
+    selectedVersion.value = activeVersion.value;
     const available = strata.value;
     if (!available.includes(stratum.value)) {
       stratum.value = pickDefaultStratum(available);
@@ -301,6 +338,9 @@ async function loadVric(): Promise<void> {
 watch([granularity, windowDays], () => {
   void loadVric();
   void loadSourceYield();
+});
+watch(strata, (available) => {
+  if (!available.includes(stratum.value)) stratum.value = pickDefaultStratum(available);
 });
 watch([chartBuckets], () => {
   renderChart();
@@ -701,6 +741,16 @@ onMounted(() => {
           <p class="an-surface__sub">{{ $t('gainosUi2.analytics.trendSubtitle') }}</p>
         </div>
         <div class="an-controls">
+          <div v-if="versions.length > 1" class="w-[116px]" data-gs="analytics-version">
+            <GsSelect
+              v-model="selectedVersion"
+              :aria-label="$t('gainosUi2.analytics.version')"
+              :ariaLabel="$t('gainosUi2.analytics.version')"
+              :options="versionOptions"
+              class="w-full"
+              size="small"
+            />
+          </div>
           <div class="w-[116px]" data-gs="analytics-window-days">
             <GsSelect
               v-model="windowDays"
@@ -760,6 +810,10 @@ onMounted(() => {
       </GsEmpty>
       <template v-else>
         <div class="mt__summary an-summary" data-gs="analytics-summary">
+          <strong class="an-summary__val">
+            {{ activeVersion === 3 ? $t('gainosUi2.analytics.technicalReach') : $t('gainosUi2.analytics.historicalReach') }}
+            v{{ activeVersion }}
+          </strong>
           <span class="an-summary__item">
             <span class="an-summary__label">{{ $t('gainosUi2.analytics.latestDate') }}</span>
             <strong class="an-summary__val">{{ latestBucket?.bucket }}</strong>
@@ -784,6 +838,9 @@ onMounted(() => {
           <span>{{ $t('gainosUi2.analytics.strictCoverage') }} {{ companyCoverage(latestBucket?.strict) }}</span>
           <span>{{ $t('gainosUi2.analytics.plusCoverage') }} {{ companyCoverage(latestBucket?.plus) }}</span>
         </div>
+        <p v-if="activeVersion === 3" class="an-surface__sub" data-gs="analytics-action-review">
+          {{ actionDetails }}
+        </p>
         <EchartsUI
           ref="chartRef"
           :aria-label="vricChartLabel"

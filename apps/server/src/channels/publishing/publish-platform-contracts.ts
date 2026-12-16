@@ -3,7 +3,10 @@ import { MAX_PUBLISH_VIDEO_BYTES } from '../assets/publish-asset-media.js';
 /** 平台正文/说明上限（单源，policy 与能力接口复用）。 */
 export const MAX_FACEBOOK_TEXT_CODE_POINTS = 63_206;
 export const MAX_X_TEXT_CODE_POINTS = 280;
+/** TikTok 视频说明上限：2,200 个 UTF-16 码元。 */
 export const MAX_TIKTOK_CAPTION_CODE_POINTS = 2_200;
+/** TikTok 图片帖标题（tiktok_title）上限：90 个 UTF-16 码元（仅限图文，不作用于视频，超限拒绝不截断）。 */
+export const MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS = 90;
 export const MAX_INSTAGRAM_CAPTION_CODE_POINTS = 2_200;
 
 /**
@@ -39,7 +42,7 @@ export const MAX_X_IMAGE_BYTES = 5_000_000;
 /** TikTok 既有单图上限保持 10 MB；Instagram 首批静态图上限为 8 MB。 */
 export const MAX_TIKTOK_IMAGE_BYTES = 10_000_000;
 export const MAX_SOCIAL_IMAGE_BYTES = 8_000_000;
-/** 与素材层常量取交集，避免素材层尚未收敛时放宽。 */
+/** 已确认现行单视频上限为 100,000,000 字节，并与素材层常量取交集保持单源一致。 */
 export const MAX_CONTRACT_VIDEO_BYTES = Math.min(MAX_PUBLISH_VIDEO_BYTES, 100_000_000);
 export const MIN_VIDEO_DURATION_MS = 3_000;
 export const MAX_VIDEO_DURATION_MS = 120_000;
@@ -159,7 +162,7 @@ export function assertInstagramImageDimensions(width: number, height: number): v
   }
 }
 
-/** Facebook 现役合同：纯文本或单张静态图（含字节上限）。 */
+/** Facebook 现役合同：纯文本、普通 Feed 单张静态图（≤4 MB）或单条视频（≤100,000,000 字节）；不含 Stories。 */
 export function assertFacebookMedia(assets: readonly ContractMedia[], maximumBytes: number): 'text' | 'photos' | 'video' {
   if (!Array.isArray(assets)) mediaTypeError('Facebook 素材列表无效');
   if (assets.length === 0) return 'text';
@@ -175,7 +178,7 @@ export function assertFacebookMedia(assets: readonly ContractMedia[], maximumByt
   return 'photos';
 }
 
-/** X 正文：≤280 码点且不含链接（纯文本与媒体说明同规则）。 */
+/** X 正文：≤280 码点规范化；绝不静默删改链接，未批准链接由策略层硬拦截。 */
 export function normalizeXText(value: string): string {
   const text = normalizeCaption(value, MAX_X_TEXT_CODE_POINTS, 'X');
   return text;
@@ -249,7 +252,7 @@ export function validateXOfficialWebsiteLink(
   return { linkCount: 1 };
 }
 
-/** TikTok 说明：≤2200 个 UTF-16 码元（表情可能占两个）。 */
+/** TikTok 视频说明：≤2200 个 UTF-16 码元（表情可能占两个），绝不静默截断。 */
 export function normalizeTikTokCaption(value: string): string {
   if (typeof value !== 'string' || /\x00|\p{Surrogate}/u.test(value)) {
     fail('PLATFORM_CONSTRAINT_REJECTED', 'TikTok 说明无效');
@@ -257,6 +260,18 @@ export function normalizeTikTokCaption(value: string): string {
   const text = value.normalize('NFC').trim();
   if (text.length > MAX_TIKTOK_CAPTION_CODE_POINTS) {
     fail('PLATFORM_CONSTRAINT_REJECTED', 'TikTok 说明超过 2200 个 UTF-16 码元');
+  }
+  return text;
+}
+
+/** TikTok 图片帖标题（tiktok_title）：≤90 个 UTF-16 码元（表情可能占两个），超限硬拒绝、绝不静默截断。 */
+export function normalizeTikTokPhotoTitle(value: string): string {
+  if (typeof value !== 'string' || /\x00|\p{Surrogate}/u.test(value)) {
+    fail('PLATFORM_CONSTRAINT_REJECTED', 'TikTok 说明无效');
+  }
+  const text = value.normalize('NFC').trim();
+  if (text.length > MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS) {
+    fail('PLATFORM_CONSTRAINT_REJECTED', 'TikTok 图片帖标题超过 90 个 UTF-16 码元');
   }
   return text;
 }

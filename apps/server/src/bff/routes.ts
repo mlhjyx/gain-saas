@@ -3,17 +3,16 @@
  *
  * - saasPath:前端调用路径(/api 下);enginePath:引擎 /api/v1 下的路径(支持 :param)
  * - access:'member' = 登录即可;'admin' = 追加 AdminGuard(对应 PRD §2.2 的角色→scope 划分:
- *   identity:review / compliance:manage / acquisition:export 只映射给 saas-admin)
- * 新增透传只在此表加一行;任何"业务逻辑"都不得进 BFF(铁律 1),否则退回。
+ *   profile:write:formal / claims:review:formal / identity:review / compliance:manage / acquisition:export 只映射给 saas-admin)
  */
 
 import type { components } from '@gain-saas/engine-client';
+import type { SellerAdminAction, SellerMemberAction } from '../tenant/workspace-context.controller.js';
 
-export interface BffRoute {
+interface BffRouteBase {
   readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   readonly saasPath: string;
   readonly enginePath: string;
-  readonly access: 'member' | 'admin';
   /** 二进制原样透传(资料库分片上传):body 为 Buffer,content-type 原样转发。 */
   readonly binary?: boolean;
   /** 流式上传透传(资料库整文件上传 ≤200MB):直接管道转发请求体流至引擎,不在 BFF 内存整包缓冲。 */
@@ -26,56 +25,59 @@ export interface BffRoute {
   readonly timeoutMs?: number;
 }
 
+export type BffRoute =
+  | (BffRouteBase & { readonly access: 'member'; readonly workspaceAction?: SellerMemberAction })
+  | (BffRouteBase & { readonly access: 'admin'; readonly workspaceAction?: SellerAdminAction });
+
 export const BFF_ROUTES: readonly BffRoute[] = [
-  // ── 模块 02 卖家知识中心 ──
-  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'admin' },
-  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'admin' },
-  { method: 'POST', saasPath: 'companies/:companyId/understanding/recompute', enginePath: '/companies/:companyId/understanding/recompute', access: 'member' },
-  { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
-  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'member' },
-  { method: 'GET', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'admin' },
-  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/approve', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/approve', access: 'admin' },
-  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/reject', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/reject', access: 'admin' },
-  { method: 'DELETE', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin' },
-  { method: 'POST', saasPath: 'companies/:companyId/website-candidates', enginePath: '/companies/:companyId/website-candidates', access: 'member' },
+  // ── 模块 02 卖家知识中心（类型绑定 workspaceAction 与 access，防止前后端动作声明与守卫漂移）──
+  { method: 'POST', saasPath: 'companies', enginePath: '/companies', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'POST', saasPath: 'companies/:companyId/understanding/retry', enginePath: '/companies/:companyId/understanding/retry', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'POST', saasPath: 'companies/:companyId/understanding/recompute', enginePath: '/companies/:companyId/understanding/recompute', access: 'member', workspaceAction: 'company.claims.draft' },
+  { method: 'PATCH', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'member', workspaceAction: 'company.suggest' },
+  { method: 'GET', saasPath: 'companies/:companyId/profile-suggestions', enginePath: '/companies/:companyId/profile-suggestions', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/approve', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/approve', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'POST', saasPath: 'companies/:companyId/profile-suggestions/:suggestionId/reject', enginePath: '/companies/:companyId/profile-suggestions/:suggestionId/reject', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'DELETE', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'admin', workspaceAction: 'company.manage' },
+  { method: 'POST', saasPath: 'companies/:companyId/website-candidates', enginePath: '/companies/:companyId/website-candidates', access: 'member', workspaceAction: 'company.suggest' },
   // ── 模块 02 卖家资料库（Phase 2c / PR-3）：整文件 PUT .../content 走流式转发（≤200MB 不缓冲进内存），分片走 6MB binary ──
-  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/presign', enginePath: '/companies/:companyId/seller-documents/presign', access: 'member' },
-  { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/content', enginePath: '/companies/:companyId/seller-documents/:documentId/content', access: 'member', streamUpload: true, timeoutMs: 600_000 },
-  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/multipart/init', enginePath: '/companies/:companyId/seller-documents/:documentId/multipart/init', access: 'member' },
-  { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/parts/:partNumber', enginePath: '/companies/:companyId/seller-documents/:documentId/parts/:partNumber', access: 'member', binary: true, timeoutMs: 180_000 },
-  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/multipart/complete', enginePath: '/companies/:companyId/seller-documents/:documentId/multipart/complete', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/commit', enginePath: '/companies/:companyId/seller-documents/:documentId/commit', access: 'member' },
+  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/presign', enginePath: '/companies/:companyId/seller-documents/presign', access: 'member', workspaceAction: 'company.materials.upload' },
+  { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/content', enginePath: '/companies/:companyId/seller-documents/:documentId/content', access: 'member', workspaceAction: 'company.materials.upload', streamUpload: true, timeoutMs: 600_000 },
+  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/multipart/init', enginePath: '/companies/:companyId/seller-documents/:documentId/multipart/init', access: 'member', workspaceAction: 'company.materials.upload' },
+  { method: 'PUT', saasPath: 'companies/:companyId/seller-documents/:documentId/parts/:partNumber', enginePath: '/companies/:companyId/seller-documents/:documentId/parts/:partNumber', access: 'member', workspaceAction: 'company.materials.upload', binary: true, timeoutMs: 180_000 },
+  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/multipart/complete', enginePath: '/companies/:companyId/seller-documents/:documentId/multipart/complete', access: 'member', workspaceAction: 'company.materials.upload' },
+  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/commit', enginePath: '/companies/:companyId/seller-documents/:documentId/commit', access: 'member', workspaceAction: 'company.materials.upload' },
   { method: 'GET', saasPath: 'companies/:companyId/seller-documents', enginePath: '/companies/:companyId/seller-documents', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/seller-documents/search', enginePath: '/companies/:companyId/seller-documents/search', access: 'member' },
   { method: 'GET', saasPath: 'seller-documents/:documentId', enginePath: '/seller-documents/:documentId', access: 'member' },
   { method: 'GET', saasPath: 'seller-documents/:documentId/download-url', enginePath: '/seller-documents/:documentId/download-url', access: 'member' },
   { method: 'GET', saasPath: 'seller-documents/:documentId/content', enginePath: '/seller-documents/:documentId/content', access: 'member', stream: true, timeoutMs: 180_000 },
   { method: 'GET', saasPath: 'seller-documents/:documentId/pages/:pageNumber/image', enginePath: '/seller-documents/:documentId/pages/:pageNumber/image', access: 'member', stream: true, timeoutMs: 60_000 },
-  { method: 'POST', saasPath: 'seller-documents/:documentId/retry', enginePath: '/seller-documents/:documentId/retry', access: 'admin' },
-  { method: 'DELETE', saasPath: 'seller-documents/:documentId', enginePath: '/seller-documents/:documentId', access: 'admin' },
+  { method: 'POST', saasPath: 'seller-documents/:documentId/retry', enginePath: '/seller-documents/:documentId/retry', access: 'admin', workspaceAction: 'company.materials.manage' },
+  { method: 'DELETE', saasPath: 'seller-documents/:documentId', enginePath: '/seller-documents/:documentId', access: 'admin', workspaceAction: 'company.materials.manage' },
   { method: 'GET', saasPath: 'companies/:companyId/seller-documents/:documentId/chunks/:seq', enginePath: '/companies/:companyId/seller-documents/:documentId/chunks/:seq', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/claim-previews', enginePath: '/companies/:companyId/seller-documents/:documentId/claim-previews', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/claim-drafts', enginePath: '/companies/:companyId/seller-documents/:documentId/claim-drafts', access: 'member' },
+  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/claim-previews', enginePath: '/companies/:companyId/seller-documents/:documentId/claim-previews', access: 'member', workspaceAction: 'company.claims.draft' },
+  { method: 'POST', saasPath: 'companies/:companyId/seller-documents/:documentId/claim-drafts', enginePath: '/companies/:companyId/seller-documents/:documentId/claim-drafts', access: 'member', workspaceAction: 'company.claims.draft' },
   { method: 'GET', saasPath: 'companies', enginePath: '/companies', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId', enginePath: '/companies/:companyId', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/completeness', enginePath: '/companies/:companyId/completeness', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/understanding-preview', enginePath: '/companies/:companyId/understanding-preview', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/confirm', enginePath: '/companies/:companyId/confirm', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/confirm', enginePath: '/companies/:companyId/confirm', access: 'admin', workspaceAction: 'company.manage' },
   { method: 'GET', saasPath: 'companies/:companyId/market-recommendations', enginePath: '/companies/:companyId/market-recommendations', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/offerings', enginePath: '/companies/:companyId/offerings', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/claims', enginePath: '/companies/:companyId/claims', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/claims/groups', enginePath: '/companies/:companyId/claims/groups', access: 'member' },
-  { method: 'POST', saasPath: 'companies/:companyId/claims', enginePath: '/companies/:companyId/claims', access: 'member' },
-  { method: 'POST', saasPath: 'claims/:claimId/approve', enginePath: '/claims/:claimId/approve', access: 'admin' },
-  { method: 'POST', saasPath: 'claims/:claimId/reject', enginePath: '/claims/:claimId/reject', access: 'admin' },
-  { method: 'POST', saasPath: 'claims/:claimId/revoke', enginePath: '/claims/:claimId/revoke', access: 'admin' },
+  { method: 'POST', saasPath: 'companies/:companyId/claims', enginePath: '/companies/:companyId/claims', access: 'member', workspaceAction: 'company.claims.draft' },
+  { method: 'POST', saasPath: 'claims/:claimId/approve', enginePath: '/claims/:claimId/approve', access: 'admin', workspaceAction: 'company.claims.review' },
+  { method: 'POST', saasPath: 'claims/:claimId/reject', enginePath: '/claims/:claimId/reject', access: 'admin', workspaceAction: 'company.claims.review' },
+  { method: 'POST', saasPath: 'claims/:claimId/revoke', enginePath: '/claims/:claimId/revoke', access: 'admin', workspaceAction: 'company.claims.review' },
   { method: 'GET', saasPath: 'companies/:companyId/conflicts', enginePath: '/companies/:companyId/conflicts', access: 'member' },
-  { method: 'POST', saasPath: 'conflicts/:conflictId/resolve', enginePath: '/conflicts/:conflictId/resolve', access: 'admin' },
+  { method: 'POST', saasPath: 'conflicts/:conflictId/resolve', enginePath: '/conflicts/:conflictId/resolve', access: 'admin', workspaceAction: 'company.claims.review' },
   // Wave 1：公司触发信号与法人实体核验外链（只读，scope acquisition:read）
   { method: 'GET', saasPath: 'companies/:companyId/signals', enginePath: '/companies/:companyId/signals', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/legal-links', enginePath: '/companies/:companyId/legal-links', access: 'member' },
 
-  // 市场候选薄消费：普通成员入口，只有明确 execute 获取执行预算。
   { method: 'GET', saasPath: 'companies/:companyId/market-candidate-sets/latest', enginePath: '/companies/:companyId/market-candidate-sets/latest', access: 'member' },
   { method: 'GET', saasPath: 'market-candidate-sets/:setId', enginePath: '/market-candidate-sets/:setId', access: 'member' },
   { method: 'GET', saasPath: 'market-candidate-sets/:setId/revisions', enginePath: '/market-candidate-sets/:setId/revisions', access: 'member' },

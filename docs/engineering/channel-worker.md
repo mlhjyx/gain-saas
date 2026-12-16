@@ -10,7 +10,7 @@ GainOS 服务端按三个独立进程运行，各自职责和故障半径分开�
 | --- | --- | --- | --- |
 | `gain-saas-web`（`dist/main.js`） | 4020（回环） | 租户登录、工作空间、线索、商机、受控邮件入口、渠道同源 API 与运营台 `/ops` | 否。未配置渠道库或渠道停摆时，`/health/live`、`/health/ready`、主站与原生邮件继续可用；渠道写入口按 fail-closed 返回 503 |
 | `gain-saas-worker`（`dist/worker.js`） | 无 | 引擎事件消费 `event_inbox`、商机结果出箱、退订同步、规划巡检、邮件留存清理 | 否 |
-| `gain-saas-channel-worker`（`dist/channel-worker.js`） | 无 | 渠道心跳、发布任务执行、素材与授权清理、聊天回复与设备投递、签名回调恢复、整空间清理 | 是。仅运行在独立渠道专库（schema `channels`，当前预期迁移版本 24）上 |
+| `gain-saas-channel-worker`（`dist/channel-worker.js`） | 无 | 渠道心跳、发布任务执行、素材与授权清理、聊天回复与设备投递、签名回调恢复、整空间清理 | 是。仅运行在独立渠道专库（schema `channels`，预期版本取自[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）上 |
 
 独立渠道 Worker（[入口](../../apps/server/src/channel-worker.ts)）只装配渠道后台执行所需的最小容器，不加载主站 `ConfigModule`、`TenantModule`、`ServiceModule` 或浏览器 SSE 桥接。因此托管环境文件只需注入渠道运行所需变量，严禁写入 `CHANNEL_MIGRATION_DATABASE_URL`、`DATABASE_URL`、`SESSION_SECRET`、`OPS_SESSION_SECRET` 或 `ENGINE_JWT_PRIVATE_KEY`。
 
@@ -34,26 +34,15 @@ GainOS 服务端按三个独立进程运行，各自职责和故障半径分开�
 
 ### 2.2 后台循环与退避重试清单
 
-[ChannelWorker](../../apps/server/src/channels/runtime/channel-worker.service.ts) 在确认渠道库结构就绪后先写心跳。首拍写入必须影响一行，失败时记录 `CHANNEL_WORKER_INITIAL_HEARTBEAT_FAILED`，停止计时并以非零状态退出。首拍成功才记录 `channel_worker.started`，启动其余九个轮询。各循环单独计时，同一循环不会重叠执行。
+[ChannelWorker](../../apps/server/src/channels/runtime/channel-worker.service.ts) 在确认渠道库结构就绪后先写心跳。首拍写入必须影响一行，失败时记录 `CHANNEL_WORKER_INITIAL_HEARTBEAT_FAILED`，停止计时并以非零状态退出。首拍成功才记录 `channel_worker.started`，启动已装配的轮询。各循环单独计时，同一循环不会重叠执行。
 
-| 循环名 | 默认间隔 | 失败退避策略 | 职责 |
-| --- | --- | --- | --- |
-| `heartbeat` | `CHANNEL_WORKER_HEARTBEAT_MS`（10s） | 运行中失败按心跳间隔重试，首拍失败不进入轮询 | 写入 `channels.worker_heartbeats` 的 `last_seen_at` 与 `publish_execution_routes` |
-| `leases` | `CHANNEL_WORKER_POLL_MS`（3s） | 指数退避（2x、4x、8x，上限 24s 或 `min(30s, pollMs*8)`） | 回收过期的 `channels.account_runtime_leases` |
-| `facebook-authorization-cleanup` | 3s | 同上 | 清理过期授权候选与待清理上游授权映射 |
-| `publish-asset-cleanup` | 3s | 同上 | 删除标记 `cleanup_required` 的私有发布素材对象 |
-| `channel-cleanup-requests` | 3s | 同上 | 从主库 `channel_cleanup_outbox` 拉取清理意图并推进 `channels.cleanup_requests` |
-| `publish-tasks` | 3s | 同上 | 回收过期发布租约，按冻结执行合同领取并执行待发任务 |
-| `chat-staging-cleanup` | 3s | 同上 | 回收 7 天兜底及删除失败的聊天附件暂存对象 |
-| `chat-commands` | 3s | 同上 | 回收过期命令租约并向 Chatwoot 提交人工回复命令 |
-| `chat-deliveries` | 3s | 同上 | 回收过期投递租约并向个人 WhatsApp 桥接提交设备投递 |
-| `chat-webhook-recovery` | 3s | 同上 | 按退避计划恢复未投影的 Chatwoot 与 WhatsApp 签名回调 |
+各循环的名称、间隔、退避上限、职责和依赖由[运行清单](../../apps/server/src/channels/runtime/channel-runtime-manifest.ts)定义。互动同步与个人 WhatsApp 解绑清理按已装配的依赖启动，实际清单见进程启动记录。
 
 ### 2.3 结构化运行日志
 
 `journalctl -u gain-saas-channel-worker` 中的关键 JSON 事件均不含密钥、连接串密码或客户正文：
 
-- `channel_worker.started`：包含 `workerId`、`pid`、`schema`（当前与预期版本）和完整 `manifest`（各依赖是否配置、开放形态、实际发布的执行路由、10 个循环配置）。用 `workerId` 可直接对应数据库 `channels.worker_heartbeats` 中的记录。
+- `channel_worker.started`：包含 `workerId`、`pid`、`schema`（当前与预期版本）和完整 `manifest`（各依赖是否配置、开放形态、实际发布的执行路由、已装配的循环配置）。用 `workerId` 可直接对应数据库 `channels.worker_heartbeats` 中的记录。
 - `channel_worker.start_blocked` / `channel_worker.start_failed`：包含 `errorCode`（如 `CHANNEL_WORKER_SCHEMA_NOT_READY`、`CHANNEL_MAIN_DATABASE_PRINCIPAL_INVALID`、`CHANNEL_MAIN_DATABASE_UNAVAILABLE`），用于区分渠道库问题与主库权限/连通问题。
 - `channel_worker.loop_failed`：首次失败立即告警，之后按节流窗口输出，含 `loop`、`errorCode`、`consecutiveFailures`、`nextRetryInMs`。
 - `channel_worker.loop_recovered`：故障恢复并首次成功时立即输出，含 `loop`、`previousFailures`。
@@ -144,7 +133,7 @@ npx tsx src/scripts/check-channel-runtime.ts --require-ready
 
 ### 5.1 首次启用或版本升级
 
-1. 在独立渠道库上仅对迁移进程临时注入 `CHANNEL_MIGRATION_DATABASE_URL` 与 `CHANNEL_DATABASE_URL`，执行 `pnpm --filter @gain-saas/server channels:migrate`，核对输出迁移版本达到最新（v24）。
+1. 在独立渠道库上仅对迁移进程临时注入 `CHANNEL_MIGRATION_DATABASE_URL` 与 `CHANNEL_DATABASE_URL`，执行 `pnpm --filter @gain-saas/server channels:migrate`，核对输出迁移版本达到清单中的最新版本。
 2. 确认托管环境文件 `/etc/gain-saas/channel-worker.env` 不含迁移属主连接与主站会话/私钥。
 3. 安装并启动 `gain-saas-channel-worker.service`，检查 `journalctl -u gain-saas-channel-worker` 出现 `channel_worker.started` 且 `publishExecutionRoutes` 与预期一致。
 4. 运行 `check-channel-runtime.js --require-ready`，核对 `schema.state=ready`、`worker.state=ready`、`worker.liveProcesses=1`。

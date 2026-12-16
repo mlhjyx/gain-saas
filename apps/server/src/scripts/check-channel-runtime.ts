@@ -1,6 +1,6 @@
-import '../shared/load-env.js';
+import '../shared/channel-env.js';
 import { Logger } from '@nestjs/common';
-import { loadChannelConfig } from '../channels/channel-config.js';
+import { hasForbiddenChannelWorkerEnv, loadChannelConfig } from '../channels/channel-config.js';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../channels/persistence/channel-database.js';
 import { ChannelRepository, channelWorkspaceId } from '../channels/persistence/channel.repository.js';
 import { ChannelPublishStorage } from '../channels/runtime/channel-publish-storage.js';
@@ -81,6 +81,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (args.requireReady && hasForbiddenChannelWorkerEnv()) {
+    console.log(JSON.stringify({ ok: false, errorCode: 'CHANNEL_WORKER_FORBIDDEN_ENV' }));
+    process.exitCode = 1;
+    return;
+  }
   const config = loadChannelConfig();
   const database = new ChannelDatabase(config);
   const channelRepository = new ChannelRepository(database);

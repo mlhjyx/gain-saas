@@ -1,8 +1,22 @@
 import { Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { conflict, forbidden, invalid, missing, uuid } from './purchase-command.js';
+
+const MAX_RESCHEDULE_HISTORY = 100;
+
+export interface ReminderRescheduleEntry {
+  fromVersion: number;
+  toVersion: number;
+  previousDueAt: string;
+  previousTimeZone: string;
+  newDueAt: string;
+  newTimeZone: string;
+  reason: string | null;
+  changedAt: string;
+}
 
 const safeText = (max = 500) =>
   z.string().trim().min(1).max(max).refine((s) => !/[\u0000-\u0008\u000b-\u001f\u007f]/u.test(s));
@@ -25,7 +39,83 @@ const updateReminderSchema = z.strictObject({
   timeZone: safeText(80).optional(),
   note: safeText(400).optional(),
   status: z.enum(['open', 'done', 'cancelled']).optional(),
+  rescheduleReason: safeText(300).optional(),
 });
+
+function normalizeRescheduleHistory(raw: unknown): ReminderRescheduleEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: ReminderRescheduleEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.fromVersion === 'number' &&
+      typeof rec.toVersion === 'number' &&
+      typeof rec.previousDueAt === 'string' &&
+      typeof rec.previousTimeZone === 'string' &&
+      typeof rec.newDueAt === 'string' &&
+      typeof rec.newTimeZone === 'string' &&
+      typeof rec.changedAt === 'string'
+    ) {
+      entries.push({
+        fromVersion: rec.fromVersion,
+        toVersion: rec.toVersion,
+        previousDueAt: rec.previousDueAt,
+        previousTimeZone: rec.previousTimeZone,
+        newDueAt: rec.newDueAt,
+        newTimeZone: rec.newTimeZone,
+        reason: typeof rec.reason === 'string' ? rec.reason : null,
+        changedAt: rec.changedAt,
+      });
+    }
+  }
+  return entries;
+}
+
+function toReminderView(row: {
+  id: string;
+  conversationId: string;
+  messageId: string | null;
+  messageExcerpt: string | null;
+  projectId: string | null;
+  quoteVersionId: string | null;
+  dueAt: Date;
+  timeZone: string;
+  originalDueAt?: Date | null;
+  originalTimeZone?: string | null;
+  rescheduleHistory?: unknown;
+  note: string;
+  status: string;
+  completedAt: Date | null;
+  version: number;
+  createdAt?: Date;
+  updatedAt?: Date;
+}) {
+  const rescheduleHistory = normalizeRescheduleHistory(row.rescheduleHistory);
+  const originalDueAt =
+    row.originalDueAt?.toISOString() ?? rescheduleHistory[0]?.previousDueAt ?? row.dueAt.toISOString();
+  const originalTimeZone =
+    row.originalTimeZone ?? rescheduleHistory[0]?.previousTimeZone ?? row.timeZone;
+  return {
+    id: row.id,
+    conversationId: row.conversationId,
+    messageId: row.messageId,
+    messageExcerpt: row.messageExcerpt,
+    projectId: row.projectId,
+    quoteVersionId: row.quoteVersionId,
+    dueAt: row.dueAt.toISOString(),
+    timeZone: row.timeZone,
+    originalDueAt,
+    originalTimeZone,
+    rescheduleHistory,
+    note: row.note,
+    status: row.status,
+    completedAt: row.completedAt?.toISOString() ?? null,
+    version: row.version,
+    ...(row.createdAt ? { createdAt: row.createdAt.toISOString() } : {}),
+    ...(row.updatedAt ? { updatedAt: row.updatedAt.toISOString() } : {}),
+  };
+}
 
 function assertValidTimeZone(tz: string): void {
   try {
@@ -75,22 +165,7 @@ export class PurchaseReminderService {
         take: 100,
       });
 
-      return rows.map((row) => ({
-        id: row.id,
-        conversationId: row.conversationId,
-        messageId: row.messageId,
-        messageExcerpt: row.messageExcerpt,
-        projectId: row.projectId,
-        quoteVersionId: row.quoteVersionId,
-        dueAt: row.dueAt.toISOString(),
-        timeZone: row.timeZone,
-        note: row.note,
-        status: row.status,
-        completedAt: row.completedAt?.toISOString() ?? null,
-        version: row.version,
-        createdAt: row.createdAt.toISOString(),
-        updatedAt: row.updatedAt.toISOString(),
-      }));
+      return rows.map((row) => toReminderView(row));
     });
   }
 
@@ -151,20 +226,7 @@ export class PurchaseReminderService {
         },
       });
       if (existing) {
-        return {
-          id: existing.id,
-          conversationId: existing.conversationId,
-          messageId: existing.messageId,
-          messageExcerpt: existing.messageExcerpt,
-          projectId: existing.projectId,
-          quoteVersionId: existing.quoteVersionId,
-          dueAt: existing.dueAt.toISOString(),
-          timeZone: existing.timeZone,
-          note: existing.note,
-          status: existing.status,
-          completedAt: existing.completedAt?.toISOString() ?? null,
-          version: existing.version,
-        };
+        return toReminderView(existing);
       }
 
       const created = await tx.chatPersonalReminder.create({
@@ -178,25 +240,15 @@ export class PurchaseReminderService {
           quoteVersionId: input.quoteVersionId ?? null,
           dueAt,
           timeZone: input.timeZone,
+          originalDueAt: dueAt,
+          originalTimeZone: input.timeZone,
+          rescheduleHistory: [],
           note: input.note,
           commandId: input.commandId,
         },
       });
 
-      return {
-        id: created.id,
-        conversationId: created.conversationId,
-        messageId: created.messageId,
-        messageExcerpt: created.messageExcerpt,
-        projectId: created.projectId,
-        quoteVersionId: created.quoteVersionId,
-        dueAt: created.dueAt.toISOString(),
-        timeZone: created.timeZone,
-        note: created.note,
-        status: created.status,
-        completedAt: created.completedAt?.toISOString() ?? null,
-        version: created.version,
-      };
+      return toReminderView(created);
     });
   }
 
@@ -230,6 +282,37 @@ export class PurchaseReminderService {
         conflict('REMINDER_VERSION_CONFLICT', '提醒已更新，请刷新后重试');
       }
 
+      const nextDueAt = dueAt ?? current.dueAt;
+      const nextTimeZone = input.timeZone ?? current.timeZone;
+      const dueChanged = dueAt !== undefined && dueAt.getTime() !== current.dueAt.getTime();
+      const timeZoneChanged = input.timeZone !== undefined && input.timeZone !== current.timeZone;
+      const isReschedule = dueChanged || timeZoneChanged;
+
+      if (input.rescheduleReason !== undefined && !isReschedule) {
+        conflict('REMINDER_RESCHEDULE_UNCHANGED', '填写改期原因时请调整提醒时间或显示时区');
+      }
+
+      const existingHistory = normalizeRescheduleHistory(current.rescheduleHistory);
+      let nextHistory: ReminderRescheduleEntry[] | undefined;
+      if (isReschedule) {
+        if (existingHistory.length >= MAX_RESCHEDULE_HISTORY) {
+          conflict('REMINDER_RESCHEDULE_LIMIT_REACHED', '单个提醒改期记录已达上限，请新建提醒');
+        }
+        nextHistory = [
+          ...existingHistory,
+          {
+            fromVersion: current.version,
+            toVersion: current.version + 1,
+            previousDueAt: current.dueAt.toISOString(),
+            previousTimeZone: current.timeZone,
+            newDueAt: nextDueAt.toISOString(),
+            newTimeZone: nextTimeZone,
+            reason: input.rescheduleReason ?? null,
+            changedAt: new Date().toISOString(),
+          },
+        ];
+      }
+
       const nextStatus = input.status ?? current.status;
       const completedAt =
         nextStatus === 'done'
@@ -238,6 +321,7 @@ export class PurchaseReminderService {
             ? null
             : current.completedAt;
 
+      // 原子更新提醒与私有改期历史：严格绑定当前成员与乐观锁版本，绝不写入管理员可读的通用审计表
       const updated = await tx.chatPersonalReminder.updateMany({
         where: {
           workspaceId: ctx.workspaceId,
@@ -249,6 +333,7 @@ export class PurchaseReminderService {
           ...(dueAt ? { dueAt } : {}),
           ...(input.timeZone ? { timeZone: input.timeZone } : {}),
           ...(input.note ? { note: input.note } : {}),
+          ...(nextHistory ? { rescheduleHistory: nextHistory as unknown as Prisma.InputJsonValue } : {}),
           status: nextStatus,
           completedAt,
           version: current.version + 1,
@@ -261,20 +346,7 @@ export class PurchaseReminderService {
       const fresh = await tx.chatPersonalReminder.findFirstOrThrow({
         where: { workspaceId: ctx.workspaceId, membershipId: me.id, id: reminderId },
       });
-      return {
-        id: fresh.id,
-        conversationId: fresh.conversationId,
-        messageId: fresh.messageId,
-        messageExcerpt: fresh.messageExcerpt,
-        projectId: fresh.projectId,
-        quoteVersionId: fresh.quoteVersionId,
-        dueAt: fresh.dueAt.toISOString(),
-        timeZone: fresh.timeZone,
-        note: fresh.note,
-        status: fresh.status,
-        completedAt: fresh.completedAt?.toISOString() ?? null,
-        version: fresh.version,
-      };
+      return toReminderView(fresh);
     });
   }
 }

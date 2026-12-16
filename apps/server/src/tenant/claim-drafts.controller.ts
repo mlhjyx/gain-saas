@@ -13,7 +13,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
  * 路径挂 /api/onboarding（BFF 中间件的既有放行前缀）：数据来源就是注册引导档案，
  * 且这样无需改 bff.module.ts 的放行清单（主会话正在改同一行，避免冲突）。
  * 若后续 /api/companies 进入放行清单，可平移该路径（前端仅改一处 URL）。
- * 引擎端是确定性本地写入：不消费执行预算 Grant。
+ * 引擎端只执行本地写入。
  */
 @Controller('api/onboarding')
 @UseGuards(TenantGuard)

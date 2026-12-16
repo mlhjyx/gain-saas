@@ -1,8 +1,7 @@
 import expressLib from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { writeHttpError } from '../shared/http-error.js';
-
-const MAX_BODY_BYTES = 24 * 1024;
+import { COOPERATION_BODY_BYTES } from './cooperation-payload.js';
 
 /** body-parser 的超限错误统一映射成文档里的 413；其余解析错误按 400 返回。 */
 function rejectBody(error: unknown, req: Request, res: Response): void {
@@ -19,7 +18,7 @@ function rejectBody(error: unknown, req: Request, res: Response): void {
  * - CORS：允许官网域名跨域提交；未配置时 `*`（端点无 cookie、无登录态）；
  * - 预检：OPTIONS 204；未授权的 Origin 预检直接 403；
  * - 体积：路径专属 JSON/urlencoded parser，按实际字节数（chunked / gzip 解压后）执行
- *   16KB 上限——Content-Length 只作为解析前的快速拒绝；
+ *   字节上限——Content-Length 只作为解析前的快速拒绝；
  * - 响应头：nosniff + no-store，避免把用户提交内容缓存到代理。
  */
 export function registerPublicCooperationCors(app: Express, allowedOrigins: string): void {
@@ -31,8 +30,8 @@ export function registerPublicCooperationCors(app: Express, allowedOrigins: stri
       .map((item) => item.trim())
       .filter(Boolean),
   );
-  const strictJson = expressLib.json({ limit: MAX_BODY_BYTES });
-  const strictUrlencoded = expressLib.urlencoded({ extended: false, limit: MAX_BODY_BYTES });
+  const strictJson = expressLib.json({ limit: COOPERATION_BODY_BYTES });
+  const strictUrlencoded = expressLib.urlencoded({ extended: false, limit: COOPERATION_BODY_BYTES });
 
   app.use('/api/public/cooperation-intents', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -59,7 +58,7 @@ export function registerPublicCooperationCors(app: Express, allowedOrigins: stri
     }
 
     const length = Number(req.headers['content-length'] ?? 0);
-    if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+    if (Number.isFinite(length) && length > COOPERATION_BODY_BYTES) {
       writeHttpError(req, res, 413);
       return;
     }

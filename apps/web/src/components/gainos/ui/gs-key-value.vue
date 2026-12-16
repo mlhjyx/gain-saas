@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 /**
  * 结构化键值对详情展示（设计系统 §2/§15.2）：
  * 支持 grid / compact 两档布局、空值温和占位（—）、numeric 启用 tabular-nums 与单字段复制。
@@ -9,6 +10,7 @@ import { Check, Copy } from '@vben/icons';
 
 import { Button } from 'ant-design-vue';
 
+import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
 defineOptions({ name: 'GsKeyValue' });
@@ -89,11 +91,11 @@ async function onCopy(item: GsKeyValueItem, id: string): Promise<void> {
   if (!value) return;
 
   try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-    }
+    await copyToClipboard(value);
   } catch {
-    // 剪贴板权限受限时仍向上抛出事件，由调用方按需反馈
+    copiedId.value = null;
+    feedback.message.error($t('gainos.common.copyFailed'));
+    return;
   }
 
   copiedId.value = id;

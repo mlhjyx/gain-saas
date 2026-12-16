@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 import { computed, ref, watch } from 'vue';
 import { $t } from '#/locales';
 import { Button, Modal, Select, Textarea } from 'ant-design-vue';
@@ -102,7 +103,7 @@ async function copy() {
       ({ offeringId, statement, factId: id, version })), null, 2)
     : content.value;
   try {
-    await navigator.clipboard.writeText(payload);
+    await copyToClipboard(payload);
     notice.value = purpose.value === 'site' ? '已复制产品字段。' : '已复制。请粘贴到对应渠道，核对目标并按原流程提交。';
   } catch {
     notice.value = '浏览器未允许复制，请手动选择文字。';

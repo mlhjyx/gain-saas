@@ -1,0 +1,32 @@
+name: PR format
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  format:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check target, title and description
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              pr = json.load(event)['pull_request']
+          if pr['base']['ref'] != 'main':
+              raise SystemExit('请直接向 main 提交 PR')
+          if pr.get('user', {}).get('login') == 'dependabot[bot]':
+              raise SystemExit(0)
+          if not re.match(r'^[\w-]+(?:\([^)]+\))?!?:\s+.*[\u3400-\u9fff]', pr['title']):
+              raise SystemExit('标题请用 Conventional Commits 和中文摘要')
+          body = re.sub(r'<!--.*?-->', '', pr['body'] or '', flags=re.S)
+          sections = re.split(r'(?m)^##[ \t]+(.+?)\s*$', body)
+          expected = ['改了什么', '怎么验证的', '风险与没做的']
+          found = [h for h in sections[1::2] if h in expected]
+          if found != expected or any(not sections[i+1].strip() for i in range(1, len(sections), 2)
+                                      if sections[i] in expected):
+              raise SystemExit('请按 PR 模板的顺序填写三节内容')
+          PY

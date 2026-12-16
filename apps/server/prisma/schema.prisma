@@ -2495,13 +2495,13 @@ model PurchaseQuoteVersion {
   channelAccountId         String?   @map("channel_account_id") @db.Uuid
   recipientBindingHash     String    @map("recipient_binding_hash") @db.Char(64)
   modelOrOfferingRefs      Json      @default("[]") @map("model_or_offering_refs")
-  quantityTerms            Json      @map("quantity_terms")
-  currency                 String    @db.VarChar(3)
-  priceTerms               Json      @map("price_terms")
-  incoterm                 String
-  namedPlace               String    @map("named_place")
-  leadTimeTerms            Json      @map("lead_time_terms")
-  paymentTerms             String    @map("payment_terms")
+  quantityTerms            Json?     @map("quantity_terms")
+  currency                 String?   @db.VarChar(3)
+  priceTerms               Json?     @map("price_terms")
+  incoterm                 String?
+  namedPlace               String?   @map("named_place")
+  leadTimeTerms            Json?     @map("lead_time_terms")
+  paymentTerms             String?   @map("payment_terms")
   validUntil               DateTime  @map("valid_until") @db.Timestamptz
   specialDiscount          Boolean   @default(false) @map("special_discount")
   specialDiscountReason    String?   @map("special_discount_reason")
@@ -2607,9 +2607,12 @@ model ChatPersonalReminder {
   messageExcerpt String?   @map("message_excerpt")
   projectId      String?   @map("project_id") @db.Uuid
   quoteVersionId String?   @map("quote_version_id") @db.Uuid
-  dueAt          DateTime  @map("due_at") @db.Timestamptz
-  timeZone       String    @map("time_zone")
-  note           String
+  dueAt             DateTime  @map("due_at") @db.Timestamptz
+  timeZone          String    @map("time_zone")
+  originalDueAt     DateTime? @map("original_due_at") @db.Timestamptz
+  originalTimeZone  String?   @map("original_time_zone")
+  rescheduleHistory Json      @default("[]") @map("reschedule_history")
+  note              String
   status         String    @default("open")
   completedAt    DateTime? @map("completed_at") @db.Timestamptz
   version        Int       @default(1)

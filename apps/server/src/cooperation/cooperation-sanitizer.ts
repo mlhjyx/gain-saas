@@ -101,16 +101,17 @@ export function cleanText(field: string, raw: unknown, options: CleanTextOptions
 
 // 保守字符集：故意不接受 ? & % 引号等可在 mailto: 链接里拼接参数/头部的内容
 //（运营台把邮箱渲染成 mailto: 链接）。+ . _ - 足够覆盖常见地址。
+export const EMAIL_LIMIT = 254;
 const EMAIL_RE = /^[a-z0-9._+-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 
 /** 邮箱：小写、去空白、格式与长度校验（同时复用文本清洗）。 */
 export function cleanEmail(raw: unknown): string {
-  const value = cleanText('email', raw, { max: 254, required: true });
+  const value = cleanText('email', raw, { max: EMAIL_LIMIT, required: true });
   if (!value) throw new ContentRejectedError('email', 'REQUIRED');
   const email = value.toLowerCase();
   // 少数码点小写化后会变长（如 U+0130 → i + U+0307），必须按转换后的长度校验，
   // 否则会撞上 VARCHAR(254) 变成 500。
-  if (Array.from(email).length > 254) throw new ContentRejectedError('email', 'TOO_LONG');
+  if (Array.from(email).length > EMAIL_LIMIT) throw new ContentRejectedError('email', 'TOO_LONG');
   if (!EMAIL_RE.test(email)) throw new ContentRejectedError('email', 'INVALID_TYPE');
   return email;
 }

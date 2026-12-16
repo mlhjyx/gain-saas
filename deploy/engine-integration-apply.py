@@ -50,23 +50,11 @@ AUTH_DESIRED = {
     "AUTH_ROLES_CLAIM": "roles",
 }
 
+# Keep privileged service roles opt-in. New reference roles are never granted implicitly.
+_REFERENCE_ROLES = json.loads(Path(__file__).with_name('engine-role-scopes.json').read_text(encoding='utf-8'))
 SAAS_ROLE_MAP = {
-    "saas-admin": [
-        "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:event:ack",
-        "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
-        # M4 具名联系人面（canonical 详情/发现/猜测/验证）：窄 scope，只授管理员；
-        # 引擎侧必须已发布该 scope 再应用本映射，否则引擎拒绝未知 scope。
-        "contact-discovery:read",
-        "profile:write:formal", "claims:review:formal",
-    ],
-    "saas-outreach-reader": ["outreach:dnc:read"],
-    "saas-member": [
-        "outreach:dnc:read", "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write",
-    ],
-    "saas-discovery-reconciler": ["acquisition:admission:read"],
-    "saas-event-consumer": [
-        "acquisition:read", "personal-data:read", "acquisition:event:ack",
-    ],
+    role: _REFERENCE_ROLES[role]
+    for role in ('saas-admin', 'saas-outreach-reader', 'saas-member', 'saas-discovery-reconciler', 'saas-event-consumer')
 }
 
 

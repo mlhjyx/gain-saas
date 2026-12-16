@@ -13,9 +13,9 @@
 | 项 | 值 |
 | --- | --- |
 | 方法 / 路径 | `POST /api/public/cooperation-intents` |
-| 生产地址 | `https://<gain-saas 域名>/api/public/cooperation-intents`（本机部署为 `http://100.68.31.20:4020`） |
+| 生产地址 | `https://<gain-saas 域名>/api/public/cooperation-intents` |
 | 请求体 | `application/json; charset=utf-8`（也接受 `application/x-www-form-urlencoded`） |
-| body 上限 | 16 KB（按实际解析字节数限制；`chunked` / `gzip` 同样适用） |
+| body 上限 | 24 KiB（按实际解析字节数限制；`chunked` / `gzip` 同样适用） |
 | 认证 | 无（公开端点） |
 | 幂等 | 不要求 `Idempotency-Key`；重复提交会各生成一条记录（请在前端提交成功后禁用按钮） |
 
@@ -40,7 +40,7 @@ PUBLIC_COOPERATION_ALLOWED_ORIGINS=https://www.example.com,https://example.com
 | `contact` | string | 否 | 300 | 网站、微信或 LinkedIn 等自由联系方式 |
 | `industry` | string | 否 | 100 | 行业选择 |
 | `region` | string | 否 | 100 | 覆盖区域 |
-| `message` | string | 否 | 500 | 合作意向（允许多行） |
+| `message` | string | 否 | 2000 | 合作意向（允许多行） |
 
 未列出的字段会被忽略。`name` 与 `email` 缺失或为空返回 `400`。
 
@@ -98,7 +98,7 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 | `400` | `VALIDATION_FAILED` | 请求体不是 JSON 对象 | 修请求体 |
 | `400` | `INVALID_BODY` | 请求体不是合法 JSON | 修请求体 |
 | `403` | `ORIGIN_NOT_ALLOWED` | 预检来源不在白名单 | 检查部署来源配置 |
-| `413` | `PAYLOAD_TOO_LARGE` | 请求体超过 16 KB | 截断输入 |
+| `413` | `PAYLOAD_TOO_LARGE` | 请求体超过 24 KiB | 截断输入 |
 | `429` | `RATE_LIMITED` | 触发限流 | 提示稍后重试；响应带 `Retry-After`（当前窗口剩余秒数） |
 | `5xx` | `INTERNAL` | 服务端异常 | 通用失败提示，可重试 |
 
@@ -113,8 +113,8 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 | 同一 IP | 24 小时内 30 次 |
 | 同一邮箱 | 24 小时内 3 次 |
 
-- 计数在解析/校验**之前**执行：畸形或恶意请求同样消耗配额；
-- 成功与失败都计数（本端点不做「成功后清零」）；
+- 请求体解析成功后，先计入 IP 两个窗口，通过字段校验后再计入邮箱窗口；
+- 成功提交不会清空已累计的次数；
 - 命中后返回 `429 RATE_LIMITED`，`Retry-After` 为当前窗口的剩余秒数（短窗与日窗不同）；
 - 计数是**原子**的：检查与自增在同一条 SQL 的行锁内完成，并发突发请求无法打穿配额。
 
@@ -128,7 +128,7 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
    - HTML 标签（`<script>`、`<img>`、`<svg>`、闭合标签及 `<!`/`</` 等 `<tag` 形态）；
    - `javascript:`、`vbscript:`、`data:text/html`、`data:image/svg` 协议；
    - 属性边界处的事件处理器（`onerror=`、`onload=` 等 `on<3+字母>=`，避免误伤 URL 查询参数）；
-   - HTML 实体编码尖括号/引号及冒号（`&lt;`、`&gt;`、`&colon;`、`&#60;`、`&#x3c;` 及无分号数字实体）；
+   - HTML 实体解码后命中上述禁用形态的内容，普通标点可保留；
    - 用空白/换行拆分协议名（`java\nscript:`、`data : text/html`）；
 4. 邮箱额外校验格式（`local@domain.tld`）并转小写（转小写后再次校验 254 码点上限）。
 
@@ -154,7 +154,7 @@ curl -X POST http://100.68.31.20:4020/api/public/cooperation-intents \
 ### 关闭后的保留期限
 
 进入 `CLOSED` 时记录关闭时间，重新打开时清空。迁移以最后更新时间近似回填存量关闭记录。
-SaaS worker 启动时执行一次，此后每 24 小时检查一次，分批擦除已满保留期的关闭记录。
+仅在显式启用 `COOPERATION_INTENT_RETENTION_ENABLED` 且不处于恢复冻结时，SaaS worker 启动后执行一次，此后每 24 小时检查一次，分批擦除已满保留期的关闭记录。
 环境变量 `COOPERATION_INTENT_RETENTION_MONTHS` 接受 1 至 12 的整数，默认 12 个日历月。
 配置无效时告警并使用 12 个月。每批最多 100 条，每轮最多 1,000 条。
 到期擦除同时清除对应邮箱的合作意向限流记录。系统审计保留动作、记录 ID 和条数。

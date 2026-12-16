@@ -204,6 +204,7 @@ function selectQueue(next: string): void {
   explicitQueueChosen.value = true;
   activeQueue.value = next;
 }
+const buyerRoleStatus = ref<'unknown' | 'other' | ''>('');
 const leads = ref<Lead[]>([]);
 const searchQuery = ref(queryTextFromRoute());
 
@@ -337,6 +338,13 @@ const bulkDraftRows = ref<BulkDraftRow[]>([]);
 const hasDraftTargets = computed(() => bulkDraftRows.value.some(row => !row.saved && row.choice));
 
 const bulkActionableLeads = computed(() => selectedLeads.value.filter((lead) => canAct(lead)));
+const bulkAcceptableLeads = computed(() => bulkActionableLeads.value.filter(lead => !roleReviewMessage(lead)));
+function roleReviewMessage(lead: Lead): string {
+  const status = lead.scoreDetail?.buyerRoleStatus;
+  if (status === 'other') return $t('gainos.findBuyers.strictBuyerRoleOther');
+  return status === 'unknown' || (strictRoleScope.value && status !== 'matched')
+    ? $t('gainos.findBuyers.strictBuyerRoleUnknown') : '';
+}
 
 function openBulkReject(): void {
   if (bulkActionableLeads.value.length === 0) {
@@ -409,7 +417,7 @@ async function submitBulkReject(): Promise<void> {
 }
 
 function confirmBulkAccept(): void {
-  const targets = bulkActionableLeads.value;
+  const targets = bulkAcceptableLeads.value;
   if (targets.length === 0) {
     feedback.message.info($t('gainosB4.leadsBulk.bulkNoActionable'));
     return;
@@ -554,6 +562,10 @@ const loading = ref(true);
 const loadError = ref<{ title: string; next?: string } | null>(null);
 const icps = ref<Icp[]>([]);
 const activeIcpId = ref('');
+const strictRoleScope = computed(() => {
+  const scope = icps.value.find(item => item.id === activeIcpId.value)?.companyAttributes?.product_scope;
+  return !!scope && typeof scope === 'object' && 'strictBuyerRoles' in scope && scope.strictBuyerRoles === true;
+});
 const activeRunId = ref<string | null>(null);
 const activeRunStreaming = ref<StreamingProgressDto | null>(null);
 let streamingSseUnsub: (() => void) | null = null;
@@ -915,10 +927,12 @@ async function load(): Promise<void> {
   const seq = ++leadLoadSeq;
   const icpId = activeIcpId.value;
   const queue = activeQueue.value;
+  const roleFilter = queue === 'needs_review' ? buyerRoleStatus.value : '';
   const status = activeStatus.value;
   const isCurrent = () =>
     seq === leadLoadSeq && icpId === activeIcpId.value &&
-    queue === activeQueue.value && status === activeStatus.value;
+    queue === activeQueue.value && status === activeStatus.value &&
+    (queue !== 'needs_review' || roleFilter === buyerRoleStatus.value);
   if (countsIcpId !== icpId) queueCounts.value = null;
   if (!icpId) {
     leads.value = [];
@@ -932,13 +946,14 @@ async function load(): Promise<void> {
   const shouldAutoFallback =
     !explicitQueueChosen.value &&
     queue === 'needs_review' &&
-    !status &&
+    !status && !roleFilter &&
     !missingContactOnly.value;
   try {
     const [data, counts] = await Promise.all([
       gainosApi.leads({
         icpId,
         queue,
+        ...(roleFilter ? { buyerRoleStatus: roleFilter } : {}),
         ...(status ? { status } : {}),
         limit: pageLimit.value,
       }),
@@ -969,6 +984,11 @@ async function load(): Promise<void> {
 
 function openAccept(lead: Lead): void {
   if (submitting.value) return;
+  const message = roleReviewMessage(lead);
+  if (message) {
+    feedback.message.warning(message);
+    return;
+  }
   target.value = lead;
   modal.value = 'accept';
   reasonCode.value = '';
@@ -1055,7 +1075,14 @@ async function initLeadsView(): Promise<void> {
   await Promise.all([load(), loadActiveStreamingRun()]);
 }
 
+watch(buyerRoleStatus, () => {
+  if (!leadsInitialized.value || activeQueue.value !== 'needs_review') return;
+  clearSelection();
+  pageLimit.value = 50;
+  void load();
+});
 watch(activeQueue, () => {
+  buyerRoleStatus.value = '';
   if (!leadsInitialized.value) return;
   pageLimit.value = 50;
   clearSelection();
@@ -1081,6 +1108,7 @@ function onIcpChange(): void {
 }
 
 watch(activeIcpId, () => {
+  buyerRoleStatus.value = '';
   if (!leadsInitialized.value) return;
   clearSelection();
   syncFiltersToUrl();
@@ -1255,6 +1283,18 @@ onUnmounted(() => {
               size="small"
             />
           </div>
+          <template v-if="activeQueue === 'needs_review' && strictRoleScope">
+            <Button
+              v-for="status in (['unknown', 'other'] as const)"
+              :key="status"
+              :aria-pressed="buyerRoleStatus === status"
+              :type="buyerRoleStatus === status ? 'primary' : 'default'"
+              size="small"
+              @click="buyerRoleStatus = buyerRoleStatus === status ? '' : status"
+            >
+              {{ status === 'other' ? $t('gainos.findBuyers.strictBuyerRoleOther') : $t('gainos.findBuyers.strictBuyerRoleUnknown') }}
+            </Button>
+          </template>
           <Button
             v-if="activeQueue === 'needs_review'"
             :aria-pressed="missingContactOnly"
@@ -1531,7 +1571,7 @@ onUnmounted(() => {
               {{ $t('gainosB4.leadsBulk.bulkOutreach') }}
             </Button>
             <Button
-              :disabled="bulkBusy || bulkActionableLeads.length === 0"
+              :disabled="bulkBusy || bulkAcceptableLeads.length === 0"
               data-gs="bulk-accept"
               size="small"
               type="primary"

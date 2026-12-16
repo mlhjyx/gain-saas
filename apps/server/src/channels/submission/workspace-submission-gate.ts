@@ -14,6 +14,7 @@ export type SubmissionDenial =
   | 'workspace_inactive'
   | 'channel_workspace_inactive'
   | 'publishing_disabled'
+  | 'publish_quota_exhausted'
   | 'account_unavailable'
   | 'contract_unavailable'
   | 'attempt_unavailable'

@@ -29,10 +29,13 @@ export type VerifiedAsset = Readonly<{
 }>;
 
 export const MAX_PUBLISH_IMAGE_BYTES = 20 * 1024 * 1024;
-/** 首批建议值（技术方案“首批素材门槛”）：单个 MP4 不超过 100,000,000 字节。 */
+/** 已确认现行单视频上限：单个 MP4 不超过 100,000,000 字节。 */
 export const MAX_PUBLISH_VIDEO_BYTES = 100_000_000;
-export const FACEBOOK_IMAGE_BYTES = 10_000_000;
-export const P0_PUBLISH_IMAGE_BYTES = Math.min(MAX_PUBLISH_IMAGE_BYTES, FACEBOOK_IMAGE_BYTES);
+/** 单图素材上传层统一上限（覆盖 Facebook Feed 4 MB、X 5 MB、Instagram 8 MB、TikTok 10 MB）。 */
+export const MAX_PUBLISH_UPLOAD_IMAGE_BYTES = 10_000_000;
+/** Facebook 普通 Feed 静态图上限：4 MB（Stories 为 10 MB，当前未开放 Stories 形态）。 */
+export const FACEBOOK_IMAGE_BYTES = 4_000_000;
+export const P0_PUBLISH_IMAGE_BYTES = Math.min(MAX_PUBLISH_IMAGE_BYTES, MAX_PUBLISH_UPLOAD_IMAGE_BYTES);
 const imageMimes: ReadonlySet<string> = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 export class AssetValidationError extends Error {

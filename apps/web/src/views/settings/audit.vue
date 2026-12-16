@@ -2,14 +2,15 @@
 /**
  * 设置 → 操作审计（v3.0 ch07 P5b-13 / QW15/QW20）。
  * 游标分页（at+id 复合键）+ 动作/日期筛选 + 已加载内 CSV 导出；筛选条件进 URL，
- * 刷新/分享不丢状态。只显示本人 tenant 审计（服务端按 actorId 过滤）。
+ * 刷新/分享不丢状态。按当前工作空间 tenant 审计隔离（仅管理员可查）。
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
+import { useUserStore } from '@vben/stores';
 import { Alert, Skeleton, Button, DatePicker, Table } from 'ant-design-vue';
 
-import { formatDate, formatDateTime } from '@gain-saas/shared';
+import { formatDate, formatDateTime, maskEmailLocalPart } from '@gain-saas/shared';
 
 import EmptyState from '#/components/gainos/empty-state.vue';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
@@ -23,6 +24,8 @@ defineOptions({ name: 'SettingsAudit' });
 
 const route = useRoute();
 const router = useRouter();
+const userStore = useUserStore();
+const currentUserId = computed(() => userStore.userInfo?.userId ?? null);
 
 const entries = ref<AuditEntry[]>([]);
 const total = ref<number | null>(null);
@@ -54,34 +57,52 @@ const KNOWN_ACTIONS = [
   'deletion.request',
   'claim.approve',
   'claim.reject',
+  'publish_batch.created',
+  'publish_task.reconciled',
+  'publish_task.withdrawn',
+  'publish_task.deleted',
+  'publish_task.marked_deleted',
+  'publish_task.unmarked_deleted',
+  'publish_draft.created',
+  'publish_draft.updated',
+  'publish_draft.deleted',
 ] as const;
 
 const ACTION_KEY_MAP: Record<(typeof KNOWN_ACTIONS)[number], string> = {
-  'auth.login': 'authLogin',
-  'bff.request': 'bffRequest',
-  'member.invite': 'memberInvite',
-  'members.join_request.submit': 'joinRequestSubmit',
-  'members.join_request.approve': 'joinRequestApprove',
-  'members.join_request.reject': 'joinRequestReject',
-  'members.join_request.expire': 'joinRequestExpire',
-  'role.change': 'roleChange',
-  'member.remove': 'memberRemove',
-  'outreach.batch.create': 'outreachBatchCreate',
-  'outreach.batch.approve': 'outreachBatchApprove',
-  'outreach.draft.create': 'outreachDraftCreate',
-  'outreach.send': 'outreachSend',
-  'channel.create': 'channelCreate',
-  'channel.probe': 'channelProbe',
-  'deletion.request': 'deletionRequest',
-  'claim.approve': 'claimApprove',
-  'claim.reject': 'claimReject',
+  'auth.login': 'gainosP0.audit.actionName.authLogin',
+  'bff.request': 'gainosP0.audit.actionName.bffRequest',
+  'member.invite': 'gainosP0.audit.actionName.memberInvite',
+  'members.join_request.submit': 'gainosP0.audit.actionName.joinRequestSubmit',
+  'members.join_request.approve': 'gainosP0.audit.actionName.joinRequestApprove',
+  'members.join_request.reject': 'gainosP0.audit.actionName.joinRequestReject',
+  'members.join_request.expire': 'gainosP0.audit.actionName.joinRequestExpire',
+  'role.change': 'gainosP0.audit.actionName.roleChange',
+  'member.remove': 'gainosP0.audit.actionName.memberRemove',
+  'outreach.batch.create': 'gainosP0.audit.actionName.outreachBatchCreate',
+  'outreach.batch.approve': 'gainosP0.audit.actionName.outreachBatchApprove',
+  'outreach.draft.create': 'gainosP0.audit.actionName.outreachDraftCreate',
+  'outreach.send': 'gainosP0.audit.actionName.outreachSend',
+  'channel.create': 'gainosP0.audit.actionName.channelCreate',
+  'channel.probe': 'gainosP0.audit.actionName.channelProbe',
+  'deletion.request': 'gainosP0.audit.actionName.deletionRequest',
+  'claim.approve': 'gainosP0.audit.actionName.claimApprove',
+  'claim.reject': 'gainosP0.audit.actionName.claimReject',
+  'publish_batch.created': 'gainos.audit.actionName.publishBatchCreate',
+  'publish_task.reconciled': 'gainos.audit.actionName.publishTaskReconcile',
+  'publish_task.withdrawn': 'gainos.audit.actionName.publishTaskWithdraw',
+  'publish_task.deleted': 'gainos.audit.actionName.publishTaskDelete',
+  'publish_task.marked_deleted': 'gainos.audit.actionName.publishTaskMarkDeleted',
+  'publish_task.unmarked_deleted': 'gainos.audit.actionName.publishTaskUnmarkDeleted',
+  'publish_draft.created': 'gainos.audit.actionName.publishDraftCreate',
+  'publish_draft.updated': 'gainos.audit.actionName.publishDraftUpdate',
+  'publish_draft.deleted': 'gainos.audit.actionName.publishDraftDelete',
 };
 
 const actionLabels = computed<Record<string, string>>(() =>
   Object.fromEntries(
     KNOWN_ACTIONS.map((action) => [
       action,
-      $t(`gainosP0.audit.actionName.${ACTION_KEY_MAP[action]}` as Parameters<typeof $t>[0]),
+      $t(ACTION_KEY_MAP[action] as Parameters<typeof $t>[0]),
     ]),
   ),
 );
@@ -102,6 +123,26 @@ const actionFilterValue = computed<string | undefined>({
 
 function actionLabel(action?: string | null): string {
   return (action && actionLabels.value[action]) || action || '—';
+}
+
+const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function actorLabel(actorId?: string | null): string {
+  const raw = (actorId ?? '').trim();
+  if (!raw) return '—';
+  const lower = raw.toLowerCase();
+  if (lower === 'system' || lower.startsWith('service:') || lower.startsWith('gain-saas:')) {
+    return $t('gainos.audit.actorSystem');
+  }
+  if (raw.includes('@')) return maskEmailLocalPart(raw);
+  if (UUID_EXACT_RE.test(raw)) {
+    const shortId = `${lower.slice(0, 4)}…${lower.slice(-4)}`;
+    if (currentUserId.value && currentUserId.value.toLowerCase() === lower) {
+      return $t('gainos.audit.actorCurrentUser', { id: shortId });
+    }
+    return $t('gainos.audit.actorMember', { id: shortId });
+  }
+  return '—';
 }
 
 function shortTarget(target?: string | null): string {
@@ -201,9 +242,16 @@ function exportCsv(): void {
   try {
     const escape = (value: string): string => `"${value.replaceAll('"', '""')}"`;
     const rows = [
-      [$t('gainos.audit.time'), $t('gainos.audit.action'), $t('gainos.audit.target'), $t('gainos.audit.detail')],
+      [
+        $t('gainos.audit.time'),
+        $t('gainos.audit.actor'),
+        $t('gainos.audit.action'),
+        $t('gainos.audit.target'),
+        $t('gainos.audit.detail'),
+      ],
       ...entries.value.map((entry) => [
         fmtTime(entry.at),
+        actorLabel(entry.actorId),
         actionLabel(entry.action),
         shortTarget(entry.target),
         fmtDetail(entry.detail),
@@ -233,6 +281,7 @@ const loadedLabel = computed(() =>
 
 const columns = computed(() => [
   { key: 'at', dataIndex: 'at', title: $t('gainos.audit.time'), width: 170 },
+  { key: 'actorId', dataIndex: 'actorId', title: $t('gainos.audit.actor'), width: 160 },
   { key: 'action', dataIndex: 'action', title: $t('gainos.audit.action'), width: 180 },
   { key: 'target', dataIndex: 'target', title: $t('gainos.audit.target'), width: 220 },
   { key: 'detail', dataIndex: 'detail', title: $t('gainos.audit.detail') },
@@ -322,12 +371,15 @@ onMounted(() => {
         :columns="columns"
         :data-source="entries"
         :pagination="false"
-        :scroll="{ x: 760 }"
+        :scroll="{ x: 920 }"
         row-key="id"
         size="small"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'at'">{{ fmtTime(record.at) }}</template>
+          <template v-else-if="column.key === 'actorId'">
+            <span>{{ actorLabel(record.actorId) }}</span>
+          </template>
           <template v-else-if="column.key === 'action'"><span>{{ actionLabel(record.action) }}</span></template>
           <template v-else-if="column.key === 'target'">
             <span :title="record.target || ''">{{ shortTarget(record.target) }}</span>
