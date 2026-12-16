@@ -58,16 +58,16 @@ export class ChannelRepository {
     return rows[0]?.exists === true;
   }
 
-  /** 当前工作空间是否存在存量草稿（发帖开关关闭后仍允许查看与清理已有草稿）。 */
-  async hasPublishDrafts(workspaceId: string): Promise<boolean> {
-    if (!this.database.configured) return false;
-    if (!(await this.database.hasMigration(30))) return false;
+  /** 草稿存储就绪状态与存量草稿探测（v30 未就绪时统一返回 ready=false，避免向前端宣告未就绪入口）。 */
+  async publishDraftsStatus(workspaceId: string): Promise<{ ready: boolean; hasDrafts: boolean }> {
+    if (!this.database.configured) return { ready: false, hasDrafts: false };
+    if (!(await this.database.hasMigration(30))) return { ready: false, hasDrafts: false };
     const { rows } = await this.database.query<{ exists: boolean }>(`
       SELECT EXISTS (
         SELECT 1 FROM channels.publish_drafts WHERE workspace_id = $1 LIMIT 1
       ) AS exists
     `, [workspaceId]);
-    return rows[0]?.exists === true;
+    return { ready: true, hasDrafts: rows[0]?.exists === true };
   }
 
   /** 空间级 Facebook 多 Page 试点开关（P0 空间保持单目标）。 */

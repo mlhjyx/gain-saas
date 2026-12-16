@@ -157,6 +157,12 @@ export class PublishDraftController {
     streamBody.once('error', () => {
       cleanup();
       if (!res.headersSent) {
+        res.removeHeader('Content-Type');
+        res.removeHeader('Content-Length');
+        res.removeHeader('Content-Range');
+        res.removeHeader('Accept-Ranges');
+        res.removeHeader('Content-Security-Policy');
+        res.setHeader('Cache-Control', 'private, no-store');
         res.status(503).json({ error: { code: 'ASSET_STORAGE_UNAVAILABLE', message: '素材读取中断' } });
       } else if (!res.destroyed) {
         res.destroy();

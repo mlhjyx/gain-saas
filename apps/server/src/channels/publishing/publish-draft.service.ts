@@ -20,6 +20,7 @@ import {
 } from './publish-draft.policy.js';
 import {
   PublishDraftRepository,
+  type DraftListCursor,
   type PublicPublishDraft,
 } from './publish-draft.repository.js';
 
@@ -67,6 +68,25 @@ function rangeNotSatisfiable(byteLength: number, message: string) {
   );
 }
 
+const CURSOR_UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+function parseDraftListCursor(raw: unknown): DraftListCursor | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || raw.length > 160 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+    throw publishBatchError(400, 'VALIDATION_ERROR', 'cursor 参数无效');
+  }
+  const decoded = Buffer.from(raw, 'base64url').toString('utf8');
+  const sep = decoded.indexOf('|');
+  if (sep <= 0) throw publishBatchError(400, 'VALIDATION_ERROR', 'cursor 参数无效');
+  const updatedAt = decoded.slice(0, sep);
+  const rawId = decoded.slice(sep + 1);
+  const id = channelWorkspaceId(rawId);
+  if (!id || !CURSOR_UTC_ISO_RE.test(updatedAt) || Number.isNaN(Date.parse(updatedAt))) {
+    throw publishBatchError(400, 'VALIDATION_ERROR', 'cursor 参数无效');
+  }
+  return { id, updatedAt };
+}
+
 function draftIdParam(raw: string): string {
   const id = channelWorkspaceId(raw);
   if (!id) throw draftNotFound();
@@ -108,13 +128,7 @@ export class PublishDraftService {
   ) {}
 
   async list(workspaceId: string, currentUserId: string, query: PublishDraftListQuery) {
-    const cursor = query.cursor === undefined || query.cursor === ''
-      ? null
-      : typeof query.cursor === 'string' && channelWorkspaceId(query.cursor)
-        ? channelWorkspaceId(query.cursor)
-        : (() => {
-          throw publishBatchError(400, 'VALIDATION_ERROR', 'cursor 参数无效');
-        })();
+    const cursor = parseDraftListCursor(query.cursor);
     const mine = query.mine === 'true' || query.mine === true;
     let provider: ChannelPlatformProvider | null = null;
     if (typeof query.provider === 'string' && query.provider.trim()) {

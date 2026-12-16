@@ -32,10 +32,11 @@ interface DraftRow {
   resource_version: string;
   created_at: Date;
   updated_at: Date;
+  cursor_updated_at: string;
+  assets_json: DraftAssetJoinedRow[] | null;
 }
 
 interface DraftAssetJoinedRow {
-  draft_id: string;
   scope: DraftAssetScope;
   provider: string;
   position: number;
@@ -46,10 +47,10 @@ interface DraftAssetJoinedRow {
   status: string | null;
   cleanup_required: boolean | null;
   mime_type: PublishAssetMime | null;
-  byte_length: string | null;
+  byte_length: string | number | null;
   width: number | null;
   height: number | null;
-  duration_ms: string | null;
+  duration_ms: string | number | null;
 }
 
 export interface PublicDraftAsset {
@@ -85,9 +86,14 @@ export interface PublicPublishDraft {
   updatedByName: string | null;
 }
 
+export interface DraftListCursor {
+  id: string;
+  updatedAt: string;
+}
+
 export interface DraftListFilters {
   actorId: string | null;
-  cursor: string | null;
+  cursor: DraftListCursor | null;
   limit: number;
   provider: ChannelPlatformProvider | null;
 }
@@ -99,11 +105,61 @@ export interface PreviewableDraftAsset {
   objectId: string;
 }
 
-const draftColumns = `
+const draftLockColumns = `
   workspace_id, id, created_by, updated_by, idempotency_key, request_hash,
   common_text, editor_state, providers, schema_version, resource_version,
   created_at, updated_at
 `;
+
+/** 单条 SQL 原子读取草稿与全部关联素材（同一 MVCC 快照，消除并发覆盖/删除时的跨版本拼装）。 */
+const draftWithAssetsSelect = `
+  SELECT draft.workspace_id,
+         draft.id,
+         draft.created_by,
+         draft.updated_by,
+         draft.idempotency_key,
+         draft.request_hash,
+         draft.common_text,
+         draft.editor_state,
+         draft.providers,
+         draft.schema_version,
+         draft.resource_version,
+         draft.created_at,
+         draft.updated_at,
+         to_char(draft.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at,
+         coalesce(asset_agg.assets_json, '[]'::jsonb) AS assets_json
+    FROM channels.publish_drafts AS draft
+    LEFT JOIN LATERAL (
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'scope', binding.scope,
+          'provider', binding.provider,
+          'position', binding.position,
+          'asset_id', binding.asset_id,
+          'file_name', binding.file_name,
+          'ig_cropped', binding.ig_cropped,
+          'kind', asset.kind,
+          'status', asset.status,
+          'cleanup_required', asset.cleanup_required,
+          'mime_type', coalesce(asset.actual_mime_type, asset.declared_mime_type),
+          'byte_length', coalesce(asset.actual_size, asset.declared_size),
+          'width', asset.width,
+          'height', asset.height,
+          'duration_ms', asset.duration_ms
+        )
+        ORDER BY binding.scope, binding.provider, binding.position
+      ) AS assets_json
+        FROM channels.publish_draft_assets AS binding
+        LEFT JOIN channels.publish_assets AS asset
+          ON asset.workspace_id = binding.workspace_id AND asset.id = binding.asset_id
+       WHERE binding.workspace_id = draft.workspace_id
+         AND binding.draft_id = draft.id
+    ) AS asset_agg ON true
+`;
+
+export function encodeDraftCursor(updatedAt: string, id: string): string {
+  return Buffer.from(`${updatedAt}|${id}`, 'utf8').toString('base64url');
+}
 
 function parseEditorState(raw: unknown): NormalizedDraftEditorState {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
@@ -168,7 +224,9 @@ function toPublicAsset(draftId: string, row: DraftAssetJoinedRow): PublicDraftAs
   };
 }
 
-function toPublicDraft(row: DraftRow, assets: PublicDraftAsset[]): PublicPublishDraft {
+function toPublicDraft(row: DraftRow): PublicPublishDraft {
+  const rawAssets = Array.isArray(row.assets_json) ? row.assets_json : [];
+  const assets = rawAssets.map((item) => toPublicAsset(row.id, item));
   return {
     assets,
     commonText: row.common_text,
@@ -210,17 +268,14 @@ export class PublishDraftRepository {
     if (filters.actorId) conditions.push(`draft.created_by = ${addParam(filters.actorId)}`);
     if (filters.provider) conditions.push(`draft.providers @> ARRAY[${addParam(filters.provider)}]::text[]`);
     if (filters.cursor) {
-      const cursorParam = addParam(filters.cursor);
-      conditions.push(`(draft.updated_at, draft.id) < (
-        SELECT anchor.updated_at, anchor.id FROM channels.publish_drafts AS anchor
-         WHERE anchor.workspace_id = $1 AND anchor.id = ${cursorParam}::uuid
-      )`);
+      const updatedAtParam = addParam(filters.cursor.updatedAt);
+      const idParam = addParam(filters.cursor.id);
+      conditions.push(`(draft.updated_at, draft.id) < (${updatedAtParam}::timestamptz, ${idParam}::uuid)`);
     }
 
     const limitParam = addParam(filters.limit + 1);
     const { rows } = await this.database.query<DraftRow>(`
-      SELECT ${draftColumns}
-        FROM channels.publish_drafts AS draft
+      ${draftWithAssetsSelect}
        WHERE ${conditions.join(' AND ')}
        ORDER BY draft.updated_at DESC, draft.id DESC
        LIMIT ${limitParam}
@@ -228,13 +283,9 @@ export class PublishDraftRepository {
 
     const hasMore = rows.length > filters.limit;
     const pageRows = hasMore ? rows.slice(0, filters.limit) : rows;
-    const assetsByDraft = await this.loadAssetsForDrafts(
-      this.database,
-      workspaceId,
-      pageRows.map((r) => r.id),
-    );
-    const items = pageRows.map((row) => toPublicDraft(row, assetsByDraft.get(row.id) ?? []));
-    const nextCursor = hasMore ? (pageRows.at(-1)?.id ?? null) : null;
+    const items = pageRows.map((row) => toPublicDraft(row));
+    const lastRow = hasMore ? pageRows.at(-1) : undefined;
+    const nextCursor = lastRow ? encodeDraftCursor(lastRow.cursor_updated_at, lastRow.id) : null;
     return { items, nextCursor };
   }
 
@@ -242,13 +293,11 @@ export class PublishDraftRepository {
     if (!client && !(await this.isReady())) return null;
     const query: QuerySource = client ?? this.database;
     const { rows: [row] } = await query.query<DraftRow>(`
-      SELECT ${draftColumns}
-        FROM channels.publish_drafts
-       WHERE workspace_id = $1 AND id = $2::uuid
+      ${draftWithAssetsSelect}
+       WHERE draft.workspace_id = $1 AND draft.id = $2::uuid
     `, [workspaceId, draftId]);
     if (!row) return null;
-    const assetsByDraft = await this.loadAssetsForDrafts(query, workspaceId, [row.id]);
-    return toPublicDraft(row, assetsByDraft.get(row.id) ?? []);
+    return toPublicDraft(row);
   }
 
   async findByIdempotencyKey(
@@ -259,13 +308,11 @@ export class PublishDraftRepository {
     if (!client && !(await this.isReady())) return null;
     const query: QuerySource = client ?? this.database;
     const { rows: [row] } = await query.query<DraftRow>(`
-      SELECT ${draftColumns}
-        FROM channels.publish_drafts
-       WHERE workspace_id = $1 AND idempotency_key = $2
+      ${draftWithAssetsSelect}
+       WHERE draft.workspace_id = $1 AND draft.idempotency_key = $2
     `, [workspaceId, keyHash]);
     if (!row) return null;
-    const assetsByDraft = await this.loadAssetsForDrafts(query, workspaceId, [row.id]);
-    return { draft: toPublicDraft(row, assetsByDraft.get(row.id) ?? []), requestHash: row.request_hash };
+    return { draft: toPublicDraft(row), requestHash: row.request_hash };
   }
 
   /** 锁定并校验所有待保存素材属于当前工作空间且为 verified 可用状态（FOR SHARE 防止与孤立回收并发冲突）。 */
@@ -306,9 +353,9 @@ export class PublishDraftRepository {
     return map;
   }
 
-  async lockDraftForUpdate(client: PoolClient, workspaceId: string, draftId: string): Promise<DraftRow | null> {
-    const { rows: [row] } = await client.query<DraftRow>(`
-      SELECT ${draftColumns}
+  async lockDraftForUpdate(client: PoolClient, workspaceId: string, draftId: string): Promise<Omit<DraftRow, 'cursor_updated_at' | 'assets_json'> | null> {
+    const { rows: [row] } = await client.query<Omit<DraftRow, 'cursor_updated_at' | 'assets_json'>>(`
+      SELECT ${draftLockColumns}
         FROM channels.publish_drafts
        WHERE workspace_id = $1 AND id = $2::uuid
        FOR UPDATE
@@ -339,11 +386,11 @@ export class PublishDraftRepository {
     };
     const providers = deriveDraftProviders(editorState, input.draft.assets, providerByAccount);
 
-    const { rows: [created] } = await client.query<DraftRow>(`
+    const { rows: [created] } = await client.query<{ id: string }>(`
       INSERT INTO channels.publish_drafts
         (workspace_id, created_by, updated_by, idempotency_key, request_hash, common_text, editor_state, providers)
       VALUES ($1, $2, $2, $3, $4, $5, $6::jsonb, $7::text[])
-      RETURNING ${draftColumns}
+      RETURNING id
     `, [
       workspaceId,
       input.actorId,
@@ -358,8 +405,7 @@ export class PublishDraftRepository {
     // 清除此前可能打上的孤立宽限标记（该素材已重新被草稿引用）
     await this.clearAssetRetentionMarks(client, workspaceId, input.draft.assets.map((a) => a.assetId));
 
-    const assetsByDraft = await this.loadAssetsForDrafts(client, workspaceId, [created!.id]);
-    return toPublicDraft(created!, assetsByDraft.get(created!.id) ?? []);
+    return (await this.get(workspaceId, created!.id, client))!;
   }
 
   async update(
@@ -390,7 +436,7 @@ export class PublishDraftRepository {
     };
     const providers = deriveDraftProviders(editorState, input.draft.assets, providerByAccount);
 
-    const { rows: [updated] } = await client.query<DraftRow>(`
+    const { rows: [updated] } = await client.query<{ id: string }>(`
       UPDATE channels.publish_drafts
          SET common_text = $3,
              editor_state = $4::jsonb,
@@ -401,7 +447,7 @@ export class PublishDraftRepository {
        WHERE workspace_id = $1
          AND id = $2::uuid
          AND resource_version = $7
-       RETURNING ${draftColumns}
+       RETURNING id
     `, [
       workspaceId,
       draftId,
@@ -423,8 +469,7 @@ export class PublishDraftRepository {
     const detachedIds = oldAssets.map((r) => r.asset_id).filter((id) => !nextIds.has(id));
     await this.markDetachedAssetsRetention(client, workspaceId, detachedIds);
 
-    const assetsByDraft = await this.loadAssetsForDrafts(client, workspaceId, [draftId]);
-    return toPublicDraft(updated, assetsByDraft.get(draftId) ?? []);
+    return this.get(workspaceId, draftId, client);
   }
 
   async delete(client: PoolClient, workspaceId: string, draftId: string): Promise<string[]> {
@@ -520,43 +565,5 @@ export class PublishDraftRepository {
          AND status = 'verified'
          AND NOT cleanup_required
     `, [workspaceId, [...new Set(assetIds)]]);
-  }
-
-  private async loadAssetsForDrafts(
-    query: QuerySource,
-    workspaceId: string,
-    draftIds: readonly string[],
-  ): Promise<Map<string, PublicDraftAsset[]>> {
-    const map = new Map<string, PublicDraftAsset[]>();
-    if (!draftIds.length) return map;
-    const { rows } = await query.query<DraftAssetJoinedRow>(`
-      SELECT binding.draft_id,
-             binding.scope,
-             binding.provider,
-             binding.position,
-             binding.asset_id,
-             binding.file_name,
-             binding.ig_cropped,
-             asset.kind,
-             asset.status,
-             asset.cleanup_required,
-             coalesce(asset.actual_mime_type, asset.declared_mime_type) AS mime_type,
-             coalesce(asset.actual_size, asset.declared_size) AS byte_length,
-             asset.width,
-             asset.height,
-             asset.duration_ms
-        FROM channels.publish_draft_assets AS binding
-        LEFT JOIN channels.publish_assets AS asset
-          ON asset.workspace_id = binding.workspace_id AND asset.id = binding.asset_id
-       WHERE binding.workspace_id = $1
-         AND binding.draft_id = ANY($2::uuid[])
-       ORDER BY binding.scope, binding.provider, binding.position
-    `, [workspaceId, draftIds]);
-    for (const row of rows) {
-      const list = map.get(row.draft_id) ?? [];
-      list.push(toPublicAsset(row.draft_id, row));
-      map.set(row.draft_id, list);
-    }
-    return map;
   }
 }
