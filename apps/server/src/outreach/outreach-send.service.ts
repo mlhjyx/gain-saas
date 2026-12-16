@@ -1,4 +1,4 @@
-import { dispatchableBatchScope, visibleBatch, visibleDraft } from './outreach-draft-access.js';
+import { dispatchableBatchScope, visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
 import { currentMarketingEvidence } from './outreach-marketing-evidence.js';
 import type { ExactContact } from './outreach-eligibility.checker.js';
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
@@ -3389,7 +3389,7 @@ export class OutreachSendService {
             })),
         };
       }),
-      events: batch.events.map((event) => ({
+      events: visibleDraftEvents(batch.events, batch.drafts, batch.name).map((event) => ({
         type: event.type,
         actor: event.actor,
         detail: event.detail,

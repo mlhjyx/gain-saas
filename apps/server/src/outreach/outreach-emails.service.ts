@@ -49,7 +49,6 @@ import {
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MACHINE_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
-const OWNED_SINGLE_CONTAINER_MODES = new Set(['single_email', 'detached_single_email']);
 
 const STOP_REMAINING_CODES = new Set([
   'OUTREACH_SEND_DISABLED',
@@ -925,41 +924,7 @@ export class OutreachEmailsService {
       await lockOutreachBatch(tx, tenant.workspaceId, existing.batchId);
       await this.batches.requireDraftableBatchTx(tx, tenant, existing.batchId);
 
-      await this.batches.deleteDraftInTx(tx, tenant, existing.batchId, draftId);
-
-      const [remainingDrafts, sendCount, approvalCount, createdEvent] = await Promise.all([
-        tx.outreachDraft.count({ where: { workspaceId: tenant.workspaceId, batchId: existing.batchId } }),
-        tx.outreachSend.count({ where: { workspaceId: tenant.workspaceId, batchId: existing.batchId } }),
-        tx.outreachBatchApproval.count({ where: { workspaceId: tenant.workspaceId, batchId: existing.batchId } }),
-        tx.outreachBatchEvent.findFirst({
-          where: { workspaceId: tenant.workspaceId, batchId: existing.batchId, type: 'BATCH_CREATED' },
-          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-          select: { detail: true },
-        }),
-      ]);
-
-      // M5：仅自动清理本功能创建的单封容器（mode = single_email / detached_single_email），
-      // 绝不级联删除人工创建的历史批次及其审计事件。
-      const createdMode = (createdEvent?.detail as { mode?: unknown } | null)?.mode;
-      const isOwnedSingleContainer =
-        typeof createdMode === 'string' && OWNED_SINGLE_CONTAINER_MODES.has(createdMode);
-
-      let batchCleaned = false;
-      if (isOwnedSingleContainer && remainingDrafts === 0 && sendCount === 0 && approvalCount === 0) {
-        await tx.outreachBatch.delete({ where: { id: existing.batchId } });
-        batchCleaned = true;
-      } else {
-        await tx.outreachBatchEvent.create({
-          data: {
-            workspaceId: tenant.workspaceId,
-            batchId: existing.batchId,
-            actor: tenant.userId,
-            type: 'DRAFT_REMOVED',
-            detail: { draftId },
-          },
-        });
-      }
-
+      const batchCleaned = await this.batches.deleteDraftInTx(tx, tenant, existing.batchId, draftId, 'email');
       return { batchId: existing.batchId, batchCleaned };
     });
 

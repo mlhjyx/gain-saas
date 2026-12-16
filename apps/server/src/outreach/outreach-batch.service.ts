@@ -1,4 +1,4 @@
-import { visibleBatch, visibleDraft } from './outreach-draft-access.js';
+import { visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
 import { ContentEvidenceService, emailAction, emailAttachments } from '../content-evidence/content-evidence.service.js';
 import {
   BadRequestException,
@@ -322,6 +322,7 @@ export class OutreachBatchService {
     const { sends, ...batchWithoutRawSends } = batch;
     const decryptedBatch = {
       ...batchWithoutRawSends,
+      events: visibleDraftEvents(batch.events, batch.drafts, batch.name),
       drafts: batchWithoutRawSends.drafts.map((draft) => this.decryptDraft(tenant.workspaceId, draft)),
     };
     const withAttachments = this.attachDraftAttachments(decryptedBatch);
@@ -662,8 +663,16 @@ export class OutreachBatchService {
             error: { code: 'OUTREACH_DRAFT_PRIVATE', message: '普通成员不能向他人批次追加草稿，请使用单封私有草稿入口' },
           });
         }
+        // 角色变动会改变新稿的可见性，批次锁内禁止把两种范围混在一起。
+        const incompatible = await tx.outreachDraft.findFirst({
+          where: { workspaceId: tenant.workspaceId, batchId, visibility: { not: visibility } },
+          select: { id: true },
+        });
+        if (incompatible) {
+          conflict('OUTREACH_DRAFT_PRIVATE', '该批次的草稿可见范围与当前角色不一致，请新建批次');
+        }
         await lockOutreachContact(tx, tenant.workspaceId, normalized.contactRef);
-        const existing = await tx.outreachDraft.count({ where: { batchId } });
+        const existing = await tx.outreachDraft.count({ where: { workspaceId: tenant.workspaceId, batchId } });
         if (existing >= this.maxRecipients) {
           conflict(
             'OUTREACH_BATCH_SIZE_EXCEEDED',
@@ -854,6 +863,7 @@ export class OutreachBatchService {
     tenant: OutreachTenant,
     batchId: string,
     draftId: string,
+    entry: 'email' | 'batch',
   ) {
     const where = { id: draftId, batchId, workspaceId: tenant.workspaceId };
     const draft = await tx.outreachDraft.findFirst({
@@ -870,6 +880,41 @@ export class OutreachBatchService {
       where: { ...where, status: 'DRAFT', visibility: draft.visibility, createdBy: draft.createdBy },
     });
     if (deleted.count === 0) conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以删除');
+
+    const { workspaceId, userId } = tenant;
+    const created = await tx.outreachBatchEvent.findFirst({
+      where: { workspaceId, batchId, type: 'BATCH_CREATED' },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { detail: true },
+    });
+    const mode = (created?.detail as { mode?: unknown } | null)?.mode;
+    // 两个删除入口共享清理逻辑。保留人工批次及任何已发生审批、发送或归档的历史。
+    const automatic = mode === 'single_email' || mode === 'detached_single_email' || mode === 'private_remainder';
+    if (automatic && (entry === 'email' || draft.visibility === 'private')) {
+      const cleaned = await tx.outreachBatch.deleteMany({
+        where: {
+          id: batchId, workspaceId, status: 'DRAFT',
+          drafts: { none: {} }, approvals: { none: {} }, sends: { none: {} }, auditPackages: { none: {} },
+        },
+      });
+      if (cleaned.count === 1) return true;
+      // 单封容器名称源于首稿的主题和公司。删掉首稿时，兄弟版本日后提审不可携带该名称。
+      if (draft.visibility === 'private' && mode !== 'private_remainder') {
+        const original = mode === 'single_email' ? await tx.outreachBatchEvent.findFirst({
+          where: { workspaceId, batchId, type: 'DRAFT_ADDED' },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          select: { detail: true },
+        }) : created;
+        const originalId = (original?.detail as { draftId?: unknown } | null)?.draftId;
+        if (!originalId || originalId === draftId) {
+          await tx.outreachBatch.update({ where: { id: batchId, workspaceId }, data: { name: '草稿邮件' } });
+        }
+      }
+    }
+    await tx.outreachBatchEvent.create({
+      data: { workspaceId, batchId, actor: userId, type: 'DRAFT_REMOVED', detail: { draftId } },
+    });
+    return false;
   }
 
   async removeDraft(tenant: OutreachTenant, batchId: string, draftId: string) {
@@ -878,9 +923,8 @@ export class OutreachBatchService {
       if (this.followup) await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.requireDraftableBatchTx(tx, tenant, batchId);
-      await this.deleteDraftInTx(tx, tenant, batchId, draftId);
+      await this.deleteDraftInTx(tx, tenant, batchId, draftId, 'batch');
     });
-    await this.event(tenant, batchId, 'DRAFT_REMOVED', { draftId });
     return { removed: true };
   }
 
@@ -916,8 +960,11 @@ export class OutreachBatchService {
         })
       : null;
     const originalId = origin?.draftId ?? (firstAdded?.detail as { draftId?: string } | null)?.draftId;
+    const keepOrigin = (origin?.mode === 'single_email' || origin?.mode === 'detached_single_email') &&
+      (!originalId || ids.includes(originalId));
+    const remainderName = keepOrigin ? name : '未选草稿';
     const remaining = await tx.outreachBatch.create({
-      data: { workspaceId, campaignId, experimentId, mailboxId, name, createdBy: userId },
+      data: { workspaceId, campaignId, experimentId, mailboxId, name: remainderName, createdBy: userId },
     });
     const moved = await tx.outreachDraft.updateMany({
       where: { workspaceId, batchId, id: { in: ids }, visibility: 'private', createdBy: userId, status: 'DRAFT' },
@@ -928,8 +975,7 @@ export class OutreachBatchService {
       where: { workspaceId, batchId, OR: ids.map(equals => ({ detail: { path: ['draftId'], equals } })) },
       data: { batchId: remaining.id },
     });
-    if (created && (origin?.mode === 'single_email' || origin?.mode === 'detached_single_email') &&
-        (!originalId || ids.includes(originalId))) {
+    if (created && keepOrigin) {
       await tx.outreachBatchEvent.update({ where: { id: created.id }, data: { batchId: remaining.id } });
       await tx.outreachBatch.update({ where: { id: batchId }, data: { name: '已选邮件' } });
       await tx.outreachBatchEvent.create({
@@ -937,7 +983,7 @@ export class OutreachBatchService {
       });
     } else {
       await tx.outreachBatchEvent.create({
-        data: { workspaceId, batchId: remaining.id, actor: userId, type: 'BATCH_CREATED', detail: { name } },
+        data: { workspaceId, batchId: remaining.id, actor: userId, type: 'BATCH_CREATED', detail: { name: remainderName, mode: 'private_remainder' } },
       });
     }
   }
@@ -1115,7 +1161,7 @@ export class OutreachBatchService {
     sendId: string,
   ) {
     const { workspaceId } = tenant;
-    const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId } });
+    const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId, ...visibleBatch(tenant) } });
     if (!batch) notFound();
     const send = await tx.outreachSend.findFirst({ where: { id: sendId, workspaceId, batchId } });
     if (!send) {

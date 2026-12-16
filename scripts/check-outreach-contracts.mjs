@@ -96,7 +96,7 @@ function stripComments(text) {
     check(/assertDraftPoolWritable[\s\S]*outreachBatch\.findFirst[\s\S]*for \(const draft of draftPool\) this\.assertDraftWritable[\s\S]*decryptDraft/.test(source),
       name + ' 须在取正文前检查整个草稿池，解密前逐条复核');
   }
-  for (const [klass, name] of [[batches, 'getBatch'], [sends, 'preflightBatch'], [sends, 'assembleAuditPackageTx']]) {
+  for (const [klass, name] of [[batches, 'getBatch'], [batches, 'requireRetryableSend'], [sends, 'preflightBatch'], [sends, 'assembleAuditPackageTx']]) {
     check(body(klass, name).includes('visibleBatch(tenant)'), name + ' 须校验整批可见性');
   }
   for (const name of ['submitBatch', 'quickConfirmBatch']) {
@@ -104,6 +104,19 @@ function stripComments(text) {
   }
   check(body(batches, 'requireDraftableBatchTx').includes('visibleBatch(tenant)') &&
     body(batches, 'addDraft').includes('requireDraftableBatchTx('), '追加草稿须核验整批可见性');
+  const access = read(server('outreach/outreach-draft-access.ts'));
+  check(/drafts:\s*\{ some: \{\}/.test(access) && /OR:.*nonempty, \{ createdBy: tenant\.userId \}/.test(access),
+    '空批次只能由创建人查看');
+  for (const [klass, name] of [[batches, 'getBatch'], [sends, 'assembleAuditPackageTx']]) {
+    check(body(klass, name).includes('visibleDraftEvents('), name + ' 须过滤已移除草稿的来源和附件');
+  }
+  check(/lockOutreachBatch[\s\S]*visibility: \{ not: visibility \}[\s\S]*if \(incompatible\)[\s\S]*outreachDraft\.create/.test(body(batches, 'addDraft')),
+    '批次锁内禁止追加可见范围不同的草稿');
+  const cleanup = body(batches, 'deleteDraftInTx');
+  check(body(batches, 'removeDraft').includes('deleteDraftInTx(') && body(emails, 'deleteEmail').includes('deleteDraftInTx(') &&
+    body(batches, 'separatePrivateDrafts').includes("mode: 'private_remainder'") && cleanup.includes("mode === 'private_remainder'") &&
+    ['drafts', 'approvals', 'sends', 'auditPackages'].every(key => cleanup.includes(key + ': { none: {} }')),
+    '两个删除入口须共享空容器检查，保留有审批、投递、审计包或剩余草稿的批次');
   check(body(emails, 'listEmails').includes("where: { visibility: 'workspace', status: 'PENDING_APPROVAL' }"),
     '待审预览仅可读取已公开的待审版本');
   check(/assertDraftWritable[\s\S]*status: 'APPROVED',\s*visibility: 'workspace'[\s\S]*issueInTx/.test(
