@@ -116,6 +116,12 @@ const ALLOWED_QUOTE_MIME_TYPES = new Set([
   'text/csv',
 ]);
 
+function requireQuoteModel(refs: unknown): void {
+  if (!Array.isArray(refs) || !refs.some((ref) => typeof ref === 'string' && ref.trim().length > 0)) {
+    conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '确认报价前请补充型号或产品，信息待核时可先保存草稿');
+  }
+}
+
 function buildDefaultQuoteSummary(input: z.infer<typeof createQuoteSchema>): string {
   const models = input.modelOrOfferingRefs.length > 0 ? input.modelOrOfferingRefs.join(', ') : '指定型号';
   const qty = input.quantityTerms.max
@@ -348,6 +354,7 @@ export class PurchaseQuoteService {
     const parsed = createQuoteSchema.safeParse(raw);
     if (!parsed.success) invalid();
     const input = parsed.data;
+    if (input.confirmImmediately) requireQuoteModel(input.modelOrOfferingRefs);
     const validUntil = new Date(input.validUntil);
     if (Number.isNaN(validUntil.getTime()) || validUntil.getTime() <= Date.now()) {
       conflict('WHATSAPP_QUOTE_INVALID_VALIDITY', '报价有效期必须晚于当前时间');
@@ -614,6 +621,7 @@ export class PurchaseQuoteService {
       if (quote.validUntil.getTime() <= Date.now()) {
         conflict('WHATSAPP_QUOTE_EXPIRED', '该报价已过有效期，请新建版本');
       }
+      requireQuoteModel(quote.modelOrOfferingRefs);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，请补齐后新建版本再确认');
       }
@@ -691,6 +699,7 @@ export class PurchaseQuoteService {
       if (quote.validUntil.getTime() <= Date.now()) {
         conflict('WHATSAPP_QUOTE_EXPIRED', '该报价已过有效期，请新建版本');
       }
+      requireQuoteModel(quote.modelOrOfferingRefs);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能批准');
       }

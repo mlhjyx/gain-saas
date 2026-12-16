@@ -619,11 +619,11 @@ export class ChatHooksService {
     payload: Record<string, unknown>,
     idempotencyKey: string,
   ): Promise<ProjectionOutcome> {
-    const sender = typeof payload.sender === 'string' ? payload.sender.trim()
-      : typeof payload.from === 'string' ? payload.from.trim()
-        : typeof payload.senderIdentifier === 'string' ? payload.senderIdentifier.trim() : '';
-    if (!sender || sender.length > 200 || isFilteredJid(sender)) {
-      return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+    const sender = extractBridgeSender(payload);
+    if (isFilteredJid(sender)) return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+    if (!sender || sender.length > 200) {
+      // 无法归属的入站保留渠道诊断码，终态清空载荷。重放同一事件不能补全身份。
+      return { status: 'ignored', code: payload.fromMe === true ? 'CHAT_SENDER_FILTERED' : 'CHANNEL_PEER_UNRESOLVED' };
     }
 
     if (payload.fromMe === true) {

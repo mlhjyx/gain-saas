@@ -6,7 +6,16 @@ import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
-export const METRICS_DEFINITION_VERSION = 'outreach-metrics/v1';
+export const METRICS_DEFINITION_VERSION = 'outreach-metrics/v2';
+
+// A raw REPLY event is not a unique human reply. The current ledger also
+// lacks per-stratum delivery estimates. Withhold both rates together.
+const unavailableReplyRate = Object.freeze({
+  value: null,
+  wilson95: null,
+  status: 'UNAVAILABLE',
+  reason: 'MISSING_REPLY_ATTRIBUTION_AND_DELIVERY_EVIDENCE',
+} as const);
 
 export interface WilsonInterval {
   low: number;
@@ -51,6 +60,7 @@ export interface EmailWindowMetrics {
   rates: {
     hardBounceRate: { value: number | null; wilson95: WilsonInterval | null };
     complaintRate: { value: number | null; wilson95: WilsonInterval | null };
+    /** Internal diagnostic only. The published report withholds this unpaired rate. */
     replyRate: { value: number | null; wilson95: WilsonInterval | null };
     optOutRate: { value: number | null; wilson95: WilsonInterval | null };
   };
@@ -65,10 +75,10 @@ function rate(numerator: number, denominator: number) {
 
 /**
  * 触达指标与成本报表（P4-09，ch05 §5.3.6/§5.3.7.4）。
- * 口径（definitionVersion=outreach-metrics/v1）：
+ * 口径（definitionVersion=outreach-metrics/v2）：
  * - 退信率分子 = SMTP 硬拒（send.bounce_type=HARD）+ DSN 退信；分母 = SENT + 硬拒；
  * - 投诉率分子 = outreach_reply COMPLAINT；分母 = SENT；
- * - 回复率分子 = outreach_reply REPLY（含后续分类前的原始回复）；分母 = SENT；
+ * - 原始 REPLY 事件和 SENT 分别计数，不据此推算人工回复率或投递量。
  * - 退订率分子 = 窗口内 outreach_reply UNSUBSCRIBE；分母 = SENT；
  * - 会议数 = 窗口内 MEETING_BOOKED outcome（工作空间级；campaign/账户归因需 QGO.campaignId 链，见 evidence）；
  * - 成本 = SENT × OUTREACH_COST_PER_EMAIL_MICROS（全载摊销口径，labor 未计）。
@@ -182,14 +192,23 @@ export class OutreachMetricsService {
       channel: 'email',
       windowDays: days,
       definitionVersion: METRICS_DEFINITION_VERSION,
-      metrics,
+      metrics: {
+        ...metrics,
+        rates: {
+          ...metrics.rates,
+          // Preserve the legacy nullable shape without publishing REPLY/SENT as RR1.
+          replyRate: unavailableReplyRate,
+          rr1: unavailableReplyRate,
+          rr3: unavailableReplyRate,
+        },
+      },
       costPerMeetingMicros:
         metrics.meetings > 0 ? Math.round(metrics.costMicros / metrics.meetings) : null,
       costPerSentMicros: metrics.sent > 0 ? Math.round(metrics.costMicros / metrics.sent) : null,
       limitations: [
         'labor 工时未计入（laborHours=null）；成本为发送全载摊销口径',
         '会议数为工作空间级 MEETING_BOOKED；campaign/账户归因需 QGO.campaignId 链（后续卡片）',
-        '回复率为原始 REPLY（分类前的保守口径）',
+        'replies 为原始 REPLY 事件数。缺少去重人工回复归因、合格发送与分层投递证据，RR1 与 RR3 均不可测。',
       ],
     };
   }
@@ -231,14 +250,15 @@ export class OutreachMetricsService {
     const attempts = metrics.sent + metrics.hardBounces;
     const rows = [
       { metric: 'sent', numerator: metrics.sent, denominator: 1 },
-      { metric: 'delivered', numerator: metrics.sent, denominator: 1 },
+      // Snapshot denominators are non-null integers. Persist only the observed
+      // event count, never a zero placeholder or a rounded RR3 denominator.
+      { metric: 'raw_reply_events', numerator: metrics.replies, denominator: 1 },
       {
         metric: 'hard_bounce_rate',
         numerator: metrics.hardBounces + metrics.dsnBounces,
         denominator: attempts,
       },
       { metric: 'complaint_rate', numerator: metrics.complaints, denominator: metrics.sent },
-      { metric: 'reply_rate', numerator: metrics.replies, denominator: metrics.sent },
       { metric: 'opt_out_rate', numerator: metrics.unsubscribes, denominator: metrics.sent },
       {
         metric: 'cost_per_meeting',

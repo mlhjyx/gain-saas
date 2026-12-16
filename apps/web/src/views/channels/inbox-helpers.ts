@@ -287,7 +287,19 @@ export async function evaluateAttachmentsAppend(
       continue;
     }
 
-    const dataBase64 = await fileToBase64(file);
+    let dataBase64: string;
+    try {
+      dataBase64 = await fileToBase64(file);
+    } catch {
+      rejected.push({
+        id: crypto.randomUUID(),
+        filename: file.name,
+        size: file.size,
+        mimeType: resolvedMime,
+        reason: '文件读取失败，请检查原文件后重新选择',
+      });
+      continue;
+    }
     accepted.push({
       id: crypto.randomUUID(),
       filename: file.name,
@@ -304,12 +316,12 @@ export async function evaluateAttachmentsAppend(
 }
 
 /**
- * 主标题优先级：对方 WhatsApp 名称（pushName）最优先，缺失时再回退至系统已确认/脱敏标识。
+ * 沿用服务端按当前成员权限解析的买方标题，避免未核实昵称覆盖已确认身份。
  */
 export function peerDisplayTitle(conv: ChatConversationView): string {
   return (
-    conv.peer?.pushName?.trim() ||
     conv.peer?.title?.trim() ||
+    conv.peer?.pushName?.trim() ||
     conv.peer?.maskedIdentifier?.trim() ||
     conv.peer?.stableShortCode?.trim() ||
     conv.channelDisplayName?.trim() ||
@@ -648,6 +660,8 @@ export function shouldShowBubbleDeliveryItems(message: ChatMessageView): boolean
 
 export function missingAttachmentReasonLabel(reason: string | null | undefined): string {
   switch (reason) {
+    case 'MEDIA_RETRY_CACHE_MISS':
+      return '原文件已无法重取，请对方重新发送';
     case 'MEDIA_DOWNLOAD_FAILED':
     case 'download_failed':
       return '媒体下载失败';

@@ -2,15 +2,15 @@
 /**
  * 离线校验 GainOS 社媒发布与渠道域核心安全契约。
  *
- * 覆盖七类确定性规则（不硬编码未证实的第三方限制或产品取舍）：
+ * 覆盖八类确定性规则（不硬编码未证实的第三方限制或产品取舍）：
  *   1. permissions                        — 控制器守卫、同源校验、管理员/成员边界、禁删本地记录
  *   2. platform_contracts                 — 四平台注册表单源一致、冻结渠道禁入、链接默认闭环、公开链接白名单
  *   3. tiktok_privacy_protection          — TikTok 受理/执行双层必填与合法枚举校验、禁止 PUBLIC_TO_EVERYONE 兜底
  *   4. deletion_and_withdraw_contract     — delete_state DDL/TS 对齐、远程/手动删帖隔离、404 封闭白名单、撤回锁与删后断同步
  *   5. anti_wrong_account_submission      — 四执行器 AAD 解密/Page 核对/request_id 核对、冻结授权与单次提交防重发
  *   6. channel_sql_workspace_scope        — channels.* 租户表 SQL workspace_id 谓词静态门禁（对应审计项 6916）
- *
  *   7. publishing_ui                      — 账号可见范围、手动删除说明和确认提醒
+ *   8. publish_audit_ui                   — 租户审计页发布动作全覆盖筛选与操作人脱敏可追溯展示（对应审计项 7623/7747）
  * 用法：
  *   node scripts/check-publish-contracts.mjs [--repo <目录>] [--json]
  *
@@ -1360,6 +1360,181 @@ function checkPublishingUi(ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// 8. 租户审计页发布动作筛选与操作人脱敏可追溯展示（7623 / 7747 / 7551）
+// ---------------------------------------------------------------------------
+
+function lookupLocalePath(bundle, dotPath) {
+  let cur = bundle;
+  for (const part of dotPath.split('.')) {
+    if (!cur || typeof cur !== 'object' || !Object.hasOwn(cur, part)) return null;
+    cur = cur[part];
+  }
+  return typeof cur === 'string' && cur.trim().length > 0 ? cur : null;
+}
+
+function checkPublishAuditUi(ctx) {
+  const rule = 'publish_audit_ui';
+  const { parse } = createRequire(new URL('../apps/web/package.json', import.meta.url))('vue/compiler-sfc');
+
+  // 1. 收集服务端 publishing/ 写入租户主库审计的全部 publish_* 动作
+  const serviceFiles = [
+    'apps/server/src/channels/publishing/publish-batch.service.ts',
+    'apps/server/src/channels/publishing/publish-result.service.ts',
+    'apps/server/src/channels/publishing/publish-draft.service.ts',
+  ];
+  const serverActions = new Set();
+  for (const file of serviceFiles) {
+    const { sf } = ctx.parse(file);
+    for (const lit of collectStringLiterals(sf)) {
+      if (/^publish_(?:batch|task|draft)\.[a-z_]+$/.test(lit)) {
+        serverActions.add(lit);
+      }
+    }
+  }
+  ctx.assert(
+    serverActions.size >= 6,
+    rule,
+    'apps/server/src/channels/publishing',
+    `服务端发布审计动作解析异常（仅找到 ${serverActions.size} 项）`,
+  );
+
+  // 2. 核实租户审计控制器仍仅限管理员且按当前空间隔离（存在时检查）
+  const auditCtrlFile = 'apps/server/src/tenant/audit.controller.ts';
+  if (existsSync(join(ctx.root, auditCtrlFile))) {
+    const { sf: ctrlSf } = ctx.parse(auditCtrlFile);
+    const ctrlCls = findClass(ctrlSf, 'AuditController');
+    ctx.assert(
+      ctrlCls && hasGuardDecorator(ctrlCls, 'TenantGuard') && hasGuardDecorator(ctrlCls, 'AdminGuard'),
+      rule,
+      auditCtrlFile,
+      'AuditController 必须保持 @UseGuards(TenantGuard, AdminGuard) 仅管理员可查',
+    );
+    const listText = sameText(findMethod(ctrlCls, 'list'), ctrlSf);
+    ctx.assert(
+      /realm:\s*['"]tenant['"]/.test(listText) && /workspaceId:\s*tenant\.workspaceId/.test(listText),
+      rule,
+      auditCtrlFile,
+      'AuditController.list 必须按 realm=tenant 与当前 workspaceId 隔离',
+    );
+  }
+
+  // 3. 解析 audit.vue 的 script 与 template
+  const auditFile = 'apps/web/src/views/settings/audit.vue';
+  const raw = ctx.read(auditFile);
+  const { descriptor, errors } = parse(raw, { filename: auditFile });
+  if (errors.length || !descriptor.scriptSetup || !descriptor.template?.ast) {
+    throw new UsageError(auditFile + ': 无法解析审计页面');
+  }
+  const sf = ts.createSourceFile(auditFile + '.ts', descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
+  if (sf.parseDiagnostics.length) throw new UsageError(auditFile + ': TypeScript 语法解析失败');
+
+  const knownActions = stringArrayFromNode(findVarInitializer(sf, 'KNOWN_ACTIONS')) ?? [];
+  const missingActions = [...serverActions].sort().filter((a) => !knownActions.includes(a));
+  ctx.assert(
+    missingActions.length === 0,
+    rule,
+    auditFile,
+    `audit.vue KNOWN_ACTIONS 缺少发布审计动作: ${missingActions.join(', ')}`,
+  );
+
+  const actionKeyMap = objectProps(findVarInitializer(sf, 'ACTION_KEY_MAP'));
+  ctx.assert(Boolean(actionKeyMap), rule, auditFile, 'audit.vue 缺少 ACTION_KEY_MAP 动作文案映射');
+
+  // 4. 校验双语文案键完整且非空
+  const locales = {};
+  for (const lang of ['zh-CN', 'en-US']) {
+    const gainosFile = `apps/web/src/locales/langs/${lang}/gainos.json`;
+    const gainosP0File = `apps/web/src/locales/langs/${lang}/gainosP0.json`;
+    const gainos = JSON.parse(ctx.read(gainosFile));
+    const gainosP0 = existsSync(join(ctx.root, gainosP0File)) ? JSON.parse(ctx.read(gainosP0File)) : null;
+    locales[lang] = { gainos, gainosP0, gainosFile };
+    for (const reqKey of ['audit.actor', 'audit.actorCurrentUser', 'audit.actorMember', 'audit.actorSystem']) {
+      const val = lookupLocalePath(gainos, reqKey);
+      ctx.assert(Boolean(val), rule, gainosFile, `缺少审计操作人双语键 gainos.${reqKey}`);
+      if ((reqKey === 'audit.actorCurrentUser' || reqKey === 'audit.actorMember') && val) {
+        ctx.assert(val.includes('{id}'), rule, gainosFile, `gainos.${reqKey} 必须包含 {id} 占位符`);
+      }
+    }
+  }
+
+  if (actionKeyMap) {
+    for (const action of [...serverActions].sort()) {
+      const i18nKey = stringLiteralOf(actionKeyMap.get(action));
+      if (!ctx.assert(Boolean(i18nKey), rule, auditFile, `ACTION_KEY_MAP 缺少 ${action} 的文案键`)) continue;
+      for (const lang of ['zh-CN', 'en-US']) {
+        const { gainos, gainosP0, gainosFile } = locales[lang];
+        let resolved = null;
+        if (i18nKey.startsWith('gainos.')) {
+          resolved = lookupLocalePath(gainos, i18nKey.slice('gainos.'.length));
+        } else if (i18nKey.startsWith('gainosP0.') && gainosP0) {
+          resolved = lookupLocalePath(gainosP0, i18nKey.slice('gainosP0.'.length));
+        }
+        ctx.assert(Boolean(resolved), rule, gainosFile, `${lang} 缺少 ${action} 对应文案键 ${i18nKey}`);
+      }
+    }
+  }
+
+  // 5. 校验表格列、操作人脱敏格式化函数、CSV 导出与模板无原始 actorId 泄露
+  const columnsText = sameText(findVarInitializer(sf, 'columns'), sf);
+  ctx.assert(
+    /key:\s*['"]actorId['"]/.test(columnsText)
+      && /dataIndex:\s*['"]actorId['"]/.test(columnsText)
+      && columnsText.includes('gainos.audit.actor'),
+    rule,
+    auditFile,
+    'audit.vue columns 必须包含 actorId 操作人列并使用 gainos.audit.actor 标题',
+  );
+
+  const actorFn = findFunction(sf, 'actorLabel');
+  const actorFnText = sameText(actorFn, sf);
+  ctx.assert(
+    Boolean(actorFn)
+      && actorFnText.includes('maskEmailLocalPart')
+      && actorFnText.includes('gainos.audit.actorMember')
+      && actorFnText.includes('gainos.audit.actorSystem')
+      && /\.slice\(/.test(actorFnText)
+      && !/return\s+(?:raw|actorId|lower)\s*;/.test(actorFnText),
+    rule,
+    auditFile,
+    'audit.vue actorLabel 必须对 UUID/邮箱/系统操作人脱敏格式化，不得直接返回原始 actorId',
+  );
+
+  const exportCsvText = sameText(findFunction(sf, 'exportCsv'), sf);
+  ctx.assert(
+    exportCsvText.includes('gainos.audit.actor') && exportCsvText.includes('actorLabel(entry.actorId)'),
+    rule,
+    auditFile,
+    'audit.vue exportCsv 必须导出脱敏后的操作人列（actorLabel(entry.actorId)）',
+  );
+
+  const tplNodes = (function walk(n) {
+    return [n, ...(n.children ?? []).flatMap(walk)];
+  })(descriptor.template.ast);
+  const directive = (node, name, arg) => node.props?.find((p) => p.name === name && p.arg?.content === arg)?.exp?.content;
+  const actorBranch = tplNodes.find((n) => /column\.key\s*===\s*['"]actorId['"]/.test(directive(n, 'else-if') ?? directive(n, 'if') ?? ''));
+  ctx.assert(
+    Boolean(actorBranch) && actorBranch.loc.source.includes('actorLabel(record.actorId)'),
+    rule,
+    auditFile,
+    'audit.vue 表格模板必须通过 actorLabel(record.actorId) 渲染操作人列',
+  );
+  const templateContent = descriptor.template.content;
+  ctx.assert(
+    !/\{\{\s*record\.actorId\s*\}\}/.test(templateContent)
+      && !/:title\s*=\s*"[^"]*record\.actorId/.test(templateContent),
+    rule,
+    auditFile,
+    'audit.vue 模板不得直接展示或通过 :title 暴露原始 record.actorId 内部标识',
+  );
+
+  ctx.stats.publish_audit_ui = {
+    serverPublishActions: serverActions.size,
+    knownActions: knownActions.length,
+    locales: 2,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
 
@@ -1385,9 +1560,12 @@ function main() {
     checkDeletionAndWithdrawContract(ctx);
     checkAntiWrongAccountAndSubmission(ctx);
     checkChannelSqlWorkspaceScope(ctx);
-    // --repo 可指向仅复制渠道服务端的离线回归样本。默认 CI 始终要求完整前端。
-    if (ctx.root === resolve(process.cwd()) || existsSync(join(ctx.root, 'apps/web'))) checkPublishingUi(ctx);
+    // --repo 可指向仅复制渠道服务端或部分前端的离线回归样本。默认 CI 始终要求完整前端。
+    const isDefaultRepo = ctx.root === resolve(process.cwd());
+    if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/channels/publishing.vue'))) checkPublishingUi(ctx);
     else ctx.stats.publishing_ui = { skipped: 'server-only fixture' };
+    if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/settings/audit.vue'))) checkPublishAuditUi(ctx);
+    else ctx.stats.publish_audit_ui = { skipped: 'partial fixture' };
   } catch (error) {
     if (error instanceof UsageError) {
       console.error(`[check-publish-contracts] ${error.message}`);

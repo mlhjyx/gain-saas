@@ -1133,13 +1133,38 @@ const matchingProfile = computed(() => selected.value ? extractThreeLayerFromIcp
 }) : null);
 const targets = computed(() => matchingProfile.value?.buyerSpec);
 const exclusions = computed(() => matchingProfile.value?.peerExclusions);
+function roleValues(raw: unknown): string[] {
+  const values = Array.isArray(raw) ? raw : [raw];
+  return [...new Set(values.filter((value): value is string =>
+    typeof value === 'string' && !!value.trim()).map(value => value.trim()))];
+}
+
 const companyTypes = computed(() => {
-  const marketRoles = targets.value?.buyerRoles ?? [];
-  const roles = marketRoles.length ? marketRoles : [attrText(selected.value?.companyAttributes?.role)];
-  return roles.filter(Boolean).map((role) => {
-    const key = `gainos.threeLayer.role.${role}`;
-    const label = $t(key);
-    return label === key ? role : label;
+  const attributes = selected.value?.companyAttributes;
+  const buyer = attributes?.buyer_spec ?? attributes?.buyerSpec;
+  const spec = buyer && typeof buyer === 'object' && !Array.isArray(buyer)
+    ? buyer as Record<string, unknown> : {};
+  const selectedRoles = roleValues(spec.selected_roles);
+  // A legacy profile can have just a trade side. Keep it visible for review, without
+  // presenting the old inferred distributor default as an explicit user choice.
+  let roles = selectedRoles;
+  if (!roles.length) {
+    const explicitEmpty = Array.isArray(spec.selected_roles);
+    roles = explicitEmpty ? [] : roleValues(spec.trade_side);
+    if (!roles.length) roles = roleValues(attributes?.trade_side);
+    if (!roles.length) roles = roleValues(attributes?.role);
+    if (!roles.length) {
+      roles = (targets.value?.buyerRoles ?? []).filter(role =>
+        !explicitEmpty || role.toLowerCase() !== 'distributor');
+    }
+  }
+  return roles.map(role => {
+    const code = role.toLowerCase();
+    const key = `gainos.threeLayer.role.${code}`;
+    const label = /^[a-z_]+$/u.test(code) ? $t(key) : key;
+    const title = label === key ? role : label;
+    return selectedRoles.length && BUYER_ROLE_CODES.some(value => value === code)
+      ? title : `${title} · ${$t('gainos.companies.statusReview')}`;
   });
 });
 

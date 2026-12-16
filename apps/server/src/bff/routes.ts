@@ -74,7 +74,6 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'companies/:companyId/signals', enginePath: '/companies/:companyId/signals', access: 'member' },
   { method: 'GET', saasPath: 'companies/:companyId/legal-links', enginePath: '/companies/:companyId/legal-links', access: 'member' },
 
-  // 市场候选薄消费：普通成员入口，只有明确 execute 获取执行预算。
   { method: 'GET', saasPath: 'companies/:companyId/market-candidate-sets/latest', enginePath: '/companies/:companyId/market-candidate-sets/latest', access: 'member' },
   { method: 'GET', saasPath: 'market-candidate-sets/:setId', enginePath: '/market-candidate-sets/:setId', access: 'member' },
   { method: 'GET', saasPath: 'market-candidate-sets/:setId/revisions', enginePath: '/market-candidate-sets/:setId/revisions', access: 'member' },

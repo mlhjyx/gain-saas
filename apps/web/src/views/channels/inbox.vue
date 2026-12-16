@@ -108,7 +108,6 @@ const loadingOlder = ref(false);
 const hasNewMessagesBelow = ref(false);
 const hasUnseenIncomingForSend = ref(false);
 const confirmSendDespiteNewIncoming = ref(false);
-let latestKnownIncomingId: string | null = null;
 let messageRequestVersion = 0;
 let listRequestVersion = 0;
 let hasLoadedMore = false;
@@ -263,6 +262,7 @@ const hasAnyAttachmentsToSend = computed(
 
 const sendDisabled = computed(
   () =>
+    sendUncertainOrPartial.value ||
     reviewed.edited.value ||
     disconnected.value ||
     sending.value ||
@@ -649,7 +649,7 @@ async function selectConversation(conversationId: string, navigate = true) {
     hasNewMessagesBelow.value = false;
     hasUnseenIncomingForSend.value = false;
     confirmSendDespiteNewIncoming.value = false;
-    latestKnownIncomingId = null;
+    manualNoteModalOpen.value = false;
     messages.value = [];
     manualNotes.value = [];
     messageCursor.value = null;
@@ -696,7 +696,6 @@ async function loadMessages(
     });
     if (requestVersion !== messageRequestVersion || selectedId.value !== conversationId) return;
 
-    const prevLatestIncoming = latestKnownIncomingId;
     if (options.mode === 'initial') {
       messages.value = mergeMessagesById([], page.messages);
       manualNotes.value = mergeManualNotesById([], page.manualNotes);
@@ -715,16 +714,11 @@ async function loadMessages(
       if (newlyArrived.length > 0 && !wasNearBottom) {
         hasNewMessagesBelow.value = true;
       }
-      const newIncoming = newlyArrived.filter(isIncomingMessage);
-      if (newIncoming.length > 0 && prevLatestIncoming !== null) {
-        if (replyText.value.trim() || hasAnyAttachmentsToSend.value) {
-          hasUnseenIncomingForSend.value = true;
-        }
+      if (newlyArrived.some(isIncomingMessage) && (replyText.value.trim() || hasAnyAttachmentsToSend.value)) {
+        hasUnseenIncomingForSend.value = true;
+        confirmSendDespiteNewIncoming.value = false;
       }
     }
-
-    const latestIncoming = [...messages.value].reverse().find(isIncomingMessage);
-    latestKnownIncomingId = latestIncoming?.id ?? null;
 
     if (page.conversation) {
       selected.value = page.conversation;
@@ -787,21 +781,41 @@ async function onFilesSelected(event: Event) {
 // A3 Missing attachment retry & polite resend draft
 async function retryMissingAttachment(message: ChatMessageView, attachment?: ChatAttachmentView) {
   if (!selectedId.value || retryingKey.value) return;
+  const conversationId = selectedId.value;
+  const scope = conversationKey();
   const key = `${message.id}:${attachment?.id ?? 'missing'}`;
   retryingKey.value = key;
   try {
-    const res = await chatApi.retryAttachment(selectedId.value, message.id, attachment?.id);
+    const res = await chatApi.retryAttachment(conversationId, message.id, attachment?.id);
+    if (scope !== conversationKey()) return;
+    // 增量刷新仅覆盖最近一页。旧页直接合并服务端返回的附件，避免重复 SSE 再次移除占位。
+    const current = messages.value.find((item) => item.id === message.id);
+    if (current && (current.resourceVersion ?? current.version) === (message.resourceVersion ?? message.version)) {
+      const missing = current.missingAttachments ?? [];
+      const index = missing.findIndex((item) => item.retryable);
+      if (res.retried && res.attachment) {
+        const restored = res.attachment;
+        if (!current.attachments.some((item) => item.id === restored.id)) {
+          current.attachments = [...current.attachments, restored];
+          current.missingAttachments = missing.filter((_, i) => i !== index);
+        }
+      } else if (res.reason && ['MEDIA_RETRY_CACHE_MISS', 'MEDIA_TOO_LARGE', 'MEDIA_TYPE_UNSUPPORTED', 'MEDIA_CONTENT_MISMATCH'].includes(res.reason)) {
+        const reason = res.reason;
+        current.missingAttachments = missing.map((item, i) => i === index ? { ...item, reason, retryable: false } : item);
+      }
+    }
     if (res.retried) {
       feedback.message.success('附件已重新获取并补回原消息');
-      await loadMessages(selectedId.value, { mode: 'incremental' });
+      await loadMessages(conversationId, { mode: 'incremental' });
     } else {
       feedback.message.warning(res.message || '暂时无法重新获取该附件，可请对方重新发送');
     }
   } catch (err) {
+    if (scope !== conversationKey()) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     feedback.message.error(serverMsg || '重新获取失败，请稍后重试或请对方重发');
   } finally {
-    retryingKey.value = null;
+    if (retryingKey.value === key) retryingKey.value = null;
   }
 }
 
@@ -829,24 +843,42 @@ function clearQuotedSource() {
 }
 
 function handleUseQuote(quote: PurchaseQuoteVersionView) {
-  boundQuote.value = quote;
-  useQuoteAttachments.value = quote.attachments.length > 0;
-  guardError.value = null;
-  if (!replyText.value.trim() && quote.renderedSummary) {
-    replyText.value = quote.renderedSummary;
-  } else if (quote.renderedSummary && replyText.value.trim() !== quote.renderedSummary.trim()) {
-    replyText.value = quote.renderedSummary;
+  const key = conversationKey();
+  const text = replyText.value;
+  const fileIds = selectedFiles.value.map((file) => file.id).join(',');
+  const replaceText = Boolean(quote.renderedSummary && text.trim() && text.trim() !== quote.renderedSummary.trim());
+  const replaceFiles = quote.attachments.length > 0 && selectedFiles.value.length > 0;
+  const applyQuote = () => {
+    if (key !== conversationKey() || replyText.value !== text ||
+        selectedFiles.value.map((file) => file.id).join(',') !== fileIds) return;
+    boundQuote.value = quote;
+    useQuoteAttachments.value = quote.attachments.length > 0;
+    guardError.value = null;
+    if (quote.renderedSummary) replyText.value = quote.renderedSummary;
+    if (replaceFiles) selectedFiles.value = [];
+    feedback.message.success(
+      quote.attachments.length
+        ? `已选用单客报价 v${quote.revision} 并自动携带 ${quote.attachments.length} 个专属报价附件`
+        : `已选用单客报价 v${quote.revision}`,
+    );
+    narrowDrawerOpen.value = false;
+    textareaRef.value?.focus?.();
+  };
+  if (replaceText || replaceFiles) {
+    feedback.confirm({
+      title: '替换当前回复内容？',
+      content: [
+        replaceText && '报价摘要将覆盖已输入的文字。',
+        replaceFiles && '报价专属附件将替换已选文件。',
+        '选用后仍需确认发送。',
+      ].filter(Boolean).join(''),
+      okText: '选用报价',
+      cancelText: '保留原稿',
+      onOk: applyQuote,
+    });
+    return;
   }
-  if (useQuoteAttachments.value && selectedFiles.value.length > 0) {
-    selectedFiles.value = [];
-  }
-  feedback.message.success(
-    quote.attachments.length
-      ? `已选用单客报价 v${quote.revision} 并自动携带 ${quote.attachments.length} 个专属报价附件`
-      : `已选用单客报价 v${quote.revision}`,
-  );
-  narrowDrawerOpen.value = false;
-  textareaRef.value?.focus?.();
+  applyQuote();
 }
 
 function clearBoundQuote() {
@@ -968,7 +1000,7 @@ function handleComposerKeydown(event: KeyboardEvent) {
 
 function attemptSend() {
   if (sendDisabled.value) return;
-  if (hasUnseenIncomingForSend.value && !confirmSendDespiteNewIncoming.value) {
+  if (hasUnseenIncomingForSend.value) {
     confirmSendDespiteNewIncoming.value = true;
     return;
   }
@@ -982,8 +1014,7 @@ function cancelSendAndViewNew() {
 }
 
 async function sendReply() {
-  if (!selectedId.value || disconnected.value || sending.value) return;
-  if (reviewed.edited.value) return;
+  if (!selectedId.value || sendDisabled.value) return;
   const key = conversationKey();
   const conversationId = selectedId.value;
   const content = replyText.value.trim();
@@ -1984,7 +2015,7 @@ onBeforeUnmount(() => {
                 <template #action>
                   <Space :size="6">
                     <Button size="small" @click="cancelSendAndViewNew">先看新消息</Button>
-                    <Button size="small" type="primary" @click="sendReply">确认继续发送</Button>
+                    <Button size="small" type="primary" :disabled="sendDisabled" @click="sendReply">确认继续发送</Button>
                   </Space>
                 </template>
               </Alert>
@@ -2216,7 +2247,7 @@ onBeforeUnmount(() => {
                       type="button"
                       class="m3-send-btn"
                       :class="{ 'is-sending': sending }"
-                      :disabled="sendDisabled || sendUncertainOrPartial"
+                      :disabled="sendDisabled"
                       data-gs="inbox-send-btn"
                       @click="attemptSend"
                     >

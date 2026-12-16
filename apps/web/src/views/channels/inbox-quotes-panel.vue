@@ -394,8 +394,9 @@ async function submitCreateQuote() {
     return;
   }
 
+  const modelOrOfferingRefs = splitCommaList(formModels.value);
   const pendingFields = splitCommaList(formPendingFields.value);
-  const confirmImmediately = formConfirmImmediately.value && pendingFields.length === 0;
+  const confirmImmediately = formConfirmImmediately.value && pendingFields.length === 0 && modelOrOfferingRefs.length > 0;
 
   const conversationId = props.conversation.id;
   createSaving.value = true;
@@ -407,7 +408,7 @@ async function submitCreateQuote() {
       conversationId,
       channelAccountId: props.conversation.channelAccountId,
       recipientBindingHash: recipientBindingHash.value,
-      modelOrOfferingRefs: splitCommaList(formModels.value),
+      modelOrOfferingRefs,
       quantityTerms: {
         min: formQtyMin.value.trim(),
         ...(formQtyMax.value.trim() ? { max: formQtyMax.value.trim() } : {}),
@@ -441,7 +442,7 @@ async function submitCreateQuote() {
       confirmImmediately,
     });
     feedback.message.success(
-      created.requiresAdminApproval
+      created.status === 'pending_approval'
         ? `单客报价 v${created.revision} 已创建并提交管理员审批`
         : created.status === 'confirmed'
           ? `单客报价 v${created.revision} 已确认生效，可选用发送`
@@ -750,6 +751,9 @@ defineExpose({
           <div v-if="quote.modelOrOfferingRefs.length">
             型号：{{ quote.modelOrOfferingRefs.join(' / ') }}
           </div>
+          <div v-else-if="quote.status === 'draft' || quote.status === 'pending_approval'" class="text-[var(--gs-fg-muted)]">
+            型号或产品待核，请新建修订版补齐后再确认。
+          </div>
           <div class="font-medium tabular-nums text-[var(--gs-fg)]">
             {{ quote.currency }} {{ quote.priceTerms.unitPrice }}
             <span v-if="quote.priceTerms.totalPrice" class="font-normal text-[var(--gs-fg-muted)]">
@@ -830,7 +834,7 @@ defineExpose({
             v-if="quote.status === 'draft' && !quote.expired"
             size="small"
             type="primary"
-            :disabled="quote.pendingFields.length > 0 || busyId === quote.id"
+            :disabled="!quote.modelOrOfferingRefs.length || quote.pendingFields.length > 0 || busyId === quote.id"
             @click="confirmQuote(quote)"
           >
             {{ quote.specialDiscount ? '提交管理员审批' : '确认生效' }}
@@ -840,7 +844,7 @@ defineExpose({
             v-if="quote.status === 'pending_approval' && canApproveSpecialDiscount && !quote.expired"
             size="small"
             type="primary"
-            :disabled="busyId === quote.id"
+            :disabled="!quote.modelOrOfferingRefs.length || busyId === quote.id"
             @click="approveQuote(quote)"
           >
             管理员批准
@@ -951,7 +955,7 @@ defineExpose({
 
         <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <label class="grid gap-1 text-xs">
-            <span class="font-medium">型号 / 产品（逗号分隔）</span>
+            <span class="font-medium">型号 / 产品（确认前必填，逗号分隔）</span>
             <Input v-model:value="formModels" :disabled="createSaving" placeholder="例如：WP-500-60Hz" />
           </label>
           <label class="grid gap-1 text-xs">
@@ -1047,7 +1051,7 @@ defineExpose({
             <Input v-model:value="formPaymentTerms" :disabled="createSaving" />
           </label>
           <label class="grid gap-1 text-xs">
-            <span class="font-medium">有效期至（必填）</span>
+            <span class="font-medium">有效期至（必填，浏览器时间 {{ defaultTimeZone() }}）</span>
             <input
               v-model="formValidUntilLocal"
               type="datetime-local"
@@ -1106,6 +1110,9 @@ defineExpose({
               上传报价单 / PDF / 表格
             </Button>
           </div>
+          <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
+            现有报价文件将作为专属附件保存。请核对并填写条款，系统不会从文件自动提取价格或交期。
+          </p>
           <div v-if="formAttachments.length" class="grid gap-1">
             <div
               v-for="att in formAttachments"
@@ -1127,7 +1134,10 @@ defineExpose({
           </div>
         </div>
 
-        <Checkbox v-model:checked="formConfirmImmediately" :disabled="createSaving || Boolean(formPendingFields.trim())">
+        <p v-if="!splitCommaList(formModels).length || splitCommaList(formPendingFields).length" class="m-0 text-xs text-[var(--gs-fg-muted)]">
+          缺少型号或产品，或仍有待确认条款，本次只保存草稿。
+        </p>
+        <Checkbox v-else v-model:checked="formConfirmImmediately" :disabled="createSaving">
           {{
             formSpecialDiscount
               ? '创建后直接提交管理员审批'
@@ -1275,7 +1285,7 @@ defineExpose({
           </Checkbox>
           <template v-if="outcomeWithReminder">
             <label class="grid gap-1 text-xs">
-              <span class="font-medium">提醒时间</span>
+              <span class="font-medium">提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
               <input
                 v-model="outcomeDueLocal"
                 type="datetime-local"
@@ -1284,7 +1294,7 @@ defineExpose({
               />
             </label>
             <label class="grid gap-1 text-xs">
-              <span class="font-medium">显示时区（IANA）</span>
+              <span class="font-medium">显示时区（仅调整显示，不改变提醒时刻）</span>
               <Select
                 v-model:value="outcomeTimeZone"
                 show-search

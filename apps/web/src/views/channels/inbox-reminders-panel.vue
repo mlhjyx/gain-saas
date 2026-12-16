@@ -66,20 +66,29 @@ function statusTag(status: ChatPersonalReminderStatus): { label: string; color: 
   }
 }
 
+let remindersRequestSeq = 0;
 async function loadReminders() {
+  const seq = ++remindersRequestSeq;
   loading.value = true;
   error.value = '';
   try {
-    reminders.value = await chatRemindersApi.list({
+    const items = await chatRemindersApi.list({
       conversationId: scope.value === 'current' ? props.conversationId : undefined,
       status: statusFilter.value === 'all' ? undefined : statusFilter.value,
     });
+    if (seq === remindersRequestSeq) reminders.value = items;
   } catch {
-    error.value = '暂时无法读取个人提醒，请重试。';
+    if (seq === remindersRequestSeq) error.value = '暂时无法读取个人提醒，请重试。';
   } finally {
-    loading.value = false;
+    if (seq === remindersRequestSeq) loading.value = false;
   }
 }
+
+watch(() => props.conversationId, () => {
+  createOpen.value = false;
+  rescheduleOpen.value = false;
+  reminders.value = [];
+});
 
 watch([() => props.conversationId, scope, statusFilter], () => {
   void loadReminders();
@@ -373,7 +382,7 @@ defineExpose({
           关联原话：{{ createMessageExcerpt }}
         </div>
         <label class="grid gap-1 text-sm">
-          <span class="font-medium">提醒时间</span>
+          <span class="font-medium">提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
           <input
             v-model="createDueLocal"
             type="datetime-local"
@@ -382,7 +391,7 @@ defineExpose({
           />
         </label>
         <label class="grid gap-1 text-sm">
-          <span class="font-medium">显示时区（IANA）</span>
+          <span class="font-medium">显示时区（仅调整显示，不改变提醒时刻）</span>
           <Select
             v-model:value="createTimeZone"
             show-search
@@ -417,7 +426,7 @@ defineExpose({
     >
       <div class="grid gap-3 pt-2">
         <label class="grid gap-1 text-sm">
-          <span class="font-medium">新的提醒时间</span>
+          <span class="font-medium">新的提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
           <input
             v-model="rescheduleDueLocal"
             type="datetime-local"
@@ -426,7 +435,7 @@ defineExpose({
           />
         </label>
         <label class="grid gap-1 text-sm">
-          <span class="font-medium">显示时区（IANA）</span>
+          <span class="font-medium">显示时区（仅调整显示，不改变提醒时刻）</span>
           <Select
             v-model:value="rescheduleTimeZone"
             show-search

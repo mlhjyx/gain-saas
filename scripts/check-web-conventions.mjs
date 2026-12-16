@@ -234,7 +234,8 @@ function readWorkTree(root) {
 }
 
 function changedFiles(root, base) {
-  const tracked = git(root, ['diff', '--name-only', '-z', base, '--']).toString().split('\0');
+  // 重命名要同时核对原路径和新路径，移出受保护目录也属于变更。
+  const tracked = git(root, ['diff', '--no-renames', '--name-only', '-z', base, '--']).toString().split('\0');
   const untracked = git(root, ['ls-files', '-z', '-o', '--exclude-standard']).toString().split('\0');
   return [...new Set([...tracked, ...untracked].filter(Boolean))];
 }
