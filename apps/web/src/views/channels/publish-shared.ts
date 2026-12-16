@@ -15,14 +15,62 @@ export type PublishingProvider = 'facebook' | 'instagram' | 'tiktok' | 'x';
 export type TikTokSettingsMode = 'blocked' | 'fallback' | 'loading' | 'ready';
 
 export interface SelectedMedia {
+  /** 已落库并通过校验的素材编号（草稿导入或已上传完成后存在，发布与再次保存直接复用，零重复上传）。 */
+  assetId?: string;
+  /** 服务端素材是否仍可用（仅草稿导入素材可能出现 false，引导用户移除或重新上传）。 */
+  available?: boolean;
+  byteLength: number;
   durationSec?: number;
-  file: File;
+  /** 本地新选文件（source === 'local' 时存在）。 */
+  file?: File;
+  fileName: string;
   height?: number;
-  kind: PublishMediaKind;
   /** 是否为 Instagram 合规裁剪副本（用于预览标识）。 */
   igCropped?: boolean;
+  kind: PublishMediaKind;
+  mimeType: string;
+  source: 'local' | 'stored';
   url: string;
   width?: number;
+}
+
+export function createLocalMedia(
+  file: File,
+  kind: PublishMediaKind,
+  extra?: Partial<Pick<SelectedMedia, 'durationSec' | 'height' | 'igCropped' | 'url' | 'width'>>,
+): SelectedMedia {
+  return {
+    available: true,
+    byteLength: file.size,
+    durationSec: extra?.durationSec,
+    file,
+    fileName: file.name,
+    height: extra?.height,
+    igCropped: extra?.igCropped,
+    kind,
+    mimeType: file.type,
+    source: 'local',
+    url: extra?.url ?? URL.createObjectURL(file),
+    width: extra?.width,
+  };
+}
+
+export function mediaIdentityKey(item: SelectedMedia): string {
+  if (item.source === 'stored' && item.assetId) return `stored:${item.assetId}`;
+  return item.url;
+}
+
+export function revokeMediaUrl(item: { url?: string } | null | undefined): void {
+  if (item?.url && item.url.startsWith('blob:')) {
+    URL.revokeObjectURL(item.url);
+  }
+}
+
+export function cloneSelectedMedia(item: SelectedMedia): SelectedMedia {
+  if (item.source === 'local' && item.file) {
+    return { ...item, url: URL.createObjectURL(item.file) };
+  }
+  return { ...item };
 }
 
 export interface TikTokSettingsState {

@@ -29,12 +29,24 @@ const routes: RouteRecordRaw[] = [
     path: '/publishing',
   },
   {
+    component: () => import('#/views/channels/publishing-drafts.vue'),
+    meta: {
+      fullPathKey: false,
+      icon: 'lucide:file-text',
+      keepAlive: false,
+      order: 9,
+      title: navTitle('publishingDrafts'),
+    },
+    name: 'PublishingDrafts',
+    path: '/publishing/drafts',
+  },
+  {
     component: () => import('#/views/channels/publishing-history.vue'),
     meta: {
       fullPathKey: false,
       icon: 'lucide:history',
       keepAlive: false,
-      order: 9,
+      order: 10,
       title: navTitle('publishingHistory'),
     },
     name: 'PublishingHistory',

@@ -44,7 +44,7 @@ web（现役前端技术栈为 Vue 3 + Vben 5 + Ant Design Vue，源码在 `apps
 - **现役信息架构与路由（以源码为准）**：
   - 总览：工作台（`/workspace`，新企业注册和接受邀请后进入。按空间进度展示启航清单，管理员可在清单中建档。旧 `/onboarding` 重定向至 `/workspace?setup=1`）、成效复盘（`/analytics`，常驻可见，含管理员周报摘要与 CSV 下载）、通知（`/notifications`）；
   - 获客与筛选：企业档案（`/companies`）、买家画像（`/find-buyers`，`ICP_ADVANCED_HIDDEN=true` 默认隐藏高级规则与回测）、寻源记录（`/tasks`，含 `/tasks/:taskId`、`/runs/:runId`）、买家线索（`/leads`，含 `/leads/:leadId` 与判定复核视图）；
-  - 社媒运营：内容发布（`/publishing`，成员与管理员均可直接撰写、按平台配置并发布）、发布记录（`/publishing/history`，含发布人归属、撤回/删帖、效果数据与评论抽屉；旧 `/publishing?batchId=...` 自动跳转至 `/publishing/history?batchId=...`）；
+  - 社媒运营：内容发布（`/publishing`，成员与管理员均可直接撰写、保存草稿、按平台配置并发布）、草稿箱（`/publishing/drafts`，工作空间内共享查看与导入发布，仅草稿作者或管理员可覆盖修改或删除；发送导入保留原草稿，发送态修改后再保存需二次确认另存为新草稿）、发布记录（`/publishing/history`，含发布人归属、撤回/删帖、效果数据与评论抽屉；旧 `/publishing?batchId=...` 自动跳转至 `/publishing/history?batchId=...`）；
   - 触达与转化：外发与战役（`/outreach`）、共享收件箱（`/inbox`）、商机管线（`/opportunities`），主线中 [`GROWTH_PAGE_HIDDEN`](src/feature-flags.ts) 为 `false`，侧栏显示这组入口，深链与历史重定向保留。
   - 设置：整页 `/settings/*`（账号 `/settings/account`、成员 `/settings/members`，以及仅管理员可见的审计日志 `/settings/audit` 与发信邮箱 `/settings/outreach-mailboxes`）。历史路由重定向见[发布手册](../../docs/engineering/frontend-release-rollback.md#3-历史深链redirect-2-个发布版本)。
 - **现行能力与跨仓边界**：
