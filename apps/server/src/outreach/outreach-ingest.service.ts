@@ -424,7 +424,7 @@ export class OutreachIngestService {
         classification: baseClassification, senderVerified: verifiedSender, assessment,
       }) : null;
       const route = primary && reconcileReplyConflict(primary, email, assessment, {
-        verifiedSender, linkedDelivery: Boolean(touch?.delivery && opts.imap?.mailboxId),
+        verifiedSender, linkedDelivery: Boolean(touch?.delivery),
         classification: baseClassification, truncated,
       });
       const review = route?.review ?? null;
@@ -461,7 +461,8 @@ export class OutreachIngestService {
         subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
         officialDomain,
-        addressOnly: route !== primary || Boolean(assessment?.mixed && (review || assessment.routing)),
+        addressOnly: Boolean((review && !review.company) || assessment?.routing ||
+          (kind === 'UNSUBSCRIBE' && !review?.company)),
         // S-108：明确全公司拒联（review.company === true）时整公司停发；普通回信仅停同一采购事项的同事草稿。
         companyWideStop: Boolean(review?.company),
         matterScope: {
