@@ -1,3 +1,4 @@
+import { reconcileReplyConflict } from './reply-conflict.js';
 import { receivePurchaseMail } from '../purchases/purchase-mail.js';
 import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
@@ -417,12 +418,16 @@ export class OutreachIngestService {
       const assessment = !dsn && !arf && !isPlainDeliveryNotice(email)
         ? assessRecipientReview(email, { outbound: outboundDraft, automatic: baseAutomatic })
         : null;
-      const route = reviewTarget ? routeRecipientReview({
+      const primary = reviewTarget ? routeRecipientReview({
         arf: Boolean(arf), dsn: Boolean(dsn), kind: baseKind,
         bodyKind: !arf && !dsn && baseKind !== 'REPLY' ? replyComplianceKind({ ...email, subject: null }) : baseKind,
         classification: baseClassification, senderVerified: verifiedSender, assessment,
       }) : null;
-      const review = route?.review ? route.review : null;
+      const route = primary && reconcileReplyConflict(primary, email, assessment, {
+        verifiedSender, linkedDelivery: Boolean(touch?.delivery && opts.imap?.mailboxId),
+        classification: baseClassification, truncated,
+      });
+      const review = route?.review ?? null;
       const kind = review ? route!.kind : baseKind;
       const intent = kind === 'REPLY' ? baseIntent : null;
       const automatic = kind === 'REPLY' && baseAutomatic;
@@ -456,7 +461,7 @@ export class OutreachIngestService {
         subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
         officialDomain,
-        addressOnly: Boolean(assessment?.mixed && (review || assessment.routing)),
+        addressOnly: route !== primary || Boolean(assessment?.mixed && (review || assessment.routing)),
         // S-108：明确全公司拒联（review.company === true）时整公司停发；普通回信仅停同一采购事项的同事草稿。
         companyWideStop: Boolean(review?.company),
         matterScope: {
