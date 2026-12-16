@@ -25,7 +25,7 @@
 
 ## 在 xin 上开工作树
 
-在 Global 宿主按 `/global/AGENTS.md` 和[本仓规则](AGENTS.md)核对分支及唯一写入人。已有任务工作树就使用原目录。新任务由主控安排在 `/global/.agy-worktrees/gain-saas/<任务>`，不可在共享根 checkout 构建。
+在 Global 宿主按 `/global/AGENTS.md` 和[本仓规则](AGENTS.md)核对工作树、分支和写入人。新任务对照 `origin/main`，固定回放使用指定提交。不可在共享根目录构建。
 
 需要自行创建工作树时，从工作区根目录执行以下只读核对。对照任务指定提交、工作树占用和当前主线。固定基线不符时先处理差异；T3 已准备工作树时不要再创建一份。
 
