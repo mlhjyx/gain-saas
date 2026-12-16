@@ -108,12 +108,14 @@ interface IgCropSession {
   anchor: InstagramCropAnchor;
   assessment: InstagramAssessment;
   error: string;
+  fromShared: boolean;
   img: HTMLImageElement;
   originalFile: File;
   originalUrl: string;
   preset: InstagramCropPresetKey;
   rendered: null | RenderedInstagramCopy;
   rendering: boolean;
+  sourceMediaKey: string;
 }
 
 const accounts = shallowRef<ChannelAccount[]>([]);
@@ -166,8 +168,13 @@ let igCropRenderSeq = 0;
 let igProbeSeq = 0;
 let draftLoadSeq = 0;
 let draftLoadAbort: AbortController | null = null;
+let composerGeneration = 0;
+let pendingCreateIdempotency: null | { key: string; signature: string } = null;
 let skipNextAutoSelectSingle = false;
 const probeTokens: Partial<Record<PublishingProvider, number>> = {};
+
+/** 保存或导入草稿期间统一锁定编辑器，防止迟到响应覆盖新输入或误标已保存（B1/B2）。 */
+const editorLocked = computed(() => busy.value || savingDraft.value || loadingDraft.value);
 
 const publishingProviders: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
 const privacyLevels = [
@@ -940,15 +947,31 @@ watch([reviewed.identity, reviewed.evidenceDraftId, () => JSON.stringify(selecte
   intent.value = null;
   confirming.value = false;
 }, { flush: 'sync' });
+watch(reviewed.identity, () => {
+  // 工作空间或登录身份变化时立即失效旧草稿上下文、上传缓存与异步请求（N2）
+  composerGeneration += 1;
+  draftLoadAbort?.abort();
+  draftLoadAbort = null;
+  draftLoadSeq += 1;
+  loadingDraft.value = false;
+  savingDraft.value = false;
+  draftConflictOpen.value = false;
+  activeDraft.value = null;
+  draftMode.value = 'none';
+  draftDegradedNotices.value = [];
+  lastSavedSignature.value = '';
+  pendingCreateIdempotency = null;
+  draftUploadCache.clear();
+}, { flush: 'sync' });
 
 // R1：不再以 isAdmin 拦截发帖按钮，成员与管理员均可直接核对并发布。
 const canReview = computed(() => !reviewed.edited.value && publishing.value && selectedAccounts.value.length > 0
   && selectedAccounts.value.length <= selectionLimit && panels.value.length > 0
   && panels.value.every((panel) => !panel.problem && !panel.requirement
-    && !panel.probing && panel.currentForm !== null) && !busy.value);
+    && !panel.probing && panel.currentForm !== null) && !editorLocked.value);
 
 function targetDisabled(account: ChannelAccount) {
-  if (busy.value) return true;
+  if (editorLocked.value) return true;
   if (selected.value.includes(account.id)) return false;
   if (selected.value.length >= selectionLimit) return true;
   const providerCount = selectedAccounts.value.filter(({ provider }) => provider === account.provider).length;
@@ -956,7 +979,7 @@ function targetDisabled(account: ChannelAccount) {
 }
 
 function toggleAccount(accountId: string) {
-  if (busy.value) return;
+  if (editorLocked.value) return;
   if (selected.value.includes(accountId)) {
     selected.value = selected.value.filter((id) => id !== accountId);
     return;
@@ -970,7 +993,7 @@ function toggleAccount(accountId: string) {
 }
 
 function selectAllAvailable() {
-  if (busy.value) return;
+  if (editorLocked.value) return;
   const next: string[] = [];
   const byProvider = new Map<string, number>();
   for (const acc of connected.value) {
@@ -984,12 +1007,12 @@ function selectAllAvailable() {
 }
 
 function clearSelection() {
-  if (busy.value) return;
+  if (editorLocked.value) return;
   selected.value = [];
 }
 
 function skipPlatform(provider: PublishingProvider) {
-  if (busy.value) return;
+  if (editorLocked.value) return;
   const toRemove = new Set(connected.value.filter((a) => a.provider === provider).map((a) => a.id));
   selected.value = selected.value.filter((id) => !toRemove.has(id));
 }
@@ -1085,7 +1108,7 @@ function clearMediaError(provider: PublishingProvider) {
 }
 
 function selectForm(provider: PublishingProvider, formKey: string) {
-  if (busy.value) return;
+  if (editorLocked.value) return;
   if ((selectedForms.value[provider] ?? '') === formKey) return;
   selectedForms.value = { ...selectedForms.value, [provider]: formKey };
   pinnedForms.value = { ...pinnedForms.value, [provider]: true };
@@ -1125,7 +1148,7 @@ function multipleMedia(panel: PanelView) {
 }
 
 async function handleSharedFiles(files: File[]) {
-  if (!files.length || busy.value) return;
+  if (!files.length || editorLocked.value) return;
   sharedMediaError.value = '';
   const first = files[0]!;
   if (first.type.startsWith('video/')) {
@@ -1212,11 +1235,13 @@ function onSharedFileInput(event: Event) {
 
 function onSharedDrop(event: DragEvent) {
   draggingShared.value = false;
+  if (editorLocked.value) return;
   const files = [...(event.dataTransfer?.files ?? [])];
   void handleSharedFiles(files);
 }
 
 function removeSharedMediaAt(index: number) {
+  if (editorLocked.value) return;
   const list = [...sharedMedia.value];
   const [removed] = list.splice(index, 1);
   if (removed) revokeMediaUrl(removed);
@@ -1229,7 +1254,7 @@ function choosePlatformMedia(panel: PanelView, event: Event) {
   const input = event.target as HTMLInputElement;
   const files = [...(input.files ?? [])];
   input.value = '';
-  if (!form || !files.length || busy.value) return;
+  if (!form || !files.length || editorLocked.value) return;
   if (form.contentType === 'video') {
     void chooseVideo(panel, form, files[0]!);
     return;
@@ -1367,12 +1392,21 @@ async function inspectInstagramImage(
   fromShared: boolean,
   autoOpenCrop = true,
   overrideMediaKey?: string,
+  expectedActiveKey?: string,
 ) {
   const seq = ++igProbeSeq;
   const mediaKey = overrideMediaKey ?? '';
+  const isCurrentTarget = () => {
+    if (seq !== igProbeSeq || !hasInstagramSelected.value) return false;
+    if (!expectedActiveKey) return true;
+    const active = activeInstagramImage.value;
+    return Boolean(active && mediaIdentityKey(active) === expectedActiveKey);
+  };
   if (file.size < 1) {
-    igCompliance.value = { error: $t('gainosChannels.publishing.mediaEmpty'), mediaKey, status: 'error' };
-    setMediaError('instagram', $t('gainosChannels.publishing.mediaEmpty'));
+    if (isCurrentTarget()) {
+      igCompliance.value = { error: $t('gainosChannels.publishing.mediaEmpty'), mediaKey, status: 'error' };
+      setMediaError('instagram', $t('gainosChannels.publishing.mediaEmpty'));
+    }
     return;
   }
   clearMediaError('instagram');
@@ -1380,7 +1414,7 @@ async function inspectInstagramImage(
   probing.value = { ...probing.value, instagram: true };
   try {
     const probed = await probeImageFile(file);
-    if (seq !== igProbeSeq || !hasInstagramSelected.value) {
+    if (!isCurrentTarget()) {
       URL.revokeObjectURL(probed.objectUrl);
       return;
     }
@@ -1413,16 +1447,18 @@ async function inspectInstagramImage(
       anchor: 'center',
       assessment,
       error: '',
+      fromShared,
       img: probed.img,
       originalFile: file,
       originalUrl: probed.objectUrl,
       preset: initialPreset,
       rendered: null,
       rendering: true,
+      sourceMediaKey: expectedActiveKey || mediaKey,
     };
     await regenerateIgCropPreview(initialPreset, 'center');
   } catch {
-    if (seq !== igProbeSeq) return;
+    if (!isCurrentTarget()) return;
     const msg = $t('gainosChannels.publishing.igCropLoadFailed');
     igCompliance.value = { error: msg, mediaKey, status: 'error' };
     setMediaError('instagram', msg);
@@ -1436,35 +1472,42 @@ async function inspectInstagramImage(
 /** 支持本地 File 与草稿已存素材的 Instagram 合规检查：已存合规图直接利用服务端尺寸通过，需裁剪时再按需拉取原图。 */
 async function inspectInstagramMedia(item: SelectedMedia, fromShared: boolean, autoOpenCrop = true) {
   const key = mediaIdentityKey(item);
+  // B3：任何切换或重新探查前先使前序异步拉取/解析失效
+  const seq = ++igProbeSeq;
   if (item.available === false) {
+    probing.value = { ...probing.value, instagram: false };
     igCompliance.value = { error: $t('gainosChannels.publishing.draftAssetUnavailable'), mediaKey: key, status: 'error' };
     return;
   }
   if (item.source === 'local' && item.file) {
-    await inspectInstagramImage(item.file, fromShared, autoOpenCrop, key);
+    await inspectInstagramImage(item.file, fromShared, autoOpenCrop, key, key);
     return;
   }
   if (item.width && item.height) {
     const assessment = assessInstagramImage(item.mimeType, item.byteLength, item.width, item.height);
     if (assessment.compliant) {
+      probing.value = { ...probing.value, instagram: false };
       igCompliance.value = { mediaKey: key, status: 'compliant' };
       return;
     }
     if (!autoOpenCrop) {
+      probing.value = { ...probing.value, instagram: false };
       igCompliance.value = { mediaKey: key, status: 'needs_crop' };
       return;
     }
   }
-  const seq = ++igProbeSeq;
   igCompliance.value = { mediaKey: key, status: 'checking' };
   probing.value = { ...probing.value, instagram: true };
   try {
     const resp = await fetch(item.url, { credentials: 'same-origin' });
     if (!resp.ok) throw new Error('fetch failed');
     const blob = await resp.blob();
-    if (seq !== igProbeSeq || !hasInstagramSelected.value) return;
+    const active = activeInstagramImage.value;
+    if (seq !== igProbeSeq || !hasInstagramSelected.value || !active || mediaIdentityKey(active) !== key) {
+      return;
+    }
     const file = new File([blob], item.fileName, { type: item.mimeType || blob.type || 'image/jpeg' });
-    await inspectInstagramImage(file, true, autoOpenCrop, key);
+    await inspectInstagramImage(file, true, autoOpenCrop, key, key);
   } catch {
     if (seq !== igProbeSeq) return;
     const msg = $t('gainosChannels.publishing.igCropLoadFailed');
@@ -1487,18 +1530,22 @@ const activeInstagramImage = computed<null | SelectedMedia>(() => {
 });
 
 watch(activeInstagramImage, (item) => {
+  // B3：无论新图是否已裁剪或命中快速分支，先失效旧探测并清理不匹配的旧裁剪窗
+  igProbeSeq += 1;
+  probing.value = { ...probing.value, instagram: false };
+  const nextKey = item ? mediaIdentityKey(item) : '';
+  if (igCropSession.value && (!nextKey || (igCropSession.value.sourceMediaKey && igCropSession.value.sourceMediaKey !== nextKey))) {
+    disposeIgCropSession();
+  }
   if (!item) {
-    igProbeSeq += 1;
     igCompliance.value = null;
-    probing.value = { ...probing.value, instagram: false };
     return;
   }
-  const key = mediaIdentityKey(item);
   if (item.igCropped) {
-    igCompliance.value = { mediaKey: key, status: 'compliant' };
+    igCompliance.value = { mediaKey: nextKey, status: 'compliant' };
     return;
   }
-  if (igCompliance.value?.mediaKey === key && igCompliance.value.status !== 'error') {
+  if (igCompliance.value?.mediaKey === nextKey && igCompliance.value.status !== 'error') {
     return;
   }
   // 草稿导入的已存素材先静默评估合规状态，不合规时由卡片「打开裁剪预览」显式触发，避免导入即弹窗打断
@@ -1507,6 +1554,7 @@ watch(activeInstagramImage, (item) => {
 }, { immediate: true });
 
 function reopenInstagramCrop() {
+  if (editorLocked.value) return;
   const item = activeInstagramImage.value;
   if (!item || item.igCropped) return;
   void inspectInstagramMedia(item, !hasCustomMedia('instagram'), true);
@@ -1515,6 +1563,18 @@ function reopenInstagramCrop() {
 function confirmIgCropCopy() {
   const session = igCropSession.value;
   if (!session?.rendered) return;
+  // B3：确认写入前再次校验目标图片身份未失效，防止已移除图片重新进入发布列表
+  if (!hasInstagramSelected.value) {
+    disposeIgCropSession();
+    return;
+  }
+  if (session.fromShared && session.sourceMediaKey) {
+    const active = activeInstagramImage.value;
+    if (!active || mediaIdentityKey(active) !== session.sourceMediaKey) {
+      disposeIgCropSession();
+      return;
+    }
+  }
   const copy = session.rendered;
   session.rendered = null;
   disposeIgCropSession();
@@ -1719,6 +1779,7 @@ function review() {
 }
 
 function resetAfterPublish() {
+  composerGeneration += 1;
   text.value = '';
   clearAllMedia();
   customText.value = {};
@@ -1731,6 +1792,7 @@ function resetAfterPublish() {
   draftMode.value = 'none';
   draftDegradedNotices.value = [];
   lastSavedSignature.value = '';
+  pendingCreateIdempotency = null;
   draftUploadCache.clear();
 }
 
@@ -1858,14 +1920,17 @@ function buildDraftEditorState(): PublishDraftEditorState {
   };
 }
 
-function upgradeMediaFromSavedDraft(saved: PublishDraft) {
+function upgradeMediaFromSavedDraft(saved: PublishDraft, submittedSlotKeys: Map<string, string>) {
   const bySlot = new Map<string, PublishDraftAsset>();
   for (const asset of saved.assets) {
     bySlot.set(`${asset.scope}:${asset.provider}:${asset.position}`, asset);
   }
-  const toStored = (item: SelectedMedia, slot: PublishDraftAsset | undefined): SelectedMedia => {
-    if (!slot) return item;
+  const toStored = (item: SelectedMedia, slotKey: string): SelectedMedia => {
+    const slot = bySlot.get(slotKey);
     const prevKey = mediaIdentityKey(item);
+    // B1：仅当当前位置上的素材身份与提交快照一致时才原地升级，绝不误覆盖并发修改后的素材
+    if (!slot || submittedSlotKeys.get(slotKey) !== prevKey) return item;
+    if (item.file) draftUploadCache.delete(item.file);
     const next: SelectedMedia = {
       assetId: slot.assetId,
       available: slot.available,
@@ -1889,13 +1954,13 @@ function upgradeMediaFromSavedDraft(saved: PublishDraft) {
   };
 
   sharedMedia.value = sharedMedia.value.map((item, idx) =>
-    toStored(item, bySlot.get(`shared::${idx}`)),
+    toStored(item, `shared::${idx}`),
   );
   const nextOverrides: Partial<Record<PublishingProvider, SelectedMedia[]>> = {};
   for (const provider of Object.keys(mediaOverrides.value) as PublishingProvider[]) {
     const list = mediaOverrides.value[provider] ?? [];
     nextOverrides[provider] = list.map((item, idx) =>
-      toStored(item, bySlot.get(`override:${provider}:${idx}`)),
+      toStored(item, `override:${provider}:${idx}`),
     );
   }
   mediaOverrides.value = nextOverrides;
@@ -1903,13 +1968,31 @@ function upgradeMediaFromSavedDraft(saved: PublishDraft) {
 
 async function executeSaveDraft(mode: 'create' | 'update') {
   if (!canSaveDraft.value) return;
+  const saveGen = composerGeneration;
+  const submittedSignature = computeEditorSignature();
+  const submittedShared = [...sharedMedia.value];
+  const submittedOverrides = Object.entries(mediaOverrides.value).map(([p, list]) => [
+    p as PublishingProvider,
+    [...(list ?? [])],
+  ] as const);
+  const submittedSlotKeys = new Map<string, string>();
+  submittedShared.forEach((item, idx) => submittedSlotKeys.set(`shared::${idx}`, mediaIdentityKey(item)));
+  for (const [provider, list] of submittedOverrides) {
+    list.forEach((item, idx) => submittedSlotKeys.set(`override:${provider}:${idx}`, mediaIdentityKey(item)));
+  }
+  const targetDraftId = mode === 'update' ? activeDraft.value?.draftId : undefined;
+  const targetVersion = mode === 'update' ? activeDraft.value?.resourceVersion : undefined;
+  const submittedCommonText = text.value;
+  const submittedEditorState = buildDraftEditorState();
+
   savingDraft.value = true;
   actionError.value = '';
   try {
     const draftAssets: SavePublishDraftAssetInput[] = [];
-    for (let i = 0; i < sharedMedia.value.length; i += 1) {
-      const item = sharedMedia.value[i]!;
+    for (let i = 0; i < submittedShared.length; i += 1) {
+      const item = submittedShared[i]!;
       const assetId = await ensureUploadedAssetId(item);
+      if (saveGen !== composerGeneration) return;
       draftAssets.push({
         assetId,
         fileName: item.fileName,
@@ -1918,11 +2001,11 @@ async function executeSaveDraft(mode: 'create' | 'update') {
         scope: 'shared',
       });
     }
-    for (const provider of Object.keys(mediaOverrides.value) as PublishingProvider[]) {
-      const list = mediaOverrides.value[provider] ?? [];
+    for (const [provider, list] of submittedOverrides) {
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i]!;
         const assetId = await ensureUploadedAssetId(item);
+        if (saveGen !== composerGeneration) return;
         draftAssets.push({
           assetId,
           fileName: item.fileName,
@@ -1936,28 +2019,41 @@ async function executeSaveDraft(mode: 'create' | 'update') {
 
     const payload: SavePublishDraftInput = {
       assets: draftAssets,
-      commonText: text.value,
-      editorState: buildDraftEditorState(),
+      commonText: submittedCommonText,
+      editorState: submittedEditorState,
     };
 
     let saved: PublishDraft;
-    if (mode === 'update' && activeDraft.value) {
-      saved = await channelsApi.drafts.update(activeDraft.value.draftId, {
+    if (mode === 'update' && targetDraftId && targetVersion !== undefined) {
+      saved = await channelsApi.drafts.update(targetDraftId, {
         ...payload,
-        expectedResourceVersion: activeDraft.value.resourceVersion,
+        expectedResourceVersion: targetVersion,
       });
-      upgradeMediaFromSavedDraft(saved);
+      if (saveGen !== composerGeneration) return;
+      const untouchedDuringSave = computeEditorSignature() === submittedSignature;
+      upgradeMediaFromSavedDraft(saved, submittedSlotKeys);
       activeDraft.value = saved;
       draftMode.value = 'edit';
-      lastSavedSignature.value = computeEditorSignature();
+      if (untouchedDuringSave) {
+        lastSavedSignature.value = computeEditorSignature();
+      }
       feedback.message.success($t('gainosChannels.publishing.draftUpdated'));
     } else {
       const wasSendOrEdit = Boolean(activeDraft.value);
-      saved = await channelsApi.drafts.create(payload, crypto.randomUUID());
-      upgradeMediaFromSavedDraft(saved);
+      // N1：同一未变更内容的创建重试复用幂等键，避免断网丢响应重点产生重复草稿
+      if (!pendingCreateIdempotency || pendingCreateIdempotency.signature !== submittedSignature) {
+        pendingCreateIdempotency = { key: crypto.randomUUID(), signature: submittedSignature };
+      }
+      saved = await channelsApi.drafts.create(payload, pendingCreateIdempotency.key);
+      if (saveGen !== composerGeneration) return;
+      pendingCreateIdempotency = null;
+      const untouchedDuringSave = computeEditorSignature() === submittedSignature;
+      upgradeMediaFromSavedDraft(saved, submittedSlotKeys);
       activeDraft.value = saved;
       draftMode.value = 'edit';
-      lastSavedSignature.value = computeEditorSignature();
+      if (untouchedDuringSave) {
+        lastSavedSignature.value = computeEditorSignature();
+      }
       feedback.message.success(
         wasSendOrEdit
           ? $t('gainosChannels.publishing.draftSavedAsNew')
@@ -1965,14 +2061,18 @@ async function executeSaveDraft(mode: 'create' | 'update') {
       );
     }
   } catch (error) {
+    if (saveGen !== composerGeneration) return;
     const code = channelErrorCode(error);
+    if (code === 'IDEMPOTENCY_CONFLICT' || code === 'DRAFT_VALIDATION_FAILED' || code === 'DRAFT_EMPTY') {
+      pendingCreateIdempotency = null;
+    }
     if (mode === 'update' && code === 'PUBLISH_DRAFT_VERSION_CONFLICT') {
       draftConflictOpen.value = true;
       return;
     }
     actionError.value = (error as LocalError)?.local ? (error as Error).message : channelError(error);
   } finally {
-    savingDraft.value = false;
+    if (saveGen === composerGeneration) savingDraft.value = false;
   }
 }
 
@@ -2020,6 +2120,8 @@ function draftAssetToSelectedMedia(asset: PublishDraftAsset): SelectedMedia {
 }
 
 function applyDraftToComposer(draft: PublishDraft, mode: 'edit' | 'send') {
+  composerGeneration += 1;
+  pendingCreateIdempotency = null;
   clearAllMedia();
   draftUploadCache.clear();
   reviewed.clear();
@@ -2141,15 +2243,16 @@ async function loadDraftById(draftId: string, mode: 'edit' | 'send') {
   const controller = new AbortController();
   draftLoadAbort = controller;
   const seq = ++draftLoadSeq;
+  const loadGen = composerGeneration;
   loadingDraft.value = true;
   actionError.value = '';
   try {
     const draft = await channelsApi.drafts.get(draftId, { signal: controller.signal });
-    if (seq !== draftLoadSeq) return;
+    if (seq !== draftLoadSeq || loadGen !== composerGeneration) return;
     applyDraftToComposer(draft, mode);
     stripDraftQuery();
   } catch (error) {
-    if (seq !== draftLoadSeq || isAbortError(error)) return;
+    if (seq !== draftLoadSeq || loadGen !== composerGeneration || isAbortError(error)) return;
     actionError.value = channelError(error);
     stripDraftQuery();
   } finally {
@@ -2158,7 +2261,11 @@ async function loadDraftById(draftId: string, mode: 'edit' | 'send') {
 }
 
 function handleStartBlankComposer() {
+  if (editorLocked.value) return;
   const clearAll = () => {
+    draftLoadAbort?.abort();
+    draftLoadSeq += 1;
+    loadingDraft.value = false;
     resetAfterPublish();
     selected.value = connected.value.length === 1 ? [connected.value[0]!.id] : [];
   };
@@ -2211,7 +2318,7 @@ onBeforeRouteLeave(() => {
 watch(
   () => socialPublishQueue.pendingRecovery,
   (req) => {
-    if (!req) return;
+    if (!req || editorLocked.value) return;
     const applyRecovery = () => {
       const consumed = socialPublishQueue.consumeRecovery(req.seq);
       if (!consumed) return;
@@ -2247,7 +2354,16 @@ watch(
   ([isReady, rawDraftId, rawMode]) => {
     if (!isReady) return;
     const draftId = typeof rawDraftId === 'string' ? rawDraftId.trim() : '';
-    if (!draftId) return;
+    if (!draftId) {
+      // B2：查询参数被清除或切回普通发布页时，立即中止未完成的草稿导入
+      if (loadingDraft.value) {
+        draftLoadAbort?.abort();
+        draftLoadAbort = null;
+        draftLoadSeq += 1;
+        loadingDraft.value = false;
+      }
+      return;
+    }
     const mode: 'edit' | 'send' = rawMode === 'edit' ? 'edit' : 'send';
     if (!isDirty.value) {
       void loadDraftById(draftId, mode);
@@ -2309,6 +2425,7 @@ onUnmounted(() => {
       :subtitle="$t('gainosChannels.publishing.subtitle')"
     />
 
+    <Alert v-if="loadingDraft" :message="$t('gainosChannels.loading')" type="info" show-icon />
     <Alert v-if="notice" :message="notice" type="success" show-icon closable @close="notice = ''" />
     <Alert v-if="actionError && !confirming" :message="actionError" type="error" show-icon closable @close="actionError = ''" />
 
@@ -2404,7 +2521,7 @@ onUnmounted(() => {
                 :accounts="connected"
                 :selected-ids="selected"
                 :max-selection="selectionLimit"
-                :disabled="busy"
+                :disabled="editorLocked"
                 :is-disabled-account="targetDisabled"
                 @toggle="toggleAccount"
                 @select-all="selectAllAvailable"
@@ -2420,7 +2537,7 @@ onUnmounted(() => {
                   :options="reviewed.options.value"
                   :active="reviewed.active.value"
                   :edited="reviewed.edited.value"
-                  :disabled="busy || !selectedAccounts.length || panels.some((panel) => panel.customText)"
+                  :disabled="editorLocked || !selectedAccounts.length || panels.some((panel) => panel.customText)"
                   @choose="reviewed.choose"
                   @clear="reviewed.clear"
                 />
@@ -2445,7 +2562,7 @@ onUnmounted(() => {
                 <textarea
                   id="channel-publish-text"
                   v-model="text"
-                  :disabled="busy"
+                  :disabled="editorLocked"
                   rows="5"
                   class="pub-textarea"
                   :placeholder="$t('gainosChannels.publishing.sharedTextHint')"
@@ -2461,13 +2578,13 @@ onUnmounted(() => {
                 <div class="pub-field__head">
                   <span class="pub-label">{{ $t('gainosChannels.publishing.sharedMedia') }}</span>
                   <div class="flex items-center gap-2">
-                    <Button v-if="sharedMedia.length" size="small" type="link" danger :disabled="busy" @click="clearSharedMedia">
+                    <Button v-if="sharedMedia.length" size="small" type="link" danger :disabled="editorLocked" @click="clearSharedMedia">
                       {{ $t('gainosChannels.publishing.clearSharedMedia') }}
                     </Button>
-                    <Button size="small" :disabled="busy || sharedProbing" @click="sharedImageInputRef?.click()">
+                    <Button size="small" :disabled="editorLocked || sharedProbing" @click="sharedImageInputRef?.click()">
                       {{ $t('gainosChannels.publishing.uploadSharedImages') }}
                     </Button>
-                    <Button size="small" :disabled="busy || sharedProbing" @click="sharedVideoInputRef?.click()">
+                    <Button size="small" :disabled="editorLocked || sharedProbing" @click="sharedVideoInputRef?.click()">
                       {{ $t('gainosChannels.publishing.uploadSharedVideo') }}
                     </Button>
                     <input
@@ -2476,7 +2593,7 @@ onUnmounted(() => {
                       class="sr-only"
                       accept="image/jpeg,image/png,image/webp"
                       multiple
-                      :disabled="busy"
+                      :disabled="editorLocked"
                       @change="onSharedFileInput"
                     />
                     <input
@@ -2484,7 +2601,7 @@ onUnmounted(() => {
                       type="file"
                       class="sr-only"
                       accept="video/mp4"
-                      :disabled="busy"
+                      :disabled="editorLocked"
                       @change="onSharedFileInput"
                     />
                   </div>
@@ -2519,7 +2636,7 @@ onUnmounted(() => {
                           </GsTag>
                           {{ item.fileName }}
                         </span>
-                        <Button size="small" type="text" danger :disabled="busy" @click="removeSharedMediaAt(idx)">
+                        <Button size="small" type="text" danger :disabled="editorLocked" @click="removeSharedMediaAt(idx)">
                           {{ $t('gainosChannels.remove') }}
                         </Button>
                       </div>
@@ -2570,7 +2687,7 @@ onUnmounted(() => {
               <PlatformSettingsPanel
                 v-if="activePanel"
                 :panel="activePanel"
-                :busy="busy"
+                :busy="editorLocked"
                 :raw-custom-text="customText[activePanel.provider] ?? ''"
                 :raw-options="optionsFor(activePanel.provider)"
                 :has-shared-media="sharedMedia.length > 0"
@@ -2603,7 +2720,7 @@ onUnmounted(() => {
             :panels="panels"
             :total-targets="selectedAccounts.length"
             :can-review="canReview"
-            :busy="busy"
+            :busy="editorLocked"
             :drafts-available="draftsAvailable"
             :draft-mode="draftMode"
             :can-overwrite-draft="canOverwriteDraft"

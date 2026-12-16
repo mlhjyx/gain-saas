@@ -216,16 +216,15 @@ async function loadAccounts() {
 
 async function fetchDrafts(options: { append?: boolean; cursor?: null | string } = {}) {
   const append = options.append === true;
-  if (!append) {
-    listAbort?.abort();
-  }
+  listAbort?.abort();
   const controller = new AbortController();
-  if (!append) listAbort = controller;
+  listAbort = controller;
   const seq = ++listSeq;
   if (append) {
     loadingMore.value = true;
   } else {
     loading.value = true;
+    loadingMore.value = false;
   }
   listError.value = '';
   try {
@@ -257,7 +256,11 @@ function scheduleFilterReload(debounceMs = 0) {
     clearTimeout(filterTimer);
     filterTimer = null;
   }
+  // N3：筛选变化时立即中止包括「加载更多」在内的旧请求并递增序号，消除防抖窗口回填
   listAbort?.abort();
+  listAbort = null;
+  listSeq += 1;
+  loadingMore.value = false;
   nextCursor.value = null;
   if (debounceMs > 0) {
     filterTimer = setTimeout(() => {
