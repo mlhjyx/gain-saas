@@ -1,3 +1,4 @@
+import { ReplyAdviceStore } from './reply-advice.store.js';
 import { reconcileReplyConflict } from './reply-conflict.js';
 import { receivePurchaseMail } from '../purchases/purchase-mail.js';
 import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
@@ -241,6 +242,7 @@ export class OutreachIngestService {
     @Optional() private readonly followup?: FollowupMailLinksService,
     @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
+    @Optional() private readonly replyAdvice?: ReplyAdviceStore,
   ) {}
 
   async ingest(
@@ -477,7 +479,13 @@ export class OutreachIngestService {
           (kind === 'BOUNCE' && Boolean(dsn?.hard)),
       };
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
-      if (review) await lockOutreachReplyStop(tx, workspaceId);
+      const advice = this.replyAdvice;
+      const pendingMailbox = advice && opts.imap?.mailboxId && verifiedSender && reviewTarget &&
+        touch?.delivery && !review && kind === 'REPLY' && !automatic && !truncated &&
+        assessment?.excerpt && !assessment.excerptTruncated && !assessment.subjectOnly &&
+        !isPlainDeliveryNotice(email) && (classification === 'UNKNOWN' || classification === 'NEGATIVE' ||
+          classification === 'NEUTRAL') ? opts.imap.mailboxId : null;
+      if (review || pendingMailbox) await lockOutreachReplyStop(tx, workspaceId);
       const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
         await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId),
           kind === 'REPLY' && classification === 'UNKNOWN' && !review && isPlainDeliveryNotice(email));
@@ -500,6 +508,11 @@ export class OutreachIngestService {
             ...(draft.contactPointId ? [{ subjectKind: 'contact_point', subjectId: draft.contactPointId, role: 'context' }] : []),
           ]);
         messageId = recorded.messageId;
+      }
+      if (advice && pendingMailbox && reviewTarget && assessment?.excerpt && messageId) {
+        const start = await advice.enqueue(tx, workspaceId, reply.id, send.id, pendingMailbox,
+          reviewTarget, assessment.excerpt, this.prisma);
+        if (start) effects.push(start);
       }
       let recipientReviewId: string | undefined;
       if (review && reviewTarget) {
