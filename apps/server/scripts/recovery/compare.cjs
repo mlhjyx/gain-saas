@@ -13,7 +13,7 @@ const scope = {
     'workspace_bindings','channel_accounts','channel_device_sessions','publish_tasks','chat_platform_delivery_items','webhook_receipts'],
 }
 
-async function fingerprint(db,kind,workspaceId){
+async function fingerprint(db,kind,workspaceId,unbound=false){
   if(!Object.hasOwn(scope,kind))throw Error('UNKNOWN_STORE')
   const id=z.string().uuid().parse(workspaceId).toLowerCase()
   const schema=kind==='channels'?'channels':'public'
@@ -29,17 +29,23 @@ async function fingerprint(db,kind,workspaceId){
   if(v.ro!=='on'||!['repeatable read','serializable'].includes(v.level))throw Error('CONSISTENT_READ_REQUIRED')
   if(kind!=='channels' && !v.full_view && (v.ws!==id || v.role!==(kind==='saas'?'gain_saas_app':'app_user')))
     throw Error('RECOVERY_SCOPE_UNPROVED')
+  if(kind==='channels'){
+    const identity=await db.query("select to_regclass('channels.schema_migrations') is not null and to_regclass('public.workspace') is null as dedicated")
+    if(identity.rows[0]?.dedicated!==true)throw Error('INVALID_CHANNEL_STORE')
+  }
   const check=await db.query(kind==='channels'?
     'select workspace_id from channels.workspace_bindings where workspace_id=$1':
     'select id from public.workspace where id=$1::uuid',[id])
-  if(check.rowCount!==1)throw Error('MISSING_RECOVERY_WORKSPACE')
+  const empty=kind==='channels' && unbound===true
+  if(check.rowCount!==(empty?0:1))throw Error('MISSING_RECOVERY_WORKSPACE')
+  const tables=empty?[...scope.channels,'cleanup_requests','chat_messages']:scope[kind]
   if(kind==='channels'&&!v.full_view){
     const rls=await db.query("select row_security_active(c) as active from unnest($1::regclass[]) c",
-      [scope.channels.map(name=>'channels.'+name)])
+      [tables.map(name=>'channels.'+name)])
     if(rls.rows.some(r=>r.active))throw Error('CHANNEL_VISIBILITY_UNPROVED')
   }
   const hash=createHash('sha256').update(JSON.stringify({id,kind,version:1}))
-  for(const table of scope[kind]){
+  for(const table of tables){
     // The app role cannot read the encrypted outbox. Use the same scoped
     // status as the dispatch gate. A non-empty queue is never a release point.
     if(table==='outreach_global_suppression_pending' && !v.full_view){
@@ -55,14 +61,15 @@ async function fingerprint(db,kind,workspaceId){
       from (select encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex') as h
       from ${schema}.${table} r where r.${column}=$1) data`,[id])
     if(result.rowCount!==1||!result.rows[0].digest)throw Error('RECOVERY_SNAPSHOT_UNAVAILABLE')
+    if(empty && result.rows[0].n!=='0')throw Error('ORPHAN_CHANNEL_RECORDS')
     hash.update(JSON.stringify([table,result.rows[0].n,result.rows[0].digest]))
   }
   return hash.digest('hex')
 }
 
-async function checkpoint(clients,workspaceId){
+async function checkpoint(clients,workspaceId,channelUnbound=false){
   const stores={}
-  for(const k of Object.keys(scope))stores[k]=await fingerprint(clients[k],k,workspaceId)
+  for(const k of Object.keys(scope))stores[k]=await fingerprint(clients[k],k,workspaceId,channelUnbound)
   return createHash('sha256').update(JSON.stringify(stores)).digest('hex')
 }
 module.exports={fingerprint,checkpoint}

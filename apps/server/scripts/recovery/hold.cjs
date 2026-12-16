@@ -14,6 +14,7 @@ const schema = z.object({
 }).strict()
 const proof = z.object({
   incidentId:uuid, workspaceId:uuid, reviewer:z.string().trim().min(1).max(128),
+  channelUnbound:z.literal(true).optional(),
   cursor:z.literal('verified'), suppressions:z.literal('verified'), versions:z.literal('verified'),
   email:z.literal('verified'), publishing:z.literal('verified'), whatsapp:z.literal('verified'),
   unresolved:z.literal(0), checkpointSha256:z.string().regex(/^[0-9a-f]{64}$/), evidenceSha256:z.string().regex(/^[0-9a-f]{64}$/),
@@ -67,7 +68,7 @@ async function release(file, clients, record) {
   const p=proof.parse(record)
   // A trusted independent reference is required; do not derive it from the
   // restored candidate itself. A mismatch is never an instruction to patch a version.
-  if(await checkpoint(clients,p.workspaceId)!==p.checkpointSha256) throw Error('RECOVERY_POINT_MISMATCH')
+  if(await checkpoint(clients,p.workspaceId,p.channelUnbound)!==p.checkpointSha256) throw Error('RECOVERY_POINT_MISMATCH')
   const {blocked}=await inspectQueues({...clients,workspaceId:p.workspaceId})
   if (blocked) throw Error('UNRESOLVED_QUEUE')
   const state=await reconcileCursor({...clients,workspaceId:p.workspaceId,apply:false})
@@ -81,12 +82,23 @@ async function assertAllCleared(file, {saas,engine,channels}, inventory) {
   const expected = new Set(z.array(uuid).nonempty().parse(inventory))
   const before = fs.readFileSync(file,'utf8')
   const state = schema.parse(JSON.parse(before))
-  for(const [db,sql] of [[saas,'select id from public.workspace'],
-    [engine,'select id from public.workspace'],
-    [channels,'select workspace_id as id from channels.workspace_bindings']]){
+  const purged=new Set()
+  for(const [db,relation,sql] of [
+    [saas,'public.workspace', "select id, status='ARCHIVED' and status_note='PURGED' as purged from public.workspace"],
+    [engine,'public.workspace','select id from public.workspace'],
+    [channels,'channels.workspace_bindings','select workspace_id as id from channels.workspace_bindings']]){
+    const visibility=await db.query('select row_security_active($1::regclass) as filtered',[relation])
+    if(visibility.rows[0]?.filtered!==false)throw Error('RECOVERY_FULL_VIEW_REQUIRED')
     const rows = (await db.query(sql)).rows
-    for(const row of rows)expected.add(uuid.parse(row.id))
+    for(const row of rows){
+      const id=uuid.parse(row.id)
+      if(db===saas && row.purged===true)purged.add(id)
+      expected.add(id)
+    }
   }
+  // Purged SaaS tombstones cannot be served or replayed. Never infer a
+  // purge from a missing row, or excuse an ordinary archived workspace.
+  for(const id of purged)expected.delete(id)
   const cleared=new Set(state.clearedWorkspaceIds)
   if(state.phase!=='restricted'||cleared.size!==expected.size||
     [...expected].some(id=>!cleared.has(id))||before!==fs.readFileSync(file,'utf8'))
