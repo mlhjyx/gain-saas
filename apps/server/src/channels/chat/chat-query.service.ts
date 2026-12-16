@@ -434,7 +434,7 @@ export class ChatQueryService {
     const [attachments, deliveryItems, manualNotes, upstreamMessages, [conversationView]] = await Promise.all([
       this.repository.listAttachments(tenant.workspaceId, messageIds),
       this.repository.listDeliveryItemsForMessages(tenant.workspaceId, messageIds),
-      this.repository.listManualNotes(tenant.workspaceId, conversationId),
+      this.repository.listManualNotes(tenant.workspaceId, conversationId, tenant.userId),
       this.fetchUpstreamMessagesForPage(tenant.workspaceId, conversation, page).catch(() => []),
       this.buildConversationViews(tenant, [conversation]),
     ]);
@@ -1522,7 +1522,7 @@ export class ChatQueryService {
       const batch = await client.conversationMessages(
         context.accountId, context.token, Number(conversation.chatwoot_conversation_id), beforeId,
       );
-      if (batch.length === 0) break;
+      if (batch.length === 0) continue;
       for (const row of batch) {
         const id = positiveInteger(row.id);
         if (!id) continue;

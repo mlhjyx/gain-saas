@@ -28,6 +28,7 @@ import { ChatProvisioningRepository } from './chat-provisioning.repository.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
 import { ChatDeliveryRepository } from './chat-delivery.repository.js';
 import { ChatReadRepository } from './chat-read.repository.js';
+import { isPublicChatMessage } from './inbox-privacy.js';
 import { CHANNEL_CHATWOOT_CLIENT, ChatwootClient } from './chatwoot-client.js';
 
 const webhookSecretPurpose = 'channels:chat:webhook-secret';
@@ -407,7 +408,7 @@ export class ChatHooksService {
     const mapping = await this.repository.findInbox(workspaceId, inboxId);
     if (!mapping) return 'ignored';
     const status = typeof conversation?.status === 'string' ? conversation.status : 'open';
-    if (message?.private === true) return 'ignored';
+    if (message && !isPublicChatMessage(message)) return 'ignored';
     const lastActivity = toDate(conversation?.last_activity_at ?? message?.created_at);
     const projected = await this.repository.upsertConversation({
       workspaceId,

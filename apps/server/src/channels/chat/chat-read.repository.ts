@@ -2022,15 +2022,15 @@ export class ChatReadRepository {
     return rows;
   }
 
-  async listManualNotes(workspaceId: string, conversationId: string, limit = 100): Promise<ChatManualNoteRow[]> {
+  async listManualNotes(workspaceId: string, conversationId: string, actorUserId: string, limit = 100): Promise<ChatManualNoteRow[]> {
     const { rows } = await this.database.query<ChatManualNoteRow>(`
       SELECT id, conversation_id, actor_user_id, occurred_at, summary_cipher,
              reconciled_message_id, created_at
         FROM channels.chat_manual_notes
-       WHERE workspace_id = $1 AND conversation_id = $2
+       WHERE workspace_id = $1 AND conversation_id = $2 AND actor_user_id = $3
        ORDER BY occurred_at DESC, id DESC
-       LIMIT $3
-    `, [workspaceId, conversationId, limit]);
+       LIMIT $4
+    `, [workspaceId, conversationId, actorUserId, limit]);
     return rows;
   }
 

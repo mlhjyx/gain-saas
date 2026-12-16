@@ -1,3 +1,4 @@
+import { outgoingEnvelope } from './inbox-privacy.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { digest, draftReference } from '../../content-evidence/content-evidence.service.js';
@@ -458,7 +459,9 @@ function parsePayload(raw: unknown): ParsedCommandPayload {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw error(400, 'CHAT_COMMAND_INVALID', '请求体必须是对象');
   }
-  const record = raw as Record<string, unknown>;
+  const envelope = outgoingEnvelope.safeParse(raw);
+  if (!envelope.success) throw error(400, 'CHAT_COMMAND_INVALID', '外发消息包含不支持的字段或格式');
+  const record = envelope.data;
   const content = typeof record.content === 'string' ? record.content : '';
   if ([...content].length > MAX_TEXT_CODE_POINTS) {
     throw error(400, 'CHAT_COMMAND_TEXT_TOO_LONG', '文字超过 20000 字符');

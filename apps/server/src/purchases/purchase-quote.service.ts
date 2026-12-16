@@ -132,48 +132,38 @@ const COMMERCIAL_TERM_KEYS = [
   'paymentTerms',
 ] as const;
 
-type StructuredQuantityTerms = { min: string; max?: string; unit: string; note?: string };
-type StructuredPriceTerms = { unitPrice: string; totalPrice?: string; basis?: string; note?: string };
-type StructuredLeadTimeTerms = { value: number; unit: 'days' | 'business_days' | 'weeks'; startEvent: string };
+// Persisted JSON must satisfy the same closed contract as a new quote.
+const quantitySchema = createQuoteSchema.shape.quantityTerms.unwrap();
+const priceSchema = createQuoteSchema.shape.priceTerms.unwrap();
+const leadTimeSchema = createQuoteSchema.shape.leadTimeTerms.unwrap();
+type StructuredQuantityTerms = z.infer<typeof quantitySchema>;
+type StructuredPriceTerms = z.infer<typeof priceSchema>;
+type StructuredLeadTimeTerms = z.infer<typeof leadTimeSchema>;
 
-function isValidDecimalString(value: unknown): value is string {
-  return typeof value === 'string' && /^\d+(?:\.\d{1,6})?$/.test(value.trim());
-}
+const deliveryItemsSchema = z.array(z.object({
+  itemIndex: z.number().int(),
+  kind: z.string().optional(),
+  itemKind: z.string().optional(),
+  filename: z.string().nullish(),
+  status: z.string(),
+  platformMessageId: z.string().nullish(),
+  errorCode: z.string().nullish(),
+}));
 
 function isNonEmptyText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
 function hasValidQuantityTerms(raw: unknown): raw is StructuredQuantityTerms {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const q = raw as Record<string, unknown>;
-  return (
-    isValidDecimalString(q.min) &&
-    isNonEmptyText(q.unit) &&
-    (q.max === undefined || isValidDecimalString(q.max))
-  );
+  return quantitySchema.safeParse(raw).success;
 }
 
 function hasValidPriceTerms(raw: unknown): raw is StructuredPriceTerms {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const p = raw as Record<string, unknown>;
-  return (
-    isValidDecimalString(p.unitPrice) &&
-    (p.totalPrice === undefined || isValidDecimalString(p.totalPrice))
-  );
+  return priceSchema.safeParse(raw).success;
 }
 
 function hasValidLeadTimeTerms(raw: unknown): raw is StructuredLeadTimeTerms {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const l = raw as Record<string, unknown>;
-  return (
-    typeof l.value === 'number' &&
-    Number.isInteger(l.value) &&
-    l.value > 0 &&
-    l.value <= 3650 &&
-    (l.unit === 'days' || l.unit === 'business_days' || l.unit === 'weeks') &&
-    isNonEmptyText(l.startEvent)
-  );
+  return leadTimeSchema.safeParse(raw).success;
 }
 
 function listMissingCommercialTerms(source: {
@@ -211,16 +201,16 @@ function requireCompleteCommercialTerms(quote: Record<string, unknown>): void {
 }
 
 function requireQuoteModel(refs: unknown): void {
-  if (!Array.isArray(refs) || !refs.some((ref) => typeof ref === 'string' && ref.trim().length > 0)) {
+  if (!Array.isArray(refs) || !refs.length || !refs.every((ref) => typeof ref === 'string' && ref.trim().length > 0)) {
     conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '确认报价前请补充型号或产品，信息待核时可先保存草稿');
   }
 }
 
 function buildDefaultQuoteSummary(input: {
   modelOrOfferingRefs: string[];
-  quantityTerms: StructuredQuantityTerms;
+  quantityTerms: Pick<StructuredQuantityTerms, 'min' | 'max' | 'unit'>;
   currency: string;
-  priceTerms: StructuredPriceTerms;
+  priceTerms: Pick<StructuredPriceTerms, 'unitPrice' | 'totalPrice'>;
   incoterm: string;
   namedPlace: string;
   leadTimeTerms: StructuredLeadTimeTerms;
@@ -409,7 +399,7 @@ export class PurchaseQuoteService {
             channelAccountId: q.channelAccountId,
             recipientBindingHash: q.recipientBindingHash,
             termsComplete,
-            modelOrOfferingRefs: q.modelOrOfferingRefs,
+            modelOrOfferingRefs: createQuoteSchema.shape.modelOrOfferingRefs.safeParse(q.modelOrOfferingRefs).data ?? [],
             quantityTerms: hasValidQuantityTerms(q.quantityTerms) ? q.quantityTerms : null,
             currency: q.currency ?? null,
             priceTerms: hasValidPriceTerms(q.priceTerms) ? q.priceTerms : {},
@@ -421,7 +411,7 @@ export class PurchaseQuoteService {
             expired: q.validUntil.getTime() <= nowMs,
             specialDiscount: q.specialDiscount,
             specialDiscountReason: q.specialDiscountReason,
-            pendingFields: Array.isArray(q.pendingFields) ? q.pendingFields : [],
+            pendingFields: z.array(z.string()).safeParse(q.pendingFields).data ?? [],
             renderedSummary: q.renderedSummary,
             status: q.status,
             supersededById: q.supersededById,
@@ -443,7 +433,7 @@ export class PurchaseQuoteService {
               id: d.id,
               state: d.state,
               channelCommandId: d.channelCommandId,
-              deliveryItems: d.deliveryItemsJson,
+              deliveryItems: deliveryItemsSchema.safeParse(d.deliveryItemsJson).data ?? null,
               lastFailureCode: d.lastFailureCode,
               lastObservedAt: d.lastObservedAt?.toISOString() ?? null,
               deviceSubmittedAt: d.deviceSubmittedAt?.toISOString() ?? null,
@@ -527,9 +517,16 @@ export class PurchaseQuoteService {
     const canonicalSummary = termsComplete
       ? buildDefaultQuoteSummary({
           modelOrOfferingRefs: input.modelOrOfferingRefs,
-          quantityTerms: input.quantityTerms!,
+          quantityTerms: {
+            min: input.quantityTerms!.min,
+            max: input.quantityTerms!.max,
+            unit: input.quantityTerms!.unit,
+          },
           currency: input.currency!,
-          priceTerms: input.priceTerms!,
+          priceTerms: {
+            unitPrice: input.priceTerms!.unitPrice,
+            totalPrice: input.priceTerms!.totalPrice,
+          },
           incoterm: input.incoterm!,
           namedPlace: input.namedPlace!,
           leadTimeTerms: input.leadTimeTerms!,

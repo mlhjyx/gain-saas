@@ -1,3 +1,4 @@
+import { isPublicChatMessage, type PublicChatMessage } from './inbox-privacy.js';
 import { randomBytes } from 'node:crypto';
 
 export const CHANNEL_CHATWOOT_CLIENT = Symbol('CHANNEL_CHATWOOT_CLIENT');
@@ -152,6 +153,13 @@ export class ChatwootClient {
 
   async conversationMessages(
     accountId: number, token: string, conversationId: number, beforeId?: number,
+  ): Promise<PublicChatMessage[]> {
+    return (await this.messagePage(accountId, token, conversationId, beforeId)).filter(isPublicChatMessage);
+  }
+
+  // Keep the raw cursor private so an all-private page cannot hide older public messages.
+  private async messagePage(
+    accountId: number, token: string, conversationId: number, beforeId?: number,
   ): Promise<Record<string, unknown>[]> {
     const query = beforeId && Number.isSafeInteger(beforeId) && beforeId > 0 ? `?before=${beforeId}` : '';
     const body = await this.request(
@@ -163,15 +171,15 @@ export class ChatwootClient {
   /** 按消息 ID 在会话中定位；超出上游默认最新窗口时按上游 ID 游标向前读。 */
   async findMessageById(
     accountId: number, token: string, conversationId: number, messageId: number,
-  ): Promise<Record<string, unknown> | null> {
+  ): Promise<PublicChatMessage | null> {
     const seen = new Set<number>();
     let beforeId: number | undefined;
     for (let page = 0; page < 12; page += 1) {
-      const batch = await this.conversationMessages(accountId, token, conversationId, beforeId);
+      const batch = await this.messagePage(accountId, token, conversationId, beforeId);
       if (batch.length === 0) return null;
       for (const row of batch) {
         const id = positiveInteger(row.id);
-        if (id === messageId) return row;
+        if (id === messageId) return isPublicChatMessage(row) ? row : null;
       }
       const ids = batch.map((row) => positiveInteger(row.id)).filter((id): id is number => Boolean(id));
       if (ids.length === 0) return null;
