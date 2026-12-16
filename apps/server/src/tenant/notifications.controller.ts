@@ -26,11 +26,12 @@ const MEMBER_PERSONAL_TYPES = [
 ];
 const PERSONAL_TYPES = [...ADMIN_ONLY_PERSONAL_TYPES, ...MEMBER_PERSONAL_TYPES];
 
+const PRIVACY_REQUEST = 'outreach.reply.data_deletion';
 const HIDDEN_QUOTA_TYPES = ['WorkspaceQuotaWarning', 'WorkspaceQuotaExceeded'];
 
 function linkFor(type: string, refId: string | null): string | undefined {
   // P5：不依赖 refId 的类型先判，避免 refId 为空时被上面的 run 兜底吞掉。
-  if (type === 'outreach.reply.data_deletion' || type === 'outreach.recipient_review.pending') {
+  if (type === PRIVACY_REQUEST || type === 'outreach.recipient_review.pending') {
     return '/outreach?tab=replies';
   }
   if (type === PLANNER_RECOVERY_NOTIFICATION && refId) {
@@ -68,11 +69,15 @@ export class NotificationsController {
     };
   }
 
+  private sharedExclusions(tenant: TenantRequestContext): string[] {
+    return tenant.role === 'admin' ? PERSONAL_TYPES : [...PERSONAL_TYPES, PRIVACY_REQUEST];
+  }
+
   private accessibleNotifications(tenant: TenantRequestContext): Prisma.NotificationWhereInput {
     return {
       workspaceId: tenant.workspaceId,
       OR: [
-        { type: { notIn: PERSONAL_TYPES } },
+        { type: { notIn: this.sharedExclusions(tenant) } },
         this.personalNotifications(tenant),
       ],
     };
@@ -115,7 +120,7 @@ export class NotificationsController {
     const tenant = req.tenant!;
     const { shared, personal } = await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
       const shared = await tx.notification.updateMany({
-        where: { workspaceId: tenant.workspaceId, type: { notIn: [...HIDDEN_QUOTA_TYPES, ...PERSONAL_TYPES] }, readAt: null },
+        where: { workspaceId: tenant.workspaceId, type: { notIn: [...HIDDEN_QUOTA_TYPES, ...this.sharedExclusions(tenant)] }, readAt: null },
         data: { readAt: new Date() },
       });
       const personal = await tx.notification.updateMany({

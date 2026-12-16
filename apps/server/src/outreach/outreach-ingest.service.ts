@@ -384,7 +384,7 @@ export class OutreachIngestService {
         address && address !== sendRecipientEmail.trim().toLowerCase())) {
         return this.unmatched(
           tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND',
-          [], candidates, effects, true, false,
+          [], candidates, effects, Boolean(dsn), Boolean(arf),
         );
       }
       const senders = addresses(headerValues(email.headers, 'from'));
@@ -573,6 +573,17 @@ export class OutreachIngestService {
       const privacyRequest = !baseAutomatic && !dsn && !arf && verifiedSender &&
         (classification === 'DELETION_REQUEST' || requestsDataDeletion(email));
       if (privacyRequest) {
+        // Preserve the request even if the primary action was an opt-out and
+        // the administrator later clears the notification.
+        const action = 'outreach.reply.data_deletion_requested';
+        const detail = { kind, classification };
+        if (actor.kind === 'service') {
+          await recordServiceAudit(tx, actor, action, reply.id, 'mailbox_ingest', detail);
+        } else {
+          await tx.auditLog.create({ data: {
+            realm: 'tenant', actorId: actor.userId, workspaceId, action, target: reply.id, detail,
+          } });
+        }
         await tx.notification.create({ data: {
           workspaceId, type: 'outreach.reply.data_deletion', refId: reply.id,
           title: '收到资料删除请求，请核对原信并人工处理。系统未自动删除资料。',

@@ -685,8 +685,9 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   // A vacation sentence alone cannot silence a human request elsewhere in the message.
   // Ignore only absence-scoped instructions and automatic unsubscribe footer controls.
   const rest = own.replace(/(?:please )?(?:do not|don't) (?:contact|email) me (?:during my (?:leave|absence)|while i am away)|期间请勿联系|回复\s*stop\s*退订|reply stop to unsubscribe/giu, ' ');
-  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) && !deletionRequest(rest) &&
-    !complianceClauses({ ...email, subject: null, textBody: rest, htmlBody: undefined }).some(explicitStop);
+  const clauses = complianceClauses({ ...email, subject: null, textBody: rest, htmlBody: undefined });
+  return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) &&
+    !clauses.some(line => explicitStop(line) || deletionInstruction(line));
 }
 
 // 仅识别本人对本次来信的断言或举报动作。单独的 spam、投诉、产品质量异议均不足以停联。
@@ -847,7 +848,6 @@ function complianceClauses(email: ParsedEmail): string[] {
       .split(/(?:写道|原文|引用|示例|\b(?:wrote|reads|says|example|quoted text|footer))[ \t]*:[ \t]*\r?\n/u, 1)[0]!
       // Protect dots inside URLs, email addresses, abbreviations and numeric/ordinal dates before splitting sentences.
       .replace(/https?:\/\/\S{1,2048}|\bwww\.\S{1,2048}|[^\s@<>]{1,64}@[^\s@.<>]{1,63}(?:\.[^\s@.<>]{1,63}){1,8}/gu, (v) => v.replaceAll('.', '\u00b7'))
-      .replace(/\bwww\.\S{1,2048}/gu, v => v.replaceAll('.', '\u00b7'))
       .replace(/\b(art|abs|sec|no|nr|mr|ms|mrs|dr|prof)\.(?=\s*[\p{L}\d])/gu, '$1')
       .replace(/\b(\d{1,2})\.(\d{1,2})\.?/gu, '$1/$2')
       .replace(/\b(\d{1,2})\.(?=\s*(?:,|januar|februar|märz|maerz|april|mai|juni|juli|august|september|oktober|november|dezember)\b)/gu, '$1')
@@ -1003,8 +1003,22 @@ export function deletionRequest(line: string): boolean {
   return erase && personal && !MAILING_LIST.test(text);
 }
 
+function deletionInstruction(line: string): boolean {
+  if (deletionRequest(line)) return true;
+  // Split only following an independent contact refusal. This preserves
+  // "do not remove or delete my data" and conditional or quoted requests.
+  if (CONDITIONAL_OR_QUOTED.test(line) || REPORTED_SPEECH_RE.test(preferenceText(line))) return false;
+  const parts = line.split(/[,，、]|\s+(?:and|und|et|y|e|en)\s+|并且|并|同时/iu);
+  let refused = false;
+  for (const part of parts) {
+    if (refused && deletionRequest(part)) return true;
+    if (explicitStop(part)) refused = true;
+  }
+  return false;
+}
+
 export function requestsDataDeletion(email: ParsedEmail): boolean {
-  return complianceClauses({ ...email, subject: null }).some(deletionRequest);
+  return complianceClauses({ ...email, subject: null }).some(deletionInstruction);
 }
 
 function unwrapModalRequestQuestion(line: string): string {
