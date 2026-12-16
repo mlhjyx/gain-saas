@@ -47,10 +47,11 @@ _dmarc.<domain>.     TXT   "v=DMARC1; p=none; rua=mailto:dmarc@<domain>; ruf=mai
 核对命令（自助，只读，四项 `ready=true` 才算就绪）：
 
 ```bash
-# cwd=apps/server；检查 SPF/DKIM/DMARC/MX 并输出 JSON（任一域未就绪退出码 2）
-pnpm exec tsx src/scripts/outreach-domain-dns-check.ts try-gainos.com gainos-outreach.com
+# cwd=apps/server；检查 SPF/DKIM/DMARC/MX 并输出 JSON（任一域未就绪退出码 2，参数不合法退出码 1）
+# DKIM selector 以控制台为准；未传 --dkim-selector 时回退 OUTREACH_DKIM_SELECTOR，两者皆无则 DKIM 项恒为未就绪
+pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --dkim-selector google try-gainos.com gainos-outreach.com
 # 生成可直接粘贴到 DNS 服务商的记录模板（按本清单 §2，DMARC 阶段 1 生效）
-pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --template try-gainos.com
+pnpm exec tsx src/scripts/outreach-domain-dns-check.ts --template --dkim-selector google try-gainos.com
 ```
 
 ## 3. 信箱与暖场阶梯
@@ -82,8 +83,8 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 1. mail-tester 10/10（免费 3 次/24h）；
 2. 种子测试（GlockApps/InboxAlly 免费档起步）→ `POST /api/outreach/seed-tests` 记录；
 3. DMARC rua 连续 4 周无未知发送源；
-4. `GET /api/outreach/warmup/checklist` 显示 `seedFresh` / `inboxOk` / `spamOk` / `mailboxesOk` 四项全绿；
-5. 走进程级 SMTP 出口时，在 `.env` 配置 `OUTREACH_SMTP_HOST`、`OUTREACH_SMTP_PORT`、`OUTREACH_SMTP_USER`、`OUTREACH_SMTP_PASSWORD`、`OUTREACH_SMTP_FROM_ADDRESS`，把目标主机加入 `OUTREACH_SMTP_ALLOWED_HOSTS`（默认只放行回环 `127.0.0.1,localhost,::1`），并配置 DKIM（`OUTREACH_DKIM_DOMAIN` / `OUTREACH_DKIM_SELECTOR` / `OUTREACH_DKIM_PRIVATE_KEY_PATH`，私钥文件权限 `0600`）。
+4. `GET /api/outreach/warmup/checklist` 显示 `seedFresh` / `inboxOk` / `spamOk` / `mailboxesOk` 四项全绿（`checks.ok` 要求 `inboxOk`、`spamOk` 严格为 `true`；种子记录缺 `inboxPct` 或 `spamPct` 时为 `null`，不算合格）；
+5. 走进程级 SMTP 出口时，在 `.env` 配置 `OUTREACH_SMTP_HOST`、`OUTREACH_SMTP_PORT`、`OUTREACH_SMTP_USER`、`OUTREACH_SMTP_PASSWORD`、`OUTREACH_SMTP_FROM_ADDRESS`，把目标主机加入 `OUTREACH_SMTP_ALLOWED_HOSTS`（默认只放行回环 `127.0.0.1,localhost,::1`），并配置 DKIM（`OUTREACH_DKIM_DOMAIN` / `OUTREACH_DKIM_SELECTOR` / `OUTREACH_DKIM_PRIVATE_KEY_PATH`）。私钥须为普通文件且权限 `0600` 或更严；同组或其他用户有任何权限时传输层拒绝发送。
 
 ## 5. 发车次序（授权后）
 

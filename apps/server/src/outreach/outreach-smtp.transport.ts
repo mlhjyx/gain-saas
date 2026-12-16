@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { connect as netConnect, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import type { AppConfig } from '../config/configuration.js';
@@ -367,6 +367,26 @@ export function buildMimeMessage(input: {
 }
 
 /**
+ * 读取 DKIM 私钥文件：必须是普通文件且同组/其他用户无任何权限（0600/0400），否则拒绝发送。
+ * 对同一文件描述符先 fstat 再读取，避免检查与读取之间被替换。
+ */
+function readDkimPrivateKeyFile(path: string): string {
+  const fd = openSync(path, 'r');
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error('DKIM 私钥路径不是普通文件（OUTREACH_DKIM_PRIVATE_KEY_PATH），拒绝发送');
+    }
+    if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+      throw new Error('DKIM 私钥文件权限过宽，须为 0600 或更严（OUTREACH_DKIM_PRIVATE_KEY_PATH），拒绝发送');
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * 多租户 BYO + 兼容出口 SMTP 传输层（M9-PR2）：
  * - 优先使用调用方传入的租户 BYO 解密凭据（支持密码 PLAIN/LOGIN 与 Google/M365 XOAUTH2）；
  * - 强制 SSRF 校验（禁止连接内网/回环/元数据地址）与 STARTTLS/TLS；
@@ -427,7 +447,7 @@ export class SmtpOutreachTransport implements OutreachTransport {
     }
     let privateKeyPem = config.OUTREACH_DKIM_PRIVATE_KEY?.replace(/\\n/g, '\n');
     if (!privateKeyPem && config.OUTREACH_DKIM_PRIVATE_KEY_PATH) {
-      privateKeyPem = readFileSync(config.OUTREACH_DKIM_PRIVATE_KEY_PATH, 'utf8');
+      privateKeyPem = readDkimPrivateKeyFile(config.OUTREACH_DKIM_PRIVATE_KEY_PATH);
     }
     if (!privateKeyPem) {
       throw new Error('DKIM 缺少私钥（OUTREACH_DKIM_PRIVATE_KEY 或 _PATH），拒绝发送');

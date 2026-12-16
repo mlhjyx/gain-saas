@@ -186,7 +186,7 @@ const totalUnreadCount = computed(() =>
 
 // Failed outgoing message retry overrides (turns failed × into pending -> ✓ upon success)
 const retryingMessageId = ref<string | null>(null);
-const retriedVisualState = ref<Record<string, 'pending' | 'sent'>>({});
+const retriedVisualState = ref<Record<string, 'pending' | 'sent' | 'warning'>>({});
 
 // Modals & media preview
 const manualNoteModalOpen = ref(false);
@@ -297,6 +297,8 @@ watch(
   reviewed.identity,
   () => {
     drafts.clear();
+    retryingMessageId.value = null;
+    retriedVisualState.value = {};
     replyText.value = '';
     selectedFiles.value = [];
     rejectedFiles.value = [];
@@ -419,6 +421,11 @@ async function retryFailedMessage(message: ChatMessageView) {
   retriedVisualState.value = { ...retriedVisualState.value, [message.id]: 'pending' };
   guardError.value = null;
 
+  const markUncertain = () => {
+    retriedVisualState.value[message.id] = 'warning';
+    feedback.message.warning('重试结果待核，请核对原命令和手机记录，勿重复发送');
+  };
+
   try {
     const result = await chatApi.submitMessage(
       conversationId,
@@ -427,44 +434,39 @@ async function retryFailedMessage(message: ChatMessageView) {
     );
     if (key !== conversationKey()) return;
 
-    let succeeded = false;
-    let failedCode: string | null = null;
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 900));
       if (key !== conversationKey()) return;
       const status = await chatApi.commandStatus(result.commandId).catch(() => null);
+      if (key !== conversationKey()) return;
       if (!status) break;
-      const ds = status.deliveryStatus ?? status.status;
-      if (ds === 'submitted_to_device' || ds === 'submitted' || ds === 'sent' || ds === 'delivered') {
-        succeeded = true;
-        break;
-      }
-      if (ds === 'failed' || ds === 'action_required') {
-        failedCode = status.errorCode ?? null;
-        break;
-      }
-      if (ds === 'result_unknown' || ds === 'partially_submitted') {
+      if (hasUncertainOrPartialDelivery(status.status, status.deliveryStatus, status.deliveryItems)) {
         command.value = status;
         break;
       }
+      const ds = status.deliveryStatus ?? status.status;
+      if (ds === 'submitted_to_device' || ds === 'submitted' || ds === 'sent' || ds === 'delivered') {
+        retriedVisualState.value[message.id] = 'sent';
+        feedback.message.success('消息已重新发送');
+        await loadMessages(conversationId, { mode: 'incremental' });
+        return;
+      }
+      if (ds === 'failed' || ds === 'action_required') {
+        delete retriedVisualState.value[message.id];
+        feedback.message.error(status.errorCode ? `重试发送失败（${status.errorCode}）` : '重试发送失败，请稍后再试');
+        return;
+      }
     }
-
-    if (succeeded) {
-      retriedVisualState.value = { ...retriedVisualState.value, [message.id]: 'sent' };
-      feedback.message.success('消息已重新发送');
-      await loadMessages(conversationId, { mode: 'incremental' });
-    } else {
-      const next = { ...retriedVisualState.value };
-      delete next[message.id];
-      retriedVisualState.value = next;
-      feedback.message.error(failedCode ? `重试发送失败（${failedCode}）` : '重试发送失败，请稍后再试');
-    }
+    markUncertain();
   } catch (errorValue) {
-    if (key !== conversationKey()) return;
-    const next = { ...retriedVisualState.value };
-    delete next[message.id];
-    retriedVisualState.value = next;
+    if (key !== conversationKey() || retriedVisualState.value[message.id] === 'sent') return;
     const structured = extractChatGuardError(errorValue);
+    const statusCode = (errorValue as { response?: { status?: number } })?.response?.status;
+    if (!structured && (!statusCode || statusCode >= 500 || statusCode === 408)) {
+      markUncertain();
+      return;
+    }
+    delete retriedVisualState.value[message.id];
     if (structured) {
       guardError.value = structured;
       replyText.value = content;
@@ -637,8 +639,11 @@ async function selectConversation(conversationId: string, navigate = true) {
     useQuoteAttachments.value = false;
     guardError.value = null;
     command.value = null;
+    // 切走时仍可能已受理。返回原会话不能将待核结果重新显示为可重试。
+    if (retryingMessageId.value && retriedVisualState.value[retryingMessageId.value] === 'pending') {
+      retriedVisualState.value[retryingMessageId.value] = 'warning';
+    }
     retryingMessageId.value = null;
-    retriedVisualState.value = {};
     multiSelectMode.value = false;
     multiSelectedMessageIds.value = [];
     hasNewMessagesBelow.value = false;

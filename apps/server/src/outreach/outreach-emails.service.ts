@@ -642,10 +642,12 @@ export class OutreachEmailsService {
         await lockFollowupProjection(tx, tenant.workspaceId);
 
         // M13：同一保存意图的重试按 clientRequestId 幂等返回原草稿，防止网络丢响应产生重复可发邮件。
+        // 幂等键限定本人（actor），他人的 clientRequestId 不得命中并读取其草稿。
         if (clientRequestId) {
           const existingCreatedEvent = await tx.outreachBatchEvent.findFirst({
             where: {
               workspaceId: tenant.workspaceId,
+              actor: tenant.userId,
               type: 'BATCH_CREATED',
               detail: { path: ['clientRequestId'], equals: clientRequestId },
             },
@@ -697,6 +699,15 @@ export class OutreachEmailsService {
               const withAtt = this.batches.attachDraftAttachments(decrypted);
               const enriched = this.batches.attachDraftDispatchMeta(withAtt, sends);
               const d = enriched.drafts[0]!;
+              // 与列表口径一致按角色、写权、绑定与批次态计算权限位；已离开 DRAFT 的条目交由列表刷新给出。
+              const isEditableDraft = existingBatch.status === 'DRAFT' && d.status === 'DRAFT';
+              const canWriteThisDraft =
+                tenant.role === 'admin'
+                  ? !(d.visibility === 'private' && d.createdBy && d.createdBy !== tenant.userId)
+                  : d.visibility === 'private' && d.createdBy === tenant.userId;
+              const isBound = Boolean(d.followupTouch);
+              const approvalRequired = Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED);
+              const writableBoundDraft = isEditableDraft && isBound && canWriteThisDraft;
               return {
                 idempotentHit: true,
                 email: {
@@ -705,10 +716,11 @@ export class OutreachEmailsService {
                   batchName: existingBatch.name,
                   batchStatus: existingBatch.status,
                   batchDraftCount: existingBatch.drafts.length,
-                  canEdit: existingBatch.status === 'DRAFT' && d.status === 'DRAFT',
-                  canDelete: existingBatch.status === 'DRAFT' && d.status === 'DRAFT',
-                  canSelectForSend: !this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED,
-                  canSelectForSubmit: Boolean(this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED),
+                  canEdit: isEditableDraft && canWriteThisDraft,
+                  canDelete: isEditableDraft && canWriteThisDraft,
+                  canSelectForSend: tenant.role === 'admin' && !approvalRequired && writableBoundDraft,
+                  canSelectForSubmit:
+                    writableBoundDraft && (approvalRequired || tenant.role === 'member'),
                   canReopenBatch:
                     existingBatch.status === 'DECLINED' || existingBatch.status === 'EXPIRED',
                 },
@@ -912,10 +924,7 @@ export class OutreachEmailsService {
       await lockOutreachBatch(tx, tenant.workspaceId, existing.batchId);
       await this.batches.requireDraftableBatchTx(tx, tenant, existing.batchId);
 
-      const deleted = await tx.outreachDraft.deleteMany({
-        where: { id: draftId, batchId: existing.batchId, workspaceId: tenant.workspaceId },
-      });
-      if (deleted.count === 0) notFound();
+      await this.batches.deleteDraftInTx(tx, tenant, existing.batchId, draftId);
 
       const [remainingDrafts, sendCount, approvalCount, createdEvent] = await Promise.all([
         tx.outreachDraft.count({ where: { workspaceId: tenant.workspaceId, batchId: existing.batchId } }),

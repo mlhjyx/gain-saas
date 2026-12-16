@@ -250,7 +250,7 @@ async function confirmPlan(): Promise<void> {
   planBusy.value = true;
   operationError.value = null;
   try {
-    await gainosApi.confirmQueryPlan(plan.id);
+    await gainosApi.confirmQueryPlan(plan.id, plan.version);
     notifyChainChanged();
     feedback.message.success($t('gainos.findBuyers.planConfirmed'));
     if (planProfile.value?.id === plan.icpId) await loadPlans(plan.icpId);

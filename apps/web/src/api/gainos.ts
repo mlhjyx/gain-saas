@@ -1978,8 +1978,8 @@ export const gainosApi = {
     ),
   createQueryPlan: (icpId: string, attemptId?: string) =>
     requestClient.post<QueryPlan>(`/icps/${icpId}/query-plans`, attemptId ? { attemptId } : {}),
-  confirmQueryPlan: (planId: string) =>
-    requestClient.post<QueryPlan>(`/query-plans/${planId}/confirm`, {}),
+  confirmQueryPlan: (planId: string, expectedVersion: number) =>
+    requestClient.post<QueryPlan>(`/query-plans/${planId}/confirm`, {}, { params: { expectedVersion } }),
   executeQueryPlan: (planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<{ runId: string; status: string }>(
       `/query-plans/${planId}/execute`,

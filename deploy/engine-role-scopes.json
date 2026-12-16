@@ -1,0 +1,19 @@
+{
+  "saas-admin": [
+    "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:event:ack",
+    "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
+    "contact-discovery:read", "profile:write:formal", "claims:review:formal"
+  ],
+  "saas-outreach-reader": ["outreach:dnc:read"],
+  "saas-member": [
+    "outreach:dnc:read", "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
+  ],
+  "saas-discovery-reconciler": ["acquisition:admission:read"],
+  "saas-event-consumer": [
+    "acquisition:read", "personal-data:read", "acquisition:event:ack"
+  ],
+  "saas-outcome-writer": ["outreach:outcome:write"],
+  "saas-ops": [
+    "ops:read", "ops:write"
+  ]
+}

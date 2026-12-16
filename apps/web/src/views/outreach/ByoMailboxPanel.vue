@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 import { computed, onMounted, ref } from 'vue';
 
 import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Switch } from 'ant-design-vue';
@@ -239,7 +240,7 @@ async function verifyDomain(domain: SenderDomainView): Promise<void> {
 
 async function copyRecordValue(value: string): Promise<void> {
   try {
-    await navigator.clipboard.writeText(value);
+    await copyToClipboard(value);
     feedback.message.success($t('outreach-byo.copiedSuccess'));
   } catch {
     feedback.message.info(value);

@@ -731,6 +731,8 @@ const createOfferingOptions = computed(() => {
 watch([createOpen, selectedCompanyId], ([open, companyId], [, prevCompanyId]) => {
   if (open) {
     if (companyId !== prevCompanyId) {
+      createBuyerRoles.value = [];
+      createScenario.value = '';
       selectedCreateOfferingIds.value = [];
       createProductLines.value = '';
     }
@@ -773,7 +775,7 @@ function openCreate(presetCompanyId?: string): void {
   const defaultId =
     (typeof presetCompanyId === 'string' && presetCompanyId) ||
     activeCompanyFilter.value ||
-    orderedCompanies.value[0]?.id ||
+    (orderedCompanies.value.length === 1 ? orderedCompanies.value[0]?.id : '') ||
     '';
   selectedCompanyId.value = defaultId;
   createName.value = '';

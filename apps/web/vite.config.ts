@@ -54,12 +54,13 @@ export default defineConfig(async () => {
         include: ['@gain-saas/shared'],
       },
       server: {
+        host: '127.0.0.1',
         proxy: PREVIEW_PROXY,
       },
       // 预发（5666）= 生产构建 + 同一套 /api 代理：冷加载是单个打包产物，
       // 不再有 dev 的数百个模块请求；行为与线上一致（含 tailwind 类名）。
       preview: {
-        host: true,
+        host: '127.0.0.1',
         proxy: PREVIEW_PROXY,
       },
     },

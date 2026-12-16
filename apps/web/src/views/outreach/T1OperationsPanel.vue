@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 /**
  * Phase 3 Track 3C — T1 发信运维与合规工作台：
  * 集中承载发信健康与退信熔断、SPF/DKIM/DMARC/MX 域名体检、周预热清单、
@@ -86,7 +87,7 @@ async function copyDnsTemplate(): Promise<void> {
   const text = dnsResult.value?.template ?? '';
   if (!text) return;
   try {
-    await navigator.clipboard.writeText(text);
+    await copyToClipboard(text);
     feedback.message.success($t('gainos.outreach.t1.dnsCopied'));
   } catch {
     /* 剪贴板权限被拒时静默降级 */

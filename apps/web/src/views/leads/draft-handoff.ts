@@ -296,6 +296,8 @@ export function consumeOutreachComposeHandoff(
         parsed.recipientKind === 'contact' || parsed.recipientKind === 'company_channel'
           ? parsed.recipientKind
           : undefined,
+      // 仅透传布尔 true；该标记只用于提示，接收端仍按 canDraftOutreach 独立重验，不作授权依据。
+      ...(parsed.internalDraft === true ? { internalDraft: true } : {}),
       subject: typeof parsed.subject === 'string' ? parsed.subject : '',
       body: typeof parsed.body === 'string' ? parsed.body : '',
       createdAt: parsed.createdAt,

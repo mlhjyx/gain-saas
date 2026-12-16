@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { copyText as copyToClipboard } from '#/utils/clipboard';
 import ContactReview from './contact-review.vue';
 import { pendingImagePoint } from '#/api/gainos';
 import CompanyReviewList from './company-review-list.vue';
@@ -755,7 +756,7 @@ const recommendedText = computed(() =>
 async function copyText(text: string): Promise<boolean> {
   if (!text.trim()) return false;
   try {
-    await navigator.clipboard.writeText(text);
+    await copyToClipboard(text);
     return true;
   } catch {
     return false;

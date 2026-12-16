@@ -639,6 +639,10 @@ export class EventConsumerService implements OnModuleInit {
             : status === 'CANCELLED'
               ? 'DiscoveryRunCancelled'
               : 'DiscoveryRunCompleted';
+      const stats = isObject(payload.stats) ? payload.stats : {};
+      const streaming = isObject(stats.streaming) ? stats.streaming : {};
+      const stages = isObject(streaming.stages) ? streaming.stages : {};
+      const enriching = isObject(stages.l2TopKEnrich) && stages.l2TopKEnrich.status === 'running';
       const title =
         status === 'PARTIAL'
           ? '寻源任务部分完成，已产出的线索可以先去判断'
@@ -646,7 +650,9 @@ export class EventConsumerService implements OnModuleInit {
             ? '寻源任务未完成，查看原因后调整目标买家'
             : status === 'CANCELLED'
               ? '寻源任务已停止，已完成部分的线索保留'
-              : '寻源任务已完成，线索已就绪';
+              : enriching
+                ? '已找到候选买家，仍在补充联系人信息'
+                : '寻源任务已完成，线索已就绪';
       const titleEn =
         status === 'PARTIAL'
           ? 'The discovery task partially finished — judge the leads produced so far'
@@ -654,7 +660,9 @@ export class EventConsumerService implements OnModuleInit {
             ? 'The discovery task did not finish — check the reason and adjust the target customer profiles'
             : status === 'CANCELLED'
               ? 'The discovery task was stopped — leads from the finished part are kept'
-              : 'The discovery task finished — leads are ready';
+              : enriching
+                ? 'Buyer candidates are available. Contact enrichment is still running.'
+                : 'The discovery task finished — leads are ready';
       await this.notify(tx, workspaceId, notificationType, runId, title, titleEn);
       return;
     }

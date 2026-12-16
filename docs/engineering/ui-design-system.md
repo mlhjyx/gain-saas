@@ -6,23 +6,14 @@
 
 ## 1. 唯一实现路径
 
-- 交互组件一律使用 **ant-design-vue 4.x**（Button/Input/Select/Form/Table/Modal/Drawer/Tabs/Steps/Alert/Tag/Empty/Skeleton…）。
-- 页面不允许再新增自定义按钮/输入/表格/弹层类；确需组合时使用 `apps/web/src/components/gainos/ui/` 下的 `Gs*` 薄封装（`GsAlert` / `GsBulkActionBar` / `GsCard` / `GsDrawer` / `GsEmpty` / `GsKeyValue` / `GsModal` / `GsPage` / `GsRadar` / `GsSegmented` / `GsSelect` / `GsStat` / `GsStatusIcon` / `GsTable` / `GsTag` / `GsToolbar`）。
-- 封装内部必须 `import { Card, Tag, Empty, Modal, Table, Statistic } from 'ant-design-vue'` 后用 PascalCase 组件；**禁止写 `<a-card>`/`<a-tag>` 字符串标签**——本应用没有全局注册 AntDV，字符串标签会渲染成无样式自定义元素（卡片 0 padding、标题/标签丢失）。
-- 页面级 `<style scoped>` 目标为 0 行；布局用 `a-row/a-col/a-space/a-flex`，视觉全部来自 token。
-- 主题唯一来源：`app.vue` 的 `ConfigProvider`（`GS_BRAND` + `componentTokens`）。禁止在页面里写 `.ant-* { … !important }`。
-- **antdv ≠ antd（React）**：按 Vue 版的 API 写。`Dropdown` 没有 `menu` 属性，菜单必须走 `#overlay` 插槽 + `<Menu :items @click>`
-  （传 `:menu` 不报错，但会弹出一个空层，表现为「点了没反应」）。`MenuInfo` 类型未导出，用 `Parameters<MenuProps['onClick']>[0]` 取。
-- **Cascade layer 陷阱**：Tailwind v4 的工具类在 `@layer` 里，antd 的 cssinjs 样式不在——同一个属性上 antd 永远赢。
-  所以宽度、外边距这类布局工具类要写在**普通 div** 上，不要直接挂在 antd 组件根节点
-  （实例：`-mt-12` 挂在 `a-card` 上被 `.ant-card{margin:0}` 吃掉；`w-[240px]` 挂在带 prefix 的 `a-input` 上被 `.ant-input-affix-wrapper{width:100%}` 吃掉）。
-- 反馈（成功/失败提示、确认框、顶部通知）一律走 `apps/web/src/feedback.ts`（`App.useApp()` 上下文），不使用静态 `message/notification/Modal.confirm`，不使用 `window.confirm/alert`。
+复用 [GainOS 组件](../../apps/web/src/components/gainos/ui) 和 Ant Design Vue。[界面检查器](../../scripts/check-web-conventions.mjs) 的 `--rules` 列出范围、错误与告警。视觉层级、内容取舍和交互结果仍需在实际页面验收。
+布局间距放在普通容器上，避免组件自带样式覆盖。
 
 ## 2. 字阶
 
 | 用途 | 字号 | 字重 | 说明 |
 |---|---|---|---|
-| 页面标题 H1 | 28px（渐变页头）/ 20px（素净页头） | 600 | 一屏一个，位于 `GsPage` |
+| 页面标题 H1 | 见 [GsPage](../../apps/web/src/components/gainos/ui/gs-page.vue) | 随组件 | 一屏一个 |
 | 分区标题 | 16px | 600 | 卡片组/区块标题 |
 | 正文与控件 | 14px | 400 | antd `fontSize` 默认 |
 | 表格正文 | 13px | 400 | `GsTable` 默认 |
@@ -33,8 +24,6 @@
 
 - 间距刻度：4 / 8 / 12 / 16 / 24 / 32（`--gs-space-*`）。
 - 页面：内容区左右 `--gs-page-pad`（clamp 20–32px，桌面 32px），最大宽度 `--gs-page-max`（1280px）；列表页卡片间距 12px，详情页 16px。
-- **渐变页头**（`GsPage` 默认形态）：通栏 `--gs-hero-tint → --gs-hero-tint-soft → 透明` 的品牌蓝极浅渐变 + 右侧装饰插画（内联 SVG，颜色走 `--gs-hero-*`）；
-  页头底部预留 64px 淡出区，**紧随其后的第一块面板包一层普通 div `-mt-12 relative z-[1]` 上移压进渐变**。设置类页面用 `:hero="false"`。
 - 画布：`--background-deep` = `220 30% 97.6%`（近白微蓝），比纯灰更轻，白卡靠「环 + 投影」分层；暗色画布 `0 0% 7%`，暗色侧栏 `0 0% 12%`（纯中性，覆盖 Vben 自带的蓝调值）。
 - 栅格：12 列；桌面卡片最小宽度 280px；窄屏单列。
 
@@ -64,11 +53,7 @@
 
 ## 8. 反馈与弹层
 
-- 成功：`feedback.message.success`（3s 自动消失）。
-- 可恢复失败：`feedback.message.error`；页面级持久错误：`ErrorNotice`（a-alert，保留「发生了什么/为什么/怎么办 + 技术详情」三层）。
-- 确认：`feedback.confirm`，危险操作显式指定 danger；行内危险操作 `a-popconfirm`。
-- 顶部通知：`feedback.notification.*`（暗色自动取 token）。
-- Modal：10px 圆角，页脚右对齐「取消 / 确认」，危险操作用 `danger`。
+使用[统一反馈](../../apps/web/src/feedback.ts)。短暂操作失败允许用户重试。持续影响页面的错误要说明发生了什么、原因和恢复操作。危险操作需明确后果和取消入口。
 - 接口没有三层文案时（网关 5xx、断网、超时、引擎透传的裸报错），按状态码给本语言的说明（`gainos.errors.*`，5xx 带状态码），
   英文原文只进「技术详情」，不当标题。规则在 `apps/web/src/api/failure-copy.ts`，页面报错块和右上角的全局提示共用（2026-11-26）。
 - 按钮式的操作结果（如「从档案生成事实草稿」）用轻提示；随后的列表刷新原地更新，不进加载态。
@@ -84,8 +69,7 @@
 - 测试锚点统一 `data-gs="<area>"`（如 `data-gs="lead-card"`、`data-gs="queue-toolbar"`）；
   旧的 `.wk__*/.ld__*/.cp__*` 等页面类名不保留。
 - 错误三层块必须保留 `.error-notice__details summary` 的「技术详情」折叠。
-- 复制到剪贴板统一走 `apps/web/src/utils/clipboard.ts` 的 `copyText`：用内网 IP 或 http:// 打开时浏览器不提供
-  `navigator.clipboard`，直接调用会静默失败；`copyText` 会退回老办法，仍失败时抛错，由调用方提示用户（2026-11-26）。
+- [复制](../../apps/web/src/utils/clipboard.ts)失败时提供手动选择入口。
 
 ## 11. 判定结果（C1–C5）的展示契约（2026-11-23）
 
@@ -105,12 +89,10 @@
   缺失评分维度按[界面设计准则的图表规则](ui-design-guidelines.md#31-信息架构与组件)呈现；`scores` 的八维明细作为补充卡片保留。
 - 红线：`C1_MATERIAL`、`reasonCodes`、`judge-aggregate`、裸枚举不得出现在可见文本中。
 
-## 12. 渐变页头、药丸页签与名录卡片（2026-11-24，参考商业名录页）
+## 12. 页头、页签与名录卡片
 
 ### 12.1 页头与步骤面板
-- `GsPage`：H1 28/600 + 副标题 13px；无 `#actions` 时右侧画装饰插画，有操作按钮时不画（避免重叠）。
-- 主链路进度统一在左侧栏底部的进度芯片（`components/gainos/flow-progress-bar.vue`，见 §18）里渲染，页面内不再各自放步骤条。
-- 当前步统一由 `apps/web/src/composables/use-main-chain-progress.ts` 计算：第 1 步看有没有确认过的公司档案，第 2 步看有没有生效中的买家画像，第 3–5 步用 `utils/acquisition-step.ts`（最新方案与最近一次寻源）。页面不用各算一份。
+主流程进度放在侧栏，避免各页面重复推算。见[进度计算](../../apps/web/src/composables/use-main-chain-progress.ts)。
 
 ### 12.2 药丸页签（`GsSegmented`）
 - 文字项 13/500 + 计数；选中项 = `--gs-accent-soft` 浅蓝药丸 + `--gs-accent-fg` 文字，无下划线。
@@ -228,10 +210,6 @@
 - 主档案 KPI、页脚入口与关联公司卡入口都会切换视图并滚动定位到工作台；从关联公司进入时显示「返回主档案」，事实计数只对当前选中的公司生效，避免沿用上一家的数字。
 - 分段视图标签不带计数：「企业事实 0」会被读成「没有事实」，其实那个 0 是待确认数。各状态的数量放在清单自己的页签上（待确认 / 已通过 / 未采用）。事实都审完、画像还没建时，主档案不再显示「下一步」标签和说明，只留「档案已就绪」和「设定买家画像」按钮。
 
-### 16.5 页头识别
-- `GsPage` 的 `art` 按页面语义提供不同插画与极浅底纹：买家线索=靶心/点阵，找买家=地球/同心圆，公司档案=楼宇/网格；
-  不再让三个列表页共用同一张通用插画。设置类页面仍可用 `:hero="false"` 的素净页头。
-
 ## 17. 买家画像的用词（2026-11-26）
 
 用户实测反馈：画像里的小标题读不懂（痛点、触发信号、排除条件、价值主张、买家委员会），「目标公司属性」里混着英文字段名，
@@ -239,7 +217,7 @@
 
 ### 17.1 页面与概念
 - 「目标客户画像」全站统一叫**「买家画像」**：页面与菜单标题、各页文案、共享词表（`glossary.ts` 的 `icp`、`NAV.findBuyers`）一起改，不留第二个叫法。路由仍是 `/find-buyers`。
-- 侧栏按 `apps/web/src/composables/use-menu-groups.ts` 分为 3 组：总览（工作台、成效复盘、通知）、获客与筛选（企业档案、买家画像、寻源记录、买家线索）、触达与转化（外发与战役、商机管线），底部保留「设置」直达 `/settings/account`。
+- 分组及顺序见[侧栏菜单](../../apps/web/src/composables/use-menu-groups.ts)。
 - 「找买家」只在表示动作时保留（「开始找买家」「后续找买家」），不再当页面名。
 
 ### 17.2 画像的五个板块
@@ -270,4 +248,4 @@
 - `components/gainos/flow-progress-bar.vue` 嵌入左侧栏底部（设置入口上方），不再用 `position: fixed` 横穿主内容区底部；`--gs-flow-bar-h` 归零，释放正文垂直空间。
 - 展开侧栏展示单行轻芯片（`主流程 · 第 N/5 步 · <当前步>`），折叠窄栏为图标按钮；点击弹出 `Popover` 展示 5 个可点击步骤按钮（当前步 `aria-current="step"`，「等待寻源」有最近一次运行时直达 `/runs/:id`，否则去任务列表）。
 - 命名：五步是「完善档案 / 设定买家画像 / 确认寻源方案 / 等待寻源 / 判断线索」。主流程页面上不要再放和某一步同名的按钮。
-- 进度数据：`composables/use-main-chain-progress.ts`（模块级共享状态）。挂载时取数、每 30 秒刷新、路由变化时刷新；关键操作成功后页面调用 `notifyChainChanged()`（新建或激活画像、确认方案、发起寻源、确认档案、审批事实）。至少取到一次数据才显示。
+- 关键操作完成后通知共享进度状态更新。

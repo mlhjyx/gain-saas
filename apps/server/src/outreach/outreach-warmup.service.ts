@@ -73,11 +73,8 @@ export class OutreachWarmupService {
             inboxOk,
             spamOk,
             mailboxesOk,
-            ok:
-              seedFresh &&
-              inboxOk !== false &&
-              spamOk !== false &&
-              mailboxesOk,
+            // 种子测试缺 inboxPct/spamPct 时视为未验证，不得判为合格（缺测不全绿）。
+            ok: seedFresh && inboxOk === true && spamOk === true && mailboxesOk,
           },
         });
       }

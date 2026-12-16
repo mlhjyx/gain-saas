@@ -329,9 +329,13 @@ async function onQuoteFilesSelected(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = Array.from(input.files ?? []);
   if (!files.length) return;
+  const conversationId = props.conversation.id;
+  const seq = projectsRequestSeq;
   const { accepted, rejected } = await evaluateAttachmentsAppend(formAttachments.value, files, {
     allowedMimes: SUPPORTED_QUOTE_MIME_TYPES,
   });
+  // 切换会话、重开报价表单后，旧表单的文件读取结果全部丢弃。
+  if (!createOpen.value || seq !== projectsRequestSeq || conversationId !== props.conversation.id) return;
   formAttachments.value = [...formAttachments.value, ...accepted];
   if (rejected.length) {
     formRejectedAttachments.value = [...formRejectedAttachments.value, ...rejected];

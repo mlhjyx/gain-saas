@@ -353,6 +353,9 @@ const schema = z.object({
   // 校验客户端证书的 CA（机器客户端 CA）；缺省回退到 R4_TLS_CA_FILE
   R4_MTLS_CA_FILE: z.string().optional(),
 }).superRefine((data, ctx) => {
+  if (data.NODE_ENV === 'development' && !['localhost', '127.0.0.1', '::1'].includes(data.HOST)) {
+    ctx.addIssue({ code: 'custom', path: ['HOST'], message: '开发服务仅允许回环监听' });
+  }
   if (data.OUTREACH_BYO_DOH_PROVIDER !== 'off'
     && (data.OUTREACH_BYO_ALLOW_PRIVATE_HOSTS || !data.OUTREACH_SMTP_TLS_REJECT_UNAUTHORIZED)) {
     ctx.addIssue({

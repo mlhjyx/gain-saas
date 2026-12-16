@@ -79,28 +79,7 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 ## 2. 角色 → scope 映射（引擎 `AUTH_ROLE_SCOPE_MAP_JSON`）
 
-引擎按 token 的 `roles` claim 查闭合词表映射授 scope；未登记角色拒绝。在现有 JSON 上合并：
-
-```json
-{
-  "saas-admin": [
-    "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:event:ack",
-    "acquisition:label:write", "acquisition:identity:review", "acquisition:export", "compliance:manage",
-    "contact-discovery:read", "profile:write:formal", "claims:review:formal"
-  ],
-  "saas-outreach-reader": ["outreach:dnc:read"],
-  "saas-member": [
-    "outreach:dnc:read", "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
-  ],
-  "saas-discovery-reconciler": ["acquisition:admission:read"],
-  "saas-event-consumer": [
-    "acquisition:read", "personal-data:read", "acquisition:event:ack"
-  ],
-  "saas-ops": [
-    "ops:read", "ops:write"
-  ]
-}
-```
+引擎按令牌角色授予权限，未登记的角色拒绝访问。按获准范围将[角色映射](engine-role-scopes.json)合入目标环境，保留其他服务角色。运营和结果派送角色须单独启用，常规接入脚本不授予这两项权限。CI 按这份映射核对租户透传路由，实际权限还需核实部署配置。
 
 说明：
 - 先升级引擎，再配置只读禁联角色。后台发信只对已认领作业签发 60 秒工作空间令牌，已绑定联系点要求引擎明确返回 bindingVerified。旧镜像不支持时保持拒发。
@@ -161,7 +140,7 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
 
 建稿可同时提交 `deliveryId` 和 `engagementId`。具名邮箱需要声明 `contactId` 和 `contactPointId`，由服务端核对交付、联系人、联系点和地址。公司邮箱以交付快照和实时合格包的相同邮箱为准，由服务端生成 `companyChannelRef`。使用旧参数建稿时保留原手工流程。
 
-已有档案查询支持 `afterTouch` 和 `afterThread`，分别使用触达和线程页的游标。只列出已经归属该档案的线程和邮件摘要。独立邮箱归属不明的邮件最多保留七天加密摘录，共享箱归属不明时保留未读。擦除会清除可定位的密文和主体引用，保留带钥收件凭据以拒绝重放。待核范围随该次擦除锁定。解绑邮箱删除凭据，历史线程、原邮箱命名空间和擦除凭据继续保留。
+已有档案查询支持 `afterTouch` 和 `afterThread`，分别使用触达和线程页的游标。只列出已经归属该档案的线程和邮件摘要。独立邮箱归属不明时，按[待核保留配置](../apps/server/src/followup/mail-links.service.ts)暂存加密摘录，共享箱归属不明时保留未读。擦除会清除可定位的密文和主体引用，保留带钥收件凭据以拒绝重放。待核范围随该次擦除锁定。解绑邮箱删除凭据，历史线程、原邮箱命名空间和擦除凭据继续保留。
 
 需要逻辑回退时，在 Web 和 Worker 设置 `FOLLOWUP_MESSAGE_LINKS_ENABLED=false`，暂停新关联和 IMAP 取件。已有关联草稿暂停发送，旧手工流程和数据擦除继续。保留迁移及收件凭据以便复查与恢复。
 
@@ -169,7 +148,7 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
 
 迁移后，活跃空间为每个白名单作业预置独立 UUID。新空间首次启用作业时由受限函数创建。服务主体没有用户、成员、会话或用户角色。IMAP 回信、停发、系统商机结果及服务审计一起提交，结果意图用 `outcome_pending` 保留，供后续出箱转换。
 
-引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订先在本空间停联。需要同步的记录用服务凭据调用 `/api/v1/outreach/dnc/workspace/suppress-service`。旧名称 global 沿用至今，平台级硬退信另行处理。测试、演示及缺少可同步地址的处置见[后台作业](../docs/engineering/worker-operations.md)。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认即删除地址。发送前在本空间事务内核对未结数，积压时暂停该空间 live 外发。平台汇总仅供排查，test/demo 的隔离传输不受影响。引擎只读 DNC 查询由 `saas-member` 与后台 60 秒单角色 `saas-outreach-reader` 通过 `outreach:dnc:read` 完成，无需 `compliance:manage`；写禁联、撤回及审批等管理员操作仍走既有鉴权和审批。
+引擎结果 v2 的 `outreach:outcome:write` 仅对应出箱派送角色 `saas-outcome-writer`。A2 只记录本地意图。投递回写继续使用已有 `x-service-token`。公共退订先在本空间停联。需要同步的记录用服务凭据调用 `/api/v1/outreach/dnc/workspace/suppress-service`。旧名称 global 沿用至今，平台级硬退信另行处理。测试、演示及缺少可同步地址的处置见[后台作业](../docs/engineering/worker-operations.md)。失败记录由独立的全局非登录服务主体重放，联系擦除或空间清理后仍保留，收到引擎确认后清除地址，已确认空间不存在时删除记录，终态失败时移除密文。发送前按[积压记录的地址归属](../apps/server/src/outreach/outreach-send.service.ts)复查。可定位时只阻止命中的真实外发，无法可靠定位时暂停空间内的真实外发。平台汇总仅供排查，test/demo 的隔离传输不受影响。引擎只读 DNC 查询由 `saas-member` 与后台 60 秒单角色 `saas-outreach-reader` 通过 `outreach:dnc:read` 完成，无需 `compliance:manage`；写禁联、撤回及审批等管理员操作仍走既有鉴权和审批。
 
 回退前暂停 IMAP、发送 Worker 和 live 真实发信，保留已提交的回信、未读投递、服务主体及待同步队列。人工登记仍可通过原入口。恢复具备工作空间退订检查的版本并确认队列清空后，再启用真实发信。
 

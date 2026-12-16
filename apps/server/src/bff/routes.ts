@@ -4,7 +4,6 @@
  * - saasPath:前端调用路径(/api 下);enginePath:引擎 /api/v1 下的路径(支持 :param)
  * - access:'member' = 登录即可;'admin' = 追加 AdminGuard(对应 PRD §2.2 的角色→scope 划分:
  *   identity:review / compliance:manage / acquisition:export 只映射给 saas-admin)
- * 新增透传只在此表加一行;任何"业务逻辑"都不得进 BFF(铁律 1),否则退回。
  */
 
 import type { components } from '@gain-saas/engine-client';

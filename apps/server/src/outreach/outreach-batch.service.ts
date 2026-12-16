@@ -729,7 +729,7 @@ export class OutreachBatchService {
     const existingRow = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDraft.findFirst({
         where: { id: draftId, batchId, workspaceId: tenant.workspaceId },
-        select: { id: true, contactRef: true, visibility: true, createdBy: true },
+        select: { id: true, contactRef: true, visibility: true, createdBy: true, status: true },
       }),
     );
     if (!existingRow) {
@@ -738,6 +738,9 @@ export class OutreachBatchService {
       });
     }
     this.assertDraftWritable(tenant, existingRow);
+    if (existingRow.status !== 'DRAFT') {
+      conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以编辑');
+    }
     const normalized = normalizeDraft(input, existingRow.contactRef);
     const validatedAttachments = this.validateAttachmentsOrThrow(input.attachments);
     const selection = await this.selectOptionalFollowup(
@@ -761,6 +764,9 @@ export class OutreachBatchService {
         });
       }
       this.assertDraftWritable(tenant, draft);
+      if (draft.status !== 'DRAFT') {
+        conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以编辑');
+      }
       const data = { ...normalized };
       const existingEmail = this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail);
       const touch = await tx.followupTouch.findUnique({
@@ -814,8 +820,11 @@ export class OutreachBatchService {
           : { draftId, contactRef: normalized.contactRef, unbound: true },
       } });
       data.recipientEmail = this.encryptDraftEmail(tenant.workspaceId, normalized.recipientEmail);
-      const saved = await tx.outreachDraft.update({
-        where: { id: draftId },
+      const [saved] = await tx.outreachDraft.updateManyAndReturn({
+        where: {
+          id: draftId, batchId, workspaceId: tenant.workspaceId, status: 'DRAFT',
+          visibility: draft.visibility, createdBy: draft.createdBy,
+        },
         data: {
           ...data,
           ...(draft.contactRef.toLowerCase() === normalized.contactRef.toLowerCase() &&
@@ -824,6 +833,7 @@ export class OutreachBatchService {
             : { contactReplyStopId: null }),
         },
       });
+      if (!saved) conflict('OUTREACH_BATCH_NOT_DRAFT', '草稿状态已变化，请刷新后重试');
       if (validatedAttachments !== undefined) {
         await tx.outreachBatchEvent.create({ data: {
           workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ATTACHMENTS_SET',
@@ -842,23 +852,37 @@ export class OutreachBatchService {
       : updated;
   }
 
+  /** 调用方已持批次锁并校验父状态。两个删除入口都必须在写入时核对草稿状态及写权。 */
+  async deleteDraftInTx(
+    tx: Prisma.TransactionClient,
+    tenant: OutreachTenant,
+    batchId: string,
+    draftId: string,
+  ) {
+    const where = { id: draftId, batchId, workspaceId: tenant.workspaceId };
+    const draft = await tx.outreachDraft.findFirst({
+      where,
+      select: { visibility: true, createdBy: true },
+    });
+    if (!draft) {
+      throw new NotFoundException({
+        error: { code: 'OUTREACH_DRAFT_NOT_FOUND', message: '触达草稿不存在' },
+      });
+    }
+    this.assertDraftWritable(tenant, draft);
+    const deleted = await tx.outreachDraft.deleteMany({
+      where: { ...where, status: 'DRAFT', visibility: draft.visibility, createdBy: draft.createdBy },
+    });
+    if (deleted.count === 0) conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以删除');
+  }
+
   async removeDraft(tenant: OutreachTenant, batchId: string, draftId: string) {
     requireOutreachUser(tenant);
     await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       if (this.followup) await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.requireDraftableBatchTx(tx, tenant, batchId);
-      const draft = await tx.outreachDraft.findFirst({
-        where: { id: draftId, batchId, workspaceId: tenant.workspaceId },
-        select: { id: true, visibility: true, createdBy: true },
-      });
-      if (!draft) {
-        throw new NotFoundException({
-          error: { code: 'OUTREACH_DRAFT_NOT_FOUND', message: '触达草稿不存在' },
-        });
-      }
-      this.assertDraftWritable(tenant, draft);
-      await tx.outreachDraft.delete({ where: { id: draftId } });
+      await this.deleteDraftInTx(tx, tenant, batchId, draftId);
     });
     await this.event(tenant, batchId, 'DRAFT_REMOVED', { draftId });
     return { removed: true };

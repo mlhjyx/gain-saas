@@ -22,9 +22,9 @@
 3. 审查 OpenAPI diff 与类型 diff；更新 `engine-contract.lock.json`（`specDigest` 取自新合同，`pinnedFrom` 记录引擎版本与取得日期）。
 4. 补/改消费方代码；PR 正文写明引擎版本、兼容结论与回退方式。
 
-## 已用接口清单（手工维护）
+## 已用接口清单
 
-[used-operations.json](used-operations.json) 只列 SaaS 实际调用的引擎端点。新增、修改或停止调用时，在同一 PR 更新方法、完整版本化路径及源码入口。下线某个引擎接口必须先在 SaaS 停止调用、合并并上线，再由引擎仓提交移除对应路由的 PR 并加 `breaking-api` 标签。固定 OpenAPI 和生成类型按上方独立合同升级流程更新。
+[调用清单](used-operations.json) 标记 SaaS 仍依赖的端点。[检查器](scripts/verify-usage.mjs) 在服务端构建后核对固定合同、路由表和可静态识别的直连来源。动态拼接、转发封装和实际部署状态仍需核实。停用时先确认所有 SaaS 调用已移除并上线，再由引擎移除路由并标记 `breaking-api`。
 
 客户 Temporal 机器令牌和 JWKS 由 SaaS 提供给引擎侧，现行接线见 [客户 Temporal 机器身份](../../deploy/engine-integration.md#4-客户-temporal-机器身份)。
 

@@ -12,6 +12,11 @@ function positiveNumber(raw: string | undefined, fallback: number): number {
   return Number.isFinite(value) && value > 0 && value <= 10_000 ? value : fallback;
 }
 
+export function hasForbiddenChannelWorkerEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ['CHANNEL_MIGRATION_DATABASE_URL', 'DATABASE_URL', 'SESSION_SECRET',
+    'OPS_SESSION_SECRET', 'ENGINE_JWT_PRIVATE_KEY'].some(key => Boolean(env[key]?.trim()));
+}
+
 export function loadChannelConfig(env: NodeJS.ProcessEnv = process.env) {
   return {
     dnc: {

@@ -1,0 +1,57 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+const paths = new Set(git('ls-files', '-z', '--cached', '--others', '--exclude-standard'));
+const base = process.argv[2];
+if (!base || !/^[0-9a-f]{40}$/.test(base)) throw new Error('Pass the full baseline commit ID');
+const changed = [
+  ...git('diff', '--name-only', '--no-renames', '-z', base, '--'),
+  ...git('ls-files', '-z', '--others', '--exclude-standard'),
+];
+let links = 0;
+function fail(path, message) {
+  console.error(path + ': ' + message);
+  process.exitCode = 1;
+}
+for (const path of paths) {
+  if (path.startsWith('packages/vben/') && path !== 'packages/vben/VENDOR.md') continue;
+  if (/^\.github\/workflows\/.*\.ya?ml$/.test(path)) {
+    const yaml = readFileSync(resolve(root, path), 'utf8');
+    for (const [, ref] of yaml.matchAll(/^\s*(?:-\s*)?uses:\s*['"]?([^'"\s#]+)/gm)) {
+      if (!ref.startsWith('./') && !/@(?:[a-f0-9]{40}|sha256:[a-f0-9]{64})$/i.test(ref)) {
+        fail(path, 'external action is not pinned: ' + ref);
+      }
+    }
+  }
+  if (!path.endsWith('.md') || !existsSync(resolve(root, path))) continue;
+  const body = readFileSync(resolve(root, path), 'utf8').replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gm, '');
+  for (const [, href] of body.matchAll(/\]\(([^)\s]+)\)/g)) {
+    if (/^(?:\w+:|#|\/)/.test(href)) continue;
+    const ref = decodeURIComponent(href.split(/[?#]/)[0]);
+    if (!ref) continue;
+    const target = resolve(root, dirname(path), ref);
+    const rel = target.slice(root.length);
+    if (!target.startsWith(root) || !existsSync(target) ||
+        (!paths.has(rel) && ![...paths].some(p => p.startsWith(rel + '/')))) {
+      fail(path, 'missing tracked reference ' + ref);
+    }
+    links++;
+  }
+}
+for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, p)))) {
+  if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
+    fail(path, 'place regression probes in the task evidence directory');
+  }
+}
+console.log('Verified relative links:', links);
+if (changed.some(p => p.startsWith('packages/vben/') && p !== 'packages/vben/VENDOR.md') &&
+    !changed.includes('packages/vben/VENDOR.md')) {
+  fail('packages/vben/VENDOR.md', 'record the upstream change and its purpose');
+}
+for (const file of changed.filter(p => paths.has(p) && /^docs\/.*\.md$/.test(p))) {
+  if (!/^docs\/(?:[a-z0-9-]+\/)*(?:README|[a-z0-9-]+)\.md$/.test(file)) fail(file, 'use lowercase hyphenated paths');
+}
