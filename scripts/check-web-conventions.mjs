@@ -1322,15 +1322,19 @@ function analyzeTree(tree, baseNames) {
 // 只将原样改名的文件配对一次，避免在甲文件删一条就抵掉乙文件的同类新增。
 function exactRenames(baseTree, curTree) {
   const removed = new Map();
+  const scope = file => [path.extname(file), isWeb(file), isDsView(file), isTenantUi(file)].join(':');
   for (const [file, text] of baseTree) {
     if (curTree.has(file)) continue;
-    if (!removed.has(text)) removed.set(text, []);
-    removed.get(text).push(file);
+    if (!removed.has(text)) removed.set(text, new Map());
+    const scopes = removed.get(text);
+    const key = scope(file);
+    if (!scopes.has(key)) scopes.set(key, []);
+    scopes.get(key).push(file);
   }
   const renamed = new Map();
   for (const [file, text] of curTree) {
     if (baseTree.has(file)) continue;
-    const from = removed.get(text)?.pop();
+    const from = removed.get(text)?.get(scope(file))?.pop();
     if (from) renamed.set(from, file);
   }
   return renamed;
@@ -1367,7 +1371,7 @@ function compare(baseRes, curRes, ctx) {
       fresh.push({ ...ranked[i].f, baseInFile: baseF.get(k) || 0, onChangedLine: ranked[i].isAdded });
     }
   }
-  const baseCounts = new Map(baseRes.counts.map((x) => [`${x.rule}\u0000${x.file}`, x.count]));
+  const baseCounts = new Map(baseRes.counts.map((x) => [`${x.rule}\u0000${ctx.renamed.get(x.file) ?? x.file}`, x.count]));
   for (const x of curRes.counts) {
     const before = baseCounts.get(`${x.rule}\u0000${x.file}`) || 0;
     if (x.count > before) {

@@ -87,13 +87,19 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           PR_TITLE: ${{ github.event.pull_request.title || '' }}
-          PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}
+          PR_LABELS: ${{ (contains(github.event.pull_request.labels.*.name, 'ui') || contains(github.event.pull_request.labels.*.name, 'visual')) && 'visual' || '' }}
         run: |
           if [[ "$BASE" =~ ^0+$ ]]; then BASE=$(git rev-parse HEAD^1); fi
           node scripts/check-repository.mjs "$BASE"
           node scripts/check-migration-policy.mjs --require-review --base "$BASE"
           WEB_BASE="$BASE"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then WEB_BASE=$(git merge-base "$BASE" HEAD); fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if [[ "$GITHUB_REF" == refs/pull/*/merge ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+              WEB_BASE=$(git rev-parse HEAD^1)
+            else
+              WEB_BASE=$(git merge-base "$BASE" HEAD)
+            fi
+          fi
           node scripts/check-web-conventions.mjs --base "$WEB_BASE" --pr-title "$PR_TITLE" --pr-labels "$PR_LABELS"
 
       - name: Prisma generate (server client)
