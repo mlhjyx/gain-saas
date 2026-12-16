@@ -10,12 +10,11 @@ import {
   Input,
   Modal,
   Progress,
-  Radio,
   Skeleton,
   Space,
-  Switch,
   Tabs,
   Tag,
+  Tooltip,
 } from 'ant-design-vue';
 
 import {
@@ -33,8 +32,6 @@ import {
 } from '#/api/channels';
 import type { PurchaseQuoteVersionView } from '#/api/purchases';
 import { useReviewedComposer } from '#/api/reviewed-drafts';
-import PageContainer from '#/components/gainos/page-container.vue';
-import PageHeader from '#/components/gainos/page-header.vue';
 import { feedback } from '#/feedback';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
 import PurchasePanel from '#/views/purchases/PurchasePanel.vue';
@@ -43,7 +40,9 @@ import { label as purchaseLabel } from '#/views/purchases/labels';
 import InboxAssignPurchaseModal from './inbox-assign-purchase-modal.vue';
 import InboxBuyerLead from './inbox-buyer-lead.vue';
 import {
+  bubbleDeliveryVisualState,
   buildTimeline,
+  calendarDayKey,
   CHAT_FILE_ACCEPT,
   CHAT_MAX_ATTACHMENTS,
   CHAT_MAX_TOTAL_BYTES,
@@ -51,7 +50,9 @@ import {
   deliveryItemTagColor,
   deliveryStatusLabel,
   evaluateAttachmentsAppend,
+  formatBubbleClock,
   formatBytes,
+  formatDateDivider,
   formatMessageTime,
   formatStamp,
   hasUncertainOrPartialDelivery,
@@ -64,15 +65,18 @@ import {
   mergeManualNotesById,
   mergeMessagesById,
   messageAuthorLabel,
-  messageDeliveryStatus,
   messageTimestamp,
   missingAttachmentReasonLabel,
+  peerCompanyLabel,
   peerDisplayTitle,
   peerSubLabel,
   quoteStatusMeta,
   recoveryActionLabel,
+  shouldShowBubbleDeliveryItems,
+  type BubbleDeliveryVisualState,
   type PendingChatAttachment,
   type RejectedChatAttachment,
+  type TimelineEntry,
 } from './inbox-helpers';
 import InboxManualNoteModal from './inbox-manual-note-modal.vue';
 import InboxQuotesPanel from './inbox-quotes-panel.vue';
@@ -88,8 +92,8 @@ const conversations = ref<ChatConversationView[]>([]);
 const nextBefore = ref<null | string>(null);
 const searchQuery = ref('');
 const activeFilter = ref<ChatConversationFilter>('all');
-const hidePreview = ref(false);
 const loading = ref(false);
+const refreshingAll = ref(false);
 const featureEnabled = ref(true);
 const error = ref<null | string>(null);
 const updatesInterrupted = ref(false);
@@ -132,10 +136,57 @@ const quotesPanelRef = ref<InstanceType<typeof InboxQuotesPanel> | null>(null);
 const remindersPanelRef = ref<InstanceType<typeof InboxRemindersPanel> | null>(null);
 const purchasePanelRef = ref<InstanceType<typeof PurchasePanel> | null>(null);
 
-// Right sidebar & narrow screen controls
+// Collapsible panels & narrow screen controls
+function readStoredFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredFlag(key: string, value: boolean) {
+  try {
+    localStorage.setItem(key, value ? '1' : '0');
+  } catch {
+    /* storage disabled */
+  }
+}
+
+const leftCollapsed = ref(readStoredFlag('gainos:inbox:left-collapsed'));
+const rightCollapsed = ref(readStoredFlag('gainos:inbox:right-collapsed'));
 const rightTab = ref<'customer' | 'quotes' | 'reminders'>('customer');
 const narrowDrawerOpen = ref(false);
 const narrowView = ref<'list' | 'thread'>('list');
+
+function toggleLeftSidebar() {
+  leftCollapsed.value = !leftCollapsed.value;
+  writeStoredFlag('gainos:inbox:left-collapsed', leftCollapsed.value);
+}
+
+function toggleRightPanel() {
+  rightCollapsed.value = !rightCollapsed.value;
+  writeStoredFlag('gainos:inbox:right-collapsed', rightCollapsed.value);
+}
+
+function openRightTab(tab: 'customer' | 'quotes' | 'reminders', allowNarrowDrawer = false) {
+  rightTab.value = tab;
+  if (rightCollapsed.value) {
+    rightCollapsed.value = false;
+    writeStoredFlag('gainos:inbox:right-collapsed', false);
+  }
+  if (allowNarrowDrawer && typeof window !== 'undefined' && window.innerWidth <= 1120) {
+    narrowDrawerOpen.value = true;
+  }
+}
+
+const totalUnreadCount = computed(() =>
+  conversations.value.reduce((sum, conv) => sum + (conv.unreadCount ?? 0), 0),
+);
+
+// Failed outgoing message retry overrides (turns failed × into pending -> ✓ upon success)
+const retryingMessageId = ref<string | null>(null);
+const retriedVisualState = ref<Record<string, 'pending' | 'sent'>>({});
 
 // Modals & media preview
 const manualNoteModalOpen = ref(false);
@@ -158,8 +209,36 @@ const drafts = new Map<string, { text: string; needsReview: boolean }>();
 const conversationKey = () => JSON.stringify([selectedId.value, selected.value?.channelAccountId]);
 const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
 
+type TimelineRenderItem =
+  | { kind: 'date'; id: string; label: string }
+  | TimelineEntry;
+
 const timelineEntries = computed(() => buildTimeline(messages.value, manualNotes.value));
+const timelineItems = computed<TimelineRenderItem[]>(() => {
+  const result: TimelineRenderItem[] = [];
+  let lastDay = '';
+  for (const entry of timelineEntries.value) {
+    const rawTs = entry.kind === 'manual_note' ? entry.note.occurredAt : messageTimestamp(entry.message);
+    const dayKey = calendarDayKey(rawTs);
+    if (dayKey && dayKey !== lastDay) {
+      const label = formatDateDivider(rawTs);
+      if (label) {
+        result.push({ kind: 'date', id: `d:${dayKey}`, label });
+      }
+      lastDay = dayKey;
+    }
+    result.push(entry);
+  }
+  return result;
+});
 const incomingMessages = computed(() => messages.value.filter(isIncomingMessage));
+
+const showCommandBanner = computed(() => {
+  if (!command.value) return false;
+  if (sendUncertainOrPartial.value) return true;
+  const st = command.value.deliveryStatus || command.value.status;
+  return st === 'failed' || st === 'action_required';
+});
 
 const totalSelectedBytes = computed(() =>
   selectedFiles.value.reduce((sum, item) => sum + item.size, 0),
@@ -282,14 +361,121 @@ function lastMessageDirectionPrefix(conv: ChatConversationView): string {
 function lastMessagePreviewText(conv: ChatConversationView): string {
   const lm = conv.lastMessage;
   if (!lm) return '点击查看消息记录';
-  if (hidePreview.value) {
-    if (lm.mediaKind) return `[${mediaCategoryLabel(lm.mediaKind)}]（已隐藏预览）`;
-    return '已隐藏消息预览';
-  }
   const text = lm.preview?.trim();
   if (text) return text;
   if (lm.mediaKind) return `[${mediaCategoryLabel(lm.mediaKind)}]`;
   return '暂无消息摘要';
+}
+
+function effectiveDeliveryState(message: ChatMessageView): BubbleDeliveryVisualState {
+  const override = retriedVisualState.value[message.id];
+  if (override) return override;
+  return bubbleDeliveryVisualState(message);
+}
+
+function bubbleFooterTooltip(message: ChatMessageView): string {
+  const parts: string[] = [];
+  const fullTime = formatMessageTime(messageTimestamp(message));
+  if (fullTime) parts.push(fullTime);
+  if (isOutgoingMessage(message)) {
+    const author = messageAuthorLabel(message);
+    if (author) parts.push(author);
+    const visual = effectiveDeliveryState(message);
+    if (visual === 'sent') {
+      parts.push('已提交设备');
+    } else if (visual === 'pending') {
+      parts.push('发送中…');
+    } else if (visual === 'warning') {
+      parts.push('部分或结果待核，请核对手机，勿整包重发');
+    } else if (visual === 'failed') {
+      const firstErr = message.deliveryItems?.find((i) => i.errorCode)?.errorCode;
+      parts.push(firstErr ? `发送失败（${firstErr}），点击重试` : '发送失败，点击重试');
+    }
+  } else if (selected.value) {
+    parts.push(peerDisplayTitle(selected.value));
+  }
+  return parts.join(' · ');
+}
+
+async function retryFailedMessage(message: ChatMessageView) {
+  if (!selectedId.value || disconnected.value || retryingMessageId.value) return;
+  if (effectiveDeliveryState(message) !== 'failed') return;
+
+  const content = (message.content ?? '').trim();
+  if (message.attachments.length > 0) {
+    if (content) replyText.value = content;
+    textareaRef.value?.focus?.();
+    feedback.message.info('原消息包含附件，已将正文填入输入框，请重新确认附件后发送');
+    return;
+  }
+  if (!content) {
+    feedback.message.warning('该消息缺少可重试正文内容');
+    return;
+  }
+
+  const conversationId = selectedId.value;
+  const key = conversationKey();
+  retryingMessageId.value = message.id;
+  retriedVisualState.value = { ...retriedVisualState.value, [message.id]: 'pending' };
+  guardError.value = null;
+
+  try {
+    const result = await chatApi.submitMessage(
+      conversationId,
+      { content },
+      crypto.randomUUID(),
+    );
+    if (key !== conversationKey()) return;
+
+    let succeeded = false;
+    let failedCode: string | null = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (key !== conversationKey()) return;
+      const status = await chatApi.commandStatus(result.commandId).catch(() => null);
+      if (!status) break;
+      const ds = status.deliveryStatus ?? status.status;
+      if (ds === 'submitted_to_device' || ds === 'submitted' || ds === 'sent' || ds === 'delivered') {
+        succeeded = true;
+        break;
+      }
+      if (ds === 'failed' || ds === 'action_required') {
+        failedCode = status.errorCode ?? null;
+        break;
+      }
+      if (ds === 'result_unknown' || ds === 'partially_submitted') {
+        command.value = status;
+        break;
+      }
+    }
+
+    if (succeeded) {
+      retriedVisualState.value = { ...retriedVisualState.value, [message.id]: 'sent' };
+      feedback.message.success('消息已重新发送');
+      await loadMessages(conversationId, { mode: 'incremental' });
+    } else {
+      const next = { ...retriedVisualState.value };
+      delete next[message.id];
+      retriedVisualState.value = next;
+      feedback.message.error(failedCode ? `重试发送失败（${failedCode}）` : '重试发送失败，请稍后再试');
+    }
+  } catch (errorValue) {
+    if (key !== conversationKey()) return;
+    const next = { ...retriedVisualState.value };
+    delete next[message.id];
+    retriedVisualState.value = next;
+    const structured = extractChatGuardError(errorValue);
+    if (structured) {
+      guardError.value = structured;
+      replyText.value = content;
+      return;
+    }
+    feedback.message.error('重试发送失败，请稍后重试');
+  } finally {
+    if (retryingMessageId.value === message.id) {
+      retryingMessageId.value = null;
+    }
+  }
 }
 
 function isNearBottom(): boolean {
@@ -451,6 +637,8 @@ async function selectConversation(conversationId: string, navigate = true) {
     useQuoteAttachments.value = false;
     guardError.value = null;
     command.value = null;
+    retryingMessageId.value = null;
+    retriedVisualState.value = {};
     multiSelectMode.value = false;
     multiSelectedMessageIds.value = [];
     hasNewMessagesBelow.value = false;
@@ -673,15 +861,13 @@ function executeRecoveryAction(action: string) {
     case 'select_latest_quote':
     case 'confirm_quote':
     case 'request_admin_approval': {
-      rightTab.value = 'quotes';
-      narrowDrawerOpen.value = true;
+      openRightTab('quotes', true);
       void quotesPanelRef.value?.refresh();
       break;
     }
     case 'create_quote':
     case 'create_quote_revision': {
-      rightTab.value = 'quotes';
-      narrowDrawerOpen.value = true;
+      openRightTab('quotes', true);
       void nextTick(() => {
         quotesPanelRef.value?.openCreateModal(
           action === 'create_quote_revision' ? (boundQuote.value ?? undefined) : undefined,
@@ -701,8 +887,7 @@ function executeRecoveryAction(action: string) {
         guardError.value = null;
         feedback.message.success('已切换为自动携带该单客报价绑定的专属附件，可直接重新发送');
       } else {
-        rightTab.value = 'quotes';
-        narrowDrawerOpen.value = true;
+        openRightTab('quotes', true);
       }
       break;
     }
@@ -752,8 +937,7 @@ function handlePurchaseAssigned(_result: ChatAssignPurchaseResult) {
 }
 
 function openReminderForMessage(message: ChatMessageView) {
-  rightTab.value = 'reminders';
-  narrowDrawerOpen.value = true;
+  openRightTab('reminders', true);
   void nextTick(() => {
     remindersPanelRef.value?.openCreateModal({
       messageId: message.id,
@@ -907,6 +1091,22 @@ async function refreshInbox(background = false) {
   }
 }
 
+async function refreshAllWorkspace() {
+  if (refreshingAll.value) return;
+  refreshingAll.value = true;
+  try {
+    await Promise.allSettled([
+      loadConversations(false, false),
+      selectedId.value ? loadMessages(selectedId.value, { mode: 'incremental' }) : Promise.resolve(),
+      quotesPanelRef.value?.refresh() ?? Promise.resolve(),
+      remindersPanelRef.value?.refresh() ?? Promise.resolve(),
+      purchasePanelRef.value?.load() ?? Promise.resolve(),
+    ]);
+  } finally {
+    refreshingAll.value = false;
+  }
+}
+
 function openStream() {
   if (typeof EventSource === 'undefined') {
     updatesInterrupted.value = true;
@@ -989,59 +1189,129 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PageContainer compact>
-    <PageHeader
-      title="共享收件箱"
-      subtitle="识别客户与业务号码、查看手机与网页同步消息、核验澄清与单客报价，并直接归入采购项目与个人提醒。"
-    >
-      <template v-if="featureEnabled" #actions>
-        <Space :size="8">
-          <label class="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--gs-fg-muted)]">
-            <Switch v-model:checked="hidePreview" size="small" />
-            <span>隐藏预览</span>
-          </label>
-          <Button :loading="loading || messagesLoading" @click="refreshInbox(false)">刷新会话</Button>
-        </Space>
-      </template>
-    </PageHeader>
-
+  <div class="inbox-workspace" data-gs="inbox-workspace">
     <template v-if="featureEnabled">
-      <Alert
-        v-if="updatesInterrupted"
-        message="消息自动更新暂不可用，可点击右上角「刷新会话」手动同步。"
-        role="status"
-        show-icon
-        type="warning"
-      />
-      <Alert v-if="error" :message="error" closable role="alert" show-icon type="error" @close="error = null" />
+      <!-- 顶部非阻塞状态提示条（仅在异常/断连时显示，常态零占用） -->
+      <div v-if="updatesInterrupted || error" class="inbox__banners">
+        <Alert
+          v-if="updatesInterrupted"
+          message="消息自动更新暂不可用，可点击右上角刷新图标手动同步。"
+          role="status"
+          show-icon
+          type="warning"
+        />
+        <Alert
+          v-if="error"
+          :message="error"
+          closable
+          role="alert"
+          show-icon
+          type="error"
+          @close="error = null"
+        />
+      </div>
 
       <div class="inbox-grid @container" data-gs="inbox-shell">
         <div
           class="inbox__shell"
           :class="{
             'is-narrow-thread': narrowView === 'thread' && selected,
+            'is-left-collapsed': leftCollapsed,
+            'is-right-collapsed': rightCollapsed,
           }"
         >
-          <!-- 左栏：工作清单 (A1) -->
-          <aside class="inbox__sidebar" aria-label="会话列表">
+          <!-- 左栏：工作清单 (可折叠至左侧) -->
+          <aside
+            class="inbox__sidebar"
+            :class="{ 'is-collapsed': leftCollapsed }"
+            :aria-hidden="leftCollapsed ? 'true' : undefined"
+            aria-label="会话列表"
+          >
             <div class="inbox__sidebar-head">
-              <div class="flex items-center justify-between gap-2">
-                <span class="inbox__sidebar-title">工作清单</span>
-                <span class="inbox__count">{{ conversations.length }}</span>
+              <div class="inbox__sidebar-bar">
+                <div class="inbox__sidebar-title-wrap">
+                  <span class="inbox__sidebar-title">工作清单</span>
+                  <span class="inbox__count">{{ conversations.length }}</span>
+                </div>
+                <Tooltip title="收起会话列表" placement="right">
+                  <button
+                    type="button"
+                    class="m3-icon-btn inbox__collapse-left-btn"
+                    aria-label="收起会话列表"
+                    @click="toggleLeftSidebar"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M9 4v16" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M15 9.5L12.5 12l2.5 2.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
               </div>
-              <Input
-                v-model:value="searchQuery"
-                allow-clear
-                size="small"
-                placeholder="搜客户、公司、项目、短号"
-                aria-label="搜索会话"
-                @change="onSearchInput"
-              />
-              <Radio.Group v-model:value="activeFilter" size="small" button-style="solid" class="w-full">
-                <Radio.Button value="all" class="w-1/3 text-center">全部</Radio.Button>
-                <Radio.Button value="unread" class="w-1/3 text-center">未读</Radio.Button>
-                <Radio.Button value="issue" class="w-1/3 text-center">异常</Radio.Button>
-              </Radio.Group>
+
+              <!-- M3 胶囊搜索框 -->
+              <div class="m3-search">
+                <svg class="m3-search__icon" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.8" />
+                  <path d="M20 20l-3.8-3.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                </svg>
+                <input
+                  v-model="searchQuery"
+                  type="text"
+                  class="m3-search__input"
+                  placeholder="搜客户、公司、项目、短号"
+                  aria-label="搜索会话"
+                  @input="onSearchInput"
+                />
+                <button
+                  v-if="searchQuery"
+                  type="button"
+                  class="m3-search__clear"
+                  aria-label="清空搜索"
+                  @click="
+                    searchQuery = '';
+                    loadConversations(false);
+                  "
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                  </svg>
+                </button>
+              </div>
+
+              <!-- M3 分段筛选胶囊 -->
+              <div class="m3-segmented" role="tablist" aria-label="会话筛选">
+                <button
+                  type="button"
+                  role="tab"
+                  class="m3-segmented__item"
+                  :class="{ 'is-active': activeFilter === 'all' }"
+                  :aria-selected="activeFilter === 'all'"
+                  @click="activeFilter = 'all'"
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="m3-segmented__item"
+                  :class="{ 'is-active': activeFilter === 'unread' }"
+                  :aria-selected="activeFilter === 'unread'"
+                  @click="activeFilter = 'unread'"
+                >
+                  未读
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="m3-segmented__item"
+                  :class="{ 'is-active': activeFilter === 'issue' }"
+                  :aria-selected="activeFilter === 'issue'"
+                  @click="activeFilter = 'issue'"
+                >
+                  异常
+                </button>
+              </div>
             </div>
 
             <div class="inbox__conv-list">
@@ -1076,12 +1346,13 @@ onBeforeUnmount(() => {
                       <span class="inbox__conv-time">{{ formatStamp(conversationTimestamp(conversation)) }}</span>
                     </span>
 
-                    <span class="inbox__conv-sub">
-                      <span v-if="peerSubLabel(conversation)" class="truncate">
+                    <span v-if="peerSubLabel(conversation) || conversation.connectionStatus !== 'connected'" class="inbox__conv-sub">
+                      <span
+                        v-if="peerSubLabel(conversation)"
+                        class="inbox__conv-company truncate"
+                        :title="peerSubLabel(conversation)"
+                      >
                         {{ peerSubLabel(conversation) }}
-                      </span>
-                      <span v-if="conversation.channelDisplayName" class="inbox__conv-acct truncate">
-                        号：{{ conversation.channelDisplayName }}
                       </span>
                       <span
                         v-if="conversation.connectionStatus !== 'connected'"
@@ -1128,16 +1399,15 @@ onBeforeUnmount(() => {
                   </span>
                 </button>
 
-                <Button
+                <button
                   v-if="nextBefore"
-                  block
-                  size="small"
-                  type="link"
-                  :loading="loading"
+                  type="button"
+                  class="inbox__load-more"
+                  :disabled="loading"
                   @click="loadMoreConversations"
                 >
-                  加载更多会话
-                </Button>
+                  {{ loading ? '正在加载…' : '加载更多会话' }}
+                </button>
               </template>
 
               <div v-else class="inbox__empty-side">
@@ -1166,25 +1436,62 @@ onBeforeUnmount(() => {
             </div>
           </aside>
 
-          <!-- 中栏：会话消息流与输入区 (A2/A3/A4/A5) -->
+          <!-- 中栏：会话消息流与输入区 -->
           <section v-if="selected" class="inbox__main" aria-label="当前会话">
             <header class="inbox__thread-head" data-gs="inbox-thread-header">
               <div class="inbox__thread-id">
-                <Button class="inbox__back-btn" size="small" @click="narrowView = 'list'">列表</Button>
+                <button
+                  type="button"
+                  class="m3-icon-btn inbox__back-btn"
+                  aria-label="返回会话列表"
+                  @click="narrowView = 'list'"
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M15 18l-6-6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+
+                <Tooltip v-if="leftCollapsed" title="展开会话列表" placement="bottom">
+                  <button
+                    type="button"
+                    class="m3-icon-btn inbox__expand-left-btn"
+                    aria-label="展开会话列表"
+                    @click="toggleLeftSidebar"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M9 4v16" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M13 9.5L15.5 12 13 14.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span v-if="totalUnreadCount > 0" class="inbox__expand-dot" aria-hidden="true" />
+                  </button>
+                </Tooltip>
+
                 <span class="inbox__avatar inbox__avatar--head" aria-hidden="true">
                   {{ initialsOf(peerDisplayTitle(selected)) }}
                 </span>
+
                 <div class="inbox__thread-meta">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <strong class="inbox__thread-name">{{ peerDisplayTitle(selected) }}</strong>
-                    <Tag v-if="selected.peer?.unverified" color="orange">未核实</Tag>
-                    <span v-if="peerSubLabel(selected)" class="text-xs text-[var(--gs-fg-muted)]">
+                  <div class="inbox__thread-title-row">
+                    <strong class="inbox__thread-name" :title="peerDisplayTitle(selected)">
+                      {{ peerDisplayTitle(selected) }}
+                    </strong>
+                    <span
+                      v-if="peerSubLabel(selected)"
+                      class="inbox__thread-company"
+                      :title="peerSubLabel(selected)"
+                    >
                       {{ peerSubLabel(selected) }}
                     </span>
+                    <span v-if="selected.peer?.unverified" class="inbox__pill inbox__pill--warn">
+                      未核实
+                    </span>
                   </div>
-                  <div class="flex flex-wrap items-center gap-2 text-xs text-[var(--gs-fg-muted)]">
-                    <span v-if="selected.channelDisplayName">业务号：{{ selected.channelDisplayName }}</span>
-                    <span class="gs-badge" :class="`gs-badge--${statusTone(selected.connectionStatus)}`">
+                  <div class="inbox__thread-sub-row">
+                    <span
+                      class="inbox__conn-chip"
+                      :class="`inbox__conn-chip--${statusTone(selected.connectionStatus)}`"
+                    >
                       <span
                         class="inbox__dot"
                         :class="`inbox__dot--${statusTone(selected.connectionStatus)}`"
@@ -1192,36 +1499,52 @@ onBeforeUnmount(() => {
                       />
                       {{ whatsappStatus(selected.connectionStatus) }}
                     </span>
+                    <span v-if="selected.channelDisplayName" class="inbox__thread-acct">
+                      业务号：{{ selected.channelDisplayName }}
+                    </span>
                   </div>
                 </div>
               </div>
 
               <div class="inbox__thread-actions">
-                <Button size="small" @click="manualNoteModalOpen = true">已在手机处理</Button>
-                <Button
-                  size="small"
-                  :type="multiSelectMode ? 'primary' : 'default'"
+                <button
+                  type="button"
+                  class="m3-tonal-btn"
+                  @click="manualNoteModalOpen = true"
+                >
+                  已在手机处理
+                </button>
+                <button
+                  type="button"
+                  class="m3-tonal-btn"
+                  :class="{ 'is-active': multiSelectMode }"
                   :disabled="!incomingMessages.length"
                   @click="toggleMultiSelectMode"
                 >
                   {{ multiSelectMode ? '退出多选' : '多选归单' }}
-                </Button>
-                <Button
-                  class="inbox__drawer-trigger"
-                  size="small"
+                </button>
+                <button
+                  type="button"
+                  class="m3-tonal-btn inbox__drawer-trigger"
                   @click="narrowDrawerOpen = true"
                 >
                   资料/报价/提醒
-                </Button>
-                <Button
-                  class="inbox__thread-refresh"
-                  type="text"
-                  size="small"
-                  :loading="messagesLoading"
-                  @click="loadMessages(selected.id, { mode: 'incremental' })"
-                >
-                  刷新
-                </Button>
+                </button>
+                <!-- 窄屏右侧栏隐藏时，保留唯一刷新图标入口 -->
+                <Tooltip title="刷新会话与面板" placement="bottom">
+                  <button
+                    type="button"
+                    class="m3-icon-btn inbox__narrow-refresh"
+                    :class="{ 'is-spinning': refreshingAll || loading || messagesLoading }"
+                    aria-label="刷新会话"
+                    @click="refreshAllWorkspace"
+                  >
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                      <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
               </div>
             </header>
 
@@ -1233,11 +1556,8 @@ onBeforeUnmount(() => {
               type="warning"
             />
 
-            <!-- 多选归入采购栏 (A5) -->
-            <div
-              v-if="multiSelectMode"
-              class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--gs-border)] bg-[var(--gs-accent-soft)] px-4 py-2 text-xs"
-            >
+            <!-- 多选归入采购栏 -->
+            <div v-if="multiSelectMode" class="inbox__multiselect-bar">
               <span>已选择 {{ multiSelectedMessageIds.length }} 条客户入站消息准备归入采购项目</span>
               <Space :size="6">
                 <Button
@@ -1256,294 +1576,374 @@ onBeforeUnmount(() => {
             <div class="inbox__messages-wrap">
               <div ref="messagesPaneRef" class="inbox__messages" @scroll="onMessagesScroll">
                 <div v-if="messageCursor" class="inbox__older">
-                  <Button size="small" :loading="loadingOlder" @click="loadOlderMessages">加载更早消息</Button>
+                  <button
+                    type="button"
+                    class="inbox__older-btn"
+                    :disabled="loadingOlder"
+                    @click="loadOlderMessages"
+                  >
+                    {{ loadingOlder ? '加载中…' : '加载更早消息' }}
+                  </button>
                 </div>
 
                 <div v-if="messagesLoading && !timelineEntries.length" class="inbox__msg-skeleton">
                   <Skeleton active :paragraph="{ rows: 3 }" />
                 </div>
 
-                <template v-else-if="timelineEntries.length">
-                  <template v-for="entry in timelineEntries" :key="entry.id">
-                    <!-- 手工补记卡片 (A2) -->
+                <template v-else-if="timelineItems.length">
+                  <template v-for="entry in timelineItems" :key="entry.id">
+                    <!-- 日期分隔胶囊 -->
+                    <div v-if="entry.kind === 'date'" class="inbox__date-divider" role="separator">
+                      <span>{{ entry.label }}</span>
+                    </div>
+
+                    <!-- 手工补记卡片 -->
                     <article
-                      v-if="entry.kind === 'manual_note'"
+                      v-else-if="entry.kind === 'manual_note'"
                       class="inbox__manual-note"
                       data-gs="inbox-manual-note"
                     >
-                      <div class="inbox__msg-meta">
+                      <div class="inbox__manual-meta">
                         <Tag color="gold">已在手机处理 · 手工补记</Tag>
-                        <span class="inbox__msg-role">{{ entry.note.actorDisplayName }}</span>
-                        <span class="inbox__msg-time">{{ formatMessageTime(entry.note.occurredAt) }}</span>
+                        <span class="inbox__manual-actor">{{ entry.note.actorDisplayName }}</span>
+                        <span class="inbox__manual-time">{{ formatMessageTime(entry.note.occurredAt) }}</span>
                         <Tag v-if="entry.note.reconciledMessageId" color="green">已与设备回显核对</Tag>
                       </div>
                       <p class="inbox__msg-text">{{ entry.note.summary }}</p>
-                      <span class="text-[11px] text-[var(--gs-fg-muted)]">
+                      <span class="inbox__manual-footnote">
                         人工补记记录，非 WhatsApp 平台设备回执
                       </span>
                     </article>
 
-                    <!-- 消息气泡 -->
-                    <article
+                    <!-- 消息气泡行（去除气泡内发件人/对方姓名栏，按左右区分方向） -->
+                    <div
                       v-else
-                      class="inbox__msg"
-                      :class="isOutgoingMessage(entry.message) ? 'inbox__msg--out' : 'inbox__msg--in'"
+                      class="inbox__msg-row"
+                      :class="isOutgoingMessage(entry.message) ? 'is-out' : 'is-in'"
                     >
-                      <div class="inbox__msg-meta">
-                        <Checkbox
-                          v-if="multiSelectMode && isIncomingMessage(entry.message)"
-                          :checked="multiSelectedMessageIds.includes(entry.message.id)"
-                          @change="(e) => toggleMessageMultiSelect(entry.message.id, Boolean(e.target.checked))"
-                        />
-                        <span class="inbox__msg-role">
-                          {{ messageAuthorLabel(entry.message, peerDisplayTitle(selected)) }}
-                        </span>
-                        <Tag v-if="entry.message.origin === 'other_device'" color="cyan">手机/其他设备</Tag>
-                        <span class="inbox__msg-time">{{ formatMessageTime(messageTimestamp(entry.message)) }}</span>
-                        <span
-                          v-if="isOutgoingMessage(entry.message) && messageDeliveryStatus(entry.message)"
-                          class="inbox__msg-state"
+                      <Checkbox
+                        v-if="multiSelectMode && isIncomingMessage(entry.message)"
+                        class="inbox__msg-check"
+                        :checked="multiSelectedMessageIds.includes(entry.message.id)"
+                        @change="(e) => toggleMessageMultiSelect(entry.message.id, Boolean(e.target.checked))"
+                      />
+
+                      <div class="inbox__msg-col">
+                        <article
+                          class="inbox__msg"
+                          :class="[
+                            isOutgoingMessage(entry.message) ? 'inbox__msg--out' : 'inbox__msg--in',
+                            effectiveDeliveryState(entry.message) === 'failed' ? 'is-failed' : '',
+                          ]"
                         >
-                          {{ deliveryStatusLabel(messageDeliveryStatus(entry.message)) }}
-                        </span>
-                      </div>
+                          <p v-if="showContent(entry.message)" class="inbox__msg-text">
+                            {{ showContent(entry.message) }}
+                          </p>
 
-                      <p v-if="showContent(entry.message)" class="inbox__msg-text">
-                        {{ showContent(entry.message) }}
-                      </p>
+                          <div v-if="entry.message.contentStatus === 'unavailable'" class="inbox__msg-unavail">
+                            <span>正文暂不可用，可稍后重试</span>
+                            <Button type="link" size="small" @click="loadMessages(selected.id, { mode: 'incremental' })">
+                              重试
+                            </Button>
+                          </div>
 
-                      <div v-if="entry.message.contentStatus === 'unavailable'" class="inbox__msg-unavail">
-                        <span>正文暂不可用，可稍后重试</span>
-                        <Button type="link" size="small" @click="loadMessages(selected.id, { mode: 'incremental' })">
-                          重试
-                        </Button>
-                      </div>
+                          <!-- 正常附件与不可用附件渲染 -->
+                          <ul v-if="entry.message.attachments.length" class="inbox__att-list">
+                            <li v-for="att in entry.message.attachments" :key="att.id">
+                              <div v-if="isAttachmentUnavailable(att)" class="inbox__missing-card">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                  <span class="font-medium text-[var(--gs-warn-fg)]">
+                                    附件暂缺 · {{ mediaCategoryLabel(att.mediaCategory) }}
+                                    <span v-if="att.filename">（{{ att.filename }}）</span>
+                                  </span>
+                                  <span class="text-[11px] text-[var(--gs-fg-muted)]">
+                                    {{ missingAttachmentReasonLabel(att.failureCode ?? att.availabilityStatus) }}
+                                  </span>
+                                </div>
+                                <div class="flex flex-wrap items-center gap-2 pt-1">
+                                  <Button
+                                    v-if="att.retryable"
+                                    size="small"
+                                    type="primary"
+                                    :disabled="retryingKey === `${entry.message.id}:${att.id}`"
+                                    @click="retryMissingAttachment(entry.message, att)"
+                                  >
+                                    {{ retryingKey === `${entry.message.id}:${att.id}` ? '获取中…' : '重新获取' }}
+                                  </Button>
+                                  <Button
+                                    v-else
+                                    size="small"
+                                    @click="fillRequestResendDraft(att.filename, att.mediaCategory)"
+                                  >
+                                    填入「请对方重发」草稿
+                                  </Button>
+                                </div>
+                              </div>
 
-                      <!-- 正常附件与不可用附件渲染 (A3) -->
-                      <ul v-if="entry.message.attachments.length" class="inbox__att-list">
-                        <li v-for="att in entry.message.attachments" :key="att.id">
-                          <!-- 不可用附件占位卡 -->
-                          <div v-if="isAttachmentUnavailable(att)" class="inbox__missing-card">
-                            <div class="flex flex-wrap items-center justify-between gap-2">
-                              <span class="font-medium text-[var(--gs-warn-fg)]">
-                                附件暂缺 · {{ mediaCategoryLabel(att.mediaCategory) }}
-                                <span v-if="att.filename">（{{ att.filename }}）</span>
-                              </span>
-                              <span class="text-[11px] text-[var(--gs-fg-muted)]">
-                                {{ missingAttachmentReasonLabel(att.failureCode ?? att.availabilityStatus) }}
-                              </span>
-                            </div>
-                            <div class="flex flex-wrap items-center gap-2 pt-1">
-                              <Button
-                                v-if="att.retryable"
-                                size="small"
-                                type="primary"
-                                :loading="retryingKey === `${entry.message.id}:${att.id}`"
-                                @click="retryMissingAttachment(entry.message, att)"
+                              <div
+                                v-else-if="mediaCategoryOf(att.mimeType, att.mediaCategory) === 'image'"
+                                class="grid gap-1"
                               >
-                                重新获取
-                              </Button>
-                              <Button
-                                v-else
-                                size="small"
-                                @click="fillRequestResendDraft(att.filename, att.mediaCategory)"
+                                <button
+                                  type="button"
+                                  class="inbox__img-btn"
+                                  :title="att.filename ?? '点击放大查看原图'"
+                                  @click="openImageModal(chatApi.attachmentPath(selected.id, entry.message.id, att.id), att.filename)"
+                                >
+                                  <img
+                                    :src="chatApi.attachmentPath(selected.id, entry.message.id, att.id)"
+                                    :alt="att.filename ?? '图片'"
+                                    class="inbox__img"
+                                  />
+                                </button>
+                                <div class="flex flex-wrap items-center gap-2 text-[11px] text-[var(--gs-fg-muted)]">
+                                  <span class="truncate">{{ att.filename ?? '图片' }} · {{ formatBytes(att.fileSize) }}</span>
+                                  <a
+                                    :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
+                                    class="text-[var(--gs-accent-fg)]"
+                                  >
+                                    下载原图
+                                  </a>
+                                </div>
+                              </div>
+
+                              <div
+                                v-else-if="mediaCategoryOf(att.mimeType, att.mediaCategory) === 'audio'"
+                                class="inbox__media-card"
                               >
-                                填入「请对方重发」草稿
-                              </Button>
+                                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span class="font-medium">{{ att.filename ?? '语音/音频消息' }}</span>
+                                  <span class="text-[var(--gs-fg-muted)]">{{ formatBytes(att.fileSize) }}</span>
+                                </div>
+                                <audio
+                                  controls
+                                  preload="metadata"
+                                  class="w-full max-w-[300px]"
+                                  :src="chatApi.attachmentPath(selected.id, entry.message.id, att.id)"
+                                />
+                                <a
+                                  :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
+                                  class="text-[11px] text-[var(--gs-accent-fg)]"
+                                >
+                                  下载音频
+                                </a>
+                              </div>
+
+                              <div
+                                v-else-if="mediaCategoryOf(att.mimeType, att.mediaCategory) === 'video'"
+                                class="inbox__media-card"
+                              >
+                                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span class="font-medium">视频 · {{ att.filename ?? '未命名视频' }}</span>
+                                  <span class="text-[var(--gs-fg-muted)]">{{ formatBytes(att.fileSize) }}</span>
+                                </div>
+                                <Space :size="8">
+                                  <Button
+                                    size="small"
+                                    @click="openVideoModal(chatApi.attachmentPath(selected.id, entry.message.id, att.id), att.filename)"
+                                  >
+                                    预览视频
+                                  </Button>
+                                  <a
+                                    :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
+                                    class="text-xs text-[var(--gs-accent-fg)]"
+                                  >
+                                    下载
+                                  </a>
+                                </Space>
+                              </div>
+
+                              <div v-else class="inbox__media-card">
+                                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span class="font-medium break-all">{{ att.filename ?? '附件文件' }}</span>
+                                  <span class="text-[var(--gs-fg-muted)]">
+                                    {{ att.mimeType || '文件' }} · {{ formatBytes(att.fileSize) }}
+                                  </span>
+                                </div>
+                                <Space :size="10">
+                                  <a
+                                    v-if="att.mimeType === 'application/pdf'"
+                                    :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id)"
+                                    target="_blank"
+                                    rel="noopener"
+                                    class="text-xs text-[var(--gs-accent-fg)]"
+                                  >
+                                    预览 PDF
+                                  </a>
+                                  <a
+                                    :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
+                                    class="text-xs text-[var(--gs-accent-fg)]"
+                                  >
+                                    下载文件
+                                  </a>
+                                </Space>
+                              </div>
+                            </li>
+                          </ul>
+
+                          <!-- 缺失附件占位卡片 -->
+                          <div v-if="entry.message.missingAttachments?.length" class="grid gap-1.5 pt-1">
+                            <div
+                              v-for="(miss, missIdx) in entry.message.missingAttachments"
+                              :key="missIdx"
+                              class="inbox__missing-card"
+                            >
+                              <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-medium text-[var(--gs-warn-fg)]">
+                                  缺失附件 · {{ mediaCategoryLabel(miss.kind) }}
+                                  <span v-if="miss.filename">（{{ miss.filename }}）</span>
+                                </span>
+                                <span v-if="miss.byteLength" class="text-[11px] text-[var(--gs-fg-muted)]">
+                                  {{ formatBytes(miss.byteLength) }}
+                                </span>
+                              </div>
+                              <div class="text-[11px] text-[var(--gs-fg-2)]">
+                                原因：{{ missingAttachmentReasonLabel(miss.reason) }}
+                              </div>
+                              <div class="flex flex-wrap items-center gap-2 pt-1">
+                                <Button
+                                  v-if="miss.retryable"
+                                  size="small"
+                                  type="primary"
+                                  :disabled="retryingKey === `${entry.message.id}:missing`"
+                                  @click="retryMissingAttachment(entry.message)"
+                                >
+                                  {{ retryingKey === `${entry.message.id}:missing` ? '获取中…' : '重新获取' }}
+                                </Button>
+                                <Button
+                                  v-else
+                                  size="small"
+                                  @click="fillRequestResendDraft(miss.filename, miss.kind)"
+                                >
+                                  填入「请对方重发」草稿
+                                </Button>
+                              </div>
                             </div>
                           </div>
 
-                          <!-- 图片预览 + 放大 + 下载 -->
+                          <!-- 逐件投递明细：仅在存在失败/未知/未尝试项时展示，成功消息零冗余 -->
                           <div
-                            v-else-if="mediaCategoryOf(att.mimeType, att.mediaCategory) === 'image'"
-                            class="grid gap-1"
+                            v-if="shouldShowBubbleDeliveryItems(entry.message)"
+                            class="inbox__delivery-issues"
                           >
+                            <div
+                              v-for="item in entry.message.deliveryItems"
+                              :key="item.itemIndex"
+                              class="inbox__delivery-issue-row"
+                            >
+                              <span class="truncate">
+                                #{{ item.itemIndex + 1 }} {{ item.filename || item.itemKind }}
+                              </span>
+                              <Tag :color="deliveryItemTagColor(item.status)">
+                                {{ deliveryStatusLabel(item.status) }}{{ item.errorCode ? ` (${item.errorCode})` : '' }}
+                              </Tag>
+                            </div>
+                          </div>
+
+                          <!-- 气泡右下角极简脚注：时间 + 极简 ✓ / 发送中 / ×+重试 -->
+                          <div class="inbox__bubble-foot" :title="bubbleFooterTooltip(entry.message)">
+                            <span
+                              v-if="entry.message.origin === 'other_device'"
+                              class="inbox__device-mark"
+                              title="由手机/其他设备同步发出"
+                            >
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                <rect x="7" y="2.5" width="10" height="19" rx="2.2" stroke="currentColor" stroke-width="1.8" />
+                                <circle cx="12" cy="18" r="0.9" fill="currentColor" />
+                              </svg>
+                            </span>
+
+                            <span class="inbox__bubble-time">
+                              {{ formatBubbleClock(messageTimestamp(entry.message)) }}
+                            </span>
+
+                            <template v-if="isOutgoingMessage(entry.message)">
+                              <!-- 成功：极简小对勾 ✓ -->
+                              <span
+                                v-if="effectiveDeliveryState(entry.message) === 'sent'"
+                                class="inbox__status-icon inbox__status-icon--sent"
+                                aria-label="已发送"
+                              >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                  <path d="M5 13l4.2 4.2L19 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                                </svg>
+                              </span>
+
+                              <!-- 发送中：轻微旋转圆环 -->
+                              <span
+                                v-else-if="effectiveDeliveryState(entry.message) === 'pending'"
+                                class="inbox__status-icon inbox__status-icon--pending"
+                                aria-label="发送中"
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                  <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" stroke-dasharray="32 16" stroke-linecap="round" />
+                                </svg>
+                              </span>
+
+                              <!-- 部分或待核：警示标（禁止盲目整包重发） -->
+                              <span
+                                v-else-if="effectiveDeliveryState(entry.message) === 'warning'"
+                                class="inbox__status-icon inbox__status-icon--warn"
+                                aria-label="结果待核实"
+                              >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                  <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.9" />
+                                  <path d="M12 8v5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                                  <circle cx="12" cy="16" r="1" fill="currentColor" />
+                                </svg>
+                              </span>
+
+                              <!-- 发送失败：红色 × + 点击重试 -->
+                              <span
+                                v-else-if="effectiveDeliveryState(entry.message) === 'failed'"
+                                class="inbox__failed-group"
+                              >
+                                <span class="inbox__status-icon inbox__status-icon--failed" aria-label="发送失败">
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                    <path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+                                  </svg>
+                                </span>
+                                <button
+                                  type="button"
+                                  class="inbox__retry-chip"
+                                  :disabled="disconnected || Boolean(retryingMessageId)"
+                                  @click="retryFailedMessage(entry.message)"
+                                >
+                                  重试
+                                </button>
+                              </span>
+                            </template>
+                          </div>
+                        </article>
+
+                        <!-- 轻量悬浮操作条（悬停或键盘聚焦时平滑浮现，常态零视觉噪音） -->
+                        <div class="inbox__msg-actions">
+                          <template v-if="isIncomingMessage(entry.message)">
                             <button
                               type="button"
-                              class="inbox__img-btn"
-                              :title="att.filename ?? '点击放大查看原图'"
-                              @click="openImageModal(chatApi.attachmentPath(selected.id, entry.message.id, att.id), att.filename)"
+                              class="inbox__msg-act"
+                              @click="quoteClientMessage(entry.message)"
                             >
-                              <img
-                                :src="chatApi.attachmentPath(selected.id, entry.message.id, att.id)"
-                                :alt="att.filename ?? '图片'"
-                                class="inbox__img"
-                              />
+                              引用确认
                             </button>
-                            <div class="flex flex-wrap items-center gap-2 text-[11px] text-[var(--gs-fg-muted)]">
-                              <span>{{ att.filename ?? '图片' }} · {{ formatBytes(att.fileSize) }}</span>
-                              <a
-                                :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
-                                class="text-[var(--gs-accent-fg)]"
-                              >
-                                下载原图
-                              </a>
-                            </div>
-                          </div>
-
-                          <!-- 语音/音频内联播放 + 下载 -->
-                          <div
-                            v-else-if="mediaCategoryOf(att.mimeType, att.mediaCategory) === 'audio'"
-                            class="inbox__media-card"
-                          >
-                            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span class="font-medium">{{ att.filename ?? '语音/音频消息' }}</span>
-                              <span class="text-[var(--gs-fg-muted)]">{{ formatBytes(att.fileSize) }}</span>
-                            </div>
-                            <audio
-                              controls
-                              preload="metadata"
-                              class="w-full max-w-[300px]"
-                              :src="chatApi.attachmentPath(selected.id, entry.message.id, att.id)"
-                            />
-                            <a
-                              :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
-                              class="text-[11px] text-[var(--gs-accent-fg)]"
+                            <button
+                              type="button"
+                              class="inbox__msg-act"
+                              @click="openAssignSingleMessage(entry.message)"
                             >
-                              下载音频
-                            </a>
-                          </div>
-
-                          <!-- 视频信息 + 弹窗预览 + 下载 -->
-                          <div
-                            v-else-if="mediaCategoryOf(att.mimeType, att.mediaCategory) === 'video'"
-                            class="inbox__media-card"
-                          >
-                            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span class="font-medium">视频 · {{ att.filename ?? '未命名视频' }}</span>
-                              <span class="text-[var(--gs-fg-muted)]">{{ formatBytes(att.fileSize) }}</span>
-                            </div>
-                            <Space :size="8">
-                              <Button
-                                size="small"
-                                @click="openVideoModal(chatApi.attachmentPath(selected.id, entry.message.id, att.id), att.filename)"
-                              >
-                                预览视频
-                              </Button>
-                              <a
-                                :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
-                                class="text-xs text-[var(--gs-accent-fg)]"
-                              >
-                                下载
-                              </a>
-                            </Space>
-                          </div>
-
-                          <!-- 文档（PDF / Excel / Word / PPT / CSV / TXT / ZIP） -->
-                          <div v-else class="inbox__media-card">
-                            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span class="font-medium break-all">{{ att.filename ?? '附件文件' }}</span>
-                              <span class="text-[var(--gs-fg-muted)]">
-                                {{ att.mimeType || '文件' }} · {{ formatBytes(att.fileSize) }}
-                              </span>
-                            </div>
-                            <Space :size="10">
-                              <a
-                                v-if="att.mimeType === 'application/pdf'"
-                                :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id)"
-                                target="_blank"
-                                rel="noopener"
-                                class="text-xs text-[var(--gs-accent-fg)]"
-                              >
-                                预览 PDF
-                              </a>
-                              <a
-                                :href="chatApi.attachmentPath(selected.id, entry.message.id, att.id, { download: true })"
-                                class="text-xs text-[var(--gs-accent-fg)]"
-                              >
-                                下载文件
-                              </a>
-                            </Space>
-                          </div>
-                        </li>
-                      </ul>
-
-                      <!-- 缺失附件占位卡片 (A3: missingAttachments) -->
-                      <div v-if="entry.message.missingAttachments?.length" class="grid gap-1.5 pt-1">
-                        <div
-                          v-for="(miss, missIdx) in entry.message.missingAttachments"
-                          :key="missIdx"
-                          class="inbox__missing-card"
-                        >
-                          <div class="flex flex-wrap items-center justify-between gap-2">
-                            <span class="font-medium text-[var(--gs-warn-fg)]">
-                              缺失附件 · {{ mediaCategoryLabel(miss.kind) }}
-                              <span v-if="miss.filename">（{{ miss.filename }}）</span>
-                            </span>
-                            <span v-if="miss.byteLength" class="text-[11px] text-[var(--gs-fg-muted)]">
-                              {{ formatBytes(miss.byteLength) }}
-                            </span>
-                          </div>
-                          <div class="text-[11px] text-[var(--gs-fg-2)]">
-                            原因：{{ missingAttachmentReasonLabel(miss.reason) }}
-                          </div>
-                          <div class="flex flex-wrap items-center gap-2 pt-1">
-                            <Button
-                              v-if="miss.retryable"
-                              size="small"
-                              type="primary"
-                              :loading="retryingKey === `${entry.message.id}:missing`"
-                              @click="retryMissingAttachment(entry.message)"
-                            >
-                              重新获取
-                            </Button>
-                            <Button
-                              v-else
-                              size="small"
-                              @click="fillRequestResendDraft(miss.filename, miss.kind)"
-                            >
-                              填入「请对方重发」草稿
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <!-- 逐件投递明细（多件或存在异常时展示） -->
-                      <div
-                        v-if="isOutgoingMessage(entry.message) && entry.message.deliveryItems && entry.message.deliveryItems.length > 0"
-                        class="grid gap-1 border-t border-[var(--gs-border)] pt-1.5 text-[11px]"
-                      >
-                        <div
-                          v-for="item in entry.message.deliveryItems"
-                          :key="item.itemIndex"
-                          class="flex flex-wrap items-center justify-between gap-2"
-                        >
-                          <span class="truncate text-[var(--gs-fg-2)]">
-                            #{{ item.itemIndex + 1 }} {{ item.filename || item.itemKind }}
-                          </span>
-                          <Tag :color="deliveryItemTagColor(item.status)">
-                            {{ deliveryStatusLabel(item.status) }}{{ item.errorCode ? ` (${item.errorCode})` : '' }}
-                          </Tag>
-                        </div>
-                      </div>
-
-                      <!-- 消息操作菜单 (A4/A5) -->
-                      <div class="inbox__msg-actions">
-                        <template v-if="isIncomingMessage(entry.message)">
+                              归入采购
+                            </button>
+                          </template>
                           <button
                             type="button"
                             class="inbox__msg-act"
-                            @click="quoteClientMessage(entry.message)"
+                            @click="openReminderForMessage(entry.message)"
                           >
-                            引用并确认参数
+                            设提醒
                           </button>
-                          <button
-                            type="button"
-                            class="inbox__msg-act"
-                            @click="openAssignSingleMessage(entry.message)"
-                          >
-                            归入采购
-                          </button>
-                        </template>
-                        <button
-                          type="button"
-                          class="inbox__msg-act"
-                          @click="openReminderForMessage(entry.message)"
-                        >
-                          设个人提醒
-                        </button>
+                        </div>
                       </div>
-                    </article>
+                    </div>
                   </template>
                 </template>
 
@@ -1553,21 +1953,23 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- 翻看历史时收到新消息浮条 (A2) -->
-              <Button
+              <!-- 翻看历史时收到新消息浮条 -->
+              <button
                 v-if="hasNewMessagesBelow"
-                type="primary"
-                size="small"
+                type="button"
                 class="inbox__new-pill"
                 @click="scrollToLatestMessage"
               >
-                有新消息 ↓
-              </Button>
+                有新消息
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M12 5v14M6 13l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
             </div>
 
-            <!-- 回复输入区 (A3/A4) -->
+            <!-- 回复输入区 -->
             <div class="inbox__composer">
-              <!-- 发送前新来信确认条 (A2) -->
+              <!-- 发送前新来信确认条 -->
               <Alert
                 v-if="confirmSendDespiteNewIncoming"
                 type="warning"
@@ -1582,10 +1984,10 @@ onBeforeUnmount(() => {
                 </template>
               </Alert>
 
-              <!-- A4 结构化 409 拦截反馈与一键恢复 -->
+              <!-- 结构化 409 拦截反馈与一键恢复 -->
               <div
                 v-if="guardError"
-                class="grid gap-2 rounded-lg border border-[var(--gs-warn)] bg-[var(--gs-warn-bg)] p-3 text-xs"
+                class="inbox__guard-card"
                 role="alert"
                 data-gs="inbox-guard-error"
               >
@@ -1612,16 +2014,16 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- 逐件发送结果与未知结果防重发警示 (A3) -->
+              <!-- 仅在发送失败或结果待核/部分失败时展示警示条，成功发送零弹窗噪音 -->
               <div
-                v-if="command"
-                class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-2.5 text-xs"
+                v-if="showCommandBanner && command"
+                class="inbox__cmd-alert"
                 role="status"
                 data-gs="inbox-command-status"
               >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <Space :size="6">
-                    <span>发送状态：</span>
+                    <span>发送异常：</span>
                     <Tag :color="deliveryItemTagColor(command.deliveryStatus || command.status)">
                       {{ deliveryStatusLabel(command.deliveryStatus || command.status) }}
                     </Tag>
@@ -1639,7 +2041,7 @@ onBeforeUnmount(() => {
                   <div
                     v-for="item in command.deliveryItems"
                     :key="item.itemIndex"
-                    class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--gs-surface)] px-2 py-1"
+                    class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--gs-surface)] px-2.5 py-1"
                   >
                     <span class="truncate">#{{ item.itemIndex + 1 }} · {{ item.filename || item.itemKind }}</span>
                     <Space :size="4">
@@ -1650,22 +2052,16 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- 已引用的客户原话条 (A4) -->
-              <div
-                v-if="quotedSourceMessage"
-                class="flex items-center justify-between gap-2 rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface-2)] px-2.5 py-1.5 text-xs"
-              >
+              <!-- 已引用的客户原话条 -->
+              <div v-if="quotedSourceMessage" class="inbox__context-pill">
                 <span class="truncate text-[var(--gs-fg-2)]">
                   <strong>引用原话：</strong>{{ (quotedSourceMessage.content ?? '').slice(0, 120) || '[附件消息]' }}
                 </span>
                 <Button type="link" size="small" @click="clearQuotedSource">移除引用</Button>
               </div>
 
-              <!-- 已绑定的单客报价条 (A4) -->
-              <div
-                v-if="boundQuote"
-                class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--gs-accent-soft-border)] bg-[var(--gs-accent-soft)] px-2.5 py-1.5 text-xs"
-              >
+              <!-- 已绑定的单客报价条 -->
+              <div v-if="boundQuote" class="inbox__quote-pill">
                 <div class="flex flex-wrap items-center gap-2">
                   <strong>单客报价 v{{ boundQuote.revision }}</strong>
                   <Tag :color="quoteStatusMeta(boundQuote.status, boundQuote.expired).color">
@@ -1700,21 +2096,10 @@ onBeforeUnmount(() => {
                 @clear="reviewed.clear"
               />
 
-              <Input.TextArea
-                ref="textareaRef"
-                v-model:value="replyText"
-                :auto-size="{ minRows: 2, maxRows: 5 }"
-                :disabled="disconnected || sending"
-                :maxlength="20000"
-                class="inbox__textarea"
-                placeholder="输入回复内容（Ctrl + Enter 快速发送；澄清问句或引用客户原话可直接确认参数）"
-                @keydown="handleComposerKeydown"
-              />
-
-              <!-- A3 选件清单：已加入 + 未加入及原因 -->
+              <!-- 已选附件清单 -->
               <div
                 v-if="selectedFiles.length || rejectedFiles.length"
-                class="grid gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-2.5 text-xs"
+                class="inbox__manifest"
                 data-gs="inbox-attachment-manifest"
               >
                 <div v-if="selectedFiles.length" class="grid gap-1.5">
@@ -1731,7 +2116,7 @@ onBeforeUnmount(() => {
                     <div
                       v-for="file in selectedFiles"
                       :key="file.id"
-                      class="flex items-center justify-between gap-2 rounded bg-[var(--gs-surface)] px-2 py-1"
+                      class="flex items-center justify-between gap-2 rounded-lg bg-[var(--gs-surface)] px-2.5 py-1"
                     >
                       <span class="min-w-0 truncate">
                         <strong>{{ file.filename }}</strong>
@@ -1754,7 +2139,7 @@ onBeforeUnmount(() => {
 
                 <div
                   v-if="rejectedFiles.length"
-                  class="grid gap-1 rounded-md border border-[var(--gs-danger)]/30 bg-[var(--gs-danger-bg)] p-2"
+                  class="grid gap-1 rounded-lg bg-[var(--gs-danger-bg)] p-2"
                 >
                   <div class="flex items-center justify-between gap-2">
                     <strong class="text-[var(--gs-danger-fg)]">未加入清单（{{ rejectedFiles.length }} 件）</strong>
@@ -1771,52 +2156,127 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div class="inbox__composer-bar">
-                <div class="inbox__composer-left">
-                  <input
-                    ref="fileInputRef"
-                    class="inbox__file-input"
-                    type="file"
-                    multiple
-                    :accept="CHAT_FILE_ACCEPT"
-                    :disabled="disconnected || sending || Boolean(boundQuote && useQuoteAttachments)"
-                    @change="onFilesSelected"
-                  />
-                  <Button
-                    size="small"
-                    :disabled="disconnected || sending || Boolean(boundQuote && useQuoteAttachments)"
-                    @click="triggerFilePick"
-                  >
-                    添加附件（{{ selectedFiles.length }}/{{ CHAT_MAX_ATTACHMENTS }}）
-                  </Button>
-                  <Button
-                    size="small"
-                    @click="
-                      rightTab = 'quotes';
-                      narrowDrawerOpen = true;
-                    "
-                  >
-                    单客报价
-                  </Button>
-                </div>
+              <!-- M3 组合输入胶囊 -->
+              <div class="inbox__composer-box">
+                <Input.TextArea
+                  ref="textareaRef"
+                  v-model:value="replyText"
+                  :auto-size="{ minRows: 2, maxRows: 5 }"
+                  :bordered="false"
+                  :disabled="disconnected || sending"
+                  :maxlength="20000"
+                  class="inbox__textarea"
+                  placeholder="输入回复内容（Ctrl + Enter 快速发送；澄清问句或引用客户原话可直接确认参数）"
+                  @keydown="handleComposerKeydown"
+                />
 
-                <div class="inbox__composer-right">
-                  <span class="inbox__shortcut">Ctrl+Enter 发送</span>
-                  <Button
-                    type="primary"
-                    :disabled="sendDisabled || sendUncertainOrPartial"
-                    :loading="sending"
-                    data-gs="inbox-send-btn"
-                    @click="attemptSend"
-                  >
-                    {{ sending ? '发送中…' : sendUncertainOrPartial ? '待核回执（禁整包重发）' : '发送回复' }}
-                  </Button>
+                <div class="inbox__composer-bar">
+                  <div class="inbox__composer-left">
+                    <input
+                      ref="fileInputRef"
+                      class="inbox__file-input"
+                      type="file"
+                      multiple
+                      :accept="CHAT_FILE_ACCEPT"
+                      :disabled="disconnected || sending || Boolean(boundQuote && useQuoteAttachments)"
+                      @change="onFilesSelected"
+                    />
+                    <button
+                      type="button"
+                      class="m3-chip-btn"
+                      :disabled="disconnected || sending || Boolean(boundQuote && useQuoteAttachments)"
+                      @click="triggerFilePick"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.48a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>附件 ({{ selectedFiles.length }}/{{ CHAT_MAX_ATTACHMENTS }})</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-chip-btn"
+                      @click="openRightTab('quotes', true)"
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M7 3h10a2 2 0 0 1 2 2v16l-3.5-2-3.5 2-3.5-2L5 21V5a2 2 0 0 1 2-2z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
+                        <path d="M9 9h6M9 13h4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+                      </svg>
+                      <span>单客报价</span>
+                    </button>
+                  </div>
+
+                  <div class="inbox__composer-right">
+                    <span class="inbox__shortcut">Ctrl+Enter</span>
+                    <button
+                      type="button"
+                      class="m3-send-btn"
+                      :class="{ 'is-sending': sending }"
+                      :disabled="sendDisabled || sendUncertainOrPartial"
+                      data-gs="inbox-send-btn"
+                      @click="attemptSend"
+                    >
+                      <svg
+                        v-if="sending"
+                        class="m3-send-btn__spin"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.2" stroke-dasharray="36 20" stroke-linecap="round" />
+                      </svg>
+                      <svg
+                        v-else
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>{{ sendUncertainOrPartial ? '待核回执' : '发送回复' }}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
           </section>
 
+          <!-- 未选中会话时的空态主区 -->
           <section v-else class="inbox__main inbox__main--empty">
+            <div class="inbox__empty-topbar">
+              <Tooltip v-if="leftCollapsed" title="展开会话列表" placement="bottom">
+                <button
+                  type="button"
+                  class="m3-icon-btn"
+                  aria-label="展开会话列表"
+                  @click="toggleLeftSidebar"
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="1.75" />
+                    <path d="M9 4v16" stroke="currentColor" stroke-width="1.75" />
+                    <path d="M13 9.5L15.5 12 13 14.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+              </Tooltip>
+              <span class="flex-1" />
+              <Tooltip title="刷新会话" placement="bottom">
+                <button
+                  type="button"
+                  class="m3-icon-btn"
+                  :class="{ 'is-spinning': refreshingAll || loading }"
+                  aria-label="刷新会话"
+                  @click="refreshAllWorkspace"
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                    <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+              </Tooltip>
+            </div>
             <div class="inbox__empty-chat">
               <p class="inbox__empty-title">选择左侧会话开始沟通</p>
               <p class="inbox__empty-desc">
@@ -1825,31 +2285,201 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <!-- 右栏：客户/采购、单客报价、我的提醒 (A1/A4/A5) -->
-          <aside v-if="selected" class="inbox__right" aria-label="客户资料、单客报价与个人提醒">
-            <Tabs v-model:activeKey="rightTab" size="small" class="inbox__right-tabs">
-              <Tabs.TabPane key="customer" tab="客户与采购">
-                <div class="grid gap-3">
-                  <div class="grid gap-1 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface)] p-3 text-xs">
+          <!-- 右栏：客户与采购 / 单客报价 / 我的提醒（展开态 + M3 折叠导航轨） -->
+          <aside
+            v-if="selected"
+            class="inbox__right"
+            :class="{ 'is-collapsed': rightCollapsed }"
+            aria-label="客户资料、单客报价与个人提醒"
+          >
+            <!-- 折叠态：52px M3 垂直导航轨 -->
+            <div v-if="rightCollapsed" class="inbox__rail">
+              <div class="inbox__rail-top">
+                <Tooltip title="刷新会话与面板" placement="left">
+                  <button
+                    type="button"
+                    class="m3-icon-btn"
+                    :class="{ 'is-spinning': refreshingAll || loading || messagesLoading }"
+                    aria-label="刷新"
+                    @click="refreshAllWorkspace"
+                  >
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                      <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
+                <Tooltip title="展开右侧面板" placement="left">
+                  <button
+                    type="button"
+                    class="m3-icon-btn"
+                    aria-label="展开右侧面板"
+                    @click="toggleRightPanel"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M15 4v16" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M11 9.5L8.5 12l2.5 2.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
+              </div>
+
+              <div class="inbox__rail-divider" aria-hidden="true" />
+
+              <div class="inbox__rail-nav" role="tablist" aria-orientation="vertical" aria-label="右侧功能面板">
+                <Tooltip title="客户与采购" placement="left">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="m3-rail-btn"
+                    :class="{ 'is-active': rightTab === 'customer' }"
+                    :aria-selected="rightTab === 'customer'"
+                    aria-label="客户与采购"
+                    @click="openRightTab('customer')"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <circle cx="12" cy="8" r="4" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M4.5 20c1.2-3.6 4.1-5.5 7.5-5.5s6.3 1.9 7.5 5.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
+                <Tooltip title="单客报价" placement="left">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="m3-rail-btn"
+                    :class="{ 'is-active': rightTab === 'quotes' }"
+                    :aria-selected="rightTab === 'quotes'"
+                    aria-label="单客报价"
+                    @click="openRightTab('quotes')"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M7 3h10a2 2 0 0 1 2 2v16l-3.5-2-3.5 2-3.5-2L5 21V5a2 2 0 0 1 2-2z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
+                      <path d="M9 9h6M9 13h4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
+                <Tooltip title="我的提醒" placement="left">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="m3-rail-btn"
+                    :class="{ 'is-active': rightTab === 'reminders' }"
+                    :aria-selected="rightTab === 'reminders'"
+                    aria-label="我的提醒"
+                    @click="openRightTab('reminders')"
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M18 16H6l1.4-2.1A6 6 0 0 0 8.5 10.5V9a3.5 3.5 0 1 1 7 0v1.5c0 1.2.4 2.4 1.1 3.4L18 16z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
+                      <path d="M10 19a2 2 0 0 0 4 0" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </Tooltip>
+              </div>
+            </div>
+
+            <!-- 展开态：顶栏（页签 + 唯一全局刷新图标 + 收起图标）+ 内容区 -->
+            <template v-else>
+              <div class="inbox__right-head">
+                <div class="m3-tabs" role="tablist" aria-label="右侧功能切换">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="m3-tabs__btn"
+                    :class="{ 'is-active': rightTab === 'customer' }"
+                    :aria-selected="rightTab === 'customer'"
+                    @click="rightTab = 'customer'"
+                  >
+                    客户与采购
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="m3-tabs__btn"
+                    :class="{ 'is-active': rightTab === 'quotes' }"
+                    :aria-selected="rightTab === 'quotes'"
+                    @click="rightTab = 'quotes'"
+                  >
+                    单客报价
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="m3-tabs__btn"
+                    :class="{ 'is-active': rightTab === 'reminders' }"
+                    :aria-selected="rightTab === 'reminders'"
+                    @click="rightTab = 'reminders'"
+                  >
+                    我的提醒
+                  </button>
+                </div>
+
+                <div class="inbox__right-tools">
+                  <Tooltip title="刷新会话与面板" placement="bottom">
+                    <button
+                      type="button"
+                      class="m3-icon-btn"
+                      :class="{ 'is-spinning': refreshingAll || loading || messagesLoading }"
+                      aria-label="刷新"
+                      @click="refreshAllWorkspace"
+                    >
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                        <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                  </Tooltip>
+                  <Tooltip title="收起右侧面板" placement="bottom">
+                    <button
+                      type="button"
+                      class="m3-icon-btn"
+                      aria-label="收起右侧面板"
+                      @click="toggleRightPanel"
+                    >
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="1.75" />
+                        <path d="M15 4v16" stroke="currentColor" stroke-width="1.75" />
+                        <path d="M9.5 9.5L12 12l-2.5 2.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                  </Tooltip>
+                </div>
+              </div>
+
+              <div class="inbox__right-body">
+                <!-- Tab 1: 客户与采购 -->
+                <div v-show="rightTab === 'customer'" class="inbox__right-stack">
+                  <div class="m3-card">
                     <div class="flex flex-wrap items-center gap-1.5">
-                      <strong class="text-sm text-[var(--gs-fg)]">{{ peerDisplayTitle(selected) }}</strong>
-                      <Tag v-if="selected.peer?.unverified" color="orange">未核实</Tag>
+                      <strong class="text-[14px] font-semibold text-[var(--gs-fg)]">
+                        {{ peerDisplayTitle(selected) }}
+                      </strong>
+                      <span v-if="selected.peer?.unverified" class="inbox__pill inbox__pill--warn">
+                        未核实
+                      </span>
                     </div>
-                    <div v-if="selected.peer?.companyName" class="text-[var(--gs-fg-2)]">
-                      公司：{{ selected.peer.companyName }}
-                    </div>
-                    <div v-if="selected.peer?.maskedIdentifier" class="text-[var(--gs-fg-muted)]">
-                      对端标识：{{ selected.peer.maskedIdentifier }}
-                    </div>
-                    <div v-if="selected.peer?.stableShortCode" class="text-[var(--gs-fg-muted)]">
-                      短号：{{ selected.peer.stableShortCode }}
-                    </div>
-                    <div v-if="selected.channelDisplayName" class="text-[var(--gs-fg-muted)]">
-                      我方业务号：{{ selected.channelDisplayName }}
-                    </div>
+                    <dl class="inbox__kv-list">
+                      <div v-if="peerCompanyLabel(selected)" class="inbox__kv-row">
+                        <dt>关联公司</dt>
+                        <dd>{{ peerCompanyLabel(selected) }}</dd>
+                      </div>
+                      <div v-if="selected.peer?.maskedIdentifier" class="inbox__kv-row">
+                        <dt>对端标识</dt>
+                        <dd class="tabular-nums">{{ selected.peer.maskedIdentifier }}</dd>
+                      </div>
+                      <div v-if="selected.peer?.stableShortCode" class="inbox__kv-row">
+                        <dt>会话短号</dt>
+                        <dd class="tabular-nums">{{ selected.peer.stableShortCode }}</dd>
+                      </div>
+                      <div v-if="selected.channelDisplayName" class="inbox__kv-row">
+                        <dt>我方业务号</dt>
+                        <dd class="tabular-nums">{{ selected.channelDisplayName }}</dd>
+                      </div>
+                    </dl>
                   </div>
 
-                  <div class="rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface)] p-3">
+                  <div class="m3-card">
                     <InboxBuyerLead
                       :key="selected.id"
                       :conversation-id="selected.id"
@@ -1857,31 +2487,30 @@ onBeforeUnmount(() => {
                     />
                   </div>
 
-                  <div class="grid gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface)] p-3">
+                  <div class="m3-card">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <strong class="text-xs">关联采购项目</strong>
-                      <Space :size="4">
-                        <Button
-                          size="small"
-                          type="primary"
-                          :disabled="!incomingMessages.length"
-                          @click="
-                            assignInitialMessageIds = incomingMessages.length
-                              ? [incomingMessages[incomingMessages.length - 1]!.id]
-                              : [];
-                            assignModalOpen = true;
-                          "
-                        >
-                          一步归单
-                        </Button>
-                      </Space>
+                      <strong class="text-[13px] font-semibold text-[var(--gs-fg)]">关联采购项目</strong>
+                      <Button
+                        size="small"
+                        type="primary"
+                        class="inbox__pill-btn"
+                        :disabled="!incomingMessages.length"
+                        @click="
+                          assignInitialMessageIds = incomingMessages.length
+                            ? [incomingMessages[incomingMessages.length - 1]!.id]
+                            : [];
+                          assignModalOpen = true;
+                        "
+                      >
+                        一步归单
+                      </Button>
                     </div>
 
                     <div v-if="selected.relatedProjects?.length" class="grid gap-1.5">
                       <div
                         v-for="proj in selected.relatedProjects"
                         :key="proj.id"
-                        class="flex flex-wrap items-center justify-between gap-1 rounded bg-[var(--gs-surface-2)] px-2 py-1.5 text-xs"
+                        class="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-[var(--gs-surface)] px-2.5 py-2 text-xs"
                       >
                         <span class="font-medium text-[var(--gs-fg)]">{{ proj.title }}</span>
                         <Space :size="4">
@@ -1890,8 +2519,8 @@ onBeforeUnmount(() => {
                         </Space>
                       </div>
                     </div>
-                    <p v-else class="m-0 text-xs text-[var(--gs-fg-muted)]">
-                      暂未关联采购项目，可在入站消息上点击「归入采购」一步归单。
+                    <p v-else class="m-0 text-xs leading-relaxed text-[var(--gs-fg-muted)]">
+                      暂未关联采购项目，可在客户消息上点击「归入采购」一步归单。
                     </p>
 
                     <div data-gs="inbox-purchase-entry">
@@ -1909,30 +2538,32 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                 </div>
-              </Tabs.TabPane>
 
-              <Tabs.TabPane key="quotes" tab="单客报价">
-                <InboxQuotesPanel
-                  ref="quotesPanelRef"
-                  :conversation="selected"
-                  :active-quote-version-id="boundQuote?.id ?? null"
-                  @use-quote="handleUseQuote"
-                  @updated="
-                    refreshSelectedConversationHeader();
-                    purchasePanelRef?.load();
-                  "
-                  @reminder-created="remindersPanelRef?.refresh()"
-                />
-              </Tabs.TabPane>
+                <!-- Tab 2: 单客报价 -->
+                <div v-show="rightTab === 'quotes'">
+                  <InboxQuotesPanel
+                    ref="quotesPanelRef"
+                    :conversation="selected"
+                    :active-quote-version-id="boundQuote?.id ?? null"
+                    @use-quote="handleUseQuote"
+                    @updated="
+                      refreshSelectedConversationHeader();
+                      purchasePanelRef?.load();
+                    "
+                    @reminder-created="remindersPanelRef?.refresh()"
+                  />
+                </div>
 
-              <Tabs.TabPane key="reminders" tab="我的提醒">
-                <InboxRemindersPanel
-                  ref="remindersPanelRef"
-                  :conversation-id="selected.id"
-                  @open-conversation="(cid) => selectConversation(cid)"
-                />
-              </Tabs.TabPane>
-            </Tabs>
+                <!-- Tab 3: 我的提醒 -->
+                <div v-show="rightTab === 'reminders'">
+                  <InboxRemindersPanel
+                    ref="remindersPanelRef"
+                    :conversation-id="selected.id"
+                    @open-conversation="(cid) => selectConversation(cid)"
+                  />
+                </div>
+              </div>
+            </template>
           </aside>
         </div>
       </div>
@@ -1948,7 +2579,7 @@ onBeforeUnmount(() => {
         <Tabs v-model:activeKey="rightTab" size="small">
           <Tabs.TabPane key="customer" tab="客户与采购">
             <div class="grid gap-3">
-              <div class="rounded-lg border border-[var(--gs-border)] p-3">
+              <div class="m3-card">
                 <InboxBuyerLead
                   :key="`drawer-${selected.id}`"
                   :conversation-id="selected.id"
@@ -1986,7 +2617,7 @@ onBeforeUnmount(() => {
         </Tabs>
       </Drawer>
 
-      <!-- 手工补记弹窗 (A2) -->
+      <!-- 手工补记弹窗 -->
       <InboxManualNoteModal
         v-if="selected"
         v-model:open="manualNoteModalOpen"
@@ -1994,7 +2625,7 @@ onBeforeUnmount(() => {
         @created="handleManualNoteCreated"
       />
 
-      <!-- 一步归入采购弹窗 (A5) -->
+      <!-- 一步归入采购弹窗 -->
       <InboxAssignPurchaseModal
         v-if="selected"
         v-model:open="assignModalOpen"
@@ -2004,7 +2635,7 @@ onBeforeUnmount(() => {
         @assigned="handlePurchaseAssigned"
       />
 
-      <!-- 图片放大预览弹窗 (A3) -->
+      <!-- 图片放大预览弹窗 -->
       <Modal
         :open="Boolean(imagePreviewUrl)"
         :title="imagePreviewName"
@@ -2013,12 +2644,12 @@ onBeforeUnmount(() => {
         @cancel="imagePreviewUrl = null"
       >
         <div v-if="imagePreviewUrl" class="flex flex-col items-center gap-3 pt-2">
-          <img :src="imagePreviewUrl" :alt="imagePreviewName" class="max-h-[70vh] max-w-full rounded object-contain" />
+          <img :src="imagePreviewUrl" :alt="imagePreviewName" class="max-h-[70vh] max-w-full rounded-xl object-contain" />
           <a :href="`${imagePreviewUrl}?download=1`" class="text-sm text-[var(--gs-accent-fg)]">下载原图</a>
         </div>
       </Modal>
 
-      <!-- 视频预览弹窗 (A3) -->
+      <!-- 视频预览弹窗 -->
       <Modal
         :open="Boolean(videoPreviewUrl)"
         :title="videoPreviewName"
@@ -2028,7 +2659,7 @@ onBeforeUnmount(() => {
         @cancel="videoPreviewUrl = null"
       >
         <div v-if="videoPreviewUrl" class="flex flex-col items-center gap-3 pt-2">
-          <video :src="videoPreviewUrl" controls class="max-h-[70vh] max-w-full rounded" />
+          <video :src="videoPreviewUrl" controls class="max-h-[70vh] max-w-full rounded-xl" />
           <a :href="`${videoPreviewUrl}?download=1`" class="text-sm text-[var(--gs-accent-fg)]">下载视频</a>
         </div>
       </Modal>
@@ -2038,47 +2669,203 @@ onBeforeUnmount(() => {
       <p class="inbox__empty-title">当前工作空间尚未开通个人 WhatsApp 试点</p>
       <p class="inbox__empty-desc">开通并绑定 WhatsApp 账号后，可在此统一收发买家消息、管理报价并设个人跟进提醒。</p>
     </section>
-  </PageContainer>
+  </div>
 </template>
 
-<style scoped>
-.inbox-grid {
-  width: 100%;
-  min-width: 0;
+<style>
+/* Google Material Design 3 · Operate Workspace Tokens (Light & Dark) */
+.inbox-workspace {
+  --m3-ease: cubic-bezier(0.2, 0, 0, 1);
+  --m3-canvas: #f3f6fb;
+  --m3-surface: #ffffff;
+  --m3-surface-low: #f7f9fc;
+  --m3-surface-high: #eef2f8;
+  --m3-chat-bg: #f6f8fb;
+  --m3-outline-variant: #e3e8f0;
+  --m3-primary-container: #e3ecff;
+  --m3-on-primary-container: #1b3c9e;
+  --m3-out-bubble: #e2f5e9;
+  --m3-out-bubble-border: #cdebd8;
+  --m3-out-text: #10261a;
+  --m3-out-muted: #3c654d;
 }
 
-.inbox__shell {
-  display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 330px;
-  height: clamp(580px, calc(100vh - 210px), 840px);
-  border: 1px solid var(--gs-border);
-  border-radius: var(--gs-radius-10);
-  background: var(--gs-surface);
-  box-shadow: var(--gs-shadow-card);
+.dark .inbox-workspace {
+  --m3-canvas: #0d1016;
+  --m3-surface: #161921;
+  --m3-surface-low: #12151c;
+  --m3-surface-high: #202531;
+  --m3-chat-bg: #11141b;
+  --m3-outline-variant: rgba(255, 255, 255, 0.08);
+  --m3-primary-container: rgba(51, 92, 255, 0.2);
+  --m3-on-primary-container: #b7cbff;
+  --m3-out-bubble: #173427;
+  --m3-out-bubble-border: rgba(52, 211, 153, 0.16);
+  --m3-out-text: #e8f8ef;
+  --m3-out-muted: #98ccb0;
+}
+</style>
+
+<style scoped>
+.inbox-workspace {
+  width: 100%;
+  height: calc(100dvh - 48px);
+  min-height: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  background: var(--m3-canvas);
   overflow: hidden;
 }
 
-/* 左栏：工作清单 */
+.inbox__banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.inbox-grid {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+}
+
+.inbox__shell {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   Shared M3 Interactive Controls (Zero Layout Shift)
+   ========================================================================== */
+.m3-icon-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--gs-fg-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease), transform 120ms var(--m3-ease);
+}
+
+.m3-icon-btn:hover {
+  background: var(--m3-surface-high);
+  color: var(--gs-fg);
+}
+
+.m3-icon-btn:active {
+  transform: scale(0.94);
+}
+
+.m3-icon-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.m3-icon-btn.is-spinning svg {
+  animation: m3-spin 780ms linear infinite;
+}
+
+.m3-tonal-btn {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--m3-surface-high);
+  color: var(--gs-fg-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease), transform 120ms var(--m3-ease);
+}
+
+.m3-tonal-btn:hover:not(:disabled) {
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+.m3-tonal-btn.is-active {
+  background: var(--gs-accent);
+  color: #ffffff;
+}
+
+.m3-tonal-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.m3-tonal-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+/* ==========================================================================
+   左栏：工作清单 (Smooth Collapsible)
+   ========================================================================== */
 .inbox__sidebar {
+  width: 288px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 1px solid var(--gs-border);
-  background: var(--gs-bg-soft);
+  border-radius: 16px;
+  border: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+  overflow: hidden;
+  transition: width 220ms var(--m3-ease), opacity 180ms var(--m3-ease), margin-right 220ms var(--m3-ease), border-color 180ms var(--m3-ease);
+}
+
+.inbox__sidebar.is-collapsed {
+  width: 0;
+  opacity: 0;
+  margin-right: -8px;
+  border-color: transparent;
+  pointer-events: none;
 }
 
 .inbox__sidebar-head {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+}
+
+.inbox__sidebar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 12px;
-  border-bottom: 1px solid var(--gs-border);
-  background: var(--gs-bg-soft);
+}
+
+.inbox__sidebar-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .inbox__sidebar-title {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--gs-fg);
 }
 
@@ -2088,24 +2875,118 @@ onBeforeUnmount(() => {
   justify-content: center;
   min-width: 22px;
   height: 20px;
-  padding: 0 6px;
-  border-radius: var(--gs-radius-pill);
-  background: var(--gs-surface);
-  border: 1px solid var(--gs-border);
-  font-size: 11.5px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: var(--m3-surface-high);
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--gs-fg-muted);
+}
+
+/* M3 胶囊搜索框 */
+.m3-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  background: var(--m3-surface-high);
+  border: 1.5px solid transparent;
+  transition: background-color 150ms var(--m3-ease), border-color 150ms var(--m3-ease);
+}
+
+.m3-search:focus-within {
+  background: var(--m3-surface);
+  border-color: var(--gs-accent);
+}
+
+.m3-search__icon {
+  flex-shrink: 0;
+  color: var(--gs-fg-muted);
+}
+
+.m3-search__input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--gs-fg);
+}
+
+.m3-search__input::placeholder {
+  color: var(--gs-fg-placeholder);
+}
+
+.m3-search__clear {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--gs-fg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.m3-search__clear:hover {
+  background: color-mix(in srgb, var(--gs-fg) 8%, transparent);
+  color: var(--gs-fg);
+}
+
+/* M3 分段筛选器 */
+.m3-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 3px;
+  border-radius: 9999px;
+  background: var(--m3-surface-high);
+  gap: 2px;
+}
+
+.m3-segmented__item {
+  height: 28px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--gs-fg-muted);
+  cursor: pointer;
+  transition: background-color 160ms var(--m3-ease), color 160ms var(--m3-ease), box-shadow 160ms var(--m3-ease);
+}
+
+.m3-segmented__item:hover:not(.is-active) {
+  color: var(--gs-fg);
+}
+
+.m3-segmented__item.is-active {
+  background: var(--m3-surface);
+  color: var(--gs-accent-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.m3-segmented__item:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
 }
 
 .inbox__conv-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   scrollbar-width: thin;
 }
 
@@ -2121,44 +3002,56 @@ onBeforeUnmount(() => {
   gap: 10px;
   width: 100%;
   padding: 10px;
-  border: 1px solid transparent;
-  border-radius: var(--gs-radius-8);
+  border: 0;
+  border-radius: 14px;
   background: transparent;
   color: var(--gs-fg);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: background-color 160ms var(--m3-ease), transform 120ms var(--m3-ease);
 }
 
 .inbox__conv:hover {
-  background: var(--gs-surface);
-  border-color: var(--gs-border);
+  background: var(--m3-surface-low);
+}
+
+.inbox__conv:active {
+  transform: scale(0.99);
 }
 
 .inbox__conv.is-active {
-  background: var(--gs-surface);
-  border-color: var(--gs-accent-soft-border);
-  box-shadow: var(--gs-shadow-xs);
+  background: var(--m3-primary-container);
+}
+
+.inbox__conv:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: -2px;
 }
 
 .inbox__avatar {
   flex-shrink: 0;
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-  font-size: 12px;
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  font-size: 13px;
   font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.inbox__conv.is-active .inbox__avatar {
+  background: var(--gs-accent);
+  color: #ffffff;
 }
 
 .inbox__avatar--head {
-  width: 36px;
-  height: 36px;
-  font-size: 13px;
+  width: 38px;
+  height: 38px;
+  font-size: 13.5px;
 }
 
 .inbox__conv-body {
@@ -2166,7 +3059,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .inbox__conv-top {
@@ -2179,7 +3072,7 @@ onBeforeUnmount(() => {
 .inbox__conv-title-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -2188,7 +3081,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--gs-fg);
 }
@@ -2209,8 +3102,9 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.inbox__conv-acct {
-  color: var(--gs-fg-subtle);
+.inbox__conv-company {
+  min-width: 0;
+  color: var(--gs-fg-muted);
 }
 
 .inbox__conv-preview-row {
@@ -2219,6 +3113,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
+  margin-top: 1px;
 }
 
 .inbox__conv-preview {
@@ -2245,9 +3140,9 @@ onBeforeUnmount(() => {
 .inbox__pill {
   display: inline-flex;
   align-items: center;
-  padding: 0 5px;
-  height: 17px;
-  border-radius: var(--gs-radius-pill);
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 9999px;
   font-size: 10.5px;
   font-weight: 500;
   flex-shrink: 0;
@@ -2267,18 +3162,17 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  margin-top: 2px;
+  margin-top: 3px;
 }
 
 .inbox__proj-chip {
-  max-width: 110px;
+  max-width: 116px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 0 5px;
-  border-radius: 4px;
-  border: 1px solid var(--gs-border);
-  background: var(--gs-surface-2);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--m3-surface-high);
   font-size: 10.5px;
   color: var(--gs-fg-2);
 }
@@ -2286,6 +3180,28 @@ onBeforeUnmount(() => {
 .inbox__proj-more {
   font-size: 10.5px;
   color: var(--gs-fg-muted);
+}
+
+.inbox__load-more {
+  margin-top: 4px;
+  height: 32px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--m3-surface-low);
+  color: var(--gs-accent-fg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms var(--m3-ease);
+}
+
+.inbox__load-more:hover:not(:disabled) {
+  background: var(--m3-primary-container);
+}
+
+.inbox__load-more:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .inbox__dot {
@@ -2301,30 +3217,42 @@ onBeforeUnmount(() => {
 .inbox__dot--danger { background: var(--gs-danger); }
 .inbox__dot--neutral { background: var(--gs-fg-subtle); }
 
-/* 中栏：消息区 */
+/* ==========================================================================
+   中栏：核心消息区 (Primary Elevated Surface)
+   ========================================================================== */
 .inbox__main {
-  display: flex;
-  flex-direction: column;
+  flex: 1;
   min-width: 0;
   min-height: 0;
-  background: var(--gs-surface);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+  overflow: hidden;
 }
 
 .inbox__main--empty {
+  position: relative;
+  background: var(--m3-surface);
+}
+
+.inbox__empty-topbar {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  background: var(--gs-surface-3);
+  padding: 10px 14px;
 }
 
 .inbox__thread-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--gs-border);
-  background: var(--gs-surface);
-  flex-wrap: wrap;
+  gap: 12px;
+  min-height: 58px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+  flex-shrink: 0;
 }
 
 .inbox__thread-id {
@@ -2334,6 +3262,21 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.inbox__expand-left-btn {
+  position: relative;
+}
+
+.inbox__expand-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gs-accent);
+  box-shadow: 0 0 0 2px var(--m3-surface);
+}
+
 .inbox__thread-meta {
   display: flex;
   flex-direction: column;
@@ -2341,24 +3284,91 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.inbox__thread-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .inbox__thread-name {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--gs-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.inbox__thread-company {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--gs-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.inbox__thread-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--gs-fg-muted);
+}
+
+.inbox__conn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+
+.inbox__conn-chip--success { color: var(--gs-success-fg); }
+.inbox__conn-chip--warning { color: var(--gs-warn-fg); }
+.inbox__conn-chip--danger { color: var(--gs-danger-fg); }
+.inbox__conn-chip--neutral { color: var(--gs-fg-muted); }
+
+.inbox__thread-acct {
+  font-variant-numeric: tabular-nums;
+  color: var(--gs-fg-muted);
 }
 
 .inbox__thread-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .inbox__back-btn,
-.inbox__drawer-trigger {
+.inbox__drawer-trigger,
+.inbox__narrow-refresh {
   display: none;
 }
 
+.inbox__multiselect-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  font-size: 12px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--m3-outline-variant);
+}
+
+/* ==========================================================================
+   消息流画布与极简气泡 (WhatsApp × Material Design 3)
+   ========================================================================== */
 .inbox__messages-wrap {
   position: relative;
   flex: 1;
@@ -2371,25 +3381,60 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px;
+  scrollbar-gutter: stable;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  background: var(--gs-surface-3);
+  gap: 10px;
+  background: var(--m3-chat-bg);
   scrollbar-width: thin;
 }
 
-.inbox__new-pill {
-  position: absolute;
-  bottom: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  box-shadow: var(--gs-shadow-float);
+.inbox__date-divider {
+  display: flex;
+  justify-content: center;
+  margin: 6px 0 2px;
+}
+
+.inbox__date-divider span {
+  padding: 3px 12px;
+  border-radius: 9999px;
+  background: var(--m3-surface-high);
+  color: var(--gs-fg-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .inbox__older {
   display: flex;
   justify-content: center;
+  margin-bottom: 4px;
+}
+
+.inbox__older-btn {
+  min-width: 112px;
+  height: 28px;
+  padding: 0 14px;
+  border: 1px solid var(--m3-outline-variant);
+  border-radius: 9999px;
+  background: var(--m3-surface);
+  color: var(--gs-fg-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease);
+}
+
+.inbox__older-btn:hover:not(:disabled) {
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  border-color: transparent;
+}
+
+.inbox__older-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .inbox__msg-skeleton {
@@ -2401,7 +3446,7 @@ onBeforeUnmount(() => {
   align-self: center;
   width: min(520px, 92%);
   padding: 10px 14px;
-  border-radius: 10px;
+  border-radius: 14px;
   border: 1px dashed var(--gs-warn);
   background: var(--gs-warn-bg);
   display: flex;
@@ -2409,31 +3454,7 @@ onBeforeUnmount(() => {
   gap: 4px;
 }
 
-.inbox__msg {
-  max-width: min(560px, 84%);
-  padding: 10px 14px;
-  border-radius: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.inbox__msg--in {
-  align-self: flex-start;
-  border-bottom-left-radius: 4px;
-  background: var(--gs-surface);
-  border: 1px solid var(--gs-border);
-  box-shadow: var(--gs-shadow-xs);
-}
-
-.inbox__msg--out {
-  align-self: flex-end;
-  border-bottom-right-radius: 4px;
-  background: var(--gs-success-bg);
-  border: 1px solid color-mix(in srgb, var(--gs-success) 22%, transparent);
-}
-
-.inbox__msg-meta {
+.inbox__manual-meta {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2442,31 +3463,192 @@ onBeforeUnmount(() => {
   color: var(--gs-fg-muted);
 }
 
-.inbox__msg-role {
+.inbox__manual-actor {
   font-weight: 600;
   color: var(--gs-fg-2);
 }
 
-.inbox__msg-time {
+.inbox__manual-time {
   font-variant-numeric: tabular-nums;
 }
 
-.inbox__msg-state {
-  padding: 0 6px;
-  border-radius: var(--gs-radius-pill);
-  background: var(--gs-surface);
-  border: 1px solid var(--gs-border);
+.inbox__manual-footnote {
   font-size: 11px;
-  color: var(--gs-fg-2);
+  color: var(--gs-fg-muted);
+}
+
+.inbox__msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+}
+
+.inbox__msg-row.is-in {
+  justify-content: flex-start;
+}
+
+.inbox__msg-row.is-out {
+  justify-content: flex-end;
+}
+
+.inbox__msg-check {
+  margin-top: 10px;
+  flex-shrink: 0;
+}
+
+.inbox__msg-col {
+  display: flex;
+  flex-direction: column;
+  max-width: min(560px, 80%);
+  min-width: 0;
+}
+
+.inbox__msg-row.is-in .inbox__msg-col {
+  align-items: flex-start;
+}
+
+.inbox__msg-row.is-out .inbox__msg-col {
+  align-items: flex-end;
+}
+
+.inbox__msg {
+  position: relative;
+  min-width: 72px;
+  max-width: 100%;
+  padding: 9px 13px 7px;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: box-shadow 160ms var(--m3-ease), border-color 160ms var(--m3-ease);
+}
+
+.inbox__msg--in {
+  border-bottom-left-radius: 4px;
+  background: var(--m3-surface);
+  border: 1px solid var(--m3-outline-variant);
+  color: var(--gs-fg);
+}
+
+.inbox__msg--out {
+  border-bottom-right-radius: 4px;
+  background: var(--m3-out-bubble);
+  border: 1px solid var(--m3-out-bubble-border);
+  color: var(--m3-out-text);
+}
+
+.inbox__msg--out.is-failed {
+  border-color: var(--gs-danger-border);
 }
 
 .inbox__msg-text {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.55;
-  color: var(--gs-fg);
+  color: inherit;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.inbox__bubble-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: -1px;
+  line-height: 1;
+  user-select: none;
+}
+
+.inbox__device-mark {
+  display: inline-flex;
+  align-items: center;
+  color: var(--m3-out-muted);
+  opacity: 0.8;
+}
+
+.inbox__bubble-time {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--gs-fg-muted);
+}
+
+.inbox__msg--out .inbox__bubble-time {
+  color: var(--m3-out-muted);
+}
+
+.inbox__status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.inbox__status-icon--sent {
+  color: var(--gs-success-fg);
+}
+
+.inbox__status-icon--pending {
+  color: var(--m3-out-muted);
+}
+
+.inbox__status-icon--pending svg {
+  animation: m3-spin 900ms linear infinite;
+}
+
+.inbox__status-icon--warn {
+  color: var(--gs-warn-fg);
+}
+
+.inbox__status-icon--failed {
+  color: var(--gs-danger-fg);
+}
+
+.inbox__failed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.inbox__retry-chip {
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--gs-danger-border);
+  border-radius: 9999px;
+  background: var(--m3-surface);
+  color: var(--gs-danger-fg);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms var(--m3-ease), color 140ms var(--m3-ease);
+}
+
+.inbox__retry-chip:hover:not(:disabled) {
+  background: var(--gs-danger);
+  border-color: var(--gs-danger);
+  color: #ffffff;
+}
+
+.inbox__retry-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.inbox__delivery-issues {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--gs-fg) 10%, transparent);
+  font-size: 11px;
+}
+
+.inbox__delivery-issue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .inbox__msg-unavail {
@@ -2474,7 +3656,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
-  border-radius: var(--gs-radius-8);
+  border-radius: 10px;
   background: var(--gs-warn-bg);
   color: var(--gs-warn-fg);
   font-size: 12px;
@@ -2491,19 +3673,24 @@ onBeforeUnmount(() => {
 
 .inbox__img-btn {
   padding: 0;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
+  border: 1px solid var(--m3-outline-variant);
+  border-radius: 12px;
   overflow: hidden;
-  background: var(--gs-surface);
+  background: var(--m3-surface);
   cursor: pointer;
   display: inline-block;
   width: fit-content;
+  transition: transform 160ms var(--m3-ease);
+}
+
+.inbox__img-btn:hover {
+  transform: scale(1.01);
 }
 
 .inbox__img {
   display: block;
   max-width: min(260px, 100%);
-  max-height: 200px;
+  max-height: 210px;
   object-fit: cover;
 }
 
@@ -2511,56 +3698,186 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 6px;
   padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--gs-border);
-  background: var(--gs-surface);
+  border-radius: 12px;
+  border: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+  color: var(--gs-fg);
 }
 
 .inbox__missing-card {
   display: grid;
   gap: 4px;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: 12px;
   border: 1px dashed var(--gs-warn);
   background: var(--gs-warn-bg);
   font-size: 12px;
 }
 
+/* 气泡下方悬浮操作条：常态淡隐，悬停/聚焦即现 */
 .inbox__msg-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  padding: 0 2px;
+  opacity: 0;
+  transform: translateY(-2px);
+  pointer-events: none;
+  transition: opacity 150ms var(--m3-ease), transform 150ms var(--m3-ease);
+}
+
+.inbox__msg-row:hover .inbox__msg-actions,
+.inbox__msg-row:focus-within .inbox__msg-actions {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .inbox__msg-actions {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
 }
 
 .inbox__msg-act {
   border: 0;
   background: transparent;
-  padding: 0;
-  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--gs-fg-muted);
   cursor: pointer;
+  transition: background-color 140ms var(--m3-ease), color 140ms var(--m3-ease);
 }
 
 .inbox__msg-act:hover {
+  background: var(--m3-surface-high);
   color: var(--gs-accent-fg);
-  text-decoration: underline;
 }
 
-/* 输入区 */
+.inbox__msg-act:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.inbox__new-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--gs-accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(51, 92, 255, 0.28);
+  transition: transform 150ms var(--m3-ease), background-color 150ms var(--m3-ease);
+}
+
+.inbox__new-pill:hover {
+  background: var(--gs-accent-strong);
+  transform: translateX(-50%) translateY(-1px);
+}
+
+/* ==========================================================================
+   输入区 (M3 Elevated Capsule Composer)
+   ========================================================================== */
 .inbox__composer {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--gs-border);
-  background: var(--gs-surface);
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+  flex-shrink: 0;
+}
+
+.inbox__guard-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--gs-warn);
+  background: var(--gs-warn-bg);
+  font-size: 12px;
+}
+
+.inbox__cmd-alert {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface-low);
+  font-size: 12px;
+}
+
+.inbox__context-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: var(--m3-surface-high);
+  font-size: 12px;
+}
+
+.inbox__quote-pill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  font-size: 12px;
+}
+
+.inbox__manifest {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--m3-surface-low);
+  border: 1px solid var(--m3-outline-variant);
+  font-size: 12px;
+}
+
+.inbox__composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 18px;
+  background: var(--m3-surface-low);
+  border: 1.5px solid var(--m3-outline-variant);
+  transition: border-color 160ms var(--m3-ease), background-color 160ms var(--m3-ease);
+}
+
+.inbox__composer-box:focus-within {
+  background: var(--m3-surface);
+  border-color: var(--gs-accent);
 }
 
 .inbox__textarea {
   font-size: 13.5px;
   line-height: 1.5;
-  border-radius: var(--gs-radius-8);
+  padding: 2px 4px;
+  background: transparent;
 }
 
 .inbox__composer-bar {
@@ -2569,13 +3886,14 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  padding-top: 2px;
 }
 
 .inbox__composer-left,
 .inbox__composer-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -2591,28 +3909,277 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-.inbox__shortcut {
-  font-size: 11.5px;
-  color: var(--gs-fg-muted);
+.m3-chip-btn {
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--gs-fg-2);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color 150ms var(--m3-ease), color 150ms var(--m3-ease);
 }
 
-/* 右栏：客户/采购/报价/提醒 */
+.m3-chip-btn:hover:not(:disabled) {
+  background: var(--m3-surface-high);
+  color: var(--gs-fg);
+}
+
+.m3-chip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.m3-chip-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.inbox__shortcut {
+  font-size: 11px;
+  color: var(--gs-fg-muted);
+  padding-right: 2px;
+}
+
+/* 固定最小宽度发送胶囊，点击发送时仅替换图标，绝对零跳动 */
+.m3-send-btn {
+  min-width: 98px;
+  height: 34px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--gs-accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 150ms var(--m3-ease), transform 120ms var(--m3-ease), opacity 150ms ease;
+}
+
+.m3-send-btn:hover:not(:disabled) {
+  background: var(--gs-accent-strong);
+}
+
+.m3-send-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.m3-send-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.m3-send-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 2px;
+}
+
+.m3-send-btn__spin {
+  animation: m3-spin 780ms linear infinite;
+}
+
+/* ==========================================================================
+   右栏：客户与采购 / 单客报价 / 我的提醒 + 折叠 M3 导航轨
+   ========================================================================== */
 .inbox__right {
+  width: 344px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-left: 1px solid var(--gs-border);
-  background: var(--gs-bg-soft);
-  padding: 6px 12px 12px;
-  overflow-y: auto;
-  scrollbar-width: thin;
+  border-radius: 16px;
+  border: 1px solid var(--m3-outline-variant);
+  background: var(--m3-surface);
+  overflow: hidden;
+  transition: width 220ms var(--m3-ease);
 }
 
-.inbox__right-tabs {
+.inbox__right.is-collapsed {
+  width: 52px;
+}
+
+.inbox__right-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 52px;
+  padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--m3-outline-variant);
+  flex-shrink: 0;
+}
+
+.m3-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   min-width: 0;
 }
 
-/* 空态 */
+.m3-tabs__btn {
+  position: relative;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--gs-fg-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 160ms var(--m3-ease), color 160ms var(--m3-ease);
+}
+
+.m3-tabs__btn:hover:not(.is-active) {
+  background: var(--m3-surface-low);
+  color: var(--gs-fg);
+}
+
+.m3-tabs__btn.is-active {
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  font-weight: 600;
+}
+
+.m3-tabs__btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.inbox__right-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.inbox__right-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 12px;
+  scrollbar-width: thin;
+}
+
+.inbox__right-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.m3-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--m3-surface-low);
+}
+
+.inbox__kv-list {
+  margin: 2px 0 0;
+  display: grid;
+  gap: 5px;
+}
+
+.inbox__kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.inbox__kv-row dt {
+  margin: 0;
+  color: var(--gs-fg-muted);
+  flex-shrink: 0;
+}
+
+.inbox__kv-row dd {
+  margin: 0;
+  color: var(--gs-fg);
+  text-align: right;
+  word-break: break-all;
+}
+
+.inbox__pill-btn {
+  border-radius: 9999px;
+  padding-inline: 12px;
+}
+
+/* M3 垂直折叠导航轨 */
+.inbox__rail {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 0;
+  gap: 8px;
+}
+
+.inbox__rail-top,
+.inbox__rail-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.inbox__rail-divider {
+  width: 24px;
+  height: 1px;
+  background: var(--m3-outline-variant);
+  margin: 2px 0;
+}
+
+.m3-rail-btn {
+  width: 36px;
+  height: 32px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--gs-fg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 160ms var(--m3-ease), color 160ms var(--m3-ease), transform 120ms var(--m3-ease);
+}
+
+.m3-rail-btn:hover {
+  background: var(--m3-surface-high);
+  color: var(--gs-fg);
+}
+
+.m3-rail-btn.is-active {
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+.m3-rail-btn:active {
+  transform: scale(0.94);
+}
+
+.m3-rail-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+/* ==========================================================================
+   空态与未开通态
+   ========================================================================== */
 .inbox__empty-side,
 .inbox__empty-chat {
   margin: auto;
@@ -2635,42 +4202,60 @@ onBeforeUnmount(() => {
 .inbox__empty-desc {
   margin: 0;
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: var(--gs-fg-muted);
 }
 
 .inbox__disabled {
-  border: 1px solid var(--gs-border);
-  border-radius: var(--gs-radius-10);
-  background: var(--gs-surface);
-  box-shadow: var(--gs-shadow-card);
-  padding: 40px 24px;
+  margin: auto;
+  max-width: 460px;
+  border: 1px solid var(--m3-outline-variant);
+  border-radius: 20px;
+  background: var(--m3-surface);
+  padding: 40px 28px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
-/* 容器响应式断点 */
+@keyframes m3-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ==========================================================================
+   容器响应式断点
+   ========================================================================== */
 @container (max-width: 1120px) {
-  .inbox__shell {
-    grid-template-columns: 260px minmax(0, 1fr);
+  .inbox__sidebar {
+    width: 260px;
   }
 
   .inbox__right {
     display: none;
   }
 
-  .inbox__drawer-trigger {
+  .inbox__drawer-trigger,
+  .inbox__narrow-refresh {
     display: inline-flex;
   }
 }
 
 @container (max-width: 760px) {
-  .inbox__shell {
-    grid-template-columns: minmax(0, 1fr);
-    height: clamp(540px, calc(100vh - 190px), 800px);
+  .inbox__sidebar {
+    width: 100%;
+    opacity: 1;
+    margin-right: 0;
+    pointer-events: auto;
+    border-color: var(--m3-outline-variant);
+  }
+
+  .inbox__collapse-left-btn,
+  .inbox__expand-left-btn {
+    display: none;
   }
 
   .inbox__shell:not(.is-narrow-thread) .inbox__main {
@@ -2687,6 +4272,24 @@ onBeforeUnmount(() => {
 
   .inbox__shortcut {
     display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inbox__sidebar,
+  .inbox__right,
+  .inbox__msg-actions,
+  .m3-icon-btn,
+  .m3-tonal-btn,
+  .inbox__conv,
+  .m3-send-btn {
+    transition: none;
+  }
+
+  .m3-icon-btn.is-spinning svg,
+  .m3-send-btn__spin,
+  .inbox__status-icon--pending svg {
+    animation: none;
   }
 }
 </style>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Alert, Button, Input, Modal, Radio, Select, Skeleton, Space, Tag } from 'ant-design-vue';
+import { Alert, Button, Input, Modal, Select, Skeleton, Tag } from 'ant-design-vue';
 
 import {
   chatRemindersApi,
@@ -216,27 +216,44 @@ defineExpose({
 </script>
 
 <template>
-  <div class="grid gap-3" data-gs="inbox-reminders-panel">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex items-center gap-1.5">
-        <strong class="text-sm">我的提醒</strong>
-        <Tag v-if="openCount > 0" color="blue">{{ openCount }} 待办</Tag>
+  <div class="irp" data-gs="inbox-reminders-panel">
+    <div class="irp__head">
+      <div class="irp__title-group">
+        <strong class="irp__title">我的提醒</strong>
+        <span v-if="openCount > 0" class="irp__badge">{{ openCount }} 待办</span>
       </div>
-      <Space :size="4">
-        <Button size="small" type="primary" @click="openCreateModal()">新建提醒</Button>
-        <Button size="small" :loading="loading" @click="loadReminders">刷新</Button>
-      </Space>
+      <Button size="small" type="primary" class="irp__create-btn" @click="openCreateModal()">
+        新建提醒
+      </Button>
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <Radio.Group v-model:value="scope" size="small" button-style="solid">
-        <Radio.Button value="current">当前会话</Radio.Button>
-        <Radio.Button value="all">全部会话</Radio.Button>
-      </Radio.Group>
+    <div class="irp__filters">
+      <div class="irp__seg" role="tablist" aria-label="提醒范围">
+        <button
+          type="button"
+          role="tab"
+          class="irp__seg-btn"
+          :class="{ 'is-active': scope === 'current' }"
+          :aria-selected="scope === 'current'"
+          @click="scope = 'current'"
+        >
+          当前会话
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="irp__seg-btn"
+          :class="{ 'is-active': scope === 'all' }"
+          :aria-selected="scope === 'all'"
+          @click="scope = 'all'"
+        >
+          全部会话
+        </button>
+      </div>
       <Select
         v-model:value="statusFilter"
         size="small"
-        style="width: 96px"
+        style="width: 92px"
         :options="[
           { label: '待办', value: 'open' },
           { label: '已完成', value: 'done' },
@@ -246,7 +263,7 @@ defineExpose({
       />
     </div>
 
-    <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
+    <p class="irp__hint">
       个人提醒仅本人可见，未开通采购功能时也可随时使用。
     </p>
 
@@ -257,88 +274,82 @@ defineExpose({
       </template>
     </Alert>
 
-    <div v-else-if="reminders.length" class="grid gap-2">
+    <div v-else-if="reminders.length" class="irp__list">
       <article
         v-for="item in reminders"
         :key="item.id"
-        class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface)] p-2.5 text-xs"
+        class="irp__card"
+        :class="{ 'is-busy': busyId === item.id }"
       >
-        <div class="flex flex-wrap items-center justify-between gap-1">
+        <div class="irp__card-top">
           <div class="flex flex-wrap items-center gap-1">
             <Tag :color="statusTag(item.status).color">{{ statusTag(item.status).label }}</Tag>
             <Tag v-if="isOverdue(item)" color="red">已逾期</Tag>
           </div>
-          <span class="font-medium tabular-nums text-[var(--gs-fg)]">
+          <span class="irp__due">
             {{ formatDateTimeInTz(item.dueAt, item.timeZone) }}
           </span>
         </div>
 
-        <div class="text-[11px] text-[var(--gs-fg-muted)]">时区：{{ item.timeZone }}</div>
+        <div class="irp__tz">时区：{{ item.timeZone }}</div>
 
-        <p class="m-0 whitespace-pre-wrap break-words text-sm text-[var(--gs-fg)]">{{ item.note }}</p>
+        <p class="irp__note">{{ item.note }}</p>
 
-        <blockquote
-          v-if="item.messageExcerpt"
-          class="m-0 border-l-2 border-[var(--gs-border-strong)] bg-[var(--gs-surface-2)] px-2 py-1 text-xs text-[var(--gs-fg-muted)]"
-        >
+        <div v-if="item.messageExcerpt" class="irp__excerpt">
           原话引用：{{ item.messageExcerpt }}
-        </blockquote>
+        </div>
 
-        <div class="flex flex-wrap items-center gap-1 pt-1">
-          <Button
+        <div class="irp__actions">
+          <button
             v-if="item.status === 'open'"
-            size="small"
-            type="link"
-            :loading="busyId === item.id"
+            type="button"
+            class="irp__act irp__act--primary"
+            :disabled="busyId === item.id"
             @click="updateStatus(item, 'done')"
           >
             完成
-          </Button>
-          <Button
+          </button>
+          <button
             v-if="item.status === 'open'"
-            size="small"
-            type="link"
+            type="button"
+            class="irp__act"
             :disabled="busyId === item.id"
             @click="openReschedule(item)"
           >
             改期
-          </Button>
-          <Button
+          </button>
+          <button
             v-if="item.status === 'open'"
-            size="small"
-            type="link"
-            danger
-            :loading="busyId === item.id"
+            type="button"
+            class="irp__act irp__act--danger"
+            :disabled="busyId === item.id"
             @click="updateStatus(item, 'cancelled')"
           >
             取消
-          </Button>
-          <Button
+          </button>
+          <button
             v-else
-            size="small"
-            type="link"
-            :loading="busyId === item.id"
+            type="button"
+            class="irp__act irp__act--primary"
+            :disabled="busyId === item.id"
             @click="updateStatus(item, 'open')"
           >
             重新打开
-          </Button>
-          <Button
+          </button>
+          <button
             v-if="scope === 'all' && item.conversationId !== conversationId"
-            size="small"
-            type="link"
+            type="button"
+            class="irp__act"
             @click="emit('openConversation', item.conversationId)"
           >
             打开会话
-          </Button>
+          </button>
         </div>
       </article>
     </div>
 
-    <div
-      v-else
-      class="rounded-lg border border-dashed border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-4 text-center text-xs text-[var(--gs-fg-muted)]"
-    >
-      <p class="m-0 mb-2 font-medium text-[var(--gs-fg)]">暂无个人提醒</p>
+    <div v-else class="irp__empty">
+      <p class="m-0 mb-1.5 font-medium text-[var(--gs-fg)]">暂无个人提醒</p>
       <p class="m-0 mb-3">可在任意消息上点击「设个人提醒」，或点击下方按钮记录客户承诺与跟进时间。</p>
       <Button size="small" @click="openCreateModal()">立即新建提醒</Button>
     </div>
@@ -355,12 +366,12 @@ defineExpose({
       @ok="submitCreate"
     >
       <div class="grid gap-3 pt-2">
-        <blockquote
+        <div
           v-if="createMessageExcerpt"
-          class="m-0 rounded-md border-l-2 border-[var(--gs-accent)] bg-[var(--gs-surface-2)] px-3 py-2 text-xs text-[var(--gs-fg-muted)]"
+          class="rounded-xl bg-[var(--gs-surface-2)] px-3 py-2 text-xs text-[var(--gs-fg-muted)]"
         >
           关联原话：{{ createMessageExcerpt }}
-        </blockquote>
+        </div>
         <label class="grid gap-1 text-sm">
           <span class="font-medium">提醒时间</span>
           <input
@@ -437,3 +448,218 @@ defineExpose({
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.irp {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.irp__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.irp__title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.irp__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--gs-fg);
+}
+
+.irp__badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-fg);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.irp__create-btn {
+  border-radius: 9999px;
+  padding-inline: 12px;
+}
+
+.irp__filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.irp__seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9999px;
+  background: var(--gs-surface-2);
+  border: 1px solid var(--gs-border);
+}
+
+.irp__seg-btn {
+  border: 0;
+  background: transparent;
+  padding: 3px 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--gs-fg-muted);
+  cursor: pointer;
+  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), color 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.irp__seg-btn.is-active {
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-fg);
+}
+
+.irp__seg-btn:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.irp__hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--gs-fg-muted);
+}
+
+.irp__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.irp__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--gs-surface-2);
+  border: 1px solid transparent;
+  font-size: 12px;
+  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms cubic-bezier(0.2, 0, 0, 1), opacity 160ms ease;
+}
+
+.irp__card:hover {
+  border-color: var(--gs-border);
+}
+
+.irp__card.is-busy {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.irp__card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.irp__due {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--gs-fg);
+}
+
+.irp__tz {
+  font-size: 11px;
+  color: var(--gs-fg-muted);
+}
+
+.irp__note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--gs-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.irp__excerpt {
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--gs-surface);
+  color: var(--gs-fg-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.irp__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.irp__act {
+  border: 0;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--gs-fg-2);
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), color 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.irp__act:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gs-fg) 6%, transparent);
+  color: var(--gs-fg);
+}
+
+.irp__act--primary {
+  color: var(--gs-accent-fg);
+}
+
+.irp__act--primary:hover:not(:disabled) {
+  background: var(--gs-accent-soft);
+}
+
+.irp__act--danger {
+  color: var(--gs-danger-fg);
+}
+
+.irp__act--danger:hover:not(:disabled) {
+  background: var(--gs-danger-bg);
+}
+
+.irp__act:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.irp__act:focus-visible {
+  outline: 2px solid var(--gs-accent);
+  outline-offset: 1px;
+}
+
+.irp__empty {
+  padding: 20px 14px;
+  border-radius: 14px;
+  background: var(--gs-surface-2);
+  text-align: center;
+  font-size: 12px;
+  color: var(--gs-fg-muted);
+}
+</style>
