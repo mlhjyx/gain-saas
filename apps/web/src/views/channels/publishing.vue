@@ -948,7 +948,7 @@ watch([reviewed.identity, reviewed.evidenceDraftId, () => JSON.stringify(selecte
   confirming.value = false;
 }, { flush: 'sync' });
 watch(reviewed.identity, () => {
-  // 工作空间或登录身份变化时立即失效旧草稿上下文、上传缓存与异步请求（N2）
+  // 工作空间或登录身份变化时立即失效旧草稿上下文、正文、素材、上传缓存与异步请求（N2）
   composerGeneration += 1;
   draftLoadAbort?.abort();
   draftLoadAbort = null;
@@ -962,6 +962,18 @@ watch(reviewed.identity, () => {
   lastSavedSignature.value = '';
   pendingCreateIdempotency = null;
   draftUploadCache.clear();
+  text.value = '';
+  selected.value = [];
+  customText.value = {};
+  selectedForms.value = {};
+  pinnedForms.value = {};
+  providerOptions.value = {};
+  clearAllMedia();
+  igProbeSeq += 1;
+  igCompliance.value = null;
+  disposeIgCropSession();
+  tiktokRequest += 1;
+  tiktokState.value = null;
 }, { flush: 'sync' });
 
 // R1：不再以 isAdmin 拦截发帖按钮，成员与管理员均可直接核对并发布。
@@ -1842,7 +1854,8 @@ async function sha256HexFile(file: File): Promise<string> {
   return [...digest].map((part) => part.toString(16).padStart(2, '0')).join('');
 }
 
-async function ensureUploadedAssetId(item: SelectedMedia): Promise<string> {
+async function ensureUploadedAssetId(item: SelectedMedia, saveGen: number): Promise<string> {
+  if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
   if (item.available === false) {
     throw localError($t('gainosChannels.publishing.draftAssetUnavailable'));
   }
@@ -1853,6 +1866,7 @@ async function ensureUploadedAssetId(item: SelectedMedia): Promise<string> {
   let cached = draftUploadCache.get(item.file);
   if (!cached) {
     const sha = await sha256HexFile(item.file);
+    if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
     const metadata = item.kind === 'video'
       ? {
         ...(item.durationSec === undefined ? {} : { durationMs: Math.round(item.durationSec * 1000) }),
@@ -1861,11 +1875,13 @@ async function ensureUploadedAssetId(item: SelectedMedia): Promise<string> {
       }
       : {};
     const declared = await channelsApi.declareAsset(item.file, sha, item.kind, metadata);
+    if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
     cached = { id: declared.id, verified: false };
     draftUploadCache.set(item.file, cached);
   }
   if (!cached.verified) {
     const uploaded = await channelsApi.uploadAsset(cached.id, item.file);
+    if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
     if (uploaded.status !== 'verified') {
       throw localError($t('gainosChannels.errors.asset'));
     }
@@ -1991,7 +2007,7 @@ async function executeSaveDraft(mode: 'create' | 'update') {
     const draftAssets: SavePublishDraftAssetInput[] = [];
     for (let i = 0; i < submittedShared.length; i += 1) {
       const item = submittedShared[i]!;
-      const assetId = await ensureUploadedAssetId(item);
+      const assetId = await ensureUploadedAssetId(item, saveGen);
       if (saveGen !== composerGeneration) return;
       draftAssets.push({
         assetId,
@@ -2004,7 +2020,7 @@ async function executeSaveDraft(mode: 'create' | 'update') {
     for (const [provider, list] of submittedOverrides) {
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i]!;
-        const assetId = await ensureUploadedAssetId(item);
+        const assetId = await ensureUploadedAssetId(item, saveGen);
         if (saveGen !== composerGeneration) return;
         draftAssets.push({
           assetId,
@@ -2261,11 +2277,14 @@ async function loadDraftById(draftId: string, mode: 'edit' | 'send') {
 }
 
 function handleStartBlankComposer() {
-  if (editorLocked.value) return;
+  // B2：允许在草稿加载期间主动取消导入并新建空白内容，仅拦截发布/保存中状态
+  if (busy.value || savingDraft.value) return;
   const clearAll = () => {
     draftLoadAbort?.abort();
+    draftLoadAbort = null;
     draftLoadSeq += 1;
     loadingDraft.value = false;
+    stripDraftQuery();
     resetAfterPublish();
     selected.value = connected.value.length === 1 ? [connected.value[0]!.id] : [];
   };
