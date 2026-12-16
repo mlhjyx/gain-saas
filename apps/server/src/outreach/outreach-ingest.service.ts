@@ -1,3 +1,5 @@
+import { ReplyAdviceStore } from './reply-advice.store.js';
+import { reconcileReplyConflict } from './reply-conflict.js';
 import { receivePurchaseMail } from '../purchases/purchase-mail.js';
 import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
@@ -19,7 +21,7 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, requestsDataDeletion, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
   MAX_FULL_REVIEW_EMAIL_BYTES, MAX_FULL_REVIEW_MIME_DEPTH, MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
@@ -240,6 +242,7 @@ export class OutreachIngestService {
     @Optional() private readonly followup?: FollowupMailLinksService,
     @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
+    @Optional() private readonly replyAdvice?: ReplyAdviceStore,
   ) {}
 
   async ingest(
@@ -377,10 +380,11 @@ export class OutreachIngestService {
       const sendRecipientEmail = this.crypto
         ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
         : send.recipientEmail;
-      if (dsn?.recipient && dsn.recipient !== sendRecipientEmail.trim().toLowerCase()) {
+      if ([dsn?.recipient, arf?.recipient].some(address =>
+        address && address !== sendRecipientEmail.trim().toLowerCase())) {
         return this.unmatched(
           tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND',
-          [], candidates, effects, true, false,
+          [], candidates, effects, Boolean(dsn), Boolean(arf),
         );
       }
       const senders = addresses(headerValues(email.headers, 'from'));
@@ -417,12 +421,16 @@ export class OutreachIngestService {
       const assessment = !dsn && !arf && !isPlainDeliveryNotice(email)
         ? assessRecipientReview(email, { outbound: outboundDraft, automatic: baseAutomatic })
         : null;
-      const route = reviewTarget ? routeRecipientReview({
+      const primary = reviewTarget ? routeRecipientReview({
         arf: Boolean(arf), dsn: Boolean(dsn), kind: baseKind,
         bodyKind: !arf && !dsn && baseKind !== 'REPLY' ? replyComplianceKind({ ...email, subject: null }) : baseKind,
         classification: baseClassification, senderVerified: verifiedSender, assessment,
       }) : null;
-      const review = route?.review ? route.review : null;
+      const route = primary && reconcileReplyConflict(primary, email, assessment, {
+        verifiedSender, linkedDelivery: Boolean(touch?.delivery),
+        classification: baseClassification, truncated,
+      });
+      const review = route?.review ?? null;
       const kind = review ? route!.kind : baseKind;
       const intent = kind === 'REPLY' ? baseIntent : null;
       const automatic = kind === 'REPLY' && baseAutomatic;
@@ -456,7 +464,8 @@ export class OutreachIngestService {
         subject: email.subject, snippet: snippetSource.slice(0, 500) || null,
         externalId, saoId, referredEmails, companyName: draft.companyName,
         officialDomain,
-        addressOnly: Boolean(assessment?.mixed && (review || assessment.routing)),
+        addressOnly: Boolean((review && !review.company) || assessment?.routing ||
+          (kind === 'UNSUBSCRIBE' && !review?.company)),
         // S-108：明确全公司拒联（review.company === true）时整公司停发；普通回信仅停同一采购事项的同事草稿。
         companyWideStop: Boolean(review?.company),
         matterScope: {
@@ -470,7 +479,13 @@ export class OutreachIngestService {
           (kind === 'BOUNCE' && Boolean(dsn?.hard)),
       };
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
-      if (review) await lockOutreachReplyStop(tx, workspaceId);
+      const advice = this.replyAdvice;
+      const pendingMailbox = advice && opts.imap?.mailboxId && verifiedSender && reviewTarget &&
+        touch?.delivery && !review && kind === 'REPLY' && !automatic && !truncated &&
+        assessment?.excerpt && !assessment.excerptTruncated && !assessment.subjectOnly &&
+        !isPlainDeliveryNotice(email) && (classification === 'UNKNOWN' || classification === 'NEGATIVE' ||
+          classification === 'NEUTRAL') ? opts.imap.mailboxId : null;
+      if (review || pendingMailbox) await lockOutreachReplyStop(tx, workspaceId);
       const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
         await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId),
           kind === 'REPLY' && classification === 'UNKNOWN' && !review && isPlainDeliveryNotice(email));
@@ -493,6 +508,11 @@ export class OutreachIngestService {
             ...(draft.contactPointId ? [{ subjectKind: 'contact_point', subjectId: draft.contactPointId, role: 'context' }] : []),
           ]);
         messageId = recorded.messageId;
+      }
+      if (advice && pendingMailbox && reviewTarget && assessment?.excerpt && messageId) {
+        const start = await advice.enqueue(tx, workspaceId, reply.id, send.id, pendingMailbox,
+          reviewTarget, assessment.excerpt, this.prisma);
+        if (start) effects.push(start);
       }
       let recipientReviewId: string | undefined;
       if (review && reviewTarget) {
@@ -548,7 +568,29 @@ export class OutreachIngestService {
           ...(kind === 'BOUNCE' ? bounceClass ? { details: { bounceClass } } : { held: 'FOLLOWUP_BOUNCE_CLASS_UNKNOWN' } : {}),
         });
       }
-      if (messageId && kind === 'REPLY' && !automatic) {
+      // Preserve a privacy request alongside a separate opt-out without
+      // authorizing deletion or turning a privacy-only message into a sales lead.
+      const privacyRequest = !baseAutomatic && !dsn && !arf && verifiedSender &&
+        (classification === 'DELETION_REQUEST' || requestsDataDeletion(email));
+      if (privacyRequest) {
+        // Preserve the request even if the primary action was an opt-out and
+        // the administrator later clears the notification.
+        const action = 'outreach.reply.data_deletion_requested';
+        const detail = { kind, classification };
+        if (actor.kind === 'service') {
+          await recordServiceAudit(tx, actor, action, reply.id, 'mailbox_ingest', detail);
+        } else {
+          await tx.auditLog.create({ data: {
+            realm: 'tenant', actorId: actor.userId, workspaceId, action, target: reply.id, detail,
+          } });
+        }
+        await tx.notification.create({ data: {
+          workspaceId, type: 'outreach.reply.data_deletion', refId: reply.id,
+          title: '收到资料删除请求，请核对原信并人工处理。系统未自动删除资料。',
+          titleEn: 'Data deletion requested. Review the original reply and handle it manually. No data was automatically deleted.',
+        } });
+      }
+      if (messageId && kind === 'REPLY' && !automatic && !privacyRequest) {
         await receivePurchaseMail(tx, workspaceId, messageId, verifiedSender && (!opts.imap || !!opts.imap.mailboxId), !opts.imap);
       }
       // 仅服务态自动 IMAP 观测到的已绑定联系点退信才回写引擎联系点状态；

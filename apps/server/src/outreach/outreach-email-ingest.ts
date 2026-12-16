@@ -593,7 +593,9 @@ export function parseArf(email: ParsedEmail): ParsedComplaint | null {
   if (!arfPart && email.reportType !== 'feedback-report') return null;
   // RFC 5965：feedback-report 部件的「正文」本身就是一组头字段。
   const arfHeaders = splitHeaderBlock(arfPart?.body ?? '');
-  const originalRfc822 = email.parts.find((part) => part.contentType === 'message/rfc822');
+  // Some feedback providers return only the original header block.
+  const originalRfc822 = email.parts.find((part) => part.contentType === 'message/rfc822')
+    ?? email.parts.find((part) => part.contentType === 'text/rfc822-headers');
   const originalHeaders = originalRfc822
     ? splitHeadersAndBody(originalRfc822.body).headers
     : {};
@@ -634,6 +636,17 @@ const QUOTE_SEPARATOR_PATTERNS: readonly RegExp[] = [
 export function stripQuotedReplyText(body: string): string {
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   const kept: string[] = [];
+  // A top attribution followed by an explicitly quoted block can have a
+  // bottom reply. Require a blank separator before treating it as new text.
+  const start = lines.findIndex(line => line.trim().startsWith('>'));
+  if (start === 1 || start === 2) {
+    const attribution = lines.slice(0, start).join(' ').trim();
+    if (/^(?:On .+ wrote|Am .+ schrieb .+):$/iu.test(attribution) && /@|\d{4}/u.test(attribution)) {
+      let end = start;
+      while (lines[end]?.trim().startsWith('>')) end++;
+      if (lines[end]?.trim() === '') lines.splice(0, end + 1);
+    }
+  }
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.startsWith('>')) continue;
@@ -660,12 +673,21 @@ export function isAutoReplyOrOoo(email: ParsedEmail): boolean {
   const own = cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody.trim() || htmlReplyToText(email.htmlBody ?? '')));
   const away = OOO_SUBJECT_RE.test(email.subject ?? '') || /^(?:自动回复|外出自动回复|休假通知)/u.test(email.subject ?? '') ||
     /^(?:je suis (?:actuellement )?en cong[ée]|estoy de vacaciones|sono in ferie|i am away on (?:holiday|vacation)|(?:automatische antwort[:：]\s*)?ich bin (?:derzeit |bis .{1,42} )?nicht im b[üu]ro|i(?: am|['’]m) (?:currently )?out of (?:the )?office|我(?:目前|正在)?(?:休假中?|外出办公))/iu.test(own.trim());
-  if (!away) return false;
+  // Recognize the sender's absence in the body even after a salutation.
+  // Keep the existing veto for independent business and opt-out requests.
+  const absent = /(?:^|[.!。！\n,，]\s*)(?:i(?: am|'m) (?:currently )?(?:on (?:annual |medical |parental )?leave|on vacation|out of (?:the )?office)|ich bin (?:derzeit |aktuell )?im urlaub|(?:estou|estamos) (?:fora do escritorio|de ferias)|(?:estoy|estamos) (?:fuera de la oficina|de vacaciones)|je suis (?:actuellement )?(?:absent[e]? du bureau|en conge)|sono (?:attualmente )?(?:assente|in ferie)|ik ben (?:momenteel )?(?:afwezig|met vakantie))\b|(?:^|[。！\n，])(?:只今|ただいま|現在)?(?:休暇中|不在にしており|休暇をいただいて)/u.test(foldMatchText(own.trim()));
+  const absenceNotice = /\b(?:out of (?:the )?office|away from (?:my|the) office|annual leave|on (?:vacation|holiday)|nicht im (?:haus|buro)|abwesend|en conges?|de vacaciones|de ferias|in ferie|met vakantie|afwezig)\b|休暇|不在|休假|外出/u;
+  const message = foldMatchText(own);
+  const datedAbsence = TEMPORAL_PAUSE_RE.test(message) && absenceNotice.test(message) &&
+    !REPORTED_SPEECH_RE.test(message) && !/[?？]/u.test(message) &&
+    /\b(?:i|my|ich|mein\w*|je|mon|estoy|estou|sono|ik|mijn)\b|本人|我|(?:いたします|しております|です|ます)/u.test(message);
+  if (!away && !absent && !datedAbsence) return false;
   // A vacation sentence alone cannot silence a human request elsewhere in the message.
   // Ignore only absence-scoped instructions and automatic unsubscribe footer controls.
   const rest = own.replace(/(?:please )?(?:do not|don't) (?:contact|email) me (?:during my (?:leave|absence)|while i am away)|期间请勿联系|回复\s*stop\s*退订|reply stop to unsubscribe/giu, ' ');
+  const clauses = complianceClauses({ ...email, subject: null, textBody: rest, htmlBody: undefined });
   return !hasPreferenceCue(rest) && !hasBuyerRequest(rest) &&
-    !complianceClauses({ ...email, subject: null, textBody: rest, htmlBody: undefined }).some(explicitStop);
+    !clauses.some(line => explicitStop(line) || deletionInstruction(line));
 }
 
 // 仅识别本人对本次来信的断言或举报动作。单独的 spam、投诉、产品质量异议均不足以停联。
@@ -799,7 +821,22 @@ function complianceClauses(email: ParsedEmail): string[] {
   const rawOwnBody = email.textBody.trim()
     ? cutLooseQuotesAndSignatures(stripQuotedReplyText(email.textBody))
     : cutLooseQuotesAndSignatures(stripQuotedReplyText(complianceHtmlText(email.htmlBody ?? '')));
-  const ownBody = stripSignatureFooterControls(rawOwnBody);
+  const from = extractAddress(email.from);
+  const ownBody = stripSignatureFooterControls(rawOwnBody)
+    .replace(/\u00ad/gu, '')
+    .replace(/\b(no env[ií]en correos a) ([\w.+%-]+@[\w.-]+\.\w+)/giu,
+      (whole, verb: string, address: string) => address.toLowerCase() === from ? verb + ' esta dirección' : whole)
+    // Rejoin only a broken grammatical unit, after excluding quoted text.
+    .replace(/\b(address|adresse|me|us|mich|e-?mail|e-mailadres|moi|mon|meine|withdraw|kontaktieren sie)[ \t]*\r?\n[ \t]*(?=(?:from your |aus (?:dem|ihrem) |de votre |da lista |van uw |adresse\b|our consent\b|mich nicht\b))/giu, '$1 ')
+    .replace(/(发送|ご連絡は)[ \t]*\r?\n[ \t]*(?=任何|ご遠慮)/gu, '$1')
+    .replace(/\b(vuelvan a|ricevere)[ \t]*\r?\n[ \t]*(?=contactarnos|le vostre)/giu, '$1 ')
+    .replace(/[\u0091\u0092]/gu, "'")
+    // Replace only the exact sender in a direct list-removal command. A
+    // delivery address for a requested quote is not a data deletion request.
+    .replace(/\b(remove|unsubscribe|take|drop) ([\w.+%-]+@[\w.-]+\.\w+)(?=\s+(?:from|off)\b)/giu,
+      (whole, verb: string, address: string) => address.toLowerCase() === from ? verb + ' me' : whole)
+    .replace(/(把|将)([\w.+%-]+@[\w.-]+\.\w+)(?=从(?:邮件|营销)?(?:列表|名单)中?移[出除])/gu,
+      (whole, verb: string, address: string) => address.toLowerCase() === from ? verb + '我' : whole);
   return [ownSubject, ownBody].flatMap((text) =>
     text.normalize('NFKC').toLowerCase().replace(/[‘’‚‛`´]/gu, "'")
       // 合并常见软换行，防止否定或页脚说明在断行后变成独立命令。
@@ -950,9 +987,38 @@ export function deletionRequest(line: string): boolean {
   const text = preferenceText(line);
   if (/\b(?:do not|don't|dont|not asking|never|nicht|ne pas|no borrar|non cancellare|nao apagar|niet verwijderen|if|unless)\b|不要|不用|别|无需|示例/u.test(text)) return false;
   if (isCoreStopClause(line)) return false;
-  const personal = PERSONAL_OBJECT.test(text) ||
+  // A right of erasure may be exercised without a possessive before "data".
+  // Requiring both an explicit request and a privacy object avoids treating
+  // simple references to privacy policies as instructions.
+  const right = /\b(?:right to (?:be forgotten|erasure)|recht auf (?:vergessenwerden|loschung)|droit (?:a l'oubli|a l'effacement|d'effacement)|derecho (?:al olvido|de supresion)|diritto (?:all'oblio|alla cancellazione)|direito (?:ao esquecimento|de apagamento)|recht op gegevenswissing)\b|被遗忘权/u;
+  const exercise = /\b(?:exercise|invoke|exercising|request|exerce|demande|solicit\w*|ejerzo|esercito|richiedo|verlange|fordere|beantrage|mache|beroep|verzoek)\b|行使|申请/u;
+  if (right.test(text) && exercise.test(text)) return true;
+  const privacy = /\b(?:gdpr|dsgvo|rgpd|ccpa|avg|lgpd)\b|个人信息保护法/u;
+  const data = /\b(?:personal (?:data|information)|personenbezogene\w* daten|donnees personnelles|datos personales|dati personali|dados pessoais|persoonsgegevens)\b|个人(?:资料|数据|信息)|個人(?:情報|データ)/u;
+  const personal = PERSONAL_OBJECT.test(text) || (privacy.test(text) && data.test(text)) ||
+    /\b(?:personal data|personal information|datos personales|donnees personnelles|dati personali|dados pessoais|persoonsgegevens|personenbezogene[nr]? daten)\b.{0,48}\b(?:about me|on me|sobre (?:mi|mim)|me concernant|che mi riguardano|van mij|uber mich)\b|(?:私|弊社|本人)の個人データ/u.test(text) ||
+    /\b(?:my|our) (?:right to (?:erasure|be forgotten)|personal info|customer profile|contact record)\b/u.test(text) ||
     /\b(?:me|us) from (?:your |the )?(?:database|records|crm|system)\b/u.test(text);
-  return ERASE_ACTION.test(text) && personal && !MAILING_LIST.test(text);
+  const erase = ERASE_ACTION.test(text) || /\b(?:erasure|effacement|borrado|supresion|cancellazione|apagamento|verwijdering|loschung|right to be forgotten)\b/u.test(text);
+  return erase && personal && !MAILING_LIST.test(text);
+}
+
+function deletionInstruction(line: string): boolean {
+  if (deletionRequest(line)) return true;
+  // Split only following an independent contact refusal. This preserves
+  // "do not remove or delete my data" and conditional or quoted requests.
+  if (CONDITIONAL_OR_QUOTED.test(line) || REPORTED_SPEECH_RE.test(preferenceText(line))) return false;
+  const parts = line.split(/[,，、]|\s+(?:and|und|et|y|e|en)\s+|并且|并|同时/iu);
+  let refused = false;
+  for (const part of parts) {
+    if (refused && deletionRequest(part)) return true;
+    if (explicitStop(part)) refused = true;
+  }
+  return false;
+}
+
+export function requestsDataDeletion(email: ParsedEmail): boolean {
+  return complianceClauses({ ...email, subject: null }).some(deletionInstruction);
 }
 
 function unwrapModalRequestQuestion(line: string): string {
@@ -1088,6 +1154,37 @@ function normalizeStopCommand(rawPart: string): string {
   return command;
 }
 
+// Match the action, its recipient and its object in the same request.
+// Ordinary lists, purchases, data erasure and a mention of mail are insufficient.
+const DIRECT_REMOVAL = [
+  /^(?:put|add|place) (?:me|us|(?:my|our|this) (?:e-?mail(?: address)?|address)) (?:on|to) (?:your |the )?(?:do[- ]not[- ]contact|opt[- ]out|suppression|block|black)[- ]?list$/u,
+  /^(?:i|we) (?:hereby )?(?:withdraw|revoke) (?:my|our) consent to (?:receive |receiving )?(?:marketing|promotional|sales) e-?mails?$/u,
+  /^(?:do not|don't|never) (?:call or )?(?:email|e-mail|contact|reach out to|follow up with) (?:me|us)(?: again| anymore)?$/u,
+  /^(?:ich ware ihnen dankbar,? wenn sie |(?:nehmen|streichen|entfernen) sie )(?:mich|uns|meine (?:e-mail-?)?adresse) aus (?:dem|ihrem) (?:e-mail-?)?verteiler(?: streichen| entfernen| nehmen)?$/u,
+  /^(?:me retirer|retirer (?:mon|cette) adresse) de (?:votre|la) liste de diffusion$/u,
+  /^(?:solicito )?la baja de (?:su|la) lista de (?:correos?|envios)$/u,
+  /^(?:rimuovetemi|cancellatemi|chiedo di essere rimosso) dalla (?:vostra )?(?:mailing list|lista di distribuzione)$/u,
+  /^removam? (?:meu e-?mail|meu endereco) da (?:sua )?lista de (?:envios|e-?mails)$/u,
+  /^verwijder (?:mij|mijn e-?mailadres) (?:van|uit) (?:uw|de) (?:verzendlijst|mailinglijst)$/u,
+  /^(?:请)?(?:把|将)我从(?:邮件|营销)?(?:列表|名单)中?移[出除]$/u,
+];
+
+// Unlike a general decline, these predicates bind negation to receipt of
+// mail or further contact. Keep every match bounded to a whole clause.
+const DIRECT_MAIL_REFUSAL = [
+  /^(?:i|we) (?:(?:do not|don't) (?:want|need)|(?:am|are) not interested in receiving) (?:your |any |further |marketing |promotional )?e-?mails?(?: from you)?$/u,
+  /^(?:no further communications|(?:i|we) prefer not to be contacted(?: by (?:you|your company))?|take (?:me|us) off your newsletter)$/u,
+  /^(?:do not|don't) (?:follow up|reach out)(?: again)?$|^stop following up with (?:me|us)(?: going forward)?$/u,
+  /^(?:kein interesse an weiteren e-?mails|ich bitte sie,? von weiteren e-?mails abzusehen|wir sind nicht daran interessiert,? weitere e-?mails zu erhalten)$/u,
+  /^(?:je ne souhaite plus etre relancee?|(?:je ne souhaite|nous ne souhaitons|le service achats ne souhaite) plus recevoir vos e-?mails)$/u,
+  /^(?:basta de enviarme correos|no envien correos a esta direccion|no estamos interesados en recibir sus correos|no vuelvan a contactarnos por correo)$/u,
+  /^(?:non desidero (?:essere ricontattat[oa]|piu ricevere (?:le vostre )?e-?mail(?: commerciali)?)|basta e-?mail)$/u,
+  /^(?:gostaria de cancelar o recebimento de seus e-?mails|chega de e-?mails)$/u,
+  /^(?:stuur (?:mij|ons) geen e-?mails|mail (?:mij|ons) niet|wij wensen niet meer gecontacteerd te worden|ik trek mijn toestemming voor commerciele e-?mails in)$/u,
+  /^(?:请|麻烦)?(?:不需要再联系我|我不想再收到(?:你们的)?邮件|我不同意接收(?:任何)?推广邮件|此邮箱不接收营销邮件|把我从(?:你们的)?(?:推广|营销|邮件)列表移出)了?$/u,
+  /^(?:マーケティングメールの受信を拒否します|メルマガ解除をお願いします)$/u,
+];
+
 function isCoreStopClause(rawPart: string): boolean {
   if (SPANISH_PRETERITE_FIRST_PERSON_RE.test(rawPart)) return false;
   const trimmedRaw = rawPart.trim().replace(/^(?:(?:please|kindly|bitte|also|por favor|veuillez|merci de|per favore|alstublieft|graag|gelieve)[,，]?\s+)+/iu, '');
@@ -1095,6 +1192,9 @@ function isCoreStopClause(rawPart: string): boolean {
   const command = normalizeStopCommand(rawPart);
   if (!command) return false;
   if (CORE_STOP_PATTERNS.some((pattern) => pattern.test(command))) return true;
+  if (/^(?:no quieren? mas correos|(?:el departamento de compras )?no quiere mas correos|von weiteren e-mails abzusehen)$/u.test(command)) return true;
+  if (DIRECT_REMOVAL.some(pattern => pattern.test(command))) return true;
+  if (DIRECT_MAIL_REFUSAL.some(pattern => pattern.test(command))) return true;
   if (MAILING_LIST.test(command) && !PRODUCT_LIST.test(command) && ERASE_ACTION.test(command) &&
       !/\b(?:blacklist|exclusion|blocklist|do-not-contact)\b|黑名单/u.test(command)) {
     return /^(?:remove|delete|erase|entfern\w*|losch\w*|streich\w*|nehm\w*|supprim\w*|retir\w*|borr\w*|elim\w*|quit\w*|cancell\w*|rimuov\w*|remov\w*|exclu\w*|verwijder\w*)\b.{0,48}\b(?:me|us|my|our|mich|uns|meine|moi|nous|mon|notre|mi|mis|nuestro|il mio|meu|mij|me|ons|mijn)\b|^(?:把|将|从|帮我|删除|移除).{0,40}(?:我|本人的?|此邮箱)/u.test(command);
@@ -1105,10 +1205,22 @@ function isCoreStopClause(rawPart: string): boolean {
 // Evaluate independent requests in a mixed message. Do not split a condition,
 // reported request or negation into an unconditional command.
 function explicitStop(line: string): boolean {
-  const candidateLine = unwrapModalRequestQuestion(line);
+  const candidateLine = unwrapModalRequestQuestion(line).replace(/^¡/u, '')
+    .replace(/^(?:i|we) would appreciate it if you could (?:please )?/iu, '')
+    .replace(/^(?:hi|hello|dear) [\p{L}'-]{1,32},\s*/iu, '');
   if (CONDITIONAL_OR_QUOTED.test(candidateLine)) return false;
-  if (CHANNEL_SWITCH_INQUIRY_RE.test(candidateLine)) return false;
-  const text = preferenceText(candidateLine);
+  if (CHANNEL_SWITCH_INQUIRY_RE.test(candidateLine) ||
+      /\bstuur (?:mij |ons )?(?:een )?(?:whatsapp|sms)\b/iu.test(candidateLine)) return false;
+  if (/\b(?:reach me|contact me|message me|write to me|schreiben sie mir)(?: lieber)? (?:on|via|per|by) (?:whatsapp|wechat|phone|telefon)\b/iu.test(candidateLine)) return false;
+  // Never turn a request referring to somebody else's address into a
+  // personal opt-out. A separate first-person unsubscribe can precede a handoff.
+  if (candidateLine.includes('@')) {
+    if (/^(?:please\s+)?unsubscribe me,?\s+(?:and\s+)?(?:please\s+)?contact\s+[^\s@]+@[^\s@]+(?:\s+for\s+[^,]+)?$/iu.test(candidateLine)) return true;
+    if (/\b(?:remove|unsubscribe|delete|exclude)\b/iu.test(candidateLine)) return false;
+  }
+  // Words in a URL are not a quotation or a condition. Keep the original
+  // command for the recipient and action checks below.
+  const text = preferenceText(candidateLine).replace(/(?:https?:\/\/|\bwww[.·])\S{1,2048}/gu, ' ');
   if (
     TEMPORAL_PAUSE_RE.test(text) ||
     REPORTED_SPEECH_RE.test(text) ||
@@ -1118,6 +1230,10 @@ function explicitStop(line: string): boolean {
     return false;
   }
   if (isCoreStopClause(candidateLine)) return true;
+  // A standalone commercial decline can introduce a separate instruction.
+  // Preserve conditions and time limits on all other dash-separated phrases.
+  const decline = /^(?:not interested|no thanks|(?:we are|i am) not interested)\s*(?:,|[—–])\s*(.+)$/iu.exec(candidateLine);
+  if (decline && isCoreStopClause(decline[1]!)) return true;
   // Portuguese "mais" expresses repetition. Split French "mais" and Dutch "en" only before clause starters.
   const parts = candidateLine.split(
     /[,，、]|(?:并且|同时|以及|并|而且)|\s+(?:and|but|und|et|mais(?= (?:ne |plus |veuillez |merci |svp |je |nous |d[eé]sabonn|d[eé]sinscri|arr[eê]t|cess|stop|retir|supprim|effac|enlev))|pero|y|e|ma|en(?= (?:neem\w*|stuur\w*|zend\w*|e-?mail\w*|mail\w*|schrijf\w*|meld\w*|verwijder\w*|stop\w*|benader\w*|contacteer\w*|gelieve|graag|alstublieft|wilt|kunt|zou|ik|wij|we|mij|me|ons|geen|niet|nooit)\b))\s+/iu,
@@ -1302,14 +1418,29 @@ function normalizeSubjectForCompare(subject: string | null | undefined): string 
     .toLowerCase();
 }
 
-const ENTITIES: Readonly<Record<string, string>> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" };
+const ENTITIES: Readonly<Record<string, string>> = {
+  rsquo: "'", lsquo: "'", ndash: '–', mdash: '—', shy: '', eacute: 'é', egrave: 'è', icirc: 'î',
+  iacute: 'í', aacute: 'á', ugrave: 'ù', atilde: 'ã', auml: 'ä', ouml: 'ö', uuml: 'ü', szlig: 'ß', nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" };
 
 export function htmlReplyToText(html: string): string {
   let text = html.replace(/<!--[\s\S]*?-->/gu, ' ').replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/giu, ' ');
   const cut = text.search(
     /<blockquote\b|class=["']?[^"'>]*\b(?:gmail_quote|yahoo_quoted|moz-cite-prefix|protonmail_quote)\b|id=["']?(?:divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)\b/iu,
   );
-  if (cut >= 0) text = text.slice(0, cut);
+  if (cut >= 0) {
+    const prefix = text.slice(0, cut).replace(/<[^>]*>|<[^>]*$/gu, ' ').trim();
+    const quote = text.slice(cut);
+    // Never search inside nested quotes or a forwarded-message container.
+    const ending = quote.search(/<\/blockquote\s*>/iu);
+    const onlyBlock = ending >= 0 && !/<blockquote\b/iu.test(quote.slice(ending)) &&
+      (quote.slice(0, ending).match(/<blockquote\b/giu)?.length ?? 0) === 1;
+    const wrapper = /^class=["']gmail_quote["'][^>]*>(?:<div class=["']gmail_attr["']>)?[^<>]{0,500}wrote:\s*(?:<br\s*\/?>|<\/div>)\s*<blockquote\b/iu.test(quote);
+    const tail = onlyBlock ? quote.slice(ending).replace(/^<\/blockquote\s*>/iu, '') : '';
+    if (onlyBlock && /^(?:hi|hello|dear)?[,!]?$/iu.test(prefix) &&
+        (/^<blockquote\b/iu.test(quote) || (wrapper && /^\s*<\/div\s*>/iu.test(tail)))) {
+      text = wrapper ? tail.replace(/^\s*<\/div\s*>/iu, '') : tail;
+    } else text = text.slice(0, cut);
+  }
   return text
     .replace(/<hr\b[^>]*>/giu, '\n')
     .replace(/<br\s*\/?>/giu, '\n')
@@ -1344,6 +1475,7 @@ function cutLooseQuotesAndSignatures(text: string): string {
       return lines.slice(0, i).join('\n');
     }
     if (
+      !/[.!?。！？]$/u.test(trimmed) &&
       (LOOSE_ON_WROTE_START_RE.test(trimmed) || LOOSE_CJK_DATE_QUOTE_RE.test(trimmed) || /^在.{1,160}$/u.test(trimmed)) &&
       lines.slice(i, i + 3).some((next) => LOOSE_WROTE_END_RE.test(next.trim()))
     ) {
@@ -1579,7 +1711,7 @@ export function classifyReplyIntent(
       .filter((addr): addr is string => Boolean(addr)),
   );
   // 单独要求删除资料仅标记给人工处理。明确退订已由入口优先处理。
-  if (complianceClauses({ ...email, subject: null }).some(deletionRequest)) {
+  if (requestsDataDeletion(email)) {
     return { intent: 'DELETION_REQUEST', classification: 'DELETION_REQUEST', referredEmails: [] };
   }
   const clauses = splitClauses([ownSubject, bodyBeforeSignoff].join('\n'));

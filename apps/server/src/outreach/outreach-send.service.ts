@@ -1,4 +1,5 @@
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
+import { ReplyAdviceStore } from './reply-advice.store.js';
 import {
   confirmedEvent, handoffEvidence, mismatch, receiptEvent, receiptFingerprint, requestedEvent,
   requireReviewer, settleStoppedBatches, type HandoffInput,
@@ -397,6 +398,7 @@ export class OutreachSendService {
     @Optional() private readonly followupDraft?: FollowupDraftEvidenceService,
     @Optional() private readonly followupMail?: FollowupMailLinksService,
     @Optional() private readonly footers?: OutreachFooterService,
+    @Optional() private readonly replyAdvice?: ReplyAdviceStore,
   ) {}
 
   private async resolveFooters(
@@ -2374,7 +2376,7 @@ export class OutreachSendService {
       });
       // 已有停联（回信、同公司停发、退订、禁联）与实验留出照原码记录；其余情况下受限地址一律记为跳过，
       // 不按可顺延的码延后，解除后也不会自动补发。
-      const skipCode = replyId ? 'AUTO_STOPPED_CONTACT_REPLIED'
+      let skipCode = replyId ? 'AUTO_STOPPED_CONTACT_REPLIED'
         : stoppedByReply ? job!.lastError
         : reviewHeld ? (localDecision.code === OPTED_OUT_CODE ? OPTED_OUT_CODE
           : precedesReviewHold(skip?.code) ?? RECIPIENT_REVIEW_HOLD)
@@ -2384,6 +2386,14 @@ export class OutreachSendService {
         skipCode === 'OUTREACH_CONTACT_POINT_CHANGED' ||
         skipCode === 'OUTREACH_SANCTIONS_HOLD' || skipCode === 'OUTREACH_SANCTIONS_NOT_SCREENED') {
         return { status: 'DEFERRED', code: skipCode };
+      }
+      // Keep the existing permanent stops ahead of pending advice. Never wait for a network call under this lock.
+      if (!skipCode && this.replyAdvice) {
+        const decision = await this.replyAdvice.beforeDispatch(tx, workspaceId, draft.recipientEmail);
+        if (decision === 'waiting') return {
+          status: 'DEFERRED', code: 'OUTREACH_REPLY_ADVICE_PENDING', nextAttemptAt: new Date(Date.now() + 30_000),
+        };
+        if (decision === 'review') skipCode = RECIPIENT_REVIEW_HOLD;
       }
       const sendData = {
         workspaceId, batchId, draftId: draft.id, attempt, authorizationId, approvalId: approval.id,

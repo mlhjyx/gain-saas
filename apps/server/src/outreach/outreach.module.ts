@@ -1,4 +1,6 @@
-import { Module } from '@nestjs/common';
+import { Module, type DynamicModule } from '@nestjs/common';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { ReplyAdviceStore, type ReplyAdviceEngine } from './reply-advice.store.js';
 import { ChannelChatReadModule } from '../channels/chat/channel-chat-read.module.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { CampaignModule } from '../campaign/campaign.module.js';
@@ -183,4 +185,18 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachReplyService,
   ],
 })
-export class OutreachModule {}
+export class OutreachModule {
+  // Explicit isolation-only composition. The ordinary module has no adapter,
+  // performs no new reads or writes and cannot be enabled by an HTTP request.
+  static withIsolatedAdvice(classify: ReplyAdviceEngine, waitMs: number): DynamicModule {
+    if (process.env.NODE_ENV !== 'test') throw new Error('ISOLATED_REPLY_ADVICE_ONLY');
+    return {
+      module: OutreachModule,
+      providers: [{
+        provide: ReplyAdviceStore,
+        inject: [PiiCryptoService],
+        useFactory: (crypto: PiiCryptoService) => new ReplyAdviceStore(crypto, waitMs, classify),
+      }],
+    };
+  }
+}

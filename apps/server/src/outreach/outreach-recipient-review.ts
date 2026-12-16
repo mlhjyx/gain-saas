@@ -41,6 +41,7 @@ export interface RecipientReviewAssessment {
   readonly signals: readonly RecipientReviewSignal[];
   readonly kind: RecipientReviewKind | null;
   readonly mixed: boolean;
+  readonly buyerConflict?: boolean;
   readonly routing: boolean;
   readonly longReply: boolean;
   readonly subjectOnly: boolean;
@@ -74,7 +75,7 @@ function cutLooseQuotes(text: string): string {
     if (HEADER_START.test(line) && lines.slice(i + 1, i + 5).some((next) => HEADER_FOLLOW.test(next.trim()))) {
       return lines.slice(0, i).join('\n');
     }
-    if ((ON_WROTE_START.test(line) || CJK_DATE_QUOTE_START.test(line)) && !WROTE_END.test(line) && lines.slice(i + 1, i + 3).some((next) => WROTE_END.test(next.trim()))) {
+    if (!/[.!?。！？]$/u.test(line) && (ON_WROTE_START.test(line) || CJK_DATE_QUOTE_START.test(line)) && !WROTE_END.test(line) && lines.slice(i + 1, i + 3).some((next) => WROTE_END.test(next.trim()))) {
       return lines.slice(0, i).join('\n');
     }
   }
@@ -208,11 +209,32 @@ function possibleWithdrawal(text: string): boolean {
   return false;
 }
 
+// A request to pause correspondence is actionable even without an exact
+// restart date. Ordinary sales timing ("try again next quarter") is separate.
+function requestsContactPause(text: string): boolean {
+  if (REPORTED_SPEECH_RE.test(text) ||
+      /\b(?:if|unless|wenn|falls|example|how (?:do|can) i|asked (?:me|us) to|do not pause|don't pause|not to pause|ne pas suspendre|nicht pausieren)\b|不要暂停|无需暂停|示例/u.test(text)) return false;
+  // Do not borrow the object from another instruction ("pause the meeting
+  // and email me"). Sending goods and postponing a project are separate.
+  const correspondence = /\b(?:outreach|correspondence|contact(?:ing)?|communications?|follow[ -]?ups?|e-?mail(?:s|ing)?|mailings?|nachrichten|kontakt\w*|envois?|courriels?|correos?|contact\w*|contatt\w*|mensagens|berichten|reach(?:ing)? out|writ(?:e|ing) to (?:me|us))\b|邮件|来信|联系|联络|連絡|メール/u;
+  const pause = /\b(?:pause|suspend|temporarily stop|hold off|put .{0,44}on hold|pausieren|aussetzen|suspendre|suspendez|interrompre|pausar|suspendan?|sospendere|sospendete|suspendam?|pauzeren|pauzeer)\b|暂停|暂缓|一時停止/u;
+  const restrict = /\b(?:do not|don't|not before|wait until|no further|no more|avoid|refrain from|defer|postpone|stop|keine|nicht|absehen|verzichten|pas de|ne pas|evitez|pas avant|no (?:me |nos )?(?:envien|contacten)|non (?:mi |ci )?contattate|geen|niet|nao)\b|不要|别再|请勿|暂不|お控え|ご遠慮/u;
+  // German aussetzen splits around its object in a polite imperative.
+  // Require a communication object and final particle, not "aus Deutschland".
+  const suspendMail = /^(?:bitte\s+)?setzen sie (?:bitte )?(?:(?:den|die|das|alle|ihre|ihren|jegliche|jeglichen|weiteren?|weiterer|samtliche) ){0,4}(?:e-?mails?(?:[- ]versand)?|nachrichten|kontakt(?:aufnahme)?|schriftverkehr|korrespondenz)\b[^,;!?.]{0,100}\s+aus\s*[,!?.]*$/u;
+  return text.split(/\s+(?:and|but|und|et|pero|ma)\s+|[;；]/u).some(clause =>
+    (suspendMail.test(clause.trim()) && !/\b(?:nicht|nie|keinesfalls)\b/u.test(clause)) ||
+    correspondence.test(clause) && (pause.test(clause) ||
+      (TEMPORAL_PAUSE_RE.test(clause) && restrict.test(clause))) &&
+    !/\b(?:order|shipment|production|delivery|payment|project|subscription|account|lieferung|commande|pedido)\b|订单|交货|生产|付款/u.test(clause));
+}
+
 function matchSegment(folded: string): string[] {
   let text = folded;
   text = text.replace(/\bavg\.? (?=monthly|annual|order|daily|weekly)|\bgdpr[- ]compliant\b/gu, ' ');
   for (const re of NEUTRALIZE) text = text.replace(re, ' ');
   const hits: string[] = possibleContactRefusal(text) || (!deletionRequest(text) && possibleWithdrawal(text)) ? ['refusal.stop_contact'] : [];
+  if (requestsContactPause(text)) hits.push('refusal.temporary_pause');
   for (const [id, re] of RULES) if (!hits.includes(id) && re.test(text)) hits.push(id);
   return hits;
 }
@@ -282,7 +304,15 @@ export function assessRecipientReview(
   let foldedBody = originalBody;
   for (const pattern of NEUTRALIZE) foldedBody = foldedBody.replace(pattern, ' ');
   const routing = ROUTING_ONLY.test(foldedBody) || originalBody !== originalBody.replace(KEEP_CONTACT, ' ');
-  const mixed = routing || hasBuyerRequest(kept) || hasBuyerRequest(foldedBody) || /\b(?:but|however|aber|sondern|mais|pero|tuttavia)\b|但是|不过|然而/u.test(foldedBody);
+  // A request for a quotation must be distinct from the opt-out itself.
+  // A signature, catalog name or complaint about the price is insufficient.
+  const buyerConflict = !routing && kept.split(/[.!?。！？;；\n,，]/u).some(part => {
+    const request = fold(part).replaceAll('請', '请').replaceAll('發', '发').replaceAll('報價', '报价').replaceAll('樣品', '样品');
+    if (/\b(?:who|why|never|stop|unsubscribe|don't|do not)\b|谁|誰|为何|为什么|退订|不要/u.test(request)) return false;
+    return /\b(?:send|share|provide|senden|schicken|envoyez|enviennos|inviate|need|request)\b|(?:请|需要|希望).{0,12}(?:发|提供|报价|样品)/u.test(request) &&
+      hasBuyerRequest(request);
+  });
+  const mixed = buyerConflict || routing || hasBuyerRequest(kept) || hasBuyerRequest(foldedBody) || /\b(?:but|however|aber|sondern|mais|pero|tuttavia)\b|但是|不过|然而/u.test(foldedBody);
   const companyRequest = COMPANY_REQUESTS.some(pattern => pattern.test(foldedBody));
   // A question, quotation, negation or limited pause cannot establish a permanent prohibition.
   const qualified = TEMPORAL_PAUSE_RE.test(foldedBody) || REPORTED_SPEECH_RE.test(foldedBody) ||
@@ -310,7 +340,7 @@ export function assessRecipientReview(
   return {
     signals,
     kind: kindOf(signals),
-    mixed, routing,
+    mixed, routing, buyerConflict,
     longReply: kept.length > LONG_REPLY_CHARS || parts.length >= LONG_REPLY_SEGMENTS,
     subjectOnly: bodyHits === 0 && found.size > 0,
     automatic,
@@ -384,7 +414,9 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
   }
   if (input.kind === 'UNSUBSCRIBE' || input.kind === 'COMPLAINT') {
     const subjectOnly = input.bodyKind === 'REPLY';
-    if (input.senderVerified && !subjectOnly) return legacy;
+    const conflict = input.kind === 'UNSUBSCRIBE' && input.assessment?.buyerConflict;
+    if (input.senderVerified && !subjectOnly && !conflict) return legacy;
+    if (conflict) add('conflict.buyer_request');
     legacyAction = input.kind;
     if (!input.senderVerified) add('explicit.unverified_sender');
     if (subjectOnly) add('explicit.subject_only');
@@ -394,7 +426,7 @@ export function routeRecipientReview(input: RecipientReviewRouteInput): Recipien
   // A request to erase personal information is a manual task, never consent
   // withdrawal by itself. Independent contact restrictions still require review.
   if (input.classification === 'DELETION_REQUEST' && !found.some(s =>
-    s.id === 'refusal.stop_contact' || s.id === 'refusal.unsubscribe' || s.id === 'report.spam')) return legacy;
+    s.id === 'refusal.temporary_pause' || s.id === 'refusal.stop_contact' || s.id === 'refusal.unsubscribe' || s.id === 'report.spam')) return legacy;
   if (input.senderVerified && found.every(s => s.id === 'refusal.decline' && s.source === 'body')) return legacy;
   if (!input.senderVerified && input.classification === 'NEGATIVE') add('explicit.unverified_sender');
   if (!found.length) return legacy;
