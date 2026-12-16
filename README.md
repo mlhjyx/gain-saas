@@ -55,13 +55,17 @@ pnpm --filter @gain-saas/shared --filter @gain-saas/ops-pg run build
 
 ### 2. 准备隔离开发库
 
-参考 `.env.example` 和[数据库说明](deploy/shared-postgres.md)准备本地 `.env`，补齐会话、签名和数据库配置，保留已有文件。开发库默认使用本机回环端口 5433。使用 Docker 时运行下方命令，无 Docker 时改用 `pnpm --filter @gain-saas/server dev:db`。
+参考 `.env.example` 在仓库根目录准备 `.env`，补齐会话、签名和数据库配置，保留已有文件。以下两种方式都使用本机回环端口 5433，任选一种。
+
+**使用 Docker** 时，在根目录的 `.env` 中设置 `POSTGRES_PASSWORD`，确认 `DATABASE_URL` 与开发库配置一致，再从仓库根目录运行以下命令。
 
 ```bash
-docker compose -f deploy/compose.postgres.yml up -d
+docker compose --env-file .env -f deploy/compose.postgres.yml up -d
 ```
 
-**迁移会写库。** 检查终端已有环境变量，确认 `DATABASE_URL` 指向获准的独立开发库，应用运行另用低权限 `APP_DATABASE_URL`。渠道库独立配置和迁移。
+**无 Docker** 时，另开终端运行 `pnpm --filter @gain-saas/server dev:db` 并保持运行。按[内置开发库脚本](apps/server/src/scripts/dev-postgres.ts)的本地连接设置填写 `DATABASE_URL`，不要沿用示例占位值。
+
+**迁移会写库。** 检查终端已有环境变量，确认 `DATABASE_URL` 指向获准的独立开发库。渠道库独立配置和迁移。
 
 ```bash
 node --env-file=.env --run db:generate
@@ -70,7 +74,9 @@ node --env-file=.env --run db:migrate
 
 ### 3. 启动所需进程
 
-首次迁移后按[数据库说明](deploy/shared-postgres.md)配置低权限运行账号。分终端运行 `pnpm dev:server`（默认回环端口 4020）和 `pnpm dev:web`。若需消费事件，核对引擎地址、隔离范围和 `EVENT_CONSUMER_ENABLED` 后另启 `pnpm --filter @gain-saas/server dev:worker`。渠道进程按[渠道 Worker 手册](docs/engineering/channel-worker.md)准备。
+非生产环境未设置 `APP_DATABASE_URL` 时，[应用会回退到 `DATABASE_URL`](apps/server/src/shared/prisma.service.ts)。验证租户权限时，按[数据库账号说明](deploy/shared-postgres.md)配置低权限的 `APP_DATABASE_URL`。生产环境必须使用低权限运行账号。
+
+分终端运行 `pnpm dev:server`（默认回环端口 4020）和 `pnpm dev:web`。若需消费事件，核对引擎地址、隔离范围和 `EVENT_CONSUMER_ENABLED` 后另启 `pnpm --filter @gain-saas/server dev:worker`。渠道进程按[渠道 Worker 手册](docs/engineering/channel-worker.md)准备。
 
 ## 检查与合同
 
