@@ -1,10 +1,29 @@
 import { createHmac, createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { Inject, Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
+import { WhatsappContentGuardService } from '../../content-evidence/whatsapp-content-guard.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
+import { PersonalWhatsappRepository } from '../whatsapp/personal-whatsapp.repository.js';
 import { PersonalWhatsappService } from '../whatsapp/personal-whatsapp.service.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
+import {
+  inspectAttachmentBytes,
+  MAX_CHAT_ATTACHMENT_BYTES,
+  MAX_CHAT_ATTACHMENTS,
+  MAX_CHAT_TOTAL_ATTACHMENT_BYTES,
+  mediaCategoryForMimeType,
+  sanitizeAttachmentFilename,
+  type ChatAttachmentMediaCategory,
+} from './chat-attachment-policy.js';
+import {
+  buildLastMessagePreview,
+  buildMissingPlaceholderChatwootText,
+  derivePeerIdentity,
+  LAST_MESSAGE_PREVIEW_PURPOSE,
+  normalizeMissingAttachmentPlaceholders,
+  type MissingAttachmentPlaceholder,
+} from './chat-peer-identity.js';
 import { ChatProvisioningRepository } from './chat-provisioning.repository.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
 import { ChatDeliveryRepository } from './chat-delivery.repository.js';
@@ -16,11 +35,9 @@ const attachmentUrlPurpose = 'channels:chat:attachment-url';
 const webhookPayloadPurpose = 'channels:chat:webhook-payload';
 const maxChatwootRawBytes = 256 * 1024;
 const maxBridgeRawBytes = 32 * 1024 * 1024;
+const maxEligibilityRawBytes = 64 * 1024;
 const signatureWindowSeconds = 300;
-const imageMimeTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
-const maxAttachmentCount = 3;
-const maxAttachmentBytes = 10 * 1024 * 1024;
-const maxAttachmentsTotalBytes = 20 * 1024 * 1024;
+const ECHO_RACE_WINDOW_SECONDS = 90;
 
 export type HookResult = {
   status: 'accepted' | 'projected' | 'ignored' | 'duplicate' | 'failed';
@@ -29,6 +46,18 @@ export type HookResult = {
 };
 
 type RawHeaders = Record<string, string | string[] | undefined>;
+
+type DecodedInboundAttachment = {
+  filename: string;
+  mimeType: string;
+  mediaCategory: ChatAttachmentMediaCategory;
+  bytes: Buffer;
+};
+
+type ProjectionOutcome = {
+  status: 'projected' | 'ignored';
+  code?: string;
+};
 
 @Injectable()
 export class ChatHooksService {
@@ -45,6 +74,8 @@ export class ChatHooksService {
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
     private readonly whatsapp: PersonalWhatsappService,
+    private readonly whatsappAccounts: PersonalWhatsappRepository,
+    private readonly whatsappGuard: WhatsappContentGuardService,
   ) {}
 
   async handleChatwoot(raw: Buffer, headers: RawHeaders): Promise<HookResult> {
@@ -93,6 +124,70 @@ export class ChatHooksService {
     }
   }
 
+  /**
+   * P0-01 只读业务会话准入判定（零落盘）：
+   * 复用同一原始体 HMAC 验签，只读查询对端是否属于当前账号下已有业务会话，绝不写 webhook_receipts、绝不落密文。
+   */
+  async checkPersonalWhatsappFromMeEligibility(
+    raw: Buffer,
+    headers: RawHeaders,
+  ): Promise<{ eligible: boolean }> {
+    const secret = this.config.personalWhatsapp.hmacSecret;
+    if (!secret || raw.length === 0 || raw.length > maxEligibilityRawBytes) {
+      throw new UnauthorizedException({ error: { code: 'BRIDGE_SIGNATURE_INVALID', message: '回调签名校验失败' } });
+    }
+    if (!this.verify(secret, raw, header(headers, 'x-bridge-timestamp'), header(headers, 'x-bridge-signature'))) {
+      throw new UnauthorizedException({ error: { code: 'BRIDGE_SIGNATURE_INVALID', message: '回调签名校验失败' } });
+    }
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(raw.toString('utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { eligible: false };
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      return { eligible: false };
+    }
+    const channelAccountId = typeof payload.channelId === 'string' && payload.channelId
+      ? payload.channelId
+      : typeof payload.accountId === 'string' ? payload.accountId : '';
+    const generation = Number.isSafeInteger(payload.generation) && (payload.generation as number) > 0
+      ? payload.generation as number : 0;
+    if (!/^[0-9a-f-]{36}$/i.test(channelAccountId) || generation === 0) {
+      return { eligible: false };
+    }
+    let workspaceId = typeof payload.workspaceId === 'string' && /^[0-9a-f-]{36}$/i.test(payload.workspaceId)
+      ? payload.workspaceId
+      : '';
+    if (!workspaceId) {
+      workspaceId = (await this.repository.findActiveWhatsappAccountWorkspace(channelAccountId)) ?? '';
+    }
+    if (!workspaceId) return { eligible: false };
+    const binding = await this.provisioning.status(workspaceId);
+    if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) {
+      return { eligible: false };
+    }
+    if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
+      return { eligible: false };
+    }
+    const sender = extractBridgeSender(payload);
+    if (!sender || sender.length > 200 || isFilteredJid(sender)) {
+      return { eligible: false };
+    }
+    const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+    const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+    const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+    const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+    const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+    const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+      workspaceId,
+      channelAccountId,
+      identity.aliases,
+      rawSenders,
+      identity.phoneDigits,
+    );
+    return { eligible: Boolean(existingConv) };
+  }
+
   async handlePersonalWhatsapp(raw: Buffer, headers: RawHeaders): Promise<HookResult> {
     if (raw.length === 0 || raw.length > maxBridgeRawBytes) return { status: 'ignored' };
     const secret = this.config.personalWhatsapp.hmacSecret;
@@ -109,7 +204,9 @@ export class ChatHooksService {
       return { status: 'ignored' };
     }
     const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : '';
-    const channelAccountId = typeof payload.channelId === 'string' ? payload.channelId : '';
+    const channelAccountId = typeof payload.channelId === 'string' && payload.channelId
+      ? payload.channelId
+      : typeof payload.accountId === 'string' ? payload.accountId : '';
     const generation = Number.isSafeInteger(payload.generation) && (payload.generation as number) > 0
       ? payload.generation as number : 0;
     if (!/^[0-9a-f-]{36}$/i.test(workspaceId) || !/^[0-9a-f-]{36}$/i.test(channelAccountId) || generation === 0) {
@@ -122,6 +219,39 @@ export class ChatHooksService {
     if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) {
       return { status: 'ignored', code: 'PERSONAL_WHATSAPP_NOT_ENABLED' };
     }
+
+    // P0-01 零落盘私人消息保护：在写入 webhook_receipts 之前，先过滤群消息与业务边界外的 fromMe=true 私人消息，
+    // 确保即便旧版 Bridge 推送私人消息，也不会把私人正文或附件密文落入 webhook_receipts。
+    if (event === 'message') {
+      if (payload.isGroup === true || payload.chatType === 'group') {
+        return { status: 'ignored', eventId };
+      }
+      if (payload.fromMe === true) {
+        const sender = extractBridgeSender(payload);
+        if (!sender || sender.length > 200 || isFilteredJid(sender)) {
+          return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+        }
+        if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
+          return { status: 'ignored', eventId };
+        }
+        const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+        const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+        const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+        const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+        const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+        const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+          workspaceId,
+          channelAccountId,
+          identity.aliases,
+          rawSenders,
+          identity.phoneDigits,
+        );
+        if (!existingConv) {
+          return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
+        }
+      }
+    }
+
     const workerId = 'web:' + randomUUID();
     const receipt = await this.repository.claimReceipt({
       workspaceId, source: 'personal_whatsapp', eventId, generation,
@@ -162,12 +292,18 @@ export class ChatHooksService {
         await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', undefined, workerId, receipt.attemptCount);
         return { status: 'ignored', eventId };
       }
-      await this.projectInboundMessage(workspaceId, channelAccountId, generation, payload, eventId);
-      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'projected', undefined, workerId, receipt.attemptCount);
-      return { status: 'accepted', eventId };
+      const outcome = await this.projectPersonalWhatsappMessage(workspaceId, channelAccountId, generation, payload, eventId);
+      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, outcome.status, outcome.code, workerId, receipt.attemptCount);
+      return outcome.status === 'ignored'
+        ? { status: 'ignored', eventId, ...(outcome.code ? { code: outcome.code } : {}) }
+        : { status: 'accepted', eventId };
     } catch (error) {
       const code = errorCode(error);
       await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'failed', code, workerId, receipt.attemptCount);
+      if (code === 'ECHO_RECONCILIATION_DEFERRED') {
+        // 回执保留加密载荷并在 5 秒后由 Worker 重放，避免 Bridge 立即告警或重复建消息。
+        return { status: 'accepted', eventId, code };
+      }
       this.logger.warn('个人 WhatsApp 入站投影失败 ' + code);
       throw new ServiceUnavailableException({ error: { code: 'CHAT_PROJECTION_FAILED', message: '会话投影暂不可用' } });
     }
@@ -204,7 +340,9 @@ export class ChatHooksService {
           if (outcome === 'ignored') result.ignored += 1; else result.processed += 1;
         } else if (row.source === 'personal_whatsapp') {
           const event = typeof payload.event === 'string' ? payload.event : (row.event_kind ?? '');
-          const channelAccountId = typeof payload.channelId === 'string' ? payload.channelId : '';
+          const channelAccountId = typeof payload.channelId === 'string' && payload.channelId
+            ? payload.channelId
+            : typeof payload.accountId === 'string' ? payload.accountId : '';
           const generation = row.connection_generation === null ? 0 : Number(row.connection_generation);
           if (!(await this.workspaceActive(row.workspace_id))
             || !channelAccountId || generation <= 0
@@ -226,9 +364,11 @@ export class ChatHooksService {
             await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'projected', undefined, workerId, row.attempt_count);
             result.processed += 1;
           } else if (event === 'message' && payload.isGroup !== true && payload.chatType !== 'group') {
-            await this.projectInboundMessage(row.workspace_id, channelAccountId, generation, payload, row.event_id);
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'projected', undefined, workerId, row.attempt_count);
-            result.processed += 1;
+            const outcome = await this.projectPersonalWhatsappMessage(
+              row.workspace_id, channelAccountId, generation, payload, row.event_id,
+            );
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, outcome.status, outcome.code, workerId, row.attempt_count);
+            if (outcome.status === 'ignored') result.ignored += 1; else result.processed += 1;
           } else {
             await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', undefined, workerId, row.attempt_count);
             result.ignored += 1;
@@ -252,6 +392,13 @@ export class ChatHooksService {
   ): Promise<'projected' | 'ignored'> {
     const conversation = isRecord(payload.conversation) ? payload.conversation : undefined;
     const message = event.startsWith('message_') ? payload : undefined;
+    const sourceId = typeof message?.source_id === 'string' ? message.source_id.trim() : '';
+
+    // A3 缺件重取上传到 Chatwoot 的辅助消息不单独建本地消息行，避免重复显示。
+    if (sourceId.startsWith('wa:media-retry:')) {
+      return 'ignored';
+    }
+
     const inboxId = positiveInteger(
       (message?.conversation as Record<string, unknown> | undefined)?.inbox_id ?? conversation?.inbox_id ?? payload.inbox_id,
     );
@@ -287,19 +434,66 @@ export class ChatHooksService {
     const sentAt = toDate(message.created_at) ?? new Date();
     const sender = isRecord(message.sender) ? message.sender : undefined;
     const senderId = positiveInteger(sender?.id);
+    let participantId: string | null = null;
     if (direction === 'incoming' && senderId) {
-      await this.repository.upsertParticipant({
+      participantId = await this.repository.upsertParticipant({
         workspaceId, channelAccountId: mapping.channel_account_id, chatwootContactId: senderId,
         fingerprint: null, identifierCipher: null, keyVersion: null,
       });
     }
-    // CH-R04：迟到的上游状态不得覆盖设备终态；重复/无变化回调不推进版本也不发通知。
+
     const existingMessage = await this.repository.findMessageByChatwootId(workspaceId, messageId);
-    const deviceTerminal = new Set(['submitted_to_device', 'failed', 'action_required', 'result_unknown']);
-    const nextStatus = direction === 'outgoing' && existingMessage && deviceTerminal.has(existingMessage.delivery_status)
-      ? existingMessage.delivery_status : deliveryStatus;
-    const changed = !existingMessage || existingMessage.direction !== direction
-      || existingMessage.delivery_status !== nextStatus;
+    const isOtherDevice = direction === 'outgoing'
+      && (sourceId.startsWith('wa:device:') || existingMessage?.origin === 'other_device');
+
+    // A2：关联系统发出的 chat_commands（支持 wa:cmd:<commandId> 与 upstream_message_id 两种匹配）。
+    let commandMeta: { id: string; actor_id: string; connection_generation: string | null; status: string } | null = null;
+    if (direction === 'outgoing' && !isOtherDevice) {
+      if (sourceId.startsWith('wa:cmd:')) {
+        const candidateId = sourceId.slice('wa:cmd:'.length);
+        const byId = await this.deliveries.commandMetaById(workspaceId, candidateId);
+        if (byId && byId.conversation_id === projected.id) {
+          commandMeta = byId;
+        }
+      }
+      if (!commandMeta) {
+        commandMeta = await this.deliveries.commandMetaForUpstreamMessage(workspaceId, messageId);
+      }
+    }
+
+    // CH-R04 + A3：迟到的上游状态不得覆盖设备终态；重复/无变化回调不推进版本也不发通知。
+    const deviceTerminal = new Set([
+      'submitted_to_device', 'partially_submitted', 'failed', 'action_required', 'result_unknown',
+    ]);
+    const nextStatus = direction === 'outgoing'
+      ? (isOtherDevice
+        ? 'submitted_to_device'
+        : existingMessage && deviceTerminal.has(existingMessage.delivery_status)
+          ? existingMessage.delivery_status
+          : deliveryStatus)
+      : deliveryStatus;
+
+    const resolvedOrigin: 'unknown' | 'inbound_peer' | 'saas_web' | 'other_device' =
+      direction === 'incoming'
+        ? 'inbound_peer'
+        : isOtherDevice
+          ? 'other_device'
+          : commandMeta
+            ? 'saas_web'
+            : (existingMessage?.origin ?? 'unknown');
+
+    const resolvedAuthorUserId = resolvedOrigin === 'saas_web'
+      ? (commandMeta?.actor_id ?? existingMessage?.author_user_id ?? null)
+      : null;
+
+    const resolvedCommandId = commandMeta?.id ?? existingMessage?.command_id ?? null;
+
+    const changed = !existingMessage
+      || existingMessage.direction !== direction
+      || existingMessage.delivery_status !== nextStatus
+      || (resolvedOrigin !== 'unknown' && existingMessage.origin !== resolvedOrigin)
+      || (resolvedCommandId !== null && existingMessage.command_id !== resolvedCommandId);
+
     const messageRow = changed
       ? await this.repository.upsertMessage({
         workspaceId,
@@ -308,8 +502,13 @@ export class ChatHooksService {
         direction,
         deliveryStatus: nextStatus,
         sentAt,
+        origin: resolvedOrigin,
+        authorUserId: resolvedAuthorUserId,
+        commandId: resolvedCommandId,
       })
       : existingMessage;
+
+    // 附件回写使用 COALESCE：绝不覆盖入站/重取已落库的真实 detected_mime_type 与 original_filename。
     const attachments = Array.isArray(message.attachments) ? message.attachments : [];
     for (const entry of attachments) {
       if (!isRecord(entry)) continue;
@@ -327,20 +526,77 @@ export class ChatHooksService {
           ? this.crypto.encryptSecret(workspaceId, url, attachmentUrlPurpose).ciphertext : null,
       });
     }
+
     if (changed) {
-      await this.repository.markConversationMessage(workspaceId, projected.id, sentAt);
+      const contentText = typeof message.content === 'string' ? message.content : '';
+      const previewInfo = buildLastMessagePreview({
+        content: contentText,
+        attachments: attachments.map((att) => ({
+          mimeType: isRecord(att) && typeof att.content_type === 'string' ? att.content_type : null,
+          mediaCategory: isRecord(att) && typeof att.file_type === 'string' ? chatwootFileTypeToCategory(att.file_type) : null,
+        })),
+      });
+      const previewCipher = previewInfo.preview
+        ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
+        : null;
+      await this.repository.markConversationMessage(workspaceId, projected.id, sentAt, {
+        direction,
+        origin: resolvedOrigin,
+        previewCipher,
+        mediaKind: previewInfo.mediaKind,
+        primaryParticipantId: participantId,
+      });
       this.changes.chatMessage(workspaceId, {
         id: messageRow.id, status: messageRow.delivery_status, resourceVersion: Number(messageRow.resource_version),
       });
     }
+
+    // A2/P1-04 高危回环硬阻断与竞态保护：
+    // 1) wa:device: 来源或本地 origin === 'other_device' 绝不再次入队；
+    // 2) 若缺失 source_id 且写入 chat_messages 前未命中 commandMeta，写入后立即再查一次 upstream_message_id，
+    //    彻底关闭“回调先查空 -> Worker markCommandAccepted 后查消息空 -> 回调落消息直接返回”的双边错失窗口；
+    // 3) 若识别到 wa:cmd:<commandId> 但命令尚未 accepted，仍允许先落消息与入队（失败/待确认命令不入队），
+    //    并由 claimDelivery 严格要求 command.status = 'accepted' AND upstream_message_id = chatwoot_message_id。
     if (direction === 'outgoing') {
+      if (isOtherDevice) {
+        return 'projected';
+      }
+      if (!commandMeta) {
+        const lateCommand = await this.deliveries.commandMetaForUpstreamMessage(workspaceId, messageId);
+        if (!lateCommand || lateCommand.status === 'failed' || lateCommand.status === 'result_unknown') {
+          return 'projected';
+        }
+        const account = await this.deliveries.channelAccountMeta(workspaceId, mapping.channel_account_id);
+        if (account?.provider === 'whatsapp' && account.status === 'connected'
+          && await this.deliveries.workspaceChatActive(workspaceId)) {
+          const reconciled = await this.deliveries.reconcileEarlyProjectedOutgoingMessage({
+            workspaceId,
+            conversationId: projected.id,
+            channelAccountId: mapping.channel_account_id,
+            chatwootMessageId: messageId,
+            commandId: lateCommand.id,
+            actorId: lateCommand.actor_id,
+            commandGeneration: lateCommand.connection_generation,
+            activeGeneration: Number(account.generation),
+          });
+          if (reconciled?.message) {
+            this.changes.chatMessage(workspaceId, {
+              id: reconciled.message.id,
+              status: reconciled.message.delivery_status,
+              resourceVersion: Number(reconciled.message.resource_version),
+            });
+          }
+        }
+        return 'projected';
+      }
+      if (commandMeta.status === 'failed' || commandMeta.status === 'result_unknown') {
+        return 'projected';
+      }
       const account = await this.deliveries.channelAccountMeta(workspaceId, mapping.channel_account_id);
       if (account?.provider === 'whatsapp' && account.status === 'connected'
         && await this.deliveries.workspaceChatActive(workspaceId)) {
-        const commandId = await this.deliveries.commandIdForUpstreamMessage(workspaceId, messageId);
-        if (commandId) {
-          const commandGeneration = await this.deliveries.commandConnectionGeneration(workspaceId, commandId);
-          if (commandGeneration !== null && commandGeneration !== account.generation) return 'projected';
+        if (commandMeta.connection_generation !== null && commandMeta.connection_generation !== account.generation) {
+          return 'projected';
         }
         await this.deliveries.enqueueOutgoingDelivery({
           workspaceId,
@@ -348,7 +604,7 @@ export class ChatHooksService {
           conversationId: projected.id,
           messageId: messageRow.id,
           sourceEventId: 'chatwoot:message:' + messageId,
-          commandId,
+          commandId: commandMeta.id,
           generation: Number(account.generation),
         });
       }
@@ -356,27 +612,255 @@ export class ChatHooksService {
     return 'projected';
   }
 
-  private async projectInboundMessage(
-    workspaceId: string, channelAccountId: string, generation: number, payload: Record<string, unknown>,
+  private async projectPersonalWhatsappMessage(
+    workspaceId: string,
+    channelAccountId: string,
+    generation: number,
+    payload: Record<string, unknown>,
     idempotencyKey: string,
-  ): Promise<void> {
+  ): Promise<ProjectionOutcome> {
+    const sender = typeof payload.sender === 'string' ? payload.sender.trim()
+      : typeof payload.from === 'string' ? payload.from.trim()
+        : typeof payload.senderIdentifier === 'string' ? payload.senderIdentifier.trim() : '';
+    if (!sender || sender.length > 200 || isFilteredJid(sender)) {
+      return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
+    }
+
+    if (payload.fromMe === true) {
+      return this.projectFromMeMessage(workspaceId, channelAccountId, generation, payload, sender, idempotencyKey);
+    }
+    return this.projectInboundMessage(workspaceId, channelAccountId, generation, payload, sender, idempotencyKey);
+  }
+
+  /**
+   * A2/P1-05 手机端/其他设备发出消息（fromMe=true）处理链：
+   * 1) 业务会话边界：先按别名定位当前账号下已有业务会话，未命中直接忽略（不建会话、不存密文）；
+   * 2) 回声核销：在 (workspaceId, 同号账号链, generation, conversationId) 范围内核销本系统已投递项并同步报价状态；
+   * 3) 按会话隔离的竞态保护：仅当当前目标会话存在近 90 秒内的 submitting 投递时暂缓重放，不阻塞其他客户；
+   * 4) 命中已有会话：查重后以 wa:device: 前缀写入 Chatwoot 并落库为 origin='other_device'。
+   */
+  private async projectFromMeMessage(
+    workspaceId: string,
+    channelAccountId: string,
+    generation: number,
+    payload: Record<string, unknown>,
+    sender: string,
+    idempotencyKey: string,
+  ): Promise<ProjectionOutcome> {
+    const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+    const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+    const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+    const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+    const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+
+    // 1. 业务会话边界：只同步当前账号下已有业务会话
+    const existingConv = await this.repository.findExistingBusinessConversationByAliases(
+      workspaceId,
+      channelAccountId,
+      identity.aliases,
+      rawSenders,
+      identity.phoneDigits,
+    );
+    if (!existingConv) {
+      return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
+    }
+
+    const platformMessageId = typeof payload.messageId === 'string' && payload.messageId.trim()
+      ? payload.messageId.trim().slice(0, 200)
+      : null;
+    const echoDeliveryId = typeof payload.echoDeliveryId === 'string' && payload.echoDeliveryId.trim()
+      ? payload.echoDeliveryId.trim()
+      : null;
+    const echoItemIndex = typeof payload.echoItemIndex === 'number' && Number.isSafeInteger(payload.echoItemIndex)
+      ? payload.echoItemIndex
+      : null;
+
+    // 2. 回声核销（严格绑定同号账号链、连接世代与当前目标会话）
+    const accountChain = await this.whatsappAccounts.listVerifiedAccountChain(workspaceId, channelAccountId)
+      .catch(() => [channelAccountId]);
+    const echoHit = await this.repository.findDeliveryItemForEcho(workspaceId, {
+      channelAccountId,
+      accountIds: accountChain.length > 0 ? accountChain : [channelAccountId],
+      generation,
+      conversationId: existingConv.id,
+      platformMessageId,
+      echoDeliveryId,
+      echoItemIndex,
+    });
+    if (echoHit) {
+      const reconciled = await this.repository.reconcileEchoDeliveryItem(
+        workspaceId,
+        echoHit.deliveryId,
+        echoHit.itemId,
+        platformMessageId,
+      );
+      if (reconciled) {
+        this.changes.chatMessage(workspaceId, {
+          id: reconciled.messageId,
+          status: reconciled.messageStatus,
+          resourceVersion: reconciled.messageVersion,
+        });
+        if (reconciled.commandId) {
+          const quoteState = reconciled.deliveryStatus === 'submitted'
+            ? 'device_submitted'
+            : reconciled.deliveryStatus === 'partially_submitted'
+              ? 'partial'
+              : null;
+          if (quoteState) {
+            await this.whatsappGuard.syncQuoteDispatchFromWorker({
+              workspaceId,
+              channelCommandId: reconciled.commandId,
+              dispatchId: reconciled.quoteDispatchId,
+              state: quoteState,
+              deliveryItems: reconciled.items,
+              lastFailureCode: null,
+              deviceSubmittedAt: quoteState === 'device_submitted' ? new Date() : null,
+            }).catch((err) => this.logger.warn('回声同步报价状态失败 ' + errorCode(err)));
+          }
+        }
+      }
+      return { status: 'projected' };
+    }
+
+    // 3. 按会话隔离的竞态保护：仅当当前目标会话存在在途 submitting 投递时暂缓，不延迟其他客户会话
+    if (await this.repository.hasInFlightSubmittingDelivery(
+      workspaceId,
+      channelAccountId,
+      existingConv.id,
+      ECHO_RACE_WINDOW_SECONDS,
+    )) {
+      throw new Error('ECHO_RECONCILIATION_DEFERRED');
+    }
+
+    const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId, generation);
+    const inboxId = mapping?.chatwoot_inbox_id ? Number(mapping.chatwoot_inbox_id) : 0;
+    if (!mapping || !inboxId) throw new Error('CHAT_INBOX_NOT_READY');
+
+    // 4. 按 (workspace_id, account_fingerprint, platform_message_id) 查重
+    if (platformMessageId && mapping.account_fingerprint) {
+      const dup = await this.repository.findMessageByPlatformId(workspaceId, mapping.account_fingerprint, platformMessageId);
+      if (dup) return { status: 'projected' };
+    }
+
+    const sourceId = 'wa:device:' + createHash('sha256')
+      .update(JSON.stringify([
+        workspaceId,
+        mapping.account_fingerprint ?? channelAccountId,
+        existingConv.id,
+        platformMessageId ?? idempotencyKey,
+      ]))
+      .digest('base64url');
+    if (await this.repository.hasProjectedInboundMessage(workspaceId, sourceId)) {
+      return { status: 'projected' };
+    }
+
+    const content = typeof payload.content === 'string' ? payload.content
+      : typeof payload.text === 'string' ? payload.text : '';
+    const { attachments, placeholders } = this.inspectInboundMediaPayload(payload.attachments, payload.missingAttachments);
+    if (!content.trim() && attachments.length === 0 && placeholders.length === 0) {
+      return { status: 'ignored', code: 'CHAT_MESSAGE_EMPTY' };
+    }
+
+    const client = this.requireChatwoot();
+    const context = await this.chat.accountChatContext(workspaceId);
+    const chatwootConversationId = Number(existingConv.chatwoot_conversation_id);
+    const chatwootText = content.trim() || (attachments.length > 0 ? '' : buildMissingPlaceholderChatwootText(placeholders));
+
+    const upstreamMessages = await client.conversationMessages(context.accountId, context.token, chatwootConversationId);
+    const adoptedMessageId = positiveInteger(
+      upstreamMessages.find((entry) => entry.source_id === sourceId)?.id,
+    );
+    const chatwootMessageId = adoptedMessageId ?? await client.createOutgoingMessage(
+      context.accountId,
+      context.token,
+      chatwootConversationId,
+      chatwootText,
+      attachments.map((att) => ({ filename: att.filename, mimeType: att.mimeType, bytes: att.bytes })),
+      sourceId,
+    );
+
+    const sentAt = toDate(payload.sentAt ?? payload.timestamp) ?? new Date();
+    const previewInfo = buildLastMessagePreview({
+      content,
+      attachments,
+      missingAttachments: placeholders,
+    });
+    const lastMessagePreviewCipher = previewInfo.preview
+      ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
+      : null;
+
+    const committed = await this.repository.commitOtherDeviceOutgoingMessage({
+      workspaceId,
+      channelAccountId,
+      generation,
+      inboxId,
+      conversationId: existingConv.id,
+      chatwootMessageId,
+      sentAt,
+      stableSourceId: sourceId,
+      platformMessageId,
+      accountFingerprint: mapping.account_fingerprint ?? null,
+      aliases: identity.aliases,
+      mediaPlaceholders: placeholders,
+      lastMessagePreviewCipher,
+      lastMessageMediaKind: previewInfo.mediaKind,
+    });
+    if (!committed) throw new Error('STALE_OR_INACTIVE');
+
+    if (attachments.length > 0) {
+      await this.syncUploadedAttachments(
+        workspaceId,
+        context,
+        chatwootConversationId,
+        chatwootMessageId,
+        committed.message.id,
+        attachments,
+        platformMessageId,
+      );
+    }
+
+    this.changes.chatConversation(workspaceId, {
+      id: committed.conversation.id,
+      status: committed.conversation.status,
+      resourceVersion: Number(committed.conversation.resource_version),
+    });
+    this.changes.chatMessage(workspaceId, {
+      id: committed.message.id,
+      status: committed.message.delivery_status,
+      resourceVersion: Number(committed.message.resource_version),
+    });
+    return { status: 'projected' };
+  }
+
+  private async projectInboundMessage(
+    workspaceId: string,
+    channelAccountId: string,
+    generation: number,
+    payload: Record<string, unknown>,
+    sender: string,
+    idempotencyKey: string,
+  ): Promise<ProjectionOutcome> {
     const client = this.requireChatwoot();
     const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId, generation);
     const inboxId = mapping?.chatwoot_inbox_id ? Number(mapping.chatwoot_inbox_id) : 0;
     if (!mapping || !inboxId) throw new Error('CHAT_INBOX_NOT_READY');
-    const context = await this.chat.accountChatContext(workspaceId);
-    const sender = typeof payload.sender === 'string' ? payload.sender
-      : typeof payload.from === 'string' ? payload.from
-        : typeof payload.senderIdentifier === 'string' ? payload.senderIdentifier : '';
-    if (!sender || sender.length > 200) throw new Error('CHAT_SENDER_INVALID');
+
     const content = typeof payload.content === 'string' ? payload.content
       : typeof payload.text === 'string' ? payload.text : '';
-    const attachments = this.decodeAttachments(payload.attachments);
-    if (!content.trim() && !attachments.length) throw new Error('CHAT_MESSAGE_EMPTY');
-    const senderName = typeof payload.senderName === 'string'
-      ? payload.senderName.slice(0, 120) : sender.slice(-8);
+    const { attachments, placeholders } = this.inspectInboundMediaPayload(payload.attachments, payload.missingAttachments);
+    if (!content.trim() && attachments.length === 0 && placeholders.length === 0) {
+      return { status: 'ignored', code: 'CHAT_MESSAGE_EMPTY' };
+    }
+
     const platformMessageId = typeof payload.messageId === 'string' && payload.messageId.trim()
-      ? payload.messageId.trim().slice(0, 200) : null;
+      ? payload.messageId.trim().slice(0, 200)
+      : null;
+
+    if (platformMessageId && mapping.account_fingerprint) {
+      const dup = await this.repository.findMessageByPlatformId(workspaceId, mapping.account_fingerprint, platformMessageId);
+      if (dup) return { status: 'projected' };
+    }
+
     // 基于稳定号码指纹、对端与平台消息 ID 派生跨重绑不变的去重键，避免重绑更换 channelAccountId 后重复入站。
     const stableSourceId = platformMessageId && mapping.account_fingerprint
       ? 'wa:' + createHash('sha256')
@@ -384,18 +868,49 @@ export class ChatHooksService {
         .digest('base64url')
       : null;
     if (stableSourceId && await this.repository.hasProjectedInboundMessage(workspaceId, stableSourceId)) {
-      return;
+      return { status: 'projected' };
     }
+
+    const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
+    const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
+    const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
+    const identity = derivePeerIdentity(workspaceId, { sender, senderAlt, peerPhoneJid, peerLid });
+    const rawSenders = [sender, senderAlt, peerPhoneJid, peerLid].filter((v): v is string => Boolean(v));
+
+    // 仅 fromMe=false 采集对端自报昵称 pushName
+    const pushName = typeof payload.senderName === 'string' && payload.senderName.trim()
+      ? payload.senderName.trim().slice(0, 120)
+      : null;
+    const contactDisplayName = pushName ?? identity.maskedIdentifier ?? identity.stableShortCode;
+
+    const context = await this.chat.accountChatContext(workspaceId);
     const sourceId = stableSourceId ?? idempotencyKey;
+
+    // 优先通过多标识别名表定位同对端已有会话（合并 PN/LID），避免同一客户拆成两条会话。
+    const aliasMatchedConv = await this.repository.findExistingBusinessConversationByAliases(
+      workspaceId,
+      channelAccountId,
+      identity.aliases,
+      rawSenders,
+      identity.phoneDigits,
+    );
+
     const contacts = await client.searchContacts(context.accountId, context.token, sender);
     let contactId = contacts.find((contact) => contact.identifier === sender)?.id;
     if (!Number.isSafeInteger(contactId) || (contactId as number) <= 0) {
-      contactId = await client.createContact(context.accountId, context.token, { name: senderName, identifier: sender });
+      contactId = await client.createContact(context.accountId, context.token, {
+        name: contactDisplayName,
+        identifier: sender,
+      });
     }
-    const existing = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
-    let conversationId = existing ? Number(existing.chatwoot_conversation_id) : 0;
+
+    const existingPersonal = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
+    let conversationId = aliasMatchedConv
+      ? Number(aliasMatchedConv.chatwoot_conversation_id)
+      : existingPersonal
+        ? Number(existingPersonal.chatwoot_conversation_id)
+        : 0;
     if (!conversationId) {
-      // 上次进程在外部已创建会话但本地响应丢失时，按账号/收件箱/联系人/来源查证并收编。
       conversationId = await client.findConversationForContact(context.accountId, context.token, {
         inboxId, contactId: contactId as number, sourceId: sender,
       }) ?? 0;
@@ -405,16 +920,31 @@ export class ChatHooksService {
         });
       }
     }
-    // 同一来源事件派生稳定 source_id（同时兼容旧 eventId）；响应丢失或重绑重投时先读回，避免重复创建入站消息。
+
+    const chatwootText = content.trim() || (attachments.length > 0 ? '' : buildMissingPlaceholderChatwootText(placeholders));
     const upstreamMessages = await client.conversationMessages(context.accountId, context.token, conversationId);
     const adoptedMessageId = positiveInteger(
       upstreamMessages.find((entry) => entry.source_id === sourceId || entry.source_id === idempotencyKey)?.id,
     );
     const chatwootMessageId = adoptedMessageId ?? await client.createIncomingMessage(
-      context.accountId, context.token, conversationId, content, attachments, sourceId,
+      context.accountId,
+      context.token,
+      conversationId,
+      chatwootText,
+      attachments.map((att) => ({ filename: att.filename, mimeType: att.mimeType, bytes: att.bytes })),
+      sourceId,
     );
-    const direction = 'incoming' as const;
-    const sentAt = toDate(payload.timestamp) ?? new Date();
+
+    const sentAt = toDate(payload.sentAt ?? payload.timestamp) ?? new Date();
+    const previewInfo = buildLastMessagePreview({
+      content,
+      attachments,
+      missingAttachments: placeholders,
+    });
+    const lastMessagePreviewCipher = previewInfo.preview
+      ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
+      : null;
+
     const committed = await this.repository.commitInboundConversation({
       workspaceId,
       channelAccountId,
@@ -426,54 +956,185 @@ export class ChatHooksService {
       chatwootMessageId,
       sentAt,
       stableSourceId,
+      pushName,
+      maskedIdentifier: identity.maskedIdentifier,
+      stableShortCode: identity.stableShortCode,
+      phoneFingerprint: identity.phoneFingerprint,
+      lidIdentifier: identity.lidJid,
+      aliases: identity.aliases,
+      platformMessageId,
+      accountFingerprint: mapping.account_fingerprint ?? null,
+      mediaPlaceholders: placeholders,
+      lastMessagePreviewCipher,
+      lastMessageMediaKind: previewInfo.mediaKind,
     });
     if (!committed) throw new Error('STALE_OR_INACTIVE');
     const { conversation, message: messageRow } = committed;
-    if (attachments.length) {
-      const upstream = await client.conversationMessages(context.accountId, context.token, conversationId);
-      const created = upstream.find((entry) => positiveInteger(entry.id) === chatwootMessageId);
-      const entries = Array.isArray(created?.attachments) ? created.attachments as unknown[] : [];
-      for (const entry of entries) {
-        if (!isRecord(entry)) continue;
-        const attachmentId = positiveInteger(entry.id);
-        if (!attachmentId) continue;
-        const url = typeof entry.data_url === 'string' ? entry.data_url
-          : typeof entry.url === 'string' ? entry.url : null;
-        await this.repository.upsertAttachment({
-          workspaceId, messageId: messageRow.id, chatwootAttachmentId: attachmentId,
-          mimeType: typeof entry.file_type === 'string' ? entry.file_type : null,
-          fileSize: safeInteger(entry.file_size),
-          upstreamUrlCiphertext: url
-            ? this.crypto.encryptSecret(workspaceId, url, attachmentUrlPurpose).ciphertext : null,
-        });
-      }
+
+    if (attachments.length > 0) {
+      await this.syncUploadedAttachments(
+        workspaceId,
+        context,
+        conversationId,
+        chatwootMessageId,
+        messageRow.id,
+        attachments,
+        platformMessageId,
+      );
     }
+
     this.changes.chatConversation(workspaceId, {
       id: conversation.id, status: conversation.status, resourceVersion: Number(conversation.resource_version),
     });
     this.changes.chatMessage(workspaceId, {
-      id: messageRow.id, status: direction, resourceVersion: Number(messageRow.resource_version),
+      id: messageRow.id, status: 'incoming', resourceVersion: Number(messageRow.resource_version),
     });
+    return { status: 'projected' };
   }
 
-  private decodeAttachments(input: unknown): Array<{ filename: string; mimeType: string; bytes: Buffer }> {
-    if (input === undefined) return [];
-    if (!Array.isArray(input)) throw new Error('CHAT_ATTACHMENTS_INVALID');
-    if (input.length > maxAttachmentCount) throw new Error('CHAT_ATTACHMENTS_TOO_MANY');
-    let total = 0;
-    return input.map((entry) => {
-      if (!isRecord(entry)) throw new Error('CHAT_ATTACHMENTS_INVALID');
-      const mimeType = typeof entry.mimeType === 'string' ? entry.mimeType : '';
-      if (!imageMimeTypes.has(mimeType)) throw new Error('CHAT_ATTACHMENT_TYPE_INVALID');
-      const data = typeof entry.dataBase64 === 'string' ? entry.dataBase64 : '';
-      const bytes = Buffer.from(data, 'base64');
-      if (!bytes.length || bytes.length > maxAttachmentBytes) throw new Error('CHAT_ATTACHMENT_SIZE_INVALID');
-      total += bytes.length;
-      if (total > maxAttachmentsTotalBytes) throw new Error('CHAT_ATTACHMENTS_TOTAL_INVALID');
-      const filename = typeof entry.filename === 'string' && entry.filename
-        ? entry.filename.replace(/[^\w.\- ()]/g, '_').slice(0, 120) : 'attachment';
-      return { filename, mimeType, bytes };
-    });
+  private async syncUploadedAttachments(
+    workspaceId: string,
+    context: { accountId: number; token: string },
+    chatwootConversationId: number,
+    chatwootMessageId: number,
+    localMessageId: string,
+    decodedAttachments: ReadonlyArray<DecodedInboundAttachment>,
+    platformMessageId: string | null,
+  ): Promise<void> {
+    const client = this.requireChatwoot();
+    const upstream = await client.conversationMessages(context.accountId, context.token, chatwootConversationId);
+    const created = upstream.find((entry) => positiveInteger(entry.id) === chatwootMessageId);
+    const entries = Array.isArray(created?.attachments) ? created.attachments as unknown[] : [];
+    let decodedIndex = 0;
+    for (const entry of entries) {
+      if (!isRecord(entry)) continue;
+      const attachmentId = positiveInteger(entry.id);
+      if (!attachmentId) continue;
+      const matched = decodedAttachments[decodedIndex];
+      decodedIndex += 1;
+      const url = typeof entry.data_url === 'string' ? entry.data_url
+        : typeof entry.url === 'string' ? entry.url : null;
+      await this.repository.upsertAttachment({
+        workspaceId,
+        messageId: localMessageId,
+        chatwootAttachmentId: attachmentId,
+        mimeType: matched?.mimeType ?? (typeof entry.file_type === 'string' ? entry.file_type : null),
+        fileSize: matched ? matched.bytes.length : safeInteger(entry.file_size),
+        upstreamUrlCiphertext: url
+          ? this.crypto.encryptSecret(workspaceId, url, attachmentUrlPurpose).ciphertext : null,
+        originalFilename: matched?.filename ?? null,
+        detectedMimeType: matched?.mimeType ?? null,
+        mediaCategory: matched?.mediaCategory ?? null,
+        availabilityStatus: 'available',
+        failureCode: null,
+        retryable: false,
+        platformMessageId,
+      });
+    }
+  }
+
+  /**
+   * A3 入站附件全量校验与容错降级：
+   * - 使用 chat-attachment-policy.ts 的 inspectAttachmentBytes 校验真实魔数与安全原名；
+   * - 单件超限、格式不支持、魔数不符或解码失败绝不拒收整条消息，统一降级为 missingAttachments 占位落库。
+   */
+  private inspectInboundMediaPayload(
+    attachmentsInput: unknown,
+    missingInput: unknown,
+  ): { attachments: DecodedInboundAttachment[]; placeholders: MissingAttachmentPlaceholder[] } {
+    const placeholders = normalizeMissingAttachmentPlaceholders(missingInput);
+    const attachments: DecodedInboundAttachment[] = [];
+    if (!Array.isArray(attachmentsInput)) {
+      return { attachments, placeholders };
+    }
+
+    let totalBytes = 0;
+    for (const entry of attachmentsInput) {
+      if (!isRecord(entry)) {
+        placeholders.push({
+          kind: 'unknown',
+          declaredMimeType: null,
+          filename: null,
+          byteLength: null,
+          reason: 'MEDIA_DOWNLOAD_FAILED',
+          retryable: false,
+        });
+        continue;
+      }
+      const declaredMime = typeof entry.mimeType === 'string'
+        ? entry.mimeType
+        : typeof entry.declaredMimeType === 'string' ? entry.declaredMimeType : null;
+      const rawFilename = typeof entry.filename === 'string' ? entry.filename : null;
+      const declaredKind = declaredMime ? mediaCategoryForMimeType(declaredMime) : 'unknown';
+
+      if (attachments.length >= MAX_CHAT_ATTACHMENTS) {
+        placeholders.push({
+          kind: declaredKind,
+          declaredMimeType: declaredMime,
+          filename: rawFilename ? sanitizeAttachmentFilename(rawFilename, declaredMime ?? '') : null,
+          byteLength: typeof entry.byteLength === 'number' ? entry.byteLength : null,
+          reason: 'MEDIA_TOO_LARGE',
+          retryable: false,
+        });
+        continue;
+      }
+
+      const base64 = typeof entry.contentBase64 === 'string'
+        ? entry.contentBase64
+        : typeof entry.dataBase64 === 'string' ? entry.dataBase64 : '';
+      if (!base64) {
+        placeholders.push({
+          kind: declaredKind,
+          declaredMimeType: declaredMime,
+          filename: rawFilename ? sanitizeAttachmentFilename(rawFilename, declaredMime ?? '') : null,
+          byteLength: typeof entry.byteLength === 'number' ? entry.byteLength : null,
+          reason: 'MEDIA_DOWNLOAD_FAILED',
+          retryable: false,
+        });
+        continue;
+      }
+
+      const bytes = Buffer.from(base64, 'base64');
+      if (bytes.length > MAX_CHAT_ATTACHMENT_BYTES || totalBytes + bytes.length > MAX_CHAT_TOTAL_ATTACHMENT_BYTES) {
+        placeholders.push({
+          kind: declaredKind,
+          declaredMimeType: declaredMime,
+          filename: rawFilename ? sanitizeAttachmentFilename(rawFilename, declaredMime ?? '') : null,
+          byteLength: bytes.length,
+          reason: 'MEDIA_TOO_LARGE',
+          retryable: false,
+        });
+        continue;
+      }
+
+      const inspected = inspectAttachmentBytes(bytes, declaredMime, rawFilename);
+      if (!inspected.ok) {
+        const mappedReason =
+          inspected.reason === 'FILE_TOO_LARGE' ? 'MEDIA_TOO_LARGE'
+            : inspected.reason === 'CONTENT_TYPE_MISMATCH' ? 'MEDIA_CONTENT_MISMATCH'
+              : inspected.reason === 'EMPTY_FILE' ? 'MEDIA_DOWNLOAD_FAILED'
+                : 'MEDIA_TYPE_UNSUPPORTED';
+        placeholders.push({
+          kind: inspected.mediaCategory ?? declaredKind,
+          declaredMimeType: declaredMime,
+          filename: inspected.filename || null,
+          byteLength: bytes.length,
+          reason: mappedReason,
+          retryable: false,
+        });
+        continue;
+      }
+
+      totalBytes += bytes.length;
+      attachments.push({
+        filename: inspected.filename,
+        mimeType: inspected.mimeType,
+        mediaCategory: inspected.mediaCategory,
+        bytes,
+      });
+    }
+
+    return { attachments, placeholders };
   }
 
   private requireChatwoot(): ChatwootClient {
@@ -503,6 +1164,31 @@ export class ChatHooksService {
     const provided = signatureValue.replace(/^sha256=/, '').toLowerCase();
     return provided.length === expected.length && /^[0-9a-f]+$/.test(provided)
       && timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+  }
+}
+
+function extractBridgeSender(payload: Record<string, unknown>): string {
+  return typeof payload.sender === 'string' ? payload.sender.trim()
+    : typeof payload.from === 'string' ? payload.from.trim()
+      : typeof payload.senderIdentifier === 'string' ? payload.senderIdentifier.trim() : '';
+}
+
+function isFilteredJid(jid: string): boolean {
+  return jid === 'status@broadcast' || /@(?:broadcast|newsletter|g\.us)$/i.test(jid);
+}
+
+function chatwootFileTypeToCategory(fileType: string): ChatAttachmentMediaCategory | null {
+  switch (fileType) {
+    case 'image':
+      return 'image';
+    case 'audio':
+      return 'audio';
+    case 'video':
+      return 'video';
+    case 'file':
+      return 'document';
+    default:
+      return null;
   }
 }
 

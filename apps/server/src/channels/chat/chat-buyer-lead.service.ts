@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { PoolClient } from 'pg';
+import { resolveMemberLeadAssignment } from '../../followup/member-lead-access.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelDatabase } from '../persistence/channel-database.js';
@@ -9,6 +10,7 @@ type BuyerLeadFields = { id: string; name: string | null; company: string | null
 export type BuyerLeadChoice = BuyerLeadFields & { source: 'confirmed' | 'manual' };
 
 const MAX_RESULTS = 30;
+const MEMBER_SCAN_LIMIT = 120;
 const contactPurpose = 'channels:chat-buyer-lead:contact';
 
 @Injectable()
@@ -19,7 +21,11 @@ export class ChatBuyerLeadService {
     private readonly crypto: PiiCryptoService,
   ) {}
 
-  async list(workspaceId: string, search: string) {
+  async list(
+    workspaceId: string,
+    search: string,
+    actor?: { userId: string; role: string },
+  ) {
     const [manual, confirmed] = await Promise.all([
       this.database.query<BuyerLeadFields>(`
         SELECT id, buyer_name AS name, company_name AS company, contact_hint AS hint
@@ -29,7 +35,35 @@ export class ChatBuyerLeadService {
          ORDER BY created_at DESC, id
          LIMIT $3
       `, [workspaceId, search, MAX_RESULTS + 1]),
-      this.prisma.withWorkspace(workspaceId, (tx) => tx.$queryRaw<BuyerLeadFields[]>`
+      this.listPermittedConfirmedLeads(workspaceId, search, actor),
+    ]);
+    return {
+      choices: [
+        ...confirmed.slice(0, MAX_RESULTS).map((row) => ({ ...row, source: 'confirmed' as const })),
+        ...manual.rows.slice(0, MAX_RESULTS).map((row) => ({ ...row, source: 'manual' as const })),
+      ],
+      more: confirmed.length > MAX_RESULTS || manual.rows.length > MAX_RESULTS,
+    };
+  }
+
+  private async listPermittedConfirmedLeads(
+    workspaceId: string,
+    search: string,
+    actor?: { userId: string; role: string },
+  ): Promise<BuyerLeadFields[]> {
+    // 缺省 actor 时 fail-closed，不暴露受限线索。
+    if (!actor?.userId) return [];
+
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const membership = await tx.membership.findFirst({
+        where: { workspaceId, userId: actor.userId, status: 'active', user: { status: 'active' } },
+        select: { id: true, role: true },
+      });
+      if (!membership) return [];
+      const isAdmin = membership.role === 'admin';
+      const scanLimit = isAdmin ? MAX_RESULTS + 1 : MEMBER_SCAN_LIMIT;
+
+      const candidates = await tx.$queryRaw<BuyerLeadFields[]>`
         WITH latest AS (
           SELECT DISTINCT ON (lead_id) lead_id AS id, snapshot, created_at
             FROM public.qualified_lead
@@ -46,16 +80,21 @@ export class ChatBuyerLeadService {
            AND strpos(lower(concat_ws(' ', snapshot #>> '{company_ref,name}',
                  snapshot #>> '{company_ref,domain}', snapshot #>> '{company_ref,country}')), lower(${search})) > 0
          ORDER BY created_at DESC, id
-         LIMIT ${MAX_RESULTS + 1}
-      `),
-    ]);
-    return {
-      choices: [
-        ...confirmed.slice(0, MAX_RESULTS).map((row) => ({ ...row, source: 'confirmed' as const })),
-        ...manual.rows.slice(0, MAX_RESULTS).map((row) => ({ ...row, source: 'manual' as const })),
-      ],
-      more: confirmed.length > MAX_RESULTS || manual.rows.length > MAX_RESULTS,
-    };
+         LIMIT ${scanLimit}
+      `;
+
+      if (isAdmin) return candidates;
+
+      const visible: BuyerLeadFields[] = [];
+      for (const row of candidates) {
+        const access = await resolveMemberLeadAssignment(tx, workspaceId, actor.userId, { leadId: row.id });
+        if (access.canAccessLead) {
+          visible.push(row);
+          if (visible.length > MAX_RESULTS) break;
+        }
+      }
+      return visible;
+    });
   }
 
   async findManual(workspaceId: string, id: string): Promise<BuyerLeadChoice | null> {

@@ -692,44 +692,295 @@ export function personalWhatsAppError(error: unknown): string {
 }
 
 
-// —— CH-25 共享收件箱与线索关联 ——
+// —— CH-25 / P0 WhatsApp Sales Inbox 共享收件箱与线索关联 ——
+export type ChatPeerTitleSource =
+  | 'confirmed_buyer'
+  | 'manual_buyer'
+  | 'push_name_unverified'
+  | 'masked_identifier'
+  | 'short_code';
+
+export interface ChatPeerView {
+  title: string;
+  titleSource: ChatPeerTitleSource;
+  unverified: boolean;
+  companyName: null | string;
+  pushName: null | string;
+  maskedIdentifier: null | string;
+  stableShortCode: string;
+  recipientBindingHash: string;
+}
+
+export type ChatLastMessageOrigin =
+  | 'unknown'
+  | 'inbound_peer'
+  | 'saas_web'
+  | 'other_device'
+  | 'manual_phone_note';
+
+export interface ChatLastMessageView {
+  direction: 'incoming' | 'outgoing' | null;
+  origin: ChatLastMessageOrigin | null;
+  preview: null | string;
+  mediaKind: null | string;
+  at: null | string;
+}
+
+export interface ChatRelatedProjectView {
+  id: string;
+  title: string;
+  state: string;
+  buyerName: null | string;
+}
+
 export interface ChatConversationView {
   id: string;
   channelAccountId: string;
+  originChannelAccountId?: null | string;
+  verifiedAccountIds?: string[];
   channelDisplayName: null | string;
+  channelExternalIdentifier?: null | string;
   connectionStatus: string;
+  peer?: ChatPeerView;
+  lastMessage?: ChatLastMessageView;
+  unreadCount?: number;
+  hasDeliveryIssue?: boolean;
+  relatedProjects?: ChatRelatedProjectView[];
   status: string;
-  resourceVersion: number;
+  resourceVersion?: number;
+  version?: number;
   lastMessageAt: null | string;
   updatedAt: string;
 }
 
+export type ChatAttachmentMediaCategory = 'image' | 'audio' | 'video' | 'document' | 'unknown';
+export type ChatAttachmentAvailabilityStatus =
+  | 'available'
+  | 'missing'
+  | 'download_failed'
+  | 'unsupported'
+  | 'oversize';
+
 export interface ChatAttachmentView {
   id: string;
   mimeType: null | string;
+  mediaCategory?: ChatAttachmentMediaCategory;
   fileSize: null | number;
   filename: null | string;
+  availabilityStatus?: ChatAttachmentAvailabilityStatus;
+  failureCode?: null | string;
+  retryable?: boolean;
 }
+
+export interface ChatMissingAttachmentView {
+  kind: string;
+  declaredMimeType: null | string;
+  filename: null | string;
+  byteLength: null | number;
+  reason: string;
+  retryable: boolean;
+}
+
+export interface ChatDeliveryItemView {
+  itemIndex: number;
+  itemKind: string;
+  filename: null | string;
+  status: 'pending' | 'submitted' | 'failed' | 'result_unknown' | 'not_attempted';
+  platformMessageId: null | string;
+  errorCode: null | string;
+  submittedAt: null | string;
+}
+
+export type ChatMessageOrigin = 'unknown' | 'inbound_peer' | 'saas_web' | 'other_device';
 
 export interface ChatMessageView {
   id: string;
-  direction: 'inbound' | 'outbound' | string;
-  status: string;
+  direction: 'incoming' | 'outgoing' | 'inbound' | 'outbound' | string;
+  origin?: ChatMessageOrigin;
+  authorDisplayName?: null | string;
+  commandId?: null | string;
+  platformMessageId?: null | string;
+  status?: string;
+  deliveryStatus?: string;
+  deliveryItems?: ChatDeliveryItemView[];
   content: null | string;
   contentStatus?: 'available' | 'unavailable';
   contentRetryable?: boolean;
+  sentAt?: null | string;
   createdAt: string;
-  resourceVersion: number;
+  resourceVersion?: number;
+  version?: number;
   attachments: ChatAttachmentView[];
+  missingAttachments?: ChatMissingAttachmentView[];
 }
+
+export interface ChatManualNoteView {
+  id: string;
+  actorUserId: string;
+  actorDisplayName: string;
+  occurredAt: string;
+  summary: string;
+  reconciledMessageId: null | string;
+  createdAt: string;
+}
+
+export type ChatReplyMode = 'standard' | 'clarification' | 'evidence_draft' | 'quote';
 
 export interface ChatCommandView {
   id: string;
   conversationId: string;
-  status: 'accepted' | 'failed' | 'processing' | 'queued' | 'result_unknown' | string;
+  status: 'accepted' | 'failed' | 'processing' | 'queued' | 'result_unknown' | 'submitted' | 'action_required' | string;
   errorCode: null | string;
+  messageId?: null | string;
+  deliveryStatus?: null | string;
+  replyMode?: ChatReplyMode | string;
+  quoteVersionId?: null | string;
+  quoteDispatchId?: null | string;
+  deliveryItems?: ChatDeliveryItemView[];
   createdAt: string;
-  resourceVersion: number;
+  updatedAt?: string;
+  resourceVersion?: number;
+}
+
+export interface ChatGuardIssueView {
+  sentenceIndex: number;
+  sentence: string;
+  kind: string;
+  code: string;
+  message: string;
+}
+
+export interface ChatGuardErrorDetail {
+  code: string;
+  message: string;
+  issues: ChatGuardIssueView[];
+  recoveryActions: string[];
+  quoteVersionId?: string;
+  quoteStatus?: string;
+}
+
+export interface ChatSubmitMessagePayload {
+  content: string;
+  attachments?: Array<{ filename: string; mimeType: string; dataBase64: string }>;
+  evidenceDraftId?: string;
+  quoteVersionId?: string;
+  quotedSourceMessageId?: string;
+  useQuoteAttachments?: boolean;
+}
+
+export interface ChatSubmitMessageResult {
+  commandId: string;
+  replayed: boolean;
+  replyMode?: ChatReplyMode | string;
+  quoteDispatchId?: string;
+}
+
+export interface ChatAssignPurchasePayload {
+  commandId: string;
+  messageIds: string[];
+  existingSourceIds?: string[];
+  target:
+    | {
+        mode: 'existing';
+        projectId: string;
+        expectedVersion?: number;
+      }
+    | {
+        mode: 'new';
+        title: string;
+        products?: string[];
+        participants?: string[];
+        nextStep?: string;
+        buyerId?: string;
+      };
+}
+
+export interface ChatAssignPurchaseResult {
+  projectId: string;
+  sourceIds: string[];
+  projectVersion: number;
+  createdProject: boolean;
+}
+
+export type ChatPurchaseSourceMessageResult =
+  | {
+      verified: true;
+      conversationId: string;
+      message: ChatMessageView;
+      accountContinuity: 'exact' | 'verified_rebind';
+    }
+  | {
+      verified: false;
+      reason: 'REBIND_PROOF_MISSING' | 'MESSAGE_NOT_FOUND' | 'ACCOUNT_MISMATCH' | string;
+      message: string;
+    };
+
+export type ChatConversationFilter = 'all' | 'unread' | 'issue';
+
+export interface ChatConversationsQuery {
+  limit?: number;
+  before?: null | string;
+  q?: string;
+  filter?: ChatConversationFilter;
+}
+
+export interface ChatConversationsPage {
+  items: ChatConversationView[];
+  conversations: ChatConversationView[];
+  nextBefore: null | string;
+  nextCursor: null | string;
+}
+
+export interface ChatMessagesQuery {
+  limit?: number;
+  before?: null | string;
+}
+
+export interface ChatMessagesPage {
+  conversation: ChatConversationView;
+  messages: ChatMessageView[];
+  manualNotes: ChatManualNoteView[];
+  nextBefore: null | string;
+  nextCursor: null | string;
+}
+
+export type ChatPersonalReminderStatus = 'open' | 'done' | 'cancelled';
+
+export interface ChatPersonalReminderView {
+  id: string;
+  conversationId: string;
+  messageId: null | string;
+  messageExcerpt: null | string;
+  projectId: null | string;
+  quoteVersionId: null | string;
+  dueAt: string;
+  timeZone: string;
+  note: string;
+  status: ChatPersonalReminderStatus;
+  completedAt: null | string;
+  version: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CreateChatPersonalReminderPayload {
+  commandId: string;
+  conversationId: string;
+  messageId?: string;
+  messageExcerpt?: string;
+  projectId?: string;
+  quoteVersionId?: string;
+  dueAt: string;
+  timeZone: string;
+  note: string;
+}
+
+export interface UpdateChatPersonalReminderPayload {
+  version: number;
+  dueAt?: string;
+  timeZone?: string;
+  note?: string;
+  status?: ChatPersonalReminderStatus;
 }
 
 export interface ChatBuyerLead {
@@ -757,40 +1008,225 @@ export interface ChatContextLinks {
   updatedAt: null | string;
 }
 
+export function extractChatGuardError(error: unknown): ChatGuardErrorDetail | null {
+  const errObj = (error as { response?: { status?: number; data?: { error?: Record<string, unknown> } } })?.response;
+  const payload = errObj?.data?.error;
+  if (!payload || typeof payload !== 'object') return null;
+  const code = typeof payload.code === 'string' ? payload.code : '';
+  const message = typeof payload.message === 'string' ? payload.message : '';
+  if (!code && !message) return null;
+  const rawIssues = Array.isArray(payload.issues) ? payload.issues : [];
+  const issues: ChatGuardIssueView[] = rawIssues
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      sentenceIndex: typeof item.sentenceIndex === 'number' ? item.sentenceIndex : 0,
+      sentence: typeof item.sentence === 'string' ? item.sentence : '',
+      kind: typeof item.kind === 'string' ? item.kind : '',
+      code: typeof item.code === 'string' ? item.code : '',
+      message: typeof item.message === 'string' ? item.message : '',
+    }));
+  const recoveryActions = Array.isArray(payload.recoveryActions)
+    ? payload.recoveryActions.filter((a): a is string => typeof a === 'string')
+    : [];
+  const hasGuardMetadata =
+    errObj?.status === 409 ||
+    issues.length > 0 ||
+    recoveryActions.length > 0 ||
+    code.startsWith('WHATSAPP_') ||
+    code === 'CONTENT_EVIDENCE_REQUIRED' ||
+    code === 'CHAT_ATTACHMENT_MENTION_MISSING' ||
+    code === 'PURCHASE_INACTIVE';
+  if (!hasGuardMetadata) return null;
+  return {
+    code,
+    message,
+    issues,
+    recoveryActions,
+    quoteVersionId: typeof payload.quoteVersionId === 'string' ? payload.quoteVersionId : undefined,
+    quoteStatus: typeof payload.quoteStatus === 'string' ? payload.quoteStatus : undefined,
+  };
+}
+
 const chat = '/channels/chat';
 const chatSilent = { silentErrorToast: true } as Record<string, unknown>;
 
+export const chatRemindersApi = {
+  list: (params: { conversationId?: string; status?: ChatPersonalReminderStatus } = {}) =>
+    requestClient.get<ChatPersonalReminderView[]>(`${chat}/reminders`, {
+      ...chatSilent,
+      params: {
+        ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+        ...(params.status ? { status: params.status } : {}),
+      },
+    }),
+  create: (payload: CreateChatPersonalReminderPayload) =>
+    requestClient.post<ChatPersonalReminderView>(`${chat}/reminders`, payload, chatSilent),
+  update: (reminderId: string, payload: UpdateChatPersonalReminderPayload) =>
+    requestClient.patch<ChatPersonalReminderView>(`${chat}/reminders/${id(reminderId)}`, payload, chatSilent),
+};
+
 export const chatApi = {
-  conversations: (cursor?: null | string) => requestClient.get<{
-    conversations: ChatConversationView[]; nextCursor: null | string;
-  }>(chat + '/conversations', { ...chatSilent, params: { limit: 20, ...(cursor ? { before: cursor } : {}) } }),
-  messages: (conversationId: string, cursor?: null | string) => requestClient.get<{
-    conversation: ChatConversationView; messages: ChatMessageView[]; nextCursor: null | string;
-  }>(chat + '/conversations/' + id(conversationId) + '/messages', {
-    ...chatSilent, params: { limit: 30, ...(cursor ? { before: cursor } : {}) },
-  }),
-  send: (conversationId: string, content: string, key: string, attachments: Array<{ filename: string; mimeType: string; dataBase64: string }> = [], evidenceDraftId?: string) => requestClient.post<{
-    commandId: string; replayed: boolean;
-  }>(chat + '/conversations/' + id(conversationId) + '/messages', { content, ...(evidenceDraftId ? { evidenceDraftId } : {}), ...(attachments.length ? { attachments } : {}) }, idempotent(key)),
-  command: (commandId: string) => requestClient.get<ChatCommandView>(
-    chat + '/commands/' + id(commandId), chatSilent,
-  ),
-  context: (conversationId: string) => requestClient.get<ChatContextLinks>(
-    chat + '/conversations/' + id(conversationId) + '/context', chatSilent,
-  ),
+  async conversations(input?: ChatConversationsQuery | null | string): Promise<ChatConversationsPage> {
+    const query: ChatConversationsQuery =
+      typeof input === 'string' || input === null || input === undefined
+        ? { before: input ?? undefined }
+        : input;
+    const raw = await requestClient.get<{
+      items?: ChatConversationView[];
+      conversations?: ChatConversationView[];
+      nextBefore?: null | string;
+      nextCursor?: null | string;
+    }>(`${chat}/conversations`, {
+      ...chatSilent,
+      params: {
+        limit: query.limit ?? 20,
+        ...(query.before ? { before: query.before } : {}),
+        ...(query.q?.trim() ? { q: query.q.trim() } : {}),
+        ...(query.filter && query.filter !== 'all' ? { filter: query.filter } : {}),
+      },
+    });
+    const list = raw.items ?? raw.conversations ?? [];
+    const next = raw.nextBefore ?? raw.nextCursor ?? null;
+    return {
+      items: list,
+      conversations: list,
+      nextBefore: next,
+      nextCursor: next,
+    };
+  },
+  conversation: (conversationId: string) =>
+    requestClient.get<ChatConversationView>(`${chat}/conversations/${id(conversationId)}`, chatSilent),
+  markRead: (conversationId: string, payload: { messageId?: string; readAt?: string } = {}) =>
+    requestClient.post<{ conversationId: string; lastReadMessageAt: string }>(
+      `${chat}/conversations/${id(conversationId)}/read`,
+      payload,
+      chatSilent,
+    ),
+  async messages(
+    conversationId: string,
+    input?: ChatMessagesQuery | null | string,
+  ): Promise<ChatMessagesPage> {
+    const query: ChatMessagesQuery =
+      typeof input === 'string' || input === null || input === undefined
+        ? { before: input ?? undefined }
+        : input;
+    const raw = await requestClient.get<{
+      conversation: ChatConversationView;
+      messages?: ChatMessageView[];
+      manualNotes?: ChatManualNoteView[];
+      nextBefore?: null | string;
+      nextCursor?: null | string;
+    }>(`${chat}/conversations/${id(conversationId)}/messages`, {
+      ...chatSilent,
+      params: {
+        limit: query.limit ?? 30,
+        ...(query.before ? { before: query.before } : {}),
+      },
+    });
+    const next = raw.nextBefore ?? raw.nextCursor ?? null;
+    return {
+      conversation: raw.conversation,
+      messages: raw.messages ?? [],
+      manualNotes: raw.manualNotes ?? [],
+      nextBefore: next,
+      nextCursor: next,
+    };
+  },
+  createManualNote: (conversationId: string, payload: { occurredAt: string; summary: string }) =>
+    requestClient.post<ChatManualNoteView>(
+      `${chat}/conversations/${id(conversationId)}/manual-notes`,
+      payload,
+      chatSilent,
+    ),
+  retryAttachment: (conversationId: string, messageId: string, attachmentId?: string) =>
+    requestClient.post<{
+      retried: boolean;
+      attachment?: ChatAttachmentView;
+      reason?: string;
+      message?: string;
+    }>(
+      `${chat}/conversations/${id(conversationId)}/messages/${id(messageId)}/attachments/retry`,
+      attachmentId ? { attachmentId } : {},
+      chatSilent,
+    ),
+  assignPurchase: (conversationId: string, payload: ChatAssignPurchasePayload) =>
+    requestClient.post<ChatAssignPurchaseResult>(
+      `${chat}/conversations/${id(conversationId)}/messages/assign-purchase`,
+      payload,
+      chatSilent,
+    ),
+  purchaseSourceMessage: (sourceId: string) =>
+    requestClient.get<ChatPurchaseSourceMessageResult>(
+      `${chat}/purchase-sources/${id(sourceId)}/message`,
+      chatSilent,
+    ),
+  submitMessage: (
+    conversationId: string,
+    payload: ChatSubmitMessagePayload,
+    key: string,
+  ) =>
+    requestClient.post<ChatSubmitMessageResult>(
+      `${chat}/conversations/${id(conversationId)}/messages`,
+      {
+        content: payload.content,
+        ...(payload.evidenceDraftId ? { evidenceDraftId: payload.evidenceDraftId } : {}),
+        ...(payload.quoteVersionId ? { quoteVersionId: payload.quoteVersionId } : {}),
+        ...(payload.quotedSourceMessageId ? { quotedSourceMessageId: payload.quotedSourceMessageId } : {}),
+        ...(payload.useQuoteAttachments !== undefined ? { useQuoteAttachments: payload.useQuoteAttachments } : {}),
+        ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
+      },
+      idempotent(key),
+    ),
+  send: (
+    conversationId: string,
+    content: string,
+    key: string,
+    attachments: Array<{ filename: string; mimeType: string; dataBase64: string }> = [],
+    evidenceDraftId?: string,
+  ) =>
+    chatApi.submitMessage(
+      conversationId,
+      { content, attachments, evidenceDraftId },
+      key,
+    ),
+  commandStatus: (commandId: string) =>
+    requestClient.get<ChatCommandView>(`${chat}/commands/${id(commandId)}`, chatSilent),
+  command: (commandId: string) =>
+    requestClient.get<ChatCommandView>(`${chat}/commands/${id(commandId)}`, chatSilent),
+  context: (conversationId: string) =>
+    requestClient.get<ChatContextLinks>(`${chat}/conversations/${id(conversationId)}/context`, chatSilent),
   buyerLeads: (conversationId: string, search: string) =>
     requestClient.get<{ choices: ChatBuyerLead[]; more: boolean }>(
-      chat + '/conversations/' + id(conversationId) + '/context/buyer-leads', { ...chatSilent, params: { q: search } },
+      `${chat}/conversations/${id(conversationId)}/context/buyer-leads`,
+      { ...chatSilent, params: { q: search } },
     ),
   createBuyerLead: (conversationId: string, buyer: NewChatBuyerLead, version: number) =>
     requestClient.post<{ buyerLead: ChatBuyerLead; version: number }>(
-      chat + '/conversations/' + id(conversationId) + '/context/buyer-leads', { ...buyer, version }, chatSilent,
+      `${chat}/conversations/${id(conversationId)}/context/buyer-leads`,
+      { ...buyer, version },
+      chatSilent,
     ),
-  updateContext: (conversationId: string, patch: { customerRef?: null | string; leadRef?: null | string }, version?: number) =>
-    requestClient.put<ChatContextLinks>(chat + '/conversations/' + id(conversationId) + '/context', { ...patch, ...(version === undefined ? {} : { version }) }, chatSilent),
-  clearContext: (conversationId: string, version?: number) => requestClient.delete(
-    chat + '/conversations/' + id(conversationId) + '/context' + (version === undefined ? '' : '?version=' + encodeURIComponent(String(version))), chatSilent,
-  ),
-  attachmentPath: (conversationId: string, messageId: string, attachmentId: string) =>
-    '/api' + chat + '/conversations/' + id(conversationId) + '/messages/' + id(messageId) + '/attachments/' + id(attachmentId),
+  updateContext: (
+    conversationId: string,
+    patch: { customerRef?: null | string; leadRef?: null | string },
+    version?: number,
+  ) =>
+    requestClient.put<ChatContextLinks>(
+      `${chat}/conversations/${id(conversationId)}/context`,
+      { ...patch, ...(version === undefined ? {} : { version }) },
+      chatSilent,
+    ),
+  clearContext: (conversationId: string, version?: number) =>
+    requestClient.delete(
+      `${chat}/conversations/${id(conversationId)}/context${version === undefined ? '' : '?version=' + encodeURIComponent(String(version))}`,
+      chatSilent,
+    ),
+  attachmentPath: (
+    conversationId: string,
+    messageId: string,
+    attachmentId: string,
+    options?: { download?: boolean },
+  ) =>
+    `/api${chat}/conversations/${id(conversationId)}/messages/${id(messageId)}/attachments/${id(attachmentId)}${options?.download ? '?download=1' : ''}`,
+  reminders: chatRemindersApi,
 };

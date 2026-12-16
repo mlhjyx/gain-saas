@@ -16,6 +16,11 @@ import { RunTraceController } from './run-trace.controller.js';
 import { PurchaseService } from '../purchases/purchase.service.js';
 import { PurchaseController } from '../purchases/purchase.controller.js';
 import { PurchaseFormController } from '../purchases/purchase-form.controller.js';
+import { PurchaseQuoteService } from '../purchases/purchase-quote.service.js';
+import { PurchaseQuoteController } from '../purchases/purchase-quote.controller.js';
+import { PurchaseReminderService } from '../purchases/purchase-reminder.service.js';
+import { PurchaseReminderController } from '../purchases/purchase-reminder.controller.js';
+import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
 import { QgoController } from '../qgo/qgo.controller.js';
 import { SaoController } from '../qgo/sao.controller.js';
 import { QgoService } from '../qgo/qgo.service.js';
@@ -35,9 +40,9 @@ import { ServiceModule } from '../service/service.module.js';
  * 而 BffModule 依赖本模块,不能反向导入。
  */
 @Module({
-  imports: [ConfigModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
-  controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, WorkspacesController, WorkspaceContextController],
-  providers: [JoinRequestsService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService],
-  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule],
+  imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
+  controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
+  providers: [JoinRequestsService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
+  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
 })
 export class TenantModule {}

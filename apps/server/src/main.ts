@@ -62,11 +62,17 @@ async function bootstrap(): Promise<void> {
   // 分片 PUT .../parts/:partNumber 走 6MB raw parser；同时在下方跳过全局 JSON/form 解析，避免消费上传原始流。
   registerSellerDocumentUploadMiddleware(expressInstance, app.get(SessionService));
   // CH-20: 渠道回调必须在全局 JSON 解析前保留原始字节用于 HMAC 验签。
+  // 个人 WhatsApp Bridge 回调可携带最多 3 件/20MiB Base64 媒体，单独放宽至 32mb；其余渠道回调维持 1mb。
+  const parsePersonalWhatsappHookRaw = expressLib.raw({ type: '*/*', limit: '32mb' });
   const parseChannelHookRaw = expressLib.raw({ type: '*/*', limit: '1mb' });
   expressInstance.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/channels/hooks/personal-whatsapp' || req.path.startsWith('/api/channels/hooks/personal-whatsapp/')) {
+      return parsePersonalWhatsappHookRaw(req, res, next);
+    }
     if (req.path.startsWith('/api/channels/hooks/')) return parseChannelHookRaw(req, res, next);
     return next();
   });
+  const parseQuoteCreateJson = expressLib.json({ limit: '32mb' });
   const parseJson = expressLib.json({ limit: '8mb' });
   const parseForm = expressLib.urlencoded({ extended: true, limit: '8mb' });
   expressInstance.use((req: Request, res: Response, next: NextFunction) => {
@@ -82,6 +88,10 @@ async function bootstrap(): Promise<void> {
       // TenantGuard runs before this raw body is read, even if the caller claims a JSON content type.
       res.setHeader('Connection', 'close');
       return next();
+    }
+    // P1-09: 单客报价创建允许携带最多 3 件/20MiB Base64 专属附件（编码后约 27MiB），单独放宽至 32mb，不放大其他接口限制。
+    if (req.method === 'POST' && /^\/api\/purchases\/quotes\/?$/iu.test(req.path)) {
+      return parseQuoteCreateJson(req, res, next);
     }
     return parseJson(req, res, (error?: unknown) => error ? next(error) : parseForm(req, res, next));
   });

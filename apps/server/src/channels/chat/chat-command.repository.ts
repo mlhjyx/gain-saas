@@ -9,6 +9,8 @@ export type ChatCommandConversation = {
   connection_generation: string;
   account_status: string;
   peer_identifier: string | null;
+  primary_pn_jid: string | null;
+  primary_lid_jid: string | null;
 };
 
 export type ChatCommandRow = {
@@ -16,8 +18,24 @@ export type ChatCommandRow = {
   conversation_id: string;
   status: string;
   error_code: string | null;
+  upstream_message_id: string | null;
+  reply_mode: string;
+  quote_version_id: string | null;
+  quote_dispatch_id: string | null;
+  quoted_source_message_id: string | null;
   created_at: Date;
+  updated_at: Date;
   resource_version: string;
+};
+
+export type ChatCommandDeliveryItemRow = {
+  item_index: number;
+  item_kind: string;
+  filename: string | null;
+  status: string;
+  platform_message_id: string | null;
+  error_code: string | null;
+  submitted_at: Date | null;
 };
 
 export type ChatCommandAttachmentInput = {
@@ -47,7 +65,25 @@ export class ChatCommandRepository {
                   AND personal.chatwoot_conversation_id = conversation.chatwoot_conversation_id
                 ORDER BY personal.updated_at DESC
                 LIMIT 1
-             ) AS peer_identifier
+             ) AS peer_identifier,
+             (
+               SELECT alias.alias_value
+                 FROM channels.chat_conversation_peer_aliases AS alias
+                WHERE alias.workspace_id = conversation.workspace_id
+                  AND alias.conversation_id = conversation.id
+                  AND alias.active = true AND alias.alias_kind = 'pn_jid'
+                ORDER BY alias.updated_at DESC
+                LIMIT 1
+             ) AS primary_pn_jid,
+             (
+               SELECT alias.alias_value
+                 FROM channels.chat_conversation_peer_aliases AS alias
+                WHERE alias.workspace_id = conversation.workspace_id
+                  AND alias.conversation_id = conversation.id
+                  AND alias.active = true AND alias.alias_kind = 'lid_jid'
+                ORDER BY alias.updated_at DESC
+                LIMIT 1
+             ) AS primary_lid_jid
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id
@@ -69,14 +105,60 @@ export class ChatCommandRepository {
     return row ?? null;
   }
 
-  async findByIdempotency(workspaceId: string, key: string): Promise<{ id: string; requestHash: string; conversationId: string; status: string } | null> {
+  async findByIdempotency(workspaceId: string, key: string): Promise<{
+    id: string;
+    requestHash: string;
+    conversationId: string;
+    status: string;
+    replyMode: string;
+    quoteDispatchId: string | null;
+    quoteVersionId: string | null;
+  } | null> {
     const { rows: [row] } = await this.database.query<{
-      id: string; request_hash: string; conversation_id: string; status: string;
+      id: string;
+      request_hash: string;
+      conversation_id: string;
+      status: string;
+      reply_mode: string;
+      quote_dispatch_id: string | null;
+      quote_version_id: string | null;
     }>(`
-      SELECT id, request_hash, conversation_id, status FROM channels.chat_commands
+      SELECT id, request_hash, conversation_id, status, reply_mode, quote_dispatch_id, quote_version_id
+        FROM channels.chat_commands
        WHERE workspace_id = $1 AND idempotency_key = $2
     `, [workspaceId, key]);
-    return row ? { id: row.id, requestHash: row.request_hash, conversationId: row.conversation_id, status: row.status } : null;
+    return row
+      ? {
+          id: row.id,
+          requestHash: row.request_hash,
+          conversationId: row.conversation_id,
+          status: row.status,
+          replyMode: row.reply_mode,
+          quoteDispatchId: row.quote_dispatch_id,
+          quoteVersionId: row.quote_version_id,
+        }
+      : null;
+  }
+
+  async getIncomingMessageForQuote(
+    workspaceId: string,
+    conversationId: string,
+    messageId: string,
+  ): Promise<{ id: string; chatwoot_message_id: string; chatwoot_conversation_id: string } | null> {
+    const { rows: [row] } = await this.database.query<{
+      id: string;
+      chatwoot_message_id: string;
+      chatwoot_conversation_id: string;
+    }>(`
+      SELECT m.id, m.chatwoot_message_id::text, c.chatwoot_conversation_id::text
+        FROM channels.chat_messages AS m
+        JOIN channels.chat_conversations AS c
+          ON c.workspace_id = m.workspace_id AND c.id = m.conversation_id
+       WHERE m.workspace_id = $1 AND m.conversation_id = $2
+         AND m.id = $3 AND m.direction = 'incoming'
+       LIMIT 1
+    `, [workspaceId, conversationId, messageId]);
+    return row ?? null;
   }
 
   async insertCommand(input: {
@@ -88,6 +170,10 @@ export class ChatCommandRepository {
     requestHash: string;
     contentCipher: string;
     connectionGeneration: number;
+    replyMode: 'standard' | 'clarification' | 'evidence_draft' | 'quote';
+    quoteVersionId: string | null;
+    quoteDispatchId: string | null;
+    quotedSourceMessageId: string | null;
     attachments: ChatCommandAttachmentInput[];
   }): Promise<ChatCommandRow> {
     return this.database.transaction(async (client) => {
@@ -95,11 +181,26 @@ export class ChatCommandRepository {
       const { rows: [row] } = await client.query<ChatCommandRow>(`
         INSERT INTO channels.chat_commands
           (id, workspace_id, conversation_id, actor_id, idempotency_key, request_hash,
-           content_cipher, status, attempt_count, connection_generation)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 0, $8)
-        RETURNING id, conversation_id, status, error_code, created_at, resource_version::text
-      `, [input.commandId, input.workspaceId, input.conversationId, input.actorId,
-        input.idempotencyKey, input.requestHash, input.contentCipher, input.connectionGeneration]);
+           content_cipher, status, attempt_count, connection_generation,
+           reply_mode, quote_version_id, quote_dispatch_id, quoted_source_message_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 0, $8, $9, $10, $11, $12)
+        RETURNING id, conversation_id, status, error_code, upstream_message_id::text,
+                  reply_mode, quote_version_id, quote_dispatch_id, quoted_source_message_id,
+                  created_at, updated_at, resource_version::text
+      `, [
+        input.commandId,
+        input.workspaceId,
+        input.conversationId,
+        input.actorId,
+        input.idempotencyKey,
+        input.requestHash,
+        input.contentCipher,
+        input.connectionGeneration,
+        input.replyMode,
+        input.quoteVersionId,
+        input.quoteDispatchId,
+        input.quotedSourceMessageId,
+      ]);
       if (!row) throw new Error('CHAT_COMMAND_INSERT_FAILED');
       for (const [position, attachment] of input.attachments.entries()) {
         await client.query(`
@@ -117,11 +218,72 @@ export class ChatCommandRepository {
   async commandById(workspaceId: string, commandId: string): Promise<ChatCommandRow | null> {
     const { rows: [row] } = await this.database.query<ChatCommandRow>(`
       SELECT command.id, command.conversation_id, command.status, command.error_code,
-             command.created_at, command.resource_version::text
+             command.upstream_message_id::text, command.reply_mode,
+             command.quote_version_id, command.quote_dispatch_id,
+             command.quoted_source_message_id, command.created_at,
+             command.updated_at, command.resource_version::text
         FROM channels.chat_commands AS command
        WHERE command.workspace_id = $1 AND command.id = $2
     `, [workspaceId, commandId]);
     return row ?? null;
+  }
+
+  async commandStatusDetails(workspaceId: string, commandId: string): Promise<{
+    command: ChatCommandRow;
+    messageId: string | null;
+    deliveryStatus: string | null;
+    deliveryErrorCode: string | null;
+    deliveryUpdatedAt: Date | null;
+    deliveryItems: ChatCommandDeliveryItemRow[];
+  } | null> {
+    const command = await this.commandById(workspaceId, commandId);
+    if (!command) return null;
+
+    const { rows: [msg] } = await this.database.query<{ id: string; delivery_status: string }>(`
+      SELECT id, delivery_status
+        FROM channels.chat_messages
+       WHERE workspace_id = $1
+         AND (command_id = $2::uuid
+              OR ($3::bigint IS NOT NULL AND chatwoot_message_id = $3::bigint))
+       ORDER BY created_at DESC
+       LIMIT 1
+    `, [workspaceId, command.id, command.upstream_message_id]);
+
+    const { rows: [delivery] } = await this.database.query<{
+      id: string;
+      status: string;
+      message_id: string;
+      error_code: string | null;
+      updated_at: Date;
+    }>(`
+      SELECT id, status, message_id, error_code, updated_at
+        FROM channels.chat_platform_deliveries
+       WHERE workspace_id = $1
+         AND (command_id = $2::uuid OR ($3::uuid IS NOT NULL AND message_id = $3::uuid))
+       ORDER BY created_at DESC
+       LIMIT 1
+    `, [workspaceId, command.id, msg?.id ?? null]);
+
+    const deliveryId = delivery?.id ?? null;
+    const { rows: items } = deliveryId
+      ? await this.database.query<ChatCommandDeliveryItemRow>(`
+          SELECT item_index, item_kind, filename, status, platform_message_id, error_code, submitted_at
+            FROM channels.chat_platform_delivery_items
+           WHERE workspace_id = $1 AND delivery_id = $2
+           ORDER BY item_index ASC
+        `, [workspaceId, deliveryId])
+      : { rows: [] };
+
+    return {
+      command,
+      messageId: msg?.id ?? delivery?.message_id ?? null,
+      deliveryStatus: delivery?.status ?? msg?.delivery_status ?? null,
+      deliveryErrorCode: delivery?.error_code ?? null,
+      deliveryUpdatedAt: delivery?.updated_at
+        ? (delivery.updated_at instanceof Date ? delivery.updated_at : new Date(delivery.updated_at))
+        : null,
+      deliveryItems: items,
+    };
   }
 
   async conversationPeer(workspaceId: string, conversationId: string): Promise<string | null> {

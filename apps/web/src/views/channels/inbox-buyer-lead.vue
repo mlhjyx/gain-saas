@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Alert, Button, Input, Modal, Popconfirm, Select } from 'ant-design-vue';
 
 import { chatApi, type ChatBuyerLead } from '#/api/channels';
 
 const props = defineProps<{ conversationId: string }>();
+const emit = defineEmits<{ updated: [buyerLead: null | ChatBuyerLead] }>();
 const association = ref<{ buyerLead: null | ChatBuyerLead; version: number } | null>(null);
 const choices = ref<ChatBuyerLead[]>([]);
 const searching = ref(false);
@@ -82,6 +83,7 @@ async function changeLink(value: unknown) {
     association.value = { buyerLead: result.buyerLead ?? null, version: result.version };
     editing.value = false;
     status.value = value === null ? '已解除关联' : '已关联买家线索';
+    emit('updated', association.value.buyerLead);
   } catch (cause) {
     error.value = await errorMessage(cause, '没能保存买家关联，请重试。');
   } finally {
@@ -122,12 +124,22 @@ async function createBuyer() {
     modalOpen.value = false;
     editing.value = false;
     status.value = '已新建并关联买家线索';
+    emit('updated', association.value.buyerLead);
   } catch (cause) {
     modalError.value = await errorMessage(cause, '没能新建并关联，已保留填写内容，请重试。');
   } finally {
     busy.value = false;
   }
 }
+
+watch(
+  () => props.conversationId,
+  () => {
+    editing.value = false;
+    status.value = '';
+    void loadLink();
+  },
+);
 
 onMounted(loadLink);
 onBeforeUnmount(() => { clearTimeout(searchTimer); searchVersion++; });

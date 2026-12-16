@@ -11,7 +11,8 @@ const allowed = {
   ]),
   chat_conversation: new Set(['open', 'pending', 'resolved', 'snoozed']),
   chat_message: new Set([
-    'incoming', 'outgoing', 'sent', 'delivered', 'read', 'failed', 'received', 'result_unknown', 'submitted_to_device',
+    'incoming', 'outgoing', 'sent', 'delivered', 'read', 'failed', 'received',
+    'result_unknown', 'submitted_to_device', 'action_required', 'partially_submitted',
   ]),
 };
 

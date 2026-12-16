@@ -26,13 +26,23 @@ export class ChannelChatHooksController {
   async personalWhatsapp(@Req() req: Request) {
     return { data: await this.hooks.handlePersonalWhatsapp(rawBody(req), req.headers) };
   }
+
+  /** P0-01：只读判定 fromMe=true 对端是否属于当前账号下已有业务会话，绝不写 webhook_receipts、绝不落密文。 */
+  @Post('personal-whatsapp/from-me-eligibility')
+  @HttpCode(200)
+  async personalWhatsappFromMeEligibility(@Req() req: Request) {
+    return { data: await this.hooks.checkPersonalWhatsappFromMeEligibility(rawBody(req), req.headers) };
+  }
 }
 
 @Controller('api/channels/chat')
 @UseGuards(TenantGuard)
 export class ChannelChatQueryController {
-  constructor(private readonly query: ChatQueryService, private readonly repository: ChatReadRepository,
-    private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly query: ChatQueryService,
+    private readonly repository: ChatReadRepository,
+    private readonly prisma: PrismaService,
+  ) {}
 
   @Post('conversations/:conversationId/messages/:messageId/purchase-source')
   @OwnsRequestIdempotency()
@@ -70,10 +80,83 @@ export class ChannelChatQueryController {
     return { data: { sourceId: source.id, projectId: null } };
   }
 
+  /** A5：多条已核实入站消息一步归入已有或新建采购项目。 */
+  @Post('conversations/:conversationId/messages/assign-purchase')
+  @OwnsRequestIdempotency()
+  @Header('Cache-Control', 'private, no-store')
+  async assignPurchase(
+    @Req() req: Request,
+    @Param('conversationId') conversationId: string,
+    @Body() raw: unknown = {},
+  ) {
+    return {
+      data: await this.query.assignMessagesToPurchase(req.tenant!, conversationId, raw),
+    };
+  }
+
+  /** A5：采购来源安全回看原消息（严格核验同号重绑连续性证明）。 */
+  @Get('purchase-sources/:sourceId/message')
+  @Header('Cache-Control', 'private, no-store')
+  async purchaseSourceMessage(
+    @Req() req: Request,
+    @Param('sourceId') sourceId: string,
+  ) {
+    return {
+      data: await this.query.readPurchaseSourceMessage(req.tenant!, sourceId),
+    };
+  }
+
   @Get('conversations')
   @Header('Cache-Control', 'private, no-store')
-  async conversations(@Req() req: Request, @Query('limit') limit?: string, @Query('before') before?: string) {
-    return { data: await this.query.listConversations(req.tenant!.workspaceId, { limit, before }) };
+  async conversations(
+    @Req() req: Request,
+    @Query('limit') limit?: string,
+    @Query('before') before?: string,
+    @Query('q') q?: string,
+    @Query('filter') filter?: string,
+  ) {
+    return {
+      data: await this.query.listConversations(req.tenant!, { limit, before, q, filter }),
+    };
+  }
+
+  /** A1：深链直达单条会话。 */
+  @Get('conversations/:conversationId')
+  @Header('Cache-Control', 'private, no-store')
+  async conversation(
+    @Req() req: Request,
+    @Param('conversationId') conversationId: string,
+  ) {
+    return {
+      data: await this.query.getConversation(req.tenant!, conversationId),
+    };
+  }
+
+  /** A1：更新当前登录成员个人已读水位。 */
+  @Post('conversations/:conversationId/read')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async markRead(
+    @Req() req: Request,
+    @Param('conversationId') conversationId: string,
+    @Body() raw: unknown = {},
+  ) {
+    return {
+      data: await this.query.markRead(req.tenant!, conversationId, raw),
+    };
+  }
+
+  /** A2：手机端处理手工补记（独立于 chat_messages，不伪造设备回执）。 */
+  @Post('conversations/:conversationId/manual-notes')
+  @Header('Cache-Control', 'private, no-store')
+  async createManualNote(
+    @Req() req: Request,
+    @Param('conversationId') conversationId: string,
+    @Body() raw: unknown = {},
+  ) {
+    return {
+      data: await this.query.createManualNote(req.tenant!, conversationId, raw),
+    };
   }
 
   /** S-114：查询线索/号码在当前空间是否已有已核实客户来询的 WhatsApp 原会话（仅用于原会话回复判断）。 */
@@ -85,7 +168,7 @@ export class ChannelChatQueryController {
     @Query('phone') phone?: string,
   ) {
     return {
-      data: await this.query.findVerifiedInboundWhatsapp(req.tenant!.workspaceId, { leadId, phone }),
+      data: await this.query.findVerifiedInboundWhatsapp(req.tenant!, { leadId, phone }),
     };
   }
 
@@ -97,7 +180,23 @@ export class ChannelChatQueryController {
     @Query('limit') limit?: string,
     @Query('before') before?: string,
   ) {
-    return { data: await this.query.listMessages(req.tenant!.workspaceId, conversationId, { limit, before }) };
+    return {
+      data: await this.query.listMessages(req.tenant!, conversationId, { limit, before }),
+    };
+  }
+
+  /** A3：重取入站缺失媒体并补回原消息附件。 */
+  @Post('conversations/:conversationId/messages/:messageId/attachments/retry')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async retryAttachment(
+    @Req() req: Request,
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+  ) {
+    return {
+      data: await this.query.retryInboundAttachment(req.tenant!, conversationId, messageId),
+    };
   }
 
   @Get('conversations/:conversationId/messages/:messageId/attachments/:attachmentId')
@@ -107,13 +206,15 @@ export class ChannelChatQueryController {
     @Param('conversationId') conversationId: string,
     @Param('messageId') messageId: string,
     @Param('attachmentId') attachmentId: string,
+    @Query('download') download?: string,
   ) {
+    const forceDownload = download === '1' || download === 'true';
     const stream = await this.query.readAttachment(
-      req.tenant!.workspaceId, conversationId, messageId, attachmentId,
+      req.tenant!.workspaceId, conversationId, messageId, attachmentId, forceDownload,
     );
     res.setHeader('Content-Type', stream.contentType);
     res.setHeader('Content-Length', String(stream.contentLength));
-    res.setHeader('Content-Disposition', 'inline; filename="' + stream.filename + '"');
+    res.setHeader('Content-Disposition', stream.contentDisposition);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.end(stream.body);
