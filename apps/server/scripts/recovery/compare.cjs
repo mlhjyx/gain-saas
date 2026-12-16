@@ -40,6 +40,14 @@ async function fingerprint(db,kind,workspaceId){
   }
   const hash=createHash('sha256').update(JSON.stringify({id,kind,version:1}))
   for(const table of scope[kind]){
+    // The app role cannot read the encrypted outbox. Use the same scoped
+    // status as the dispatch gate. A non-empty queue is never a release point.
+    if(table==='outreach_global_suppression_pending' && !v.full_view){
+      const status=await db.query('select pending_count::text as n from public.app_global_unsubscribe_status()')
+      if(status.rowCount!==1 || status.rows[0].n!=='0')throw Error('PENDING_SUPPRESSION_UNRESOLVED')
+      hash.update(JSON.stringify([table,'0',createHash('sha256').digest('hex')]))
+      continue
+    }
     const column=table==='outreach_global_suppression_pending'?'crypto_workspace_id':'workspace_id'
     // Hash within PostgreSQL. No plaintext, addresses, payloads or identifiers in the report.
     const result=await db.query(`select count(*)::text as n,
