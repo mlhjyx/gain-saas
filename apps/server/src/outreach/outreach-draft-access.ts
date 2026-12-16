@@ -3,7 +3,7 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 export function visibleDraft(tenant: OutreachTenant) {
   return tenant.senderActor
     ? { visibility: 'workspace' }
-    : { OR: [{ visibility: 'workspace' }, { createdBy: tenant.userId }] };
+    : { OR: [{ visibility: 'workspace' }, { visibility: 'private', createdBy: tenant.userId }] };
 }
 
 // 整批结果含事件、审批和发送记录，不能只过滤嵌套的草稿。

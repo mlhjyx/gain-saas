@@ -99,6 +99,15 @@ function stripComments(text) {
   for (const [klass, name] of [[batches, 'getBatch'], [sends, 'preflightBatch'], [sends, 'assembleAuditPackageTx']]) {
     check(body(klass, name).includes('visibleBatch(tenant)'), name + ' 须校验整批可见性');
   }
+  for (const name of ['submitBatch', 'quickConfirmBatch']) {
+    check(body(batches, name).includes('separatePrivateDrafts('), name + ' 须分离未选私稿及事件');
+  }
+  check(body(batches, 'requireDraftableBatchTx').includes('visibleBatch(tenant)') &&
+    body(batches, 'addDraft').includes('requireDraftableBatchTx('), '追加草稿须核验整批可见性');
+  check(body(emails, 'listEmails').includes("where: { visibility: 'workspace', status: 'PENDING_APPROVAL' }"),
+    '待审预览仅可读取已公开的待审版本');
+  check(/assertDraftWritable[\s\S]*status: 'APPROVED',\s*visibility: 'workspace'[\s\S]*issueInTx/.test(
+    body(emails, 'prepareAndConfirmDraftsAtomically')), '一键发送须在事务内复核权限、公开所选版本并签发授权');
   check(body(sends, 'preflightDraftSelection').includes('visibleDraft(tenant)'), '按草稿预检须限制可见范围');
   for (const name of ['runSendBatch', 'doSendBatch']) {
     check(body(sends, name).includes('dispatchableBatchScope'), name + ' 须限制发送范围');

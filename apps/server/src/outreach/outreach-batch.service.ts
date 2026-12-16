@@ -724,7 +724,7 @@ export class OutreachBatchService {
     if (!UUID_RE.test(batchId)) notFound();
     const existingRow = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDraft.findFirst({
-        where: { id: draftId, batchId, workspaceId: tenant.workspaceId },
+        where: { id: draftId, batchId, workspaceId: tenant.workspaceId, ...visibleDraft(tenant) },
         select: { id: true, contactRef: true, visibility: true, createdBy: true, status: true },
       }),
     );
@@ -752,7 +752,7 @@ export class OutreachBatchService {
       const batch = await this.requireDraftableBatchTx(tx, tenant, batchId);
       await lockOutreachContact(tx, tenant.workspaceId, normalized.contactRef);
       const draft = await tx.outreachDraft.findFirst({
-        where: { id: draftId, batchId, workspaceId: tenant.workspaceId },
+        where: { id: draftId, batchId, workspaceId: tenant.workspaceId, ...visibleDraft(tenant) },
       });
       if (!draft) {
         throw new NotFoundException({
@@ -887,10 +887,59 @@ export class OutreachBatchService {
   // 调用方已锁住批次。未选版本也可能被拒绝，先只读权限字段核对整个草稿池。
   private async assertDraftPoolWritable(tx: Prisma.TransactionClient, tenant: OutreachTenant, batchId: string) {
     const pool = await tx.outreachDraft.findMany({
-      where: { workspaceId: tenant.workspaceId, batchId, status: 'DRAFT' },
+      where: { workspaceId: tenant.workspaceId, batchId, status: 'DRAFT', ...visibleDraft(tenant) },
       select: { visibility: true, createdBy: true },
     });
     for (const draft of pool) this.assertDraftWritable(tenant, draft);
+  }
+
+  // 保留原审批批次 ID（立即发送也使用它）。私稿及其来源、附件历史一起迁移。
+  private async separatePrivateDrafts(
+    tx: Prisma.TransactionClient,
+    tenant: OutreachTenant,
+    batch: Pick<import('@prisma/client').OutreachBatch, 'id' | 'campaignId' | 'experimentId' | 'mailboxId' | 'name'>,
+    ids: string[],
+  ) {
+    if (!ids.length) return;
+    const { workspaceId, userId } = tenant;
+    const { id: batchId, campaignId, experimentId, mailboxId, name } = batch;
+    // 单封容器名含首稿主题和公司名，幂等创建事件也要跟随原稿。
+    const created = await tx.outreachBatchEvent.findFirst({
+      where: { workspaceId, batchId, type: 'BATCH_CREATED' },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const origin = created?.detail as { mode?: string; draftId?: string } | null;
+    const firstAdded = origin?.mode === 'single_email'
+      ? await tx.outreachBatchEvent.findFirst({
+          where: { workspaceId, batchId, type: 'DRAFT_ADDED' },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        })
+      : null;
+    const originalId = origin?.draftId ?? (firstAdded?.detail as { draftId?: string } | null)?.draftId;
+    const remaining = await tx.outreachBatch.create({
+      data: { workspaceId, campaignId, experimentId, mailboxId, name, createdBy: userId },
+    });
+    const moved = await tx.outreachDraft.updateMany({
+      where: { workspaceId, batchId, id: { in: ids }, visibility: 'private', createdBy: userId, status: 'DRAFT' },
+      data: { batchId: remaining.id },
+    });
+    if (moved.count !== ids.length) conflict('OUTREACH_BATCH_NOT_DRAFT', '草稿状态已变化，请刷新后重试');
+    await tx.outreachBatchEvent.updateMany({
+      where: { workspaceId, batchId, OR: ids.map(equals => ({ detail: { path: ['draftId'], equals } })) },
+      data: { batchId: remaining.id },
+    });
+    if (created && (origin?.mode === 'single_email' || origin?.mode === 'detached_single_email') &&
+        (!originalId || ids.includes(originalId))) {
+      await tx.outreachBatchEvent.update({ where: { id: created.id }, data: { batchId: remaining.id } });
+      await tx.outreachBatch.update({ where: { id: batchId }, data: { name: '已选邮件' } });
+      await tx.outreachBatchEvent.create({
+        data: { workspaceId, batchId, actor: userId, type: 'BATCH_CREATED', detail: { name: '已选邮件' } },
+      });
+    } else {
+      await tx.outreachBatchEvent.create({
+        data: { workspaceId, batchId: remaining.id, actor: userId, type: 'BATCH_CREATED', detail: { name } },
+      });
+    }
   }
 
   async submitBatch(
@@ -907,7 +956,7 @@ export class OutreachBatchService {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.assertDraftPoolWritable(tx, tenant, batchId);
       const batch = await tx.outreachBatch.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: batchId },
+        where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
         include: { drafts: { ...approvalDrafts, where: { status: 'DRAFT' } } },
       });
       if (!batch) notFound();
@@ -945,10 +994,12 @@ export class OutreachBatchService {
         );
       }
       const selectedIdSet = new Set(selectedDrafts.map((d) => d.id));
+      await this.separatePrivateDrafts(tx, tenant, batch, draftPool
+        .filter(d => d.visibility === 'private' && !selectedIdSet.has(d.id)).map(d => d.id));
       const selectedContactRefs = new Set(selectedDrafts.map((d) => d.contactRef.toLowerCase()));
       // S-21：仅拒绝「与已选版本同一联系人」的其余草稿版本，绝不波及其他联系人的草稿。
       const unselectedIds = draftPool
-        .filter((d) => !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
+        .filter((d) => d.visibility === 'workspace' && !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
         .map((d) => d.id);
       const decryptedDrafts = selectedDrafts.map((d) => this.decryptDraft(tenant.workspaceId, d));
       const nextHash = hashOutreachDrafts(decryptedDrafts);
@@ -1212,7 +1263,7 @@ export class OutreachBatchService {
       }
       if (input.decision === 'approve') {
         const drafts = await tx.outreachDraft.findMany({
-          where: { workspaceId: tenant.workspaceId, batchId, status: 'PENDING_APPROVAL' },
+          where: { workspaceId: tenant.workspaceId, batchId, status: 'PENDING_APPROVAL', visibility: 'workspace' },
           ...approvalDrafts,
         });
         const selected = input.approvedDraftIds?.map((id) => id.toLowerCase());
@@ -1580,7 +1631,7 @@ export class OutreachBatchService {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.assertDraftPoolWritable(tx, tenant, batchId);
       const batch = await tx.outreachBatch.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: batchId },
+        where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
         include: { drafts: { ...approvalDrafts, where: { status: 'DRAFT' } } },
       });
       if (!batch) notFound();
@@ -1600,6 +1651,10 @@ export class OutreachBatchService {
           if (!found) conflict('OUTREACH_DRAFT_NOT_FOUND', '所选确认版本不属于该批次或不可确认');
           return found;
         });
+      }
+      const publishesPrivate = selectedDrafts.some(d => d.visibility === 'private');
+      if (publishesPrivate && !requestedDraftIds) {
+        invalid('VALIDATION_ERROR', '发送私有草稿须显式选择版本');
       }
       const seenContacts = new Set<string>();
       for (const draft of selectedDrafts) {
@@ -1635,10 +1690,12 @@ export class OutreachBatchService {
       }
 
       const selectedIdSet = new Set(selectedDrafts.map((d) => d.id));
+      await this.separatePrivateDrafts(tx, tenant, batch, draftPool
+        .filter(d => d.visibility === 'private' && !selectedIdSet.has(d.id)).map(d => d.id));
       const selectedContactRefs = new Set(selectedDrafts.map((d) => d.contactRef.toLowerCase()));
       // S-21：仅拒绝「与已选版本同一联系人」的其余草稿版本，绝不波及其他联系人的草稿。
       const unselectedIds = draftPool
-        .filter((d) => !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
+        .filter((d) => d.visibility === 'workspace' && !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
         .map((d) => d.id);
       const decryptedDrafts = selectedDrafts.map((d) => this.decryptDraft(tenant.workspaceId, d));
       const nextHash = hashOutreachDrafts(decryptedDrafts);
@@ -1709,7 +1766,9 @@ export class OutreachBatchService {
           },
         },
       });
-      return { approvalId: approval.id, contentHash: nextHash };
+      // 私稿公开与授权签发一起提交，签发失败时整个确认事务回滚。
+      const issued = publishesPrivate ? await this.authorizationIssuer.issueInTx(tx, tenant, batchId) : null;
+      return { approvalId: approval.id, contentHash: nextHash, authorizationId: issued?.authorization.id ?? null };
     });
 
     await this.audit.record({
@@ -1725,8 +1784,8 @@ export class OutreachBatchService {
       },
     });
 
-    let authorizationId: string | null = null;
-    if (this.authorizationIssuer?.issue) {
+    let authorizationId: string | null = confirmed.authorizationId;
+    if (!authorizationId && this.authorizationIssuer?.issue) {
       const issued = await this.authorizationIssuer.issue(tenant, batchId);
       const authObj = (issued as { authorization?: { id?: unknown }; authorizationId?: unknown; id?: unknown });
       authorizationId =
@@ -1755,7 +1814,7 @@ export class OutreachBatchService {
   ) {
     if (!UUID_RE.test(batchId)) notFound();
     const batch = await tx.outreachBatch.findFirst({
-      where: { workspaceId: tenant.workspaceId, id: batchId },
+      where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
     });
     if (!batch) notFound();
     if (batch.status !== 'DRAFT') {
