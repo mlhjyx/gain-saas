@@ -10,7 +10,13 @@ import { channelWorkspaceId } from '../persistence/channel.repository.js';
 export type ChannelStorageStatus = 'not_configured' | 'ready' | 'unavailable';
 
 export class ChannelAssetObjectError extends Error {
-  constructor(readonly code: 'ASSET_OBJECT_ALREADY_EXISTS' | 'ASSET_OBJECT_BAD_DIGEST' | 'ASSET_OBJECT_UNAVAILABLE') {
+  constructor(
+    readonly code:
+      | 'ASSET_OBJECT_ALREADY_EXISTS'
+      | 'ASSET_OBJECT_BAD_DIGEST'
+      | 'ASSET_OBJECT_RANGE_INVALID'
+      | 'ASSET_OBJECT_UNAVAILABLE',
+  ) {
     super(code);
   }
 }
@@ -85,6 +91,35 @@ export class ChannelPublishStorage implements OnModuleDestroy {
         reportedSize: object.ContentLength,
       };
     } catch {
+      throw new ChannelAssetObjectError('ASSET_OBJECT_UNAVAILABLE');
+    }
+  }
+
+  /** 支持图片整包读取与 MP4 视频 HTTP Range 分段读取（仅接受合法单区间 bytes=start-end）。 */
+  async readRange(workspaceId: string, objectId: string, signal: AbortSignal, range?: string) {
+    const { client, bucket, key } = this.object(workspaceId, objectId);
+    try {
+      const object = await client.send(new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        ...(range ? { Range: range } : {}),
+      }), { abortSignal: signal });
+      if (!(object.Body instanceof Readable)) throw new ChannelAssetObjectError('ASSET_OBJECT_UNAVAILABLE');
+      return {
+        body: addAbortSignal(signal, object.Body),
+        contentLength: object.ContentLength,
+        contentRange: object.ContentRange,
+        reportedMimeType: object.ContentType,
+        partial: Boolean(range && object.ContentRange),
+      };
+    } catch (error) {
+      const name = this.errorName(error);
+      const httpStatus = typeof error === 'object' && error !== null
+        ? (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+        : undefined;
+      if (name === 'InvalidRange' || httpStatus === 416) {
+        throw new ChannelAssetObjectError('ASSET_OBJECT_RANGE_INVALID');
+      }
       throw new ChannelAssetObjectError('ASSET_OBJECT_UNAVAILABLE');
     }
   }

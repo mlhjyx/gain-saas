@@ -26,6 +26,7 @@ const dependentWorkspaceTables = [
   'chat_attachments', 'chat_messages', 'personal_conversations', 'channel_device_sessions',
   'chat_conversations', 'chat_participants', 'chat_staging_orphans', 'webhook_receipts',
   'idempotency_records', 'post_comments', 'post_metrics_history', 'post_metrics_current', 'post_sync_state',
+  'publish_draft_assets', 'publish_drafts',
   'publish_attempts', 'publish_tasks',
   'publish_batches', 'publish_assets', 'account_runtime_leases', 'platform_account_destination_mappings',
   'platform_account_upstream_mappings', 'platform_authorization_destination_candidates',
