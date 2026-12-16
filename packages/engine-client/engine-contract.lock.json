@@ -1,7 +1,6 @@
 {
   "schemaVersion": "engine-contract-pin/v1",
-  "specDigest": "f0c43321860b2b83-042e3e1efcf88851-1a60499adb0d85ab-4c26dfc224f2cd52",
-  "pinnedAt": "2026-12-15",
-  "pinnedFrom": "mlhjyx/global-backend@27594b50e8d2adb11900399cd0d6e5d8f13c0d0f · 已生效档案产品调整与联系人复核",
-  "action": "Upgrading the engine contract is a separate PR: run pnpm gen:engine against the target engine, review the OpenAPI diff (CI runs oasdiff breaking when this file changes), regenerate schema.d.ts, update specDigest here, and record the engine image/source SHA in the PR body."
+  "specDigest": "69da43b709868d9c-bd90396f191844b3-661ad9627f401e25-c39feb49d9a27875",
+  "pinnedAt": "2026-12-17",
+  "pinnedFrom": "mlhjyx/global-backend@de578f51bbc5c07a53d51755707bfc4412fb078a"
 }

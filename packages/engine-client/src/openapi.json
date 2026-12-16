@@ -4752,7 +4752,23 @@
                           "type": "array",
                           "items": {
                             "type": "object",
-                            "additionalProperties": true
+                            "additionalProperties": true,
+                            "properties": {
+                              "buyerCompanyId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true
+                              },
+                              "countryCode": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "diffusionCommerciale": {
+                                "type": "boolean",
+                                "nullable": true,
+                                "description": "法国登记来源明确拒绝商业推介为 false。null 或 true 均不授予发送许可。"
+                              }
+                            }
                           }
                         }
                       }
@@ -5159,7 +5175,7 @@
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓、不消费 Budget Grant，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。"
+        "description": "零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。"
       }
     },
     "/api/v1/companies/{companyId}": {
@@ -5210,13 +5226,22 @@
         "description": "按 id 取单个企业画像。资源属于其他 workspace 时返回 404，而不是 403——不泄露存在性。"
       },
       "patch": {
-        "description": "本接口只保存档案，不触发理解或消费 Grant。如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。",
+        "description": "本接口只保存档案，不触发理解。如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。",
         "operationId": "CompanyController_update_v1",
         "parameters": [
           {
             "name": "companyId",
             "required": true,
             "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-expected-profile-version",
+            "required": false,
+            "in": "header",
+            "description": "采纳建议时在档案行锁内核对的版本",
             "schema": {
               "type": "string"
             }
@@ -5784,7 +5809,7 @@
     },
     "/api/v1/companies/{companyId}/onboarding-facts": {
       "post": {
-        "description": "ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
+        "description": "ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
         "operationId": "CompanyController_applyOnboardingFacts_v1",
         "parameters": [
           {
@@ -6080,7 +6105,7 @@
     },
     "/api/v1/companies/{companyId}/content-evidence": {
       "post": {
-        "description": "按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。零模型调用、不出网、不写库、不消费 Execution Budget Grant；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。",
+        "description": "按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。零模型调用、不出网、不写库；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。",
         "operationId": "CompanyController_evaluateContentEvidence_v1",
         "parameters": [
           {
@@ -6352,7 +6377,7 @@
             "bearer": []
           }
         ],
-        "summary": "UN Comtrade / HS 贸易流目标国推荐（只读，不消费 Grant，不自动写入确认市场）",
+        "summary": "UN Comtrade / HS 贸易流目标国推荐（只读，不自动写入确认市场）",
         "tags": [
           "Company"
         ],
@@ -7472,12 +7497,12 @@
             "bearer": []
           }
         ],
-        "summary": "重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析",
+        "summary": "管理员重试失败/排队中的资料解析，或触发已就绪 PDF 的失败页增量补读/整份重解析",
         "tags": [
           "Seller Documents"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "claims:review:formal"
         ],
         "description": "重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。"
       }
@@ -7614,7 +7639,7 @@
         "x-required-scopes": [
           "acquisition:write"
         ],
-        "description": "typed 引用预览（纯检查）：服务端重读文档与分块，逐项校验 documentContentHash、parseRevision、chunkSeq、chunkTextHash 与 UTF-8 字节区间原句一致后，返回重建原句、bindingHash 与 requestDigest；不写 Claim、不耗 Grant、不调模型。引用或文档失效返回 409，参数非法 400；需要 acquisition:write。"
+        "description": "typed 引用预览（纯检查）：服务端重读文档与分块，逐项校验 documentContentHash、parseRevision、chunkSeq、chunkTextHash 与 UTF-8 字节区间原句一致后，返回重建原句、bindingHash 与 requestDigest；不写 Claim、不调模型。引用或文档失效返回 409，参数非法 400；需要 acquisition:write。"
       }
     },
     "/api/v1/companies/{companyId}/seller-documents/{documentId}/claim-drafts": {
@@ -8050,14 +8075,14 @@
             "bearer": []
           }
         ],
-        "summary": "从公司档案生成企业事实草稿（NEEDS_REVIEW，幂等，不消费 Grant）",
+        "summary": "从公司档案生成企业事实草稿（NEEDS_REVIEW，幂等）",
         "tags": [
           "Claims"
         ],
         "x-required-scopes": [
           "acquisition:review"
         ],
-        "description": "从公司档案确定性生成待审事实草稿（NEEDS_REVIEW）：主营产品 → capability、行业 → company_fact、目标市场 → market，证据记为「注册引导填写」。不调用模型、不消费 Grant；按归一化语句幂等去重，REVOKED 的语句不复活。批准任意一条后 ICP 生成不再被 NO_APPROVED_CLAIMS 阻断。需要 acquisition:review。"
+        "description": "从公司档案确定性生成待审事实草稿（NEEDS_REVIEW）：主营产品 → capability、行业 → company_fact、目标市场 → market，证据记为「注册引导填写」。不调用模型；按归一化语句幂等去重，REVOKED 的语句不复活。批准任意一条后 ICP 生成不再被 NO_APPROVED_CLAIMS 阻断。需要 acquisition:review。"
       }
     },
     "/api/v1/claims/{claimId}/revoke": {
@@ -9028,7 +9053,7 @@
     },
     "/api/v1/icps/{icpId}/rejudge": {
       "post": {
-        "description": "要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先校验候选（无候选返回 409 NO_REJUDGE_CANDIDATES），通过后在同一事务内建立执行绑定并投递 LeadRejudgeRequested。",
+        "description": "要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。同一工作空间和 ICP 下，同一 attemptId 和相同规范化参数返回原受理回执，参数变化返回 409 IDEMPOTENCY_CONFLICT。新请求没有候选时返回 409 NO_REJUDGE_CANDIDATES。有候选时在同一事务内登记受理回执并投递 LeadRejudgeRequested。",
         "operationId": "IcpController_rejudgeLeads_v1",
         "parameters": [
           {
@@ -9070,7 +9095,7 @@
             }
           },
           "409": {
-            "description": "INVALID_STATE 或 NO_REJUDGE_CANDIDATES",
+            "description": "INVALID_STATE、IDEMPOTENCY_CONFLICT 或 NO_REJUDGE_CANDIDATES",
             "content": {
               "application/json": {
                 "schema": {
@@ -10518,6 +10543,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "expectedVersion",
+            "required": false,
+            "in": "query",
+            "description": "确认时用户看到的计划版本",
+            "schema": {
+              "type": "number"
+            }
           }
         ],
         "responses": {
@@ -10538,6 +10572,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "计划版本、状态或已确认的产品发生变化"
           }
         },
         "security": [
@@ -14605,7 +14642,7 @@
     },
     "/api/v1/canonical-companies/{id}/contact-enrichment-results": {
       "get": {
-        "description": "固定 page10，createdAt/id keyset；仅原持久元数据，不消费 Grant、不恢复、不结算、不外联。",
+        "description": "固定 page10，createdAt/id keyset；仅原持久元数据、不恢复、不结算、不外联。",
         "operationId": "listContactEnrichmentResults_v1",
         "parameters": [
           {
@@ -15050,7 +15087,7 @@
     },
     "/api/v1/canonical-companies/{id}/contact-enrichment-results/{operationRef}": {
       "get": {
-        "description": "跨 workspace/company 与不存在统一 404；无 Grant、预留、恢复、结算或外联。",
+        "description": "跨 workspace/company 与不存在统一 404；无预留、恢复、结算或外联。",
         "operationId": "readContactEnrichmentResult_v1",
         "parameters": [
           {
@@ -15467,7 +15504,7 @@
     },
     "/api/v1/canonical-companies/{id}/contact-enrichment-results/{operationRef}/recover": {
       "post": {
-        "description": "仍须当前公司/主体/抑制授权；仅原结果/原预留协议，不要求新 Grant，不新增预留或 wire。UNKNOWN 无原结果保持 HOLD。",
+        "description": "仍须当前公司/主体/抑制授权；仅原结果/原预留协议，不新增预留或 wire。UNKNOWN 无原结果保持 HOLD。",
         "operationId": "recoverContactEnrichmentResult_v1",
         "parameters": [
           {
@@ -15885,7 +15922,7 @@
     },
     "/api/v1/canonical-companies/{id}/contact-enrichment-quality-facts": {
       "get": {
-        "description": "固定 page10，createdAt/id keyset；仅原执行、决策与同事务质量事实；不消费 Grant、不恢复、不结算、不外联。",
+        "description": "固定 page10，createdAt/id keyset；仅原执行、决策与同事务质量事实；不恢复、不结算、不外联。",
         "operationId": "listContactEnrichmentQualityFacts_v2",
         "parameters": [
           {
@@ -16466,7 +16503,7 @@
     },
     "/api/v1/canonical-companies/{id}/contact-enrichment-quality-facts/{operationRef}": {
       "get": {
-        "description": "跨 workspace/company 与不存在统一 404；无 Grant、预留、恢复、结算或外联。",
+        "description": "跨 workspace/company 与不存在统一 404；无预留、恢复、结算或外联。",
         "operationId": "readContactEnrichmentQualityFacts_v2",
         "parameters": [
           {
@@ -17478,6 +17515,18 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "buyerRoleStatus",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "unknown",
+                "other"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -17549,6 +17598,15 @@
                                     "minimum": 0
                                   }
                                 }
+                              },
+                              "actionabilityTier": {
+                                "type": "string",
+                                "enum": [
+                                  "direct_person",
+                                  "verified_procurement",
+                                  "other"
+                                ],
+                                "description": "对口个人直达、已核采购入口或其他渠道。此分级不授予外联权限。"
                               }
                             }
                           }
@@ -21523,6 +21581,20 @@
               "maximum": 180,
               "default": 30
             }
+          },
+          {
+            "name": "versions",
+            "required": false,
+            "in": "query",
+            "description": "默认只返回窗口内最高版本。支持分版本绘图的客户端可请求全部版本。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "latest",
+                "all"
+              ],
+              "default": "latest"
+            }
           }
         ],
         "responses": {
@@ -23933,7 +24005,7 @@
     },
     "/api/v1/market-candidate-sets/{setId}/candidates/{candidateId}/feedback": {
       "post": {
-        "description": "CONFIRM/CORRECT/KEEP_PENDING/REJECT 仅记录用户意见，不提升事实核验等级、不改卖方 SoR、不授权找买家。CORRECT 必须提供有实质变更的白名单 correction，其它动作不得带 correction。先核权限及幂等重放，再校验集合级 expectedRevision；旧版本/旧集合返回 VERSION_CONFLICT，同 key 异意图返回 IDEMPOTENCY_CONFLICT。理由缺省/null/纯空白记为未提供，其余原文保留。响应丢失时沿用原 key 重试，返回原 recordedRevision；不启动模型、搜索、Grant、计划、run 或发送。",
+        "description": "CONFIRM/CORRECT/KEEP_PENDING/REJECT 仅记录用户意见，不提升事实核验等级、不改卖方 SoR、不授权找买家。CORRECT 必须提供有实质变更的白名单 correction，其它动作不得带 correction。先核权限及幂等重放，再校验集合级 expectedRevision；旧版本/旧集合返回 VERSION_CONFLICT，同 key 异意图返回 IDEMPOTENCY_CONFLICT。理由缺省/null/纯空白记为未提供，其余原文保留。响应丢失时沿用原 key 重试，返回原 recordedRevision；不启动模型、搜索、计划、run 或发送。",
         "operationId": "MarketCandidateSetsController_recordFeedback_v1",
         "parameters": [
           {
@@ -25216,7 +25288,7 @@
     },
     "/api/v1/market-candidate-generations/{generationId}/recover": {
       "post": {
-        "description": "当前合法请求者读取原账本 SETTLED 投影，恢复同事务 B1 保存/合法未应用决定及准确 ACK。无模型 dispatch、Grant 签发或消费能力；无结果、RESERVED 与 UNKNOWN 都不能触发新 wire。仍受全局写准入，无控制面或恢复豁免。",
+        "description": "当前合法请求者读取原账本 SETTLED 投影，恢复同事务 B1 保存/合法未应用决定及准确 ACK。不调用模型；无结果、RESERVED 与 UNKNOWN 都不能触发新 wire。仍受全局写准入，无控制面或恢复豁免。",
         "operationId": "MarketCandidateGenerationsController_recover_v1",
         "parameters": [
           {
@@ -26042,7 +26114,7 @@
   },
   "info": {
     "title": "Global API",
-    "description": "## 这是什么\n\n本页由服务自身生成：接口列表、参数与响应结构都来自正在运行的这个版本，接口变了这里同步变，不存在文档滞后的情况。每个端点都可以点开直接发请求（先点右上角 **Authorize** 填 token）。\n\n需要更完整的调用顺序与业务约束，看仓库里的 `packages/contracts/INTEGRATION.md`；需要把整套接口导入 Postman / Apifox / Bruno，导入 `/api/docs-json` 即可。\n\n## 地址\n\n| 环境 | Base URL |\n| --- | --- |\n| 开发（xin） | `http://100.68.31.20:3000/api/v1` |\n\n同源部署，路径里带版本号 `/api/v1`。本接口门户的地址是 `http://100.68.31.20:3000/api/portal`，可直接分享给对接方。\n\n## 认证\n\n每个请求都要带 `Authorization: Bearer <JWT>`。\n\n- JWT 由 **gain-saas（SaaS 平台）签发**（本地身份源 `https://127.0.0.1:18446`），本后端只验签，不接受任何未签名令牌。\n- 开发环境取 token（token 约 5 分钟有效，过期重取）：\n\n```bash\nssh xin@100.68.31.20 /global/local-config/bin/api-token\n```\n\n- token 里带 `sub`（用户）、`workspace`（租户）、`roles`。**所有业务数据按 workspace 隔离（数据库 RLS 强制），前端不需要也不应该传租户参数**；跨租户的资源按「不存在」处理，返回 404。\n- 角色映射到 scope，缺 scope 时返回 403 `SCOPE_REQUIRED`，`details.required` 会告诉你缺哪个：\n\n| 角色 | 可用 scope |\n| --- | --- |\n| `TENANT_OWNER` | acquisition 全读写 + review + 事件确认 + export + personal-data 读 + compliance 管理 |\n| `ADMIN` | 同上，但没有 compliance 管理 |\n| `MEMBER` | 仅 `acquisition:read` / `acquisition:write` |\n\n## 响应信封\n\n- 单资源：`{ \"data\": ... }`\n- 分页列表：`{ \"data\": [...], \"page\": { \"next_cursor\": \"…\", \"has_more\": true } }`，请求用 `?limit=&cursor=`；`next_cursor` 为 `null` 表示到底。**是游标分页，不是 offset 分页**。\n- 例外：`/health*` 探针不套信封。\n\n## 错误\n\n非 2xx 一律是同一个形状：\n\n```json\n{ \"error\": { \"code\": \"VALIDATION_ERROR\", \"message\": \"…\", \"details\": { } } }\n```\n\n常见 code：`TOKEN_MISSING` / `TOKEN_INVALID` / `SCOPE_REQUIRED` / `VALIDATION_ERROR` / `NOT_FOUND` / `INVALID_STATE` / `VERSION_CONFLICT` / `SUPPRESSED`。`code` 稳定可判断，`message` 只供人读，不要拿它做逻辑。\n\n## 幂等与并发\n\n- **只有 OpenAPI 里显式声明了 `idempotency-key` 请求头的端点才支持幂等**（如 `POST /companies`）。别把这条推广到所有 POST。\n- 可编辑对象带 `version`；PATCH 可传 `expectedVersion`，不一致返回 409 `VERSION_CONFLICT`，重读后再提交。\n\n## 异步\n\n理解、发现、评分这类长任务返回 **202**，建站构建返回 **201** 并带 buildId——都是异步的，前端轮询对应的状态端点，不要同步等待：\n\n| 动作 | 发起 | 轮询 |\n| --- | --- | --- |\n| 理解官网 | `POST /companies` | `GET /companies/{id}/completeness` |\n| 执行发现 | `POST /query-plans/{id}/execute` | `GET /discovery-runs/{id}` |\n\n## 主链路（获客闭环）\n\n1. `POST /companies` 提交官网，返回 202，理解异步进行\n2. `GET /companies/{id}/completeness` 看进度；`GET /companies/{id}/offerings` 看抽出的产品\n3. `GET /companies/{id}/claims` → `POST /claims/{id}/approve` 审批事实\n4. `POST /companies/{id}/confirm` 人工确认，企业转 ACTIVE\n5. `POST /companies/{id}/icps` 建 ICP → `POST /icps/{id}/activate`\n6. `POST /icps/{id}/query-plans` 生成查询计划 → `POST /query-plans/{id}/confirm` → `POST /query-plans/{id}/execute`\n7. `GET /discovery-runs/{id}` 轮询发现进度；`GET /canonical-companies` 看规范化后的公司\n8. `POST /canonical-companies/{id}/discover-contacts`、`POST /canonical-companies/{id}/guess-emails`、`POST /contact-points/{id}/verify` 补决策人；需要时 `POST /canonical-companies/{id}/enrich-contacts` 走富集瀑布（尝试账/熔断/预算），`GET /outreach/contact-eligibility` 查某个联系点是否可触达（发送门前置事实）\n9. `POST /icps/{id}/qualify` 评分 → 人工复核队列：`GET /judgment-reviews`、`POST /judgment-reviews/{id}/claim`、`POST /judgment-reviews/{id}/resolve`；单条与统计：`GET /judgments/{id}`、`GET /judgments/stats` → `GET /leads` / `GET /leads/{id}/package` 取交付包\n10. `POST /leads/{id}/accept` 或 `/reject` 回执；`GET /reports/weekly` 周报；度量看 `GET /metrics/vric`、`GET /metrics/observations`、`GET /metrics/rollups`、`GET /metrics/catalog`\n\n## 分域\n\n| 域 | 一句话 |\n| --- | --- |\n| Companies | 企业画像：提交官网、看完整度、审批事实后人工确认 |\n| Claims | 企业事实与来源：审批/驳回/撤销，冲突裁决 |\n| ICP | 理想客户画像：规则、回溯测试、查询计划 |\n| Discovery | 查询计划执行、规范化公司、联系人补全、禁联判断、数据源 |\n| Leads | 评分产出与交付：交付包、接受/拒绝、制裁复核 |\n| JudgmentReview | 判定记录与人工复核队列：优先级/SLA、认领、结论回流 |\n| Metrics | 度量字典、观测与日/周汇总、VRIC 成对序列 |\n| Outreach | 联系点可触达性、退信/投诉回写、DNC 抑制（发送门事实源；真实发送在 gain-saas） |\n| Channels | 平台渠道注册与启停、抓取运行及记录抽检复核 |\n| Seller Documents | 卖家资料：上传/检索/下载与重试 |\n| Packs / Skills / Agents | 能力包、技能与运营智能体的注册、激活与按租户授权 |\n| Campaign | 内部 campaign 计划草稿（服务间） |\n| Reports | 周报与反馈 |\n| Events | 事件投递账本与确认回执 |\n| ExecutionBudget | 平台内部执行预算包络（服务间调用） |\n| PlatformAuthority | 平台权威通道：技术报价、目标查询、撤销（服务间调用） |\n| System | 健康探针与身份（`/whoami`） |\n\n> **ExecutionBudget / PlatformAuthority** 两组是 gain-saas 与服务间调用的机器通道，用的是另一套固定用途的服务身份，普通前端不要调用。",
+    "description": "## 这是什么\n\n本页由服务自身生成：接口列表、参数与响应结构都来自正在运行的这个版本，接口变了这里同步变，不存在文档滞后的情况。每个端点都可以点开直接发请求（先点右上角 **Authorize** 填 token）。\n\n需要更完整的调用顺序与业务约束，看仓库里的 `packages/contracts/INTEGRATION.md`；需要把整套接口导入 Postman / Apifox / Bruno，导入 `/api/docs-json` 即可。\n\n## 地址\n\n| 环境 | Base URL |\n| --- | --- |\n| 开发（xin） | `http://100.68.31.20:3000/api/v1` |\n\n同源部署，路径里带版本号 `/api/v1`。本接口门户的地址是 `http://100.68.31.20:3000/api/portal`，可直接分享给对接方。\n\n## 认证\n\n每个请求都要带 `Authorization: Bearer <JWT>`。\n\n- JWT 由 **gain-saas（SaaS 平台）签发**（本地身份源 `https://127.0.0.1:18446`），本后端只验签，不接受任何未签名令牌。\n- 开发环境取 token（token 约 5 分钟有效，过期重取）：\n\n```bash\nssh xin@100.68.31.20 /global/local-config/bin/api-token\n```\n\n- token 里带 `sub`（用户）、`workspace`（租户）、`roles`。**所有业务数据按 workspace 隔离（数据库 RLS 强制），前端不需要也不应该传租户参数**；跨租户的资源按「不存在」处理，返回 404。\n- 角色映射到 scope，缺 scope 时返回 403 `SCOPE_REQUIRED`，`details.required` 会告诉你缺哪个：\n\n| 角色 | 可用 scope |\n| --- | --- |\n| `TENANT_OWNER` | acquisition 全读写 + review + 事件确认 + export + personal-data 读 + compliance 管理 |\n| `ADMIN` | 同上，但没有 compliance 管理 |\n| `MEMBER` | 仅 `acquisition:read` / `acquisition:write` |\n\n## 响应信封\n\n- 单资源：`{ \"data\": ... }`\n- 分页列表：`{ \"data\": [...], \"page\": { \"next_cursor\": \"…\", \"has_more\": true } }`，请求用 `?limit=&cursor=`；`next_cursor` 为 `null` 表示到底。**是游标分页，不是 offset 分页**。\n- 例外：`/health*` 探针不套信封。\n\n## 错误\n\n非 2xx 一律是同一个形状：\n\n```json\n{ \"error\": { \"code\": \"VALIDATION_ERROR\", \"message\": \"…\", \"details\": { } } }\n```\n\n常见 code：`TOKEN_MISSING` / `TOKEN_INVALID` / `SCOPE_REQUIRED` / `VALIDATION_ERROR` / `NOT_FOUND` / `INVALID_STATE` / `VERSION_CONFLICT` / `SUPPRESSED`。`code` 稳定可判断，`message` 只供人读，不要拿它做逻辑。\n\n## 幂等与并发\n\n- **只有 OpenAPI 里显式声明了 `idempotency-key` 请求头的端点才支持幂等**（如 `POST /companies`）。别把这条推广到所有 POST。\n- 可编辑对象带 `version`；PATCH 可传 `expectedVersion`，不一致返回 409 `VERSION_CONFLICT`，重读后再提交。\n\n## 异步\n\n理解、发现、评分这类长任务返回 **202**，建站构建返回 **201** 并带 buildId——都是异步的，前端轮询对应的状态端点，不要同步等待：\n\n| 动作 | 发起 | 轮询 |\n| --- | --- | --- |\n| 理解官网 | `POST /companies` | `GET /companies/{id}/completeness` |\n| 执行发现 | `POST /query-plans/{id}/execute` | `GET /discovery-runs/{id}` |\n\n## 主链路（获客闭环）\n\n1. `POST /companies` 提交官网，返回 202，理解异步进行\n2. `GET /companies/{id}/completeness` 看进度；`GET /companies/{id}/offerings` 看抽出的产品\n3. `GET /companies/{id}/claims` → `POST /claims/{id}/approve` 审批事实\n4. `POST /companies/{id}/confirm` 人工确认，企业转 ACTIVE\n5. `POST /companies/{id}/icps` 建 ICP → `POST /icps/{id}/activate`\n6. `POST /icps/{id}/query-plans` 生成查询计划 → `POST /query-plans/{id}/confirm` → `POST /query-plans/{id}/execute`\n7. `GET /discovery-runs/{id}` 轮询发现进度；`GET /canonical-companies` 看规范化后的公司\n8. `POST /canonical-companies/{id}/discover-contacts`、`POST /canonical-companies/{id}/guess-emails`、`POST /contact-points/{id}/verify` 补决策人；需要时 `POST /canonical-companies/{id}/enrich-contacts` 走富集瀑布（调用回执和熔断），`GET /outreach/contact-eligibility` 查某个联系点是否可触达（发送门前置事实）\n9. `POST /icps/{id}/qualify` 评分 → 人工复核队列：`GET /judgment-reviews`、`POST /judgment-reviews/{id}/claim`、`POST /judgment-reviews/{id}/resolve`；单条与统计：`GET /judgments/{id}`、`GET /judgments/stats` → `GET /leads` / `GET /leads/{id}/package` 取交付包\n10. `POST /leads/{id}/accept` 或 `/reject` 回执；`GET /reports/weekly` 周报；度量看 `GET /metrics/vric`、`GET /metrics/observations`、`GET /metrics/rollups`、`GET /metrics/catalog`\n\n## 分域\n\n| 域 | 一句话 |\n| --- | --- |\n| Companies | 企业画像：提交官网、看完整度、审批事实后人工确认 |\n| Claims | 企业事实与来源：审批/驳回/撤销，冲突裁决 |\n| ICP | 理想客户画像：规则、回溯测试、查询计划 |\n| Discovery | 查询计划执行、规范化公司、联系人补全、禁联判断、数据源 |\n| Leads | 评分产出与交付：交付包、接受/拒绝、制裁复核 |\n| JudgmentReview | 判定记录与人工复核队列：优先级/SLA、认领、结论回流 |\n| Metrics | 度量字典、观测与日/周汇总、VRIC 成对序列 |\n| Outreach | 联系点可触达性、退信/投诉回写、DNC 抑制（发送门事实源；真实发送在 gain-saas） |\n| Channels | 平台渠道注册与启停、抓取运行及记录抽检复核 |\n| Seller Documents | 卖家资料：上传/检索/下载与重试 |\n| Packs / Skills / Agents | 能力包、技能与运营智能体的注册、激活与按租户授权 |\n| Campaign | 内部 campaign 计划草稿（服务间） |\n| Reports | 周报与反馈 |\n| Events | 事件投递账本与确认回执 |\n| PlatformAuthority | 平台权威通道：技术报价、目标查询、撤销（服务间调用） |\n| System | 健康探针与身份（`/whoami`） |\n\n> **PlatformAuthority**是 gain-saas 与服务间调用的机器通道，用的是另一套固定用途的服务身份，普通前端不要调用。",
     "version": "0.1.0",
     "contact": {}
   },
@@ -26114,10 +26186,6 @@
     {
       "name": "Events",
       "description": "事件投递账本与确认回执"
-    },
-    {
-      "name": "ExecutionBudget",
-      "description": "平台内部执行预算包络（服务间调用，普通前端不调用）"
     },
     {
       "name": "Campaign",
@@ -26419,9 +26487,18 @@
             "format": "uuid",
             "description": "仅限一个地址，严格匹配已选联系点"
           },
+          "buyerCompanyId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "仅限一个地址，送达对应交付已绑定的买方公司，用于核对登记来源的商业推介限制"
+          },
+          "hasPurposeEvidence": {
+            "type": "boolean",
+            "description": "控制面已核实当前草稿用途及依据，仅对指定联系点或买方及单个收件地址生效"
+          },
           "hasExplicitConsent": {
             "type": "boolean",
-            "description": "仅供控制面针对已核实的当前联系点传递本空间最新邮件同意判断"
+            "description": "控制面已核实该收件目标的有效营销同意，不接受普通同意标记"
           }
         },
         "required": [
@@ -28401,6 +28478,14 @@
       "ClaimDto": {
         "type": "object",
         "properties": {
+          "requiresTypeReview": {
+            "type": "boolean",
+            "description": "未知官网事实须先核对类型，不能直接批准或用于正式材料。"
+          },
+          "originalWebsiteType": {
+            "type": "string",
+            "description": "人工归类前的抽取类型"
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -28560,6 +28645,22 @@
       "ClaimTransitionDto": {
         "type": "object",
         "properties": {
+          "reviewedType": {
+            "type": "string",
+            "enum": [
+              "capability",
+              "certification",
+              "case",
+              "param",
+              "moq",
+              "lead_time",
+              "market",
+              "company_fact",
+              "value_prop",
+              "forbidden_expression_candidate"
+            ],
+            "description": "仅供管理员核对证据后归类未知官网事实，须同时传 expectedVersion。"
+          },
           "expectedVersion": {
             "type": "number",
             "description": "乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本）",
@@ -28865,6 +28966,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "strictBuyerRoles": {
+            "type": "boolean",
+            "description": "仅将具备所选任一买家角色证据的企业列入正式名单，默认仅作偏好。"
           },
           "procurementScenario": {
             "type": "string",
@@ -29356,7 +29461,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "必填幂等键（每次触发生成新值，保证同 ICP 多次重判拥有独立预算账户与防重复扣账）"
+            "description": "重判请求的幂等键。重试时沿用原值和请求参数，另发一次重判时使用新值。"
           },
           "maxCompanies": {
             "type": "number",
@@ -29541,7 +29646,7 @@
           },
           "attemptId": {
             "type": "string",
-            "description": "客户端每次点击生成的幂等键（UUID）。用于把同一公司的多次联系人发现隔离到各自预算账户，避免重复点击触发 EXECUTION_BUDGET_GRANT_REUSED；缺省时保持旧请求哈希。",
+            "description": "每次新尝试使用不同 UUID，同一次请求重试沿用原值。",
             "format": "uuid"
           }
         }
@@ -29594,7 +29699,7 @@
           },
           "attemptId": {
             "type": "string",
-            "description": "客户端每次请求生成的幂等键（UUID），隔离到各自的预算账户与请求哈希",
+            "description": "新尝试使用独立 UUID，重试使用原请求的幂等键。",
             "format": "uuid"
           }
         },
@@ -31465,7 +31570,6 @@
     {
       "name": "平台间通道",
       "tags": [
-        "ExecutionBudget",
         "PlatformAuthority",
         "Campaign"
       ]

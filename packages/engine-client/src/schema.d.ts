@@ -433,7 +433,7 @@ export interface paths {
         put?: never;
         /**
          * 重算企业理解草稿（扫描 ready 资料库与当前档案事实，不降级 ACTIVE 状态）
-         * @description 零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓、不消费 Budget Grant，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。
+         * @description 零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。
          */
         post: operations["CompanyController_recomputeUnderstanding_v1"];
         delete?: never;
@@ -465,7 +465,7 @@ export interface paths {
         head?: never;
         /**
          * 编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）
-         * @description 本接口只保存档案，不触发理解或消费 Grant。如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。
+         * @description 本接口只保存档案，不触发理解。如需启动理解，可使用 `POST /companies/:companyId/understanding/retry`。
          */
         patch: operations["CompanyController_update_v1"];
         trace?: never;
@@ -501,7 +501,7 @@ export interface paths {
         put?: never;
         /**
          * 写入建档事实或更新已生效档案的产品选择
-         * @description ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
+         * @description ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -601,7 +601,7 @@ export interface paths {
         put?: never;
         /**
          * 产品事实确定性取材与文稿发前复核（邮件 / WhatsApp / 社媒 / 独立站）
-         * @description 按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。零模型调用、不出网、不写库、不消费 Execution Budget Grant；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。
+         * @description 按当前工作空间、卖家档案、已选产品（offeringIds）、渠道用途（email/whatsapp/social/site）与调用方权限，确定性返回有效已批准事实（含 ID、版本、原文片段、文档 parseRevision/contentHash、归一化物理量、有效期与允许用途）、资料缺项（含未知交期补问提示，不编造日期）、可选受控模板草稿，以及待发/编辑/翻译后正文的逐句确定性复核结果。零模型调用、不出网、不写库；跨租户返回 404，撤回/过期/旧文档/错型号/错倍率/未授权公开一律在 review.issues 拦截并定位具体句子。需要 acquisition:read。
          */
         post: operations["CompanyController_evaluateContentEvidence_v1"];
         delete?: never;
@@ -618,7 +618,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * UN Comtrade / HS 贸易流目标国推荐（只读，不消费 Grant，不自动写入确认市场）
+         * UN Comtrade / HS 贸易流目标国推荐（只读，不自动写入确认市场）
          * @description 按显式 HS 码或卖家已选产品与行业，使用 UN Comtrade 官方同月快照计算进口额、同比和可比申报国份额。只纳入所选各 HS 码在两个期间均有正额申报的国家或地区。接口只读，固定返回 isRecommendationOnly=true。
          */
         get: operations["MarketRecommendationsController_recommend_v1"];
@@ -936,7 +936,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 重试失败/排队中的资料解析，或管理员触发已就绪 PDF 的失败页增量补读/整份重解析
+         * 管理员重试失败/排队中的资料解析，或触发已就绪 PDF 的失败页增量补读/整份重解析
          * @description 重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。
          */
         post: operations["SellerDocumentsController_retry_v1"];
@@ -977,7 +977,7 @@ export interface paths {
         put?: never;
         /**
          * 校验 typed 引用并返回服务端重建的原句、bindingHash 与 requestDigest（纯检查，不写 Claim）
-         * @description typed 引用预览（纯检查）：服务端重读文档与分块，逐项校验 documentContentHash、parseRevision、chunkSeq、chunkTextHash 与 UTF-8 字节区间原句一致后，返回重建原句、bindingHash 与 requestDigest；不写 Claim、不耗 Grant、不调模型。引用或文档失效返回 409，参数非法 400；需要 acquisition:write。
+         * @description typed 引用预览（纯检查）：服务端重读文档与分块，逐项校验 documentContentHash、parseRevision、chunkSeq、chunkTextHash 与 UTF-8 字节区间原句一致后，返回重建原句、bindingHash 与 requestDigest；不写 Claim、不调模型。引用或文档失效返回 409，参数非法 400；需要 acquisition:write。
          */
         post: operations["SellerDocumentClaimsController_preview_v1"];
         delete?: never;
@@ -1100,8 +1100,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 从公司档案生成企业事实草稿（NEEDS_REVIEW，幂等，不消费 Grant）
-         * @description 从公司档案确定性生成待审事实草稿（NEEDS_REVIEW）：主营产品 → capability、行业 → company_fact、目标市场 → market，证据记为「注册引导填写」。不调用模型、不消费 Grant；按归一化语句幂等去重，REVOKED 的语句不复活。批准任意一条后 ICP 生成不再被 NO_APPROVED_CLAIMS 阻断。需要 acquisition:review。
+         * 从公司档案生成企业事实草稿（NEEDS_REVIEW，幂等）
+         * @description 从公司档案确定性生成待审事实草稿（NEEDS_REVIEW）：主营产品 → capability、行业 → company_fact、目标市场 → market，证据记为「注册引导填写」。不调用模型；按归一化语句幂等去重，REVOKED 的语句不复活。批准任意一条后 ICP 生成不再被 NO_APPROVED_CLAIMS 阻断。需要 acquisition:review。
          */
         post: operations["ClaimController_synthesizeDrafts_v1"];
         delete?: never;
@@ -1357,7 +1357,7 @@ export interface paths {
         put?: never;
         /**
          * 触发审计合规的存量 Lead 重判（经 Outbox 和 rejudgeWorkflow，保护人工决策）
-         * @description 要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先校验候选（无候选返回 409 NO_REJUDGE_CANDIDATES），通过后在同一事务内建立执行绑定并投递 LeadRejudgeRequested。
+         * @description 要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。同一工作空间和 ICP 下，同一 attemptId 和相同规范化参数返回原受理回执，参数变化返回 409 IDEMPOTENCY_CONFLICT。新请求没有候选时返回 409 NO_REJUDGE_CANDIDATES。有候选时在同一事务内登记受理回执并投递 LeadRejudgeRequested。
          */
         post: operations["IcpController_rejudgeLeads_v1"];
         delete?: never;
@@ -1952,7 +1952,7 @@ export interface paths {
         };
         /**
          * 读取公司已准入的联系人补强结果
-         * @description 固定 page10，createdAt/id keyset；仅原持久元数据，不消费 Grant、不恢复、不结算、不外联。
+         * @description 固定 page10，createdAt/id keyset；仅原持久元数据、不恢复、不结算、不外联。
          */
         get: operations["listContactEnrichmentResults_v1"];
         put?: never;
@@ -1972,7 +1972,7 @@ export interface paths {
         };
         /**
          * 读取原联系人补强操作结果
-         * @description 跨 workspace/company 与不存在统一 404；无 Grant、预留、恢复、结算或外联。
+         * @description 跨 workspace/company 与不存在统一 404；无预留、恢复、结算或外联。
          */
         get: operations["readContactEnrichmentResult_v1"];
         put?: never;
@@ -1994,7 +1994,7 @@ export interface paths {
         put?: never;
         /**
          * 显式恢复原结果的核对与领域保存
-         * @description 仍须当前公司/主体/抑制授权；仅原结果/原预留协议，不要求新 Grant，不新增预留或 wire。UNKNOWN 无原结果保持 HOLD。
+         * @description 仍须当前公司/主体/抑制授权；仅原结果/原预留协议，不新增预留或 wire。UNKNOWN 无原结果保持 HOLD。
          */
         post: operations["recoverContactEnrichmentResult_v1"];
         delete?: never;
@@ -2012,7 +2012,7 @@ export interface paths {
         };
         /**
          * 读取公司已准入的完整联系人质量事实
-         * @description 固定 page10，createdAt/id keyset；仅原执行、决策与同事务质量事实；不消费 Grant、不恢复、不结算、不外联。
+         * @description 固定 page10，createdAt/id keyset；仅原执行、决策与同事务质量事实；不恢复、不结算、不外联。
          */
         get: operations["listContactEnrichmentQualityFacts_v2"];
         put?: never;
@@ -2032,7 +2032,7 @@ export interface paths {
         };
         /**
          * 读取原联系人补强操作的完整质量事实
-         * @description 跨 workspace/company 与不存在统一 404；无 Grant、预留、恢复、结算或外联。
+         * @description 跨 workspace/company 与不存在统一 404；无预留、恢复、结算或外联。
          */
         get: operations["readContactEnrichmentQualityFacts_v2"];
         put?: never;
@@ -2863,7 +2863,7 @@ export interface paths {
         put?: never;
         /**
          * 追加市场候选人工反馈
-         * @description CONFIRM/CORRECT/KEEP_PENDING/REJECT 仅记录用户意见，不提升事实核验等级、不改卖方 SoR、不授权找买家。CORRECT 必须提供有实质变更的白名单 correction，其它动作不得带 correction。先核权限及幂等重放，再校验集合级 expectedRevision；旧版本/旧集合返回 VERSION_CONFLICT，同 key 异意图返回 IDEMPOTENCY_CONFLICT。理由缺省/null/纯空白记为未提供，其余原文保留。响应丢失时沿用原 key 重试，返回原 recordedRevision；不启动模型、搜索、Grant、计划、run 或发送。
+         * @description CONFIRM/CORRECT/KEEP_PENDING/REJECT 仅记录用户意见，不提升事实核验等级、不改卖方 SoR、不授权找买家。CORRECT 必须提供有实质变更的白名单 correction，其它动作不得带 correction。先核权限及幂等重放，再校验集合级 expectedRevision；旧版本/旧集合返回 VERSION_CONFLICT，同 key 异意图返回 IDEMPOTENCY_CONFLICT。理由缺省/null/纯空白记为未提供，其余原文保留。响应丢失时沿用原 key 重试，返回原 recordedRevision；不启动模型、搜索、计划、run 或发送。
          */
         post: operations["MarketCandidateSetsController_recordFeedback_v1"];
         delete?: never;
@@ -2963,7 +2963,7 @@ export interface paths {
         put?: never;
         /**
          * 只恢复原结果及未完成保存
-         * @description 当前合法请求者读取原账本 SETTLED 投影，恢复同事务 B1 保存/合法未应用决定及准确 ACK。无模型 dispatch、Grant 签发或消费能力；无结果、RESERVED 与 UNKNOWN 都不能触发新 wire。仍受全局写准入，无控制面或恢复豁免。
+         * @description 当前合法请求者读取原账本 SETTLED 投影，恢复同事务 B1 保存/合法未应用决定及准确 ACK。不调用模型；无结果、RESERVED 与 UNKNOWN 都不能触发新 wire。仍受全局写准入，无控制面或恢复豁免。
          */
         post: operations["MarketCandidateGenerationsController_recover_v1"];
         delete?: never;
@@ -3251,7 +3251,14 @@ export interface components {
              * @description 仅限一个地址，严格匹配已选联系点
              */
             contactPointId?: string;
-            /** @description 仅供控制面针对已核实的当前联系点传递本空间最新邮件同意判断 */
+            /**
+             * Format: uuid
+             * @description 仅限一个地址，送达对应交付已绑定的买方公司，用于核对登记来源的商业推介限制
+             */
+            buyerCompanyId?: string;
+            /** @description 控制面已核实当前草稿用途及依据，仅对指定联系点或买方及单个收件地址生效 */
+            hasPurposeEvidence?: boolean;
+            /** @description 控制面已核实该收件目标的有效营销同意，不接受普通同意标记 */
             hasExplicitConsent?: boolean;
         };
         RecordContactBounceDto: {
@@ -3920,6 +3927,10 @@ export interface components {
             confidence: number | null;
         };
         ClaimDto: {
+            /** @description 未知官网事实须先核对类型，不能直接批准或用于正式材料。 */
+            requiresTypeReview?: boolean;
+            /** @description 人工归类前的抽取类型 */
+            originalWebsiteType?: string;
             /** Format: uuid */
             id: string;
             /** Format: uuid */
@@ -3982,6 +3993,11 @@ export interface components {
             claims: components["schemas"]["ClaimDto"][];
         };
         ClaimTransitionDto: {
+            /**
+             * @description 仅供管理员核对证据后归类未知官网事实，须同时传 expectedVersion。
+             * @enum {string}
+             */
+            reviewedType?: "capability" | "certification" | "case" | "param" | "moq" | "lead_time" | "market" | "company_fact" | "value_prop" | "forbidden_expression_candidate";
             /** @description 乐观锁版本；文档来源 Claim 必填（v4 proof 绑定该版本） */
             expectedVersion?: number;
             /** @description 成组通过含识图条目时，管理员已完成对照原页图片的二次确认标记（记入审批审计记录） */
@@ -4069,6 +4085,8 @@ export interface components {
             productLines?: string[];
             /** @description 可选：本 ICP 聚焦的下游买家角色（如 distributor / epc_integrator） */
             buyerRoles?: string[];
+            /** @description 仅将具备所选任一买家角色证据的企业列入正式名单，默认仅作偏好。 */
+            strictBuyerRoles?: boolean;
             /**
              * @description 可选：预选采购场景
              * @enum {string}
@@ -4235,7 +4253,7 @@ export interface components {
             refreshWebsiteProfile: boolean;
         };
         RejudgeIcpLeadsDto: {
-            /** @description 必填幂等键（每次触发生成新值，保证同 ICP 多次重判拥有独立预算账户与防重复扣账） */
+            /** @description 重判请求的幂等键。重试时沿用原值和请求参数，另发一次重判时使用新值。 */
             attemptId: string;
             /**
              * @description 本次重判最大公司数（硬顶 100；越界直接 400 拒绝，不静默夹取）
@@ -4334,7 +4352,7 @@ export interface components {
             lawfulBasisNote?: string;
             /**
              * Format: uuid
-             * @description 客户端每次点击生成的幂等键（UUID）。用于把同一公司的多次联系人发现隔离到各自预算账户，避免重复点击触发 EXECUTION_BUDGET_GRANT_REUSED；缺省时保持旧请求哈希。
+             * @description 每次新尝试使用不同 UUID，同一次请求重试沿用原值。
              */
             attemptId?: string;
         };
@@ -4356,7 +4374,7 @@ export interface components {
             maxProbe?: number;
             /**
              * Format: uuid
-             * @description 客户端每次请求生成的幂等键（UUID），隔离到各自的预算账户与请求哈希
+             * @description 新尝试使用独立 UUID，重试使用原请求的幂等键。
              */
             attemptId?: string;
         };
@@ -6181,9 +6199,15 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: {
-                            results: {
+                            results: ({
+                                /** Format: uuid */
+                                buyerCompanyId?: string | null;
+                                countryCode?: string | null;
+                                /** @description 法国登记来源明确拒绝商业推介为 false。null 或 true 均不授予发送许可。 */
+                                diffusionCommerciale?: boolean | null;
+                            } & {
                                 [key: string]: unknown;
-                            }[];
+                            })[];
                         };
                     };
                 };
@@ -6418,7 +6442,10 @@ export interface operations {
     CompanyController_update_v1: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 采纳建议时在档案行锁内核对的版本 */
+                "x-expected-profile-version"?: string;
+            };
             path: {
                 companyId: string;
             };
@@ -8047,7 +8074,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description INVALID_STATE 或 NO_REJUDGE_CANDIDATES */
+            /** @description INVALID_STATE、IDEMPOTENCY_CONFLICT 或 NO_REJUDGE_CANDIDATES */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8527,7 +8554,10 @@ export interface operations {
     };
     IcpController_confirmQueryPlan_v1: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 确认时用户看到的计划版本 */
+                expectedVersion?: number;
+            };
             header?: never;
             path: {
                 planId: string;
@@ -8545,6 +8575,13 @@ export interface operations {
                         data: components["schemas"]["QueryPlanDto"];
                     };
                 };
+            };
+            /** @description 计划版本、状态或已确认的产品发生变化 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -10739,6 +10776,7 @@ export interface operations {
                 cursor?: string;
                 /** @description 诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅展示已完成 AI 判定的线索） */
                 includeUnjudged?: boolean;
+                buyerRoleStatus?: "unknown" | "other";
             };
             header?: never;
             path?: never;
@@ -10770,6 +10808,11 @@ export interface operations {
                                     hotline_count: number;
                                     unverified_count: number;
                                 };
+                                /**
+                                 * @description 对口个人直达、已核采购入口或其他渠道。此分级不授予外联权限。
+                                 * @enum {string}
+                                 */
+                                actionabilityTier?: "direct_person" | "verified_procurement" | "other";
                             } & {
                                 [key: string]: unknown;
                             };
@@ -12338,6 +12381,8 @@ export interface operations {
                 to?: string;
                 /** @description 返回的桶数，默认 30，最大 180；显式 from/to 时以最后 limit 个桶为准 */
                 limit?: number;
+                /** @description 默认只返回窗口内最高版本。支持分版本绘图的客户端可请求全部版本。 */
+                versions?: "latest" | "all";
             };
             header?: never;
             path?: never;
