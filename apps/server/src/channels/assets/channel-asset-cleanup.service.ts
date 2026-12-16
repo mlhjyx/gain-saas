@@ -11,6 +11,8 @@ export class ChannelAssetCleanup {
 
   async tick(): Promise<void> {
     if (!this.storage.configured) return;
+    // 先检查是否有超过宽限期的无引用孤立已校验素材，标记后统一走下方安全清理流。
+    await this.repository.markOrphanVerifiedForCleanup().catch(() => false);
     const claim = await this.repository.claimCleanup();
     if (!claim) return;
     try {

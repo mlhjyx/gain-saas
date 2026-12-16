@@ -31,6 +31,9 @@ import { PublishBatchController } from './publishing/publish-batch.controller.js
 import { PublishBatchRepository } from './publishing/publish-batch.repository.js';
 import { PublishBatchService } from './publishing/publish-batch.service.js';
 import { PUBLISH_BATCH_POLICY, p0PublishBatchPolicy } from './publishing/publish-batch-policy.js';
+import { PublishDraftController } from './publishing/publish-draft.controller.js';
+import { PublishDraftRepository } from './publishing/publish-draft.repository.js';
+import { PublishDraftService } from './publishing/publish-draft.service.js';
 import { PublishExecutionRegistry } from './publishing/publish-execution.registry.js';
 import { PublishResultController } from './publishing/publish-result.controller.js';
 import { PublishResultRepository } from './publishing/publish-result.repository.js';
@@ -45,11 +48,12 @@ import { ChannelsRuntimeModule } from './runtime/channels-runtime.module.js';
   ],
   controllers: [
     ChannelCapabilitiesController, ChannelAccountsController, ChannelAssetsController, ChannelEventsController,
-    PublishBatchController, PublishResultController, ChannelChatProvisioningController, PersonalWhatsappController,
+    PublishBatchController, PublishDraftController, PublishResultController, ChannelChatProvisioningController, PersonalWhatsappController,
   ],
   providers: [
     ChannelCapabilitiesService, ChannelTenantWrite, AccountAccess, ChannelAccountsRepository,
     ChannelConnectionsRepository, ChannelAccountsService, PublishBatchRepository, PublishBatchService,
+    PublishDraftRepository, PublishDraftService,
     PublishExecutionRegistry, PublishResultRepository, PublishResultService, ChannelEventSubscriber,
     { provide: PUBLISH_BATCH_POLICY, useValue: p0PublishBatchPolicy },
   ],

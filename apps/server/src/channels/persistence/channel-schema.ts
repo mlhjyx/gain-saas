@@ -29,6 +29,7 @@ import { postTrendPointsMigration } from './post-trend-points-migration.js';
 import { channelRebindCascadeMigration } from './channel-rebind-cascade-migration.js';
 import { publishTaskDeletionMigration } from './publish-task-deletion-migration.js';
 import { whatsappSalesInboxP0Migration } from './whatsapp-sales-inbox-p0-migration.js';
+import { publishDraftsMigration } from './publish-drafts-migration.js';
 
 export const channelMigrations = [
   {
@@ -175,6 +176,11 @@ export const channelMigrations = [
     version: 29,
     sql: whatsappSalesInboxP0Migration,
     checksum: createHash('sha256').update(whatsappSalesInboxP0Migration).digest('hex'),
+  },
+  {
+    version: 30,
+    sql: publishDraftsMigration,
+    checksum: createHash('sha256').update(publishDraftsMigration).digest('hex'),
   },
 ] as const;
 

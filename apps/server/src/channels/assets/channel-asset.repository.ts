@@ -171,6 +171,65 @@ export class ChannelAssetRepository {
     return claim;
   }
 
+  /**
+   * 延迟回收无任何草稿或发布任务引用的孤立 verified 素材：
+   * - 必须在 v30 迁移就绪后执行，防止旧结构漏查草稿关联；
+   * - 仅选择超过宽限期（默认 24 小时，优先使用显式 retained_until）的对象；
+   * - 取得行排他锁（FOR UPDATE SKIP LOCKED）后再次核验无引用，避免与并发保存草稿/受理发布产生竞态；
+   * - 仅原子切换为 deleted + cleanup_required=true，由既有 ChannelAssetCleanup 完成安全对象删除与审计。
+   */
+  async markOrphanVerifiedForCleanup(graceHours = 24): Promise<boolean> {
+    if (!this.database.configured) return false;
+    if (!(await this.database.hasMigration(30))) return false;
+    const hours = Number.isInteger(graceHours) && graceHours >= 1 ? graceHours : 24;
+    return this.database.transaction(async (client) => {
+      const { rows: [candidate] } = await client.query<{ workspace_id: string; id: string }>(`
+        SELECT asset.workspace_id, asset.id
+          FROM channels.publish_assets AS asset
+          JOIN channels.workspace_bindings AS binding
+            ON binding.workspace_id = asset.workspace_id AND binding.status = 'active'
+         WHERE asset.status = 'verified'
+           AND NOT asset.cleanup_required
+           AND coalesce(asset.retained_until, asset.updated_at + make_interval(hours => $1)) <= clock_timestamp()
+           AND NOT EXISTS (
+             SELECT 1 FROM channels.publish_draft_assets AS da
+              WHERE da.workspace_id = asset.workspace_id AND da.asset_id = asset.id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM channels.publish_task_assets AS ta
+              WHERE ta.workspace_id = asset.workspace_id AND ta.asset_id = asset.id
+           )
+         ORDER BY asset.updated_at, asset.workspace_id, asset.id
+         LIMIT 1
+         FOR UPDATE OF asset SKIP LOCKED
+      `, [hours]);
+      if (!candidate) return false;
+      const { rowCount } = await client.query(`
+        UPDATE channels.publish_assets AS asset
+           SET status = 'deleted',
+               cleanup_required = true,
+               cleanup_claim_id = NULL,
+               cleanup_retry_at = NULL,
+               cleanup_error_code = NULL,
+               resource_version = resource_version + 1,
+               updated_at = now()
+         WHERE asset.workspace_id = $1
+           AND asset.id = $2
+           AND asset.status = 'verified'
+           AND NOT asset.cleanup_required
+           AND NOT EXISTS (
+             SELECT 1 FROM channels.publish_draft_assets AS da
+              WHERE da.workspace_id = asset.workspace_id AND da.asset_id = asset.id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM channels.publish_task_assets AS ta
+              WHERE ta.workspace_id = asset.workspace_id AND ta.asset_id = asset.id
+           )
+      `, [candidate.workspace_id, candidate.id]);
+      return rowCount === 1;
+    });
+  }
+
   async recordCleanupFailure(claim: CleanupClaim, code: string): Promise<void> {
     await this.database.transaction(async (client) => {
       const { rowCount } = await client.query(`
