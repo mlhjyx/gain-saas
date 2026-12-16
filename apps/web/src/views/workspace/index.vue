@@ -13,6 +13,7 @@ import { Button } from 'ant-design-vue';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { useCountUp } from '#/composables/use-count-up';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { regionName } from '#/utils/region-name';
 
 import {
@@ -71,6 +72,11 @@ type ActionView = 'archived' | 'todo';
 const router = useRouter();
 const route = useRoute();
 const userStore = useUserStore();
+const {
+  can,
+  ensureLoaded: ensureWorkspaceAccess,
+  isAdmin: accessIsAdmin,
+} = useWorkspaceAccess();
 
 /** 五步主链路(周报已于 2026-11-11 取消):界面永远回答"我在哪、下一步做什么" */
 const STEP_KEYS = [
@@ -223,6 +229,11 @@ const displayName = computed(() => {
 });
 
 const isAdmin = computed(() => role.value === 'admin');
+const canManageCompany = computed(() => accessIsAdmin.value && can('company.manage'));
+const canReviewClaims = computed(() => accessIsAdmin.value && can('company.claims.review'));
+const canUploadMaterials = computed(() => can('company.materials.upload'));
+const canDraftClaims = computed(() => can('company.claims.draft'));
+const canSuggestCompany = computed(() => can('company.suggest'));
 const roleLabel = computed(() => {
   if (role.value === 'admin') return $t('gainos.workspace.roleAdmin');
   if (role.value === 'member') return $t('gainos.workspace.roleMember');
@@ -554,6 +565,15 @@ const nextAction = computed(() => {
     };
   }
   if (companies.value.length === 0) {
+    if (!canManageCompany.value) {
+      return {
+        kicker,
+        title: $t('gainosOb.setup.memberSuggestTitle'),
+        desc: $t('gainosOb.setup.member'),
+        action: $t('gainosOb.setup.memberSuggestBtn'),
+        to: canSuggestCompany.value ? '/workspace?setup=1' : '/companies',
+      };
+    }
     return {
       kicker,
       title: $t('gainos.workspace.nextFirstTitle'),
@@ -564,6 +584,19 @@ const nextAction = computed(() => {
   }
   if (!profileApproved.value) {
     if (pendingFactCount.value > 0) {
+      if (!canReviewClaims.value) {
+        return {
+          kicker,
+          title: $t('gainosOb.setup.suggestionStatusPending'),
+          desc: $t('gainos.workspace.nextFactsNoneDesc'),
+          action: canUploadMaterials.value
+            ? $t('gainosOb.setup.uploadMaterials')
+            : canDraftClaims.value
+              ? $t('gainos.companies.suggestFact')
+              : $t('gainosOb.setup.goCompanyFacts'),
+          to: canUploadMaterials.value ? '/companies?tab=documents' : '/companies?tab=facts',
+        };
+      }
       return {
         kicker,
         title: $t('gainos.workspace.nextFactsTitle'),
@@ -572,6 +605,15 @@ const nextAction = computed(() => {
         }),
         action: $t('gainos.workspace.nextFactsAction'),
         to: '/companies',
+      };
+    }
+    if (!canManageCompany.value && canUploadMaterials.value) {
+      return {
+        kicker,
+        title: $t('gainos.workspace.nextFactsNoneTitle'),
+        desc: $t('gainos.workspace.nextFactsNoneDesc'),
+        action: $t('gainosOb.setup.uploadMaterials'),
+        to: '/companies?tab=documents',
       };
     }
     return {
@@ -774,36 +816,65 @@ const actionItems = computed<CockpitAction[]>(() => {
   }
 
   if (companies.value.length === 0) {
-    add({
-      actionLabel: $t('gainos.workspace.nextFirstAction'),
-      detail: $t('gainos.workspace.nextFirstDesc'),
-      key: 'company',
-      title: $t('gainos.workspace.nextFirstTitle'),
-      to: '/companies',
-      urgency: 0,
-    });
+    add(
+      canManageCompany.value
+        ? {
+            actionLabel: $t('gainos.workspace.nextFirstAction'),
+            detail: $t('gainos.workspace.nextFirstDesc'),
+            key: 'company',
+            title: $t('gainos.workspace.nextFirstTitle'),
+            to: '/companies',
+            urgency: 0,
+          }
+        : {
+            actionLabel: $t('gainosOb.setup.memberSuggestBtn'),
+            detail: $t('gainosOb.setup.member'),
+            key: 'company',
+            title: $t('gainosOb.setup.memberSuggestTitle'),
+            to: canSuggestCompany.value ? '/workspace?setup=1' : '/companies',
+            urgency: 0,
+          },
+    );
     return items;
   }
 
   if (!profileApproved.value) {
     if (pendingFactCount.value > 0) {
-      add({
-        actionLabel: $t('gainos.workspace.nextFactsAction'),
-        detail: $t('gainos.workspace.nextFactsDesc', {
-          count: pendingFactCount.value,
-        }),
-        key: 'facts',
-        title: $t('gainos.workspace.nextFactsTitle'),
-        to: '/companies',
-        urgency: 0,
-      });
+      add(
+        canReviewClaims.value
+          ? {
+              actionLabel: $t('gainos.workspace.nextFactsAction'),
+              detail: $t('gainos.workspace.nextFactsDesc', {
+                count: pendingFactCount.value,
+              }),
+              key: 'facts',
+              title: $t('gainos.workspace.nextFactsTitle'),
+              to: '/companies',
+              urgency: 0,
+            }
+          : {
+              actionLabel: canUploadMaterials.value
+                ? $t('gainosOb.setup.uploadMaterials')
+                : canDraftClaims.value
+                  ? $t('gainos.companies.suggestFact')
+                  : $t('gainosOb.setup.goCompanyFacts'),
+              detail: $t('gainos.workspace.nextFactsNoneDesc'),
+              key: 'facts',
+              title: $t('gainosOb.setup.suggestionStatusPending'),
+              to: canUploadMaterials.value ? '/companies?tab=documents' : '/companies?tab=facts',
+              urgency: 0,
+            },
+      );
     } else {
       add({
-        actionLabel: $t('gainos.workspace.nextFactsNoneAction'),
+        actionLabel:
+          !canManageCompany.value && canUploadMaterials.value
+            ? $t('gainosOb.setup.uploadMaterials')
+            : $t('gainos.workspace.nextFactsNoneAction'),
         detail: $t('gainos.workspace.nextFactsNoneDesc'),
         key: 'facts-none',
         title: $t('gainos.workspace.nextFactsNoneTitle'),
-        to: '/companies',
+        to: !canManageCompany.value && canUploadMaterials.value ? '/companies?tab=documents' : '/companies',
         urgency: 1,
       });
     }
@@ -1409,6 +1480,7 @@ async function load(): Promise<void> {
         gainosApi.icps(),
         gainosApi.notifications(),
         gainosApi.members(),
+        ensureWorkspaceAccess(),
       ]);
 
     if (sessionRes.status === 'fulfilled') {

@@ -43,27 +43,33 @@ const createQuoteSchema = z.strictObject({
   channelAccountId: uuid.optional(),
   recipientBindingHash: z.string().regex(/^[0-9a-f]{64}$/),
   modelOrOfferingRefs: z.array(safeText(160)).max(20).default([]),
-  quantityTerms: z.strictObject({
-    min: decimalString,
-    max: decimalString.optional(),
-    unit: safeText(32),
-    note: safeText(200).optional(),
-  }),
-  currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/),
-  priceTerms: z.strictObject({
-    unitPrice: decimalString,
-    totalPrice: decimalString.optional(),
-    basis: safeText(120).optional(),
-    note: safeText(300).optional(),
-  }),
-  incoterm: safeText(40),
-  namedPlace: safeText(160),
-  leadTimeTerms: z.strictObject({
-    value: z.number().int().positive().max(3650),
-    unit: z.enum(['days', 'business_days', 'weeks']),
-    startEvent: safeText(120),
-  }),
-  paymentTerms: safeText(300),
+  quantityTerms: z
+    .strictObject({
+      min: decimalString,
+      max: decimalString.optional(),
+      unit: safeText(32),
+      note: safeText(200).optional(),
+    })
+    .optional(),
+  currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
+  priceTerms: z
+    .strictObject({
+      unitPrice: decimalString,
+      totalPrice: decimalString.optional(),
+      basis: safeText(120).optional(),
+      note: safeText(300).optional(),
+    })
+    .optional(),
+  incoterm: safeText(40).optional(),
+  namedPlace: safeText(160).optional(),
+  leadTimeTerms: z
+    .strictObject({
+      value: z.number().int().positive().max(3650),
+      unit: z.enum(['days', 'business_days', 'weeks']),
+      startEvent: safeText(120),
+    })
+    .optional(),
+  paymentTerms: safeText(300).optional(),
   validUntil: z.iso.datetime({ offset: true }),
   specialDiscount: z.boolean().default(false),
   specialDiscountReason: safeText(300).optional(),
@@ -116,13 +122,111 @@ const ALLOWED_QUOTE_MIME_TYPES = new Set([
   'text/csv',
 ]);
 
+const COMMERCIAL_TERM_KEYS = [
+  'quantityTerms',
+  'currency',
+  'priceTerms',
+  'incoterm',
+  'namedPlace',
+  'leadTimeTerms',
+  'paymentTerms',
+] as const;
+
+type StructuredQuantityTerms = { min: string; max?: string; unit: string; note?: string };
+type StructuredPriceTerms = { unitPrice: string; totalPrice?: string; basis?: string; note?: string };
+type StructuredLeadTimeTerms = { value: number; unit: 'days' | 'business_days' | 'weeks'; startEvent: string };
+
+function isValidDecimalString(value: unknown): value is string {
+  return typeof value === 'string' && /^\d+(?:\.\d{1,6})?$/.test(value.trim());
+}
+
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function hasValidQuantityTerms(raw: unknown): raw is StructuredQuantityTerms {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const q = raw as Record<string, unknown>;
+  return (
+    isValidDecimalString(q.min) &&
+    isNonEmptyText(q.unit) &&
+    (q.max === undefined || isValidDecimalString(q.max))
+  );
+}
+
+function hasValidPriceTerms(raw: unknown): raw is StructuredPriceTerms {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    isValidDecimalString(p.unitPrice) &&
+    (p.totalPrice === undefined || isValidDecimalString(p.totalPrice))
+  );
+}
+
+function hasValidLeadTimeTerms(raw: unknown): raw is StructuredLeadTimeTerms {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const l = raw as Record<string, unknown>;
+  return (
+    typeof l.value === 'number' &&
+    Number.isInteger(l.value) &&
+    l.value > 0 &&
+    l.value <= 3650 &&
+    (l.unit === 'days' || l.unit === 'business_days' || l.unit === 'weeks') &&
+    isNonEmptyText(l.startEvent)
+  );
+}
+
+function listMissingCommercialTerms(source: {
+  quantityTerms?: unknown;
+  currency?: unknown;
+  priceTerms?: unknown;
+  incoterm?: unknown;
+  namedPlace?: unknown;
+  leadTimeTerms?: unknown;
+  paymentTerms?: unknown;
+}): string[] {
+  const missingFields: string[] = [];
+  if (!hasValidQuantityTerms(source.quantityTerms)) missingFields.push('数量条款');
+  if (typeof source.currency !== 'string' || !/^[A-Z]{3}$/.test(source.currency)) missingFields.push('币种');
+  if (!hasValidPriceTerms(source.priceTerms)) missingFields.push('价格条款');
+  if (!isNonEmptyText(source.incoterm)) missingFields.push('贸易条款');
+  if (!isNonEmptyText(source.namedPlace)) missingFields.push('交货地点');
+  if (!hasValidLeadTimeTerms(source.leadTimeTerms)) missingFields.push('交期条款');
+  if (!isNonEmptyText(source.paymentTerms)) missingFields.push('付款方式');
+  return missingFields;
+}
+
+function requireCompleteCommercialTerms(quote: Record<string, unknown>): void {
+  const hasTermColumn = COMMERCIAL_TERM_KEYS.some((key) =>
+    Object.prototype.hasOwnProperty.call(quote, key),
+  );
+  if (!hasTermColumn) return;
+  const missingFields = listMissingCommercialTerms(quote);
+  if (missingFields.length > 0) {
+    conflict(
+      'WHATSAPP_QUOTE_PENDING_FIELDS',
+      `报价缺少完整商业条款（${missingFields.join('、')}），请补齐条款并新建版本后再确认或批准`,
+    );
+  }
+}
+
 function requireQuoteModel(refs: unknown): void {
   if (!Array.isArray(refs) || !refs.some((ref) => typeof ref === 'string' && ref.trim().length > 0)) {
     conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '确认报价前请补充型号或产品，信息待核时可先保存草稿');
   }
 }
 
-function buildDefaultQuoteSummary(input: z.infer<typeof createQuoteSchema>): string {
+function buildDefaultQuoteSummary(input: {
+  modelOrOfferingRefs: string[];
+  quantityTerms: StructuredQuantityTerms;
+  currency: string;
+  priceTerms: StructuredPriceTerms;
+  incoterm: string;
+  namedPlace: string;
+  leadTimeTerms: StructuredLeadTimeTerms;
+  paymentTerms: string;
+  validUntil: string;
+}): string {
   const models = input.modelOrOfferingRefs.length > 0 ? input.modelOrOfferingRefs.join(', ') : '指定型号';
   const qty = input.quantityTerms.max
     ? `${input.quantityTerms.min}-${input.quantityTerms.max} ${input.quantityTerms.unit}`
@@ -289,63 +393,67 @@ export class PurchaseQuoteService {
       const nowMs = Date.now();
       return {
         canApproveSpecialDiscount: member.admin,
-        quotes: visible.map((q) => ({
-          id: q.id,
-          quoteId: q.quoteId,
-          revision: q.revision,
-          projectId: q.projectId,
-          projectTitle: q.project.title,
-          projectState: q.project.state,
-          sellerCompanyId: q.sellerCompanyId,
-          buyerId: q.buyerId,
-          buyerName: q.buyer.name,
-          conversationId: q.conversationId,
-          channelAccountId: q.channelAccountId,
-          recipientBindingHash: q.recipientBindingHash,
-          modelOrOfferingRefs: q.modelOrOfferingRefs,
-          quantityTerms: q.quantityTerms,
-          currency: q.currency,
-          priceTerms: q.priceTerms,
-          incoterm: q.incoterm,
-          namedPlace: q.namedPlace,
-          leadTimeTerms: q.leadTimeTerms,
-          paymentTerms: q.paymentTerms,
-          validUntil: q.validUntil.toISOString(),
-          expired: q.validUntil.getTime() <= nowMs,
-          specialDiscount: q.specialDiscount,
-          specialDiscountReason: q.specialDiscountReason,
-          pendingFields: q.pendingFields,
-          renderedSummary: q.renderedSummary,
-          status: q.status,
-          supersededById: q.supersededById,
-          createdByMembershipId: q.createdByMembershipId,
-          confirmedAt: q.confirmedAt?.toISOString() ?? null,
-          approvedAt: q.approvedAt?.toISOString() ?? null,
-          revokedAt: q.revokedAt?.toISOString() ?? null,
-          revokeReason: q.revokeReason,
-          createdAt: q.createdAt.toISOString(),
-          attachments: q.attachments.map((a) => ({
-            id: a.id,
-            ordinal: a.ordinal,
-            filename: a.originalFilename,
-            mimeType: a.verifiedMimeType,
-            byteLength: a.byteLength,
-            sha256: a.sha256,
-          })),
-          dispatches: q.dispatches.map((d) => ({
-            id: d.id,
-            state: d.state,
-            channelCommandId: d.channelCommandId,
-            deliveryItems: d.deliveryItemsJson,
-            lastFailureCode: d.lastFailureCode,
-            lastObservedAt: d.lastObservedAt?.toISOString() ?? null,
-            deviceSubmittedAt: d.deviceSubmittedAt?.toISOString() ?? null,
-            customerConfirmedAt: d.customerConfirmedAt?.toISOString() ?? null,
-            purchaseEventId: d.purchaseEventId,
-            externalChannelNote: d.externalChannelNote,
-            createdAt: d.createdAt.toISOString(),
-          })),
-        })),
+        quotes: visible.map((q) => {
+          const termsComplete = listMissingCommercialTerms(q).length === 0;
+          return {
+            id: q.id,
+            quoteId: q.quoteId,
+            revision: q.revision,
+            projectId: q.projectId,
+            projectTitle: q.project.title,
+            projectState: q.project.state,
+            sellerCompanyId: q.sellerCompanyId,
+            buyerId: q.buyerId,
+            buyerName: q.buyer.name,
+            conversationId: q.conversationId,
+            channelAccountId: q.channelAccountId,
+            recipientBindingHash: q.recipientBindingHash,
+            termsComplete,
+            modelOrOfferingRefs: q.modelOrOfferingRefs,
+            quantityTerms: hasValidQuantityTerms(q.quantityTerms) ? q.quantityTerms : null,
+            currency: q.currency ?? null,
+            priceTerms: hasValidPriceTerms(q.priceTerms) ? q.priceTerms : {},
+            incoterm: q.incoterm ?? null,
+            namedPlace: q.namedPlace ?? null,
+            leadTimeTerms: hasValidLeadTimeTerms(q.leadTimeTerms) ? q.leadTimeTerms : null,
+            paymentTerms: q.paymentTerms ?? null,
+            validUntil: q.validUntil.toISOString(),
+            expired: q.validUntil.getTime() <= nowMs,
+            specialDiscount: q.specialDiscount,
+            specialDiscountReason: q.specialDiscountReason,
+            pendingFields: Array.isArray(q.pendingFields) ? q.pendingFields : [],
+            renderedSummary: q.renderedSummary,
+            status: q.status,
+            supersededById: q.supersededById,
+            createdByMembershipId: q.createdByMembershipId,
+            confirmedAt: q.confirmedAt?.toISOString() ?? null,
+            approvedAt: q.approvedAt?.toISOString() ?? null,
+            revokedAt: q.revokedAt?.toISOString() ?? null,
+            revokeReason: q.revokeReason,
+            createdAt: q.createdAt.toISOString(),
+            attachments: q.attachments.map((a) => ({
+              id: a.id,
+              ordinal: a.ordinal,
+              filename: a.originalFilename,
+              mimeType: a.verifiedMimeType,
+              byteLength: a.byteLength,
+              sha256: a.sha256,
+            })),
+            dispatches: q.dispatches.map((d) => ({
+              id: d.id,
+              state: d.state,
+              channelCommandId: d.channelCommandId,
+              deliveryItems: d.deliveryItemsJson,
+              lastFailureCode: d.lastFailureCode,
+              lastObservedAt: d.lastObservedAt?.toISOString() ?? null,
+              deviceSubmittedAt: d.deviceSubmittedAt?.toISOString() ?? null,
+              customerConfirmedAt: d.customerConfirmedAt?.toISOString() ?? null,
+              purchaseEventId: d.purchaseEventId,
+              externalChannelNote: d.externalChannelNote,
+              createdAt: d.createdAt.toISOString(),
+            })),
+          };
+        }),
       };
     });
   }
@@ -354,15 +462,31 @@ export class PurchaseQuoteService {
     const parsed = createQuoteSchema.safeParse(raw);
     if (!parsed.success) invalid();
     const input = parsed.data;
-    if (input.confirmImmediately) requireQuoteModel(input.modelOrOfferingRefs);
+    const missingTerms = listMissingCommercialTerms(input);
+    const termsComplete = missingTerms.length === 0;
+    if (!termsComplete && input.attachments.length === 0) {
+      conflict(
+        'WHATSAPP_QUOTE_TERMS_OR_ATTACHMENT_REQUIRED',
+        '请填写完整结构化报价条款，或至少上传 1 份报价文件以保存文件草稿',
+      );
+    }
+    if (input.confirmImmediately) {
+      if (!termsComplete) {
+        conflict(
+          'WHATSAPP_QUOTE_PENDING_FIELDS',
+          `仅含报价文件的草稿缺少待确认商业条款（${missingTerms.join('、')}），只能保存草稿，补齐条款后再确认或提交审批`,
+        );
+      }
+      requireQuoteModel(input.modelOrOfferingRefs);
+    }
     const validUntil = new Date(input.validUntil);
     if (Number.isNaN(validUntil.getTime()) || validUntil.getTime() <= Date.now()) {
       conflict('WHATSAPP_QUOTE_INVALID_VALIDITY', '报价有效期必须晚于当前时间');
     }
 
-    // 解码并经魔数校验报价附件（加密存储于主库隔离域，绝不进入通用资料库）
+    // 解码并经魔数校验报价附件（加密与写入在租户事务权限校验后执行，绝不进入通用资料库）
     let totalBytes = 0;
-    const preparedAttachments = input.attachments.map((att, ordinal) => {
+    const validatedAttachments = input.attachments.map((att, ordinal) => {
       const bytes = Buffer.from(att.contentBase64, 'base64');
       if (bytes.length === 0 || bytes.length > MAX_QUOTE_ATTACHMENT_BYTES) {
         conflict('WHATSAPP_QUOTE_ATTACHMENT_SIZE_INVALID', '单个报价附件须小于 10 MiB 且不能为空');
@@ -379,29 +503,53 @@ export class PurchaseQuoteService {
         conflict('WHATSAPP_QUOTE_ATTACHMENT_SIZE_INVALID', '单次报价附件总大小不能超过 20 MiB');
       }
       const sha256 = createHash('sha256').update(bytes).digest('hex');
-      const { ciphertext } = this.crypto.encryptSecret(
-        ctx.workspaceId,
-        bytes.toString('base64'),
-        QUOTE_ATTACHMENT_PURPOSE,
-      );
       return {
         ordinal,
         originalFilename: inspected.filename,
         verifiedMimeType: inspected.mimeType,
         byteLength: bytes.length,
         sha256,
-        contentCiphertext: ciphertext,
+        bytesBase64: bytes.toString('base64'),
       };
     });
 
-    // P0-03：服务端根据结构化条款确定性生成权威报价正文，防止可编辑摘要与结构化价格/交期/条款脱节
-    const canonicalSummary = buildDefaultQuoteSummary(input);
+    const effectivePendingFields = termsComplete
+      ? Array.from(new Set(input.pendingFields))
+      : Array.from(
+          new Set([
+            ...input.pendingFields,
+            ...missingTerms,
+            ...(input.modelOrOfferingRefs.length === 0 ? ['型号或产品'] : []),
+          ]),
+        );
+
+    // P0-03：仅当结构化条款完整时由服务端确定性生成报价正文；仅文件草稿绝不伪造条款摘要
+    const canonicalSummary = termsComplete
+      ? buildDefaultQuoteSummary({
+          modelOrOfferingRefs: input.modelOrOfferingRefs,
+          quantityTerms: input.quantityTerms!,
+          currency: input.currency!,
+          priceTerms: input.priceTerms!,
+          incoterm: input.incoterm!,
+          namedPlace: input.namedPlace!,
+          leadTimeTerms: input.leadTimeTerms!,
+          paymentTerms: input.paymentTerms!,
+          validUntil: input.validUntil,
+        })
+      : '';
     const customNote = input.renderedSummary.trim();
     const noteAnalysis = customNote
-      ? analyzeWhatsappText(customNote, { attachmentCount: preparedAttachments.length })
+      ? analyzeWhatsappText(customNote, { attachmentCount: validatedAttachments.length })
       : null;
     if (customNote && customNote !== canonicalSummary) {
-      if (noteAnalysis?.hasCommercialCommitment && !input.specialDiscount) {
+      if (!termsComplete) {
+        if (noteAnalysis?.hasCommercialCommitment || noteAnalysis?.hasCertificationClaim) {
+          conflict(
+            'WHATSAPP_QUOTE_SUMMARY_DRIFT',
+            '仅文件草稿的备注不得填写未经结构化确认的价格、交期或认证声明，请补齐结构化条款后再新建版本。',
+          );
+        }
+      } else if (noteAnalysis?.hasCommercialCommitment && !input.specialDiscount) {
         // 如果附注额外写了与结构化条款不同的商业/价格/交期表述，检查是否已被规范条款包含
         const extraLines = customNote
           .normalize('NFKC')
@@ -410,7 +558,7 @@ export class PurchaseQuoteService {
           .filter((l) => l && !canonicalSummary.includes(l));
         if (extraLines.length > 0) {
           const extraAnalysis = analyzeWhatsappText(extraLines.join('\n'), {
-            attachmentCount: preparedAttachments.length,
+            attachmentCount: validatedAttachments.length,
           });
           if (extraAnalysis.hasCommercialCommitment || extraAnalysis.hasCertificationClaim) {
             conflict(
@@ -425,27 +573,27 @@ export class PurchaseQuoteService {
     const effectiveSpecialDiscount =
       input.specialDiscount ||
       Boolean(noteAnalysis?.hasSpecialDiscount) ||
-      Boolean(input.priceTerms.note && analyzeWhatsappText(input.priceTerms.note).hasSpecialDiscount);
+      Boolean(input.priceTerms?.note && analyzeWhatsappText(input.priceTerms.note).hasSpecialDiscount);
     if (effectiveSpecialDiscount && !input.specialDiscountReason?.trim() && input.specialDiscount) {
       conflict('WHATSAPP_SPECIAL_DISCOUNT_REASON_REQUIRED', '特价或特殊折扣报价须说明申请原因');
     }
 
     const termsDigest = digest({
       modelOrOfferingRefs: input.modelOrOfferingRefs,
-      quantityTerms: input.quantityTerms,
-      currency: input.currency,
-      priceTerms: input.priceTerms,
-      incoterm: input.incoterm,
-      namedPlace: input.namedPlace,
-      leadTimeTerms: input.leadTimeTerms,
-      paymentTerms: input.paymentTerms,
+      quantityTerms: input.quantityTerms ?? null,
+      currency: input.currency ?? null,
+      priceTerms: input.priceTerms ?? null,
+      incoterm: input.incoterm ?? null,
+      namedPlace: input.namedPlace ?? null,
+      leadTimeTerms: input.leadTimeTerms ?? null,
+      paymentTerms: input.paymentTerms ?? null,
       validUntil: validUntil.toISOString(),
       specialDiscount: effectiveSpecialDiscount,
-      pendingFields: input.pendingFields,
+      pendingFields: effectivePendingFields,
       renderedSummary,
     });
     const attachmentManifestDigest = digest(
-      preparedAttachments.map((a) => ({
+      validatedAttachments.map((a) => ({
         ordinal: a.ordinal,
         filename: a.originalFilename,
         mime: a.verifiedMimeType,
@@ -510,8 +658,8 @@ export class PurchaseQuoteService {
 
       const now = new Date();
       let initialStatus: 'draft' | 'confirmed' | 'pending_approval' = 'draft';
-      if (input.confirmImmediately) {
-        if (input.pendingFields.length > 0) {
+      if (termsComplete && input.confirmImmediately) {
+        if (effectivePendingFields.length > 0) {
           conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '存在待确认条款时只能保存草稿，无法直接确认生效');
         }
         initialStatus = effectiveSpecialDiscount ? 'pending_approval' : 'confirmed';
@@ -529,17 +677,17 @@ export class PurchaseQuoteService {
           channelAccountId: input.channelAccountId ?? null,
           recipientBindingHash: input.recipientBindingHash,
           modelOrOfferingRefs: input.modelOrOfferingRefs,
-          quantityTerms: input.quantityTerms,
-          currency: input.currency,
-          priceTerms: input.priceTerms,
-          incoterm: input.incoterm,
-          namedPlace: input.namedPlace,
-          leadTimeTerms: input.leadTimeTerms,
-          paymentTerms: input.paymentTerms,
+          ...(input.quantityTerms ? { quantityTerms: input.quantityTerms } : {}),
+          currency: input.currency ?? null,
+          ...(input.priceTerms ? { priceTerms: input.priceTerms } : {}),
+          incoterm: input.incoterm ?? null,
+          namedPlace: input.namedPlace ?? null,
+          ...(input.leadTimeTerms ? { leadTimeTerms: input.leadTimeTerms } : {}),
+          paymentTerms: input.paymentTerms ?? null,
           validUntil,
           specialDiscount: effectiveSpecialDiscount,
           specialDiscountReason: input.specialDiscountReason ?? null,
-          pendingFields: input.pendingFields,
+          pendingFields: effectivePendingFields,
           renderedSummary,
           termsDigest,
           attachmentManifestDigest,
@@ -550,13 +698,26 @@ export class PurchaseQuoteService {
         },
       });
 
-      if (preparedAttachments.length > 0) {
-        await tx.purchaseQuoteAttachment.createMany({
-          data: preparedAttachments.map((att) => ({
+      if (validatedAttachments.length > 0) {
+        const encryptedAttachments = validatedAttachments.map((att) => {
+          const { ciphertext } = this.crypto.encryptSecret(
+            ctx.workspaceId,
+            att.bytesBase64,
+            QUOTE_ATTACHMENT_PURPOSE,
+          );
+          return {
             workspaceId: ctx.workspaceId,
             quoteVersionId: created.id,
-            ...att,
-          })),
+            ordinal: att.ordinal,
+            originalFilename: att.originalFilename,
+            verifiedMimeType: att.verifiedMimeType,
+            byteLength: att.byteLength,
+            sha256: att.sha256,
+            contentCiphertext: ciphertext,
+          };
+        });
+        await tx.purchaseQuoteAttachment.createMany({
+          data: encryptedAttachments,
         });
       }
 
@@ -577,6 +738,7 @@ export class PurchaseQuoteService {
         quoteId,
         revision,
         currency: created.currency,
+        termsComplete,
         specialDiscount: effectiveSpecialDiscount,
         status: initialStatus,
       });
@@ -586,10 +748,12 @@ export class PurchaseQuoteService {
         quoteId: created.quoteId,
         revision: created.revision,
         status: created.status,
+        termsComplete,
+        pendingFields: effectivePendingFields,
         specialDiscount: created.specialDiscount,
         requiresAdminApproval: effectiveSpecialDiscount && created.status !== 'approved',
         renderedSummary: created.renderedSummary,
-        attachmentCount: preparedAttachments.length,
+        attachmentCount: validatedAttachments.length,
       };
     });
   }
@@ -622,6 +786,7 @@ export class PurchaseQuoteService {
         conflict('WHATSAPP_QUOTE_EXPIRED', '该报价已过有效期，请新建版本');
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
+      requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，请补齐后新建版本再确认');
       }
@@ -700,6 +865,7 @@ export class PurchaseQuoteService {
         conflict('WHATSAPP_QUOTE_EXPIRED', '该报价已过有效期，请新建版本');
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
+      requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能批准');
       }
@@ -806,12 +972,30 @@ export class PurchaseQuoteService {
     workspaceId: string,
     quoteVersionId: string,
   ): Promise<Array<{ filename: string; mimeType: string; bytes: Buffer; sha256: string }>> {
-    const rows = await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.purchaseQuoteAttachment.findMany({
+    const rows = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId, id: quoteVersionId },
+      });
+      if (!quote) missing();
+      if (quote.status !== 'confirmed' && quote.status !== 'approved') {
+        conflict('WHATSAPP_QUOTE_NOT_CONFIRMED', '该单客报价仍处于草稿或未生效状态，禁止携带报价附件发送');
+      }
+      if (quote.specialDiscount && quote.status !== 'approved') {
+        conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价需管理员批准后才可发送附件');
+      }
+      if (quote.validUntil.getTime() <= Date.now()) {
+        conflict('WHATSAPP_QUOTE_EXPIRED', '该报价版本已过有效期，请新建修订版本后再发送');
+      }
+      requireQuoteModel(quote.modelOrOfferingRefs);
+      requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
+      if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
+        conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '该报价版本仍有未确认条款，禁止携带报价附件发送');
+      }
+      return tx.purchaseQuoteAttachment.findMany({
         where: { workspaceId, quoteVersionId },
         orderBy: { ordinal: 'asc' },
-      }),
-    );
+      });
+    });
     return rows.map((row) => {
       const base64 = this.crypto.decryptSecret(
         workspaceId,
@@ -895,6 +1079,11 @@ export class PurchaseQuoteService {
       if (!this.canWriteProject(actor, quote.project)) forbidden();
       if (quote.status !== 'confirmed' && quote.status !== 'approved') {
         conflict('WHATSAPP_QUOTE_NOT_CONFIRMED', '仅已确认或已批准的报价版本可补记外部发送');
+      }
+      requireQuoteModel(quote.modelOrOfferingRefs);
+      requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
+      if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
+        conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能补记外部发送');
       }
       if (input.conversationId && input.conversationId !== quote.conversationId) {
         conflict('WHATSAPP_QUOTE_RECIPIENT_MISMATCH', '外部补记会话与报价绑定会话不一致');
@@ -1169,6 +1358,9 @@ export class PurchaseQuoteService {
               quoteVersionId: quote.id,
               dueAt,
               timeZone: input.reminder.timeZone,
+              originalDueAt: dueAt,
+              originalTimeZone: input.reminder.timeZone,
+              rescheduleHistory: [],
               note: input.reminder.note,
               commandId: input.reminder.commandId,
             },

@@ -62,8 +62,8 @@ export class ChannelAssetService {
     const limit = kind === 'image' ? P0_PUBLISH_IMAGE_BYTES : MAX_PUBLISH_VIDEO_BYTES;
     if (byteLength > limit) {
       throw assetError(413, 'ASSET_SIZE_EXCEEDED', kind === 'image'
-        ? '图片超过 Facebook 单图字节上限'
-        : '视频超过首批 100,000,000 字节上限');
+        ? '图片超过 10,000,000 字节单图上传上限'
+        : '视频超过 100,000,000 字节单视频上限');
     }
     const row = await this.database(() => this.repository.declare(workspaceId, {
       kind, mimeType: declaredMime, byteLength, sha256Hex,

@@ -183,7 +183,9 @@ async function load(qualifiedLeadId?: string, first = false) {
         preferred &&
           (preferred.email?.trim() || preferred.contactRef?.trim() || preferred.contactPointId?.trim()),
       );
-      if (hasPreferred && preferred) {
+      if (preferred?.requireManualSelection) {
+        preferredRecipientMismatch.value = true;
+      } else if (hasPreferred && preferred) {
         const matchedIndex = matchPreferredRecipientIndex(data.candidates, preferred);
         if (matchedIndex >= 0) {
           choose(matchedIndex);

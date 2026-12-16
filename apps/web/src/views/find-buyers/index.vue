@@ -105,6 +105,10 @@ const selectedCreateOfferingIds = ref<string[]>([]);
 const offeringsCheckError = ref(false);
 const createTargetMarkets = ref('');
 const createBuyerRoles = ref<string[]>([]);
+const createStrictBuyerRoles = ref(false);
+watch(createBuyerRoles, (roles) => {
+  if (!roles.length) createStrictBuyerRoles.value = false;
+}, { flush: 'sync' });
 const createScenario = ref<'' | ProcurementScenarioCode>('');
 const createComtradeBundle = ref<ComtradeRecommendationBundle | null>(null);
 const createComtradeLoading = ref(false);
@@ -626,14 +630,16 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
   if (claims.status === 'fulfilled') {
     const data = claims.value;
     const rows = Array.isArray(data) ? data : ((data as unknown as { data?: unknown[] })?.data ?? []);
-    approvedClaimCount.value = rows.length;
+    approvedClaimCount.value = rows.filter(row => !!row && typeof row === 'object' &&
+      !('requiresTypeReview' in row && row.requiresTypeReview === true)).length;
   } else {
     claimsCheckError.value = failureText(claims.reason).title;
   }
   if (pendingClaims.status === 'fulfilled') {
     const data = pendingClaims.value;
     const rows = Array.isArray(data) ? data : ((data as unknown as { data?: unknown[] })?.data ?? []);
-    pendingClaimCount.value = rows.length;
+    pendingClaimCount.value = rows.filter(row => !!row && typeof row === 'object' &&
+      !('requiresTypeReview' in row && row.requiresTypeReview === true)).length;
   }
   if (offerings.status === 'fulfilled' && Array.isArray(offerings.value)) {
     createOfferings.value = offerings.value;
@@ -811,7 +817,7 @@ async function quickApproveOnboardingFacts(): Promise<void> {
   try {
     await gainosApi.synthesizeClaimDrafts(selectedCompanyId.value).catch(() => undefined);
     const pending = await gainosApi.claims(selectedCompanyId.value, 'NEEDS_REVIEW');
-    const rows = Array.isArray(pending) ? pending : [];
+    const rows = Array.isArray(pending) ? pending.filter(claim => claim.requiresTypeReview !== true) : [];
     let approved = 0;
     let lastApproveError: unknown = null;
     for (const claim of rows.slice(0, 12)) {
@@ -854,6 +860,7 @@ async function createIcp(): Promise<void> {
       ...(createName.value.trim() ? { name: createName.value.trim() } : {}),
       ...(productLines.length > 0 ? { productLines } : {}),
       ...(createBuyerRoles.value.length > 0 ? { buyerRoles: [...createBuyerRoles.value] } : {}),
+      ...(createBuyerRoles.value.length && createStrictBuyerRoles.value ? { strictBuyerRoles: true } : {}),
       ...(createScenario.value ? { procurementScenario: createScenario.value } : {}),
     });
     createOpen.value = false;
@@ -1139,12 +1146,19 @@ function roleValues(raw: unknown): string[] {
     typeof value === 'string' && !!value.trim()).map(value => value.trim()))];
 }
 
+const strictBuyerRoles = computed(() => {
+  const scope = selected.value?.companyAttributes?.product_scope;
+  return !!scope && typeof scope === 'object' && 'strictBuyerRoles' in scope && scope.strictBuyerRoles === true;
+});
+
 const companyTypes = computed(() => {
   const attributes = selected.value?.companyAttributes;
   const buyer = attributes?.buyer_spec ?? attributes?.buyerSpec;
   const spec = buyer && typeof buyer === 'object' && !Array.isArray(buyer)
     ? buyer as Record<string, unknown> : {};
-  const selectedRoles = roleValues(spec.selected_roles);
+  const frozen = attributes?.product_scope;
+  const selectedRoles = roleValues(strictBuyerRoles.value && frozen && typeof frozen === 'object' &&
+    'selectedBuyerRoles' in frozen ? frozen.selectedBuyerRoles : spec.selected_roles);
   // A legacy profile can have just a trade side. Keep it visible for review, without
   // presenting the old inferred distributor default as an explicit user choice.
   let roles = selectedRoles;
@@ -1469,7 +1483,9 @@ onMounted(() => {
                   </div>
                   <div>
                     <dt>{{ $t('gainosBuyerJourney.profile.companyType') }}</dt>
-                    <dd>{{ companyTypes.join($t('gainosBuyerJourney.profile.listSeparator')) || $t('gainosBuyerJourney.profile.notSpecified') }}</dd>
+                    <dd>
+                      <Tag v-if="strictBuyerRoles">{{ $t('gainos.findBuyers.strictBuyerRolesBadge') }}</Tag>
+                      {{ companyTypes.join($t('gainosBuyerJourney.profile.listSeparator')) || $t('gainosBuyerJourney.profile.notSpecified') }}</dd>
                   </div>
                   <div>
                     <dt>{{ $t('gainosBuyerJourney.profile.exclusions') }}</dt>
@@ -1513,7 +1529,9 @@ onMounted(() => {
                   <div><dt>{{ $t('gainos.findBuyers.targetMarkets') }}</dt><dd>{{ marketText }}</dd></div>
                   <div v-if="companyTypes.length">
                     <dt>{{ $t('gainosBuyerJourney.profile.companyType') }}</dt>
-                    <dd>{{ companyTypes.join($t('gainosBuyerJourney.profile.listSeparator')) }}</dd>
+                    <dd>
+                      <Tag v-if="strictBuyerRoles">{{ $t('gainos.findBuyers.strictBuyerRolesBadge') }}</Tag>
+                      {{ companyTypes.join($t('gainosBuyerJourney.profile.listSeparator')) }}</dd>
                   </div>
                   <div v-for="item in matchingAttributes(selected)" :key="item.key"><dt>{{ item.key }}</dt><dd>{{ item.value }}</dd></div>
                   <div v-if="selected.painPoints?.length">
@@ -1928,6 +1946,14 @@ onMounted(() => {
               {{ createBuyerRoles.includes(role) ? '✓' : '+' }} {{ $t(`gainos.threeLayer.role.${role}`) }}
             </button>
           </div>
+          <Checkbox
+            v-model:checked="createStrictBuyerRoles"
+            :disabled="!createBuyerRoles.length || creating"
+            data-gs="icp-create-roles-only"
+          >
+            {{ $t('gainos.findBuyers.strictBuyerRoles') }}
+          </Checkbox>
+          <p v-if="createStrictBuyerRoles" class="fb-muted">{{ $t('gainos.findBuyers.strictBuyerRolesHint') }}</p>
         </div>
         <label v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ $t('gainos.findBuyers.createScenario') }}</span>

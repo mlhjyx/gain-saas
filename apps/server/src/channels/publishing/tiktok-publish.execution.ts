@@ -4,7 +4,8 @@ import { destinationPurpose } from '../accounts/channel-account.models.js';
 import { isPublishImageMime } from '../assets/publish-asset-media.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import {
-  inferPublishForm, TIKTOK_PRIVACY_LEVELS, tiktokPublishDefinition, type PlatformOptions, type TikTokPrivacyLevel,
+  inferPublishForm, MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS, TIKTOK_PRIVACY_LEVELS, tiktokPublishDefinition,
+  type PlatformOptions, type TikTokPrivacyLevel,
 } from './publish-batch-policy.js';
 import {
   containsInboxFallback, invalidResult, platformResult, preparedFailure, rejected, safeString,
@@ -129,6 +130,10 @@ export class TikTokPublishExecution implements PublishExecution {
           }
         },
       };
+    }
+
+    if (form === 'tiktok_images' && work.body.length > MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS) {
+      throw new PublishPreparationError('PLATFORM_CONSTRAINT_REJECTED', 'failed');
     }
 
     const fields = {

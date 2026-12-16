@@ -4,6 +4,7 @@ import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router';
 
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { deepFailureText, websiteKey } from '#/utils/deep-analysis';
@@ -37,6 +38,7 @@ import GsToolbar from '#/components/gainos/ui/gs-toolbar.vue';
 import MarketCandidatesPanel from './market-candidates/market-candidates-panel.vue';
 import ProfileSuggestionsModal from './profile-suggestions-modal.vue';
 import ProductEditor from './product-editor.vue';
+import WebsiteTypeReview from './website-type-review.vue';
 import ContentEvidence from './content-evidence.vue';
 
 import {
@@ -138,6 +140,7 @@ const STATUS_KEY: Record<string, string> = {
 
 const CLAIM_TYPE_KEY: Record<string, string> = {
   capability: 'gainos.companies.claimType.capability',
+  moq: 'gainos.companies.claimType.moq',
   company_fact: 'gainos.companies.claimType.companyFact',
   forbidden_expression_candidate: 'gainos.companies.claimType.forbiddenExpression',
   param: 'gainos.companies.claimType.param',
@@ -602,12 +605,14 @@ function onPrimaryMenu(info: { key: number | string }): void {
 function relatedMenuItems(company: CompanyProfile): Array<{ key: string; label: string }> {
   const items: Array<{ key: string; label: string }> = [];
   if (isAdmin.value && company.status === 'DRAFT') items.push({ key: 'edit', label: profileEditLabel.value });
-  if (!isAdmin.value && company.id) {
+  if (!isAdmin.value && canSuggest.value && company.id) {
     items.push({ key: 'suggest', label: $t('gainosOb.setup.suggestProfileBtn') });
   }
   if (marketContext.value) items.push({ key: 'market', label: $t('gainos.companies.marketCandidates') });
   if (isAdmin.value && company.id) {
     items.push({ key: 'suggestions', label: $t('gainos.companies.reviewProfileSuggestions') });
+  }
+  if (canDraft.value && company.id) {
     items.push({ key: 'recompute', label: $t('gainosUi2.companies.recomputeProfile') });
   }
   if (canStartUnderstanding(company)) {
@@ -778,7 +783,13 @@ const conflictsLoading = ref(false);
 const conflictsError = ref<string | null>(null);
 const conflictBusy = ref('');
 const revokingId = ref('');
-const isAdmin = ref(false);
+const { can, ensureLoaded, isAdmin: workspaceAdmin } = useWorkspaceAccess();
+const isAdmin = computed(() => workspaceAdmin.value && can('company.manage'));
+const canReview = computed(() => isAdmin.value && can('company.claims.review'));
+const canManageDocuments = computed(() => isAdmin.value && can('company.materials.manage'));
+const canSuggest = computed(() => can('company.suggest'));
+const canUpload = computed(() => can('company.materials.upload'));
+const canDraft = computed(() => can('company.claims.draft'));
 const manualOpen = ref(false);
 const manualInput = ref<{ focus: () => void }>();
 
@@ -834,7 +845,7 @@ function documentOrigin(claim: CompanyClaim): string {
 }
 
 function claimTypeLabel(type: string): string {
-  const key = CLAIM_TYPE_KEY[type];
+  const key = Object.hasOwn(CLAIM_TYPE_KEY, type) ? CLAIM_TYPE_KEY[type] : undefined;
   if (!key) return type;
   const label = $t(key);
   return label === key ? type : label;
@@ -1242,7 +1253,7 @@ function switchClaimViewMode(mode: 'flat' | CompanyClaimGroup['groupBy']): void 
 }
 
 function groupPendingClaims(group: CompanyClaimGroup): CompanyClaim[] {
-  return group.claims.filter((c) => c.status === 'NEEDS_REVIEW');
+  return group.claims.filter((c) => c.status === 'NEEDS_REVIEW' && !c.requiresTypeReview);
 }
 
 function groupPendingNonVisualClaims(group: CompanyClaimGroup): CompanyClaim[] {
@@ -1391,13 +1402,46 @@ function toggleAllVisible(): void {
   claimActionError.value = null;
 }
 
+const websiteTypeOptions = computed(() =>
+  Object.keys(CLAIM_TYPE_KEY).map(value => ({ label: claimTypeLabel(value), value })),
+);
+
+async function approveClassifiedClaim(claim: CompanyClaim, reviewedType: string) {
+  if (!isAdmin.value || claimsRecoveryReadOnly.value || claimBusy.value || approvingGroupKey.value ||
+      !claim.requiresTypeReview || claim.status !== 'NEEDS_REVIEW' ||
+      claimsCompany.value?.id !== claim.companyId) return;
+  const epoch = claimsEpoch;
+  claimBusy.value = 'approve';
+  claimNotice.value = null;
+  claimActionError.value = null;
+  try {
+    await gainosApi.approveClaim(claim.id, claim.version, { reviewedType, silentErrorToast: true });
+    if (epoch !== claimsEpoch) return;
+    await Promise.all([loadClaims(true), loadClaimGroups(true)]);
+    if (epoch !== claimsEpoch) return;
+    claimNotice.value = $t('gainos.companies.claimsApproved', { count: 1 });
+    void load(true);
+    notifyChainChanged();
+  } catch (error) {
+    if (epoch === claimsEpoch) claimActionError.value = failureText(error).title;
+  } finally {
+    claimBusy.value = null;
+  }
+}
+
 async function reviewSelected(action: 'approve' | 'reject'): Promise<void> {
   if (claimBusy.value || selectedClaimIds.value.length === 0) return;
   if (action === 'reject' && !rejectArmed.value) {
     rejectArmed.value = true;
     return;
   }
-  const ids = [...selectedClaimIds.value];
+  const allowed = new Set(claims.value.filter(c => c.status === 'NEEDS_REVIEW' &&
+    (action === 'reject' || !c.requiresTypeReview)).map(c => c.id));
+  const ids = selectedClaimIds.value.filter(id => allowed.has(id));
+  if (!ids.length) {
+    claimNotice.value = $t('gainos.companies.typeHold');
+    return;
+  }
   const versionById = new Map(claims.value.map((claim) => [claim.id, claim.version]));
   const total = ids.length;
   claimBusy.value = action;
@@ -1433,8 +1477,7 @@ async function reviewSelected(action: 'approve' | 'reject'): Promise<void> {
   claimProgress.value = '';
   // 审批后清单原地进行刷新，已勾选项消失即可，不闪「加载中」。
   await loadClaims(true);
-  // 审批达 3 条通过会把企业自动激活（REVIEW→ACTIVE）：列表状态必须跟上，
-  // 否则卡片仍显示「待确认」，再点「确认档案」会撞 INVALID_STATE。
+  // 审批可能激活企业，列表与详情同步刷新。
   if (action === 'approve' && failed < total) void load(true);
   notifyChainChanged();
   if (failed > 0) {
@@ -1633,7 +1676,7 @@ async function retryUnderstanding(company: CompanyProfile, mode: 'deep' | 'repla
 
 async function recomputeUnderstanding(company: CompanyProfile): Promise<void> {
   const companyId = company.id;
-  if (!isAdmin.value || !companyId || recomputingId.value) return;
+  if (!canDraft.value || !companyId || recomputingId.value) return;
   recomputingId.value = companyId;
   error.value = null;
   try {
@@ -1731,6 +1774,7 @@ function populateEditModal(company: CompanyProfile, mode: 'edit' | 'suggest'): v
 }
 
 function openSuggestProfile(company: CompanyProfile): void {
+  if (!canSuggest.value) return;
   if (!company.id) return;
   populateEditModal(company, 'suggest');
 }
@@ -2020,6 +2064,7 @@ async function loadExtractChunk(seq: number): Promise<void> {
 }
 
 function openExtractModal(doc: { id: string; filename: string; chunkCount?: number }, seq = 0): void {
+  if (!canDraft.value || docsRecoveryReadOnly.value) return;
   const companyId = docsCompany.value?.id;
   if (!companyId) return;
   extractCompanyId.value = companyId;
@@ -2034,6 +2079,7 @@ function openExtractModal(doc: { id: string; filename: string; chunkCount?: numb
 }
 
 async function runExtractPreview(): Promise<void> {
+  if (!canDraft.value || docsRecoveryReadOnly.value) return;
   const companyId = extractCompanyId.value;
   const doc = extractDoc.value;
   const chunk = extractChunk.value;
@@ -2074,6 +2120,7 @@ async function runExtractPreview(): Promise<void> {
 }
 
 async function saveExtractDraft(): Promise<void> {
+  if (!canDraft.value || docsRecoveryReadOnly.value) return;
   const companyId = extractCompanyId.value;
   const doc = extractDoc.value;
   const chunk = extractChunk.value;
@@ -2241,18 +2288,18 @@ function docIsPdf(row: SellerDocument): boolean {
 }
 
 function docCanRereadFailedPages(row: SellerDocument): boolean {
-  if (!isAdmin.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  if (!canManageDocuments.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
   if (docAutoRecoveryPending(row)) return false;
   return row.status === 'ready' && docIsPdf(row) && docManualSpotChecks(row).length > 0;
 }
 
 function docCanFullReparse(row: SellerDocument): boolean {
-  if (!isAdmin.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  if (!canManageDocuments.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
   return row.status === 'ready' && docIsPdf(row);
 }
 
 function docCanRetryFailedTerminal(row: SellerDocument): boolean {
-  if (!isAdmin.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
+  if (!canManageDocuments.value || docsRecoveryReadOnly.value || docIsActivelyReading(row)) return false;
   return row.status === 'failed_terminal';
 }
 
@@ -2404,6 +2451,7 @@ async function loadDocuments(silent = false, reset = true): Promise<void> {
 }
 
 function enqueueCompanyFiles(files: File[] | FileList): void {
+  if (!canUpload.value || docsRecoveryReadOnly.value) return;
   const company = docsCompany.value ?? panelCompany.value;
   const companyId = company?.id;
   if (!companyId || files.length === 0) return;
@@ -2631,11 +2679,10 @@ function onEscape(event: KeyboardEvent): void {
 onMounted(async () => {
   window.addEventListener('keydown', onEscape);
   try {
-    const session = await gainosApi.session();
-    isAdmin.value = session.workspace?.role === 'admin';
+    const [session] = await Promise.all([gainosApi.session(), ensureLoaded()]);
     marketContext.value = JSON.stringify([session.workspace.id, session.user.id]);
   } catch {
-    isAdmin.value = false;
+    marketContext.value = '';
   }
   await Promise.allSettled([loadContext(), loadIcps()]);
   await load();
@@ -2784,14 +2831,14 @@ onUnmounted(() => {
               {{ $t('gainos.companies.reviewProfileSuggestions') }}
             </Button>
             <Button
-              v-else-if="primaryCompany.id"
+              v-else-if="primaryCompany.id && canSuggest"
               data-gs="member-suggest-profile-btn"
               @click="openSuggestProfile(primaryCompany)"
             >
               {{ $t('gainosOb.setup.suggestProfileBtn') }}
             </Button>
             <Button
-              v-if="isAdmin && primaryCompany.id"
+              v-if="canDraft && primaryCompany.id"
               :loading="recomputingId === primaryCompany.id"
               data-gs="recompute-understanding"
               @click="recomputeUnderstanding(primaryCompany)"
@@ -2863,7 +2910,7 @@ onUnmounted(() => {
         <template v-if="panelTab === 'facts' && panelCompany">
           <Alert v-if="understandingFailed(panelCompany)" data-gs="website-failed"
             type="warning" show-icon :message="$t('gainos.onboarding.failureTitle')">
-            <template v-if="isAdmin && !claimsRecoveryReadOnly" #action>
+            <template v-if="canReview && !claimsRecoveryReadOnly" #action>
               <Button size="small" data-gs="retry-failed" :loading="retryingId === panelCompany.id"
                 @click="retryUnderstanding(panelCompany)">{{ $t('gainos.companies.retryUnderstanding') }}</Button>
             </template>
@@ -2885,7 +2932,7 @@ onUnmounted(() => {
           </Alert>
           <Alert v-else-if="deepNotice" data-gs="deep-notice" type="success" show-icon closable
             :message="deepNotice" @close="completedCompanies.delete(panelCompany.id!)" />
-          <div v-if="isAdmin && !claimsRecoveryReadOnly && panelCompany.status === 'REVIEW' &&
+          <div v-if="canReview && !claimsRecoveryReadOnly && panelCompany.status === 'REVIEW' &&
             (panelCompany.understandingDeepState === 'running' || panelCompany.understandingDeepState === 'failed' || replacementWebsite !== null)">
             <Button v-if="replacementWebsite === null" type="link" data-gs="deep-change" @click="replacementWebsite = panelCompany.website ?? ''">
               {{ $t('gainosOb.deep.change') }}
@@ -3208,6 +3255,17 @@ onUnmounted(() => {
                           </button>
                         </div>
                         <p v-if="claim.statement" class="cp__claim-text">{{ claim.statement }}</p>
+                        <WebsiteTypeReview
+                          v-if="claim.requiresTypeReview && ['NEEDS_REVIEW', 'APPROVED'].includes(claim.status)"
+                          :key="claim.id + ':' + claim.version"
+                          :can-review="isAdmin && !claimsRecoveryReadOnly && claim.status === 'NEEDS_REVIEW'"
+                          :disabled="claimBusy !== null || Boolean(approvingGroupKey)"
+                          :options="websiteTypeOptions"
+                          @approve="approveClassifiedClaim(claim, $event)"
+                        />
+                        <span v-if="claim.originalWebsiteType" class="text-muted-foreground">
+                          {{ $t('gainos.companies.originalType', { type: claim.originalWebsiteType }) }}
+                        </span>
                         <p v-if="claim.evidence?.[0]?.snippet" class="cp__claim-evidence">
                           {{ claim.evidence[0].snippet }}
                         </p>
@@ -3263,6 +3321,17 @@ onUnmounted(() => {
                     {{ documentOrigin(claim) }}
                   </p>
                   <p v-if="claim.statement" class="cp__claim-text">{{ claim.statement }}</p>
+                  <WebsiteTypeReview
+                    v-if="claim.requiresTypeReview && ['NEEDS_REVIEW', 'APPROVED'].includes(claim.status)"
+                    :key="claim.id + ':' + claim.version"
+                    :can-review="isAdmin && !claimsRecoveryReadOnly && claim.status === 'NEEDS_REVIEW'"
+                    :disabled="claimBusy !== null || Boolean(approvingGroupKey)"
+                    :options="websiteTypeOptions"
+                    @approve="approveClassifiedClaim(claim, $event)"
+                  />
+                  <span v-if="claim.originalWebsiteType" class="text-muted-foreground">
+                    {{ $t('gainos.companies.originalType', { type: claim.originalWebsiteType }) }}
+                  </span>
                   <p v-if="claim.evidence?.[0]?.snippet" class="cp__claim-evidence">
                     {{ claim.evidence[0].snippet }}
                   </p>
@@ -3412,7 +3481,7 @@ onUnmounted(() => {
               </details>
               <p v-else class="cp__muted">{{ $t('gainos.companies.offeringsEmpty') }}</p>
               <ProductEditor
-                v-if="isAdmin && !claimsRecoveryReadOnly && companyOverview?.id && ['ACTIVE', 'REVIEW', 'DRAFT'].includes(companyOverview.status ?? '')"
+                v-if="canReview && !claimsRecoveryReadOnly && companyOverview?.id && ['ACTIVE', 'REVIEW', 'DRAFT'].includes(companyOverview.status ?? '')"
                 :key="companyOverview.id" :company-id="companyOverview.id" @saved="productsSaved"
               />
               <ContentEvidence v-if="claimsCompany?.id" :key="claimsCompany.id"
@@ -3444,7 +3513,7 @@ onUnmounted(() => {
                   <div class="cp__conflict-side">
                     <p>{{ conflict.claimA?.statement || '—' }}</p>
                     <Button
-                      v-if="isAdmin && !claimsRecoveryReadOnly"
+                      v-if="canReview && !claimsRecoveryReadOnly"
                       :disabled="conflictBusy === conflict.id"
                       size="small"
                       @click="resolveConflict(conflict, 'a')"
@@ -3455,7 +3524,7 @@ onUnmounted(() => {
                   <div class="cp__conflict-side">
                     <p>{{ conflict.claimB?.statement || '—' }}</p>
                     <Button
-                      v-if="isAdmin && !claimsRecoveryReadOnly"
+                      v-if="canReview && !claimsRecoveryReadOnly"
                       :disabled="conflictBusy === conflict.id"
                       size="small"
                       @click="resolveConflict(conflict, 'b')"
@@ -3495,7 +3564,7 @@ onUnmounted(() => {
                 <h3 class="co-pane__title">{{ $t('gainos.companies.documentsTitle') }}</h3>
                 <p class="co-muted">{{ $t('gainos.companies.documentsHint') }}</p>
               </div>
-              <div v-if="!docsRecoveryReadOnly" class="co-docs__upload">
+              <div v-if="canUpload && !docsRecoveryReadOnly" class="co-docs__upload">
                 <Button type="primary" @click="docsFileInput?.click()">
                   {{ $t('gainos.companies.upload') }}
                 </Button>
@@ -3511,7 +3580,7 @@ onUnmounted(() => {
             </header>
 
             <div
-              v-if="!docsRecoveryReadOnly"
+              v-if="canUpload && !docsRecoveryReadOnly"
               :class="{ 'is-active': dropzoneActive }"
               class="co-docs__dropzone"
               data-gs="docs-dropzone"
@@ -3670,7 +3739,7 @@ onUnmounted(() => {
                       {{ downloadingDocId === row.id ? $t('gainos.companies.downloading') : $t('gainos.companies.download') }}
                     </Button>
                     <Button
-                      v-if="row.status === 'ready' && (row.chunkCount ?? 0) > 0 && !docsRecoveryReadOnly"
+                      v-if="canDraft && row.status === 'ready' && (row.chunkCount ?? 0) > 0 && !docsRecoveryReadOnly"
                       size="small"
                       @click="openExtractModal(row, 0)"
                     >
@@ -3700,7 +3769,7 @@ onUnmounted(() => {
                     >
                       {{ $t('gainosOb.companies.rereadFullReparse') }}
                     </Button>
-                    <Button v-if="isAdmin && !docsRecoveryReadOnly" size="small" @click="removeDocument(row)">
+                    <Button v-if="canManageDocuments && !docsRecoveryReadOnly" size="small" @click="removeDocument(row)">
                       {{ $t('gainos.companies.delete') }}
                     </Button>
                   </div>
@@ -3836,7 +3905,7 @@ onUnmounted(() => {
               >
                 <strong>{{ hit.filename }} · #{{ hit.seq }}</strong>
                 <p>{{ hit.text.slice(0, 200) }}</p>
-                <div v-if="!docsRecoveryReadOnly" class="mt-2 flex justify-end">
+                <div v-if="canDraft && !docsRecoveryReadOnly" class="mt-2 flex justify-end">
                   <Button size="small" @click="openExtractModal({ id: hit.documentId, filename: hit.filename }, hit.seq)">
                     {{ $t('gainos.companies.extractFact') }}
                   </Button>

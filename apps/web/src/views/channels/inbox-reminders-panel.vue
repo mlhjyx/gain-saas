@@ -51,6 +51,7 @@ const rescheduleTarget = ref<ChatPersonalReminderView | null>(null);
 const rescheduleDueLocal = ref('');
 const rescheduleTimeZone = ref(defaultTimeZone());
 const rescheduleNote = ref('');
+const rescheduleReason = ref('');
 
 const openCount = computed(() => reminders.value.filter((r) => r.status === 'open').length);
 
@@ -87,6 +88,7 @@ async function loadReminders() {
 watch(() => props.conversationId, () => {
   createOpen.value = false;
   rescheduleOpen.value = false;
+  rescheduleReason.value = '';
   reminders.value = [];
 });
 
@@ -181,6 +183,7 @@ function openReschedule(item: ChatPersonalReminderView) {
   rescheduleDueLocal.value = toLocalDateTimeInputValue(new Date(item.dueAt));
   rescheduleTimeZone.value = item.timeZone || defaultTimeZone();
   rescheduleNote.value = item.note;
+  if (typeof rescheduleReason !== 'undefined') rescheduleReason.value = '';
   rescheduleError.value = '';
   rescheduleOpen.value = true;
 }
@@ -197,6 +200,13 @@ async function submitReschedule() {
     rescheduleError.value = '提醒事项不能为空。';
     return;
   }
+  const trimmedReason = typeof rescheduleReason !== 'undefined' ? rescheduleReason.value.trim() : '';
+  const dueChanged = dueDate.getTime() !== new Date(target.dueAt).getTime();
+  const timeZoneChanged = rescheduleTimeZone.value !== target.timeZone;
+  if (trimmedReason && !dueChanged && !timeZoneChanged) {
+    rescheduleError.value = '填写改期原因时请调整提醒时间或显示时区。';
+    return;
+  }
   rescheduleSaving.value = true;
   rescheduleError.value = '';
   try {
@@ -205,6 +215,7 @@ async function submitReschedule() {
       dueAt: dueDate.toISOString(),
       timeZone: rescheduleTimeZone.value,
       note: rescheduleNote.value.trim(),
+      ...(trimmedReason ? { rescheduleReason: trimmedReason } : {}),
     });
     feedback.message.success('已改期个人提醒');
     rescheduleOpen.value = false;
@@ -306,6 +317,35 @@ defineExpose({
 
         <div v-if="item.messageExcerpt" class="irp__excerpt">
           原话引用：{{ item.messageExcerpt }}
+        </div>
+
+        <div
+          v-if="item.rescheduleHistory?.length || (item.originalDueAt && item.originalDueAt !== item.dueAt)"
+          class="grid gap-1 rounded-[10px] bg-[var(--gs-surface)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--gs-fg-muted)]"
+        >
+          <div class="font-medium tabular-nums text-[var(--gs-fg-2)]">
+            原截止：{{ formatDateTimeInTz(item.originalDueAt || item.dueAt, item.originalTimeZone || item.timeZone) }}
+            （{{ item.originalTimeZone || item.timeZone }}）
+          </div>
+          <div v-if="item.rescheduleHistory?.length" class="grid gap-1">
+            <div>
+              改期历史（{{ item.rescheduleHistory.length }} 次，仅本人可见）
+            </div>
+            <div
+              v-for="entry in item.rescheduleHistory"
+              :key="`${item.id}-v${entry.toVersion}`"
+              class="grid gap-0.5 tabular-nums"
+            >
+              <span>
+                {{ formatDateTimeInTz(entry.previousDueAt, entry.previousTimeZone) }}
+                →
+                {{ formatDateTimeInTz(entry.newDueAt, entry.newTimeZone) }}
+              </span>
+              <span v-if="entry.reason" class="text-[var(--gs-fg-2)]">
+                原因：{{ entry.reason }}
+              </span>
+            </div>
+          </div>
         </div>
 
         <div class="irp__actions">
@@ -425,6 +465,17 @@ defineExpose({
       @ok="submitReschedule"
     >
       <div class="grid gap-3 pt-2">
+        <div
+          v-if="rescheduleTarget"
+          class="rounded-xl bg-[var(--gs-surface-2)] px-3 py-2 text-xs text-[var(--gs-fg-muted)]"
+        >
+          原约定截止：{{
+            formatDateTimeInTz(
+              rescheduleTarget.originalDueAt || rescheduleTarget.dueAt,
+              rescheduleTarget.originalTimeZone || rescheduleTarget.timeZone,
+            )
+          }}（{{ rescheduleTarget.originalTimeZone || rescheduleTarget.timeZone }}）
+        </div>
         <label class="grid gap-1 text-sm">
           <span class="font-medium">新的提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
           <input
@@ -441,6 +492,15 @@ defineExpose({
             show-search
             :options="COMMON_TIME_ZONES"
             :disabled="rescheduleSaving"
+          />
+        </label>
+        <label class="grid gap-1 text-sm">
+          <span class="font-medium">改期原因（仅本人可见，不进管理员审计，选填）</span>
+          <Input
+            v-model:value="rescheduleReason"
+            :maxlength="300"
+            :disabled="rescheduleSaving"
+            placeholder="例如：客户推迟至下周确认目的港运费"
           />
         </label>
         <label class="grid gap-1 text-sm">

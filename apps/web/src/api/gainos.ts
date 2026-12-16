@@ -103,6 +103,8 @@ export type VisualReviewOptions = Pick<components['schemas']['ClaimTransitionDto
 
 /** 企业事实（引擎 Claim）：只有「已通过」的事实会进入买家画像设计。 */
 export interface CompanyClaim {
+  requiresTypeReview?: boolean;
+  originalWebsiteType?: string;
   id: string;
   companyId: string;
   type: string;
@@ -1714,13 +1716,14 @@ export const gainosApi = {
   approveClaim: (
     claimId: string,
     expectedVersion?: number,
-    options?: VisualReviewOptions & { silentErrorToast?: boolean },
+    options?: VisualReviewOptions & { reviewedType?: string; silentErrorToast?: boolean },
   ) =>
     requestClient.post<CompanyClaim>(
       `/claims/${claimId}/approve`,
       {
         ...(typeof expectedVersion === 'number' ? { expectedVersion } : {}),
         ...(options?.visualReviewConfirmed === true ? { visualReviewConfirmed: true } : {}),
+        ...(options?.reviewedType ? { reviewedType: options.reviewedType } : {}),
       },
       options?.silentErrorToast !== undefined
         ? ({ silentErrorToast: options.silentErrorToast } as Record<string, unknown>)
@@ -1795,9 +1798,9 @@ export const gainosApi = {
     requestClient.post<GuessEmailsResult>(`/canonical-companies/${companyId}/guess-emails`, input),
   verifyContactPoint: (pointId: string, input?: ContactComplianceInput) =>
     requestClient.post<VerifyContactPointResult>(`/contact-points/${pointId}/verify`, input ?? {}),
-  leads: (params: { icpId?: string; queue?: string; status?: string; limit?: number } = {}) =>
+  leads: (params: { buyerRoleStatus?: 'unknown' | 'other'; icpId?: string; queue?: string; status?: string; limit?: number } = {}) =>
     requestClient.get<Lead[]>('/leads', { params }),
-  pagedLeads: (params: { queue: string; status?: string; limit: number; cursor?: string }) =>
+  pagedLeads: (params: { buyerRoleStatus?: 'unknown' | 'other'; queue: string; status?: string; limit: number; cursor?: string }) =>
     pagedGet<Lead>('/leads', params),
   leadPackage: (leadId: string, options?: { silentErrorToast?: boolean }) =>
     requestClient.get<LeadPackage>(
@@ -1885,6 +1888,7 @@ export const gainosApi = {
       name?: string;
       productLines?: string[];
       buyerRoles?: string[];
+      strictBuyerRoles?: boolean;
       procurementScenario?: 'distribution' | 'equipment_integration' | 'factory_direct';
       peerExclusionNotes?: string[];
     },
@@ -2180,6 +2184,19 @@ export const gainosApi = {
     requestClient.delete<{ removed: boolean; draftId: string; batchId: string; batchCleaned: boolean }>(
       `/outreach/emails/${draftId}`,
     ),
+  recordOutreachMarketingEvidence: (draftId: string, input: {
+    purpose: string;
+    basis: string;
+    sourceRef: string;
+    consentReplyId?: string;
+    consentQuote?: string;
+    subject: string;
+    body: string;
+    recipientEmail: string;
+  } | { revoke: true }) => requestClient.post<{ recorded: true }>(
+    `/outreach/emails/${encodeURIComponent(draftId)}/marketing-evidence`,
+    input,
+  ),
   preflightOutreachEmails: (payload: { draftIds: string[]; mailboxId?: string }) =>
     requestClient.post<OutreachEmailsPreflightView>('/outreach/emails/preflight', payload),
   outreachFooterSettings: () =>
@@ -3123,6 +3140,14 @@ export interface VricValue {
 
 /** VRIC 成对桶：同一 bucket + stratum 下 STRICT/PLUS 并排；缺哪侧哪侧为 null。 */
 export interface VricBucket {
+  actionReview?: null | {
+    status: 'PENDING';
+    eligible: null;
+    held: number;
+    missingRole: number;
+    missingBasis: number;
+    pendingChecks: number;
+  };
   bucket: string;
   stratumKey: string;
   strict: VricValue | null;

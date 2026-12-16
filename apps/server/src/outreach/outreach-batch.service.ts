@@ -21,7 +21,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
-import { hashOutreachDrafts } from './outreach-content.js';
+import { hashOutreachDrafts, validOutreachSubject } from './outreach-content.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
@@ -69,7 +69,7 @@ export interface OutreachDraftInput extends FollowupDraftChoice {
   companyName?: string | null;
   subject: string;
   body: string;
-  /** 收件人国家（ISO 3166-1 alpha-2）；S-03 缺失时提示不拦。 */
+  /** 收件人国家（ISO 3166-1 alpha-2）；缺失可存草稿，营销发送须登记本封用途依据。 */
   countryCode?: string | null;
   /** Phase 3 T1：关联本公司已就绪（ready）PDF / HTML 卖家画册附件引用（零 schema 迁移，落事件明细）。 */
   attachments?: readonly T1AttachmentRef[];
@@ -91,10 +91,10 @@ export function normalizeDraft(input: OutreachDraftInput, fallbackContactRef?: s
   if (!EMAIL_RE.test(recipientEmail) || recipientEmail.length > 320) {
     invalid('VALIDATION_ERROR', '收件邮箱不合法');
   }
-  const subject = input.subject.trim();
-  if (!subject || subject.length > 300) {
-    invalid('VALIDATION_ERROR', '主题必填且不超过 300 字');
+  if (!validOutreachSubject(input.subject)) {
+    invalid('VALIDATION_ERROR', '主题须为单行文本，不含控制字符，长度为 1 至 300 字');
   }
+  const subject = input.subject.trim();
   const body = input.body.trim();
   if (!body || body.length > 20_000) {
     invalid('VALIDATION_ERROR', '正文必填且不超过 20000 字');

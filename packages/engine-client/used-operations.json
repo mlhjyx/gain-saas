@@ -140,6 +140,7 @@
       "method": "GET",
       "path": "/api/v1/companies/{companyId}/offerings",
       "sources": [
+        "apps/server/src/bff/onboarding.controller.ts",
         "apps/server/src/bff/routes.ts",
         "apps/server/src/followup/draft-source.ts"
       ]

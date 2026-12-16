@@ -33,6 +33,7 @@ import {
   glossaryStatus,
   insertIcebreakerIntoBody,
   normalizeCountryCode,
+  resolveD3JurisdictionPolicy,
   normalizeIcebreakerSuggestions,
   replaceDerivedNameGreeting,
   statusClass,
@@ -150,25 +151,66 @@ interface SendWindowPromptState {
 }
 const windowPrompt = ref<SendWindowPromptState | null>(null);
 interface SanctionsPromptState {
+  marketing?: boolean;
   items: Array<{ recipient: string; company: string; code: string; reason: string }>;
   clearedDraftIds: string[];
   busyKey: string;
 }
 const sanctionsPrompt = ref<SanctionsPromptState | null>(null);
-interface AdvisoryPromptItem {
-  draftId: string;
-  recipient: string;
-  company: string;
-  country: string;
-  code: 'JURISDICTION_UK_ADVISORY' | 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY';
-  message: string;
+const evidencePrompt = ref<{
+  draft: OutreachEmailView;
+  purpose: string;
+  basis: string;
+  sourceRef: string;
+  consentReplyId: string;
+  consentQuote: string;
+  saving: boolean;
+  error: string;
+} | null>(null);
+
+function needsMarketingEvidence(draft: OutreachEmailView) {
+  return isAdmin.value && !!draft.followupTouch && !EMBARGOED_COUNTRIES.has(normalizeCountryCode(draft.countryCode))
+    && ['DRAFT', 'PENDING_APPROVAL', 'APPROVED'].includes(draft.status)
+    && resolveD3JurisdictionPolicy(draft.countryCode) !== 'OPT_OUT';
 }
-interface AdvisoryPromptState {
-  draftIds: string[];
-  busyKey: string;
-  items: AdvisoryPromptItem[];
+
+function openMarketingEvidence(draft: OutreachEmailView) {
+  if (!needsMarketingEvidence(draft)) return;
+  evidencePrompt.value = {
+    draft, purpose: '', basis: '', sourceRef: '', consentReplyId: '', consentQuote: '', saving: false, error: '',
+  };
 }
-const advisoryPrompt = ref<AdvisoryPromptState | null>(null);
+
+watch(() => [userStore.userInfo?.workspaceId, userStore.userInfo?.id, isAdmin.value], () => {
+  evidencePrompt.value = null;
+});
+
+async function saveMarketingEvidence(revoke = false) {
+  const state = evidencePrompt.value;
+  if (!state || state.saving || !needsMarketingEvidence(state.draft)) return;
+  const { draft } = state;
+  state.saving = true;
+  state.error = '';
+  try {
+    await gainosApi.recordOutreachMarketingEvidence(draft.id, revoke ? { revoke: true } : {
+      subject: draft.subject, body: draft.body, recipientEmail: draft.recipientEmail,
+      purpose: state.purpose.trim(), basis: state.basis.trim(), sourceRef: state.sourceRef.trim(),
+      ...(resolveD3JurisdictionPolicy(draft.countryCode) === 'CONSENT_REQUIRED'
+        ? { consentReplyId: state.consentReplyId.trim(), consentQuote: state.consentQuote.trim() }
+        : {}),
+    });
+    if (state !== evidencePrompt.value) return;
+    evidencePrompt.value = null;
+    noticeTone.value = 'success';
+    notice.value = revoke ? $t('gainos.outreach.marketingEvidenceRevoked') : $t('gainos.outreach.marketingEvidenceSaved');
+  } catch (err) {
+    const failure = failureText(err);
+    state.error = failure.code === 'OUTREACH_CONSENT_NOT_VERIFIED' || failure.code === 'VALIDATION_ERROR'
+      ? $t('gainos.outreach.marketingEvidenceRequired') : failure.title;
+  } finally {
+    state.saving = false;
+  }
+}
 
 // L-S1-F：工作空间合规页脚（美国邮寄地址 + 法国/欧盟来源说明）与发前缺地址引导补填弹窗
 const footerSettings = ref<OutreachFooterSettingsView | null>(null);
@@ -559,6 +601,10 @@ async function loadBrochures(sellerId?: string) {
 function translateErrorCode(code: string | undefined): string {
   if (!code) return '';
   const cleanCode = code.split(':')[0]?.trim() || code;
+  if (cleanCode === 'OUTREACH_COMMERCIAL_REFUSED') return $t('gainos.outreach.marketingRefused');
+  if (cleanCode === 'JURISDICTION_REVIEW_REQUIRED' || cleanCode === 'OUTREACH_CONSENT_NOT_VERIFIED') {
+    return $t('gainos.outreach.marketingEvidenceRequired');
+  }
   if (cleanCode === 'CONTENT_EVIDENCE_REVIEW_REQUIRED') return $t('gainos.leads.draftStaleDesc');
   if (cleanCode === 'OUTREACH_RECIPIENT_REVIEW_HOLD') {
     return $t('gainos.recipientReview.errors.hold');
@@ -748,7 +794,7 @@ async function confirmDeferFromWindowPrompt(): Promise<void> {
 async function preflightAndDispatch(
   draftIds: string[],
   busyKey: string,
-  options: { refreshOnPrompt?: boolean; advisoryAcknowledged?: boolean } = {},
+  options: { refreshOnPrompt?: boolean } = {},
 ): Promise<void> {
   if (!canSendBatch.value || draftIds.length === 0) return;
   const byId = new Map(emailList.value.items.map((item) => [item.id, item]));
@@ -819,27 +865,20 @@ async function preflightAndDispatch(
       busy.value = null;
       return;
     }
-    // S-02 / S-03：英国与国家不明收件人改为非阻塞合规提示，发送前复用同一条提示文案确认后放行。
-    const advisoryItems: AdvisoryPromptItem[] = preflight.drafts
-      .filter((item) => item.allowed && Boolean(item.advisoryCode))
-      .map((item) => {
-        const draft = byId.get(item.draftId);
-        const code = item.advisoryCode!;
-        return {
-          draftId: item.draftId,
-          recipient: draft?.recipientEmail || item.draftId.slice(0, 8),
-          company: draft?.companyName || '—',
-          country: item.countryCode || draft?.countryCode || '—',
-          code,
-          message:
-            code === 'JURISDICTION_UK_ADVISORY'
-              ? $t('gainos.outreach.advisoryUk')
-              : $t('gainos.outreach.advisoryCountryUnknown'),
-        };
-      });
-    if (!options.advisoryAcknowledged && advisoryItems.length > 0) {
-      advisoryPrompt.value = { draftIds, busyKey, items: advisoryItems };
-      if (options.refreshOnPrompt) await loadEmails({ preserveNotice: true });
+    const evidenceBlocks = preflight.drafts.filter((item) =>
+      ['OUTREACH_CONSENT_NOT_VERIFIED', 'JURISDICTION_REVIEW_REQUIRED', 'OUTREACH_COMMERCIAL_REFUSED'].includes(item.skipCode ?? ''));
+    if (evidenceBlocks.length) {
+      sanctionsPrompt.value = {
+        marketing: true,
+        busyKey,
+        items: evidenceBlocks.map((item) => ({
+          recipient: byId.get(item.draftId)?.recipientEmail ?? '—',
+          company: byId.get(item.draftId)?.companyName || '—',
+          code: item.skipCode!,
+          reason: translateErrorCode(item.skipCode),
+        })),
+        clearedDraftIds: preflight.drafts.filter((item) => item.allowed).map((item) => item.draftId),
+      };
       busy.value = null;
       return;
     }
@@ -879,13 +918,6 @@ async function preflightAndDispatch(
     return;
   }
   await runEmailsSendRequest({ draftIds }, busyKey);
-}
-
-async function confirmAdvisoryAndDispatch(): Promise<void> {
-  const state = advisoryPrompt.value;
-  if (!state) return;
-  advisoryPrompt.value = null;
-  await preflightAndDispatch(state.draftIds, state.busyKey, { advisoryAcknowledged: true });
 }
 
 async function dispatchClearedFromSanctionsPrompt(): Promise<void> {
@@ -1003,6 +1035,11 @@ async function forceSendDraftRow(draft: OutreachEmailView): Promise<void> {
       busy.value = null;
       return;
     }
+    if (!verdict?.allowed) {
+      error.value = { title: translateErrorCode(verdict?.skipCode) || $t('gainos.outreach.marketingEvidenceRequired') };
+      busy.value = null;
+      return;
+    }
   } catch (err) {
     error.value = failureText(err);
     busy.value = null;
@@ -1061,19 +1098,8 @@ const draftJurisdictionAlert = computed<{
       message: $t('gainos.outreach.advisoryEmbargoBlocked'),
     };
   }
-  if (cc === 'GB' || cc === 'UK') {
-    return {
-      type: 'warning',
-      dataGs: 'draft-jurisdiction-advisory',
-      message: $t('gainos.outreach.advisoryUk'),
-    };
-  }
-  if (!cc) {
-    return {
-      type: 'warning',
-      dataGs: 'draft-jurisdiction-advisory',
-      message: $t('gainos.outreach.advisoryCountryUnknown'),
-    };
+  if (resolveD3JurisdictionPolicy(cc) !== 'OPT_OUT') {
+    return { type: 'warning', dataGs: 'draft-jurisdiction-advisory', message: $t('gainos.outreach.marketingEvidenceHint') };
   }
   return null;
 });
@@ -1562,11 +1588,12 @@ async function hydrateLeadFromRoute(): Promise<void> {
         Array.isArray(liveHandoff.candidates) &&
         liveHandoff.candidates.some((c) => c.email.trim().toLowerCase() === targetEmail);
       if (!stillValid) {
-        restoredPreferred = null;
+        restoredPreferred = { requireManualSelection: true };
         preselectBlockedMessage.value = $t('followup.changedRecipient');
       }
     } catch {
-      restoredPreferred = null;
+      if (request !== hydrationSequence) return;
+      restoredPreferred = { requireManualSelection: true };
       preselectBlockedMessage.value = $t('followup.recheck');
     }
   }
@@ -1579,7 +1606,7 @@ async function hydrateLeadFromRoute(): Promise<void> {
       leadId: ctx.confirmed ? ctx.leadId : undefined,
       ...(!ctx.confirmed
         ? {
-            recipientEmail: handoff?.recipientEmail ?? '',
+            recipientEmail: restoredPreferred?.requireManualSelection ? '' : handoff?.recipientEmail ?? '',
             companyName: ctx.companyName,
             countryCode: ctx.countryCode,
           }
@@ -1967,6 +1994,15 @@ onMounted(async () => {
           </template>
           <template v-else-if="column.key === 'actions'">
             <div class="oq__row-actions">
+              <Button
+                v-if="needsMarketingEvidence(record as OutreachEmailView)"
+                size="small"
+                type="link"
+                data-gs="marketing-evidence"
+                @click="openMarketingEvidence(record as OutreachEmailView)"
+              >
+                {{ $t('gainos.outreach.marketingEvidence') }}
+              </Button>
               <Button
                 v-if="canDraftOutreach && (record as OutreachEmailView).canEdit"
                 data-gs="edit-draft"
@@ -2408,48 +2444,57 @@ onMounted(async () => {
     </Modal>
 
     <Modal
-      :open="Boolean(advisoryPrompt)"
-      :title="$t('gainos.outreach.advisoryPromptTitle')"
-      :width="560"
-      data-gs="advisory-prompt-modal"
-      @cancel="advisoryPrompt = null"
+      v-if="isAdmin && evidencePrompt"
+      open
+      :title="$t('gainos.outreach.marketingEvidence')"
+      :mask-closable="false"
+      :closable="!evidencePrompt.saving"
+      :keyboard="!evidencePrompt.saving"
+      @cancel="evidencePrompt = null"
     >
-      <template v-if="advisoryPrompt">
-        <Alert
-          :message="$t('gainos.outreach.advisoryPromptLead')"
-          class="mb-3"
-          show-icon
-          type="warning"
-        />
-        <ul class="oq__prompt-list">
-          <li v-for="item in advisoryPrompt.items" :key="item.draftId" data-gs="advisory-prompt-item">
-            <strong>{{ item.company }}</strong>（{{ item.recipient }}）：{{ item.message }}
-          </li>
-        </ul>
-      </template>
+      <Alert type="info" show-icon :message="$t('gainos.outreach.marketingEvidenceHint')" />
+      <p>{{ evidencePrompt.draft.recipientEmail }} · {{ evidencePrompt.draft.subject }}</p>
+      <Form layout="vertical">
+        <Form.Item :label="$t('gainos.outreach.marketingPurpose')" required>
+          <Input v-model:value="evidencePrompt.purpose" :maxlength="500" />
+        </Form.Item>
+        <Form.Item :label="$t('gainos.outreach.marketingBasis')" required>
+          <Input v-model:value="evidencePrompt.basis" :maxlength="500" />
+        </Form.Item>
+        <Form.Item :label="$t('gainos.outreach.marketingReference')" required>
+          <Input v-model:value="evidencePrompt.sourceRef" :maxlength="500" />
+        </Form.Item>
+        <template v-if="resolveD3JurisdictionPolicy(evidencePrompt.draft.countryCode) === 'CONSENT_REQUIRED'">
+          <Form.Item :label="$t('gainos.outreach.marketingConsentReply')" required>
+            <Input v-model:value="evidencePrompt.consentReplyId" :maxlength="36" />
+          </Form.Item>
+          <Form.Item :label="$t('gainos.outreach.marketingConsentQuote')" required>
+            <Input.TextArea v-model:value="evidencePrompt.consentQuote" :maxlength="500" />
+          </Form.Item>
+        </template>
+      </Form>
+      <Alert v-if="evidencePrompt.error" type="error" show-icon :message="evidencePrompt.error" />
       <template #footer>
-        <Button data-gs="advisory-prompt-cancel" @click="advisoryPrompt = null">
-          {{ $t('gainos.outreach.sanctionsBlockClose') }}
+        <Button danger :disabled="evidencePrompt.saving" @click="saveMarketingEvidence(true)">
+          {{ $t('gainos.outreach.marketingEvidenceRevoke') }}
         </Button>
-        <Button
-          data-gs="advisory-prompt-confirm"
-          type="primary"
-          @click="confirmAdvisoryAndDispatch"
-        >
-          {{ $t('gainos.outreach.advisoryPromptConfirmBtn') }}
+        <Button :disabled="evidencePrompt.saving" @click="evidencePrompt = null">{{ $t('gainos.outreach.cancel') }}</Button>
+        <Button type="primary" :loading="evidencePrompt.saving" @click="saveMarketingEvidence()">
+          {{ $t('gainos.outreach.save') }}
         </Button>
       </template>
     </Modal>
 
     <Modal
       :open="Boolean(sanctionsPrompt)"
-      :title="$t('gainos.outreach.sanctionsBlockTitle')"
+      :title="sanctionsPrompt?.marketing ? $t('gainos.outreach.marketingEvidence') : $t('gainos.outreach.sanctionsBlockTitle')"
       :width="560"
       data-gs="sanctions-prompt-modal"
       @cancel="sanctionsPrompt = null"
     >
       <template v-if="sanctionsPrompt">
         <Alert
+          v-if="!sanctionsPrompt.marketing"
           :message="
             sanctionsPrompt.clearedDraftIds.length > 0
               ? $t('gainos.outreach.sanctionsPartialLead', { count: sanctionsPrompt.clearedDraftIds.length })

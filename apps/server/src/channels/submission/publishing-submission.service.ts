@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
+import { publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from '../publishing/publish-quota.js';
 import { WorkspaceSubmissionGate, type SubmissionDecision } from './workspace-submission-gate.js';
 
 export const publishLeaseTtlMs = 90_000;
@@ -48,9 +49,10 @@ export class PublishingSubmissionService {
 
       const { rows: [task] } = await client.query<{
         status: string; provider: string; execution_adapter: string; constraint_version: string;
-        assets_frozen: boolean; submitted: boolean; frozen_authorization_id: string | null;
+        assets_frozen: boolean; submitted: boolean; quota_day_changed: boolean; frozen_authorization_id: string | null;
       }>(`
         SELECT task.status, task.provider, task.execution_adapter, task.constraint_version, task.assets_frozen,
+               (task.created_at AT TIME ZONE 'UTC')::date <> (now() AT TIME ZONE 'UTC')::date AS quota_day_changed,
                task.frozen_target ->> 'authorizationId' AS frozen_authorization_id,
                EXISTS (
                  SELECT 1 FROM channels.publish_attempts AS prior
@@ -103,6 +105,23 @@ export class PublishingSubmissionService {
       `, [workspaceId, accountId, workerId, accountLeaseId]);
       if (!accountLease) return { status: 'denied', reason: 'lease_unavailable' };
 
+      // Acceptance reserved the task on its creation day. Reacquire only after
+      // a UTC day change, inside the transaction that claims the first submission.
+      const reservedScopes: string[] = [];
+      if (await this.database.hasMigration(25, client)) {
+        const scopes = [publishAccountDailyQuotaScope(provider, accountId)];
+        if (provider === 'x') scopes.push(X_PUBLISH_DAILY_QUOTA_SCOPE);
+        const { rows } = await client.query<{ scope_key: string; blocked: boolean }>(`
+          SELECT scope_key, (COALESCE(paused_until > now(), false)
+            OR ($2::boolean AND used_units + 1 > soft_limit)) AS blocked
+          FROM channels.upstream_quota_usage
+          WHERE utc_date = (now() AT TIME ZONE 'UTC')::date AND scope_key = ANY($1::text[])
+          ORDER BY scope_key FOR UPDATE
+        `, [scopes, task.quota_day_changed]);
+        if (rows.some(row => row.blocked)) return { status: 'denied', reason: 'publish_quota_exhausted' };
+        if (task.quota_day_changed) reservedScopes.push(...rows.map(row => row.scope_key));
+      }
+
       const { rows: [marker] } = await client.query<{
         upstream_request_id: string; submission_started_at: Date; lease_expires_at: Date;
       }>(`
@@ -117,10 +136,19 @@ export class PublishingSubmissionService {
            AND account_lease.workspace_id = task.workspace_id AND account_lease.channel_account_id = task.channel_account_id
            AND account_lease.lease_id = $4 AND attempt.lease_expires_at > stamp.at
            AND account_lease.lease_expires_at > stamp.at AND task.execution_deadline_at > stamp.at
+           AND (stamp.at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date
          RETURNING attempt.upstream_request_id, attempt.submission_started_at, attempt.lease_expires_at
       `, [workspaceId, attemptId, taskId, accountLeaseId, publishLeaseTtlMs]);
       if (!marker) return { status: 'denied', reason: 'lease_unavailable' };
 
+      if (reservedScopes.length) {
+        const charged = await client.query(`
+          UPDATE channels.upstream_quota_usage SET used_units = used_units + 1, updated_at = now()
+          WHERE utc_date = (now() AT TIME ZONE 'UTC')::date AND scope_key = ANY($1::text[])
+            AND used_units + 1 <= soft_limit AND (paused_until IS NULL OR paused_until <= now())
+        `, [reservedScopes]);
+        if (charged.rowCount !== reservedScopes.length) throw new Error('PUBLISH_QUOTA_RESERVATION_CONFLICT');
+      }
       const renewedLease = await client.query(`
         UPDATE channels.account_runtime_leases SET heartbeat_at = $4, lease_expires_at = $5
          WHERE workspace_id = $1 AND channel_account_id = $2 AND lease_id = $3

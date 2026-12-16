@@ -67,6 +67,7 @@ function stripComments(text) {
     'DELETE :draftId': { admin: false },
     'POST preflight': { admin: false },
     'POST send': { admin: true },
+    'POST :draftId/marketing-evidence': { admin: true },
     'POST submit': { admin: false },
   };
   const seen = new Set();
@@ -168,6 +169,24 @@ function stripComments(text) {
     check(!/saveTouch|window\.open|location\.href/.test(fn), 'openEmailOutreach 不得写 T0 留痕或唤起外部客户端');
     check(/saveOutreachComposeHandoff\(/.test(fn) && /outreachRoute\(/.test(fn), 'openEmailOutreach 须经 sessionStorage 交接后站内跳转');
   }
+}
+
+// Draft changes and final dispatch both validate the envelope, including existing rows.
+{
+  const draft = stripComments(read(server('outreach/outreach-batch.service.ts')));
+  const send = classNamed(parse(server('outreach/outreach-send.service.ts')), 'OutreachSendService');
+  const dispatch = stripComments(methodNamed(send, 'prepareDispatch').body.getText());
+  check(/!validOutreachSubject\(input\.subject\)/.test(draft) &&
+    /!validOutreachSubject\(currentDraft\.subject\)/.test(dispatch), '主题须在草稿规范化与锁内准发两处复核');
+  check(/currentMarketingEvidence\(tx, workspaceId, draft/.test(dispatch) &&
+    /plan\.marketingEvidence !== marketingEvidence/.test(dispatch), '营销依据必须在准发前重查，不能仅依靠客户端或预检');
+  const ui = stripComments(read(join(root, 'apps/web/src/views/outreach/index.vue')));
+  const restore = ui.slice(ui.indexOf('async function hydrateLeadFromRoute('), ui.indexOf('const routeCampaignId', ui.indexOf('const stillValid')));
+  const picker = stripComments(read(join(root, 'apps/web/src/views/leads/DeliverySelector.vue')));
+  check(!/restoredPreferred\s*=\s*null/.test(restore) &&
+    (restore.match(/requireManualSelection:\s*true/g) ?? []).length === 2 &&
+    /if \(preferred\?\.requireManualSelection\)\s*\{\s*preferredRecipientMismatch\.value = true;\s*\} else/.test(picker),
+    '跨页目标失效或重验失败后，必须由用户重新选择收件人');
 }
 
 if (failures.length) {

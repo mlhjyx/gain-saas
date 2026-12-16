@@ -386,6 +386,9 @@ const columns = [
       destroy-on-close
       @cancel="closePreview"
     >
+      <p v-if="isAdmin && previewReply" class="rpl__sub">
+        {{ $t('gainos.outreach.marketingConsentReply') }} · <code>{{ previewReply.id }}</code>
+      </p>
       <Alert v-if="previewError" :message="previewError" role="alert" show-icon type="error" />
       <p v-else-if="!previewBody" role="status">{{ $t('gainos.common.loading') }}</p>
       <template v-else>

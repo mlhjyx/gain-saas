@@ -1,9 +1,9 @@
 /**
  * D3 法域合规多通道外联规则与 T0 轻外联纯函数（server 与 web 共用，零漂移）。
  * 与引擎 multi-channel-playbook.ts 对齐：
- * - DE / AT / CH / CA / AE / SA 使用 OPT_OUT，德奥瑞保留公开来源与退订告知。
- * - GB / UK：缺少可核验的订阅者和本次用途依据，营销邮件待核，送达风险另判；
- * - US / FR / 其余 EU / 合法 ISO 国家：OPT_OUT（SMTP 发送门仍按 US 地址 / FR 来源告知校验页脚）；
+ * - DE / AT 营销发送前需要核实同意，德奥瑞保留公开来源与退订告知。
+ * - GB / UK 或未知市场须登记本次用途、依据和来源。送达风险另判。
+ * - 其他已知市场沿用 OPT_OUT。发送端仍检查美国地址、法国登记限制及来源告知。
  * - 缺失/非法国家代码或禁运国（KP / IR / SY / CU）：REVIEW_REQUIRED（fail-closed）；
  * - 主动外呼 WhatsApp（wa.me）：仅拉美/亚非拉温热白名单市场 + 有效号码 + 非禁联 + 带退订提示时放行；
  * - 禁联（suppressed）或制裁冻结（sanctionsHold）：一票否决全部 4 个 T0 触达动作。
@@ -164,8 +164,9 @@ export function resolveD3JurisdictionPolicy(
   if (!country || country.length !== 2 || EMBARGOED_COUNTRIES.has(country)) {
     return 'REVIEW_REQUIRED';
   }
-  // 现有营销入口没有绑定收件目标、来源、时间和本次用途的独立证据。
+  // 未经发送端对收件目标、来源和本次用途复核，不据草稿建档推断营销许可。
   // OPT_IN、公司名或曾有来询均不能证明这封邮件是对所请求内容的答复。
+  if (country === 'DE' || country === 'AT') return 'CONSENT_REQUIRED';
   if (country === 'GB' || country === 'UK') return 'REVIEW_REQUIRED';
   if (KNOWN_ISO_COUNTRIES.has(country)) {
     return 'OPT_OUT';
@@ -509,7 +510,6 @@ export interface T0EvaluationResult {
 
 function outreachComplianceTag(country: string): string {
   if (country === 'CH') return 'CH:B2B_LI+ART14';
-  if (country === 'DE' || country === 'AT') return `${country}:GDPR_LI+ART14`;
   if (EU_EEA_COUNTRIES.has(country)) return `${country}:GDPR_LI`;
   if (country === 'US') return 'US:CAN_SPAM_FOOTER';
   if (WARM_MANUAL_WHATSAPP_COUNTRIES.has(country)) return `${country}:B2B_FOOTER+WA_MANUAL_4GUARD`;
@@ -575,7 +575,7 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
 
   const cleanEmail = (input.email ?? '').trim();
   const hasValidEmail = EMAIL_SIMPLE_RE.test(cleanEmail);
-  // S-01 / S-02 / S-03：DE/AT/CH/CA/AE/SA 不再要求事先 OPT_IN；英国（GB/UK）与国家不明改为提示不拦；
+  // 邮件入口允许先写内部草稿，实际营销发送必须在服务端按草稿核对同意或用途依据。
   // 禁运国（KP/IR/SY/CU）、制裁命中、OPT_OUT 与禁联已在上方严格拦截。
   const advisoryCode: T0EvaluationResult['advisoryCode'] =
     countryCode === 'GB' || countryCode === 'UK'
@@ -662,12 +662,9 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     return true;
   });
 
-  const complianceTag =
-    advisoryCode === 'JURISDICTION_UK_ADVISORY'
-      ? 'GB:ADVISORY'
-      : advisoryCode === 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY'
-        ? `${countryCode || 'UNKNOWN'}:ADVISORY`
-        : outreachComplianceTag(countryCode);
+  const complianceTag = policy === 'OPT_OUT'
+    ? outreachComplianceTag(countryCode)
+    : `${countryCode || 'UNKNOWN'}:${policy}`;
 
   return {
     countryCode,

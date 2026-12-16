@@ -95,7 +95,7 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 
 ## 6. Catch-All（`CATCH_ALL_RISKY`）送达风险控量默认值
 
-德国、奥地利、瑞士、加拿大、阿联酋和沙特的邮件使用 `OPT_OUT` 策略。收件人已退订或明确拒联时始终拦截。欧盟、欧洲经济区和瑞士的邮件附公开来源与退订告知。英国仍按原有流程提示复核，不区分有限公司与个体户。
+按当前市场和发送用途复核可验证的依据。缺证仅保存草稿，退订和明确拒联始终拦截。准发条件见 [发送前检查](../../apps/server/src/outreach/outreach-jurisdiction.ts)。
 
 各市场的 `CATCH_ALL_RISKY` 邮箱统一按送达风险控量，禁联和退信检查继续生效。
 

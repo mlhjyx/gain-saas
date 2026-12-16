@@ -61,7 +61,7 @@ export interface VerifiedPublishVideo {
 
 export type PublishCompletion =
   | { kind: 'succeeded'; referenceCiphertext: string; publicUrl?: string | null }
-  | { kind: 'failed' | 'action_required' | 'result_unknown'; errorCode: string };
+  | { kind: 'failed' | 'action_required' | 'result_unknown'; errorCode: string; dailyQuotaTripped?: boolean };
 
 export interface PublishStatusRequest {
   workspaceId: string;

@@ -574,22 +574,123 @@ function checkPlatformContracts(ctx) {
     ctx.fail(rule, policyFile, '无法完整解析 PUBLISH_FORM_CONTENT_TYPES / formCapabilities / providerFormList / LEGACY_PUBLISH_FORMS');
   }
 
-  // 视频上限单源收敛：MAX_CONTRACT_VIDEO_BYTES 必须通过 Math.min(MAX_PUBLISH_VIDEO_BYTES, ...) 与素材层取交集
+  // 已确认单视频上限 100,000,000 字节单源收敛（审计项 7150）：素材层、声明服务与平台合同必须一致
+  const mediaFile = 'apps/server/src/channels/assets/publish-asset-media.ts';
+  const assetSvcFile = 'apps/server/src/channels/assets/channel-asset.service.ts';
+  const { sf: mediaSf, text: mediaText } = ctx.parse(mediaFile);
+  const { sf: assetSvcSf, text: assetSvcText } = ctx.parse(assetSvcFile);
+  const maxPublishVideoBytes = numberLiteralOf(findVarInitializer(mediaSf, 'MAX_PUBLISH_VIDEO_BYTES'));
+  ctx.assert(
+    maxPublishVideoBytes === 100_000_000,
+    rule,
+    mediaFile,
+    `MAX_PUBLISH_VIDEO_BYTES 必须保持已确认的 100_000_000 字节上限（当前 ${maxPublishVideoBytes}）`,
+  );
   const maxContractVideoInit = findVarInitializer(contractsSf, 'MAX_CONTRACT_VIDEO_BYTES');
   ctx.assert(
-    maxContractVideoInit && /Math\.min\s*\(\s*MAX_PUBLISH_VIDEO_BYTES\s*,/.test(sameText(maxContractVideoInit, contractsSf)),
+    maxContractVideoInit && /Math\.min\s*\(\s*MAX_PUBLISH_VIDEO_BYTES\s*,\s*100_000_000\s*\)/.test(sameText(maxContractVideoInit, contractsSf)),
     rule,
     contractsFile,
-    'MAX_CONTRACT_VIDEO_BYTES 必须经 Math.min(MAX_PUBLISH_VIDEO_BYTES, ...) 与素材层上限取交集',
+    'MAX_CONTRACT_VIDEO_BYTES 必须经 Math.min(MAX_PUBLISH_VIDEO_BYTES, 100_000_000) 与素材层单视频上限保持一致',
+  );
+  const assetCls = findClass(assetSvcSf, 'ChannelAssetService');
+  const declareText = sameText(findMethod(assetCls, 'declare'), assetSvcSf);
+  const checkHeadersText = sameText(findMethod(assetCls, 'checkHeaders'), assetSvcSf);
+  ctx.assert(
+    declareText.includes('MAX_PUBLISH_VIDEO_BYTES')
+      && checkHeadersText.includes('MAX_PUBLISH_VIDEO_BYTES')
+      && declareText.includes('100,000,000')
+      && !/首批\s*100,000,000|512\s*MiB|536_?870_?912/i.test(declareText),
+    rule,
+    assetSvcFile,
+    'ChannelAssetService 必须执行 MAX_PUBLISH_VIDEO_BYTES (100,000,000) 且无过期 512 MiB/首批描述',
+  );
+  for (const [f, t] of [[mediaFile, mediaText], [assetSvcFile, assetSvcText], [contractsFile, ctx.read(contractsFile)]]) {
+    ctx.assert(
+      !/512\s*MiB|536_?870_?912/i.test(t),
+      rule,
+      f,
+      '不得残留未批准的 512 MiB 单视频上限描述或常量',
+    );
+  }
+
+  // 已核实上游输入边界（9240/9241 TikTok 图文 90 UTF-16 单元；9346 Facebook 普通 Feed 图 4 MB，不开放 Stories，不对视频套图文上限）
+  const fbImageBytes = numberLiteralOf(findVarInitializer(mediaSf, 'FACEBOOK_IMAGE_BYTES'));
+  const uploadImageBytes = numberLiteralOf(findVarInitializer(mediaSf, 'MAX_PUBLISH_UPLOAD_IMAGE_BYTES'));
+  ctx.assert(
+    fbImageBytes === 4_000_000,
+    rule,
+    mediaFile,
+    `FACEBOOK_IMAGE_BYTES 必须为 4_000_000（Facebook 普通 Feed 图 4 MB，当前 ${fbImageBytes}）`,
+  );
+  ctx.assert(
+    uploadImageBytes === 10_000_000,
+    rule,
+    mediaFile,
+    `MAX_PUBLISH_UPLOAD_IMAGE_BYTES 必须保持 10_000_000 以兼容 X/IG/TikTok 单图上传（当前 ${uploadImageBytes}）`,
+  );
+  const ttPhotoTitleUnits = numberLiteralOf(findVarInitializer(contractsSf, 'MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS'));
+  const ttVideoCaptionUnits = numberLiteralOf(findVarInitializer(contractsSf, 'MAX_TIKTOK_CAPTION_CODE_POINTS'));
+  ctx.assert(
+    ttPhotoTitleUnits === 90 && ttVideoCaptionUnits === 2_200,
+    rule,
+    contractsFile,
+    `TikTok 文案上限异常: photo=${ttPhotoTitleUnits} (应 90), video=${ttVideoCaptionUnits} (应 2200)`,
+  );
+  const normTtPhotoText = sameText(findFunction(contractsSf, 'normalizeTikTokPhotoTitle'), contractsSf);
+  ctx.assert(
+    normTtPhotoText.includes('MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS')
+      && normTtPhotoText.includes('PLATFORM_CONSTRAINT_REJECTED')
+      && !/\.(?:slice|substring|substr)\s*\(/.test(normTtPhotoText),
+    rule,
+    contractsFile,
+    'normalizeTikTokPhotoTitle 必须按 90 UTF-16 码元硬拒绝且绝不静默截断',
+  );
+  if (formCapabilities) {
+    const fbImgCap = objectProps(formCapabilities.get('facebook_images'));
+    const fbVidCap = objectProps(formCapabilities.get('facebook_video'));
+    const ttImgCap = objectProps(formCapabilities.get('tiktok_images'));
+    const ttVidCap = objectProps(formCapabilities.get('tiktok_video'));
+    ctx.assert(
+      sameText(fbImgCap?.get('maxMediaBytes'), policySf) === 'FACEBOOK_IMAGE_BYTES'
+        && sameText(fbVidCap?.get('maxMediaBytes'), policySf) === 'MAX_CONTRACT_VIDEO_BYTES'
+        && !formCapabilities.has('facebook_stories'),
+      rule,
+      policyFile,
+      'facebook_images 必须引用 FACEBOOK_IMAGE_BYTES (4 MB)、facebook_video 保持 MAX_CONTRACT_VIDEO_BYTES 且不得开放 Stories',
+    );
+    ctx.assert(
+      sameText(ttImgCap?.get('maxTextCodePoints'), policySf) === 'MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS'
+        && sameText(ttVidCap?.get('maxTextCodePoints'), policySf) === 'MAX_TIKTOK_CAPTION_CODE_POINTS',
+      rule,
+      policyFile,
+      'tiktok_images 必须使用 90 UTF-16 单元上限且 tiktok_video 保持 2200 单元上限',
+    );
+  }
+  const prepareTtPolicyText = sameText(findFunction(policySf, 'prepareTikTokTarget'), policySf);
+  ctx.assert(
+    prepareTtPolicyText.includes('normalizeTikTokPhotoTitle')
+      && prepareTtPolicyText.includes('normalizeTikTokCaption')
+      && !/\.(?:slice|substring|substr)\s*\(/.test(prepareTtPolicyText),
+    rule,
+    policyFile,
+    'prepareTikTokTarget 必须按图文/视频分别调用 normalizeTikTokPhotoTitle / normalizeTikTokCaption 且不静默截断',
   );
 
-  // X / Facebook 冲突与链接拦截规则
+  // X / Facebook 冲突与链接硬拦截规则（审计项 7783/7784：未批准链接保持硬拦截、绝不静默改写）
   const xReplySettings = stringArrayFromNode(findVarInitializer(policySf, 'X_REPLY_SETTINGS'));
   ctx.assert(
     xReplySettings && sameSet(xReplySettings, ['everyone', 'following', 'mentionedUsers', 'subscribers', 'verified']).ok,
     rule,
     policyFile,
     'X_REPLY_SETTINGS 必须包含 5 档回复范围枚举',
+  );
+  const xLinkFlagFnText = sameText(findFunction(policySf, 'xOfficialLinkVerified'), policySf);
+  ctx.assert(
+    /process\.env\[X_OFFICIAL_LINK_FLAG_ENV\]\?\.trim\(\)\.toLowerCase\(\)\s*===\s*['"]true['"]/.test(xLinkFlagFnText),
+    rule,
+    policyFile,
+    'xOfficialLinkVerified 必须默认关闭（仅显式 true 才开启），不得扩大 X 付费外链权限',
   );
   const prepareXText = sameText(findFunction(policySf, 'prepareXTarget'), policySf);
   ctx.assert(
@@ -599,10 +700,20 @@ function checkPlatformContracts(ctx) {
     'prepareXTarget 必须拒绝 x_text 开启 AI 标识并返回 PUBLISH_SETTINGS_CONFLICT',
   );
   ctx.assert(
-    /!input\.linksReleased/.test(prepareXText) && prepareXText.includes('X_LINKS_NOT_SUPPORTED'),
+    /!input\.linksReleased/.test(prepareXText)
+      && prepareXText.includes('X_LINKS_NOT_SUPPORTED')
+      && prepareXText.includes('validateXOfficialWebsiteLink')
+      && !/\.replace\s*\(\s*(?:URL_TOKEN_GLOBAL|urlLike)/.test(prepareXText),
     rule,
     policyFile,
-    'prepareXTarget 必须在未放开链接时拒绝含链正文并返回 X_LINKS_NOT_SUPPORTED',
+    'prepareXTarget 必须在未放开链接时硬拦截（X_LINKS_NOT_SUPPORTED）、开启时校验官网链接且不得静默删链',
+  );
+  const normalizeXTextStr = sameText(findFunction(contractsSf, 'normalizeXText'), contractsSf);
+  ctx.assert(
+    normalizeXTextStr && !/\.replace\s*\(/.test(normalizeXTextStr),
+    rule,
+    contractsFile,
+    'normalizeXText 不得静默删改 X 正文链接',
   );
   const fbSponsorText = sameText(findFunction(policySf, 'normalizeFacebookSponsorId'), policySf);
   ctx.assert(
@@ -617,6 +728,79 @@ function checkPlatformContracts(ctx) {
     rule,
     policyFile,
     'facebookPublishDefinition 必须在未放开链接时返回 PUBLISH_LINKS_NOT_RELEASED',
+  );
+
+  // H 发布日配额与 X 日熔断接线（审计项 7620/7736/7737：复用 v25 upstream_quota_usage，不发明数额、不恢复旧预算）
+  const quotaFile = 'apps/server/src/channels/publishing/publish-quota.ts';
+  const batchRepoFile = 'apps/server/src/channels/publishing/publish-batch.repository.ts';
+  const batchSvcFile = 'apps/server/src/channels/publishing/publish-batch.service.ts';
+  const execResFile = 'apps/server/src/channels/publishing/publish-execution-result.ts';
+  const workRepoFile = 'apps/server/src/channels/publishing/publish-work.repository.ts';
+  const workerSvcFile = 'apps/server/src/channels/publishing/publish-worker.service.ts';
+  const { sf: quotaSf, text: quotaText } = ctx.parse(quotaFile);
+  const { sf: batchRepoSf } = ctx.parse(batchRepoFile);
+  const { sf: batchSvcSf } = ctx.parse(batchSvcFile);
+  const { sf: execResSf } = ctx.parse(execResFile);
+  const { sf: workRepoSf } = ctx.parse(workRepoFile);
+  const { sf: workerSvcSf } = ctx.parse(workerSvcFile);
+
+  ctx.assert(
+    stringLiteralOf(findVarInitializer(quotaSf, 'X_PUBLISH_DAILY_QUOTA_SCOPE')) === 'upload_post:x_publish_daily'
+      && Boolean(findFunction(quotaSf, 'publishAccountDailyQuotaScope'))
+      && /status\s*===\s*402/.test(sameText(findFunction(quotaSf, 'isDailyQuotaOrBudgetRejection'), quotaSf)),
+    rule,
+    quotaFile,
+    'publish-quota.ts 必须声明 X_PUBLISH_DAILY_QUOTA_SCOPE、publishAccountDailyQuotaScope 与 402/日限额判定',
+  );
+  ctx.assert(
+    !/workspace_budget|budget_limit/i.test(quotaText),
+    rule,
+    quotaFile,
+    'publish-quota.ts 不得恢复已删除的获客工作空间执行预算字段',
+  );
+  const reserveQuotaText = sameText(findMethod(findClass(batchRepoSf, 'PublishBatchRepository'), 'reservePublishQuotas'), batchRepoSf);
+  ctx.assert(
+    reserveQuotaText.includes('hasMigration(25')
+      && /channels\.upstream_quota_usage[\s\S]*?FOR\s+UPDATE/i.test(reserveQuotaText)
+      && /if\s*\(\s*!rows\.length\s*\)\s*return/.test(reserveQuotaText)
+      && /429\s*,\s*['"]UPSTREAM_RATE_LIMITED['"]/.test(reserveQuotaText),
+    rule,
+    batchRepoFile,
+    'PublishBatchRepository.reservePublishQuotas 必须复用 v25 upstream_quota_usage 行锁核验、无配置行时不捏造默认数额且超限返回 429 UPSTREAM_RATE_LIMITED',
+  );
+  const acceptInTxText = sameText(findMethod(findClass(batchSvcSf, 'PublishBatchService'), 'acceptInTransaction'), batchSvcSf);
+  ctx.assert(
+    acceptInTxText.includes('this.repository.reservePublishQuotas(')
+      && acceptInTxText.indexOf('this.repository.reservePublishQuotas(') < acceptInTxText.indexOf('this.repository.save('),
+    rule,
+    batchSvcFile,
+    'PublishBatchService.acceptInTransaction 必须在 save() 前调用 this.repository.reservePublishQuotas(...) 配额/熔断核验',
+  );
+  const rejectedFnText = sameText(findFunction(execResSf, 'rejected'), execResSf);
+  ctx.assert(
+    rejectedFnText.includes('isDailyQuotaOrBudgetRejection') && /dailyQuotaTripped:\s*true/.test(rejectedFnText),
+    rule,
+    execResFile,
+    'publish-execution-result.ts rejected() 必须识别 402/日限额拒收并标记 dailyQuotaTripped: true',
+  );
+  const workRepoCls = findClass(workRepoSf, 'PublishWorkRepository');
+  const isPausedText = sameText(findMethod(workRepoCls, 'isPublishQuotaPaused'), workRepoSf);
+  const pauseQuotaText = sameText(findMethod(workRepoCls, 'pauseDailyPublishQuota'), workRepoSf);
+  ctx.assert(
+    isPausedText.includes('hasMigration(25') && /paused_until\s*>\s*now\(\)/i.test(isPausedText)
+      && pauseQuotaText.includes('X_PUBLISH_DAILY_QUOTA_SCOPE') && /provider\s*===\s*['"]x['"]/.test(pauseQuotaText),
+    rule,
+    workRepoFile,
+    'PublishWorkRepository 必须按 paused_until > now() 拦截已熔断任务并将 X 熔断隔离在 X_PUBLISH_DAILY_QUOTA_SCOPE',
+  );
+  const workerExecText = sameText(findMethod(findClass(workerSvcSf, 'PublishWorker'), 'execute'), workerSvcSf);
+  ctx.assert(
+    workerExecText.includes('this.repository.isPublishQuotaPaused(')
+      && workerExecText.indexOf('this.repository.isPublishQuotaPaused(') < workerExecText.indexOf('this.submission.markStarted(')
+      && workerExecText.includes('this.repository.pauseDailyPublishQuota('),
+    rule,
+    workerSvcFile,
+    'PublishWorker.execute 必须在 submission.markStarted 前调用 isPublishQuotaPaused(...) 并在 dailyQuotaTripped 时调用 pauseDailyPublishQuota(...)',
   );
 
   // 执行器注册完整性
@@ -668,16 +852,32 @@ function checkPlatformContracts(ctx) {
     ttExecFile,
     'TikTokPublishExecution 必须在提交、拒绝、轮询与平台映射路径检测 containsInboxFallback',
   );
+  const ttPrepSrc = sameText(ttPrepare, ttSf);
+  ctx.assert(
+    ttPrepSrc.includes('MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS')
+      && !/work\.body\.(?:slice|substring|substr)\s*\(/.test(ttPrepSrc),
+    rule,
+    ttExecFile,
+    'TikTokPublishExecution.prepare 必须拦截超 90 码元图片帖标题且不得静默截断 work.body',
+  );
 
-  // X 执行器必须有公开作品链接
+  // X 执行器必须有公开作品链接且绝不静默删链
   const xExecFile = 'apps/server/src/channels/publishing/x-publish.execution.ts';
   const { sf: xSf } = ctx.parse(xExecFile);
-  const xMapText = sameText(findMethod(findClass(xSf, 'XPublishExecution'), 'mapPlatform'), xSf);
+  const xCls = findClass(xSf, 'XPublishExecution');
+  const xMapText = sameText(findMethod(xCls, 'mapPlatform'), xSf);
+  const xPrepText = sameText(findMethod(xCls, 'prepare'), xSf);
   ctx.assert(
     /if\s*\(\s*!publicUrl\s*\)\s*return\s+invalidResult/.test(xMapText),
     rule,
     xExecFile,
     'XPublishExecution.mapPlatform 必须在缺少白名单公开链接时返回 invalidResult',
+  );
+  ctx.assert(
+    !/\.replace\s*\(/.test(xPrepText),
+    rule,
+    xExecFile,
+    'XPublishExecution.prepare 不得静默改写或剥离 X 正文链接',
   );
 
   // 公开作品链接白名单（四平台 + https-only）
@@ -762,7 +962,98 @@ function checkTikTokPrivacyProtection(ctx) {
     ctx.assert(pattern.test(prepareTtText), rule, policyFile, `prepareTikTokTarget 缺少${desc}`);
   }
 
-  ctx.stats.tiktok_privacy_protection = { executorPublicFallbackLiterals: 0 };
+  // 服务端受理期实时核验当前账号可见选项（7613/7660/7770/9185/9251/9417）：
+  // 必须通过现有账号 API 在 DB 事务外只读核验、多目标按 profile 去重、失败关闭且零 PUBLIC_TO_EVERYONE 兜底
+  const acctSvcFile = 'apps/server/src/channels/accounts/channel-accounts.service.ts';
+  const batchSvcFile = 'apps/server/src/channels/publishing/publish-batch.service.ts';
+  const { sf: acctSvcSf } = ctx.parse(acctSvcFile);
+  const { sf: batchSvcSf } = ctx.parse(batchSvcFile);
+
+  ctx.assert(
+    !collectStringLiterals(acctSvcSf).includes('PUBLIC_TO_EVERYONE'),
+    rule,
+    acctSvcFile,
+    'channel-accounts.service.ts 严禁出现 PUBLIC_TO_EVERYONE 公开兜底字面量',
+  );
+  ctx.assert(
+    !collectStringLiterals(batchSvcSf).includes('PUBLIC_TO_EVERYONE'),
+    rule,
+    batchSvcFile,
+    'publish-batch.service.ts 严禁出现 PUBLIC_TO_EVERYONE 公开兜底字面量',
+  );
+
+  const acctCls = findClass(acctSvcSf, 'ChannelAccountsService');
+  const readTtSettingsText = sameText(findMethod(acctCls, 'readTikTokPublishSettings'), acctSvcSf);
+  const publicTtSettingsText = sameText(findMethod(acctCls, 'tiktokSettings'), acctSvcSf);
+  ctx.assert(
+    readTtSettingsText.includes('this.requireProvider()')
+      && readTtSettingsText.includes('provider.tiktokSettings(')
+      && readTtSettingsText.includes('TIKTOK_RECONNECT_REQUIRED')
+      && readTtSettingsText.includes('providerUnavailable()')
+      && publicTtSettingsText.includes('this.readTikTokPublishSettings('),
+    rule,
+    acctSvcFile,
+    'ChannelAccountsService 必须经 readTikTokPublishSettings 统一调用现有账号 API 并失败关闭',
+  );
+
+  const batchCls = findClass(batchSvcSf, 'PublishBatchService');
+  const acceptMethod = findMethod(batchCls, 'accept');
+  const acceptText = sameText(acceptMethod, batchSvcSf);
+  const acceptInTxMethod = findMethod(batchCls, 'acceptInTransaction');
+  const acceptInTxCalls = collectCallNames(acceptInTxMethod);
+  ctx.assert(
+    !acceptInTxCalls.includes('readTikTokPublishSettings') && !acceptInTxCalls.includes('verifyTikTokTargets'),
+    rule,
+    batchSvcFile,
+    'PublishBatchService.acceptInTransaction 不得在 DB 事务内发起外部 TikTok API 调用',
+  );
+  const idxPhase1 = acceptText.indexOf('this.tenantWrite.run(');
+  const idxVerify = acceptText.indexOf('this.verifyTikTokTargets(');
+  const idxPhase2 = idxVerify >= 0 ? acceptText.indexOf('this.tenantWrite.run(', idxVerify) : -1;
+  ctx.assert(
+    idxPhase1 >= 0 && idxVerify > idxPhase1 && idxPhase2 > idxVerify,
+    rule,
+    batchSvcFile,
+    'PublishBatchService.accept 必须在两阶段短事务之间（事务外）调用 verifyTikTokTargets 实时核验',
+  );
+
+  const verifyTtText = sameText(findMethod(batchCls, 'verifyTikTokTargets'), batchSvcSf);
+  for (const [pattern, desc] of [
+    [/if\s*\(\s*!this\.channelAccounts\s*\)/, '缺失账号服务时失败关闭'],
+    [/503\s*,\s*['"]CHANNEL_PROVIDER_UNAVAILABLE['"]/, '上游不可用返回 503 CHANNEL_PROVIDER_UNAVAILABLE'],
+    [/profileRequests\.has\(\s*target\.upstreamProfileUsername\s*\)/, '多目标按 upstreamProfileUsername 去重避免重复调用'],
+    [/readTikTokPublishSettings\(/, '调用现有账号 API readTikTokPublishSettings'],
+    [/assertTikTokLiveConstraints\(/, '按实时账号选项校验可见范围'],
+  ]) {
+    ctx.assert(pattern.test(verifyTtText), rule, batchSvcFile, `PublishBatchService.verifyTikTokTargets 缺少${desc}`);
+  }
+
+  const assertLiveText = sameText(findFunction(batchSvcSf, 'assertTikTokLiveConstraints'), batchSvcSf);
+  for (const [pattern, desc] of [
+    [/!allowedPrivacy/, '空或非法可用选项时失败关闭'],
+    [/503\s*,\s*['"]CHANNEL_PROVIDER_UNAVAILABLE['"]/, '空可用选项返回 503 CHANNEL_PROVIDER_UNAVAILABLE'],
+    [/!allowedPrivacy\.includes\(/, '所选可见范围必须在当前账号可用枚举内'],
+    [/409\s*,\s*['"]PUBLISH_SETTINGS_STALE['"]/, '不可用可见范围拒绝并返回 409 PUBLISH_SETTINGS_STALE'],
+    [/PUBLISH_VIDEO_DURATION_INVALID/, '账号级视频时长上限校验'],
+  ]) {
+    ctx.assert(pattern.test(assertLiveText), rule, batchSvcFile, `assertTikTokLiveConstraints 缺少${desc}`);
+  }
+
+  const prepTargetText = sameText(findMethod(batchCls, 'prepareTarget'), batchSvcSf);
+  ctx.assert(
+    prepTargetText.includes('verified.authorizationId !== target.authorization_id')
+      && prepTargetText.includes('verified.upstreamProfileUsername !== target.upstream_profile_username')
+      && prepTargetText.includes('PUBLISH_SETTINGS_STALE')
+      && prepTargetText.includes('assertTikTokLiveConstraints'),
+    rule,
+    batchSvcFile,
+    'PublishBatchService.prepareTarget 必须在二阶段事务内复核 TikTok 授权/profile 一致性与实时可见范围',
+  );
+
+  ctx.stats.tiktok_privacy_protection = {
+    executorPublicFallbackLiterals: 0,
+    serverLiveVerificationOutsideTx: true,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,6 +1606,22 @@ function checkPublishingUi(ctx) {
   }
   if (loader) visit(loader);
   ctx.assert(sameSet(states, ['loading', 'ready', 'blocked']).ok, rule, editor, 'TikTok 设置不可用时必须阻止提交，不能降级为预置可见范围');
+
+  const defaultMaxVideoBytes = numberLiteralOf(findVarInitializer(sf, 'defaultMaxVideoBytes'));
+  ctx.assert(
+    defaultMaxVideoBytes === 100_000_000,
+    rule,
+    editor,
+    `publishing.vue defaultMaxVideoBytes 必须保持已确认的 100_000_000 字节上限（当前 ${defaultMaxVideoBytes}）`,
+  );
+  const validateXLinksText = sameText(findFunction(sf, 'validateXLinksClient'), sf);
+  ctx.assert(
+    validateXLinksText.includes('linksNotSupported')
+      && !/\.replace\s*\(\s*urlGlobal/.test(validateXLinksText),
+    rule,
+    editor,
+    'publishing.vue validateXLinksClient 必须在未开通官网链接时硬拦截且不得静默删链',
+  );
 
   const modal = nodes(template).find(n => n.tag === 'Modal' && directive(n, 'on', 'ok') === 'confirmPublish');
   ctx.assert(modal && nodes(modal).some(n => /\bplatform\.provider\s*===?\s*['"]instagram['"]/.test(directive(n, 'if')) &&

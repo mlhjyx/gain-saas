@@ -100,6 +100,11 @@ export class UploadPostPublishClient {
       redirect: 'error',
       signal: requestSignal,
     });
+    // A non-JSON error body must not turn a definitive payment refusal into an unknown delivery.
+    if (response.status === 402) {
+      await response.body?.cancel().catch(() => undefined);
+      return { status: response.status, body: {} };
+    }
     return { status: response.status, body: await readResponse(response) };
   }
 }

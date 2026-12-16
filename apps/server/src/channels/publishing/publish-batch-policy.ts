@@ -6,16 +6,16 @@ import {
   assertFacebookMedia, assertInstagramMedia, assertTikTokMedia, assertXMedia,
   extractTextLinks, INSTAGRAM_IMAGE_MIMES, MAX_CONTRACT_VIDEO_BYTES, MAX_FACEBOOK_TEXT_CODE_POINTS,
   MAX_INSTAGRAM_CAPTION_CODE_POINTS, MAX_SOCIAL_IMAGE_BYTES, MAX_TIKTOK_CAPTION_CODE_POINTS,
-  MAX_TIKTOK_IMAGE_BYTES,
+  MAX_TIKTOK_IMAGE_BYTES, MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS,
   MAX_VIDEO_DURATION_MS, MAX_X_IMAGE_BYTES, MAX_X_TEXT_CODE_POINTS, MIN_VIDEO_DURATION_MS,
-  normalizeInstagramCaption, normalizeTikTokCaption, normalizeXText, PlatformContractError,
+  normalizeInstagramCaption, normalizeTikTokCaption, normalizeTikTokPhotoTitle, normalizeXText, PlatformContractError,
   TIKTOK_IMAGE_MIMES, validateXOfficialWebsiteLink, VIDEO_MIMES, X_IMAGE_MIMES, xTextHasLink,
   type ContractMedia,
 } from './publish-platform-contracts.js';
 
 export {
   MAX_FACEBOOK_TEXT_CODE_POINTS, MAX_INSTAGRAM_CAPTION_CODE_POINTS, MAX_TIKTOK_CAPTION_CODE_POINTS,
-  MAX_X_TEXT_CODE_POINTS,
+  MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS, MAX_X_TEXT_CODE_POINTS,
 } from './publish-platform-contracts.js';
 
 export const PUBLISH_BATCH_POLICY = Symbol('PUBLISH_BATCH_POLICY');
@@ -185,7 +185,7 @@ const formCapabilities: Readonly<Record<PublishForm, PublishFormCapability>> = O
   }),
   tiktok_images: Object.freeze({
     form: 'tiktok_images', contentType: 'photos', textRequired: false, mediaRequired: true,
-    maxMedia: 1, maxMediaBytes: MAX_TIKTOK_IMAGE_BYTES, maxTextCodePoints: MAX_TIKTOK_CAPTION_CODE_POINTS,
+    maxMedia: 1, maxMediaBytes: MAX_TIKTOK_IMAGE_BYTES, maxTextCodePoints: MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS,
     mediaMimeTypes: TIKTOK_IMAGE_MIMES,
   }),
   tiktok_video: Object.freeze({
@@ -364,7 +364,14 @@ function platformPrepare(
 ): PreparedPublishTarget {
   const form = resolveForm(input, provider);
   if (prepare) rejectFormIfDisabled(form);
-  return validate(form);
+  try {
+    return validate(form);
+  } catch (error) {
+    if (error instanceof PlatformContractError) {
+      throw publishBatchError(422, error.code, error.message);
+    }
+    throw error;
+  }
 }
 
 function platformOptions(provider: string, value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -613,9 +620,12 @@ export const tiktokPublishDefinition: PublishPlatformDefinition = Object.freeze(
 });
 
 function prepareTikTokTarget(form: PublishForm, input: PublishTargetInput): PreparedPublishTarget {
-  const caption = normalizeTikTokCaption(typeof input.options.caption === 'string'
+  const rawText = typeof input.options.caption === 'string'
     ? input.options.caption
-    : input.text);
+    : input.text;
+  const caption = form === 'tiktok_images'
+    ? normalizeTikTokPhotoTitle(rawText)
+    : normalizeTikTokCaption(rawText);
   const kind = assertTikTokMedia(contractMediaList(input.assets));
   assertFormKind(form, kind, 'TikTok');
   const booleans = {

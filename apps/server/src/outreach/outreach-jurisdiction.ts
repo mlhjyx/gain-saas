@@ -140,10 +140,10 @@ export function renderFrEuSourceNotice(options: {
 
 /**
  * 外联法域矩阵（第 5 章 §5.3.1.1 + L-S1 人工单封放宽）：
- * - DE/AT/CH/CA/AE/SA 使用 OPT_OUT 策略，已退订的收件人始终拦截。德奥瑞附公开来源与退订告知。
+ * - DE/AT 需要可核实的营销同意。已退订的收件人始终拦截。德奥瑞附公开来源与退订告知。
  * - US：CAN-SPAM opt-out 模型，可发，页脚需有真实物理邮政地址；
- * - FR：CNIL 对职业相关 B2B 允许合法利益（opt-out 模型），可发，页脚需告知数据来源与反对方式；
- * - GB/UK（S-02）与未知国家（S-03）：改为合规提示不拦截；
+ * - FR 登记来源明确拒绝商业推介时拦截营销。页脚保留来源与反对方式。
+ * - GB/UK 与未知市场需要当前邮件的用途和依据。
  * - 禁运国（KP/IR/SY/CU）与制裁：始终严格拦截。
  */
 /** @deprecated 名称匹配不能证明订阅者身份或许可。 */
@@ -186,12 +186,13 @@ export interface EmailJurisdictionDecision {
 
 /**
  * 法域同意策略的唯一判定梯（发送门与只读 eligibility API 共用，防止两份合规逻辑漂移）：
- * OPT_OUT 永久压制 → 禁运国（KP/IR/SY/CU）硬拦截 → GB/UK 与未知国家提示不拦 → DE/AT/CH/CA/AE/SA 放行（同意仍可记）。
+ * 先检查退出和禁运，再核实本次营销依据。只有服务端核验后的草稿可携带 marketingEvidence。
  * 页脚要求（US 地址 / FR 来源告知 / EU 来源与退订告知）由发送门的 evaluateEmailJurisdiction 追加。
  */
 export function evaluateConsentPolicy(input: {
   countryCode: unknown;
   consentStatus: OutreachConsentState;
+  marketingEvidence?: 'consent' | 'purpose';
   companyName?: string | null;
 }): {
   allowed: boolean;
@@ -222,21 +223,12 @@ export function evaluateConsentPolicy(input: {
       message: '该收件人位于制裁禁运国家或地区（KP/IR/SY/CU），禁止发信',
     };
   }
-  if (country === 'GB' || country === 'UK') {
-    return {
-      allowed: true,
-      policy,
-      advisoryCode: 'JURISDICTION_UK_ADVISORY',
-      advisoryMessage: '英国收件人建议核对企业邮箱与营销合法利益依据（提示不拦截）',
-    };
+  if (policy === 'CONSENT_REQUIRED' &&
+      (input.consentStatus !== 'OPT_IN' || input.marketingEvidence !== 'consent')) {
+    return { allowed: false, policy, code: 'OUTREACH_CONSENT_NOT_VERIFIED', message: '需要核实该收件人的明确营销同意，草稿可保留。' };
   }
-  if (policy === 'REVIEW_REQUIRED') {
-    return {
-      allowed: true,
-      policy,
-      advisoryCode: 'JURISDICTION_COUNTRY_UNKNOWN_ADVISORY',
-      advisoryMessage: '未识别收件人国家，建议发前核对目标市场合规要求（提示不拦截）',
-    };
+  if (policy === 'REVIEW_REQUIRED' && input.marketingEvidence !== 'purpose') {
+    return { allowed: false, policy, code: 'JURISDICTION_REVIEW_REQUIRED', message: '需要核实本封邮件的用途与依据，草稿可保留。' };
   }
   return { allowed: true, policy };
 }
@@ -249,6 +241,7 @@ export function evaluateConsentPolicy(input: {
 export function evaluateEmailJurisdiction(input: {
   countryCode: unknown;
   consentStatus: OutreachConsentState;
+  marketingEvidence?: 'consent' | 'purpose';
   usPostalAddress?: string;
   frSourceNotice?: string;
   globalFrSourceNotice?: string;

@@ -251,16 +251,7 @@ export class ChannelAccountsService {
    */
   async tiktokSettings(actor: AccountActor, rawId: string) {
     const target = await this.tiktokSettingsTarget(actor.workspaceId, resourceId(rawId));
-    const provider = this.requireProvider();
-    let settings: TikTokPublishSettings;
-    try {
-      settings = await provider.tiktokSettings(target.upstreamProfileUsername);
-    } catch (error) {
-      if (error instanceof UploadPostAccountError && error.code === 'TIKTOK_RECONNECT_REQUIRED') {
-        throw accountError(409, 'TIKTOK_RECONNECT_REQUIRED', 'TikTok 授权需要重新连接');
-      }
-      throw providerUnavailable();
-    }
+    const settings = await this.readTikTokPublishSettings(target.upstreamProfileUsername);
     return {
       provider: 'tiktok' as const,
       privacyLevelOptions: settings.privacyLevelOptions,
@@ -274,20 +265,46 @@ export class ChannelAccountsService {
     };
   }
 
+  /**
+   * 按已核验的上游 profile 实时读取 TikTok 发布设置（只读、不落库、失败关闭）。
+   * 供账号设置查询接口与发布批次受理复核共用同一上游账号 API 与错误映射，绝不补公开默认值。
+   */
+  async readTikTokPublishSettings(upstreamProfileUsername: string): Promise<TikTokPublishSettings> {
+    if (typeof upstreamProfileUsername !== 'string' || !upstreamProfileUsername.trim()) {
+      throw accountError(409, 'ACCOUNT_NOT_CONNECTED', '该 TikTok 账号未连接或已失效，请重新授权');
+    }
+    const provider = this.requireProvider();
+    try {
+      return await provider.tiktokSettings(upstreamProfileUsername);
+    } catch (error) {
+      if (error instanceof UploadPostAccountError && error.code === 'TIKTOK_RECONNECT_REQUIRED') {
+        throw accountError(409, 'TIKTOK_RECONNECT_REQUIRED', 'TikTok 授权需要重新连接');
+      }
+      throw providerUnavailable();
+    }
+  }
+
   private async tiktokSettingsTarget(workspaceId: string, accountId: string) {
     if (!this.database.configured) throw accountStorageUnavailable();
     try {
       const { rows: [target] } = await this.database.query<{
         provider: string;
         status: string;
+        risk_status?: string | null;
+        health_status?: string | null;
+        platform_enabled?: boolean;
         unbound_at: Date | null;
         unbind_requested_at: Date | null;
         authorization_status: string | null;
         upstream_profile_username: string | null;
       }>(`
-        SELECT account.provider, account.status, account.unbound_at, account.unbind_requested_at,
+        SELECT account.provider, account.status, account.risk_status, account.health_status,
+               account.unbound_at, account.unbind_requested_at,
+               coalesce(flag.enabled, false) AS platform_enabled,
                authz.status AS authorization_status, mapping.upstream_profile_username
           FROM channels.channel_accounts AS account
+          LEFT JOIN channels.platform_flags AS flag
+            ON flag.workspace_id = account.workspace_id AND flag.provider = account.provider
           LEFT JOIN channels.platform_authorizations AS authz
             ON authz.workspace_id = account.workspace_id AND authz.id = account.authorization_id
           LEFT JOIN channels.platform_authorization_upstream_mappings AS mapping
@@ -299,7 +316,11 @@ export class ChannelAccountsService {
       if (target.provider !== 'tiktok') {
         throw accountError(422, 'CHANNEL_TIKTOK_SETTINGS_UNSUPPORTED', '仅支持查询 TikTok 账号的发布设置');
       }
+      if (target.platform_enabled === false) {
+        throw accountError(422, 'CHANNEL_PLATFORM_DISABLED', '目标平台暂未开放分发');
+      }
       if (target.unbound_at || target.unbind_requested_at || target.status !== 'connected'
+        || target.risk_status === 'disabled' || target.health_status === 'unavailable'
         || target.authorization_status !== 'connected' || !target.upstream_profile_username) {
         throw accountError(409, 'ACCOUNT_NOT_CONNECTED', '该 TikTok 账号未连接或已失效，请重新授权');
       }

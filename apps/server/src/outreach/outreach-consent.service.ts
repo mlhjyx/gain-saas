@@ -21,6 +21,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachDncChecker } from './outreach-dnc.checker.js';
 import {
   evaluateConsentPolicy,
+  normalizeCountry,
   type OutreachJurisdictionPolicy,
 } from './outreach-jurisdiction.js';
 
@@ -211,7 +212,14 @@ export class OutreachConsentService {
         code: 'JURISDICTION_EMBARGOED', message: '该收件人位于制裁禁运国家或地区，禁止发信',
       };
     }
-    if (!allowsEmailOutreach(result)) {
+    if (result?.diffusionCommerciale === false) {
+      return {
+        allowed: false, code: 'OUTREACH_COMMERCIAL_REFUSED', jurisdictionPolicy, consentStatus,
+        message: '登记来源明确拒绝商业推介，禁止营销发送',
+      };
+    }
+    if (!allowsEmailOutreach(result) || (normalizeCountry(input.countryCode) === 'FR' &&
+        (!result?.buyerCompanyId || result.diffusionCommerciale === undefined))) {
       return {
         allowed: false,
         code: checked ? 'OUTREACH_ELIGIBILITY_BLOCKED' : 'OUTREACH_ELIGIBILITY_UNAVAILABLE',

@@ -34,6 +34,9 @@ export interface EngineEligibilityCatchAllPolicy {
 }
 
 export interface EngineEligibilityResult {
+  buyerCompanyId?: string | null;
+  countryCode?: string | null;
+  diffusionCommerciale?: boolean | null;
   found: boolean;
   contactPointId?: string | null;
   state: EngineEligibilityState;
@@ -56,7 +59,7 @@ export function isEmbargoedEnginePolicy(result: EngineEligibilityResult | undefi
   return Boolean(d3 && ENGINE_EMBARGOED_TAG_RE.test(d3.complianceTag));
 }
 
-/** S-02 / S-03：英国与国家不明已改为提示不拦；仅引擎禁运国标记继续硬拦截。 */
+/** 禁运国单独返回不可覆盖的错误码，其他限制保留在实际资格判断。 */
 export function requiresEngineReview(result: EngineEligibilityResult | undefined): boolean {
   return isEmbargoedEnginePolicy(result);
 }
@@ -70,15 +73,8 @@ export function allowsEmailOutreach(
   if (contactPointId && result.contactPointId !== contactPointId) return false;
   if (isEmbargoedEnginePolicy(result)) return false;
 
-  // 兼容仍返回旧版 D3 限制的引擎。收件目标和禁运检查在上方执行，
-  // 邮箱仍须通过下方的有效性与全收域风险检查。禁联和退订由发送端单独核对。
-  const strippedOnlyByRelaxedD3 =
-    !result.allowedActions.includes('outreach') &&
-    Boolean(result.d3Policy) &&
-    result.d3Policy!.emailAllowedNow === false &&
-    (result.d3Policy!.emailPolicy === 'CONSENT_REQUIRED' || result.d3Policy!.emailPolicy === 'REVIEW_REQUIRED');
-
-  if (!result.allowedActions.includes('outreach') && !strippedOnlyByRelaxedD3) return false;
+  if (result.diffusionCommerciale === false || result.d3Policy?.emailAllowedNow === false ||
+      !result.allowedActions.includes('outreach')) return false;
 
   if (result.state === 'VALID') return !result.catchAllPolicy;
   const risk = result.catchAllPolicy;
@@ -87,8 +83,10 @@ export function allowsEmailOutreach(
 }
 
 // 仅允许发送服务在核实当前交付及本空间邮件同意后补查，不能透传客户端输入。
-interface ExactContact {
-  contactPointId: string;
+export interface ExactContact {
+  contactPointId?: string;
+  buyerCompanyId?: string;
+  hasPurposeEvidence?: boolean;
   hasExplicitConsent?: boolean;
 }
 
@@ -130,7 +128,9 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
     const canonical = [...new Set(emails.map((email) => email.trim().toLowerCase()))].filter(
       (email) => EMAIL_RE.test(email),
     );
-    if (exact && canonical.length !== 1) throw new Error('精确联系点核验仅支持单个邮箱');
+    if (exact && (canonical.length !== 1 || (!exact.buyerCompanyId && !exact.contactPointId))) {
+      throw new Error('精确核验需要单一邮箱及对应的公司或联系点');
+    }
     const out = new Map<string, EngineEligibilityResult>();
     // 引擎单批 ≤50：分块串行（批内几十封，最多两三块）
     for (let i = 0; i < canonical.length; i += ELIGIBILITY_MAX_EMAILS) {
@@ -218,7 +218,15 @@ export class EngineContactEligibilityChecker implements OutreachEligibilityCheck
           )) {
           throw new Error('可触达性响应格式不合法：法域或送达风险策略无效');
         }
+        if ((row.diffusionCommerciale != null && typeof row.diffusionCommerciale !== 'boolean') ||
+            (row.countryCode != null && typeof row.countryCode !== 'string') ||
+            (row.buyerCompanyId != null && typeof row.buyerCompanyId !== 'string')) {
+          throw new Error('可触达性响应格式不合法：公司信息无效');
+        }
         byHash.set(row.emailHash, {
+          buyerCompanyId: row.buyerCompanyId as string | null | undefined,
+          countryCode: row.countryCode as string | null | undefined,
+          diffusionCommerciale: row.diffusionCommerciale as boolean | null | undefined,
           found: row.found === true,
           contactPointId: typeof row.contactPointId === 'string' ? row.contactPointId : null,
           state: (row.state as EngineEligibilityState) ?? 'UNKNOWN',

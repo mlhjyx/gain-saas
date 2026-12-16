@@ -66,6 +66,7 @@ const quoteFileInputRef = ref<HTMLInputElement | null>(null);
 
 const baseQuoteId = ref<string | undefined>(undefined);
 const baseRevisionLabel = ref('');
+const formDraftMode = ref<'structured' | 'file_only'>('structured');
 const formProjectId = ref<string | undefined>(undefined);
 const formModels = ref('');
 const formQtyMin = ref('100');
@@ -157,6 +158,7 @@ function resetConversationScopedState() {
   createError.value = '';
   baseQuoteId.value = undefined;
   baseRevisionLabel.value = '';
+  formDraftMode.value = 'structured';
   formProjectId.value = undefined;
   formModels.value = '';
   formUnitPrice.value = '';
@@ -227,6 +229,8 @@ watch(
 
 function canSendQuote(quote: PurchaseQuoteVersionView): boolean {
   if (quote.expired) return false;
+  if (!quote.termsComplete) return false;
+  if (quote.modelOrOfferingRefs.length === 0) return false;
   if (quote.pendingFields.length > 0) return false;
   if (quote.specialDiscount) return quote.status === 'approved';
   return quote.status === 'confirmed' || quote.status === 'approved';
@@ -255,31 +259,46 @@ async function openCreateModal(base?: PurchaseQuoteVersionView) {
   defaultValid.setHours(23, 59, 0, 0);
 
   if (base) {
+    const autoMissingTerms = new Set([
+      '数量条款',
+      '币种',
+      '价格条款',
+      '贸易条款',
+      '交货地点',
+      '交期条款',
+      '付款方式',
+      '型号或产品',
+    ]);
+    const customPendingFields = base.termsComplete
+      ? base.pendingFields
+      : base.pendingFields.filter((item) => !autoMissingTerms.has(item));
     baseQuoteId.value = base.quoteId;
     baseRevisionLabel.value = `基于 v${base.revision} 创建新修订版`;
+    formDraftMode.value = 'structured';
     formProjectId.value = base.projectId;
     formModels.value = base.modelOrOfferingRefs.join(', ');
-    formQtyMin.value = base.quantityTerms.min;
-    formQtyMax.value = base.quantityTerms.max ?? '';
-    formQtyUnit.value = base.quantityTerms.unit;
-    formCurrency.value = base.currency;
-    formUnitPrice.value = base.priceTerms.unitPrice;
-    formTotalPrice.value = base.priceTerms.totalPrice ?? '';
-    formIncoterm.value = base.incoterm;
-    formNamedPlace.value = base.namedPlace;
-    formLeadValue.value = base.leadTimeTerms.value;
-    formLeadUnit.value = base.leadTimeTerms.unit;
-    formLeadStart.value = base.leadTimeTerms.startEvent;
-    formPaymentTerms.value = base.paymentTerms;
+    formQtyMin.value = base.quantityTerms?.min ?? '';
+    formQtyMax.value = base.quantityTerms?.max ?? '';
+    formQtyUnit.value = base.quantityTerms?.unit ?? 'pcs';
+    formCurrency.value = base.currency ?? 'USD';
+    formUnitPrice.value = base.priceTerms?.unitPrice ?? '';
+    formTotalPrice.value = base.priceTerms?.totalPrice ?? '';
+    formIncoterm.value = base.incoterm ?? 'FOB';
+    formNamedPlace.value = base.namedPlace ?? '';
+    formLeadValue.value = base.leadTimeTerms?.value ?? 15;
+    formLeadUnit.value = base.leadTimeTerms?.unit ?? 'days';
+    formLeadStart.value = base.leadTimeTerms?.startEvent ?? '收到定金';
+    formPaymentTerms.value = base.paymentTerms ?? '';
     formValidUntilLocal.value = toLocalDateTimeInputValue(defaultValid);
-    formPendingFields.value = base.pendingFields.join(', ');
+    formPendingFields.value = customPendingFields.join(', ');
     formSpecialDiscount.value = base.specialDiscount;
     formSpecialDiscountReason.value = base.specialDiscountReason ?? '';
     formSummary.value = '';
-    formConfirmImmediately.value = base.pendingFields.length === 0;
+    formConfirmImmediately.value = base.termsComplete && customPendingFields.length === 0;
   } else {
     baseQuoteId.value = undefined;
     baseRevisionLabel.value = '';
+    formDraftMode.value = 'structured';
     formProjectId.value = undefined;
     formModels.value = '';
     formQtyMin.value = '100';
@@ -364,25 +383,33 @@ async function submitCreateQuote() {
     createError.value = '请先选择一个已确认买方的采购项目。';
     return;
   }
-  if (!/^\d+(?:\.\d{1,6})?$/.test(formQtyMin.value.trim())) {
-    createError.value = '数量下限必须为有效数字。';
-    return;
-  }
-  if (formQtyMax.value.trim() && !/^\d+(?:\.\d{1,6})?$/.test(formQtyMax.value.trim())) {
-    createError.value = '数量上限必须为有效数字。';
-    return;
-  }
-  if (!/^\d+(?:\.\d{1,6})?$/.test(formUnitPrice.value.trim())) {
-    createError.value = '单价必须为有效数字。';
-    return;
-  }
-  if (formTotalPrice.value.trim() && !/^\d+(?:\.\d{1,6})?$/.test(formTotalPrice.value.trim())) {
-    createError.value = '总价必须为有效数字。';
-    return;
-  }
-  if (!formNamedPlace.value.trim() || !formIncoterm.value.trim() || !formPaymentTerms.value.trim()) {
-    createError.value = '请完整填写贸易条款、交货地点与付款方式。';
-    return;
+  const isFileOnly = formDraftMode.value === 'file_only';
+  if (isFileOnly) {
+    if (formAttachments.value.length === 0) {
+      createError.value = '仅报价文件草稿请至少上传 1 份报价文件。';
+      return;
+    }
+  } else {
+    if (!/^\d+(?:\.\d{1,6})?$/.test(formQtyMin.value.trim())) {
+      createError.value = '数量下限必须为有效数字。';
+      return;
+    }
+    if (formQtyMax.value.trim() && !/^\d+(?:\.\d{1,6})?$/.test(formQtyMax.value.trim())) {
+      createError.value = '数量上限必须为有效数字。';
+      return;
+    }
+    if (!/^\d+(?:\.\d{1,6})?$/.test(formUnitPrice.value.trim())) {
+      createError.value = '单价必须为有效数字。';
+      return;
+    }
+    if (formTotalPrice.value.trim() && !/^\d+(?:\.\d{1,6})?$/.test(formTotalPrice.value.trim())) {
+      createError.value = '总价必须为有效数字。';
+      return;
+    }
+    if (!formNamedPlace.value.trim() || !formIncoterm.value.trim() || !formPaymentTerms.value.trim()) {
+      createError.value = '请完整填写贸易条款、交货地点与付款方式。';
+      return;
+    }
   }
   const validDate = new Date(formValidUntilLocal.value);
   if (!formValidUntilLocal.value || Number.isNaN(validDate.getTime()) || validDate.getTime() <= Date.now()) {
@@ -396,57 +423,82 @@ async function submitCreateQuote() {
 
   const modelOrOfferingRefs = splitCommaList(formModels.value);
   const pendingFields = splitCommaList(formPendingFields.value);
-  const confirmImmediately = formConfirmImmediately.value && pendingFields.length === 0 && modelOrOfferingRefs.length > 0;
+  const confirmImmediately =
+    !isFileOnly && formConfirmImmediately.value && pendingFields.length === 0 && modelOrOfferingRefs.length > 0;
 
   const conversationId = props.conversation.id;
   createSaving.value = true;
   createError.value = '';
   try {
-    const created = await purchaseQuotesApi.create({
-      quoteId: baseQuoteId.value,
-      projectId: formProjectId.value,
-      conversationId,
-      channelAccountId: props.conversation.channelAccountId,
-      recipientBindingHash: recipientBindingHash.value,
-      modelOrOfferingRefs,
-      quantityTerms: {
-        min: formQtyMin.value.trim(),
-        ...(formQtyMax.value.trim() ? { max: formQtyMax.value.trim() } : {}),
-        unit: formQtyUnit.value.trim() || 'pcs',
-      },
-      currency: formCurrency.value.trim().toUpperCase(),
-      priceTerms: {
-        unitPrice: formUnitPrice.value.trim(),
-        ...(formTotalPrice.value.trim() ? { totalPrice: formTotalPrice.value.trim() } : {}),
-      },
-      incoterm: formIncoterm.value.trim(),
-      namedPlace: formNamedPlace.value.trim(),
-      leadTimeTerms: {
-        value: Math.max(1, Number(formLeadValue.value) || 1),
-        unit: formLeadUnit.value,
-        startEvent: formLeadStart.value.trim() || '收到定金',
-      },
-      paymentTerms: formPaymentTerms.value.trim(),
-      validUntil: validDate.toISOString(),
-      specialDiscount: formSpecialDiscount.value,
-      ...(formSpecialDiscountReason.value.trim()
-        ? { specialDiscountReason: formSpecialDiscountReason.value.trim() }
-        : {}),
-      pendingFields,
-      renderedSummary: formSummary.value.trim(),
-      attachments: formAttachments.value.map((att) => ({
-        filename: att.filename,
-        mimeType: att.mimeType,
-        contentBase64: att.dataBase64,
-      })),
-      confirmImmediately,
-    });
+    const payload = isFileOnly
+      ? {
+          quoteId: baseQuoteId.value,
+          projectId: formProjectId.value,
+          conversationId,
+          channelAccountId: props.conversation.channelAccountId,
+          recipientBindingHash: recipientBindingHash.value,
+          modelOrOfferingRefs,
+          validUntil: validDate.toISOString(),
+          specialDiscount: formSpecialDiscount.value,
+          ...(formSpecialDiscountReason.value.trim()
+            ? { specialDiscountReason: formSpecialDiscountReason.value.trim() }
+            : {}),
+          pendingFields,
+          attachments: formAttachments.value.map((att) => ({
+            filename: att.filename,
+            mimeType: att.mimeType,
+            contentBase64: att.dataBase64,
+          })),
+          confirmImmediately: false,
+        }
+      : {
+          quoteId: baseQuoteId.value,
+          projectId: formProjectId.value,
+          conversationId,
+          channelAccountId: props.conversation.channelAccountId,
+          recipientBindingHash: recipientBindingHash.value,
+          modelOrOfferingRefs,
+          quantityTerms: {
+            min: formQtyMin.value.trim(),
+            ...(formQtyMax.value.trim() ? { max: formQtyMax.value.trim() } : {}),
+            unit: formQtyUnit.value.trim() || 'pcs',
+          },
+          currency: formCurrency.value.trim().toUpperCase(),
+          priceTerms: {
+            unitPrice: formUnitPrice.value.trim(),
+            ...(formTotalPrice.value.trim() ? { totalPrice: formTotalPrice.value.trim() } : {}),
+          },
+          incoterm: formIncoterm.value.trim(),
+          namedPlace: formNamedPlace.value.trim(),
+          leadTimeTerms: {
+            value: Math.max(1, Number(formLeadValue.value) || 1),
+            unit: formLeadUnit.value,
+            startEvent: formLeadStart.value.trim() || '收到定金',
+          },
+          paymentTerms: formPaymentTerms.value.trim(),
+          validUntil: validDate.toISOString(),
+          specialDiscount: formSpecialDiscount.value,
+          ...(formSpecialDiscountReason.value.trim()
+            ? { specialDiscountReason: formSpecialDiscountReason.value.trim() }
+            : {}),
+          pendingFields,
+          renderedSummary: formSummary.value.trim(),
+          attachments: formAttachments.value.map((att) => ({
+            filename: att.filename,
+            mimeType: att.mimeType,
+            contentBase64: att.dataBase64,
+          })),
+          confirmImmediately,
+        };
+    const created = await purchaseQuotesApi.create(payload);
     feedback.message.success(
       created.status === 'pending_approval'
         ? `单客报价 v${created.revision} 已创建并提交管理员审批`
         : created.status === 'confirmed'
           ? `单客报价 v${created.revision} 已确认生效，可选用发送`
-          : `单客报价草稿 v${created.revision} 已保存`,
+          : isFileOnly
+            ? `仅文件报价草稿 v${created.revision} 已保存（未填条款，确认前不可批准或发送）`
+            : `单客报价草稿 v${created.revision} 已保存`,
     );
     if (conversationId !== props.conversation.id) return;
     createOpen.value = false;
@@ -618,7 +670,9 @@ function openRecordOutcome(quote: PurchaseQuoteVersionView, dispatch: PurchaseQu
   followDate.setHours(10, 0, 0, 0);
   outcomeTarget.value = quote;
   outcomeDispatch.value = dispatch;
-  outcomeEvidence.value = `已发出单客报价 v${quote.revision}（${quote.currency} ${quote.priceTerms.unitPrice} · ${quote.incoterm} ${quote.namedPlace}）`;
+  outcomeEvidence.value = quote.termsComplete
+    ? `已发出单客报价 v${quote.revision}（${quote.currency ?? ''} ${quote.priceTerms.unitPrice ?? ''} · ${quote.incoterm ?? ''} ${quote.namedPlace ?? ''}）`
+    : `已发出单客报价 v${quote.revision}`;
   outcomeWithReminder.value = true;
   outcomeDueLocal.value = toLocalDateTimeInputValue(followDate);
   outcomeTimeZone.value = defaultTimeZone();
@@ -737,6 +791,7 @@ defineExpose({
             <Tag :color="quoteStatusMeta(quote.status, quote.expired).color">
               {{ quoteStatusMeta(quote.status, quote.expired).label }}
             </Tag>
+            <Tag v-if="!quote.termsComplete" color="gold">仅文件草稿</Tag>
             <Tag v-if="quote.specialDiscount" color="volcano">特价</Tag>
           </div>
           <span class="tabular-nums text-[11px] text-[var(--gs-fg-muted)]">
@@ -754,18 +809,23 @@ defineExpose({
           <div v-else-if="quote.status === 'draft' || quote.status === 'pending_approval'" class="text-[var(--gs-fg-muted)]">
             型号或产品待核，请新建修订版补齐后再确认。
           </div>
-          <div class="font-medium tabular-nums text-[var(--gs-fg)]">
-            {{ quote.currency }} {{ quote.priceTerms.unitPrice }}
-            <span v-if="quote.priceTerms.totalPrice" class="font-normal text-[var(--gs-fg-muted)]">
-              （总价 {{ quote.currency }} {{ quote.priceTerms.totalPrice }}）
-            </span>
-            · {{ quote.quantityTerms.min }}{{ quote.quantityTerms.max ? `–${quote.quantityTerms.max}` : '' }} {{ quote.quantityTerms.unit }}
+          <template v-if="quote.termsComplete && quote.quantityTerms && quote.leadTimeTerms">
+            <div class="font-medium tabular-nums text-[var(--gs-fg)]">
+              {{ quote.currency }} {{ quote.priceTerms.unitPrice }}
+              <span v-if="quote.priceTerms.totalPrice" class="font-normal text-[var(--gs-fg-muted)]">
+                （总价 {{ quote.currency }} {{ quote.priceTerms.totalPrice }}）
+              </span>
+              · {{ quote.quantityTerms.min }}{{ quote.quantityTerms.max ? `–${quote.quantityTerms.max}` : '' }} {{ quote.quantityTerms.unit }}
+            </div>
+            <div>
+              条款：{{ quote.incoterm }} {{ quote.namedPlace }} · 交期：{{ quote.leadTimeTerms.startEvent }}后
+              {{ quote.leadTimeTerms.value }} {{ leadUnitLabel(quote.leadTimeTerms.unit) }}
+            </div>
+            <div>付款：{{ quote.paymentTerms }}</div>
+          </template>
+          <div v-else class="text-[var(--gs-fg-muted)]">
+            仅报价文件草稿，商业条款待补齐（未伪造价格或条款；请新建修订版补齐后再确认、审批或发送）。
           </div>
-          <div>
-            条款：{{ quote.incoterm }} {{ quote.namedPlace }} · 交期：{{ quote.leadTimeTerms.startEvent }}后
-            {{ quote.leadTimeTerms.value }} {{ leadUnitLabel(quote.leadTimeTerms.unit) }}
-          </div>
-          <div>付款：{{ quote.paymentTerms }}</div>
           <div v-if="quote.specialDiscountReason" class="text-[var(--gs-warn-fg)]">
             特价说明：{{ quote.specialDiscountReason }}
           </div>
@@ -834,7 +894,7 @@ defineExpose({
             v-if="quote.status === 'draft' && !quote.expired"
             size="small"
             type="primary"
-            :disabled="!quote.modelOrOfferingRefs.length || quote.pendingFields.length > 0 || busyId === quote.id"
+            :disabled="!quote.termsComplete || !quote.modelOrOfferingRefs.length || quote.pendingFields.length > 0 || busyId === quote.id"
             @click="confirmQuote(quote)"
           >
             {{ quote.specialDiscount ? '提交管理员审批' : '确认生效' }}
@@ -844,7 +904,7 @@ defineExpose({
             v-if="quote.status === 'pending_approval' && canApproveSpecialDiscount && !quote.expired"
             size="small"
             type="primary"
-            :disabled="!quote.modelOrOfferingRefs.length || busyId === quote.id"
+            :disabled="!quote.termsComplete || !quote.modelOrOfferingRefs.length || quote.pendingFields.length > 0 || busyId === quote.id"
             @click="approveQuote(quote)"
           >
             管理员批准
@@ -861,7 +921,7 @@ defineExpose({
           </Button>
 
           <Button
-            v-if="(quote.status === 'confirmed' || quote.status === 'approved') && !quote.expired"
+            v-if="quote.termsComplete && (quote.status === 'confirmed' || quote.status === 'approved') && !quote.expired"
             size="small"
             @click="openExternalDispatch(quote)"
           >
@@ -953,12 +1013,58 @@ defineExpose({
           />
         </label>
 
+        <div
+          class="inline-flex w-fit rounded-full border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-0.5"
+          role="tablist"
+          aria-label="报价录入方式"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="cursor-pointer rounded-full border-0 px-3 py-1 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
+            :class="
+              formDraftMode === 'structured'
+                ? 'bg-[var(--gs-accent-soft)] text-[var(--gs-accent-fg)]'
+                : 'bg-transparent text-[var(--gs-fg-muted)]'
+            "
+            :aria-selected="formDraftMode === 'structured'"
+            :disabled="createSaving"
+            @click="formDraftMode = 'structured'"
+          >
+            填写结构化条款（可确认 / 发送）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="cursor-pointer rounded-full border-0 px-3 py-1 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
+            :class="
+              formDraftMode === 'file_only'
+                ? 'bg-[var(--gs-accent-soft)] text-[var(--gs-accent-fg)]'
+                : 'bg-transparent text-[var(--gs-fg-muted)]'
+            "
+            :aria-selected="formDraftMode === 'file_only'"
+            :disabled="createSaving"
+            @click="formDraftMode = 'file_only'"
+          >
+            仅报价文件草稿（不填条款）
+          </button>
+        </div>
+
+        <Alert
+          v-if="formDraftMode === 'file_only'"
+          type="info"
+          show-icon
+          message="仅报价文件草稿会加密保存报价附件，不伪造价格、币种、数量、交期或付款条款。未通过修订版补齐结构化条款并确认/批准前，不能批准或发送。"
+        />
+
         <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <label class="grid gap-1 text-xs">
-            <span class="font-medium">型号 / 产品（确认前必填，逗号分隔）</span>
+            <span class="font-medium">
+              {{ formDraftMode === 'file_only' ? '型号 / 产品（选填，留空记为待核）' : '型号 / 产品（确认前必填，逗号分隔）' }}
+            </span>
             <Input v-model:value="formModels" :disabled="createSaving" placeholder="例如：WP-500-60Hz" />
           </label>
-          <label class="grid gap-1 text-xs">
+          <label v-if="formDraftMode === 'structured'" class="grid gap-1 text-xs">
             <span class="font-medium">币种（ISO 三字母）</span>
             <Select
               v-model:value="formCurrency"
@@ -972,8 +1078,18 @@ defineExpose({
               ]"
             />
           </label>
+          <label v-else class="grid gap-1 text-xs">
+            <span class="font-medium">有效期至（必填，浏览器时间 {{ defaultTimeZone() }}）</span>
+            <input
+              v-model="formValidUntilLocal"
+              type="datetime-local"
+              class="rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-2.5 py-1 text-sm"
+              :disabled="createSaving"
+            />
+          </label>
         </div>
 
+        <template v-if="formDraftMode === 'structured'">
         <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           <label class="grid gap-1 text-xs">
             <span class="font-medium">数量下限（必填）</span>
@@ -1060,9 +1176,16 @@ defineExpose({
             />
           </label>
         </div>
+        </template>
 
         <label class="grid gap-1 text-xs">
-          <span class="font-medium">待确认项（逗号分隔，填了则只能先存草稿）</span>
+          <span class="font-medium">
+            {{
+              formDraftMode === 'file_only'
+                ? '其他待确认项（选填，逗号分隔；未填商业条款将自动列入待确认项）'
+                : '待确认项（逗号分隔，填了则只能先存草稿）'
+            }}
+          </span>
           <Input v-model:value="formPendingFields" :disabled="createSaving" placeholder="例如：目的港海运费、包装唛头" />
         </label>
 
@@ -1079,7 +1202,7 @@ defineExpose({
           />
         </div>
 
-        <label class="grid gap-1 text-xs">
+        <label v-if="formDraftMode === 'structured'" class="grid gap-1 text-xs">
           <span class="font-medium">对外报价摘要（留空将自动按条款生成）</span>
           <Input.TextArea
             v-model:value="formSummary"
@@ -1093,7 +1216,13 @@ defineExpose({
         <!-- 专属报价附件 -->
         <div class="grid gap-2 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-medium">专属报价附件（0–3 件，加密隔离存储，不进通用资料库）</span>
+            <span class="text-xs font-medium">
+              {{
+                formDraftMode === 'file_only'
+                  ? '专属报价附件（必填 1–3 件，加密隔离存储，不进通用资料库）'
+                  : '专属报价附件（0–3 件，加密隔离存储，不进通用资料库）'
+              }}
+            </span>
             <input
               ref="quoteFileInputRef"
               type="file"
@@ -1111,7 +1240,7 @@ defineExpose({
             </Button>
           </div>
           <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
-            现有报价文件将作为专属附件保存。请核对并填写条款，系统不会从文件自动提取价格或交期。
+            现有报价文件将作为专属附件保存。仅上传文件可先存草稿，系统不会从文件自动提取或伪造条款；确认发送前需补齐结构化条款。
           </p>
           <div v-if="formAttachments.length" class="grid gap-1">
             <div
@@ -1134,7 +1263,13 @@ defineExpose({
           </div>
         </div>
 
-        <p v-if="!splitCommaList(formModels).length || splitCommaList(formPendingFields).length" class="m-0 text-xs text-[var(--gs-fg-muted)]">
+        <p
+          v-if="formDraftMode === 'file_only'"
+          class="m-0 text-xs text-[var(--gs-fg-muted)]"
+        >
+          仅报价文件草稿只会保存为草稿；补齐结构化条款并经确认/批准前，不可批准或发送。
+        </p>
+        <p v-else-if="!splitCommaList(formModels).length || splitCommaList(formPendingFields).length" class="m-0 text-xs text-[var(--gs-fg-muted)]">
           缺少型号或产品，或仍有待确认条款，本次只保存草稿。
         </p>
         <Checkbox v-else v-model:checked="formConfirmImmediately" :disabled="createSaving">

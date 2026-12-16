@@ -131,6 +131,7 @@ export async function verifyConfirmedRecommendedLead(
 }
 
 export interface PreferredRecipientMatch {
+  requireManualSelection?: boolean;
   email?: string;
   contactRef?: string;
   contactPointId?: string | null;

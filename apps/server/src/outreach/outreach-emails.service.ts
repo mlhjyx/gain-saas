@@ -19,6 +19,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { recordMarketingEvidence } from './outreach-marketing-evidence.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import {
   normalizeDraft,
@@ -972,6 +973,12 @@ export class OutreachEmailsService {
     });
 
     return { removed: true, draftId, ...deletedInfo };
+  }
+
+  async recordMarketingEvidence(tenant: OutreachTenant, draftId: string, body: unknown) {
+    requireOutreachUser(tenant);
+    return this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      recordMarketingEvidence(tx, tenant, draftId, body, this.crypto));
   }
 
   async preflightEmails(

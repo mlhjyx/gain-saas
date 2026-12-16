@@ -116,6 +116,12 @@ export class PublishWorker {
         return;
       }
 
+      if (typeof this.repository.isPublishQuotaPaused === 'function'
+        && await this.repository.isPublishQuotaPaused(work.provider, work.accountId)) {
+        await this.repository.finishUnsubmitted(work, 'failed', 'UPSTREAM_RATE_LIMITED');
+        return;
+      }
+
       const decision = await this.submission.markStarted(work);
       if (decision.status === 'unavailable') {
         // The channel transaction may have committed even if confirming the main transaction failed.
@@ -136,6 +142,12 @@ export class PublishWorker {
       } catch {
         outcome = unknownResult;
       }
+      if (outcome.kind === 'failed' && outcome.dailyQuotaTripped
+        && typeof this.repository.pauseDailyPublishQuota === 'function') {
+        await this.repository.pauseDailyPublishQuota(work.provider, work.accountId).catch((error: unknown) => {
+          this.logger.warn('发布日配额熔断记录失败 ' + (error instanceof Error ? error.message : 'UNKNOWN'));
+        });
+      }
       await this.repository.finishSubmitted(work, outcome);
     } finally {
       finished.abort();
@@ -148,6 +160,10 @@ export class PublishWorker {
   }
 
   private async applyDenial(work: PublishWork, reason: SubmissionDenial): Promise<void> {
+    if (reason === 'publish_quota_exhausted') {
+      await this.repository.finishUnsubmitted(work, 'failed', 'UPSTREAM_RATE_LIMITED');
+      return;
+    }
     if (reason === 'account_unavailable') {
       await this.repository.finishUnsubmitted(work, 'action_required', 'ACCOUNT_REAUTH_REQUIRED');
     } else if (reason === 'workspace_not_found' || reason === 'invalid_workspace') {

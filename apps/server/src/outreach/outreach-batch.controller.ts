@@ -52,7 +52,7 @@ export const draftBody = z.strictObject({
   subject: z.string().trim().min(1).max(300),
   evidenceDraftId: z.uuid().optional(),
   body: z.string().trim().min(1).max(20_000),
-  /** 收件人国家（P4-01 法域同意门输入；S-03 缺失时提示不拦）。 */
+  /** 收件人国家（P4-01 法域同意门输入；缺失可存草稿，营销发送须登记本封用途依据）。 */
   countryCode: z
     .string()
     .trim()

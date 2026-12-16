@@ -24,9 +24,9 @@ const completedStatuses = ['completed', 'success', 'succeeded', 'published'] as 
 
 /**
  * X（Upload-Post）执行合同：
- * - x_text：≤280 码点、不允许链接；
- * - x_images：1–4 张有序静态图，说明可空、同样禁止链接；
- * - x_video：单条 MP4，说明可空、同样禁止链接；
+ * - x_text：≤280 码点；未批准链接在受理期硬拦截、绝不静默删改正文；
+ * - x_images：1–4 张有序静态图，说明可空、同样遵守未批准链接硬拦截；
+ * - x_video：单条 MP4，说明可空、同样遵守未批准链接硬拦截；
  * - 成功必须带回经白名单校验的公开作品链接（AC-PLT-04）。
  */
 export class XPublishExecution implements PublishExecution {

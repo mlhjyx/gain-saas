@@ -1060,6 +1060,17 @@ export interface ChatMessagesPage {
 
 export type ChatPersonalReminderStatus = 'open' | 'done' | 'cancelled';
 
+export interface ChatPersonalReminderRescheduleEntry {
+  fromVersion: number;
+  toVersion: number;
+  previousDueAt: string;
+  previousTimeZone: string;
+  newDueAt: string;
+  newTimeZone: string;
+  reason: null | string;
+  changedAt: string;
+}
+
 export interface ChatPersonalReminderView {
   id: string;
   conversationId: string;
@@ -1069,6 +1080,9 @@ export interface ChatPersonalReminderView {
   quoteVersionId: null | string;
   dueAt: string;
   timeZone: string;
+  originalDueAt: string;
+  originalTimeZone: string;
+  rescheduleHistory: ChatPersonalReminderRescheduleEntry[];
   note: string;
   status: ChatPersonalReminderStatus;
   completedAt: null | string;
@@ -1095,6 +1109,7 @@ export interface UpdateChatPersonalReminderPayload {
   timeZone?: string;
   note?: string;
   status?: ChatPersonalReminderStatus;
+  rescheduleReason?: string;
 }
 
 export interface ChatBuyerLead {

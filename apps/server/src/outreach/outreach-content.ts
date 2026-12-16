@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 
+export function validOutreachSubject(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.trim().length > 0 && raw.trim().length <= 300
+    && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(raw);
+}
+
 export interface OutreachHashableDraft {
   contactRef: string;
   recipientEmail: string;

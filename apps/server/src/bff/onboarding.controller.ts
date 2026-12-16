@@ -368,7 +368,7 @@ export class OnboardingController {
           baseVersion = liveVersion;
         }
       } catch {
-        // 引擎短暂不可读时不阻断成员提交，采纳阶段仍会实时核验并写入。
+        // 引擎短暂不可读时不阻断成员提交，缺少基线时留待管理员核对。
       }
     }
 
@@ -504,7 +504,7 @@ export class OnboardingController {
 
   /**
    * S-150：管理员确认/采纳成员提交的建档或资料修改建议。
-   * - 针对已有企业（含 ACTIVE 已生效企业）：必须带版本核对并走管理员同路径 PATCH /companies/:id 真实写入，
+   * - 针对已有企业（含 ACTIVE 已生效企业）：按状态走带版本的管理员写入接口，
    *   版本不一致或引擎写入失败时回滚为 PENDING，绝不标记已采纳，也不通知成员已采纳；
    * - 针对尚未建档的 onboarding 建议：明确标记 requiresManualOnboarding=true，由管理员按建议完成建档。
    */
@@ -638,63 +638,80 @@ export class OnboardingController {
       };
     }
 
-    // 第二步：已有企业（含 ACTIVE）先读取实时档案做版本核对，再经管理员同路径 PATCH /companies/:id 真实写入。
+    // 第二步：先核对目标档案，最终版本检查由引擎在行锁内完成。
     const existing = claim.row;
     const claimAt = claim.claimAt;
     const companyId = existing.companyId!;
     const rawPayload = existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)
       ? (existing.payload as Record<string, unknown>)
       : {};
-    const patchBody: Record<string, unknown> = {};
-    for (const key of ['name', 'website', 'industry', 'industryCode', 'businessEmail', 'targetMarkets', 'productDescription']) {
-      if (rawPayload[key] !== undefined) patchBody[key] = rawPayload[key];
-    }
+    const manual = () => new ConflictException({
+      error: {
+        code: 'PROFILE_SUGGESTION_MANUAL',
+        message: '建议未采纳，请管理员核对目标企业档案并手动处理。',
+      },
+    });
     const unappliedFields: string[] = [];
-    if (Array.isArray(rawPayload.products) && rawPayload.products.length > 0) {
-      unappliedFields.push('products');
-    }
-
-    let appliedToEngine = false;
-    let updatedCompanyVersion: number | null = null;
+    let updatedCompanyVersion: number;
     try {
-      const liveRes = await this.callEngine(tenant, 'GET', `/companies/${encodeURIComponent(companyId)}`);
-      if (liveRes.status >= 400) {
-        throw this.engine.clientException(liveRes.status, liveRes.body, liveRes.headers);
-      }
-      const liveCompany = (liveRes.body as { data?: { version?: unknown } } | null)?.data;
-      const liveVersion = typeof liveCompany?.version === 'number' && Number.isInteger(liveCompany.version)
-        ? liveCompany.version
-        : null;
-      if (callerExpectedVersion !== null && liveVersion !== null && liveVersion !== callerExpectedVersion) {
+      const path = `/companies/${encodeURIComponent(companyId)}`;
+      const liveRes = await this.callEngine(tenant, 'GET', path);
+      if (liveRes.status >= 400) throw this.engine.clientException(liveRes.status, liveRes.body, liveRes.headers);
+      const live = (liveRes.body as { data?: { id?: string; version?: number; status?: string } } | null)?.data;
+      const expectedVersion = existing.baseVersion;
+      if (!expectedVersion || live?.id !== companyId) throw manual();
+      if (live.version !== expectedVersion || (callerExpectedVersion !== null && callerExpectedVersion !== expectedVersion)) {
         throw new ConflictException({
-          error: {
-            code: 'PROFILE_SUGGESTION_STALE',
-            message: '企业档案版本已变化，请刷新查看最新档案后再决定是否采纳',
-          },
-        });
-      }
-      if (existing.baseVersion !== null && liveVersion !== null && liveVersion !== existing.baseVersion) {
-        throw new ConflictException({
-          error: {
-            code: 'PROFILE_SUGGESTION_STALE',
-            message: '自成员提交建议后企业档案已发生更新，请驳回该建议并按当前档案重新提交',
-          },
+          error: { code: 'PROFILE_SUGGESTION_STALE', message: '档案版本已变化，请核对最新档案后重新提交建议' },
         });
       }
 
-      if (Object.keys(patchBody).length > 0) {
-        const patchRes = await this.callEngine(tenant, 'PATCH', `/companies/${encodeURIComponent(companyId)}`, {
-          body: patchBody,
-        });
-        if (patchRes.status >= 400) {
-          throw this.engine.clientException(patchRes.status, patchRes.body, patchRes.headers);
-        }
-        appliedToEngine = true;
-        const patchedVersion = (patchRes.body as { data?: { version?: unknown } } | null)?.data?.version;
-        if (typeof patchedVersion === 'number' && Number.isInteger(patchedVersion)) {
-          updatedCompanyVersion = patchedVersion;
-        }
+      const keys = Object.keys(rawPayload);
+      const allowed = ['name', 'website', 'industry', 'industryCode', 'businessEmail', 'targetMarkets', 'productDescription', 'products'];
+      const hasProducts = keys.includes('products');
+      const hasWebsite = keys.includes('website');
+      if (!keys.length || keys.some(key => !allowed.includes(key)) ||
+          (live.status === 'ACTIVE' && (!hasProducts || keys.length !== 1)) ||
+          (live.status !== 'ACTIVE' && live.status !== 'DRAFT' && live.status !== 'REVIEW') ||
+          (hasWebsite && (hasProducts || live.status !== 'DRAFT'))) throw manual();
+
+      const facts: Record<string, unknown> = { ...rawPayload, expectedVersion };
+      if (hasProducts) {
+        // 产品接口替换整份选择。保留已确认的产品，旧档案无选择标记时交管理员核对。
+        const proposed = z.array(z.string().trim().min(1).max(120)).min(1).max(20).safeParse(rawPayload.products);
+        if (!proposed.success || proposed.data.some(name => /^(?:offering:|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$)/i.test(name))) throw manual();
+        const offerings = await this.callEngine(tenant, 'GET', path + '/offerings');
+        if (offerings.status !== 200) throw manual();
+        const parsed = z.object({ data: z.array(z.object({
+          id: z.string().min(1), name: z.string(),
+          attributes: z.object({ selectedByUser: z.boolean().optional() }).nullable(),
+        })) }).safeParse(offerings.body);
+        if (!parsed.success) throw manual();
+        const rows = parsed.data.data;
+        if (rows.length && !rows.some(row => typeof row.attributes?.selectedByUser === 'boolean')) throw manual();
+        const normalized = (name: string) => name.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+        const withdrawn = new Set(rows.filter(row => row.attributes?.selectedByUser === false).map(row => normalized(row.name)));
+        if (proposed.data.some(name => withdrawn.has(normalized(name)))) throw manual();
+        const selected = rows.filter(row => row.attributes?.selectedByUser === true);
+        const products = [
+          ...selected.map(row => 'offering:' + row.id),
+          ...proposed.data.filter(name => !selected.some(row => row.name === name)),
+        ];
+        if (products.length > 20) throw manual();
+        facts.products = products;
       }
+
+      const result = live.status === 'DRAFT' && !hasProducts
+        ? await this.callEngine(tenant, 'PATCH', path, {
+            body: rawPayload, headers: { 'x-expected-profile-version': String(expectedVersion) },
+          })
+        : await this.callEngine(tenant, 'POST', path + '/onboarding-facts', { body: facts });
+      if (result.status >= 400) throw this.engine.clientException(result.status, result.body, result.headers);
+      const saved = (result.body as { data?: { id?: string; version?: number } } | null)?.data;
+      if (result.status !== 200 || saved?.id !== companyId || saved.version !== expectedVersion + 1) {
+        throw new ConflictException({ error: { code: 'PROFILE_SUGGESTION_UNVERIFIED', message: '未能核实写入结果，请管理员核对档案' } });
+      }
+      updatedCompanyVersion = saved.version;
     } catch (err) {
       // 任何版本冲突或引擎写入失败都必须回退为 PENDING（仅回退本次占位，避免误伤后续重新占位），不能对任何一方标记或通知「已采纳」。
       await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
@@ -721,19 +738,18 @@ export class OnboardingController {
       const row = await tx.companyOnboardingSuggestion.findFirstOrThrow({
         where: { id: existing.id, workspaceId: tenant.workspaceId },
       });
-      if (finalized.count > 0 && existing.submitterUserId !== tenant.userId) {
+      if (finalized.count !== 1) {
+        throw new ConflictException({ error: { code: 'PROFILE_SUGGESTION_UNVERIFIED', message: '建议处理状态已变化，请核对档案' } });
+      }
+      if (existing.submitterUserId !== tenant.userId) {
         await tx.notification.create({
           data: {
             workspaceId: tenant.workspaceId,
             userId: existing.submitterUserId,
             type: ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
             refId: companyId,
-            title: appliedToEngine
-              ? '管理员已采纳你的企业资料建议并更新档案'
-              : '管理员已确认你提交的企业资料补充说明',
-            titleEn: appliedToEngine
-              ? 'An admin approved your company profile suggestion and updated the profile.'
-              : 'An admin reviewed your company profile note.',
+            title: '管理员已采纳你的企业资料建议并更新档案',
+            titleEn: 'An admin approved your company profile suggestion and updated the profile.',
           },
         });
       }
@@ -752,7 +768,7 @@ export class OnboardingController {
       detail: {
         kind: existing.kind,
         companyId,
-        appliedToEngine,
+        appliedToEngine: true,
         unappliedFields,
         updatedCompanyVersion,
       },
@@ -768,10 +784,10 @@ export class OnboardingController {
         note: updated.note,
         status: updated.status,
         decidedAt: updated.decidedAt?.toISOString() ?? null,
-        appliedToEngine,
+        appliedToEngine: true,
         requiresManualOnboarding: false,
         unappliedFields,
-        ...(updatedCompanyVersion !== null ? { updatedCompanyVersion } : {}),
+        updatedCompanyVersion,
       },
     };
   }
