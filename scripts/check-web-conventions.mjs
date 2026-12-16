@@ -638,12 +638,16 @@ function parseTransition(value) {
 // ---------------------------------------------------------------- 范围
 
 const isWeb = (p) => p.startsWith(WEB);
-const isDsView = (p) => p.startsWith(`${WEB}views/`) && !p.startsWith(`${WEB}views/ops/`) && !p.startsWith(`${WEB}views/_core/`);
+const isView = (p) => p.startsWith(`${WEB}views/`);
+const isDsView = (p) => isView(p) && !p.startsWith(`${WEB}views/ops/`) && !p.startsWith(`${WEB}views/_core/`);
 const isMotionScope = (p) =>
   isDsView(p) ||
   (p.startsWith(`${WEB}components/`) && p !== `${WEB}components/AuthTools.vue`) ||
   (p.startsWith(`${WEB}layouts/`) && p !== `${WEB}layouts/auth.vue`);
 const isTenantUi = (p) => isWeb(p) && !p.startsWith(`${WEB}views/ops/`) && !p.startsWith(APP_LANGS);
+const isClipboardHelper = (p) => p === `${WEB}utils/clipboard.ts`;
+const isFeedbackHelper = (p) => p === `${WEB}feedback.ts` || p.startsWith(`${WEB}adapter/`);
+const isDeclaration = (p) => p.endsWith('.d.ts');
 const PROTECTED = [
   /^apps\/web\/src\/api\//,
   /^apps\/server\//,
@@ -691,14 +695,13 @@ class Collector {
 function checkScriptText(c, masked, ranges) {
   const file = c.file;
   // 剪贴板
-  if (file !== `${WEB}utils/clipboard.ts`) {
+  if (!isClipboardHelper(file)) {
     for (const m of masked.matchAll(/\bnavigator\s*\??\.\s*clipboard\b|\bexecCommand\s*\(\s*['"`]copy['"`]/g)) {
       c.add('WEB-CLIPBOARD', 'error', m.index, lineText(masked, m.index), `直接调用 ${norm(m[0])}`);
     }
   }
   // 反馈
-  const feedbackExempt = file === `${WEB}feedback.ts` || file.startsWith(`${WEB}adapter/`);
-  if (!feedbackExempt) {
+  if (!isFeedbackHelper(file)) {
     for (const [a, b] of ranges) {
       const s = masked.slice(a, b);
       const modalLocals = [];
@@ -803,7 +806,7 @@ function checkTemplate(c, parsed, hasOverlay) {
           const util = parts[parts.length - 1].replace(/^!/, '');
           const variants = parts.slice(0, -1);
           if (variants.includes('motion-reduce') || variants.includes('motion-safe')) motionReduceToken = true;
-          if (file.startsWith(`${WEB}views/`)) {
+          if (isView(file)) {
             const lm = /(?<![\w-])(wk|ld|cp)__[\w-]+/.exec(t.text);
             if (lm) c.add('WEB-LEGACY-CLASS', 'error', t.offset + lm.index, lm[0], `旧类名 ${lm[0]}`);
           }
@@ -1293,7 +1296,7 @@ function analyzeTree(tree, baseNames) {
   );
   const ctx = { globalReducedMotion };
   for (const [file, src] of tree) {
-    if (isWeb(file) && !file.startsWith(APP_LANGS) && /\.(vue|ts|tsx|js|mjs|css)$/.test(file) && !file.endsWith('.d.ts')) {
+    if (isWeb(file) && !file.startsWith(APP_LANGS) && /\.(vue|ts|tsx|js|mjs|css)$/.test(file) && !isDeclaration(file)) {
       const r = analyzeFile(file, src, ctx);
       collectors.push(r.c);
       uses.push(...r.uses);
@@ -1322,7 +1325,14 @@ function analyzeTree(tree, baseNames) {
 // 只将原样改名的文件配对一次，避免在甲文件删一条就抵掉乙文件的同类新增。
 function exactRenames(baseTree, curTree) {
   const removed = new Map();
-  const scope = file => [path.extname(file), isWeb(file), isDsView(file), isTenantUi(file)].join(':');
+  const scope = file => {
+    const localeRoot = [APP_LANGS, VBEN_LANGS].find(root => file.startsWith(root));
+    if (localeRoot) return path.dirname(file);
+    return [
+      path.extname(file), isWeb(file), isView(file), isDsView(file), isTenantUi(file), isMotionScope(file),
+      isDeclaration(file), isClipboardHelper(file), isFeedbackHelper(file),
+    ].join(':');
+  };
   for (const [file, text] of baseTree) {
     if (curTree.has(file)) continue;
     if (!removed.has(text)) removed.set(text, new Map());
