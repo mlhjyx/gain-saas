@@ -1,3 +1,4 @@
+import { mayReplayWorkspace, recoveryConfigured } from '../shared/recovery-hold.js';
 import { PLANNER_CALLBACK_OVERDUE, plannerDbNow, recordLatePlannerResult } from '../campaign/campaign-plan-recovery.js';
 import { Inject, Injectable, Logger, Optional, type OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -159,6 +160,7 @@ export class EventConsumerService implements OnModuleInit {
     const consumeNext = async () => {
       while (!endpointUnavailable && next < registry.length) {
         const { workspace_id: workspaceId, cursor } = registry[next++]!;
+        if (!mayReplayWorkspace(workspaceId)) continue;
         try {
           await this.retryPendingProjections(workspaceId);
           const result = await this.consumeWorkspace(workspaceId, cursor);
@@ -178,7 +180,7 @@ export class EventConsumerService implements OnModuleInit {
       this.logger.warn(`引擎事件端点暂不可达(TypeError)，本轮跳过剩余 ${registry.length - next} 个工作空间，下轮重试`);
     }
     try {
-      await this.settleBlockedReplays(new Set(registry.map((row) => row.workspace_id.toLowerCase())));
+      if (!recoveryConfigured()) await this.settleBlockedReplays(new Set(registry.map((row) => row.workspace_id.toLowerCase())));
     } catch {
       this.logger.warn('排队重放收尾本轮未完成，下轮重试');
     }
@@ -288,6 +290,7 @@ export class EventConsumerService implements OnModuleInit {
   }
 
   async retryPlannerFailureReceipts(workspaceId: string, eventIds: string[]): Promise<void> {
+    if (!mayReplayWorkspace(workspaceId)) return;
     const pending = await this.prisma.withWorkspace(workspaceId, async (tx) => tx.eventInbox.findMany({
       where: {
         workspaceId, eventId: { in: eventIds }, type: 'CampaignPlanJobFailed', projectionStatus: 'PENDING',

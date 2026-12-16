@@ -18,6 +18,11 @@ import {
   MessageAttachment,
   parseMessageAttachments,
 } from './message-attachments.js';
+import {
+  formatGuardedDeliveryRejection,
+  OutboundDeliveryGuard,
+  validateDeliveryIdInput,
+} from './outbound-delivery-guard.js';
 import { buildSendPlan, executeSendPlan } from './send-plan.js';
 
 type SessionStatus = 'awaiting_qr' | 'connected' | 'disconnected' | 'error';
@@ -59,6 +64,7 @@ const baileysLogger = pino({ level: 'silent' });
 
 const deliveryOutbox = new EncryptedDeliveryOutbox(deliverToIntegration);
 const echoRegistry = new EncryptedEchoRegistry({ root: sessionRoot });
+const outboundDeliveryGuard = new OutboundDeliveryGuard(echoRegistry);
 const mediaRetryCache = new EncryptedMediaRetryCache({ root: sessionRoot });
 
 function whatsappProxyAgent() {
@@ -473,16 +479,16 @@ app.post('/v1/messages', async (request, response) => {
   const resolved = resolveSessionFromBody(body);
   if (!resolved.valid) return response.status(422).json({ error: 'workspaceId and channelId are invalid' });
   const session = resolved.session;
-  if (!session?.socket || session.status !== 'connected') {
+  if (!session?.socket || session.status !== 'connected' || session.closing) {
     return response.status(409).json({ error: 'personal WhatsApp session is not connected; delivery state is unknown' });
   }
   if (Number.isSafeInteger(generation) && (generation as number) > 0 && generation !== session.generation) {
     return response.status(409).json({ error: 'personal WhatsApp session generation is stale' });
   }
-  if (deliveryId !== undefined && (typeof deliveryId !== 'string' || !deliveryId.trim() || deliveryId.length > 128)) {
-    return response.status(422).json({ error: 'deliveryId is invalid' });
+  const deliveryIdCheck = validateDeliveryIdInput(deliveryId);
+  if (!('ok' in deliveryIdCheck)) {
+    return response.status(deliveryIdCheck.httpStatus).json(formatGuardedDeliveryRejection(deliveryIdCheck));
   }
-  const normalizedDeliveryId = typeof deliveryId === 'string' ? deliveryId.trim() : undefined;
 
   let attachments: MessageAttachment[];
   try {
@@ -500,47 +506,46 @@ app.post('/v1/messages', async (request, response) => {
     return response.status(422).json({ error: 'recipient and message content are invalid' });
   }
 
-  // WhatsApp 新账号使用 LID 寻址；发送前按 Baileys LID 映射换回手机号 JID。
-  let target = recipient;
-  if (isLidUser(recipient)) {
-    const mapped = await session.socket.signalRepository?.lidMapping?.getPNForLID(recipient).catch(() => null);
-    if (mapped) target = mapped;
-  }
+  const guarded = await outboundDeliveryGuard.execute({
+    workspaceId: session.workspaceId,
+    channelId: session.channelId,
+    generation: session.generation,
+    deliveryId: deliveryIdCheck.deliveryId,
+    run: async ({ onSubmitted }) => {
+      // WhatsApp 新账号使用 LID 寻址；发送前按 Baileys LID 映射换回手机号 JID。
+      let target = recipient;
+      if (isLidUser(recipient)) {
+        const mapped = await session.socket?.signalRepository?.lidMapping?.getPNForLID(recipient).catch(() => null);
+        if (mapped) target = mapped;
+      }
 
-  const outboundPeer = await resolvePeerAddressing(
-    recipient,
-    target !== recipient ? target : null,
-    session.socket.signalRepository?.lidMapping,
-  );
-  session.verifiedBusinessPeers.add(session.channelId, session.generation, [
-    recipient,
-    target,
-    outboundPeer.senderAlt,
-    outboundPeer.peerPhoneJid,
-    outboundPeer.peerLid,
-  ]);
+      const outboundPeer = await resolvePeerAddressing(
+        recipient,
+        target !== recipient ? target : null,
+        session.socket?.signalRepository?.lidMapping,
+      );
+      session.verifiedBusinessPeers.add(session.channelId, session.generation, [
+        recipient,
+        target,
+        outboundPeer.senderAlt,
+        outboundPeer.peerPhoneJid,
+        outboundPeer.peerLid,
+      ]);
 
-  const plan = buildSendPlan(content, attachments);
-  const result = await executeSendPlan(plan, attachments.length, {
-    isConnected: () => Boolean(session.socket && session.status === 'connected' && !session.closing),
-    send: (payload) => session.socket!.sendMessage(target, payload),
-    onSubmitted: (itemIndex, platformMessageId) => {
-      if (!normalizedDeliveryId) return;
-      // Record synchronously in memory before returning HTTP response so
-      // an immediate `messages.upsert` (fromMe=true) echoes with deliveryId + itemIndex.
-      echoRegistry.record(session.workspaceId, session.channelId, platformMessageId, {
-        deliveryId: normalizedDeliveryId,
-        itemIndex,
-        generation: session.generation,
+      const plan = buildSendPlan(content, attachments);
+      return executeSendPlan(plan, attachments.length, {
+        isConnected: () => Boolean(session.socket && session.status === 'connected' && !session.closing),
+        send: (payload) => session.socket!.sendMessage(target, payload),
+        onSubmitted,
       });
     },
   });
 
-  if (normalizedDeliveryId) {
-    await echoRegistry.flush(session.workspaceId, session.channelId).catch(() => undefined);
+  if (!guarded.allowed) {
+    return response.status(guarded.httpStatus).json(formatGuardedDeliveryRejection(guarded));
   }
 
-  return response.status(200).json({ data: result });
+  return response.status(200).json({ data: guarded.result });
 });
 
 app.post('/v1/messages/media-retry', async (request, response) => {

@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../shared/recovery-hold.js';
 import { observeJob } from '../shared/job-observation.js';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -20,6 +21,7 @@ export class OutreachBounceWritebackWorker implements OnModuleInit, OnModuleDest
   ) {}
 
   onModuleInit(): void {
+    if (recoveryConfigured()) return;
     if (!this.config.OUTREACH_ENGINE_SERVICE_TOKEN) return;
     const drain = observeJob('bounce-writeback', () => this.writeback.drain(), true);
     this.timer = setInterval(() => void drain(), INTERVAL_MS);

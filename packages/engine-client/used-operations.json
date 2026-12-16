@@ -444,7 +444,8 @@
       "method": "GET",
       "path": "/api/v1/outreach/dnc/workspace/suppressions",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/recovery-suppression.ts"
       ]
     },
     {
@@ -811,7 +812,8 @@
       "method": "POST",
       "path": "/api/v1/contact-points/{pointId}/bounce-events",
       "sources": [
-        "apps/server/src/outreach/outreach-bounce-writeback.service.ts"
+        "apps/server/src/outreach/outreach-bounce-writeback.service.ts",
+        "apps/server/src/outreach/recovery-suppression.ts"
       ]
     },
     {
@@ -1051,7 +1053,8 @@
       "method": "POST",
       "path": "/api/v1/outreach/dnc/workspace/suppress",
       "sources": [
-        "apps/server/src/bff/routes.ts"
+        "apps/server/src/bff/routes.ts",
+        "apps/server/src/outreach/recovery-suppression.ts"
       ]
     },
     {

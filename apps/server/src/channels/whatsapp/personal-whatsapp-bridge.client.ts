@@ -1,3 +1,4 @@
+import { isRecoveryHeld } from '../../shared/recovery-hold.js';
 import { createHmac } from 'node:crypto';
 
 export const CHANNEL_WHATSAPP_BRIDGE_CLIENT = Symbol('CHANNEL_WHATSAPP_BRIDGE_CLIENT');
@@ -85,7 +86,8 @@ export type PersonalWhatsappDeliveryOutcome =
     }
   | {
       outcome: 'action_required';
-      errorCode: 'SESSION_RECONNECT_REQUIRED';
+      errorCode: 'SESSION_RECONNECT_REQUIRED' | 'DELIVERY_ALREADY_SUBMITTED_TO_DEVICE' |
+        'ECHO_REGISTRY_UNREADABLE' | 'DELIVERY_RESULT_UNKNOWN_LOCKED' | 'DELIVERY_ALREADY_IN_FLIGHT';
       attachmentCount?: number;
       items?: BridgeSendItemResult[];
       incompleteItems?: boolean;
@@ -213,6 +215,7 @@ export class PersonalWhatsappBridgeClient {
   }
 
   async sendMessage(input: PersonalWhatsappSendMessageInput): Promise<BridgeSendResponse> {
+    if (isRecoveryHeld(input.workspaceId)) throw new Error('RECOVERY_HOLD');
     const channelId = input.channelId ?? input.accountId;
     const payload: Record<string, unknown> = {
       ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
@@ -242,6 +245,7 @@ export class PersonalWhatsappBridgeClient {
   }
 
   async sendDelivery(input: PersonalWhatsappDeliveryInput): Promise<PersonalWhatsappDeliveryOutcome> {
+    if (isRecoveryHeld(input.workspaceId)) throw new Error('RECOVERY_HOLD');
     const payload: Record<string, unknown> = {
       ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
       workspaceId: input.workspaceId,
@@ -257,6 +261,14 @@ export class PersonalWhatsappBridgeClient {
       response = await this.signedFetch('/v1/messages', 'POST', payload);
     } catch {
       return { outcome: 'result_unknown', errorCode: 'DELIVERY_RESULT_UNKNOWN' };
+    }
+    if (response.status === 409) {
+      // Reconnecting cannot resolve a prior or uncertain device handoff.
+      const code = extractBridgeErrorCode(await this.parse(response));
+      if (code === 'DELIVERY_ALREADY_SUBMITTED_TO_DEVICE' || code === 'ECHO_REGISTRY_UNREADABLE' ||
+          code === 'DELIVERY_RESULT_UNKNOWN_LOCKED' || code === 'DELIVERY_ALREADY_IN_FLIGHT') {
+        return { outcome: 'action_required', errorCode: code };
+      }
     }
     if ([401, 409].includes(response.status)) {
       return { outcome: 'action_required', errorCode: 'SESSION_RECONNECT_REQUIRED' };

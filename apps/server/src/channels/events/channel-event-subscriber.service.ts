@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../../shared/recovery-hold.js';
 import { Inject, Injectable, type OnModuleDestroy } from '@nestjs/common';
 import type Redis from 'ioredis';
 import { RealtimeEventsService } from '../../tenant/realtime-events.service.js';
@@ -13,6 +14,7 @@ export class ChannelEventSubscriber implements OnModuleDestroy {
     @Inject(CHANNEL_CONFIG) config: ChannelConfig,
     private readonly events: RealtimeEventsService,
   ) {
+    if (recoveryConfigured()) return;
     const connection = channelRedisConnection(config.redisUrl, ChannelEventSubscriber.name);
     this.connection = connection;
     if (!connection) return;

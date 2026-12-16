@@ -1,4 +1,5 @@
 import './shared/load-env.js';
+import { recoveryConfigured } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { Logger, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -127,6 +128,7 @@ function startupErrorCode(error: unknown): string {
 }
 
 async function bootstrap(): Promise<void> {
+  if (recoveryConfigured()) throw new Error('RECOVERY_HOLD: automatic workers must stay stopped');
   const app = await NestFactory.createApplicationContext(ChannelWorkerModule, {
     logger: ['log', 'warn', 'error'],
     abortOnError: false,
