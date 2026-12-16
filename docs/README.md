@@ -41,6 +41,7 @@
 
 ## 渠道迁入
 
+- [共享收件箱与 WhatsApp 销售跟进](product/whatsapp-sales-inbox.md)说明五个优先解决的问题、三档实施计划、模块联动和验收场景。
 - [渠道产品范围](product/channel-hub-integration.md)说明内容发布、客户沟通与邮件各自职责。
 - [内容分发需求清单](product/content-distribution-requirements.md)记录成员发帖、删帖撤回、按平台单独配置这第一批需求，以及暂时挂起的分发需求。
 - [Upload-Post 四平台发布设置与接口参考](technical/upload-post-platform-settings.md)列出 Facebook、Instagram、TikTok、X 能设置的项目、对应字段和本项目用了哪些。
