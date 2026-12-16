@@ -1518,7 +1518,7 @@ defineExpose({
   background: var(--gs-surface-2);
   border: 1px solid transparent;
   font-size: 12px;
-  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms cubic-bezier(0.2, 0, 0, 1), opacity 160ms ease;
+  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), border-color 150ms cubic-bezier(0.2, 0, 0, 1), opacity 150ms ease;
 }
 
 .iqp__card:hover {
@@ -1542,5 +1542,12 @@ defineExpose({
   text-align: center;
   font-size: 12px;
   color: var(--gs-fg-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iqp__card,
+  .transition-colors {
+    transition: none;
+  }
 }
 </style>

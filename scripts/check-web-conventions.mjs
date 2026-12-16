@@ -1319,6 +1319,23 @@ function analyzeTree(tree, baseNames) {
   };
 }
 
+// 只将原样改名的文件配对一次，避免在甲文件删一条就抵掉乙文件的同类新增。
+function exactRenames(baseTree, curTree) {
+  const removed = new Map();
+  for (const [file, text] of baseTree) {
+    if (curTree.has(file)) continue;
+    if (!removed.has(text)) removed.set(text, []);
+    removed.get(text).push(file);
+  }
+  const renamed = new Map();
+  for (const [file, text] of curTree) {
+    if (baseTree.has(file)) continue;
+    const from = removed.get(text)?.pop();
+    if (from) renamed.set(from, file);
+  }
+  return renamed;
+}
+
 function compare(baseRes, curRes, ctx) {
   const gkey = (f) => `${f.rule}\u0000${f.severity}\u0000${f.key}`;
   const fkey = (f) => `${gkey(f)}\u0000${f.file}`;
@@ -1327,9 +1344,8 @@ function compare(baseRes, curRes, ctx) {
     for (const f of list) m.set(keyFn(f), (m.get(keyFn(f)) || 0) + 1);
     return m;
   };
-  const baseG = tally(baseRes.findings, gkey);
-  const curG = tally(curRes.findings, gkey);
-  const baseF = tally(baseRes.findings, fkey);
+  const baseF = tally(baseRes.findings, f =>
+    fkey({ ...f, file: ctx.renamed.get(f.file) ?? f.file }));
   const groups = new Map();
   for (const f of curRes.findings) {
     const k = fkey(f);
@@ -1340,11 +1356,8 @@ function compare(baseRes, curRes, ctx) {
   const addedCache = new Map();
   for (const [k, list] of groups) {
     const f0 = list[0];
-    const excess = list.length - (baseF.get(k) || 0);
-    if (excess <= 0) continue;
-    const netGlobal = (curG.get(gkey(f0)) || 0) - (baseG.get(gkey(f0)) || 0);
-    if (netGlobal <= 0) continue; // 同一违例整体搬家（改名/拆文件），不算新增
-    const n = Math.min(excess, netGlobal);
+    const n = list.length - (baseF.get(k) || 0);
+    if (n <= 0) continue;
     if (!addedCache.has(f0.file)) addedCache.set(f0.file, ctx.addedLines(f0.file));
     const added = addedCache.get(f0.file);
     const ranked = list
@@ -1428,6 +1441,7 @@ function main() {
   const baseRes = analyzeTree(baseTree, null);
   const curRes = analyzeTree(curTree, baseNames);
   const fresh = compare(baseRes, curRes, {
+    renamed: exactRenames(baseTree, curTree),
     addedLines: (file) => addedLines(root, baseSha, file, baseNames.has(file)),
   });
   if (visual) {
