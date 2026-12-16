@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../shared/recovery-hold.js';
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -19,6 +20,7 @@ export class CooperationIntentRetentionWorker implements OnApplicationBootstrap,
   ) {}
 
   onApplicationBootstrap(): void {
+    if (recoveryConfigured()) return;
     const enabled = this.config.COOPERATION_INTENT_RETENTION_ENABLED?.trim().toLowerCase();
     if (!enabled || !['true', 'on', '1', 'yes'].includes(enabled)) return;
     const retentionMonths = this.retentionMonths();

@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../shared/recovery-hold.js';
 import { observeJob, WorkspaceProgress } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
@@ -24,6 +25,7 @@ export class OutreachHealthWorker implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
+    if (recoveryConfigured()) return;
     if (!this.config.OUTREACH_HEALTH_EVAL_ENABLED) return;
     const tick = observeJob('health', (progress) => this.runOnce(undefined, progress), true);
     this.timer = setInterval(() => {

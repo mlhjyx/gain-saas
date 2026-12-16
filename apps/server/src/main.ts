@@ -1,4 +1,5 @@
 import './shared/load-env.js';
+import { recoveryWebAllows, requireRecoveryStartup } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
@@ -28,6 +29,7 @@ import { isPublishAssetContentRequest } from './channels/assets/channel-assets.c
  * worker 进程见 worker.ts。
  */
 async function bootstrap(): Promise<void> {
+  requireRecoveryStartup();
   const config = loadConfig();
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: ['log', 'warn', 'error'],
@@ -38,6 +40,11 @@ async function bootstrap(): Promise<void> {
 
   // 信任本机反代/socket 转发;cookie 在 M1 全量落地
   app.set('trust proxy', 'loopback');
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (recoveryWebAllows(req.method, req.path)) return next();
+    res.setHeader('Retry-After', '60');
+    res.status(503).json({ error: { code: 'RECOVERY_HOLD', message: '恢复核对中，请稍后重试' } });
+  });
   app.use(cookieParser());
 
   // BFF(SD7):先于 SPA 静态注册;/api/auth、/api/members 由 Nest 控制器处理。

@@ -1,4 +1,5 @@
 import './shared/load-env.js';
+import { recoveryConfigured } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { observeJob } from './shared/job-observation.js';
 import { NestFactory } from '@nestjs/core';
@@ -33,6 +34,7 @@ class WorkerModule {}
  * gain-saas-worker.service(技术方案 §3)。
  */
 async function bootstrap(): Promise<void> {
+  if (recoveryConfigured()) throw new Error('RECOVERY_HOLD: automatic workers must stay stopped');
   const config = loadConfig();
   const logger = new Logger('Worker');
   const app = await NestFactory.createApplicationContext(WorkerModule, { logger: ['log', 'warn', 'error'] });

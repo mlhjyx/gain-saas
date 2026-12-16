@@ -1,3 +1,4 @@
+import { isRecoveryHeld } from '../shared/recovery-hold.js';
 import { ReplyAdviceStore } from './reply-advice.store.js';
 import {
   confirmedEvent, handoffEvidence, mismatch, receiptEvent, receiptFingerprint, requestedEvent,
@@ -1262,6 +1263,9 @@ export class OutreachSendService {
     if (!UUID_RE.test(batchId)) notFound();
     options.signal?.throwIfAborted();
 
+    if (isRecoveryHeld(tenant.workspaceId)) {
+      return { batchId, status: 'RECOVERY_HOLD', sent: 0, failed: 0, skipped: 0, deferred: 0, shadowed: 0, results: [] };
+    }
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
       return await this.doSendBatch(tenant, batchId, lock, options);
@@ -1347,6 +1351,13 @@ export class OutreachSendService {
           error: { code: 'OUTREACH_DRAFT_NOT_FOUND', message: '批次内未找到指定延缓草稿' },
         });
       }
+    }
+    if (isRecoveryHeld(tenant.workspaceId)) {
+      const results = batch.drafts.filter(draft => (!targetDraftId || targetDraftId === draft.id) &&
+        draft.status === 'APPROVED').map(draft => ({
+          draftId: draft.id, status: 'DEFERRED' as const, error: 'RECOVERY_HOLD',
+        }));
+      return { batchId, status: batch.status, sent: 0, failed: 0, skipped: 0, deferred: results.length, shadowed: 0, results };
     }
     // 管理员发起跳过发送窗口的强发请求：进入任何判定/拒绝前先落持久化事件与审计，确保被拒请求也可完整追溯。
     if (effectiveOverrideSendWindow) {
@@ -1956,6 +1967,13 @@ export class OutreachSendService {
 
         // 此时准发和消费序号已经提交。任何结果写回失败都保留待核对记录。
         const attemptStartedAt = Date.now();
+        if (isRecoveryHeld(tenant.workspaceId)) {
+          await this.finishDispatch(tenant, draft, decision, {
+            deliveryState: 'NOT_SENT', status: 'FAILED', error: 'RECOVERY_HOLD',
+          });
+          results.push({ draftId: draft.id, status: 'FAILED', error: 'RECOVERY_HOLD' });
+          break;
+        }
         let receipt: { messageId: string };
         try {
           receipt = await this.transport.send(decision.message, smtpCredentials, sandbox);

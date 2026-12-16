@@ -1,3 +1,4 @@
+import { isRecoveryHeld } from '../shared/recovery-hold.js';
 import { ForbiddenException, HttpException, Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { lockFollowupClass } from '../shared/followup-classification.js';
@@ -19,6 +20,9 @@ export class ChannelTenantWrite {
     write: (client: PoolClient, binding: ActiveBinding) => Promise<T>,
     options: { requireAdmin?: boolean; disabled: () => HttpException },
   ): Promise<T> {
+    if (isRecoveryHeld(actor.workspaceId)) {
+      throw new ServiceUnavailableException({ error: { code: 'RECOVERY_HOLD', message: '恢复核对中，渠道操作已暂停' } });
+    }
     if (!this.database.configured) throw options.disabled();
     try {
       return await this.prisma.withWorkspace(actor.workspaceId, async (main) => {

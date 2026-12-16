@@ -1,3 +1,4 @@
+import { recoveryConfigured } from '../shared/recovery-hold.js';
 import {
   Inject,
   Injectable,
@@ -842,6 +843,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
+    if (recoveryConfigured()) return;
     if (!this.config.OUTREACH_IMAP_ENABLED) return;
     this.timer = setInterval(() => {
       void this.pollOnce().catch(() => undefined);

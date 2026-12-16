@@ -10,9 +10,21 @@ export type EchoRegistryEntry = {
   recordedAt: string;
 };
 
+export type EchoDeliveryReceipt = EchoRegistryEntry & {
+  platformMessageId: string;
+};
+
+export type UnknownDeliveryEntry = {
+  deliveryId: string;
+  generation: number;
+  errorCode: string;
+  recordedAt: string;
+};
+
 type PersistedEchoFile = {
   schemaVersion: 1;
   entries: Array<[string, EchoRegistryEntry]>;
+  unknownDeliveries?: Array<[string, UnknownDeliveryEntry]>;
 };
 
 const DEFAULT_TTL_MS = 24 * 60 * 60_000;
@@ -40,7 +52,11 @@ export class EncryptedEchoRegistry {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly bySession = new Map<string, Map<string, EchoRegistryEntry>>();
+  private readonly unknownBySession = new Map<string, Map<string, UnknownDeliveryEntry>>();
   private readonly writeChains = new Map<string, Promise<void>>();
+  private readonly restoredSessions = new Set<string>();
+  private readonly restorePromises = new Map<string, Promise<void>>();
+  private readonly unreadableSessions = new Set<string>();
 
   constructor(options: { root?: string; ttlMs?: number; maxEntries?: number } = {}) {
     this.root = resolve(options.root ?? process.env.SESSION_DATA_DIR ?? './var/sessions');
@@ -73,6 +89,32 @@ export class EncryptedEchoRegistry {
     this.enqueuePersist(workspaceId, channelId);
   }
 
+  recordUnknownDelivery(
+    workspaceId: string,
+    channelId: string,
+    deliveryId: string,
+    entry: { generation: number; errorCode: string; recordedAt?: string },
+  ): void {
+    const trimmedDeliveryId = typeof deliveryId === 'string' ? deliveryId.trim() : '';
+    if (!validIdentity(workspaceId, channelId) || !trimmedDeliveryId) return;
+    const key = sessionKey(workspaceId, channelId);
+    const map = this.ensureUnknownMap(key);
+    this.pruneUnknownMap(map, Date.now());
+    if (map.has(trimmedDeliveryId)) map.delete(trimmedDeliveryId);
+    map.set(trimmedDeliveryId, {
+      deliveryId: trimmedDeliveryId,
+      generation: entry.generation,
+      errorCode: entry.errorCode || 'DELIVERY_RESULT_UNKNOWN',
+      recordedAt: entry.recordedAt ?? new Date().toISOString(),
+    });
+    while (map.size > this.maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    this.enqueuePersist(workspaceId, channelId);
+  }
+
   lookup(
     workspaceId: string,
     channelId: string,
@@ -93,6 +135,85 @@ export class EncryptedEchoRegistry {
     return entry;
   }
 
+  findByDeliveryId(
+    workspaceId: string,
+    channelId: string,
+    deliveryId: string,
+    nowMs = Date.now(),
+  ): EchoDeliveryReceipt[] {
+    const trimmedDeliveryId = typeof deliveryId === 'string' ? deliveryId.trim() : '';
+    if (!validIdentity(workspaceId, channelId) || !trimmedDeliveryId) return [];
+    const map = this.bySession.get(sessionKey(workspaceId, channelId));
+    if (!map) return [];
+    const beforeSize = map.size;
+    this.pruneMap(map, nowMs);
+    if (map.size !== beforeSize) {
+      this.enqueuePersist(workspaceId, channelId);
+    }
+    const matches: EchoDeliveryReceipt[] = [];
+    for (const [platformMessageId, entry] of map) {
+      if (entry.deliveryId === trimmedDeliveryId) {
+        matches.push({
+          platformMessageId,
+          deliveryId: entry.deliveryId,
+          itemIndex: entry.itemIndex,
+          generation: entry.generation,
+          recordedAt: entry.recordedAt,
+        });
+      }
+    }
+    matches.sort((a, b) => (
+      a.itemIndex - b.itemIndex
+      || a.recordedAt.localeCompare(b.recordedAt)
+      || a.platformMessageId.localeCompare(b.platformMessageId)
+    ));
+    return matches;
+  }
+
+  lookupUnknownDelivery(
+    workspaceId: string,
+    channelId: string,
+    deliveryId: string,
+    nowMs = Date.now(),
+  ): UnknownDeliveryEntry | undefined {
+    const trimmedDeliveryId = typeof deliveryId === 'string' ? deliveryId.trim() : '';
+    if (!validIdentity(workspaceId, channelId) || !trimmedDeliveryId) return undefined;
+    const map = this.unknownBySession.get(sessionKey(workspaceId, channelId));
+    if (!map) return undefined;
+    const entry = map.get(trimmedDeliveryId);
+    if (!entry) return undefined;
+    const recordedMs = Date.parse(entry.recordedAt);
+    if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) {
+      map.delete(trimmedDeliveryId);
+      this.enqueuePersist(workspaceId, channelId);
+      return undefined;
+    }
+    return entry;
+  }
+
+  isUnreadable(workspaceId: string, channelId: string): boolean {
+    if (!validIdentity(workspaceId, channelId)) return false;
+    return this.unreadableSessions.has(sessionKey(workspaceId, channelId));
+  }
+
+  async ensureRestored(workspaceId: string, channelId: string): Promise<void> {
+    if (!validIdentity(workspaceId, channelId)) return;
+    const key = sessionKey(workspaceId, channelId);
+    if (this.restoredSessions.has(key)) return;
+    const inFlight = this.restorePromises.get(key);
+    if (inFlight) {
+      await inFlight;
+      return;
+    }
+    const promise = this.restore(workspaceId, channelId).finally(() => {
+      if (this.restorePromises.get(key) === promise) {
+        this.restorePromises.delete(key);
+      }
+    });
+    this.restorePromises.set(key, promise);
+    await promise;
+  }
+
   async flush(workspaceId: string, channelId: string): Promise<void> {
     const chain = this.writeChains.get(sessionKey(workspaceId, channelId));
     if (chain) await chain;
@@ -100,21 +221,41 @@ export class EncryptedEchoRegistry {
 
   async restore(workspaceId: string, channelId: string): Promise<void> {
     if (!validIdentity(workspaceId, channelId)) return;
+    const key = sessionKey(workspaceId, channelId);
     const file = this.fileFor(workspaceId, channelId);
     let raw: string;
     try {
       raw = await readFile(file, 'utf8');
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') {
+        this.unreadableSessions.delete(key);
+      } else {
+        // Non-ENOENT read error (e.g. EACCES/EIO): fail closed so existing receipts cannot be bypassed.
+        this.unreadableSessions.add(key);
+      }
+      this.restoredSessions.add(key);
       return;
     }
     try {
       const parsed = JSON.parse(decryptBridgeValue(raw)) as PersistedEchoFile;
-      if (parsed?.schemaVersion !== 1 || !Array.isArray(parsed.entries)) return;
-      const key = sessionKey(workspaceId, channelId);
+      if (
+        parsed?.schemaVersion !== 1
+        || !Array.isArray(parsed.entries)
+        || (parsed.unknownDeliveries !== undefined && !Array.isArray(parsed.unknownDeliveries))
+      ) {
+        this.unreadableSessions.add(key);
+        this.restoredSessions.add(key);
+        return;
+      }
       const map = this.ensureMap(key);
       const nowMs = Date.now();
+      let hadMalformedEntry = false;
       for (const pair of parsed.entries) {
-        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          hadMalformedEntry = true;
+          continue;
+        }
         const [platformMessageId, value] = pair;
         if (
           typeof platformMessageId !== 'string' || !platformMessageId
@@ -124,6 +265,7 @@ export class EncryptedEchoRegistry {
           || !Number.isSafeInteger(value.generation)
           || typeof value.recordedAt !== 'string'
         ) {
+          hadMalformedEntry = true;
           continue;
         }
         const recordedMs = Date.parse(value.recordedAt);
@@ -137,15 +279,64 @@ export class EncryptedEchoRegistry {
         if (oldest === undefined) break;
         map.delete(oldest);
       }
+
+      if (Array.isArray(parsed.unknownDeliveries)) {
+        const unknownMap = this.ensureUnknownMap(key);
+        for (const pair of parsed.unknownDeliveries) {
+          if (!Array.isArray(pair) || pair.length !== 2) {
+            hadMalformedEntry = true;
+            continue;
+          }
+          const [deliveryId, value] = pair;
+          if (
+            typeof deliveryId !== 'string' || !deliveryId.trim()
+            || !value || typeof value !== 'object'
+            || typeof value.deliveryId !== 'string' || value.deliveryId !== deliveryId
+            || !Number.isSafeInteger(value.generation)
+            || typeof value.errorCode !== 'string' || !value.errorCode
+            || typeof value.recordedAt !== 'string'
+          ) {
+            hadMalformedEntry = true;
+            continue;
+          }
+          const recordedMs = Date.parse(value.recordedAt);
+          if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) continue;
+          if (!unknownMap.has(deliveryId)) {
+            unknownMap.set(deliveryId, value);
+          }
+        }
+        while (unknownMap.size > this.maxEntries) {
+          const oldest = unknownMap.keys().next().value;
+          if (oldest === undefined) break;
+          unknownMap.delete(oldest);
+        }
+      }
+
+      if (hadMalformedEntry) {
+        // Keep valid entries in memory for echo matching, but fail closed on outbound dedupe
+        // and refuse to overwrite the persisted ciphertext on disk.
+        this.unreadableSessions.add(key);
+      } else {
+        this.unreadableSessions.delete(key);
+      }
+      this.restoredSessions.add(key);
     } catch {
-      // Unreadable ciphertext: ignore without leaking key/file details.
+      // Unreadable ciphertext: fail closed without leaking key/file details, and preserve disk file.
+      this.unreadableSessions.add(key);
+      this.restoredSessions.add(key);
     }
   }
 
   async clearSession(workspaceId: string, channelId: string): Promise<void> {
     if (!validIdentity(workspaceId, channelId)) return;
     const key = sessionKey(workspaceId, channelId);
+    const restoring = this.restorePromises.get(key);
+    if (restoring) await restoring.catch(() => undefined);
+    this.restorePromises.delete(key);
     this.bySession.delete(key);
+    this.unknownBySession.delete(key);
+    this.unreadableSessions.delete(key);
+    this.restoredSessions.delete(key);
     const pending = this.writeChains.get(key);
     this.writeChains.delete(key);
     if (pending) await pending.catch(() => undefined);
@@ -153,12 +344,25 @@ export class EncryptedEchoRegistry {
   }
 
   async clearAll(): Promise<void> {
-    const keys = [...this.bySession.keys()];
+    const keys = new Set<string>([
+      ...this.bySession.keys(),
+      ...this.unknownBySession.keys(),
+      ...this.unreadableSessions.keys(),
+      ...this.restoredSessions.keys(),
+    ]);
+    const restoring = [...this.restorePromises.values()];
     const pending = [...this.writeChains.values()];
+    this.restorePromises.clear();
     this.bySession.clear();
+    this.unknownBySession.clear();
+    this.unreadableSessions.clear();
+    this.restoredSessions.clear();
     this.writeChains.clear();
-    await Promise.all(pending.map((p) => p.catch(() => undefined)));
-    await Promise.all(keys.map(async (key) => {
+    await Promise.all([
+      ...restoring.map((p) => p.catch(() => undefined)),
+      ...pending.map((p) => p.catch(() => undefined)),
+    ]);
+    await Promise.all([...keys].map(async (key) => {
       const idx = key.indexOf(':');
       if (idx <= 0) return;
       const workspaceId = key.slice(0, idx);
@@ -178,7 +382,25 @@ export class EncryptedEchoRegistry {
     return map;
   }
 
+  private ensureUnknownMap(key: string): Map<string, UnknownDeliveryEntry> {
+    let map = this.unknownBySession.get(key);
+    if (!map) {
+      map = new Map();
+      this.unknownBySession.set(key, map);
+    }
+    return map;
+  }
+
   private pruneMap(map: Map<string, EchoRegistryEntry>, nowMs: number): void {
+    for (const [id, entry] of map) {
+      const recordedMs = Date.parse(entry.recordedAt);
+      if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) {
+        map.delete(id);
+      }
+    }
+  }
+
+  private pruneUnknownMap(map: Map<string, UnknownDeliveryEntry>, nowMs: number): void {
     for (const [id, entry] of map) {
       const recordedMs = Date.parse(entry.recordedAt);
       if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) {
@@ -195,14 +417,21 @@ export class EncryptedEchoRegistry {
 
   private enqueuePersist(workspaceId: string, channelId: string): void {
     const key = sessionKey(workspaceId, channelId);
+    if (this.unreadableSessions.has(key)) return;
     const previous = this.writeChains.get(key) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
+      if (this.unreadableSessions.has(key)) return;
       const map = this.bySession.get(key);
-      if (!map) return;
-      this.pruneMap(map, Date.now());
+      const unknownMap = this.unknownBySession.get(key);
+      if (!map && !unknownMap) return;
+      const nowMs = Date.now();
+      if (map) this.pruneMap(map, nowMs);
+      if (unknownMap) this.pruneUnknownMap(unknownMap, nowMs);
+      const unknownEntries = unknownMap ? [...unknownMap.entries()] : [];
       const payload: PersistedEchoFile = {
         schemaVersion: 1,
-        entries: [...map.entries()],
+        entries: map ? [...map.entries()] : [],
+        ...(unknownEntries.length > 0 ? { unknownDeliveries: unknownEntries } : {}),
       };
       const file = this.fileFor(workspaceId, channelId);
       await mkdir(dirname(file), { recursive: true, mode: 0o700 });
