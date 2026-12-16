@@ -52,6 +52,7 @@ export function useChannelCapabilities() {
   const capabilities = computed(() => store.data);
   const providers = computed(() => capabilities.value?.publishing.providers ?? []);
   const publishing = computed(() => capabilities.value?.publishing.enabled === true);
+  const draftsAvailable = computed(() => capabilities.value?.publishing.draftsAvailable === true);
   const historyAvailable = computed(() =>
     capabilities.value?.publishing.historyAvailable === true || publishing.value,
   );
@@ -64,6 +65,7 @@ export function useChannelCapabilities() {
   const refresh = (force = false) => store.load(force);
   return {
     capabilities,
+    draftsAvailable,
     historyAvailable,
     identity,
     maxTargetsOf,

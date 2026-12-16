@@ -70,7 +70,12 @@ export interface PlatformCapability {
   limits: PlatformLimits;
 }
 export interface ChannelCapabilities {
-  publishing: { enabled: boolean; historyAvailable?: boolean; providers: PlatformCapability[] };
+  publishing: {
+    draftsAvailable?: boolean;
+    enabled: boolean;
+    historyAvailable?: boolean;
+    providers: PlatformCapability[];
+  };
   personalWhatsApp: { enabled: boolean; state: string };
 }
 export interface ChannelAccount {
@@ -330,10 +335,85 @@ export interface TikTokAccountSettings {
   refreshedAt: string;
 }
 
+export type DraftAssetScope = 'crop_source' | 'override' | 'shared';
+
+export interface DraftAccountSnapshot {
+  displayName: string;
+  provider: ChannelProvider;
+}
+
+export interface PublishDraftAsset {
+  assetId: string;
+  available: boolean;
+  byteLength: null | number;
+  durationMs: null | number;
+  fileName: null | string;
+  height: null | number;
+  igCropped: boolean;
+  kind: null | PublishMediaKind;
+  mimeType: null | string;
+  position: number;
+  previewUrl: string;
+  provider: '' | ChannelProvider;
+  scope: DraftAssetScope;
+  width: null | number;
+}
+
+export interface PublishDraftEditorState {
+  customText: Partial<Record<ChannelProvider, string>>;
+  evidenceDraftId?: string;
+  mediaOverrideProviders: ChannelProvider[];
+  pinnedForms: Partial<Record<ChannelProvider, boolean>>;
+  providerOptions: Partial<Record<ChannelProvider, PublishOptionsMap>>;
+  selectedForms: Partial<Record<ChannelProvider, string>>;
+  targetAccountIds: string[];
+  targetAccountSnapshots: Record<string, DraftAccountSnapshot>;
+}
+
+export interface PublishDraft {
+  assets: PublishDraftAsset[];
+  commonText: string;
+  createdAt: string;
+  createdBy: string;
+  createdByName: null | string;
+  draftId: string;
+  editorState: PublishDraftEditorState;
+  providers: ChannelProvider[];
+  resourceVersion: number;
+  schemaVersion: number;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByName: null | string;
+}
+
+export interface SavePublishDraftAssetInput {
+  assetId: string;
+  fileName?: string;
+  igCropped?: boolean;
+  position: number;
+  provider?: '' | ChannelProvider;
+  scope: DraftAssetScope;
+}
+
+export interface SavePublishDraftInput {
+  assets: SavePublishDraftAssetInput[];
+  commonText: string;
+  editorState: PublishDraftEditorState;
+  expectedResourceVersion?: number;
+}
+
+export interface PublishDraftListQuery {
+  cursor?: null | string;
+  limit?: number;
+  mine?: boolean;
+  provider?: string;
+}
+
 const accounts = '/channels/accounts';
 const whatsappAccounts = '/channels/whatsapp/accounts';
 const batches = '/channels/content/publish-batches';
 const tasks = '/channels/content/publish-tasks';
+const drafts = '/channels/content/drafts';
 const assets = '/channels/content/assets';
 const silent = { silentErrorToast: true } as Record<string, unknown>;
 const id = encodeURIComponent;
@@ -553,6 +633,33 @@ export const channelsApi = {
         ...(params.phone ? { phone: params.phone } : {}),
       },
     }),
+  /** 社媒内容草稿箱（空间内共享查看、作者与管理员写删、乐观锁保护）。 */
+  drafts: {
+    async list(query: PublishDraftListQuery = {}, options?: { signal?: AbortSignal }) {
+      const params: Record<string, unknown> = { limit: query.limit ?? 20 };
+      if (query.cursor) params.cursor = query.cursor;
+      if (query.mine) params.mine = 'true';
+      if (query.provider) params.provider = query.provider;
+      const response = await baseRequestClient.get<unknown>(drafts, {
+        headers: { 'Accept-Language': preferences.app.locale },
+        params,
+        signal: options?.signal,
+      });
+      const envelope = (response as { data: { data: PublishDraft[]; page: { next_cursor: null | string } } }).data;
+      return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+    },
+    get: (draftId: string, options?: { signal?: AbortSignal }) =>
+      requestClient.get<PublishDraft>(drafts + '/' + id(draftId), { ...silent, signal: options?.signal }),
+    create: (payload: SavePublishDraftInput, key: string) =>
+      requestClient.post<PublishDraft>(drafts, payload, idempotent(key)),
+    update: (draftId: string, payload: SavePublishDraftInput & { expectedResourceVersion: number }) =>
+      requestClient.put<PublishDraft>(drafts + '/' + id(draftId), payload, silent),
+    remove: (draftId: string, expectedResourceVersion?: number) =>
+      requestClient.delete<{ deleted: true; draftId: string }>(drafts + '/' + id(draftId), {
+        ...silent,
+        ...(expectedResourceVersion === undefined ? {} : { params: { expectedResourceVersion } }),
+      }),
+  },
 };
 
 export function authorizationPath(value: ConnectionAttempt): null | string {
@@ -608,14 +715,21 @@ const channelErrorKeys: Record<string, string> = {
   CONTENT_LENGTH_REQUIRED: 'uploadIncomplete',
   CONTENT_TYPE_UNSUPPORTED: 'contentType',
   DESTINATION_ALREADY_BOUND: 'channelAlreadyBound',
+  DRAFT_EMPTY: 'draftEmpty',
+  DRAFT_VALIDATION_FAILED: 'draftValidation',
+  IDEMPOTENCY_CONFLICT: 'idempotency',
   IDEMPOTENCY_KEY_INVALID: 'retry',
   IDEMPOTENCY_KEY_REQUIRED: 'retry',
   IDEMPOTENCY_KEY_REUSED: 'idempotency',
   PLATFORM_CONSTRAINT_REJECTED: 'platformConstraint',
   PROFILE_LIMIT_REACHED: 'profileLimit',
   PUBLISH_ASSET_INTEGRITY_INVALID: 'asset',
+  PUBLISH_ASSET_NOT_FOUND: 'asset',
   PUBLISH_ASSET_STORAGE_UNAVAILABLE: 'unavailable',
   PUBLISH_CONTRACT_UNAVAILABLE: 'contractUnavailable',
+  PUBLISH_DRAFT_FORBIDDEN: 'draftForbidden',
+  PUBLISH_DRAFT_NOT_FOUND: 'draftNotFound',
+  PUBLISH_DRAFT_VERSION_CONFLICT: 'draftVersionConflict',
   PUBLISH_EXECUTION_PAUSED: 'executionPaused',
   PUBLISH_EXECUTION_TIMEOUT: 'executionTimeout',
   PUBLISH_FORM_MEDIA_MISMATCH: 'formMediaMismatch',

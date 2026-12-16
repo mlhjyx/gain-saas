@@ -11,8 +11,10 @@ import { channelError, channelsApi } from '#/api/channels';
 import { $t } from '#/locales';
 
 export interface QueuedMediaFile {
+  /** 已落库校验完成的素材编号（草稿导入或已保存草稿的素材直接复用，零重复上传）。 */
+  assetId?: string;
   durationSec?: number;
-  file: File;
+  file?: File;
   height?: number;
   kind: PublishMediaKind;
   width?: number;
@@ -148,7 +150,9 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
   function uniqueFileCount(platforms: QueuedPlatformPayload[]): number {
     const unique = new Set<File>();
     for (const p of platforms) {
-      for (const item of p.media) unique.add(item.file);
+      for (const item of p.media) {
+        if (!item.assetId && item.file) unique.add(item.file);
+      }
     }
     return unique.size;
   }
@@ -159,6 +163,8 @@ export const useSocialPublishQueueStore = defineStore('gainos-social-publish-que
     isStale: () => boolean,
     onProgress: () => void,
   ): Promise<string> {
+    if (item.assetId) return item.assetId;
+    if (!item.file) throw new Error($t('gainosChannels.errors.asset'));
     let record = uploads.get(item.file);
     if (!record) {
       const sha = await sha256Hex(item.file);

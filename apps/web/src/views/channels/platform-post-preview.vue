@@ -20,15 +20,22 @@ const props = defineProps<{
   accountById: (id: string) => ChannelAccount | undefined;
   activePanel: null | PanelView;
   busy: boolean;
+  canOverwriteDraft?: boolean;
   canReview: boolean;
+  canSaveDraft?: boolean;
+  draftMode?: 'edit' | 'none' | 'send';
+  draftsAvailable?: boolean;
   formLabelOf: (provider: PublishingProvider, form: PlatformPublishForm | null) => string;
   panels: PanelView[];
+  savingDraft?: boolean;
   totalTargets: number;
 }>();
 
 const emit = defineEmits<{
   focusPlatform: [provider: PublishingProvider];
   review: [];
+  saveDraft: [];
+  saveDraftAsNew: [];
   skipPlatform: [provider: PublishingProvider];
 }>();
 
@@ -99,7 +106,7 @@ const pendingCount = computed(() =>
             <img
               v-else
               :src="item.url"
-              :alt="item.file.name"
+              :alt="item.fileName"
               class="ppp-mock__img"
             />
           </div>
@@ -182,13 +189,57 @@ const pendingCount = computed(() =>
             size="large"
             block
             :loading="busy"
-            :disabled="!canReview"
+            :disabled="!canReview || savingDraft"
             @click="emit('review')"
           >
             {{ totalTargets > 0
               ? $t('gainosChannels.publishing.reviewAndPublish', { count: totalTargets })
               : $t('gainosChannels.publishing.reviewAndPublishIdle') }}
           </Button>
+
+          <div v-if="draftsAvailable" class="ppp-draft-actions">
+            <Button
+              v-if="draftMode === 'edit' && canOverwriteDraft"
+              size="middle"
+              block
+              :loading="savingDraft"
+              :disabled="!canSaveDraft || busy"
+              @click="emit('saveDraft')"
+            >
+              <template #icon>
+                <IconifyIcon icon="lucide:save" class="size-3.5" />
+              </template>
+              {{ savingDraft ? $t('gainosChannels.publishing.savingDraft') : $t('gainosChannels.publishing.saveDraftChanges') }}
+            </Button>
+            <Button
+              v-else
+              size="middle"
+              block
+              :loading="savingDraft"
+              :disabled="!canSaveDraft || busy"
+              @click="draftMode === 'edit' ? emit('saveDraftAsNew') : emit('saveDraft')"
+            >
+              <template #icon>
+                <IconifyIcon icon="lucide:file-plus-2" class="size-3.5" />
+              </template>
+              {{ savingDraft
+                ? $t('gainosChannels.publishing.savingDraft')
+                : (draftMode === 'edit'
+                  ? $t('gainosChannels.publishing.saveAsNewDraft')
+                  : $t('gainosChannels.publishing.saveAsDraft')) }}
+            </Button>
+
+            <Button
+              v-if="draftMode === 'edit' && canOverwriteDraft"
+              size="small"
+              type="text"
+              block
+              :disabled="!canSaveDraft || busy || savingDraft"
+              @click="emit('saveDraftAsNew')"
+            >
+              {{ $t('gainosChannels.publishing.saveAsNewDraft') }}
+            </Button>
+          </div>
         </div>
       </div>
     </GsCard>
@@ -399,6 +450,13 @@ const pendingCount = computed(() =>
 }
 
 .ppp-cta {
+  display: grid;
+  gap: 8px;
   padding-top: 4px;
+}
+
+.ppp-draft-actions {
+  display: grid;
+  gap: 6px;
 }
 </style>

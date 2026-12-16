@@ -279,11 +279,16 @@ function triggerMediaPicker() {
           <img
             v-else
             :src="item.url"
-            :alt="item.file.name"
+            :alt="item.fileName"
             class="psp-media-thumb"
           />
           <div class="psp-media-bar">
-            <span class="psp-media-name" :title="item.file.name">{{ item.file.name }}</span>
+            <span class="psp-media-name" :title="item.fileName">
+              <GsTag v-if="item.available === false" tone="danger" class="mr-1">
+                {{ $t('gainosChannels.drafts.assetUnavailableTag') }}
+              </GsTag>
+              {{ item.fileName }}
+            </span>
             <div class="psp-media-ops">
               <Button v-if="panel.media.length > 1 && idx > 0" size="small" type="text" :disabled="busy" @click="emit('moveMedia', idx, -1)">
                 {{ $t('gainosChannels.publishing.moveUp') }}
