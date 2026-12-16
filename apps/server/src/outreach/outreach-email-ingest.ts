@@ -593,7 +593,9 @@ export function parseArf(email: ParsedEmail): ParsedComplaint | null {
   if (!arfPart && email.reportType !== 'feedback-report') return null;
   // RFC 5965：feedback-report 部件的「正文」本身就是一组头字段。
   const arfHeaders = splitHeaderBlock(arfPart?.body ?? '');
-  const originalRfc822 = email.parts.find((part) => part.contentType === 'message/rfc822');
+  // Some feedback providers return only the original header block.
+  const originalRfc822 = email.parts.find((part) => part.contentType === 'message/rfc822')
+    ?? email.parts.find((part) => part.contentType === 'text/rfc822-headers');
   const originalHeaders = originalRfc822
     ? splitHeadersAndBody(originalRfc822.body).headers
     : {};

@@ -378,7 +378,8 @@ export class OutreachIngestService {
       const sendRecipientEmail = this.crypto
         ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
         : send.recipientEmail;
-      if (dsn?.recipient && dsn.recipient !== sendRecipientEmail.trim().toLowerCase()) {
+      if ([dsn?.recipient, arf?.recipient].some(address =>
+        address && address !== sendRecipientEmail.trim().toLowerCase())) {
         return this.unmatched(
           tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND',
           [], candidates, effects, true, false,
