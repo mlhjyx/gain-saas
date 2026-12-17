@@ -1,11 +1,11 @@
 <script lang="ts" setup>
 import type { ChannelAccount, PublishRow, PublishTask } from '#/api/channels';
 import type { GainosUserInfo } from '#/api/core/user';
-import type { OptionSummaryChip, PublishingProvider } from './publish-shared';
+import type { OptionSummaryChip } from './publish-shared';
 import type { HistoryQuickView } from './use-publish-history';
 
-import { computed, onMounted, ref, shallowRef } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { Alert, Button, Modal } from 'ant-design-vue';
 
 import { IconifyIcon } from '@vben/icons';
@@ -14,9 +14,11 @@ import { useUserStore } from '@vben/stores';
 
 import { channelError, channelErrorText, channelsApi } from '#/api/channels';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
+import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
 import GsPage from '#/components/gainos/ui/gs-page.vue';
-import GsSegmented from '#/components/gainos/ui/gs-segmented.vue';
+import PublishExcerpt from './publish-excerpt.vue';
+import PublishToolbar from './publish-toolbar.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useChannelRefresh } from '#/composables/use-channel-refresh';
@@ -28,6 +30,7 @@ import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 import PostEngagementDrawer from './post-engagement-drawer.vue';
 import {
   platformLabel,
+  publishProviderFilter,
   setPublishPrefill,
   summarizePlatformOptions,
 } from './publish-shared';
@@ -59,6 +62,7 @@ interface DecoratedTaskRow {
 }
 
 const router = useRouter();
+const route = useRoute();
 const userStore = useUserStore();
 const { ensureLoaded, isAdmin } = useWorkspaceAccess();
 const { publishing, refresh: refreshCapabilities } = useChannelCapabilities();
@@ -84,6 +88,7 @@ const {
   toDate,
 } = history;
 
+const accountError = ref('');
 const accounts = shallowRef<ChannelAccount[]>([]);
 const engagementOpen = ref(false);
 const engagementTaskId = ref<null | string>(null);
@@ -100,8 +105,6 @@ const deleteModalError = ref('');
 let accountRequest = 0;
 let drawerTaskRequest = 0;
 let lastFullRefreshAt = 0;
-
-const PLATFORM_FILTER_LIST: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
 
 /** 缓存 Intl.DateTimeFormat 实例，避免列表重渲染反复构造格式化器。 */
 const dateFormatter = computed(
@@ -156,6 +159,39 @@ const statusChoices = computed(() => [
   { label: $t('gainosChannels.state.cancelled'), value: 'cancelled' },
   { label: $t('gainosChannels.history.filterStatusDeleted'), value: 'deleted' },
 ]);
+
+function queryDate(value: unknown) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return '';
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value) ? value : '';
+}
+
+const initial = route.query;
+if (initial.view === 'attention' || initial.view === 'mine') quickView.value = initial.view;
+providerFilter.value = publishProviderFilter(initial.provider);
+if (typeof initial.accountId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(initial.accountId)) {
+  accountFilter.value = initial.accountId;
+}
+if (quickView.value !== 'attention') {
+  statusFilter.value = statusChoices.value.find(({ value }) => value === initial.status)?.value ?? '';
+}
+fromDate.value = queryDate(initial.from);
+toDate.value = queryDate(initial.to);
+if (toDate.value && fromDate.value > toDate.value) toDate.value = '';
+
+watch([quickView, providerFilter, accountFilter, statusFilter, fromDate, toDate], () => {
+  void router.replace({
+    query: {
+      ...route.query,
+      view: quickView.value === 'all' ? undefined : quickView.value,
+      provider: providerFilter.value || undefined,
+      accountId: accountFilter.value || undefined,
+      status: statusFilter.value || undefined,
+      from: fromDate.value || undefined,
+      to: toDate.value || undefined,
+    },
+  });
+});
 
 function accountLabel(id: string) {
   return accountMap.value.get(id)?.displayName ?? $t('gainosChannels.targetUnknown');
@@ -269,6 +305,19 @@ const decoratedRows = computed<DecoratedTaskRow[]>(() =>
   })),
 );
 
+let batchTrigger: HTMLElement | null = null;
+function openBatch(id: string, event: MouseEvent) {
+  batchTrigger = event.currentTarget as HTMLElement;
+  void history.showBatch(id);
+}
+
+watch(batchId, async (id) => {
+  if (id || !batchTrigger) return;
+  await nextTick();
+  batchTrigger?.focus({ preventScroll: true });
+  batchTrigger = null;
+});
+
 function onQuickViewChange(value: string) {
   if (quickView.value === value) return;
   quickView.value = value as HistoryQuickView;
@@ -276,7 +325,7 @@ function onQuickViewChange(value: string) {
   history.resetAndLoad();
 }
 
-function onProviderPillClick(provider: string) {
+function onProviderChange(provider: string) {
   if (providerFilter.value === provider) return;
   providerFilter.value = provider;
   if (accountFilter.value) {
@@ -305,7 +354,11 @@ function onStatusSelectChange(event: Event) {
   history.resetAndLoad({ debounceMs: 160 });
 }
 
-function onDateFilterChange() {
+function onDateFilterChange(field: 'from' | 'to') {
+  if (toDate.value && fromDate.value > toDate.value) {
+    if (field === 'from') toDate.value = '';
+    else fromDate.value = '';
+  }
   history.resetAndLoad({ debounceMs: 200 });
 }
 
@@ -446,10 +499,11 @@ async function refreshAccounts() {
   try {
     const next = await channelsApi.accounts();
     if (request !== accountRequest) return;
+    accountError.value = '';
     accounts.value = next;
   } catch (error) {
     if (request === accountRequest && !accounts.value.length) {
-      listError.value = channelError(error);
+      accountError.value = channelError(error);
     }
   }
 }
@@ -498,128 +552,90 @@ onMounted(() => {
 
 <template>
   <main class="ph-page @container grid-cols-1">
-    <GsPage
-      :title="$t('gainosChannels.history.title')"
-      :subtitle="$t('gainosChannels.history.subtitle')"
-    >
+    <GsPage :title="$t('gainosChannels.history.title')">
       <template #actions>
-        <Button :loading="loading" @click="refreshAll()">
-          {{ $t('gainosChannels.refresh') }}
-        </Button>
-        <Button v-if="publishing" type="primary" @click="router.push('/publishing')">
+        <Button v-if="publishing && (decoratedRows.length || hasActiveFilters || listError)" type="primary" @click="router.push('/publishing')">
           {{ $t('gainosChannels.history.newPost') }}
         </Button>
       </template>
     </GsPage>
 
-    <!-- 全新双层一体化筛选面板：零 portal 叠层、等高对齐、快速切换稳定流畅 -->
-    <section class="ph-filter-panel" :aria-label="$t('gainosChannels.history.title')">
-      <div class="ph-filter-primary">
-        <GsSegmented
-          :model-value="quickView"
-          :ariaLabel="$t('gainosChannels.history.title')"
-          :options="quickOptions"
-          @update:model-value="onQuickViewChange"
-        />
-
-        <div class="ph-platform-pills" role="group" :aria-label="$t('gainosChannels.history.filterPlatform')">
-          <button
-            type="button"
-            class="ph-platform-pill"
-            :class="{ 'is-active': providerFilter === '' }"
-            :aria-pressed="providerFilter === ''"
-            @click="onProviderPillClick('')"
-          >
-            {{ $t('gainosChannels.history.filterPlatform') }}
-          </button>
-          <button
-            v-for="provider in PLATFORM_FILTER_LIST"
-            :key="provider"
-            type="button"
-            class="ph-platform-pill"
-            :class="{ 'is-active': providerFilter === provider }"
-            :aria-pressed="providerFilter === provider"
-            @click="onProviderPillClick(provider)"
-          >
-            <ChannelPlatformIcon :provider="provider" size="sm" />
-            <span>{{ platformLabel(provider) }}</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="ph-filter-secondary">
-        <div class="ph-select-box ph-select-box--account">
-          <IconifyIcon icon="lucide:user-round" class="ph-select-box__icon" aria-hidden="true" />
-          <select
-            :value="accountFilter"
-            class="ph-native-select"
-            :aria-label="$t('gainosChannels.history.filterAccount')"
-            @change="onAccountSelectChange"
-          >
-            <option value="">{{ $t('gainosChannels.history.filterAccount') }}</option>
-            <option
-              v-for="acc in filteredAccounts"
-              :key="acc.id"
-              :value="acc.id"
-            >
-              {{ acc.displayName }} ({{ platformLabel(acc.provider) }})
-            </option>
-          </select>
-          <IconifyIcon icon="lucide:chevron-down" class="ph-select-box__arrow" aria-hidden="true" />
-        </div>
-
-        <div class="ph-select-box" :class="{ 'is-disabled': quickView === 'attention' }">
-          <IconifyIcon icon="lucide:circle-dot" class="ph-select-box__icon" aria-hidden="true" />
-          <select
-            :value="statusFilter"
-            class="ph-native-select"
-            :disabled="quickView === 'attention'"
-            :aria-label="$t('gainosChannels.history.filterStatus')"
-            @change="onStatusSelectChange"
-          >
-            <option
-              v-for="opt in statusChoices"
-              :key="opt.value"
-              :value="opt.value"
-            >
-              {{ opt.label }}
-            </option>
-          </select>
-          <IconifyIcon icon="lucide:chevron-down" class="ph-select-box__arrow" aria-hidden="true" />
-        </div>
-
-        <div class="ph-date-range">
-          <IconifyIcon icon="lucide:calendar" class="ph-date-range__icon" aria-hidden="true" />
-          <input
-            v-model="fromDate"
-            type="date"
-            class="ph-date-field"
-            :aria-label="$t('gainosChannels.history.filterFrom')"
-            @change="onDateFilterChange"
-          />
-          <span class="ph-date-range__sep">{{ $t('gainosChannels.history.dateRangeSep') }}</span>
-          <input
-            v-model="toDate"
-            type="date"
-            class="ph-date-field"
-            :aria-label="$t('gainosChannels.history.filterTo')"
-            @change="onDateFilterChange"
-          />
-        </div>
-
-        <button
-          v-if="hasActiveFilters"
-          type="button"
-          class="ph-reset-btn"
-          @click="history.clearFilters()"
+    <PublishToolbar
+      :label="$t('gainosChannels.history.title')"
+      :view="quickView"
+      :options="quickOptions"
+      :provider="providerFilter"
+      :active="hasActiveFilters"
+      :busy="loading || pendingFilter"
+      @view="onQuickViewChange"
+      @provider="onProviderChange"
+      @clear="history.clearFilters()"
+      @refresh="refreshAll()"
+    >
+      <div class="ph-select-box ph-select-box--account">
+        <IconifyIcon icon="lucide:user-round" class="ph-select-box__icon" aria-hidden="true" />
+        <select
+          :value="accountFilter"
+          class="ph-native-select"
+          :aria-label="$t('gainosChannels.history.filterAccount')"
+          @change="onAccountSelectChange"
         >
-          <IconifyIcon icon="lucide:rotate-ccw" class="size-3.5" aria-hidden="true" />
-          <span>{{ $t('gainosChannels.history.clearFilters') }}</span>
-        </button>
+          <option value="">{{ $t('gainosChannels.history.filterAccount') }}</option>
+          <option
+            v-for="acc in filteredAccounts"
+            :key="acc.id"
+            :value="acc.id"
+          >
+            {{ acc.displayName }} ({{ platformLabel(acc.provider) }})
+          </option>
+        </select>
+        <IconifyIcon icon="lucide:chevron-down" class="ph-select-box__arrow" aria-hidden="true" />
       </div>
-    </section>
 
-    <Alert v-if="listError" :message="listError" type="error" show-icon closable @close="listError = ''" />
+      <div class="ph-select-box" :class="{ 'is-disabled': quickView === 'attention' }">
+        <IconifyIcon icon="lucide:circle-dot" class="ph-select-box__icon" aria-hidden="true" />
+        <select
+          :value="statusFilter"
+          class="ph-native-select"
+          :disabled="quickView === 'attention'"
+          :aria-label="$t('gainosChannels.history.filterStatus')"
+          @change="onStatusSelectChange"
+        >
+          <option
+            v-for="opt in statusChoices"
+            :key="opt.value"
+            :value="opt.value"
+          >
+            {{ opt.label }}
+          </option>
+        </select>
+        <IconifyIcon icon="lucide:chevron-down" class="ph-select-box__arrow" aria-hidden="true" />
+      </div>
+
+      <div class="ph-date-range">
+        <IconifyIcon icon="lucide:calendar" class="ph-date-range__icon" aria-hidden="true" />
+        <input
+          v-model="fromDate"
+          type="date"
+          class="ph-date-field"
+          :aria-label="$t('gainosChannels.history.filterFrom')"
+          :max="toDate || undefined"
+          @change="onDateFilterChange('from')"
+        />
+        <span class="ph-date-range__sep">{{ $t('gainosChannels.history.dateRangeSep') }}</span>
+        <input
+          v-model="toDate"
+          type="date"
+          class="ph-date-field"
+          :aria-label="$t('gainosChannels.history.filterTo')"
+          :min="fromDate || undefined"
+          @change="onDateFilterChange('to')"
+        />
+      </div>
+    </PublishToolbar>
+
+    <Alert v-if="accountError" :message="accountError" type="warning" show-icon />
+    <Alert v-if="listError" :message="listError" type="error" show-icon />
     <Alert
       v-if="detailError && !batchId && !deleteTarget && !manualDeleteTarget"
       :message="detailError"
@@ -645,7 +661,7 @@ onMounted(() => {
     </div>
 
     <!-- 空状态 -->
-    <GsCard v-else-if="!decoratedRows.length">
+    <GsCard v-else-if="!listError && !decoratedRows.length">
       <GsEmpty
         :title="$t('gainosChannels.history.empty')"
         :description="$t('gainosChannels.history.subtitle')"
@@ -654,7 +670,7 @@ onMounted(() => {
           <Button v-if="hasActiveFilters" @click="history.clearFilters()">
             {{ $t('gainosChannels.history.clearFilters') }}
           </Button>
-          <Button v-if="publishing" type="primary" @click="router.push('/publishing')">
+          <Button v-if="publishing && !hasActiveFilters" type="primary" @click="router.push('/publishing')">
             {{ $t('gainosChannels.history.newPost') }}
           </Button>
         </template>
@@ -662,8 +678,7 @@ onMounted(() => {
     </GsCard>
 
     <!-- 主列表：结构化运营流面板，筛选更新时平滑过渡不闪白 -->
-    <div v-else class="ph-stream-wrap" :aria-busy="loading" :class="{ 'is-refreshing': loading }">
-      <div v-if="loading" class="ph-top-progress" aria-hidden="true" />
+    <div v-else-if="decoratedRows.length" class="ph-stream-wrap" :aria-busy="loading">
 
       <ul class="ph-list">
         <li
@@ -672,7 +687,40 @@ onMounted(() => {
           class="ph-card"
           :class="{ 'is-deleted': Boolean(row.task.deletedAt) }"
         >
-          <!-- 头部：平台身份、状态徽标、归属与批次入口 -->
+          <div class="ph-card__body">
+            <PublishExcerpt :text="row.task.text || $t('gainosChannels.publishing.noText')" />
+
+            <div v-if="row.optionChips.length" class="ph-option-chips">
+              <span
+                v-for="chip in row.optionChips"
+                :key="chip.key"
+                class="ph-option-chip"
+              >
+                {{ chip.label }}
+              </span>
+            </div>
+
+            <div
+              v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')"
+              class="ph-inline-alert is-danger"
+              role="alert"
+            >
+              <IconifyIcon icon="lucide:alert-circle" class="size-4 shrink-0" aria-hidden="true" />
+              <span>{{ $t('gainosChannels.history.errorReason', { reason: channelErrorText(row.task.errorCode) }) }}</span>
+            </div>
+            <div
+              v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode"
+              class="ph-inline-alert is-warning"
+              role="alert"
+            >
+              <IconifyIcon icon="lucide:alert-triangle" class="size-4 shrink-0" aria-hidden="true" />
+              <span>{{ $t('gainosChannels.history.deleteErrorReason', { reason: channelErrorText(row.task.deleteErrorCode) }) }}</span>
+            </div>
+            <p v-if="row.isManualDeletable" class="m-0 text-xs leading-relaxed text-[var(--gs-fg-muted)]">
+              {{ $t('gainosChannels.history.manualDeleteHint', { platform: row.platformName }) }}
+            </p>
+          </div>
+
           <div class="ph-card__head">
             <div class="ph-identity">
               <div class="ph-avatar-slot" :class="{ 'is-muted': Boolean(row.task.deletedAt) }">
@@ -681,12 +729,9 @@ onMounted(() => {
 
               <div class="ph-identity__body">
                 <div class="ph-identity__title">
-                  <span class="ph-account-name">{{ row.accountName }}</span>
+                  <span class="ph-account-name">{{ row.platformName }} · {{ row.accountName }}</span>
                   <span class="ph-kind-badge">{{ row.contentTypeLabel }}</span>
-                  <span class="ph-status-pill" :class="`is-${row.statusBadge.tone}`">
-                    <span class="ph-status-pill__dot" aria-hidden="true" />
-                    <span>{{ row.statusBadge.label }}</span>
-                  </span>
+                  <GsTag :tone="row.statusBadge.tone">{{ row.statusBadge.label }}</GsTag>
                 </div>
 
                 <div class="ph-meta-line">
@@ -722,48 +767,14 @@ onMounted(() => {
               v-if="(row.task.batchTaskCount ?? 1) > 1"
               type="button"
               class="ph-batch-chip"
-              @click="history.showBatch(row.task.batchId)"
+              @click="openBatch(row.task.batchId, $event)"
             >
               <IconifyIcon icon="lucide:layers" class="size-3.5" aria-hidden="true" />
               <span>{{ $t('gainosChannels.history.batchGroup', { count: row.task.batchTaskCount }) }}</span>
-            </button>
-          </div>
-
-          <!-- 中段：正文内容 + 精炼平台设置标签 + 错误说明 -->
-          <div class="ph-card__body">
-            <p class="ph-excerpt">
-              {{ row.task.text || $t('gainosChannels.publishing.noText') }}
-            </p>
-
-            <div v-if="row.optionChips.length" class="ph-option-chips">
-              <span
-                v-for="chip in row.optionChips"
-                :key="chip.key"
-                class="ph-option-chip"
-              >
-                {{ chip.label }}
+              <span v-if="row.task.batchStatus === 'partially_succeeded' || row.task.batchStatus === 'result_unknown'">
+                · {{ $t(`gainosChannels.state.${row.task.batchStatus}`) }}
               </span>
-            </div>
-
-            <div
-              v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')"
-              class="ph-inline-alert is-danger"
-              role="alert"
-            >
-              <IconifyIcon icon="lucide:alert-circle" class="size-4 shrink-0" aria-hidden="true" />
-              <span>{{ $t('gainosChannels.history.errorReason', { reason: channelErrorText(row.task.errorCode) }) }}</span>
-            </div>
-            <div
-              v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode"
-              class="ph-inline-alert is-warning"
-              role="alert"
-            >
-              <IconifyIcon icon="lucide:alert-triangle" class="size-4 shrink-0" aria-hidden="true" />
-              <span>{{ $t('gainosChannels.history.deleteErrorReason', { reason: channelErrorText(row.task.deleteErrorCode) }) }}</span>
-            </div>
-            <p v-if="row.isManualDeletable" class="m-0 text-xs leading-relaxed text-[var(--gs-fg-muted)]">
-              {{ $t('gainosChannels.history.manualDeleteHint', { platform: row.platformName }) }}
-            </p>
+            </button>
           </div>
 
           <!-- 底栏：结构化指标 + 层次统一的操作组 -->
@@ -820,7 +831,7 @@ onMounted(() => {
               <button
                 v-if="row.task.status === 'result_unknown' && row.canManage"
                 type="button"
-                class="ph-btn ph-btn--primary"
+                class="ph-btn ph-btn--accent"
                 :disabled="actingOn === row.task.taskId"
                 @click="handleReconcile(row.task)"
               >
@@ -917,13 +928,11 @@ onMounted(() => {
       </Button>
     </nav>
 
-    <!-- 同批发布详情弹窗：仅展示批次状态与控制动作，严格不放置「数据与评论」入口 -->
-    <Modal
+    <GsDrawer
       :open="Boolean(batchId)"
       :title="$t('gainosChannels.history.details')"
-      :footer="null"
-      :width="620"
-      @cancel="history.showBatch(null)"
+      width="min(640px, 100vw)"
+      @close="history.showBatch(null)"
     >
       <div class="grid gap-3">
         <Alert v-if="detailError" :message="detailError" type="error" show-icon />
@@ -931,6 +940,14 @@ onMounted(() => {
           {{ $t('gainosChannels.loading') }}
         </p>
         <template v-else-if="batch">
+          <div role="status" class="flex flex-wrap items-center gap-2">
+            <GsTag :tone="batch.status === 'succeeded' ? 'success' : batch.status === 'failed' ? 'danger' : 'info'">
+              {{ $t(`gainosChannels.state.${batch.status}`) }}
+            </GsTag>
+            <span v-if="batch.summary.result_unknown">
+              {{ $t('gainosChannels.history.unknownCount', { count: batch.summary.result_unknown }) }}
+            </span>
+          </div>
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--gs-fg-muted)]">
             <span>{{ $t('gainosChannels.history.publisher', { name: batch.actorName || $t('gainosChannels.history.publisherUnknown') }) }}</span>
             <span class="tabular-nums">{{ formatDate(batch.createdAt) }}</span>
@@ -945,7 +962,7 @@ onMounted(() => {
                 <ChannelPlatformIcon :provider="item.provider" size="sm" :muted="Boolean(item.deletedAt)" />
                 <div class="grid min-w-0 gap-0.5">
                   <span class="truncate text-sm font-medium text-[var(--gs-fg)]">
-                    {{ accountLabel(item.channelAccountId) }}
+                    {{ platformLabel(item.provider) }} · {{ accountLabel(item.channelAccountId) }}
                   </span>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <GsTag :tone="taskStatusBadge(item).tone">{{ taskStatusBadge(item).label }}</GsTag>
@@ -979,7 +996,7 @@ onMounted(() => {
           </ul>
         </template>
       </div>
-    </Modal>
+    </GsDrawer>
 
     <!-- R3 Facebook / X 永久删除二次确认弹窗 -->
     <Modal
@@ -1059,6 +1076,7 @@ onMounted(() => {
 
 <style scoped>
 .ph-page {
+  container-type: inline-size;
   margin: 0 auto;
   display: grid;
   gap: 16px;
@@ -1067,82 +1085,13 @@ onMounted(() => {
   padding: 0 var(--gs-page-pad) 48px;
 }
 
-/* —— 双层一体化筛选面板 —— */
-.ph-filter-panel {
-  border: 1px solid var(--gs-border);
-  border-radius: 12px;
-  background: var(--gs-surface);
-  box-shadow: var(--gs-shadow-card);
-  overflow: hidden;
-}
-
-.ph-filter-primary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--gs-divider);
-}
-
-.ph-platform-pills {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.ph-platform-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 11px;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: var(--gs-surface);
-  color: var(--gs-fg-2);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-}
-
-.ph-platform-pill:hover {
-  border-color: var(--gs-border-strong);
-  background: var(--gs-surface-3);
-  color: var(--gs-fg);
-}
-
-.ph-platform-pill.is-active {
-  border-color: var(--gs-accent);
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-  font-weight: 600;
-}
-
-.ph-platform-pill:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 1px;
-}
-
-.ph-filter-secondary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-  background: var(--gs-surface-3);
-}
-
 .ph-select-box {
   position: relative;
   display: inline-flex;
   align-items: center;
   height: 32px;
-  min-width: 148px;
+  max-width: 100%;
+  min-width: min(148px, 100%);
   border: 1px solid var(--gs-border);
   border-radius: 8px;
   background: var(--gs-surface);
@@ -1150,7 +1099,7 @@ onMounted(() => {
 }
 
 .ph-select-box--account {
-  min-width: 196px;
+  width: 196px;
 }
 
 .ph-select-box:hover:not(.is-disabled) {
@@ -1209,6 +1158,7 @@ onMounted(() => {
 }
 
 .ph-date-range {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1242,6 +1192,8 @@ onMounted(() => {
 }
 
 .ph-date-field {
+  flex: 1 1 auto;
+  min-width: 0;
   height: 26px;
   border: 0;
   background: transparent;
@@ -1255,34 +1207,6 @@ onMounted(() => {
   outline: none;
 }
 
-.ph-reset-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 32px;
-  margin-left: auto;
-  padding: 0 10px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--gs-accent-fg);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease;
-}
-
-.ph-reset-btn:hover {
-  background: var(--gs-accent-soft);
-}
-
-.ph-reset-btn:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 1px;
-}
-
-/* —— 骨架屏 —— */
 .ph-skeleton-list {
   display: grid;
   gap: 12px;
@@ -1344,49 +1268,29 @@ onMounted(() => {
 /* —— 列表流与卡片 —— */
 .ph-stream-wrap {
   position: relative;
-  transition: opacity 150ms ease;
-}
-
-.ph-stream-wrap.is-refreshing {
-  opacity: 0.62;
-}
-
-.ph-top-progress {
-  position: absolute;
-  inset: -4px 0 auto 0;
-  height: 2px;
-  border-radius: 9999px;
-  background: var(--gs-accent);
-  opacity: 0.75;
 }
 
 .ph-list {
   margin: 0;
   padding: 0;
   list-style: none;
-  display: grid;
-  gap: 12px;
+  border-radius: 10px;
+  background: var(--gs-surface);
+  box-shadow: var(--gs-shadow-card);
 }
 
 .ph-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  padding: 16px 20px;
-  border: 1px solid var(--gs-border);
-  border-radius: 12px;
-  background: var(--gs-surface);
-  box-shadow: var(--gs-shadow-card);
-  transition: border-color 150ms ease, box-shadow 150ms ease;
+  padding: 16px;
+  overflow-wrap: anywhere;
 }
 
-.ph-card:hover {
-  border-color: var(--gs-border-strong);
-  box-shadow: var(--gs-shadow-sm);
-}
-
-.ph-card.is-deleted {
-  background: var(--gs-surface-3);
-}
+.ph-card:first-child { border-start-start-radius: 10px; border-start-end-radius: 10px; }
+.ph-card:last-child { border-end-start-radius: 10px; border-end-end-radius: 10px; }
+.ph-card + .ph-card { border-top: 1px solid var(--gs-divider); }
+.ph-card:hover, .ph-card:focus-within { background: var(--gs-bg-soft); }
 
 .ph-card__head {
   display: flex;
@@ -1445,49 +1349,6 @@ onMounted(() => {
   color: var(--gs-fg-muted);
   font-size: 11px;
   font-weight: 500;
-}
-
-.ph-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 21px;
-  padding: 0 8px;
-  border-radius: 9999px;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.ph-status-pill__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-  background: currentColor;
-}
-
-.ph-status-pill.is-success {
-  background: var(--gs-success-bg);
-  color: var(--gs-success-fg);
-}
-
-.ph-status-pill.is-info {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-}
-
-.ph-status-pill.is-warning {
-  background: var(--gs-warn-bg);
-  color: var(--gs-warn-fg);
-}
-
-.ph-status-pill.is-danger {
-  background: var(--gs-danger-bg);
-  color: var(--gs-danger-fg);
-}
-
-.ph-status-pill.is-neutral {
-  background: var(--gs-surface-2);
-  color: var(--gs-fg-muted);
 }
 
 .ph-meta-line {
@@ -1551,32 +1412,16 @@ onMounted(() => {
 
 /* —— 正文与平台选项微标签 —— */
 .ph-card__body {
+  min-width: 0;
   display: grid;
   gap: 8px;
-  padding-left: 44px;
+  align-content: start;
 }
-
-@container (max-width: 640px) {
-  .ph-card__body {
-    padding-left: 0;
-  }
-}
-
-.ph-excerpt {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--gs-fg);
-  white-space: pre-wrap;
-  word-break: break-word;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.ph-card.is-deleted .ph-excerpt {
-  color: var(--gs-fg-muted);
+.ph-card.is-deleted { color: var(--gs-fg-muted); }
+@container (min-width: 840px) {
+  .ph-card { grid-template-columns: minmax(0, 1fr) minmax(300px, 36%); }
+  .ph-card__head { align-content: start; }
+  .ph-card__foot { grid-column: 1 / -1; }
 }
 
 .ph-option-chips {
@@ -1750,18 +1595,6 @@ onMounted(() => {
   color: var(--gs-accent-fg);
 }
 
-.ph-btn--primary {
-  border-color: var(--gs-accent);
-  background: var(--gs-accent);
-  color: #ffffff;
-}
-
-.ph-btn--primary:hover:not(:disabled) {
-  border-color: var(--gs-accent-strong);
-  background: var(--gs-accent-strong);
-  color: #ffffff;
-}
-
 .ph-btn--danger {
   border-color: var(--gs-danger-border);
   background: var(--gs-danger-bg);
@@ -1803,10 +1636,8 @@ onMounted(() => {
   color: var(--gs-fg-muted);
 }
 @media (prefers-reduced-motion: reduce) {
-  .ph-platform-pill,
   .ph-select-box,
   .ph-date-range,
-  .ph-reset-btn,
   .ph-stream-wrap,
   .ph-card,
   .ph-batch-chip,
@@ -1814,5 +1645,12 @@ onMounted(() => {
   .ph-btn {
     transition: none;
   }
+}
+@container (max-width: 560px) {
+  .ph-select-box { flex: 1 1 136px; min-width: 0; }
+  .ph-date-range { width: 100%; }
+}
+@media (pointer: coarse) {
+  .ph-btn, .ph-select-box, .ph-date-range, .ph-batch-chip { min-height: 40px; }
 }
 </style>

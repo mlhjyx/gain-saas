@@ -12,6 +12,12 @@ import { preferences } from '@vben/preferences';
 import { $t } from '#/locales';
 
 export type PublishingProvider = 'facebook' | 'instagram' | 'tiktok' | 'x';
+export const publishPlatforms: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
+
+export function publishProviderFilter(value: unknown): string {
+  return publishPlatforms.find((provider) => provider === value) ?? '';
+}
+
 export type TikTokSettingsMode = 'blocked' | 'fallback' | 'loading' | 'ready';
 
 export interface SelectedMedia {

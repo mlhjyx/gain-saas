@@ -61,17 +61,12 @@ const pendingCount = computed(() =>
 <template>
   <aside class="ppp-root" :aria-label="$t('gainosChannels.publishing.previewTitle')">
     <!-- 实时平台效果预览卡片 -->
-    <GsCard :title="$t('gainosChannels.publishing.previewTitle')" padding="16px">
-      <template v-if="activePanel" #extra>
+    <GsCard v-if="activePanel" :title="$t('gainosChannels.publishing.previewTitle')" padding="16px">
+      <template #extra>
         <GsTag tone="neutral">{{ formLabelOf(activePanel.provider, activePanel.currentForm) }}</GsTag>
       </template>
 
-      <div v-if="!activePanel" class="ppp-empty">
-        <IconifyIcon icon="lucide:eye" class="size-5 text-[var(--gs-fg-subtle)]" />
-        <p class="m-0 text-xs text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.previewEmpty') }}</p>
-      </div>
-
-      <article v-else class="ppp-mock" :class="`ppp-mock--${activePanel.provider}`">
+      <article class="ppp-mock" :class="`ppp-mock--${activePanel.provider}`">
         <header class="ppp-mock__head">
           <ChannelPlatformIcon :provider="activePanel.provider" size="sm" />
           <div class="ppp-mock__who">
@@ -151,6 +146,7 @@ const pendingCount = computed(() =>
               <button
                 type="button"
                 class="ppp-check-main"
+                :aria-pressed="activePanel?.provider === panel.provider"
                 @click="emit('focusPlatform', panel.provider)"
               >
                 <ChannelPlatformIcon :provider="panel.provider" size="sm" />
@@ -188,8 +184,7 @@ const pendingCount = computed(() =>
             type="primary"
             size="large"
             block
-            :loading="busy"
-            :disabled="!canReview || savingDraft"
+            :disabled="!canReview || busy"
             @click="emit('review')"
           >
             {{ totalTargets > 0
@@ -251,17 +246,6 @@ const pendingCount = computed(() =>
   display: grid;
   gap: 16px;
   align-content: start;
-}
-
-.ppp-empty {
-  display: grid;
-  place-items: center;
-  gap: 8px;
-  padding: 28px 14px;
-  text-align: center;
-  border: 1px dashed var(--gs-border-strong);
-  border-radius: 10px;
-  background: var(--gs-surface-3);
 }
 
 .ppp-mock {

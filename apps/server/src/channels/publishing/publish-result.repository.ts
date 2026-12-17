@@ -17,6 +17,7 @@ const DELETE_IN_PROGRESS_STALE_MS = 30_000;
 interface TaskDetailRow extends PublishResultRow {
   batch_id: string;
   batch_task_count: number;
+  batch_status: string;
   body: string;
   asset_ids: string[];
   created_at: Date;
@@ -89,6 +90,8 @@ function buildProjection(hasEngagement: boolean, hasV28: boolean): string {
     task.platform_options, task.body, task.created_at, task.updated_at${v28Cols}${metricsCols},
     (SELECT count(*)::int FROM channels.publish_tasks AS sibling
       WHERE sibling.workspace_id = task.workspace_id AND sibling.batch_id = task.batch_id) AS batch_task_count,
+    (SELECT batch.status FROM channels.publish_batches AS batch
+      WHERE batch.workspace_id = task.workspace_id AND batch.id = task.batch_id) AS batch_status,
     ARRAY(SELECT asset_id FROM channels.publish_task_assets AS binding
            WHERE binding.workspace_id = task.workspace_id AND binding.task_id = task.id
            ORDER BY binding.asset_order, binding.role, binding.asset_id) AS asset_ids
@@ -665,6 +668,7 @@ function publicDetail(row: TaskDetailRow) {
     ...publicPublishResult(row),
     batchId: row.batch_id,
     batchTaskCount: Number(row.batch_task_count ?? 1),
+    batchStatus: row.batch_status,
     text: row.body,
     assetIds: row.asset_ids,
     createdAt: row.created_at.toISOString(),
