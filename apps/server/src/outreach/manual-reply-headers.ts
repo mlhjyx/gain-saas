@@ -38,6 +38,7 @@ export type ManualReplyHeaders = {
 export function manualReplyHeadersDetailed(
   email: ParsedEmail,
 ): ManualReplyHeaders | { reason: string } {
+  if (email.truncated) return { reason: 'PARENT_MESSAGE_MISSING' };
   if (isPlainDeliveryNotice(email) || parseDsn(email)) return { reason: 'BOUNCE' };
   if (parseArf(email)) return { reason: 'COMPLAINT' };
   const compliance = replyComplianceKind(email);

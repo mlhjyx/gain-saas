@@ -61,6 +61,7 @@ export type ChatConversationRow = {
   channel_external_identifier?: string | null;
   channel_status?: string;
   unread_count?: number;
+  awaiting_since?: Date | null;
   personal_sender_identifier?: string | null;
   primary_chatwoot_contact_id?: string | null;
   primary_peer_hydrated_at?: Date | null;
@@ -160,6 +161,25 @@ const ATTACHMENT_COLUMNS = `
   upstream_url_ciphertext, original_filename, detected_mime_type, media_category,
   availability_status, failure_code, retryable, platform_message_id
 `;
+
+// A submission is evidence of our reply, not delivery or fulfilment of a reminder.
+// When times tie, keep the incoming turn visible rather than guessing its order.
+const awaitingSinceSql = `(
+  SELECT min(COALESCE(incoming.sent_at, incoming.created_at))
+    FROM channels.chat_messages AS incoming
+   WHERE incoming.workspace_id = conversation.workspace_id
+     AND incoming.conversation_id = conversation.id
+     AND incoming.direction = 'incoming' AND incoming.origin = 'inbound_peer'
+     AND incoming.delivery_status = 'received'
+     AND COALESCE(incoming.sent_at, incoming.created_at) >= COALESCE((
+       SELECT max(COALESCE(reply.sent_at, reply.created_at))
+         FROM channels.chat_messages AS reply
+        WHERE reply.workspace_id = conversation.workspace_id
+          AND reply.conversation_id = conversation.id
+          AND reply.direction = 'outgoing' AND reply.origin IN ('other_device', 'saas_web')
+          AND reply.delivery_status = 'submitted_to_device'
+     ), '-infinity'::timestamptz)
+)`;
 
 @Injectable()
 export class ChatReadRepository {
@@ -1580,7 +1600,7 @@ export class ChatReadRepository {
     before: { updatedAtText: string; id: string | null } | null,
     options: {
       userId?: string;
-      filter?: 'all' | 'unread' | 'issue';
+      filter?: 'all' | 'unread' | 'awaiting' | 'issue';
       search?: string | null;
       matchedConversationIds?: string[];
     } = {},
@@ -1638,7 +1658,8 @@ export class ChatReadRepository {
                     AND (rs.last_read_message_at IS NULL
                          OR (COALESCE(m.sent_at, m.created_at), m.id)
                             > (rs.last_read_message_at, COALESCE(rs.last_read_message_id, '00000000-0000-0000-0000-000000000000'::uuid)))
-               ) AS unread_count
+               ) AS unread_count,
+               ${awaitingSinceSql} AS awaiting_since
           FROM channels.chat_conversations AS conversation
           JOIN channels.channel_accounts AS account
             ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id
@@ -1674,6 +1695,7 @@ export class ChatReadRepository {
          OR sort_at < $3::timestamptz
          OR (sort_at = $3::timestamptz AND $4::uuid IS NOT NULL AND id < $4::uuid))
          AND ($6::text = 'all'
+           OR ($6::text = 'awaiting' AND awaiting_since IS NOT NULL)
            OR ($6::text = 'unread' AND unread_count > 0)
            OR ($6::text = 'issue' AND has_delivery_issue = true))
          AND ($7::text IS NULL
@@ -1737,7 +1759,8 @@ export class ChatReadRepository {
                   AND (rs.last_read_message_at IS NULL
                        OR (COALESCE(m.sent_at, m.created_at), m.id)
                           > (rs.last_read_message_at, COALESCE(rs.last_read_message_id, '00000000-0000-0000-0000-000000000000'::uuid)))
-             ) AS unread_count
+             ) AS unread_count,
+             ${awaitingSinceSql} AS awaiting_since
         FROM channels.chat_conversations AS conversation
         JOIN channels.channel_accounts AS account
           ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id

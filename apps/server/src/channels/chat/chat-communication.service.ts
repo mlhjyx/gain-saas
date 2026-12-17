@@ -24,6 +24,16 @@ import {
   type SyntheticSource,
 } from './chat-communication-source.js';
 import { TranslationCache, combine, type Part } from './chat-translation-cache.js';
+import {
+  chatTranslationCacheDigest,
+  createChatMasker,
+  fitMaskedSuffix,
+  maskedCharLength,
+  sameChatPlaceholders,
+  sanitizeChatForModel,
+  sizingMaskedText,
+  splitChatForTranslate,
+} from './chat-communication-mask.js';
 
 const language = z
   .string()
@@ -87,8 +97,6 @@ const suggestion = z.strictObject({
     )
     .optional(),
 });
-const sanitizeChatText = (value: string) =>
-  value.replace(/[\uD800-\uDFFF]/gu, ' ').replace(/(?!\r|\n|\t)\p{Cc}/gu, ' ');
 const eligible = (r: ChatMessageRow) => r.direction === 'incoming' && r.origin === 'inbound_peer';
 const actor = ({ workspaceId, userId, role }: Tenant) => ({ workspaceId, userId, role });
 const isolated = () => process.env.NODE_ENV === 'test' && process.env.COMMUNICATION_MODE === 'stub';
@@ -271,6 +279,8 @@ export class ChatCommunicationService {
     const budget = { ms: 10000 };
     const snapshot = await this.snapshot(t, c, budget, ids);
     const parts: Part[] = [];
+    const rawChunks = new Map<string, string>();
+    const partKey = (p: Part) => JSON.stringify([p.id, p.digest, p.index]);
     const statuses = items.map((item) => {
       const row = snapshot.rows.find((r) => r.id === item.messageId)!;
       const text = snapshot.texts.get(row.id);
@@ -278,14 +288,16 @@ export class ChatCommunicationService {
       const digest = textVersion(t.workspaceId, row, text);
       if (!digest || !text) return 'unavailable';
       if (digest !== item.textVersion) return 'source_changed';
-      const clean = sanitizeChatText(text);
+      const clean = sanitizeChatForModel(text);
       if (!clean.trim()) return 'ineligible';
-      const chars = Array.from(clean);
-      let partIndex = 0;
-      for (let i = 0; i < chars.length; i += 4000) {
-        const chunk = chars.slice(i, i + 4000).join('');
-        if (chunk.trim()) parts.push({ id: row.id, digest, index: partIndex++, text: chunk });
-      }
+      const cacheDigest = chatTranslationCacheDigest(digest);
+      const chunks = splitChatForTranslate(clean, 4000);
+      if (!chunks.length) return 'ineligible';
+      chunks.forEach((chunk, index) => {
+        const part: Part = { id: row.id, digest: cacheDigest, index, text: sizingMaskedText(chunk) };
+        parts.push(part);
+        rawChunks.set(partKey(part), chunk);
+      });
       return null;
     });
     const check = async () => {
@@ -306,14 +318,29 @@ export class ChatCommunicationService {
       outcomes = claim.outcomes;
       if (claim.batch.length) {
         await check();
+        const batchRaw = claim.batch.map((p) => rawChunks.get(partKey(p)) ?? p.text);
+        const maskSeed = this.client.version(actor(t), ['chat-mask-ref/v1', c, targetLanguage, claim.requestId]);
+        const masker = createChatMasker(maskSeed, batchRaw);
+        const wireItems = batchRaw.map((chunk, key) => ({ key, text: masker.mask(chunk) }));
         const result = await this.client.invoke(actor(t), {
           task: 'communication.whatsapp_translate',
           requestId: claim.requestId,
           startedAt: claim.startedAt,
-          input: { targetLanguage, items: claim.batch.map((p, key) => ({ key, text: p.text })) },
+          input: { targetLanguage, items: wireItems },
         });
         await check();
-        await this.cache.finish(s, claim, result.items);
+        const restoredItems = Array.isArray(result.items)
+          ? result.items.map((item) => {
+              if (!item || typeof item !== 'object' || item.status !== 'translated') return item;
+              const original = wireItems[item.key];
+              if (!original || typeof item.translation !== 'string' ||
+                  !sameChatPlaceholders(original.text, item.translation)) {
+                return { key: item.key, status: 'failed' };
+              }
+              return { ...item, translation: masker.restore(item.translation) };
+            })
+          : result.items;
+        await this.cache.finish(s, claim, restoredItems);
       }
       await check();
     }
@@ -411,51 +438,61 @@ export class ChatCommunicationService {
     const parsed = suggestion.safeParse(body);
     if (!parsed.success || !['zh-CN', 'en-US'].includes(locale)) throw new BadRequestException('INPUT_INVALID');
     const { requestId, startedAt, ...options } = parsed.data;
+    const sanitizedIntent =
+      options.userIntent !== undefined ? sanitizeChatForModel(options.userIntent).trim() : undefined;
+    if (options.userIntent !== undefined && (!sanitizedIntent || maskedCharLength(sanitizedIntent) > 2000)) {
+      throw new BadRequestException('INPUT_INVALID');
+    }
     const budget = { ms: 10000 };
     const snapshot = await this.snapshot(t, c, budget);
-    const readableRows = snapshot.rows
-      .map((row) => {
-        const raw = snapshot.texts.get(row.id);
-        if (!raw) return null;
-        const text = sanitizeChatText(raw).trim();
-        return text ? { direction: (eligible(row) ? 'inbound' : 'outbound') as 'inbound' | 'outbound', text } : null;
-      })
-      .filter((entry): entry is { direction: 'inbound' | 'outbound'; text: string } => entry !== null);
+    let partial = snapshot.rows.length === 100;
+    const readableRows: { direction: 'inbound' | 'outbound'; text: string }[] = [];
+    for (const row of snapshot.rows) {
+      const raw = snapshot.texts.get(row.id);
+      if (!raw) continue;
+      const text = sanitizeChatForModel(raw).trim();
+      if (text) {
+        readableRows.push({ direction: eligible(row) ? 'inbound' : 'outbound', text });
+      } else if (raw.trim()) {
+        partial = true;
+      }
+    }
     const newestInboundIndex = readableRows.findIndex((entry) => entry.direction === 'inbound');
     if (newestInboundIndex === -1) throw new BadRequestException('NO_READABLE_INBOUND');
-    const reservedInbound = Math.min(Array.from(readableRows[newestInboundIndex]!.text).length, 4000);
+    const reservedInbound = Math.min(maskedCharLength(readableRows[newestInboundIndex]!.text), 4000);
     const messages: { direction: 'inbound' | 'outbound'; text: string }[] = [];
     let remaining = 8000;
-    let partial = snapshot.rows.length === 100;
     let hasInbound = false;
     for (let idx = 0; idx < readableRows.length; idx++) {
       const entry = readableRows[idx]!;
-      const chars = Array.from(entry.text);
+      const entryMaskedLen = maskedCharLength(entry.text);
       if (!hasInbound && entry.direction === 'outbound') {
         const maxOutbound = remaining - reservedInbound;
         if (messages.length >= 19 || maxOutbound <= 0) {
           partial = true;
           continue;
         }
-        if (chars.length > maxOutbound) {
+        if (entryMaskedLen > maxOutbound) {
           partial = true;
-          const slice = chars.slice(-maxOutbound).join('').trim();
-          if (slice) {
-            messages.unshift({ direction: 'outbound', text: slice });
-            remaining -= Array.from(slice).length;
+          const fitted = fitMaskedSuffix(entry.text, maxOutbound);
+          if (fitted.text) {
+            messages.unshift({ direction: 'outbound', text: fitted.text });
+            remaining -= maskedCharLength(fitted.text);
           }
           continue;
         }
       }
-      if (messages.length === 20 || chars.length > remaining) {
+      if (messages.length === 20 || (entryMaskedLen > remaining && (hasInbound || entry.direction !== 'inbound'))) {
         partial = true;
         if (messages.length) break;
       }
-      const slice = chars.length > remaining ? chars.slice(-remaining).join('').trim() : entry.text;
-      if (!slice) continue;
-      messages.unshift({ direction: entry.direction, text: slice });
+      const fitted =
+        entryMaskedLen > remaining ? fitMaskedSuffix(entry.text, remaining) : { text: entry.text, truncated: false };
+      if (fitted.truncated) partial = true;
+      if (!fitted.text) continue;
+      messages.unshift({ direction: entry.direction, text: fitted.text });
       if (entry.direction === 'inbound') hasInbound = true;
-      remaining -= Array.from(slice).length;
+      remaining -= maskedCharLength(fitted.text);
       if (remaining <= 0) {
         partial ||= idx < readableRows.length - 1;
         break;
@@ -481,11 +518,21 @@ export class ChatCommunicationService {
     if ((await this.snapshot(t, c, budget)).signature !== snapshot.signature)
       throw new ConflictException('SOURCE_CHANGED');
     await this.authorize(t, c);
+    const maskSeed = this.client.version(actor(t), ['chat-mask-ref/v1', c, locale, requestId]);
+    const masker = createChatMasker(maskSeed, [
+      ...messages.map((m) => m.text),
+      ...(sanitizedIntent !== undefined ? [sanitizedIntent] : []),
+    ]);
     const result = await this.client.invoke(actor(t), {
       requestId,
       startedAt: receipt.startedAt,
       task: 'communication.whatsapp_suggest',
-      input: { ...options, messages, displayLanguage: locale },
+      input: {
+        ...(options.targetLanguage ? { targetLanguage: options.targetLanguage } : {}),
+        ...(sanitizedIntent !== undefined ? { userIntent: masker.mask(sanitizedIntent) } : {}),
+        messages: messages.map((m) => ({ direction: m.direction, text: masker.mask(m.text) })),
+        displayLanguage: locale,
+      },
     });
     if ((await this.snapshot(t, c, budget)).signature !== snapshot.signature)
       throw new ConflictException('SOURCE_CHANGED');
@@ -503,6 +550,14 @@ export class ChatCommunicationService {
     ) {
       throw new UnprocessableEntityException({ error: { code: 'OUTPUT_INVALID', message: 'OUTPUT_INVALID' } });
     }
-    return partial ? { ...result, coverage: 'partial' } : result;
+    const restored =
+      result.kind === 'suggestion'
+        ? {
+            ...result,
+            reply: masker.restore(result.reply as string),
+            displayReply: masker.restore(result.displayReply as string),
+          }
+        : result;
+    return partial ? { ...restored, coverage: 'partial' } : restored;
   }
 }

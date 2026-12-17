@@ -20,6 +20,8 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
+import GsStatusIcon from '#/components/gainos/ui/gs-status-icon.vue';
+
 import CompanySetupForm from './company-setup-form.vue';
 
 const props = defineProps<{
@@ -435,7 +437,10 @@ const buyerProfiles = computed(() => ({
       <li v-for="(step, index) in steps" :key="step.key"
         :class="{ 'is-done': step.done, 'is-current': !mature && !step.done && activeStep === step.key }"
         :aria-current="!mature && !step.done && activeStep === step.key ? 'step' : undefined">
-        <span class="setup-card__number" aria-hidden="true">{{ step.done ? '✓' : index + 1 }}</span>
+        <span class="setup-card__number" aria-hidden="true">
+          <GsStatusIcon v-if="step.done" label="pass" tone="success" />
+          <template v-else>{{ index + 1 }}</template>
+        </span>
         <span>{{ $t('gainosOb.setup.steps.' + step.key) }}</span>
         <span v-if="step.done" class="sr-only">{{ $t('gainosOb.setup.done') }}</span>
       </li>
@@ -674,10 +679,9 @@ const buyerProfiles = computed(() => ({
 .setup-card__head h2 { margin: 0; font-size: 20px; font-weight: 650; line-height: 1.4; scroll-margin-block-start: 16px; }
 .setup-card__head p { margin: 4px 0 0; color: var(--gs-fg-muted); font-size: 14px; }
 .setup-card__status { margin: 12px 0 0; color: var(--gs-fg-muted); }
-.setup-card__steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 16px 0 0; padding: 0; list-style: none; }
+.setup-card__steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 16px 0 0; padding: 0; list-style: none; }
 .setup-card__steps li { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 6px 10px; border: 1px solid var(--gs-border); border-radius: 8px; font-size: 13px; line-height: 1.35; }
 .setup-card__number { display: grid; flex: 0 0 24px; height: 24px; place-items: center; border-radius: 50%; background: var(--gs-surface-2); color: var(--gs-fg-muted); font-size: 12px; font-weight: 650; }
-.is-done .setup-card__number { background: var(--gs-success-bg); color: var(--gs-success-fg); }
 .setup-card__steps .is-current { border-color: var(--gs-accent-soft-border); background: var(--gs-accent-soft); color: var(--gs-accent-fg); }
 .is-current .setup-card__number { background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); }
 .setup-card__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 16px; }
@@ -687,7 +691,7 @@ const buyerProfiles = computed(() => ({
 .setup-card__primary:hover { background: var(--gs-accent-cta-hover); color: var(--gs-accent-cta-fg); }
 .setup-card__reopen { justify-self: end; }
 .setup-card :is(a, h2):focus-visible { outline: 2px solid var(--gs-accent-fg); outline-offset: 2px; }
-@container (max-width: 620px) {
-  .setup-card__steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 621px) {
+  .setup-card__steps { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 </style>

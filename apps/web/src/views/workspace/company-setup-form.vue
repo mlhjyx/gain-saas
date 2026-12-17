@@ -548,9 +548,13 @@ async function save(): Promise<void> {
           </label>
           <p v-if="duplicate" data-gs="deep-duplicate" class="setup-intake__muted">{{ $t('gainosOb.deep.duplicate') }}</p>
           <p v-else-if="deepRunning && sourceValid && url.trim()" class="setup-intake__muted">{{ $t('gainosOb.deep.replaceHint') }}</p>
-          <p v-if="url.trim() && !sourceValid" class="setup-intake__warning">
-            {{ $t(mode === 'store' ? 'gainos.onboarding.storeUrlInvalid' : 'gainos.onboarding.websiteInvalidHint') }}
-          </p>
+          <Alert
+            v-if="url.trim() && !sourceValid"
+            :message="$t(mode === 'store' ? 'gainos.onboarding.storeUrlInvalid' : 'gainos.onboarding.websiteInvalidHint')"
+            banner
+            show-icon
+            type="warning"
+          />
           <label>
             <span>{{ $t('gainosOb.setup.briefOptional') }}</span>
             <Input.TextArea v-model:value="productBrief" :maxlength="2000" :disabled="pending" :rows="2" data-gs="product-brief-input" />
@@ -572,10 +576,15 @@ async function save(): Promise<void> {
                 @click="files.splice(index, 1)">{{ $t('gainosOb.setup.removeFile') }}</Button>
             </li>
           </ul>
-          <p v-if="fileHint" class="setup-intake__warning" role="status">{{ fileHint }}</p>
-          <p v-if="files.some((file) => file.size > 30 * 1024 * 1024)" class="setup-intake__warning" role="status">
-            {{ $t('gainosOb.companies.largePdfAlertDesc') }}
-          </p>
+          <Alert v-if="fileHint" :message="fileHint" banner role="status" show-icon type="warning" />
+          <Alert
+            v-if="files.some((file) => file.size > 30 * 1024 * 1024)"
+            :message="$t('gainosOb.companies.largePdfAlertDesc')"
+            banner
+            role="status"
+            show-icon
+            type="warning"
+          />
           <p v-if="queuedNames.length" class="setup-intake__muted" data-gs="setup-brochure-summary">
             {{ $t('gainosOb.setup.queueHint', { names: queuedNames.join(', ') }) }}
           </p>
@@ -673,7 +682,7 @@ async function save(): Promise<void> {
             data-gs="setup-product-input" @keydown.enter.prevent="addProduct" />
           <Button :disabled="!productDraft.trim()" @click="addProduct">{{ $t('gainos.onboarding.addProduct') }}</Button>
         </div>
-        <p v-if="productLimit" class="setup-intake__warning" role="status">{{ $t('gainos.onboarding.productsLimit') }}</p>
+        <Alert v-if="productLimit" :message="$t('gainos.onboarding.productsLimit')" banner role="status" show-icon type="warning" />
       </div>
       <div class="setup-intake__fields">
         <label>
@@ -689,12 +698,21 @@ async function save(): Promise<void> {
         <p v-if="recommendationLoading" class="setup-intake__muted" data-gs="comtrade-loading" role="status">
           {{ $t('gainos.common.loading') }}
         </p>
-        <div v-else-if="recommendationError" class="setup-intake__actions" data-gs="comtrade-load-error">
-          <span class="setup-intake__warning" role="alert">{{ $t('gainosBuyerJourney.profile.marketRecommendationsError') }}</span>
-          <Button html-type="button" size="small" :disabled="saving || sessionExpired" @click="loadMarketRecommendations()">
-            {{ $t('gainos.common.retry') }}
-          </Button>
-        </div>
+        <Alert
+          v-else-if="recommendationError"
+          :message="$t('gainosBuyerJourney.profile.marketRecommendationsError')"
+          banner
+          data-gs="comtrade-load-error"
+          role="alert"
+          show-icon
+          type="warning"
+        >
+          <template #action>
+            <Button html-type="button" size="small" :disabled="saving || sessionExpired" @click="loadMarketRecommendations()">
+              {{ $t('gainos.common.retry') }}
+            </Button>
+          </template>
+        </Alert>
         <ComtradeMarketRecommendations
           v-else
           :bundle="recommendationBundle"
@@ -705,9 +723,14 @@ async function save(): Promise<void> {
           @add-all="adoptMarkets"
         />
         <p class="setup-intake__muted">{{ $t('gainos.onboarding.marketsOptionalHint') }}</p>
-        <p v-if="marketLimitReached || marketCapacityReached" class="setup-intake__warning" role="status">
-          {{ $t('gainosOb.setup.marketLimit', { limit: MAX_MARKETS }) }}
-        </p>
+        <Alert
+          v-if="marketLimitReached || marketCapacityReached"
+          :message="$t('gainosOb.setup.marketLimit', { limit: MAX_MARKETS })"
+          banner
+          role="status"
+          show-icon
+          type="warning"
+        />
       </div>
       <div class="setup-intake__actions">
         <Button type="primary" html-type="submit" :disabled="!canSave && !saving" :loading="saving" data-gs="setup-save">
@@ -721,7 +744,7 @@ async function save(): Promise<void> {
 <style scoped>
 .setup-intake { display: grid; gap: 12px; margin-block-start: 20px; }
 .setup-intake__block { padding-block-start: 16px; border-block-start: 1px solid var(--gs-border); }
-.setup-intake__columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.setup-intake__columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .setup-intake__fields { display: grid; gap: 10px; min-width: 0; align-items: start; }
 .setup-intake__fields > label, .setup-intake__columns > label { display: grid; gap: 5px; font-size: 13px; font-weight: 550; }
 .setup-intake__inline-link { justify-self: start; padding-inline: 0; }
@@ -731,9 +754,8 @@ async function save(): Promise<void> {
 .setup-intake__block > .setup-intake__actions { margin-block-start: 12px; }
 .setup-intake__upload { display: grid; justify-items: start; gap: 12px; min-height: 170px; padding: 16px; border: 1px dashed var(--gs-border-strong); border-radius: 8px; background: var(--gs-surface-3); }
 .setup-intake__upload.is-dragging { border-color: var(--gs-accent-fg); background: var(--gs-accent-soft); }
-.setup-intake__upload p, .setup-intake__muted, .setup-intake__status, .setup-intake__warning { margin: 0; font-size: 13px; }
+.setup-intake__upload p, .setup-intake__muted, .setup-intake__status { margin: 0; font-size: 13px; }
 .setup-intake__upload p, .setup-intake__muted { color: var(--gs-fg-muted); overflow-wrap: anywhere; }
-.setup-intake__warning { color: var(--gs-warn-fg); }
 .setup-intake__status { padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--gs-accent-fg) 7%, var(--gs-surface)); color: var(--gs-accent-fg); }
 .setup-intake__files { display: grid; gap: 4px; width: 100%; padding: 0; margin: 0; list-style: none; }
 .setup-intake__files li { display: flex; justify-content: space-between; align-items: center; gap: 6px; overflow-wrap: anywhere; }
@@ -748,7 +770,7 @@ async function save(): Promise<void> {
 .setup-intake__choice a:focus-visible { box-shadow: 0 0 0 1px var(--gs-surface); }
 .setup-intake__product { flex-wrap: nowrap; max-width: 480px; }
 .setup-intake__product input { min-width: 0; }
-@container (max-width: 620px) {
-  .setup-intake__columns { grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 621px) {
+  .setup-intake__columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

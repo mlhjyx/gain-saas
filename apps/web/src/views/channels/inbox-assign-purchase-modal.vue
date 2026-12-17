@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Alert, Button, Checkbox, Input, Modal, Radio, Select, Skeleton, Tag } from 'ant-design-vue';
 
 import {
@@ -26,6 +26,8 @@ const props = defineProps<{
   initialMessageIds: string[];
   /** 可选：父组件传入是否仍有未加载的更早历史消息（如 Boolean(messageCursor)），用于细化检索范围提示。 */
   hasMoreMessages?: boolean;
+  historyBusy?: boolean;
+  loadHistory?: (conversationId: string) => Promise<boolean>;
 }>();
 
 const emit = defineEmits<{
@@ -145,9 +147,45 @@ const anyFilteredSelected = computed(() =>
 
 const searchScopeHint = computed(() =>
   props.hasMoreMessages
-    ? '检索范围：仅当前会话已加载、可读且可归单的客户入站原文；仍有更早历史消息未加载，如需检索请先在会话中加载更多。'
+    ? '检索范围：仅当前会话已加载、可读且可归单的客户入站原文；仍有更早历史消息未加载，可继续检索。'
     : '检索范围：仅当前会话已加载、可读且可归单的客户入站原文（不含出站、已删除/不可读及未加载的更早历史消息）。',
 );
+
+const searchingHistory = ref(false);
+const historyError = ref('');
+let searchGeneration = 0;
+function stopHistorySearch() {
+  searchGeneration++;
+  searchingHistory.value = false;
+  historyError.value = '';
+}
+
+watch([messageSearchQuery, () => props.open, () => props.conversation.id], stopHistorySearch, { flush: 'sync' });
+onBeforeUnmount(stopHistorySearch);
+
+async function searchEarlier() {
+  const load = props.loadHistory;
+  if (!load || props.historyBusy || searchingHistory.value || submitting.value || !props.open) return;
+  const generation = ++searchGeneration;
+  const known = filteredMessageIdSet.value;
+  historyError.value = '';
+  searchingHistory.value = true;
+  try {
+    // Stop at a new match or after ten pages per click. Keep the cursor for the next click.
+    for (let page = 0; page < 10 && props.hasMoreMessages; page++) {
+      const advanced = await load(props.conversation.id);
+      await nextTick();
+      if (generation !== searchGeneration) return;
+      if (!advanced) {
+        historyError.value = '更早消息读取失败，请重试。已选消息仍保留。';
+        return;
+      }
+      if (!trimmedMessageSearch.value || filteredMessages.value.some((m) => !known.has(m.id))) return;
+    }
+  } finally {
+    if (generation === searchGeneration) searchingHistory.value = false;
+  }
+}
 
 function messagePreviewText(msg: ChatMessageView): string {
   const body = msg.content?.trim();
@@ -367,7 +405,7 @@ function splitList(raw: string): string[] {
 }
 
 async function handleSubmit() {
-  if (submitting.value || !purchaseActive.value || loadingData.value) return;
+  if (submitting.value || searchingHistory.value || !purchaseActive.value || loadingData.value) return;
   if (hasInvalidSelection.value) {
     submitError.value = `已选中的 ${invalidSelectedMessageIds.value.length} 条来信已删除或失效，无法归入采购，请先移除失效项或重新选择。`;
     return;
@@ -451,7 +489,7 @@ async function handleSubmit() {
     cancel-text="取消"
     :width="640"
     :confirm-loading="submitting"
-    :ok-button-props="{ disabled: !purchaseActive || loadingData || hasInvalidSelection }"
+    :ok-button-props="{ disabled: !purchaseActive || loadingData || searchingHistory || hasInvalidSelection }"
     :closable="!submitting"
     :mask-closable="!submitting"
     @update:open="emit('update:open', $event)"
@@ -509,12 +547,17 @@ async function handleSubmit() {
             data-gs="assign-message-search"
             size="small"
             allow-clear
-            :disabled="submitting || !assignableMessages.length"
-            placeholder="检索当前已加载的可归单入站原文或可读附件名"
+            :disabled="submitting || (!assignableMessages.length && !hasMoreMessages)"
+            placeholder="检索可归单的客户原文或可读附件名"
           />
 
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--gs-fg-muted)]">
             <span>{{ searchScopeHint }}</span>
+            <Button v-if="hasMoreMessages && loadHistory" data-gs="assign-search-older" size="small"
+              :disabled="submitting || (historyBusy && !searchingHistory)" @click="searchingHistory ? stopHistorySearch() : searchEarlier()">
+              {{ searchingHistory ? '停止查找' : historyBusy ? '正在读取…' : trimmedMessageSearch ? '查找更早的匹配消息' : '加载更早消息' }}
+            </Button>
+            <span v-if="historyError" role="alert">{{ historyError }}</span>
             <div v-if="filteredMessages.length" class="flex shrink-0 items-center gap-1">
               <Button
                 type="link"

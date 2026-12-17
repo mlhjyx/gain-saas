@@ -85,7 +85,7 @@ function runLabel(status: string): string {
 }
 .sourcing-frame {
   display: grid;
-  grid-template-columns: minmax(185px, 22%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   border: 1px solid var(--gs-border);
   border-radius: 14px;
@@ -94,7 +94,7 @@ function runLabel(status: string): string {
 .sourcing-rail {
   min-width: 0;
   padding: 15px 10px;
-  border-inline-end: 1px solid var(--gs-border);
+  border-bottom: 1px solid var(--gs-border);
   background: var(--gs-surface-3);
 }
 .sourcing-rail h2 {
@@ -103,13 +103,8 @@ function runLabel(status: string): string {
   font-size: 13px;
   font-weight: 600;
 }
-.sourcing-rail ul {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
+.sourcing-rail ul { display: flex; gap: 4px; margin: 0; padding: 0; overflow-x: auto; list-style: none; }
+.sourcing-rail li { flex: 0 0 auto; max-width: 230px; }
 .sourcing-rail-actions { margin: 12px 8px 0; }
 .sourcing-history-error { display: grid; gap: 8px; justify-items: start; }
 .sourcing-muted { margin: 8px; color: var(--gs-fg-muted); font-size: 13px; }
@@ -139,10 +134,10 @@ function runLabel(status: string): string {
 .sourcing-run-label strong { font-size: 13px; font-weight: 600; }
 .sourcing-run-label small { color: var(--gs-fg-muted); font-size: 11px; }
 .sourcing-body { min-width: 0; padding: clamp(14px, 2vw, 28px); }
-@container (max-width: 760px) {
-  .sourcing-frame { grid-template-columns: minmax(0, 1fr); }
-  .sourcing-rail { border-inline-end: 0; border-bottom: 1px solid var(--gs-border); }
-  .sourcing-rail ul { display: flex; overflow-x: auto; }
-  .sourcing-rail li { flex: 0 0 auto; max-width: 230px; }
+@container (min-width: 761px) {
+  .sourcing-frame { grid-template-columns: minmax(185px, 22%) minmax(0, 1fr); }
+  .sourcing-rail { border-inline-end: 1px solid var(--gs-border); border-bottom: 0; }
+  .sourcing-rail ul { display: grid; overflow-x: visible; }
+  .sourcing-rail li { flex: initial; max-width: none; }
 }
 </style>

@@ -89,6 +89,7 @@ const HEADER_REQ_RE = /^(?:要求|规格|备注|条款|说明|spec|specs|require
 const HEADER_PRICE_RE = /^(?:单价|价格|报价|目标价|price|unit\s*price|target\s*price)$/i;
 
 const UNIT_PATTERN = '(?:pcs|pc|sets?|units?|boxes?|cartons?|bags?|rolls?|kg|g|tons?|mt|m|cm|mm|台|套|件|个|箱|只|支|批|米|吨)';
+const STANDALONE_UNIT_RE = new RegExp(`^\\s*(${UNIT_PATTERN})\\s*$`, 'i');
 const QTY_WITH_UNIT_RE = new RegExp(`(?<![A-Za-z0-9-])(\\d+(?:[.,]\\d+)*)\\s*(${UNIT_PATTERN})(?![A-Za-z])`, 'i');
 const QTY_WITH_UNIT_ALL_RE = new RegExp(`(?<![A-Za-z0-9-])(\\d+(?:[.,]\\d+)*)\\s*(${UNIT_PATTERN})(?![A-Za-z])`, 'gi');
 const QTY_PREFIXED_RE = new RegExp(`(?:qty|quantity|数量|×|\\bx)\\s*[:：=]?\\s*(\\d+(?:[.,]\\d+)*)(?:\\s*(${UNIT_PATTERN}))?`, 'i');
@@ -496,8 +497,17 @@ export function parseQuoteLineReview(
             unit = q.unit;
           }
         }
+        let consumedAfterQty = 0;
+        if (quantityRaw && !unit) {
+          const nextCell = cells[offset + 2] ?? '';
+          const unitMatch = STANDALONE_UNIT_RE.exec(nextCell);
+          if (unitMatch?.[1]) {
+            unit = unitMatch[1].trim();
+            consumedAfterQty = 1;
+          }
+        }
         const remaining = cells
-          .slice(offset + (quantityRaw ? 2 : 1))
+          .slice(offset + (quantityRaw ? 2 + consumedAfterQty : 1))
           .filter(Boolean);
         requirements = remaining.length ? remaining.join(' · ') : null;
       }
@@ -586,12 +596,31 @@ export function parseQuoteLineReview(
       addConflict(row, 'model_spec_conflict', `同一行存在贸易条款冲突（${specs.incoterms.join(' / ')}）`);
     }
     const lineQtys = extractAllQuantities(rawLine);
+    if (quantityRaw) {
+      const normQty = quantityRaw.trim().toLowerCase();
+      const normUnit = normalizeUnit(unit);
+      if (!lineQtys.some((q) => q.qty === normQty && (q.unit === normUnit || (!normUnit && q.unit !== null)))) {
+        lineQtys.push({ qty: normQty, unit: normUnit });
+      }
+    }
     const lineDistinctQtyNums = new Set(lineQtys.map((q) => q.qty));
     const lineDistinctQtyUnits = new Set(lineQtys.map((q) => q.unit).filter((u): u is string => Boolean(u)));
     if (lineDistinctQtyNums.size > 1 || lineDistinctQtyUnits.size > 1) {
       addConflict(row, 'model_quantity_conflict', '同一行存在多个不同数量或单位，请核对最终数量');
     }
     const linePrices = extractAllPriceHints(rawLine);
+    if (priceHint) {
+      const normHint = priceHint.replace(/\s+/g, ' ').trim().toUpperCase();
+      if (normHint && !linePrices.includes(normHint)) {
+        const bareNum = /^\d+(?:[.,]\d+)*$/.test(normHint) ? normHint : null;
+        const alreadyCovered =
+          bareNum !== null &&
+          linePrices.some((p) => p.replace(/[^0-9.,]/g, '') === bareNum);
+        if (!alreadyCovered) {
+          linePrices.push(normHint);
+        }
+      }
+    }
     if (linePrices.length > 1) {
       addConflict(row, 'model_price_conflict', '同一行存在多个不同价格线索，请以核准报价为准');
     }

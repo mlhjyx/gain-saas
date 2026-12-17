@@ -1172,7 +1172,7 @@ onUnmounted(() => {
         {{ $t('gainosBuyerJourney.sourcing.taskManagement') }}
       </RouterLink>
     </template>
-    <div class="run">
+    <div class="run grid-cols-1 @container">
       <DispatchStatus v-if="taskDetail" :tasks="[taskDetail]" :task-id="taskDetail.id" @settled="retryNotice = null; loadTaskAttempts(taskDetail.id)" />
       <div v-if="error" class="run__inline-stack">
         <ErrorNotice v-bind="error" />
@@ -1647,19 +1647,20 @@ onUnmounted(() => {
 .run__quick-toggle { display: flex; gap: 8px; align-items: center; margin: 0 0 6px; }
 .run__quick-toggle button { border: 1px solid var(--gs-border-strong); background: var(--gs-surface); border-radius: 8px; padding: 4px 10px; cursor: pointer; color: var(--gs-fg-2); }
 .run__head-actions button { white-space: nowrap; }
-.run__summary { display: grid; grid-template-columns: minmax(260px, 1.6fr) repeat(5, minmax(110px, 1fr)); gap: 12px; }
+.run__summary { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
 .run__summary article { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 14px; padding: 14px 16px; display: grid; gap: 6px; align-content: start; }
+.run__summary article:first-child { grid-column: 1 / -1; }
 .run__summary article span { font-size: 12px; color: var(--gs-fg-muted); }
 .run__summary article strong { font-size: 24px; font-weight: 680; color: var(--gs-fg); }
 .run__summary article.is-bad strong { color: var(--gs-danger); }
-.run__status-card { gap: 6px !important; }
 .run__badge { justify-self: start; border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 700; }
 .run__badge.is-ok { background: var(--gs-accent-soft); color: var(--gs-accent-strong); }
 .run__badge.is-warn { background: var(--gs-warn-bg); color: var(--gs-warn); }
 .run__badge.is-bad { background: var(--gs-danger-bg); color: var(--gs-danger); }
 .run__badge.is-running { background: var(--gs-indigo-soft); color: var(--gs-indigo); }
-.run__user-stages { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.run__user-stages { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .run__user-stage { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 14px; padding: 12px 14px; display: grid; gap: 5px; }
+.run__user-stage:last-child { grid-column: 1 / -1; }
 .run__user-stage.is-done { border-color: var(--gs-accent-soft-border); background: linear-gradient(180deg, var(--gs-accent-soft), var(--gs-surface)); }
 .run__user-stage.is-current { border-color: var(--gs-accent); box-shadow: 0 0 0 1px var(--gs-accent) inset; }
 .run__user-stage.is-failed { border-color: var(--gs-danger-border); background: var(--gs-danger-bg); }
@@ -1727,10 +1728,9 @@ onUnmounted(() => {
 .run__details { border: 1px solid var(--gs-border); border-radius: 14px; background: var(--gs-surface); padding: 14px 18px; }
 .run__details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--gs-fg); }
 .run__details pre { margin: 12px 0 0; font-size: 11.5px; line-height: 1.6; max-height: 420px; overflow: auto; background: var(--gs-bg-soft, var(--gs-surface-3)); padding: 14px; border-radius: 10px; }
-@container (max-width: 900px) {
-  .run__summary { grid-template-columns: repeat(2, 1fr); }
-  .run__summary article:first-child { grid-column: 1 / -1; }
-  .run__user-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .run__user-stage:last-child { grid-column: 1 / -1; }
+@container (min-width: 901px) {
+  .run__summary { grid-template-columns: minmax(260px, 1.6fr) repeat(5, minmax(110px, 1fr)); }
+  .run__summary article:first-child, .run__user-stage:last-child { grid-column: auto; }
+  .run__user-stages { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
 </style>

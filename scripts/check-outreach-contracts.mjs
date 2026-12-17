@@ -266,6 +266,53 @@ function stripComments(text) {
     '跨页目标失效或重验失败后，必须由用户重新选择收件人');
 }
 
+// ---------- 6. 审批前来源/产品范围复核（6424/6425）、全目标实时制裁与 holdout fail-closed（9078）及脱敏日志（6492/6507）
+{
+  const preflightFile = stripComments(read(server('outreach/outreach-approval-preflight.ts')));
+  check(
+    preflightFile.includes('followup.verifySend(') &&
+      preflightFile.includes('followup.recheckDraft(') &&
+      preflightFile.includes('liveValidUntil.getTime() <= Date.now()') &&
+      preflightFile.includes("'OUTREACH_APPROVAL_CHANGED'"),
+    'outreach-approval-preflight 须执行 verifySend、事务内 recheckDraft 与 liveValidUntil 过期检查并抛 OUTREACH_APPROVAL_CHANGED',
+  );
+  const batches = classNamed(parse(server('outreach/outreach-batch.service.ts')), 'OutreachBatchService');
+  const emails = classNamed(parse(server('outreach/outreach-emails.service.ts')), 'OutreachEmailsService');
+  const sends = classNamed(parse(server('outreach/outreach-send.service.ts')), 'OutreachSendService');
+  for (const [klass, name] of [
+    [batches, 'decideApproval'],
+    [batches, 'quickConfirmBatch'],
+    [emails, 'prepareAndConfirmDraftsAtomically'],
+  ]) {
+    check(
+      stripComments(methodNamed(klass, name).body.getText()).includes('verifyApprovalSources('),
+      `${klass.name?.text}.${name} 须在批准/确认前调用 verifyApprovalSources 复核来源与产品范围`,
+    );
+  }
+  const selPreflight = stripComments(methodNamed(sends, 'preflightDraftSelection').body.getText());
+  check(
+    selPreflight.includes('holdoutFailedExperiments.add(experimentId)') &&
+      /inspectDraftSanctionsFailClosed\(\s*tenant\s*,\s*eligibleForCompliance\.map\(/.test(selPreflight),
+    'preflightDraftSelection 须对实验 holdout 失败与全部合规候选实时制裁执行 fail-closed',
+  );
+  const sendEmailsBody = stripComments(methodNamed(emails, 'sendEmails').body.getText());
+  check(
+    /this\.sends\.preflightDraftSelection\(\s*tenant\s*,\s*uniqueIds\b/.test(sendEmailsBody),
+    'sendEmails 须对去重后的全部目标（含待延缓项）执行 preflightDraftSelection',
+  );
+  for (const rel of ['outreach/outreach-imap.poller.ts', 'outreach/outreach-recipient-review.service.ts']) {
+    const src = stripComments(read(server(rel)));
+    const loggerCalls = [...src.matchAll(/logger\.(?:log|warn|error|debug)\s*\(([\s\S]*?)\)\s*;/g)];
+    for (const m of loggerCalls) {
+      const arg = m[1];
+      check(
+        !/\b(?:recipientEmail|senderEmail|rawEmail|bodyText|excerpt|replyBody)\b/.test(arg),
+        `${rel} 日志不得插值收发件人地址或邮件正文/摘录: ${arg.slice(0, 80)}`,
+      );
+    }
+  }
+}
+
 if (failures.length) {
   console.error('outreach 契约检查失败：\n- ' + failures.join('\n- '));
   process.exit(1);

@@ -2125,7 +2125,8 @@ onUnmounted(() => {
 
 .ws-head {
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  align-items: stretch;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
@@ -2143,6 +2144,7 @@ onUnmounted(() => {
 .ws-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ws-person { font-size: 13px; color: var(--gs-fg-muted); }
 .ws-refresh {
+  align-self: flex-start;
   min-height: 40px;
   padding: 8px 16px;
   border: 1px solid var(--gs-border);
@@ -2160,7 +2162,7 @@ onUnmounted(() => {
 
 .ws-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
   align-items: start;
 }
@@ -2173,8 +2175,9 @@ onUnmounted(() => {
 .ws-alerts,
 .ws-recent {
   min-width: 0;
-  padding: 20px;
+  padding: 16px;
 }
+.ws-alerts { scroll-margin-top: 16px; }
 
 .ws-section-head {
   display: flex;
@@ -2201,7 +2204,7 @@ onUnmounted(() => {
 
 .ws-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 .ws-kpi {
@@ -2258,7 +2261,7 @@ onUnmounted(() => {
 
 .ws-stage-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 .ws-stage {
@@ -2579,23 +2582,18 @@ onUnmounted(() => {
 }
 .ws-empty p { margin: 0 0 8px; }
 
-@container (max-width: 1100px) {
-  .ws-grid { grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 641px) {
+  .ws-head { flex-direction: row; align-items: flex-start; }
+  .ws-refresh { align-self: auto; }
   .ws-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ws-stage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ws-summary, .ws-stages, .ws-actions, .ws-alerts, .ws-recent { padding: 20px; }
 }
 
-@container (max-width: 640px) {
-  .ws-head { flex-direction: column; align-items: stretch; }
-  .ws-refresh { align-self: flex-start; }
-  .ws-kpi-grid { grid-template-columns: minmax(0, 1fr); }
-  .ws-stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ws-summary,
-  .ws-stages,
-  .ws-actions,
-  .ws-alerts,
-  .ws-recent { padding: 16px; }
-  .ws-alerts { scroll-margin-top: 16px; }
+@container (min-width: 1101px) {
+  .ws-grid { grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr); }
+  .ws-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ws-stage-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
 
 .ws-dashboard {
@@ -2606,7 +2604,7 @@ onUnmounted(() => {
 }
 
 .ws-hero {
-  padding: 70px 10px 50px;
+  padding: 34px 10px 29px;
   text-align: center;
 }
 .ws-hero-date {
@@ -2660,7 +2658,8 @@ onUnmounted(() => {
 .ws-overview-link:hover { text-decoration: underline; }
 .ws-overview-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 0;
   padding: 13px 0;
   border-block: 1px solid var(--gs-divider);
 }
@@ -2677,6 +2676,7 @@ onUnmounted(() => {
   text-decoration: none;
 }
 .ws-overview-stat + .ws-overview-stat { border-left: 1px solid var(--gs-divider); }
+.ws-overview-stat:nth-child(odd) { border-left: 0; }
 .ws-overview-stat:hover { background: var(--gs-bg-soft); }
 .ws-overview-stat strong {
   color: var(--gs-fg);
@@ -2686,9 +2686,9 @@ onUnmounted(() => {
 .ws-overview-stat small { font-size: 11px; }
 .ws-overview-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(240px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 28px;
+  gap: 16px;
   margin-top: 23px;
 }
 .ws-overview-head { display: flex; align-items: start; justify-content: space-between; gap: 10px; }
@@ -2762,11 +2762,11 @@ onUnmounted(() => {
   outline: 2px solid var(--gs-accent);
   outline-offset: 2px;
 }
-@container workspace-dashboard (max-width: 640px) {
-  .ws-hero { padding-block: 34px 29px; }
-  .ws-overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 0; }
-  .ws-overview-stat:nth-child(odd) { border-left: 0; }
-  .ws-overview-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+@container workspace-dashboard (min-width: 641px) {
+  .ws-hero { padding-block: 70px 50px; }
+  .ws-overview-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .ws-overview-stat + .ws-overview-stat { border-left: 1px solid var(--gs-divider); }
+  .ws-overview-grid { grid-template-columns: minmax(0, 1.75fr) minmax(240px, 1fr); gap: 28px; }
 }
 
 /* ── pass3 C4：漏斗阶段悬停反馈 ── */

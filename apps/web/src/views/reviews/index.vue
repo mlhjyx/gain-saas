@@ -369,7 +369,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="rv" :class="{ 'is-embedded': embedded }">
+  <div class="rv grid-cols-1 @container" :class="{ 'is-embedded': embedded }">
     <header class="rv__head">
       <div>
         <h2>{{ $t('gainos.reviews.title') }}</h2>
@@ -714,7 +714,7 @@ onBeforeUnmount(() => {
 .rv__empty-link.is-primary:hover { background: var(--gs-accent-cta-hover); color: var(--gs-accent-cta-fg); }
 .rv__sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .rv__title { margin: 0; font-size: inherit; font-weight: inherit; }
-.rv__meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; margin: 0; padding: 12px 14px; border: 1px solid var(--gs-border-strong); border-radius: 12px; background: var(--gs-surface-3); }
+.rv__meta { display: grid; grid-template-columns: 1fr; gap: 10px 16px; margin: 0; padding: 12px 14px; border: 1px solid var(--gs-border-strong); border-radius: 12px; background: var(--gs-surface-3); }
 .rv__meta dt { font-size: 12px; color: var(--gs-fg-subtle); margin-bottom: 4px; }
 .rv__meta dd { margin: 0; font-size: 13.5px; color: var(--gs-fg-2); }
 .rv__block { display: grid; gap: 10px; }
@@ -735,7 +735,7 @@ onBeforeUnmount(() => {
 .rv__verdict:has(input:checked) { border-color: var(--gs-accent-cta); background: var(--gs-accent-soft); color: var(--gs-fg); }
 .rv__verdict input { accent-color: var(--gs-accent-cta); }
 .rv__primary { justify-self: start; }
-@container (max-width: 520px) {
-  .rv__meta { grid-template-columns: 1fr; }
+@container (min-width: 521px) {
+  .rv__meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

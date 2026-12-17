@@ -2427,7 +2427,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main class="pub-page">
+  <main class="pub-page @container grid-cols-1">
     <!-- 紧凑页头：严格移除右上角「管理渠道账号」快捷入口 -->
     <GsPage
       :title="$t('gainosChannels.publishing.title')"

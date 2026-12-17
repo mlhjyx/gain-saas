@@ -18,6 +18,7 @@ import type { AppConfig } from "../config/configuration.js";
 import { OPS_ENGINE_WORKSPACE } from "../service/engine-token.signer.js";
 import { APP_CONFIG } from "../shared/config.module.js";
 import { ManualReplySourceService } from "./manual-reply-source.service.js";
+import { singleAddress } from "./manual-reply-headers.js";
 import { ManualReplyStore } from "./manual-reply.store.js";
 import {
   commandSchema,
@@ -33,7 +34,8 @@ import {
   type Outcome,
 } from "./manual-reply.types.js";
 import { buildMimeMessage } from "./outreach-smtp.transport.js";
-import { hashJson } from "./outreach-content.js";
+import { hashJson, manualReplyFreezeDigest } from "./outreach-content.js";
+export { manualReplyFreezeDigest };
 
 function conflict(code = "MANUAL_REPLY_CONFLICT"): never {
   throw new ConflictException({ error: { code, message: "请重新核对草稿、审批和原邮件" } });
@@ -173,35 +175,6 @@ function envelopeMatchesState(
     reserved.subject === message.subject &&
     reserved.body === message.body
   );
-}
-export function manualReplyFreezeDigest(
-  ws: string,
-  s: Pick<State, "id" | "source" | "sourceDigest" | "draft">,
-) {
-  const headerDigest = hashJson([
-    s.source.messageId,
-    s.source.parentMessageId,
-    s.source.references,
-    s.source.subject,
-    s.sourceDigest,
-  ]);
-  return hashJson([
-    "manual-reply/v1",
-    ws,
-    s.id,
-    s.draft.version,
-    s.source.replyId,
-    headerDigest,
-    s.source.sendId,
-    s.source.threadId,
-    s.source.mailboxId,
-    s.source.from.trim().toLowerCase(),
-    s.source.contactRef,
-    s.source.to.trim().toLowerCase(),
-    s.source.countryCode,
-    s.draft.subject,
-    s.draft.body,
-  ]);
 }
 function freeze(ws: string, s: State) {
   return manualReplyFreezeDigest(ws, s);
@@ -429,7 +402,10 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
               (expired ||
                 s.status !== old.view.status ||
                 s.approvalId !== old.view.approvalId ||
-                !source)
+                s.draft.version !== old.view.draft?.version ||
+                s.reasonCode !== old.view.reasonCode ||
+                !source ||
+                old.view.eligibility !== !!source)
             ) {
               const current = view(s, source, undefined, sourceReason);
               if (actionOld) {
@@ -447,7 +423,14 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
             }
             return { view: old.view };
           }
-          if (s && (s.status !== old.view.status || s.draft.version !== old.view.draft?.version)) {
+          if (
+            s &&
+            (s.status !== old.view.status ||
+              s.draft.version !== old.view.draft?.version ||
+              s.reasonCode !== old.view.reasonCode ||
+              !source ||
+              old.view.eligibility !== !!source)
+          ) {
             return { view: view(s, source, undefined, sourceReason) };
           }
           return { view: old.view };
@@ -503,6 +486,8 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         if (c.decision === "approve") s.status = "APPROVED";
         else reset(s, "APPROVAL_DECLINED");
       } else {
+        if (s.status === "UNCONFIRMED") conflict("HANDOFF_UNCONFIRMED");
+        if (s.status === "ACCEPTED") conflict("MANUAL_REPLY_CONFLICT");
         if (s.reasonCode === "APPROVAL_DECLINED") conflict("APPROVAL_DECLINED");
         const approved =
           s.status === "APPROVED" && s.approvalId && s.digest === digest && s.expires > Date.now();
@@ -625,7 +610,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
     await this.store.assertActiveAdmin(a);
     if (this.stub?.mode !== "stub" || !this.stub.verifyInbound) conflict();
     const incoming = await this.stub.verifyInbound(a, evidence);
-    const resolved = await this.resolveDetailed(a, id);
+    const resolved = await this.resolveDetailed(a, id, true);
     const src = resolved.source;
     return this.store.run(a, id, async (tx, s) => {
       this.guard(a);
@@ -644,13 +629,20 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       )
         conflict();
       const m = s.attempt.envelope;
+      const receipt = await this.store.receipt(tx, a.workspaceId, id, s.attempt.requestId);
+      if (
+        !receipt ||
+        s.digest !== freeze(a.workspaceId, s) ||
+        !envelopeMatchesState(a.workspaceId, s, m, receipt.envelope)
+      )
+        conflict();
       const key = header(incoming.messageId);
       if (
         incoming.workspaceId !== a.workspaceId ||
         incoming.mailboxId !== m.mailboxId ||
         header(incoming.inReplyTo) !== m.messageId ||
-        incoming.from.toLowerCase() !== m.to.toLowerCase() ||
-        incoming.to.toLowerCase() !== m.from.toLowerCase() ||
+        singleAddress(incoming.from) !== m.to.toLowerCase() ||
+        singleAddress(incoming.to) !== m.from.toLowerCase() ||
         key === m.messageId ||
         m.references.includes(key)
       )
@@ -661,8 +653,6 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         s.status = "ACCEPTED";
         s.reasonCode = null;
         await this.store.save(tx, a.workspaceId, s);
-        const receipt = await this.store.receipt(tx, a.workspaceId, id, s.attempt.requestId);
-        if (!receipt) conflict();
         receipt.view = view(s, src);
         await this.store.record(tx, a, id, s.attempt.requestId, "send", receipt, true);
         await this.store.record(tx, a, id, randomUUID(), "loopback", {

@@ -148,7 +148,7 @@ const MASK_RE =
 const SINGLE_LINE_SENDER_HEADER_RE =
   /^\s*[*_]{0,2}(?:From|Von|发件人|寄件者|差出人|보낸\s*사람|От|Kimden|Od)\s*[:：][*_]{0,2}/iu;
 const ANY_MAIL_HEADER_RE =
-  /^\s*[*_]{0,2}(?:From|Von|To|Cc|Sent|Subject|Date|De|Envoyé|Objet|Gesendet|An|Betreff|Asunto|Enviado|Para|Oggetto|Inviato|Da|Van|发件人|寄件者|差出人|보낸\s*사람|收件人|主题|日期|时间|От|Кому|Тема|Дата|Kimden|Kime|Konu|Tarih|Od|Do|Temat|Data)\s*[:：][*_]{0,2}/iu;
+  /^\s*[*_]{0,2}(?:From|Von|To|Cc|Sent|Subject|Date|De|Envoyé|Objet|Gesendet|An|Betreff|Asunto|Enviado|Enviada\s+em|Para|Assunto|Oggetto|Inviato|Da|Van|发件人|寄件者|差出人|보낸\s*사람|收件人|主题|日期|时间|发送时间|送信日時|宛先|件名|보낸\s*날짜|받는\s*사람|제목|От|Кому|Тема|Дата|Kimden|Kime|Konu|Tarih|Od|Do|Temat|Data)\s*[:：][*_]{0,2}/iu;
 const SHORT_SENDER_EMAIL_HEADER_RE =
   /^\s*[*_]{0,2}(?:De|Da|Van)\s*[:：][*_]{0,2}\s*[^\n]*[^\s<>]+@[^\s<>]+/iu;
 const QUOTE_CUT_RE =
@@ -163,15 +163,23 @@ function maskedSize(value: string) {
 function fitPrefix(chars: string[], start: number, maxLimit: number): number {
   let lo = start + 1;
   let hi = Math.min(start + maxLimit, chars.length);
-  if (maskedSize(chars.slice(start, hi).join("")) <= maxLimit) return hi;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (maskedSize(chars.slice(start, mid).join("")) <= maxLimit) lo = mid;
-    else hi = mid - 1;
+  const fitsAll = maskedSize(chars.slice(start, hi).join("")) <= maxLimit;
+  if (hi === chars.length && fitsAll) return hi;
+  if (fitsAll) {
+    lo = hi;
+  } else {
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (maskedSize(chars.slice(start, mid).join("")) <= maxLimit) lo = mid;
+      else hi = mid - 1;
+    }
   }
   const slice = chars.slice(start, lo);
   const nl = slice.lastIndexOf("\n");
-  if (nl > 0 && sanitizeForModel(slice.slice(0, nl).join("")).trim()) return start + nl + 1;
+  if (nl > 0) {
+    const candidate = slice.slice(0, nl + 1).join("");
+    if (sanitizeForModel(candidate).trim() && maskedSize(candidate) <= maxLimit) return start + nl + 1;
+  }
   let ws = -1;
   for (let i = slice.length - 1; i > 0; i--) {
     if (/\s/u.test(slice[i]!)) {
@@ -179,7 +187,10 @@ function fitPrefix(chars: string[], start: number, maxLimit: number): number {
       break;
     }
   }
-  if (ws > 0 && sanitizeForModel(slice.slice(0, ws).join("")).trim()) return start + ws + 1;
+  if (ws > 0) {
+    const candidate = slice.slice(0, ws + 1).join("");
+    if (sanitizeForModel(candidate).trim() && maskedSize(candidate) <= maxLimit) return start + ws + 1;
+  }
   return lo;
 }
 
@@ -200,15 +211,7 @@ function split(subject: string, body: string) {
   let index = 1;
   const chars = [...body];
   for (let start = 0; start < chars.length;) {
-    let end = fitPrefix(chars, start, 4000);
-    if (end < chars.length) {
-      const boundary = chars.slice(start, end).lastIndexOf("\n");
-      if (
-        boundary > 0 &&
-        sanitizeForModel(chars.slice(start, start + boundary).join("")).trim()
-      )
-        end = start + boundary + 1;
-    }
+    const end = fitPrefix(chars, start, 4000);
     const part = chars.slice(start, end).join("");
     if (sanitizeForModel(part).trim()) pieces.push({ index: index++, kind: "body", text: part });
     start = end;
@@ -221,14 +224,20 @@ function stripLeadingQuotedBlock(input: string) {
   let firstNonBlank = 0;
   while (firstNonBlank < lines.length && !lines[firstNonBlank]!.trim()) firstNonBlank++;
   const firstQuote = lines.findIndex((line, i) => i > firstNonBlank && line.trim().startsWith(">"));
-  if (firstQuote > firstNonBlank && firstQuote - firstNonBlank <= 3) {
-    const attr = lines.slice(firstNonBlank, firstQuote).map((l) => l.trim()).join(" ");
-    if (TOP_ATTR_RE.test(attr)) {
-      let end = firstQuote;
-      while (end < lines.length && lines[end]!.trim().startsWith(">")) end++;
-      if (end < lines.length && !lines[end]!.trim()) {
-        const rest = lines.slice(end + 1).join("\n").trim();
-        if (rest) return rest;
+  if (firstQuote > firstNonBlank) {
+    const attrLines = lines
+      .slice(firstNonBlank, firstQuote)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (attrLines.length > 0 && attrLines.length <= 3) {
+      const attr = attrLines.join(" ");
+      if (TOP_ATTR_RE.test(attr)) {
+        let end = firstQuote;
+        while (end < lines.length && lines[end]!.trim().startsWith(">")) end++;
+        if (end < lines.length && !lines[end]!.trim()) {
+          const rest = lines.slice(end + 1).join("\n").trim();
+          if (rest) return rest;
+        }
       }
     }
   }
@@ -253,6 +262,35 @@ function cutHeaderQuotes(input: string) {
   return input;
 }
 
+function stripLeadingHtmlQuote(rawHtml: string): string {
+  const normalized = rawHtml
+    .replace(/\b(class|id)\s*=\s*/gi, "$1=")
+    .replace(
+      /\bclass=(["']?)([^"'>]*\b(?:(?:x_)?(?:OutlookMessageHeader|AppleOriginalContents|gmail_quote|yahoo_quoted|moz-cite-prefix|protonmail_quote)|gmail_extra|moz-forward-container|zmail_extra)\b[^"'>]*)\1/gi,
+      'class="gmail_quote"',
+    )
+    .replace(
+      /\bid=(["']?)(?:x_)?(divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)\1/gi,
+      'id="$2"',
+    );
+  const wrapperMatch =
+    /^(?:\s|<(?:div|p|span|br)\b[^>]*\/?>)*(?:(?:hi|hello|dear)[,!]?\s*(?:<br\s*\/?>|<\/(?:div|p|span)>)*)?<div\b[^>]*\bclass="gmail_quote"[^>]*>([\s\S]*?)<\/blockquote\s*>\s*<\/div\s*>/iu.exec(
+      normalized,
+    );
+  if (wrapperMatch) {
+    const inner = wrapperMatch[1]!;
+    const bqOpens = inner.match(/<blockquote\b/giu)?.length ?? 0;
+    const tail = normalized.slice(wrapperMatch[0].length);
+    if (bqOpens === 1 && !/<\/blockquote\s*>/iu.test(inner) && !/<blockquote\b/iu.test(tail)) {
+      if (htmlReplyToText(tail).trim()) return tail;
+    }
+  }
+  return normalized.replace(
+    /\bclass=(["']?)([^"'>]*\b(?:x_)?gmail_attr\b[^"'>]*)\1/gi,
+    'class="gmail_quote"',
+  );
+}
+
 function readable(format: string, raw: string) {
   const html = format === "html";
   // Keep quoted paragraphs for translation. Only the second pass may remove historical text.
@@ -267,20 +305,7 @@ function readable(format: string, raw: string) {
           .replace(/\s(?:class|id)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ""),
       )
     : raw;
-  const own = html
-    ? htmlReplyToText(
-        safe
-          .replace(/\b(class|id)\s*=\s*/gi, "$1=")
-          .replace(
-            /\bclass=(["']?)([^"'>]*\b(?:(?:x_)?(?:OutlookMessageHeader|AppleOriginalContents|gmail_attr|gmail_quote|yahoo_quoted|moz-cite-prefix|protonmail_quote)|gmail_extra|moz-forward-container|zmail_extra)\b[^"'>]*)\1/gi,
-            'class="gmail_quote"',
-          )
-          .replace(
-            /\bid=(["']?)(?:x_)?(divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)\1/gi,
-            'id="$2"',
-          ),
-      )
-    : raw;
+  const own = html ? htmlReplyToText(stripLeadingHtmlQuote(safe)) : raw;
   const normalizedOwn = own
     .replace(/\r\n?/g, "\n")
     .replace(/^([ \t\u00A0]*)(?:[＞|»│][ \t\u00A0]*)+/gm, "$1> ")
@@ -318,6 +343,13 @@ function collectSentences(text: string, sentences: Set<string>, segmenter: Intl.
   for (const { segment } of segmenter.segment(text)) {
     const clean = normalize(segment);
     if (clean) sentences.add(clean);
+  }
+  for (const paragraph of text.split(/\n\s*\n/u)) {
+    const unwrapped = paragraph.replace(/\n+/gu, " ");
+    for (const { segment } of segmenter.segment(unwrapped)) {
+      const clean = normalize(segment);
+      if (clean) sentences.add(clean);
+    }
   }
 }
 function overviewResult(result: Record<string, unknown>, current: string) {
@@ -546,7 +578,33 @@ export class MailCommunicationService {
 
   async localize(actor: Actor, raw: unknown) {
     await this.authorize(actor, true);
-    const { requestId, startedAt, ...input } = parse(localize, raw);
+    const { requestId, startedAt, ...parsedInput } = parse(localize, raw);
+    const input: Record<string, string> = {
+      mode: parsedInput.mode,
+      targetLanguage: parsedInput.targetLanguage,
+      text: parsedInput.text,
+      ...(parsedInput.purpose !== undefined ? { purpose: parsedInput.purpose } : {}),
+      ...(parsedInput.subject !== undefined && sanitizeForModel(parsedInput.subject).trim()
+        ? { subject: parsedInput.subject }
+        : {}),
+      ...(parsedInput.region !== undefined && sanitizeForModel(parsedInput.region).trim()
+        ? { region: parsedInput.region }
+        : {}),
+    };
+    const totalMasked =
+      maskedSize(input.text!) +
+      (input.purpose ? maskedSize(input.purpose) : 0) +
+      (input.subject ? maskedSize(input.subject) : 0) +
+      (input.region ? maskedSize(input.region) : 0);
+    if (
+      totalMasked > 8000 ||
+      (input.subject && maskedSize(input.subject) > 300) ||
+      (input.region && maskedSize(input.region) > 120)
+    ) {
+      throw new BadRequestException({
+        error: { code: "INPUT_INVALID", message: "请检查邮件输入和语言" },
+      });
+    }
     const result = parseOutput(
       localizeOut,
       await this.invoke(
@@ -584,6 +642,11 @@ export class MailCommunicationService {
   async draft(actor: Actor, id: string, raw: unknown, locale = "zh-CN") {
     const req = parse(draft, raw);
     const displayLanguage = parse(z.enum(["zh-CN", "en-US"]), locale);
+    if (maskedSize(req.userPoints) > 2000) {
+      throw new BadRequestException({
+        error: { code: "INPUT_INVALID", message: "请检查邮件输入和语言" },
+      });
+    }
     const { currentText, subject, coverage } = await this.read(actor, id, true, req.sourceVersion);
     if (!currentText) unavailable();
     const rawResult = await this.invoke(actor, "communication.mail_reply", req, {

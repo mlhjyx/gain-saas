@@ -285,9 +285,23 @@ async function submitReschedule() {
     await loadReminders();
   } catch (err) {
     if (conversationId !== props.conversationId) return;
-    const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
-    rescheduleError.value = serverMsg || '改期失败，请刷新后重试。';
+    const errData = (err as { response?: { data?: { error?: { code?: string; message?: string } } } })?.response?.data?.error;
+    const serverMsg = errData?.message;
     await loadReminders();
+    if (conversationId !== props.conversationId) return;
+    if (errData?.code === 'REMINDER_VERSION_CONFLICT') {
+      const refreshed = reminders.value.find((item) => item.id === target.id);
+      if (refreshed && refreshed.status === 'open') {
+        rescheduleTarget.value = refreshed;
+        rescheduleError.value = `提醒已在其他页面更新（最新截止：${formatDateTimeInTz(refreshed.dueAt, refreshed.timeZone)}），已同步最新版本，请核对后再次保存。`;
+      } else {
+        rescheduleOpen.value = false;
+        rescheduleTarget.value = null;
+        feedback.message.error('该提醒已在其他页面完成或取消，列表已刷新。');
+      }
+    } else {
+      rescheduleError.value = serverMsg || '改期失败，请刷新后重试。';
+    }
   } finally {
     if (conversationId === props.conversationId) {
       rescheduleSaving.value = false;

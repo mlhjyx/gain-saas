@@ -278,7 +278,16 @@ const bffRouteEntries = bffRoutesExpr.elements.map((el) => {
     workspaceAction: stringProp(el, 'workspaceAction'),
   };
 });
-const routeMap = new Map(bffRouteEntries.map((r) => [`${r.method} ${r.saasPath}`, r]));
+const routeMap = new Map();
+for (const r of bffRouteEntries) {
+  check(r.method && r.saasPath && r.enginePath?.startsWith('/'),
+    `BFF_ROUTES 路由声明不完整: ${JSON.stringify(r)}`);
+  check(r.access === 'admin' || r.access === 'member',
+    `BFF_ROUTES ${r.method} ${r.saasPath} 缺少有效 access 声明: ${r.access}`);
+  const sig = `${r.method} ${r.saasPath}`;
+  check(!routeMap.has(sig), `BFF_ROUTES 存在重复路由声明: ${sig}`);
+  routeMap.set(sig, r);
+}
 const isSellerGovernedRoute = (r) =>
   (r.method === 'GET' && r.saasPath === 'companies/:companyId/profile-suggestions') ||
   (r.method !== 'GET' &&
@@ -339,12 +348,28 @@ for (const [sig, expectedAccess, expectedAction] of REQUIRED_SELLER_ROUTE_CONTRA
 const roleScopes = json('deploy/engine-role-scopes.json');
 const adminScopes = unique(roleScopes['saas-admin'], 'deploy/engine-role-scopes.json saas-admin');
 const memberScopes = unique(roleScopes['saas-member'], 'deploy/engine-role-scopes.json saas-member');
+const opsScopes = unique(roleScopes['saas-ops'], 'deploy/engine-role-scopes.json saas-ops');
 check(adminScopes.has('profile:write:formal') && adminScopes.has('claims:review:formal'),
   'saas-admin 必须包含 profile:write:formal 与 claims:review:formal');
 check(!memberScopes.has('profile:write:formal') && !memberScopes.has('claims:review:formal'),
   'saas-member 不得包含 profile:write:formal 或 claims:review:formal');
 for (const scope of ['acquisition:read', 'acquisition:write', 'acquisition:review']) {
   check(memberScopes.has(scope), `saas-member 缺少上传/草稿/提议所需 scope: ${scope}`);
+}
+check(opsScopes.has('ops:read') && opsScopes.has('ops:write'),
+  'saas-ops 必须包含 ops:read 与 ops:write');
+for (const forbiddenOps of ['personal-data:read', 'acquisition:write', 'profile:write:formal', 'claims:review:formal']) {
+  check(!opsScopes.has(forbiddenOps), `saas-ops 不得混入租户或个人数据 scope: ${forbiddenOps}`);
+}
+for (const [roleName, set] of [['saas-admin', adminScopes], ['saas-member', memberScopes]]) {
+  for (const forbidden of ['ops:read', 'ops:write', 'personal-data:read']) {
+    check(!set.has(forbidden), `${roleName} 不得持有运营或原始个人数据 scope: ${forbidden}`);
+  }
+}
+for (const [roleName, list] of Object.entries(roleScopes)) {
+  if (roleName !== 'saas-event-consumer') {
+    check(!list.includes('personal-data:read'), `${roleName} 不得配置 personal-data:read（仅允许 saas-event-consumer）`);
+  }
 }
 
 const productMd = read('apps/web/PRODUCT.md');
