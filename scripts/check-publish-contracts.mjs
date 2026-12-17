@@ -1625,11 +1625,57 @@ function checkChannelSqlWorkspaceScope(ctx) {
     }
   }
 
+  // 事件路由工作空间隔离门禁（审计项 6916）：ChannelChanges / readChannelEvent / Subscriber / Bridge / RealtimeEventsService
+  const changesFile = 'apps/server/src/channels/events/channel-changes.service.ts';
+  const { sf: changesSf } = ctx.parse(changesFile);
+  const changesCls = findClass(changesSf, 'ChannelChanges');
+  for (const evMethod of ['batch', 'chatConversation', 'chatMessage', 'account', 'task']) {
+    const m = findMethod(changesCls, evMethod);
+    const txt = sameText(m, changesSf);
+    ctx.assert(
+      m && m.parameters[0]?.name?.getText(changesSf) === 'workspaceId' && txt.includes('this.publisher.publish(workspaceId'),
+      rule, changesFile, `ChannelChanges.${evMethod} 必须显式接收并透传 workspaceId 路由事件`,
+    );
+  }
+  const taskEventText = sameText(findMethod(changesCls, 'task'), changesSf);
+  ctx.assert(
+    /batch\.workspace_id\s*=\s*task\.workspace_id/.test(taskEventText)
+      && /WHERE\s+task\.workspace_id\s*=\s*\$1\s+AND\s+task\.id\s*=\s*\$2/.test(taskEventText),
+    rule, changesFile, 'ChannelChanges.task 必须按 workspace_id 联表并过滤任务与批次',
+  );
+  const eventCodecFile = 'apps/server/src/channels/events/channel-event.ts';
+  const readEventText = sameText(findFunction(ctx.parse(eventCodecFile).sf, 'readChannelEvent'), ctx.parse(eventCodecFile).sf);
+  ctx.assert(
+    readEventText.includes('!channelWorkspaceId(workspaceId)') && readEventText.includes('!isResource(resourceType)'),
+    rule, eventCodecFile, 'readChannelEvent 必须严格校验 workspaceId UUID 与资源类型白名单',
+  );
+  for (const [bridgeFile, clsName] of [
+    ['apps/server/src/channels/events/channel-event-subscriber.service.ts', 'ChannelEventSubscriber'],
+    ['apps/server/src/channels/events/channel-realtime.bridge.ts', 'ChannelRealtimeBridge'],
+  ]) {
+    const { sf: bSf } = ctx.parse(bridgeFile);
+    const bText = sameText(findClass(bSf, clsName), bSf);
+    ctx.assert(
+      bText.includes('readChannelEvent(raw)') && /publishChannel\(\s*(?:event\.)?workspaceId\b/.test(bText),
+      rule, bridgeFile, `${clsName} 必须经 readChannelEvent 解析并按 event.workspaceId 路由到本空间`,
+    );
+  }
+  const realtimeFile = 'apps/server/src/tenant/realtime-events.service.ts';
+  const { sf: rtSf } = ctx.parse(realtimeFile);
+  const rtCls = findClass(rtSf, 'RealtimeEventsService');
+  const deliverFrameText = sameText(findMethod(rtCls, 'deliverChannelFrame'), rtSf);
+  ctx.assert(
+    deliverFrameText.includes('this.clientsByWorkspace.get(workspaceId)')
+      && deliverFrameText.includes('this.findValidClients(workspaceId, channels)'),
+    rule, realtimeFile, 'RealtimeEventsService.deliverChannelFrame 必须限定在当前 workspaceId 桶内并复核有效会话',
+  );
+
   ctx.stats.channel_sql_workspace_scope = {
     tenantTables: tenantTables.size,
     scopedQueries: scopedCount,
     allowlistedSystemQueries: allowlistedCount,
     allowlistEntries: ALLOWED_CROSS_WORKSPACE_SQL.size,
+    eventRoutingChecked: 5,
   };
 }
 
@@ -1731,11 +1777,18 @@ function checkPublishingUi(ctx) {
   ctx.assert(collectCallNames(manual).includes('setManualDeleted') && !collectCallNames(manual).includes('deletePost') &&
     collectStringLiterals(findFunction(historyPage.sf, 'taskStatusBadge')).includes('gainosChannels.history.manualDeletedBadge'),
     rule, history, '手动删除只能更新本地标记，必须显示用户确认状态');
+  const panelFile = 'apps/web/src/views/channels/platform-settings-panel.vue';
+  const panelPage = component(panelFile);
+  ctx.assert(
+    nodes(panelPage.template).some(n => hasLabel(n, 'publishing.igPaidAppOnlyNote')),
+    rule, panelFile, 'Instagram 平台设置面板缺少商业合作（Paid Partnership）App 内设置说明',
+  );
   for (const [lang, attribution] of [['zh-CN', /用户确认/], ['en-US', /user.confirmed|confirmed by (?:the )?user/i]]) {
     const file = 'apps/web/src/locales/langs/' + lang + '/gainosChannels.json';
     const messages = JSON.parse(ctx.read(file));
     ctx.assert(attribution.test(messages.history?.manualDeletedBadge) && messages.history?.manualDeleteHint?.includes('{platform}') &&
-      messages.publishing?.igAiImmutableHint?.trim(), rule, file, '手动删除需注明用户确认并说明平台限制，Instagram 需有 AI 标识提醒');
+      messages.publishing?.igAiImmutableHint?.trim() && messages.publishing?.igPaidAppOnlyNote?.trim(),
+      rule, file, '手动删除需注明用户确认并说明平台限制，Instagram 需有 AI 标识不可修改提醒与商业合作说明');
   }
   ctx.stats.publishing_ui = { settingsStates: states, locales: 2 };
 }

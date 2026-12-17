@@ -858,6 +858,7 @@ export interface ChatConversationView {
   peer?: ChatPeerView;
   lastMessage?: ChatLastMessageView;
   unreadCount?: number;
+  awaitingSince?: null | string;
   hasDeliveryIssue?: boolean;
   relatedProjects?: ChatRelatedProjectView[];
   status: string;
@@ -1031,7 +1032,7 @@ export type ChatPurchaseSourceMessageResult =
       message: string;
     };
 
-export type ChatConversationFilter = 'all' | 'unread' | 'issue';
+export type ChatConversationFilter = 'all' | 'unread' | 'awaiting' | 'issue';
 
 export interface ChatConversationsQuery {
   limit?: number;

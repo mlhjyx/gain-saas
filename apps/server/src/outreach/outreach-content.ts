@@ -1,3 +1,4 @@
+import type { State as ManualReplyState } from './manual-reply.types.js';
 import { createHash } from 'node:crypto';
 
 export function validOutreachSubject(raw: unknown): raw is string {
@@ -62,4 +63,35 @@ export function hashOutreachDraftSet(
         .join('\n'),
     )
     .digest('hex');
+}
+
+// Keep the v1 field order stable across approval, handoff and reconciliation.
+export function manualReplyFreezeDigest(
+  ws: string,
+  s: Pick<ManualReplyState, 'id' | 'source' | 'sourceDigest' | 'draft'>,
+) {
+  const headerDigest = hashJson([
+    s.source.messageId,
+    s.source.parentMessageId,
+    s.source.references,
+    s.source.subject,
+    s.sourceDigest,
+  ]);
+  return hashJson([
+    'manual-reply/v1',
+    ws,
+    s.id,
+    s.draft.version,
+    s.source.replyId,
+    headerDigest,
+    s.source.sendId,
+    s.source.threadId,
+    s.source.mailboxId,
+    s.source.from.trim().toLowerCase(),
+    s.source.contactRef,
+    s.source.to.trim().toLowerCase(),
+    s.source.countryCode,
+    s.draft.subject,
+    s.draft.body,
+  ]);
 }

@@ -125,6 +125,7 @@ export type ChatConversationView = {
     at: string | null;
   };
   unreadCount: number;
+  awaitingSince: string | null;
   hasDeliveryIssue: boolean;
   relatedProjects: Array<{ id: string; title: string; state: string; buyerName: string | null }>;
   status: string;
@@ -1380,6 +1381,7 @@ export class ChatQueryService {
           mediaKind: row.last_message_media_kind ?? null,
           at: row.last_message_at?.toISOString() ?? null,
         },
+        awaitingSince: row.awaiting_since?.toISOString() ?? null,
         unreadCount: Number(row.unread_count ?? 0),
         hasDeliveryIssue: Boolean(row.has_delivery_issue),
         relatedProjects,
@@ -1542,8 +1544,8 @@ export class ChatQueryService {
   }
 }
 
-function parseFilter(value: unknown): 'all' | 'unread' | 'issue' {
-  if (value === 'unread' || value === 'issue') return value;
+function parseFilter(value: unknown): 'all' | 'unread' | 'awaiting' | 'issue' {
+  if (value === 'unread' || value === 'awaiting' || value === 'issue') return value;
   return 'all';
 }
 

@@ -172,7 +172,7 @@ export function useInboxCommunication(
         if (rows.get(row.messageId) !== row) continue;
         const item = result.items.find(i => i.messageId === row.messageId && i.textVersion === row.textVersion);
         row.status = item?.status ?? 'failed';
-        if (row.status === 'source_changed' || row.status === 'unavailable') clearSuggestion();
+        if (row.status === 'source_changed' || row.status === 'unavailable' || row.status === 'ineligible') clearSuggestion();
         row.retry = false;
         row.code = item?.code;
         if (row.status === 'translated') {
@@ -222,7 +222,7 @@ export function useInboxCommunication(
 
   // An older page does not change the most recent context.
   watch(() => JSON.stringify(messages.value.slice(-20).map(m =>
-    [m.id, m.textVersion, m.contentStatus, m.resourceVersion])), clearSuggestion, { flush: 'sync' });
+    [m.id, m.direction, m.origin, m.content, m.textVersion, m.contentStatus, m.resourceVersion])), clearSuggestion, { flush: 'sync' });
   watch([intent, language], clearSuggestion, { flush: 'sync' });
 
   async function generate() {
@@ -234,10 +234,19 @@ export function useInboxCommunication(
     suggestController = controller;
     generating.value = true;
     try {
-      const result = await suggest(id, intent.value, language.value, controller.signal);
+      const requestedLanguage = language.value;
+      const result = await suggest(id, intent.value, requestedLanguage, controller.signal);
       if (current !== generation) return;
-      if (result.kind === 'needs_language') notice.value = 'choose';
-      else if (result.kind === 'suggestion' && result.reply?.trim() && result.displayReply?.trim()) {
+      if (result.kind === 'needs_language') notice.value = requestedLanguage ? 'failed' : 'choose';
+      else if (
+        result.kind === 'suggestion' &&
+        result.reply?.trim() &&
+        result.displayReply?.trim() &&
+        typeof result.language === 'string' &&
+        result.language.trim() &&
+        result.language !== 'und' &&
+        (!requestedLanguage || result.language === requestedLanguage)
+      ) {
         suggestion.value = result;
       } else notice.value = 'failed';
     } catch (error) {
@@ -255,9 +264,11 @@ export function useInboxCommunication(
 
   function adopt(confirmReplace: () => boolean) {
     const result = suggestion.value;
-    if (!available.value || busy.value || !result) return;
+    if (!available.value || busy.value || !result?.reply?.trim()) return;
     if (draft.value && !confirmReplace()) return;
-    if (result === suggestion.value) draft.value = result.reply;
+    if (available.value && !busy.value && result === suggestion.value && result.reply.trim()) {
+      draft.value = result.reply;
+    }
   }
 
   onScopeDispose(() => {

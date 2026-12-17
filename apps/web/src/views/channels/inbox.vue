@@ -99,6 +99,26 @@ const router = useRouter();
 const conversations = ref<ChatConversationView[]>([]);
 const nextBefore = ref<null | string>(null);
 const searchQuery = ref('');
+const conversationFilters = [
+  { key: 'all', label: '全部' },
+  { key: 'unread', label: '未读' },
+  { key: 'awaiting', label: '待答', hint: '客户有新来信，我方尚未提交回复。已读和个人提醒单独记录。' },
+  { key: 'issue', label: '异常' },
+] as const satisfies ReadonlyArray<{ key: ChatConversationFilter; label: string; hint?: string }>;
+
+// A shared name and even the same company can correspond to different contacts.
+const conversationLabels = computed(() => {
+  const duplicates = new Map<string, number>();
+  const key = (row: ChatConversationView) => peerDisplayTitle(row).trim().toLowerCase();
+  for (const row of conversations.value) duplicates.set(key(row), (duplicates.get(key(row)) ?? 0) + 1);
+  return new Map(conversations.value.map((row) => {
+    const code = row.peer?.stableShortCode?.trim();
+    const sub = peerSubLabel(row);
+    const distinguish = (duplicates.get(key(row)) ?? 0) > 1 && code && code !== sub && code !== peerDisplayTitle(row);
+    return [row.id, distinguish ? [code, sub].filter(Boolean).join(' · ') : sub];
+  }));
+});
+
 const activeFilter = ref<ChatConversationFilter>('all');
 const loading = ref(false);
 const refreshingAll = ref(false);
@@ -594,7 +614,12 @@ function scheduleMarkRead(conversationId: string) {
 
 function upsertConversationInList(conv: ChatConversationView, moveToTop = false) {
   const idx = conversations.value.findIndex((item) => item.id === conv.id);
+  if (activeFilter.value === 'awaiting' && !conv.awaitingSince) {
+    if (idx !== -1) conversations.value = conversations.value.filter((item) => item.id !== conv.id);
+    return;
+  }
   if (idx === -1) {
+    if (searchQuery.value.trim()) return;
     conversations.value = [conv, ...conversations.value];
     return;
   }
@@ -1082,6 +1107,14 @@ function openAssignMultiMessages() {
   assignModalOpen.value = true;
 }
 
+async function loadAssignmentHistory(conversationId: string) {
+  const cursor = messageCursor.value;
+  if (!cursor || !assignModalOpen.value || selectedId.value !== conversationId ||
+      loadingOlder.value || messagesLoading.value) return false;
+  await loadMessages(conversationId, { mode: 'older' });
+  return selectedId.value === conversationId && cursor !== messageCursor.value;
+}
+
 function handlePurchaseAssigned(_result: ChatAssignPurchaseResult) {
   multiSelectMode.value = false;
   multiSelectedMessageIds.value = [];
@@ -1434,34 +1467,17 @@ onBeforeUnmount(() => {
               <!-- M3 分段筛选胶囊 -->
               <div class="m3-segmented" role="tablist" aria-label="会话筛选">
                 <button
+                  v-for="filter in conversationFilters"
+                  :key="filter.key"
                   type="button"
                   role="tab"
                   class="m3-segmented__item"
-                  :class="{ 'is-active': activeFilter === 'all' }"
-                  :aria-selected="activeFilter === 'all'"
-                  @click="activeFilter = 'all'"
+                  :title="'hint' in filter ? filter.hint : undefined"
+                  :class="{ 'is-active': activeFilter === filter.key }"
+                  :aria-selected="activeFilter === filter.key"
+                  @click="activeFilter = filter.key"
                 >
-                  全部
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="m3-segmented__item"
-                  :class="{ 'is-active': activeFilter === 'unread' }"
-                  :aria-selected="activeFilter === 'unread'"
-                  @click="activeFilter = 'unread'"
-                >
-                  未读
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class="m3-segmented__item"
-                  :class="{ 'is-active': activeFilter === 'issue' }"
-                  :aria-selected="activeFilter === 'issue'"
-                  @click="activeFilter = 'issue'"
-                >
-                  异常
+                  {{ filter.label }}
                 </button>
               </div>
             </div>
@@ -1498,13 +1514,13 @@ onBeforeUnmount(() => {
                       <span class="inbox__conv-time">{{ formatStamp(conversationTimestamp(conversation)) }}</span>
                     </span>
 
-                    <span v-if="peerSubLabel(conversation) || conversation.connectionStatus !== 'connected'" class="inbox__conv-sub">
+                    <span v-if="conversationLabels.get(conversation.id) || conversation.connectionStatus !== 'connected'" class="inbox__conv-sub">
                       <span
-                        v-if="peerSubLabel(conversation)"
+                        v-if="conversationLabels.get(conversation.id)"
                         class="inbox__conv-company truncate"
-                        :title="peerSubLabel(conversation)"
+                        :title="conversationLabels.get(conversation.id)"
                       >
-                        {{ peerSubLabel(conversation) }}
+                        {{ conversationLabels.get(conversation.id) }}
                       </span>
                       <span
                         v-if="conversation.connectionStatus !== 'connected'"
@@ -1520,6 +1536,10 @@ onBeforeUnmount(() => {
                         <span>{{ lastMessagePreviewText(conversation) }}</span>
                       </span>
                       <span class="inbox__conv-badges">
+                        <span v-if="conversation.awaitingSince" class="inbox__pill inbox__pill--warn"
+                          :title="'等待回复，自 ' + new Date(conversation.awaitingSince).toLocaleString()">
+                          待答
+                        </span>
                         <span
                           v-if="conversation.hasDeliveryIssue"
                           class="inbox__pill inbox__pill--danger"
@@ -2841,6 +2861,8 @@ onBeforeUnmount(() => {
         :conversation="selected"
         :incoming-messages="incomingMessages"
         :has-more-messages="Boolean(messageCursor)"
+        :load-history="loadAssignmentHistory"
+        :history-busy="loadingOlder || messagesLoading"
         :initial-message-ids="assignInitialMessageIds"
         @assigned="handlePurchaseAssigned"
       />
@@ -3166,7 +3188,7 @@ onBeforeUnmount(() => {
 /* M3 分段筛选器 */
 .m3-segmented {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 3px;
   border-radius: 9999px;
   background: var(--m3-surface-high);

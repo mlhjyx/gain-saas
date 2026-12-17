@@ -106,12 +106,21 @@ function canonicalTarget(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !raw.trim()) return undefined;
   try { return Intl.getCanonicalLocales(raw)[0]; } catch { return undefined; }
 }
+const normalizeText = (value: string) => value.normalize('NFC').replace(/\s+/gu, ' ').trim();
 function validateResult(request: Request, raw: Record<string, unknown>): TaskResult {
   if (request.task === 'communication.mail_analyze') {
     const schema = request.input.mode === 'translate' ? mailTranslateResult : request.input.mode === 'overview' ? mailOverviewResult : null;
     if (!schema) failure(422, 'OUTPUT_INVALID');
     const outcome = schema.safeParse(raw);
     if (!outcome.success) failure(422, 'OUTPUT_INVALID');
+    if (request.input.mode === 'overview') {
+      const data = outcome.data as z.output<typeof mailOverviewResult>;
+      const source = typeof request.input.currentText === 'string' ? normalizeText(request.input.currentText) : '';
+      if (!data.evidence.length || !data.evidence.every(quote => source.includes(normalizeText(quote)))) {
+        return { ...data, evidence: [], intent: 'unclear' } satisfies TaskResult;
+      }
+      return data satisfies TaskResult;
+    }
     return outcome.data satisfies TaskResult;
   }
   const outcome = taskResults[request.task].safeParse(raw);
@@ -120,7 +129,9 @@ function validateResult(request: Request, raw: Record<string, unknown>): TaskRes
   if ('items' in data) {
     const items = request.input.items;
     if (!Array.isArray(items) || items.length !== data.items.length ||
-        data.items.some((item, index) => item.key !== items[index]?.key)) failure(422, 'OUTPUT_INVALID');
+        data.items.some((item, index) => item.key !== index || item.key !== items[index]?.key)) failure(422, 'OUTPUT_INVALID');
+  } else if ('kind' in data && data.kind === 'needs_language') {
+    if (request.input.targetLanguage !== undefined) failure(422, 'OUTPUT_INVALID');
   } else if ('kind' in data && (data.kind === 'suggestion' || data.kind === 'draft')) {
     const expected = canonicalTarget(request.input.targetLanguage);
     if (request.input.targetLanguage !== undefined && (!expected || expected !== data.language)) {
@@ -180,6 +191,9 @@ export class CommunicationClient {
     };
     checkAccess();
     if (this.transport?.mode !== 'stub') failure(503, 'TASK_UNAVAILABLE');
+    if (typeof requestId !== 'string' || !requestId.trim() || typeof startedAt !== 'string' || !startedAt.trim()) {
+      failure(422, 'INPUT_INVALID');
+    }
     const checked = submission.safeParse({ task, input });
     if (!checked.success) failure(422, 'INPUT_INVALID');
     const body: Wire = { ...checked.data, requestId, startedAt, contractVersion: 1, taskVersion: '1' };

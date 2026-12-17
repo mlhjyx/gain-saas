@@ -37,8 +37,9 @@ onBeforeUnmount(() => {
 });
 
 async function generate() {
-  if (!active || !points.value.trim() || busy.value) return;
+  if (!active || !points.value.trim() || busy.value || adopting.value) return;
   const current = revision;
+  const requestedTarget = target.value || undefined;
   busy.value = true;
   error.value = "";
   result.value = undefined;
@@ -46,9 +47,32 @@ async function generate() {
     const answer = await replyApi(props.id).suggest(
       props.sourceVersion,
       points.value.trim(),
-      target.value || undefined,
+      requestedTarget,
     );
-    if (active && current === revision) result.value = answer;
+    if (!active || current !== revision) return;
+    if (answer.kind === "needs_language") {
+      if (requestedTarget) {
+        error.value = errorMessage({
+          response: { status: 422, data: { error: { code: "OUTPUT_INVALID" } } },
+        });
+      } else {
+        result.value = answer;
+      }
+    } else if (
+      answer.kind === "draft" &&
+      answer.body?.trim() &&
+      answer.displayBody?.trim() &&
+      typeof answer.language === "string" &&
+      answer.language.trim() &&
+      answer.language !== "und" &&
+      (!requestedTarget || answer.language === requestedTarget)
+    ) {
+      result.value = answer;
+    } else {
+      error.value = errorMessage({
+        response: { status: 422, data: { error: { code: "OUTPUT_INVALID" } } },
+      });
+    }
   } catch (e) {
     if (!active || current !== revision) return;
     if (isSourceOrAccessError(e)) emit("stale");
@@ -101,7 +125,7 @@ async function adopt() {
         :aria-label="t('target')"
         :options="[{ value: '', label: t('auto') }, ...languages()]"
       />
-      <Button :loading="busy" :disabled="!points.trim()" @click="generate">{{
+      <Button :loading="busy" :disabled="!points.trim() || adopting" @click="generate">{{
         t("generate")
       }}</Button>
       <p v-if="!points.trim()">{{ t("userPoints") }}</p>

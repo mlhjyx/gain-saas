@@ -122,6 +122,74 @@ const ALLOWED_QUOTE_MIME_TYPES = new Set([
   'text/csv',
 ]);
 
+const INTERNAL_INFO_PATTERNS: RegExp[] = [
+  /(?:内部成本|成本价|出厂成本|工厂成本|保底价|出厂底价|底价|内部价|内部核价|仅供内部|毛利率?|内部利润)/iu,
+  /\b(?:internal\s+cost|cost\s+price|factory\s+cost|floor\s+price|bottom\s+price|minimum\s+margin|profit\s+margin|internal[- ]only|do\s+not\s+share\s+with\s+(?:client|customer|buyer)|confidential\s+cost)\b/iu,
+];
+
+function containsInternalInfo(text: string): boolean {
+  const normalized = text.normalize('NFKC');
+  return INTERNAL_INFO_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+function collectCustomerFacingQuoteTexts(source: {
+  modelOrOfferingRefs?: unknown;
+  quantityTerms?: unknown;
+  priceTerms?: unknown;
+  incoterm?: unknown;
+  namedPlace?: unknown;
+  leadTimeTerms?: unknown;
+  paymentTerms?: unknown;
+  pendingFields?: unknown;
+  renderedSummary?: unknown;
+}): string[] {
+  const texts: string[] = [];
+  if (Array.isArray(source.modelOrOfferingRefs)) {
+    for (const item of source.modelOrOfferingRefs) {
+      if (typeof item === 'string' && item.trim()) texts.push(item);
+    }
+  }
+  const qty = source.quantityTerms as Record<string, unknown> | null | undefined;
+  if (qty && typeof qty === 'object') {
+    if (typeof qty.unit === 'string' && qty.unit.trim()) texts.push(qty.unit);
+    if (typeof qty.note === 'string' && qty.note.trim()) texts.push(qty.note);
+  }
+  const price = source.priceTerms as Record<string, unknown> | null | undefined;
+  if (price && typeof price === 'object') {
+    if (typeof price.basis === 'string' && price.basis.trim()) texts.push(price.basis);
+    if (typeof price.note === 'string' && price.note.trim()) texts.push(price.note);
+  }
+  if (typeof source.incoterm === 'string' && source.incoterm.trim()) texts.push(source.incoterm);
+  if (typeof source.namedPlace === 'string' && source.namedPlace.trim()) texts.push(source.namedPlace);
+  const lead = source.leadTimeTerms as Record<string, unknown> | null | undefined;
+  if (lead && typeof lead === 'object' && typeof lead.startEvent === 'string' && lead.startEvent.trim()) {
+    texts.push(lead.startEvent);
+  }
+  if (typeof source.paymentTerms === 'string' && source.paymentTerms.trim()) texts.push(source.paymentTerms);
+  if (Array.isArray(source.pendingFields)) {
+    for (const item of source.pendingFields) {
+      if (typeof item === 'string' && item.trim()) texts.push(item);
+    }
+  }
+  if (typeof source.renderedSummary === 'string' && source.renderedSummary.trim()) {
+    texts.push(source.renderedSummary);
+  }
+  return texts;
+}
+
+function requireNoInternalInfoLeak(
+  source: Parameters<typeof collectCustomerFacingQuoteTexts>[0],
+  filenames: readonly string[] = [],
+): void {
+  const texts = [...collectCustomerFacingQuoteTexts(source), ...filenames];
+  if (texts.some((t) => containsInternalInfo(t))) {
+    conflict(
+      'WHATSAPP_QUOTE_INTERNAL_INFO_FORBIDDEN',
+      '对外报价条款、摘要及附件文件名不得包含内部成本、底价或仅供内部信息，请清理后再保存或发送',
+    );
+  }
+}
+
 const COMMERCIAL_TERM_KEYS = [
   'quantityTerms',
   'currency',
@@ -383,6 +451,9 @@ export class PurchaseQuoteService {
       const rows = await tx.purchaseQuoteVersion.findMany({
         where: {
           workspaceId: ctx.workspaceId,
+          ...(member.admin
+            ? {}
+            : { project: { OR: [{ ownerMembershipId: null }, { ownerMembershipId: me.id }] } }),
           // Filter before pagination. Older clients expect every commercial term to be present.
           ...(query.includeFileDrafts === true ? {} : {
             quantityTerms: { not: Prisma.AnyNull },
@@ -644,6 +715,10 @@ export class PurchaseQuoteService {
       }
     }
     const renderedSummary = canonicalSummary;
+    requireNoInternalInfoLeak(
+      { ...input, renderedSummary: customNote },
+      validatedAttachments.map((att) => att.originalFilename),
+    );
     const structuredTexts = [
       ...input.modelOrOfferingRefs,
       input.quantityTerms?.unit,
@@ -892,6 +967,7 @@ export class PurchaseQuoteService {
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
+      requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，请补齐后新建版本再确认');
       }
@@ -978,6 +1054,7 @@ export class PurchaseQuoteService {
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
+      requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能批准');
       }
@@ -1111,14 +1188,17 @@ export class PurchaseQuoteService {
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
+      requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '该报价版本仍有未确认条款，禁止携带报价附件发送');
       }
       await this.verifyQuoteSourceAndBuyer(tx, workspaceId, quote);
-      return tx.purchaseQuoteAttachment.findMany({
+      const foundAttachments = await tx.purchaseQuoteAttachment.findMany({
         where: { workspaceId, quoteVersionId },
         orderBy: { ordinal: 'asc' },
       });
+      requireNoInternalInfoLeak({}, foundAttachments.map((a) => a.originalFilename));
+      return foundAttachments;
     });
     return rows.map((row) => {
       const base64 = this.crypto.decryptSecret(
@@ -1212,6 +1292,7 @@ export class PurchaseQuoteService {
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
+      requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能补记外部发送');
       }

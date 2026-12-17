@@ -33,6 +33,7 @@ import {
   deliveryStatusLabel,
   evaluateAttachmentsAppend,
   formatBytes,
+  formatDateTimeInTz,
   formatStamp,
   QUOTE_FILE_ACCEPT,
   quoteStatusMeta,
@@ -166,6 +167,26 @@ const selectableBuyerProjects = computed(() => {
 });
 
 const recipientBindingHash = computed(() => props.conversation.peer?.recipientBindingHash ?? '');
+const lockedRecipientLabel = computed(
+  () =>
+    props.conversation.peer?.title?.trim() ||
+    props.conversation.peer?.pushName?.trim() ||
+    props.conversation.peer?.maskedIdentifier?.trim() ||
+    props.conversation.peer?.stableShortCode?.trim() ||
+    '当前会话对端',
+);
+
+// datetime-local 仅具分钟精度，拒绝浏览器对夏令时跳空或非法日期的静默顺延。
+function browserDeadline(local: string): Date | null {
+  if (!local) return null;
+  const date = new Date(local);
+  return Number.isFinite(date.getTime()) && toLocalDateTimeInputValue(date) === local ? date : null;
+}
+
+function deadlinePreview(local: string, zone: string): string {
+  const date = browserDeadline(local);
+  return date ? `${formatDateTimeInTz(date.toISOString(), zone)} · ${date.toISOString()}` : '';
+}
 
 function resetConversationScopedState() {
   quotesRequestSeq += 1;
@@ -479,9 +500,9 @@ async function submitCreateQuote() {
       return;
     }
   }
-  const validDate = new Date(formValidUntilLocal.value);
-  if (!formValidUntilLocal.value || Number.isNaN(validDate.getTime()) || validDate.getTime() <= Date.now()) {
-    createError.value = '报价有效期必须晚于当前时间。';
+  const validDate = browserDeadline(formValidUntilLocal.value);
+  if (!validDate || validDate.getTime() <= Date.now()) {
+    createError.value = '报价有效期必须为有效的未来时间（请避开夏令时跳过时段）。';
     return;
   }
   if (formSpecialDiscount.value && !formSpecialDiscountReason.value.trim()) {
@@ -768,9 +789,9 @@ async function submitRecordOutcome() {
       }
     | undefined;
   if (outcomeWithReminder.value) {
-    const due = new Date(outcomeDueLocal.value);
-    if (!outcomeDueLocal.value || Number.isNaN(due.getTime())) {
-      outcomeError.value = '请选择有效的跟进提醒时间。';
+    const due = browserDeadline(outcomeDueLocal.value);
+    if (!due) {
+      outcomeError.value = '请选择有效的跟进提醒时间（请避开夏令时跳过时段）。';
       return;
     }
     if (!outcomeReminderNote.value.trim()) {
@@ -1120,6 +1141,9 @@ defineExpose({
               }))
             "
           />
+          <span class="text-[11px] text-[var(--gs-fg-muted)]">
+            锁定收件人：{{ lockedRecipientLabel }}（切换采购项目不会更换当前会话收件人）
+          </span>
         </label>
 
         <div
@@ -1546,6 +1570,9 @@ defineExpose({
                 :options="COMMON_TIME_ZONES"
                 :disabled="outcomeSaving"
               />
+              <span class="text-[11px] text-[var(--gs-fg-muted)]" aria-live="polite">
+                {{ deadlinePreview(outcomeDueLocal, outcomeTimeZone) || '请选择有效的浏览器当地时间，请避开夏令时跳过的时段。' }}
+              </span>
             </label>
             <label class="grid gap-1 text-xs">
               <span class="font-medium">提醒内容</span>

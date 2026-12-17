@@ -36,9 +36,13 @@ const input = computed<Parameters<typeof localize>[0]>(() => ({
     ? { subject: props.subject.trim() || undefined, text: props.body.trim() }
     : { purpose: purpose.value.trim(), text: points.value.trim() }),
 }));
+function validSubject(value: string) {
+  return !!value.trim() && Array.from(value).length <= 300 && !/[\r\n\u2028\u2029\p{Cc}]/u.test(value);
+}
 const tooLong = computed(
   () =>
     Array.from(input.value.region ?? "").length > 120 ||
+    Array.from(input.value.subject ?? "").length > 300 ||
     Array.from(
       [input.value.text, input.value.region, input.value.subject, input.value.purpose].join(""),
     ).length > 8000,
@@ -48,6 +52,7 @@ const ready = computed(
     target.value &&
     input.value.text &&
     !tooLong.value &&
+    (!input.value.subject || validSubject(input.value.subject)) &&
     (mode.value === "draft" || input.value.purpose),
 );
 let revision = 0;
@@ -68,7 +73,7 @@ onBeforeUnmount(() => {
 });
 
 async function generate() {
-  if (!active || busy.value || !ready.value || props.disabled) return;
+  if (!active || busy.value || adopting.value || !ready.value || props.disabled) return;
   const current = revision;
   busy.value = true;
   error.value = "";
@@ -97,7 +102,7 @@ async function adopt() {
     result.value.body,
     revision,
   ] as const;
-  if (!draftSubject.trim() || !draftBody.trim()) return;
+  if (!validSubject(draftSubject) || !draftBody.trim() || Array.from(draftBody).length > 20000) return;
   adopting.value = true;
   try {
     if ((subject || body) && !(await confirmChange(t("replace")))) return;
@@ -111,8 +116,9 @@ async function adopt() {
       subject !== props.subject ||
       draftSubject !== result.value.subject ||
       draftBody !== result.value.body ||
-      !draftSubject.trim() ||
-      !draftBody.trim()
+      !validSubject(draftSubject) ||
+      !draftBody.trim() ||
+      Array.from(draftBody).length > 20000
     )
       return;
     emit("adopt", { subject: draftSubject, body: draftBody });
@@ -153,7 +159,7 @@ async function adopt() {
         :aria-label="t('region')"
       />
       <p v-if="tooLong" role="alert">{{ t("long") }}</p>
-      <Button :loading="busy" :disabled="!ready || disabled" @click="generate">{{
+      <Button :loading="busy" :disabled="!ready || disabled || adopting" @click="generate">{{
         t("generate")
       }}</Button>
       <p v-if="error" role="alert">{{ error }}</p>
@@ -169,7 +175,7 @@ async function adopt() {
           {{ t("check") }} · {{ question }}
         </p>
         <Button
-          :disabled="disabled || adopting || !result.subject.trim() || !result.body.trim()"
+          :disabled="disabled || adopting || !validSubject(result.subject) || !result.body.trim()"
           @click="adopt"
           >{{ t("adopt") }}</Button
         >

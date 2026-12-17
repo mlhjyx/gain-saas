@@ -576,16 +576,23 @@ export class OutreachSendService {
 
     // S-32：仅对显式声明参试（experimentId 非空）的批次应用实验留出。
     const experimentId = (batch as { experimentId?: string | null }).experimentId ?? null;
-    const holdout =
-      experimentId !== null && candidateDrafts.length > 0
-        ? await this.experiments
-            .holdoutContactsForExperiment(
-              tenant,
-              experimentId,
-              candidateDrafts.map((draft) => draft.contactRef),
-            )
-            .catch(() => new Set<string>())
-        : new Set<string>();
+    let holdout = new Set<string>();
+    if (experimentId !== null && candidateDrafts.length > 0) {
+      try {
+        holdout = await this.experiments.holdoutContactsForExperiment(
+          tenant,
+          experimentId,
+          candidateDrafts.map((draft) => draft.contactRef),
+        );
+      } catch {
+        throw new ServiceUnavailableException({
+          error: {
+            code: 'OUTREACH_HOLDOUT_UNAVAILABLE',
+            message: '暂时无法核验参试实验留出组状态，暂停发送，请稍后重试',
+          },
+        });
+      }
+    }
 
     const preflightMap = await this.preflightDrafts(tenant, candidateDrafts, holdout);
     const activeDraftIds = candidateDrafts.map((draft) => draft.id);

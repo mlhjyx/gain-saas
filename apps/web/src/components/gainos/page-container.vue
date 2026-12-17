@@ -13,7 +13,7 @@ withDefaults(defineProps<{
 </script>
 
 <template>
-  <div class="gpc" :class="{ 'gpc--compact': compact, 'gpc--narrow': narrow }">
+  <div class="gpc @container grid-cols-1" :class="{ 'gpc--compact': compact, 'gpc--narrow': narrow }">
     <slot></slot>
   </div>
 </template>

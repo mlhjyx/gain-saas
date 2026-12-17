@@ -127,7 +127,8 @@ export class ManualReplySourceService {
           select: {
             kind: true, commandId: true, bounceType: true, classification: true,
             followupMessage: { select: {
-              erasedAt: true, erasureHoldAt: true, retentionUntil: true,
+              erasedAt: true, erasureHoldAt: true, retentionUntil: true, threadId: true,
+              thread: { select: { claimState: true } },
               mailbox: { select: { state: true } },
             } },
           },
@@ -141,6 +142,9 @@ export class ManualReplySourceService {
           return 'SOURCE_CHANGED';
         }
         if (m.mailbox && m.mailbox.state !== 'ACTIVE') return 'MAILBOX_MISMATCH';
+        if (m.threadId === null || (m.thread && !['linked', 'legacy_matched'].includes(m.thread.claimState))) {
+          return 'THREAD_MISMATCH';
+        }
         return 'PARENT_MESSAGE_MISSING';
       });
     } catch {
@@ -193,11 +197,11 @@ export class ManualReplySourceService {
 
     // 与普通入站不同，近端记录冲突或交接依据不足时不能退回更远的引用。
     const rows = await tx.outreachSend.findMany({
-      where: { workspaceId, messageId: { in: headers.candidates } },
+      where: { workspaceId, messageId: { in: expectedRefs } },
       select: { id: true, draftId: true, batchId: true, messageId: true, recipientEmail: true,
         mailboxAddress: true, deliveryState: true, status: true },
     });
-    const nearest = headers.candidates.find(id => rows.some(row => row.messageId === id));
+    const nearest = expectedRefs.find(id => rows.some(row => row.messageId === id));
     if (!nearest) return { reason: 'PARENT_UNVERIFIABLE' };
     const matches = rows.filter(row => row.messageId === nearest);
     if (matches.length !== 1) return { reason: 'SEND_AMBIGUOUS' };
@@ -230,9 +234,10 @@ export class ManualReplySourceService {
       select: { direction: true, messageKey: true, threadId: true, mailboxId: true, mailboxScope: true,
         erasedAt: true, erasureHoldAt: true, retentionUntil: true },
     });
-    if (archive && (archive.direction !== 'outbound' || !matchesKey(nearest, archive.messageKey) || archive.threadId !== m.threadId ||
+    if ((!archive && m.thread.claimState === 'linked') ||
+        (archive && (archive.direction !== 'outbound' || !matchesKey(nearest, archive.messageKey) || archive.threadId !== m.threadId ||
         archive.mailboxId !== mailboxId || archive.mailboxScope !== mailboxScope ||
-        archive.erasedAt || archive.erasureHoldAt || (archive.retentionUntil && archive.retentionUntil.getTime() <= Date.now()))) {
+        archive.erasedAt || archive.erasureHoldAt || (archive.retentionUntil && archive.retentionUntil.getTime() <= Date.now())))) {
       return { reason: 'ARCHIVE_MISMATCH' };
     }
     return {

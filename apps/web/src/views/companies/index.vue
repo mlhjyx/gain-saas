@@ -2772,10 +2772,9 @@ onUnmounted(() => {
                 <Tag :bordered="false" class="co-badge">
                   {{ primaryBadgeLabel }}
                 </Tag>
-                <span :data-tone="companyTone(primaryCompany)" class="co-status-indicator">
-                  <span aria-hidden="true" class="co-status-dot"></span>
+                <GsTag :tone="companyTone(primaryCompany)">
                   {{ companyStatus(primaryCompany) }}
-                </span>
+                </GsTag>
                 <Tag v-if="primaryCompany.understandingDeepState === 'running'" color="blue">{{ $t('gainosOb.deep.label') }}</Tag>
               </div>
               <div class="co-identity-meta">
@@ -3114,13 +3113,13 @@ onUnmounted(() => {
                   <div class="co-claim-group__title-wrap">
                     <strong class="co-claim-group__title">{{ group.label }}</strong>
                     <span class="co-claim-group__count">{{ group.totalCount }}</span>
-                    <span
+                    <GsTag
                       v-if="group.visualCount > 0"
-                      class="co-visual-pill"
                       data-gs="claim-group-visual-warning"
+                      tone="warning"
                     >
                       {{ $t('gainosOb.companies.claimGroupVisualNotice', { count: group.visualCount }) }}
-                    </span>
+                    </GsTag>
                   </div>
                   <div class="co-claim-group__actions">
                     <template v-if="canShowGroupApproveActions(group)">
@@ -3234,13 +3233,13 @@ onUnmounted(() => {
                       <div class="co-claim-main">
                         <div class="co-claim-head">
                           <span class="co-claim-type">{{ claimTypeLabel(claim.type) }}</span>
-                          <span
+                          <GsTag
                             v-if="isVisualClaim(claim)"
-                            class="co-visual-badge"
                             data-gs="visual-ocr-badge"
+                            tone="warning"
                           >
                             {{ $t('gainosOb.companies.claimVisualBadge') }}
-                          </span>
+                          </GsTag>
                           <span v-if="typeof claim.confidence === 'number'" class="co-claim-conf">
                             {{ Math.round(claim.confidence * 100) }}%
                           </span>
@@ -3297,13 +3296,13 @@ onUnmounted(() => {
                 <div class="co-claim-main">
                   <div class="co-claim-head">
                     <span class="co-claim-type">{{ claimTypeLabel(claim.type) }}</span>
-                    <span
+                    <GsTag
                       v-if="isVisualClaim(claim)"
-                      class="co-visual-badge"
                       data-gs="visual-ocr-badge"
+                      tone="warning"
                     >
                       {{ $t('gainosOb.companies.claimVisualBadge') }}
-                    </span>
+                    </GsTag>
                     <span v-if="typeof claim.confidence === 'number'" class="co-claim-conf">
                       {{ Math.round(claim.confidence * 100) }}%
                     </span>
@@ -3776,34 +3775,33 @@ onUnmounted(() => {
                 </div>
 
                 <!-- 需人工抽检 / 失败页提示与自动重读状态 -->
-                <div
+                <GsAlert
                   v-if="docManualSpotChecks(row).length > 0"
-                  class="co-doc-spotcheck"
+                  :title="
+                    $t('gainosOb.companies.manualSpotCheckTitle', {
+                      pages: docManualSpotChecks(row)
+                        .map((item) => item.page)
+                        .join('、'),
+                    })
+                  "
                   data-gs="doc-spot-check-alert"
-                  role="status"
+                  tone="warning"
                 >
-                  <div class="co-doc-spotcheck__title">
-                    {{
-                      $t('gainosOb.companies.manualSpotCheckTitle', {
-                        pages: docManualSpotChecks(row)
-                          .map((item) => item.page)
-                          .join('、'),
-                      })
-                    }}
-                  </div>
-                  <p v-if="docAutoRecoveryPending(row)" class="co-doc-spotcheck__meta" data-gs="doc-auto-recovery-notice">
-                    {{
-                      docAutoRecoveryTimeLabel(row)
-                        ? $t('gainosOb.companies.manualSpotCheckAutoRecoveryAt', { time: docAutoRecoveryTimeLabel(row) })
-                        : $t('gainosOb.companies.manualSpotCheckAutoRecovery')
-                    }}
-                  </p>
-                  <ul class="co-doc-spotcheck__list">
-                    <li v-for="spot in docManualSpotChecks(row)" :key="spot.page">
-                      <span>{{ $t('gainosOb.companies.pagePreviewPageLabel', { page: spot.page }) }}：{{ spot.note || spot.reason }}</span>
-                    </li>
-                  </ul>
-                </div>
+                  <template #description>
+                    <p v-if="docAutoRecoveryPending(row)" class="co-doc-spotcheck__meta" data-gs="doc-auto-recovery-notice">
+                      {{
+                        docAutoRecoveryTimeLabel(row)
+                          ? $t('gainosOb.companies.manualSpotCheckAutoRecoveryAt', { time: docAutoRecoveryTimeLabel(row) })
+                          : $t('gainosOb.companies.manualSpotCheckAutoRecovery')
+                      }}
+                    </p>
+                    <ul class="co-doc-spotcheck__list">
+                      <li v-for="spot in docManualSpotChecks(row)" :key="spot.page">
+                        <span>{{ $t('gainosOb.companies.pagePreviewPageLabel', { page: spot.page }) }}：{{ spot.note || spot.reason }}</span>
+                      </li>
+                    </ul>
+                  </template>
+                </GsAlert>
 
                 <!-- 已完成页只读预览面板（非正式待审） -->
                 <div
@@ -3842,9 +3840,9 @@ onUnmounted(() => {
                       <div class="co-page-preview-card__body">
                         <div class="co-page-preview-card__head">
                           <strong>{{ $t('gainosOb.companies.pagePreviewPageLabel', { page: preview.page }) }}</strong>
-                          <span v-if="preview.status === 'failed'" class="co-page-preview-card__fail">
+                          <GsTag v-if="preview.status === 'failed'" tone="warning">
                             {{ $t('gainosOb.companies.pagePreviewFailed') }}
-                          </span>
+                          </GsTag>
                           <span v-else class="co-page-preview-card__stats">
                             {{
                               $t('gainosOb.companies.pagePreviewStats', {
@@ -4386,7 +4384,7 @@ onUnmounted(() => {
           >
             <div class="co-visual-modal__item-head">
               <Tag :bordered="false">{{ claimTypeLabel(item.type) }}</Tag>
-              <span class="co-visual-badge">{{ $t('gainosOb.companies.claimVisualBadge') }}</span>
+              <GsTag tone="warning">{{ $t('gainosOb.companies.claimVisualBadge') }}</GsTag>
             </div>
             <p class="co-visual-modal__stmt">{{ item.statement }}</p>
           </li>
@@ -4467,7 +4465,7 @@ onUnmounted(() => {
 
 /* ── 企业事实审批面板 ── */
 .co-tabs {
-  display: flex; gap: 4px; margin: 18px 0 10px;
+  display: flex; gap: 4px; margin: 12px 0 8px; overflow-x: auto;
   border-bottom: 1px solid var(--gs-border);
 }
 .co-tab {
@@ -4512,7 +4510,7 @@ onUnmounted(() => {
 .co-conflicts-head h3 { margin: 0; font-size: 13px; color: var(--gs-warn); }
 .co-conflict { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 9px; padding: 10px 12px; display: grid; gap: 8px; }
 .co-conflict-head { display: flex; gap: 8px; }
-.co-conflict-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.co-conflict-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .co-conflict-side { display: grid; gap: 8px; align-content: start; }
 .co-conflict-side p { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
 .co-claim-text { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
@@ -4524,17 +4522,17 @@ onUnmounted(() => {
 .co-claims-state p { margin: 0 0 10px; }
 .co-claims-state--error p { color: var(--gs-warn); }
 .co-claim-bar {
-  flex: none; display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  padding: 12px 26px; flex-wrap: wrap; border-top: 1px solid var(--gs-border);
+  flex: none; display: flex; flex-direction: column; justify-content: space-between; align-items: stretch; gap: 12px;
+  padding: 12px 16px; flex-wrap: wrap; border-top: 1px solid var(--gs-border);
   background: var(--gs-surface); box-shadow: 0 -10px 20px -18px var(--gs-shadow-modal);
 }
 .co-claim-selectall { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--gs-fg-2); cursor: pointer; }
-.co-claim-actions { display: flex; gap: 8px; }
+.co-claim-actions { display: flex; gap: 8px; width: 100%; }
 .co-claim-notice {
   margin: 0 0 10px; padding: 9px 12px; border-radius: 9px;
   background: var(--gs-accent-soft); color: var(--gs-accent-strong); font-size: 13px;
 }
-.co-facts-ready { font-size: 12.5px; line-height: 1.6; color: var(--gs-fg-muted); }
+.co-facts-ready { display: none; font-size: 12.5px; line-height: 1.6; color: var(--gs-fg-muted); }
 .co-subtle { margin: 0; font-size: 12.5px; color: var(--gs-fg-subtle); line-height: 1.6; }
 /* 档案概览：简介整段展示 + 关键信息对照，靠页面本身滚动，不设内滚动区 */
 .co-overview { display: grid; gap: 12px; }
@@ -4547,7 +4545,7 @@ onUnmounted(() => {
 .co-overview__facts a { color: var(--gs-accent-strong); text-decoration: none; }
 .co-overview__facts a:hover { text-decoration: underline; }
 .co-overview__markets { display: flex; flex-wrap: wrap; gap: 6px; }
-.co-overview__stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.co-overview__stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .co-overview__stats > div { display: grid; gap: 2px; padding: 8px 10px; border-radius: 9px; background: var(--gs-surface-2); }
 .co-overview__stats strong { color: var(--gs-fg); font-size: 16px; line-height: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .co-overview__stats span { color: var(--gs-fg-subtle); font-size: 11.5px; }
@@ -4573,13 +4571,13 @@ onUnmounted(() => {
 .co-manual-form .co-manual-field { margin-bottom: 0; }
 .co-manual-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
-@container (max-width: 560px) {
-  .co-tabs { margin: 12px 0 8px; overflow-x: auto; }
-  .co-manual-bar .co-subtle { display: none; }
-  .co-claim-bar { align-items: stretch; padding: 12px 16px; }
-  .co-claim-bar { flex-direction: column; }
-  .co-claim-actions { width: 100%; }
-  .co-facts-ready { display: none; }
+.co-manual-bar .co-subtle { display: none; }
+@container (min-width: 561px) {
+  .co-tabs { margin: 18px 0 10px; overflow-x: visible; }
+  .co-manual-bar .co-subtle { display: block; }
+  .co-claim-bar { flex-direction: row; align-items: center; padding: 12px 26px; }
+  .co-claim-actions { width: auto; }
+  .co-facts-ready { display: block; }
 }
 
 /* ── 2026-11-25：公司档案 = 主档案 + 关联公司（对齐买家线索/找买家的卡片语言） ── */
@@ -4692,45 +4690,6 @@ onUnmounted(() => {
   line-height: 22px;
   font-weight: 600;
   overflow-wrap: anywhere;
-}
-.co-status-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--gs-fg-2);
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-}
-.co-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--gs-fg-subtle);
-}
-.co-status-indicator[data-tone='success'] {
-  color: var(--gs-success-fg);
-}
-.co-status-indicator[data-tone='success'] .co-status-dot {
-  background: var(--gs-success-fg);
-}
-.co-status-indicator[data-tone='info'] {
-  color: var(--gs-accent-fg);
-}
-.co-status-indicator[data-tone='info'] .co-status-dot {
-  background: var(--gs-accent-fg);
-}
-.co-status-indicator[data-tone='warning'] {
-  color: var(--gs-warn-fg);
-}
-.co-status-indicator[data-tone='warning'] .co-status-dot {
-  background: var(--gs-warn-fg);
-}
-.co-status-indicator[data-tone='danger'] {
-  color: var(--gs-danger-fg);
-}
-.co-status-indicator[data-tone='danger'] .co-status-dot {
-  background: var(--gs-danger-fg);
 }
 .co-identity-meta {
   display: flex;
@@ -4885,7 +4844,7 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 10px 20px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--gs-divider);
 }
 .co-workspace__tools {
@@ -4893,6 +4852,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  width: 100%;
 }
 .co-workspace__switcher {
   display: flex;
@@ -4900,11 +4860,14 @@ onUnmounted(() => {
   gap: 6px;
   flex-wrap: wrap;
 }
+.co-workspace__field {
+  flex: 1 1 200px;
+}
 .co-workspace__select {
-  width: 240px;
+  width: 100%;
 }
 .co-workspace__body {
-  padding: 16px 20px 20px;
+  padding: 16px 16px 20px;
   outline: none;
 }
 .co-workspace__body:focus-visible {
@@ -5076,7 +5039,8 @@ onUnmounted(() => {
 .co-facts__foot {
   display: flex;
   grid-area: foot;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
@@ -5109,6 +5073,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  width: 100%;
 }
 .co-docs__file {
   display: none;
@@ -5135,6 +5100,41 @@ onUnmounted(() => {
   margin-top: 0;
 }
 
+@container (min-width: 560px) {
+  .co-overview__facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
+  }
+  .co-overview__stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .co-conflict-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 720px) {
+  .co-workspace__head,
+  .co-workspace__bar,
+  .co-workspace__body {
+    padding-inline: 20px;
+  }
+  .co-workspace__tools,
+  .co-docs__upload {
+    width: auto;
+  }
+  .co-workspace__field {
+    flex: 0 1 auto;
+  }
+  .co-workspace__select {
+    width: 240px;
+  }
+  .co-facts__foot {
+    flex-direction: row;
+    align-items: center;
+  }
+}
+
 @container (min-width: 900px) {
   .co-facts {
     grid-template-areas:
@@ -5147,47 +5147,7 @@ onUnmounted(() => {
     grid-template-columns: minmax(0, 1.25fr) minmax(280px, 0.75fr);
     align-items: start;
   }
-}
-
-@container (max-width: 719px) {
-  .co-workspace__head,
-  .co-workspace__bar,
-  .co-workspace__body {
-    padding-inline: 16px;
-  }
-  .co-workspace__tools {
-    width: 100%;
-  }
-  .co-workspace__field {
-    flex: 1 1 200px;
-  }
-  .co-workspace__select {
-    width: 100%;
-  }
-  .co-facts__foot {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .co-facts__foot :deep(.ant-btn) {
-    width: 100%;
-  }
-  .co-docs__upload {
-    width: 100%;
-  }
-}
-
-/* 单栏但较宽（平板）：概览通栏，关键信息排两列，免得右半边空着 */
-@container (min-width: 560px) and (max-width: 899px) {
   .co-overview__facts {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 16px;
-  }
-}
-@container (max-width: 559px) {
-  .co-overview__stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .co-workspace .co-conflict-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -5278,31 +5238,8 @@ onUnmounted(() => {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.co-visual-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 35%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 14%, var(--gs-surface));
-  color: var(--gs-warn-fg, #92400e);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.co-visual-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 45%, transparent);
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 16%, var(--gs-surface));
-  color: var(--gs-warn-fg, #92400e);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
-}
 .co-claim.is-visual-claim {
-  border-left: 3px solid var(--gs-warn-fg);
+  border-left: 3px solid var(--gs-border-strong);
   padding-left: 10px;
 }
 .co-claim-group__body {
@@ -5310,10 +5247,6 @@ onUnmounted(() => {
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding: 10px 12px;
-}
-.co-claim-group__body.has-thumb {
-  grid-template-columns: 148px minmax(0, 1fr);
-  align-items: start;
 }
 .co-claim-group__list {
   max-height: none !important;
@@ -5370,22 +5303,8 @@ onUnmounted(() => {
   border-radius: 999px;
   background: var(--gs-accent);
 }
-.co-doc-spotcheck {
-  display: grid;
-  gap: 4px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 35%, transparent);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 10%, var(--gs-surface));
-  color: var(--gs-fg);
-  font-size: 12px;
-}
-.co-doc-spotcheck__title {
-  color: var(--gs-warn-fg, #92400e);
-  font-weight: 600;
-}
 .co-doc-spotcheck__meta {
-  margin: 0;
+  margin: 0 0 4px;
   color: var(--gs-fg-muted);
 }
 .co-doc-spotcheck__list {
@@ -5420,7 +5339,7 @@ onUnmounted(() => {
   background: var(--gs-surface);
 }
 .co-page-preview-card.is-failed {
-  border-color: color-mix(in srgb, var(--gs-warn-fg, #b45309) 45%, transparent);
+  border-color: var(--gs-border-strong);
 }
 .co-page-preview-card__thumb {
   flex: none;
@@ -5454,11 +5373,6 @@ onUnmounted(() => {
 .co-page-preview-card__stats {
   color: var(--gs-fg-muted);
   font-size: 11px;
-}
-.co-page-preview-card__fail {
-  color: var(--gs-warn-fg, #92400e);
-  font-size: 11px;
-  font-weight: 600;
 }
 .co-page-preview-card__topic {
   margin: 0;
@@ -5507,9 +5421,9 @@ onUnmounted(() => {
   display: grid;
   gap: 4px;
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--gs-warn-fg, #b45309) 35%, var(--gs-border));
+  border: 1px solid var(--gs-border);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--gs-warn-fg, #b45309) 6%, var(--gs-surface));
+  background: var(--gs-surface-3);
 }
 .co-visual-modal__item-head {
   display: flex;
@@ -5540,9 +5454,10 @@ onUnmounted(() => {
   border-top: 1px solid var(--gs-border);
 }
 
-@container (max-width: 639px) {
+@container (min-width: 640px) {
   .co-claim-group__body.has-thumb {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: 148px minmax(0, 1fr);
+    align-items: start;
   }
 }
 
