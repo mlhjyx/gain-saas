@@ -6,10 +6,10 @@ import type {
   PublishDraftAsset,
 } from '#/api/channels';
 import type { GainosUserInfo } from '#/api/core/user';
-import type { OptionSummaryChip, PublishingProvider } from './publish-shared';
+import type { OptionSummaryChip } from './publish-shared';
 
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { Alert, Button, Modal } from 'ant-design-vue';
 
 import { IconifyIcon } from '@vben/icons';
@@ -25,14 +25,15 @@ import {
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
 import GsPage from '#/components/gainos/ui/gs-page.vue';
-import GsSegmented from '#/components/gainos/ui/gs-segmented.vue';
+import PublishExcerpt from './publish-excerpt.vue';
+import PublishToolbar from './publish-toolbar.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 
-import { platformLabel, summarizePlatformOptions } from './publish-shared';
+import { platformLabel, publishProviderFilter, summarizePlatformOptions } from './publish-shared';
 
 defineOptions({ name: 'PublishingDrafts' });
 
@@ -63,16 +64,16 @@ interface DecoratedDraftCard {
 }
 
 const router = useRouter();
+const route = useRoute();
 const userStore = useUserStore();
 const { ensureLoaded, isAdmin } = useWorkspaceAccess();
 const { draftsAvailable, publishing, refresh: refreshCapabilities } = useChannelCapabilities();
 
-const PLATFORM_FILTER_LIST: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
-
 const drafts = shallowRef<PublishDraft[]>([]);
+const accountsKnown = ref(false);
 const accounts = shallowRef<ChannelAccount[]>([]);
-const scopeView = ref<DraftScopeView>('all');
-const providerFilter = ref<string>('');
+const scopeView = ref<DraftScopeView>(route.query.view === 'mine' ? 'mine' : 'all');
+const providerFilter = ref(publishProviderFilter(route.query.provider));
 const nextCursor = ref<null | string>(null);
 const loading = ref(false);
 const loadingMore = ref(false);
@@ -83,7 +84,6 @@ const deleteError = ref('');
 
 let listSeq = 0;
 let listAbort: AbortController | null = null;
-let filterTimer: null | ReturnType<typeof setTimeout> = null;
 let accountSeq = 0;
 
 const currentUserId = computed(() => {
@@ -209,7 +209,9 @@ async function loadAccounts() {
     const next = await channelsApi.accounts();
     if (req !== accountSeq) return;
     accounts.value = next;
+    accountsKnown.value = true;
   } catch {
+    if (req === accountSeq) accountsKnown.value = false;
     // 账号列表仅用于补充实时连接状态，失败时降级使用草稿保存的快照名
   }
 }
@@ -251,47 +253,38 @@ async function fetchDrafts(options: { append?: boolean; cursor?: null | string }
   }
 }
 
-function scheduleFilterReload(debounceMs = 0) {
-  if (filterTimer) {
-    clearTimeout(filterTimer);
-    filterTimer = null;
-  }
-  // N3：筛选变化时立即中止包括「加载更多」在内的旧请求并递增序号，消除防抖窗口回填
-  listAbort?.abort();
-  listAbort = null;
-  listSeq += 1;
-  loadingMore.value = false;
+function reloadFilters() {
+  void router.replace({
+    query: {
+      ...route.query,
+      provider: providerFilter.value || undefined,
+      view: scopeView.value === 'mine' ? 'mine' : undefined,
+    },
+  });
   nextCursor.value = null;
-  if (debounceMs > 0) {
-    filterTimer = setTimeout(() => {
-      filterTimer = null;
-      void fetchDrafts();
-    }, debounceMs);
-  } else {
-    void fetchDrafts();
-  }
+  void fetchDrafts();
 }
 
 function onScopeChange(value: string) {
   if (scopeView.value === value) return;
   scopeView.value = value as DraftScopeView;
-  scheduleFilterReload(0);
+  reloadFilters();
 }
 
-function onProviderPillClick(provider: string) {
+function onProviderChange(provider: string) {
   if (providerFilter.value === provider) return;
   providerFilter.value = provider;
-  scheduleFilterReload(120);
+  reloadFilters();
 }
 
 function clearFilters() {
   scopeView.value = 'all';
   providerFilter.value = '';
-  scheduleFilterReload(0);
+  reloadFilters();
 }
 
 function loadMore() {
-  if (!nextCursor.value || loading.value || loadingMore.value || filterTimer) return;
+  if (!nextCursor.value || loading.value || loadingMore.value) return;
   void fetchDrafts({ append: true, cursor: nextCursor.value });
 }
 
@@ -342,7 +335,6 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  if (filterTimer) clearTimeout(filterTimer);
   listAbort?.abort();
   listSeq += 1;
 });
@@ -350,73 +342,28 @@ onUnmounted(() => {
 
 <template>
   <main class="pd-page @container grid-cols-1">
-    <GsPage
-      :title="$t('gainosChannels.drafts.title')"
-      :subtitle="$t('gainosChannels.drafts.subtitle')"
-    >
+    <GsPage :subtitle="$t('gainosChannels.drafts.visibilityNotice')" :title="$t('gainosChannels.drafts.title')">
       <template #actions>
-        <Button :loading="loading" @click="refreshAll()">
-          {{ $t('gainosChannels.refresh') }}
-        </Button>
-        <Button v-if="publishing" type="primary" @click="router.push('/publishing')">
+        <Button v-if="publishing && (decoratedDrafts.length || hasActiveFilters || listError)" type="primary" @click="router.push('/publishing')">
           {{ $t('gainosChannels.drafts.newPost') }}
         </Button>
       </template>
     </GsPage>
 
-    <!-- 空间可见性与权限说明条 -->
-    <div class="pd-notice-strip" role="note">
-      <IconifyIcon icon="lucide:users" class="size-4 shrink-0 text-[var(--gs-fg-muted)]" aria-hidden="true" />
-      <span>{{ $t('gainosChannels.drafts.visibilityNotice') }}</span>
-    </div>
+    <PublishToolbar
+      :label="$t('gainosChannels.drafts.title')"
+      :view="scopeView"
+      :options="scopeOptions"
+      :provider="providerFilter"
+      :active="hasActiveFilters"
+      :busy="loading || loadingMore"
+      @view="onScopeChange"
+      @provider="onProviderChange"
+      @clear="clearFilters"
+      @refresh="refreshAll()"
+    />
 
-    <!-- 一体化零 portal 筛选条 -->
-    <section class="pd-filter-panel" :aria-label="$t('gainosChannels.drafts.title')">
-      <div class="pd-filter-row">
-        <GsSegmented
-          :model-value="scopeView"
-          :ariaLabel="$t('gainosChannels.drafts.title')"
-          :options="scopeOptions"
-          @update:model-value="onScopeChange"
-        />
-
-        <div class="pd-platform-pills" role="group" :aria-label="$t('gainosChannels.drafts.filterPlatform')">
-          <button
-            type="button"
-            class="pd-platform-pill"
-            :class="{ 'is-active': providerFilter === '' }"
-            :aria-pressed="providerFilter === ''"
-            @click="onProviderPillClick('')"
-          >
-            {{ $t('gainosChannels.drafts.filterPlatform') }}
-          </button>
-          <button
-            v-for="provider in PLATFORM_FILTER_LIST"
-            :key="provider"
-            type="button"
-            class="pd-platform-pill"
-            :class="{ 'is-active': providerFilter === provider }"
-            :aria-pressed="providerFilter === provider"
-            @click="onProviderPillClick(provider)"
-          >
-            <ChannelPlatformIcon :provider="provider" size="sm" />
-            <span>{{ platformLabel(provider) }}</span>
-          </button>
-        </div>
-
-        <button
-          v-if="hasActiveFilters"
-          type="button"
-          class="pd-reset-btn"
-          @click="clearFilters"
-        >
-          <IconifyIcon icon="lucide:rotate-ccw" class="size-3.5" aria-hidden="true" />
-          <span>{{ $t('gainosChannels.drafts.clearFilters') }}</span>
-        </button>
-      </div>
-    </section>
-
-    <Alert v-if="listError" :message="listError" type="error" show-icon closable @close="listError = ''" />
+    <Alert v-if="listError" :message="listError" type="error" show-icon />
 
     <!-- 首次加载骨架屏 -->
     <div v-if="loading && !decoratedDrafts.length" class="pd-skeleton-list" role="status" :aria-label="$t('gainosChannels.loading')">
@@ -431,7 +378,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 空状态 -->
-    <GsCard v-else-if="!decoratedDrafts.length">
+    <GsCard v-else-if="!listError && !decoratedDrafts.length">
       <GsEmpty
         :title="hasActiveFilters ? $t('gainosChannels.drafts.emptyFiltered') : $t('gainosChannels.drafts.empty')"
         :description="hasActiveFilters ? $t('gainosChannels.drafts.subtitle') : $t('gainosChannels.drafts.emptyHint')"
@@ -440,7 +387,7 @@ onUnmounted(() => {
           <Button v-if="hasActiveFilters" @click="clearFilters">
             {{ $t('gainosChannels.drafts.clearFilters') }}
           </Button>
-          <Button v-if="publishing && draftsAvailable" type="primary" @click="router.push('/publishing')">
+          <Button v-if="publishing && draftsAvailable && !hasActiveFilters" type="primary" @click="router.push('/publishing')">
             {{ $t('gainosChannels.drafts.goCompose') }}
           </Button>
         </template>
@@ -448,8 +395,7 @@ onUnmounted(() => {
     </GsCard>
 
     <!-- 草稿列表 -->
-    <div v-else class="pd-stream-wrap" :class="{ 'is-refreshing': loading }">
-      <div v-if="loading" class="pd-top-progress" aria-hidden="true" />
+    <div v-else-if="decoratedDrafts.length" class="pd-stream-wrap" :aria-busy="loading || loadingMore">
 
       <ul class="pd-list">
         <li
@@ -457,60 +403,11 @@ onUnmounted(() => {
           :key="card.draft.draftId"
           class="pd-card"
         >
-          <!-- 头部：目标账号/平台标识 + 作者与更新时间 -->
-          <div class="pd-card__head">
-            <div class="pd-targets">
-              <template v-if="card.targets.length">
-                <span
-                  v-for="target in card.targets.slice(0, 4)"
-                  :key="target.id"
-                  class="pd-target-chip"
-                  :class="{ 'is-unavailable': !target.available }"
-                >
-                  <ChannelPlatformIcon :provider="target.provider" size="sm" :muted="!target.available" />
-                  <span class="pd-target-chip__name">{{ target.displayName }}</span>
-                  <span v-if="!target.available" class="pd-target-chip__warn">
-                    {{ $t('gainosChannels.drafts.accountUnavailable') }}
-                  </span>
-                </span>
-                <span v-if="card.targets.length > 4" class="pd-more-badge tabular-nums">
-                  +{{ card.targets.length - 4 }}
-                </span>
-              </template>
-              <template v-else-if="card.providers.length">
-                <span
-                  v-for="provider in card.providers"
-                  :key="provider"
-                  class="pd-target-chip"
-                >
-                  <ChannelPlatformIcon :provider="provider" size="sm" />
-                  <span class="pd-target-chip__name">{{ platformLabel(provider) }}</span>
-                </span>
-              </template>
-              <span v-else class="pd-no-target">
-                {{ $t('gainosChannels.drafts.noAccountsSelected') }}
-              </span>
-            </div>
 
-            <div class="pd-meta-line">
-              <span class="pd-meta-item">
-                <span>{{ card.authorName }}</span>
-                <span v-if="card.isSelf" class="pd-self-tag">{{ $t('gainosChannels.drafts.authorSelf') }}</span>
-              </span>
-              <span class="pd-meta-sep" aria-hidden="true">·</span>
-              <span class="pd-meta-item tabular-nums">
-                {{ $t('gainosChannels.drafts.updatedAt', { time: card.formattedUpdatedAt }) }}
-              </span>
-            </div>
-          </div>
-
-          <!-- 中段：正文摘要 + 缩略图条 + 分平台设置标签 -->
           <div class="pd-card__body">
             <div class="pd-body-grid" :class="{ 'has-media': card.mediaPreviews.length > 0 }">
               <div class="pd-body-text">
-                <p class="pd-excerpt" :class="{ 'is-placeholder': card.isExcerptPlaceholder }">
-                  {{ card.excerpt }}
-                </p>
+                <PublishExcerpt :text="card.excerpt" :class="{ 'is-placeholder': card.isExcerptPlaceholder }" />
 
                 <div v-if="card.optionChips.length || card.hasPlatformCustomization || card.hasUnavailableAssets" class="pd-chips">
                   <span v-if="card.hasPlatformCustomization" class="pd-chip pd-chip--accent">
@@ -563,6 +460,50 @@ onUnmounted(() => {
             </div>
           </div>
 
+
+          <div class="pd-card__head">
+            <div class="pd-targets">
+              <template v-if="card.targets.length">
+                <span
+                  v-for="target in card.targets"
+                  :key="target.id"
+                  class="pd-target-chip"
+                  :class="{ 'is-unavailable': accountsKnown && !target.available }"
+                >
+                  <ChannelPlatformIcon :provider="target.provider" size="sm" :muted="accountsKnown && !target.available" />
+                  <span class="pd-target-chip__name" :title="target.displayName">{{ target.displayName }}</span>
+                  <span v-if="accountsKnown && !target.available" class="pd-target-chip__warn">
+                    {{ $t('gainosChannels.drafts.accountUnavailable') }}
+                  </span>
+                </span>
+              </template>
+              <template v-else-if="card.providers.length">
+                <span
+                  v-for="provider in card.providers"
+                  :key="provider"
+                  class="pd-target-chip"
+                >
+                  <ChannelPlatformIcon :provider="provider" size="sm" />
+                  <span class="pd-target-chip__name">{{ platformLabel(provider) }}</span>
+                </span>
+              </template>
+              <span v-else class="pd-no-target">
+                {{ $t('gainosChannels.drafts.noAccountsSelected') }}
+              </span>
+            </div>
+
+            <div class="pd-meta-line">
+              <span class="pd-meta-item">
+                <span>{{ card.authorName }}</span>
+                <span v-if="card.isSelf" class="pd-self-tag">{{ $t('gainosChannels.drafts.authorSelf') }}</span>
+              </span>
+              <span class="pd-meta-sep" aria-hidden="true">·</span>
+              <span class="pd-meta-item tabular-nums">
+                {{ $t('gainosChannels.drafts.updatedAt', { time: card.formattedUpdatedAt }) }}
+              </span>
+            </div>
+          </div>
+
           <!-- 底栏：素材统计 + 统一操作组（发送 / 编辑 / 删除） -->
           <div class="pd-card__foot">
             <div class="pd-foot-meta">
@@ -575,8 +516,6 @@ onUnmounted(() => {
             <div class="pd-actions">
               <Button
                 v-if="publishing"
-                size="small"
-                type="primary"
                 @click="openDraftForSend(card.draft.draftId)"
               >
                 <template #icon>
@@ -586,7 +525,6 @@ onUnmounted(() => {
               </Button>
               <Button
                 v-if="publishing"
-                size="small"
                 @click="openDraftForEdit(card.draft.draftId)"
               >
                 <template #icon>
@@ -596,7 +534,6 @@ onUnmounted(() => {
               </Button>
               <Button
                 v-if="card.canManage"
-                size="small"
                 danger
                 type="text"
                 @click="askDelete(card.draft)"
@@ -623,11 +560,21 @@ onUnmounted(() => {
       :cancel-text="$t('gainosChannels.cancel')"
       :ok-button-props="{ danger: true }"
       :confirm-loading="deleteBusy"
+      :closable="!deleteBusy"
+      :mask-closable="!deleteBusy"
+      :keyboard="!deleteBusy"
+      :cancel-button-props="{ disabled: deleteBusy }"
       :width="460"
       @cancel="deleteTarget = null"
       @ok="confirmDelete"
     >
       <div class="grid gap-3">
+        <template v-if="deleteTarget">
+          <PublishExcerpt :text="pickDraftExcerpt(deleteTarget).text" />
+          <span class="text-xs text-[var(--gs-fg-muted)]">
+            {{ deleteTarget.createdByName || $t('gainosChannels.drafts.authorUnknown') }} · {{ formatDate(deleteTarget.updatedAt) }}
+          </span>
+        </template>
         <Alert v-if="deleteError" :message="deleteError" type="error" show-icon />
         <p class="m-0 text-sm leading-6 text-[var(--gs-fg-2)]">
           {{ $t('gainosChannels.drafts.deleteConfirmContent') }}
@@ -639,104 +586,13 @@ onUnmounted(() => {
 
 <style scoped>
 .pd-page {
+  container-type: inline-size;
   margin: 0 auto;
   display: grid;
   gap: 16px;
   width: 100%;
   max-width: var(--gs-page-max);
   padding: 0 var(--gs-page-pad) 48px;
-}
-
-.pd-notice-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 14px;
-  border: 1px solid var(--gs-border);
-  border-radius: 10px;
-  background: var(--gs-surface-3);
-  font-size: 12.5px;
-  color: var(--gs-fg-muted);
-}
-
-.pd-filter-panel {
-  display: grid;
-  gap: 10px;
-  padding: 12px 14px;
-  border: 1px solid var(--gs-border);
-  border-radius: 12px;
-  background: var(--gs-surface);
-}
-
-.pd-filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 12px;
-}
-
-.pd-platform-pills {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.pd-platform-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 11px;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: var(--gs-surface);
-  color: var(--gs-fg-muted);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-}
-
-.pd-platform-pill:hover {
-  border-color: var(--gs-border-strong);
-  color: var(--gs-fg);
-}
-
-.pd-platform-pill.is-active {
-  border-color: var(--gs-accent);
-  background: color-mix(in srgb, var(--gs-accent-soft) 55%, var(--gs-surface));
-  color: var(--gs-fg);
-  font-weight: 600;
-}
-
-.pd-platform-pill:focus-visible,
-.pd-reset-btn:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 2px;
-}
-
-.pd-reset-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 32px;
-  padding: 0 10px;
-  margin-left: auto;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--gs-fg-muted);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 140ms ease, color 140ms ease;
-}
-
-.pd-reset-btn:hover {
-  border-color: var(--gs-border-strong);
-  color: var(--gs-fg);
 }
 
 .pd-skeleton-list {
@@ -790,44 +646,29 @@ onUnmounted(() => {
   position: relative;
   display: grid;
   gap: 14px;
-  transition: opacity 150ms ease;
-}
-
-.pd-stream-wrap.is-refreshing {
-  opacity: 0.72;
-}
-
-.pd-top-progress {
-  position: sticky;
-  top: 0;
-  height: 2px;
-  border-radius: 9999px;
-  background: var(--gs-accent);
-  z-index: 2;
 }
 
 .pd-list {
   margin: 0;
   padding: 0;
   list-style: none;
-  display: grid;
-  gap: 12px;
+  border-radius: 10px;
+  background: var(--gs-surface);
+  box-shadow: var(--gs-shadow-card);
 }
 
 .pd-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  padding: 16px 18px;
-  border: 1px solid var(--gs-border);
-  border-radius: 12px;
-  background: var(--gs-surface);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  padding: 16px;
+  overflow-wrap: anywhere;
 }
 
-.pd-card:hover {
-  border-color: var(--gs-border-strong);
-  box-shadow: var(--gs-shadow-xs);
-}
+.pd-card:first-child { border-start-start-radius: 10px; border-start-end-radius: 10px; }
+.pd-card:last-child { border-end-start-radius: 10px; border-end-end-radius: 10px; }
+.pd-card + .pd-card { border-top: 1px solid var(--gs-divider); }
+.pd-card:hover, .pd-card:focus-within { background: var(--gs-surface-2); }
 
 .pd-card__head {
   display: flex;
@@ -856,7 +697,7 @@ onUnmounted(() => {
   font-size: 12px;
   font-weight: 500;
   color: var(--gs-fg);
-  max-width: 210px;
+  max-width: min(210px, 100%);
 }
 
 .pd-target-chip.is-unavailable {
@@ -878,15 +719,6 @@ onUnmounted(() => {
   font-size: 10.5px;
   font-weight: 600;
   flex-shrink: 0;
-}
-
-.pd-more-badge {
-  padding: 2px 7px;
-  border-radius: 9999px;
-  background: var(--gs-surface-2);
-  color: var(--gs-fg-muted);
-  font-size: 11px;
-  font-weight: 600;
 }
 
 .pd-no-target {
@@ -922,6 +754,8 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
+.pd-card__body { container-type: inline-size; min-width: 0; }
+
 .pd-body-grid {
   display: grid;
   gap: 12px;
@@ -940,20 +774,7 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-.pd-excerpt {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--gs-fg);
-  white-space: pre-wrap;
-  word-break: break-word;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.pd-excerpt.is-placeholder {
+.pd-card .is-placeholder {
   color: var(--gs-fg-muted);
   font-style: italic;
 }
@@ -986,6 +807,7 @@ onUnmounted(() => {
 }
 
 .pd-thumbs {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1045,8 +867,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--gs-divider);
+
 }
 
 .pd-foot-meta {
@@ -1074,5 +895,9 @@ onUnmounted(() => {
   display: flex;
   justify-content: center;
   padding-top: 4px;
+}
+@container (min-width: 860px) {
+  .pd-card { grid-template-columns: minmax(0, 1fr) auto; }
+  .pd-card__foot { grid-area: 1 / 2 / 3; flex-direction: column-reverse; align-items: end; justify-content: center; }
 }
 </style>

@@ -283,6 +283,8 @@ export interface VerifiedInboundWhatsappResult {
 export interface PublishTask extends PublishRow {
   batchId: string;
   batchTaskCount?: number;
+  batchStatus?: BatchStatus;
+  batchVersion?: number;
   text: string;
   assetIds: string[];
   createdAt: string;

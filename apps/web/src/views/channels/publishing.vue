@@ -19,9 +19,9 @@ import type {
 import type { GainosUserInfo } from '#/api/core/user';
 import type { PanelView, PublishingProvider, SelectedMedia, TikTokSettingsState } from './publish-shared';
 
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
-import { Alert, Button, Modal } from 'ant-design-vue';
+import { Alert, Button, Modal, Skeleton } from 'ant-design-vue';
 
 import { IconifyIcon } from '@vben/icons';
 import { preferences } from '@vben/preferences';
@@ -67,6 +67,7 @@ import {
   createLocalMedia,
   mediaIdentityKey,
   platformLabel,
+  publishPlatforms as publishingProviders,
   revokeMediaUrl,
   summarizePlatformOptions,
   tiktokPrivacyLabel,
@@ -176,7 +177,6 @@ const probeTokens: Partial<Record<PublishingProvider, number>> = {};
 /** 保存或导入草稿期间统一锁定编辑器，防止迟到响应覆盖新输入或误标已保存（B1/B2）。 */
 const editorLocked = computed(() => busy.value || savingDraft.value || loadingDraft.value);
 
-const publishingProviders: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
 const privacyLevels = [
   'FOLLOWER_OF_CREATOR',
   'MUTUAL_FOLLOW_FRIENDS',
@@ -1042,18 +1042,30 @@ function pruneTargets() {
 watch(connected, pruneTargets);
 watch(providers, pruneTargets);
 
+const accountError = ref('');
+const settings = ref<HTMLElement>();
+
+async function focusPlatformSettings(provider: PublishingProvider) {
+  activeProvider.value = provider;
+  await nextTick();
+  const button = settings.value?.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
+  button?.focus({ preventScroll: true });
+  button?.scrollIntoView({ block: 'center' });
+}
+
 async function refreshAccounts() {
   const request = ++accountRequest;
   try {
     const next = await channelsApi.accounts();
     if (request !== accountRequest) return;
+    accountError.value = '';
     const current = new Map(accounts.value.map((account) => [account.id, account]));
     accounts.value = next.map((account) => {
       const previous = current.get(account.id);
       return previous && previous.resourceVersion > account.resourceVersion ? previous : account;
     });
   } catch (error) {
-    if (request === accountRequest && !ready.value) actionError.value = channelError(error);
+    if (request === accountRequest) accountError.value = channelError(error);
   }
 }
 
@@ -2428,11 +2440,16 @@ onUnmounted(() => {
 
 <template>
   <main class="pub-page @container grid-cols-1">
-    <!-- 紧凑页头：严格移除右上角「管理渠道账号」快捷入口 -->
-    <GsPage
-      :title="$t('gainosChannels.publishing.title')"
-      :subtitle="$t('gainosChannels.publishing.subtitle')"
-    />
+    <GsPage :title="$t('gainosChannels.publishing.title')">
+      <template #actions>
+        <Button v-if="draftsAvailable" :disabled="editorLocked" @click="router.push('/publishing/drafts')">
+          {{ $t('gainosChannels.drafts.title') }}
+        </Button>
+        <Button v-if="publishing" :disabled="editorLocked" @click="router.push('/publishing/history')">
+          {{ $t('gainosChannels.history.title') }}
+        </Button>
+      </template>
+    </GsPage>
 
     <Alert v-if="loadingDraft" :message="$t('gainosChannels.loading')" type="info" show-icon />
     <Alert v-if="notice" :message="notice" type="success" show-icon closable @close="notice = ''" />
@@ -2463,19 +2480,6 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="pub-draft-bar__actions">
-        <Button
-          v-if="draftMode === 'edit' && canOverwriteDraft"
-          size="small"
-          type="primary"
-          :loading="savingDraft"
-          :disabled="!canSaveDraft || busy"
-          @click="handleSaveDraftClick"
-        >
-          {{ $t('gainosChannels.publishing.saveDraftChanges') }}
-        </Button>
-        <Button size="small" type="text" @click="router.push('/publishing/drafts')">
-          {{ $t('gainosChannels.publishing.viewDrafts') }}
-        </Button>
         <Button size="small" :disabled="busy || savingDraft" @click="handleStartBlankComposer">
           {{ $t('gainosChannels.publishing.newBlankPost') }}
         </Button>
@@ -2492,11 +2496,16 @@ onUnmounted(() => {
       @close="draftDegradedNotices = draftDegradedNotices.filter((_, i) => i !== wIdx)"
     />
 
-    <GsCard v-if="!ready">
-      <p role="status" class="m-0 text-sm text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.loading') }}</p>
-    </GsCard>
+    <div v-if="!ready" class="pub-layout" role="status" :aria-label="$t('gainosChannels.loading')">
+      <GsCard><Skeleton :paragraph="{ rows: 7 }" /></GsCard>
+      <GsCard><Skeleton :paragraph="{ rows: 4 }" /></GsCard>
+    </div>
 
-    <Alert v-else-if="!capabilities" :message="$t('gainosChannels.errors.unavailable')" type="warning" show-icon />
+    <Alert v-else-if="!capabilities || (accountError && !accounts.length)" :message="accountError || $t('gainosChannels.errors.unavailable')" type="error" show-icon>
+      <template #action>
+        <Button size="small" @click="refresh">{{ $t('gainosChannels.refresh') }}</Button>
+      </template>
+    </Alert>
 
     <GsCard v-else-if="!publishing">
       <GsEmpty
@@ -2524,8 +2533,9 @@ onUnmounted(() => {
         <!-- 左栏：公共内容区 + 分平台配置页签 -->
         <div class="pub-main">
           <!-- 1. 公共内容区：选账号 + 共用正文 + 共用素材 -->
-          <GsCard padding="20px">
+          <GsCard padding="16px">
             <div class="pub-stack">
+              <Alert v-if="accountError" :message="accountError" type="warning" show-icon />
               <ChannelAccountPicker
                 :accounts="connected"
                 :selected-ids="selected"
@@ -2564,7 +2574,7 @@ onUnmounted(() => {
                   <label for="channel-publish-text" class="pub-label">
                     {{ $t('gainosChannels.publishing.sharedText') }}
                   </label>
-                  <span class="pub-count tabular-nums">
+                  <span id="channel-publish-count" class="pub-count tabular-nums">
                     {{ $t('gainosChannels.publishing.charCount', { count: commonCount.toLocaleString(preferences.app.locale) }) }}
                   </span>
                 </div>
@@ -2577,16 +2587,13 @@ onUnmounted(() => {
                   :placeholder="$t('gainosChannels.publishing.sharedTextHint')"
                   aria-describedby="channel-publish-count"
                 ></textarea>
-                <p id="channel-publish-count" class="pub-hint">
-                  {{ $t('gainosChannels.publishing.sharedTextHint') }}
-                </p>
               </div>
 
               <!-- 共用素材上传（一次上传，兼容平台自动继承） -->
               <div class="pub-field">
                 <div class="pub-field__head">
                   <span class="pub-label">{{ $t('gainosChannels.publishing.sharedMedia') }}</span>
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <Button v-if="sharedMedia.length" size="small" type="link" danger :disabled="editorLocked" @click="clearSharedMedia">
                       {{ $t('gainosChannels.publishing.clearSharedMedia') }}
                     </Button>
@@ -2661,19 +2668,14 @@ onUnmounted(() => {
           </GsCard>
 
           <!-- 2. 分平台独立配置区（单页签切换，减少同屏噪音） -->
-          <GsCard :title="$t('gainosChannels.publishing.platformConfigTitle')" padding="20px">
-            <div v-if="!panels.length" class="pub-config-empty">
-              <p class="m-0 text-sm text-[var(--gs-fg-muted)]">{{ $t('gainosChannels.publishing.platformConfigEmpty') }}</p>
-            </div>
-
-            <div v-else class="pub-config-body">
-              <div class="pub-tabs" role="tablist" :aria-label="$t('gainosChannels.publishing.platformConfigTitle')">
+          <GsCard v-if="panels.length" :title="$t('gainosChannels.publishing.platformConfigTitle')" padding="16px">
+            <div class="pub-config-body">
+              <div ref="settings" class="pub-tabs" role="group" :aria-label="$t('gainosChannels.publishing.platformConfigTitle')">
                 <button
                   v-for="panel in panels"
                   :key="panel.provider"
                   type="button"
-                  role="tab"
-                  :aria-selected="activePanel?.provider === panel.provider"
+                  :aria-pressed="activePanel?.provider === panel.provider"
                   class="pub-tab"
                   :class="{
                     'is-active': activePanel?.provider === panel.provider,
@@ -2737,7 +2739,7 @@ onUnmounted(() => {
             :saving-draft="savingDraft"
             :account-by-id="accountById"
             :form-label-of="formLabel"
-            @focus-platform="(provider) => { activeProvider = provider; }"
+            @focus-platform="focusPlatformSettings"
             @skip-platform="skipPlatform"
             @review="review"
             @save-draft="handleSaveDraftClick"
@@ -2896,12 +2898,13 @@ onUnmounted(() => {
 
 <style scoped>
 .pub-page {
+  container-type: inline-size;
   margin: 0 auto;
   display: grid;
   gap: 16px;
   width: 100%;
   max-width: var(--gs-page-max);
-  padding: 0 var(--gs-page-pad) 140px;
+  padding: 0 var(--gs-page-pad) 48px;
 }
 
 .pub-draft-bar {
@@ -2955,7 +2958,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .pub-shell {
@@ -2976,6 +2979,9 @@ onUnmounted(() => {
   }
 
   .pub-aside {
+    max-height: calc(100dvh - 112px);
+    overflow: auto;
+    scrollbar-gutter: stable;
     position: sticky;
     top: 16px;
   }
@@ -3114,10 +3120,6 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.pub-config-empty {
-  padding: 16px 0;
-}
-
 .pub-config-body {
   display: grid;
   gap: 16px;
@@ -3138,6 +3140,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-height: 40px;
   padding: 7px 12px;
   border: 1px solid var(--gs-border);
   border-radius: 9px;
@@ -3194,5 +3197,8 @@ onUnmounted(() => {
 
 .pub-tab__dot.is-error {
   background: var(--gs-danger);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pub-tab, .pub-textarea, .pub-dropzone { transition: none; }
 }
 </style>
