@@ -8,8 +8,8 @@ import {
   MAX_CHAT_ATTACHMENTS,
   MAX_CHAT_TOTAL_ATTACHMENT_BYTES,
 } from '../channels/chat/chat-attachment-policy.js';
-import { analyzeWhatsappText } from '../content-evidence/whatsapp-content-guard.js';
-import { digest } from '../content-evidence/content-evidence.service.js';
+import { analyzeWhatsappText, containsInternalAttachmentInfo } from '../content-evidence/whatsapp-content-guard.js';
+import { containsInternalInfo, digest } from '../content-evidence/content-evidence.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -122,16 +122,6 @@ const ALLOWED_QUOTE_MIME_TYPES = new Set([
   'text/csv',
 ]);
 
-const INTERNAL_INFO_PATTERNS: RegExp[] = [
-  /(?:内部成本|成本价|出厂成本|工厂成本|保底价|出厂底价|底价|内部价|内部核价|仅供内部|毛利率?|内部利润)/iu,
-  /\b(?:internal\s+cost|cost\s+price|factory\s+cost|floor\s+price|bottom\s+price|minimum\s+margin|profit\s+margin|internal[- ]only|do\s+not\s+share\s+with\s+(?:client|customer|buyer)|confidential\s+cost)\b/iu,
-];
-
-function containsInternalInfo(text: string): boolean {
-  const normalized = text.normalize('NFKC');
-  return INTERNAL_INFO_PATTERNS.some((pattern) => pattern.test(normalized));
-}
-
 function collectCustomerFacingQuoteTexts(source: {
   modelOrOfferingRefs?: unknown;
   quantityTerms?: unknown;
@@ -177,17 +167,15 @@ function collectCustomerFacingQuoteTexts(source: {
   return texts;
 }
 
-function requireNoInternalInfoLeak(
-  source: Parameters<typeof collectCustomerFacingQuoteTexts>[0],
-  filenames: readonly string[] = [],
-): void {
-  const texts = [...collectCustomerFacingQuoteTexts(source), ...filenames];
-  if (texts.some((t) => containsInternalInfo(t))) {
-    conflict(
-      'WHATSAPP_QUOTE_INTERNAL_INFO_FORBIDDEN',
-      '对外报价条款、摘要及附件文件名不得包含内部成本、底价或仅供内部信息，请清理后再保存或发送',
-    );
-  }
+function rejectInternalInfo(): never {
+  conflict(
+    'WHATSAPP_QUOTE_INTERNAL_INFO_FORBIDDEN',
+    '对外报价条款、摘要、附件名及附件内容不得包含内部成本、底价或仅供内部信息，请清理后再保存或发送',
+  );
+}
+
+function requireNoInternalInfoLeak(source: Parameters<typeof collectCustomerFacingQuoteTexts>[0]): void {
+  if (collectCustomerFacingQuoteTexts(source).some(containsInternalInfo)) rejectInternalInfo();
 }
 
 const COMMERCIAL_TERM_KEYS = [
@@ -637,6 +625,9 @@ export class PurchaseQuoteService {
       if (totalBytes > MAX_QUOTE_TOTAL_ATTACHMENT_BYTES) {
         conflict('WHATSAPP_QUOTE_ATTACHMENT_SIZE_INVALID', '单次报价附件总大小不能超过 20 MiB');
       }
+      if (containsInternalAttachmentInfo({ filename: inspected.filename, mimeType: inspected.mimeType, bytes })) {
+        rejectInternalInfo();
+      }
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       return {
         ordinal,
@@ -715,10 +706,7 @@ export class PurchaseQuoteService {
       }
     }
     const renderedSummary = canonicalSummary;
-    requireNoInternalInfoLeak(
-      { ...input, renderedSummary: customNote },
-      validatedAttachments.map((att) => att.originalFilename),
-    );
+    requireNoInternalInfoLeak({ ...input, renderedSummary: customNote });
     const structuredTexts = [
       ...input.modelOrOfferingRefs,
       input.quantityTerms?.unit,
@@ -938,6 +926,19 @@ export class PurchaseQuoteService {
     });
   }
 
+  private async verifyStoredFiles(tx: Prisma.TransactionClient, workspaceId: string, quoteVersionId: string) {
+    const rows = await tx.purchaseQuoteAttachment.findMany({
+      where: { workspaceId, quoteVersionId },
+      select: { originalFilename: true, verifiedMimeType: true, contentCiphertext: true },
+    });
+    for (const row of rows) {
+      const data = this.crypto.decryptSecret(workspaceId, row.contentCiphertext, QUOTE_ATTACHMENT_PURPOSE);
+      if (containsInternalAttachmentInfo({
+        filename: row.originalFilename, mimeType: row.verifiedMimeType, bytes: Buffer.from(data, 'base64'),
+      })) rejectInternalInfo();
+    }
+  }
+
   async confirmQuoteVersion(ctx: TenantRequestContext, quoteVersionId: string) {
     if (!uuid.safeParse(quoteVersionId).success) invalid();
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
@@ -968,6 +969,7 @@ export class PurchaseQuoteService {
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
       requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
+      await this.verifyStoredFiles(tx, ctx.workspaceId, quoteVersionId);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，请补齐后新建版本再确认');
       }
@@ -1055,6 +1057,7 @@ export class PurchaseQuoteService {
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
       requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
+      await this.verifyStoredFiles(tx, ctx.workspaceId, quoteVersionId);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能批准');
       }
@@ -1193,12 +1196,10 @@ export class PurchaseQuoteService {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '该报价版本仍有未确认条款，禁止携带报价附件发送');
       }
       await this.verifyQuoteSourceAndBuyer(tx, workspaceId, quote);
-      const foundAttachments = await tx.purchaseQuoteAttachment.findMany({
+      return tx.purchaseQuoteAttachment.findMany({
         where: { workspaceId, quoteVersionId },
         orderBy: { ordinal: 'asc' },
       });
-      requireNoInternalInfoLeak({}, foundAttachments.map((a) => a.originalFilename));
-      return foundAttachments;
     });
     return rows.map((row) => {
       const base64 = this.crypto.decryptSecret(
@@ -1206,12 +1207,14 @@ export class PurchaseQuoteService {
         row.contentCiphertext,
         QUOTE_ATTACHMENT_PURPOSE,
       );
-      return {
+      const file = {
         filename: row.originalFilename,
         mimeType: row.verifiedMimeType,
         bytes: Buffer.from(base64, 'base64'),
         sha256: row.sha256,
       };
+      if (containsInternalAttachmentInfo(file)) rejectInternalInfo();
+      return file;
     });
   }
 
@@ -1293,6 +1296,7 @@ export class PurchaseQuoteService {
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
       requireNoInternalInfoLeak(quote as unknown as Record<string, unknown>);
+      await this.verifyStoredFiles(tx, ctx.workspaceId, quoteVersionId);
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能补记外部发送');
       }

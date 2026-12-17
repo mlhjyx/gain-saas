@@ -220,6 +220,7 @@ export class ChatCommandService {
       text: parsed.content,
       target,
       attachmentsMeta: attachmentSha256s,
+      uploadedAttachments: parsed.attachments, // Quote files are checked on decryption.
       attachmentCount: attachments.length,
       attachmentSha256s,
       evidenceDraftId: reference,

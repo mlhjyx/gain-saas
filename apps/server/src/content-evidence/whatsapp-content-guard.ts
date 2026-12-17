@@ -1,6 +1,19 @@
+import { isUtf8 } from 'node:buffer';
+import { normalizeChatAttachmentMimeType } from '../channels/chat/chat-attachment-policy.js';
 import { ConflictException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service.js';
-import { ContentEvidenceService, digest } from './content-evidence.service.js';
+import { containsInternalInfo, ContentEvidenceService, digest } from './content-evidence.service.js';
+
+type CustomerAttachment = { filename: string; mimeType: string; bytes: Buffer };
+
+export function containsInternalAttachmentInfo(file: CustomerAttachment) {
+  if (containsInternalInfo(file.filename.replace(/[._-]+/gu, ' '))) return true;
+  const mimeType = normalizeChatAttachmentMimeType(file.mimeType);
+  if (mimeType !== 'text/plain' && mimeType !== 'text/csv') return false;
+  // The chat file inspector accepts both UTF-8 and legacy Chinese text.
+  const text = isUtf8(file.bytes) ? file.bytes.toString('utf8') : new TextDecoder('gb18030').decode(file.bytes);
+  return containsInternalInfo(text);
+}
 
 export type WhatsappSentenceClassification =
   | 'plain'
@@ -46,6 +59,7 @@ export interface WhatsappGuardAuthorizeInput {
   text: string;
   target: unknown;
   attachmentsMeta: unknown;
+  uploadedAttachments: readonly CustomerAttachment[];
   attachmentCount: number;
   attachmentSha256s: string[];
   evidenceDraftId?: string;
@@ -511,6 +525,17 @@ function rejectGuard(
   });
 }
 
+function assertCustomerContent(text: string, files: readonly CustomerAttachment[] = []) {
+  if (containsInternalInfo(text)) {
+    rejectGuard('WHATSAPP_INTERNAL_INFO_FORBIDDEN', '请移除正文中的内部成本、底价或仅供内部的信息后再发送。', {
+      recoveryActions: ['rewrite'],
+    });
+  }
+  if (files.some(containsInternalAttachmentInfo)) {
+    rejectGuard('WHATSAPP_INTERNAL_INFO_FORBIDDEN', '附件名或内容含内部成本、底价或仅供内部的信息，请更换附件后再发送。');
+  }
+}
+
 @Injectable()
 export class WhatsappContentGuardService {
   constructor(
@@ -546,6 +571,7 @@ export class WhatsappContentGuardService {
    */
   async authorizeBeforeSubmit(input: WhatsappGuardAuthorizeInput): Promise<WhatsappGuardAuthorizeResult> {
     const member = await this.assertActiveWorkspaceMember(input.workspaceId, input.actorUserId);
+    assertCustomerContent(input.text, input.uploadedAttachments);
     const analysis = analyzeWhatsappText(input.text, {
       verifiedQuotedClientText: input.verifiedQuotedClientText,
       attachmentCount: input.attachmentCount,
@@ -695,6 +721,7 @@ export class WhatsappContentGuardService {
     expectedBodyText?: string | null;
     target: unknown;
     attachmentsMeta: unknown;
+    attachments: readonly CustomerAttachment[];
     attachmentSha256s: string[];
     quoteVersionId?: string | null;
     quoteDispatchId?: string | null;
@@ -715,6 +742,7 @@ export class WhatsappContentGuardService {
       );
     }
 
+    assertCustomerContent(input.text, input.attachments);
     let requireEvidence = Boolean(input.requireEvidenceBinding);
 
     if (!input.quoteVersionId && input.quoteDispatchId) {

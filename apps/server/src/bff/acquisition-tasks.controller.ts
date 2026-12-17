@@ -38,6 +38,7 @@ type TaskRunAllocation =
   | { replayed: true; run: Pick<TaskRun, 'id' | 'engineRunId' | 'status'> }
   | { replayed: false; run: Pick<TaskRun, 'id' | 'attempt'>; previousAttempt: string | null };
 const TASK_STATUSES = new Set<AcquisitionTaskStatus>(['active', 'paused', 'archived']);
+const ALLOWED_CREATE_FIELDS = new Set(['name', 'icpId']);
 const ALLOWED_PATCH_FIELDS = new Set(['name', 'status']);
 const ALLOWED_TASK_STATUS_TRANSITIONS: Record<AcquisitionTaskStatus, ReadonlySet<AcquisitionTaskStatus>> = {
   active: new Set<AcquisitionTaskStatus>(['active', 'paused', 'archived']),
@@ -283,7 +284,13 @@ export class AcquisitionTasksController {
   @Post()
   async create(@Req() req: Request, @Body() body: Record<string, unknown>) {
     const tenant = req.tenant!;
-    const icpId = body?.icpId;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      invalid('请求体必须是 JSON 对象');
+    }
+    if (Object.keys(body).some((key) => !ALLOWED_CREATE_FIELDS.has(key))) {
+      invalid('创建任务只能提供任务名称和关联画像');
+    }
+    const icpId = body.icpId;
     if (icpId !== undefined && icpId !== null && (typeof icpId !== 'string' || !UUID.test(icpId))) {
       invalid('icpId 必须是 UUID');
     }

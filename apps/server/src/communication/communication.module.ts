@@ -9,6 +9,7 @@ import { ChatCommunicationService } from '../channels/chat/chat-communication.se
 import { ChatReadRepository } from '../channels/chat/chat-read.repository.js';
 import { ChannelDatabase } from '../channels/persistence/channel-database.js';
 import { ManualReplyController } from '../outreach/manual-reply.controller.js';
+import { ManualReplyDispatch } from '../outreach/manual-reply-dispatch.js';
 import { ManualReplyService } from '../outreach/manual-reply.service.js';
 import { ManualReplySourceService } from '../outreach/manual-reply-source.service.js';
 import { ManualReplyStore } from '../outreach/manual-reply.store.js';
@@ -68,6 +69,7 @@ export class CommunicationModule {
         { provide: OutreachImapPoller, useValue: mailbox },
         { provide: ManualReplyImapReader, useValue: deps.originals },
         { provide: MANUAL_REPLY_STUB, useValue: deps.loopback },
+        { provide: 'MANUAL_REPLY_DISPATCH', useValue: new ManualReplyDispatch(deps.prisma, deps.crypto) },
         { provide: CHAT_COMMUNICATION_SOURCE, useValue: deps.messages },
         TenantGuard, AdminGuard, IsolatedMailPause, PurchaseReminderService, CommunicationClient, ManualReplyStore, ManualReplySourceService,
         ManualReplyService, MailCommunicationService, ChatReadRepository, ChatCommunicationService,

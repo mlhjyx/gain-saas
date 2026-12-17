@@ -3,12 +3,12 @@ import DispatchStatus from '#/views/tasks/dispatch-status.vue';
 import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
 
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Alert, Button, Modal, Skeleton, Space, Table } from 'ant-design-vue';
 
-import { formatDateTime, glossaryStatus, statusClass } from '@gain-saas/shared';
+import { formatDate, formatDateTime, glossaryStatus, statusClass } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 
 import { $t } from '#/locales';
@@ -21,11 +21,11 @@ import ErrorNotice from '#/components/error-notice.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import { regionName } from '#/utils/region-name';
 
 import SourcingLayout from '../runs/sourcing-layout.vue';
 import {
   isRunInProgress,
-  mintAttemptId,
   newestPlans,
   queryValue,
   recentTaskRuns,
@@ -60,6 +60,7 @@ const profilesError = ref<ReturnType<typeof failureText> | null>(null);
 const plans = ref<QueryPlan[]>([]);
 const plansLoading = ref(false);
 const plansError = ref<ReturnType<typeof failureText> | null>(null);
+const conflictedPlan = ref<QueryPlan | null>(null);
 const operationError = ref<ReturnType<typeof failureText> | null>(null);
 const planBusy = ref(false);
 const pendingLaunch = ref<{ planId: string; taskRunId: string } | null>(null);
@@ -70,7 +71,11 @@ function openDialog(kind: 'generate' | 'launch'): void {
   dialog.value = kind;
   operationError.value = null;
 }
-const intentKeys = new Map<string, string>();
+let selectionEpoch = 0;
+onBeforeUnmount(() => { selectionEpoch += 1; });
+watch([activeTab, () => route.query.icp, () => route.query.plan], () => {
+  selectionEpoch += 1;
+}, { flush: 'sync' });
 let historySequence = 0;
 let planSequence = 0;
 
@@ -98,7 +103,7 @@ const planTask = computed(() => scopedTasks.value.find((task) => task.status ===
   scopedTasks.value.find((task) => task.status === 'paused'));
 const newestRun = computed(() => recentTaskRuns(tasks.value)[0]);
 const activePlan = computed(() => {
-  const id = queryValue(route.query.plan);
+  const id = queryValue(route.query.plan) || conflictedPlan.value?.id;
   return id ? plans.value.find((plan) => plan.id === id) : plans.value[0];
 });
 const launchLabel = computed(() => activePlan.value?.status === 'EXECUTED'
@@ -111,9 +116,10 @@ const canGeneratePlan = computed(
     !plansLoading.value &&
     !plansError.value,
 );
-const canLaunch = computed(() => canChangePlans.value && Boolean(activePlan.value &&
-  ['READY', 'EXECUTED'].includes(activePlan.value.status) && !loading.value && !error.value &&
+const launchEligible = computed(() => canManage.value && planProfile.value?.status === 'ACTIVE' && Boolean(activePlan.value &&
+  ['READY', 'EXECUTED'].includes(activePlan.value.status) && !plansError.value && !error.value &&
   !taskInProgress.value && planTask.value?.status !== 'paused' && pendingLaunch.value?.planId !== activePlan.value.id));
+const canLaunch = computed(() => launchEligible.value && !loading.value && !plansLoading.value);
 const planRun = computed(() => {
   const id = activePlan.value?.id;
   return id ? recentTaskRuns(scopedTasks.value).find(({ run }) => run.planId === id) : undefined;
@@ -166,22 +172,49 @@ async function loadProfiles(): Promise<void> {
   }
 }
 
+function planVersionLabel(plan: QueryPlan): string {
+  const status = ['READY', 'EXECUTED', 'DRAFT'].includes(plan.status)
+    ? $t(`gainos.findBuyers.planStatus.${plan.status}`)
+    : $t('gainosBuyerJourney.sourcing.unknownStatus');
+  return `${$t('gainos.findBuyers.version', { version: plan.version })} (${status})`;
+}
+
 async function loadPlans(id: string): Promise<void> {
   const sequence = ++planSequence;
+  const previous = conflictedPlan.value;
   plansLoading.value = true;
   plansError.value = null;
   try {
     const data = await gainosApi.queryPlans(id);
     if (!Array.isArray(data)) throw new Error('Invalid plan list');
-    if (sequence === planSequence) plans.value = newestPlans(data.filter((plan) => plan.icpId === id));
+    if (sequence !== planSequence || previous !== conflictedPlan.value) return;
+    const updated = newestPlans(data.filter((plan) => plan.icpId === id));
+    if (previous) {
+      const current = updated.find((plan) => plan.id === previous.id);
+      if (!current || !Number.isSafeInteger(current.version) || current.version <= previous.version) {
+        plansError.value = { title: $t('gainosBuyerJourney.sourcing.planConflictUnavailable'), why: undefined, next: undefined };
+        return;
+      }
+      if (activePlan.value === previous) {
+        operationError.value = {
+          title: $t('gainosBuyerJourney.sourcing.planConflict'),
+          why: $t('gainosBuyerJourney.sourcing.planDifference', {
+            before: planVersionLabel(previous), after: planVersionLabel(current),
+          }),
+          next: $t('gainosBuyerJourney.sourcing.reviewUpdatedPlan'),
+        };
+      }
+    }
+    plans.value = updated;
   } catch (err) {
-    if (sequence === planSequence) plansError.value = failureText(err);
+    if (sequence === planSequence && previous === conflictedPlan.value) plansError.value = failureText(err);
   } finally {
     if (sequence === planSequence) plansLoading.value = false;
   }
 }
 
 watch([activeTab, () => planProfile.value?.id], ([tab, id]) => {
+  conflictedPlan.value = null;
   dialog.value = null;
   operationError.value = null;
   plans.value = [];
@@ -192,6 +225,7 @@ watch([activeTab, () => planProfile.value?.id], ([tab, id]) => {
 });
 
 watch(() => route.query.plan, () => {
+  conflictedPlan.value = null;
   dialog.value = null;
   operationError.value = null;
 });
@@ -207,28 +241,23 @@ function selectPlan(id: unknown): void {
   }
 }
 
-function attempt(key: string): string {
-  const existing = intentKeys.get(key);
-  if (existing) return existing;
-  const fresh = mintAttemptId();
-  intentKeys.set(key, fresh);
-  return fresh;
-}
-
-function resetRejectedAttempt(err: unknown, key: string): void {
-  const status = (err as { response?: { status?: number } })?.response?.status;
-  if (status && status >= 400 && status < 500 && status !== 408) intentKeys.delete(key);
-}
-
 async function generatePlan(): Promise<void> {
   const profile = planProfile.value;
   if (!profile || !canGeneratePlan.value || planBusy.value) return;
-  const key = `generate:${profile.id}`;
+  const epoch = selectionEpoch;
+  const revision = profile.version;
+  const sameSelection = () => epoch === selectionEpoch && planProfile.value?.id === profile.id &&
+    planProfile.value.version === revision;
+  let intent: Awaited<ReturnType<typeof dispatch.generation>> | undefined;
   planBusy.value = true;
   operationError.value = null;
   try {
-    const plan = await gainosApi.createQueryPlan(profile.id, attempt(key));
-    intentKeys.delete(key);
+    intent = await dispatch.generation(profile.id, revision);
+    if (!sameSelection() || !canManage.value || plansError.value ||
+        !(planProfile.value?.status === 'ACTIVE' || isPreviewProfile.value)) return;
+    const plan = await gainosApi.createQueryPlan(profile.id, intent.attemptId);
+    intent.finish();
+    if (!sameSelection()) return;
     dialog.value = null;
     notifyChainChanged();
     feedback.message.success($t('gainos.findBuyers.planCreated'));
@@ -237,8 +266,9 @@ async function generatePlan(): Promise<void> {
       await loadPlans(profile.id);
     }
   } catch (err) {
-    resetRejectedAttempt(err, key);
-    operationError.value = failureText(err);
+    const status = (err as { response?: { status?: number } })?.response?.status;
+    if (status && status >= 400 && status < 500 && status !== 408) intent?.finish();
+    if (sameSelection()) operationError.value = failureText(err);
   } finally {
     planBusy.value = false;
   }
@@ -255,22 +285,72 @@ async function confirmPlan(): Promise<void> {
     feedback.message.success($t('gainos.findBuyers.planConfirmed'));
     if (planProfile.value?.id === plan.icpId) await loadPlans(plan.icpId);
   } catch (err) {
-    operationError.value = failureText(err);
+    if (activePlan.value !== plan || planProfile.value?.id !== plan.icpId) return;
+    const failure = failureText(err);
+    if ((err as { response?: { status?: number } })?.response?.status === 409 && failure.code === 'VERSION_CONFLICT') {
+      // The proxy exposes only the code. Pin this plan even if a newer one sorts first.
+      conflictedPlan.value = plan;
+      await loadPlans(plan.icpId);
+    } else {
+      operationError.value = failure;
+    }
   } finally {
     planBusy.value = false;
   }
+}
+
+function taskNamePart(value: string): string {
+  // The server counts UTF-16 units. Reserve half of the remaining 184 for each label.
+  const text = value.replace(/[\uD800-\uDFFF]/gu, '').replace(/\s+/gu, ' ').trim();
+  if (text.length <= 92) return text;
+  const segments = typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter().segment(text) : text;
+  let prefix = '';
+  for (const item of segments) {
+    const part = typeof item === 'string' ? item : item.segment;
+    if (prefix.length + part.length > 91) break;
+    prefix += part;
+  }
+  return prefix.trimEnd() + '…';
+}
+
+function newTaskName(profile: Icp, plan: QueryPlan): string {
+  const values = (raw: unknown) => (Array.isArray(raw) ? raw : [raw])
+    .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+    .map((item) => item.trim());
+  const separator = $t('gainosBuyerJourney.profile.listSeparator');
+  const attrs = profile.companyAttributes ?? {};
+  const scope = attrs.product_scope as Record<string, unknown> | undefined;
+  const legacy = attrs.inputBasis === 'selected_products' ? attrs.inputProducts : attrs.product;
+  const products = scope ? values(scope.confirmedProducts) : values(attrs.confirmed_products ?? legacy);
+  const product = [...new Set(products)].join(separator) || profile.name?.trim() || $t('gainosBuyerJourney.sourcing.taskFallback');
+  const markets = (plan.queries ?? []).flatMap((query) => {
+    const filters = query.filters as Record<string, unknown> | undefined;
+    return ['country', 'region', 'area_name'].flatMap((key) => values(filters?.[key]));
+  });
+  const profileMarkets = profile.targetMarkets ?? scope?.targetMarkets;
+  const targets = markets.length ? markets : values(profileMarkets);
+  const market = [...new Set(targets.map(regionName))].join(separator) ||
+    $t(Array.isArray(profileMarkets) && !profileMarkets.length
+      ? 'gainosBuyerJourney.profile.marketAny' : 'gainosBuyerJourney.profile.marketUnknown');
+  return [taskNamePart(product), taskNamePart(market), formatDate(new Date())].join(' · ');
 }
 
 async function launchPlan(): Promise<void> {
   const plan = activePlan.value;
   const profile = planProfile.value;
   if (!plan || !profile || !canLaunch.value || planBusy.value) return;
-  const key = `launch:${plan.id}`;
+  const epoch = selectionEpoch;
+  const sameSelection = () => epoch === selectionEpoch && planProfile.value?.id === profile.id &&
+    activePlan.value?.id === plan.id && activePlan.value.version === plan.version;
+  // Polling can already see our own run by the time the start request resolves.
+  const mayStart = () => sameSelection() && launchEligible.value;
   planBusy.value = true;
   operationError.value = null;
   try {
     // Confirm the current task state again after the user has reviewed the plan.
     const latest = await gainosApi.acquisitionTasks(profile.id);
+    if (!mayStart()) return;
     if (!Array.isArray(latest)) throw new Error('Invalid task list');
     const scoped = latest.filter((task) => task.icpId === profile.id);
     if (scoped.some((task) => (task.runs ?? []).some((run) => isDispatchPending(run.dispatchState) || isRunInProgress(run.status)))) {
@@ -286,13 +366,14 @@ async function launchPlan(): Promise<void> {
     }
     const task = existing ?? await gainosApi.createAcquisitionTask({
       icpId: profile.id,
-      name: Array.from(profile.name).slice(0, 120).join(''),
+      name: newTaskName(profile, plan),
     });
-    const result = await dispatch.start(task.id, plan.id);
+    if (!mayStart()) return;
+    const result = await dispatch.start(task.id, plan.id, mayStart);
+    if (!sameSelection()) return;
     dialog.value = null;
     notifyChainChanged();
     if (result.runId) {
-      intentKeys.delete(key);
       await router.push(sourcingRunLocation(result.runId, 'progress'));
     } else {
       pendingLaunch.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status)
@@ -300,8 +381,7 @@ async function launchPlan(): Promise<void> {
       await loadTasks();
     }
   } catch (err) {
-    resetRejectedAttempt(err, key);
-    operationError.value = failureText(err);
+    if (sameSelection()) operationError.value = failureText(err);
   } finally {
     planBusy.value = false;
   }

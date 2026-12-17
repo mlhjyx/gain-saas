@@ -1,3 +1,5 @@
+import type { Source, Envelope } from '../outreach/manual-reply.types.js';
+import { manualReplyLink } from './manual-reply-link.js';
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -285,6 +287,16 @@ export class FollowupMailLinksService {
       data: rows.map(row => ({ ...row, workspaceId, mailboxScope: 'legacy', erasedAt: now })),
       skipDuplicates: true,
     });
+  }
+
+  async bindManualReply(
+    tx: Prisma.TransactionClient, source: Omit<Source, 'text'>, envelope: Envelope,
+  ): Promise<string> {
+    const link = await manualReplyLink(tx, this.crypto, source, envelope);
+    if ('existing' in link) return link.existing!;
+    const message = await tx.followupMessage.create({ data: link.data, select: { id: true } });
+    await this.writeSubjects(tx, envelope.workspaceId, message.id, [{ email: envelope.to, role: 'recipient' }], []);
+    return message.id;
   }
 
   async recordOutbound(

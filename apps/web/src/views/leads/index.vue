@@ -1942,10 +1942,8 @@ onUnmounted(() => {
   box-shadow: var(--gs-shadow-xs);
 }
 
-@container (max-width: 640px) {
-  .leads-bar__filters {
-    margin-left: 0;
-    width: 100%;
-  }
+.leads-bar__filters { margin-left: 0; width: 100%; }
+@container (min-width: 641px) {
+  .leads-bar__filters { margin-left: auto; width: auto; }
 }
 </style>

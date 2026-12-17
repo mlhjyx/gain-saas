@@ -949,7 +949,8 @@ async function saveTouch(
     if (!mountedReady.value || props.pkg.lead_id !== leadId) return { ok: false };
     touches.value = [created, ...touches.value.filter((item) => item.id !== created.id)];
     emit('touches-updated', touches.value);
-    if (props.pkg.status === 'QUALIFIED') {
+    // 打开外链和复制草稿只保留操作记录。
+    if (props.pkg.status === 'QUALIFIED' && (outcome === 'SENT' || outcome === 'REPLIED')) {
       void gainosApi
         .leadOutcome(props.pkg.lead_id, {
           contacted: true,

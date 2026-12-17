@@ -65,6 +65,10 @@ export async function emailAttachments(tx: Prisma.TransactionClient, workspaceId
   if (!event) return [];
   const parsed = z.object({ attachments: z.array(z.unknown()) }).safeParse(event.detail);
   if (!parsed.success) invalid();
+  // Preserve the exact historical payload for hashing. A recorded non-ready
+  // status already rules out use, even if the old digest still matches.
+  if (parsed.data.attachments.some(file => file && typeof file === 'object' && 'status' in file &&
+      typeof file.status === 'string' && file.status.trim().toLowerCase() !== 'ready')) staleEvidence();
   return parsed.data.attachments;
 }
 
@@ -87,11 +91,56 @@ async function emailBinding(tx: Prisma.TransactionClient, workspaceId: string, i
   return { companyId: row.companyId, ...parsed.data };
 }
 
-function invalid(): never {
+function invalid(message = '请到公司产品资料中核对正文、用途和产品版本后重新提交。标题请勿添加未经核对的承诺。'): never {
   throw new ConflictException({ error: {
     code: 'CONTENT_EVIDENCE_REQUIRED',
-    message: '请到公司产品资料中核对正文、用途和产品版本后重新提交。标题请勿添加未经核对的承诺。',
+    message,
   } });
+}
+
+const INTERNAL_INFO_PATTERNS = [
+  /(?:内部成本|成本价|出厂成本|工厂成本|底价|内部价|内部核价|仅[供限]内部|毛利率?|内部利润)/u,
+  /\b(?:(?:internal|factory|confidential)[\s_-]+cost|(?:cost|floor|bottom)[\s_-]+price|(?:minimum|profit)[\s_-]+margin)\b/iu,
+  /\b(?:internal[\s_-]+(?:use[\s_-]+)?only|do\s+not\s+share\s+with\s+(?:client|customer|buyer))\b/iu,
+];
+
+export function containsInternalInfo(text: string): boolean {
+  // These words span unrelated Chinese morphemes. Preserve all other
+  // checks in the same field, including a second, genuine price floor.
+  const normalized = text.normalize('NFKC').replace(/羊毛利用率|[到年月季]底价(?:格|目|单)|[鞋锅瓶盒箱桶车]底价格/gu, ' ');
+  return INTERNAL_INFO_PATTERNS.some(pattern => pattern.test(normalized));
+}
+
+// Approval of a product claim cannot authorize public disclosure of a
+// customer-specific price or personal contact. Require context for numbers.
+const privatePostPatterns = [
+  /(?:私价(?!值)|私[密下]报价|客户特价|(?:客户|买家)专(?:属|享)(?:报?价|特价|折扣)|协议特价|保密报?价|特批价)/u,
+  /\b(?:private|confidential|(?:buyer|client|customer)[- ](?:only|specific))[- ]+(?:prices?|pricing|quotes?|quotations?|terms?)\b/iu,
+  /(?:(?:手机|(?<!公司|企业|客服|办公|公开|官方|热线|服务|售后|咨询|销售|总机|公司联系|企业联系)电话)(?:号码?)?|\b(?:mobile|cell|whatsapp|(?<!(?:company|office|business|support|service|hotline|public|sales|official) )(?:phone|tel))(?:\s+(?:phone|number))?\b)\s*[:=为是]?\s*\(?\+?\(?\d(?:[ ().-]{0,3}\d){6,14}(?!\d)/iu,
+  /(?:微信号|(?:加我?|个人|我的)微信|\b(?:wechat\s+id|my\s+wechat\s+is)\b)\s*[:=为是]?\s*[a-z0-9][a-z0-9_-]{5,}/iu,
+  /(?:微信|\bwechat)\s*[:=]\s*(?:[a-z0-9][a-z0-9_-]{5,}(?=\s*(?:$|[.,;!，。！；]))|[a-z0-9](?=[a-z0-9_-]*[0-9_-])[a-z0-9_-]{5,})/iu,
+  /(?:(?:个人|私人|我的)邮箱|\b(?:personal|private|my)\s+e-?mail)\s*[:=为是]?\s*[\w.+%-]+@[\w.-]+\.\w{2,}/iu,
+];
+
+function assertPublicText(text: string) {
+  const normalized = text.normalize('NFKC');
+  if (containsInternalInfo(normalized) || privatePostPatterns.some(pattern => pattern.test(normalized))) {
+    invalid('请移除公开正文里的私价、内部信息或个人联系方式后重新提交。');
+  }
+}
+
+function assertCustomerFields(action: Action) {
+  if (action.purpose === 'social') assertPublicText(action.text);
+  if (action.purpose !== 'email') return;
+  const files: unknown[] = Array.isArray(action.attachments) ? action.attachments : [];
+  const internalFile = files.some(file => {
+    if (!file || typeof file !== 'object') return false;
+    const name = 'filename' in file ? file.filename : 'originalFilename' in file ? file.originalFilename : undefined;
+    return typeof name === 'string' && containsInternalInfo(name.replace(/[._-]+/gu, ' '));
+  });
+  if (internalFile || containsInternalInfo(action.text) || containsInternalInfo(action.subject ?? '')) {
+    invalid('请移除邮件主题、正文或附件名称中的内部成本与底价信息。');
+  }
 }
 
 // Pasted, unlinked text cannot inherit a previous approval. Detect common
@@ -192,6 +241,7 @@ export class ContentEvidenceService {
     const textHash = digest(text.trim());
     const save = async (tx: Prisma.TransactionClient) => {
       await this.assertActorAuthorized(tx, workspaceId, userId, purpose, id);
+      assertCustomerFields(action);
       if (!plainSubjectSupported(action.subject ?? '', text)) invalid();
       // Re-read under the caller's batch lock, including explicit picker edits.
       // A concurrent edit or a re-approved version must not replace old proof.
@@ -258,6 +308,7 @@ export class ContentEvidenceService {
       throw new ServiceUnavailableException({ error: { code: 'RECOVERY_HOLD', message: '恢复期间无法确认旧稿有效性' } });
     }
     const { purpose, id, text, target, attachments } = action;
+    assertCustomerFields(action);
     const binding = await this.prisma.withWorkspace(workspaceId, async tx => {
       const row = await tx.contentEvidenceDraft.findFirst({
         where: { workspaceId, actionKey: purpose + ':' + id },

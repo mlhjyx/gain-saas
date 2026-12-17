@@ -167,6 +167,7 @@ export class ChatCommandWorkerService {
           expectedBodyText: normalizedContent,
           target: commandContentPurpose(command.id, command.conversation_id, latest),
           attachmentsMeta: attachmentSha256s,
+          attachments,
           attachmentSha256s,
           quoteVersionId: command.quote_version_id,
           quoteDispatchId: command.quote_dispatch_id,

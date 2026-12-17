@@ -960,12 +960,31 @@ const failureSummary = computed(() => {
     : $t('gainos.runs.failedUnknownStage');
 });
 
+const runProgressLabel = computed(() => {
+  const status = run.value?.status;
+  if (!status || ['CANCELLED', 'CANCELED', 'FAILED'].includes(status)) return statusLabel(status);
+  if (stopInProgress.value) return $t('gainosBuyerJourney.sourcing.finishingStop');
+  if (contactsInProgress.value) return $t('gainosBuyerJourney.sourcing.supplementingContacts');
+  return statusLabel(status);
+});
+const contactsInProgress = computed(() => {
+  const funnel = streamingFunnel.value;
+  return funnel?.isStreamingMode && funnel.isRunning && funnel.activeStage === 'L2';
+});
+const stopInProgress = computed(() => {
+  const current = run.value;
+  if (!current || (!isRunInProgress(current.status) && !contactsInProgress.value)) return false;
+  const requestedAt = current.phases?.stopRequestedAt;
+  return stopping.value || !!stopNotice.value || (typeof requestedAt === 'string' && !!requestedAt.trim());
+});
+
 const statusTone = computed(() => {
   const status = run.value?.status ?? '';
-  if (status === 'DONE' || status === 'COMPLETED') return 'is-ok';
   if (status === 'FAILED') return 'is-bad';
+  if (status === 'CANCELLED' || status === 'CANCELED' || stopInProgress.value) return 'is-warn';
+  if (contactsInProgress.value) return 'is-running';
+  if (status === 'DONE' || status === 'COMPLETED') return 'is-ok';
   if (status === 'PARTIAL') return 'is-warn';
-  if (status === 'CANCELLED') return 'is-warn';
   return 'is-running';
 });
 
@@ -1184,8 +1203,8 @@ onUnmounted(() => {
           <div>
             <div class="run__title">
               <h2>{{ runTitle }}</h2>
-              <GsTag :tone="statusTone === 'is-ok' ? 'success' : run.status === 'RUNNING' ? 'info' : run.status === 'PARTIAL' ? 'warning' : run.status === 'FAILED' ? 'danger' : 'neutral'">
-                {{ statusLabel(run.status) }}
+              <GsTag :tone="statusTone === 'is-ok' ? 'success' : statusTone === 'is-running' ? 'info' : statusTone === 'is-warn' ? 'warning' : 'danger'">
+                {{ runProgressLabel }}
               </GsTag>
             </div>
             <RouterLink
@@ -1215,10 +1234,10 @@ onUnmounted(() => {
               <div class="run__head-actions">
                 <label v-if="shouldKeepSyncing" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
                 <Button @click="refreshRun">{{ $t('gainos.common.refresh') }}</Button>
-                <Button v-if="canStop" danger :loading="stopping" @click="stopDeep">{{ $t('gainos.runs.stopDeep') }}</Button>
+                <Button v-if="canStop" danger :loading="stopping" :disabled="stopInProgress" @click="stopDeep">{{ $t('gainos.runs.stopDeep') }}</Button>
               </div>
               <p v-if="accessLoaded && !canManage && run.status === 'RUNNING'" class="run__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
-              <p v-if="stopNotice" class="run__muted" role="status">{{ stopNotice }}</p>
+              <p v-if="stopNotice && stopInProgress" class="run__muted" role="status">{{ stopNotice }}</p>
               <p v-if="stopError" class="run__error-text" role="alert">{{ stopError }}</p>
               <div v-if="progressError" class="run__inline-stack">
                 <ErrorNotice v-bind="progressError" />
@@ -1252,7 +1271,7 @@ onUnmounted(() => {
 
       <section class="run__summary">
         <article class="run__status-card">
-          <span class="run__badge" :class="statusTone">{{ statusLabel(run.status) }}</span>
+          <span class="run__badge" :class="statusTone">{{ runProgressLabel }}</span>
           <p class="run__muted">{{ $t('gainos.runs.started') }} {{ formatDateTime(run.createdAt) }}</p>
           <p v-if="run.taskRef?.taskId" class="run__muted">
             {{ $t('gainos.runs.taskLabel') }}

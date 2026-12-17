@@ -4096,6 +4096,8 @@ export interface components {
             peerExclusionNotes?: string[];
         };
         ActivateIcpDto: {
+            /** @description 激活时用户看到的画像版本 */
+            expectedVersion?: number;
             /**
              * @description 为 true 时保留同公司其他已激活 ICP（支持 1 公司多 ICP 并行）；未传或 false（且未传 replaceScope）时保持旧单活整体替换语义。
              * @default false
@@ -7834,6 +7836,13 @@ export interface operations {
                         data: components["schemas"]["IcpDto"];
                     };
                 };
+            };
+            /** @description 画像版本、状态或激活条件已变化 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

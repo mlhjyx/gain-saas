@@ -24,6 +24,8 @@ import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { hashOutreachDrafts, validOutreachSubject } from './outreach-content.js';
+import { manualReplyFreezeDigest } from './manual-reply-digest.js';
+import type { State as ManualReplyState } from './manual-reply.types.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
@@ -127,6 +129,25 @@ export function normalizeDraft(input: OutreachDraftInput, fallbackContactRef?: s
  */
 @Injectable()
 export class OutreachBatchService {
+  /** Only materialize the frozen approval on explicit send. No generic draft or job creation. */
+  static manualReplyApproval(ws: string, s: ManualReplyState) {
+    const digest = manualReplyFreezeDigest(ws, s);
+    const { approvalId, attempt } = s;
+    const message = attempt?.envelope;
+    if (s.status !== 'UNCONFIRMED' || !approvalId || !attempt?.requestId || !message?.sendId ||
+        !message.messageId || s.digest !== digest || !Number.isSafeInteger(s.expires) ||
+        s.expires <= Date.now() || message.workspaceId !== ws ||
+        message.mailboxId !== s.source.mailboxId || message.threadId !== s.source.threadId ||
+        message.from !== s.source.from || message.to !== s.source.to ||
+        message.subject !== s.draft.subject || message.body !== s.draft.body) {
+      conflict('MANUAL_REPLY_CONFLICT', '请重新核对草稿、审批和原邮件');
+    }
+    return {
+      digest, approvalId, attempt, expiresAt: new Date(s.expires),
+      pointer: 'manual-reply/v1/' + digest,
+    };
+  }
+
   private readonly approvalTtlMs: number;
   private readonly maxRecipients: number;
 

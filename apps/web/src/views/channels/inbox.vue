@@ -182,6 +182,7 @@ function writeStoredFlag(key: string, value: boolean) {
   }
 }
 
+const inboxGrid = ref<HTMLElement | null>(null);
 const leftCollapsed = ref(readStoredFlag('gainos:inbox:left-collapsed'));
 const rightCollapsed = ref(readStoredFlag('gainos:inbox:right-collapsed'));
 const rightTab = ref<'customer' | 'quotes' | 'reminders'>('customer');
@@ -204,7 +205,7 @@ function openRightTab(tab: 'customer' | 'quotes' | 'reminders', allowNarrowDrawe
     rightCollapsed.value = false;
     writeStoredFlag('gainos:inbox:right-collapsed', false);
   }
-  if (allowNarrowDrawer && typeof window !== 'undefined' && window.innerWidth <= 1120) {
+  if (allowNarrowDrawer && inboxGrid.value && inboxGrid.value.clientWidth < 1121) {
     narrowDrawerOpen.value = true;
   }
 }
@@ -478,8 +479,7 @@ function bubbleFooterTooltip(message: ChatMessageView): string {
     } else if (visual === 'warning') {
       parts.push('部分或结果待核，请核对手机，勿整包重发');
     } else if (visual === 'failed') {
-      const firstErr = message.deliveryItems?.find((i) => i.errorCode)?.errorCode;
-      parts.push(firstErr ? `发送失败（${firstErr}），点击重试` : '发送失败，点击重试');
+      parts.push('发送失败，请先核对手机记录，再重试失败项');
     }
   } else if (selected.value) {
     parts.push(peerDisplayTitle(selected.value));
@@ -541,7 +541,7 @@ async function retryFailedMessage(message: ChatMessageView) {
       }
       if (ds === 'failed' || ds === 'action_required') {
         delete retriedVisualState.value[message.id];
-        feedback.message.error(status.errorCode ? `重试发送失败（${status.errorCode}）` : '重试发送失败，请稍后再试');
+        feedback.message.error(ds === 'action_required' ? '请先检查账号连接和消息内容' : '重试发送失败，请核对手机记录');
         return;
       }
     }
@@ -1396,7 +1396,7 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <div class="inbox-grid @container" data-gs="inbox-shell">
+      <div ref="inboxGrid" class="inbox-grid @container" data-gs="inbox-shell">
         <div
           class="inbox__shell"
           :class="{
@@ -1409,7 +1409,6 @@ onBeforeUnmount(() => {
           <aside
             class="inbox__sidebar"
             :class="{ 'is-collapsed': leftCollapsed }"
-            :aria-hidden="leftCollapsed ? 'true' : undefined"
             aria-label="会话列表"
           >
             <div class="inbox__sidebar-head">
@@ -2015,10 +2014,10 @@ onBeforeUnmount(() => {
                               class="inbox__delivery-issue-row"
                             >
                               <span class="truncate">
-                                #{{ item.itemIndex + 1 }} {{ item.filename || item.itemKind }}
+                                #{{ item.itemIndex + 1 }} {{ item.filename || (item.itemKind === 'text' ? '正文' : mediaCategoryLabel(item.itemKind)) }}
                               </span>
                               <Tag :color="deliveryItemTagColor(item.status)">
-                                {{ deliveryStatusLabel(item.status) }}{{ item.errorCode ? ` (${item.errorCode})` : '' }}
+                                {{ deliveryStatusLabel(item.status) }}
                               </Tag>
                             </div>
                           </div>
@@ -2219,7 +2218,7 @@ onBeforeUnmount(() => {
                     <Tag :color="deliveryItemTagColor(command.deliveryStatus || command.status)">
                       {{ deliveryStatusLabel(command.deliveryStatus || command.status) }}
                     </Tag>
-                    <span v-if="command.errorCode" class="text-[var(--gs-danger-fg)]">{{ command.errorCode }}</span>
+                    <span v-if="command.errorCode" class="text-[var(--gs-danger-fg)]">{{ sendUncertainOrPartial ? '请核对手机记录' : '请检查账号连接和消息内容' }}</span>
                   </Space>
                   <Button type="text" size="small" @click="command = null">收起</Button>
                 </div>
@@ -2235,10 +2234,10 @@ onBeforeUnmount(() => {
                     :key="item.itemIndex"
                     class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--gs-surface)] px-2.5 py-1"
                   >
-                    <span class="truncate">#{{ item.itemIndex + 1 }} · {{ item.filename || item.itemKind }}</span>
+                    <span class="truncate">#{{ item.itemIndex + 1 }} · {{ item.filename || (item.itemKind === 'text' ? '正文' : mediaCategoryLabel(item.itemKind)) }}</span>
                     <Space :size="4">
                       <Tag :color="deliveryItemTagColor(item.status)">{{ deliveryStatusLabel(item.status) }}</Tag>
-                      <span v-if="item.errorCode" class="text-[var(--gs-danger-fg)]">{{ item.errorCode }}</span>
+                      <span v-if="item.errorCode" class="text-[var(--gs-danger-fg)]">{{ item.status === 'failed' ? '请检查内容和账号连接' : '请先核对手机记录' }}</span>
                     </Space>
                   </div>
                 </div>
@@ -3063,7 +3062,7 @@ onBeforeUnmount(() => {
    左栏：工作清单 (Smooth Collapsible)
    ========================================================================== */
 .inbox__sidebar {
-  width: 288px;
+  width: 100%;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -3073,14 +3072,6 @@ onBeforeUnmount(() => {
   background: var(--m3-surface);
   overflow: hidden;
   transition: opacity 150ms var(--m3-ease), border-color 150ms var(--m3-ease);
-}
-
-.inbox__sidebar.is-collapsed {
-  width: 0;
-  opacity: 0;
-  margin-right: -8px;
-  border-color: transparent;
-  pointer-events: none;
 }
 
 .inbox__sidebar-head {
@@ -3594,7 +3585,7 @@ onBeforeUnmount(() => {
 .inbox__back-btn,
 .inbox__drawer-trigger,
 .inbox__narrow-refresh {
-  display: none;
+  display: inline-flex;
 }
 
 .inbox__multiselect-bar {
@@ -4226,7 +4217,7 @@ onBeforeUnmount(() => {
 .inbox__right {
   width: 344px;
   flex-shrink: 0;
-  display: flex;
+  display: none;
   flex-direction: column;
   min-height: 0;
   border-radius: 16px;
@@ -4455,66 +4446,41 @@ onBeforeUnmount(() => {
 /* ==========================================================================
    容器响应式断点
    ========================================================================== */
-@container (max-width: 1120px) {
-  .inbox__sidebar {
-    width: 260px;
-  }
-
-  .inbox__right {
-    display: none;
-  }
-
-  .inbox__drawer-trigger,
-  .inbox__narrow-refresh {
-    display: inline-flex;
-  }
+.inbox__thread-head { flex-wrap: wrap; }
+.inbox__thread-id { flex: 1 1 auto; min-width: min(60%, 12rem); }
+.inbox__thread-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+.inbox__collapse-left-btn,
+.inbox__expand-left-btn,
+.inbox__shell:not(.is-narrow-thread) .inbox__main,
+.inbox__shell.is-narrow-thread .inbox__sidebar,
+.inbox__shortcut {
+  display: none;
 }
 
-@container (max-width: 760px) {
-  .inbox__thread-head {
-    flex-wrap: wrap;
-    height: auto;
+@container (min-width: 761px) {
+  .inbox__thread-head { flex-wrap: nowrap; }
+  .inbox__thread-id { flex: 0 1 auto; min-width: 0; }
+  .inbox__thread-actions { width: auto; justify-content: normal; flex-wrap: nowrap; }
+  .inbox__sidebar { width: 260px; }
+  .inbox__sidebar.is-collapsed {
+    visibility: hidden;
+    width: 0;
+    opacity: 0;
+    margin-right: -8px;
+    border-color: transparent;
+    pointer-events: none;
   }
+  .inbox__collapse-left-btn, .inbox__expand-left-btn { display: inline-flex; }
+  .inbox__shell:not(.is-narrow-thread) .inbox__main,
+  .inbox__shell.is-narrow-thread .inbox__sidebar { display: flex; }
+  .inbox__back-btn { display: none; }
+  .inbox__shortcut { display: inline; }
+}
 
-  .inbox__thread-id {
-    flex: 1 1 auto;
-    min-width: min(60%, 12rem);
-  }
-
-  .inbox__thread-actions {
-    width: 100%;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-
-  .inbox__sidebar {
-    width: 100%;
-    opacity: 1;
-    margin-right: 0;
-    pointer-events: auto;
-    border-color: var(--m3-outline-variant);
-  }
-
-  .inbox__collapse-left-btn,
-  .inbox__expand-left-btn {
-    display: none;
-  }
-
-  .inbox__shell:not(.is-narrow-thread) .inbox__main {
-    display: none;
-  }
-
-  .inbox__shell.is-narrow-thread .inbox__sidebar {
-    display: none;
-  }
-
-  .inbox__back-btn {
-    display: inline-flex;
-  }
-
-  .inbox__shortcut {
-    display: none;
-  }
+@container (min-width: 1121px) {
+  .inbox__sidebar { width: 288px; }
+  .inbox__right { display: flex; }
+  .inbox__drawer-trigger, .inbox__narrow-refresh { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1941,9 +1941,9 @@ export const gainosApi = {
     requestClient.request<Icp>(`/icps/${icpId}`, { data: input, method: 'PATCH' }),
   activateIcp: (
     icpId: string,
-    options?: { keepExistingActive?: boolean; replaceScope?: 'all' | 'none' | 'same_product' },
+    options: { expectedVersion: number; keepExistingActive?: boolean; replaceScope?: 'all' | 'none' | 'same_product' },
   ) =>
-    requestClient.post<Icp>(`/icps/${icpId}/activate`, options ?? {}),
+    requestClient.post<Icp>(`/icps/${icpId}/activate`, options, { silentErrorToast: true } as Record<string, unknown>),
   createIcpRule: (icpId: string, input: IcpRuleInput) =>
     requestClient.post<IcpRule>(`/icps/${icpId}/rules`, input),
   updateIcpRule: (ruleId: string, input: Partial<IcpRuleInput>) =>

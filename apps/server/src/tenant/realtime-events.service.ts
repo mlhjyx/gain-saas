@@ -1,5 +1,11 @@
 import { PLANNER_RECOVERY_NOTIFICATION } from '../campaign/campaign-plan-recovery.js';
-import { JOIN_NOTIFICATION } from './join-requests.service.js';
+import {
+  CONTACT_LOOKUP_DECIDED_NOTIFICATION,
+  CONTACT_LOOKUP_REQUEST_NOTIFICATION,
+  ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+  ONBOARDING_SUGGESTION_NOTIFICATION,
+} from '../followup/member-lead-access.js';
+import { JOIN_NOTIFICATION, JOIN_QUEUE_FULL_NOTIFICATION } from './join-requests.service.js';
 import { Inject, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
@@ -90,6 +96,17 @@ const ACCESS_RECHECK_CONCURRENCY = 4;
 const MAX_SEEN_IDS_PER_WORKSPACE = 500;
 const MAX_SYNC_ROWS_PER_TICK = 50;
 
+// 与 NotificationsController 的个人通知一致。缺少收件人时不能降级为空间广播。
+const PERSONAL_NOTIFICATION_TYPES = new Set([
+  JOIN_NOTIFICATION,
+  JOIN_QUEUE_FULL_NOTIFICATION,
+  PLANNER_RECOVERY_NOTIFICATION,
+  CONTACT_LOOKUP_REQUEST_NOTIFICATION,
+  CONTACT_LOOKUP_DECIDED_NOTIFICATION,
+  ONBOARDING_SUGGESTION_NOTIFICATION,
+  ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION,
+]);
+
 const NOTIFICATION_PRODUCING_EVENTS = new Set([
   'LeadQualified',
   'LeadsScored',
@@ -146,29 +163,9 @@ export function mapEventInboxToRealtimeSignals(event: EventInboxRealtimeRow): Ma
     event.type.startsWith('Claim') ||
     event.type.startsWith('Company')
   ) {
-    const companyRef =
-      payload.company_ref && typeof payload.company_ref === 'object' && !Array.isArray(payload.company_ref)
-        ? (payload.company_ref as Record<string, unknown>)
-        : null;
-    const companyId =
-      extractOptionalText(payload.canonical_company_id) ??
-      extractOptionalText(companyRef?.canonical_company_id) ??
-      extractOptionalText(payload.companyId) ??
-      extractOptionalText(payload.company_id);
-    const leadId =
-      extractOptionalText(payload.lead_id) ??
-      extractOptionalText(payload.leadId) ??
-      (event.type === 'LeadQualified' || event.type === 'LeadQualifiedContactsRefreshed'
-        ? extractOptionalText(event.aggregateId)
-        : undefined);
     signals.push({
       type: 'enrichment.ready',
-      data: {
-        eventType: event.type,
-        refId,
-        ...(leadId ? { leadId } : {}),
-        ...(companyId ? { companyId } : {}),
-      },
+      data: {},
       coalesceKey: `enrich:${refId ?? event.type}`,
     });
   }
@@ -184,7 +181,7 @@ export function mapEventInboxToRealtimeSignals(event: EventInboxRealtimeRow): Ma
   if (NOTIFICATION_PRODUCING_EVENTS.has(event.type)) {
     signals.push({
       type: 'notification.created',
-      data: { eventType: event.type, refId },
+      data: {},
       coalesceKey: `notif:${refId ?? event.type}`,
     });
   }
@@ -599,20 +596,16 @@ export class RealtimeEventsService implements OnModuleDestroy {
             if (cursor.seenNotificationIds.has(notif.id)) continue;
             trackBoundedId(cursor.seenNotificationIds, notif.id);
 
-            if (notif.type === JOIN_NOTIFICATION || notif.type === PLANNER_RECOVERY_NOTIFICATION) {
-              // Send only an invalidation. HTTP rechecks the current recipient access.
-              if (notif.userId) this.refreshRecipient(workspaceId, notif.userId);
+            if (notif.userId) {
+              this.refreshRecipient(workspaceId, notif.userId);
               emitted += 1;
               continue;
             }
+            if (PERSONAL_NOTIFICATION_TYPES.has(notif.type)) continue;
             this.publish(
               workspaceId,
               'notification.created',
-              {
-                notificationId: notif.id,
-                eventType: notif.type,
-                refId: notif.refId ?? null,
-              },
+              {},
               { coalesceKey: `notif:${notif.refId ?? notif.type}` },
             );
             emitted += 1;
@@ -647,7 +640,8 @@ export class RealtimeEventsService implements OnModuleDestroy {
       type,
       workspaceId,
       occurredAt: new Date().toISOString(),
-      data,
+      // BFF 直推与跨进程桥接都只通知失效。详情页无标识时刷新当前线索，由 HTTP 重新鉴权。
+      data: type === 'enrichment.ready' || type === 'notification.created' ? {} : data,
     });
 
     const stale: ConnectedClient[] = [];

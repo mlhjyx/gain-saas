@@ -639,104 +639,74 @@ export class ChatReadRepository {
     aliases: ReadonlyArray<PeerAliasEntry>,
     rawSenders: ReadonlyArray<string>,
     phoneDigits?: string | null,
-  ): Promise<ChatConversationRow | null> {
-    if (aliases.length > 0) {
-      const kinds = aliases.map((a) => a.kind);
-      const values = aliases.map((a) => a.value);
-      const { rows: [byAlias] } = await this.database.query<ChatConversationRow>(`
-        SELECT conversation.id, conversation.channel_account_id, conversation.origin_channel_account_id,
-               conversation.chatwoot_conversation_id::text, conversation.inbox_id::text,
-               conversation.status, conversation.resource_version::text,
-               conversation.created_at, conversation.updated_at, conversation.last_message_at,
-               conversation.primary_participant_id, conversation.peer_push_name,
-               conversation.peer_masked_identifier, conversation.peer_stable_short_code,
-               conversation.last_message_direction, conversation.last_message_origin,
-               conversation.last_message_preview_cipher, conversation.last_message_media_kind,
-               conversation.last_inbound_at, conversation.last_outbound_at, conversation.has_delivery_issue
+    includePendingInbound = false,
+  ): Promise<ChatConversationRow | { id: null; chatwoot_conversation_id: string } | 'conflict' | null> {
+    const cleanSenders = [...new Set(rawSenders.map((s) => s.trim()).filter(Boolean))];
+    if (!aliases.length && !cleanSenders.length && !phoneDigits) return null;
+
+    // 同一快照按上游会话去重，命中两条即冲突。尚未投影的旧映射也参与核对，但不能据此放行手机同步。
+    const { rows } = await this.database.query<ChatConversationRow | { id: null; pending_id: string }>(`
+      WITH owners AS (
+        SELECT matched.chatwoot_conversation_id AS upstream_id
           FROM channels.chat_conversation_peer_aliases AS alias
-          JOIN channels.chat_conversations AS conversation
-            ON conversation.workspace_id = alias.workspace_id
-           AND conversation.id = alias.conversation_id
-           AND conversation.channel_account_id = alias.channel_account_id
-          JOIN channels.channel_accounts AS account
-            ON account.workspace_id = conversation.workspace_id
-           AND account.id = conversation.channel_account_id
-           AND account.unbound_at IS NULL
           JOIN unnest($3::text[], $4::text[]) AS target(alias_kind, alias_value)
             ON alias.alias_kind = target.alias_kind AND alias.alias_value = target.alias_value
-         WHERE alias.workspace_id = $1
-           AND alias.channel_account_id = $2
-           AND alias.active = true
-         ORDER BY COALESCE(conversation.last_message_at, conversation.updated_at) DESC, conversation.id DESC
-         LIMIT 1
-      `, [workspaceId, channelAccountId, kinds, values]);
-      if (byAlias) return byAlias;
-    }
-
-    const cleanSenders = [...new Set(rawSenders.map((s) => s.trim()).filter(Boolean))];
-    if (cleanSenders.length > 0) {
-      const { rows: [byPersonal] } = await this.database.query<ChatConversationRow>(`
-        SELECT conversation.id, conversation.channel_account_id, conversation.origin_channel_account_id,
-               conversation.chatwoot_conversation_id::text, conversation.inbox_id::text,
-               conversation.status, conversation.resource_version::text,
-               conversation.created_at, conversation.updated_at, conversation.last_message_at,
-               conversation.primary_participant_id, conversation.peer_push_name,
-               conversation.peer_masked_identifier, conversation.peer_stable_short_code,
-               conversation.last_message_direction, conversation.last_message_origin,
-               conversation.last_message_preview_cipher, conversation.last_message_media_kind,
-               conversation.last_inbound_at, conversation.last_outbound_at, conversation.has_delivery_issue
+          JOIN channels.chat_conversations AS matched
+            ON matched.workspace_id = alias.workspace_id
+           AND matched.channel_account_id = alias.channel_account_id
+           AND matched.id = alias.conversation_id
+         WHERE alias.workspace_id = $1 AND alias.channel_account_id = $2 AND alias.active = true
+        UNION
+        SELECT personal.chatwoot_conversation_id
           FROM channels.personal_conversations AS personal
-          JOIN channels.chat_conversations AS conversation
-            ON conversation.workspace_id = personal.workspace_id
-           AND conversation.channel_account_id = personal.channel_id
-           AND conversation.chatwoot_conversation_id = personal.chatwoot_conversation_id
-          JOIN channels.channel_accounts AS account
-            ON account.workspace_id = conversation.workspace_id
-           AND account.id = conversation.channel_account_id
-           AND account.unbound_at IS NULL
-         WHERE personal.workspace_id = $1
-           AND personal.channel_id = $2
-           AND personal.sender_identifier = ANY($3::text[])
-         ORDER BY COALESCE(conversation.last_message_at, conversation.updated_at) DESC, conversation.id DESC
-         LIMIT 1
-      `, [workspaceId, channelAccountId, cleanSenders]);
-      if (byPersonal) return byPersonal;
-    }
+         WHERE personal.workspace_id = $1 AND personal.channel_id = $2
+           AND (personal.sender_identifier = ANY($5::text[])
+                OR ($6::text IS NOT NULL AND personal.sender_identifier !~* '@lid$'
+                    AND regexp_replace(
+                      split_part(split_part(personal.sender_identifier, '@', 1), ':', 1),
+                      '[^0-9]', '', 'g'
+                    ) = $6))
+         LIMIT 2
+      )
+      SELECT ${CONVERSATION_RETURNING_COLUMNS}, owners.upstream_id::text AS pending_id
+        FROM owners
+        LEFT JOIN channels.chat_conversations AS conversation
+          ON conversation.workspace_id = $1 AND conversation.channel_account_id = $2
+         AND conversation.chatwoot_conversation_id = owners.upstream_id
+       WHERE EXISTS (
+         SELECT 1 FROM channels.channel_accounts AS account
+          WHERE account.workspace_id = $1 AND account.id = $2 AND account.unbound_at IS NULL
+       )
+    `, [workspaceId, channelAccountId, aliases.map((a) => a.kind), aliases.map((a) => a.value),
+      cleanSenders, phoneDigits || null]);
+    if (rows.length > 1) return 'conflict';
+    const owner = rows[0];
+    if (!owner) return null;
+    if (owner.id !== null) return owner;
+    // 入站携带旧标识时沿用唯一上游会话。尚未投影的旧记录不授予手机同步权限。
+    return includePendingInbound && owner.pending_id
+      ? { id: null, chatwoot_conversation_id: owner.pending_id }
+      : null;
+  }
 
-    if (phoneDigits) {
-      const { rows: [byDigits] } = await this.database.query<ChatConversationRow>(`
-        SELECT conversation.id, conversation.channel_account_id, conversation.origin_channel_account_id,
-               conversation.chatwoot_conversation_id::text, conversation.inbox_id::text,
-               conversation.status, conversation.resource_version::text,
-               conversation.created_at, conversation.updated_at, conversation.last_message_at,
-               conversation.primary_participant_id, conversation.peer_push_name,
-               conversation.peer_masked_identifier, conversation.peer_stable_short_code,
-               conversation.last_message_direction, conversation.last_message_origin,
-               conversation.last_message_preview_cipher, conversation.last_message_media_kind,
-               conversation.last_inbound_at, conversation.last_outbound_at, conversation.has_delivery_issue
-          FROM channels.personal_conversations AS personal
-          JOIN channels.chat_conversations AS conversation
-            ON conversation.workspace_id = personal.workspace_id
-           AND conversation.channel_account_id = personal.channel_id
-           AND conversation.chatwoot_conversation_id = personal.chatwoot_conversation_id
-          JOIN channels.channel_accounts AS account
-            ON account.workspace_id = conversation.workspace_id
-           AND account.id = conversation.channel_account_id
-           AND account.unbound_at IS NULL
-         WHERE personal.workspace_id = $1
-           AND personal.channel_id = $2
-           AND personal.sender_identifier !~* '@lid$'
-           AND regexp_replace(
-                 split_part(split_part(personal.sender_identifier, '@', 1), ':', 1),
-                 '[^0-9]', '', 'g'
-               ) = $3
-         ORDER BY COALESCE(conversation.last_message_at, conversation.updated_at) DESC, conversation.id DESC
-         LIMIT 1
-      `, [workspaceId, channelAccountId, phoneDigits]);
-      if (byDigits) return byDigits;
+  private async savePeerAliases(
+    client: PoolClient,
+    workspaceId: string,
+    conversation: ChatConversationRow,
+    aliases: ReadonlyArray<PeerAliasEntry> = [],
+  ): Promise<void> {
+    for (const alias of aliases) {
+      // 上游请求期间归属可能变化。仅允许刷新同一会话，或接替更换 Inbox 时已停用的别名。
+      const result = await client.query(`
+        INSERT INTO channels.chat_conversation_peer_aliases AS existing
+          (workspace_id, channel_account_id, conversation_id, alias_kind, alias_value, active)
+        VALUES ($1, $2, $3, $4, $5, true)
+        ON CONFLICT (workspace_id, channel_account_id, alias_kind, alias_value) DO UPDATE
+          SET active = true, conversation_id = EXCLUDED.conversation_id, updated_at = now()
+        WHERE NOT existing.active OR existing.conversation_id = EXCLUDED.conversation_id
+      `, [workspaceId, conversation.channel_account_id, conversation.id, alias.kind, alias.value]);
+      if (result.rowCount !== 1) throw new Error('CHAT_PEER_ALIAS_CONFLICT');
     }
-
-    return null;
   }
 
   /**
@@ -803,15 +773,10 @@ export class ChatReadRepository {
       }
       if (!resolvedAccountId) return null;
 
-      await client.query(`
-        INSERT INTO channels.personal_conversations
-          (workspace_id, channel_id, sender_identifier, chatwoot_contact_id, chatwoot_conversation_id)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (workspace_id, channel_id, sender_identifier) DO UPDATE
-          SET chatwoot_contact_id = EXCLUDED.chatwoot_contact_id,
-              chatwoot_conversation_id = EXCLUDED.chatwoot_conversation_id,
-              updated_at = now()
-      `, [input.workspaceId, resolvedAccountId, input.sender, input.chatwootContactId, input.chatwootConversationId]);
+      await this.savePersonalConversation({
+        workspaceId: input.workspaceId, channelId: resolvedAccountId, sender: input.sender,
+        chatwootContactId: input.chatwootContactId, chatwootConversationId: input.chatwootConversationId,
+      }, client);
 
       const { rows: [participant] } = await client.query<{ id: string }>(`
         INSERT INTO channels.chat_participants
@@ -904,17 +869,7 @@ export class ChatReadRepository {
       ]);
       if (!conversation) throw new Error('CHAT_CONVERSATION_UPSERT_FAILED');
 
-      for (const alias of input.aliases ?? []) {
-        await client.query(`
-          INSERT INTO channels.chat_conversation_peer_aliases
-            (workspace_id, channel_account_id, conversation_id, alias_kind, alias_value, active)
-          VALUES ($1, $2, $3, $4, $5, true)
-          ON CONFLICT (workspace_id, channel_account_id, alias_kind, alias_value) DO UPDATE
-            SET conversation_id = EXCLUDED.conversation_id,
-                active = true,
-                updated_at = now()
-        `, [input.workspaceId, resolvedAccountId, conversation.id, alias.kind, alias.value]);
-      }
+      await this.savePeerAliases(client, input.workspaceId, conversation, input.aliases);
 
       const placeholderJson = input.mediaPlaceholders && input.mediaPlaceholders.length > 0
         ? JSON.stringify(input.mediaPlaceholders)
@@ -1035,17 +990,7 @@ export class ChatReadRepository {
       ]);
       if (!conv) return null;
 
-      for (const alias of input.aliases ?? []) {
-        await client.query(`
-          INSERT INTO channels.chat_conversation_peer_aliases
-            (workspace_id, channel_account_id, conversation_id, alias_kind, alias_value, active)
-          VALUES ($1, $2, $3, $4, $5, true)
-          ON CONFLICT (workspace_id, channel_account_id, alias_kind, alias_value) DO UPDATE
-            SET conversation_id = EXCLUDED.conversation_id,
-                active = true,
-                updated_at = now()
-        `, [input.workspaceId, conv.channel_account_id, conv.id, alias.kind, alias.value]);
-      }
+      await this.savePeerAliases(client, input.workspaceId, conv, input.aliases);
 
       const placeholderJson = input.mediaPlaceholders && input.mediaPlaceholders.length > 0
         ? JSON.stringify(input.mediaPlaceholders)
@@ -2187,17 +2132,17 @@ export class ChatReadRepository {
   async savePersonalConversation(input: {
     workspaceId: string; channelId: string; sender: string;
     chatwootContactId: number; chatwootConversationId: number;
-  }): Promise<void> {
-    await this.database.query(`
-      INSERT INTO channels.personal_conversations
+  }, client: Pick<ChannelDatabase, 'query'> = this.database): Promise<void> {
+    const result = await client.query(`
+      INSERT INTO channels.personal_conversations AS existing
         (workspace_id, channel_id, sender_identifier, chatwoot_contact_id, chatwoot_conversation_id)
       VALUES ($1, $2, $3, $4, $5)
       ON CONFLICT (workspace_id, channel_id, sender_identifier) DO UPDATE
-        SET chatwoot_contact_id = EXCLUDED.chatwoot_contact_id,
-            chatwoot_conversation_id = EXCLUDED.chatwoot_conversation_id,
-            updated_at = now()
+        SET chatwoot_contact_id = EXCLUDED.chatwoot_contact_id, updated_at = now()
+      WHERE existing.chatwoot_conversation_id = EXCLUDED.chatwoot_conversation_id
     `, [input.workspaceId, input.channelId, input.sender,
       input.chatwootContactId, input.chatwootConversationId]);
+    if (result.rowCount !== 1) throw new Error('CHAT_PEER_ALIAS_CONFLICT');
   }
 
   async getConversationStatus(workspaceId: string, conversationId: string): Promise<string | null> {
