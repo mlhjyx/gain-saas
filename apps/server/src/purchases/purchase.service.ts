@@ -396,6 +396,9 @@ export class PurchaseService {
           where: {
             workspaceId,
             id: { in: input.existingSourceIds },
+            origin: 'chat',
+            kind: 'whatsapp',
+            threadId: input.conversationId,
             sellerCompanyId,
           },
         });
@@ -475,6 +478,12 @@ export class PurchaseService {
         },
       });
       if (!project) missing();
+      if (
+        (project.buyer && project.buyer.sellerCompanyId !== project.sellerCompanyId) ||
+        project.links.some((link) => link.source.sellerCompanyId !== project.sellerCompanyId)
+      ) {
+        conflict('PURCHASE_SELLER_CHANGED', '请核对项目的卖家和来源');
+      }
       const activeOwner =
         project.owner?.status === 'active' && project.owner.user.status === 'active'
           ? project.ownerMembershipId

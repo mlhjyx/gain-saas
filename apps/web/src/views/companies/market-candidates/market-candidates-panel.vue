@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } from "vue";
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch, type SetupContext } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
+import { Modal } from "ant-design-vue";
 import { feedback } from "#/feedback";
 import { $t } from "#/locales";
 import { formatDateTime } from '@gain-saas/shared';
@@ -66,12 +67,45 @@ const {
   latest,
 } = state;
 const root = ref<HTMLElement | null>(null);
+const feedbackHost = ref<HTMLElement | null>(null);
 let feedbackFocus: HTMLElement | null = null,
   detailFocus: HTMLElement | null = null;
+function PanelShell(
+  shellProps: { hidden?: boolean; inline?: boolean; onCancel?: () => void },
+  { slots }: SetupContext,
+) {
+  if (shellProps.inline) {
+    return slots.default?.();
+  }
+  return h(
+    Modal,
+    {
+      open: !shellProps.hidden,
+      footer: null,
+      closable: false,
+      maskClosable: false,
+      keyboard: false,
+      centered: true,
+      destroyOnClose: false,
+      forceRender: true,
+      zIndex: 1200,
+      width: "min(1200px, calc(100vw - 48px))",
+      bodyStyle: { padding: "0" },
+      wrapProps: { role: "presentation" },
+      focusTriggerAfterClose: false,
+      onCancel: shellProps.onCancel,
+    },
+    slots,
+  );
+}
+PanelShell.props = ["inline", "hidden", "onCancel"];
+function activeFeedbackDialog(): HTMLElement | null {
+  return feedbackHost.value?.querySelector<HTMLElement>('[data-gs="mc-feedback-dialog"]') ?? null;
+}
 async function returnFocus(trigger: HTMLElement | null) {
   await nextTick();
   if (trigger?.isConnected && root.value?.contains(trigger)) trigger.focus();
-  else if (!props.inline) root.value?.querySelector<HTMLElement>('[data-testid="mc-close"]')?.focus();
+  else if (!props.inline) root.value?.querySelector<HTMLElement>('[data-gs="mc-close"]')?.focus();
 }
 function openFeedback(
   candidate: import("#/api/market-candidates").Candidate,
@@ -87,32 +121,71 @@ async function openDetail(
   detailFocus = trigger;
   activeCandidate.value = candidate;
   await nextTick();
-  root.value?.querySelector<HTMLElement>('[data-testid="mc-detail"]')?.focus();
+  root.value?.querySelector<HTMLElement>('[data-gs="mc-detail"]')?.focus();
 }
 function closeDetail() {
   activeCandidate.value = null;
   void returnFocus(detailFocus);
 }
+function focusModalInitial() {
+  if (props.inline || props.hidden || feedbackCandidate.value || leaveConfirmOpen.value || state.confirmDialogOpen.value) return;
+  const target = root.value?.querySelector<HTMLElement>('[data-gs="mc-close"]');
+  if (target && !root.value?.contains(globalThis.document.activeElement)) {
+    target.focus();
+  }
+}
+function scheduleFocus(fn: () => void) {
+  const raf = globalThis.requestAnimationFrame;
+  void nextTick(() => {
+    fn();
+    void nextTick(() => {
+      fn();
+      if (raf) {
+        raf(() => {
+          fn();
+          raf(() => fn());
+        });
+      }
+    });
+  });
+}
+watch(root, (el) => {
+  if (el && !props.inline && !props.hidden) scheduleFocus(focusModalInitial);
+}, { flush: "post" });
 watch(feedbackCandidate, (value, previous) => {
-  if (previous && !value) void returnFocus(feedbackFocus);
-});
+  if (previous && !value) {
+    void returnFocus(feedbackFocus);
+    return;
+  }
+  if (value && !previous) {
+    scheduleFocus(() => {
+      if (feedbackCandidate.value && !leaveConfirmOpen.value && !state.confirmDialogOpen.value) {
+        restoreFocus();
+      }
+    });
+  }
+}, { flush: "post" });
 watch(
   () => props.hidden,
-  async (hidden) => {
+  (hidden) => {
     if (props.inline || hidden) return;
-    await nextTick();
-    if (recoveryTrigger?.isConnected) recoveryTrigger.focus();
-    else root.value?.querySelector<HTMLElement>('[data-testid="mc-recover-facts"]')?.focus();
+    scheduleFocus(() => {
+      if (props.inline || props.hidden || feedbackCandidate.value) return;
+      if (recoveryTrigger?.isConnected) recoveryTrigger.focus();
+      else root.value?.querySelector<HTMLElement>('[data-gs="mc-recover-facts"]')?.focus();
+    });
   },
+  { flush: "post" },
 );
 watch([loading, busy, historyBusy, feedbackBusy, feedbackCandidate, activeCandidate, () => props.hidden], async () => {
-  if (props.inline || props.hidden || leaveConfirmOpen.value) return;
+  if (leaveConfirmOpen.value || state.confirmDialogOpen.value) return;
+  if (props.inline && !feedbackCandidate.value) return;
+  if (!props.inline && props.hidden) return;
   await nextTick();
-  const modal =
-    root.value?.querySelector<HTMLElement>('[data-testid="mc-feedback-dialog"]') ?? root.value;
+  const modal = (feedbackCandidate.value ? activeFeedbackDialog() : null) ?? (props.inline ? null : root.value);
   if (modal && !modal.contains(globalThis.document.activeElement)) {
     const control = modal.querySelector<HTMLElement>(
-      "button:not([disabled]),select:not([disabled]),textarea:not([disabled])",
+      "button:not([disabled]),select:not([disabled]),textarea:not([disabled]),input:not([disabled])",
     );
     (control ?? modal).focus();
   }
@@ -182,9 +255,7 @@ async function cancelFeedback() {
   await returnFocus(feedbackFocus);
 }
 function focusBoundary() {
-  return feedbackCandidate.value
-    ? root.value?.querySelector<HTMLElement>('[data-testid="mc-feedback-dialog"]')
-    : root.value;
+  return feedbackCandidate.value ? activeFeedbackDialog() : root.value;
 }
 function restoreFocus() {
   const boundary = focusBoundary();
@@ -202,6 +273,15 @@ function focusout(event: FocusEvent) {
   if (boundary && related instanceof Node && boundary.contains(related)) return;
   void nextTick(() => {
     if (!props.inline && !props.hidden && !leaveConfirmOpen.value && !state.confirmDialogOpen.value) restoreFocus();
+  });
+}
+function feedbackFocusout(event: FocusEvent) {
+  if (!feedbackCandidate.value || leaveConfirmOpen.value || state.confirmDialogOpen.value) return;
+  const related = event.relatedTarget;
+  const boundary = activeFeedbackDialog();
+  if (boundary && related instanceof Node && boundary.contains(related)) return;
+  void nextTick(() => {
+    if (feedbackCandidate.value && !leaveConfirmOpen.value && !state.confirmDialogOpen.value) restoreFocus();
   });
 }
 function keydown(event: KeyboardEvent) {
@@ -239,21 +319,20 @@ function beforeUnload(event: BeforeUnloadEvent) {
   }
 }
 onBeforeRouteLeave(() => confirmLeave());
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener("beforeunload", beforeUnload);
-  if (!props.inline) {
-    await nextTick();
-    root.value?.querySelector<HTMLElement>('[data-testid="mc-close"]')?.focus();
+  if (!props.inline && !props.hidden) {
+    scheduleFocus(focusModalInitial);
   }
 });
 onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 </script>
 <template>
-  <Teleport to="body" :disabled="Boolean(inline)"
-    ><div
-      v-show="!hidden"
-      :class="inline ? 'mc-inline-wrap' : 'mc-overlay'"
-      :inert="hidden"
+  <PanelShell :inline="Boolean(inline)" :hidden="Boolean(hidden)" @cancel="close">
+    <div
+      v-show="inline ? !hidden : true"
+      :class="inline ? 'mc-inline-wrap' : 'mc-modal-shell'"
+      :inert="hidden || undefined"
       :aria-hidden="hidden ? 'true' : undefined"
       @focusout="focusout"
       @keydown="keydown"
@@ -264,7 +343,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         :role="inline ? undefined : 'dialog'"
         :aria-modal="inline ? undefined : (hidden ? 'false' : 'true')"
         :aria-label="$t('gainos.marketCandidates.title')"
-        :data-testid="inline ? 'mc-panel-inline' : 'mc-panel'"
+        :data-gs="inline ? 'mc-panel-inline' : 'mc-panel'"
         tabindex="-1"
       >
         <header v-if="!inline" class="mc-panel-head">
@@ -272,7 +351,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             <h2>{{ $t("gainos.marketCandidates.title") }}</h2>
             <p>{{ companyName }}</p>
           </div>
-          <button type="button" data-testid="mc-close" @click="close">
+          <button type="button" data-gs="mc-close" @click="close">
             {{ $t("gainos.marketCandidates.close") }}
           </button>
         </header>
@@ -280,7 +359,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         <div class="mc-tools">
           <button
             type="button"
-            data-testid="mc-refresh"
+            data-gs="mc-refresh"
             :disabled="loading || busy || feedbackBusy"
             @click="state.refresh"
           >
@@ -288,39 +367,39 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           ><button
             v-if="doc"
             type="button"
-            data-testid="mc-history"
+            data-gs="mc-history"
             :disabled="historyBusy || busy"
             @click="state.history()"
           >
             {{ $t("gainos.marketCandidates.history") }}</button
-          ><span v-if="doc" data-testid="mc-revision-label">{{
+          ><span v-if="doc" data-gs="mc-revision-label">{{
             $t("gainos.marketCandidates.revisionLabel", { revision: doc.revision })
           }}</span
-          ><span v-if="historical" data-testid="mc-historical" class="mc-pill">{{
+          ><span v-if="historical" data-gs="mc-historical" class="mc-pill">{{
             $t("gainos.marketCandidates.historical")
           }}</span>
         </div>
         <p v-if="volatile" class="mc-warning" role="status">
           {{ $t("gainos.marketCandidates.volatileNotice") }}
         </p>
-        <section v-if="error" class="mc-error" data-testid="mc-error" role="alert">
+        <section v-if="error" class="mc-error" data-gs="mc-error" role="alert">
           <p>{{ error }}</p>
-          <p v-if="errorWhy" data-testid="mc-error-why">{{ errorWhy }}</p>
-          <p v-if="errorNext" data-testid="mc-error-next">{{ errorNext }}</p>
+          <p v-if="errorWhy" data-gs="mc-error-why">{{ errorWhy }}</p>
+          <p v-if="errorNext" data-gs="mc-error-next">{{ errorNext }}</p>
         </section>
-        <section v-if="recoveryAvailable" class="mc-recovery" data-testid="mc-recovery">
+        <section v-if="recoveryAvailable" class="mc-recovery" data-gs="mc-recovery">
           <p>{{ $t("gainos.marketCandidates.recoveryHint") }}</p>
-          <button type="button" data-testid="mc-recover-facts" :disabled="busy || feedbackBusy || historyBusy" @click="requestRecovery('facts', $event)">
+          <button type="button" data-gs="mc-recover-facts" :disabled="busy || feedbackBusy || historyBusy" @click="requestRecovery('facts', $event)">
             {{ $t("gainos.marketCandidates.recoveryFacts") }}</button
-          ><button type="button" data-testid="mc-recover-documents" :disabled="busy || feedbackBusy || historyBusy" @click="requestRecovery('documents', $event)">
+          ><button type="button" data-gs="mc-recover-documents" :disabled="busy || feedbackBusy || historyBusy" @click="requestRecovery('documents', $event)">
             {{ $t("gainos.marketCandidates.recoveryDocuments") }}</button
-          ><button type="button" data-testid="mc-recover-preview" :disabled="busy || previewBusy || writeDenied" @click="state.runPreview()">
+          ><button type="button" data-gs="mc-recover-preview" :disabled="busy || previewBusy || writeDenied" @click="state.runPreview()">
             {{ previewBusy ? $t("gainos.marketCandidates.previewing") : $t("gainos.marketCandidates.previewWithPending") }}
           </button>
         </section>
-        <p v-if="notice" data-testid="mc-notice" role="status">{{ notice }}</p>
+        <p v-if="notice" data-gs="mc-notice" role="status">{{ notice }}</p>
         <p v-if="loading" role="status">{{ $t("gainos.marketCandidates.loading") }}</p>
-        <details v-if="receipt" data-testid="mc-receipt">
+        <details v-if="receipt" data-gs="mc-receipt">
           <summary>{{ $t("gainos.marketCandidates.feedbackTitle") }}</summary>
           <p>
             {{
@@ -346,7 +425,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           <div>
             <p
               v-if="generation"
-              data-testid="mc-phase"
+              data-gs="mc-phase"
               :data-phase="generation.phase"
               role="status"
             >
@@ -359,7 +438,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
                   generation.phase === 'FAILED' ||
                   generation.phase === 'NOT_APPLIED')
               "
-              data-testid="mc-generation-reason"
+              data-gs="mc-generation-reason"
             >
               {{ $t("gainos.marketCandidates.reason") }}:
               {{
@@ -371,7 +450,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             <p v-if="generation?.phase === 'RESULT_UNKNOWN'">
               {{ $t("gainos.marketCandidates.refreshPending") }}
             </p>
-            <p v-if="generation?.set" class="mc-reference" data-testid="mc-initial-reference">
+            <p v-if="generation?.set" class="mc-reference" data-gs="mc-initial-reference">
               {{ $t("gainos.marketCandidates.initialReference") }}:
               {{
                 $t("gainos.marketCandidates.revisionLabel", { revision: generation.set.revision })
@@ -382,21 +461,21 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             <button
               v-if="canStartNew"
               type="button"
-              data-testid="mc-new-intent"
+              data-gs="mc-new-intent"
               @click="state.newIntent"
             >
               {{ $t("gainos.marketCandidates.newIntent") }}</button
             ><button
               v-if="!pending?.generationId"
               type="button"
-              data-testid="mc-prepare"
+              data-gs="mc-prepare"
               :disabled="busy || writeDenied"
               @click="state.prepare"
             >
               {{ $t("gainos.marketCandidates.prepare") }}</button
             ><button
               type="button"
-              data-testid="mc-preview-btn"
+              data-gs="mc-preview-btn"
               :disabled="busy || previewBusy || writeDenied"
               @click="state.runPreview()"
             >
@@ -405,7 +484,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               v-if="generation?.phase === 'PREPARED'"
               type="button"
               class="mc-primary"
-              data-testid="mc-execute"
+              data-gs="mc-execute"
               :disabled="busy || !canExecute"
               @click="state.execute"
             >
@@ -413,7 +492,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             ><button
               v-if="pending?.generationId"
               type="button"
-              data-testid="mc-query"
+              data-gs="mc-query"
               :disabled="busy"
               @click="state.query()"
             >
@@ -421,7 +500,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             ><button
               v-if="pending?.generationId"
               type="button"
-              data-testid="mc-recover"
+              data-gs="mc-recover"
               :disabled="busy || writeDenied"
               @click="state.query(true)"
             >
@@ -430,18 +509,18 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           </div>
           <p>{{ $t("gainos.marketCandidates.prepareHint") }}</p>
           <p v-if="writeDenied">{{ $t("gainos.marketCandidates.blockedHint") }}</p>
-          <p v-if="previewError" class="mc-error" data-testid="mc-preview-error" role="alert">
+          <p v-if="previewError" class="mc-error" data-gs="mc-preview-error" role="alert">
             {{ previewError }}
           </p>
         </section>
         <section
           v-if="previewResult"
           class="mc-generation"
-          data-testid="mc-preview-result"
+          data-gs="mc-preview-result"
         >
           <div class="mc-panel-head">
             <div>
-              <strong data-testid="mc-preview-banner">
+              <strong data-gs="mc-preview-banner">
                 {{ $t("gainos.marketCandidates.previewNoSaveNoSend") }}
               </strong>
               <p class="mc-description">
@@ -457,20 +536,20 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
                 </template>
               </p>
             </div>
-            <button type="button" data-testid="mc-preview-close" @click="state.clearPreview()">
+            <button type="button" data-gs="mc-preview-close" @click="state.clearPreview()">
               {{ $t("gainos.marketCandidates.close") }}
             </button>
           </div>
           <ul
             v-if="Array.isArray(previewResult.draft?.candidates) && previewResult.draft.candidates.length > 0"
             class="mc-cards"
-            data-testid="mc-preview-cards"
+            data-gs="mc-preview-cards"
           >
             <li
               v-for="(item, idx) in previewResult.draft.candidates"
               :key="item.candidateId || idx"
               class="mc-b4"
-              data-testid="mc-preview-card"
+              data-gs="mc-preview-card"
             >
               <h4>
                 {{
@@ -493,7 +572,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         </section>
         <section
           v-if="!loading && latest?.status === 'NOT_ANALYZED'"
-          data-testid="mc-not-analyzed"
+          data-gs="mc-not-analyzed"
           class="mc-empty"
         >
           <h3>
@@ -518,7 +597,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         <section
           v-if="doc?.generationOutcome === 'COMPLETED_EMPTY'"
           class="mc-empty"
-          data-testid="mc-empty"
+          data-gs="mc-empty"
         >
           <h3>{{ $t("gainos.marketCandidates.emptyResult") }}</h3>
           <p>{{ $t("gainos.marketCandidates.emptyResultHint") }}</p>
@@ -556,13 +635,13 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             @close="closeDetail"
           />
         </div>
-        <section data-testid="mc-b4" class="mc-b4">
+        <section data-gs="mc-b4" class="mc-b4">
           <h3>{{ $t("gainos.marketCandidates.b4Title") }}</h3>
           <p>{{ $t("gainos.marketCandidates.b4Boundary") }}</p>
         </section>
         <section
           v-if="ownDraft && !feedbackCandidate"
-          data-testid="mc-held-draft"
+          data-gs="mc-held-draft"
           class="mc-generation"
         >
           <h3>{{ $t("gainos.marketCandidates.heldDraft") }}</h3>
@@ -583,61 +662,72 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           <button
             v-if="canResumeDraft"
             type="button"
-            data-testid="mc-resume-draft"
+            data-gs="mc-resume-draft"
             @click="state.resumeOwnDraft"
           >
             {{ $t("gainos.marketCandidates.resumeDraft") }}
           </button>
         </section>
-        <FeedbackDialog
-          v-if="feedbackCandidate"
-          :candidate="feedbackCandidate"
-          :revision="feedbackRevision"
-          :busy="feedbackBusy"
-          :error="feedbackError"
-          :error-why="feedbackWhy"
-          :error-next="feedbackNext"
-          :frozen="frozen"
-          :denied="reviewDenied || state.readDenied.value"
-          :known-refusal="feedbackFailure === 'KNOWN'"
-          :unknown-outcome="feedbackFailure === 'UNKNOWN'"
-          :current="feedbackCurrent"
-          :current-revision="feedbackCurrentRevision"
-          :checked="feedbackChecked"
-          :checking="feedbackChecking"
-          :initial-draft="ownDraft"
-          @submit="state.saveFeedback"
-          @cancel="cancelFeedback"
-          @dirty="draftDirty = $event"
-          @draft="state.ownDraftChanged"
-          @check="state.checkFeedbackCurrent"
-          @redecide="state.redecideFeedback"
-        />
-      </section></div
-  ></Teleport>
+      </section>
+    </div>
+  </PanelShell>
+  <Modal
+    :open="Boolean(feedbackCandidate)"
+    :footer="null"
+    :closable="false"
+    :mask-closable="false"
+    :keyboard="!feedbackBusy"
+    :centered="true"
+    :destroy-on-close="true"
+    :z-index="1250"
+    :width="'min(700px, calc(100vw - 32px))'"
+    :body-style="{ padding: '0' }"
+    :wrap-props="{ role: 'presentation' }"
+    :focus-trigger-after-close="false"
+    @cancel="cancelFeedback"
+  >
+    <div ref="feedbackHost" class="mc-feedback-host" @focusout="feedbackFocusout">
+      <FeedbackDialog
+        v-if="feedbackCandidate"
+        :candidate="feedbackCandidate"
+        :revision="feedbackRevision"
+        :busy="feedbackBusy"
+        :error="feedbackError"
+        :error-why="feedbackWhy"
+        :error-next="feedbackNext"
+        :frozen="frozen"
+        :denied="reviewDenied || state.readDenied.value"
+        :known-refusal="feedbackFailure === 'KNOWN'"
+        :unknown-outcome="feedbackFailure === 'UNKNOWN'"
+        :current="feedbackCurrent"
+        :current-revision="feedbackCurrentRevision"
+        :checked="feedbackChecked"
+        :checking="feedbackChecking"
+        :initial-draft="ownDraft"
+        @submit="state.saveFeedback"
+        @cancel="cancelFeedback"
+        @dirty="draftDirty = $event"
+        @draft="state.ownDraftChanged"
+        @check="state.checkFeedbackCurrent"
+        @redecide="state.redecideFeedback"
+      />
+    </div>
+  </Modal>
 </template>
 <style>
-.mc-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 1200;
-  background: var(--gs-mask);
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  padding: 24px;
+.mc-modal-shell {
+  width: 100%;
+  min-width: 0;
 }
 .mc-panel {
   position: relative;
+  container-type: inline-size;
   background: var(--gs-surface);
   color: var(--gs-fg);
-  border: 1px solid var(--gs-border-strong);
-  border-radius: 20px;
-  box-shadow: var(--gs-shadow-modal);
-  width: min(1200px, 100%);
-  max-height: calc(100dvh - 48px);
+  width: 100%;
+  max-height: calc(100dvh - 112px);
   overflow: auto;
-  padding: 24px;
+  padding: 4px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -679,11 +769,16 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 .mc-panel button,
 .mc-panel select,
 .mc-panel input,
-.mc-panel textarea {
+.mc-panel textarea,
+.mc-feedback-dialog button,
+.mc-feedback-dialog select,
+.mc-feedback-dialog input,
+.mc-feedback-dialog textarea {
   font: inherit;
   color: inherit;
 }
-.mc-panel button {
+.mc-panel button,
+.mc-feedback-dialog button {
   min-height: 40px;
   border: 1px solid var(--gs-border-strong);
   border-radius: 8px;
@@ -691,18 +786,23 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
   background: var(--gs-surface);
   cursor: pointer;
 }
-.mc-panel button:disabled {
+.mc-panel button:disabled,
+.mc-feedback-dialog button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 .mc-panel button:focus-visible,
 .mc-panel summary:focus-visible,
 .mc-panel textarea:focus-visible,
-.mc-panel select:focus-visible {
+.mc-panel select:focus-visible,
+.mc-feedback-dialog button:focus-visible,
+.mc-feedback-dialog textarea:focus-visible,
+.mc-feedback-dialog select:focus-visible {
   outline: 3px solid var(--gs-accent-strong);
   outline-offset: 3px;
 }
-.mc-panel .mc-primary {
+.mc-panel .mc-primary,
+.mc-feedback-dialog .mc-primary {
   color: var(--gs-accent-cta-fg);
   background: var(--gs-accent-cta);
   border-color: var(--gs-accent-cta);
@@ -711,11 +811,13 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
   font-size: 24px;
   font-weight: 700;
 }
-.mc-panel h3 {
+.mc-panel h3,
+.mc-feedback-dialog h3 {
   font-size: 18px;
   font-weight: 650;
 }
-.mc-panel h4 {
+.mc-panel h4,
+.mc-feedback-dialog h4 {
   font-size: 15px;
   font-weight: 650;
 }
@@ -828,24 +930,22 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 .mc-warning {
   color: var(--gs-warn);
 }
+.mc-feedback-host {
+  width: 100%;
+  min-width: 0;
+}
 .mc-feedback-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 1250;
-  background: var(--gs-mask);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
+  display: block;
 }
 .mc-feedback-dialog {
+  container-type: inline-size;
   background: var(--gs-surface);
-  border: 1px solid var(--gs-border-strong);
-  border-radius: 16px;
-  padding: 24px;
-  max-height: calc(100dvh - 40px);
+  color: var(--gs-fg);
+  max-height: calc(100dvh - 112px);
   overflow: auto;
-  width: min(700px, 100%);
+  width: 100%;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 .mc-feedback-dialog label {
   display: grid;
@@ -880,33 +980,12 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
   font-size: 13px;
   color: var(--gs-fg-muted);
 }
-@media (max-width: 760px) {
-  .mc-overlay {
-    padding: 0;
-  }
-  .mc-panel {
-    width: 100%;
-    height: 100dvh;
-    max-height: 100dvh;
-    border-radius: 0;
-    padding: 16px;
-  }
-  .mc-panel--inline {
-    height: auto;
-    max-height: none;
-    padding: 0;
-  }
+@container (max-width: 760px) {
   .mc-layout--detail {
     grid-template-columns: 1fr;
   }
   .mc-corrections {
     grid-template-columns: 1fr;
-  }
-  .mc-feedback-mask {
-    padding: 8px;
-  }
-  .mc-feedback-dialog {
-    padding: 16px;
   }
   .mc-tools {
     gap: 8px;

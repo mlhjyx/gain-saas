@@ -142,28 +142,9 @@
 
 ## 六、发出后的管理接口
 
-✅ 文档写明支持，❌ 文档写明不支持，— 文档未列出该平台。
+供应商快照列出状态查询和失败重试。GainOS 对提交结果不明的任务只核对原请求，禁止重发。逐条远程删除仅用于 Facebook Page 和 X，须实测多 Page 定位、已不存在的返回值和 X 扣费。Instagram、TikTok 由用户在平台删除并在站内确认，私密作品可能没有公开地址。
 
-| 功能 | 接口 | Facebook | Instagram | TikTok | X |
-|---|---|---|---|---|---|
-| 查发布结果 | `GET /api/uploadposts/status` | ✅ | ✅ | ✅ | ✅ |
-| 失败重试（不重传素材） | `POST /api/uploadposts/posts/retry` | ✅ | ✅ | ✅ | ✅ |
-| 改已发帖子 | `POST /api/uploadposts/posts/edit` | ✅ 正文 | ❌ | ❌ | ✅ 正文 |
-| 从平台删除 | `POST /api/uploadposts/posts/unpublish` | ✅ | ❌（参数枚举里没有） | ❌ | ✅ |
-| 转发 | `POST /api/uploadposts/posts/repost` | — | — | — | ✅ |
-| 读评论 | `GET /api/uploadposts/comments` | ✅ | ✅ | ✅ 需重新授权 | ✅ 经提及接口 |
-| 发评论、回复 | `POST /api/uploadposts/comments/create` | ✅ | ✅ 仅回复和自己帖子下的评论 | ✅ 需重新授权 | ✅ 链接会被删 |
-| 公开回复评论 | `POST /api/uploadposts/comments/public-reply` | 文档未写平台范围 | 同左 | 同左 | 同左 |
-| 评论私信回复 | `POST /api/uploadposts/comments/reply` | — | ✅ 7 天内的评论 | — | — |
-| 删除评论 | `/api/uploadposts/comments/delete` | ✅ | ✅ | ✅ 只能删自己写的 | ✅ 只能删自己的回复 |
-| 隐藏、点赞、置顶评论 | `POST /api/uploadposts/comments/action` | ✅ | ✅ | ✅ | ✅ 点赞；隐藏需重新授权 |
-| 帖子数据 | `GET /api/uploadposts/post-analytics`（每 5 分钟 100 次） | ✅ | ✅ | ✅ | ✅ 只限自己的帖子 |
-| Page 深度数据 | `GET /api/uploadposts/facebook/insights` | ✅ | — | — | — |
-| 最近帖子列表 | `GET /api/uploadposts/media` | ✅ | ✅ | ✅ | ✅ |
-| 私信 | `POST /api/uploadposts/dms/send` | ✅ Messenger，12-11 前授权的需重连 | ✅ | — | — |
-| X 提及、搜索、数据 | `GET /api/uploadposts/x/mentions`、`/x/read/{kind}` | — | — | — | ✅ 按量计费 |
-
-接口范围取自上述 OpenAPI。另见[私信说明](https://docs.upload-post.com/api/direct-messages)。
+编辑、转发、评论、分析和[私信](https://docs.upload-post.com/api/direct-messages)按第一节快照查阅，不视为产品已开放。保留授权与成本风险。TikTok 评论、X 隐藏评论及旧 Messenger 授权可能需要重连，Instagram 评论转私信有七天窗口，X 回复可能丢链接，读取和搜索可能按量收费。
 
 ## 七、项目接入与待核对项
 

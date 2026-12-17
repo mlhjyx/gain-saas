@@ -112,6 +112,7 @@ export type PersonalWhatsappMediaRetryInput = {
   accountId: string;
   generation: number;
   messageId: string;
+  retrySenderFp: string;
   workspaceId?: string;
   channelId?: string;
 };
@@ -332,10 +333,11 @@ export class PersonalWhatsappBridgeClient {
       accountId: input.accountId,
       generation: input.generation,
       messageId: input.messageId,
+      retrySenderFp: input.retrySenderFp,
     };
     let response: Response;
     try {
-      response = await this.signedFetch('/v1/messages/media-retry', 'POST', payload);
+      response = await this.signedFetch('/v2/messages/media-retry', 'POST', payload);
     } catch {
       return { status: 'failed', httpStatus: 503, errorCode: 'PERSONAL_WHATSAPP_BRIDGE_UNAVAILABLE' };
     }
@@ -350,7 +352,7 @@ export class PersonalWhatsappBridgeClient {
       return { status: 'failed', httpStatus: 401, errorCode: parsedCode ?? 'PERSONAL_WHATSAPP_BRIDGE_UNAUTHORIZED' };
     }
     if (response.status === 404) {
-      return { status: 'failed', httpStatus: 404, errorCode: parsedCode ?? 'MEDIA_RETRY_CACHE_MISS' };
+      return { status: 'failed', httpStatus: 404, errorCode: parsedCode ?? 'MEDIA_RETRY_BRIDGE_UNAVAILABLE' };
     }
     if (response.status === 409) {
       return { status: 'failed', httpStatus: 409, errorCode: parsedCode ?? 'SESSION_RECONNECT_REQUIRED' };
@@ -365,6 +367,7 @@ export class PersonalWhatsappBridgeClient {
     const rawAttachment = data.attachment;
     if (
       data.status !== 'downloaded'
+      || data.retrySenderFp !== input.retrySenderFp
       || !rawAttachment
       || typeof rawAttachment !== 'object'
       || Array.isArray(rawAttachment)

@@ -28,7 +28,7 @@ import { Alert, Button, Checkbox, Form, Input, Modal, Select, Skeleton, Table, T
 import {
   copyForError,
   EMBARGOED_COUNTRIES,
-  EU_EEA_COUNTRIES,
+  requiresOutreachSourceNotice,
   formatDateTime,
   glossaryStatus,
   insertIcebreakerIntoBody,
@@ -68,6 +68,7 @@ import {
 } from '../leads/draft-handoff';
 import HandoffReview from './handoff-review.vue';
 import OutreachFooterSettingsPanel from './OutreachFooterSettingsPanel.vue';
+import CommunicationLocalize from './communication-localize.vue';
 import ReviewedDraftPicker from './reviewed-draft-picker.vue';
 import T1OperationsPanel from './T1OperationsPanel.vue';
 
@@ -184,6 +185,9 @@ function openMarketingEvidence(draft: OutreachEmailView) {
 watch(() => [userStore.userInfo?.workspaceId, userStore.userInfo?.id, isAdmin.value], () => {
   evidencePrompt.value = null;
 });
+watch([() => userStore.userInfo?.workspaceId, () => userStore.userInfo?.id], () => {
+  draftDialog.value = null;
+});
 
 async function saveMarketingEvidence(revoke = false) {
   const state = evidencePrompt.value;
@@ -253,7 +257,7 @@ const draftFooterPreview = computed<{
     if (addr) return { kind: 'us_ok', lines: [addr] };
     return { kind: 'us_missing', lines: [] };
   }
-  if (cc === 'FR' || EU_EEA_COUNTRIES.has(cc)) {
+  if (requiresOutreachSourceNotice(cc)) {
     // 写信弹窗统一展示通用兜底说明预览，不展示示例域名（如 acme-industry.fr）以免误导为当前草稿的实际出处。
     const lines =
       footerSettings.value?.frPreviewFallback ??
@@ -328,6 +332,7 @@ const readyBrochures = ref<T1AttachmentRef[]>([]);
 type DraftDialog =
   | { mode: 'create'; draft?: never; clientRequestId: string }
   | { mode: 'edit'; draft: OutreachEmailView; clientRequestId?: never };
+const draftSession = ref(0);
 const draftDialog = ref<DraftDialog | null>(null);
 const staleReason = ref('');
 const pickerQualification = ref<string>();
@@ -1185,6 +1190,7 @@ function openDraft(
   context: PreselectedLeadContext | null = null,
   preferred: PreferredRecipientMatch | null = null,
 ): void {
+  draftSession.value++;
   reviewed.clear();
   staleReason.value = context?.staleReason ?? '';
   draftForm.value = form;
@@ -1643,7 +1649,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <PageContainer :compact="embedded" :class="{ 'oq--embedded': embedded }">
+  <PageContainer class="@container grid-cols-1" :compact="embedded" :class="{ 'oq--embedded': embedded }">
     <PageHeader
       v-if="!embedded"
       :title="$t('gainos.outreach.title')"
@@ -2268,6 +2274,16 @@ onMounted(async () => {
           <Input.TextArea v-model:value="draftForm.body" :maxlength="20000" :rows="6" data-gs="draft-body" />
         </Form.Item>
 
+        <CommunicationLocalize
+          v-if="isAdmin && draftDialog && !draftDialog.draft?.followupTouch"
+          :key="draftSession"
+          :subject="draftForm.subject"
+          :body="draftForm.body"
+          :disabled="Boolean(busy)"
+          :has-recipient="Boolean(sourceChoice)"
+          @adopt="reviewed.clear(); Object.assign(draftForm, $event)"
+        />
+
         <Form.Item :label="$t('gainos.outreach.attachmentsLabel')" name="attachmentIds">
           <Select
             v-if="brochureOptions.length > 0 || draftForm.attachmentIds.length > 0"
@@ -2732,7 +2748,7 @@ onMounted(async () => {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
 }
 
 .oq__filter-pill:hover {
@@ -2781,7 +2797,7 @@ onMounted(async () => {
   padding: 10px 16px;
   border-bottom: 1px solid var(--gs-divider);
   background: var(--gs-surface-2);
-  transition: background-color 160ms ease;
+  transition: background-color 150ms ease;
 }
 
 .oq__action-bar.has-selection {
@@ -2855,7 +2871,7 @@ onMounted(async () => {
   color: var(--gs-fg-2);
   font-size: 13px;
   text-decoration: none;
-  transition: border-color 160ms ease, color 160ms ease;
+  transition: border-color 150ms ease, color 150ms ease;
 }
 
 .oq__secondary:hover {
@@ -3092,7 +3108,7 @@ onMounted(async () => {
   padding-left: 24px;
 }
 
-@media (max-width: 760px) {
+@container (max-width: 760px) {
   .oq__search {
     width: 100%;
     flex: 1 1 180px;

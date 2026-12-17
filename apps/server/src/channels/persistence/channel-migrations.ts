@@ -28,6 +28,7 @@ const writableTables: Partial<Record<typeof channelMigrations[number]['version']
     'chat_manual_notes', 'channel_account_rebind_links',
   ],
   30: ['publish_drafts', 'publish_draft_assets'],
+  33: ['chat_message_translations', 'chat_translation_requests'],
 };
 
 async function configureRuntimeGrants(

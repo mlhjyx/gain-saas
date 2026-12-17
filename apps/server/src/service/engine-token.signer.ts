@@ -61,6 +61,14 @@ export class EngineTokenSigner {
     return this.sign(input.subjectId, { workspace: input.workspaceId, roles: [...input.roles] }, ttlSeconds);
   }
 
+  async mintCommunication(workspaceId: string, userId: string) {
+    if (process.env.NODE_ENV !== 'test' || process.env.COMMUNICATION_MODE !== 'stub' ||
+        !followupUuid(workspaceId) || workspaceId === OPS_ENGINE_WORKSPACE || !followupUuid(userId)) {
+      throw new Error('COMMUNICATION_UNAVAILABLE');
+    }
+    return this.sign(userId, { workspace: workspaceId, roles: ['saas-communication'], service_kind: 'communication' }, 60);
+  }
+
   async mintAssignedImageReview(workspaceId: string, userId: string, leadId: string, input: ImageContactReview) {
     if (input.kind !== 'company' || ![workspaceId, userId, leadId, input.targetId].every(id => followupUuid(id))) {
       throw new Error('IMAGE_REVIEW_FORBIDDEN');

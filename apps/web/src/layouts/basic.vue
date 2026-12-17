@@ -483,7 +483,7 @@ onUnmounted(() => {
     <template #header-right-1>
       <button
         :aria-label="$t('gainosUi1.header.refresh')"
-        :class="{ 'is-spinning': refreshing }"
+        :aria-busy="refreshing"
         :title="$t('gainosUi1.header.refresh')"
         class="gs-topbar-refresh"
         data-gs="topbar-refresh"
@@ -628,13 +628,15 @@ onUnmounted(() => {
   box-shadow: var(--gs-shadow-focus);
 }
 
-.gs-topbar-refresh.is-spinning :deep(svg) {
-  animation: gs-spin 0.45s linear infinite;
+.gs-topbar-refresh[aria-busy='true'] {
+  color: var(--gs-accent);
+  background: var(--gs-accent-soft);
 }
 
-@keyframes gs-spin {
-  to {
-    transform: rotate(360deg);
+@media (prefers-reduced-motion: reduce) {
+  .gs-topbar-crumb__link,
+  .gs-topbar-refresh {
+    transition: none;
   }
 }
 </style>

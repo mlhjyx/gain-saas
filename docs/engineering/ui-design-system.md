@@ -4,8 +4,11 @@
 
 ## 1. 唯一实现路径
 
-复用 [GainOS 组件](../../apps/web/src/components/gainos/ui) 和 Ant Design Vue。[界面检查器](../../scripts/check-web-conventions.mjs) 的 `--rules` 列出范围、错误与告警。视觉层级、内容取舍和交互结果仍需在实际页面验收。
-布局间距放在普通容器上，避免组件自带样式覆盖。
+业务控件使用 Ant Design Vue 4.x，需要组合时复用 [GainOS 组件](../../apps/web/src/components/gainos/ui)。按需导入并写 PascalCase 标签，例如 [GsCard](../../apps/web/src/components/gainos/ui/gs-card.vue) 使用 `Card`。应用未全局注册 `<a-card>`。Dropdown 菜单使用 `#overlay` 插槽和 `<Menu :items @click>`，传 `:menu` 会出现空层。
+
+页面布局优先使用 Row、Col、Space、Flex 和主题变量，减少页面级 scoped 样式，禁止用 `!important` 覆盖 AntDV 类。新增原生控件需核对语义、键盘操作和复用条件，已有特殊交互见[单选页签](#122-药丸页签)。
+
+[界面检查器](../../scripts/check-web-conventions.mjs) 的 `--rules` 列出范围，`--base HEAD --list` 可查本地增量和存量。默认仅新增错误阻断，告警需人工判断。视觉层级、动态文案和交互结果仍需在实际页面验收。
 
 ## 2. 字阶
 
@@ -40,14 +43,13 @@
 
 ## 9. 动效
 
-- ≤150ms，只动颜色/透明度/阴影；禁止位移、缩放、弹跳。
+- 过渡不超过 150ms，只改变颜色、透明度或阴影，禁止位移、缩放和弹跳。开启减少动态效果时关闭非必要动画，保留操作结果与等待提示。
 - 加载态用骨架屏；列表进入不加动画。
 
 ## 10. 可访问性与测试锚点
 
 - 保留语义：H1/H2 层级、`role=dialog/alert/status`、`role=tab` 顺序与文案、`aria-pressed`、`<main>`。
-- 测试锚点统一 `data-gs="<area>"`（如 `data-gs="lead-card"`、`data-gs="queue-toolbar"`）；
-  旧的 `.wk__*/.ld__*/.cp__*` 等页面类名不保留。
+- 测试锚点用 `data-gs`，静态值用小写字母、数字和单连字符分段，如 `lead-card`。迁移旧类名或 `data-testid` 时同步更新查询和焦点恢复逻辑。锚点本身不产生分析事件。
 - [错误说明](../../apps/web/src/components/error-notice.vue)保留可展开的「技术详情」和测试锚点 `.error-notice__details summary`。
 - [复制](../../apps/web/src/utils/clipboard.ts)失败时提供手动选择入口。
 
@@ -116,7 +118,7 @@
 - 页面根节点统一写 `grid-cols-1 @container`：`grid-cols-1` 约束列宽（子内容再宽也不会把整列撑出屏幕），`@container` 让后代可以按内容区宽度查询。
 - 组件样式窄屏优先，用 `@container (min-width: …)` 逐级变宽；模板里的工具类用 `@min-[…]:` / `@max-[…]:`。
 - **不要按视口写断点**（`@media (max-width)`、`lg:` / `md:`），除非元素在 Teleport 出来的弹层里（弹层不在容器内，只能按视口）。
-- 页面根加了 `@container` 后会成为 `position: fixed` 后代的包含块，所以页面内不要直接放 fixed 元素，弹层一律用 antd（Teleport 到 body）。
+- 页面内避免直接放 fixed 元素。弹层通过 AntDV 挂到 body，禁用 Teleport 后仍按页面内容区验收。
 
 ### 15.3 各组件的分档
 

@@ -729,6 +729,7 @@ export class ChatReadRepository {
     generation: number;
     inboxId: number;
     sender: string;
+    retrySenderFp: string | null;
     chatwootContactId: number;
     chatwootConversationId: number;
     chatwootMessageId: number;
@@ -903,11 +904,17 @@ export class ChatReadRepository {
         INSERT INTO channels.chat_messages
           (id, workspace_id, conversation_id, chatwoot_message_id, direction, origin,
            author_user_id, delivery_status, sent_at, platform_message_id,
-           account_fingerprint, connection_generation, media_placeholder_json)
+           account_fingerprint, connection_generation, media_placeholder_json, retry_sender_fp)
         VALUES (gen_random_uuid(), $1, $2, $3, 'incoming', 'inbound_peer',
-                NULL, 'received', $4, $5, $6, $7, $8::jsonb)
+                NULL, 'received', $4, $5, $6, $7, $8::jsonb, $9)
         ON CONFLICT (workspace_id, chatwoot_message_id) DO UPDATE
-          SET delivery_status = EXCLUDED.delivery_status,
+          SET retry_sender_fp = CASE
+                WHEN channels.chat_messages.origin = 'unknown'
+                  AND channels.chat_messages.platform_message_id IS NULL
+                  AND channels.chat_messages.connection_generation IS NULL
+                THEN EXCLUDED.retry_sender_fp
+                ELSE channels.chat_messages.retry_sender_fp END,
+              delivery_status = EXCLUDED.delivery_status,
               direction = EXCLUDED.direction,
               origin = CASE WHEN channels.chat_messages.origin = 'unknown' THEN EXCLUDED.origin ELSE channels.chat_messages.origin END,
               sent_at = COALESCE(EXCLUDED.sent_at, channels.chat_messages.sent_at),
@@ -917,6 +924,9 @@ export class ChatReadRepository {
               media_placeholder_json = COALESCE(EXCLUDED.media_placeholder_json, channels.chat_messages.media_placeholder_json),
               resource_version = channels.chat_messages.resource_version + 1,
               updated_at = now()
+        WHERE channels.chat_messages.conversation_id = EXCLUDED.conversation_id
+          AND (channels.chat_messages.retry_sender_fp IS NULL
+               OR channels.chat_messages.retry_sender_fp = EXCLUDED.retry_sender_fp)
         RETURNING ${MESSAGE_COLUMNS}
       `, [
         input.workspaceId,
@@ -927,6 +937,7 @@ export class ChatReadRepository {
         input.accountFingerprint ?? null,
         input.generation,
         placeholderJson,
+        current ? input.retrySenderFp : null,
       ]);
       if (!message) throw new Error('CHAT_MESSAGE_UPSERT_FAILED');
 
@@ -1813,6 +1824,30 @@ export class ChatReadRepository {
     return { conversationId, lastReadMessageAt: saved?.last_read_message_at ?? targetAt };
   }
 
+  async communicationBinding(workspace: string, conversation: string) {
+    const { rows } = await this.database.query<{
+      account: string; inbox: string; upstream: string; channel: string; generation: string; fingerprint: string | null;
+    }>(`
+      SELECT b.chatwoot_account_id::text AS account, a.chatwoot_inbox_id::text AS inbox,
+             c.chatwoot_conversation_id::text AS upstream, a.id AS channel, a.connection_generation::text AS generation, a.account_fingerprint AS fingerprint
+        FROM channels.chat_conversations c
+        JOIN channels.channel_accounts a ON a.workspace_id=c.workspace_id AND a.id=c.channel_account_id
+        JOIN channels.workspace_bindings b ON b.workspace_id=c.workspace_id
+       WHERE c.workspace_id=$1 AND c.id=$2 AND a.provider='whatsapp'
+         AND c.inbox_id=a.chatwoot_inbox_id AND a.unbound_at IS NULL AND a.unbind_requested_at IS NULL
+         AND b.status='active' AND b.personal_whatsapp_enabled AND b.chat_provisioning_state='active'
+         AND b.chatwoot_account_id IS NOT NULL
+    `, [workspace, conversation]);
+    return rows[0];
+  }
+
+  async communicationMessages(workspace: string, conversation: string, ids: string[]) {
+    return (await this.database.query<ChatMessageRow>(`
+      SELECT ${MESSAGE_COLUMNS} FROM channels.chat_messages
+       WHERE workspace_id=$1 AND conversation_id=$2 AND id=ANY($3::uuid[])
+    `, [workspace, conversation, ids])).rows;
+  }
+
   async listMessages(
     workspaceId: string,
     conversationId: string,
@@ -1927,18 +1962,24 @@ export class ChatReadRepository {
 
   async findMessageForMediaRetry(workspaceId: string, conversationId: string, messageId: string): Promise<{
     message: ChatMessageRow;
+    retrySenderFp: string | null;
     channelAccountId: string;
     chatwootConversationId: string;
     accountGeneration: string;
     accountStatus: string;
   } | null> {
     const { rows: [row] } = await this.database.query<ChatMessageRow & {
+      retry_sender_fp: string | null;
       channel_account_id: string;
       chatwoot_conversation_id: string;
       account_generation: string;
       account_status: string;
     }>(`
-      SELECT m.id, m.conversation_id, m.chatwoot_message_id::text, m.direction, m.origin,
+      SELECT CASE WHEN m.origin = 'inbound_peer' AND m.account_fingerprint = a.account_fingerprint
+                   AND m.connection_generation = a.connection_generation
+                   AND a.unbound_at IS NULL AND a.unbind_requested_at IS NULL
+                  THEN m.retry_sender_fp END AS retry_sender_fp,
+             m.id, m.conversation_id, m.chatwoot_message_id::text, m.direction, m.origin,
              m.author_user_id, m.command_id, m.platform_message_id, m.account_fingerprint,
              m.connection_generation::text, m.media_placeholder_json, m.delivery_status,
              m.resource_version::text, m.sent_at, m.created_at,
@@ -1953,6 +1994,7 @@ export class ChatReadRepository {
     `, [workspaceId, conversationId, messageId]);
     if (!row) return null;
     return {
+      retrySenderFp: row.retry_sender_fp,
       message: {
         id: row.id,
         conversation_id: row.conversation_id,

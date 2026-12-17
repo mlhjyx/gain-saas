@@ -10,10 +10,10 @@
   "restricted": "Contact channels for this lead are currently restricted.",
   "member": {
     "unassignedTitle": "Lead assigned to another member",
-    "unassignedDesc": "When a lead has an assigned owner, public decision-maker titles, sources, and contact lookup requests are limited to the owner and workspace admins. Public company channels remain visible below.",
-    "rolesTitle": "Public decision-maker titles & sources",
+    "unassignedDesc": "When a lead has an assigned owner, public contact titles, sources, and contact lookup requests are limited to the owner and workspace admins. Public company channels remain visible below.",
+    "rolesTitle": "Public contact titles & sources",
     "rolesSubtitle": "When assigned to you or unassigned in the workspace, you can review public titles, departments, seniority, and source links. Restricted personal contact details remain governed by admin rules.",
-    "rolesEmpty": "No public decision-maker roles are recorded yet. Use the button below to request a contact lookup.",
+    "rolesEmpty": "No public contact roles are recorded yet. Use the button below to request a contact lookup.",
     "roleFallback": "Public contact role",
     "verifiedChannelHint": "Verified contact path recorded (personal details remain restricted)",
     "unverifiedChannelHint": "No verified personal path yet",
@@ -22,7 +22,7 @@
     "lookupHint": "Existing results are reused automatically at no cost. Requests that incur new paid lookups require admin authorization.",
     "lookupReuseBtn": "Find / reuse contacts",
     "lookupRequestPaidBtn": "Request new paid lookup (needs admin)",
-    "lookupReusedNotice": "Reused {count} existing decision-maker role records with no additional cost.",
+    "lookupReusedNotice": "Reused {count} existing contact role records with no additional cost.",
     "lookupSubmittedNotice": "Paid contact lookup request submitted. Workspace admins have been notified.",
     "lookupDeduplicatedNotice": "An approval request for this lead is already pending admin review.",
     "lookupStatus": {

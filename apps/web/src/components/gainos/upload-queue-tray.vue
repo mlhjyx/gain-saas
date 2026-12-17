@@ -274,7 +274,7 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
       @click="queue.setTrayCollapsed(false)"
     >
       <span aria-hidden="true" class="gs-uq-pill__icon">
-        <RotateCw v-if="trayTone === 'active'" :size="14" class="gs-uq-spin" />
+        <RotateCw v-if="trayTone === 'active'" :size="14" aria-hidden="true" />
         <CircleCheckBig v-else-if="trayTone === 'done'" :size="15" />
         <svg
           v-else
@@ -782,12 +782,11 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
   height: 100%;
   border-radius: 999px;
   background: var(--gs-accent);
-  transition: width 0.2s ease;
 }
 
 .gs-uq-bar__fill.is-indeterminate {
-  width: 38%;
-  animation: gs-uq-indeterminate 1.4s ease-in-out infinite;
+  width: 100%;
+  background: repeating-linear-gradient(120deg, var(--gs-accent) 0 6px, transparent 6px 10px);
 }
 
 .gs-uq-item__status {
@@ -871,25 +870,10 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
   overflow-wrap: anywhere;
 }
 
-.gs-uq-spin {
-  animation: gs-uq-spin 0.9s linear infinite;
-}
-
-@keyframes gs-uq-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes gs-uq-indeterminate {
-  0% {
-    transform: translateX(-100%);
-  }
-  50% {
-    transform: translateX(120%);
-  }
-  100% {
-    transform: translateX(260%);
+@media (prefers-reduced-motion: reduce) {
+  .gs-uq-pill,
+  .gs-uq-icon-btn {
+    transition: none;
   }
 }
 

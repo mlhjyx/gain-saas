@@ -908,6 +908,8 @@ export interface ChatDeliveryItemView {
 export type ChatMessageOrigin = 'unknown' | 'inbound_peer' | 'saas_web' | 'other_device';
 
 export interface ChatMessageView {
+  commitmentVersion?: string;
+  textVersion?: string;
   id: string;
   direction: 'incoming' | 'outgoing' | 'inbound' | 'outbound' | string;
   origin?: ChatMessageOrigin;

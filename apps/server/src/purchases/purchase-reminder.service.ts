@@ -169,7 +169,7 @@ export class PurchaseReminderService {
     });
   }
 
-  async create(ctx: TenantRequestContext, raw: unknown) {
+  async create(ctx: TenantRequestContext, raw: unknown, confirmation?: { expiresAt: string; enabled: () => boolean }) {
     const parsed = createReminderSchema.safeParse(raw);
     if (!parsed.success) invalid();
     const input = parsed.data;
@@ -179,6 +179,16 @@ export class PurchaseReminderService {
 
     // 不依赖 purchaseMode 是否开启：未开通采购时也能为任何聊天消息设个人提醒
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      if (confirmation) {
+        // Serialize the same explicit confirmation before the read/create pair.
+        const lock = JSON.stringify(['reminder', ctx.workspaceId, ctx.userId, input.commandId]);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lock}::text, 8214))`;
+        if (!confirmation.enabled() || Date.parse(confirmation.expiresAt) <= Date.now() ||
+            !await tx.session.findFirst({ where: {
+              jti: ctx.jti, realm: 'tenant', subjectType: 'user', subjectId: ctx.userId,
+              workspaceId: ctx.workspaceId, revokedAt: null, expiresAt: { gt: new Date() },
+            }, select: { jti: true } })) missing();
+      }
       const me = await tx.membership.findFirst({
         where: {
           workspaceId: ctx.workspaceId,
@@ -190,6 +200,8 @@ export class PurchaseReminderService {
         select: { id: true, role: true },
       });
       if (!me) forbidden();
+
+      if (confirmation && me.role !== ctx.role) forbidden();
 
       if (input.projectId) {
         const project = await tx.purchaseProject.findFirst({
@@ -204,7 +216,12 @@ export class PurchaseReminderService {
       if (input.quoteVersionId) {
         const quote = await tx.purchaseQuoteVersion.findFirst({
           where: { workspaceId: ctx.workspaceId, id: input.quoteVersionId },
-          select: { id: true, project: { select: { ownerMembershipId: true } } },
+          select: {
+            id: true,
+            projectId: true,
+            conversationId: true,
+            project: { select: { ownerMembershipId: true } },
+          },
         });
         if (!quote) missing();
         if (
@@ -213,6 +230,12 @@ export class PurchaseReminderService {
           quote.project.ownerMembershipId !== me.id
         ) {
           forbidden();
+        }
+        if (quote.conversationId !== input.conversationId) {
+          conflict('REMINDER_QUOTE_MISMATCH', '所选报价版本不属于当前会话，无法关联提醒');
+        }
+        if (input.projectId && quote.projectId !== input.projectId) {
+          conflict('REMINDER_QUOTE_MISMATCH', '所选报价版本与采购项目不一致，无法关联提醒');
         }
       }
 
@@ -226,6 +249,27 @@ export class PurchaseReminderService {
         },
       });
       if (existing) {
+        const expectedMessageId = input.messageId ?? null;
+        const expectedProjectId = input.projectId ?? null;
+        const expectedQuoteVersionId = input.quoteVersionId ?? null;
+        const origDueAt = existing.originalDueAt ?? existing.dueAt;
+        const origTimeZone = existing.originalTimeZone ?? existing.timeZone;
+        const sameOriginal =
+          existing.conversationId === input.conversationId &&
+          existing.messageId === expectedMessageId &&
+          existing.projectId === expectedProjectId &&
+          existing.quoteVersionId === expectedQuoteVersionId &&
+          origDueAt.getTime() === dueAt.getTime() &&
+          origTimeZone === input.timeZone &&
+          (existing.version > 1 || existing.note === input.note);
+        const sameConfirmationCurrent =
+          !confirmation ||
+          (existing.note === input.note &&
+            existing.dueAt.getTime() === dueAt.getTime() &&
+            existing.timeZone === input.timeZone);
+        if (!sameOriginal || !sameConfirmationCurrent) {
+          conflict('REMINDER_VERSION_CONFLICT', '提醒已保存或已有修改，请重新核对');
+        }
         return toReminderView(existing);
       }
 

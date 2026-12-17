@@ -9,7 +9,7 @@ import type {
 import type { RecipientReviewSummary } from '#/api/outreach-recipient-review';
 import type { ReferredContactLead } from '@gain-saas/shared';
 
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch, onDeactivated } from 'vue';
 
 import { Alert, Button, Input, Modal, Space, Table, Tag } from 'ant-design-vue';
 
@@ -30,6 +30,8 @@ import { failureText, gainosApi } from '#/api/gainos';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 
+import { useUserStore } from '@vben/stores';
+import CommunicationReply from './communication-reply.vue';
 import { isolatedEmailDocument } from './isolated-email';
 import InboundThreadsSection from './InboundThreadsSection.vue';
 import RecipientReviewSection from './RecipientReviewSection.vue';
@@ -108,6 +110,7 @@ async function refreshInbox(): Promise<void> {
 }
 
 function closePreview(): void {
+  previewSession.value++;
   previewReply.value = null;
   previewBody.value = null;
   previewError.value = null;
@@ -129,8 +132,13 @@ const previewReply = ref<OutreachReplyView | null>(null);
 const previewBody = ref<OutreachReplyBodyView | null>(null);
 const previewError = ref<string | null>(null);
 const loadingFullReply = ref(false);
+const previewSession = ref(0);
+const userStore = useUserStore();
+watch([() => userStore.userInfo?.workspaceId, () => userStore.userInfo?.id], closePreview);
+onDeactivated(closePreview);
 
 async function openReply(row: OutreachReplyView): Promise<void> {
+  const session = ++previewSession.value;
   previewReply.value = row;
   const opened = previewReply.value;
   previewBody.value = null;
@@ -138,23 +146,24 @@ async function openReply(row: OutreachReplyView): Promise<void> {
   loadingFullReply.value = false;
   try {
     const body = await gainosApi.outreachReplyBody(row.id);
-    if (previewReply.value === opened) previewBody.value = body;
+    if (session === previewSession.value && previewReply.value === opened) previewBody.value = body;
   } catch (err) {
-    if (previewReply.value === opened) previewError.value = failureText(err).title;
+    if (session === previewSession.value && previewReply.value === opened) previewError.value = failureText(err).title;
   }
 }
 
 async function loadFullReplyBody(): Promise<void> {
+  const session = previewSession.value;
   const opened = previewReply.value;
   if (!opened || loadingFullReply.value) return;
   loadingFullReply.value = true;
   try {
     const body = await gainosApi.outreachReplyBody(opened.id, { full: true });
-    if (previewReply.value === opened) previewBody.value = body;
+    if (session === previewSession.value && previewReply.value === opened) previewBody.value = body;
   } catch (err) {
-    if (previewReply.value === opened) previewError.value = failureText(err).title;
+    if (session === previewSession.value && previewReply.value === opened) previewError.value = failureText(err).title;
   } finally {
-    loadingFullReply.value = false;
+    if (session === previewSession.value) loadingFullReply.value = false;
   }
 }
 
@@ -432,6 +441,12 @@ const columns = [
         />
         <div v-else class="rpl__email-text">{{ previewBody.body }}</div>
       </template>
+      <CommunicationReply
+        v-if="previewReply"
+        :key="previewSession"
+        :id="previewReply.id"
+        :admin="isAdmin && previewReply.kind === 'REPLY'"
+      />
     </Modal>
 
     <Modal
@@ -493,11 +508,9 @@ const columns = [
 .rpl__ref-item { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--gs-divider); border-radius: 10px; background: var(--gs-surface); }
 .rpl__ref-meta { display: grid; gap: 2px; }
 .rpl__ref-time { font-size: 12px; color: var(--gs-fg-subtle); }
-.rpl__row-2 { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 10px; }
 .rpl__copilot { display: grid; gap: 12px; }
 .rpl__copilot-block { display: grid; gap: 6px; }
 .rpl__copilot-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .rpl__copilot-label { font-size: 13px; font-weight: 500; color: var(--gs-fg); }
 .rpl__copilot-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; color: var(--gs-fg-muted); }
-@media (max-width: 640px) { .rpl__row-2 { grid-template-columns: 1fr; } }
 </style>

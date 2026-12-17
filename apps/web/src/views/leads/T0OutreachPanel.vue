@@ -1015,6 +1015,7 @@ async function copyIcebreakerOnly(): Promise<void> {
   if (!(await checkCopy())) return;
   const ok = await copyText(icebreaker.value);
   if (ok) feedback.message.success($t('gainos.leads.copied'));
+  else feedback.message.error($t('gainos.common.copyFailed'));
 }
 
 async function openWhatsapp(): Promise<void> {

@@ -345,7 +345,7 @@ function askDiscardFailed(job: SocialPublishJob) {
   font-weight: 500;
   box-shadow: var(--gs-shadow-tooltip);
   cursor: pointer;
-  transition: border-color 140ms ease, transform 140ms ease;
+  transition: border-color 140ms ease;
 }
 
 .spt-pill:hover {
@@ -419,7 +419,6 @@ function askDiscardFailed(job: SocialPublishJob) {
 
 .spt-dot.is-active {
   background: var(--gs-accent);
-  animation: spt-pulse 1.4s ease-in-out infinite;
 }
 
 .spt-dot.is-done {
@@ -428,17 +427,6 @@ function askDiscardFailed(job: SocialPublishJob) {
 
 .spt-dot.is-failed {
   background: var(--gs-danger);
-}
-
-@keyframes spt-pulse {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.85);
-  }
 }
 
 .spt-list {
@@ -537,20 +525,17 @@ function askDiscardFailed(job: SocialPublishJob) {
   height: 100%;
   border-radius: 9999px;
   background: var(--gs-accent);
-  transition: width 220ms ease;
 }
 
 .spt-progress__bar.is-indeterminate {
-  width: 45%;
-  animation: spt-slide 1.2s ease-in-out infinite;
+  width: 100%;
+  background: repeating-linear-gradient(120deg, var(--gs-accent) 0 6px, transparent 6px 10px);
 }
 
-@keyframes spt-slide {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(260%);
+@media (prefers-reduced-motion: reduce) {
+  .spt-pill,
+  .spt-icon-btn {
+    transition: none;
   }
 }
 

@@ -72,7 +72,7 @@ const brandClass = computed(() => {
 <template>
   <span
     aria-hidden="true"
-    class="cpi-tile inline-flex shrink-0 items-center justify-center transition-[opacity,filter] duration-150"
+    class="cpi-tile inline-flex shrink-0 items-center justify-center"
     :class="[tileClass, brandClass, muted && 'cpi-tile--muted']"
   >
     <!-- Facebook -->

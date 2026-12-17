@@ -28,7 +28,7 @@ const availabilityLabels = {
 };
 </script>
 <template>
-  <section data-testid="mc-detail" class="mc-detail" tabindex="-1">
+  <section data-gs="mc-detail" class="mc-detail" tabindex="-1">
     <header>
       <h3>{{ $t("gainos.marketCandidates.details") }}</h3>
       <button type="button" @click="$emit('close')">
@@ -37,16 +37,16 @@ const availabilityLabels = {
     </header>
     <p>{{ $t("gainos.marketCandidates.originalProposal") }}</p>
     <p>{{ candidate.proposal.supplyOrCapability.description }}</p>
-    <dl data-testid="mc-original-countries">
+    <dl data-gs="mc-original-countries">
       <div>
         <dt>{{ $t("gainos.marketCandidates.buyerOrgCountry") }}</dt>
-        <dd data-testid="mc-original-buyer-country">
+        <dd data-gs="mc-original-buyer-country">
           {{ candidate.proposal.buyerOrganizationCountry ?? $t("gainos.marketCandidates.unknown") }}
         </dd>
       </div>
       <div>
         <dt>{{ $t("gainos.marketCandidates.projectCountry") }}</dt>
-        <dd data-testid="mc-original-project-country">
+        <dd data-gs="mc-original-project-country">
           {{ candidate.proposal.projectCountry ?? $t("gainos.marketCandidates.unknown") }}
         </dd>
       </div>

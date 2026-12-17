@@ -298,7 +298,6 @@ h6 {
 }
 
 /* 主按钮统一规格（PR-UI1）：40 高 / 8px 现代圆角 / 14px·500。 */
-.cp__primary,
 .ob__primary,
 .qg__btn--primary,
 .cd__primary,
@@ -316,7 +315,6 @@ h6 {
 
 /* ── 卡片/表格统一细线质感（1px solid var(--gs-border) + 轻阴影 + 10px）── */
 .fb__card,
-.cp__item,
 .qg__card,
 .qg__evidence-card,
 .mb__card,
@@ -332,10 +330,8 @@ h6 {
 .mt__card,
 .mt__tablewrap,
 .cd__card,
-.cp__table-wrap,
 .gpc .ant-table-wrapper,
 .fb__empty,
-.cp__state,
 .rv__empty,
 .mt__empty,
 .mb__state,
@@ -347,15 +343,12 @@ h6 {
 
 /* ── PR-UI1：主行动按钮与普通按钮统一 8px 圆角（清零 9999px 椭圆大胶囊按钮）── */
 .fb__cta,
-.cp__cta,
-.cp__confirm,
-.cp__btn--primary,
 .qg__cta-link,
 .rv__primary,
 .mt__primary,
 .dm__action--primary,
 .run__action--primary,
-.wk__cta,
+.ws-cta,
 .cd__primary {
   border-radius: var(--gs-radius-btn);
 }
@@ -398,15 +391,15 @@ aside[data-layout-region='sidebar'] > div {
 /* ── pass3 C9：微交互统一（仅 CSS，无动画库；保持无位移抖动）── */
 /* 主按钮：hover 阴影加深，不位移抖动 */
 .gs-card > button,
-.wk__cta,
-.wk__hero .wk__cta {
+.ws-cta,
+.ws-hero .ws-cta {
   transition: box-shadow 0.15s ease, border-color 0.15s ease,
     background-color 0.15s ease;
 }
-.wk__cta:hover:not(:disabled) {
+.ws-cta:hover:not(:disabled) {
   box-shadow: var(--gs-shadow-xs), 0 4px 12px -4px rgba(51, 92, 255, 0.35);
 }
-.wk__cta:active:not(:disabled) {
+.ws-cta:active:not(:disabled) {
   box-shadow: var(--gs-shadow-xs);
 }
 
@@ -425,6 +418,12 @@ aside[data-layout-region='sidebar'] > div {
 /* 可访问性基线：键盘焦点可见 */
 :focus-visible {
   outline: 2px solid var(--gs-accent);
+  outline-offset: 2px;
+}
+
+/* AntDV 默认按钮焦点使用浅色边框，深浅主题下都需要实色轮廓。 */
+button.ant-btn:not(:disabled):focus-visible {
+  outline: 2px solid var(--gs-accent-fg);
   outline-offset: 2px;
 }
 

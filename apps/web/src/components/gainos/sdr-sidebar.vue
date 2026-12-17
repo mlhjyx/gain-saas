@@ -328,7 +328,6 @@ function fromDrawer(action: 'search' | 'settings') {
   border-right: 1px solid var(--gs-border);
   background: var(--gs-sidebar-bg);
   box-sizing: border-box;
-  transition: width 0.2s ease-out;
 }
 
 /* 顶区企业头：严格 48px 高 + 1px 底细线，与右侧极简顶栏底线水平齐平 */

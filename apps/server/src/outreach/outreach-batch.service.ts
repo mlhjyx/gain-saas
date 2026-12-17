@@ -1,3 +1,4 @@
+import { verifyApprovalSources, type RecheckApproval } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
 import { ContentEvidenceService, emailAction, emailAttachments } from '../content-evidence/content-evidence.service.js';
 import {
@@ -1175,6 +1176,7 @@ export class OutreachBatchService {
     // 调用方已持有 reply-stop 锁。受限地址不能借重试审批重新获得外发。
     const draft = await tx.outreachDraft.findFirst({
       where: { id: send.draftId, workspaceId, batchId, visibility: 'workspace', followupTouch: { isNot: null } },
+      include: approvalDrafts.include,
     });
     if (!draft) notFound();
     const recipient = this.crypto
@@ -1206,7 +1208,7 @@ export class OutreachBatchService {
       draft.contactReplyStopId || draft.contentHash !== batch.contentHash) {
       conflict('OUTREACH_SEND_RETRY_STALE', '批次、草稿或历次发送记录已变化，无法为这次尝试重新审批');
     }
-    return { send, contentHash: batch.contentHash };
+    return { send, draft, contentHash: batch.contentHash };
   }
 
   async decideApproval(
@@ -1223,7 +1225,8 @@ export class OutreachBatchService {
     const reason =
       typeof input.reason === 'string' ? input.reason.trim().slice(0, 500) : null;
     await this.expireBatchIfStale(tenant, batchId);
-    const decision = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const run = (recheck?: RecheckApproval) => this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (recheck) await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       const batch = await tx.outreachBatch.findFirst({
         where: {
@@ -1257,10 +1260,14 @@ export class OutreachBatchService {
         }
         const approve = input.decision === 'approve';
         if (approve) {
-          const { send, contentHash } = await this.requireRetryableSend(tx, tenant, batchId, approval.retryOfSendId);
+          const { send, draft, contentHash } = await this.requireRetryableSend(tx, tenant, batchId, approval.retryOfSendId);
           if (contentHash !== approval.contentHash) {
             conflict('OUTREACH_APPROVAL_CHANGED', '重试审批的内容已变化');
           }
+          const candidates = [this.decryptDraft(tenant.workspaceId, draft)];
+          if (!recheck) return { candidates };
+          await recheck(tx, candidates);
+          if (approval.expiresAt.getTime() <= Date.now()) conflict('OUTREACH_APPROVAL_EXPIRED', '审批已过期，请重新提交');
           const idempotencyKey = sendJobKey(batchId, send.draftId, send.attempt + 1);
           await tx.outreachSendJob.upsert({
             where: { idempotencyKey },
@@ -1326,9 +1333,11 @@ export class OutreachBatchService {
         ) {
           conflict('OUTREACH_APPROVAL_CHANGED', '邮件内容或范围已变化，请重新提交审批');
         }
-        const contentHash = selectedIds
-          ? hashOutreachDrafts(decrypted.filter((draft) => selectedIds.has(draft.id)))
-          : approval.contentHash;
+        const candidates = selectedIds ? decrypted.filter(draft => selectedIds.has(draft.id)) : decrypted;
+        if (!recheck) return { candidates };
+        await recheck(tx, candidates);
+        if (approval.expiresAt.getTime() <= Date.now()) conflict('OUTREACH_APPROVAL_EXPIRED', '审批已过期，请重新提交');
+        const contentHash = selectedIds ? hashOutreachDrafts(candidates) : approval.contentHash;
         const approvedIds = approvedDrafts.map((draft) => draft.id);
         const rejectedCount = drafts.length - approvedIds.length;
         await tx.outreachBatchApproval.update({
@@ -1409,6 +1418,12 @@ export class OutreachBatchService {
       }
       return { requestedBy: approval.requestedBy, retryOfSendId: null };
     });
+    let decision = await run();
+    if (decision.candidates) {
+      const recheck = await verifyApprovalSources(this.followup, tenant, batchId, decision.candidates);
+      decision = await run(recheck);
+      if (decision.candidates) conflict('OUTREACH_APPROVAL_CHANGED', '审批范围已变化');
+    }
     if (decision.retryOfSendId) {
       await this.audit.record({
         realm: 'tenant',
@@ -1673,7 +1688,8 @@ export class OutreachBatchService {
       ? [...new Set(options.draftIds.map((id) => id.trim()).filter(Boolean))]
       : null;
 
-    const confirmed = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const run = (recheck?: RecheckApproval) => this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (recheck) await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
       await this.assertDraftPoolWritable(tx, tenant, batchId);
       const batch = await tx.outreachBatch.findFirst({
@@ -1735,6 +1751,9 @@ export class OutreachBatchService {
         }
       }
 
+      const decryptedDrafts = selectedDrafts.map((d) => this.decryptDraft(tenant.workspaceId, d));
+      if (!recheck) return { candidates: decryptedDrafts };
+      await recheck(tx, decryptedDrafts);
       const selectedIdSet = new Set(selectedDrafts.map((d) => d.id));
       await this.separatePrivateDrafts(tx, tenant, batch, draftPool
         .filter(d => d.visibility === 'private' && !selectedIdSet.has(d.id)).map(d => d.id));
@@ -1743,7 +1762,6 @@ export class OutreachBatchService {
       const unselectedIds = draftPool
         .filter((d) => d.visibility === 'workspace' && !selectedIdSet.has(d.id) && selectedContactRefs.has(d.contactRef.toLowerCase()))
         .map((d) => d.id);
-      const decryptedDrafts = selectedDrafts.map((d) => this.decryptDraft(tenant.workspaceId, d));
       const nextHash = hashOutreachDrafts(decryptedDrafts);
       const now = new Date();
       const expiresAt = new Date(now.getTime() + this.approvalTtlMs);
@@ -1817,6 +1835,12 @@ export class OutreachBatchService {
       return { approvalId: approval.id, contentHash: nextHash, authorizationId: issued?.authorization.id ?? null };
     });
 
+    let confirmed = await run();
+    if (confirmed.candidates) {
+      const recheck = await verifyApprovalSources(this.followup, tenant, batchId, confirmed.candidates);
+      confirmed = await run(recheck);
+      if (confirmed.candidates) conflict('OUTREACH_APPROVAL_CHANGED', '审批范围已变化');
+    }
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,

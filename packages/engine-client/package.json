@@ -8,6 +8,7 @@
     ".": {
       "types": "./src/schema.d.ts"
     },
+    "./isolated": { "types": "./isolated/communication.d.ts" },
     "./openapi.json": "./src/openapi.json"
   },
   "scripts": {

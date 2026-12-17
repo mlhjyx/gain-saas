@@ -1,0 +1,367 @@
+<script setup lang="ts">
+import { confirmChange } from "./communication";
+import { computed, ref, watch } from "vue";
+import { preferences } from "@vben/preferences";
+import { Button, Input, Space } from "ant-design-vue";
+import { replyApi, type Action, type ManualView, type Source } from "#/api/communication-mail";
+import { newAttemptId } from "#/utils/attempt-id";
+import { t, statusOf } from "./communication";
+import CommunicationSuggest from "./communication-suggest.vue";
+
+const props = defineProps<{ id: string; source?: Source }>();
+const emit = defineEmits<{ stale: [] }>();
+const api = computed(() => replyApi(props.id));
+const view = ref<ManualView>();
+const subject = ref("");
+const body = ref("");
+const busy = ref(false);
+const pendingAction = ref<"read" | "save" | Action | null>(null);
+const error = ref("");
+const conflict = ref(false);
+const revoked = ref(false);
+const attempt = ref<{
+  action: Action | "save";
+  requestId: string;
+  version: number;
+  approvalId: string | null;
+}>();
+let epoch = 0;
+
+watch(
+  () => props.id,
+  () => {
+    epoch++;
+    view.value = undefined;
+    subject.value = "";
+    body.value = "";
+    busy.value = false;
+    pendingAction.value = null;
+    error.value = "";
+    conflict.value = false;
+    attempt.value = undefined;
+  },
+);
+
+const version = computed(() => view.value?.draft?.version ?? 0);
+watch([subject, body, version], () => {
+  if (attempt.value?.action === "save") attempt.value = undefined;
+}, { flush: "sync" });
+const dirty = computed(
+  () =>
+    subject.value !== (view.value?.draft?.subject ?? view.value?.defaultSubject ?? "") ||
+    body.value !== (view.value?.draft?.body ?? ""),
+);
+const editable = computed(
+  () =>
+    view.value &&
+    (view.value.eligibility || !!view.value.draft) &&
+    !busy.value &&
+    !conflict.value &&
+    (!view.value.status || view.value.status === "DRAFT"),
+);
+const valid = computed(
+  () =>
+    subject.value.trim() &&
+    body.value.trim() &&
+    !/[\p{Cc}\u2028\u2029]/u.test(subject.value) &&
+    subject.value.length <= 300 &&
+    body.value.length <= 20000,
+);
+const allowed = computed<Action[]>(() => {
+  const v = view.value;
+  if (!v?.eligibility || !version.value || conflict.value || dirty.value || !valid.value) return [];
+  if (v.status === "PENDING_APPROVAL" && v.approvalId) return ["approve", "decline"];
+  if (v.status === "APPROVED" && v.approvalId) return ["send"];
+  if (v.status !== "DRAFT" && v.status !== "NOT_SENT") return [];
+  if (typeof v.approvalRequired !== "boolean") return [];
+  return [
+    v.approvalRequired ||
+    v.reasonCode === "APPROVAL_DECLINED" ||
+    v.reasonCode === "APPROVAL_EXPIRED"
+      ? "submit"
+      : "send",
+  ];
+});
+
+const DETAIL_REASONS: Record<string, { zh: string; en: string }> = {
+  PARENT_UNVERIFIABLE: { zh: "无法确认原邮件。", en: "Unable to verify the original message." },
+  PARENT_MESSAGE_MISSING: {
+    zh: "父邮件缺失或无法读取完整原文。",
+    en: "Parent message is missing or full source is unavailable.",
+  },
+  MAILBOX_MISMATCH: {
+    zh: "来源邮箱不匹配或已停用。",
+    en: "Source mailbox does not match or is inactive.",
+  },
+  MAILBOX_UNAVAILABLE: {
+    zh: "锁定发件邮箱不可用或健康状态异常。",
+    en: "Locked sender mailbox is unavailable or unhealthy.",
+  },
+  RECIPIENT_MISMATCH: {
+    zh: "收件人不一致或存在地址冲突。",
+    en: "Recipient address mismatch or conflict.",
+  },
+  THREAD_MISMATCH: {
+    zh: "无法核验原会话线程。",
+    en: "Original conversation thread could not be verified.",
+  },
+  REFERENCE_MISMATCH: {
+    zh: "邮件引用头与归档记录不一致。",
+    en: "Email reference headers do not match archived records.",
+  },
+  SEND_AMBIGUOUS: {
+    zh: "匹配到多条原发送记录，无法唯一确认。",
+    en: "Multiple matching outbound records found.",
+  },
+  SEND_UNVERIFIED: {
+    zh: "原发送记录交接状态未确认，不能直接回复。",
+    en: "Original outbound handoff is unconfirmed.",
+  },
+  ARCHIVE_MISMATCH: {
+    zh: "原发送归档记录不一致或已清理。",
+    en: "Archived outbound record mismatch or erased.",
+  },
+  SOURCE_CHANGED: {
+    zh: "原邮件已变更、过期或进入清理状态。",
+    en: "Source message changed, expired, or is being erased.",
+  },
+  AUTO_REPLY: {
+    zh: "自动回复或休假邮件不可作为人工回复来源。",
+    en: "Auto-reply or out-of-office messages cannot be replied to.",
+  },
+  RECORDED_REPLY: {
+    zh: "手工录入的回复缺少原件，不可直接回复。",
+    en: "Manually recorded replies have no original MIME source.",
+  },
+  REPLY_KIND: {
+    zh: "当前来信类型不支持人工回复。",
+    en: "This reply type cannot be used for manual reply.",
+  },
+  UNSUBSCRIBE: {
+    zh: "联系人已退订，禁止发送回复。",
+    en: "Recipient has unsubscribed; reply blocked.",
+  },
+  COMPLAINT: {
+    zh: "联系人存在投诉记录，禁止发送回复。",
+    en: "Recipient complaint recorded; reply blocked.",
+  },
+  BOUNCE: {
+    zh: "联系人存在硬退信记录，禁止发送回复。",
+    en: "Hard bounce recorded; reply blocked.",
+  },
+  REFUSAL: {
+    zh: "联系人已明确拒绝或请求删除，禁止发送回复。",
+    en: "Recipient declined or requested deletion; reply blocked.",
+  },
+  DNC_HELD: {
+    zh: "收件人处于禁联或复核拦截状态，禁止发送回复。",
+    en: "Recipient is on do-not-contact or compliance hold.",
+  },
+  APPROVAL_REQUIRED: {
+    zh: "当前回复尚未获批，批准前不可发送。",
+    en: "Approval is required before sending.",
+  },
+  BLOCKED_CONSENT: { zh: "缺少有效发信同意证明。", en: "Valid consent proof is missing." },
+  BLOCKED_SANCTIONS: { zh: "未通过制裁合规检查。", en: "Blocked by sanctions check." },
+  BLOCKED_JURISDICTION: { zh: "未通过法域合规检查。", en: "Blocked by jurisdiction check." },
+  BLOCKED_QUOTA: { zh: "发信配额不足，已拦截。", en: "Sending quota exceeded." },
+  BLOCKED_EXPERIMENT: { zh: "命中实验避让规则，已拦截。", en: "Blocked by experiment guard." },
+  BLOCKED_FOOTER: { zh: "缺少适用合规页脚证明。", en: "Compliance footer proof missing." },
+  BLOCKED_WORKSPACE: { zh: "工作空间发信开关或分类受限。", en: "Workspace sending policy blocked." },
+  BLOCKED_HANDOFF: { zh: "发信交接通道未就绪。", en: "Handoff readiness check failed." },
+  VERSION_CONFLICT: {
+    zh: "草稿版本已更新，请核对最新内容后再保存。",
+    en: "Draft version changed; reload and compare before saving.",
+  },
+  REQUEST_ID_REUSED: {
+    zh: "同一操作编号不能用于不同参数或动作。",
+    en: "The same request ID cannot be reused with different parameters.",
+  },
+  INVALID_MESSAGE_ID: {
+    zh: "邮件标识头格式无效或缺少直接回复引用。",
+    en: "Invalid email Message-ID header or missing direct In-Reply-To reference.",
+  },
+  INVALID_MANUAL_REPLY: {
+    zh: "回信参数格式不合法，请检查主题与正文。",
+    en: "Invalid manual reply parameters; check subject and body.",
+  },
+  MANUAL_REPLY_CONFLICT: {
+    zh: "草稿、审批或来源状态已变化，请重新读取。",
+    en: "Draft, approval, or source state changed; reload before retrying.",
+  },
+};
+
+const displayStatus = computed(() => {
+  if (pendingAction.value === "send") {
+    const extra = preferences.app.locale === "en-US" ? "Handoff in progress" : "邮件交接中";
+    return `${t("QUEUED")} · ${extra}`;
+  }
+  if (pendingAction.value === "submit") {
+    const extra = preferences.app.locale === "en-US" ? "Submitting for approval" : "正在提交审批";
+    return `${t("PENDING_APPROVAL")} · ${extra}`;
+  }
+  return t(view.value?.status || "DRAFT");
+});
+
+function reason(code: string | null) {
+  if (!code) return t("unavailable");
+  if (
+    [
+      "APPROVAL_DECLINED",
+      "APPROVAL_EXPIRED",
+      "SOURCE_UNVERIFIED",
+      "MANUAL_REPLY_BLOCKED",
+      "HANDOFF_UNCONFIRMED",
+      "NOT_SENT",
+    ].includes(code)
+  ) {
+    return t(code);
+  }
+  const detail = DETAIL_REASONS[code];
+  if (detail) return preferences.app.locale === "en-US" ? detail.en : detail.zh;
+  return code;
+}
+
+async function run(action: "read" | "save" | Action) {
+  if (busy.value || revoked.value) return;
+  const current = epoch;
+  const client = api.value;
+  if (action === "read") {
+    const before = [subject.value, body.value, version.value] as const;
+    if (dirty.value && !(await confirmChange(t("discard")))) return;
+    if (
+      current !== epoch ||
+      busy.value ||
+      revoked.value ||
+      before[0] !== subject.value ||
+      before[1] !== body.value ||
+      before[2] !== version.value
+    )
+      return;
+  } else if (action === "save") {
+    if (!editable.value || !valid.value) return;
+  } else if (!allowed.value.includes(action)) return;
+  busy.value = true;
+  pendingAction.value = action;
+  error.value = "";
+  try {
+    let next: ManualView;
+    if (action === "read") {
+      next = await client.read();
+    } else if (action === "save") {
+      if (attempt.value?.action !== action || attempt.value.version !== version.value) {
+        attempt.value = { action, requestId: newAttemptId(), version: version.value, approvalId: null };
+      }
+      next = await client.save(version.value, { subject: subject.value, body: body.value }, attempt.value.requestId);
+    } else {
+      const currentApprovalId = view.value?.approvalId ?? null;
+      if (
+        attempt.value?.action !== action ||
+        attempt.value.version !== version.value ||
+        attempt.value.approvalId !== currentApprovalId
+      ) {
+        attempt.value = {
+          action,
+          requestId: newAttemptId(),
+          version: version.value,
+          approvalId: currentApprovalId,
+        };
+      }
+      next = await client.act(action, version.value, attempt.value.requestId, currentApprovalId);
+    }
+    if (current !== epoch || revoked.value) return;
+    if (!next.eligibility) emit("stale");
+    attempt.value = undefined;
+    conflict.value = false;
+    view.value = next;
+    subject.value = next.draft?.subject ?? next.defaultSubject ?? "";
+    body.value = next.draft?.body ?? "";
+  } catch (e) {
+    const status = statusOf(e);
+    if (status === 401 || status === 403) {
+      revoked.value = true;
+      view.value = undefined;
+      body.value = subject.value = "";
+      attempt.value = undefined;
+      conflict.value = false;
+      error.value = "";
+      emit("stale");
+      return;
+    }
+    if (current !== epoch) return;
+    if (status === 404) {
+      view.value = undefined;
+      body.value = subject.value = "";
+      attempt.value = undefined;
+      conflict.value = false;
+      emit("stale");
+    }
+    if (status === 400 || status === 422) {
+      attempt.value = undefined;
+    }
+    if (status === 409) {
+      conflict.value = true;
+      attempt.value = undefined;
+    }
+    const code = (e as { response?: { data?: { error?: { code?: string } } } })?.response?.data
+      ?.error?.code;
+    const validCode = code && /^[A-Z0-9_]+$/.test(code) ? code : "";
+    const detail = validCode ? reason(validCode) : "";
+    error.value =
+      t(conflict.value ? "conflict" : "failed") +
+      (validCode ? " · " + validCode + (detail && detail !== validCode ? " · " + detail : "") : "");
+  } finally {
+    if (current === epoch) {
+      busy.value = false;
+      pendingAction.value = null;
+    }
+  }
+}
+</script>
+
+<template>
+  <div v-if="!revoked" class="grid gap-2">
+    <Button :loading="busy" @click="run('read')">{{ t(view ? "refresh" : "reply") }}</Button>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <template v-if="view">
+      <p>{{ t("from") }} · {{ view.from || "—" }} → {{ t("to") }} · {{ view.to || "—" }}</p>
+      <p role="status">{{ displayStatus }} · v{{ version }} · {{ t("stub") }}</p>
+      <p v-if="view.approvalId && (view.status === 'PENDING_APPROVAL' || view.status === 'APPROVED')">
+        {{ preferences.app.locale === "en-US" ? "Approval ID" : "审批编号" }} · {{ view.approvalId }}
+      </p>
+      <p v-if="view.sendId">{{ t("receipt") }} · {{ view.sendId }}</p>
+      <p v-if="view.reasonCode || !view.eligibility" role="alert">
+        {{ t("reason") }} · {{ reason(view.reasonCode) }}
+      </p>
+      <label
+        >{{ t("subject") }}
+        <Input v-model:value="subject" :disabled="!editable" :maxlength="300" />
+      </label>
+      <p v-if="view.defaultSubject && subject !== view.defaultSubject">{{ t("thread") }}</p>
+      <label
+        >{{ t("body") }}
+        <Input.TextArea v-model:value="body" :disabled="!editable" :rows="6" :maxlength="20000" />
+      </label>
+      <CommunicationSuggest
+        v-if="editable && view.eligibility && source?.format === 'full' && source.overviewAvailable"
+        :key="source.sourceVersion"
+        :id="id"
+        :source-version="source.sourceVersion"
+        :body="body"
+        @adopt="body = $event"
+        @stale="emit('stale')"
+      />
+      <Space wrap>
+        <Button
+          v-if="editable"
+          :disabled="!valid || (!dirty && !view.reasonCode)"
+          @click="run('save')"
+          >{{ t("save") }}</Button
+        >
+        <Button v-for="action in allowed" :key="action" :disabled="busy" @click="run(action)">
+          {{ t(action === "send" && view.status === "NOT_SENT" ? "resend" : action) }}
+        </Button>
+      </Space>
+    </template>
+  </div>
+</template>

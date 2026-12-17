@@ -18,7 +18,7 @@
 | apps/web/src/api/core/auth.ts | 登录/登出/权限码适配后端 Cookie 会话合同(POST /auth/login {email,password};占位 accessToken) | 后端无 Bearer token(PRD §2.3) |
 | apps/web/src/api/core/user.ts | 用户信息来自 GET /auth/session 映射 vben UserInfo(realName=工作空间名) | 同上 |
 | apps/web/src/api/request.ts | 信封解包拦截器(成功取 data)+ 错误取三层文案(userCopy.title/next);引擎对接未就绪(502 降级)不弹全局 toast | 后端信封 {data}/{error:{userCopy}}(PRD §14.4) |
-| apps/web/src/locales/langs/{zh-CN,en-US}/gainos.json | GainOS 全量文案包(201 键 × 2,含菜单标题);两语言键名必须对齐 | SD10 双语 |
+| apps/web/src/locales/langs/{zh-CN,en-US}/gainos.json | GainOS 业务文案和菜单标题。双语键、类型和占位符由 scripts/check-web-conventions.mjs 校验 | SD10 双语 |
 | apps/web/src/styles/gainos.css | `--gs-*` 设计令牌(浅色 + `.dark` 两套)+ 窄屏品牌标记规则 | SD10 深色模式;组件样式不得写死颜色 |
 | apps/web/src/components/AuthTools.vue | 认证页右上角语言/主题切换(复用 vben 偏好与文案加载链路) | 登录/注册页需要独立切换入口 |
 | apps/web/src/preferences.ts | 浅色为默认、语言/主题切换保留在顶栏、隐藏锁屏/时区/偏好抽屉、去掉标签栏与面包屑 | 产品形态(SD10) |

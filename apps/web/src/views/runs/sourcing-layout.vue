@@ -35,7 +35,7 @@ function runLabel(status: string): string {
 </script>
 
 <template>
-  <div class="sourcing" data-gs="sourcing-workspace">
+  <div class="sourcing @container grid-cols-1" data-gs="sourcing-workspace">
     <GsPage :title="$t('gainosBuyerJourney.sourcing.title')">
       <template #actions>
         <slot name="actions" />
@@ -139,7 +139,7 @@ function runLabel(status: string): string {
 .sourcing-run-label strong { font-size: 13px; font-weight: 600; }
 .sourcing-run-label small { color: var(--gs-fg-muted); font-size: 11px; }
 .sourcing-body { min-width: 0; padding: clamp(14px, 2vw, 28px); }
-@media (max-width: 760px) {
+@container (max-width: 760px) {
   .sourcing-frame { grid-template-columns: minmax(0, 1fr); }
   .sourcing-rail { border-inline-end: 0; border-bottom: 1px solid var(--gs-border); }
   .sourcing-rail ul { display: flex; overflow-x: auto; }

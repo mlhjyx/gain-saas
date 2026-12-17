@@ -54,7 +54,7 @@ function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1').replace(/<!--[\s\S]*?-->/g, '');
 }
 
-// ---------- 1. 邮件接口守卫清单（S-160：仅 /send 要求 Admin；草稿写入由服务层 assertDraftWritable 控制）
+// ---------- 1. 邮件接口守卫清单（S-160：发送与营销依据要求 Admin；草稿写入由服务层 assertDraftWritable 控制）
 {
   const source = parse(server('outreach/outreach-emails.controller.ts'));
   const controller = classNamed(source, 'OutreachEmailsController');
@@ -76,7 +76,7 @@ function stripComments(text) {
     if (!route) continue;
     seen.add(route);
     const admin = decoratorNamed(member, 'UseGuards').flatMap(argTexts).includes('AdminGuard');
-    check(route in expected, `未登记的邮件路由 ${route}：请同步守卫清单与文档权限列`);
+    check(route in expected, `未登记的邮件路由 ${route}：请同步守卫清单与权限说明`);
     if (route in expected) {
       check(admin === expected[route].admin,
         `${route} ${expected[route].admin ? '必须' : '不应'}挂 AdminGuard（当前 ${admin ? '有' : '无'}）`);
@@ -91,6 +91,26 @@ function stripComments(text) {
   const batches = classNamed(parse(server('outreach/outreach-batch.service.ts')), 'OutreachBatchService');
   const body = (klass, name) => methodNamed(klass, name).body.getText();
   const sends = classNamed(parse(server('outreach/outreach-send.service.ts')), 'OutreachSendService');
+  const list = stripComments(body(emails, 'listEmails'));
+  check(/isEditableDraft = effectiveBatchStatus === 'DRAFT' && draft.status === 'DRAFT'/.test(list) &&
+    /canSelectForSubmit =\s*isEditableDraft &&\s*isBound &&\s*canWriteThisDraft &&\s*\(enterpriseApprovalRequired \|\| tenant.role === 'member'\)/.test(list),
+    '提审须同时核对父子状态、来源与写权，普通成员始终可提审本人已绑定私稿');
+  const selection = stripComments(body(emails, 'sendEmails'));
+  check(/manualSingle:\s*uniqueIds\.length === 1/.test(body(emails, 'preflightEmails')) &&
+    /const isManualSingle = uniqueIds\.length === 1;/.test(selection) &&
+    (selection.match(/manualSingle:\s*isManualSingle\b/g) ?? []).length >= 2,
+    '预检与执行须根据去重后的原选择判定人工单封');
+  const execution = stripComments(body(sends, 'doSendBatch'));
+  check(/effectiveManualSingle =\s*!claims\?\.length &&\s*\(manualSingle === true/.test(execution) &&
+    execution.includes('approval.contentHash !== batch.contentHash') &&
+    execution.includes('ignoreExpiry: effectiveManualSingle') &&
+    body(sends, 'prepareDispatch').includes('ignoreExpiry: followup.manualSingle === true'),
+    '人工单封时效例外必须排除后台任务，仍须校验批准内容');
+  const controls = classNamed(parse(server('outreach/outreach-send-controls.ts')), 'OutreachSendControls');
+  const caps = stripComments(body(controls, 'checkDraft'));
+  check(/if \(!manualSingle\)\s*\{[\s\S]*dailyCap[\s\S]*weeklyCap[\s\S]*input.overrideSendWindow !== true/.test(caps) &&
+    caps.includes('if (!manualSingle && domain &&') && caps.includes('if (input.isCatchAll)'),
+    '强发只覆盖窗口，人工单封豁免常规限额并保留全收域控量');
   for (const name of ['submitBatch', 'quickConfirmBatch']) {
     const source = body(batches, name);
     check(/assertDraftPoolWritable[\s\S]*outreachBatch\.findFirst[\s\S]*for \(const draft of draftPool\) this\.assertDraftWritable[\s\S]*decryptDraft/.test(source),
@@ -218,6 +238,26 @@ function stripComments(text) {
   check(/currentMarketingEvidence\(tx, workspaceId, draft/.test(dispatch) &&
     /plan\.marketingEvidence !== marketingEvidence/.test(dispatch), '营销依据必须在准发前重查，不能仅依靠客户端或预检');
   const ui = stripComments(read(join(root, 'apps/web/src/views/outreach/index.vue')));
+  check(/pagedLeads\(\{\s*queue: 'recommended',\s*status,/.test(ui) &&
+    ui.includes('if (isConfirmedRecommendedLead(lead)) leads.set('),
+    '建稿候选须按推荐队列和确认状态查询并复核返回值');
+  const jurisdiction = stripComments(read(server('outreach/outreach-jurisdiction.ts')));
+  const markets = stripComments(read(join(root, 'packages/shared/src/outreach-t0.ts')));
+  check(/if \(country === 'DE' \|\| country === 'AT'\) return 'CONSENT_REQUIRED'/.test(markets) &&
+    jurisdiction.includes("input.consentStatus !== 'OPT_IN' || input.marketingEvidence !== 'consent'") &&
+    jurisdiction.includes("policy === 'REVIEW_REQUIRED' && input.marketingEvidence !== 'purpose'") &&
+    jurisdiction.includes("input.consentStatus === 'OPT_OUT'"),
+    '德奥需同时核实同意状态和营销依据，待复核市场须有用途依据，保留退订拦截');
+  check(markets.includes("return country === 'CH' || EU_EEA_COUNTRIES.has(country);") &&
+    /if \(requiresOutreachSourceNotice\(country\)\)\s*\{\s*const footerLines = renderFrEuSourceNotice/.test(jurisdiction) &&
+    ui.includes('if (requiresOutreachSourceNotice(cc))') && dispatch.includes('localDecision.footerLines'),
+    '欧盟与欧洲经济区须预览来源说明，服务端还须覆盖瑞士并在准发时采用复核结果');
+  check(dispatch.includes('localDecision.footerLines.length > 0 ? localDecision.footerLines : plan.footerLines') &&
+    /const footer = \[\s*'---',\s*\.\.\.effectiveFooterLines,\s*`[^`]*Unsubscribe: \$\{unsubscribeUrl\}`/.test(dispatch) &&
+    dispatch.includes('body: `${draft.body}\\r\\n\\r\\n${footer}`') &&
+    dispatch.includes("'List-Unsubscribe': `<${unsubscribeUrl}>`") &&
+    dispatch.includes("'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'"),
+    '准发邮件须带复核后的法域页脚、正文退订链接和一键退订头');
   const restore = ui.slice(ui.indexOf('async function hydrateLeadFromRoute('), ui.indexOf('const routeCampaignId', ui.indexOf('const stillValid')));
   const picker = stripComments(read(join(root, 'apps/web/src/views/leads/DeliverySelector.vue')));
   check(!/restoredPreferred\s*=\s*null/.test(restore) &&

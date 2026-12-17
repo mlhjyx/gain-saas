@@ -15,7 +15,7 @@
   cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
   ```
   Vben 把 API 地址写入 `apps/web/dist/_app-config-*.js`，构建后须确认其中包含 `"VITE_GLOB_API_URL":"/api"`；修改配置后重新构建。dev 和 preview 的样式类生成可能不同，最终以生产构建验收为准。
-- 切换上线入口前记录回退制品、服务端/前端版本与迁移兼容性。切换后核对 readiness、目标页面和历史深链，分别回读 Web 和 Worker 采用情况。
+- 切换上线入口前记录回退制品、服务端/前端版本与迁移兼容性。切换后核对 readiness、目标页面和历史深链，分别核对 Web、普通 Worker、渠道 Worker 的运行版本。只切换 Web 时记录两个 Worker 保留的版本和兼容依据。用未登录会话检查响应为 JSON，并从深链核对入口脚本。静态入口通过后仍需按角色检查业务交互。
 
 ## 2. 页面级回退（目标 <10 分钟）
 

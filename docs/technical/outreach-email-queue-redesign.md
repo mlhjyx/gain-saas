@@ -20,6 +20,10 @@
 | 线索候选与跨页交接 | [档案包](../../apps/web/src/views/leads/T0OutreachPanel.vue)、[预填及有效期](../../apps/web/src/views/leads/draft-handoff.ts)和[邮件列表](../../apps/web/src/views/outreach/index.vue) |
 | 可静态检查的约束 | [邮件合同检查](../../scripts/check-outreach-contracts.mjs) |
 
+## 预检与执行
+
+邮件选择接口把去重后的人工单封标记传给预检和执行。[发送服务](../../apps/server/src/outreach/outreach-send.service.ts)区分人工操作与后台领取的任务，锁内复查批准、依据和收件人。[授权消费](../../apps/server/src/outreach/outreach-authorization.consumer.ts)负责授权时效和排期，[发送控制](../../apps/server/src/outreach/outreach-send-controls.ts)负责窗口与额度。测试时分别构造人工单封、多选仅一封通过、后台单任务和明确覆盖窗口，按产品规则逐项核对。
+
 ## 验收边界
 
 保存供内部编辑的内容不授予发送许可。重点比对列表、重复请求和写入时的实际权限，尤其是父批次仍为草稿、子邮件已离开草稿态的情况。发送结果未知时先核实已有回执，避免重复触达。

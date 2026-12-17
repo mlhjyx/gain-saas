@@ -48,3 +48,6 @@ if (actual !== pinned) {
   process.exit(1);
 }
 console.log(`engine contract pin OK (sha256 ${actual})`);
+
+// Isolated inference must not enter the normal BFF operation set.
+await import('./isolated-communication.mjs');

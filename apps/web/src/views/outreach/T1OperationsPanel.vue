@@ -90,7 +90,7 @@ async function copyDnsTemplate(): Promise<void> {
     await copyToClipboard(text);
     feedback.message.success($t('gainos.outreach.t1.dnsCopied'));
   } catch {
-    /* 剪贴板权限被拒时静默降级 */
+    feedback.message.error($t('gainos.common.copyFailed'));
   }
 }
 
@@ -408,7 +408,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <GsCard :title="$t('gainos.outreach.t1.workbenchTitle')" class="t1-panel" data-gs="t1-operations-panel">
+  <GsCard :title="$t('gainos.outreach.t1.workbenchTitle')" class="t1-panel @container grid-cols-1" data-gs="t1-operations-panel">
     <Tabs :active-key="activeTab" size="small" @change="onTabChange">
       <!-- 1. 域名 SPF / DKIM / DMARC / MX 体检 -->
       <TabPane key="dns" :tab="$t('gainos.outreach.t1.tabDns')">
@@ -881,7 +881,7 @@ onMounted(() => {
 .t1-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .t1-seq-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
 .t1-seq-span2 { grid-column: span 2; }
-@media (max-width: 720px) {
+@container (max-width: 720px) {
   .t1-seq-form { grid-template-columns: minmax(0, 1fr); }
   .t1-seq-span2 { grid-column: span 1; }
 }

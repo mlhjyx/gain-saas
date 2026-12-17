@@ -341,7 +341,7 @@ onMounted(() => {
     </form>
 
     <div v-if="loading" class="au__loading" role="status">
-      <Skeleton active :title="false" :paragraph="{ rows: 5 }" />
+      <Skeleton :title="false" :paragraph="{ rows: 5 }" />
       <span class="au__sr-only">{{ $t('gainos.common.loading') }}</span>
     </div>
     <Alert
@@ -423,12 +423,6 @@ onMounted(() => {
   gap: 8px;
 }
 .au__loading { display: flex; align-items: center; gap: 10px; justify-content: center; padding: 32px; color: var(--gs-fg-subtle); font-size: 13px; background: var(--gs-surface); border: 1px dashed var(--gs-border-dashed); border-radius: 14px; }
-.au__spinner {
-  width: 16px; height: 16px; border-radius: 50%;
-  border: 2px solid var(--gs-border-strong); border-top-color: var(--gs-accent);
-  animation: au-spin 0.8s linear infinite;
-}
-@keyframes au-spin { to { transform: rotate(360deg); } }
 .au__meta {
   display: flex;
   justify-content: space-between;

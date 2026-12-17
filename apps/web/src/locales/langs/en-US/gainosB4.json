@@ -3,8 +3,8 @@
     "publicChannelsTitle": "Public Company Channels",
     "publicChannelsDesc": "Collected from the official website and public listings. Visible to all workspace members.",
     "publicChannelsEmpty": "No public channels are available for direct contact.",
-    "decisionMakersAdminTitle": "Named Decision Makers & Contact Enrichment",
-    "decisionMakersAdminNote": "Public company channels are available above. Personal contact details for named decision makers and contact enrichment actions are restricted to workspace admins.",
+    "decisionMakersAdminTitle": "Named Contacts & Contact Enrichment",
+    "decisionMakersAdminNote": "Public company channels are available above. Personal contact details for named contacts and contact enrichment actions are restricted to workspace admins.",
     "enrichment": {
       "title": "Contact Enrichment Activity & Quality Facts",
       "subtitle": "Tracks enrichment job progress, outcome summary, and quality facts for this company. Unfinished or uncertain jobs can be recovered in one click.",

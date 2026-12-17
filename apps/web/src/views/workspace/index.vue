@@ -1698,8 +1698,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="wk" :class="{ 'wk--setup': setupMode === 'setup' }" :data-workspace-mode="setupMode">
-    <div class="wk__setup">
+  <div class="wk @container grid-cols-1" :class="{ 'wk--setup': setupMode === 'setup' }" :data-workspace-mode="setupMode">
+    <div class="ws-setup">
       <SetupChecklist
         :companies="companies"
         :companies-status="setupCompaniesStatus"
@@ -1712,23 +1712,23 @@ onUnmounted(() => {
         @mode-change="setupMode = $event"
       />
     </div>
-    <div v-if="loadError" class="wk__error" role="alert">
+    <div v-if="loadError" class="ws-error" role="alert">
       <div>
         <strong>{{ loadError.title }}</strong>
         <p v-if="loadError.next">{{ loadError.next }}</p>
       </div>
-      <button type="button" class="wk__text-btn" @click="load">
+      <button type="button" class="ws-text-btn" @click="load">
         {{ $t('gainos.common.retry') }}
       </button>
     </div>
 
-    <div class="wk__dashboard" data-gs="workspace-dashboard">
-      <section class="wk__hero" :aria-label="$t('gainos.workspace.cockpitSuggestion')">
-        <p class="wk__hero-date">{{ todayDate }}</p>
-        <h1 class="wk__hero-title">
+    <div class="ws-dashboard" data-gs="workspace-dashboard">
+      <section class="ws-hero" :aria-label="$t('gainos.workspace.cockpitSuggestion')">
+        <p class="ws-hero-date">{{ todayDate }}</p>
+        <h1 class="ws-hero-title">
           {{ hasReview ? $t('gainosUi1.dashboard.reviewTitle') : nextAction.title }}
         </h1>
-        <p class="wk__hero-desc">
+        <p class="ws-hero-desc">
           {{
             hasReview
               ? reviewCount === undefined
@@ -1737,9 +1737,9 @@ onUnmounted(() => {
               : nextAction.desc
           }}
         </p>
-        <div class="wk__hero-actions">
+        <div class="ws-hero-actions">
           <Button
-            class="wk__cta"
+            class="ws-cta"
             shape="round"
             type="primary"
             :disabled="loading"
@@ -1748,19 +1748,19 @@ onUnmounted(() => {
             <span aria-hidden="true">→</span>
             {{ hasReview ? $t('gainosUi1.dashboard.startReview') : actNowLabel }}
           </Button>
-          <RouterLink class="wk__hero-link" :to="hasReview ? findBuyersTo : heroSecondary.to">
+          <RouterLink class="ws-hero-link" :to="hasReview ? findBuyersTo : heroSecondary.to">
             {{ hasReview ? $t('gainosUi1.dashboard.startSourcing') : heroSecondary.label }}
           </RouterLink>
         </div>
       </section>
 
-      <section class="wk__overview-stats" data-gs="workspace-summary" :aria-label="$t('gainos.workspace.cockpitToday')">
+      <section class="ws-overview-stats" data-gs="workspace-summary" :aria-label="$t('gainos.workspace.cockpitToday')">
         <RouterLink
           v-for="metric in dashboardSummary"
           :key="metric.key"
           :data-gs="'workspace-' + metric.key"
           :to="metric.to"
-          class="wk__overview-stat"
+          class="ws-overview-stat"
         >
           <span>{{ metric.label }}</span>
           <strong>{{ loading ? '—' : (metric.value ?? '—') }}</strong>
@@ -1768,39 +1768,39 @@ onUnmounted(() => {
         </RouterLink>
       </section>
 
-      <div class="wk__overview-grid">
-        <section class="wk__overview-recent" data-gs="workspace-recent-review">
-          <header class="wk__overview-head">
+      <div class="ws-overview-grid">
+        <section class="ws-overview-recent" data-gs="workspace-recent-review">
+          <header class="ws-overview-head">
             <div>
               <h2>{{ $t('gainosUi1.dashboard.recentReview') }}</h2>
-              <span v-if="activeIcp" class="wk__overview-scope">{{ activeIcp.name }}</span>
+              <span v-if="activeIcp" class="ws-overview-scope">{{ activeIcp.name }}</span>
             </div>
-            <RouterLink class="wk__overview-link" :to="reviewTo">
+            <RouterLink class="ws-overview-link" :to="reviewTo">
               {{ $t('gainos.workspace.viewAllLeads') }} <span aria-hidden="true">→</span>
             </RouterLink>
           </header>
-          <p v-if="loading" class="wk__overview-empty">{{ $t('gainos.common.loading') }}</p>
-          <ul v-else-if="reviewRows.length" class="wk__overview-list">
+          <p v-if="loading" class="ws-overview-empty">{{ $t('gainos.common.loading') }}</p>
+          <ul v-else-if="reviewRows.length" class="ws-overview-list">
             <li v-for="lead in reviewRows" :key="lead.id">
-              <RouterLink class="wk__overview-lead" :to="leadDetailTo(lead)">
-                <span class="wk__overview-avatar" aria-hidden="true">{{ leadInitial(lead) }}</span>
-                <span class="wk__lead-body">
+              <RouterLink class="ws-overview-lead" :to="leadDetailTo(lead)">
+                <span class="ws-overview-avatar" aria-hidden="true">{{ leadInitial(lead) }}</span>
+                <span class="ws-lead-body">
                   <strong>{{ leadCompanyName(lead) }}</strong>
                   <small v-if="leadDescription(lead)">{{ leadDescription(lead) }}</small>
                 </span>
-                <span v-if="leadScoreText(lead)" class="wk__overview-score">{{ leadScoreText(lead) }}</span>
-                <span aria-hidden="true" class="wk__overview-arrow">›</span>
+                <span v-if="leadScoreText(lead)" class="ws-overview-score">{{ leadScoreText(lead) }}</span>
+                <span aria-hidden="true" class="ws-overview-arrow">›</span>
               </RouterLink>
             </li>
           </ul>
-          <p v-else class="wk__overview-empty">
+          <p v-else class="ws-overview-empty">
             {{ reviewCount === 0 || !activeIcp ? $t('gainosUi1.dashboard.noReview') : $t('gainosUi1.dashboard.noPreview') }}
           </p>
         </section>
 
-        <section class="wk__overview-run" data-gs="workspace-current-run">
+        <section class="ws-overview-run" data-gs="workspace-current-run">
           <h2>{{ $t('gainosUi1.dashboard.currentSourcing') }}</h2>
-          <p v-if="loading" class="wk__overview-empty">{{ $t('gainos.common.loading') }}</p>
+          <p v-if="loading" class="ws-overview-empty">{{ $t('gainos.common.loading') }}</p>
           <template v-else-if="currentSourcing">
             <span class="gs-badge" :class="currentSourcing.status === 'RUNNING' ? 'gs-badge--processing' : 'gs-badge--neutral'">
               {{ currentSourcing.status === 'RUNNING' ? $t('gainosUi1.dashboard.running') : runStatusLabel(currentSourcing.status) }}
@@ -1809,18 +1809,18 @@ onUnmounted(() => {
             <small v-if="formatTime(currentSourcing.startedAt)">
               {{ $t('gainosUi1.dashboard.startedAt', { time: formatTime(currentSourcing.startedAt) }) }}
             </small>
-            <RouterLink class="wk__overview-link" :to="currentSourcing.to">
+            <RouterLink class="ws-overview-link" :to="currentSourcing.to">
               {{ $t('gainosUi1.dashboard.viewProgress') }} <span aria-hidden="true">→</span>
             </RouterLink>
           </template>
           <template v-else>
-            <p v-if="workspaceTasksLoading" class="wk__overview-empty">
+            <p v-if="workspaceTasksLoading" class="ws-overview-empty">
               {{ $t('gainos.common.loading') }}
             </p>
-            <p v-else class="wk__overview-empty">
+            <p v-else class="ws-overview-empty">
               {{ workspaceTasks === null ? $t('gainosUi1.dashboard.runUnavailable') : $t('gainosUi1.dashboard.noRunning') }}
             </p>
-            <RouterLink class="wk__overview-link" to="/tasks">
+            <RouterLink class="ws-overview-link" to="/tasks">
               {{ $t('gainos.tasks.title') }} <span aria-hidden="true">→</span>
             </RouterLink>
           </template>
@@ -1828,23 +1828,23 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <details class="wk__activity" data-gs="workspace-activity">
+    <details class="ws-activity" data-gs="workspace-activity">
       <summary>{{ $t('gainosUi1.dashboard.moreActivity') }}</summary>
-    <header class="wk__head">
-      <div class="wk__identity">
-        <h2 class="wk__title">
+    <header class="ws-head">
+      <div class="ws-identity">
+        <h2 class="ws-title">
           {{ workspaceName || $t('gainos.workspace.title', { greeting }) }}
         </h2>
-        <div class="wk__meta">
+        <div class="ws-meta">
           <span v-if="roleLabel" class="gs-badge gs-badge--neutral">{{ roleLabel }}</span>
-          <span v-if="displayName" class="wk__person">{{ displayName }}</span>
+          <span v-if="displayName" class="ws-person">{{ displayName }}</span>
           <span class="gs-badge" :class="syncTone" :title="syncTime || undefined">
             {{ syncLabel }}<template v-if="syncTime"> · {{ syncTime }}</template>
           </span>
         </div>
       </div>
       <button
-        class="wk__refresh"
+        class="ws-refresh"
         type="button"
         :class="{ 'is-loading': loading }"
         @click="load"
@@ -1853,35 +1853,35 @@ onUnmounted(() => {
       </button>
     </header>
 
-    <div class="wk__grid">
-      <div class="wk__main">
+    <div class="ws-grid">
+      <div class="ws-main">
         <!-- 今日摘要：脉搏 + KPI。说明性文案放进 title，不占版面。 -->
-        <section class="gs-card wk__summary" :aria-label="$t('gainos.workspace.cockpitToday')">
-          <header class="wk__section-head">
+        <section class="gs-card ws-summary" :aria-label="$t('gainos.workspace.cockpitToday')">
+          <header class="ws-section-head">
             <div>
               <h2>{{ $t('gainos.workspace.cockpitToday') }}</h2>
-              <p class="wk__section-sub">
+              <p class="ws-section-sub">
                 {{ $t('gainos.workspace.stepProgress', { current: currentStep, total: STEPS.length }) }}
                 · {{ currentStepLabel }} · {{ $t('gainos.workspace.cockpitTodo') }} {{ visibleActions.length }}
               </p>
             </div>
           </header>
-          <div class="wk__kpi-grid">
+          <div class="ws-kpi-grid">
             <button
               v-for="kpi in kpis"
               :key="kpi.key"
               type="button"
-              class="wk__kpi"
-              :class="`wk__kpi--${kpi.key}`"
+              class="ws-kpi"
+              :class="`ws-kpi--${kpi.key}`"
               :title="kpi.hint"
               @click="router.push(kpi.to)"
             >
-              <span class="wk__kpi-label">
+              <span class="ws-kpi-label">
                 {{ kpi.label }}
-                <span class="wk__kpi-info" aria-hidden="true">i</span>
+                <span class="ws-kpi-info" aria-hidden="true">i</span>
               </span>
               <strong
-                class="wk__kpi-value"
+                class="ws-kpi-value"
                 :class="[kpi.text ? 'is-text' : '', kpi.valueClass]"
               >
                 {{ kpi.text ? kpi.value : (kpiCountUps[kpi.key]?.value ?? kpi.value) }}
@@ -1891,16 +1891,16 @@ onUnmounted(() => {
         </section>
 
         <!-- 阶段漏斗：五步主链路 + 进度条，数据只来自现有接口。 -->
-        <section class="gs-card wk__stages" :aria-label="$t('gainos.workspace.cockpitStages')">
-          <header class="wk__section-head">
+        <section class="gs-card ws-stages" :aria-label="$t('gainos.workspace.cockpitStages')">
+          <header class="ws-section-head">
             <h2>{{ $t('gainos.workspace.cockpitStages') }}</h2>
           </header>
-          <div class="wk__stage-grid">
+          <div class="ws-stage-grid">
             <button
               v-for="(stage, index) in stageRows"
               :key="stage.key"
               type="button"
-              class="wk__stage"
+              class="ws-stage"
               :class="{
                 'is-current': currentStep === index + 1,
                 'is-done': stage.percent >= 100,
@@ -1908,24 +1908,24 @@ onUnmounted(() => {
               :aria-label="`${stage.label}：${stage.value}，${stage.percent}%`"
               @click="router.push(stage.to)"
             >
-              <span class="wk__stage-top">
-                <span class="wk__stage-index">{{ index + 1 }}</span>
+              <span class="ws-stage-top">
+                <span class="ws-stage-index">{{ index + 1 }}</span>
                 <strong>{{ stage.label }}</strong>
               </span>
-              <span class="wk__stage-value">{{ stage.value }}</span>
-              <span class="wk__stage-bar" aria-hidden="true">
+              <span class="ws-stage-value">{{ stage.value }}</span>
+              <span class="ws-stage-bar" aria-hidden="true">
                 <i :style="{ width: `${stage.percent}%` }"></i>
               </span>
-              <span class="wk__stage-pct">{{ stage.percent }}%</span>
+              <span class="ws-stage-pct">{{ stage.percent }}%</span>
             </button>
           </div>
         </section>
 
         <!-- 行动清单：按紧迫度排序；归档只影响本机展示。 -->
-        <section class="gs-card wk__actions" :aria-label="$t('gainos.workspace.cockpitActions')">
-          <header class="wk__section-head">
+        <section class="gs-card ws-actions" :aria-label="$t('gainos.workspace.cockpitActions')">
+          <header class="ws-section-head">
             <h2>{{ $t('gainos.workspace.cockpitActions') }}</h2>
-            <div class="wk__seg" role="group" :aria-label="$t('gainos.workspace.cockpitActions')">
+            <div class="ws-seg" role="group" :aria-label="$t('gainos.workspace.cockpitActions')">
               <button
                 type="button"
                 :aria-pressed="actionView === 'todo'"
@@ -1945,27 +1945,27 @@ onUnmounted(() => {
             </div>
           </header>
 
-          <ol v-if="visibleActions.length" class="wk__action-list">
+          <ol v-if="visibleActions.length" class="ws-action-list">
             <li
               v-for="(item, index) in visibleActions"
               :key="item.key"
-              class="wk__action"
+              class="ws-action"
               :class="{ 'is-completing': completingKey === item.key }"
             >
-              <span class="wk__action-index">{{ String(index + 1).padStart(2, '0') }}</span>
-              <div class="wk__action-body">
-                <div class="wk__action-head">
+              <span class="ws-action-index">{{ String(index + 1).padStart(2, '0') }}</span>
+              <div class="ws-action-body">
+                <div class="ws-action-head">
                   <strong>{{ item.title }}</strong>
-                  <span class="wk__action-dot" :class="`is-${item.urgency}`" aria-hidden="true"></span>
+                  <span class="ws-action-dot" :class="`is-${item.urgency}`" aria-hidden="true"></span>
                 </div>
-                <div class="wk__action-foot">
-                  <button type="button" class="wk__action-go" @click="router.push(item.to)">
+                <div class="ws-action-foot">
+                  <button type="button" class="ws-action-go" @click="router.push(item.to)">
                     {{ item.actionLabel }} <span aria-hidden="true">→</span>
                   </button>
                   <button
                     v-if="actionView === 'todo'"
                     type="button"
-                    class="wk__text-btn wk__action-complete"
+                    class="ws-text-btn ws-action-complete"
                     :aria-label="`${doneLabel}：${item.title}`"
                     @click="completeAction(item)"
                   >
@@ -1973,41 +1973,41 @@ onUnmounted(() => {
                   </button>
                   <button
                     type="button"
-                    class="wk__text-btn"
+                    class="ws-text-btn"
                     :aria-label="`${actionView === 'todo' ? $t('gainos.workspace.cockpitArchive') : $t('gainos.workspace.cockpitRestore')}：${item.title}`"
                     @click="toggleActionArchive(item.key)"
                   >
                     {{ actionView === 'todo' ? $t('gainos.workspace.cockpitArchive') : $t('gainos.workspace.cockpitRestore') }}
                   </button>
-                  <span class="wk__action-readonly" :title="readonlyLabel">{{ readonlyLabel }}</span>
+                  <span class="ws-action-readonly" :title="readonlyLabel">{{ readonlyLabel }}</span>
                 </div>
               </div>
             </li>
           </ol>
-          <p v-else class="wk__empty">
+          <p v-else class="ws-empty">
             {{ actionView === 'todo' ? $t('gainos.workspace.cockpitActionsEmpty') : $t('gainos.workspace.cockpitActionsArchivedEmpty') }}
           </p>
         </section>
       </div>
 
-      <aside class="wk__side">
+      <aside class="ws-side">
         <!-- 提醒：异常/机会/建议 + 现有通知；通知点击仍会标已读并跳转。 -->
         <section
           id="workspace-notifications"
-          class="gs-card wk__alerts"
+          class="gs-card ws-alerts"
           :class="{ 'is-highlight': highlightNotifications }"
           :aria-label="$t('gainos.workspace.cockpitAlerts')"
         >
-          <header class="wk__section-head">
+          <header class="ws-section-head">
             <h2>{{ $t('gainos.workspace.cockpitAlerts') }}</h2>
-            <div class="wk__section-actions">
-              <span v-if="unreadCount > 0" class="wk__unread">
+            <div class="ws-section-actions">
+              <span v-if="unreadCount > 0" class="ws-unread">
                 {{ $t('gainos.workspace.notificationsUnread', { count: unreadCount }) }}
               </span>
               <button
                 v-if="unreadCount > 0"
                 type="button"
-                class="wk__text-btn"
+                class="ws-text-btn"
                 :disabled="notificationsLoading"
                 @click="markAllRead"
               >
@@ -2016,34 +2016,34 @@ onUnmounted(() => {
             </div>
           </header>
 
-          <p v-if="notificationsLoading" class="wk__empty">{{ $t('gainos.common.loading') }}</p>
-          <div v-else-if="notificationsError" class="wk__empty">
+          <p v-if="notificationsLoading" class="ws-empty">{{ $t('gainos.common.loading') }}</p>
+          <div v-else-if="notificationsError" class="ws-empty">
             <p>{{ notificationsError }}</p>
-            <button type="button" class="wk__text-btn" @click="load">
+            <button type="button" class="ws-text-btn" @click="load">
               {{ $t('gainos.common.retry') }}
             </button>
           </div>
-          <ul v-else-if="alertRows.length" class="wk__alert-list">
+          <ul v-else-if="alertRows.length" class="ws-alert-list">
             <li
               v-for="alert in alertRows"
               :key="alert.key"
-              class="wk__alert"
+              class="ws-alert"
               data-gs="workspace-alert"
             >
-              <button type="button" class="wk__alert-main" @click="handleAlert(alert)">
+              <button type="button" class="ws-alert-main" @click="handleAlert(alert)">
                 <span class="gs-badge" :class="alertBadgeClass(alert)">
                   {{ alertCategoryLabel(alert) }}
                 </span>
-                <span class="wk__alert-body">
+                <span class="ws-alert-body">
                   <strong>{{ alert.title }}</strong>
                   <small v-if="alert.detail">{{ alert.detail }}</small>
                 </span>
               </button>
-              <span class="wk__alert-side">
+              <span class="ws-alert-side">
                 <time v-if="alert.time">{{ alert.time }}</time>
                 <span
                   v-if="alert.notification && !alert.notification.readAt"
-                  class="wk__dot"
+                  class="ws-dot"
                   aria-hidden="true"
                 ></span>
               </span>
@@ -2051,7 +2051,7 @@ onUnmounted(() => {
               <button
                 v-if="alertHasTarget(alert)"
                 type="button"
-                class="wk__alert-go"
+                class="ws-alert-go"
                 data-gs="alert-go"
                 :aria-label="`${handleLabel}：${alert.title}`"
                 @click="handleAlert(alert)"
@@ -2060,31 +2060,31 @@ onUnmounted(() => {
               </button>
             </li>
           </ul>
-          <p v-else class="wk__empty">{{ $t('gainos.workspace.notificationsEmpty') }}</p>
+          <p v-else class="ws-empty">{{ $t('gainos.workspace.notificationsEmpty') }}</p>
         </section>
 
         <!-- 最近线索：保留原有入口与行点击行为。 -->
-        <section class="gs-card wk__recent" :aria-label="$t('gainos.workspace.recentLeads')">
-          <header class="wk__section-head">
+        <section class="gs-card ws-recent" :aria-label="$t('gainos.workspace.recentLeads')">
+          <header class="ws-section-head">
             <h2>{{ $t('gainos.workspace.recentLeads') }}</h2>
-            <button type="button" class="wk__text-btn" @click="router.push('/leads')">
+            <button type="button" class="ws-text-btn" @click="router.push('/leads')">
               {{ $t('gainos.workspace.viewAllLeads') }}
             </button>
           </header>
-          <p v-if="!loading && recentLeadRows.length === 0" class="wk__empty">
+          <p v-if="!loading && recentLeadRows.length === 0" class="ws-empty">
             {{ $t('gainos.workspace.recentLeadsEmpty') }}
           </p>
-          <ul v-else class="wk__lead-list">
+          <ul v-else class="ws-lead-list">
             <li v-for="lead in recentLeadRows.slice(0, 4)" :key="lead.id">
-              <button type="button" class="wk__lead" @click="openLead(lead)">
-                <span class="wk__lead-avatar" aria-hidden="true">{{ leadInitial(lead) }}</span>
-                <span class="wk__lead-body">
+              <button type="button" class="ws-lead" @click="openLead(lead)">
+                <span class="ws-lead-avatar" aria-hidden="true">{{ leadInitial(lead) }}</span>
+                <span class="ws-lead-body">
                   <strong>{{ leadCompanyName(lead) }}</strong>
                   <small v-if="lead.company?.domain">{{ lead.company.domain }}</small>
                 </span>
-                <span class="wk__lead-side">
-                  <span class="wk__lead-badge">{{ queueLabel(lead.queue) }}</span>
-                  <span v-if="leadScoreText(lead)" class="wk__lead-score">{{ leadScoreText(lead) }}</span>
+                <span class="ws-lead-side">
+                  <span class="ws-lead-badge">{{ queueLabel(lead.queue) }}</span>
+                  <span v-if="leadScoreText(lead)" class="ws-lead-score">{{ leadScoreText(lead) }}</span>
                 </span>
               </button>
             </li>
@@ -2105,10 +2105,10 @@ onUnmounted(() => {
   margin: 0 auto;
   padding: var(--gs-page-pad);
 }
-.wk__setup { display: contents; }
-.wk--setup > :not(.wk__setup, .wk__error) { display: none; }
+.ws-setup { display: contents; }
+.wk--setup > :not(.ws-setup, .ws-error) { display: none; }
 
-.wk__error {
+.ws-error {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -2120,18 +2120,18 @@ onUnmounted(() => {
   color: var(--gs-danger);
   font-size: 13px;
 }
-.wk__error p { margin: 4px 0 0; }
-.wk__error button { flex: none; }
+.ws-error p { margin: 4px 0 0; }
+.ws-error button { flex: none; }
 
-.wk__head {
+.ws-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
 }
-.wk__identity { display: grid; gap: 6px; min-width: 0; }
-.wk__title {
+.ws-identity { display: grid; gap: 6px; min-width: 0; }
+.ws-title {
   margin: 0;
   font-size: 24px;
   line-height: 32px;
@@ -2140,9 +2140,9 @@ onUnmounted(() => {
   color: var(--gs-fg);
   overflow-wrap: anywhere;
 }
-.wk__meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.wk__person { font-size: 13px; color: var(--gs-fg-muted); }
-.wk__refresh {
+.ws-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ws-person { font-size: 13px; color: var(--gs-fg-muted); }
+.ws-refresh {
   min-height: 40px;
   padding: 8px 16px;
   border: 1px solid var(--gs-border);
@@ -2155,28 +2155,28 @@ onUnmounted(() => {
   white-space: nowrap;
   transition: border-color 0.15s ease, color 0.15s ease;
 }
-.wk__refresh:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
-.wk__refresh:disabled { cursor: default; opacity: 0.7; }
+.ws-refresh:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
+.ws-refresh:disabled { cursor: default; opacity: 0.7; }
 
-.wk__grid {
+.ws-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
   gap: 20px;
   align-items: start;
 }
-.wk__main,
-.wk__side { display: grid; gap: 20px; min-width: 0; }
+.ws-main,
+.ws-side { display: grid; gap: 20px; min-width: 0; }
 
-.wk__summary,
-.wk__stages,
-.wk__actions,
-.wk__alerts,
-.wk__recent {
+.ws-summary,
+.ws-stages,
+.ws-actions,
+.ws-alerts,
+.ws-recent {
   min-width: 0;
   padding: 20px;
 }
 
-.wk__section-head {
+.ws-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2184,27 +2184,27 @@ onUnmounted(() => {
   flex-wrap: wrap;
   margin-bottom: 14px;
 }
-.wk__section-head h2 {
+.ws-section-head h2 {
   margin: 0;
   font-size: 16px;
   line-height: 24px;
   font-weight: 500;
   color: var(--gs-fg);
 }
-.wk__section-sub {
+.ws-section-sub {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 18px;
   color: var(--gs-fg-muted);
 }
-.wk__section-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ws-section-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-.wk__kpi-grid {
+.ws-kpi-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
-.wk__kpi {
+.ws-kpi {
   display: grid;
   gap: 6px;
   min-width: 0;
@@ -2218,11 +2218,11 @@ onUnmounted(() => {
   cursor: pointer;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
-.wk__kpi:hover {
+.ws-kpi:hover {
   border-color: var(--gs-accent-soft-border);
   background: var(--gs-surface);
 }
-.wk__kpi-label {
+.ws-kpi-label {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2230,7 +2230,7 @@ onUnmounted(() => {
   line-height: 16px;
   color: var(--gs-fg-muted);
 }
-.wk__kpi-info {
+.ws-kpi-info {
   display: inline-grid;
   place-items: center;
   width: 14px;
@@ -2242,7 +2242,7 @@ onUnmounted(() => {
   font-style: normal;
   line-height: 1;
 }
-.wk__kpi-value {
+.ws-kpi-value {
   font-size: 22px;
   line-height: 28px;
   font-weight: 500;
@@ -2250,18 +2250,18 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-.wk__kpi-value.is-text { font-size: 15px; line-height: 22px; }
-.wk__kpi-value.is-ok { color: var(--gs-success); }
-.wk__kpi-value.is-warn { color: var(--gs-warn); }
-.wk__kpi-value.is-bad { color: var(--gs-danger); }
-.wk__kpi-value.is-info { color: var(--gs-accent-strong); }
+.ws-kpi-value.is-text { font-size: 15px; line-height: 22px; }
+.ws-kpi-value.is-ok { color: var(--gs-success); }
+.ws-kpi-value.is-warn { color: var(--gs-warn); }
+.ws-kpi-value.is-bad { color: var(--gs-danger); }
+.ws-kpi-value.is-info { color: var(--gs-accent-strong); }
 
-.wk__stage-grid {
+.ws-stage-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
 }
-.wk__stage {
+.ws-stage {
   display: grid;
   gap: 8px;
   min-width: 0;
@@ -2275,16 +2275,16 @@ onUnmounted(() => {
   cursor: pointer;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
-.wk__stage:hover {
+.ws-stage:hover {
   border-color: var(--gs-accent-soft-border);
   background: var(--gs-surface);
 }
-.wk__stage.is-current {
+.ws-stage.is-current {
   border-color: var(--gs-accent);
   box-shadow: 0 0 0 3px var(--gs-accent-soft);
 }
-.wk__stage-top { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
-.wk__stage-index {
+.ws-stage-top { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.ws-stage-index {
   display: grid;
   place-items: center;
   width: 22px;
@@ -2296,15 +2296,15 @@ onUnmounted(() => {
   font-size: 11px;
   font-weight: 500;
 }
-.wk__stage.is-current .wk__stage-index {
+.ws-stage.is-current .ws-stage-index {
   background: var(--gs-accent);
   color: var(--gs-accent-cta-fg);
 }
-.wk__stage.is-done .wk__stage-index {
+.ws-stage.is-done .ws-stage-index {
   background: var(--gs-success-bg);
   color: var(--gs-success);
 }
-.wk__stage-top strong {
+.ws-stage-top strong {
   display: -webkit-box;
   overflow: hidden;
   min-height: 32px;
@@ -2316,42 +2316,41 @@ onUnmounted(() => {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
-.wk__stage-value {
+.ws-stage-value {
   color: var(--gs-fg);
   font-size: 22px;
   line-height: 28px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-.wk__stage-bar {
+.ws-stage-bar {
   display: block;
   height: 6px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--gs-surface-2);
 }
-.wk__stage-bar i {
+.ws-stage-bar i {
   display: block;
   height: 100%;
   border-radius: 999px;
   background: var(--gs-accent);
-  transition: width 0.35s ease;
 }
-.wk__stage.is-done .wk__stage-bar i { background: var(--gs-success); }
-.wk__stage-pct {
+.ws-stage.is-done .ws-stage-bar i { background: var(--gs-success); }
+.ws-stage-pct {
   color: var(--gs-fg-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
-.wk__seg {
+.ws-seg {
   display: inline-flex;
   gap: 2px;
   padding: 2px;
   border-radius: 8px;
   background: var(--gs-surface-2);
 }
-.wk__seg button {
+.ws-seg button {
   padding: 5px 12px;
   border: 0;
   border-radius: 6px;
@@ -2361,21 +2360,21 @@ onUnmounted(() => {
   font-weight: 500;
   cursor: pointer;
 }
-.wk__seg button.is-active {
+.ws-seg button.is-active {
   background: var(--gs-surface);
   color: var(--gs-fg);
   box-shadow: var(--gs-shadow-xs);
 }
 
-.wk__action-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
-.wk__action {
+.ws-action-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.ws-action {
   display: flex;
   gap: 12px;
   padding: 14px 0;
   border-top: 1px solid var(--gs-divider);
 }
-.wk__action:first-child { padding-top: 0; border-top: 0; }
-.wk__action-index {
+.ws-action:first-child { padding-top: 0; border-top: 0; }
+.ws-action-index {
   width: 20px;
   flex: none;
   padding-top: 1px;
@@ -2383,16 +2382,16 @@ onUnmounted(() => {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-.wk__action-body { display: grid; gap: 8px; min-width: 0; flex: 1; }
-.wk__action-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-.wk__action-head strong {
+.ws-action-body { display: grid; gap: 8px; min-width: 0; flex: 1; }
+.ws-action-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.ws-action-head strong {
   color: var(--gs-fg);
   font-size: 14px;
   line-height: 20px;
   font-weight: 500;
   overflow-wrap: anywhere;
 }
-.wk__action-dot {
+.ws-action-dot {
   width: 7px;
   height: 7px;
   flex: none;
@@ -2400,11 +2399,11 @@ onUnmounted(() => {
   border-radius: 50%;
   background: var(--gs-fg-subtle);
 }
-.wk__action-dot.is-0 { background: var(--gs-danger); }
-.wk__action-dot.is-1 { background: var(--gs-warn); }
-.wk__action-dot.is-2 { background: var(--gs-accent); }
-.wk__action-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.wk__action-go {
+.ws-action-dot.is-0 { background: var(--gs-danger); }
+.ws-action-dot.is-1 { background: var(--gs-warn); }
+.ws-action-dot.is-2 { background: var(--gs-accent); }
+.ws-action-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ws-action-go {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2416,10 +2415,10 @@ onUnmounted(() => {
   font-weight: 500;
   cursor: pointer;
 }
-.wk__action-go:hover { color: var(--gs-accent); }
-.wk__action-readonly { color: var(--gs-fg-subtle); font-size: 11px; line-height: 16px; }
+.ws-action-go:hover { color: var(--gs-accent); }
+.ws-action-readonly { color: var(--gs-fg-subtle); font-size: 11px; line-height: 16px; }
 
-.wk__text-btn {
+.ws-text-btn {
   padding: 0;
   border: 0;
   background: transparent;
@@ -2428,9 +2427,9 @@ onUnmounted(() => {
   font-weight: 500;
   cursor: pointer;
 }
-.wk__text-btn:hover { color: var(--gs-accent-strong); }
-.wk__text-btn:disabled { opacity: 0.5; cursor: default; }
-.wk__unread {
+.ws-text-btn:hover { color: var(--gs-accent-strong); }
+.ws-text-btn:disabled { opacity: 0.5; cursor: default; }
+.ws-unread {
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--gs-accent-soft);
@@ -2439,7 +2438,7 @@ onUnmounted(() => {
   font-weight: 500;
 }
 
-.wk__alert-list {
+.ws-alert-list {
   display: grid;
   gap: 2px;
   max-height: 420px;
@@ -2449,7 +2448,7 @@ onUnmounted(() => {
   overscroll-behavior: contain;
   list-style: none;
 }
-.wk__alert {
+.ws-alert {
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -2457,8 +2456,8 @@ onUnmounted(() => {
   border-radius: var(--gs-radius-10);
   background: transparent;
 }
-.wk__alert:hover { background: var(--gs-surface-2); }
-.wk__alert-main {
+.ws-alert:hover { background: var(--gs-surface-2); }
+.ws-alert-main {
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -2472,8 +2471,8 @@ onUnmounted(() => {
   text-align: left;
   cursor: pointer;
 }
-.wk__alert-main .gs-badge { flex: none; margin-top: 1px; }
-.wk__alert-go {
+.ws-alert-main .gs-badge { flex: none; margin-top: 1px; }
+.ws-alert-go {
   flex: none;
   align-self: center;
   padding: 4px 10px;
@@ -2486,16 +2485,16 @@ onUnmounted(() => {
   white-space: nowrap;
   cursor: pointer;
 }
-.wk__alert-go:hover { border-color: var(--gs-accent); background: var(--gs-accent-soft); }
-.wk__alert-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
-.wk__alert-body strong {
+.ws-alert-go:hover { border-color: var(--gs-accent); background: var(--gs-accent-soft); }
+.ws-alert-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.ws-alert-body strong {
   color: var(--gs-fg);
   font-size: 12.5px;
   line-height: 18px;
   font-weight: 500;
   overflow-wrap: anywhere;
 }
-.wk__alert-body small {
+.ws-alert-body small {
   display: -webkit-box;
   overflow: hidden;
   color: var(--gs-fg-muted);
@@ -2504,17 +2503,17 @@ onUnmounted(() => {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
-.wk__alert-side { display: grid; gap: 4px; flex: none; justify-items: end; }
-.wk__alert-side time { color: var(--gs-fg-subtle); font-size: 10.5px; white-space: nowrap; }
-.wk__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gs-accent); }
-.wk__alerts { scroll-margin-top: 72px; transition: border-color 0.3s ease, box-shadow 0.3s ease; }
-.wk__alerts.is-highlight {
+.ws-alert-side { display: grid; gap: 4px; flex: none; justify-items: end; }
+.ws-alert-side time { color: var(--gs-fg-subtle); font-size: 10.5px; white-space: nowrap; }
+.ws-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gs-accent); }
+.ws-alerts { scroll-margin-top: 72px; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+.ws-alerts.is-highlight {
   border-color: var(--gs-accent-soft-border);
   box-shadow: 0 0 0 4px var(--gs-accent-soft);
 }
 
-.wk__lead-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.wk__lead {
+.ws-lead-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.ws-lead {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2528,8 +2527,8 @@ onUnmounted(() => {
   text-align: left;
   cursor: pointer;
 }
-.wk__lead:hover { background: var(--gs-surface-2); }
-.wk__lead-avatar {
+.ws-lead:hover { background: var(--gs-surface-2); }
+.ws-lead-avatar {
   display: grid;
   place-items: center;
   width: 30px;
@@ -2541,8 +2540,8 @@ onUnmounted(() => {
   font-size: 12px;
   font-weight: 500;
 }
-.wk__lead-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
-.wk__lead-body strong {
+.ws-lead-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.ws-lead-body strong {
   overflow: hidden;
   color: var(--gs-fg);
   font-size: 12.5px;
@@ -2551,7 +2550,7 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wk__lead-body small {
+.ws-lead-body small {
   overflow: hidden;
   color: var(--gs-fg-muted);
   font-size: 11.5px;
@@ -2559,8 +2558,8 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wk__lead-side { display: grid; gap: 3px; flex: none; justify-items: end; }
-.wk__lead-badge {
+.ws-lead-side { display: grid; gap: 3px; flex: none; justify-items: end; }
+.ws-lead-badge {
   padding: 2px 7px;
   border-radius: 999px;
   background: var(--gs-surface-2);
@@ -2568,9 +2567,9 @@ onUnmounted(() => {
   font-size: 10.5px;
   font-weight: 500;
 }
-.wk__lead-score { color: var(--gs-fg-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ws-lead-score { color: var(--gs-fg-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 
-.wk__empty {
+.ws-empty {
   margin: 0;
   padding: 24px 8px;
   color: var(--gs-fg-muted);
@@ -2578,45 +2577,45 @@ onUnmounted(() => {
   line-height: 18px;
   text-align: center;
 }
-.wk__empty p { margin: 0 0 8px; }
+.ws-empty p { margin: 0 0 8px; }
 
-@media (max-width: 1100px) {
-  .wk__grid { grid-template-columns: minmax(0, 1fr); }
-  .wk__kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .wk__stage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container (max-width: 1100px) {
+  .ws-grid { grid-template-columns: minmax(0, 1fr); }
+  .ws-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ws-stage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
-@media (max-width: 640px) {
-  .wk__head { flex-direction: column; align-items: stretch; }
-  .wk__refresh { align-self: flex-start; }
-  .wk__kpi-grid { grid-template-columns: minmax(0, 1fr); }
-  .wk__stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .wk__summary,
-  .wk__stages,
-  .wk__actions,
-  .wk__alerts,
-  .wk__recent { padding: 16px; }
-  .wk__alerts { scroll-margin-top: 16px; }
+@container (max-width: 640px) {
+  .ws-head { flex-direction: column; align-items: stretch; }
+  .ws-refresh { align-self: flex-start; }
+  .ws-kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .ws-stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ws-summary,
+  .ws-stages,
+  .ws-actions,
+  .ws-alerts,
+  .ws-recent { padding: 16px; }
+  .ws-alerts { scroll-margin-top: 16px; }
 }
 
-.wk__dashboard {
+.ws-dashboard {
   container: workspace-dashboard / inline-size;
   width: 100%;
   max-width: 965px;
   margin-inline: auto;
 }
 
-.wk__hero {
+.ws-hero {
   padding: 70px 10px 50px;
   text-align: center;
 }
-.wk__hero-date {
+.ws-hero-date {
   margin: 0 0 14px;
   color: var(--gs-fg-muted);
   font-size: 12px;
   font-weight: 600;
 }
-.wk__hero-title {
+.ws-hero-title {
   margin: 0;
   color: var(--gs-fg);
   font-size: clamp(32px, 5.8cqi, 56px);
@@ -2625,14 +2624,14 @@ onUnmounted(() => {
   letter-spacing: -0.045em;
   overflow-wrap: anywhere;
 }
-.wk__hero-desc {
+.ws-hero-desc {
   max-width: 640px;
   margin: 12px auto 0;
   color: var(--gs-fg-muted);
   font-size: 14px;
   line-height: 1.55;
 }
-.wk__hero-actions {
+.ws-hero-actions {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2640,23 +2639,13 @@ onUnmounted(() => {
   gap: 12px;
   margin-top: 23px;
 }
-.wk__cta.ant-btn {
-  width: auto;
+.ws-cta {
   min-height: 42px;
   padding-inline: 16px;
-  border-color: #285a47;
-  background: #285a47;
-  color: #fff;
   font-weight: 650;
-  box-shadow: none;
 }
-.wk__cta.ant-btn:not(:disabled):hover {
-  border-color: #204636;
-  background: #204636;
-}
-.wk__cta.ant-btn:disabled { opacity: 0.55; }
-.wk__hero-link,
-.wk__overview-link {
+.ws-hero-link,
+.ws-overview-link {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -2666,16 +2655,16 @@ onUnmounted(() => {
   font-weight: 650;
   text-decoration: none;
 }
-.wk__hero-link { padding: 4px 10px; }
-.wk__hero-link:hover,
-.wk__overview-link:hover { text-decoration: underline; }
-.wk__overview-stats {
+.ws-hero-link { padding: 4px 10px; }
+.ws-hero-link:hover,
+.ws-overview-link:hover { text-decoration: underline; }
+.ws-overview-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   padding: 13px 0;
   border-block: 1px solid var(--gs-divider);
 }
-.wk__overview-stat {
+.ws-overview-stat {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -2687,38 +2676,38 @@ onUnmounted(() => {
   font-size: 12px;
   text-decoration: none;
 }
-.wk__overview-stat + .wk__overview-stat { border-left: 1px solid var(--gs-divider); }
-.wk__overview-stat:hover { background: var(--gs-bg-soft); }
-.wk__overview-stat strong {
+.ws-overview-stat + .ws-overview-stat { border-left: 1px solid var(--gs-divider); }
+.ws-overview-stat:hover { background: var(--gs-bg-soft); }
+.ws-overview-stat strong {
   color: var(--gs-fg);
   font-size: 21px;
   font-variant-numeric: tabular-nums;
 }
-.wk__overview-stat small { font-size: 11px; }
-.wk__overview-grid {
+.ws-overview-stat small { font-size: 11px; }
+.ws-overview-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.75fr) minmax(240px, 1fr);
   align-items: start;
   gap: 28px;
   margin-top: 23px;
 }
-.wk__overview-head { display: flex; align-items: start; justify-content: space-between; gap: 10px; }
-.wk__overview-head h2,
-.wk__overview-run h2 {
+.ws-overview-head { display: flex; align-items: start; justify-content: space-between; gap: 10px; }
+.ws-overview-head h2,
+.ws-overview-run h2 {
   margin: 9px 0 5px;
   color: var(--gs-fg);
   font-size: 16px;
   font-weight: 680;
 }
-.wk__overview-scope,
-.wk__overview-empty {
+.ws-overview-scope,
+.ws-overview-empty {
   margin: 0;
   color: var(--gs-fg-muted);
   font-size: 12px;
 }
-.wk__overview-list { margin: 9px 0 0; padding: 0; list-style: none; }
-.wk__overview-list li { border-bottom: 1px solid var(--gs-divider); }
-.wk__overview-lead {
+.ws-overview-list { margin: 9px 0 0; padding: 0; list-style: none; }
+.ws-overview-list li { border-bottom: 1px solid var(--gs-divider); }
+.ws-overview-lead {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2726,22 +2715,22 @@ onUnmounted(() => {
   color: var(--gs-fg);
   text-decoration: none;
 }
-.wk__overview-lead:hover { background: var(--gs-bg-soft); }
-.wk__overview-avatar {
+.ws-overview-lead:hover { background: var(--gs-bg-soft); }
+.ws-overview-avatar {
   display: grid;
   place-items: center;
   width: 35px;
   height: 35px;
   flex: none;
   border-radius: 8px;
-  background: var(--gs-success-bg);
-  color: var(--gs-success-fg);
+  background: var(--gs-bg-soft);
+  color: var(--gs-fg);
   font-size: 12px;
   font-weight: 700;
 }
-.wk__overview-score,
-.wk__overview-arrow { color: var(--gs-fg-muted); }
-.wk__overview-run {
+.ws-overview-score,
+.ws-overview-arrow { color: var(--gs-fg-muted); }
+.ws-overview-run {
   display: grid;
   justify-items: start;
   gap: 7px;
@@ -2751,13 +2740,13 @@ onUnmounted(() => {
   background: var(--gs-bg-soft);
   overflow-wrap: anywhere;
 }
-.wk__overview-run small { color: var(--gs-fg-muted); }
-.wk__activity {
+.ws-overview-run small { color: var(--gs-fg-muted); }
+.ws-activity {
   width: 100%;
   max-width: 965px;
   margin: 6px auto 0;
 }
-.wk__activity summary {
+.ws-activity summary {
   width: fit-content;
   margin-bottom: 15px;
   padding-block: 5px;
@@ -2765,59 +2754,45 @@ onUnmounted(() => {
   font-size: 13px;
   cursor: pointer;
 }
-.wk__activity .wk__head { margin-bottom: 15px; }
-.wk__hero-link:focus-visible,
-.wk__overview-link:focus-visible,
-.wk__overview-stat:focus-visible,
-.wk__overview-lead:focus-visible {
+.ws-activity .ws-head { margin-bottom: 15px; }
+.ws-hero-link:focus-visible,
+.ws-overview-link:focus-visible,
+.ws-overview-stat:focus-visible,
+.ws-overview-lead:focus-visible {
   outline: 2px solid var(--gs-accent);
   outline-offset: 2px;
 }
 @container workspace-dashboard (max-width: 640px) {
-  .wk__hero { padding-block: 34px 29px; }
-  .wk__overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 0; }
-  .wk__overview-stat:nth-child(odd) { border-left: 0; }
-  .wk__overview-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .ws-hero { padding-block: 34px 29px; }
+  .ws-overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 0; }
+  .ws-overview-stat:nth-child(odd) { border-left: 0; }
+  .ws-overview-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
 }
 
-/* ── pass3 C4：漏斗阶段 hover 抬升 ── */
-.wk__stage {
+/* ── pass3 C4：漏斗阶段悬停反馈 ── */
+.ws-stage {
   transition: border-color 0.15s ease, background 0.15s ease,
-    transform 0.15s ease, box-shadow 0.15s ease;
+    box-shadow 0.15s ease;
 }
-.wk__stage:hover {
+.ws-stage:hover {
   border-color: var(--gs-accent-soft-border);
   background: var(--gs-surface);
-  transform: translateY(-2px);
   box-shadow: var(--gs-shadow-sm);
 }
 
-/* ── pass3 C3：KPI 数字 tabular + 入场 ── */
-.wk__kpi-value { font-variant-numeric: tabular-nums; }
-.wk__kpi { animation: wk-kpi-in 0.4s ease both; }
-.wk__kpi:nth-child(2) { animation-delay: 0.05s; }
-.wk__kpi:nth-child(3) { animation-delay: 0.1s; }
-.wk__kpi:nth-child(4) { animation-delay: 0.15s; }
-.wk__kpi:nth-child(5) { animation-delay: 0.2s; }
-.wk__kpi:nth-child(6) { animation-delay: 0.25s; }
-@keyframes wk-kpi-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: none; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .wk__kpi { animation: none; }
-}
+/* ── pass3 C3：KPI 数字 tabular ── */
+.ws-kpi-value { font-variant-numeric: tabular-nums; }
 
 /* ── pass3 C6：完成划线动画 ── */
-.wk__action.is-completing .wk__action-head strong {
+.ws-action.is-completing .ws-action-head strong {
   text-decoration: line-through;
   color: var(--gs-fg-subtle);
-  transition: color 0.3s ease;
+  transition: color 0.15s ease;
 }
-.wk__action.is-completing {
+.ws-action.is-completing {
   opacity: 0.55;
-  transition: opacity 0.3s ease;
+  transition: opacity 0.15s ease;
 }
-.wk__action-complete { color: var(--gs-success); }
-.wk__action-complete:hover { color: var(--gs-success); text-decoration: underline; }
+.ws-action-complete { color: var(--gs-success); }
+.ws-action-complete:hover { color: var(--gs-success); text-decoration: underline; }
 </style>
