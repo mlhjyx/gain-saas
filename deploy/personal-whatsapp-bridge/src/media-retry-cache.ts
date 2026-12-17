@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 import { BufferJSON, type WAMessage } from '@whiskeysockets/baileys';
@@ -20,7 +20,7 @@ export type MediaRetryCacheEntry = {
 };
 
 type PersistedRetryFile = {
-  schemaVersion: 1;
+  schemaVersion: 2;
   entries: Array<[string, MediaRetryCacheEntry]>;
 };
 
@@ -80,6 +80,14 @@ export function sanitizeMessageForRetry(
   } as WAMessage;
 }
 
+export function retryPeer(workspace: string, channel: string, generation: number, sender: string, messageId: string) {
+  return createHash('sha256').update(JSON.stringify([workspace, channel, generation, sender, messageId])).digest('hex');
+}
+
+export function retryKey(messageId: string, peer: string) {
+  return JSON.stringify([messageId, peer]);
+}
+
 /**
  * Short-lived encrypted LRU cache of retryable failed media pointers (24h TTL, max 200 entries/session).
  */
@@ -103,6 +111,9 @@ export class EncryptedMediaRetryCache {
     entry: Omit<MediaRetryCacheEntry, 'recordedAt'> & { recordedAt?: string },
   ): void {
     if (!validIdentity(workspaceId, channelId) || !messageId) return;
+    const sender = entry.message.key.remoteJid;
+    if (!sender || entry.message.key.fromMe || entry.message.key.id !== messageId) return;
+    messageId = retryKey(messageId, retryPeer(workspaceId, channelId, entry.generation, sender, messageId));
     const key = sessionKey(workspaceId, channelId);
     const map = this.ensureMap(key);
     this.pruneMap(map, Date.now());
@@ -167,7 +178,7 @@ export class EncryptedMediaRetryCache {
     }
     try {
       const parsed = JSON.parse(decryptBridgeValue(raw), BufferJSON.reviver) as PersistedRetryFile;
-      if (parsed?.schemaVersion !== 1 || !Array.isArray(parsed.entries)) return;
+      if (parsed?.schemaVersion !== 2 || !Array.isArray(parsed.entries)) return;
       const key = sessionKey(workspaceId, channelId);
       const map = this.ensureMap(key);
       const nowMs = Date.now();
@@ -179,7 +190,7 @@ export class EncryptedMediaRetryCache {
           || !value || typeof value !== 'object'
           || !Number.isSafeInteger(value.generation)
           || typeof value.recordedAt !== 'string'
-          || !value.message || !value.media
+          || !value.message?.key || !value.media
         ) {
           continue;
         }
@@ -258,7 +269,7 @@ export class EncryptedMediaRetryCache {
       if (!map) return;
       this.pruneMap(map, Date.now());
       const payload: PersistedRetryFile = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         entries: [...map.entries()],
       };
       const file = this.fileFor(workspaceId, channelId);

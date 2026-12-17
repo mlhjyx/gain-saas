@@ -7,6 +7,7 @@ import {
   type ChatPersonalReminderStatus,
   type ChatPersonalReminderView,
 } from '#/api/channels';
+import InboxReminderNotice from './inbox-reminder-notice.vue';
 import { feedback } from '#/feedback';
 import {
   COMMON_TIME_ZONES,
@@ -28,6 +29,12 @@ const statusFilter = ref<'all' | ChatPersonalReminderStatus>('open');
 const loading = ref(false);
 const error = ref('');
 const reminders = ref<ChatPersonalReminderView[]>([]);
+const reminderList = ref<HTMLElement>();
+function focusReminder(id: string) {
+  const card = [...(reminderList.value?.querySelectorAll<HTMLElement>('[data-reminder-id]') ?? [])]
+    .find(el => el.dataset.reminderId === id);
+  card?.focus();
+}
 const busyId = ref<string | null>(null);
 
 // Create modal
@@ -54,6 +61,20 @@ const rescheduleNote = ref('');
 const rescheduleReason = ref('');
 
 const openCount = computed(() => reminders.value.filter((r) => r.status === 'open').length);
+
+// datetime-local has minute precision. Preserve the original instant through a
+// DST fold or a note/display-zone edit, and reject normalized spring gaps.
+function browserDeadline(local: string, original?: string): Date | null {
+  if (!local) return null;
+  if (original && toLocalDateTimeInputValue(new Date(original)) === local) return new Date(original);
+  const date = new Date(local);
+  return Number.isFinite(date.getTime()) && toLocalDateTimeInputValue(date) === local ? date : null;
+}
+
+function deadlinePreview(local: string, zone: string, original?: string): string {
+  const date = browserDeadline(local, original);
+  return date ? formatDateTimeInTz(date.toISOString(), zone) + ' · ' + date.toISOString() : '';
+}
 
 function isOverdue(item: ChatPersonalReminderView): boolean {
   return item.status === 'open' && new Date(item.dueAt).getTime() < Date.now();
@@ -85,12 +106,42 @@ async function loadReminders() {
   }
 }
 
-watch(() => props.conversationId, () => {
-  createOpen.value = false;
-  rescheduleOpen.value = false;
-  rescheduleReason.value = '';
+function resetConversationScopedState() {
+  remindersRequestSeq += 1;
   reminders.value = [];
-});
+  error.value = '';
+  busyId.value = null;
+
+  createOpen.value = false;
+  createSaving.value = false;
+  createError.value = '';
+  createCommandId.value = crypto.randomUUID();
+  createDueLocal.value = '';
+  createTimeZone.value = defaultTimeZone();
+  createNote.value = '';
+  createMessageId.value = undefined;
+  createMessageExcerpt.value = undefined;
+  createProjectId.value = undefined;
+  createQuoteVersionId.value = undefined;
+
+  rescheduleOpen.value = false;
+  rescheduleSaving.value = false;
+  rescheduleError.value = '';
+  rescheduleTarget.value = null;
+  rescheduleDueLocal.value = '';
+  rescheduleTimeZone.value = defaultTimeZone();
+  rescheduleNote.value = '';
+  rescheduleReason.value = '';
+}
+
+watch(
+  () => props.conversationId,
+  (nextId, prevId) => {
+    if (prevId && nextId !== prevId) {
+      resetConversationScopedState();
+    }
+  },
+);
 
 watch([() => props.conversationId, scope, statusFilter], () => {
   void loadReminders();
@@ -119,8 +170,8 @@ function openCreateModal(prefill?: {
 
 async function submitCreate() {
   if (createSaving.value) return;
-  const dueDate = new Date(createDueLocal.value);
-  if (!createDueLocal.value || Number.isNaN(dueDate.getTime())) {
+  const dueDate = browserDeadline(createDueLocal.value);
+  if (!dueDate) {
     createError.value = '请选择有效的提醒日期与时间。';
     return;
   }
@@ -128,12 +179,13 @@ async function submitCreate() {
     createError.value = '请填写提醒内容。';
     return;
   }
+  const conversationId = props.conversationId;
   createSaving.value = true;
   createError.value = '';
   try {
     await chatRemindersApi.create({
       commandId: createCommandId.value,
-      conversationId: props.conversationId,
+      conversationId,
       messageId: createMessageId.value,
       messageExcerpt: createMessageExcerpt.value?.trim() || undefined,
       projectId: createProjectId.value,
@@ -143,18 +195,23 @@ async function submitCreate() {
       note: createNote.value.trim(),
     });
     feedback.message.success('已设置个人提醒（仅本人可见）');
+    if (conversationId !== props.conversationId) return;
     createOpen.value = false;
     await loadReminders();
   } catch (err) {
+    if (conversationId !== props.conversationId) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     createError.value = serverMsg || '创建个人提醒失败，请重试。';
   } finally {
-    createSaving.value = false;
+    if (conversationId === props.conversationId) {
+      createSaving.value = false;
+    }
   }
 }
 
 async function updateStatus(item: ChatPersonalReminderView, nextStatus: ChatPersonalReminderStatus) {
   if (busyId.value) return;
+  const conversationId = props.conversationId;
   busyId.value = item.id;
   try {
     await chatRemindersApi.update(item.id, {
@@ -168,13 +225,17 @@ async function updateStatus(item: ChatPersonalReminderView, nextStatus: ChatPers
           ? '已取消提醒'
           : '已重新打开提醒',
     );
+    if (conversationId !== props.conversationId) return;
     await loadReminders();
   } catch (err) {
+    if (conversationId !== props.conversationId) return;
     const code = (err as { response?: { data?: { error?: { code?: string } } } })?.response?.data?.error?.code;
     feedback.message.error(code === 'REMINDER_VERSION_CONFLICT' ? '提醒版本已变化，已自动刷新' : '更新提醒状态失败');
     await loadReminders();
   } finally {
-    busyId.value = null;
+    if (conversationId === props.conversationId) {
+      busyId.value = null;
+    }
   }
 }
 
@@ -191,8 +252,8 @@ function openReschedule(item: ChatPersonalReminderView) {
 async function submitReschedule() {
   const target = rescheduleTarget.value;
   if (!target || rescheduleSaving.value) return;
-  const dueDate = new Date(rescheduleDueLocal.value);
-  if (!rescheduleDueLocal.value || Number.isNaN(dueDate.getTime())) {
+  const dueDate = browserDeadline(rescheduleDueLocal.value, target.dueAt);
+  if (!dueDate) {
     rescheduleError.value = '请选择有效的提醒时间。';
     return;
   }
@@ -207,6 +268,7 @@ async function submitReschedule() {
     rescheduleError.value = '填写改期原因时请调整提醒时间或显示时区。';
     return;
   }
+  const conversationId = props.conversationId;
   rescheduleSaving.value = true;
   rescheduleError.value = '';
   try {
@@ -218,14 +280,18 @@ async function submitReschedule() {
       ...(trimmedReason ? { rescheduleReason: trimmedReason } : {}),
     });
     feedback.message.success('已改期个人提醒');
+    if (conversationId !== props.conversationId) return;
     rescheduleOpen.value = false;
     await loadReminders();
   } catch (err) {
+    if (conversationId !== props.conversationId) return;
     const serverMsg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data?.error?.message;
     rescheduleError.value = serverMsg || '改期失败，请刷新后重试。';
     await loadReminders();
   } finally {
-    rescheduleSaving.value = false;
+    if (conversationId === props.conversationId) {
+      rescheduleSaving.value = false;
+    }
   }
 }
 
@@ -294,11 +360,21 @@ defineExpose({
       </template>
     </Alert>
 
-    <div v-else-if="reminders.length" class="irp__list">
+    <div v-else-if="reminders.length" ref="reminderList" class="irp__list">
+      <InboxReminderNotice
+        v-if="!loading"
+        :conversation-id="conversationId"
+        :reminders="reminders"
+        :scope="scope"
+        @focus-reminder="focusReminder"
+        @open-conversation="emit('openConversation', $event)"
+      />
       <article
         v-for="item in reminders"
         :key="item.id"
         class="irp__card"
+        tabindex="-1"
+        :data-reminder-id="item.id"
         :class="{ 'is-busy': busyId === item.id }"
       >
         <div class="irp__card-top">
@@ -438,6 +514,9 @@ defineExpose({
             :options="COMMON_TIME_ZONES"
             :disabled="createSaving"
           />
+          <span class="text-xs text-[var(--gs-fg-muted)]" aria-live="polite">
+            {{ deadlinePreview(createDueLocal, createTimeZone) || '请选择有效的浏览器当地时间，请避开夏令时跳过的时段。' }}
+          </span>
         </label>
         <label class="grid gap-1 text-sm">
           <span class="font-medium">提醒事项</span>
@@ -493,6 +572,9 @@ defineExpose({
             :options="COMMON_TIME_ZONES"
             :disabled="rescheduleSaving"
           />
+          <span class="text-xs text-[var(--gs-fg-muted)]" aria-live="polite">
+            {{ deadlinePreview(rescheduleDueLocal, rescheduleTimeZone, rescheduleTarget?.dueAt) || '请选择有效的浏览器当地时间，请避开夏令时跳过的时段。' }}
+          </span>
         </label>
         <label class="grid gap-1 text-sm">
           <span class="font-medium">改期原因（仅本人可见，不进管理员审计，选填）</span>

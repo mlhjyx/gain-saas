@@ -966,6 +966,12 @@ export class ChatHooksService {
       platformMessageId,
       accountFingerprint: mapping.account_fingerprint ?? null,
       mediaPlaceholders: placeholders,
+      retrySenderFp: placeholders.some(p => p.retryable) && payload.fromMe === false
+        && payload.sender === sender && platformMessageId && platformMessageId === payload.messageId
+        ? createHash('sha256').update(JSON.stringify([
+          workspaceId, channelAccountId, generation, sender, platformMessageId,
+        ])).digest('hex')
+        : null,
       lastMessagePreviewCipher,
       lastMessageMediaKind: previewInfo.mediaKind,
     });

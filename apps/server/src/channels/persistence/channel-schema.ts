@@ -31,6 +31,61 @@ import { publishTaskDeletionMigration } from './publish-task-deletion-migration.
 import { whatsappSalesInboxP0Migration } from './whatsapp-sales-inbox-p0-migration.js';
 import { publishDraftsMigration } from './publish-drafts-migration.js';
 
+// Legacy messages have no provable original sender. Never infer one from mutable aliases.
+const mediaRetryIdentityMigration = String.raw`
+ALTER TABLE channels.chat_messages
+  ADD COLUMN retry_sender_fp text;
+ALTER TABLE channels.chat_messages
+  ADD CONSTRAINT chat_messages_retry_sender_shape CHECK (retry_sender_fp ~ '^[0-9a-f]{64}$') NOT VALID;
+`;
+
+const validateMediaRetryIdentity = String.raw`
+ALTER TABLE channels.chat_messages VALIDATE CONSTRAINT chat_messages_retry_sender_shape;
+`;
+
+const chatTranslationMigration = String.raw`
+CREATE TABLE channels.chat_translation_requests (
+  workspace_id text NOT NULL,
+  request_id uuid NOT NULL,
+  conversation_id uuid NOT NULL,
+  actor_id text NOT NULL,
+  fingerprint text NOT NULL,
+  started_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours',
+  CHECK (expires_at <= now() + interval '24 hours'),
+  PRIMARY KEY (workspace_id, request_id),
+  FOREIGN KEY (workspace_id, conversation_id) REFERENCES channels.chat_conversations(workspace_id,id) ON DELETE CASCADE
+);
+CREATE TABLE channels.chat_message_translations (
+  workspace_id text NOT NULL,
+  conversation_id uuid NOT NULL,
+  message_id uuid NOT NULL,
+  source_digest text NOT NULL CHECK (source_digest ~ '^[0-9a-f]{64}$'),
+  target_language text NOT NULL,
+  task_version text NOT NULL DEFAULT '1',
+  part_index integer NOT NULL CHECK (part_index >= 0),
+  state text NOT NULL CHECK (state IN ('pending','translated','failed')),
+  ciphertext text,
+  actor_id text NOT NULL,
+  request_id uuid NOT NULL,
+  started_at timestamptz NOT NULL,
+  item_key integer NOT NULL CHECK (item_key BETWEEN 0 AND 9),
+  batch_size integer NOT NULL CHECK (batch_size BETWEEN 1 AND 10),
+  lease_until timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  CHECK ((state='translated') = (ciphertext IS NOT NULL)),
+  CHECK (expires_at <= now() + interval '24 hours'),
+  PRIMARY KEY (workspace_id,conversation_id,message_id,source_digest,target_language,task_version,part_index),
+  FOREIGN KEY (workspace_id,message_id,conversation_id)
+    REFERENCES channels.chat_messages(workspace_id,id,conversation_id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id,conversation_id)
+    REFERENCES channels.chat_conversations(workspace_id,id) ON DELETE CASCADE
+);
+CREATE INDEX chat_translation_expiry ON channels.chat_message_translations(expires_at);
+CREATE INDEX chat_request_expiry ON channels.chat_translation_requests(expires_at);
+REVOKE ALL ON channels.chat_message_translations, channels.chat_translation_requests FROM PUBLIC;
+`;
+
 export const channelMigrations = [
   {
     version: 1,
@@ -181,6 +236,21 @@ export const channelMigrations = [
     version: 30,
     sql: publishDraftsMigration,
     checksum: createHash('sha256').update(publishDraftsMigration).digest('hex'),
+  },
+  {
+    version: 31,
+    sql: mediaRetryIdentityMigration,
+    checksum: createHash('sha256').update(mediaRetryIdentityMigration).digest('hex'),
+  },
+  {
+    version: 32,
+    sql: validateMediaRetryIdentity,
+    checksum: createHash('sha256').update(validateMediaRetryIdentity).digest('hex'),
+  },
+  {
+    version: 33,
+    sql: chatTranslationMigration,
+    checksum: createHash('sha256').update(chatTranslationMigration).digest('hex'),
   },
 ] as const;
 

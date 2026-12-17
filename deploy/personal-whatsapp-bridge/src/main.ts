@@ -12,7 +12,7 @@ import { BridgeDeliveryPayload, DeliveryResult, EncryptedDeliveryOutbox } from '
 import { checkFromMeEligibility, VerifiedBusinessPeerCache } from './from-me-gate.js';
 import { resolvePeerAddressing } from './inbound-message.js';
 import { processUpsertMessage } from './inbound-processor.js';
-import { EncryptedMediaRetryCache } from './media-retry-cache.js';
+import { EncryptedMediaRetryCache, retryKey, retryPeer } from './media-retry-cache.js';
 import {
   inspectInboundMediaBuffer,
   MessageAttachment,
@@ -548,7 +548,7 @@ app.post('/v1/messages', async (request, response) => {
   return response.status(200).json({ data: guarded.result });
 });
 
-app.post('/v1/messages/media-retry', async (request, response) => {
+app.post('/v2/messages/media-retry', async (request, response) => {
   if (!verify(request)) return response.status(401).json({ error: 'invalid bridge credential' });
   const body = (request.body ?? {}) as Record<string, unknown>;
   const { generation, messageId } = body;
@@ -565,8 +565,16 @@ app.post('/v1/messages/media-retry', async (request, response) => {
   }
 
   const trimmedMessageId = messageId.trim();
-  const cached = mediaRetryCache.get(session.workspaceId, session.channelId, trimmedMessageId);
-  if (!cached) {
+  const peer = body.retrySenderFp;
+  if (typeof peer !== 'string' || !/^[0-9a-f]{64}$/.test(peer) || generation !== session.generation) {
+    return response.status(422).json({ code: 'INVALID_MEDIA_RETRY_REQUEST' });
+  }
+  const cacheKey = retryKey(trimmedMessageId, peer);
+  const cached = mediaRetryCache.get(session.workspaceId, session.channelId, cacheKey);
+  const matchesSource = (message: { key: { fromMe?: boolean | null; id?: string | null; remoteJid?: string | null } }) =>
+    !message.key.fromMe && message.key.id === trimmedMessageId && !!message.key.remoteJid
+    && retryPeer(session.workspaceId, session.channelId, session.generation, message.key.remoteJid, trimmedMessageId) === peer;
+  if (!cached || !matchesSource(cached.message)) {
     return response.status(404).json({ error: 'MEDIA_RETRY_CACHE_MISS', code: 'MEDIA_RETRY_CACHE_MISS' });
   }
   if (cached.generation !== session.generation) {
@@ -575,12 +583,24 @@ app.post('/v1/messages/media-retry', async (request, response) => {
 
   let bytes: Buffer;
   try {
-    const refreshed = await session.socket.updateMediaMessage(cached.message).catch(() => cached.message);
+    const socket = session.socket;
+    const refreshed = await socket.updateMediaMessage(cached.message).catch(() => cached.message);
+    if (!matchesSource(refreshed)) {
+      return response.status(409).json({ code: 'MEDIA_RETRY_IDENTITY_MISMATCH' });
+    }
     bytes = await downloadMediaMessage(
       refreshed,
       'buffer',
       { options: { httpsAgent: whatsappProxyAgent() } } as any,
-      { logger: baileysLogger, reuploadRequest: session.socket.updateMediaMessage },
+      {
+        logger: baileysLogger,
+        reuploadRequest: async (message) => {
+          if (!matchesSource(message)) throw new Error('MEDIA_RETRY_IDENTITY_MISMATCH');
+          const updated = await socket.updateMediaMessage(message);
+          if (!matchesSource(updated)) throw new Error('MEDIA_RETRY_IDENTITY_MISMATCH');
+          return updated;
+        },
+      },
     );
   } catch {
     return response.status(502).json({ error: 'MEDIA_DOWNLOAD_FAILED', code: 'MEDIA_DOWNLOAD_FAILED' });
@@ -594,15 +614,16 @@ app.post('/v1/messages/media-retry', async (request, response) => {
   });
   if (!inspected.ok) {
     if (!inspected.missing.retryable) {
-      mediaRetryCache.delete(session.workspaceId, session.channelId, trimmedMessageId);
+      mediaRetryCache.delete(session.workspaceId, session.channelId, cacheKey);
     }
     return response.status(422).json({ error: inspected.missing.reason, code: inspected.missing.reason });
   }
 
-  mediaRetryCache.delete(session.workspaceId, session.channelId, trimmedMessageId);
+  mediaRetryCache.delete(session.workspaceId, session.channelId, cacheKey);
   return response.status(200).json({
     data: {
       status: 'downloaded',
+      retrySenderFp: peer,
       attachment: inspected.attachment,
     },
   });

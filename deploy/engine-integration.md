@@ -120,7 +120,7 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
 2. 核对身份与就绪：
    - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、三角色调用 200、`saas-member` 拉事件 403）。
    - `curl http://127.0.0.1:4020/health/ready` 确认 `status=ok`、`checks.db.ok=true`、`checks.engine.ok=true`，另核对引擎 `/api/v1/health/ready`。
-3. 核对事件链路：选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。
+3. 按[事件合同](../packages/engine-client/README.md#事件合同)核对消费版本和字段。选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。ACK 只确认入箱进度，另查投影状态、隔离原因及业务记录。
 
 ### 跟进档案历史回填
 

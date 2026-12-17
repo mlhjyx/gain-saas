@@ -1,3 +1,5 @@
+import { commitmentVersion } from './commitment-source.js';
+import { collectPages, textVersion } from './chat-communication-source.js';
 import { createHash } from 'node:crypto';
 import {
   BadRequestException,
@@ -471,6 +473,7 @@ export class ChatQueryService {
         attachmentsByMessage.get(message.id) ?? [],
         deliveryItemsByMessage.get(message.id) ?? [],
         memberNames,
+        tenant.workspaceId,
       )),
       manualNotes: manualNotes.map((note) => this.buildManualNoteView(tenant.workspaceId, note, memberNames)),
       nextBefore,
@@ -543,7 +546,11 @@ export class ChatQueryService {
     }
 
     const generation = Number(info.accountGeneration);
+    if (!info.retrySenderFp || Number(info.message.connection_generation) !== generation) {
+      return { retried: false as const, reason: 'MEDIA_RETRY_IDENTITY_UNKNOWN', message: '无法核对原消息来源，请客户重新发送。' };
+    }
     const retryResult = await this.bridge.retryInboundMedia({
+      retrySenderFp: info.retrySenderFp,
       workspaceId: tenant.workspaceId,
       channelId: info.channelAccountId,
       accountId: info.channelAccountId,
@@ -1407,6 +1414,7 @@ export class ChatQueryService {
     attachments: ChatAttachmentRow[],
     deliveryItems: ChatDeliveryItemRow[],
     memberNames: Map<string, string>,
+    workspaceId?: string,
   ) {
     const upstreamAttachments = Array.isArray(upstream?.attachments)
       ? upstream.attachments as Array<Record<string, unknown>>
@@ -1454,7 +1462,13 @@ export class ChatQueryService {
       ? (memberNames.get(row.author_user_id) ?? '空间成员')
       : null;
 
+    const commitment = workspaceId && upstream?.private === false && upstream.content_type === 'text'
+      && !upstream.deleted_at && !upstream.deleted && !(upstream.content_attributes as { deleted?: boolean } | null)?.deleted
+      && commitmentVersion(workspaceId, row, upstream.content);
+    const version = workspaceId && textVersion(workspaceId, row, upstream?.content);
     return {
+      ...(version ? { textVersion: version } : {}),
+      ...(commitment ? { commitmentVersion: commitment } : {}),
       id: row.id,
       direction: row.direction as 'incoming' | 'outgoing',
       origin: row.origin,
@@ -1510,26 +1524,9 @@ export class ChatQueryService {
     if (wanted.size === 0) return [];
     const client = this.requireChatwoot();
     const context = await this.chat.accountChatContext(workspaceId);
-    const collected = new Map<number, Record<string, unknown>>();
-    let requests = 0;
-    let oldestScannedId = Infinity;
-    // before 是排他上界。跳过整页已覆盖的编号区间，避免连续缺件耗尽回读次数。
-    for (const target of [...wanted].sort((a, b) => b - a)) {
-      if (target >= oldestScannedId) continue;
-      if (requests >= 12) break;
-      const beforeId = target < Number.MAX_SAFE_INTEGER ? target + 1 : undefined;
-      requests += 1;
-      const batch = await client.conversationMessages(
-        context.accountId, context.token, Number(conversation.chatwoot_conversation_id), beforeId,
-      );
-      if (batch.length === 0) continue;
-      for (const row of batch) {
-        const id = positiveInteger(row.id);
-        if (!id) continue;
-        oldestScannedId = Math.min(oldestScannedId, id);
-        if (wanted.has(id) && !collected.has(id)) collected.set(id, row);
-      }
-    }
+    const collected = await collectPages(wanted, before => client.conversationMessages(
+      context.accountId, context.token, Number(conversation.chatwoot_conversation_id), before,
+    ));
     return [...wanted].map((id) => collected.get(id)).filter((row) => row !== undefined);
   }
 

@@ -42,6 +42,9 @@ const fields = [
   "nextVerification",
 ] as const;
 type Field = (typeof fields)[number];
+function correctionAnchor(field: Field): string {
+  return `mc-correction-${field.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+}
 const touched = new Set<Field>();
 function projection(c: Candidate) {
   return {
@@ -227,7 +230,7 @@ onMounted(async () => {
       aria-modal="true"
       :aria-label="$t('gainos.marketCandidates.feedbackTitle')"
       class="mc-feedback-dialog"
-      data-testid="mc-feedback-dialog"
+      data-gs="mc-feedback-dialog"
     >
       <h3>
         {{ $t("gainos.marketCandidates.feedbackTitle") }} ·
@@ -239,7 +242,7 @@ onMounted(async () => {
           >{{ $t("gainos.marketCandidates.giveFeedback")
           }}<select
             :value="form.action"
-            data-testid="mc-feedback-action"
+            data-gs="mc-feedback-action"
             :disabled="busy || frozen"
             @change="actionInput"
           >
@@ -258,7 +261,7 @@ onMounted(async () => {
             >{{ $t(`gainos.marketCandidates.correctionFields.${field}`)
             }}<textarea
               :value="form[field]"
-              :data-testid="`mc-correction-${field}`"
+              :data-gs="correctionAnchor(field)"
               :disabled="busy || frozen"
               :rows="field === 'buyerOrganizationCountry' || field === 'projectCountry' ? 1 : 2"
               :maxlength="
@@ -275,7 +278,7 @@ onMounted(async () => {
           >{{ $t("gainos.marketCandidates.reasonLabel")
           }}<textarea
             :value="form.reason"
-            data-testid="mc-reason"
+            data-gs="mc-reason"
             :disabled="busy || frozen"
             rows="3"
             maxlength="2000"
@@ -284,13 +287,13 @@ onMounted(async () => {
           />
         </label>
         <div id="mc-feedback-problem">
-          <p v-if="validation" role="alert" data-testid="mc-feedback-validation">
+          <p v-if="validation" role="alert" data-gs="mc-feedback-validation">
             {{ validation }}
           </p>
-          <section v-if="error" class="mc-error" role="alert" data-testid="mc-feedback-error">
+          <section v-if="error" class="mc-error" role="alert" data-gs="mc-feedback-error">
             <p>{{ error }}</p>
-            <p v-if="errorWhy" data-testid="mc-feedback-error-why">{{ errorWhy }}</p>
-            <p v-if="errorNext" data-testid="mc-feedback-error-next">{{ errorNext }}</p>
+            <p v-if="errorWhy" data-gs="mc-feedback-error-why">{{ errorWhy }}</p>
+            <p v-if="errorNext" data-gs="mc-feedback-error-next">{{ errorNext }}</p>
           </section>
         </div>
         <p v-if="unknownOutcome && frozen">{{ $t("gainos.marketCandidates.feedbackUnknown") }}</p>
@@ -298,13 +301,13 @@ onMounted(async () => {
           <p>{{ $t("gainos.marketCandidates.knownRefusalHint") }}</p>
           <button
             type="button"
-            data-testid="mc-feedback-check"
+            data-gs="mc-feedback-check"
             :disabled="checking || busy"
             @click="emit('check')"
           >
             {{ $t("gainos.marketCandidates.checkCurrent") }}
           </button>
-          <div v-if="currentProjection" data-testid="mc-feedback-current">
+          <div v-if="currentProjection" data-gs="mc-feedback-current">
             <h4>
               {{ $t("gainos.marketCandidates.revisionLabel", { revision: currentRevision }) }}
             </h4>
@@ -322,7 +325,7 @@ onMounted(async () => {
           <p v-else>{{ $t("gainos.marketCandidates.cannotCompare") }}</p>
           <button
             type="button"
-            data-testid="mc-feedback-redecide"
+            data-gs="mc-feedback-redecide"
             :disabled="!checked || checking || busy || denied"
             @click="emit('redecide')"
           >
@@ -332,7 +335,7 @@ onMounted(async () => {
         <footer>
           <button
             type="button"
-            data-testid="mc-feedback-cancel"
+            data-gs="mc-feedback-cancel"
             :disabled="busy"
             @click="emit('cancel')"
           >
@@ -340,7 +343,7 @@ onMounted(async () => {
           ><button
             type="submit"
             class="mc-primary"
-            data-testid="mc-feedback-save"
+            data-gs="mc-feedback-save"
             :disabled="busy || denied || (knownRefusal && frozen)"
           >
             {{

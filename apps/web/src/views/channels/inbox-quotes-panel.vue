@@ -22,6 +22,9 @@ import {
   type PurchaseQuoteDispatchView,
   type PurchaseQuoteVersionView,
 } from '#/api/purchases';
+import { earlierVersions, quoteDiff } from './quote-version-diff';
+import InboxQuoteLineReview from './inbox-quote-line-review.vue';
+import { extractConversationQuoteModels, isQuoteLineReviewEnabled } from './quote-line-review';
 import { feedback } from '#/feedback';
 import {
   COMMON_TIME_ZONES,
@@ -53,8 +56,29 @@ const emit = defineEmits<{
 const loading = ref(false);
 const error = ref('');
 const quotes = ref<PurchaseQuoteVersionView[]>([]);
+const comparison = ref<{ current: string; previous: string } | null>(null);
+const historyById = computed(() => new Map(quotes.value.map(q => [q.id, earlierVersions(quotes.value, q)])));
+const diff = computed(() => {
+  const current = quotes.value.find(q => q.id === comparison.value?.current);
+  if (!current || current.conversationId !== props.conversation.id || error.value) return;
+  const history = historyById.value.get(current.id) ?? [];
+  const previous = history.find(q => q.id === comparison.value?.previous);
+  if (previous) return { current, previous, history, rows: quoteDiff(previous, current) };
+});
+
+function toggleComparison(current: PurchaseQuoteVersionView) {
+  const previous = historyById.value.get(current.id)?.[0];
+  comparison.value = previous && diff.value?.current.id !== current.id
+    ? { current: current.id, previous: previous.id }
+    : null;
+}
+
 const canApproveSpecialDiscount = ref(false);
 const busyId = ref<string | null>(null);
+const lineReviewAvailable = isQuoteLineReviewEnabled();
+const conversationQuoteModels = computed(() =>
+  extractConversationQuoteModels(quotes.value, props.conversation.id),
+);
 
 // Create / revision modal state
 const createOpen = ref(false);
@@ -146,6 +170,7 @@ const recipientBindingHash = computed(() => props.conversation.peer?.recipientBi
 function resetConversationScopedState() {
   quotesRequestSeq += 1;
   projectsRequestSeq += 1;
+  comparison.value = null;
   quotes.value = [];
   error.value = '';
   canApproveSpecialDiscount.value = false;
@@ -161,12 +186,24 @@ function resetConversationScopedState() {
   formDraftMode.value = 'structured';
   formProjectId.value = undefined;
   formModels.value = '';
+  formQtyMin.value = '100';
+  formQtyMax.value = '';
+  formQtyUnit.value = 'pcs';
+  formCurrency.value = 'USD';
   formUnitPrice.value = '';
   formTotalPrice.value = '';
+  formIncoterm.value = 'FOB';
+  formNamedPlace.value = '';
+  formLeadValue.value = 15;
+  formLeadUnit.value = 'days';
+  formLeadStart.value = '收到定金';
+  formPaymentTerms.value = 'T/T 30% 定金，70% 发货前付清';
+  formValidUntilLocal.value = '';
   formPendingFields.value = '';
   formSpecialDiscount.value = false;
   formSpecialDiscountReason.value = '';
   formSummary.value = '';
+  formConfirmImmediately.value = true;
   formAttachments.value = [];
   formRejectedAttachments.value = [];
 
@@ -190,6 +227,10 @@ function resetConversationScopedState() {
   outcomeTarget.value = null;
   outcomeDispatch.value = null;
   outcomeEvidence.value = '';
+  outcomeWithReminder.value = true;
+  outcomeDueLocal.value = '';
+  outcomeTimeZone.value = defaultTimeZone();
+  outcomeReminderNote.value = '';
   outcomeSaving.value = false;
   outcomeError.value = '';
   outcomeCommandId.value = crypto.randomUUID();
@@ -368,7 +409,7 @@ function removeQuoteAttachment(attId: string) {
 
 function splitCommaList(raw: string): string[] {
   return raw
-    .split(/[,，/\n]+/)
+    .split(/[,，、;\n]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -390,24 +431,51 @@ async function submitCreateQuote() {
       return;
     }
   } else {
-    if (!/^\d+(?:\.\d{1,6})?$/.test(formQtyMin.value.trim())) {
-      createError.value = '数量下限必须为有效数字。';
+    const toMicroUnits = (value: string): bigint => {
+      const [intPart, fracPart = ''] = value.split('.');
+      const padded = (fracPart + '000000').slice(0, 6);
+      return BigInt(intPart || '0') * 1_000_000n + BigInt(padded);
+    };
+    const qtyMinRaw = formQtyMin.value.trim();
+    if (!/^\d+(?:\.\d{1,6})?$/.test(qtyMinRaw) || toMicroUnits(qtyMinRaw) <= 0n) {
+      createError.value = '数量下限必须为大于 0 的有效数字。';
       return;
     }
-    if (formQtyMax.value.trim() && !/^\d+(?:\.\d{1,6})?$/.test(formQtyMax.value.trim())) {
-      createError.value = '数量上限必须为有效数字。';
+    const qtyMaxRaw = formQtyMax.value.trim();
+    if (qtyMaxRaw) {
+      if (!/^\d+(?:\.\d{1,6})?$/.test(qtyMaxRaw) || toMicroUnits(qtyMaxRaw) <= 0n) {
+        createError.value = '数量上限必须为大于 0 的有效数字。';
+        return;
+      }
+      if (toMicroUnits(qtyMaxRaw) < toMicroUnits(qtyMinRaw)) {
+        createError.value = '数量上限不能小于数量下限。';
+        return;
+      }
+    }
+    if (!formQtyUnit.value.trim()) {
+      createError.value = '请填写数量单位。';
       return;
     }
-    if (!/^\d+(?:\.\d{1,6})?$/.test(formUnitPrice.value.trim())) {
-      createError.value = '单价必须为有效数字。';
+    const unitPriceRaw = formUnitPrice.value.trim();
+    if (!/^\d+(?:\.\d{1,6})?$/.test(unitPriceRaw) || toMicroUnits(unitPriceRaw) <= 0n) {
+      createError.value = '单价必须为大于 0 的有效数字。';
       return;
     }
-    if (formTotalPrice.value.trim() && !/^\d+(?:\.\d{1,6})?$/.test(formTotalPrice.value.trim())) {
-      createError.value = '总价必须为有效数字。';
+    const totalPriceRaw = formTotalPrice.value.trim();
+    if (totalPriceRaw && (!/^\d+(?:\.\d{1,6})?$/.test(totalPriceRaw) || toMicroUnits(totalPriceRaw) <= 0n)) {
+      createError.value = '总价必须为大于 0 的有效数字。';
       return;
     }
     if (!formNamedPlace.value.trim() || !formIncoterm.value.trim() || !formPaymentTerms.value.trim()) {
       createError.value = '请完整填写贸易条款、交货地点与付款方式。';
+      return;
+    }
+    if (!Number.isInteger(Number(formLeadValue.value)) || Number(formLeadValue.value) < 1) {
+      createError.value = '交期时长必须为大于 0 的整数。';
+      return;
+    }
+    if (!formLeadStart.value.trim()) {
+      createError.value = '请填写交期起算点。';
       return;
     }
   }
@@ -461,7 +529,7 @@ async function submitCreateQuote() {
           quantityTerms: {
             min: formQtyMin.value.trim(),
             ...(formQtyMax.value.trim() ? { max: formQtyMax.value.trim() } : {}),
-            unit: formQtyUnit.value.trim() || 'pcs',
+            unit: formQtyUnit.value.trim(),
           },
           currency: formCurrency.value.trim().toUpperCase(),
           priceTerms: {
@@ -471,9 +539,9 @@ async function submitCreateQuote() {
           incoterm: formIncoterm.value.trim(),
           namedPlace: formNamedPlace.value.trim(),
           leadTimeTerms: {
-            value: Math.max(1, Number(formLeadValue.value) || 1),
+            value: Number(formLeadValue.value),
             unit: formLeadUnit.value,
-            startEvent: formLeadStart.value.trim() || '收到定金',
+            startEvent: formLeadStart.value.trim(),
           },
           paymentTerms: formPaymentTerms.value.trim(),
           validUntil: validDate.toISOString(),
@@ -768,6 +836,13 @@ defineExpose({
       单客报价强制绑定当前买方、采购项目、条款与有效期，仅用于当前客户，不进入通用资料库。特价需管理员批准。
     </p>
 
+    <InboxQuoteLineReview
+      v-if="lineReviewAvailable"
+      :conversation-id="props.conversation.id"
+      :channel-account-id="props.conversation.channelAccountId"
+      :known-models="conversationQuoteModels"
+    />
+
     <Skeleton v-if="loading && !quotes.length" active :paragraph="{ rows: 3 }" />
     <Alert v-else-if="error" type="error" show-icon :message="error">
       <template #action>
@@ -879,6 +954,33 @@ defineExpose({
           </div>
         </div>
 
+        <section v-if="diff && diff.current.id === quote.id" class="grid min-w-0 gap-2">
+          <div class="flex flex-wrap items-center gap-1">
+            对比来源
+            <Button
+              v-for="version in diff.history"
+              :key="version.id"
+              size="small"
+              :aria-pressed="version.id === diff.previous.id"
+              :type="version.id === diff.previous.id ? 'primary' : 'default'"
+              @click="comparison = { current: quote.id, previous: version.id }"
+            >v{{ version.revision }}</Button>
+          </div>
+          <p class="iqp__hint">仅对比可见版本。频率和运费摘自原文，请核实。修订时需重新上传附件，旧版批准不沿用。</p>
+          <table class="iqp__diff">
+            <thead>
+              <tr><th>商业字段</th><th>来源 v{{ diff.previous.revision }}</th><th>当前 v{{ quote.revision }}</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in diff.rows" :key="row.label" :class="{ 'is-changed': row.changed }">
+                <th scope="row">{{ row.label }}<span v-if="row.changed"> · 有变更</span></th>
+                <td>{{ row.from ?? '待核' }}</td>
+                <td>{{ row.to ?? '待核' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
         <!-- 操作区 -->
         <div class="flex flex-wrap items-center gap-1.5 pt-1">
           <Button
@@ -910,6 +1012,13 @@ defineExpose({
             管理员批准
           </Button>
 
+          <Button
+            v-if="historyById.get(quote.id)?.length"
+            size="small"
+            :aria-expanded="diff?.current.id === quote.id"
+            @click="toggleComparison(quote)"
+          >{{ diff?.current.id === quote.id ? '收起核对' : '核对版本' }}</Button>
+
           <Button size="small" @click="openCreateModal(quote)">新建修订版</Button>
 
           <Button
@@ -921,7 +1030,7 @@ defineExpose({
           </Button>
 
           <Button
-            v-if="quote.termsComplete && (quote.status === 'confirmed' || quote.status === 'approved') && !quote.expired"
+            v-if="canSendQuote(quote)"
             size="small"
             @click="openExternalDispatch(quote)"
           >
@@ -1007,7 +1116,7 @@ defineExpose({
             :options="
               selectableBuyerProjects.map((p) => ({
                 value: p.id,
-                label: `[本会话] ${p.title} · 买方：${p.buyerName}`,
+                label: `${p.relatedConversation ? '[本会话]' : '[关联已失效]'} ${p.title} · 买方：${p.buyerName}`,
               }))
             "
           />
@@ -1533,6 +1642,26 @@ defineExpose({
 .iqp__card.is-busy {
   opacity: 0.6;
   pointer-events: none;
+}
+
+.iqp__diff {
+  width: 100%;
+  table-layout: fixed;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.iqp__diff :is(th, td) {
+  padding: 5px;
+  vertical-align: top;
+  white-space: pre-wrap;
+  border-bottom: 1px solid var(--gs-border);
+}
+
+.iqp__diff .is-changed {
+  background: var(--gs-accent-soft);
+  font-weight: 600;
 }
 
 .iqp__empty {

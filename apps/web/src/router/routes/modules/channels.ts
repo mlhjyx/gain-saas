@@ -4,6 +4,13 @@ import { navTitle } from '../nav';
 
 const routes: RouteRecordRaw[] = [
   {
+    // Normalize existing direct links before mounting the conversation view.
+    beforeEnter: (to) => {
+      const id = to.params.conversationId;
+      if (typeof id === 'string' && id) {
+        return { path: '/inbox', query: { ...to.query, conversationId: id }, hash: to.hash, replace: true };
+      }
+    },
     component: () => import('#/views/channels/inbox.vue'),
     meta: {
       activePath: '/inbox',

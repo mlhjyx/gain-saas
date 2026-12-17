@@ -66,7 +66,7 @@ const emptyMessage = computed(() => {
 </script>
 
 <template>
-  <section class="sourcing-results" data-gs="run-result-view">
+  <section class="sourcing-results @container grid-cols-1" data-gs="run-result-view">
     <h3>{{ $t('gainosBuyerJourney.results.title') }}</h3>
     <div v-if="error" class="sourcing-results">
       <ErrorNotice :title="$t('gainosBuyerJourney.results.readError')" />
@@ -169,7 +169,7 @@ const emptyMessage = computed(() => {
   font-weight: 600;
 }
 .result-link svg { flex: none; }
-@media (max-width: 560px) {
+@container (max-width: 560px) {
   .result-table th, .result-table td { padding: 7px 4px; font-size: 11px; }
   .result-table th:first-child, .result-table td:first-child { width: 34%; }
   .result-table tbody th { font-size: 12px; }

@@ -154,6 +154,12 @@ function isNonEmptyText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function decimalToMicroUnits(value: string): bigint {
+  const [intPart, fracPart = ''] = value.trim().split('.');
+  const padded = (fracPart + '000000').slice(0, 6);
+  return BigInt(intPart || '0') * 1_000_000n + BigInt(padded);
+}
+
 function hasValidQuantityTerms(raw: unknown): raw is StructuredQuantityTerms {
   return quantitySchema.safeParse(raw).success;
 }
@@ -312,6 +318,44 @@ export class PurchaseQuoteService {
     return member.admin || activeOwner === member.id;
   }
 
+  private async verifyQuoteSourceAndBuyer(
+    tx: Tx,
+    workspaceId: string,
+    quote: {
+      projectId: string;
+      sellerCompanyId?: string;
+      buyerId: string;
+      conversationId: string;
+      project?: { buyerId?: string | null; sellerCompanyId?: string | null } | null;
+    },
+  ): Promise<void> {
+    if (quote.project && (!quote.project.buyerId || quote.project.buyerId !== quote.buyerId)) {
+      conflict('WHATSAPP_QUOTE_BUYER_MISMATCH', '采购项目买方已变更，原报价版本不再适用，请重新核对并新建报价');
+    }
+    if (
+      quote.project?.sellerCompanyId &&
+      quote.sellerCompanyId &&
+      quote.project.sellerCompanyId !== quote.sellerCompanyId
+    ) {
+      conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '采购项目卖方与原报价不一致，请重新核对并新建报价');
+    }
+    const linkedConversation = await tx.purchaseLink.findFirst({
+      where: {
+        workspaceId,
+        projectId: quote.projectId,
+        active: true,
+        source: { origin: 'chat', threadId: quote.conversationId },
+      },
+      select: { sourceId: true },
+    });
+    if (!linkedConversation) {
+      conflict(
+        'WHATSAPP_QUOTE_CONVERSATION_UNLINKED',
+        '当前会话与该采购项目的来源关联已失效，不能继续确认、批准或登记该报价版本',
+      );
+    }
+  }
+
   async listQuotes(
     ctx: TenantRequestContext,
     query: { projectId?: string; conversationId?: string; includeFileDrafts?: boolean },
@@ -463,6 +507,25 @@ export class PurchaseQuoteService {
     const parsed = createQuoteSchema.safeParse(raw);
     if (!parsed.success) invalid();
     const input = parsed.data;
+    if (input.quantityTerms) {
+      if (decimalToMicroUnits(input.quantityTerms.min) <= 0n) {
+        conflict('WHATSAPP_QUOTE_INVALID_QUANTITY_RANGE', '数量下限必须大于 0');
+      }
+      if (
+        input.quantityTerms.max &&
+        decimalToMicroUnits(input.quantityTerms.max) < decimalToMicroUnits(input.quantityTerms.min)
+      ) {
+        conflict('WHATSAPP_QUOTE_INVALID_QUANTITY_RANGE', '数量上限不能小于数量下限');
+      }
+    }
+    if (input.priceTerms) {
+      if (decimalToMicroUnits(input.priceTerms.unitPrice) <= 0n) {
+        conflict('WHATSAPP_QUOTE_INVALID_PRICE', '报价单价必须大于 0');
+      }
+      if (input.priceTerms.totalPrice && decimalToMicroUnits(input.priceTerms.totalPrice) <= 0n) {
+        conflict('WHATSAPP_QUOTE_INVALID_PRICE', '报价总价必须大于 0');
+      }
+    }
     const missingTerms = listMissingCommercialTerms(input);
     const termsComplete = missingTerms.length === 0;
     if (!termsComplete && input.attachments.length === 0) {
@@ -557,8 +620,8 @@ export class PurchaseQuoteService {
             '仅文件草稿的备注不得填写未经结构化确认的价格、交期或认证声明，请补齐结构化条款后再新建版本。',
           );
         }
-      } else if (noteAnalysis?.hasCommercialCommitment && !input.specialDiscount) {
-        // 如果附注额外写了与结构化条款不同的商业/价格/交期表述，检查是否已被规范条款包含
+      } else if (noteAnalysis?.hasCommercialCommitment || noteAnalysis?.hasCertificationClaim) {
+        // 如果附注额外写了与结构化条款不同的商业/价格/交期/认证表述，检查是否已被规范条款包含
         const extraLines = customNote
           .normalize('NFKC')
           .split(/\r?\n+/u)
@@ -568,7 +631,10 @@ export class PurchaseQuoteService {
           const extraAnalysis = analyzeWhatsappText(extraLines.join('\n'), {
             attachmentCount: validatedAttachments.length,
           });
-          if (extraAnalysis.hasCommercialCommitment || extraAnalysis.hasCertificationClaim) {
+          if (
+            extraAnalysis.hasCertificationClaim ||
+            (extraAnalysis.hasCommercialCommitment && !input.specialDiscount)
+          ) {
             conflict(
               'WHATSAPP_QUOTE_SUMMARY_DRIFT',
               '报价备注不得包含与结构化条款不同的价格、交期或未核准认证声明，请直接在结构化字段中填写。',
@@ -578,10 +644,32 @@ export class PurchaseQuoteService {
       }
     }
     const renderedSummary = canonicalSummary;
+    const structuredTexts = [
+      ...input.modelOrOfferingRefs,
+      input.quantityTerms?.unit,
+      input.quantityTerms?.note,
+      input.priceTerms?.basis,
+      input.priceTerms?.note,
+      input.incoterm,
+      input.namedPlace,
+      input.leadTimeTerms?.startEvent,
+      input.paymentTerms,
+      input.specialDiscountReason,
+    ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    const structuredAnalysis =
+      structuredTexts.length > 0
+        ? analyzeWhatsappText(structuredTexts.join('\n'), { attachmentCount: validatedAttachments.length })
+        : null;
+    if (structuredAnalysis?.hasCertificationClaim) {
+      conflict(
+        'WHATSAPP_QUOTE_SUMMARY_DRIFT',
+        '单客报价条款或型号说明不得夹带未核准认证声明，请走核准产品证据流程。',
+      );
+    }
     const effectiveSpecialDiscount =
       input.specialDiscount ||
       Boolean(noteAnalysis?.hasSpecialDiscount) ||
-      Boolean(input.priceTerms?.note && analyzeWhatsappText(input.priceTerms.note).hasSpecialDiscount);
+      Boolean(structuredAnalysis?.hasSpecialDiscount);
     if (effectiveSpecialDiscount && !input.specialDiscountReason?.trim() && input.specialDiscount) {
       conflict('WHATSAPP_SPECIAL_DISCOUNT_REASON_REQUIRED', '特价或特殊折扣报价须说明申请原因');
     }
@@ -651,15 +739,24 @@ export class PurchaseQuoteService {
         const latest = await tx.purchaseQuoteVersion.findFirst({
           where: { workspaceId: ctx.workspaceId, quoteId: input.quoteId },
           orderBy: { revision: 'desc' },
-          select: { revision: true, projectId: true, buyerId: true, conversationId: true },
+          select: {
+            revision: true,
+            projectId: true,
+            sellerCompanyId: true,
+            buyerId: true,
+            conversationId: true,
+            recipientBindingHash: true,
+          },
         });
         if (!latest) missing();
         if (
           latest.projectId !== project.id ||
+          (latest.sellerCompanyId && latest.sellerCompanyId !== project.sellerCompanyId) ||
           latest.buyerId !== project.buyerId ||
-          latest.conversationId !== input.conversationId
+          latest.conversationId !== input.conversationId ||
+          (latest.recipientBindingHash && latest.recipientBindingHash !== input.recipientBindingHash)
         ) {
-          conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '报价修订版必须属于原采购项目、原买方与原会话');
+          conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '报价修订版必须属于原采购项目、原卖方、原买方、原会话与原对端');
         }
         revision = latest.revision + 1;
       }
@@ -798,6 +895,7 @@ export class PurchaseQuoteService {
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，请补齐后新建版本再确认');
       }
+      await this.verifyQuoteSourceAndBuyer(tx, ctx.workspaceId, quote);
 
       const now = new Date();
       // P1-08：锁定报价序列，禁止旧草稿反向替代已确认/已批准的更高版本
@@ -819,7 +917,7 @@ export class PurchaseQuoteService {
       }
 
       const nextStatus = quote.specialDiscount ? 'pending_approval' : 'confirmed';
-      await tx.purchaseQuoteVersion.updateMany({
+      const updated = await tx.purchaseQuoteVersion.updateMany({
         where: { workspaceId: ctx.workspaceId, id: quote.id, status: 'draft' },
         data: {
           status: nextStatus,
@@ -828,6 +926,9 @@ export class PurchaseQuoteService {
             : {}),
         },
       });
+      if (updated.count !== 1) {
+        conflict('WHATSAPP_QUOTE_INVALID_TRANSITION', '报价状态已变更，请刷新后重试');
+      }
 
       if (nextStatus === 'confirmed') {
         await tx.purchaseQuoteVersion.updateMany({
@@ -864,6 +965,9 @@ export class PurchaseQuoteService {
 
       const quote = await tx.purchaseQuoteVersion.findFirst({
         where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
+        include: {
+          project: { select: { id: true, buyerId: true, sellerCompanyId: true } },
+        },
       });
       if (!quote) missing();
       if (quote.status !== 'pending_approval') {
@@ -877,6 +981,7 @@ export class PurchaseQuoteService {
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '报价仍有未确认字段，不能批准');
       }
+      await this.verifyQuoteSourceAndBuyer(tx, ctx.workspaceId, quote);
 
       const now = new Date();
       // P1-08：锁定报价序列，禁止迟到审批的旧版本反向替代已生效的更高版本
@@ -897,7 +1002,7 @@ export class PurchaseQuoteService {
         );
       }
 
-      await tx.purchaseQuoteVersion.updateMany({
+      const updated = await tx.purchaseQuoteVersion.updateMany({
         where: { workspaceId: ctx.workspaceId, id: quote.id, status: 'pending_approval' },
         data: {
           status: 'approved',
@@ -905,6 +1010,9 @@ export class PurchaseQuoteService {
           approvedAt: now,
         },
       });
+      if (updated.count !== 1) {
+        conflict('WHATSAPP_QUOTE_INVALID_TRANSITION', '报价状态已变更，请刷新后重试');
+      }
       await tx.purchaseQuoteVersion.updateMany({
         where: {
           workspaceId: ctx.workspaceId,
@@ -954,9 +1062,10 @@ export class PurchaseQuoteService {
         return { id: quote.id, status: 'revoked' };
       }
 
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('purchase-quote-series'), hashtext(${quote.quoteId}))`;
       const now = new Date();
-      await tx.purchaseQuoteVersion.updateMany({
-        where: { workspaceId: ctx.workspaceId, id: quote.id },
+      const updated = await tx.purchaseQuoteVersion.updateMany({
+        where: { workspaceId: ctx.workspaceId, id: quote.id, status: { not: 'revoked' } },
         data: {
           status: 'revoked',
           revokedByMembershipId: actor.id,
@@ -964,6 +1073,9 @@ export class PurchaseQuoteService {
           revokeReason: parsed.data.reason,
         },
       });
+      if (updated.count === 0) {
+        return { id: quote.id, status: 'revoked' };
+      }
 
       await appendProjectAuditEvent(tx, ctx.workspaceId, quote.projectId, ctx.userId, 'quote_version_revoked', {
         quoteVersionId: quote.id,
@@ -983,13 +1095,16 @@ export class PurchaseQuoteService {
     const rows = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       const quote = await tx.purchaseQuoteVersion.findFirst({
         where: { workspaceId, id: quoteVersionId },
+        include: {
+          project: { select: { id: true, buyerId: true, sellerCompanyId: true } },
+        },
       });
       if (!quote) missing();
+      if (quote.specialDiscount && (quote.status === 'pending_approval' || quote.status === 'confirmed')) {
+        conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价需管理员批准后才可发送附件');
+      }
       if (quote.status !== 'confirmed' && quote.status !== 'approved') {
         conflict('WHATSAPP_QUOTE_NOT_CONFIRMED', '该单客报价仍处于草稿或未生效状态，禁止携带报价附件发送');
-      }
-      if (quote.specialDiscount && quote.status !== 'approved') {
-        conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价需管理员批准后才可发送附件');
       }
       if (quote.validUntil.getTime() <= Date.now()) {
         conflict('WHATSAPP_QUOTE_EXPIRED', '该报价版本已过有效期，请新建修订版本后再发送');
@@ -999,6 +1114,7 @@ export class PurchaseQuoteService {
       if (Array.isArray(quote.pendingFields) && quote.pendingFields.length > 0) {
         conflict('WHATSAPP_QUOTE_PENDING_FIELDS', '该报价版本仍有未确认条款，禁止携带报价附件发送');
       }
+      await this.verifyQuoteSourceAndBuyer(tx, workspaceId, quote);
       return tx.purchaseQuoteAttachment.findMany({
         where: { workspaceId, quoteVersionId },
         orderBy: { ordinal: 'asc' },
@@ -1085,8 +1201,14 @@ export class PurchaseQuoteService {
       });
       if (!quote) missing();
       if (!this.canWriteProject(actor, quote.project)) forbidden();
+      if (quote.specialDiscount && (quote.status === 'pending_approval' || quote.status === 'confirmed')) {
+        conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价须经管理员批准后才可补记外部发送');
+      }
       if (quote.status !== 'confirmed' && quote.status !== 'approved') {
         conflict('WHATSAPP_QUOTE_NOT_CONFIRMED', '仅已确认或已批准的报价版本可补记外部发送');
+      }
+      if (quote.validUntil.getTime() <= Date.now()) {
+        conflict('WHATSAPP_QUOTE_EXPIRED', '该报价版本已过有效期，不能补记外部发送');
       }
       requireQuoteModel(quote.modelOrOfferingRefs);
       requireCompleteCommercialTerms(quote as unknown as Record<string, unknown>);
@@ -1099,6 +1221,7 @@ export class PurchaseQuoteService {
       if (input.recipientBindingHash && input.recipientBindingHash !== quote.recipientBindingHash) {
         conflict('WHATSAPP_QUOTE_RECIPIENT_MISMATCH', '外部补记收件人与报价绑定对象不一致');
       }
+      await this.verifyQuoteSourceAndBuyer(tx, ctx.workspaceId, quote);
 
       const requestDigest = digest([
         'external',
@@ -1226,6 +1349,12 @@ export class PurchaseQuoteService {
       });
       if (!quote) missing();
       if (!this.canWriteProject(actor, quote.project)) forbidden();
+      if (!quote.project.buyerId || quote.project.buyerId !== quote.buyerId) {
+        conflict('WHATSAPP_QUOTE_BUYER_MISMATCH', '采购项目买方已变更，原报价记录不能迁移登记至当前买方');
+      }
+      if (quote.project.sellerCompanyId !== quote.sellerCompanyId) {
+        conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '采购项目卖方与原报价不一致，不能登记该报价进展');
+      }
 
       const dispatch = await tx.purchaseQuoteDispatch.findFirst({
         where: { workspaceId: ctx.workspaceId, id: input.dispatchId, quoteVersionId: quote.id },
@@ -1350,9 +1479,34 @@ export class PurchaseQuoteService {
               commandId: input.reminder.commandId,
             },
           },
-          select: { id: true },
+          select: {
+            id: true,
+            conversationId: true,
+            messageId: true,
+            projectId: true,
+            quoteVersionId: true,
+            dueAt: true,
+            timeZone: true,
+            originalDueAt: true,
+            originalTimeZone: true,
+            note: true,
+            version: true,
+          },
         });
         if (existingReminder) {
+          const origDue = existingReminder.originalDueAt ?? existingReminder.dueAt;
+          const origTz = existingReminder.originalTimeZone ?? existingReminder.timeZone;
+          if (
+            existingReminder.conversationId !== quote.conversationId ||
+            existingReminder.projectId !== quote.projectId ||
+            existingReminder.quoteVersionId !== quote.id ||
+            existingReminder.messageId !== (input.reminder.messageId ?? null) ||
+            origDue.getTime() !== dueAt.getTime() ||
+            origTz !== input.reminder.timeZone ||
+            (existingReminder.version === 1 && existingReminder.note !== input.reminder.note)
+          ) {
+            conflict('REMINDER_COMMAND_CONFLICT', '相同提醒请求编号已用于其他会话或提醒内容');
+          }
           reminderId = existingReminder.id;
         } else {
           const createdReminder = await tx.chatPersonalReminder.create({

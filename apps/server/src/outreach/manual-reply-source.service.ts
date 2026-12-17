@@ -1,0 +1,245 @@
+import { Injectable, Optional } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import type { Actor } from '../communication/communication-client.js';
+import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
+import { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { PrismaService } from '../shared/prisma.service.js';
+import { manualReplyHeadersDetailed, singleAddress, type ManualReplyHeaders } from './manual-reply-headers.js';
+import { ManualReplyImapReader, OutreachImapPoller, type ReplyOriginal } from './outreach-imap.poller.js';
+import { OUTREACH_PII_PURPOSE as purpose } from './outreach-pii.constants.js';
+
+export type ManualReplySource = {
+  replyId: string; messageId: string; threadId: string; mailboxId: string; sendId: string;
+  draftId: string; contactRef: string; contactPointId: string | null; countryCode: string | null;
+  from: string; to: string; subject: string; parentMessageId: string; references: string[]; text: string;
+};
+
+export type ManualReplySourceResult =
+  | { source: ManualReplySource; reason?: undefined }
+  | { source: null; reason: string };
+
+type Evidence = {
+  userId: string;
+  threadId: string;
+  imapMailbox: string;
+  identity: ReplyOriginal['identity'];
+  from: string;
+  headers: ManualReplyHeaders;
+};
+
+function humanAdmin(actor: Actor) {
+  return actor.role === 'admin' && !!actor.userId && !('kind' in actor && actor.kind === 'service');
+}
+
+function classifyReplyMetadata(reply: {
+  kind: string; commandId: string | null; bounceType: string | null; classification: string;
+}): string | null {
+  if (reply.commandId) return 'RECORDED_REPLY';
+  if (reply.kind === 'BOUNCE' || reply.bounceType) return 'BOUNCE';
+  if (reply.kind === 'COMPLAINT') return 'COMPLAINT';
+  if (reply.kind === 'UNSUBSCRIBE') return 'UNSUBSCRIBE';
+  if (reply.kind !== 'REPLY') return 'REPLY_KIND';
+  if (reply.classification === 'OUT_OF_OFFICE') return 'AUTO_REPLY';
+  if (reply.classification === 'NEGATIVE' || reply.classification === 'DELETION_REQUEST') return 'REFUSAL';
+  if (!['POSITIVE', 'NEUTRAL', 'UNKNOWN'].includes(reply.classification)) return 'REPLY_KIND';
+  return null;
+}
+
+@Injectable()
+export class ManualReplySourceService {
+  // 只允许将本实例刚核验的对象带入事务，不信任反序列化或由请求构造的来源。
+  private readonly evidence = new WeakMap<ManualReplySource, Evidence>();
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly poller: OutreachImapPoller,
+    private readonly crypto: PiiCryptoService,
+    @Optional() private readonly reader?: ManualReplyImapReader,
+  ) {}
+
+  async resolve(actor: Actor, replyId: string): Promise<ManualReplySource | null> {
+    const result = await this.resolveDetailed(actor, replyId);
+    return result.source;
+  }
+
+  async resolveDetailed(actor: Actor, replyId: string): Promise<ManualReplySourceResult> {
+    if (!humanAdmin(actor) || !this.reader) return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    try {
+      const original = await this.poller.readReplyOriginal(actor.workspaceId, replyId, this.reader);
+      if (!original) {
+        return { source: null, reason: await this.diagnoseUnavailable(actor.workspaceId, replyId) };
+      }
+      const headers = manualReplyHeadersDetailed(original.parsed);
+      if ('reason' in headers) return { source: null, reason: headers.reason };
+      const from = singleAddress(original.address);
+      if (!from) return { source: null, reason: 'MAILBOX_MISMATCH' };
+      if (from === headers.to) return { source: null, reason: 'RECIPIENT_MISMATCH' };
+      const proof = {
+        headers, from, identity: original.identity, userId: actor.userId,
+        threadId: original.threadId, imapMailbox: original.imapMailbox,
+      };
+      const result = await this.prisma.withWorkspace(actor.workspaceId, tx => this.verify(tx, proof));
+      if ('reason' in result) return { source: null, reason: result.reason };
+      this.evidence.set(result, proof);
+      return { source: result };
+    } catch {
+      return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    }
+  }
+
+  async retained(tx: Prisma.TransactionClient, actor: Actor, source: ManualReplySource): Promise<boolean> {
+    return (await this.retainedDetailed(tx, actor, source)).ok;
+  }
+
+  async retainedDetailed(
+    tx: Prisma.TransactionClient,
+    actor: Actor,
+    source: ManualReplySource,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const proof = this.evidence.get(source);
+    if (!proof || !humanAdmin(actor) || proof.userId !== actor.userId ||
+        proof.identity.workspaceId !== actor.workspaceId) return { ok: false, reason: 'SOURCE_UNVERIFIED' };
+    const { workspaceId, id, replyId, mailboxId } = proof.identity;
+    // The application cannot UPDATE followup_thread, so FOR SHARE on t would fail.
+    // Deleting the thread cascades to m, whose row lock protects the binding through commit.
+    const rows = await tx.$queryRaw<{ id: string }[]>`
+      SELECT m.id FROM followup_message m
+      JOIN outreach_reply r ON r.workspace_id=m.workspace_id AND r.id=m.reply_id
+      JOIN followup_thread t ON t.workspace_id=m.workspace_id AND t.id=m.thread_id
+      JOIN outreach_mailbox b ON b.workspace_id=m.workspace_id AND b.id=m.mailbox_id
+      JOIN outreach_send s ON s.workspace_id=m.workspace_id AND s.id=${source.sendId}::uuid
+      JOIN outreach_draft d ON d.workspace_id=s.workspace_id AND d.id=s.draft_id
+      WHERE m.workspace_id=${workspaceId}::uuid AND m.id=${id}::uuid
+        AND r.id=${replyId}::uuid AND b.id=${mailboxId}::uuid
+      FOR SHARE OF m,r,b,s,d`;
+    if (rows.length !== 1) return { ok: false, reason: 'SOURCE_CHANGED' };
+    const current = await this.verify(tx, proof, true);
+    if ('reason' in current) return { ok: false, reason: current.reason };
+    if (JSON.stringify(current) !== JSON.stringify(source)) return { ok: false, reason: 'SOURCE_CHANGED' };
+    return { ok: true };
+  }
+
+  private async diagnoseUnavailable(workspaceId: string, replyId: string): Promise<string> {
+    try {
+      return await this.prisma.withWorkspace(workspaceId, async (tx) => {
+        const reply = await tx.outreachReply.findFirst({
+          where: { workspaceId, id: replyId },
+          select: {
+            kind: true, commandId: true, bounceType: true, classification: true,
+            followupMessage: { select: {
+              erasedAt: true, erasureHoldAt: true, retentionUntil: true,
+              mailbox: { select: { state: true } },
+            } },
+          },
+        });
+        if (!reply) return 'PARENT_MESSAGE_MISSING';
+        const kindReason = classifyReplyMetadata(reply);
+        if (kindReason) return kindReason;
+        const m = reply.followupMessage;
+        if (!m) return 'PARENT_MESSAGE_MISSING';
+        if (m.erasedAt || m.erasureHoldAt || (m.retentionUntil && m.retentionUntil.getTime() <= Date.now())) {
+          return 'SOURCE_CHANGED';
+        }
+        if (m.mailbox && m.mailbox.state !== 'ACTIVE') return 'MAILBOX_MISMATCH';
+        return 'PARENT_MESSAGE_MISSING';
+      });
+    } catch {
+      return 'PARENT_MESSAGE_MISSING';
+    }
+  }
+
+  private async verify(tx: Prisma.TransactionClient, proof: Evidence, lock = false):
+    Promise<ManualReplySource | { reason: string }> {
+    const { identity, headers, from } = proof;
+    const { workspaceId, replyId, mailboxId } = identity;
+    const mailboxScope = 'mailbox:' + mailboxId;
+    const reply = await tx.outreachReply.findFirst({
+      where: { workspaceId, id: replyId },
+      select: {
+        contactRef: true, classification: true, kind: true, sourceMailbox: true, recipientEmail: true,
+        commandId: true, bounceType: true,
+        followupMessage: { select: {
+          id: true, workspaceId: true, replyId: true, direction: true, mailboxScope: true, mailboxId: true,
+          messageKey: true, inReplyToKey: true, referenceKeys: true, folderKey: true, uid: true, uidValidity: true, erasedAt: true, erasureHoldAt: true,
+          retentionUntil: true, threadId: true, thread: { select: {
+            id: true, workspaceId: true, mailboxId: true, mailboxScope: true, claimState: true,
+          } }, mailbox: { select: { id: true, state: true, address: true, imapMailbox: true } },
+        } },
+      },
+    });
+    if (!reply) return { reason: 'PARENT_MESSAGE_MISSING' };
+    const kindReason = classifyReplyMetadata(reply);
+    if (kindReason) return { reason: kindReason };
+    const m = reply.followupMessage;
+    if (!m || m.id !== identity.id || m.workspaceId !== workspaceId || m.replyId !== replyId ||
+        m.direction !== 'inbound' || m.mailboxId !== mailboxId || m.mailboxScope !== mailboxScope ||
+        m.messageKey !== identity.messageKey || m.folderKey !== identity.folderKey ||
+        m.uid !== identity.uid || m.uidValidity !== identity.uidValidity || m.erasedAt || m.erasureHoldAt ||
+        (m.retentionUntil && m.retentionUntil.getTime() <= Date.now())) return { reason: 'SOURCE_CHANGED' };
+    if (m.threadId !== proof.threadId || m.thread?.id !== m.threadId || m.thread.workspaceId !== workspaceId ||
+        m.thread.mailboxId !== mailboxId || m.thread.mailboxScope !== mailboxScope ||
+        !['linked', 'legacy_matched'].includes(m.thread.claimState)) return { reason: 'THREAD_MISMATCH' };
+    if (m.mailbox?.id !== mailboxId || m.mailbox.state !== 'ACTIVE' || m.mailbox.imapMailbox !== proof.imapMailbox || singleAddress(m.mailbox.address) !== from ||
+        (reply.sourceMailbox !== null && singleAddress(reply.sourceMailbox) !== from)) return { reason: 'MAILBOX_MISMATCH' };
+
+    // 与 FollowupMailLinksService.keys 的出站引用顺序一致，允许密钥轮转前的盲索引。
+    const matchesKey = (id: string, key: string) => computeAllPiiBlindIndexes(
+      this.crypto.requireKeyring(), workspaceId, 'outbound:' + id, 'followup.message_id',
+    ).includes(key);
+    const expectedRefs = headers.candidates.slice(0, 40);
+    if ((headers.direct ? !m.inReplyToKey || !matchesKey(headers.direct, m.inReplyToKey) : m.inReplyToKey !== null) ||
+        m.referenceKeys.length !== expectedRefs.length ||
+        m.referenceKeys.some((key, index) => !matchesKey(expectedRefs[index], key))) return { reason: 'REFERENCE_MISMATCH' };
+
+    // 与普通入站不同，近端记录冲突或交接依据不足时不能退回更远的引用。
+    const rows = await tx.outreachSend.findMany({
+      where: { workspaceId, messageId: { in: headers.candidates } },
+      select: { id: true, draftId: true, batchId: true, messageId: true, recipientEmail: true,
+        mailboxAddress: true, deliveryState: true, status: true },
+    });
+    const nearest = headers.candidates.find(id => rows.some(row => row.messageId === id));
+    if (!nearest) return { reason: 'PARENT_UNVERIFIABLE' };
+    const matches = rows.filter(row => row.messageId === nearest);
+    if (matches.length !== 1) return { reason: 'SEND_AMBIGUOUS' };
+    const send = matches[0];
+    if (singleAddress(send.mailboxAddress) !== from) return { reason: 'MAILBOX_MISMATCH' };
+    if (!(send.deliveryState === 'ACCEPTED' ||
+        (send.deliveryState === null && send.status === 'SENT') ||
+        (send.deliveryState === 'UNCONFIRMED' && nearest === headers.direct))) return { reason: 'SEND_UNVERIFIED' };
+    const draft = await tx.outreachDraft.findFirst({
+      where: { workspaceId, id: send.draftId, batchId: send.batchId },
+      select: { id: true, contactRef: true, contactPointId: true, countryCode: true, recipientEmail: true },
+    });
+    const address = (stored: string, field: string) => {
+      try {
+        return singleAddress(this.crypto.decryptField(workspaceId, stored, field));
+      } catch {
+        return null;
+      }
+    };
+    if (!draft || draft.contactRef !== reply.contactRef ||
+        address(send.recipientEmail, purpose.SEND_RECIPIENT_EMAIL) !== headers.to ||
+        address(draft.recipientEmail, purpose.DRAFT_RECIPIENT_EMAIL) !== headers.to ||
+        (reply.recipientEmail !== null && address(reply.recipientEmail, purpose.REPLY_RECIPIENT_EMAIL) !== headers.to)) {
+      return { reason: 'RECIPIENT_MISMATCH' };
+    }
+    if (lock) await tx.$queryRaw`
+      SELECT id FROM followup_message WHERE workspace_id=${workspaceId}::uuid AND send_id=${send.id}::uuid FOR SHARE`;
+    const archive = await tx.followupMessage.findFirst({
+      where: { workspaceId, sendId: send.id },
+      select: { direction: true, messageKey: true, threadId: true, mailboxId: true, mailboxScope: true,
+        erasedAt: true, erasureHoldAt: true, retentionUntil: true },
+    });
+    if (archive && (archive.direction !== 'outbound' || !matchesKey(nearest, archive.messageKey) || archive.threadId !== m.threadId ||
+        archive.mailboxId !== mailboxId || archive.mailboxScope !== mailboxScope ||
+        archive.erasedAt || archive.erasureHoldAt || (archive.retentionUntil && archive.retentionUntil.getTime() <= Date.now()))) {
+      return { reason: 'ARCHIVE_MISMATCH' };
+    }
+    return {
+      replyId, messageId: m.id, threadId: m.threadId, mailboxId, sendId: send.id, draftId: draft.id,
+      contactRef: draft.contactRef, contactPointId: draft.contactPointId, countryCode: draft.countryCode,
+      from, to: headers.to, subject: headers.subject, parentMessageId: headers.parentMessageId,
+      references: [...headers.references], text: headers.text,
+    };
+  }
+}

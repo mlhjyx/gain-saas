@@ -29,7 +29,7 @@ const feedbackLabels = {
 };
 </script>
 <template>
-  <article data-testid="mc-card" class="mc-card" :class="{ 'mc-card--selected': selected }">
+  <article data-gs="mc-card" class="mc-card" :class="{ 'mc-card--selected': selected }">
     <header>
       <span class="mc-pill">{{
         $t(`gainos.marketCandidates.${feedbackLabels[candidate.feedback]}`)
@@ -87,12 +87,12 @@ const feedbackLabels = {
       {{ $t("gainos.marketCandidates.conditions") }}: {{ condition }}
     </p>
     <footer>
-      <button type="button" data-testid="mc-details" :aria-pressed="selected" @click="details">
+      <button type="button" data-gs="mc-details" :aria-pressed="selected" @click="details">
         {{ $t("gainos.marketCandidates.details") }}</button
       ><button
         v-if="!readOnly"
         type="button"
-        data-testid="mc-feedback"
+        data-gs="mc-feedback"
         :disabled="reviewDenied"
         @click="feedback"
       >

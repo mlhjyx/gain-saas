@@ -23,6 +23,7 @@ import { preferences } from '@vben/preferences';
 import { $t } from '#/locales';
 
 import { failureText, gainosApi } from '#/api/gainos';
+import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 
 defineOptions({ name: 'JudgmentReviews' });
@@ -214,6 +215,22 @@ const criteriaRows = computed(() =>
   ),
 );
 
+function syncDrawerA11y(): void {
+  const drawerEl = closeButton.value?.closest('.gs-drawer');
+  if (!drawerEl) return;
+  drawerEl.setAttribute('role', 'dialog');
+  drawerEl.setAttribute('aria-modal', 'true');
+  drawerEl.setAttribute('aria-labelledby', 'rv-drawer-title');
+}
+
+watch(
+  [selected, closeButton],
+  () => {
+    if (selected.value) syncDrawerA11y();
+  },
+  { flush: 'post' },
+);
+
 async function openTask(task: JudgmentReviewTask): Promise<void> {
   lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   selected.value = task;
@@ -230,6 +247,7 @@ async function openTask(task: JudgmentReviewTask): Promise<void> {
   } finally {
     detailLoading.value = false;
     await nextTick();
+    syncDrawerA11y();
     closeButton.value?.focus();
   }
 }
@@ -248,13 +266,20 @@ async function reloadDetail(): Promise<void> {
 }
 
 function closeDrawer(): void {
+  if (!selected.value) return;
   selected.value = null;
   detail.value = null;
   detailError.value = null;
   detailLoading.value = false;
   actionError.value = null;
   actionNotice.value = null;
-  void nextTick(() => lastFocused?.focus());
+  const target = lastFocused;
+  lastFocused = null;
+  void nextTick(() => target?.focus());
+}
+
+function onDrawerOpenChange(open: boolean): void {
+  if (!open) closeDrawer();
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -470,24 +495,35 @@ onBeforeUnmount(() => {
       </button>
     </template>
 
-    <div v-if="selected" class="rv__drawer" @click.self="closeDrawer">
-      <aside class="rv__card" role="dialog" aria-modal="true" aria-labelledby="rv-drawer-title">
-        <header class="rv__card-head">
-          <div>
-            <h3 id="rv-drawer-title">{{ selected.companyName || $t('gainos.reviews.unknownCompany') }}</h3>
-            <p class="rv__sub">{{ $t('gainos.reviews.detailTitle') }}</p>
-          </div>
-          <button
-            ref="closeButton"
-            class="rv__ghost rv__ghost--sm"
-            type="button"
-            :aria-label="$t('gainos.reviews.detailClose')"
-            @click="closeDrawer"
-          >
-            {{ $t('gainos.reviews.detailClose') }}
-          </button>
-        </header>
+    <GsDrawer
+      :open="Boolean(selected)"
+      :autofocus="false"
+      :closable="false"
+      :destroy-on-close="true"
+      :subtitle="$t('gainos.reviews.detailTitle')"
+      size="md"
+      width="min(600px, 100vw)"
+      @close="closeDrawer"
+      @update:open="onDrawerOpenChange"
+    >
+      <template #title>
+        <h3 id="rv-drawer-title" class="rv__title">
+          {{ selected?.companyName || $t('gainos.reviews.unknownCompany') }}
+        </h3>
+      </template>
+      <template #extra>
+        <button
+          ref="closeButton"
+          class="rv__ghost rv__ghost--sm"
+          type="button"
+          :aria-label="$t('gainos.reviews.detailClose')"
+          @click="closeDrawer"
+        >
+          {{ $t('gainos.reviews.detailClose') }}
+        </button>
+      </template>
 
+      <template v-if="selected">
         <dl class="rv__meta">
           <div>
             <dt>{{ $t('gainos.reviews.filterReason') }}</dt>
@@ -621,8 +657,8 @@ onBeforeUnmount(() => {
           </p>
           <p v-else class="rv__muted">{{ $t('gainos.reviews.expiredReadonly') }}</p>
         </section>
-      </aside>
-    </div>
+      </template>
+    </GsDrawer>
   </div>
 </template>
 
@@ -677,10 +713,7 @@ onBeforeUnmount(() => {
 .rv__empty-link:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
 .rv__empty-link.is-primary:hover { background: var(--gs-accent-cta-hover); color: var(--gs-accent-cta-fg); }
 .rv__sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.rv__drawer { position: fixed; inset: 0; background: var(--gs-mask); display: flex; justify-content: flex-end; z-index: 40; }
-.rv__card { width: min(600px, 100%); height: 100%; overflow: auto; background: var(--gs-surface); padding: 22px clamp(16px, 3vw, 26px) 40px; display: grid; gap: 16px; align-content: start; box-shadow: var(--gs-shadow-modal); }
-.rv__card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
-.rv__card-head h3 { margin: 0 0 4px; font-size: 19px; }
+.rv__title { margin: 0; font-size: inherit; font-weight: inherit; }
 .rv__meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; margin: 0; padding: 12px 14px; border: 1px solid var(--gs-border-strong); border-radius: 12px; background: var(--gs-surface-3); }
 .rv__meta dt { font-size: 12px; color: var(--gs-fg-subtle); margin-bottom: 4px; }
 .rv__meta dd { margin: 0; font-size: 13.5px; color: var(--gs-fg-2); }
@@ -702,8 +735,7 @@ onBeforeUnmount(() => {
 .rv__verdict:has(input:checked) { border-color: var(--gs-accent-cta); background: var(--gs-accent-soft); color: var(--gs-fg); }
 .rv__verdict input { accent-color: var(--gs-accent-cta); }
 .rv__primary { justify-self: start; }
-@media (max-width: 720px) {
+@container (max-width: 520px) {
   .rv__meta { grid-template-columns: 1fr; }
-  .rv__card { width: 100%; }
 }
 </style>

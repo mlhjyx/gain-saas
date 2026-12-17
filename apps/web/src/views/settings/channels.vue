@@ -1311,7 +1311,7 @@ onUnmounted(() => {
             class="scm-surface min-w-0 overflow-hidden rounded-[10px] border"
             data-gs="channel-manager-panel"
           >
-            <header class="scm-divider flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3.5 sm:px-5">
+            <header class="scm-divider flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3.5 @min-[640px]:px-5">
               <template v-if="!bulkMode">
                 <div class="flex min-w-0 items-center gap-2.5">
                   <ChannelPlatformIcon
@@ -1382,7 +1382,7 @@ onUnmounted(() => {
 
             <div
               v-if="showInstagramReconnectHint || showWhatsAppRiskNotice"
-              class="scm-divider grid gap-2.5 border-b px-4 py-3 sm:px-5"
+              class="scm-divider grid gap-2.5 border-b px-4 py-3 @min-[640px]:px-5"
             >
               <Alert
                 v-if="showInstagramReconnectHint"
@@ -1402,7 +1402,7 @@ onUnmounted(() => {
               <li
                 v-for="(account, index) in filteredAccounts"
                 :key="account.id"
-                class="scm-row flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors duration-150 sm:px-5"
+                class="scm-row flex min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors duration-150 @min-[640px]:px-5"
                 :class="[
                   index > 0 && 'scm-divider border-t',
                   isAccountMuted(account) && 'scm-row--muted',
@@ -1544,7 +1544,7 @@ onUnmounted(() => {
             <div class="relative flex items-center justify-center">
               <ChannelPlatformIcon v-if="activeConnectProvider" :provider="activeConnectProvider" size="lg" />
               <span class="scm-modal-spinner-badge flex size-6 items-center justify-center rounded-full">
-                <IconifyIcon icon="lucide:loader-2" class="size-3.5 animate-spin" aria-hidden="true" />
+                <IconifyIcon icon="lucide:loader-2" class="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
               </span>
             </div>
             <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
@@ -1560,7 +1560,7 @@ onUnmounted(() => {
         <template v-else-if="connectStep === 'checking'">
           <div class="grid justify-items-center gap-3 py-6 text-center" role="status" aria-live="polite">
             <div class="scm-status-icon scm-status-icon--info flex size-12 items-center justify-center rounded-full">
-              <IconifyIcon icon="lucide:loader-2" class="size-5 animate-spin" aria-hidden="true" />
+              <IconifyIcon icon="lucide:loader-2" class="size-5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
             </div>
             <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
               {{ $t('gainosChannels.settings.checkingTitle') }}
@@ -2015,5 +2015,10 @@ onUnmounted(() => {
 
 .scm-row--muted {
   opacity: 0.72;
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin {
+    animation: none;
+  }
 }
 </style>

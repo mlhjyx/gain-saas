@@ -1,6 +1,6 @@
 import {
   EMBARGOED_COUNTRIES,
-  EU_EEA_COUNTRIES,
+  requiresOutreachSourceNotice,
   isUkCorporateSubscriber,
   normalizeCountryCode,
   resolveD3JurisdictionPolicy,
@@ -269,7 +269,7 @@ export function evaluateEmailJurisdiction(input: {
     }
     return { allowed: true, policy: decision.policy, ...advisory, footerLines: [address] };
   }
-  if (country === 'CH' || EU_EEA_COUNTRIES.has(country)) {
+  if (requiresOutreachSourceNotice(country)) {
     const footerLines = renderFrEuSourceNotice({
       customTemplate: input.frSourceNotice,
       globalFallback: input.globalFrSourceNotice,

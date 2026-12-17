@@ -1270,7 +1270,8 @@ async function copyDraft(): Promise<void> {
     copied.value = true;
     setTimeout(() => (copied.value = false), 1500);
   } catch {
-    /* 剪贴板权限被拒时保持原样，用户可手动选择文本 */
+    copied.value = false;
+    feedback.message.error($t('gainos.common.copyFailed'));
   }
 }
 

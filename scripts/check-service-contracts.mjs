@@ -22,6 +22,10 @@ function checkOpsImports(file, body) {
     if (ts.isExternalModuleReference(node)) target = node.expression;
     if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
         (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) target = node.arguments[0];
+    while (target && (ts.isParenthesizedExpression(target) || ts.isAsExpression(target) ||
+        ts.isTypeAssertionExpression(target) || ts.isSatisfiesExpression(target) || ts.isNonNullExpression(target))) {
+      target = target.expression;
+    }
     if (target && ts.isStringLiteralLike(target)) {
       check(!/^pg(?:\/|$)/.test(target.text), file + ' 必须通过 @gain-saas/ops-pg 访问数据库');
     }
@@ -202,6 +206,25 @@ if (backend !== undefined) {
   same('INTEGRATION_EVENTS', events, engine('INTEGRATION_EVENTS'));
   const completion = json(join(backend, 'packages/contracts/events/payloads/discovery-run-completed.v1.schema.json'));
   same('TERMINAL_STATUSES', terminal, completion.properties.status.enum);
+
+  // The refresh parser rejects extra keys, including on each nested contact.
+  const refresh = declarations(join(service, 'qualified-contact-refresh.ts'));
+  const payloads = join(backend, 'packages/contracts/events/payloads');
+  const schema = json(join(payloads, 'lead-qualified-contacts-refreshed.v1.schema.json'));
+  const delivery = json(join(payloads, 'lead-qualified.v2.schema.json'));
+  same('ContactRefresh relay', refresh('refreshKeys'), engine('refreshKeys'));
+  same('ContactRefresh fields', refresh('refreshKeys'), Object.keys(schema.properties));
+  same('ContactRefresh required', schema.required,
+    ['lead_id', 'qualification_event_id', 'canonical_company_id', 'revision', 'contact_refs']);
+  check(schema.type === 'object' && schema.additionalProperties === false, 'ContactRefresh 必须限制顶层字段');
+  check(schema.properties.contact_refs.$ref === 'lead-qualified.v2.schema.json#/properties/contact_refs',
+    'ContactRefresh contact_refs 引用变化，请复核联系人解析');
+  const refs = delivery.properties.contact_refs;
+  check(refs.type === 'array' && refs.items?.type === 'object' && refs.items.additionalProperties === false,
+    'ContactRefresh 必须限制联系人字段');
+  const contactKeys = refresh('contactKeys');
+  same('ContactRefresh contact fields', contactKeys, Object.keys(refs.items.properties));
+  same('ContactRefresh contact required', contactKeys, refs.items.required);
 }
 
 const pin = json('packages/engine-client/engine-contract.lock.json');
@@ -395,4 +418,4 @@ if (backend !== undefined) {
 
 console.log('服务合同通过，恢复事件 %d，重放类型 %d，卖家治理路由 %d，%s', events.length, replay.length,
   governedSellerRoutes.length,
-  backend ? '已比对指定引擎事件、寻源终态与卖家权限范围' : '未提供引擎，仅校验仓内声明');
+  backend ? '已比对指定引擎事件、联系人刷新字段、寻源终态与卖家权限范围' : '未提供引擎，仅校验仓内声明');

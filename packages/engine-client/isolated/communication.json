@@ -1,0 +1,992 @@
+{
+  "openapi": "3.0.0",
+  "paths": {
+    "/api/v1/communication/ai/tasks": {
+      "post": {
+        "operationId": "isolatedCommunicationTask",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "description": "仅接受首次 UTC 时间起 24 小时内的请求，未来容差 60 秒。分片按顺序从 0 编号。正文及总长度、来源依据与语言另做运行时校验。",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contractVersion": {
+                        "type": "number",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "taskVersion": {
+                        "type": "string",
+                        "enum": [
+                          "1"
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                      },
+                      "startedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      "task": {
+                        "type": "string",
+                        "enum": [
+                          "communication.mail_localize"
+                        ]
+                      },
+                      "input": {
+                        "type": "object",
+                        "properties": {
+                          "targetLanguage": {
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "region": {
+                            "type": "string",
+                            "maxLength": 120,
+                            "minLength": 1
+                          },
+                          "subject": {
+                            "type": "string",
+                            "maxLength": 300,
+                            "minLength": 0
+                          },
+                          "text": {
+                            "type": "string",
+                            "maxLength": 8000,
+                            "minLength": 1
+                          },
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "draft",
+                              "points"
+                            ]
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "maxLength": 8000,
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "targetLanguage",
+                          "text",
+                          "mode"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "contractVersion",
+                      "taskVersion",
+                      "requestId",
+                      "startedAt",
+                      "task",
+                      "input"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contractVersion": {
+                        "type": "number",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "taskVersion": {
+                        "type": "string",
+                        "enum": [
+                          "1"
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                      },
+                      "startedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      "task": {
+                        "type": "string",
+                        "enum": [
+                          "communication.mail_analyze"
+                        ]
+                      },
+                      "input": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "mode": {
+                                "type": "string",
+                                "enum": [
+                                  "translate"
+                                ]
+                              },
+                              "targetLanguage": {
+                                "type": "string",
+                                "maxLength": 64
+                              },
+                              "text": {
+                                "type": "string",
+                                "maxLength": 4000,
+                                "minLength": 1
+                              },
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "subject",
+                                  "body"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mode",
+                              "targetLanguage",
+                              "text",
+                              "kind"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "mode": {
+                                "type": "string",
+                                "enum": [
+                                  "overview"
+                                ]
+                              },
+                              "targetLanguage": {
+                                "type": "string",
+                                "maxLength": 64
+                              },
+                              "currentText": {
+                                "type": "string",
+                                "maxLength": 8000,
+                                "minLength": 1
+                              },
+                              "subject": {
+                                "type": "string",
+                                "maxLength": 300,
+                                "minLength": 0
+                              },
+                              "coverage": {
+                                "type": "string",
+                                "enum": [
+                                  "complete",
+                                  "partial"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mode",
+                              "targetLanguage",
+                              "currentText",
+                              "subject",
+                              "coverage"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "contractVersion",
+                      "taskVersion",
+                      "requestId",
+                      "startedAt",
+                      "task",
+                      "input"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contractVersion": {
+                        "type": "number",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "taskVersion": {
+                        "type": "string",
+                        "enum": [
+                          "1"
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                      },
+                      "startedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      "task": {
+                        "type": "string",
+                        "enum": [
+                          "communication.mail_reply"
+                        ]
+                      },
+                      "input": {
+                        "type": "object",
+                        "properties": {
+                          "subject": {
+                            "type": "string",
+                            "maxLength": 300,
+                            "minLength": 0
+                          },
+                          "currentText": {
+                            "type": "string",
+                            "maxLength": 8000,
+                            "minLength": 1
+                          },
+                          "userPoints": {
+                            "type": "string",
+                            "maxLength": 2000,
+                            "minLength": 1
+                          },
+                          "displayLanguage": {
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "targetLanguage": {
+                            "type": "string",
+                            "maxLength": 64
+                          }
+                        },
+                        "required": [
+                          "subject",
+                          "currentText",
+                          "userPoints",
+                          "displayLanguage"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "contractVersion",
+                      "taskVersion",
+                      "requestId",
+                      "startedAt",
+                      "task",
+                      "input"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contractVersion": {
+                        "type": "number",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "taskVersion": {
+                        "type": "string",
+                        "enum": [
+                          "1"
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                      },
+                      "startedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      "task": {
+                        "type": "string",
+                        "enum": [
+                          "communication.whatsapp_translate"
+                        ]
+                      },
+                      "input": {
+                        "type": "object",
+                        "properties": {
+                          "targetLanguage": {
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "items": {
+                            "minItems": 1,
+                            "maxItems": 10,
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "key": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "text": {
+                                  "type": "string",
+                                  "maxLength": 4000,
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "key",
+                                "text"
+                              ],
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "required": [
+                          "targetLanguage",
+                          "items"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "contractVersion",
+                      "taskVersion",
+                      "requestId",
+                      "startedAt",
+                      "task",
+                      "input"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contractVersion": {
+                        "type": "number",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "taskVersion": {
+                        "type": "string",
+                        "enum": [
+                          "1"
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                      },
+                      "startedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      "task": {
+                        "type": "string",
+                        "enum": [
+                          "communication.whatsapp_suggest"
+                        ]
+                      },
+                      "input": {
+                        "type": "object",
+                        "properties": {
+                          "messages": {
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "direction": {
+                                  "type": "string",
+                                  "enum": [
+                                    "inbound",
+                                    "outbound"
+                                  ]
+                                },
+                                "text": {
+                                  "type": "string",
+                                  "maxLength": 8000,
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "direction",
+                                "text"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "displayLanguage": {
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "targetLanguage": {
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "userIntent": {
+                            "type": "string",
+                            "maxLength": 2000,
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "messages",
+                          "displayLanguage"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "contractVersion",
+                      "taskVersion",
+                      "requestId",
+                      "startedAt",
+                      "task",
+                      "input"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "contractVersion": {
+                        "type": "number",
+                        "enum": [
+                          1
+                        ]
+                      },
+                      "taskVersion": {
+                        "type": "string",
+                        "enum": [
+                          "1"
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                      },
+                      "startedAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      "task": {
+                        "type": "string",
+                        "enum": [
+                          "communication.whatsapp_commitment"
+                        ]
+                      },
+                      "input": {
+                        "type": "object",
+                        "properties": {
+                          "text": {
+                            "type": "string",
+                            "maxLength": 4000,
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "text"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "contractVersion",
+                      "taskVersion",
+                      "requestId",
+                      "startedAt",
+                      "task",
+                      "input"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "结果已校验",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "requestId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                        },
+                        "taskVersion": {
+                          "type": "string",
+                          "enum": [
+                            "1"
+                          ]
+                        },
+                        "result": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "subject": {
+                                  "type": "string",
+                                  "maxLength": 300,
+                                  "minLength": 1
+                                },
+                                "body": {
+                                  "type": "string",
+                                  "maxLength": 20000,
+                                  "minLength": 1
+                                },
+                                "questions": {
+                                  "maxItems": 5,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "maxLength": 2000,
+                                    "minLength": 1
+                                  }
+                                }
+                              },
+                              "required": [
+                                "subject",
+                                "body",
+                                "questions"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "translation": {
+                                  "type": "string",
+                                  "maxLength": 20000,
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "translation"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "summary": {
+                                  "type": "string",
+                                  "maxLength": 600,
+                                  "minLength": 1
+                                },
+                                "intent": {
+                                  "type": "string",
+                                  "enum": [
+                                    "inquiry",
+                                    "interested",
+                                    "declined",
+                                    "unclear"
+                                  ]
+                                },
+                                "evidence": {
+                                  "maxItems": 3,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "maxLength": 8000,
+                                    "minLength": 1
+                                  }
+                                },
+                                "sourceLanguage": {
+                                  "type": "string",
+                                  "maxLength": 64
+                                },
+                                "languageState": {
+                                  "type": "string",
+                                  "enum": [
+                                    "single",
+                                    "mixed",
+                                    "unknown"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "summary",
+                                "intent",
+                                "evidence",
+                                "sourceLanguage",
+                                "languageState"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "needs_language"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "draft"
+                                      ]
+                                    },
+                                    "body": {
+                                      "type": "string",
+                                      "maxLength": 20000,
+                                      "minLength": 1
+                                    },
+                                    "displayBody": {
+                                      "type": "string",
+                                      "maxLength": 20000,
+                                      "minLength": 1
+                                    },
+                                    "checks": {
+                                      "maxItems": 5,
+                                      "type": "array",
+                                      "items": {
+                                        "type": "string",
+                                        "maxLength": 2000,
+                                        "minLength": 1
+                                      }
+                                    },
+                                    "language": {
+                                      "type": "string",
+                                      "maxLength": 64
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "body",
+                                    "displayBody",
+                                    "checks",
+                                    "language"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "needs_language"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "suggestion"
+                                      ]
+                                    },
+                                    "reply": {
+                                      "type": "string",
+                                      "maxLength": 2000,
+                                      "minLength": 1
+                                    },
+                                    "displayReply": {
+                                      "type": "string",
+                                      "maxLength": 2000,
+                                      "minLength": 1
+                                    },
+                                    "language": {
+                                      "type": "string",
+                                      "maxLength": 64
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "reply",
+                                    "displayReply",
+                                    "language"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            {
+                              "oneOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "none"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "candidate"
+                                      ]
+                                    },
+                                    "quote": {
+                                      "type": "string",
+                                      "maxLength": 400,
+                                      "minLength": 1
+                                    },
+                                    "dateHint": {
+                                      "nullable": true,
+                                      "type": "string",
+                                      "maxLength": 80,
+                                      "minLength": 1
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "quote",
+                                    "dateHint"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "items": {
+                                  "minItems": 1,
+                                  "maxItems": 10,
+                                  "type": "array",
+                                  "items": {
+                                    "anyOf": [
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "key": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "maximum": 9007199254740991
+                                          },
+                                          "status": {
+                                            "type": "string",
+                                            "enum": [
+                                              "translated"
+                                            ]
+                                          },
+                                          "translation": {
+                                            "type": "string",
+                                            "maxLength": 20000,
+                                            "minLength": 1
+                                          }
+                                        },
+                                        "required": [
+                                          "key",
+                                          "status",
+                                          "translation"
+                                        ],
+                                        "additionalProperties": false
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "key": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "maximum": 9007199254740991
+                                          },
+                                          "status": {
+                                            "type": "string",
+                                            "enum": [
+                                              "failed"
+                                            ]
+                                          }
+                                        },
+                                        "required": [
+                                          "key",
+                                          "status"
+                                        ],
+                                        "additionalProperties": false
+                                      }
+                                    ]
+                                  }
+                                }
+                              },
+                              "required": [
+                                "items"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "requestId",
+                        "taskVersion",
+                        "result"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "使用同一请求查询进度",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "requestId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+                        },
+                        "taskVersion": {
+                          "type": "string",
+                          "enum": [
+                            "1"
+                          ]
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "running"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "requestId",
+                        "taskVersion",
+                        "status"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求格式错误"
+          },
+          "401": {
+            "description": "令牌无效"
+          },
+          "403": {
+            "description": "身份或用途不符"
+          },
+          "404": {
+            "description": "任务不可见"
+          },
+          "409": {
+            "description": "同键改参、结果过期或执行结果未知"
+          },
+          "422": {
+            "description": "输入或输出未通过校验"
+          },
+          "429": {
+            "description": "超过调用限制"
+          },
+          "503": {
+            "description": "任务不可用或已超时"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "仅在隔离宿主处理合成通信请求",
+        "tags": [
+          "Communication"
+        ],
+        "x-required-scopes": [
+          "communication:infer"
+        ]
+      }
+    }
+  },
+  "info": {
+    "title": "Isolated communication",
+    "description": "",
+    "version": "1",
+    "contact": {}
+  },
+  "tags": [],
+  "servers": [],
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "type": "http"
+      }
+    },
+    "schemas": {}
+  }
+}

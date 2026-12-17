@@ -28,6 +28,20 @@
 
 客户 Temporal 机器令牌和 JWKS 由 SaaS 提供给引擎侧，现行接线见 [客户 Temporal 机器身份](../../deploy/engine-integration.md#4-客户-temporal-机器身份)。
 
-## 事件合同（已知缺口）
+## 事件合同
 
-引擎 outbox 事件的 payload 兼容性目前没有机器校验（事件信封有 `schemaVersion`，但 SaaS 消费端只按类型分支）。升级引擎合同时必须人工核对消费端字段。
+OpenAPI 固定副本不包含 outbox 载荷。升级前在工作台仓根运行 `node scripts/check-service-contracts.mjs --backend <引擎工作树>`，对照恢复事件清单、寻源终态和联系人刷新字段。省略 `--backend` 时仅检查仓内声明。
+
+[入箱和重放预检](../../apps/server/src/service/event-projection-input.ts)接受版本 1，另接受 `LeadQualified` 版本 2，并按类型核对部分字段。预检通过不代表可重放，仍受[重放类型与状态限制](../../apps/server/src/service/event-replay.ts)。升级时逐项人工核对消费字段、可空性、取值语义和旧载荷，例如联系人刷新合同允许布尔值，但引擎和工作台都只接受 `personal_data: true`。分别核对入箱、投影、隔离和 ACK，见[事件链路](../../deploy/engine-integration.md)。
+
+## 通信隔离合同
+
+仅供本地测试应用使用，要求引擎处于 test 和 stub 模式。普通客户端不导入通信路由。工作台服务从 `@gain-saas/engine-client/isolated` 仅导入类型。先构建引擎合同包和 API，在引擎仓库根执行第一行，再从工作台仓库根执行其余命令。临时路径由调用方指定。
+
+```bash
+NODE_ENV=test COMMUNICATION_MODE=stub node apps/api/scripts/export-isolated-communication.cjs > "$SNAPSHOT"
+node packages/engine-client/scripts/isolated-communication.mjs "$SNAPSHOT"
+node packages/engine-client/scripts/verify-pin.mjs
+```
+
+核对引擎导出与固定副本，确认仅有一个专用身份的 POST 入口、六种请求及其对应响应。验证命令在本地重新生成类型，核对副本、类型入口和锁文件。普通接口升级仍按上文处理。隔离合同同步不启用真实模型或外发。

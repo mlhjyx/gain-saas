@@ -10,7 +10,7 @@ GainOS 服务端按三个独立进程运行，各自职责和故障半径分开�
 | --- | --- | --- | --- |
 | `gain-saas-web`（`dist/main.js`） | 4020（回环） | 租户登录、工作空间、线索、商机、受控邮件入口、渠道同源 API 与运营台 `/ops` | 否。未配置渠道库或渠道停摆时，`/health/live`、`/health/ready`、主站与原生邮件继续可用；渠道写入口按 fail-closed 返回 503 |
 | `gain-saas-worker`（`dist/worker.js`） | 无 | 引擎事件消费 `event_inbox`、商机结果出箱、退订同步、规划巡检、邮件留存清理 | 否 |
-| `gain-saas-channel-worker`（`dist/channel-worker.js`） | 无 | 渠道心跳、发布任务执行、素材与授权清理、聊天回复与设备投递、签名回调恢复、整空间清理 | 是。仅运行在独立渠道专库（schema `channels`，预期版本取自[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）上 |
+| `gain-saas-channel-worker`（`dist/channel-worker.js`） | 无 | 渠道心跳、发布任务执行、素材与授权清理、聊天回复与设备投递、签名回调恢复、整空间清理 | 是。渠道任务保存在独立渠道专库（schema `channels`，预期版本取自[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）上 |
 
 独立渠道 Worker（[入口](../../apps/server/src/channel-worker.ts)）只装配渠道后台执行所需的最小容器，不加载主站 `ConfigModule`、`TenantModule`、`ServiceModule` 或浏览器 SSE 桥接。因此托管环境文件只需注入渠道运行所需变量，严禁写入 `CHANNEL_MIGRATION_DATABASE_URL`、`DATABASE_URL`、`SESSION_SECRET`、`OPS_SESSION_SECRET` 或 `ENGINE_JWT_PRIVATE_KEY`。
 
@@ -23,7 +23,7 @@ GainOS 服务端按三个独立进程运行，各自职责和故障半径分开�
 | 依赖项 | 对应环境变量 | 缺失或不可用时的行为 |
 | --- | --- | --- |
 | 独立渠道库（必填） | `CHANNEL_DATABASE_URL` | 未配置、缺迁移、校验和不符、使用属主/高权限账号或不可达时，Worker 启动阶段记录 `channel_worker.start_blocked` 并以非零退出；运行中渠道库断线时，所有循环进入有界退避重试并在库恢复后自动续跑 |
-| 主库低权限连接（推荐必填） | `APP_DATABASE_URL`（`gain_saas_app`） | 留空时 Worker 可启动并上报心跳，但 `publishExecutionRoutes` 为空，所有发布与聊天投递因工作空间活性门禁未确认而拒绝交接；运行中主库短暂不可达时同样保持 fail-closed，不领取、不提交，待主库恢复后继续 |
+| 主库低权限连接（发布与聊天执行必填） | `APP_DATABASE_URL`（`gain_saas_app`） | 留空时 Worker 可启动并上报心跳，但 `publishExecutionRoutes` 为空，所有发布与聊天投递因工作空间活性门禁未确认而拒绝交接；运行中主库短暂不可达时同样保持 fail-closed，不领取、不提交，待主库恢复后继续 |
 | 发布素材私有存储（分发必填） | `CHANNEL_PUBLISH_S3_BUCKET` 及 S3 兼容参数 | 存储未配置时 Worker 不上报发布执行路由。检查进程的 `HeadBucket` 失败时发布就绪检查不通过，主站拒绝受理新批次 |
 | 发布执行供应商（分发必填） | `CHANNEL_UPLOAD_POST_API_KEY`、`CHANNEL_UPLOAD_POST_BASE_URL`、`CHANNEL_UPLOAD_POST_RETURN_URL` | 缺 API Key 时不上报发布路由；缺 `returnUrl` 时跳过上游授权账号删除清理 |
 | 加密密钥环（分发与聊天必填） | `PII_KEYRING_JSON`（或兼容项 `PII_ENCRYPTION_KEY`） | 缺失或无效时无法解密目标引用与聊天密文，不上报发布执行路由 |
@@ -126,7 +126,7 @@ npx tsx src/scripts/check-channel-runtime.ts --require-ready
    - 渠道库在主库状态检查前加密保存第一份已验签回调。主库不可用时记录 `failed`，保留密文，按尝试次数退避 30 至 180 秒。重复回调不得覆盖待恢复的原件。权威确认停用或处理完成后，`ignored`、`projected` 终态清除载荷。
 2. **提交标记之后（严禁自动重发）**：
    - 发布任务一旦经 `PublishingSubmissionService.markStarted()` 写入 `submission_started_at` 与不可变 `upstream_request_id`（由数据库唯一索引 `publish_attempts_submission_once_idx` 和触发器 `publish_attempts_marker_immutable` 兜底），若上游调用超时、断连或 Worker 宕机，恢复流程只会把任务转为 `result_unknown`（`PUBLISH_RESULT_UNKNOWN`）。
-   - 重启 Worker、重新启用空间或停库恢复后，系统绝不会对 `result_unknown` 任务重新发起 POST 提交。运营身份仅能查看诊断。当前空间管理员从同源页面调用 `POST /api/channels/content/publish-tasks/:taskId/reconcile`，向上游查询原 `request_id`。确认成功后可更新本地结果和审计。仍未知或缺少合同返回 409，上游查询不可用返回 503。
+   - 重启 Worker、重新启用空间或停库恢复后，系统绝不会对 `result_unknown` 任务重新发起 POST 提交。运营身份仅能查看诊断。任务发起成员或本空间管理员从同源页面调用 `POST /api/channels/content/publish-tasks/:taskId/reconcile`，向上游查询原 `request_id`。确认成功后可更新本地结果和审计。仍未知或缺少合同返回 409，上游查询不可用返回 503。
    - 聊天命令与个人 WhatsApp 设备投递在跨库交接中已写入 `submission_started_at` 后，失联或结果无法确认只转 `result_unknown`（`DELIVERY_RESULT_UNKNOWN`），需人工核对上游消息后再决定后续动作，不靠重发确认。
 
 ## 5. 分步启停、回退与恢复流程
@@ -134,10 +134,11 @@ npx tsx src/scripts/check-channel-runtime.ts --require-ready
 ### 5.1 首次启用或版本升级
 
 1. 在独立渠道库上仅对迁移进程临时注入 `CHANNEL_MIGRATION_DATABASE_URL` 与 `CHANNEL_DATABASE_URL`，执行 `pnpm --filter @gain-saas/server channels:migrate`，核对输出迁移版本达到清单中的最新版本。
-2. 确认托管环境文件 `/etc/gain-saas/channel-worker.env` 不含迁移属主连接与主站会话/私钥。
+2. 生产进程不加载开发环境文件。切换前按候选版本的独立配置核对主库低权限连接、发布依赖、聊天禁联令牌和绑定稿复核令牌。旧进程心跳不能证明新配置有效。确认托管环境文件 `/etc/gain-saas/channel-worker.env` 不含迁移属主连接与主站会话/私钥。
 3. 安装并启动 `gain-saas-channel-worker.service`，检查 `journalctl -u gain-saas-channel-worker` 出现 `channel_worker.started` 且 `publishExecutionRoutes` 与预期一致。
 4. 运行 `check-channel-runtime.js --require-ready`，核对 `schema.state=ready`、`worker.state=ready`、`worker.liveProcesses=1`。
-5. 按空间开启具体平台开关（`channels:workspace` / `channels:chat`），再对目标空间执行 `--workspace=<uuid> --require-ready`。
+5. 按已开通范围分别复查 `--capability=publishing`、`--capability=personal-whatsapp`，绑定稿另验 `--require-content-evidence`。缺少执行合同或聊天配置时，即使心跳正常也应暂停对应验收。
+6. 按空间开启具体平台开关（`channels:workspace` / `channels:chat`），再对目标空间执行 `--workspace=<uuid> --require-ready`。
 
 ### 5.2 故障隔离与回退
 

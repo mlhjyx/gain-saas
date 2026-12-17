@@ -677,3 +677,8 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     channels: { mailto, linkedin, whatsapp, form },
   };
 }
+
+/** Shared applicability for the draft preview and the final rendered source notice. */
+export function requiresOutreachSourceNotice(country: string): boolean {
+  return country === 'CH' || EU_EEA_COUNTRIES.has(country);
+}

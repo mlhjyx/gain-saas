@@ -506,6 +506,13 @@ function checkPlatformContracts(ctx) {
   );
 
   const maxTargets = numberLiteralOf(findVarInitializer(policySf, 'MAX_BATCH_TARGETS'));
+  const targetLimit = findFunction(policySf, 'providerTargetLimit')?.body?.statements;
+  ctx.assert(
+    findVarInitializer(policySf, 'FACEBOOK_MULTI_PAGE_TARGET_LIMIT')?.getText() === 'MAX_BATCH_TARGETS'
+      && targetLimit?.length === 1
+      && /^return provider === 'facebook' \? FACEBOOK_MULTI_PAGE_TARGET_LIMIT : 1;$/.test(targetLimit[0].getText().replace(/\s+/g, ' ')),
+    rule, policyFile, 'Facebook 多主页默认开放至单批上限，旧试点开关不缩减目标，其余平台限一个',
+  );
   ctx.assert(maxTargets === 20, rule, policyFile, `MAX_BATCH_TARGETS 必须为 20（当前 ${maxTargets}）`);
 
   const policyPlatformExpr = unwrapExpr(policyObj?.get('platforms'));
@@ -769,6 +776,49 @@ function checkPlatformContracts(ctx) {
     'PublishBatchRepository.reservePublishQuotas 必须复用 v25 upstream_quota_usage 行锁核验、无配置行时不捏造默认数额且超限返回 429 UPSTREAM_RATE_LIMITED',
   );
   const acceptInTxText = sameText(findMethod(findClass(batchSvcSf, 'PublishBatchService'), 'acceptInTransaction'), batchSvcSf);
+  // 通用 SQL 扫描只能发现谓词是否存在。这里还要确认工作空间来源、占位符及关联表归属。
+  const repoClass = findClass(batchRepoSf, 'PublishBatchRepository');
+  const compact = text => text.replace(/\/\*[\s\S]*?\*\/|--[^\n]*|\/\/[^\n]*/g, ' ').replace(/\s+/g, '');
+  const acceptance = compact(acceptInTxText);
+  const save = compact(sameText(findMethod(repoClass, 'save'), batchRepoSf));
+  ctx.assert(
+    save.includes("awaitthis.evidence.bind({workspaceId,userId:input.actorId},{purpose:'social',id:task.id,text:target.text,"),
+    rule, batchRepoFile, '必须按当前空间和发布人核验逐目标最终正文',
+  );
+  for (const [method, ids, prefix] of [
+    ['loadAccounts', 'intent.targetAccountIds', 'account.'],
+    ['loadAssets', 'assetIds', ''],
+  ]) {
+    const body = compact(sameText(findMethod(repoClass, method), batchRepoSf));
+    ctx.assert(
+      acceptance.includes(`this.repository.${method}(client,actor.workspaceId,${ids})`),
+      rule, batchSvcFile, `${method} 必须使用操作者的工作空间`,
+    );
+    ctx.assert(
+      body.includes(`WHERE${prefix}workspace_id=$1AND${prefix}id=ANY($2::uuid[])`)
+        && body.includes(',[workspaceId,ids])'),
+      rule, batchRepoFile, `${method} 必须按空间与资源 ID 绑定参数`,
+    );
+    if (method === 'loadAccounts') {
+      for (const alias of ['flag', 'authz', 'upstream', 'destination', 'account_ref']) {
+        ctx.assert(body.includes(`ON${alias}.workspace_id=account.workspace_idAND`),
+          rule, batchRepoFile, `账号关联 ${alias} 必须属于同一空间`);
+      }
+    }
+  }
+  ctx.assert(
+    /if\s*\(\s*!binding\.publishing_enabled\s*\)\s*throw\s+publishingDisabled\(/.test(acceptInTxText)
+      && /const\s+limit\s*=\s*providerTargetLimit\(provider,\s*multiPage\);\s*if\s*\(count\s*>\s*limit\)\s*\{\s*throw\s+publishBatchError/.test(acceptInTxText),
+    rule, batchSvcFile, '发布关闭或超出单平台目标数时必须拒绝受理',
+  );
+  const quotaSql = reserveQuotaText.replace(/\/\*[\s\S]*?\*\/|--[^\n]*|\/\/[^\n]*/g, ' ').replace(/\s+/g, ' ');
+  ctx.assert(
+    quotaSql.includes('ORDER BY scope_key FOR UPDATE')
+      && quotaSql.includes('SET used_units = used_units + $2')
+      && quotaSql.includes("WHERE utc_date = (now() AT TIME ZONE 'UTC')::date AND scope_key = $1 AND (paused_until IS NULL OR paused_until <= now()) AND used_units + $2 <= soft_limit")
+      && /if \(updated\.rowCount !== 1\) \{ throw publishBatchError\(429/.test(quotaSql),
+    rule, batchRepoFile, '额度须按序加锁、按 UTC 当日和范围条件扣减，熔断、超额或未更新时拒绝',
+  );
   ctx.assert(
     !acceptInTxText.includes('typeof this.repository.reservePublishQuotas')
       && acceptInTxText.includes('this.repository.reservePublishQuotas(')
@@ -941,6 +991,10 @@ function checkTikTokPrivacyProtection(ctx) {
 
   // 执行器 prepare 必须独立校验 platformOptions、缺失 privacyLevel、非法枚举与 brandContent+SELF_ONLY 冲突
   const ttPrepareText = sameText(findMethod(findClass(ttSf, 'TikTokPublishExecution'), 'prepare'), ttSf);
+  ctx.assert(
+    (ttPrepareText.match(/\bprivacy_level\s*:\s*privacyLevel\s*,/g) ?? []).length === 2,
+    rule, ttExecFile, 'TikTok 图片与视频均须传递已校验的可见范围',
+  );
   for (const [pattern, desc] of [
     [/!isRecord\(work\.platformOptions\)/, '非对象 platformOptions 拒绝'],
     [/PUBLISH_SETTINGS_REQUIRED/, '缺失 privacyLevel 拒绝 (PUBLISH_SETTINGS_REQUIRED)'],
@@ -978,6 +1032,11 @@ function checkTikTokPrivacyProtection(ctx) {
   const batchSvcFile = 'apps/server/src/channels/publishing/publish-batch.service.ts';
   const { sf: acctSvcSf } = ctx.parse(acctSvcFile);
   const { sf: batchSvcSf } = ctx.parse(batchSvcFile);
+  const accept = findMethod(findClass(batchSvcSf, 'PublishBatchService'), 'acceptInTransaction');
+  ctx.assert(
+    /privacyLevel:\s*typeof target\.options\.privacyLevel === 'string'\s*\?\s*target\.options\.privacyLevel\s*:\s*''/.test(sameText(accept, batchSvcSf)),
+    rule, batchSvcFile, '账号实时核验须使用本次目标的可见范围',
+  );
 
   ctx.assert(
     !collectStringLiterals(acctSvcSf).includes('PUBLIC_TO_EVERYONE'),
@@ -1281,6 +1340,11 @@ function checkAntiWrongAccountAndSubmission(ctx) {
     [/task\?\.submitted[\s\S]*?already_submitted/, '已提交标记拦截'],
     [/channels\.publish_execution_contracts/, '执行合同表存在性校验'],
     [/submission_started_at\s+IS\s+NULL/, '未越界提交锁检查'],
+    [/\(task\.created_at AT TIME ZONE 'UTC'\)::date <> \(now\(\) AT TIME ZONE 'UTC'\)::date AS quota_day_changed/, 'UTC 跨日判断'],
+    [/ORDER BY scope_key FOR UPDATE\s*`,\s*\[scopes, task\.quota_day_changed\]/, '当日额度锁及跨日参数'],
+    [/if\s*\(task\.quota_day_changed\)\s*reservedScopes\.push\(/, '仅跨日重新预占'],
+    [/\(stamp\.at AT TIME ZONE 'UTC'\)::date = \(now\(\) AT TIME ZONE 'UTC'\)::date/, '提交标记与事务日期一致'],
+    [/charged\.rowCount !== reservedScopes\.length\)\s*throw/, '扣减不完整时回滚'],
   ]) {
     ctx.assert(pattern.test(markStartedText), rule, subFile, `PublishingSubmissionService.markStarted 缺少${desc}`);
   }

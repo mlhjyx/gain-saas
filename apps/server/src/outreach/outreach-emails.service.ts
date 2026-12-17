@@ -1,3 +1,4 @@
+import { verifyApprovalSources, type ApprovalCandidate } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft } from './outreach-draft-access.js';
 import {
   BadRequestException,
@@ -1029,7 +1030,12 @@ export class OutreachEmailsService {
     // 2. 读取所选草稿、父批次与发送状态，校验全部处于结构可处理态。
     const loaded = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDraft.findMany({
-        where: { workspaceId: tenant.workspaceId, id: { in: uniqueIds }, ...visibleDraft(tenant) },
+        where: {
+          workspaceId: tenant.workspaceId,
+          id: { in: uniqueIds },
+          ...visibleDraft(tenant),
+          AND: [{ OR: [{ status: { not: 'DRAFT' } }, { batch: visibleBatch(tenant) }] }],
+        },
         include: {
           batch: {
             select: {
@@ -1456,19 +1462,26 @@ export class OutreachEmailsService {
    */
   private async prepareAndConfirmDraftsAtomically(
     tenant: OutreachTenant,
-    actionableDrafts: ReadonlyArray<{ id: string; batch: { id: string; status: string } }>,
+    actionableDrafts: ReadonlyArray<ApprovalCandidate & { createdBy: string | null; batch: { id: string; status: string } }>,
     mailboxId?: string,
   ): Promise<Map<string, string>> {
     const effectiveBatchByDraft = new Map<string, string>();
-    const draftPhaseIds: string[] = [];
+    const pending: ApprovalCandidate[] = [];
     for (const draft of actionableDrafts) {
       if (draft.batch.status === 'DRAFT') {
-        draftPhaseIds.push(draft.id);
+        this.batches.assertDraftWritable(tenant, draft);
+        pending.push(draft);
       } else {
         effectiveBatchByDraft.set(draft.id, draft.batch.id);
       }
     }
-    if (draftPhaseIds.length === 0) return effectiveBatchByDraft;
+    if (pending.length === 0) return effectiveBatchByDraft;
+
+    // 只核验本次需要冻结的草稿。拆批前按各自原批次查来源，已排队邮件沿用发送端复核。
+    const draftPhaseIds = pending.map(d => d.id);
+    const oldBatchIds = [...new Set(pending.map(d => d.batchId))].sort();
+    const recheck = await verifyApprovalSources(this.followup, tenant, null,
+      pending.map(d => this.batches.decryptDraft(tenant.workspaceId, d)));
 
     const confirmedMeta = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockFollowupProjection(tx, tenant.workspaceId);
@@ -1493,15 +1506,6 @@ export class OutreachEmailsService {
         }
       }
 
-      const initialDraftRows = await tx.outreachDraft.findMany({
-        where: { workspaceId: tenant.workspaceId, id: { in: draftPhaseIds }, ...visibleDraft(tenant) },
-        select: { id: true, batchId: true },
-      });
-      if (initialDraftRows.length !== draftPhaseIds.length) {
-        notFound('OUTREACH_DRAFT_NOT_FOUND', '部分勾选的邮件不存在或已被删除');
-      }
-
-      const oldBatchIds = [...new Set(initialDraftRows.map((d) => d.batchId))].sort();
       for (const oldBatchId of oldBatchIds) {
         await lockOutreachBatch(tx, tenant.workspaceId, oldBatchId);
       }
@@ -1528,6 +1532,8 @@ export class OutreachEmailsService {
         list.push(draft.id);
         selectedByOldBatch.set(draft.batchId, list);
       }
+
+      await recheck(tx, lockedDraftRows.map(d => this.batches.decryptDraft(tenant.workspaceId, d)));
 
       const batchesToConfirm: string[] = [];
       const draftToBatch = new Map<string, string>();

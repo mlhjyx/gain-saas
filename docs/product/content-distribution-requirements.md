@@ -14,7 +14,7 @@
 
 [内容发布](../../apps/web/src/views/channels/publishing.vue)、[发布记录](../../apps/web/src/views/channels/publishing-history.vue)和[草稿箱](../../apps/web/src/views/channels/publishing-drafts.vue)已有独立入口。H19 云端草稿箱在第一批决定后已有[服务端读写](../../apps/server/src/channels/publishing/publish-draft.controller.ts)，已移出挂起清单。跨刷新、跨设备恢复正文、目标账号、素材引用和各平台设置时，仍要核对素材生命周期、账号和事实依据。
 
-[发布批次](../../apps/server/src/channels/publishing/publish-batch.service.ts)和[任务操作](../../apps/server/src/channels/publishing/publish-result.service.ts)可核对权限及状态。接口入口包括[素材 `/api/channels/content/assets`](../../apps/server/src/channels/assets/channel-assets.controller.ts)、[发布 `POST /api/channels/content/publish-batches`](../../apps/server/src/channels/publishing/publish-batch.controller.ts)和[核对 `POST /api/channels/content/publish-tasks/:taskId/reconcile`](../../apps/server/src/channels/publishing/publish-result.controller.ts)。
+[发布批次](../../apps/server/src/channels/publishing/publish-batch.service.ts)和[任务操作](../../apps/server/src/channels/publishing/publish-result.service.ts)可核对权限及状态。
 
 基础渠道规则见 [Channel Hub 迁入需求](channel-hub-integration.md)。[供应商接口参考](../technical/upload-post-platform-settings.md)取自 2026-12-15 文档快照，实际平台效果仍须按第 3.6、3.7 节用测试账号验收。
 
@@ -32,6 +32,12 @@ R1 允许成员直接发帖。R2 在发布记录和任务详情显示发布人�
 4. **结果核对**：成员可以核对自己发起的「结果待确认」任务。管理员可以核对本空间全部任务。
 5. **留痕**：发帖、核对、撤回、删除都写入审计日志，记录操作人，并确保管理员在租户「设置 → 审计日志」页可查到。
 6. **成员失效**：成员被移除或空间停用后，不能再发帖、撤回或删除。成员被移除前已受理的任务保留原发布人与授权依据，在空间与账号仍有效时按原流程执行完，不因成员离开而中断或重发，后续由管理员处理；空间停用仍停止未提交任务。
+
+**限制与验收边界**
+
+- [批次策略](../../apps/server/src/channels/publishing/publish-batch-policy.ts)限制每批 1 至 20 个不同目标。Facebook 可多 Page，其余平台各限一个。当前 `providerTargetLimit` 不使用多 Page 标志，不能把关闭该标志当作单 Page 保护。
+- [受理事务](../../apps/server/src/channels/publishing/publish-batch.repository.ts)按 UTC 当日锁定已登记的账号额度及 X 共用额度，按目标数扣减。无额度行时不设默认上限。[执行阶段](../../apps/server/src/channels/publishing/publish-work.repository.ts)提交前复查熔断，遇上游日限额或 402 时暂停相应范围。[首次提交](../../apps/server/src/channels/submission/publishing-submission.service.ts)同日不重复扣减，跨 UTC 日则在写提交标记的事务内重新预占当日已登记额度。真实套餐、单帖费用和删除扣费仍需核实。
+- [内容依据](../../apps/server/src/content-evidence/content-evidence.service.ts)核对每个目标最终正文。无依据的私价、联系方式样本被拦截，仍需检验改写及已复核稿。审计页读取主库，渠道操作成功后须另查管理员可见记录，见[审计边界](channel-hub-integration.md#异步发布状态与对账)。
 
 ### 3.3 删除与撤回规则（R3、R4）
 
@@ -117,8 +123,6 @@ R1 允许成员直接发帖。R2 在发布记录和任务详情显示发布人�
 - AC-07 保留原帖链接验收。平台未返回公开地址时，页面不拼接地址，应单独记录缺链情况。用户确认不能证明远端已删除。
 - AC-16 保留原始的链接删除提示验收。当前默认在提交前拦截链接，经渠道验证后才允许提交登记的官网链接。应分别记录本地拒绝、界面提示及上游实际保留或移除链接的结果。
 - AC-17 的确认提示与平台标签分开核对。供应商对部分形态的说明仍有冲突。
-
-第一批上线后，同步更新 [Channel Hub 迁入需求](channel-hub-integration.md)中的目标用户和流程表，以及 [Web 产品说明](../../apps/web/PRODUCT.md)中的角色说明。
 
 ## 4. 暂时挂起的需求
 

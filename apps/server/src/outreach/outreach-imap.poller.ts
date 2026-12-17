@@ -120,6 +120,34 @@ export interface OutreachImapMessage {
   fullSize?: number;
 }
 
+/** 隔离入口显式注入，不提供线上 IMAP 或凭据回退。 */
+export abstract class ManualReplyImapReader {
+  abstract fetchOriginal(input: {
+    workspaceId: string; mailboxId: string; folder: string; uid: number;
+    uidValidity: bigint; signal: AbortSignal; maxBytes: number;
+  }): Promise<OutreachImapMessage | null>;
+}
+
+type ReplyPreview = {
+  format: 'text' | 'html' | 'excerpt' | 'unavailable';
+  body: string | null;
+  truncated?: boolean;
+  truncationReasons?: Array<'bytes' | 'mime_depth'>;
+  canLoadFull?: boolean;
+  fullReview?: boolean;
+};
+
+export type ReplyOriginal = {
+  parsed: ReturnType<typeof parseEmail>;
+  threadId: string;
+  imapMailbox: string;
+  address: string;
+  identity: {
+    id: string; workspaceId: string; replyId: string; mailboxId: string;
+    messageKey: string; folderKey: string; uid: bigint; uidValidity: bigint;
+  };
+};
+
 export interface OutreachImapCursor {
   readonly uidValidity: bigint | null;
   readonly lastUid: bigint | null;
@@ -199,6 +227,11 @@ export interface OutreachImapClient {
     credentials: OutreachImapCredentials,
     options?: OutreachImapCallOptions,
   ): Promise<{ ok: true; latencyMs: number }>;
+}
+
+// Some servers omit UIDVALIDITY even though the client type declares it.
+function validMailboxGeneration(value: unknown): value is bigint {
+  return typeof value === 'bigint' && value > 0n && value <= 0xffff_ffffn;
 }
 
 /**
@@ -346,7 +379,7 @@ export class ImapFlowClient implements OutreachImapClient {
       async (client, signal) => {
         const messages: OutreachImapMessage[] = [];
         const mailbox = client.mailbox;
-        if (!mailbox || mailbox.uidValidity < 1n) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
+        if (!mailbox || !validMailboxGeneration(mailbox.uidValidity)) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
         for await (const message of client.fetch({ seen: false }, { source: { maxLength: MAX_RAW_EMAIL_BYTES }, uid: true })) {
           if (signal.aborted) break;
           if (!message.source) continue;
@@ -357,7 +390,7 @@ export class ImapFlowClient implements OutreachImapClient {
         }
         return messages;
       },
-      options,
+      { ...options, readOnly: true },
     );
   }
 
@@ -376,7 +409,7 @@ export class ImapFlowClient implements OutreachImapClient {
       credentials,
       async (client, signal) => {
         const mailbox = client.mailbox;
-        if (!mailbox || mailbox.uidValidity < 1n) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
+        if (!mailbox || !validMailboxGeneration(mailbox.uidValidity)) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
         const folder = canonicalImapFolder(mailbox.path);
         const uidValidity = mailbox.uidValidity;
         const exists = Number(mailbox.exists ?? 0);
@@ -701,7 +734,7 @@ export class ImapFlowClient implements OutreachImapClient {
     );
     return this.withClient(credentials, async (client) => {
       const mailbox = client.mailbox;
-      if (!mailbox || mailbox.uidValidity !== options.expectedUidValidity) return null;
+      if (!mailbox || !validMailboxGeneration(mailbox.uidValidity) || mailbox.uidValidity !== options.expectedUidValidity) return null;
       let message: { uid?: number; size?: number; source?: Buffer } | false = false;
       try {
         message = await client.fetchOne(uid, {
@@ -754,7 +787,7 @@ export class ImapFlowClient implements OutreachImapClient {
       credentials,
       async (client) => {
         const mailbox = client.mailbox;
-        if (!mailbox || mailbox.uidValidity !== options?.expectedUidValidity || mailbox.path !== options?.expectedFolder) {
+        if (!mailbox || !validMailboxGeneration(mailbox.uidValidity) || mailbox.uidValidity !== options?.expectedUidValidity || mailbox.path !== options?.expectedFolder) {
           throw new Error('IMAP_MAILBOX_GENERATION_CHANGED');
         }
         if (!await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true })) {
@@ -918,21 +951,30 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     workspaceId: string,
     replyId: string,
     options?: { includeEmptyBodySubject?: boolean; full?: boolean },
-  ): Promise<{
-    format: 'text' | 'html' | 'excerpt' | 'unavailable';
-    body: string | null;
-    truncated?: boolean;
-    truncationReasons?: Array<'bytes' | 'mime_depth'>;
-    canLoadFull?: boolean;
-    fullReview?: boolean;
-  }> {
+  ): Promise<ReplyPreview> {
+    const result = await this.readReply(workspaceId, replyId, options);
+    return 'parsed' in result ? { format: 'unavailable', body: null } : result;
+  }
+
+  async readReplyOriginal(workspaceId: string, replyId: string, reader: ManualReplyImapReader) {
+    if (!reader) return null;
+    const result = await this.readReply(workspaceId, replyId, { full: true }, reader);
+    return 'parsed' in result ? result : null;
+  }
+
+  private async readReply(
+    workspaceId: string,
+    replyId: string,
+    options?: { includeEmptyBodySubject?: boolean; full?: boolean },
+    original?: ManualReplyImapReader,
+  ): Promise<ReplyPreview | ReplyOriginal> {
     const reply = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachReply.findFirst({
       where: { workspaceId, id: replyId },
       select: {
         snippet: true,
         followupMessage: { select: {
-          id: true, direction: true, mailboxId: true, mailboxScope: true, messageKey: true,
-          folderKey: true, uid: true, uidValidity: true, erasedAt: true, erasureHoldAt: true,
+          id: true, threadId: true, direction: true, mailboxId: true, mailboxScope: true, messageKey: true,
+          folderKey: true, uid: true, uidValidity: true, erasedAt: true, erasureHoldAt: true, retentionUntil: true,
         } },
       },
     }));
@@ -940,11 +982,34 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     const unavailable = { format: 'unavailable', body: null } as const;
     const source = reply.followupMessage;
     if (source?.erasedAt || source?.erasureHoldAt) return unavailable;
-    const fallback = reply.snippet ? { format: 'excerpt' as const, body: reply.snippet } : unavailable;
+
+    if (original && (!source?.threadId || (source.retentionUntil && source.retentionUntil.getTime() <= Date.now()))) {
+      return unavailable;
+    }
     if (!source?.mailboxId || source.mailboxScope !== 'mailbox:' + source.mailboxId ||
       source.direction !== 'inbound' || !source.folderKey || !source.uid || !source.uidValidity ||
-      !this.client.fetchOriginal || !this.mailLinks) return fallback;
-    const mailboxId = source.mailboxId;
+      (!original && !this.client.fetchOriginal) || !this.mailLinks) {
+      return reply.snippet ? { format: 'excerpt', body: reply.snippet } : unavailable;
+    }
+    const { mailboxId, threadId } = source;
+    const identity = {
+      id: source.id, workspaceId, replyId, mailboxId, mailboxScope: source.mailboxScope,
+      direction: source.direction, messageKey: source.messageKey, folderKey: source.folderKey,
+      uid: source.uid, uidValidity: source.uidValidity, erasedAt: null, erasureHoldAt: null,
+    };
+    // IMAP 等待期间回信可能被清理、解除绑定或替换。失败路径也只返回当前仍可读的节选。
+    const currentExcerpt = async () => {
+      if (original || !reply.snippet) return unavailable;
+      try {
+        const row = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachReply.findFirst({
+          where: { id: replyId, workspaceId, followupMessage: { is: identity } },
+          select: { snippet: true },
+        }));
+        return row?.snippet ? { format: 'excerpt' as const, body: row.snippet } : unavailable;
+      } catch {
+        return unavailable;
+      }
+    };
     const mailbox = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachMailbox.findFirst({
       where: { workspaceId, id: mailboxId, state: 'ACTIVE' },
       select: {
@@ -952,7 +1017,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         imapMailbox: true, credentialsCiphertext: true,
       },
     }));
-    if (!mailbox) return fallback;
+    if (!mailbox) return currentExcerpt();
     const uid = Number(source.uid);
     const expected = {
       mailboxId, accountAddress: mailbox.address, folder: mailbox.imapMailbox || 'INBOX',
@@ -962,8 +1027,11 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     const maxBytes = isFullReview ? MAX_FULL_REVIEW_EMAIL_BYTES : MAX_RAW_EMAIL_BYTES;
     try {
       const folder = this.mailLinks.keys(workspaceId, null, '', [], null, expected);
-      if (!folder.folderKeys.includes(source.folderKey)) return fallback;
+      if (!folder.folderKeys.includes(source.folderKey)) return currentExcerpt();
       const message = await runWithHardTimeout(this.mailboxTimeoutMs(), async (signal) => {
+        if (original) return original.fetchOriginal({
+          workspaceId, mailboxId, folder: expected.folder, uid, uidValidity: expected.uidValidity, signal, maxBytes,
+        });
         const credentials = await this.resolveByoCredentials({
           id: mailboxId, workspace_id: workspaceId, address: mailbox.address,
           imap_host: mailbox.imapHost, imap_port: mailbox.imapPort, imap_secure: mailbox.imapSecure,
@@ -977,7 +1045,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           maxBytes,
         });
       }, { label: 'IMAP reply preview' });
-      if (!message) return fallback;
+      if (!message) return currentExcerpt();
       const parsed = parseEmail(message.raw, {
         maxBytes,
         ...(isFullReview ? { maxMimeDepth: MAX_FULL_REVIEW_MIME_DEPTH } : {}),
@@ -996,12 +1064,13 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         keys.messageKeys.includes(source.messageKey) ||
         Boolean(prefixKeys?.messageKeys.includes(source.messageKey));
       if (!keys.folderKeys.includes(source.folderKey) || !keyMatched ||
-        keys.uid !== source.uid || keys.uidValidity !== source.uidValidity) return fallback;
+        keys.uid !== source.uid || keys.uidValidity !== source.uidValidity) return currentExcerpt();
 
       const retained = await this.prisma.withWorkspace(workspaceId, (tx) => tx.followupMessage.findFirst({
         where: {
-          id: source.id, workspaceId, replyId, mailboxId,
-          erasedAt: null, erasureHoldAt: null, mailbox: { is: { state: 'ACTIVE' } },
+          ...identity,
+          ...(original ? { OR: [{ retentionUntil: null }, { retentionUntil: { gt: new Date() } }] } : {}),
+          mailbox: { is: { state: 'ACTIVE', address: mailbox.address, imapMailbox: mailbox.imapMailbox } },
         },
         select: { id: true },
       }));
@@ -1009,6 +1078,12 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(parsed.truncationReasons ?? [])];
       if (message.truncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
       const truncated = truncationReasons.length > 0;
+      if (original) {
+        if (threadId && !truncated && (message.fullSize === undefined || message.fullSize === message.raw.length)) {
+          return { parsed, identity, address: mailbox.address, threadId, imapMailbox: mailbox.imapMailbox };
+        }
+        return unavailable;
+      }
       const meta = {
         ...(truncated ? { truncated: true, truncationReasons } : {}),
         ...(truncated && !isFullReview ? { canLoadFull: true } : {}),
@@ -1019,9 +1094,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       if (options?.includeEmptyBodySubject && parsed.subject?.trim()) {
         return { format: 'text', body: parsed.subject, ...meta };
       }
-      return fallback;
+      return currentExcerpt();
     } catch {
-      return fallback;
+      return currentExcerpt();
     }
   }
 

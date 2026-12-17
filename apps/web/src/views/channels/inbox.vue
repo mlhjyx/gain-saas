@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onDeactivated, reactive, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { usePreferredReducedMotion } from '@vueuse/core';
 import {
   Alert,
   Badge,
@@ -33,6 +34,10 @@ import {
 import type { PurchaseQuoteVersionView } from '#/api/purchases';
 import { useReviewedComposer } from '#/api/reviewed-drafts';
 import { feedback } from '#/feedback';
+import { copyText } from '#/utils/clipboard';
+import { $t } from '#/locales';
+import { useInboxCommunication } from './inbox-communication';
+import CommunicationMessage from './inbox-communication-message.vue';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
 import PurchasePanel from '#/views/purchases/PurchasePanel.vue';
 import { label as purchaseLabel } from '#/views/purchases/labels';
@@ -78,12 +83,15 @@ import {
   type RejectedChatAttachment,
   type TimelineEntry,
 } from './inbox-helpers';
+import InboxMailPause from './inbox-mail-pause.vue';
+import InboxCommitment from './inbox-commitment.vue';
 import InboxManualNoteModal from './inbox-manual-note-modal.vue';
 import InboxQuotesPanel from './inbox-quotes-panel.vue';
 import InboxRemindersPanel from './inbox-reminders-panel.vue';
 
 defineOptions({ name: 'ChannelsInbox' });
 
+const reducedMotion = usePreferredReducedMotion();
 const route = useRoute();
 const router = useRouter();
 
@@ -109,6 +117,8 @@ const hasNewMessagesBelow = ref(false);
 const hasUnseenIncomingForSend = ref(false);
 const confirmSendDespiteNewIncoming = ref(false);
 let messageRequestVersion = 0;
+let historyVersion = 0;
+let refreshAfterInitial = false;
 let listRequestVersion = 0;
 let hasLoadedMore = false;
 let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -207,6 +217,60 @@ const disconnected = computed(
 const drafts = new Map<string, { text: string; needsReview: boolean }>();
 const conversationKey = () => JSON.stringify([selectedId.value, selected.value?.channelAccountId]);
 const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
+
+const assistance = reactive(useInboxCommunication(
+  reviewed.identity, selectedId, messages, replyText, sending,
+));
+const commitmentTarget = ref<{ id: string; version: string; source: string } | null>(null);
+const commitmentVisible = computed(() => {
+  const target = commitmentTarget.value;
+  if (!target || !assistance.available || !selectedId.value) return false;
+  return messages.value.some(m => m.id === target.id && m.commitmentVersion === target.version && m.content === target.source);
+});
+function openCommitment(message: ChatMessageView) {
+  if (!assistance.available || !message.commitmentVersion || !message.content?.trim()) return;
+  commitmentTarget.value = { id: message.id, version: message.commitmentVersion, source: message.content };
+}
+function closeCommitment() { commitmentTarget.value = null; }
+function commitmentCreated() {
+  closeCommitment();
+  void remindersPanelRef.value?.refresh();
+}
+watch([reviewed.identity, conversationKey], closeCommitment, { flush: 'sync' });
+watch(commitmentVisible, (visible) => { if (!visible) closeCommitment(); }, { flush: 'sync' });
+onDeactivated(closeCommitment);
+
+const replyLanguages = computed(() => {
+  const names = new Intl.DisplayNames([assistance.locale], { type: 'language' });
+  return ['en-US', 'zh-CN', 'es', 'fr', 'de', 'pt-BR', 'it', 'ar', 'ja', 'ko', 'ru', 'tr', 'id', 'vi', 'hi']
+    .map(value => ({ value, label: names.of(value) }));
+});
+
+function adoptSuggestion() {
+  const suggestion = assistance.suggestion;
+  const before = replyText.value;
+  const id = selectedId.value;
+  if (!before) return assistance.adopt(() => false);
+  feedback.confirm({
+    title: $t('communicationChat.replace'),
+    onOk: () => {
+      if (suggestion === assistance.suggestion && before === replyText.value && id === selectedId.value) {
+        assistance.adopt(() => true);
+      }
+    },
+  });
+}
+
+async function copySuggestion() {
+  const result = assistance.suggestion;
+  if (!result) return;
+  try {
+    await copyText(result.reply);
+    if (result === assistance.suggestion) assistance.notice = 'copied';
+  } catch {
+    if (result === assistance.suggestion) assistance.notice = 'copyFailed';
+  }
+}
 
 type TimelineRenderItem =
   | { kind: 'date'; id: string; label: string }
@@ -311,6 +375,10 @@ watch(
     messages.value = [];
     manualNotes.value = [];
     messageRequestVersion++;
+    historyVersion++;
+    refreshAfterInitial = false;
+    messagesLoading.value = false;
+    loadingOlder.value = false;
     listRequestVersion++;
   },
   { flush: 'sync' },
@@ -496,6 +564,9 @@ async function scrollToLatestMessage() {
 function onMessagesScroll() {
   if (isNearBottom()) {
     hasNewMessagesBelow.value = false;
+    if (!replyText.value.trim() && !hasAnyAttachmentsToSend.value) {
+      hasUnseenIncomingForSend.value = false;
+    }
     if (selected.value) scheduleMarkRead(selected.value.id);
   }
 }
@@ -590,15 +661,17 @@ watch(activeFilter, () => {
 });
 
 async function refreshSelectedConversationHeader() {
-  if (!selectedId.value) return;
+  const id = selectedId.value;
+  const owner = reviewed.identity.value;
+  if (!id) return;
   try {
-    const fresh = await chatApi.conversation(selectedId.value);
+    const fresh = await chatApi.conversation(id);
     if (selectedId.value === fresh.id) {
       selected.value = fresh;
       upsertConversationInList(fresh, false);
     }
-  } catch {
-    // Ignore transient header refresh error
+  } catch (cause) {
+    if (selectedId.value === id && reviewed.identity.value === owner) assistance.deny(cause);
   }
 }
 
@@ -650,28 +723,47 @@ async function selectConversation(conversationId: string, navigate = true) {
     hasUnseenIncomingForSend.value = false;
     confirmSendDespiteNewIncoming.value = false;
     manualNoteModalOpen.value = false;
+    assignModalOpen.value = false;
+    assignInitialMessageIds.value = [];
     messages.value = [];
     manualNotes.value = [];
     messageCursor.value = null;
 
+    // Only the current identity's in-memory drafts have a verified owner.
+    // Legacy browser entries were keyed by conversation alone.
     const saved = drafts.get(conversationKey());
     replyText.value = saved?.text ?? '';
     reviewed.edited.value = saved?.needsReview ?? false;
-    if (!drafts.has(conversationKey())) {
-      try {
-        replyText.value = localStorage.getItem(`gainos:inbox:draft:${conversationId}`) ?? '';
-      } catch {
-        /* storage disabled */
-      }
-    }
   }
 
   narrowView.value = 'thread';
   await loadMessages(conversationId, { mode: 'initial' });
   if (selectedId.value !== conversationId) return;
   scheduleMarkRead(conversationId);
-  if (navigate && route.params.conversationId !== conversationId) {
-    void router.replace(`/inbox/${conversationId}`);
+  // Keep the route path stable so the tab retains its per-conversation drafts and event stream.
+  if (navigate && deepLinkConversationId() !== conversationId) {
+    void router.replace({ path: '/inbox', query: { ...route.query, conversationId } });
+  }
+}
+
+// Re-read the page that supplied the source, including older history.
+const sourcePages = new Map<string, null | string>();
+watch(selectedId, () => sourcePages.clear(), { flush: 'sync' });
+
+async function refreshSource(message: ChatMessageView) {
+  const id = selectedId.value;
+  if (!id) return;
+  if (!assistance.available) return loadMessages(id, { mode: 'incremental' });
+  const before = sourcePages.get(message.id);
+  const version = messageRequestVersion;
+  try {
+    const page = await chatApi.messages(id, { limit: 30, before });
+    if (version !== messageRequestVersion || selectedId.value !== id || page.conversation.id !== id) return;
+    const fresh = page.messages.find(item => item.id === message.id);
+    if (fresh) messages.value = mergeMessagesById(messages.value, [fresh]);
+    else await loadMessages(id, { mode: 'initial' });
+  } catch (cause) {
+    if (version === messageRequestVersion && selectedId.value === id) assistance.deny(cause);
   }
 }
 
@@ -679,30 +771,48 @@ async function loadMessages(
   conversationId = selectedId.value,
   options: { mode: 'initial' | 'older' | 'incremental' } = { mode: 'incremental' },
 ) {
-  if (!conversationId) return;
-  const requestVersion = ++messageRequestVersion;
-  const wasNearBottom = isNearBottom();
-  const pane = messagesPaneRef.value;
-  const prevScrollHeight = pane?.scrollHeight ?? 0;
-  const prevScrollTop = pane?.scrollTop ?? 0;
-
-  if (options.mode === 'initial') messagesLoading.value = true;
-  if (options.mode === 'older') loadingOlder.value = true;
-
+  if (!conversationId || conversationId !== selectedId.value) return;
+  const older = options.mode === 'older';
+  if (options.mode === 'initial') {
+    historyVersion++;
+    refreshAfterInitial = false;
+    loadingOlder.value = false;
+    messagesLoading.value = true;
+  } else if (messagesLoading.value) {
+    if (!older) refreshAfterInitial = true;
+    return;
+  }
+  // History and live updates can complete in either order. Neither invalidates the other.
+  if (older && (loadingOlder.value || !messageCursor.value)) return;
+  if (older) loadingOlder.value = true;
+  const requestVersion = older ? ++historyVersion : ++messageRequestVersion;
+  const active = () => selectedId.value === conversationId &&
+    requestVersion === (older ? historyVersion : messageRequestVersion);
   try {
-    const page = await chatApi.messages(conversationId, {
-      limit: 30,
-      before: options.mode === 'older' ? messageCursor.value : null,
-    });
-    if (requestVersion !== messageRequestVersion || selectedId.value !== conversationId) return;
+    const before = older ? messageCursor.value : null;
+    const page = await chatApi.messages(conversationId, { limit: 30, before });
+    if (!active()) return;
+    if (page.conversation?.id !== conversationId) {
+      error.value = '会话已变化，请重新读取';
+      return;
+    }
+    // Sample the reading position after network latency and any intervening live updates.
+    const wasNearBottom = isNearBottom();
+    const pane = messagesPaneRef.value;
+    const prevScrollHeight = pane?.scrollHeight ?? 0;
+    const prevScrollTop = pane?.scrollTop ?? 0;
 
+    if (options.mode === 'initial') sourcePages.clear();
+    for (const message of page.messages) {
+      if (!older || !sourcePages.has(message.id)) sourcePages.set(message.id, before);
+    }
     if (options.mode === 'initial') {
       messages.value = mergeMessagesById([], page.messages);
       manualNotes.value = mergeManualNotesById([], page.manualNotes);
       messageCursor.value = page.nextBefore ?? null;
     } else if (options.mode === 'older') {
-      messages.value = mergeMessagesById(messages.value, page.messages);
-      manualNotes.value = mergeManualNotesById(manualNotes.value, page.manualNotes);
+      messages.value = mergeMessagesById(page.messages, messages.value);
+      manualNotes.value = mergeManualNotesById(page.manualNotes, manualNotes.value);
       messageCursor.value = page.nextBefore ?? null;
     } else {
       // A2 incremental merge: never discard older loaded messages or jump scroll position
@@ -714,13 +824,13 @@ async function loadMessages(
       if (newlyArrived.length > 0 && !wasNearBottom) {
         hasNewMessagesBelow.value = true;
       }
-      if (newlyArrived.some(isIncomingMessage) && (replyText.value.trim() || hasAnyAttachmentsToSend.value)) {
+      if (newlyArrived.some(isIncomingMessage) && (!wasNearBottom || replyText.value.trim() || hasAnyAttachmentsToSend.value)) {
         hasUnseenIncomingForSend.value = true;
         confirmSendDespiteNewIncoming.value = false;
       }
     }
 
-    if (page.conversation) {
+    if (!older) {
       selected.value = page.conversation;
       upsertConversationInList(page.conversation, false);
     }
@@ -729,21 +839,28 @@ async function loadMessages(
       await scrollToLatestMessage();
     } else if (options.mode === 'older') {
       await nextTick();
-      if (pane) {
+      if (active() && pane && pane === messagesPaneRef.value) {
         pane.scrollTop = pane.scrollHeight - prevScrollHeight + prevScrollTop;
       }
     } else if (wasNearBottom) {
       await scrollToLatestMessage();
       scheduleMarkRead(conversationId);
     }
-  } catch {
-    if (requestVersion === messageRequestVersion && options.mode !== 'incremental') {
-      error.value = '消息读取失败，请重试';
+  } catch (cause) {
+    if (active()) {
+      assistance.deny(cause);
+      if (options.mode !== 'incremental') error.value = '消息读取失败，请重试';
     }
   } finally {
-    if (requestVersion === messageRequestVersion) {
-      messagesLoading.value = false;
-      loadingOlder.value = false;
+    if (active()) {
+      if (older) loadingOlder.value = false;
+      if (options.mode === 'initial') {
+        messagesLoading.value = false;
+        if (refreshAfterInitial) {
+          refreshAfterInitial = false;
+          await loadMessages(conversationId, { mode: 'incremental' });
+        }
+      }
     }
   }
 }
@@ -992,6 +1109,7 @@ function handleManualNoteCreated(payload: { note: ChatManualNoteView; reminderCr
 }
 
 function handleComposerKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !sendDisabled.value) {
     event.preventDefault();
     void attemptSend();
@@ -1015,6 +1133,7 @@ function cancelSendAndViewNew() {
 
 async function sendReply() {
   if (!selectedId.value || sendDisabled.value) return;
+  const owner = reviewed.identity.value;
   const key = conversationKey();
   const conversationId = selectedId.value;
   const content = replyText.value.trim();
@@ -1049,12 +1168,8 @@ async function sendReply() {
       currentIdempotencyKey.value,
     );
 
+    if (reviewed.identity.value !== owner) return;
     drafts.delete(key);
-    try {
-      localStorage.removeItem(`gainos:inbox:draft:${conversationId}`);
-    } catch {
-      /* already accepted */
-    }
     if (key !== conversationKey()) return;
 
     replyText.value = '';
@@ -1066,14 +1181,14 @@ async function sendReply() {
     currentIdempotencyKey.value = crypto.randomUUID();
 
     const sent = await chatApi.commandStatus(result.commandId).catch(() => null);
-    if (key !== conversationKey()) return;
+    if (reviewed.identity.value !== owner || key !== conversationKey()) return;
     command.value = sent;
     if (!sent) error.value = '回复已受理，暂时无法读取状态，请勿重复发送。';
     void pollCommand(result.commandId, key);
     void loadMessages(conversationId, { mode: 'incremental' });
     if (result.quoteDispatchId) void quotesPanelRef.value?.refresh();
   } catch (errorValue) {
-    if (key !== conversationKey()) return;
+    if (reviewed.identity.value !== owner || key !== conversationKey()) return;
     const structured = extractChatGuardError(errorValue);
     if (structured) {
       guardError.value = structured;
@@ -1226,6 +1341,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="inbox-workspace" data-gs="inbox-workspace">
+    <h1 class="sr-only">{{ $t('gainosChannels.inbox.title') }}</h1>
     <template v-if="featureEnabled">
       <!-- 顶部非阻塞状态提示条（仅在异常/断连时显示，常态零占用） -->
       <div v-if="updatesInterrupted || error" class="inbox__banners">
@@ -1266,7 +1382,7 @@ onBeforeUnmount(() => {
             <div class="inbox__sidebar-head">
               <div class="inbox__sidebar-bar">
                 <div class="inbox__sidebar-title-wrap">
-                  <span class="inbox__sidebar-title">工作清单</span>
+                  <h2 class="inbox__sidebar-title">工作清单</h2>
                   <span class="inbox__count">{{ conversations.length }}</span>
                 </div>
                 <Tooltip title="收起会话列表" placement="right">
@@ -1352,8 +1468,8 @@ onBeforeUnmount(() => {
 
             <div class="inbox__conv-list">
               <div v-if="loading && !conversations.length" class="inbox__skeleton">
-                <Skeleton active :paragraph="{ rows: 2 }" :title="{ width: '60%' }" />
-                <Skeleton active :paragraph="{ rows: 2 }" :title="{ width: '52%' }" />
+                <Skeleton :active="reducedMotion !== 'reduce'" :paragraph="{ rows: 2 }" :title="{ width: '60%' }" />
+                <Skeleton :active="reducedMotion !== 'reduce'" :paragraph="{ rows: 2 }" :title="{ width: '52%' }" />
               </div>
 
               <template v-else-if="conversations.length">
@@ -1535,6 +1651,9 @@ onBeforeUnmount(() => {
                       />
                       {{ whatsappStatus(selected.connectionStatus) }}
                     </span>
+                    <Checkbox v-if="assistance.available" :checked="assistance.enabled" @change="assistance.toggle">
+                      {{ $t('communicationChat.show') }}
+                    </Checkbox>
                     <span v-if="selected.channelDisplayName" class="inbox__thread-acct">
                       业务号：{{ selected.channelDisplayName }}
                     </span>
@@ -1571,7 +1690,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="m3-icon-btn inbox__narrow-refresh"
-                    :class="{ 'is-spinning': refreshingAll || loading || messagesLoading }"
+                    :aria-busy="refreshingAll || loading || messagesLoading"
                     aria-label="刷新会话"
                     @click="refreshAllWorkspace"
                   >
@@ -1623,7 +1742,7 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div v-if="messagesLoading && !timelineEntries.length" class="inbox__msg-skeleton">
-                  <Skeleton active :paragraph="{ rows: 3 }" />
+                  <Skeleton :active="reducedMotion !== 'reduce'" :paragraph="{ rows: 3 }" />
                 </div>
 
                 <template v-else-if="timelineItems.length">
@@ -1672,13 +1791,21 @@ onBeforeUnmount(() => {
                             effectiveDeliveryState(entry.message) === 'failed' ? 'is-failed' : '',
                           ]"
                         >
-                          <p v-if="showContent(entry.message)" class="inbox__msg-text">
+                          <CommunicationMessage
+                            v-if="assistance.rows.has(entry.message.id)"
+                            :row="assistance.rows.get(entry.message.id)!"
+                            :original="showContent(entry.message)"
+                            @expand="assistance.rows.get(entry.message.id)!.expanded = !assistance.rows.get(entry.message.id)!.expanded"
+                            @retry="assistance.retry(entry.message.id)"
+                            @refresh="refreshSource(entry.message)"
+                          />
+                          <p v-else-if="showContent(entry.message)" class="inbox__msg-text">
                             {{ showContent(entry.message) }}
                           </p>
 
                           <div v-if="entry.message.contentStatus === 'unavailable'" class="inbox__msg-unavail">
                             <span>正文暂不可用，可稍后重试</span>
-                            <Button type="link" size="small" @click="loadMessages(selected.id, { mode: 'incremental' })">
+                            <Button type="link" size="small" @click="refreshSource(entry.message)">
                               重试
                             </Button>
                           </div>
@@ -1977,6 +2104,15 @@ onBeforeUnmount(() => {
                           >
                             设提醒
                           </button>
+                          <Button
+                            v-if="assistance.available && entry.message.commitmentVersion && entry.message.content"
+                            type="text" size="small"
+                            class="inbox__msg-act"
+                            data-gs="commitment-extract"
+                            @click="openCommitment(entry.message)"
+                          >
+                            {{ $t('communicationChat.extractCommitment') }}
+                          </Button>
                         </div>
                       </div>
                     </div>
@@ -1994,7 +2130,7 @@ onBeforeUnmount(() => {
                 v-if="hasNewMessagesBelow"
                 type="button"
                 class="inbox__new-pill"
-                @click="scrollToLatestMessage"
+                @click="cancelSendAndViewNew"
               >
                 有新消息
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -2122,6 +2258,33 @@ onBeforeUnmount(() => {
                 <Button type="link" size="small" @click="clearBoundQuote">取消关联</Button>
               </div>
 
+              <details v-if="assistance.available" :key="selected.id" class="max-h-56 overflow-auto text-sm">
+                <summary class="cursor-pointer">{{ $t('communicationChat.suggest') }}</summary>
+                <p>{{ $t('communicationChat.stub') }}</p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Input v-model:value="assistance.intent" :maxlength="2000" class="min-w-40 flex-1"
+                    :aria-label="$t('communicationChat.intent')" :placeholder="$t('communicationChat.intent')" />
+                  <select v-model="assistance.language" :aria-label="$t('communicationChat.language')">
+                    <option value="">{{ $t('communicationChat.auto') }}</option>
+                    <option v-for="option in replyLanguages" :key="option.value" :value="option.value">
+                      {{ option.label }}
+                    </option>
+                  </select>
+                  <Button :loading="assistance.generating" @click="assistance.generate">
+                    {{ $t('communicationChat.generate') }}
+                  </Button>
+                </div>
+                <p v-if="assistance.notice" role="status">{{ $t('communicationChat.' + assistance.notice) }}</p>
+                <template v-if="assistance.suggestion">
+                  <small v-if="assistance.suggestion.coverage === 'partial'">{{ $t('communicationChat.partial') }}</small>
+                  <p class="whitespace-pre-wrap break-words" dir="auto" :lang="assistance.suggestion.language">{{ assistance.suggestion.reply }}</p>
+                  <strong>{{ $t('communicationChat.display') }}</strong>
+                  <p class="whitespace-pre-wrap break-words" dir="auto">{{ assistance.suggestion.displayReply }}</p>
+                  <Button size="small" @click="copySuggestion">{{ $t('communicationChat.copy') }}</Button>
+                  <Button size="small" :disabled="sending" @click="adoptSuggestion">{{ $t('communicationChat.use') }}</Button>
+                </template>
+              </details>
+
               <ReviewedDraftPicker
                 purpose="whatsapp"
                 :options="reviewed.options.value"
@@ -2246,6 +2409,7 @@ onBeforeUnmount(() => {
                     <button
                       type="button"
                       class="m3-send-btn"
+                      :aria-busy="sending"
                       :class="{ 'is-sending': sending }"
                       :disabled="sendDisabled"
                       data-gs="inbox-send-btn"
@@ -2253,7 +2417,6 @@ onBeforeUnmount(() => {
                     >
                       <svg
                         v-if="sending"
-                        class="m3-send-btn__spin"
                         width="15"
                         height="15"
                         viewBox="0 0 24 24"
@@ -2272,7 +2435,7 @@ onBeforeUnmount(() => {
                       >
                         <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
                       </svg>
-                      <span>{{ sendUncertainOrPartial ? '待核回执' : '发送回复' }}</span>
+                      <span>{{ sending ? '发送中…' : sendUncertainOrPartial ? '待核回执' : '发送回复' }}</span>
                     </button>
                   </div>
                 </div>
@@ -2302,7 +2465,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="m3-icon-btn"
-                  :class="{ 'is-spinning': refreshingAll || loading }"
+                  :aria-busy="refreshingAll || loading"
                   aria-label="刷新会话"
                   @click="refreshAllWorkspace"
                 >
@@ -2335,7 +2498,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="m3-icon-btn"
-                    :class="{ 'is-spinning': refreshingAll || loading || messagesLoading }"
+                    :aria-busy="refreshingAll || loading || messagesLoading"
                     aria-label="刷新"
                     @click="refreshAllWorkspace"
                   >
@@ -2456,7 +2619,7 @@ onBeforeUnmount(() => {
                     <button
                       type="button"
                       class="m3-icon-btn"
-                      :class="{ 'is-spinning': refreshingAll || loading || messagesLoading }"
+                      :aria-busy="refreshingAll || loading || messagesLoading"
                       aria-label="刷新"
                       @click="refreshAllWorkspace"
                     >
@@ -2559,6 +2722,11 @@ onBeforeUnmount(() => {
                       暂未关联采购项目，可在客户消息上点击「归入采购」一步归单。
                     </p>
 
+                    <InboxMailPause
+                      v-if="assistance.mailPause && !narrowDrawerOpen && rightTab === 'customer'"
+                      :key="selected.id"
+                      :conversation-id="selected.id"
+                    />
                     <div data-gs="inbox-purchase-entry">
                       <PurchasePanel
                         ref="purchasePanelRef"
@@ -2622,6 +2790,11 @@ onBeforeUnmount(() => {
                   @updated="refreshSelectedConversationHeader"
                 />
               </div>
+              <InboxMailPause
+                v-if="assistance.mailPause && narrowDrawerOpen && rightTab === 'customer'"
+                :key="selected.id"
+                :conversation-id="selected.id"
+              />
               <PurchasePanel
                 :key="`drawer-purchase-${selected.id}`"
                 button-size="small"
@@ -2667,6 +2840,7 @@ onBeforeUnmount(() => {
         v-model:open="assignModalOpen"
         :conversation="selected"
         :incoming-messages="incomingMessages"
+        :has-more-messages="Boolean(messageCursor)"
         :initial-message-ids="assignInitialMessageIds"
         @assigned="handlePurchaseAssigned"
       />
@@ -2686,6 +2860,16 @@ onBeforeUnmount(() => {
       </Modal>
 
       <!-- 视频预览弹窗 -->
+      <InboxCommitment
+        v-if="commitmentVisible && commitmentTarget && selectedId"
+        :key="commitmentTarget.version"
+        :conversation-id="selectedId"
+        :message-id="commitmentTarget.id"
+        :source="commitmentTarget.source"
+        :version="commitmentTarget.version"
+        @close="closeCommitment"
+        @created="commitmentCreated"
+      />
       <Modal
         :open="Boolean(videoPreviewUrl)"
         :title="videoPreviewName"
@@ -2811,8 +2995,9 @@ onBeforeUnmount(() => {
   outline-offset: 1px;
 }
 
-.m3-icon-btn.is-spinning svg {
-  animation: m3-spin 780ms linear infinite;
+.m3-icon-btn[aria-busy='true'] {
+  color: var(--gs-accent);
+  background: var(--gs-accent-soft);
 }
 
 .m3-tonal-btn {
@@ -2899,6 +3084,8 @@ onBeforeUnmount(() => {
 }
 
 .inbox__sidebar-title {
+  margin: 0;
+  line-height: inherit;
   font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -3629,10 +3816,6 @@ onBeforeUnmount(() => {
   color: var(--m3-out-muted);
 }
 
-.inbox__status-icon--pending svg {
-  animation: m3-spin 900ms linear infinite;
-}
-
 .inbox__status-icon--warn {
   color: var(--gs-warn-fg);
 }
@@ -4015,10 +4198,6 @@ onBeforeUnmount(() => {
   outline-offset: 2px;
 }
 
-.m3-send-btn__spin {
-  animation: m3-spin 780ms linear infinite;
-}
-
 /* ==========================================================================
    右栏：客户与采购 / 单客报价 / 我的提醒 + 折叠 M3 导航轨
    ========================================================================== */
@@ -4251,12 +4430,6 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-@keyframes m3-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* ==========================================================================
    容器响应式断点
    ========================================================================== */
@@ -4276,6 +4449,22 @@ onBeforeUnmount(() => {
 }
 
 @container (max-width: 760px) {
+  .inbox__thread-head {
+    flex-wrap: wrap;
+    height: auto;
+  }
+
+  .inbox__thread-id {
+    flex: 1 1 auto;
+    min-width: min(60%, 12rem);
+  }
+
+  .inbox__thread-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+
   .inbox__sidebar {
     width: 100%;
     opacity: 1;
@@ -4327,12 +4516,6 @@ onBeforeUnmount(() => {
   .m3-chip-btn,
   .m3-send-btn {
     transition: none;
-  }
-
-  .m3-icon-btn.is-spinning svg,
-  .m3-send-btn__spin,
-  .inbox__status-icon--pending svg {
-    animation: none;
   }
 }
 </style>

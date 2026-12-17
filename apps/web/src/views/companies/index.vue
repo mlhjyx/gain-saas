@@ -2965,39 +2965,39 @@ onUnmounted(() => {
           tabindex="-1"
         >
           <div class="co-facts__main">
-            <div class="cp__tabs" role="tablist">
+            <div class="co-tabs" role="tablist">
               <button
                 type="button"
-                class="cp__tab"
-                :class="{ 'cp__tab--active': claimTab === 'NEEDS_REVIEW' }"
+                class="co-tab"
+                :class="{ 'co-tab--active': claimTab === 'NEEDS_REVIEW' }"
                 role="tab"
                 :aria-selected="claimTab === 'NEEDS_REVIEW'"
                 @click="switchClaimTab('NEEDS_REVIEW')"
               >
                 {{ $t('gainos.companies.tabPending') }}
-                <span class="cp__tab-count">{{ pendingClaims.length }}</span>
+                <span class="co-tab-count">{{ pendingClaims.length }}</span>
               </button>
               <button
                 type="button"
-                class="cp__tab"
-                :class="{ 'cp__tab--active': claimTab === 'APPROVED' }"
+                class="co-tab"
+                :class="{ 'co-tab--active': claimTab === 'APPROVED' }"
                 role="tab"
                 :aria-selected="claimTab === 'APPROVED'"
                 @click="switchClaimTab('APPROVED')"
               >
                 {{ $t('gainos.companies.tabApproved') }}
-                <span class="cp__tab-count">{{ approvedClaims.length }}</span>
+                <span class="co-tab-count">{{ approvedClaims.length }}</span>
               </button>
               <button
                 type="button"
-                class="cp__tab"
-                :class="{ 'cp__tab--active': claimTab === 'REVOKED' }"
+                class="co-tab"
+                :class="{ 'co-tab--active': claimTab === 'REVOKED' }"
                 role="tab"
                 :aria-selected="claimTab === 'REVOKED'"
                 @click="switchClaimTab('REVOKED')"
               >
                 {{ $t('gainos.companies.tabIgnored') }}
-                <span class="cp__tab-count">{{ ignoredClaims.length }}</span>
+                <span class="co-tab-count">{{ ignoredClaims.length }}</span>
               </button>
             </div>
 
@@ -3039,18 +3039,18 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="!claimsRecoveryReadOnly" class="cp__manual-bar">
+            <div v-if="!claimsRecoveryReadOnly" class="co-manual-bar">
               <Button size="small" @click="manualOpen = !manualOpen">
                 {{ manualOpen ? $t('gainos.companies.manualCancel') : $t(isAdmin ? 'gainos.companies.manualAdd' : 'gainos.companies.suggestFact') }}
               </Button>
               <Button :loading="synthBusy" size="small" @click="synthesizeDrafts">
                 {{ synthBusy ? $t('gainos.common.loading') : $t('gainos.companies.synthesizeDrafts') }}
               </Button>
-              <span class="cp__muted">{{ $t('gainos.companies.synthesizeDraftsHint') }}</span>
+              <span class="co-subtle">{{ $t('gainos.companies.synthesizeDraftsHint') }}</span>
             </div>
 
-            <div v-if="manualOpen && !claimsRecoveryReadOnly" class="cp__manual-form">
-              <label class="cp__field">
+            <div v-if="manualOpen && !claimsRecoveryReadOnly" class="co-manual-form">
+              <label class="co-manual-field">
                 <span>{{ $t('gainos.companies.manualStatement') }}</span>
                 <Textarea
                   ref="manualInput"
@@ -3060,7 +3060,7 @@ onUnmounted(() => {
                   :rows="3"
                 />
               </label>
-              <label class="cp__field">
+              <label class="co-manual-field">
                 <span>{{ $t('gainos.companies.manualEvidence') }}</span>
                 <Input
                   v-model:value="manualEvidence"
@@ -3068,8 +3068,8 @@ onUnmounted(() => {
                   :placeholder="$t('gainos.companies.manualEvidenceHint')"
                 />
               </label>
-              <p v-if="manualError" class="cp__form-err" role="alert">{{ manualError }}</p>
-              <div class="cp__manual-actions">
+              <p v-if="manualError" class="co-form-err" role="alert">{{ manualError }}</p>
+              <div class="co-manual-actions">
                 <Button @click="manualOpen = false">{{ $t('gainos.common.cancel') }}</Button>
                 <Button :loading="manualBusy" type="primary" @click="saveManualClaim">
                   {{ manualBusy ? $t('gainos.common.loading') : $t(isAdmin ? 'gainos.companies.manualSubmit' : 'gainos.companies.submitProfileSuggestion') }}
@@ -3077,11 +3077,11 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="claimsLoading" class="cp__claims-state">
+            <div v-if="claimsLoading" class="co-claims-state">
               {{ $t('gainos.companies.claimsLoading') }}
             </div>
 
-            <div v-else-if="claimsError" class="cp__claims-state cp__claims-state--error">
+            <div v-else-if="claimsError" class="co-claims-state co-claims-state--error">
               <ErrorNotice
                 :code="claimsError.code"
                 :next="claimsError.next"
@@ -3091,7 +3091,7 @@ onUnmounted(() => {
               <Button size="small" @click="loadClaims()">{{ $t('gainos.common.retry') }}</Button>
             </div>
 
-            <div v-else-if="visibleClaims.length === 0" class="cp__claims-state">
+            <div v-else-if="visibleClaims.length === 0" class="co-claims-state">
               <p>
                 {{ claimQuery
                   ? $t('gainos.companies.claimsNoMatch')
@@ -3145,7 +3145,7 @@ onUnmounted(() => {
                       </Button>
                       <span
                         v-if="groupPendingVisualClaims(group).length > 0 && groupPendingNonVisualClaims(group).length > 0"
-                        class="cp__muted"
+                        class="co-subtle"
                         data-gs="claim-group-visual-left-hint"
                       >
                         {{
@@ -3171,7 +3171,7 @@ onUnmounted(() => {
                     </template>
                     <span
                       v-else-if="!isAdmin && claimTab === 'NEEDS_REVIEW'"
-                      class="cp__muted"
+                      class="co-subtle"
                       data-gs="claim-group-readonly"
                     >
                       {{ $t('gainosOb.companies.claimGroupReadOnlyHint') }}
@@ -3213,16 +3213,16 @@ onUnmounted(() => {
                     </button>
                   </div>
 
-                  <ul class="cp__claims co-claim-group__list">
+                  <ul class="co-claims co-claim-group__list">
                     <li
                       v-for="claim in group.claims"
                       :key="claim.id"
                       :class="{ 'is-visual-claim': isVisualClaim(claim) }"
-                      class="cp__claim"
+                      class="co-claim"
                     >
                       <label
                         v-if="isAdmin && claim.status === 'NEEDS_REVIEW' && !claimsRecoveryReadOnly"
-                        class="cp__claim-check"
+                        class="co-claim-check"
                       >
                         <input
                           type="checkbox"
@@ -3231,9 +3231,9 @@ onUnmounted(() => {
                           @change="toggleClaim(claim.id)"
                         />
                       </label>
-                      <div class="cp__claim-main">
-                        <div class="cp__claim-head">
-                          <span class="cp__claim-type">{{ claimTypeLabel(claim.type) }}</span>
+                      <div class="co-claim-main">
+                        <div class="co-claim-head">
+                          <span class="co-claim-type">{{ claimTypeLabel(claim.type) }}</span>
                           <span
                             v-if="isVisualClaim(claim)"
                             class="co-visual-badge"
@@ -3241,20 +3241,20 @@ onUnmounted(() => {
                           >
                             {{ $t('gainosOb.companies.claimVisualBadge') }}
                           </span>
-                          <span v-if="typeof claim.confidence === 'number'" class="cp__claim-conf">
+                          <span v-if="typeof claim.confidence === 'number'" class="co-claim-conf">
                             {{ Math.round(claim.confidence * 100) }}%
                           </span>
                           <button
                             v-if="isAdmin && claim.status === 'APPROVED' && !claimsRecoveryReadOnly"
                             type="button"
-                            class="cp__claim-revoke"
+                            class="co-claim-revoke"
                             :disabled="revokingId === claim.id"
                             @click="revokeClaim(claim)"
                           >
                             {{ $t('gainos.companies.revoke') }}
                           </button>
                         </div>
-                        <p v-if="claim.statement" class="cp__claim-text">{{ claim.statement }}</p>
+                        <p v-if="claim.statement" class="co-claim-text">{{ claim.statement }}</p>
                         <WebsiteTypeReview
                           v-if="claim.requiresTypeReview && ['NEEDS_REVIEW', 'APPROVED'].includes(claim.status)"
                           :key="claim.id + ':' + claim.version"
@@ -3266,7 +3266,7 @@ onUnmounted(() => {
                         <span v-if="claim.originalWebsiteType" class="text-muted-foreground">
                           {{ $t('gainos.companies.originalType', { type: claim.originalWebsiteType }) }}
                         </span>
-                        <p v-if="claim.evidence?.[0]?.snippet" class="cp__claim-evidence">
+                        <p v-if="claim.evidence?.[0]?.snippet" class="co-claim-evidence">
                           {{ claim.evidence[0].snippet }}
                         </p>
                       </div>
@@ -3276,16 +3276,16 @@ onUnmounted(() => {
               </section>
             </div>
 
-            <ul v-else class="cp__claims">
+            <ul v-else class="co-claims">
               <li
                 v-for="claim in visibleClaims"
                 :key="claim.id"
                 :class="{ 'is-visual-claim': isVisualClaim(claim) }"
-                class="cp__claim"
+                class="co-claim"
               >
                 <label
                   v-if="isAdmin && claim.status === 'NEEDS_REVIEW' && !claimsRecoveryReadOnly"
-                  class="cp__claim-check"
+                  class="co-claim-check"
                 >
                   <input
                     type="checkbox"
@@ -3294,9 +3294,9 @@ onUnmounted(() => {
                     @change="toggleClaim(claim.id)"
                   />
                 </label>
-                <div class="cp__claim-main">
-                  <div class="cp__claim-head">
-                    <span class="cp__claim-type">{{ claimTypeLabel(claim.type) }}</span>
+                <div class="co-claim-main">
+                  <div class="co-claim-head">
+                    <span class="co-claim-type">{{ claimTypeLabel(claim.type) }}</span>
                     <span
                       v-if="isVisualClaim(claim)"
                       class="co-visual-badge"
@@ -3304,23 +3304,23 @@ onUnmounted(() => {
                     >
                       {{ $t('gainosOb.companies.claimVisualBadge') }}
                     </span>
-                    <span v-if="typeof claim.confidence === 'number'" class="cp__claim-conf">
+                    <span v-if="typeof claim.confidence === 'number'" class="co-claim-conf">
                       {{ Math.round(claim.confidence * 100) }}%
                     </span>
                     <button
                       v-if="isAdmin && claim.status === 'APPROVED' && !claimsRecoveryReadOnly"
                       type="button"
-                      class="cp__claim-revoke"
+                      class="co-claim-revoke"
                       :disabled="revokingId === claim.id"
                       @click="revokeClaim(claim)"
                     >
                       {{ $t('gainos.companies.revoke') }}
                     </button>
                   </div>
-                  <p v-if="claim.status === 'NEEDS_REVIEW' && claim.documentSource" data-gs="document-origin" class="cp__claim-origin">
+                  <p v-if="claim.status === 'NEEDS_REVIEW' && claim.documentSource" data-gs="document-origin" class="co-claim-origin">
                     {{ documentOrigin(claim) }}
                   </p>
-                  <p v-if="claim.statement" class="cp__claim-text">{{ claim.statement }}</p>
+                  <p v-if="claim.statement" class="co-claim-text">{{ claim.statement }}</p>
                   <WebsiteTypeReview
                     v-if="claim.requiresTypeReview && ['NEEDS_REVIEW', 'APPROVED'].includes(claim.status)"
                     :key="claim.id + ':' + claim.version"
@@ -3332,12 +3332,12 @@ onUnmounted(() => {
                   <span v-if="claim.originalWebsiteType" class="text-muted-foreground">
                     {{ $t('gainos.companies.originalType', { type: claim.originalWebsiteType }) }}
                   </span>
-                  <p v-if="claim.evidence?.[0]?.snippet" class="cp__claim-evidence">
+                  <p v-if="claim.evidence?.[0]?.snippet" class="co-claim-evidence">
                     {{ claim.evidence[0].snippet }}
                   </p>
                   <a
                     v-if="!claim.documentSource && /^https?:\/\//i.test(claim.evidence?.[0]?.sourceUrl ?? '')"
-                    class="cp__claim-source"
+                    class="co-claim-source"
                     :href="claim.evidence?.[0]?.sourceUrl ?? undefined"
                     target="_blank"
                     rel="noopener noreferrer"
@@ -3346,14 +3346,14 @@ onUnmounted(() => {
               </li>
             </ul>
 
-            <p v-if="claimActionError" class="cp__form-err" role="alert">{{ claimActionError }}</p>
-            <p v-if="claimNotice" class="cp__claim-notice" role="status">{{ claimNotice }}</p>
+            <p v-if="claimActionError" class="co-form-err" role="alert">{{ claimActionError }}</p>
+            <p v-if="claimNotice" class="co-claim-notice" role="status">{{ claimNotice }}</p>
 
             <div
               v-if="isAdmin && claimTab === 'NEEDS_REVIEW' && visibleClaims.length > 0 && !claimsRecoveryReadOnly"
-              class="cp__claim-bar"
+              class="co-claim-bar"
             >
-              <label class="cp__claim-selectall">
+              <label class="co-claim-selectall">
                 <input
                   type="checkbox"
                   :checked="allVisibleSelected"
@@ -3364,7 +3364,7 @@ onUnmounted(() => {
                   · {{ $t('gainos.companies.selectedCount', { count: selectedCount }) }}
                 </span>
               </label>
-              <div class="cp__claim-actions">
+              <div class="co-claim-actions">
                 <Button
                   danger
                   :disabled="claimBusy !== null || selectedCount === 0"
@@ -3479,7 +3479,7 @@ onUnmounted(() => {
                   </li>
                 </ul>
               </details>
-              <p v-else class="cp__muted">{{ $t('gainos.companies.offeringsEmpty') }}</p>
+              <p v-else class="co-subtle">{{ $t('gainos.companies.offeringsEmpty') }}</p>
               <ProductEditor
                 v-if="canReview && !claimsRecoveryReadOnly && companyOverview?.id && ['ACTIVE', 'REVIEW', 'DRAFT'].includes(companyOverview.status ?? '')"
                 :key="companyOverview.id" :company-id="companyOverview.id" @saved="productsSaved"
@@ -3490,27 +3490,27 @@ onUnmounted(() => {
 
             <div
               v-if="conflictsLoading || conflictsError || conflicts.length"
-              class="cp__conflicts"
+              class="co-conflicts"
             >
-              <div class="cp__conflicts-head">
+              <div class="co-conflicts-head">
                 <h3>{{ $t('gainos.companies.conflictsTitle', { count: conflicts.length }) }}</h3>
-                <p class="cp__muted">{{ $t('gainos.companies.conflictsHint') }}</p>
+                <p class="co-subtle">{{ $t('gainos.companies.conflictsHint') }}</p>
               </div>
-              <p v-if="conflictsLoading" class="cp__muted">
+              <p v-if="conflictsLoading" class="co-subtle">
                 {{ $t('gainos.companies.claimsLoading') }}
               </p>
-              <p v-else-if="conflictsError" class="cp__form-err">{{ conflictsError }}</p>
-              <div v-for="conflict in conflicts" :key="conflict.id" class="cp__conflict">
-                <div class="cp__conflict-head">
-                  <span class="cp__claim-type">
+              <p v-else-if="conflictsError" class="co-form-err">{{ conflictsError }}</p>
+              <div v-for="conflict in conflicts" :key="conflict.id" class="co-conflict">
+                <div class="co-conflict-head">
+                  <span class="co-claim-type">
                     {{ claimTypeLabel(conflict.claimType || conflict.claimA?.type || '') }}
                   </span>
-                  <span v-if="!isAdmin" class="cp__muted">
+                  <span v-if="!isAdmin" class="co-subtle">
                     {{ $t('gainos.companies.conflictsAdminOnly') }}
                   </span>
                 </div>
-                <div class="cp__conflict-grid">
-                  <div class="cp__conflict-side">
+                <div class="co-conflict-grid">
+                  <div class="co-conflict-side">
                     <p>{{ conflict.claimA?.statement || '—' }}</p>
                     <Button
                       v-if="canReview && !claimsRecoveryReadOnly"
@@ -3521,7 +3521,7 @@ onUnmounted(() => {
                       {{ $t('gainos.companies.keepThis') }}
                     </Button>
                   </div>
-                  <div class="cp__conflict-side">
+                  <div class="co-conflict-side">
                     <p>{{ conflict.claimB?.statement || '—' }}</p>
                     <Button
                       v-if="canReview && !claimsRecoveryReadOnly"
@@ -3538,7 +3538,7 @@ onUnmounted(() => {
           </div>
 
           <footer class="co-facts__foot">
-            <span class="cp__facts-ready">
+            <span class="co-facts-ready">
               {{ approvedCount > 0
                 ? $t('gainos.companies.approvedReady', { count: approvedCount })
                 : $t('gainos.companies.approvedNeed') }}
@@ -3613,8 +3613,8 @@ onUnmounted(() => {
               @close="rejectedUploadAlerts = rejectedUploadAlerts.filter((row) => row !== item)"
             />
 
-            <p v-if="docsNotice" class="cp__claim-notice" role="status">{{ docsNotice }}</p>
-            <p v-if="docsError" class="cp__form-err" role="alert">{{ docsError }}</p>
+            <p v-if="docsNotice" class="co-claim-notice" role="status">{{ docsNotice }}</p>
+            <p v-if="docsError" class="co-form-err" role="alert">{{ docsError }}</p>
 
             <!-- 与全局右下角浮窗 100% 同步的在途传输条目 -->
             <section
@@ -3630,11 +3630,11 @@ onUnmounted(() => {
                   :data-status="task.status"
                   class="co-docs__transfer-row"
                 >
-                  <div class="cp__docs-main">
+                  <div class="co-docs-main">
                     <strong>{{ task.filename }}</strong>
                     <span>{{ formatBytes(task.sizeBytes) }} · {{ transferStatusText(task) }}</span>
                   </div>
-                  <div class="cp__docs-side">
+                  <div class="co-docs-side">
                     <Button
                       v-if="task.status === 'uploading'"
                       size="small"
@@ -3669,10 +3669,10 @@ onUnmounted(() => {
             <div v-if="docsLoading && visibleDocs.length === 0" class="co-panel__state">
               {{ $t('gainos.companies.loading') }}
             </div>
-            <ul v-else-if="visibleDocs.length > 0" class="cp__docs-list co-docs__list">
-              <li v-for="row in visibleDocs" :key="row.id" class="cp__docs-item co-doc-card" data-gs="doc-list-item">
+            <ul v-else-if="visibleDocs.length > 0" class="co-docs-list co-docs__list">
+              <li v-for="row in visibleDocs" :key="row.id" class="co-docs-item co-doc-card" data-gs="doc-list-item">
                 <div class="co-doc-card__top">
-                  <div class="cp__docs-main">
+                  <div class="co-docs-main">
                     <div class="co-docs__name-row">
                       <strong>{{ row.filename }}</strong>
                       <GsTag
@@ -3710,11 +3710,11 @@ onUnmounted(() => {
                         · {{ $t('gainos.companies.documentChunks', { count: row.chunkCount ?? 0 }) }}
                       </template>
                     </span>
-                    <span v-if="row.processingErrorCode" class="cp__item-error">
+                    <span v-if="row.processingErrorCode" class="co-item-error">
                       {{ row.processingErrorCode }}
                     </span>
                   </div>
-                  <div class="cp__docs-side">
+                  <div class="co-docs-side">
                     <Button
                       v-if="docPagePreviews(row).length > 0"
                       data-gs="doc-preview-toggle"
@@ -3897,11 +3897,11 @@ onUnmounted(() => {
               :title="$t('gainos.companies.documentSearchUnverified')"
               tone="warning"
             />
-            <ul v-if="docsHits" class="cp__docs-hits co-docs__hits">
+            <ul v-if="docsHits" class="co-docs-hits co-docs__hits">
               <li
                 v-for="hit in docsHits"
                 :key="`${hit.documentId}-${hit.seq}`"
-                class="cp__docs-hit"
+                class="co-docs-hit"
               >
                 <strong>{{ hit.filename }} · #{{ hit.seq }}</strong>
                 <p>{{ hit.text.slice(0, 200) }}</p>
@@ -4443,244 +4443,99 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.cp {
-  /* 页面容器：统一外边距与可读宽度上限(vben 内容区默认 0 内边距) */
-  padding: clamp(18px, 2.4vw, 32px) clamp(18px, 2.4vw, 34px) clamp(32px, 4vh, 48px);
-  max-width: 1280px;
-  margin: 0 auto;
- display: grid; gap: 20px; }
-.cp__head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
-.cp__head h1 { margin: 0; font-size: 24px; line-height: 32px; font-weight: 500; letter-spacing: -.011em; color: var(--gs-fg); }
-.cp__head p { margin: 8px 0 0; font-size: 16px; line-height: 24px; letter-spacing: -.011em; color: var(--gs-fg-muted); max-width: 560px; }
-.cp__cta {
-  display: inline-flex; align-items: center; gap: 7px; flex: none; cursor: pointer;
-  border: 0; border-radius: 11px; padding: 11px 18px; font-size: 14px; font-weight: 600;
-  background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); box-shadow: 0 8px 18px -6px var(--gs-accent-glow);
-  transition: transform .15s ease, box-shadow .15s ease;
-}
-.cp__cta:hover { transform: translateY(-1px); }
-.cp__cta:active { transform: scale(.97); }
-.cp__cta svg { width: 15px; height: 15px; }
+.co-item-error { margin-top: 2px; font-size: 12px; color: var(--gs-danger); font-family: var(--gs-mono, monospace); }
 
-.cp__state {
-  max-width: 760px;
-  margin: 0 auto;
-  width: 100%;
-  box-sizing: border-box;
-  display: grid; place-items: center; gap: 6px; text-align: center;
-  background: var(--gs-surface); border: 1px dashed var(--gs-border-dashed); border-radius: 16px; padding: 56px 24px;
-}
-.cp__state--loading { color: var(--gs-fg-subtle); font-size: 14px; }
-.cp__empty-mark {
-  width: 52px; height: 52px; border-radius: 14px; background: var(--gs-accent-soft); color: var(--gs-accent-strong);
-  display: flex; align-items: center; justify-content: center; margin-bottom: 8px;
-}
-.cp__empty-mark svg { width: 26px; height: 26px; }
-.cp__state-title { margin: 0; font-size: 16.5px; font-weight: 600; color: var(--gs-fg); }
-.cp__state-desc { margin: 0 0 14px; font-size: 13.5px; color: var(--gs-fg-muted); max-width: 520px; line-height: 1.75; text-wrap: pretty; }
-.cp__state--error .cp__state-title { color: var(--gs-warn); }
-.cp__state-retry {
-  border: 1px solid var(--gs-border-strong); border-radius: 10px; background: var(--gs-surface); padding: 9px 22px;
-  font-size: 13.5px; cursor: pointer; color: var(--gs-fg-2); transition: border-color .15s ease, color .15s ease;
-}
-.cp__state-retry:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
-.cp__state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.cp__cta-secondary {
-  display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid var(--gs-border); border-radius: 999px; padding: 9px 18px;
-  background: var(--gs-surface); color: var(--gs-fg-2); font-size: 13.5px; text-decoration: none;
-}
-.cp__cta-secondary:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
-
-.cp__list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
-.cp__item {
-  display: flex; justify-content: space-between; align-items: center; gap: 16px;
-  background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 14px; padding: 16px 20px;
-  transition: border-color .15s ease, box-shadow .15s ease;
-}
-.cp__item:hover { border-color: var(--gs-accent-soft-border); box-shadow: 0 6px 16px -8px var(--gs-shadow-card); }
-.cp__item-main { display: grid; gap: 3px; min-width: 0; }
-.cp__item-name { font-size: 15px; font-weight: 600; color: var(--gs-fg); }
-.cp__item-site { font-size: 12.5px; color: var(--gs-fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cp__badge { flex: none; font-size: 12px; font-weight: 600; border-radius: 999px; padding: 4px 12px; }
-.cp__badge--draft { background: var(--gs-divider); color: var(--gs-fg-muted); }
-.cp__badge--enriching { background: var(--gs-indigo-soft); color: var(--gs-indigo); }
-.cp__badge--review { background: var(--gs-warn-bg); color: var(--gs-warn); }
-.cp__badge--active { background: var(--gs-accent-soft); color: var(--gs-accent-strong); }
-.cp__badge--failed { background: var(--gs-danger-bg); color: var(--gs-danger); }
-.cp__item-error { margin-top: 2px; font-size: 12px; color: var(--gs-danger); font-family: var(--gs-mono, monospace); }
-.cp__item-side { display: flex; align-items: center; gap: 10px; flex: none; }
-.cp__confirm { border: 0; border-radius: 9px; padding: 7px 12px; background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); font-size: 12.5px; font-weight: 600; cursor: pointer; }
-.cp__confirm--ghost { background: var(--gs-surface); color: var(--gs-fg-2); border: 1px solid var(--gs-border-strong); }
-.cp__confirm--ghost:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
-.cp__confirm--danger { color: var(--gs-danger); }
-.cp__confirm--danger:hover { border-color: var(--gs-danger-border); color: var(--gs-danger); }
-.cp__confirm:disabled { opacity: .55; cursor: default; }
-
-.cp__modal {
-  position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
-  padding: 24px; overflow: hidden;
-}
-.cp__modal-mask { position: fixed; inset: 0; background: var(--gs-mask); backdrop-filter: blur(3px); }
-.cp__modal-body {
-  position: relative; width: min(460px, 100%); max-height: calc(100dvh - 48px); overflow-y: auto; box-sizing: border-box;
-  background: var(--gs-surface); border-radius: 18px; padding: 26px 26px 24px;
-  box-shadow: 0 28px 70px -20px var(--gs-shadow-modal); animation: cp-pop .28s cubic-bezier(.2,.9,.3,1.2) both;
-  overflow-wrap: anywhere;
-}
-@keyframes cp-pop { from { opacity: 0; transform: translateY(14px) scale(.97); } to { opacity: 1; transform: none; } }
-.cp__modal-body header { display: flex; justify-content: space-between; align-items: center; }
-.cp__modal-body h2 { margin: 0; font-size: 19px; font-weight: 700; color: var(--gs-fg); }
-.cp__modal-x { border: 0; background: transparent; color: var(--gs-fg-subtle); font-size: 15px; cursor: pointer; padding: 4px; }
-.cp__modal-x:hover { color: var(--gs-fg-2); }
-.cp__modal-hint { margin: 12px 0 20px; font-size: 13px; line-height: 1.8; color: var(--gs-fg-muted); }
-.cp__field { display: block; margin-bottom: 16px; }
-.cp__field span { display: block; margin-bottom: 7px; font-size: 13px; font-weight: 500; color: var(--gs-fg-2); }
-.cp__field input {
+.co-manual-field { display: block; margin-bottom: 16px; }
+.co-manual-field span { display: block; margin-bottom: 7px; font-size: 13px; font-weight: 500; color: var(--gs-fg-2); }
+.co-manual-field input {
   width: 100%; box-sizing: border-box; border: 1.5px solid var(--gs-border-strong); border-radius: 11px;
-  padding: 11px 14px; font-size: 14.5px; outline: 0; transition: border-color .16s ease, box-shadow .16s ease;
+  padding: 11px 14px; font-size: 14.5px; outline: 0; transition: border-color .15s ease, box-shadow .15s ease;
 }
-.cp__field input:focus { border-color: var(--gs-accent); box-shadow: 0 0 0 4px rgba(51,92,255,.16); }
-.cp__form-err { margin: 0 0 12px; font-size: 13px; color: var(--gs-danger); background: var(--gs-danger-bg); border: 1px solid var(--gs-danger-border); border-radius: 9px; padding: 9px 12px; }
-.cp__modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px; }
-.cp__candidates { margin: 4px 0 16px; }
-.cp__candidate-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.cp__candidate { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--gs-border); border-radius: 10px; padding: 10px 12px; }
-.cp__candidate-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.cp__candidate-main strong { font-size: 13px; color: var(--gs-fg-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cp__candidate-main span { font-size: 12px; color: var(--gs-fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cp__docs-panel { width: 100%; max-width: 760px; margin: 0 auto; padding: 22px 24px 18px; box-sizing: border-box; }
-.cp__docs-panel > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.cp__docs-panel > header h2 { margin: 0; color: var(--gs-fg); font-size: 17px; line-height: 26px; font-weight: 600; }
-.cp__docs-actions { display: flex; align-items: center; gap: 12px; margin: 12px 0; flex-wrap: wrap; }
-.cp__docs-upload { position: relative; overflow: hidden; cursor: pointer; }
-.cp__docs-upload input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
-.cp__docs-formats { font-size: 12px; color: var(--gs-fg-3); }
-.cp__docs-list { list-style: none; margin: 8px 0 16px; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow: auto; }
-.cp__docs-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--gs-border); border-radius: 10px; padding: 10px 12px; }
-.cp__docs-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.cp__docs-main strong { font-size: 13px; color: var(--gs-fg-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cp__docs-main span { font-size: 12px; color: var(--gs-fg-3); }
-.cp__docs-side { display: flex; gap: 8px; flex-shrink: 0; }
-.cp__docs-search { display: flex; gap: 8px; margin-top: 4px; }
-.cp__docs-search input { flex: 1; border: 1px solid var(--gs-border); border-radius: 9px; padding: 8px 11px; font-size: 13px; }
-.cp__docs-hits { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow: auto; }
-.cp__docs-hit { border: 1px solid var(--gs-border); border-radius: 10px; padding: 8px 11px; }
-.cp__docs-hit strong { font-size: 12px; color: var(--gs-fg-2); }
-.cp__docs-hit p { margin: 4px 0 0; font-size: 12px; color: var(--gs-fg-3); white-space: pre-wrap; }
-.cp__btn { border-radius: 11px; padding: 11px 20px; font-size: 14px; font-weight: 600; cursor: pointer; border: 0; }
-.cp__btn--ghost { background: var(--gs-divider); color: var(--gs-fg-2); }
-.cp__btn--ghost:hover { background: var(--gs-border-strong); }
-.cp__btn--primary { background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); }
-.cp__btn--primary:hover { filter: brightness(1.04); }
-.cp__btn--primary:disabled { opacity: .7; cursor: default; }
-.cp__btn--danger { color: var(--gs-danger); }
-.cp__btn--danger:not(:disabled):hover { color: var(--gs-accent-cta-fg); background: var(--gs-danger); }
-.cp__btn:disabled { cursor: default; }
+.co-manual-field input:focus { border-color: var(--gs-accent); box-shadow: 0 0 0 4px rgba(51,92,255,.16); }
+.co-form-err { margin: 0 0 12px; font-size: 13px; color: var(--gs-danger); background: var(--gs-danger-bg); border: 1px solid var(--gs-danger-border); border-radius: 9px; padding: 9px 12px; }
 
-/* ── 企业列表：事实入口 ── */
-.cp__facts {
-  flex: none; border: 1px solid var(--gs-border-strong); border-radius: 9px; background: var(--gs-surface);
-  color: var(--gs-fg-2); padding: 7px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
-  transition: border-color .15s ease, color .15s ease;
-}
-.cp__facts:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
+.co-docs-list { list-style: none; margin: 8px 0 16px; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow: auto; }
+.co-docs-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--gs-border); border-radius: 10px; padding: 10px 12px; }
+.co-docs-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.co-docs-main strong { font-size: 13px; color: var(--gs-fg-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.co-docs-main span { font-size: 12px; color: var(--gs-fg-3); }
+.co-docs-side { display: flex; gap: 8px; flex-shrink: 0; }
+.co-docs-hits { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow: auto; }
+.co-docs-hit { border: 1px solid var(--gs-border); border-radius: 10px; padding: 8px 11px; }
+.co-docs-hit strong { font-size: 12px; color: var(--gs-fg-2); }
+.co-docs-hit p { margin: 4px 0 0; font-size: 12px; color: var(--gs-fg-3); white-space: pre-wrap; }
 
 /* ── 企业事实审批面板 ── */
-.cp__facts-panel {
-  width: 100%; max-width: 800px; margin: 0 auto; max-height: calc(100dvh - 32px); padding: 0; overflow: hidden;
-  display: flex; flex-direction: column; outline: none; overflow-wrap: anywhere;
-}
-.cp__facts-head { flex: none; padding: 24px 26px 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
-.cp__facts-head > div { min-width: 0; }
-.cp__facts-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 0 26px 16px; }
-.cp__facts-body > * { min-width: 0; }
-.cp__facts-hint { margin: 8px 0 0; font-size: 13px; line-height: 1.7; color: var(--gs-fg-muted); }
-.cp__tabs {
+.co-tabs {
   display: flex; gap: 4px; margin: 18px 0 10px;
   border-bottom: 1px solid var(--gs-border);
 }
-.cp__tab {
+.co-tab {
   display: flex; align-items: center; gap: 6px; border: 0; border-bottom: 2px solid transparent;
   background: transparent; padding: 8px 10px 9px; font-size: 13px; font-weight: 600;
   color: var(--gs-fg-muted); cursor: pointer;
 }
-.cp__tab:hover { color: var(--gs-fg-2); }
-.cp__tab--active { color: var(--gs-accent-strong); border-bottom-color: var(--gs-accent); }
-.cp__tab-count {
+.co-tab:hover { color: var(--gs-fg-2); }
+.co-tab--active { color: var(--gs-accent-strong); border-bottom-color: var(--gs-accent); }
+.co-tab-count {
   border-radius: 999px; background: var(--gs-divider); padding: 1px 7px;
   font-size: 11.5px; font-weight: 600; color: var(--gs-fg-muted);
 }
-.cp__tab--active .cp__tab-count { background: var(--gs-accent-soft); color: var(--gs-accent-strong); }
-.cp__claim-search {
-  width: 100%; box-sizing: border-box; margin-bottom: 10px;
-  border: 1.5px solid var(--gs-border-strong); border-radius: 10px;
-  padding: 9px 12px; font-size: 13.5px; outline: 0;
-}
-.cp__claim-search:focus { border-color: var(--gs-accent); box-shadow: 0 0 0 4px rgba(51,92,255,.16); }
-.cp__claims {
+.co-tab--active .co-tab-count { background: var(--gs-accent-soft); color: var(--gs-accent-strong); }
+.co-claims {
   list-style: none; margin: 0; padding: 0;
   border-top: 1px solid var(--gs-border); border-bottom: 1px solid var(--gs-border);
 }
-.cp__claim {
+.co-claim {
   display: flex; align-items: flex-start; gap: 10px;
   padding: 12px 10px; border-radius: 10px;
 }
-.cp__claim + .cp__claim { border-top: 1px solid var(--gs-border); }
-.cp__claim:hover { background: var(--gs-divider); }
-.cp__claim-check { padding-top: 2px; flex: none; }
-.cp__claim-check input,
-.cp__claim-selectall input { width: 16px; height: 16px; accent-color: var(--gs-accent); cursor: pointer; }
-.cp__claim-main { min-width: 0; display: grid; gap: 5px; }
-.cp__claim-head { display: flex; align-items: center; gap: 8px; }
-.cp__claim-type {
+.co-claim + .co-claim { border-top: 1px solid var(--gs-border); }
+.co-claim:hover { background: var(--gs-divider); }
+.co-claim-check { padding-top: 2px; flex: none; }
+.co-claim-check input,
+.co-claim-selectall input { width: 16px; height: 16px; accent-color: var(--gs-accent); cursor: pointer; }
+.co-claim-main { min-width: 0; display: grid; gap: 5px; }
+.co-claim-head { display: flex; align-items: center; gap: 8px; }
+.co-claim-type {
   border-radius: 999px; background: var(--gs-indigo-soft); color: var(--gs-indigo);
   padding: 2px 8px; font-size: 11.5px; font-weight: 600;
 }
-.cp__claim-conf { font-size: 11.5px; color: var(--gs-fg-subtle); }
-.cp__claim-revoke {
+.co-claim-conf { font-size: 11.5px; color: var(--gs-fg-subtle); }
+.co-claim-revoke {
   margin-left: auto; border: 1px solid var(--gs-border-strong); background: transparent;
   color: var(--gs-fg-muted); border-radius: 7px; padding: 2px 8px; font-size: 11.5px; cursor: pointer;
 }
-.cp__claim-revoke:hover { color: var(--gs-danger); border-color: var(--gs-danger-border); }
-.cp__conflicts { margin-top: 12px; padding: 12px; border: 1px solid var(--gs-warn); background: var(--gs-warn-bg); border-radius: 10px; display: grid; gap: 8px; }
-.cp__conflicts-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
-.cp__conflicts-head h3 { margin: 0; font-size: 13px; color: var(--gs-warn); }
-.cp__conflict { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 9px; padding: 10px 12px; display: grid; gap: 8px; }
-.cp__conflict-head { display: flex; gap: 8px; }
-.cp__conflict-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.cp__conflict-side { display: grid; gap: 8px; align-content: start; }
-.cp__conflict-side p { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
-.cp__conflict-keep { justify-self: start; border: 1px solid var(--gs-accent); background: var(--gs-surface); color: var(--gs-accent-strong); border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
-.cp__conflict-keep:disabled { opacity: .5; cursor: default; }
-.cp__claim-text { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
-.cp__claim-origin { margin: 0; font-size: 12px; color: var(--gs-fg-muted); }
-.cp__claim-evidence { margin: 0; font-size: 12px; line-height: 1.6; color: var(--gs-fg-subtle); overflow-wrap: anywhere; }
-.cp__claim-source { font-size: 12px; color: var(--gs-accent-strong); text-decoration: none; }
-.cp__claim-source:hover { text-decoration: underline; }
-.cp__claims-state { padding: 34px 12px; text-align: center; font-size: 13.5px; line-height: 1.7; color: var(--gs-fg-muted); }
-.cp__claims-state p { margin: 0 0 10px; }
-.cp__claims-state--error p { color: var(--gs-warn); }
-.cp__claim-bar {
+.co-claim-revoke:hover { color: var(--gs-danger); border-color: var(--gs-danger-border); }
+.co-conflicts { margin-top: 12px; padding: 12px; border: 1px solid var(--gs-warn); background: var(--gs-warn-bg); border-radius: 10px; display: grid; gap: 8px; }
+.co-conflicts-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+.co-conflicts-head h3 { margin: 0; font-size: 13px; color: var(--gs-warn); }
+.co-conflict { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 9px; padding: 10px 12px; display: grid; gap: 8px; }
+.co-conflict-head { display: flex; gap: 8px; }
+.co-conflict-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.co-conflict-side { display: grid; gap: 8px; align-content: start; }
+.co-conflict-side p { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
+.co-claim-text { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--gs-fg-2); overflow-wrap: anywhere; }
+.co-claim-origin { margin: 0; font-size: 12px; color: var(--gs-fg-muted); }
+.co-claim-evidence { margin: 0; font-size: 12px; line-height: 1.6; color: var(--gs-fg-subtle); overflow-wrap: anywhere; }
+.co-claim-source { font-size: 12px; color: var(--gs-accent-strong); text-decoration: none; }
+.co-claim-source:hover { text-decoration: underline; }
+.co-claims-state { padding: 34px 12px; text-align: center; font-size: 13.5px; line-height: 1.7; color: var(--gs-fg-muted); }
+.co-claims-state p { margin: 0 0 10px; }
+.co-claims-state--error p { color: var(--gs-warn); }
+.co-claim-bar {
   flex: none; display: flex; justify-content: space-between; align-items: center; gap: 12px;
   padding: 12px 26px; flex-wrap: wrap; border-top: 1px solid var(--gs-border);
   background: var(--gs-surface); box-shadow: 0 -10px 20px -18px var(--gs-shadow-modal);
 }
-.cp__claim-selectall { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--gs-fg-2); cursor: pointer; }
-.cp__claim-actions { display: flex; gap: 8px; }
-.cp__claim-actions .cp__btn { padding: 9px 16px; font-size: 13px; }
-.cp__claim-notice {
+.co-claim-selectall { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--gs-fg-2); cursor: pointer; }
+.co-claim-actions { display: flex; gap: 8px; }
+.co-claim-notice {
   margin: 0 0 10px; padding: 9px 12px; border-radius: 9px;
   background: var(--gs-accent-soft); color: var(--gs-accent-strong); font-size: 13px;
 }
-.cp__facts-foot {
-  flex: none; display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  flex-wrap: wrap; margin: 0; padding: 14px 26px 20px; border-top: 1px solid var(--gs-border);
-  background: var(--gs-surface);
-}
-.cp__facts-ready { font-size: 12.5px; line-height: 1.6; color: var(--gs-fg-muted); }
-.cp__facts-foot .cp__btn { padding: 9px 16px; font-size: 13px; }
-.cp__muted { margin: 0; font-size: 12.5px; color: var(--gs-fg-subtle); line-height: 1.6; }
+.co-facts-ready { font-size: 12.5px; line-height: 1.6; color: var(--gs-fg-muted); }
+.co-subtle { margin: 0; font-size: 12.5px; color: var(--gs-fg-subtle); line-height: 1.6; }
 /* 档案概览：简介整段展示 + 关键信息对照，靠页面本身滚动，不设内滚动区 */
 .co-overview { display: grid; gap: 12px; }
 .co-overview__sheet { display: grid; gap: 12px; padding: 14px; border-radius: 12px; background: var(--gs-divider); }
@@ -4703,93 +4558,29 @@ onUnmounted(() => {
 .co-overview__offerings li strong { color: var(--gs-fg); font-weight: 600; }
 .co-overview__offerings li span { color: var(--gs-fg-muted); }
 .co-overview__offerings a { color: var(--gs-accent-strong); text-decoration: none; }
-.cp__overview-state {
-  display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 14px;
-  border-radius: 10px; background: var(--gs-divider); color: var(--gs-fg-muted); font-size: 13px;
-}
-.cp__overview-state--error { color: var(--gs-warn); }
-.cp__manual-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
-.cp__manual-toggle {
-  border: 1px solid var(--gs-border-strong); border-radius: 8px; background: var(--gs-surface);
-  color: var(--gs-fg-2); padding: 6px 10px; font-size: 12px; cursor: pointer;
-}
-.cp__manual-toggle:hover { border-color: var(--gs-accent); color: var(--gs-accent-strong); }
-.cp__manual-form {
+.co-manual-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+.co-manual-form {
   display: grid; gap: 10px; padding: 12px; margin-bottom: 10px;
   border: 1px solid var(--gs-border); border-radius: 10px;
 }
-.cp__manual-form textarea,
-.cp__manual-form input {
+.co-manual-form textarea,
+.co-manual-form input {
   width: 100%; box-sizing: border-box; border: 1.5px solid var(--gs-border-strong);
   border-radius: 9px; padding: 8px 10px; font-size: 13px; font-family: inherit; outline: 0;
 }
-.cp__manual-form textarea:focus,
-.cp__manual-form input:focus { border-color: var(--gs-accent); }
-.cp__manual-form .cp__field { margin-bottom: 0; }
-.cp__manual-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.cp__manual-actions .cp__btn { padding: 8px 14px; font-size: 12.5px; }
+.co-manual-form textarea:focus,
+.co-manual-form input:focus { border-color: var(--gs-accent); }
+.co-manual-form .co-manual-field { margin-bottom: 0; }
+.co-manual-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
-@media (max-width: 620px) {
-  .cp__item { flex-wrap: wrap; }
-  .cp__item-side { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+@container (max-width: 560px) {
+  .co-tabs { margin: 12px 0 8px; overflow-x: auto; }
+  .co-manual-bar .co-subtle { display: none; }
+  .co-claim-bar { align-items: stretch; padding: 12px 16px; }
+  .co-claim-bar { flex-direction: column; }
+  .co-claim-actions { width: 100%; }
+  .co-facts-ready { display: none; }
 }
-@media (max-width: 560px) {
-  .cp__modal { padding: 8px; }
-  .cp__modal-body, .cp__facts-panel { max-height: calc(100dvh - 16px); }
-  .cp__facts-head { padding: 18px 16px 0; }
-  .cp__facts-hint { display: none; }
-  .cp__facts-body { padding: 0 16px 12px; }
-  .cp__tabs { margin: 12px 0 8px; overflow-x: auto; }
-  .cp__manual-bar .cp__muted { display: none; }
-  .cp__claim-bar, .cp__facts-foot { align-items: stretch; padding: 12px 16px; }
-  .cp__claim-bar { flex-direction: column; }
-  .cp__claim-actions { width: 100%; }
-  .cp__claim-actions .cp__btn { flex: 1; }
-  .cp__facts-ready { display: none; }
-  .cp__facts-foot .cp__btn { width: 100%; }
-}
-
-/* P5b-09：公司档案表格化 */
-.cp__filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.cp__search {
-  flex: 1; min-width: 220px; max-width: 420px; border: 1px solid var(--gs-border-strong);
-  border-radius: 10px; padding: 8px 12px; font: inherit; font-size: 13px;
-  background: var(--gs-surface); color: var(--gs-fg);
-}
-.cp__status-filter {
-  border: 1px solid var(--gs-border-strong); border-radius: 10px; padding: 8px 10px;
-  background: var(--gs-surface); color: var(--gs-fg-2); font-size: 13px;
-}
-.cp__table-wrap { border: 1px solid var(--gs-border); border-radius: 14px; background: var(--gs-surface); overflow: auto; }
-.cp__table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.cp__table th, .cp__table td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--gs-divider); vertical-align: middle; }
-.cp__table th { font-size: 12px; font-weight: 600; color: var(--gs-fg-muted); background: var(--gs-surface-2); white-space: nowrap; }
-.cp__table tbody tr { height: 60px; }
-.cp__table tbody tr:hover { background: var(--gs-surface-2); }
-.cp__table tr:last-child td { border-bottom: none; }
-.cp__mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--gs-fg-muted); }
-.cp__actions-cell { display: flex; gap: 8px; align-items: center; }
-.cp__primary-sm {
-  border: none; border-radius: 8px; padding: 7px 13px; font-size: 12.5px; font-weight: 600;
-  background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); cursor: pointer; white-space: nowrap;
-}
-.cp__more { position: relative; }
-.cp__more summary {
-  list-style: none; cursor: pointer; font-size: 12.5px; color: var(--gs-fg-muted);
-  border: 1px solid var(--gs-border-strong); border-radius: 8px; padding: 7px 10px; white-space: nowrap;
-}
-.cp__more summary::-webkit-details-marker { display: none; }
-.cp__menu {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 160px;
-  background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 10px;
-  box-shadow: var(--gs-shadow-card); padding: 6px; display: grid; gap: 2px;
-}
-.cp__menu button {
-  border: none; background: none; text-align: left; padding: 8px 10px; border-radius: 8px;
-  font-size: 12.5px; color: var(--gs-fg-2); cursor: pointer;
-}
-.cp__menu button:hover { background: var(--gs-surface-2); }
-.cp__menu button.is-danger { color: var(--gs-danger); }
 
 /* ── 2026-11-25：公司档案 = 主档案 + 关联公司（对齐买家线索/找买家的卡片语言） ── */
 .co-sr-only {
@@ -5252,28 +5043,28 @@ onUnmounted(() => {
 .co-facts__aside {
   grid-area: aside;
 }
-.co-facts__aside .cp__conflicts {
+.co-facts__aside .co-conflicts {
   margin-top: 0;
 }
-.co-facts__main .cp__tabs {
+.co-facts__main .co-tabs {
   margin: 0;
   border-bottom: 0;
 }
-.co-facts__main .cp__tab {
+.co-facts__main .co-tab {
   border-bottom: 0;
   border-radius: 8px;
 }
-.co-facts__main .cp__tab--active {
+.co-facts__main .co-tab--active {
   background: var(--gs-accent-soft);
 }
-.co-facts__main .cp__tab--active .cp__tab-count {
+.co-facts__main .co-tab--active .co-tab-count {
   background: var(--gs-surface);
 }
-.co-facts__main .cp__claims {
+.co-facts__main .co-claims {
   max-height: 540px;
   overflow-y: auto;
 }
-.co-facts__main .cp__claim-bar {
+.co-facts__main .co-claim-bar {
   padding: 10px 12px;
   border: 1px solid var(--gs-border);
   border-radius: 10px;
@@ -5396,7 +5187,7 @@ onUnmounted(() => {
   .co-overview__stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .co-workspace .cp__conflict-grid {
+  .co-workspace .co-conflict-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -5510,8 +5301,8 @@ onUnmounted(() => {
   font-weight: 700;
   letter-spacing: 0.01em;
 }
-.cp__claim.is-visual-claim {
-  border-left: 3px solid var(--gs-warn-fg, #d97706);
+.co-claim.is-visual-claim {
+  border-left: 3px solid var(--gs-warn-fg);
   padding-left: 10px;
 }
 .co-claim-group__body {
@@ -5578,7 +5369,6 @@ onUnmounted(() => {
   height: 100%;
   border-radius: 999px;
   background: var(--gs-accent);
-  transition: width 0.25s ease;
 }
 .co-doc-spotcheck {
   display: grid;

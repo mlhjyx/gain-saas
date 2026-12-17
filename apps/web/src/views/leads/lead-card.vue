@@ -718,7 +718,6 @@ function onMenu(info: MenuClickInfo): void {
 .lead-expand__chevron {
   width: 14px;
   height: 14px;
-  transition: transform 0.15s ease;
 }
 .lead-expand[aria-expanded='true'] .lead-expand__chevron {
   transform: rotate(180deg);

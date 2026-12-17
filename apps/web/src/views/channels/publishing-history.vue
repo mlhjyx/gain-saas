@@ -497,7 +497,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <main class="ph-page">
+  <main class="ph-page @container grid-cols-1">
     <GsPage
       :title="$t('gainosChannels.history.title')"
       :subtitle="$t('gainosChannels.history.subtitle')"
@@ -662,7 +662,7 @@ onMounted(() => {
     </GsCard>
 
     <!-- 主列表：结构化运营流面板，筛选更新时平滑过渡不闪白 -->
-    <div v-else class="ph-stream-wrap" :class="{ 'is-refreshing': loading }">
+    <div v-else class="ph-stream-wrap" :aria-busy="loading" :class="{ 'is-refreshing': loading }">
       <div v-if="loading" class="ph-top-progress" aria-hidden="true" />
 
       <ul class="ph-list">
@@ -1313,7 +1313,6 @@ onMounted(() => {
   display: block;
   border-radius: 6px;
   background: var(--gs-surface-2);
-  animation: ph-shimmer 1.3s ease-in-out infinite;
 }
 
 .ph-skel--avatar {
@@ -1342,19 +1341,10 @@ onMounted(() => {
   height: 30px;
 }
 
-@keyframes ph-shimmer {
-  0%, 100% {
-    opacity: 0.9;
-  }
-  50% {
-    opacity: 0.45;
-  }
-}
-
 /* —— 列表流与卡片 —— */
 .ph-stream-wrap {
   position: relative;
-  transition: opacity 160ms ease;
+  transition: opacity 150ms ease;
 }
 
 .ph-stream-wrap.is-refreshing {
@@ -1368,7 +1358,6 @@ onMounted(() => {
   border-radius: 9999px;
   background: var(--gs-accent);
   opacity: 0.75;
-  animation: ph-shimmer 1s ease-in-out infinite;
 }
 
 .ph-list {
@@ -1387,7 +1376,7 @@ onMounted(() => {
   border-radius: 12px;
   background: var(--gs-surface);
   box-shadow: var(--gs-shadow-card);
-  transition: border-color 160ms ease, box-shadow 160ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
 .ph-card:hover {
@@ -1567,7 +1556,7 @@ onMounted(() => {
   padding-left: 44px;
 }
 
-@media (max-width: 640px) {
+@container (max-width: 640px) {
   .ph-card__body {
     padding-left: 0;
   }
@@ -1812,5 +1801,18 @@ onMounted(() => {
   font-size: 12px;
   font-weight: 600;
   color: var(--gs-fg-muted);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ph-platform-pill,
+  .ph-select-box,
+  .ph-date-range,
+  .ph-reset-btn,
+  .ph-stream-wrap,
+  .ph-card,
+  .ph-batch-chip,
+  .ph-stat--interactive,
+  .ph-btn {
+    transition: none;
+  }
 }
 </style>

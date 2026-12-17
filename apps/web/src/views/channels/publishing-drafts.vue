@@ -349,7 +349,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main class="pd-page">
+  <main class="pd-page @container grid-cols-1">
     <GsPage
       :title="$t('gainosChannels.drafts.title')"
       :subtitle="$t('gainosChannels.drafts.subtitle')"
@@ -927,7 +927,7 @@ onUnmounted(() => {
   gap: 12px;
 }
 
-@media (min-width: 720px) {
+@container (min-width: 720px) {
   .pd-body-grid.has-media {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;

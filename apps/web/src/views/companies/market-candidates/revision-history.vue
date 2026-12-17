@@ -9,7 +9,7 @@ defineEmits<{ select: [revision: number]; more: []; current: [] }>();
   <section class="mc-history" :aria-label="$t('gainos.marketCandidates.history')">
     <h3>{{ $t("gainos.marketCandidates.history") }}</h3>
     <p>{{ $t("gainos.marketCandidates.historyHint") }}</p>
-    <button type="button" data-testid="mc-current" @click="$emit('current')">
+    <button type="button" data-gs="mc-current" @click="$emit('current')">
       {{ $t("gainos.marketCandidates.backToCurrent") }}
     </button>
     <p v-if="rows.length === 0 && !busy">{{ $t("gainos.marketCandidates.historyEmpty") }}</p>
@@ -17,7 +17,7 @@ defineEmits<{ select: [revision: number]; more: []; current: [] }>();
       <li v-for="row in rows" :key="row.revision">
         <button
           type="button"
-          :data-testid="`mc-revision-${row.revision}`"
+          :data-gs="`mc-revision-${row.revision}`"
           :disabled="busy"
           @click="$emit('select', row.revision)"
         >
@@ -29,7 +29,7 @@ defineEmits<{ select: [revision: number]; more: []; current: [] }>();
     <button
       v-if="hasMore"
       type="button"
-      data-testid="mc-history-more"
+      data-gs="mc-history-more"
       :disabled="busy"
       @click="$emit('more')"
     >

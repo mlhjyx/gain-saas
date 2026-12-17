@@ -654,6 +654,8 @@ model OutreachSend {
   followupMessage FollowupMessage?
   recipientReviews OutreachRecipientReview[]
 
+  manualReplies OutreachManualReply[]
+
   @@unique([workspaceId, id])
 
   @@unique([batchId, draftId, attempt])
@@ -994,6 +996,8 @@ model OutreachMailbox {
   followupThreads FollowupThread[]
   followupMessages FollowupMessage[]
 
+  manualReplies OutreachManualReply[]
+
   @@unique([workspaceId, id])
 
   @@unique([workspaceId, address])
@@ -1133,6 +1137,8 @@ model OutreachReply {
 
   followupMessage FollowupMessage?
   recipientReviews OutreachRecipientReview[]
+
+  manualReplies OutreachManualReply[]
 
   @@unique([workspaceId, id])
 
@@ -2060,6 +2066,8 @@ model FollowupThread {
   messages  FollowupMessage[]
   attribution FollowupThreadAttribution?
 
+  manualReplies OutreachManualReply[]
+
   @@unique([workspaceId, id])
   @@unique([workspaceId, id, mailboxScope])
   @@unique([workspaceId, touchId, mailboxScope])
@@ -2138,6 +2146,8 @@ model FollowupMessage {
   reply     OutreachReply?           @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Cascade)
   subjects  FollowupMessageSubject[]
   recipientReviews OutreachRecipientReview[]
+
+  manualReplies OutreachManualReply[]
 
   @@unique([workspaceId, id])
   @@unique([workspaceId, mailboxScope, messageKey])
@@ -2629,4 +2639,38 @@ model ChatPersonalReminder {
   @@index([workspaceId, membershipId, status, dueAt])
   @@index([workspaceId, membershipId, conversationId])
   @@map("chat_personal_reminder")
+}
+
+model OutreachManualReply {
+  workspaceId String @map("workspace_id") @db.Uuid
+  replyId String @map("reply_id") @db.Uuid
+  version Int
+  snapshot String
+  actions OutreachManualReplyAction[]
+  reply OutreachReply @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Cascade)
+  messageId String @map("message_id") @db.Uuid
+  message FollowupMessage @relation(fields: [workspaceId, messageId], references: [workspaceId, id], onDelete: Cascade)
+  mailboxId String @map("mailbox_id") @db.Uuid
+  mailbox OutreachMailbox @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: Cascade)
+  threadId String @map("thread_id") @db.Uuid
+  thread FollowupThread @relation(fields: [workspaceId, threadId], references: [workspaceId, id], onDelete: Cascade)
+  sourceSendId String @map("source_send_id") @db.Uuid
+  sourceSend OutreachSend @relation(fields: [workspaceId, sourceSendId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@id([workspaceId, replyId])
+  @@map("outreach_manual_reply")
+}
+
+model OutreachManualReplyAction {
+  workspaceId String @map("workspace_id") @db.Uuid
+  replyId String @map("reply_id") @db.Uuid
+  requestId String @map("request_id") @db.Uuid
+  actorId String @map("actor_id") @db.Uuid
+  kind String
+  receipt String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  aggregate OutreachManualReply @relation(fields: [workspaceId, replyId], references: [workspaceId, replyId], onDelete: Cascade)
+
+  @@id([workspaceId, replyId, requestId])
+  @@map("outreach_manual_reply_action")
 }

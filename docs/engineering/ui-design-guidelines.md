@@ -57,7 +57,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### 空状态补充（2026-11-22）
 
-空态给 **2–3 条真实可行的起步路径**（例如新建 / 完善上游档案 / 前往寻源），主行动按上面的第 9 条呈现。禁止只写“暂无数据”。
+空态给 **2–3 条真实可行的起步路径**（例如新建 / 完善上游档案 / 前往寻源），主行动按上面的第 9 条呈现。禁止只写“暂无数据”。若在语言文件中分开写标题和下一步提示，使用同对象的配对键（如 `empty` 与 `emptyHint`），并在页面确认提示可见、操作符合当前角色权限。
 
 ## 2026-11 视觉与交互基线
 
@@ -83,7 +83,9 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 ### 受保护路径
 
-- 受保护路径零差异：`apps/web/src/api/**`、`apps/server/**`、`packages/engine-client/**`、`apps/web/src/store/**`、`apps/web/src/stores/**`、`apps/web/src/router/guard.ts`、`apps/web/src/router/access.ts`、`apps/web/src/router/routes/**`。
+纯视觉改造要求以下路径零差异。检查器按 `style(web)` 标题前缀或 `ui`、`visual` 标签启用，本地可用 `--visual`。移出受保护路径也算变更。
+
+`apps/web/src/api/**`、`apps/server/**`、`packages/engine-client/**`、`apps/web/src/store/**`、`apps/web/src/stores/**`、`apps/web/src/router/guard.ts`、`apps/web/src/router/access.ts`、`apps/web/src/router/routes/**`。
 
 ## 产品体验执行要求（UX-01–UX-16）
 
