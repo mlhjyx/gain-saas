@@ -2,6 +2,8 @@
 
 > 自 2026-11-23 起适用于登录后的业务页面，运营台（`/ops`）、登录、注册和异常页除外。参考腾道一类 B2B 数据系统，优先保证长期使用时的稳定性和可维护性，避免追逐装饰性潮流。
 
+新建或重构页面时，先按[业务页面 UI 与交互规范](ui-page-patterns.md)选择页面结构、操作位置和反馈方式，再按下文核对组件、主题与业务例外。
+
 ## 1. 唯一实现路径
 
 业务控件使用 Ant Design Vue 4.x，需要组合时复用 [GainOS 组件](../../apps/web/src/components/gainos/ui)。按需导入并写 PascalCase 标签，例如 [GsCard](../../apps/web/src/components/gainos/ui/gs-card.vue) 使用 `Card`。应用未全局注册 `<a-card>`。Dropdown 菜单使用 `#overlay` 插槽和 `<Menu :items @click>`，传 `:menu` 会出现空层。
