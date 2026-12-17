@@ -1,40 +1,62 @@
-# GainOS SaaS · 海外销售工作台
+# GainOS · 海外销售工作台
 
-外贸团队在这里找买家、审阅线索、接待来询、报价并记录销售结果。业务员负责日常跟进，企业管理员管理团队、资料、渠道和审批。平台运营使用独立的 `/ops` 入口。具体可见内容取决于工作空间、角色、分配关系和已开通的能力。
+GainOS 帮助 B2B 出口团队寻找海外买家，从第一次接触一直跟进到报价和成交。销售在这里审阅推荐、接待询价、分配客户工作，并把沟通记录和下一步行动留给团队。
 
-[产品与角色](apps/web/PRODUCT.md) · [采购项目](docs/product/purchase-projects.md) · [本地开发](#独立开发环境运行) · [工作指南](AGENTS.md) · [Claude 入口](CLAUDE.md)
+[获客引擎](https://github.com/mlhjyx/global-backend)负责调查企业和核对证据。本仓提供用户界面、团队权限、客户沟通、采购项目和平台运营服务。
 
-## 两种方式开始跟进
+[产品与角色](apps/web/PRODUCT.md) · [采购项目](docs/product/purchase-projects.md) · [独立开发](#独立开发环境运行) · [文档索引](docs/README.md) · [工作指南](AGENTS.md) · [Claude 入口](CLAUDE.md)
 
-**从推荐线索开始。** 业务员选择卖家产品、目标市场和理想客户画像，发起调查，查看[获客引擎](https://github.com/mlhjyx/global-backend)给出的候选与证据。人工采纳后，SaaS 接收交付，团队按权限领取或指派，核实联系人并准备沟通。采纳线索不自动授予营销许可，发信前仍要复核所用事实、收件人、禁联和退订状态。
+## 第一次使用
 
-**从买家询价开始。** 邮件、已接入的 WhatsApp 会话、业务表单或手工登记都可以成为采购来源。销售可按实际需求建立或关联采购项目，无需补造一条引擎线索。GainOS 官网的[平台合作意向](docs/api/cooperation-intents.md)由运营处理，与卖家的客户询盘分开。
+加入企业工作空间后，先看今天要做的事。团队已经收到客户询价时，可以直接从来信开始。
 
-例如，同一家德国工厂询价新产线用泵，又为老设备采购备件。**买家相同，采购可以有两笔。** 在已开通采购项目的空间，销售可分别记录来源、负责人、报价与赢单或丢单结果。只更正同一笔采购的规格或更换负责人时，通常保留原项目。
+| 我要做什么 | 从哪里开始 | 做完后看什么 |
+| --- | --- | --- |
+| 准备推广产品 | 在[企业资料](apps/web/src/views/companies/)核对官网、上传材料、产品规格和应用场景 | 哪些内容已经确认，可以用于对外文稿 |
+| 开拓新市场 | 在[找买家](apps/web/src/views/find-buyers/)选择产品、市场和理想客户画像，确认调查计划 | 从[任务列表](apps/web/src/views/tasks/)进入[寻源详情](apps/web/src/views/runs/)，查看进度、来源和异常 |
+| 确定优先联系谁 | 在[线索](apps/web/src/views/leads/)核对企业身份、推荐理由、原文和缺口，采纳值得跟进的企业 | 确认跟进记录已生成，团队成员已领取或被指派 |
+| 处理客户来信 | 从[邮件回复](apps/web/src/views/outreach/replies.vue)或已接入的[共享收件箱](apps/web/src/views/channels/inbox.vue)核对发件人和需求 | 查看是否已有对应采购，无法确认时保留原消息待核 |
+| 推进一笔生意 | 在[商机](apps/web/src/views/qgos/)或已开通的[采购项目](apps/web/src/views/purchases/)整理需求、负责人和后续行动 | 跟进报价、客户反馈及最终结果，结合[指标](apps/web/src/views/metrics/)复盘 |
 
-## 文档入口
+## 如何把一段沟通变成可接手的工作
 
-| 你在处理什么 | 从哪里查 |
-|---|---|
-| 看不到页面或操作被拒 | [前端视图](apps/web/src/views/) · [租户权限](apps/server/src/tenant/) · [界面准则](docs/engineering/ui-design-guidelines.md) |
-| 寻源任务没有结果、采纳后未交付 | [任务派发](apps/server/src/bff/acquisition-tasks.controller.ts) · [引擎身份与事件](deploy/engine-integration.md) · [后台作业](docs/engineering/worker-operations.md) |
-| 领取线索、邮件起草、退订与待核 | [跟进](apps/server/src/followup/) · [邮件队列](docs/technical/outreach-email-queue-redesign.md) · [收件人待核](docs/engineering/worker-operations.md#收件人拒联待核) |
-| 来询归属、分单、报价与销售结果 | [采购项目与来源](docs/product/purchase-projects.md) · [服务端实现](apps/server/src/purchases/) |
-| 社媒发布或 WhatsApp 投递 | [渠道范围](docs/product/channel-hub-integration.md) · [共享收件箱](docs/product/whatsapp-sales-inbox.md) · [渠道排查](docs/engineering/channel-worker.md) |
+**从推荐开始。** 采纳表示销售愿意继续了解这家企业。团队还要核对联系人是否负责相关业务、所用产品事实是否有效，以及当前能否联系。AI 可协助准备邮件和[分析回复](apps/server/src/outreach/outreach-reply-copilot.ts)。发出前由有权限的成员核对收件人、文稿、审批、退订和禁联状态。
 
-## 目录结构
+**从询价开始。** 在已开通采购项目的空间，销售可以登记真实来询，或关联已有邮件、会话和网站表单来源，无需先发起寻源。系统无法确定来信属于哪一笔采购时，由销售结合原始沟通判断。
 
-[apps/web](apps/web/) 使用 Vue 3、Vben 和 Ant Design Vue。[apps/server](apps/server/) 使用 NestJS，包含三个可独立运行的进程。
+**换人跟进。** 同一个客户正在谈两批货，交付地点和预算各自独立，可以分成两笔采购。客户只改其中一笔的数量时，保留该项目，更新报价和提醒。接手同事可以沿着来源找到客户原话，确认上次报了什么、何时该再联系。
 
-| 进程 | 职责 | 排查时先确认 |
-|---|---|---|
-| [Web](apps/server/src/main.ts) | 登录、租户与运营 API、引擎代理、销售操作 | 实际角色、工作空间、前端请求的 API 地址 |
-| [事件 Worker](apps/server/src/worker.ts) | 消费引擎事件、同步退订、回传跟进结果 | 事件是否入箱、处理成功并形成对应的业务记录 |
-| [渠道 Worker](apps/server/src/channel-worker.ts) | 社媒发布、聊天投递、回调和恢复 | 渠道库、空间绑定、队列与外部回执 |
+[采购项目](docs/product/purchase-projects.md)由管理员按工作空间开启。切换后原商机进入只读状态，后续在采购项目中处理。领取、保存草稿和登记报价都不会自动向客户发送消息。
 
-主站可访问时，另外两个进程仍可能未启用。排查采纳交付时，用同一空间和事件编号核对 `event_inbox` 与实际跟进记录。ACK 只确认接收进度。排查发送超时时，先核实原交接结果，避免重复发送。
+## 沟通渠道与使用条件
 
-[shared](packages/shared/) 维护业务词表和状态，[engine-client](packages/engine-client/) 固定引擎合同，[ops-pg](packages/ops-pg/) 管理运营域访问。[Vben](packages/vben/VENDOR.md) 是第三方框架。更多入口见[文档索引](docs/README.md)。
+| 入口 | 可以完成的工作 | 使用前需要确认 |
+| --- | --- | --- |
+| [邮件外联](apps/web/src/views/outreach/) | 准备开发信、复核收件人、查看[营销活动](apps/web/src/views/campaigns/detail.vue)和回信 | 发件邮箱、成员权限、批次授权和实际投递状态 |
+| [社媒发布](apps/web/src/views/channels/publishing.vue) | 准备内容、选择账号、预览并查询发布历史 | 平台账号已连接，当前平台和内容形式已开放 |
+| [WhatsApp 共享收件箱](docs/product/whatsapp-sales-inbox.md) | 团队处理会话、关联采购、跟进报价和提醒 | 空间权限、设备连接与渠道进程。设备已提交和客户已收到是不同状态 |
+| [采购报价](apps/server/src/purchases/purchase-quote.service.ts) | 准备报价，通过已连接的 WhatsApp 设备提交，或补记在外部完成的发送 | 核对具体客户、报价版本和发送记录，避免重复发送 |
+| [网站询价](apps/server/src/purchases/purchase-form.controller.ts) | 由已配置的网站服务端提交询价摘要 | 预登记来源和卖家，配置签名验证。GainOS 官网的[平台合作意向](docs/api/cooperation-intents.md)另由运营处理 |
+
+## 谁能看到和操作这些记录
+
+业务员按工作空间、角色和分配关系查看客户资料，处理本人负责的跟进。企业管理员在[团队设置](apps/web/src/views/settings/)管理成员、渠道和邮箱，按权限审批关键操作。平台运营人员通过独立的 [`/ops` 入口](apps/web/src/views/ops/)管理平台运行和资源。
+
+页面入口缺失时，先核对当前空间和已开通能力，再核对[服务端权限](apps/server/src/tenant/)与实际发布版本。具体界面约定见[设计指南](docs/engineering/ui-design-guidelines.md)。
+
+## 代码与运行进程
+
+[前端](apps/web/)使用 Vue 3、Vben 和 Ant Design Vue。[服务端](apps/server/)使用 NestJS，三个进程可以独立运行。
+
+| 进程 | 职责 | 排查入口 |
+| --- | --- | --- |
+| [Web](apps/server/src/main.ts) | 登录、租户与运营 API、引擎代理、销售操作 | [任务派发](apps/server/src/bff/acquisition-tasks.controller.ts) · [引擎接入](deploy/engine-integration.md) |
+| [事件 Worker](apps/server/src/worker.ts) | 消费引擎事件、同步退订、回传跟进结果 | [事件消费](apps/server/src/service/event-consumer.service.ts) · [后台作业](docs/engineering/worker-operations.md) |
+| [渠道 Worker](apps/server/src/channel-worker.ts) | 社媒发布、聊天投递、回调和恢复 | [渠道范围](docs/product/channel-hub-integration.md) · [渠道运行手册](docs/engineering/channel-worker.md) |
+
+**采纳后看不到记录**时，用同一工作空间和事件编号核对事件入箱、[跟进记录](apps/server/src/followup/)和成员可见范围。主站可访问时，后台进程仍可能未启用。**发送结果不明**时，先查[邮件队列](docs/technical/outreach-email-queue-redesign.md)或渠道回执，避免重复发送。
+
+[shared](packages/shared/) 维护业务词表和状态，[engine-client](packages/engine-client/) 固定引擎合同，[ops-pg](packages/ops-pg/) 管理运营域访问。[Vben](packages/vben/VENDOR.md) 是第三方框架。
 
 ## 在 Global 工作区开发
 
