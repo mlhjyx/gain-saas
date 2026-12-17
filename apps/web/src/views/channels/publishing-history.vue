@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import type { ChannelAccount, PublishRow, PublishTask } from '#/api/channels';
+import type { BatchStatus, ChannelAccount, PublishRow, PublishTask } from '#/api/channels';
 import type { GainosUserInfo } from '#/api/core/user';
 import type { OptionSummaryChip } from './publish-shared';
 import type { HistoryQuickView } from './use-publish-history';
@@ -71,6 +71,7 @@ const {
   accountFilter,
   actingOn,
   batch,
+  batchError,
   batchId,
   batchLoading,
   detailError,
@@ -243,6 +244,16 @@ function contentTypeLabel(contentType: string) {
     }
   }
 }
+
+const batchTone: Record<BatchStatus, StatusBadge['tone']> = {
+  cancelled: 'neutral',
+  failed: 'danger',
+  partially_succeeded: 'warning',
+  queued: 'info',
+  result_unknown: 'warning',
+  running: 'info',
+  succeeded: 'success',
+};
 
 function taskStatusBadge(task: PublishRow): StatusBadge {
   if (task.deleteState === 'deleting') {
@@ -421,6 +432,7 @@ async function handleReconcile(task: PublishRow) {
 }
 
 function openDeleteModal(task: PublishTask) {
+  if (deleteBusy.value || deleteTarget.value || manualDeleteTarget.value) return;
   deleteModalError.value = '';
   deleteTarget.value = task;
 }
@@ -432,6 +444,7 @@ async function confirmRemoteDelete() {
   deleteModalError.value = '';
   try {
     const updated = await history.deletePost(target.taskId);
+    if (deleteTarget.value?.taskId !== target.taskId) return;
     if (!updated) {
       deleteModalError.value = detailError.value || $t('gainosChannels.errors.retry');
       return;
@@ -451,6 +464,7 @@ async function confirmRemoteDelete() {
 }
 
 function openManualDeleteModal(task: PublishTask) {
+  if (deleteBusy.value || deleteTarget.value || manualDeleteTarget.value) return;
   deleteModalError.value = '';
   manualDeleteTarget.value = task;
 }
@@ -462,6 +476,7 @@ async function confirmManualDelete() {
   deleteModalError.value = '';
   try {
     const updated = await history.setManualDeleted(target.taskId, true);
+    if (manualDeleteTarget.value?.taskId !== target.taskId) return;
     if (!updated) {
       deleteModalError.value = detailError.value || $t('gainosChannels.errors.retry');
       return;
@@ -935,16 +950,17 @@ onMounted(() => {
       @close="history.showBatch(null)"
     >
       <div class="grid gap-3">
+        <Alert v-if="batchError" :message="batchError" type="error" show-icon />
         <Alert v-if="detailError" :message="detailError" type="error" show-icon />
         <p v-if="batchLoading && !batch" role="status" class="m-0 text-sm text-[var(--gs-fg-muted)]">
           {{ $t('gainosChannels.loading') }}
         </p>
         <template v-else-if="batch">
           <div role="status" class="flex flex-wrap items-center gap-2">
-            <GsTag :tone="batch.status === 'succeeded' ? 'success' : batch.status === 'failed' ? 'danger' : 'info'">
+            <GsTag :tone="batchTone[batch.status]">
               {{ $t(`gainosChannels.state.${batch.status}`) }}
             </GsTag>
-            <span v-if="batch.summary.result_unknown">
+            <span v-if="batch.summary.result_unknown" class="text-xs text-[var(--gs-warn-fg)]">
               {{ $t('gainosChannels.history.unknownCount', { count: batch.summary.result_unknown }) }}
             </span>
           </div>
@@ -1006,7 +1022,11 @@ onMounted(() => {
       :cancel-text="$t('gainosChannels.cancel')"
       :ok-button-props="{ danger: true }"
       :confirm-loading="deleteBusy"
-      @cancel="deleteTarget = null"
+      :closable="!deleteBusy"
+      :mask-closable="!deleteBusy"
+      :keyboard="!deleteBusy"
+      :cancel-button-props="{ disabled: deleteBusy }"
+      @cancel="!deleteBusy && (deleteTarget = null)"
       @ok="confirmRemoteDelete"
     >
       <div v-if="deleteTarget" class="grid gap-3">
@@ -1037,10 +1057,16 @@ onMounted(() => {
       :ok-text="$t('gainosChannels.history.manualDeleteConfirm')"
       :cancel-text="$t('gainosChannels.cancel')"
       :confirm-loading="deleteBusy"
-      @cancel="manualDeleteTarget = null"
+      :closable="!deleteBusy"
+      :mask-closable="!deleteBusy"
+      :keyboard="!deleteBusy"
+      :cancel-button-props="{ disabled: deleteBusy }"
+      @cancel="!deleteBusy && (manualDeleteTarget = null)"
       @ok="confirmManualDelete"
     >
       <div v-if="manualDeleteTarget" class="grid gap-3">
+        <strong class="break-words">{{ accountLabel(manualDeleteTarget.channelAccountId) }}</strong>
+        <PublishExcerpt :text="manualDeleteTarget.text || $t('gainosChannels.publishing.noText')" />
         <Alert v-if="deleteModalError" :message="deleteModalError" type="error" show-icon />
         <p class="m-0 text-sm leading-relaxed text-[var(--gs-fg-2)]">
           {{ $t('gainosChannels.history.manualDeleteGuide', { platform: platformLabel(manualDeleteTarget.provider) }) }}
@@ -1290,7 +1316,7 @@ onMounted(() => {
 .ph-card:first-child { border-start-start-radius: 10px; border-start-end-radius: 10px; }
 .ph-card:last-child { border-end-start-radius: 10px; border-end-end-radius: 10px; }
 .ph-card + .ph-card { border-top: 1px solid var(--gs-divider); }
-.ph-card:hover, .ph-card:focus-within { background: var(--gs-bg-soft); }
+.ph-card:hover, .ph-card:focus-within { background: var(--gs-surface-2); }
 
 .ph-card__head {
   display: flex;
@@ -1386,8 +1412,10 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 10px;
+  min-height: 28px;
+  max-width: 100%;
+  flex-wrap: wrap;
+  padding: 4px 10px;
   border: 1px solid var(--gs-border);
   border-radius: 8px;
   background: var(--gs-surface-3);

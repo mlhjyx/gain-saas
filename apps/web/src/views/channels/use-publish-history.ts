@@ -21,6 +21,7 @@ export function usePublishHistory() {
   const pendingFilter = ref(false);
   const batchLoading = ref(false);
   const listError = ref('');
+  const batchError = ref('');
   const detailError = ref('');
   const actingOn = ref<null | string>(null);
 
@@ -110,7 +111,9 @@ export function usePublishHistory() {
       const previousById = new Map(rows.value.map((item) => [item.taskId, item]));
       rows.value = result.items.map((item) => {
         const previous = previousById.get(item.taskId);
-        return previous && previous.resourceVersion > item.resourceVersion ? previous : item;
+        const row = previous && previous.resourceVersion > item.resourceVersion ? previous : item;
+        const latest = previous && (previous.batchVersion ?? 0) > (item.batchVersion ?? 0) ? previous : item;
+        return withBatchStatus(row, latest.batchStatus, latest.batchVersion);
       });
       nextCursor.value = result.nextCursor;
       listError.value = '';
@@ -185,11 +188,14 @@ export function usePublishHistory() {
       if (batchId.value !== id || request !== batchRequest || controller.signal.aborted) return;
       if (!batch.value || batch.value.batchId !== id || result.resourceVersion >= batch.value.resourceVersion) {
         batch.value = result;
+        rows.value = rows.value.map((row) => row.batchId === id
+          ? withBatchStatus(row, result.status, result.resourceVersion)
+          : row);
       }
-      detailError.value = '';
+      batchError.value = '';
     } catch (error) {
       if (controller.signal.aborted || isAbortError(error)) return;
-      if (batchId.value === id && request === batchRequest) detailError.value = channelError(error);
+      if (batchId.value === id && request === batchRequest) batchError.value = channelError(error);
     } finally {
       if (request === batchRequest) {
         batchLoading.value = false;
@@ -215,17 +221,29 @@ export function usePublishHistory() {
     return router.replace({ query });
   }
 
+  // 单个目标的版本与整批版本独立递增，迟到的列表和详情只能更新各自较新的部分。
+  function withBatchStatus(row: PublishTask, status: PublishTask['batchStatus'], version?: number) {
+    if (!status || (version ?? 0) < (row.batchVersion ?? 0)) return row;
+    if (row.batchStatus === status && row.batchVersion === version) return row;
+    return { ...row, batchStatus: status, batchVersion: version };
+  }
+
   function updateRow(task: PublishTask) {
-    rows.value = rows.value.map((row) =>
-      row.taskId === task.taskId && task.resourceVersion >= row.resourceVersion ? task : row,
-    );
+    rows.value = rows.value.map((row) => {
+      if (row.batchId !== task.batchId) return row;
+      const updated = row.taskId === task.taskId && task.resourceVersion >= row.resourceVersion
+        ? { ...task, batchStatus: row.batchStatus, batchVersion: row.batchVersion }
+        : row;
+      return withBatchStatus(updated, task.batchStatus, task.batchVersion);
+    });
   }
 
   function scheduleSseListRefresh() {
-    if (page.value !== 1 || sseRefreshTimer !== null) return;
+    if (sseRefreshTimer !== null) return;
+    const currentPage = page.value;
     sseRefreshTimer = setTimeout(() => {
       sseRefreshTimer = null;
-      if (page.value === 1 && !pendingFilter.value) void load({ background: true });
+      if (page.value === currentPage && !pendingFilter.value) void load({ background: true });
     }, 350);
   }
 
@@ -262,7 +280,7 @@ export function usePublishHistory() {
       if (batchId.value === event.resourceId && event.version > (batch.value?.resourceVersion ?? 0)) {
         void loadBatch({ background: true });
       }
-      if (page.value === 1) scheduleSseListRefresh();
+      if (page.value === 1 || rows.value.some((row) => row.batchId === event.resourceId)) scheduleSseListRefresh();
       return;
     }
     if (event.resourceType === 'publish_task') {
@@ -295,6 +313,7 @@ export function usePublishHistory() {
 
   async function reconcile(taskId: string): Promise<null | PublishTask> {
     if (actingOn.value) return null;
+    const originBatch = batchId.value;
     actingOn.value = taskId;
     detailError.value = '';
     try {
@@ -302,16 +321,17 @@ export function usePublishHistory() {
       updateRow(updated);
       return updated;
     } catch (error) {
-      detailError.value = channelError(error);
+      if (originBatch === batchId.value) detailError.value = channelError(error);
       return null;
     } finally {
+      if (originBatch && originBatch === batchId.value) await loadBatch({ background: true });
       actingOn.value = null;
-      await loadBatch({ background: true });
     }
   }
 
   async function withdraw(taskId: string): Promise<null | PublishTask> {
     if (actingOn.value) return null;
+    const originBatch = batchId.value;
     actingOn.value = taskId;
     detailError.value = '';
     try {
@@ -319,16 +339,17 @@ export function usePublishHistory() {
       updateRow(updated);
       return updated;
     } catch (error) {
-      detailError.value = channelError(error);
+      if (originBatch === batchId.value) detailError.value = channelError(error);
       return null;
     } finally {
+      if (originBatch && originBatch === batchId.value) await loadBatch({ background: true });
       actingOn.value = null;
-      await loadBatch({ background: true });
     }
   }
 
   async function deletePost(taskId: string): Promise<null | PublishTask> {
     if (actingOn.value) return null;
+    const originBatch = batchId.value;
     actingOn.value = taskId;
     detailError.value = '';
     try {
@@ -336,16 +357,17 @@ export function usePublishHistory() {
       updateRow(updated);
       return updated;
     } catch (error) {
-      detailError.value = channelError(error);
+      if (originBatch === batchId.value) detailError.value = channelError(error);
       return null;
     } finally {
+      if (originBatch && originBatch === batchId.value) await loadBatch({ background: true });
       actingOn.value = null;
-      await loadBatch({ background: true });
     }
   }
 
   async function setManualDeleted(taskId: string, deleted: boolean): Promise<null | PublishTask> {
     if (actingOn.value) return null;
+    const originBatch = batchId.value;
     actingOn.value = taskId;
     detailError.value = '';
     try {
@@ -353,11 +375,11 @@ export function usePublishHistory() {
       updateRow(updated);
       return updated;
     } catch (error) {
-      detailError.value = channelError(error);
+      if (originBatch === batchId.value) detailError.value = channelError(error);
       return null;
     } finally {
+      if (originBatch && originBatch === batchId.value) await loadBatch({ background: true });
       actingOn.value = null;
-      await loadBatch({ background: true });
     }
   }
 
@@ -367,6 +389,7 @@ export function usePublishHistory() {
     inFlightBatchId = null;
     batchRequest += 1;
     batch.value = null;
+    batchError.value = '';
     detailError.value = '';
     batchLoading.value = false;
     if (nextId) void loadBatch();
@@ -384,6 +407,7 @@ export function usePublishHistory() {
     accountFilter,
     actingOn,
     batch,
+    batchError,
     batchId,
     batchLoading,
     change,

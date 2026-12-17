@@ -64,7 +64,8 @@ const emit = defineEmits<{
 <style scoped>
 .tools { display: flex; gap: 8px; margin-inline-start: auto; }
 button, select {
-  height: 32px;
+  min-height: 32px;
+  white-space: nowrap;
   padding: 0 8px;
   border: 1px solid var(--gs-border);
   border-radius: 8px;
@@ -77,7 +78,7 @@ button, select {
 .refresh { display: grid; place-items: center; width: 32px; padding: 0; font-size: 16px; }
 button:hover, select:hover { background: var(--gs-surface-2); }
 button:focus-visible, select:focus-visible { outline: 2px solid var(--gs-accent); }
-button[aria-busy="true"] { color: var(--gs-accent); cursor: progress; }
+button[aria-busy="true"] { color: var(--gs-accent-fg); cursor: progress; }
 @media (pointer: coarse) {
   button, select { min-height: 40px; }
   .refresh { width: 40px; }

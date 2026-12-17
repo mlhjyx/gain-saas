@@ -668,7 +668,7 @@ onUnmounted(() => {
 .pd-card:first-child { border-start-start-radius: 10px; border-start-end-radius: 10px; }
 .pd-card:last-child { border-end-start-radius: 10px; border-end-end-radius: 10px; }
 .pd-card + .pd-card { border-top: 1px solid var(--gs-divider); }
-.pd-card:hover, .pd-card:focus-within { background: var(--gs-bg-soft); }
+.pd-card:hover, .pd-card:focus-within { background: var(--gs-surface-2); }
 
 .pd-card__head {
   display: flex;
@@ -690,7 +690,6 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 100%;
   padding: 3px 9px;
   border: 1px solid var(--gs-border);
   border-radius: 9999px;
@@ -698,7 +697,7 @@ onUnmounted(() => {
   font-size: 12px;
   font-weight: 500;
   color: var(--gs-fg);
-  max-width: 210px;
+  max-width: min(210px, 100%);
 }
 
 .pd-target-chip.is-unavailable {
@@ -755,6 +754,8 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
+.pd-card__body { container-type: inline-size; min-width: 0; }
+
 .pd-body-grid {
   display: grid;
   gap: 12px;
@@ -806,6 +807,7 @@ onUnmounted(() => {
 }
 
 .pd-thumbs {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
