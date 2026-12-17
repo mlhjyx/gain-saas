@@ -182,6 +182,10 @@ async function searchEarlier() {
       }
       if (!trimmedMessageSearch.value || filteredMessages.value.some((m) => !known.has(m.id))) return;
     }
+  } catch {
+    if (generation === searchGeneration) {
+      historyError.value = '更早消息读取失败，请重试。已选消息仍保留。';
+    }
   } finally {
     if (generation === searchGeneration) searchingHistory.value = false;
   }

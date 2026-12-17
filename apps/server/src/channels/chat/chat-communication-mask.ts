@@ -32,14 +32,14 @@ export function chatTranslationCacheDigest(rawDigest: string): string {
 export function sanitizeChatForModel(value: string): string {
   return value
     .replace(
-      /<(script|style|head|title|iframe|object|noscript|svg|math)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+      /<(script|style|head|title|iframe|object|noscript|svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/gi,
       ' ',
     )
     .replace(/<([\w.+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,})>/gi, '$1')
     .replace(/<\/?[a-z][^<>]*>/gi, ' ')
     .replace(/(?:https?:\/\/|www\.|ftp:\/\/|ftps:\/\/|ws:\/\/|wss:\/\/|data:|cid:|file:\/\/)[^\s<>]+/gi, ' ')
     .replace(
-      /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|RSA|EC|DSA|OPENSSH)[A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*-----|$)/g,
+      /-----BEGIN [A-Z0-9 ]{0,48}(?:PRIVATE KEY|CERTIFICATE|RSA|EC|DSA|OPENSSH)[A-Z0-9 ]{0,48}-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,64}-----|$)/g,
       ' ',
     )
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, ' ')

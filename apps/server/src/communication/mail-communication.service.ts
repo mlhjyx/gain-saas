@@ -273,17 +273,39 @@ function stripLeadingHtmlQuote(rawHtml: string): string {
       /\bid=(["']?)(?:x_)?(divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)\1/gi,
       'id="$2"',
     );
-  const wrapperMatch =
-    /^(?:\s|<(?:div|p|span|br)\b[^>]*\/?>)*(?:(?:hi|hello|dear)[,!]?\s*(?:<br\s*\/?>|<\/(?:div|p|span)>)*)?<div\b[^>]*\bclass="gmail_quote"[^>]*>([\s\S]*?)<\/blockquote\s*>\s*<\/div\s*>/iu.exec(
-      normalized,
-    );
-  if (wrapperMatch) {
-    const inner = wrapperMatch[1]!;
-    const bqOpens = inner.match(/<blockquote\b/giu)?.length ?? 0;
-    const tail = normalized.slice(wrapperMatch[0].length);
-    if (bqOpens === 1 && !/<\/blockquote\s*>/iu.test(inner) && !/<blockquote\b/iu.test(tail)) {
-      if (htmlReplyToText(tail).trim()) return tail;
+  // Advance through leading layout tags once. Never revisit a prefix when
+  // a forwarded message has no matching wrapper or closing blockquote.
+  const prefixTag = /<(?:div|p|span|br)\b[^<>]*>/iy;
+  const whitespace = /\s*/y;
+  let offset = 0;
+  let greeted = false;
+  while (offset < normalized.length) {
+    whitespace.lastIndex = offset;
+    whitespace.exec(normalized);
+    offset = whitespace.lastIndex;
+    prefixTag.lastIndex = offset;
+    const tag = prefixTag.exec(normalized);
+    if (!tag) {
+      if (greeted) break;
+      const greeting = /(?:hi|hello|dear)\b[,!]?\s*(?:<\/(?:div|p|span)>|<br\s*\/?>)*/iy;
+      greeting.lastIndex = offset;
+      if (!greeting.test(normalized)) break;
+      greeted = true;
+      offset = greeting.lastIndex;
+      continue;
     }
+    offset = prefixTag.lastIndex;
+    if (!/^<div\b/i.test(tag[0]) || !/\bclass="gmail_quote"/i.test(tag[0])) continue;
+    const end = /<\/blockquote\s*>\s*<\/div\s*>/ig;
+    end.lastIndex = offset;
+    const close = end.exec(normalized);
+    if (!close) break;
+    const inner = normalized.slice(offset, close.index);
+    const tail = normalized.slice(end.lastIndex);
+    if ((inner.match(/<blockquote\b/gi)?.length ?? 0) === 1 &&
+        !/<\/blockquote\s*>/i.test(inner) && !/<blockquote\b/i.test(tail) &&
+        htmlReplyToText(tail).trim()) return tail;
+    break;
   }
   return normalized.replace(
     /\bclass=(["']?)([^"'>]*\b(?:x_)?gmail_attr\b[^"'>]*)\1/gi,
@@ -295,13 +317,13 @@ function readable(format: string, raw: string) {
   const html = format === "html";
   // Keep quoted paragraphs for translation. Only the second pass may remove historical text.
   const safe = raw.replace(
-    /<(script|style|head|title|iframe|object|noscript|svg|math)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+    /<(script|style|head|title|iframe|object|noscript|svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/gi,
     " ",
   );
   const body = html
     ? htmlReplyToText(
         safe
-          .replace(/<\/?blockquote\b[^>]*>/gi, "<br>")
+          .replace(/<\/?blockquote\b[^<>]*>/gi, "<br>")
           .replace(/\s(?:class|id)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ""),
       )
     : raw;
@@ -318,13 +340,13 @@ function readable(format: string, raw: string) {
 function sanitizeForModel(value: string) {
   return value
     .replace(
-      /<(script|style|head|title|iframe|object|noscript|svg|math)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+      /<(script|style|head|title|iframe|object|noscript|svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/gi,
       " ",
     )
     .replace(/<([\w.+-]{1,64}@[\w.-]{1,255})>/gi, "$1")
     .replace(/<\/?[a-z][^<>]*>/gi, " ")
     .replace(/(?:https?:\/\/|www\.|ftp:\/\/|data:|cid:)[^\s<>]+/gi, " ")
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, " ")
+    .replace(/-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----|$)/g, " ")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, " ")
     .replace(
       /\b(?:(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g,
