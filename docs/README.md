@@ -22,6 +22,7 @@
 ## 前端发布与界面规范
 
 - 改页面前读 [界面准则](engineering/ui-design-guidelines.md) 和 [组件与布局](engineering/ui-design-system.md)。
+- 新建和重构业务页面时按 [业务页面 UI 与交互规范](engineering/ui-page-patterns.md) 选择布局、组合控件、设计反馈并验收。
 - 预览登录失败、页面走错 API 或需回退时查 [前端发布与回退](engineering/frontend-release-rollback.md)。核对静态产物和服务端各自版本。
 
 ## 采购与跟进
