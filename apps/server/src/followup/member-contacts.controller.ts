@@ -101,7 +101,7 @@ function assignmentRequired(): never {
   throw new ForbiddenException({
     error: {
       code: 'LEAD_ASSIGNMENT_REQUIRED',
-      message: '该线索已分配给其他成员负责，决策人公开职务、来源与联系人查找请求仅负责人和管理员可用',
+      message: '该线索已分配给其他成员负责，联系人公开职务、来源与联系人查找请求仅负责人和管理员可用',
     },
   });
 }
@@ -451,7 +451,7 @@ export class MemberContactsController {
             userId,
             type: CONTACT_LOOKUP_REQUEST_NOTIFICATION,
             refId: leadId,
-            title: `成员提交了「${label}」的联系人查找授权请求，请前往决策人面板审批`,
+            title: `成员提交了「${label}」的联系人查找授权请求，请前往联系人面板审批`,
             titleEn: `A member requested paid contact lookup approval for ${label}.`,
           })),
         });

@@ -8568,6 +8568,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "画像版本、状态或激活条件已变化"
           }
         },
         "security": [
@@ -28993,6 +28996,12 @@
       "ActivateIcpDto": {
         "type": "object",
         "properties": {
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "激活时用户看到的画像版本"
+          },
           "keepExistingActive": {
             "type": "boolean",
             "default": false,

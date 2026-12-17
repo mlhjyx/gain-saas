@@ -2785,7 +2785,8 @@ onMounted(async () => {
 }
 
 .oq__search {
-  width: 240px;
+  width: 100%;
+  flex: 1 1 180px;
 }
 
 .oq__action-bar {
@@ -3108,10 +3109,7 @@ onMounted(async () => {
   padding-left: 24px;
 }
 
-@container (max-width: 760px) {
-  .oq__search {
-    width: 100%;
-    flex: 1 1 180px;
-  }
+@container (min-width: 761px) {
+  .oq__search { width: 240px; flex: 0 1 auto; }
 }
 </style>

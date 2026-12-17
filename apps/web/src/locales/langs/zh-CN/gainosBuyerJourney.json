@@ -39,6 +39,8 @@
     "listSeparator": "、"
   },
   "sourcing": {
+    "finishingStop": "正在停止，已完成的结果会保留",
+    "supplementingContacts": "正在补充联系人，已有名单可查看",
     "title": "寻源记录",
     "recentRuns": "最近运行",
     "historyError": "最近运行读取失败",
@@ -54,6 +56,11 @@
     "noTasks": "还没有任务",
     "planError": "寻源方案读取失败",
     "planMissing": "找不到该版本的寻源方案",
+    "taskFallback": "获客任务",
+    "planConflict": "方案已更新，本次确认未生效",
+    "planDifference": "你确认的是 {before}，当前为 {after}。",
+    "reviewUpdatedPlan": "请核对下方更新后的方案，再决定下一步。",
+    "planConflictUnavailable": "方案已变更，暂时无法读取新版本。请重试。",
     "thisPlanManaged": "在任务中查看历史运行",
     "planFilters": "方案采用的市场",
     "planFiltersUnknown": "此版本未记录明确的市场范围",

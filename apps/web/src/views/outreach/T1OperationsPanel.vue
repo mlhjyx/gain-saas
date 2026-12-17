@@ -879,10 +879,10 @@ onMounted(() => {
 .t1-card-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--gs-divider); border-radius: 10px; background: var(--gs-surface); min-width: 0; overflow-wrap: anywhere; }
 .t1-domain-box { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--gs-divider); border-radius: 10px; background: var(--gs-surface); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .t1-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.t1-seq-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
-.t1-seq-span2 { grid-column: span 2; }
-@container (max-width: 720px) {
-  .t1-seq-form { grid-template-columns: minmax(0, 1fr); }
-  .t1-seq-span2 { grid-column: span 1; }
+.t1-seq-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.t1-seq-span2 { grid-column: span 1; }
+@container (min-width: 721px) {
+  .t1-seq-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .t1-seq-span2 { grid-column: span 2; }
 }
 </style>

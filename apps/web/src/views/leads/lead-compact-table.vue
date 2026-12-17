@@ -430,7 +430,7 @@ const rows = computed<RowModel[]>(() =>
 .lt-table {
   width: 100%;
   border-collapse: collapse;
-  table-layout: fixed;
+  table-layout: auto;
   font-size: 13px;
 }
 
@@ -468,11 +468,11 @@ const rows = computed<RowModel[]>(() =>
 
 .lt-col-company {
   width: auto;
-  min-width: 220px;
+  min-width: 160px;
 }
 
 .lt-col-score {
-  width: 118px;
+  width: auto;
 }
 
 .lt-col-dims {
@@ -484,7 +484,7 @@ const rows = computed<RowModel[]>(() =>
 }
 
 .lt-col-actions {
-  width: 168px;
+  width: auto;
   text-align: right !important;
 }
 
@@ -834,30 +834,18 @@ const rows = computed<RowModel[]>(() =>
 }
 
 /* 窄容器自适应：隐藏次级列，避免移动端/平板挤压 */
-@container (max-width: 820px) {
-  .lt-col-dims {
-    display: none;
-  }
+.lt-col-dims, .lt-col-status, .lt-verified { display: none; }
+
+@container (min-width: 641px) {
+  .lt-table { table-layout: fixed; }
+  .lt-col-status { display: table-cell; }
+  .lt-col-company { min-width: 220px; }
+  .lt-col-score { width: 118px; }
+  .lt-col-actions { width: 168px; }
+  .lt-verified { display: inline; }
 }
 
-@container (max-width: 640px) {
-  .lt-table {
-    table-layout: auto;
-  }
-  .lt-col-status {
-    display: none;
-  }
-  .lt-col-company {
-    min-width: 160px;
-  }
-  .lt-col-score {
-    width: auto;
-  }
-  .lt-col-actions {
-    width: auto;
-  }
-  .lt-verified {
-    display: none;
-  }
+@container (min-width: 821px) {
+  .lt-col-dims { display: table-cell; }
 }
 </style>

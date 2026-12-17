@@ -43,20 +43,37 @@ export function useDiscoveryIntent() {
     if (!context?.user.id || !context.workspace.id) throw new Error('Workspace identity unavailable');
     return prefix + context.user.id + ':' + context.workspace.id + ':';
   }
-  async function start(taskId: string, planId: string) {
+  // Do not generate anything on page load. Only an explicit retry for the
+  // same actor, workspace and profile revision may reuse an unacknowledged ID.
+  async function generation(profileId: string, version: number) {
+    const key = (await namespace()) + 'generate:' + profileId + ':' + version;
+    const stored = sessionStorage.getItem(key);
+    const attemptId = stored && uuid.test(stored) ? stored : mintAttemptId();
+    sessionStorage.setItem(key, attemptId);
+    return {
+      attemptId,
+      finish() {
+        if (sessionStorage.getItem(key) === attemptId) sessionStorage.removeItem(key);
+      },
+    };
+  }
+  async function start(taskId: string, planId: string, isCurrent: () => boolean = () => true) {
     const key = await namespace() + taskId + ':' + planId;
     async function allocate() {
+      if (!isCurrent()) throw new Error('Selection changed');
       let intent = read(key);
       if (intent) {
         // Resolve the original actor's key even if the browser lost the SaaS response or the row left the recent list.
         const original = await gainosApi.taskIntent(taskId, intent.attemptId);
         if (original && finishedIntent(original)) intent = null;
       }
+      if (!isCurrent()) throw new Error('Selection changed');
       intent ??= { attemptId: mintAttemptId() };
       localStorage.setItem(key, JSON.stringify(intent));
       return intent;
     }
     const intent = navigator.locks ? await navigator.locks.request(key, allocate) : await allocate();
+    if (!isCurrent()) throw new Error('Selection changed');
     let result;
     try {
       result = await gainosApi.startAcquisitionTaskRun(taskId, planId, intent.attemptId);
@@ -99,7 +116,7 @@ export function useDiscoveryIntent() {
     }
     return saved;
   }
-  return { start, savedHandles, settle(key: string, id: string) {
+  return { generation, start, savedHandles, settle(key: string, id: string) {
     if (read(key)?.taskRunId === id) localStorage.removeItem(key);
   } };
 }

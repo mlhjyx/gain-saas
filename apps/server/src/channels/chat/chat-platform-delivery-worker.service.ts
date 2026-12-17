@@ -40,7 +40,7 @@ type DownloadedDeliveryAttachment = {
   filename: string;
   mimeType: string;
   sha256: string;
-  dataBase64: string;
+  bytes: Buffer;
 };
 
 @Injectable()
@@ -253,6 +253,7 @@ export class ChatPlatformDeliveryWorkerService {
           expectedBodyText: verifiedContent,
           target: commandContentPurpose(upstream.verified_command_id, delivery.conversation_id, resolved),
           attachmentsMeta: attachmentSha256s,
+          attachments,
           attachmentSha256s,
           quoteVersionId: upstream.verified_quote_version_id,
           quoteDispatchId: upstream.verified_quote_dispatch_id,
@@ -356,7 +357,7 @@ export class ChatPlatformDeliveryWorkerService {
           attachments: attachments.map((att) => ({
             filename: att.filename,
             mimeType: att.mimeType,
-            dataBase64: att.dataBase64,
+            dataBase64: att.bytes.toString('base64'),
           })),
         });
       } catch {
@@ -641,7 +642,7 @@ export class ChatPlatformDeliveryWorkerService {
         filename: finalFilename,
         mimeType: inspected.mimeType,
         sha256,
-        dataBase64: fetched.bytes.toString('base64'),
+        bytes: fetched.bytes,
       };
     }
 

@@ -186,7 +186,7 @@ export class ChatHooksService {
       rawSenders,
       identity.phoneDigits,
     );
-    return { eligible: Boolean(existingConv) };
+    return { eligible: existingConv !== 'conflict' && Boolean(existingConv?.id) };
   }
 
   async handlePersonalWhatsapp(raw: Buffer, headers: RawHeaders): Promise<HookResult> {
@@ -247,7 +247,10 @@ export class ChatHooksService {
           rawSenders,
           identity.phoneDigits,
         );
-        if (!existingConv) {
+        if (existingConv === 'conflict') {
+          return { status: 'ignored', code: 'CHAT_PEER_ALIAS_CONFLICT' };
+        }
+        if (!existingConv?.id) {
           return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
         }
       }
@@ -662,7 +665,8 @@ export class ChatHooksService {
       rawSenders,
       identity.phoneDigits,
     );
-    if (!existingConv) {
+    if (existingConv === 'conflict') throw new Error('CHAT_PEER_ALIAS_CONFLICT');
+    if (!existingConv?.id) {
       return { status: 'ignored', code: 'OUTSIDE_BUSINESS_CONVERSATION' };
     }
 
@@ -884,7 +888,6 @@ export class ChatHooksService {
       : null;
     const contactDisplayName = pushName ?? identity.maskedIdentifier ?? identity.stableShortCode;
 
-    const context = await this.chat.accountChatContext(workspaceId);
     const sourceId = stableSourceId ?? idempotencyKey;
 
     // 优先通过多标识别名表定位同对端已有会话（合并 PN/LID），避免同一客户拆成两条会话。
@@ -894,8 +897,18 @@ export class ChatHooksService {
       identity.aliases,
       rawSenders,
       identity.phoneDigits,
+      true,
     );
 
+    // 已领取的入站回执在冲突时保留密文供重放，不能按未命中另建或改写上游会话。
+    if (aliasMatchedConv === 'conflict') throw new Error('CHAT_PEER_ALIAS_CONFLICT');
+    const existingPersonal = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
+    if (aliasMatchedConv && existingPersonal
+      && aliasMatchedConv.chatwoot_conversation_id !== existingPersonal.chatwoot_conversation_id) {
+      throw new Error('CHAT_PEER_ALIAS_CONFLICT');
+    }
+
+    const context = await this.chat.accountChatContext(workspaceId);
     const contacts = await client.searchContacts(context.accountId, context.token, sender);
     let contactId = contacts.find((contact) => contact.identifier === sender)?.id;
     if (!Number.isSafeInteger(contactId) || (contactId as number) <= 0) {
@@ -905,7 +918,6 @@ export class ChatHooksService {
       });
     }
 
-    const existingPersonal = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
     let conversationId = aliasMatchedConv
       ? Number(aliasMatchedConv.chatwoot_conversation_id)
       : existingPersonal

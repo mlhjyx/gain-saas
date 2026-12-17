@@ -63,7 +63,15 @@ export interface State {
   expires: number;
   digest: string | null;
   reasonCode: string | null;
-  attempt?: { requestId: string; envelope: Envelope; inboundId?: string };
+  attempt?: {
+    requestId: string;
+    envelope: Envelope;
+    inboundId?: string;
+    phase?: "issued" | "queued" | "reserved" | "settled";
+    owner?: string;
+    /** Only in the encrypted snapshot, never in the draft, approval or response. */
+    claimToken?: string;
+  };
   editReceipts?: Record<string, { fingerprint: string; view: View }>;
 }
 export interface View {
@@ -72,7 +80,7 @@ export interface View {
   to: string | null;
   defaultSubject: string | null;
   draft: State["draft"] | null;
-  status: State["status"] | null;
+  status: State["status"] | "QUEUED" | null;
   reasonCode: string | null;
   approvalId: string | null;
   sendId: string | null;
@@ -100,6 +108,15 @@ export const REQUIRED_PROOFS = [
   "workspace",
   "handoff",
 ] as const;
+export interface InboundArchive {
+  /** Direct parent first, then distinct References in the parser's newest-first order. */
+  candidates: readonly string[];
+  replyId: string;
+  folder: string;
+  uid: number;
+  uidValidity: string;
+}
+
 export interface ManualReplyStub {
   mode: "stub";
   prove(
@@ -115,5 +132,5 @@ export interface ManualReplyStub {
   ): Promise<null | Pick<
     Envelope,
     "workspaceId" | "mailboxId" | "messageId" | "inReplyTo" | "from" | "to"
-  >>;
+  > & { archive?: InboundArchive }>;
 }

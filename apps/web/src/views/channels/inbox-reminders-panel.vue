@@ -328,27 +328,25 @@ defineExpose({
     </div>
 
     <div class="irp__filters">
-      <div class="irp__seg" role="tablist" aria-label="提醒范围">
-        <button
-          type="button"
+      <div class="inline-flex flex-wrap gap-1" role="tablist" aria-label="提醒范围">
+        <Button
           role="tab"
-          class="irp__seg-btn"
-          :class="{ 'is-active': scope === 'current' }"
+          size="small"
+          :type="scope === 'current' ? 'primary' : 'default'"
           :aria-selected="scope === 'current'"
           @click="scope = 'current'"
         >
           当前会话
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
           role="tab"
-          class="irp__seg-btn"
-          :class="{ 'is-active': scope === 'all' }"
+          size="small"
+          :type="scope === 'all' ? 'primary' : 'default'"
           :aria-selected="scope === 'all'"
           @click="scope = 'all'"
         >
           全部会话
-        </button>
+        </Button>
       </div>
       <Select
         v-model:value="statusFilter"
@@ -439,50 +437,48 @@ defineExpose({
         </div>
 
         <div class="irp__actions">
-          <button
+          <Button
             v-if="item.status === 'open'"
-            type="button"
-            class="irp__act irp__act--primary"
+            size="small"
+            type="primary"
             :disabled="busyId === item.id"
             @click="updateStatus(item, 'done')"
           >
             完成
-          </button>
-          <button
+          </Button>
+          <Button
             v-if="item.status === 'open'"
-            type="button"
-            class="irp__act"
+            size="small"
             :disabled="busyId === item.id"
             @click="openReschedule(item)"
           >
             改期
-          </button>
-          <button
+          </Button>
+          <Button
             v-if="item.status === 'open'"
-            type="button"
-            class="irp__act irp__act--danger"
+            size="small"
+            danger
             :disabled="busyId === item.id"
             @click="updateStatus(item, 'cancelled')"
           >
             取消
-          </button>
-          <button
+          </Button>
+          <Button
             v-else
-            type="button"
-            class="irp__act irp__act--primary"
+            size="small"
+            type="primary"
             :disabled="busyId === item.id"
             @click="updateStatus(item, 'open')"
           >
             重新打开
-          </button>
-          <button
+          </Button>
+          <Button
             v-if="scope === 'all' && item.conversationId !== conversationId"
-            type="button"
-            class="irp__act"
+            size="small"
             @click="emit('openConversation', item.conversationId)"
           >
             打开会话
-          </button>
+          </Button>
         </div>
       </article>
     </div>
@@ -513,10 +509,9 @@ defineExpose({
         </div>
         <label class="grid gap-1 text-sm">
           <span class="font-medium">提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
-          <input
-            v-model="createDueLocal"
+          <Input
+            v-model:value="createDueLocal"
             type="datetime-local"
-            class="rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-3 py-1.5 text-sm"
             :disabled="createSaving"
           />
         </label>
@@ -571,10 +566,9 @@ defineExpose({
         </div>
         <label class="grid gap-1 text-sm">
           <span class="font-medium">新的提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
-          <input
-            v-model="rescheduleDueLocal"
+          <Input
+            v-model:value="rescheduleDueLocal"
             type="datetime-local"
-            class="rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-3 py-1.5 text-sm"
             :disabled="rescheduleSaving"
           />
         </label>
@@ -666,36 +660,6 @@ defineExpose({
   gap: 8px;
 }
 
-.irp__seg {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: 9999px;
-  background: var(--gs-surface-2);
-  border: 1px solid var(--gs-border);
-}
-
-.irp__seg-btn {
-  border: 0;
-  background: transparent;
-  padding: 3px 10px;
-  border-radius: 9999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--gs-fg-muted);
-  cursor: pointer;
-  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), color 150ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.irp__seg-btn.is-active {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-}
-
-.irp__seg-btn:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 1px;
-}
-
 .irp__hint {
   margin: 0;
   font-size: 12px;
@@ -776,49 +740,6 @@ defineExpose({
   padding-top: 2px;
 }
 
-.irp__act {
-  border: 0;
-  background: transparent;
-  padding: 4px 10px;
-  border-radius: 9999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--gs-fg-2);
-  cursor: pointer;
-  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), color 150ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.irp__act:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--gs-fg) 6%, transparent);
-  color: var(--gs-fg);
-}
-
-.irp__act--primary {
-  color: var(--gs-accent-fg);
-}
-
-.irp__act--primary:hover:not(:disabled) {
-  background: var(--gs-accent-soft);
-}
-
-.irp__act--danger {
-  color: var(--gs-danger-fg);
-}
-
-.irp__act--danger:hover:not(:disabled) {
-  background: var(--gs-danger-bg);
-}
-
-.irp__act:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.irp__act:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 1px;
-}
-
 .irp__empty {
   padding: 20px 14px;
   border-radius: 14px;
@@ -829,9 +750,7 @@ defineExpose({
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .irp__seg-btn,
-  .irp__card,
-  .irp__act {
+  .irp__card {
     transition: none;
   }
 }

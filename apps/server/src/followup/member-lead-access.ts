@@ -366,7 +366,7 @@ export async function applyMemberLeadPackageAccess(
     ...envelope,
     data: {
       ...pkg,
-      company_channels: sanitizedCompanyChannels,
+      ...(pkg.company_channels === undefined ? {} : { company_channels: sanitizedCompanyChannels }),
       ...(nextQualifiedDelivery ? { qualifiedDelivery: nextQualifiedDelivery } : {}),
       memberContactAccess: {
         assigned: assignment.assigned,

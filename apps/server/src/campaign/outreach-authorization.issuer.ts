@@ -13,6 +13,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
+  hashJson,
   hashOutreachAudience,
   hashOutreachDraftSet,
   hashOutreachDrafts,
@@ -21,6 +22,8 @@ import { requireOutreachUser } from '../outreach/outreach-actor.js';
 import { lockOutreachBatch } from '../outreach/outreach-dispatch-lock.js';
 import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { CampaignTokenSigner } from './campaign-token.signer.js';
+import { manualReplyFreezeDigest } from '../outreach/manual-reply-digest.js';
+import type { State as ManualReplyState } from '../outreach/manual-reply.types.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -63,6 +66,34 @@ function notFound(): never {
  */
 @Injectable()
 export class OutreachAuthorizationIssuer {
+  /** Non-JWT lab grant. Never call the campaign signer or expose a real send action. */
+  static manualReplyGrant(
+    actor: OutreachIssuerTenant,
+    s: ManualReplyState,
+    link: { batchId: string; draftId: string; approvalId: string; authorizationId: string },
+  ) {
+    const digest = manualReplyFreezeDigest(actor.workspaceId, s);
+    if (actor.role !== 'admin' || !s.attempt || s.status !== 'UNCONFIRMED' ||
+        (s.attempt.owner !== undefined && s.attempt.owner !== actor.userId) ||
+        !s.approvalId || s.approvalId !== link.approvalId || s.digest !== digest ||
+        !Number.isSafeInteger(s.expires) || s.expires <= Date.now()) {
+      conflict('MANUAL_REPLY_CONFLICT', '请重新核对人工回信授权');
+    }
+    const { requestId, envelope } = s.attempt;
+    return {
+      planHash: digest,
+      token: 'manual-reply-lab/' + link.authorizationId,
+      scope: {
+        schemaVersion: 'manual-reply/v1', mode: 'stub', workspaceId: actor.workspaceId,
+        actorId: actor.userId, replyId: s.source.replyId, version: s.draft.version, requestId,
+        sendId: envelope.sendId, mailboxId: s.source.mailboxId, contentHash: digest,
+        headersHash: hashJson([envelope.messageId, envelope.inReplyTo, envelope.references]),
+        batchId: link.batchId, draftId: link.draftId, approvalId: link.approvalId,
+        authorizationId: link.authorizationId, expires: s.expires,
+      },
+    };
+  }
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly signer: CampaignTokenSigner,

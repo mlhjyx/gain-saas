@@ -4,6 +4,7 @@ import type { Actor } from '../communication/communication-client.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { ManualReplyDispatch } from './manual-reply-dispatch.js';
 import { manualReplyHeadersDetailed, singleAddress, type ManualReplyHeaders } from './manual-reply-headers.js';
 import { ManualReplyImapReader, OutreachImapPoller, type ReplyOriginal } from './outreach-imap.poller.js';
 import { OUTREACH_PII_PURPOSE as purpose } from './outreach-pii.constants.js';
@@ -20,6 +21,7 @@ export type ManualReplySourceResult =
 
 type Evidence = {
   userId: string;
+  scope: 'ordinary' | 'active' | 'historical';
   threadId: string;
   imapMailbox: string;
   identity: ReplyOriginal['identity'];
@@ -62,28 +64,54 @@ export class ManualReplySourceService {
     return result.source;
   }
 
-  async resolveDetailed(actor: Actor, replyId: string): Promise<ManualReplySourceResult> {
+  async resolveDetailed(actor: Actor, replyId: string, historical = false): Promise<ManualReplySourceResult> {
     if (!humanAdmin(actor) || !this.reader) return { source: null, reason: 'SOURCE_UNVERIFIED' };
     try {
       const original = await this.poller.readReplyOriginal(actor.workspaceId, replyId, this.reader);
       if (!original) {
         return { source: null, reason: await this.diagnoseUnavailable(actor.workspaceId, replyId) };
       }
+      if (original.identity.workspaceId !== actor.workspaceId || original.identity.replyId !== replyId) {
+        return { source: null, reason: 'SOURCE_CHANGED' };
+      }
       const headers = manualReplyHeadersDetailed(original.parsed);
       if ('reason' in headers) return { source: null, reason: headers.reason };
       const from = singleAddress(original.address);
       if (!from) return { source: null, reason: 'MAILBOX_MISMATCH' };
       if (from === headers.to) return { source: null, reason: 'RECIPIENT_MISMATCH' };
-      const proof = {
+      const proof: Evidence = {
         headers, from, identity: original.identity, userId: actor.userId,
+        scope: historical ? 'historical' : process.env.COMMUNICATION_MAIL_LAB === '1' ? 'active' : 'ordinary',
         threadId: original.threadId, imapMailbox: original.imapMailbox,
       };
-      const result = await this.prisma.withWorkspace(actor.workspaceId, tx => this.verify(tx, proof));
+      const result = await this.prisma.withWorkspace(actor.workspaceId, tx =>
+        this.withReadScope(tx, actor, proof, () => this.verify(tx, proof)));
       if ('reason' in result) return { source: null, reason: result.reason };
       this.evidence.set(result, proof);
       return { source: result };
     } catch {
       return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    }
+  }
+
+  // resolveDetailed runs after the session precheck has committed. Reuse the
+  // same lab gates here and when loopback re-locks the source in another tx.
+  private async withReadScope<T>(
+    tx: Prisma.TransactionClient, actor: Actor, proof: Evidence, read: () => Promise<T>,
+  ): Promise<T> {
+    if (proof.scope === 'ordinary') return read();
+    const [before] = await tx.$queryRaw<{ scope: string; zone: string }[]>`
+      SELECT coalesce(current_setting('app.manual_reply_workspace', true), '') AS scope,
+             current_setting('TimeZone') AS zone`;
+    try {
+      await new ManualReplyDispatch(this.prisma, this.crypto).authorize(tx, actor, proof.scope === 'historical');
+      return await read();
+    } finally {
+      // A nested withWorkspace reuses its caller's transaction. Do not leave
+      // manual rows visible or clear a surrounding dispatch's existing scope.
+      await tx.$queryRaw`
+        SELECT set_config('app.manual_reply_workspace', ${before.scope}, true),
+               set_config('TimeZone', ${before.zone}, true)`;
     }
   }
 
@@ -98,7 +126,14 @@ export class ManualReplySourceService {
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const proof = this.evidence.get(source);
     if (!proof || !humanAdmin(actor) || proof.userId !== actor.userId ||
+        (proof.scope !== 'historical' && (proof.scope === 'active') !== (process.env.COMMUNICATION_MAIL_LAB === '1')) ||
         proof.identity.workspaceId !== actor.workspaceId) return { ok: false, reason: 'SOURCE_UNVERIFIED' };
+    return this.withReadScope(tx, actor, proof, () => this.lockAndVerify(tx, source, proof));
+  }
+
+  private async lockAndVerify(
+    tx: Prisma.TransactionClient, source: ManualReplySource, proof: Evidence,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const { workspaceId, id, replyId, mailboxId } = proof.identity;
     // The application cannot UPDATE followup_thread, so FOR SHARE on t would fail.
     // Deleting the thread cascades to m, whose row lock protects the binding through commit.
@@ -195,15 +230,18 @@ export class ManualReplySourceService {
         m.referenceKeys.length !== expectedRefs.length ||
         m.referenceKeys.some((key, index) => !matchesKey(expectedRefs[index], key))) return { reason: 'REFERENCE_MISMATCH' };
 
-    // 与普通入站不同，近端记录冲突或交接依据不足时不能退回更远的引用。
+    // 从原件确定父信。优先 In-Reply-To，否则用 References 的末项。
+    // 近端记录可能被行级权限隐藏，不能改用更早的可见发件。
+    const nearest = expectedRefs[0];
+    if (!nearest) return { reason: 'PARENT_UNVERIFIABLE' };
     const rows = await tx.outreachSend.findMany({
-      where: { workspaceId, messageId: { in: expectedRefs } },
+      where: { workspaceId, messageId: { in: [nearest] } },
+      take: 2,
       select: { id: true, draftId: true, batchId: true, messageId: true, recipientEmail: true,
         mailboxAddress: true, deliveryState: true, status: true },
     });
-    const nearest = expectedRefs.find(id => rows.some(row => row.messageId === id));
-    if (!nearest) return { reason: 'PARENT_UNVERIFIABLE' };
     const matches = rows.filter(row => row.messageId === nearest);
+    if (matches.length === 0) return { reason: 'PARENT_UNVERIFIABLE' };
     if (matches.length !== 1) return { reason: 'SEND_AMBIGUOUS' };
     const send = matches[0];
     if (singleAddress(send.mailboxAddress) !== from) return { reason: 'MAILBOX_MISMATCH' };

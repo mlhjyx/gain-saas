@@ -235,7 +235,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
       sendBlocked: true,
       summary:
         input.kind === 'BOUNCE'
-          ? '该邮箱退信，已自动停止当前跟进；请核验新决策人邮箱后再联系。'
+          ? '该邮箱退信，已自动停止当前跟进；请核验新联系人邮箱后再联系。'
           : input.recipientReview
             ? '该地址有待核或已确认的拒联记录，暂停营销邮件。请由管理员核对原信和当前状态。'
             : '买家退订或投诉，请核对当前停联状态，勿继续发送推广邮件。',

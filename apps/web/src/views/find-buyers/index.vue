@@ -19,7 +19,7 @@ import type {
   TaskRunView,
 } from '#/api/gainos';
 
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import {
@@ -145,6 +145,7 @@ const runLoading = ref(false);
 const runError = ref<LoadError | null>(null);
 const recentRun = ref<(TaskRunView & { taskId?: string }) | null>(null);
 const runHasResults = ref(false);
+let listVersion = 0;
 let detailVersion = 0;
 let sourcingVersion = 0;
 
@@ -450,9 +451,15 @@ function canActivate(icp: Icp): boolean {
 }
 /** 静默刷新 ICP 列表：规则增删会改变卡片的规则数/版本号，不闪 loading。 */
 async function refreshIcpList(): Promise<void> {
+  if (loading.value) return;
+  const seq = ++listVersion;
+  const detail = detailVersion;
   try {
     const icpData = await gainosApi.icps();
-    icps.value = Array.isArray(icpData) ? icpData : [];
+    if (seq !== listVersion || detail !== detailVersion || !Array.isArray(icpData)) return;
+    const current = selected.value;
+    if (current && icpData.some((item) => item.id === current.id && item.version < current.version)) return;
+    icps.value = icpData;
   } catch {
     /* 列表刷新失败不打断弹窗流程，下次进页会重新加载 */
   }
@@ -465,27 +472,28 @@ function parseRuleValue(text: string): unknown {
 }
 
 function requestedProfile(): Icp | undefined {
-  const id = queryValue(route.query.icp);
-  return icps.value.find((item) => item.id === id) ??
-    icps.value.find((item) => item.id === selected.value?.id) ??
-    icps.value.find((item) => item.status === 'ACTIVE') ??
-    icps.value[0];
+  const { icp, companyId } = route.query;
+  // 链接失效、参数重复或候选不唯一时，让用户从列表明确选择。
+  const matches = icps.value.filter((item) =>
+    (icp === undefined || item.id === icp) && (companyId === undefined || item.companyId === companyId));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 async function load(): Promise<void> {
+  const seq = ++listVersion;
+  detailVersion += 1;
   loading.value = true;
   loadError.value = null;
   try {
     const [icpData, companyData] = await Promise.all([gainosApi.icps(), gainosApi.companies()]);
+    if (seq !== listVersion) return;
     icps.value = Array.isArray(icpData) ? icpData : [];
     companies.value = Array.isArray(companyData) ? companyData : ((companyData as { data?: CompanyProfile[] })?.data ?? []);
-    const initial = requestedProfile();
-    if (initial) void openDetail(initial);
-    else selected.value = null;
+    selectRequestedProfile();
   } catch (error) {
-    loadError.value = failureText(error);
+    if (seq === listVersion) loadError.value = failureText(error);
   } finally {
-    loading.value = false;
+    if (seq === listVersion) loading.value = false;
   }
 }
 
@@ -548,11 +556,12 @@ async function loadSourcing(icpId: string): Promise<void> {
   ]);
 }
 
-async function openDetail(icp: Icp): Promise<void> {
+async function openDetail(icp?: Icp): Promise<void> {
   const seq = ++detailVersion;
   sourcingVersion += 1;
   feedbackVersion += 1;
-  detailLoading.value = true;
+  activating.value = false;
+  detailLoading.value = Boolean(icp);
   detailError.value = null;
   activationError.value = null;
   editOpen.value = false;
@@ -574,11 +583,14 @@ async function openDetail(icp: Icp): Promise<void> {
   feedbackError.value = false;
   keepExistingActive.value = true;
   replaceSameProductOnly.value = false;
-  selected.value = icp;
+  selected.value = icp ?? null;
+  if (!icp) return;
   try {
     const detail = await gainosApi.icp(icp.id);
     if (seq !== detailVersion) return;
-    if (!detail || detail.id !== icp.id) throw new Error('Invalid profile');
+    if (!detail || detail.id !== icp.id || detail.companyId !== icp.companyId || detail.version < icp.version) {
+      throw new Error('Invalid profile');
+    }
     selected.value = detail;
     if (detail.status === 'ACTIVE') void loadSourcing(icp.id);
     const oldRun = queryValue(route.query.run);
@@ -592,18 +604,33 @@ async function openDetail(icp: Icp): Promise<void> {
   }
 }
 
-watch(() => route.query.icp, () => {
-  if (route.name !== 'FindBuyers' || loading.value) return;
-  const profile = requestedProfile();
-  if (activeCompanyFilter.value && profile?.companyId !== activeCompanyFilter.value) {
-    activeCompanyFilter.value = '';
+function selectRequestedProfile(): void {
+  const companyId = route.query.companyId;
+  activeCompanyFilter.value = typeof companyId === 'string' && icps.value.some((item) => item.companyId === companyId)
+    ? companyId : '';
+  void openDetail(requestedProfile());
+}
+
+watch([() => route.name, () => route.query.icp, () => route.query.companyId], ([name], [previous]) => {
+  if (name !== 'FindBuyers') {
+    listVersion += 1;
+    void openDetail();
+  } else if (previous !== name) {
+    void load();
+  } else if (!loading.value) {
+    selectRequestedProfile();
   }
-  if (profile && profile.id !== selected.value?.id) void openDetail(profile);
+});
+
+onBeforeUnmount(() => {
+  detailVersion += 1;
+  listVersion += 1;
 });
 
 function switchProfile(id: string): void {
   if (id !== selected.value?.id && !editing.value && !activating.value) {
-    void router.push({ name: 'FindBuyers', query: { icp: id } });
+    const companyId = activeCompanyFilter.value;
+    void router.push({ name: 'FindBuyers', query: { icp: id, ...(companyId ? { companyId } : {}) } });
   }
 }
 
@@ -878,30 +905,36 @@ async function createIcp(): Promise<void> {
 
 async function activate(): Promise<void> {
   const profile = selected.value;
-  if (!profile || !canManage.value || !canActivate(profile) || activating.value) return;
+  const expectedVersion = versionOfSelected.value;
+  if (!profile || !expectedVersion || !canManage.value || !canActivate(profile) || activating.value ||
+      activationNeedsRefresh.value || editing.value || loading.value || loadError.value || detailLoading.value || detailError.value) return;
+  const seq = detailVersion;
+  const current = () => seq === detailVersion && route.name === 'FindBuyers' && selected.value === profile &&
+    profile.version === expectedVersion && requestedProfile()?.id === profile.id;
+  if (!current()) return;
   activating.value = true;
   activationError.value = null;
   try {
-    const activateOptions = !hasSiblingActive.value
-      ? undefined
-      : replaceSameProductOnly.value
-        ? { replaceScope: 'same_product' as const }
-        : keepExistingActive.value
-          ? { keepExistingActive: true }
-          : undefined;
-    const updated = await gainosApi.activateIcp(profile.id, activateOptions);
-    icps.value = icps.value.map((item) => item.id === updated.id ? updated : item);
-    if (selected.value?.id === updated.id) {
-      selected.value = updated;
-      if (updated.status === 'ACTIVE') void loadSourcing(updated.id);
+    // 未展示替换选项时，保留打开页面后其他人新启用的画像。
+    const scope = !hasSiblingActive.value || keepExistingActive.value
+      ? { keepExistingActive: true }
+      : replaceSameProductOnly.value ? { replaceScope: 'same_product' as const } : {};
+    const updated = await gainosApi.activateIcp(profile.id, { expectedVersion, ...scope });
+    if (!current()) return;
+    if (updated?.id !== profile.id || updated.companyId !== profile.companyId ||
+        updated.status !== 'ACTIVE' || updated.version !== expectedVersion + 1) {
+      throw new Error('Invalid activation response');
     }
+    icps.value = icps.value.map((item) => item.id === profile.id ? updated : item);
+    selected.value = updated;
+    void loadSourcing(updated.id);
     void refreshIcpList();
     uiFeedback.message.success($t('gainos.findBuyers.activated'));
     notifyChainChanged();
   } catch (error) {
-    activationError.value = failureText(error);
+    if (current()) activationError.value = failureText(error);
   } finally {
-    activating.value = false;
+    if (seq === detailVersion) activating.value = false;
   }
 }
 
@@ -1114,8 +1147,14 @@ const canPreviewQueryPlanForSelected = computed(() =>
   Boolean(selected.value && ['DRAFT', 'HYPOTHESIS', 'VALIDATING'].includes(selected.value.status)),
 );
 const versionOfSelected = computed(() => {
-  const version = Number(selected.value?.version);
-  return Number.isSafeInteger(version) && version > 0 ? version : null;
+  const version = selected.value?.version;
+  return typeof version === 'number' && Number.isSafeInteger(version) && version > 0 ? version : null;
+});
+const activationNeedsRefresh = computed(() => {
+  const target = requestedProfile();
+  return !versionOfSelected.value || !target || target.id !== selected.value?.id ||
+    target.companyId !== selected.value.companyId || target.version > versionOfSelected.value ||
+    activationError.value?.code === 'VERSION_CONFLICT' || activationError.value?.code === 'INVALID_STATE';
 });
 const canEdit = computed(() => canManage.value && Boolean(versionOfSelected.value) &&
   !['SUPERSEDED', 'ARCHIVED'].includes(selected.value?.status ?? ''));
@@ -1130,8 +1169,13 @@ const companiesWithIcps = computed(() =>
 );
 
 function filterCompany(id: string): void {
-  activeCompanyFilter.value = id;
-  if (id && selected.value?.companyId !== id && companyProfiles.value[0]) switchProfile(companyProfiles.value[0].id);
+  if (editing.value || activating.value) return;
+  const profile = selected.value;
+  const query = {
+    ...(id ? { companyId: id } : {}),
+    ...(profile && (!id || profile.companyId === id) ? { icp: profile.id } : {}),
+  };
+  void router.push({ name: 'FindBuyers', query });
 }
 
 const matchingProfile = computed(() => selected.value ? extractThreeLayerFromIcp({
@@ -1333,7 +1377,7 @@ onMounted(() => {
       <Skeleton active :paragraph="{ rows: 3 }" />
       <span class="fb-sr-only">{{ $t('gainos.common.loading') }}</span>
     </GsCard>
-    <GsCard v-else-if="!selected" data-gs="icp-empty" padding="40px 24px">
+    <GsCard v-else-if="!icps.length" data-gs="icp-empty" padding="40px 24px">
       <GsEmpty :description="$t('gainos.findBuyers.emptyDescSimple')" :title="$t('gainos.findBuyers.emptyTitle')">
         <template #actions>
           <Button v-if="canManage" type="primary" @click="openCreate()">{{ $t('gainos.findBuyers.emptyCta') }}</Button>
@@ -1354,13 +1398,14 @@ onMounted(() => {
           ]"
           :value="activeCompanyFilter"
           class="profile-company-filter"
+          :disabled="editing || activating"
           data-gs="company-icp-switcher"
           @change="filterCompany(String($event ?? ''))"
         />
         <ul>
           <li v-for="profile in companyProfiles" :key="profile.id">
             <button
-              :aria-pressed="profile.id === selected.id"
+              :aria-pressed="profile.id === selected?.id"
               class="profile-choice"
               data-gs="icp-card"
               :disabled="editing || activating"
@@ -1370,6 +1415,7 @@ onMounted(() => {
               <span class="profile-avatar" aria-hidden="true">{{ Array.from(profile.name.trim())[0] }}</span>
               <span class="profile-choice-main">
                 <strong>{{ profile.name }}</strong>
+                <small v-if="companiesWithIcps.length > 1">{{ companyName(profile.companyId) }}</small>
                 <small>{{ icpStatus(profile.status).label }}</small>
               </span>
               <ChevronRight :size="15" aria-hidden="true" />
@@ -1377,7 +1423,10 @@ onMounted(() => {
           </li>
         </ul>
       </aside>
-      <section class="profile-detail" data-gs="icp-workspace">
+      <section v-if="!selected" class="profile-detail">
+        <h2>{{ $t('gainosBuyerJourney.sourcing.selectProfile') }}</h2>
+      </section>
+      <section v-else class="profile-detail" data-gs="icp-workspace">
         <header class="profile-head">
           <div>
             <div class="profile-title">
@@ -1395,7 +1444,7 @@ onMounted(() => {
             </RouterLink>
           </div>
           <div v-if="!detailLoading && !detailError" class="profile-actions">
-            <Button v-if="canEdit" data-gs="icp-edit" @click="openEdit">{{ $t('gainosBuyerJourney.profile.edit') }}</Button>
+            <Button v-if="canEdit" :disabled="activating" data-gs="icp-edit" @click="openEdit">{{ $t('gainosBuyerJourney.profile.edit') }}</Button>
             <Button
               v-if="isAdmin && selectedActive"
               :loading="rejudging"
@@ -1405,7 +1454,11 @@ onMounted(() => {
               {{ $t('gainosUi2.findBuyers.rejudgeLeads') }}
             </Button>
             <Button
-              v-if="canManage && canActivate(selected)"
+              v-if="canManage && canActivate(selected) && activationNeedsRefresh"
+              @click="load"
+            >{{ $t('gainosBuyerJourney.profile.refreshProfile') }}</Button>
+            <Button
+              v-else-if="canManage && canActivate(selected)"
               data-gs="icp-next-button"
               :loading="activating"
               type="primary"
@@ -2234,7 +2287,7 @@ onMounted(() => {
 
 .profile-frame {
   display: grid;
-  grid-template-columns: minmax(180px, 22%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   border: 1px solid var(--gs-border);
   border-radius: 14px;
@@ -2243,7 +2296,7 @@ onMounted(() => {
 .profile-rail {
   min-width: 0;
   padding: 15px 10px;
-  border-inline-end: 1px solid var(--gs-border);
+  border-bottom: 1px solid var(--gs-border);
   background: var(--gs-surface-3);
 }
 .profile-rail h2, .profile-detail h3 {
@@ -2251,7 +2304,7 @@ onMounted(() => {
   font-weight: 600;
 }
 .profile-rail h2 { margin: 0 8px 12px; color: var(--gs-fg-muted); font-size: 13px; }
-.profile-rail ul { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.profile-rail ul { display: flex; overflow-x: auto; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .profile-company-filter { width: 100%; margin-bottom: 6px; }
 .profile-choice, .profile-recent-link {
   display: grid;
@@ -2288,9 +2341,9 @@ onMounted(() => {
 .profile-title h2 { margin: 0; color: var(--gs-fg); font-size: clamp(19px, 2vw, 24px); font-weight: 600; }
 .profile-detail h3 { font-size: 16px; }
 .profile-primary, .profile-link { display: inline-flex; align-items: center; gap: 6px; }
-.profile-primary { min-height: 34px; padding: 6px 12px; border-radius: 999px; background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); font-weight: 600; }
+.profile-primary { min-height: 40px; padding: 6px 12px; border-radius: 999px; background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); font-weight: 600; }
 .profile-primary:hover { background: var(--gs-accent-cta-hover); color: var(--gs-accent-cta-fg); }
-.profile-link { min-height: 36px; color: var(--gs-accent-fg); font-weight: 600; }
+.profile-link { min-height: 40px; color: var(--gs-accent-fg); font-weight: 600; }
 .profile-link svg, .profile-primary svg { flex: none; }
 .profile-stack, .profile-recent { display: grid; gap: 10px; min-width: 0; }
 .profile-facts { display: grid; margin: 0; }
@@ -2312,12 +2365,14 @@ onMounted(() => {
 .fb-persona h4 { margin: 0; font-size: 13px; font-weight: 600; }
 .fb-stack { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 
-@container (max-width: 680px) {
-  .profile-frame { grid-template-columns: minmax(0, 1fr); }
-  .profile-rail { border-inline-end: 0; border-bottom: 1px solid var(--gs-border); }
-  .profile-rail ul { display: flex; overflow-x: auto; }
-  .profile-rail li { flex: 0 0 auto; max-width: 220px; }
-  .profile-primary, .profile-link { min-height: 40px; }
+.profile-rail li { flex: 0 0 auto; max-width: 220px; }
+@container (min-width: 681px) {
+  .profile-frame { grid-template-columns: minmax(180px, 22%) minmax(0, 1fr); }
+  .profile-rail { border-inline-end: 1px solid var(--gs-border); border-bottom: 0; }
+  .profile-rail ul { display: grid; overflow-x: visible; }
+  .profile-rail li { flex: 0 1 auto; max-width: none; }
+  .profile-primary { min-height: 34px; }
+  .profile-link { min-height: 36px; }
 }
 /* ── 高级：规则与回测 ──────────────────────────────────────────────────── */
 .fb-sub {
@@ -2392,7 +2447,7 @@ onMounted(() => {
 }
 .fb-form-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px 16px;
 }
 .fb-field--wide {
@@ -2457,10 +2512,7 @@ onMounted(() => {
 }
 
 /* ── 窄屏（按内容区宽度）──────────────────────────────────────────────── */
-@container (max-width: 719px) {
-  .fb-form-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
+@container (min-width: 720px) {
+  .fb-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

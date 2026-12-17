@@ -19,6 +19,7 @@ import { OPS_ENGINE_WORKSPACE } from "../service/engine-token.signer.js";
 import { APP_CONFIG } from "../shared/config.module.js";
 import { ManualReplySourceService } from "./manual-reply-source.service.js";
 import { singleAddress } from "./manual-reply-headers.js";
+import type { ManualReplyDispatch } from "./manual-reply-dispatch.js";
 import { ManualReplyStore } from "./manual-reply.store.js";
 import {
   commandSchema,
@@ -207,7 +208,7 @@ function view(s: State | null, source: Source | null, reason?: string, sourceRea
     to: locked?.to ?? null,
     defaultSubject: locked ? (/^re\s*:/i.test(subject) ? subject : "Re: " + subject) : null,
     draft: s?.draft ?? null,
-    status: s?.status ?? "DRAFT",
+    status: s?.attempt?.phase === "queued" && s.status === "UNCONFIRMED" ? "QUEUED" : s?.status ?? "DRAFT",
     reasonCode: reason ?? (source ? s?.reasonCode ?? null : sourceReason ?? s?.reasonCode ?? "SOURCE_UNVERIFIED"),
     approvalId: s?.approvalId ?? null,
     sendId: s?.attempt?.envelope.sendId ?? null,
@@ -237,6 +238,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
     private readonly sources: ManualReplySourceService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() @Inject(MANUAL_REPLY_STUB) private readonly stub?: ManualReplyStub,
+    @Optional() @Inject("MANUAL_REPLY_DISPATCH") private readonly dispatch?: ManualReplyDispatch,
   ) {}
   get approvalRequired() {
     return this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED !== false;
@@ -311,12 +313,13 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
     actor: Actor,
     id: string,
     precheckedAdmin = false,
+    historical = false,
   ): Promise<{ source: Source; reason?: undefined } | { source: null; reason: string }> {
     this.guard(actor);
     if (!precheckedAdmin) await this.store.assertActiveAdmin(actor);
     const resolved =
       typeof this.sources.resolveDetailed === "function"
-        ? await this.sources.resolveDetailed(actor, id).catch(() => ({ source: null as null, reason: "SOURCE_UNVERIFIED" }))
+        ? await this.sources.resolveDetailed(actor, id, historical && !!this.dispatch).catch(() => ({ source: null as null, reason: "SOURCE_UNVERIFIED" }))
         : await this.sources
             .resolve(actor, id)
             .then((source) => (source ? { source } : { source: null as null, reason: "SOURCE_UNVERIFIED" }))
@@ -362,10 +365,29 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       });
     const c = parsed.data;
     const ws = a.workspaceId;
-    const resolved = await this.resolveDetailed(a, id, true);
+    const lab = this.dispatch;
+    const historical = c.kind === "read" || (c.kind === "send" && process.env.COMMUNICATION_MAIL_LAB !== "1");
+    if (!lab && c.kind === "send" && process.env.COMMUNICATION_MEMORY_FIXTURE !== "1") conflict("MANUAL_REPLY_BLOCKED");
+    if (lab || process.env.COMMUNICATION_MAIL_LAB === "1") {
+      if (!lab) conflict("MANUAL_REPLY_BLOCKED");
+      await lab.checkSession(a, historical);
+    }
+    const resolved = await this.resolveDetailed(a, id, true, historical);
     const fingerprint = hashJson([ws, id, a.userId, c]);
-    const result = await this.store.run<{ view: View; reserve?: string; expiredApproval?: true }>(a, id, async (tx, s) => {
+    const result = await this.store.run<{ view: View; reserve?: string; expiredApproval?: boolean }>(a, id, async (tx, s) => {
       this.guard(a);
+      if (lab) await lab.authorize(tx, a, historical);
+      if (lab && s?.attempt && s.status === "UNCONFIRMED" &&
+          (s.attempt.phase === "issued" || s.attempt.phase === "queued") && s.expires <= Date.now()) {
+        const req = s.attempt.requestId;
+        await lab.expire(tx, ws, s);
+        s.attempt = undefined;
+        reset(s, "APPROVAL_EXPIRED");
+        await this.store.save(tx, ws, s);
+        const old = await this.store.receipt(tx, ws, id, req);
+        if (old) await this.store.record(tx, a, id, req, "send", { ...old, view: view(s, null) }, true);
+        return { view: view(s, null), expiredApproval: c.kind !== "read" };
+      }
       const expired = Boolean(
         s &&
           (s.status === "APPROVED" || s.status === "PENDING_APPROVAL") &&
@@ -395,7 +417,14 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         const old = actionOld ?? s?.editReceipts?.[c.requestId];
         if (old) {
           if (old.fingerprint !== fingerprint) conflict("REQUEST_ID_REUSED");
-          if (c.kind === "send") return { view: old.view };
+          if (c.kind === "send") {
+            // Only the original explicit send may resume a durable, unqueued authorization.
+            if (lab && !historical && s?.attempt?.requestId === c.requestId && s.attempt.phase === "issued" &&
+                s.attempt.owner === a.userId && s.status === "UNCONFIRMED") {
+              return { view: old.view, reserve: s.attempt.envelope.sendId };
+            }
+            return { view: old.view };
+          }
           if (c.kind === "submit" || c.kind === "decide") {
             if (
               s &&
@@ -408,17 +437,6 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
                 old.view.eligibility !== !!source)
             ) {
               const current = view(s, source, undefined, sourceReason);
-              if (actionOld) {
-                await this.store.record(
-                  tx,
-                  a,
-                  id,
-                  c.requestId,
-                  c.kind,
-                  { ...actionOld, view: current },
-                  true,
-                );
-              }
               return { view: current };
             }
             return { view: old.view };
@@ -497,6 +515,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         )
           conflict("APPROVAL_REQUIRED");
         const blockReason = await this.permitReason(tx, a, s, source);
+        if (lab && (historical || blockReason)) conflict(blockReason ?? "MANUAL_REPLY_BLOCKED");
         if (blockReason) blocked = blockReason;
         else {
           if (!approved) {
@@ -509,6 +528,11 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
           // A lost commit acknowledgement must never create a dispatchable job.
           s.status = "UNCONFIRMED";
           s.reasonCode = "HANDOFF_UNCONFIRMED";
+          if (lab) {
+            s.attempt.phase = "issued";
+            s.attempt.owner = a.userId;
+            await lab.issue(tx, a, s);
+          }
         }
       }
       await this.store.save(tx, ws, s);
@@ -523,7 +547,8 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
     });
     if (result.expiredApproval) conflict("APPROVAL_EXPIRED");
     if (!result.reserve) return result.view;
-    // Only the request which committed the reservation owns this in-memory capability.
+    if (lab) return this.advanceQueue(a, id, c, fingerprint, "enqueue");
+    // Legacy memory-only stub: only the request that committed owns this capability.
     const freshRes = await this.resolveDetailed(a, id);
     return this.store.run(a, id, async (tx, s) => {
       this.guard(a);
@@ -604,13 +629,77 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       return receipt.view;
     });
   }
+  // Called only by the isolated test host. No HTTP job or delivery endpoint.
+  async runQueued(a: Actor, id: string, requestId: string): Promise<View> {
+    this.guard(a);
+    if (!this.dispatch) conflict();
+    await this.dispatch.checkSession(a);
+    const c = await this.store.run(a, id, async (tx, s) => {
+      await this.dispatch!.authorize(tx, a);
+      if (!s || s.attempt?.owner !== a.userId || s.attempt.requestId !== requestId) conflict();
+      return commandSchema.parse({ kind: "send", expectedVersion: s.draft.version, requestId });
+    });
+    return this.advanceQueue(a, id, c, hashJson([a.workspaceId, id, a.userId, c]), "claim");
+  }
+
+  private async advanceQueue(a: Actor, id: string, c: Command, fingerprint: string,
+    action: "enqueue" | "claim"): Promise<View> {
+    const lab = this.dispatch;
+    if (!lab || c.kind !== "send" || this.stub?.mode !== "stub") conflict();
+    const ws = a.workspaceId;
+    await lab.checkSession(a);
+    const { source } = await this.resolveDetailed(a, id);
+    const result = await this.store.run<{ output: View; handoff?: () => Promise<void> }>(a, id, async (tx, s) => {
+      this.guard(a);
+      await lab.authorize(tx, a);
+      const receipt = await this.store.receipt(tx, ws, id, c.requestId);
+      if (!s?.attempt || !receipt || receipt.fingerprint !== fingerprint ||
+          s.attempt.owner !== a.userId || s.attempt.requestId !== c.requestId ||
+          s.digest !== freeze(ws, s) || !envelopeMatchesState(ws, s, s.attempt.envelope, receipt.envelope)) conflict();
+      const expected = action === "enqueue" ? "issued" : "queued";
+      if (s.attempt.phase !== expected || s.status !== "UNCONFIRMED") return { output: receipt.view };
+      if (!source || sourceHash(source) !== s.sourceDigest || !sourceBindingMatches(s.source, source) ||
+          !(await this.retainedDetailed(tx, a, source)).ok) conflict("SOURCE_CHANGED");
+      const block = await this.permitReason(tx, a, s, source);
+      if (block) conflict(block);
+      let handoff: (() => Promise<void>) | undefined;
+      if (action === "enqueue") {
+        await lab.enqueue(tx, a, s);
+        s.attempt.phase = "queued";
+        s.reasonCode = null;
+      } else {
+        handoff = await lab.reserve(tx, a, s, this.stub!, fingerprint);
+        s.attempt.phase = "reserved";
+        s.reasonCode = "HANDOFF_UNCONFIRMED";
+      }
+      await this.store.save(tx, ws, s);
+      receipt.view = view(s, source);
+      await this.store.record(tx, a, id, c.requestId, "send", receipt, true);
+      return { output: receipt.view, handoff };
+    });
+    if (!result.handoff) return result.output;
+    // The committed attempt owns its outcome even when the operator has since
+    // lost access. Reauthorize separately before exposing any receipt or draft.
+    await result.handoff();
+    this.guard(a);
+    return this.store.run(a, id, async (tx, s) => {
+      await lab.authorize(tx, a, true);
+      const receipt = await this.store.receipt(tx, ws, id, c.requestId);
+      if (!s?.attempt || !receipt || receipt.fingerprint !== fingerprint ||
+          s.attempt.requestId !== c.requestId || s.attempt.envelope.sendId !== result.output.sendId ||
+          s.attempt.phase !== "settled" || !envelopeMatchesState(ws, s, s.attempt.envelope, receipt.envelope)) conflict();
+      return receipt.view;
+    });
+  }
+
   // Internal stub only. There is deliberately no HTTP route for asserting delivery.
   async loopback(a: Actor, id: string, evidence: unknown) {
     this.guard(a);
     await this.store.assertActiveAdmin(a);
     if (this.stub?.mode !== "stub" || !this.stub.verifyInbound) conflict();
+    if (this.dispatch) await this.dispatch.checkSession(a, true);
     const incoming = await this.stub.verifyInbound(a, evidence);
-    const resolved = await this.resolveDetailed(a, id, true);
+    const resolved = await this.resolveDetailed(a, id, true, true);
     const src = resolved.source;
     return this.store.run(a, id, async (tx, s) => {
       this.guard(a);
@@ -648,6 +737,11 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       )
         conflict();
       if (s.attempt.inboundId && s.attempt.inboundId !== key) conflict();
+      if (s.attempt.phase) {
+        if (!this.dispatch || !incoming.archive || !["reserved", "settled"].includes(s.attempt.phase)) conflict();
+        await this.dispatch.reconcile(tx, a, s, key.slice(1, -1), incoming.archive);
+        s.attempt.phase = "settled";
+      }
       if (!s.attempt.inboundId) {
         s.attempt.inboundId = key;
         s.status = "ACCEPTED";

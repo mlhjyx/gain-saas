@@ -1,9 +1,11 @@
 import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import { canonicalizeSuppressionChannel } from "@gain-saas/shared";
 import { PrismaService } from "../shared/prisma.service.js";
 import { PiiCryptoService } from "../shared/pii-crypto.service.js";
 import type { Actor } from "../communication/communication-client.js";
 import type { Receipt, State, Tx, Source } from "./manual-reply.types.js";
-import { heldRecipientAddresses } from "./outreach-recipient-review.store.js";
+import { heldRecipientAddresses, heldReviewDrafts } from "./outreach-recipient-review.store.js";
+import { inspectWorkspacePendingSuppressions } from "./outreach-global-suppression.service.js";
 import { lockOutreachContact, lockOutreachReplyStop } from "./outreach-dispatch-lock.js";
 
 @Injectable()
@@ -30,7 +32,7 @@ export class ManualReplyStore {
       { requireTopLevel: true },
     );
   }
-  run<T>(actor: Actor, replyId: string, fn: (tx: Tx, state: State | null) => Promise<T>) {
+  run<T>(actor: Actor, replyId: string, fn: (tx: Tx, state: State | null, retainedUntil: number) => Promise<T>) {
     const { workspaceId: ws, userId } = actor;
     return this.prisma.withWorkspace(
       ws,
@@ -43,7 +45,11 @@ export class ManualReplyStore {
         if (!admin) throw new ForbiddenException();
         await lockOutreachReplyStop(tx, ws);
         const [parent] = await tx.$queryRaw<{ id: string }[]>`
-    SELECT id FROM public.outreach_reply WHERE workspace_id=${ws}::uuid AND id=${replyId}::uuid FOR UPDATE`;
+    SELECT id FROM public.outreach_reply r WHERE r.workspace_id=${ws}::uuid AND r.id=${replyId}::uuid
+     AND NOT EXISTS (SELECT 1 FROM public.followup_message m
+       WHERE m.workspace_id=r.workspace_id AND m.reply_id=r.id AND
+         (m.erased_at IS NOT NULL OR m.erasure_hold_at IS NOT NULL OR m.retention_until<=clock_timestamp()))
+    FOR UPDATE OF r`;
         if (!parent) throw new NotFoundException();
         const [row] = await tx.$queryRaw<{ snapshot: string }[]>`
     SELECT r.snapshot FROM public.outreach_manual_reply r JOIN public.followup_message m
@@ -59,25 +65,51 @@ export class ManualReplyStore {
           }))
         )
           throw new NotFoundException();
-        return fn(
-          tx,
-          row
-            ? (JSON.parse(
-                this.crypto.decryptSecret(ws, row.snapshot, "manual/v1/" + replyId),
-              ) as State)
-            : null,
-        );
+        const state = row
+          ? (JSON.parse(this.crypto.decryptSecret(ws, row.snapshot, "manual/v1/" + replyId)) as State)
+          : null;
+        // An unsent attempt deliberately has no outbound archive. All other
+        // claimed attempts require both messages for reads and handoff.
+        const retainedUntil = state?.attempt && (state.status === "UNCONFIRMED" || state.status === "ACCEPTED") &&
+          (state.attempt.phase === "reserved" || state.attempt.phase === "settled")
+          ? await this.archiveDeadline(tx, ws, state.source, state.attempt.envelope.sendId)
+          : Infinity;
+        if (!(retainedUntil > Date.now())) throw new NotFoundException();
+        const result = await fn(tx, state, retainedUntil);
+        if (!(retainedUntil > Date.now())) throw new NotFoundException();
+        return result;
       },
       { requireTopLevel: true },
     );
   }
-  async save(tx: Tx, workspaceId: string, s: State) {
+  async archiveDeadline(
+    tx: Tx, ws: string, source: Pick<Source, "messageId" | "replyId" | "threadId" | "mailboxId">, sendId: string,
+  ): Promise<number> {
+    const [pair] = await tx.$queryRaw<{ sourceUntil: Date | null; archiveUntil: Date | null }[]>`
+      SELECT m.retention_until AS "sourceUntil", n.retention_until AS "archiveUntil"
+      FROM public.followup_message m JOIN public.followup_message n
+        ON n.workspace_id=m.workspace_id AND n.thread_id=m.thread_id AND n.mailbox_id=m.mailbox_id
+      WHERE m.workspace_id=${ws}::uuid AND m.id=${source.messageId}::uuid AND m.reply_id=${source.replyId}::uuid
+        AND m.thread_id=${source.threadId}::uuid AND m.mailbox_id=${source.mailboxId}::uuid AND m.direction='inbound'
+        AND n.direction='outbound' AND n.send_id=${sendId}::uuid
+        AND m.erased_at IS NULL AND m.erasure_hold_at IS NULL AND n.erased_at IS NULL AND n.erasure_hold_at IS NULL
+        AND (m.retention_until IS NULL OR m.retention_until>clock_timestamp())
+        AND (n.retention_until IS NULL OR n.retention_until>clock_timestamp()) FOR SHARE OF m,n`;
+    return pair ? Math.min(pair.sourceUntil?.getTime() ?? Infinity, pair.archiveUntil?.getTime() ?? Infinity) : 0;
+  }
+  async save(tx: Tx, workspaceId: string, s: State, settle = false) {
     const { replyId, messageId, threadId, mailboxId, sendId: sourceSendId } = s.source;
     const data = {
       version: s.draft.version,
       snapshot: this.crypto.encryptSecret(workspaceId, JSON.stringify(s), "manual/v1/" + replyId)
         .ciphertext,
     };
+    if (settle) {
+      await tx.outreachManualReply.update({
+        where: { workspaceId_replyId: { workspaceId, replyId } }, data,
+      });
+      return;
+    }
     await tx.outreachManualReply.upsert({
       where: { workspaceId_replyId: { workspaceId, replyId } },
       create: { workspaceId, replyId, messageId, threadId, mailboxId, sourceSendId, ...data },
@@ -128,7 +160,7 @@ export class ManualReplyStore {
         data: { workspaceId, replyId, requestId, actorId, kind, receipt },
       });
   }
-  async clearReason(tx: Tx, workspaceId: string, s: Source): Promise<string | null> {
+  async clearReason(tx: Tx, workspaceId: string, s: State["source"]): Promise<string | null> {
     const { contactRef } = s;
     await lockOutreachContact(tx, workspaceId, contactRef);
     const [box] = await tx.$queryRaw<
@@ -173,6 +205,19 @@ export class ManualReplyStore {
     }
     if ((await heldRecipientAddresses(tx, workspaceId, [s.to], this.crypto)).size) return "DNC_HELD";
     return null;
+  }
+  // Isolated dispatch only. clearReason already checked the exact address under
+  // the reply-stop and contact locks. Reuse the ordinary company/domain keys.
+  async dispatchHeld(tx: Tx, workspaceId: string, s: State["source"], companyName: string | null) {
+    const held = await heldReviewDrafts(tx, workspaceId, [
+      { id: s.draftId, recipientEmail: s.to, companyName },
+    ], this.crypto, true);
+    if (held.size) return true;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('outreach-global-dnc'), 0)`;
+    const pending = await inspectWorkspacePendingSuppressions(tx, workspaceId, this.crypto);
+    if (pending.mode === "workspace_block") return true;
+    const email = canonicalizeSuppressionChannel("email", s.to);
+    return !email || pending.pendingEmails.has(email);
   }
   async clear(tx: Tx, workspaceId: string, s: Source) {
     return (await this.clearReason(tx, workspaceId, s)) === null;

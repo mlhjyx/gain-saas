@@ -39,6 +39,8 @@
     "listSeparator": ", "
   },
   "sourcing": {
+    "finishingStop": "Stopping. Completed results will be kept.",
+    "supplementingContacts": "Adding contacts. Available leads can already be viewed.",
     "title": "Sourcing history",
     "recentRuns": "Recent searches",
     "historyError": "Recent searches could not be loaded",
@@ -54,6 +56,11 @@
     "noTasks": "No tasks yet",
     "planError": "Sourcing plans could not be loaded",
     "planMissing": "This plan version is unavailable",
+    "taskFallback": "Buyer search",
+    "planConflict": "The plan changed before you could confirm it",
+    "planDifference": "You tried to confirm {before}. The current plan is {after}.",
+    "reviewUpdatedPlan": "Review the updated plan below before proceeding.",
+    "planConflictUnavailable": "The plan changed, but the new version is unavailable. Try again.",
     "thisPlanManaged": "View search history in the task",
     "planFilters": "Markets in this plan",
     "planFiltersUnknown": "No specific markets were recorded for this version",

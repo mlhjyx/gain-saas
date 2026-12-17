@@ -35,6 +35,7 @@ import {
   formatBytes,
   formatDateTimeInTz,
   formatStamp,
+  mediaCategoryLabel,
   QUOTE_FILE_ACCEPT,
   quoteStatusMeta,
   SUPPORTED_QUOTE_MIME_TYPES,
@@ -1147,40 +1148,30 @@ defineExpose({
         </label>
 
         <div
-          class="inline-flex w-fit rounded-full border border-[var(--gs-border)] bg-[var(--gs-surface-2)] p-0.5"
+          class="flex flex-wrap gap-1"
           role="tablist"
           aria-label="报价录入方式"
         >
-          <button
-            type="button"
+          <Button
             role="tab"
-            class="cursor-pointer rounded-full border-0 px-3 py-1 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
-            :class="
-              formDraftMode === 'structured'
-                ? 'bg-[var(--gs-accent-soft)] text-[var(--gs-accent-fg)]'
-                : 'bg-transparent text-[var(--gs-fg-muted)]'
-            "
+            size="small"
+            :type="formDraftMode === 'structured' ? 'primary' : 'default'"
             :aria-selected="formDraftMode === 'structured'"
             :disabled="createSaving"
             @click="formDraftMode = 'structured'"
           >
             填写结构化条款（可确认 / 发送）
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
             role="tab"
-            class="cursor-pointer rounded-full border-0 px-3 py-1 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
-            :class="
-              formDraftMode === 'file_only'
-                ? 'bg-[var(--gs-accent-soft)] text-[var(--gs-accent-fg)]'
-                : 'bg-transparent text-[var(--gs-fg-muted)]'
-            "
+            size="small"
+            :type="formDraftMode === 'file_only' ? 'primary' : 'default'"
             :aria-selected="formDraftMode === 'file_only'"
             :disabled="createSaving"
             @click="formDraftMode = 'file_only'"
           >
             仅报价文件草稿（不填条款）
-          </button>
+          </Button>
         </div>
 
         <Alert
@@ -1213,10 +1204,9 @@ defineExpose({
           </label>
           <label v-else class="grid gap-1 text-xs">
             <span class="font-medium">有效期至（必填，浏览器时间 {{ defaultTimeZone() }}）</span>
-            <input
-              v-model="formValidUntilLocal"
+            <Input
+              v-model:value="formValidUntilLocal"
               type="datetime-local"
-              class="rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-2.5 py-1 text-sm"
               :disabled="createSaving"
             />
           </label>
@@ -1301,10 +1291,9 @@ defineExpose({
           </label>
           <label class="grid gap-1 text-xs">
             <span class="font-medium">有效期至（必填，浏览器时间 {{ defaultTimeZone() }}）</span>
-            <input
-              v-model="formValidUntilLocal"
+            <Input
+              v-model:value="formValidUntilLocal"
               type="datetime-local"
-              class="rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-2.5 py-1 text-sm"
               :disabled="createSaving"
             />
           </label>
@@ -1474,7 +1463,7 @@ defineExpose({
             外部补记说明：{{ dispatch.externalChannelNote }}
           </div>
           <div v-if="dispatch.lastFailureCode" class="text-[var(--gs-danger-fg)]">
-            失败码：{{ dispatch.lastFailureCode }}
+            请核对手机记录和下方逐件投递结果，避免重复发送。
           </div>
 
           <div v-if="Array.isArray(dispatch.deliveryItems) && dispatch.deliveryItems.length" class="grid gap-1">
@@ -1485,11 +1474,11 @@ defineExpose({
               class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--gs-surface-2)] px-2 py-1"
             >
               <span>
-                #{{ item.itemIndex + 1 }} · {{ item.filename || item.itemKind || item.kind || '正文' }}
+                #{{ item.itemIndex + 1 }} · {{ item.filename || (!(item.itemKind || item.kind) || (item.itemKind || item.kind) === 'text' ? '正文' : mediaCategoryLabel(item.itemKind || item.kind)) }}
               </span>
               <Space :size="4">
                 <Tag :color="deliveryItemTagColor(item.status)">{{ deliveryStatusLabel(item.status) }}</Tag>
-                <span v-if="item.errorCode" class="text-[var(--gs-danger-fg)]">{{ item.errorCode }}</span>
+                <span v-if="item.errorCode" class="text-[var(--gs-danger-fg)]">{{ item.status === 'failed' ? '请检查报价内容和账号连接' : '请先核对手机记录' }}</span>
               </Space>
             </div>
           </div>
@@ -1554,10 +1543,9 @@ defineExpose({
           <template v-if="outcomeWithReminder">
             <label class="grid gap-1 text-xs">
               <span class="font-medium">提醒时间（浏览器时间 {{ defaultTimeZone() }}）</span>
-              <input
-                v-model="outcomeDueLocal"
+              <Input
+                v-model:value="outcomeDueLocal"
                 type="datetime-local"
-                class="rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface)] px-2.5 py-1 text-sm"
                 :disabled="outcomeSaving"
               />
             </label>
