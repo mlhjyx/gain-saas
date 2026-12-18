@@ -1484,75 +1484,195 @@ const HTML_QUOTE_HEADER_CLASS_RE = /^(?:x_)?(?:OutlookMessageHeader|gmail_attr|m
 const HTML_QUOTE_HEADER_ID_RE =
   /^(?:x_)?(?:divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)$/iu;
 
-function htmlQuoteRole(name: string, attributes: string) {
-  let container = name === 'blockquote';
-  // Consume attributes in order, including a name immediately after a closing quote.
-  for (const [, attr, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(
-    /[\s/]*([^\s=/<>"']+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s<>"']+)))?/guy,
-  )) {
-    const key = attr!.toLowerCase();
-    const value = doubleQuoted ?? singleQuoted ?? unquoted ?? '';
-    if (key === 'id' && HTML_QUOTE_HEADER_ID_RE.test(value)) return 'header';
-    if (key === 'class') {
-      const classes = value.split(/\s+/u);
-      if (classes.some((token) => HTML_QUOTE_HEADER_CLASS_RE.test(token))) return 'header';
-      if (classes.some((token) => HTML_QUOTE_CONTAINER_CLASS_RE.test(token))) container = true;
+const HTML_VOID_RE = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/u;
+const HTML_RAW_HIDDEN_RE = /^(?:script|style|title|iframe|noscript)$/u;
+const HTML_HIDDEN_CONTAINER_RE = /^(?:head|object|svg|math)$/u;
+type HtmlQuoteRole = 'header' | 'container';
+type MailHtmlTag = {
+  start: number;
+  end: number;
+  name: string;
+  closing: boolean;
+  slash: boolean;
+  role?: HtmlQuoteRole;
+  enclosing?: number;
+};
+
+function attributeQuoteRole(key: string, rawValue: string, quoted: boolean): HtmlQuoteRole | undefined {
+  if (key !== 'id' && key !== 'class' && key !== 'type' && key !== 'data-quoted') return;
+  // Some mail editors attach the slash directly to an unquoted quote marker.
+  // Normalize only marker values, leaving URL and other attribute syntax intact.
+  const value = decodeVisibleHtmlText(quoted ? rawValue : rawValue.replace(/\/$/u, ''));
+  if (key === 'id' && HTML_QUOTE_HEADER_ID_RE.test(value)) return 'header';
+  if (key === 'class') {
+    const classes = value.split(/\s+/u);
+    if (classes.some((token) => HTML_QUOTE_HEADER_CLASS_RE.test(token))) return 'header';
+    if (classes.some((token) => HTML_QUOTE_CONTAINER_CLASS_RE.test(token))) return 'container';
+  }
+  if ((key === 'type' && /^cite$/iu.test(value)) || (key === 'data-quoted' && /^true$/iu.test(value))) {
+    return 'container';
+  }
+}
+
+function* mailHtmlTags(html: string): Generator<MailHtmlTag> {
+  const opens = /<!--|<[!?][^>]*(?:>|$)|<(\/?)([a-z][\w:-]*)(?=[\t\n\f\r />]|$)/giu;
+  const spaces = /[\t\n\f\r ]*/yu;
+  const attrName = /[^\t\n\f\r />][^\t\n\f\r />=]*/yu;
+  const unquoted = /[^\t\n\f\r >]*/yu;
+  let hidden: { start: number; name: string; depth: number } | undefined;
+  const skipped = (start: number, end: number): MailHtmlTag =>
+    ({ start, end, name: '', closing: false, slash: false });
+  const skipSpace = (offset: number) => {
+    spaces.lastIndex = offset;
+    spaces.exec(html);
+    return spaces.lastIndex;
+  };
+  for (let match = opens.exec(html); match; match = opens.exec(html)) {
+    const start = match.index;
+    const name = match[2]?.toLowerCase() ?? '';
+    const closing = match[1] === '/';
+    let end = opens.lastIndex;
+    let slash = false;
+    let role: HtmlQuoteRole | undefined = !closing && name === 'blockquote' ? 'container' : undefined;
+    if (match[0] === '<!--') {
+      const close = html.indexOf('-->', end);
+      end = close < 0 ? html.length : close + 3;
+    } else if (name) {
+      end = skipSpace(end);
+      while (end < html.length && html[end] !== '>') {
+        if (html[end] === '/') {
+          slash = html[++end] === '>';
+          end = skipSpace(end);
+          continue;
+        }
+        attrName.lastIndex = end;
+        const key = attrName.exec(html)![0].toLowerCase();
+        end = skipSpace(attrName.lastIndex);
+        if (html[end] !== '=') continue;
+        end = skipSpace(end + 1);
+        const quote = html[end];
+        const quoted = quote === '"' || quote === "'";
+        let value: string;
+        if (quoted) {
+          const close = html.indexOf(quote, end + 1);
+          if (close < 0) {
+            end = html.length;
+            break;
+          }
+          value = html.slice(end + 1, close);
+          end = close + 1;
+        } else {
+          // Quotes, slashes and '=' within a bare value are literal characters.
+          unquoted.lastIndex = end;
+          value = unquoted.exec(html)![0];
+          end = unquoted.lastIndex;
+        }
+        if (!closing && role !== 'header') role = attributeQuoteRole(key, value, quoted) ?? role;
+        end = skipSpace(end);
+      }
+      if (end === html.length) {
+        // The unfinished tag and its attributes never become body text.
+        yield skipped(hidden?.start ?? start, end);
+        return;
+      }
+      end++;
+      if (!closing && HTML_RAW_HIDDEN_RE.test(name)) {
+        const hiddenClose = new RegExp(`</${name}[\\t\\n\\f\\r ]*>`, 'giu');
+        hiddenClose.lastIndex = end;
+        end = hiddenClose.test(html) ? hiddenClose.lastIndex : html.length;
+        if (!hidden) yield skipped(start, end);
+        opens.lastIndex = end;
+        continue;
+      }
     }
-    if ((key === 'type' && /^cite$/iu.test(value)) || (key === 'data-quoted' && /^true$/iu.test(value))) {
-      container = true;
+    const emptyForeign = slash && (name === 'svg' || name === 'math');
+    if (hidden) {
+      if (name === hidden.name && !emptyForeign) {
+        hidden.depth += closing ? -1 : 1;
+        if (!hidden.depth) {
+          yield skipped(hidden.start, end);
+          hidden = undefined;
+        }
+      }
+    } else if (!closing && HTML_HIDDEN_CONTAINER_RE.test(name)) {
+      if (emptyForeign) yield skipped(start, end);
+      else hidden = { start, name, depth: 1 };
+    } else {
+      yield { start, end, name, closing, slash, role };
+    }
+    opens.lastIndex = end;
+  }
+  if (hidden) yield skipped(hidden.start, html.length);
+}
+
+function resolveMailHtmlSlashes(tags: MailHtmlTag[]) {
+  const lastClose = new Map<string, number>();
+  const enclosing = new Map<string, number>();
+  const remaining = new Map<string, number>();
+  for (const tag of tags) if (tag.closing) lastClose.set(tag.name, tag.start);
+  for (const tag of tags) {
+    if (!tag.name || HTML_VOID_RE.test(tag.name)) continue;
+    const depth = enclosing.get(tag.name) ?? 0;
+    if (tag.closing) enclosing.set(tag.name, Math.max(0, depth - 1));
+    else {
+      // A marked historical block with a later closing tag owns its contents.
+      if (tag.role === 'container' && (lastClose.get(tag.name) ?? -1) >= tag.end) tag.slash = false;
+      if (tag.slash) tag.enclosing = depth;
+      else enclosing.set(tag.name, depth + 1);
     }
   }
-  return container ? 'container' : undefined;
+  // In HTML a slash on a non-void tag does not close it. Also accept empty
+  // mail-editor tags written with /> when no end tag can be assigned to them
+  // without borrowing the structural close of an ordinary enclosing tag.
+  for (let i = tags.length - 1; i >= 0; i--) {
+    const tag = tags[i]!;
+    if (!tag.name || HTML_VOID_RE.test(tag.name)) continue;
+    const closes = remaining.get(tag.name) ?? 0;
+    if (tag.closing) remaining.set(tag.name, closes + 1);
+    else if (!tag.slash || closes > tag.enclosing!) {
+      tag.slash = false;
+      remaining.set(tag.name, Math.max(0, closes - 1));
+    }
+  }
 }
 
 export function htmlMailReplyParts(html: string): { body: string; current: string } {
-  const visible = html.replace(/<!--[\s\S]*?(?:-->|$)/gu, ' ').replace(
-    /<(script|style|head|title|iframe|object|noscript|svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/giu,
-    ' ',
-  );
+  const tags = [...mailHtmlTags(html)];
+  resolveMailHtmlSlashes(tags);
   const body: string[] = [];
   const current: string[] = [];
   let cursor = 0;
   let quote: { name: string; depth: number } | undefined;
   let afterHeader = false;
   let preformatted = false;
-  const visibleChunk = (chunk: string) => {
-    const text = chunk.replace(/<[^<>]*>|<[^<>]*$/gu, ' ');
-    // Raw HTML line breaks are layout whitespace except within preformatted text.
-    return preformatted ? text.replace(/\r\n?/gu, '\n') : text.replace(/[\r\n]+/gu, ' ');
-  };
-  for (const match of visible.matchAll(
-    /<(\/?)([a-z][\w:-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*?)(\/?)>/giu,
-  )) {
-    const [tag, closing, rawName, attributes, selfClosing] = match;
-    const name = rawName!.toLowerCase();
-    const start = match.index;
-    const text = visibleChunk(visible.slice(cursor, start));
-    cursor = start + tag.length;
-    if (name === 'pre') preformatted = !closing;
+  const visibleChunk = (chunk: string) =>
+    preformatted ? chunk.replace(/\r\n?/gu, '\n') : chunk.replace(/[\r\n]+/gu, ' ');
+  for (const { start, end, name, closing, slash, role } of tags) {
+    const text = visibleChunk(html.slice(cursor, start));
+    cursor = end;
+    if (name === 'pre' && !slash) preformatted = !closing;
     const breakLine = /^(?:br|hr|blockquote|pre)$/u.test(name) ||
       (closing && /^(?:p|div|li|tr|h[1-6]|table)$/u.test(name));
     body.push(text, breakLine ? '\n' : ' ');
     if (afterHeader) continue;
     if (quote) {
-      if (name === quote.name && (closing || !selfClosing)) {
+      if (name === quote.name && (closing || !slash)) {
         quote.depth += closing ? -1 : 1;
         if (!quote.depth) quote = undefined;
       }
       continue;
     }
     current.push(text);
-    const role = !closing && htmlQuoteRole(name, attributes!);
     // A forwarded header often encloses only the sender/date. Its following siblings can be history.
-    if (role === 'header') afterHeader = true;
-    else if (role === 'container') {
-      if (!selfClosing) quote = { name, depth: 1 };
+    if (!closing && (role === 'header' || (role === 'container' && HTML_VOID_RE.test(name)))) afterHeader = true;
+    else if (!closing && role === 'container') {
+      if (!slash) quote = { name, depth: 1 };
       current.push('\n\n');
     } else {
       current.push(closing && /^(?:p|li|h[1-6])$/u.test(name) ? '\n\n' : breakLine ? '\n' : ' ');
     }
   }
-  const tail = visibleChunk(visible.slice(cursor));
+  const tail = visibleChunk(html.slice(cursor));
   body.push(tail);
   if (!afterHeader && !quote) current.push(tail);
   return { body: decodeVisibleHtmlText(body.join('')), current: decodeVisibleHtmlText(current.join('')) };
