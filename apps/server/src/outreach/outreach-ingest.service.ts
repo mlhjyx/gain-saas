@@ -362,7 +362,7 @@ export class OutreachIngestService {
 
       if (!send || !draft || (thread && keys && keys.mailboxScope !== thread.mailboxScope) || existingReply) {
         if (existingReply) {
-          this.logger.warn(`LEGACY_EXTERNAL_ID_COLLISION workspace=${workspaceId} mailbox=${opts.imap?.mailboxId ?? 'unbound'}`);
+          this.logger.warn('LEGACY_EXTERNAL_ID_COLLISION');
         }
         const unmatchedReason = existingReply
           ? 'LEGACY_EXTERNAL_ID_COLLISION'

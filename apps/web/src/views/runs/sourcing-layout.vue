@@ -18,6 +18,7 @@ import { recentTaskRuns, taskRunLocation } from './sourcing-navigation';
 
 const props = defineProps<{
   activeRunId?: string;
+  activeRunLabel?: string;
   loading: boolean;
   loadError?: { next?: string; title: string } | null;
   profiles?: Map<string, string>;
@@ -60,7 +61,7 @@ function runLabel(status: string): string {
               <span class="sourcing-run-icon"><Search :size="17" aria-hidden="true" /></span>
               <span class="sourcing-run-label">
                 <strong>{{ (task.icpId && profiles?.get(task.icpId)) || task.name }}</strong>
-                <small>{{ dispatchLabel(run, runLabel) }}<template v-if="run.startedAt"> · {{ formatDateTime(run.startedAt) }}</template></small>
+                <small>{{ dispatchLabel(run, (status) => run.runId && run.runId === activeRunId && activeRunLabel ? activeRunLabel : runLabel(status)) }}<template v-if="run.startedAt"> · {{ formatDateTime(run.startedAt) }}</template></small>
               </span>
               <ChevronRight :size="15" aria-hidden="true" />
             </RouterLink>

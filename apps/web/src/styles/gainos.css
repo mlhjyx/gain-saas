@@ -14,6 +14,31 @@
 }
 
 :root {
+  /* 平台标识在两种主题下保持原品牌色。 */
+  --gs-platform-fg: #ffffff;
+  --gs-platform-facebook: #1877f2;
+  --gs-platform-instagram: linear-gradient(135deg, #f58529 0%, #dd2a7b 52%, #8134af 100%);
+  --gs-platform-x: #111418;
+  --gs-platform-tiktok: #121212;
+  --gs-platform-whatsapp: #22a954;
+  --gs-on-overlay: #ffffff;
+  --gs-excerpt-bg: #fff3cd;
+
+  /* 收件箱会话与气泡 */
+  --gs-inbox-ease: cubic-bezier(0.2, 0, 0, 1);
+  --gs-inbox-canvas: #f3f6fb;
+  --gs-inbox-surface: var(--gs-surface);
+  --gs-inbox-surface-low: #f7f9fc;
+  --gs-inbox-surface-high: #eef2f8;
+  --gs-inbox-chat-bg: #f6f8fb;
+  --gs-inbox-outline-variant: #e3e8f0;
+  --gs-inbox-primary-container: #e3ecff;
+  --gs-inbox-on-primary-container: #1b3c9e;
+  --gs-inbox-out-bubble: #e2f5e9;
+  --gs-inbox-out-bubble-border: #cdebd8;
+  --gs-inbox-out-text: #10261a;
+  --gs-inbox-out-muted: #3c654d;
+
   /* 字体：系统栈优先，中文由系统字体回退 */
   --gs-font-sans: system-ui, -apple-system, 'Segoe UI', Arial, Helvetica, sans-serif;
   --gs-font-mono: 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
@@ -143,6 +168,20 @@
 }
 
 .dark {
+  --gs-excerpt-bg: #594000;
+  --gs-inbox-canvas: #0d1016;
+  --gs-inbox-surface: #161921;
+  --gs-inbox-surface-low: #12151c;
+  --gs-inbox-surface-high: #202531;
+  --gs-inbox-chat-bg: #11141b;
+  --gs-inbox-outline-variant: rgba(255, 255, 255, 0.08);
+  --gs-inbox-primary-container: rgba(51, 92, 255, 0.2);
+  --gs-inbox-on-primary-container: #b7cbff;
+  --gs-inbox-out-bubble: #173427;
+  --gs-inbox-out-bubble-border: rgba(52, 211, 153, 0.16);
+  --gs-inbox-out-text: #e8f8ef;
+  --gs-inbox-out-muted: #98ccb0;
+
   --gs-fg: #ffffff;
   --gs-fg-2: #a3a3a3;
   --gs-fg-muted: #a3a3a3;
@@ -560,4 +599,9 @@ button.ant-btn:not(:disabled):focus-visible {
   --warning-foreground: 0 0% 100%;
   --destructive: 355 70% 48%;
   --destructive-foreground: 0 0% 100%;
+}
+
+.gs-excerpt-highlight {
+  background: var(--gs-excerpt-bg);
+  color: var(--gs-fg);
 }

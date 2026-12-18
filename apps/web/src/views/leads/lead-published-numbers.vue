@@ -191,7 +191,7 @@ watch(() => props.numbers, numbers => {
 .pn-group + .pn-group { margin-top: 20px; }
 .pn-group h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .pn-group h3 span, .pn-meta, .pn-evidence { color: var(--gs-fg-muted); }
-.pn-line { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr)); gap: 0 20px; border-bottom: 1px solid var(--gs-border-subtle, #d9dde2); }
+.pn-line { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr)); gap: 0 20px; border-bottom: 1px solid var(--gs-border); }
 .pn-line:last-child { border-bottom: 0; }
 .pn-row { min-width: 0; padding: 12px 0; }
 .pn-value, .pn-meta, .pn-actions, .pn-modal-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; overflow-wrap: anywhere; }

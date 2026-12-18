@@ -1208,7 +1208,7 @@ defineExpose({
                 <span v-if="reqItem.note" class="text-[var(--gs-fg-muted)]">{{ reqItem.note }}</span>
                 <span
                   v-if="reqItem.status === 'EXECUTION_UNCERTAIN'"
-                  class="text-[var(--gs-warning-fg,#b45309)]"
+                  class="font-medium text-[var(--gs-fg)]"
                   data-gs="admin-lookup-uncertain-hint"
                 >
                   {{ $t('gainosContactOverview.member.adminUncertainHint') }}

@@ -9,7 +9,7 @@ import type {
 import type { RecipientReviewSummary } from '#/api/outreach-recipient-review';
 import type { ReferredContactLead } from '@gain-saas/shared';
 
-import { computed, onMounted, onUnmounted, ref, watch, onDeactivated } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch, onDeactivated } from 'vue';
 
 import { Alert, Button, Input, Modal, Space, Table, Tag } from 'ant-design-vue';
 
@@ -152,7 +152,9 @@ async function openReply(row: OutreachReplyView): Promise<void> {
   }
 }
 
-async function loadFullReplyBody(): Promise<void> {
+async function loadFullReplyBody(event: MouseEvent): Promise<void> {
+  const trigger = event.currentTarget;
+  const dialog = trigger instanceof HTMLElement ? trigger.closest<HTMLElement>('[role="dialog"]') : null;
   const session = previewSession.value;
   const opened = previewReply.value;
   if (!opened || loadingFullReply.value) return;
@@ -163,7 +165,17 @@ async function loadFullReplyBody(): Promise<void> {
   } catch (err) {
     if (session === previewSession.value && previewReply.value === opened) previewError.value = failureText(err).title;
   } finally {
-    if (session === previewSession.value) loadingFullReply.value = false;
+    if (session === previewSession.value) {
+      loadingFullReply.value = false;
+      // Loading can remove either the button or a focused HTML preview.
+      // Restore focus only if this dialog lost it during the update.
+      if (dialog?.contains(document.activeElement)) {
+        await nextTick();
+        if (session === previewSession.value && document.activeElement === document.body) {
+          dialog.querySelector<HTMLButtonElement>('.ant-modal-close')?.focus();
+        }
+      }
+    }
   }
 }
 
@@ -396,7 +408,7 @@ const columns = [
       @cancel="closePreview"
     >
       <p v-if="isAdmin && previewReply" class="rpl__sub">
-        {{ $t('gainos.outreach.marketingConsentReply') }} · <code>{{ previewReply.id }}</code>
+        {{ $t('gainos.replies.replyId') }} · <code>{{ previewReply.id }}</code>
       </p>
       <Alert v-if="previewError" :message="previewError" role="alert" show-icon type="error" />
       <p v-else-if="!previewBody" role="status">{{ $t('gainos.common.loading') }}</p>
@@ -410,7 +422,7 @@ const columns = [
         />
         <Alert
           v-else-if="previewBody.truncated"
-          :message="$t('gainos.replies.truncatedReplyHint')"
+          :message="previewBody.canLoadFull ? $t('gainos.replies.truncatedReplyHint') : $t('gainos.replies.truncatedReplyLimit')"
           class="mb-3"
           data-gs="reply-truncated-alert"
           show-icon

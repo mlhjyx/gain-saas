@@ -849,7 +849,7 @@ onUnmounted(() => {
   padding: 1px 5px;
   border-radius: 4px;
   background: rgb(0 0 0 / 70%);
-  color: #fff;
+  color: var(--gs-on-overlay);
   font-size: 10px;
   line-height: 14px;
 }

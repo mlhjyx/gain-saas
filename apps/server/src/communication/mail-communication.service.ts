@@ -9,7 +9,7 @@ import {
   UnprocessableEntityException,
 } from "@nestjs/common";
 import { z } from "zod";
-import { htmlReplyToText, stripQuotedReplyText } from "../outreach/outreach-email-ingest.js";
+import { htmlMailReplyParts, isMailSignoffLine, stripQuotedReplyText } from "../outreach/outreach-email-ingest.js";
 import type { OutreachImapPoller } from "../outreach/outreach-imap.poller.js";
 import { PrismaService } from "../shared/prisma.service.js";
 import {
@@ -148,7 +148,7 @@ const MASK_RE =
 const SINGLE_LINE_SENDER_HEADER_RE =
   /^\s*[*_]{0,2}(?:From|Von|发件人|寄件者|差出人|보낸\s*사람|От|Kimden|Od)\s*[:：][*_]{0,2}/iu;
 const ANY_MAIL_HEADER_RE =
-  /^\s*[*_]{0,2}(?:From|Von|To|Cc|Sent|Subject|Date|De|Envoyé|Objet|Gesendet|An|Betreff|Asunto|Enviado|Enviada\s+em|Para|Assunto|Oggetto|Inviato|Da|Van|发件人|寄件者|差出人|보낸\s*사람|收件人|主题|日期|时间|发送时间|送信日時|宛先|件名|보낸\s*날짜|받는\s*사람|제목|От|Кому|Тема|Дата|Kimden|Kime|Konu|Tarih|Od|Do|Temat|Data)\s*[:：][*_]{0,2}/iu;
+  /^\s*[*_]{0,2}(?:From|Von|To|Cc|Sent|Subject|Date|De|Envoyé|Objet|Gesendet|An|Betreff|Asunto|Enviado|Enviada\s+em|Para|Assunto|Oggetto|Inviato|Da|Van|发件人|寄件者|差出人|보낸\s*사람|收件人|主题|日期|时间|发送时间|送信日時|宛先|件名|보낸\s*날짜|받는\s*사람|제목|От|Кому|Тема|Дата|Kimden|Kime|Konu|Tarih|Od|Do|Temat|Data|من|إلى|التاريخ|الموضوع)\s*[:：][*_]{0,2}/iu;
 const SHORT_SENDER_EMAIL_HEADER_RE =
   /^\s*[*_]{0,2}(?:De|Da|Van)\s*[:：][*_]{0,2}\s*[^\n]*[^\s<>]+@[^\s<>]+/iu;
 const QUOTE_CUT_RE =
@@ -156,21 +156,23 @@ const QUOTE_CUT_RE =
 const TOP_ATTR_RE =
   /^(?:On\s+.+wrote\s*:|Am\s+.+schrieb\s+.+:|Le\s+.+a\s+[ée]crit\s*:|El\s+.+escribi[óo]\s*:|Il(?:\s+giorno)?\s+.+ha\s+scritto\s*:|Em\s+.+escreveu\s*:|Op\s+.+schreef\s+.+:|在\s*.+[写寫]道\s*[:：]|\d{4}(?:年\d{1,2}月\d{1,2}日|[/-]\d{1,2}[/-]\d{1,2}).+(?:[写寫]道|<[^<>\s]+@[^<>\s]+>|様|さん|のメッセージ|書きました)\s*[:：]|\d{4}년\s*\d{1,2}월\s*\d{1,2}일.+작성\s*[:：]|Dnia\s+.+napisał(?:\(a\))?\s*:|Vào\s+.+đã\s+viết\s*:|.+tarihinde.+şunu\s+yazdı\s*:|.+написал(?:\(а\))?\s*:)$/iu;
 
-function maskedSize(value: string) {
-  return [...sanitizeForModel(value).replace(MASK_RE, "[P0000000000000000]")].length;
+const SWEDISH_ATTR_RE = /^[ \t]*Den[ \t]+\d{1,2}[ \t]+[^\n]{1,120}\bskrev[ \t]+[^\n]{1,120}:[ \t]*$/imu;
+
+function maskedSize(value: string, visibleHtml = false) {
+  return [...sanitizeForModel(value, visibleHtml).replace(MASK_RE, "[P0000000000000000]")].length;
 }
 
-function fitPrefix(chars: string[], start: number, maxLimit: number): number {
+function fitPrefix(chars: string[], start: number, maxLimit: number, visibleHtml = false): number {
   let lo = start + 1;
   let hi = Math.min(start + maxLimit, chars.length);
-  const fitsAll = maskedSize(chars.slice(start, hi).join("")) <= maxLimit;
+  const fitsAll = maskedSize(chars.slice(start, hi).join(""), visibleHtml) <= maxLimit;
   if (hi === chars.length && fitsAll) return hi;
   if (fitsAll) {
     lo = hi;
   } else {
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if (maskedSize(chars.slice(start, mid).join("")) <= maxLimit) lo = mid;
+      if (maskedSize(chars.slice(start, mid).join(""), visibleHtml) <= maxLimit) lo = mid;
       else hi = mid - 1;
     }
   }
@@ -178,7 +180,8 @@ function fitPrefix(chars: string[], start: number, maxLimit: number): number {
   const nl = slice.lastIndexOf("\n");
   if (nl > 0) {
     const candidate = slice.slice(0, nl + 1).join("");
-    if (sanitizeForModel(candidate).trim() && maskedSize(candidate) <= maxLimit) return start + nl + 1;
+    if (sanitizeForModel(candidate, visibleHtml).trim() && maskedSize(candidate, visibleHtml) <= maxLimit)
+      return start + nl + 1;
   }
   let ws = -1;
   for (let i = slice.length - 1; i > 0; i--) {
@@ -189,7 +192,8 @@ function fitPrefix(chars: string[], start: number, maxLimit: number): number {
   }
   if (ws > 0) {
     const candidate = slice.slice(0, ws + 1).join("");
-    if (sanitizeForModel(candidate).trim() && maskedSize(candidate) <= maxLimit) return start + ws + 1;
+    if (sanitizeForModel(candidate, visibleHtml).trim() && maskedSize(candidate, visibleHtml) <= maxLimit)
+      return start + ws + 1;
   }
   return lo;
 }
@@ -205,15 +209,15 @@ function sanitizeHeader(raw: string) {
   return chars.slice(0, fitPrefix(chars, 0, 300)).join("").trim();
 }
 
-function split(subject: string, body: string) {
+function split(subject: string, body: string, visibleHtml: boolean) {
   const pieces: Piece[] =
     subject && sanitizeForModel(subject).trim() ? [{ index: 0, kind: "subject", text: subject }] : [];
   let index = 1;
   const chars = [...body];
   for (let start = 0; start < chars.length;) {
-    const end = fitPrefix(chars, start, 4000);
+    const end = fitPrefix(chars, start, 4000, visibleHtml);
     const part = chars.slice(start, end).join("");
-    if (sanitizeForModel(part).trim()) pieces.push({ index: index++, kind: "body", text: part });
+    if (sanitizeForModel(part, visibleHtml).trim()) pieces.push({ index: index++, kind: "body", text: part });
     start = end;
   }
   return pieces;
@@ -231,7 +235,7 @@ function stripLeadingQuotedBlock(input: string) {
       .filter(Boolean);
     if (attrLines.length > 0 && attrLines.length <= 3) {
       const attr = attrLines.join(" ");
-      if (TOP_ATTR_RE.test(attr)) {
+      if (TOP_ATTR_RE.test(attr) || SWEDISH_ATTR_RE.test(attr)) {
         let end = firstQuote;
         while (end < lines.length && lines[end]!.trim().startsWith(">")) end++;
         if (end < lines.length && !lines[end]!.trim()) {
@@ -262,89 +266,30 @@ function cutHeaderQuotes(input: string) {
   return input;
 }
 
-function stripLeadingHtmlQuote(rawHtml: string): string {
-  const normalized = rawHtml
-    .replace(/\b(class|id)\s*=\s*/gi, "$1=")
-    .replace(
-      /\bclass=(["']?)([^"'>]*\b(?:(?:x_)?(?:OutlookMessageHeader|AppleOriginalContents|gmail_quote|yahoo_quoted|moz-cite-prefix|protonmail_quote)|gmail_extra|moz-forward-container|zmail_extra)\b[^"'>]*)\1/gi,
-      'class="gmail_quote"',
-    )
-    .replace(
-      /\bid=(["']?)(?:x_)?(divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|reply-intro)\1/gi,
-      'id="$2"',
-    );
-  // Advance through leading layout tags once. Never revisit a prefix when
-  // a forwarded message has no matching wrapper or closing blockquote.
-  const prefixTag = /<(?:div|p|span|br)\b[^<>]*>/iy;
-  const whitespace = /\s*/y;
-  let offset = 0;
-  let greeted = false;
-  while (offset < normalized.length) {
-    whitespace.lastIndex = offset;
-    whitespace.exec(normalized);
-    offset = whitespace.lastIndex;
-    prefixTag.lastIndex = offset;
-    const tag = prefixTag.exec(normalized);
-    if (!tag) {
-      if (greeted) break;
-      const greeting = /(?:hi|hello|dear)\b[,!]?\s*(?:<\/(?:div|p|span)>|<br\s*\/?>)*/iy;
-      greeting.lastIndex = offset;
-      if (!greeting.test(normalized)) break;
-      greeted = true;
-      offset = greeting.lastIndex;
-      continue;
-    }
-    offset = prefixTag.lastIndex;
-    if (!/^<div\b/i.test(tag[0]) || !/\bclass="gmail_quote"/i.test(tag[0])) continue;
-    const end = /<\/blockquote\s*>\s*<\/div\s*>/ig;
-    end.lastIndex = offset;
-    const close = end.exec(normalized);
-    if (!close) break;
-    const inner = normalized.slice(offset, close.index);
-    const tail = normalized.slice(end.lastIndex);
-    if ((inner.match(/<blockquote\b/gi)?.length ?? 0) === 1 &&
-        !/<\/blockquote\s*>/i.test(inner) && !/<blockquote\b/i.test(tail) &&
-        htmlReplyToText(tail).trim()) return tail;
-    break;
-  }
-  return normalized.replace(
-    /\bclass=(["']?)([^"'>]*\b(?:x_)?gmail_attr\b[^"'>]*)\1/gi,
-    'class="gmail_quote"',
-  );
-}
-
 function readable(format: string, raw: string) {
-  const html = format === "html";
-  // Keep quoted paragraphs for translation. Only the second pass may remove historical text.
-  const safe = raw.replace(
-    /<(script|style|head|title|iframe|object|noscript|svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/gi,
-    " ",
-  );
-  const body = html
-    ? htmlReplyToText(
-        safe
-          .replace(/<\/?blockquote\b[^<>]*>/gi, "<br>")
-          .replace(/\s(?:class|id)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ""),
-      )
-    : raw;
-  const own = html ? htmlReplyToText(stripLeadingHtmlQuote(safe)) : raw;
+  const { body, current: own } =
+    format === "html" ? htmlMailReplyParts(raw) : { body: raw, current: raw };
   const normalizedOwn = own
     .replace(/\r\n?/g, "\n")
     .replace(/^([ \t\u00A0]*)(?:[＞|»│][ \t\u00A0]*)+/gm, "$1> ")
     .replace(/^[ \t\u00A0]+>/gm, ">");
   const stripped = stripQuotedReplyText(stripLeadingQuotedBlock(normalizedOwn));
-  const current = cutHeaderQuotes(stripped).split(QUOTE_CUT_RE, 1)[0]!.trim();
+  const current = cutHeaderQuotes(stripped).split(QUOTE_CUT_RE, 1)[0]!
+    .split(SWEDISH_ATTR_RE, 1)[0]!.trim();
   return { body: body.trim(), current };
 }
 
-function sanitizeForModel(value: string) {
+function sanitizeForModel(value: string, visibleHtml = false) {
   return value
     .replace(
       /<(script|style|head|title|iframe|object|noscript|svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/gi,
       " ",
     )
     .replace(/<([\w.+-]{1,64}@[\w.-]{1,255})>/gi, "$1")
-    .replace(/<\/?[a-z][^<>]*>/gi, " ")
+    .replace(/<\/?[a-z][^<>]*>/gi, (tag) =>
+      // Visible HTML can spell a specification as &lt;DN50&gt;.
+      visibleHtml && /^<[A-Z][A-Z0-9-]*\d[A-Z0-9.-]*>$/u.test(tag) ? tag : " ",
+    )
     .replace(/(?:https?:\/\/|www\.|ftp:\/\/|data:|cid:)[^\s<>]+/gi, " ")
     .replace(/-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----|$)/g, " ")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, " ")
@@ -357,43 +302,41 @@ function sanitizeForModel(value: string) {
 }
 
 const normalize = (value: string) => value.normalize("NFC").replace(/\s+/gu, " ").trim();
+const LATIN_SALUTATION_LINE_RE =
+  /^(?:[Hh]i|[Hh]ello|[Dd]ear|[Bb]onjour)(?:[ \t]+(?:all|everyone|sales|team)|(?:[ \t]+\p{Lu}[\p{L}\p{M}'’.-]*){1,2})?[,!，！:：]$/u;
+const CHINESE_SALUTATION_LINE_RE =
+  /^(?:\p{Script=Han}{1,6}(?:经理|总|先生|女士|老师)[，, ]*)?(?:您|你)好[，,！!：:]?$/u;
+
 function collectSentences(text: string, sentences: Set<string>, segmenter: Intl.Segmenter) {
-  for (const line of text.split("\n")) {
-    const clean = normalize(line);
-    if (clean) sentences.add(clean);
-  }
-  for (const { segment } of segmenter.segment(text)) {
-    const clean = normalize(segment);
-    if (clean) sentences.add(clean);
-  }
-  for (const paragraph of text.split(/\n\s*\n/u)) {
-    const unwrapped = paragraph.replace(/\n+/gu, " ");
+  for (const [index, paragraph] of text.trim().split(/\n\s*\n/u).entries()) {
+    const lines = paragraph.split("\n");
+    const firstLine = lines[0]!.trim();
+    if (index === 0 && (LATIN_SALUTATION_LINE_RE.test(firstLine) || CHINESE_SALUTATION_LINE_RE.test(firstLine))) {
+      lines.shift();
+    }
+    // A sign-off ends this paragraph's evidence. Later paragraphs can contain a postscript.
+    const signoff = lines.findIndex((line, i) => (index > 0 || i > 0) && isMailSignoffLine(line));
+    const unwrapped = (signoff < 0 ? lines : lines.slice(0, signoff)).join(" ");
     for (const { segment } of segmenter.segment(unwrapped)) {
       const clean = normalize(segment);
       if (clean) sentences.add(clean);
     }
   }
 }
-function overviewResult(result: Record<string, unknown>, current: string) {
+function overviewResult(result: z.output<typeof overviewOut>, current: string, visibleHtml: boolean) {
   const normalized =
     result.languageState === "single" && result.sourceLanguage === "und"
       ? { ...result, languageState: "unknown" }
       : result;
   const evidence = normalized.evidence;
-  // A substring can invert intent by omitting a negation. Require a full sentence or line.
+  // A physical line can start mid-sentence, including after a wrapped negation.
   const sentences = new Set<string>();
   const segmenter = new Intl.Segmenter("und", { granularity: "sentence" });
   collectSentences(current, sentences, segmenter);
-  collectSentences(sanitizeForModel(current), sentences, segmenter);
-  if (
-    !Array.isArray(evidence) ||
-    !evidence.length ||
-    !evidence.every(
-      (sentence) =>
-        typeof sentence === "string" && !!normalize(sentence) && sentences.has(normalize(sentence)),
-    )
-  ) {
-    return { ...normalized, intent: "unclear", evidence: [] };
+  collectSentences(sanitizeForModel(current, visibleHtml), sentences, segmenter);
+  if (!evidence.length || evidence.some((sentence) => !sentences.has(normalize(sentence)))) {
+    // Earlier transport receipts may already have dropped evidence while keeping the old summary.
+    return { ...normalized, summary: "", intent: "unclear" as const, evidence: [] };
   }
   const seen = new Set<string>();
   const unique = evidence.filter((sentence) => {
@@ -521,22 +464,25 @@ export class MailCommunicationService {
         : original.truncated || original.format === "excerpt"
           ? "excerpt"
           : "full";
+    const visibleHtml = original?.format === "html";
     const version = this.client.version(actor, [
       after.key,
       format,
-      original?.format ?? null,
+      // An earlier HTML extraction may have assigned different text to the same piece index.
+      visibleHtml ? "html/v2" : original?.format ?? null,
       original?.body ?? null,
     ]);
     if (expected && version !== expected) changed();
     const subject = format === "unavailable" ? "" : sanitizeHeader(after.subject);
-    const pieces = format === "unavailable" ? [] : split(subject, body);
+    const pieces = format === "unavailable" ? [] : split(subject, body, visibleHtml);
     const effectiveFormat = format !== "unavailable" && !pieces.length ? "unavailable" : format;
     const chars = effectiveFormat === "full" ? [...current] : [];
-    const currentEnd = chars.length ? fitPrefix(chars, 0, 8000) : 0;
+    const currentEnd = chars.length ? fitPrefix(chars, 0, 8000, visibleHtml) : 0;
     const candidateCurrent = chars.slice(0, currentEnd).join("");
-    const currentText = sanitizeForModel(candidateCurrent).trim() ? candidateCurrent : "";
+    const currentText = sanitizeForModel(candidateCurrent, visibleHtml).trim() ? candidateCurrent : "";
     return {
       sourceVersion: version,
+      visibleHtml,
       format: effectiveFormat,
       pieces,
       subject,
@@ -560,12 +506,13 @@ export class MailCommunicationService {
     task: Task,
     request: { requestId: string; startedAt: string },
     input: Record<string, string>,
+    visibleHtml = false,
   ) {
     // Request-local references only. Bind aliases to values so changed data cannot replay an old result.
     const aliases = new Map<string, string>();
     const maskedFields = new Set(["text", "currentText", "subject", "purpose", "region", "userPoints"]);
-    const mask = (value: string) =>
-      sanitizeForModel(value).replace(MASK_RE, (value) => {
+    const mask = (value: string, preserveSpecs: boolean) =>
+      sanitizeForModel(value, preserveSpecs).replace(MASK_RE, (value) => {
         const alias =
           "[P" +
           this.client.version(actor, ["mail-ref", request.requestId, value]).slice(0, 16) +
@@ -574,7 +521,12 @@ export class MailCommunicationService {
         return alias;
       });
     const clean = Object.fromEntries(
-      Object.entries(input).map(([k, v]) => [k, maskedFields.has(k) ? mask(v) : v]),
+      Object.entries(input).map(([k, v]) => [
+        k,
+        maskedFields.has(k)
+          ? mask(v, visibleHtml && (k === "currentText" || (k === "text" && input.kind === "body")))
+          : v,
+      ]),
     );
     for (const field of ["text", "currentText", "userPoints", "purpose"]) {
       if (field in clean && !clean[field].trim()) unavailable();
@@ -643,7 +595,7 @@ export class MailCommunicationService {
   async analysis(actor: Actor, id: string, raw: unknown) {
     const req = parse(analysis, raw);
     const source = await this.read(actor, id, false, req.sourceVersion);
-    const { currentText, subject, coverage } = source;
+    const { currentText, subject, coverage, visibleHtml } = source;
     const { targetLanguage, action: mode } = req;
     let input: Record<string, string>;
     if (mode === "translate") {
@@ -654,11 +606,11 @@ export class MailCommunicationService {
       if (!currentText) unavailable();
       input = { mode, targetLanguage, currentText, subject, coverage };
     }
-    const result = await this.invoke(actor, "communication.mail_analyze", req, input);
+    const result = await this.invoke(actor, "communication.mail_analyze", req, input, visibleHtml);
     await this.read(actor, id, false, req.sourceVersion);
     return mode === "translate"
       ? parseOutput(translateOut, result)
-      : { ...overviewResult(parseOutput(overviewOut, result), currentText), coverage };
+      : { ...overviewResult(parseOutput(overviewOut, result), currentText, visibleHtml), coverage };
   }
 
   async draft(actor: Actor, id: string, raw: unknown, locale = "zh-CN") {
@@ -669,15 +621,23 @@ export class MailCommunicationService {
         error: { code: "INPUT_INVALID", message: "请检查邮件输入和语言" },
       });
     }
-    const { currentText, subject, coverage } = await this.read(actor, id, true, req.sourceVersion);
+    const { currentText, subject, coverage, visibleHtml } = await this.read(
+      actor, id, true, req.sourceVersion,
+    );
     if (!currentText) unavailable();
-    const rawResult = await this.invoke(actor, "communication.mail_reply", req, {
-      currentText,
-      subject,
-      displayLanguage,
-      userPoints: req.userPoints,
-      ...(req.targetLanguage ? { targetLanguage: req.targetLanguage } : {}),
-    });
+    const rawResult = await this.invoke(
+      actor,
+      "communication.mail_reply",
+      req,
+      {
+        currentText,
+        subject,
+        displayLanguage,
+        userPoints: req.userPoints,
+        ...(req.targetLanguage ? { targetLanguage: req.targetLanguage } : {}),
+      },
+      visibleHtml,
+    );
     const result = parseOutput(draftOut, rawResult);
     if (req.targetLanguage && (result.kind !== "draft" || result.language !== req.targetLanguage)) {
       throw new UnprocessableEntityException({

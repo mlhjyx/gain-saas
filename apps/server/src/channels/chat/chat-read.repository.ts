@@ -644,10 +644,12 @@ export class ChatReadRepository {
     const cleanSenders = [...new Set(rawSenders.map((s) => s.trim()).filter(Boolean))];
     if (!aliases.length && !cleanSenders.length && !phoneDigits) return null;
 
-    // 同一快照按上游会话去重，命中两条即冲突。尚未投影的旧映射也参与核对，但不能据此放行手机同步。
-    const { rows } = await this.database.query<ChatConversationRow | { id: null; pending_id: string }>(`
+    // 同一快照按上游会话去重。规范化旧号码参与冲突核对，归属须由活动别名或精确旧标识确认。
+    const { rows } = await this.database.query<
+      (ChatConversationRow | { id: null }) & { pending_id: string; has_binding: boolean }
+    >(`
       WITH owners AS (
-        SELECT matched.chatwoot_conversation_id AS upstream_id
+        SELECT matched.chatwoot_conversation_id AS upstream_id, true AS has_binding
           FROM channels.chat_conversation_peer_aliases AS alias
           JOIN unnest($3::text[], $4::text[]) AS target(alias_kind, alias_value)
             ON alias.alias_kind = target.alias_kind AND alias.alias_value = target.alias_value
@@ -656,8 +658,8 @@ export class ChatReadRepository {
            AND matched.channel_account_id = alias.channel_account_id
            AND matched.id = alias.conversation_id
          WHERE alias.workspace_id = $1 AND alias.channel_account_id = $2 AND alias.active = true
-        UNION
-        SELECT personal.chatwoot_conversation_id
+        UNION ALL
+        SELECT personal.chatwoot_conversation_id, personal.sender_identifier = ANY($5::text[])
           FROM channels.personal_conversations AS personal
          WHERE personal.workspace_id = $1 AND personal.channel_id = $2
            AND (personal.sender_identifier = ANY($5::text[])
@@ -666,13 +668,17 @@ export class ChatReadRepository {
                       split_part(split_part(personal.sender_identifier, '@', 1), ':', 1),
                       '[^0-9]', '', 'g'
                     ) = $6))
-         LIMIT 2
       )
-      SELECT ${CONVERSATION_RETURNING_COLUMNS}, owners.upstream_id::text AS pending_id
-        FROM owners
+      SELECT ${CONVERSATION_RETURNING_COLUMNS}, resolved.upstream_id::text AS pending_id, resolved.has_binding
+        FROM (
+          SELECT upstream_id, bool_or(has_binding) AS has_binding
+            FROM owners
+           GROUP BY upstream_id
+           LIMIT 2
+        ) AS resolved
         LEFT JOIN channels.chat_conversations AS conversation
           ON conversation.workspace_id = $1 AND conversation.channel_account_id = $2
-         AND conversation.chatwoot_conversation_id = owners.upstream_id
+         AND conversation.chatwoot_conversation_id = resolved.upstream_id
        WHERE EXISTS (
          SELECT 1 FROM channels.channel_accounts AS account
           WHERE account.workspace_id = $1 AND account.id = $2 AND account.unbound_at IS NULL
@@ -682,6 +688,7 @@ export class ChatReadRepository {
     if (rows.length > 1) return 'conflict';
     const owner = rows[0];
     if (!owner) return null;
+    if (!owner.has_binding) return 'conflict';
     if (owner.id !== null) return owner;
     // 入站携带旧标识时沿用唯一上游会话。尚未投影的旧记录不授予手机同步权限。
     return includePendingInbound && owner.pending_id
@@ -746,18 +753,19 @@ export class ChatReadRepository {
       if (!binding || binding.status !== 'active' || !binding.personal_whatsapp_enabled) return null;
 
       // 优先核对原账号与同代会话；若等待上游期间已完成同空间重绑，则切到当前持有同一 Inbox 的活动账号。
-      const { rows: [current] } = await client.query<{ id: string }>(`
-        SELECT account.id
+      const { rows: [current] } = await client.query<{
+        id: string; account_fingerprint: string | null; connected_at: string | null;
+      }>(`
+        SELECT account.id, account.account_fingerprint, session.connected_at::text
           FROM channels.channel_accounts AS account
+          JOIN channels.channel_device_sessions AS session
+            ON session.workspace_id = account.workspace_id AND session.channel_account_id = account.id
+           AND session.generation = account.connection_generation
+           AND session.status = 'connected' AND session.revoked_at IS NULL
          WHERE account.workspace_id = $1 AND account.id = $2
            AND account.provider = 'whatsapp' AND account.connection_generation = $3
            AND account.chatwoot_inbox_id = $4 AND account.status = 'connected'
            AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
-           AND EXISTS (
-             SELECT 1 FROM channels.channel_device_sessions
-              WHERE workspace_id = $1 AND channel_account_id = $2 AND generation = $3
-                AND status = 'connected' AND revoked_at IS NULL
-           )
       `, [input.workspaceId, input.channelAccountId, input.generation, input.inboxId]);
       let resolvedAccountId = current?.id ?? null;
       if (!resolvedAccountId) {
@@ -772,6 +780,32 @@ export class ChatReadRepository {
         resolvedAccountId = owner?.id ?? null;
       }
       if (!resolvedAccountId) return null;
+
+      // 在写入本次联系人和旧映射前，锁定并核对原会话已经持有的精确对端证据。
+      let webhookBackfillSince: string | null = null;
+      if (current?.connected_at && input.retrySenderFp && input.accountFingerprint
+        && input.accountFingerprint === current.account_fingerprint) {
+        const { rowCount } = await client.query(`
+          SELECT existing.id
+            FROM channels.chat_conversations AS existing
+            LEFT JOIN channels.chat_participants AS peer
+              ON peer.workspace_id = existing.workspace_id AND peer.channel_account_id = existing.channel_account_id
+             AND peer.id = existing.primary_participant_id
+           WHERE existing.workspace_id = $1 AND existing.channel_account_id = $2
+             AND existing.chatwoot_conversation_id = $3 AND existing.inbox_id = $4
+             AND (peer.chatwoot_contact_id = $5 OR (
+               existing.primary_participant_id IS NULL AND EXISTS (
+                 SELECT 1 FROM channels.personal_conversations AS personal
+                  WHERE personal.workspace_id = $1 AND personal.channel_id = $2
+                    AND personal.chatwoot_conversation_id = $3 AND personal.chatwoot_contact_id = $5
+                    AND personal.sender_identifier = $6
+               )
+             ))
+           FOR UPDATE OF existing
+        `, [input.workspaceId, resolvedAccountId, input.chatwootConversationId, input.inboxId,
+          input.chatwootContactId, input.sender]);
+        if (rowCount === 1) webhookBackfillSince = current.connected_at;
+      }
 
       await this.savePersonalConversation({
         workspaceId: input.workspaceId, channelId: resolvedAccountId, sender: input.sender,
@@ -888,6 +922,23 @@ export class ChatReadRepository {
                   AND channels.chat_messages.platform_message_id IS NULL
                   AND channels.chat_messages.connection_generation IS NULL
                 THEN EXCLUDED.retry_sender_fp
+                -- 同一上游消息被本代次的 Chatwoot 入站回调抢先投影，且尚无桥接投影字段。
+                WHEN channels.chat_messages.origin = 'inbound_peer'
+                  AND channels.chat_messages.direction = 'incoming'
+                  AND channels.chat_messages.author_user_id IS NULL AND channels.chat_messages.command_id IS NULL
+                  AND channels.chat_messages.retry_sender_fp IS NULL
+                  AND channels.chat_messages.platform_message_id IS NULL
+                  AND channels.chat_messages.account_fingerprint IS NULL
+                  AND channels.chat_messages.connection_generation IS NULL
+                  AND channels.chat_messages.media_placeholder_json IS NULL
+                  AND EXCLUDED.platform_message_id IS NOT NULL
+                  AND channels.chat_messages.created_at >= $10::timestamptz
+                  AND (channels.chat_messages.sent_at >= date_trunc('second', $10::timestamptz)
+                    -- 现有 Chatwoot 投影把数值型 Unix 秒值交给 Date，按毫秒落库。
+                    OR channels.chat_messages.sent_at BETWEEN
+                      to_timestamp(floor(extract(epoch FROM $10::timestamptz)) / 1000)
+                      AND to_timestamp(floor(extract(epoch FROM channels.chat_messages.created_at)) / 1000))
+                THEN EXCLUDED.retry_sender_fp
                 ELSE channels.chat_messages.retry_sender_fp END,
               delivery_status = EXCLUDED.delivery_status,
               direction = EXCLUDED.direction,
@@ -913,6 +964,7 @@ export class ChatReadRepository {
         input.generation,
         placeholderJson,
         current ? input.retrySenderFp : null,
+        webhookBackfillSince,
       ]);
       if (!message) throw new Error('CHAT_MESSAGE_UPSERT_FAILED');
 

@@ -1201,7 +1201,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         if (Array.isArray(rows) && rows.length > 0 && rows[0]?.updated !== undefined) {
           const count = Number(rows[0].updated);
           if (count === 0) {
-            this.logger.warn(`IMAP_LEASE_LOST workspace=${row.workspace_id} mailbox=${row.id}`);
+            this.logger.warn('IMAP_LEASE_LOST');
             return false;
           }
           return true;
@@ -1226,7 +1226,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       }
       return true;
     } catch {
-      this.logger.warn(`IMAP_LEASE_RELEASE_FAILED workspace=${row.workspace_id} mailbox=${row.id}`);
+      this.logger.warn('IMAP_LEASE_RELEASE_FAILED');
       return false;
     }
   }
@@ -1508,7 +1508,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           errorCode,
         );
         this.logger.warn(
-          `BYO IMAP 凭据解密/续期失败 workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
+          `BYO IMAP 凭据解密/续期失败 code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
         );
         return;
       }
@@ -1546,7 +1546,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           errorCode,
         );
         this.logger.warn(
-          `IMAP 增量拉取失败已退避 workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} trigger=${trigger} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
+          `IMAP 增量拉取失败已退避 trigger=${trigger} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
         );
         return;
       }
@@ -1554,7 +1554,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       // 入库前核对租约仍归属本次拉取且未过期（防止凭据/目录切换或慢拉取后写入旧目标记录）。
       const ingestStartNow = new Date();
       if (!(await this.checkLeaseOwned(row.id, leaseToken, ingestStartNow))) {
-        this.logger.warn(`IMAP_LEASE_REVOKED_BEFORE_INGEST workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'}`);
+        this.logger.warn('IMAP_LEASE_REVOKED_BEFORE_INGEST');
         return;
       }
 
@@ -1582,7 +1582,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         if (loopNowMs - lastLeaseCheckMs >= LEASE_RECHECK_INTERVAL_MS) {
           if (!(await this.checkLeaseOwned(row.id, leaseToken, new Date(loopNowMs)))) {
             leaseRevokedDuringIngest = true;
-            this.logger.warn(`IMAP_LEASE_REVOKED_DURING_INGEST workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'}`);
+            this.logger.warn('IMAP_LEASE_REVOKED_DURING_INGEST');
             break;
           }
           lastLeaseCheckMs = loopNowMs;
@@ -1616,7 +1616,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           if (firstFailedUid === null || uidBig < firstFailedUid) {
             firstFailedUid = uidBig;
           }
-          this.logger.warn(`IMAP_MESSAGE_NOT_ACKNOWLEDGED workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} uid=${message.uid}`);
+          this.logger.warn('IMAP_MESSAGE_NOT_ACKNOWLEDGED');
         }
       }
 
@@ -1660,7 +1660,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         stoppedForLeaseBudget
       ) {
         this.logger.log(
-          `IMAP sync workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'} trigger=${trigger} mode=${incResult.mode} exists=${incResult.exists} fetched=${incResult.messages.length} fallbackBody=${incResult.fallbackBodyCount} processed=${boxProcessed} duplicates=${boxDuplicates} unmatched=${boxUnmatched} failures=${messageFailures} hasMore=${hasRemaining} nextUid=${nextCursor ? nextCursor.lastUid.toString() : 'unchanged'}`,
+          `IMAP sync trigger=${trigger} mode=${incResult.mode} exists=${incResult.exists} fetched=${incResult.messages.length} fallbackBody=${incResult.fallbackBodyCount} processed=${boxProcessed} duplicates=${boxDuplicates} unmatched=${boxUnmatched} failures=${messageFailures} hasMore=${hasRemaining}`,
         );
       }
 
@@ -1690,7 +1690,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
               errorCode, { failures: messageFailures, failedFetchCount: incResult.failedUids.length });
           });
         } catch {
-          this.logger.warn(`IMAP_PARTIAL_FAILURE_AUDIT_FAILED workspace=${row.workspace_id} mailbox=${row.id ?? 'unknown'}`);
+          this.logger.warn('IMAP_PARTIAL_FAILURE_AUDIT_FAILED');
         }
         return;
       }
@@ -1726,7 +1726,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         errorCode,
       );
       this.logger.warn(
-        `IMAP 拉取失败已退避 workspace=${row.workspace_id} code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
+        `IMAP 拉取失败已退避 code=${errorCode} failures=${backoffInfo.consecutiveFailures} backoffMs=${backoffInfo.backoffMs}`,
       );
       return;
     }
@@ -1757,7 +1757,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       } catch {
         summary.errors += 1;
         messageFailures += 1;
-        this.logger.warn(`IMAP_MESSAGE_NOT_ACKNOWLEDGED workspace=${row.workspace_id} mailbox=${row.id ?? 'legacy'}`);
+        this.logger.warn('IMAP_MESSAGE_NOT_ACKNOWLEDGED');
       }
     }
 
@@ -1776,7 +1776,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
             errorCode, { failures: messageFailures });
         });
       } catch {
-        this.logger.warn(`IMAP_PARTIAL_FAILURE_AUDIT_FAILED workspace=${row.workspace_id} mailbox=${row.id ?? 'legacy'}`);
+        this.logger.warn('IMAP_PARTIAL_FAILURE_AUDIT_FAILED');
       }
       return;
     }

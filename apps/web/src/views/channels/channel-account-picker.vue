@@ -271,6 +271,6 @@ const canSelectAll = computed(() =>
 .cap-check.is-checked {
   border-color: var(--gs-accent);
   background: var(--gs-accent);
-  color: #ffffff;
+  color: var(--gs-accent-cta-fg);
 }
 </style>

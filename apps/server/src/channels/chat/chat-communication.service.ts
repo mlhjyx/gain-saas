@@ -406,7 +406,7 @@ export class ChatCommunicationService {
     }
     if (result.kind === 'none') return { kind: 'none' };
     const { quote, dateHint } = result;
-    if (result.kind !== 'candidate' || typeof quote !== 'string' || !quote.trim() || quote.length > 400 ||
+    if (result.kind !== 'candidate' || typeof quote !== 'string' || !quote.trim() || Array.from(quote).length > 400 ||
         !text.includes(quote) || source.text.slice(text.indexOf(quote), text.indexOf(quote) + quote.length) !== quote ||
         (dateHint !== null && (typeof dateHint !== 'string' || !dateHint.trim() || !quote.includes(dateHint)))) {
       throw new ConflictException('SOURCE_CHANGED');

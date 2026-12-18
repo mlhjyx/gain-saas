@@ -2658,7 +2658,7 @@ onMounted(async () => {
   padding: 10px 14px;
   border-radius: 10px;
   border: 1px solid var(--gs-border-subtle, rgba(15, 23, 42, 0.08));
-  background: var(--gs-surface, #fff);
+  background: var(--gs-surface);
   font-size: 12.5px;
 }
 

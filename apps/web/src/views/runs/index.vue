@@ -16,6 +16,7 @@ import { preferences } from '@vben/preferences';
 
 import { Button, Modal, Skeleton, TabPane, Tabs } from 'ant-design-vue';
 
+import { planActionError } from '../tasks/plan-action-error';
 import ErrorNotice from '#/components/error-notice.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
@@ -117,14 +118,42 @@ const diagnosticsOpen = ref(false);
 const progressLoading = ref(false);
 const progressError = ref<ReturnType<typeof failureText> | null>(null);
 let disposed = false;
-let runRequest = false;
+let runRequest: null | symbol = null;
 let resultRequest = false;
 let progressSeq = 0;
+// A detail refresh can arrive before (or without) the separate progress response.
+const progressSnapshot = computed(() => {
+  const current = run.value;
+  const raw = recordOf('streaming');
+  const dto = streamingDto.value;
+  const embedded = raw.pipelineMode === 'streaming' && raw.stages &&
+    (!raw.runId || raw.runId === runId);
+  const embeddedTime = Date.parse(raw.updatedAt);
+  const progressTime = Date.parse(dto?.updatedAt ?? '');
+  const useEmbedded = embedded && (!dto ||
+    (Number.isFinite(embeddedTime) && (!Number.isFinite(progressTime) || embeddedTime > progressTime)));
+  const snapshot: StreamingProgressDto | null = useEmbedded
+    ? { ...raw, runId, pipelineMode: 'streaming', currentStage: raw.currentStage, runStatus: current?.status ?? '' }
+    : dto;
+  // The parent can finish before L2. Retain child data, but never reopen a terminal parent.
+  if (snapshot && current?.status === 'CANCELED') return { ...snapshot, runStatus: 'CANCELLED' };
+  if (snapshot && current && !isRunInProgress(current.status)) {
+    return { ...snapshot, runStatus: current.status };
+  }
+  return snapshot;
+});
+const lastCompletion = computed(() => {
+  const parent = run.value?.completedAt;
+  const child = progressSnapshot.value?.stages?.l2TopKEnrich?.completedAt;
+  return parent && child && Date.parse(child) > Date.parse(parent) ? child : parent;
+});
 const streamingFunnel = computed(() =>
   run.value || streamingDto.value
     ? deriveStreamingFunnelProgress({
-        streamingProgress: streamingDto.value,
-        run: run.value,
+        streamingProgress: progressSnapshot.value,
+        run: run.value && lastCompletion.value
+          ? { ...run.value, completedAt: lastCompletion.value }
+          : run.value,
         jobs: jobs.value,
       })
     : null,
@@ -488,14 +517,22 @@ const taskAttempts = computed<AttemptRow[]>(() => (taskDetail.value?.runs ?? [])
   .sort((a, b) => a.attempt - b.attempt));
 const canRetry = computed(() => {
   const status = run.value?.status ?? '';
-  return canManage.value && ['FAILED', 'PARTIAL', 'CANCELLED'].includes(status) &&
+  return canManage.value && !contactsInProgress.value && ['FAILED', 'PARTIAL', 'CANCELLED'].includes(status) &&
     Boolean(run.value?.planId) && taskDetail.value?.status === 'active' &&
     !taskAttempts.value.some((attempt) => isDispatchPending(attempt.dispatchState) || isRunInProgress(attempt.status));
 });
 const runTitle = computed(() =>
   (run.value?.icpId ? profileNames.value.get(run.value.icpId) : undefined) ??
   taskDetail.value?.name ?? $t('gainosBuyerJourney.sourcing.runtimeDetail'));
-const canStop = computed(() => canManage.value && run.value?.status === 'RUNNING');
+const stoppable = computed(() => {
+  const status = run.value?.status;
+  return !!status && (['RUNNING', 'QUICK', 'DEEP', 'FINALIZING'].includes(status) ||
+    (['DONE', 'COMPLETED', 'PARTIAL'].includes(status) && contactsInProgress.value));
+});
+const canStop = computed(() => canManage.value && stoppable.value);
+const stopLabel = computed(() => contactsInProgress.value
+  ? $t('gainosBuyerJourney.sourcing.stopRemaining')
+  : $t('gainos.runs.stopDeep'));
 
 const retryOutcomeText = computed(() => {
   const status = statusLabel(run.value?.status);
@@ -557,7 +594,7 @@ async function confirmRetry(): Promise<void> {
       await loadTaskAttempts(taskId);
     }
   } catch (err) {
-    retryError.value = failureText(err);
+    retryError.value = planActionError(err, 'launch');
   } finally {
     retrying.value = false;
   }
@@ -570,26 +607,37 @@ function closeRetryDialog(): void {
 }
 
 async function stopDeep(): Promise<void> {
-  if (stopping.value || !canStop.value) return;
+  if (stopInProgress.value || !canStop.value) return;
+  const stoppingContacts = contactsInProgress.value;
   feedback.confirm({
-    title: $t('gainos.runs.stopDeep'),
+    title: stopLabel.value,
     cancelText: $t('gainos.common.cancel'),
-    content: $t('gainos.runs.stopConfirm'),
-    okText: $t('gainos.runs.stopDeep'),
+    content: contactsInProgress.value
+      ? $t('gainosBuyerJourney.sourcing.stopRemainingConfirm')
+      : $t('gainos.runs.stopConfirm'),
+    okText: stopLabel.value,
     okType: 'danger',
     onOk: async () => {
+      if (disposed || !canStop.value || stopInProgress.value) return;
+      if (contactsInProgress.value !== stoppingContacts) {
+        stopError.value = $t('gainosBuyerJourney.sourcing.stopChanged');
+        return;
+      }
       stopping.value = true;
       stopNotice.value = null;
       stopError.value = null;
+      let failure: null | string = null;
       try {
         await gainosApi.cancelDiscoveryRun(runId);
-        stopNotice.value = $t('gainos.runs.stopRequested');
+        stopNotice.value = $t('gainosBuyerJourney.sourcing.stopPending');
         notifyChainChanged();
-        await load();
       } catch (err) {
-        stopError.value = failureText(err).title;
+        failure = failureText(err).title;
       } finally {
+        // The request may have reached the server even if its response was lost.
+        await load('after-stop');
         stopping.value = false;
+        if (!disposed && stoppable.value && !stopInProgress.value) stopError.value = failure;
       }
     },
   });
@@ -671,7 +719,7 @@ const fitSummary = computed(() => {
 
 const elapsed = computed(() => {
   const start = run.value?.createdAt ? new Date(run.value.createdAt).getTime() : Number.NaN;
-  const end = run.value?.completedAt ? new Date(run.value.completedAt).getTime() : Date.now();
+  const end = finishedAt.value ? Date.parse(finishedAt.value) : Date.now();
   if (!Number.isFinite(start)) return '—';
   const seconds = Math.max(0, Math.round((end - start) / 1000));
   if (seconds < 60) return `${seconds}s`;
@@ -960,16 +1008,25 @@ const failureSummary = computed(() => {
     : $t('gainos.runs.failedUnknownStage');
 });
 
+const childStatus = computed(() => {
+  if (!['DONE', 'COMPLETED', 'PARTIAL'].includes(run.value?.status ?? '')) return;
+  const snapshot = progressSnapshot.value;
+  if (snapshot?.pipelineMode === 'streaming') return snapshot.stages?.l2TopKEnrich?.status;
+});
+const finishedAt = computed(() => contactsInProgress.value ? null : lastCompletion.value);
 const runProgressLabel = computed(() => {
   const status = run.value?.status;
   if (!status || ['CANCELLED', 'CANCELED', 'FAILED'].includes(status)) return statusLabel(status);
   if (stopInProgress.value) return $t('gainosBuyerJourney.sourcing.finishingStop');
   if (contactsInProgress.value) return $t('gainosBuyerJourney.sourcing.supplementingContacts');
+  if (childStatus.value === 'cancelled') return $t('gainosBuyerJourney.sourcing.contactsStopped');
+  if (childStatus.value === 'failed') return $t('gainosBuyerJourney.sourcing.contactsFailed');
   return statusLabel(status);
 });
 const contactsInProgress = computed(() => {
   const funnel = streamingFunnel.value;
-  return funnel?.isStreamingMode && funnel.isRunning && funnel.activeStage === 'L2';
+  return !['CANCELLED', 'CANCELED', 'FAILED'].includes(run.value?.status ?? '') &&
+    funnel?.isStreamingMode && funnel.isRunning && funnel.activeStage === 'L2';
 });
 const stopInProgress = computed(() => {
   const current = run.value;
@@ -978,11 +1035,16 @@ const stopInProgress = computed(() => {
   return stopping.value || !!stopNotice.value || (typeof requestedAt === 'string' && !!requestedAt.trim());
 });
 
+watch([stoppable, stopInProgress], ([available, pending]) => {
+  if (!available || pending) stopError.value = null;
+});
+
 const statusTone = computed(() => {
   const status = run.value?.status ?? '';
   if (status === 'FAILED') return 'is-bad';
   if (status === 'CANCELLED' || status === 'CANCELED' || stopInProgress.value) return 'is-warn';
   if (contactsInProgress.value) return 'is-running';
+  if (childStatus.value === 'cancelled' || childStatus.value === 'failed') return 'is-warn';
   if (status === 'DONE' || status === 'COMPLETED') return 'is-ok';
   if (status === 'PARTIAL') return 'is-warn';
   return 'is-running';
@@ -1083,13 +1145,19 @@ watch(activeTab, (tab) => {
   if (tab === 'plan' && !plan.value) void loadPlan();
 });
 
-async function load(): Promise<void> {
-  if (runRequest || disposed) return;
-  runRequest = true;
+async function load(reason?: 'after-stop'): Promise<void> {
+  if (disposed || (runRequest && reason !== 'after-stop')) return;
+  // Supersede both reads made before the stop, even with auto-refresh off.
+  const request = Symbol();
+  runRequest = request;
+  if (reason === 'after-stop') {
+    progressSeq += 1;
+    progressLoading.value = false;
+  }
   loading.value = !run.value;
   try {
     const data = await gainosApi.discoveryRun(runId);
-    if (disposed) return;
+    if (disposed || request !== runRequest) return;
     if (!data || data.id !== runId) throw new Error('Invalid run');
     const initial = !run.value;
     const prevStatus = run.value?.status;
@@ -1100,6 +1168,7 @@ async function load(): Promise<void> {
     }
     if (initial || activeTab.value === 'results') void loadResult();
     if (activeTab.value === 'progress') await loadProgress();
+    if (disposed || request !== runRequest) return;
     if (activeTab.value === 'plan' && !plan.value) void loadPlan();
     if (initial && data.taskRef?.taskId) void loadTaskAttempts(data.taskRef.taskId);
     if (prevStatus && prevStatus !== data.status) {
@@ -1108,11 +1177,13 @@ async function load(): Promise<void> {
       if (!isRunInProgress(data.status)) notifyChainChanged();
     }
   } catch (err) {
-    error.value = failureText(err);
+    if (!disposed && request === runRequest) error.value = failureText(err);
   } finally {
-    runRequest = false;
-    loading.value = false;
-    schedule();
+    if (request === runRequest) {
+      runRequest = null;
+      loading.value = false;
+      schedule();
+    }
   }
 }
 
@@ -1180,6 +1251,7 @@ onUnmounted(() => {
 <template>
   <SourcingLayout
     :active-run-id="runId"
+    :active-run-label="run ? runProgressLabel : undefined"
     :load-error="historyError"
     :loading="historyLoading"
     :profiles="profileNames"
@@ -1195,7 +1267,7 @@ onUnmounted(() => {
       <DispatchStatus v-if="taskDetail" :tasks="[taskDetail]" :task-id="taskDetail.id" @settled="retryNotice = null; loadTaskAttempts(taskDetail.id)" />
       <div v-if="error" class="run__inline-stack">
         <ErrorNotice v-bind="error" />
-        <Button class="justify-self-start" @click="load">{{ $t('gainos.common.retry') }}</Button>
+        <Button class="justify-self-start" @click="load()">{{ $t('gainos.common.retry') }}</Button>
       </div>
       <Skeleton v-if="loading" active :paragraph="{ rows: 3 }" />
       <template v-else-if="run">
@@ -1234,11 +1306,11 @@ onUnmounted(() => {
               <div class="run__head-actions">
                 <label v-if="shouldKeepSyncing" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
                 <Button @click="refreshRun">{{ $t('gainos.common.refresh') }}</Button>
-                <Button v-if="canStop" danger :loading="stopping" :disabled="stopInProgress" @click="stopDeep">{{ $t('gainos.runs.stopDeep') }}</Button>
+                <Button v-if="canStop" danger :loading="stopping" :disabled="stopInProgress" @click="stopDeep">{{ stopLabel }}</Button>
               </div>
-              <p v-if="accessLoaded && !canManage && run.status === 'RUNNING'" class="run__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
+              <p v-if="accessLoaded && !canManage && stoppable" class="run__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
               <p v-if="stopNotice && stopInProgress" class="run__muted" role="status">{{ stopNotice }}</p>
-              <p v-if="stopError" class="run__error-text" role="alert">{{ stopError }}</p>
+              <p v-if="stopError && stoppable && !stopInProgress" class="run__error-text" role="alert">{{ stopError }}</p>
               <div v-if="progressError" class="run__inline-stack">
                 <ErrorNotice v-bind="progressError" />
                 <Button class="justify-self-start" @click="loadProgress">{{ $t('gainos.common.retry') }}</Button>
@@ -1246,7 +1318,8 @@ onUnmounted(() => {
       <StreamingProgressBoard
         v-if="streamingFunnel?.isStreamingMode"
         :cancelling="stopping"
-        :progress="streamingFunnel"
+        :progress="childStatus === 'cancelled' || childStatus === 'failed'
+          ? { ...streamingFunnel, activeStage: 'STOPPED' } : streamingFunnel"
         :show-cancel-action="false"
         :show-refresh-action="false"
         @cancel="stopDeep"
@@ -1280,7 +1353,10 @@ onUnmounted(() => {
             </RouterLink>
           </p>
           <p class="run__muted">{{ $t('gainos.runs.duration') }} {{ elapsed }}</p>
-          <p v-if="run.completedAt" class="run__muted">{{ $t('gainos.runs.completed') }} {{ formatDateTime(run.completedAt) }}</p>
+          <p v-if="finishedAt" class="run__muted">{{ $t('gainos.runs.completed') }} {{ formatDateTime(finishedAt) }}</p>
+          <p v-if="progressSnapshot?.updatedAt" class="run__muted">
+            {{ $t('gainosBuyerJourney.sourcing.progressUpdated') }} {{ formatDateTime(progressSnapshot.updatedAt) }}
+          </p>
           <p v-if="run.status === 'RUNNING'" class="run__muted">{{ $t('gainos.runs.runStatusHint') }}</p>
         </article>
         <article><span>{{ $t('gainos.runs.summaryCompanies') }}</span><strong>{{ textOf(summaryCompanies) }}</strong></article>
@@ -1306,7 +1382,7 @@ onUnmounted(() => {
                 {{ $t('gainos.runs.attemptNth', { n: attempt.attempt }) }}
                 <small v-if="attempt.rerunOf" class="run__muted"> · {{ $t('gainos.runs.attemptRetriedFrom', { n: taskAttempts.find((row) => row.id === attempt.rerunOf)?.attempt ?? '?' }) }}</small>
               </td>
-              <td>{{ dispatchLabel(attempt, statusLabel) }}</td>
+              <td>{{ dispatchLabel(attempt, attempt.runId === runId ? () => runProgressLabel : statusLabel) }}</td>
               <td>{{ formatDateTime(attempt.startedAt) }}</td>
               <td>
                 <button v-if="attempt.runId && attempt.runId !== runId" class="run__action" type="button" @click="router.push({ name: 'DiscoveryRun', params: { runId: attempt.runId } })">{{ $t('gainos.runs.attemptOpen') }}</button>

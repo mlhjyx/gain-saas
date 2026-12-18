@@ -55,26 +55,31 @@ export class ChannelChatQueryController {
     const conversation = await this.repository.getConversation(workspaceId, conversationId);
     const message = await this.repository.getMessage(workspaceId, conversationId, messageId);
     if (!conversation || !message || message.conversation_id !== conversation.id || message.direction !== 'incoming') missing();
+    const account = conversation.channel_account_id;
+    const occurredAt = message.sent_at ?? message.created_at;
+    const verifiedAccounts = await this.query.verifiedPurchaseAccounts(workspaceId, account);
     const source = await this.prisma.withWorkspace(workspaceId, async tx => {
       const space = await lockScope(tx, workspaceId);
       await actorForWrite(tx, req.tenant!);
       if (!space.purchaseMode) missing();
       requireActive(space.purchaseMode.mode);
       const seller = await intakeSeller(tx, workspaceId, space.purchaseMode.sellerCompanyId, input.data.projectId);
-      const existing = await tx.purchaseSource.findFirst({
+      const [existing, duplicate] = await tx.purchaseSource.findMany({
         where: { workspaceId, origin: 'chat', kind: 'whatsapp', externalId: message.id, revision: 1 },
-        orderBy: { createdAt: 'asc' },
+        take: 2,
       });
       if (existing) {
-        if (existing.sellerCompanyId !== seller) {
+        if (duplicate || existing.sellerCompanyId !== seller ||
+            existing.threadId !== conversation.id || existing.deliveryId !== null ||
+            existing.occurredAt.getTime() !== occurredAt.getTime() ||
+            (existing.account !== account && !verifiedAccounts.includes(existing.account))) {
           conflict('PURCHASE_SOURCE_CONFLICT', '同一来源版本已有不同内容，请核对原件或登记新修订');
         }
-        return existing;
       }
       return ingestSource(tx, workspaceId, seller, {
-        origin: 'chat', kind: 'whatsapp', externalId: message.id, account: conversation.channel_account_id,
-        threadId: conversation.id, occurredAt: message.sent_at ?? message.created_at, revision: 1,
-        summary: 'WHATSAPP_INBOUND',
+        origin: 'chat', kind: 'whatsapp', externalId: message.id, account: existing?.account ?? account,
+        threadId: conversation.id, occurredAt, revision: 1,
+        summary: existing?.summary ?? 'WHATSAPP_INBOUND',
       });
     });
     return { data: { sourceId: source.id, projectId: null } };

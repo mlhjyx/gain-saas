@@ -324,11 +324,38 @@ function resolveEhloFqdn(fromAddress: string): string {
   return 'mail.localdomain';
 }
 
-function encodeHeaderValue(value: string): string {
+function formatMimeHeader(name: 'From' | 'Subject', value: string, suffix = ''): string {
   const clean = sanitizeHeader(value);
-  return /^[\x20-\x7e]*$/.test(clean)
-    ? clean
-    : `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
+  let linePrefix = `${name}: `;
+  if (/^[\x20-\x7e]*$/.test(clean)) return `${linePrefix}${clean}${suffix}`;
+
+  const wordPrefix = '=?UTF-8?B?';
+  const wordSuffix = '?=';
+  const maxLineLength = 76;
+  const maxWordLength = 75;
+  const wrapperLength = wordPrefix.length + wordSuffix.length;
+  const encodeWord = (chunk: string) => `${wordPrefix}${Buffer.from(chunk, 'utf8').toString('base64')}${wordSuffix}`;
+  const lines: string[] = [];
+  // Base64 每 3 字节占 4 字符。首行须计入字段名，每个编码词须包含完整 UTF-8 字符。
+  let byteLimit = 3 * Math.floor((maxLineLength - linePrefix.length - wrapperLength) / 4);
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const character of clean) {
+    const characterBytes = Buffer.byteLength(character, 'utf8');
+    if (chunkBytes + characterBytes > byteLimit) {
+      lines.push(linePrefix + encodeWord(chunk));
+      linePrefix = ' ';
+      byteLimit = 3 * Math.floor((maxWordLength - wrapperLength) / 4);
+      chunk = '';
+      chunkBytes = 0;
+    }
+    chunk += character;
+    chunkBytes += characterBytes;
+  }
+  const lastLine = linePrefix + encodeWord(chunk);
+  lines.push(lastLine);
+  const suffixBreak = suffix && lastLine.length + suffix.length > maxLineLength ? '\r\n' : '';
+  return lines.join('\r\n') + suffixBreak + suffix;
 }
 
 export function buildMimeMessage(input: {
@@ -342,9 +369,10 @@ export function buildMimeMessage(input: {
   date: Date;
   headers?: Record<string, string>;
 }): string {
+  const fromAddress = `<${sanitizeHeader(input.fromAddress)}>`;
   const from = input.fromName
-    ? `${encodeHeaderValue(input.fromName)} <${sanitizeHeader(input.fromAddress)}>`
-    : `<${sanitizeHeader(input.fromAddress)}>`;
+    ? formatMimeHeader('From', input.fromName, ` ${fromAddress}`)
+    : `From: ${fromAddress}`;
   const encodedBody = Buffer.from(input.body, 'utf8')
     .toString('base64')
     .replace(/(.{76})/g, '$1\r\n');
@@ -352,9 +380,9 @@ export function buildMimeMessage(input: {
     ([name, value]) => `${sanitizeHeader(name)}: ${sanitizeHeader(value)}`,
   );
   return [
-    `From: ${from}`,
+    from,
     `To: <${sanitizeHeader(input.to)}>`,
-    `Subject: ${encodeHeaderValue(input.subject)}`,
+    formatMimeHeader('Subject', input.subject),
     `Date: ${input.date.toUTCString()}`,
     `Message-ID: <${input.messageId}>`,
     'MIME-Version: 1.0',
@@ -364,6 +392,14 @@ export function buildMimeMessage(input: {
     '',
     encodedBody,
   ].join('\r\n');
+}
+
+function signFoldedMimeMessage(mime: string, options: DkimSigningOptions): string {
+  const headerEnd = mime.indexOf('\r\n\r\n');
+  // 签名器按单行读取邮件头。relaxed 规范化先展开续行，因此可保留原始 MIME 的折叠格式。
+  const unfoldedHeaders = mime.slice(0, headerEnd).replace(/\r\n(?=[ \t])/g, '');
+  const signed = signDkimMessage(unfoldedHeaders + mime.slice(headerEnd), options);
+  return signed.slice(0, signed.indexOf('\r\n') + 2) + mime;
 }
 
 /**
@@ -637,7 +673,7 @@ export class SmtpOutreachTransport implements OutreachTransport {
         date: new Date(),
         headers: message.headers,
       });
-      if (dkim) mime = signDkimMessage(mime, dkim);
+      if (dkim) mime = signFoldedMimeMessage(mime, dkim);
       bodySubmitted = true;
       session.sendRaw(`${mime}\r\n.\r\n`);
       await session.expect([250], 'DATA body');

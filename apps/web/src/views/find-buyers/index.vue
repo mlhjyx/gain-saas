@@ -19,11 +19,13 @@ import type {
   TaskRunView,
 } from '#/api/gainos';
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import {
   BUYER_ROLE_CODES,
+  EMBARGOED_COUNTRIES,
+  isKnownIsoCountry,
   extractThreeLayerFromIcp,
   formatDateTime,
   glossaryStatus,
@@ -62,7 +64,7 @@ import { feedback as uiFeedback } from '#/feedback';
 import { $t } from '#/locales';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
-import { regionName } from '#/utils/region-name';
+import { regionName, resolveIso2 } from '#/utils/region-name';
 
 import { failureText, gainosApi } from '#/api/gainos';
 
@@ -114,9 +116,12 @@ const createComtradeBundle = ref<ComtradeRecommendationBundle | null>(null);
 const createComtradeLoading = ref(false);
 const createComtradeError = ref(false);
 let createComtradeRequest = 0;
+const marketSource = ref<Icp | null>(null);
 let createMarketSeed = '';
 const confirmedCreateMarkets = computed(() => [...new Set(
-  commas(createTargetMarkets.value).map((item) => item.toUpperCase()).filter((code) => /^[A-Z]{2}$/.test(code)),
+  commas(createTargetMarkets.value)
+    .map(marketKey)
+    .filter(knownMarket),
 )]);
 const keepExistingActive = ref(true);
 const replaceSameProductOnly = ref(false);
@@ -277,6 +282,24 @@ watch([profileTab, selected], ([tab, icp]) => {
 });
 
 const editOpen = ref(false);
+let originalEditFields = '';
+function otherEditFields() {
+  return JSON.stringify({ ...editForm.value, targetMarkets: undefined });
+}
+function marketKey(value: string) {
+  return resolveIso2(value) ?? value.trim().toUpperCase();
+}
+function knownMarket(code: string) {
+  return /^[A-Z]{2}$/.test(code) &&
+    (isKnownIsoCountry(code) || EMBARGOED_COUNTRIES.has(code));
+}
+const changesActiveMarket = computed(() => {
+  const profile = selected.value;
+  if (profile?.status !== 'ACTIVE') return false;
+  const previous = new Set((profile.targetMarkets ?? []).map(marketKey));
+  const next = new Set(commas(editForm.value.targetMarkets).map(marketKey));
+  return previous.size !== next.size || [...next].some(code => !previous.has(code));
+});
 const editing = ref(false);
 const editVersion = ref(0);
 const editError = ref<{ title: string; next?: string; code?: string } | null>(null);
@@ -565,6 +588,10 @@ async function openDetail(icp?: Icp): Promise<void> {
   detailError.value = null;
   activationError.value = null;
   editOpen.value = false;
+  if (marketSource.value) {
+    marketSource.value = null;
+    createOpen.value = false;
+  }
   backtest.value = null;
   backtestError.value = null;
   ruleOpen.value = false;
@@ -628,7 +655,7 @@ onBeforeUnmount(() => {
 });
 
 function switchProfile(id: string): void {
-  if (id !== selected.value?.id && !editing.value && !activating.value) {
+  if (id !== selected.value?.id && !editing.value && !activating.value && !creating.value) {
     const companyId = activeCompanyFilter.value;
     void router.push({ name: 'FindBuyers', query: { icp: id, ...(companyId ? { companyId } : {}) } });
   }
@@ -675,7 +702,10 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
         .filter((product) => Boolean(product.id) && product.attributes?.selectedByUser !== false)
         .map((product) => product.id),
     );
-    selectedCreateOfferingIds.value = selectedCreateOfferingIds.value.filter((id) => validIds.has(id));
+    const retained = selectedCreateOfferingIds.value.filter((id) => validIds.has(id));
+    // A partial match would silently change the product scope. Ask for a new selection.
+    selectedCreateOfferingIds.value = marketSource.value && retained.length !== selectedCreateOfferingIds.value.length
+      ? [] : retained;
     const selections = offerings.value
       .map((product) => product.attributes?.selectedByUser)
       .filter((marked) => typeof marked === 'boolean');
@@ -763,14 +793,14 @@ const createOfferingOptions = computed(() => {
 
 watch([createOpen, selectedCompanyId], ([open, companyId], [, prevCompanyId]) => {
   if (open) {
-    if (companyId !== prevCompanyId) {
+    if (companyId !== prevCompanyId && !marketSource.value) {
       createBuyerRoles.value = [];
       createScenario.value = '';
       selectedCreateOfferingIds.value = [];
       createProductLines.value = '';
     }
     const nextSeed = companyMarketSeed(companyId);
-    if (createTargetMarkets.value === createMarketSeed) createTargetMarkets.value = nextSeed;
+    if (!marketSource.value && createTargetMarkets.value === createMarketSeed) createTargetMarkets.value = nextSeed;
     createMarketSeed = nextSeed;
     void checkApprovedClaims(companyId);
   }
@@ -793,11 +823,55 @@ const hasHypothesisPreviewBasis = computed(() =>
   Boolean(selectedCreateCompany.value?.industry?.trim()) ||
   Boolean(selectedCreateCompany.value?.summary?.trim()),
 );
+function marketProducts(profile: Icp) {
+  const attrs = profile.companyAttributes ?? {};
+  const scope = attrs.product_scope;
+  if (scope && typeof scope === 'object' && !Array.isArray(scope)) {
+    const fields = scope as Record<string, unknown>;
+    if (fields.schemaVersion != null && fields.schemaVersion !== 'icp-product-scope/v1') {
+      return { ids: [], names: [], required: true };
+    }
+    const ids = roleValues(fields.confirmedOfferingIds);
+    const names = roleValues(fields.confirmedProducts);
+    // Only a known unscoped profile can safely fall back to all selected offerings.
+    return { ids, names, required: !!(ids.length || names.length || fields.selectionMode !== 'legacy_unscoped') };
+  }
+  // Older profiles stored names only. Do not infer an offering ID from a display name.
+  const spec = attrs.buyer_spec as Record<string, unknown> | undefined;
+  const confirmed = [...new Set([...roleValues(attrs.confirmed_products), ...roleValues(spec?.confirmed_products)])];
+  const canceled = attrs.inputBasis === 'selection_canceled_all';
+  const names = canceled ? [] : confirmed.length ? confirmed : roleValues(attrs.inputProducts);
+  return { ids: [], names, required: canceled || names.length > 0 || attrs.inputBasis === 'selected_products' };
+}
+const marketProductMissing = computed(() => {
+  if (!marketSource.value || claimsChecking.value || !marketProducts(marketSource.value).required) return false;
+  return selectableCreateOfferings.value.length
+    ? !selectedCreateOfferingIds.value.length
+    : !commas(createProductLines.value).length;
+});
+function marketInputError(input: string, required: boolean) {
+  if (!required && !input.trim()) return '';
+  const codes = [...new Set(commas(input).map(marketKey))];
+  // The ICP confirmation endpoint excludes user-assigned codes, including XK.
+  if (codes.includes('XK')) return $t('gainos.findBuyers.unsupportedProfileMarket', { code: 'XK' });
+  if (!codes.length || codes.some(code => !knownMarket(code))) {
+    return required
+      ? $t('gainos.findBuyers.marketSwitchInvalid', { limit: MAX_CREATE_MARKETS })
+      : $t('gainos.findBuyers.optionalMarketInvalid', { limit: MAX_CREATE_MARKETS });
+  }
+  return codes.length > MAX_CREATE_MARKETS
+    ? $t('gainosOb.setup.marketLimit', { limit: MAX_CREATE_MARKETS }) : '';
+}
+const createMarketErrorId = useId();
+const createMarketError = computed(() => marketInputError(createTargetMarkets.value, Boolean(marketSource.value)));
 const canCreateIcp = computed(() =>
   canManage.value &&
   Boolean(selectedCompanyId.value) &&
   !creating.value &&
-  confirmedCreateMarkets.value.length <= MAX_CREATE_MARKETS &&
+  (!marketSource.value || (marketSource.value.id === selected.value?.id &&
+    selectedCompanyId.value === marketSource.value.companyId &&
+    !offeringsCheckError.value && !marketProductMissing.value)) &&
+  !createMarketError.value &&
   selectedCreateOfferingIds.value.length <= MAX_CREATE_PRODUCTS &&
   !claimsChecking.value &&
   approvedClaimCount.value !== null &&
@@ -805,6 +879,8 @@ const canCreateIcp = computed(() =>
     (approvedClaimCount.value === 0 && hasHypothesisPreviewBasis.value)));
 
 function openCreate(presetCompanyId?: string): void {
+  if (creating.value) return;
+  marketSource.value = null;
   const defaultId =
     (typeof presetCompanyId === 'string' && presetCompanyId) ||
     activeCompanyFilter.value ||
@@ -872,6 +948,10 @@ async function quickApproveOnboardingFacts(): Promise<void> {
 
 async function createIcp(): Promise<void> {
   if (!canCreateIcp.value || !selectedCompanyId.value) return;
+  const source = marketSource.value;
+  const version = detailVersion;
+  const current = () => createOpen.value && route.name === 'FindBuyers' &&
+    version === detailVersion && source === marketSource.value;
   creating.value = true;
   createError.value = null;
   try {
@@ -890,14 +970,18 @@ async function createIcp(): Promise<void> {
       ...(createBuyerRoles.value.length && createStrictBuyerRoles.value ? { strictBuyerRoles: true } : {}),
       ...(createScenario.value ? { procurementScenario: createScenario.value } : {}),
     });
+    if (!current()) return;
+    marketSource.value = null;
     createOpen.value = false;
     uiFeedback.message.success($t('gainos.findBuyers.created'));
     notifyChainChanged();
     icps.value = [icp, ...icps.value.filter((item) => item.id !== icp.id)];
     await router.replace({ name: 'FindBuyers', query: { icp: icp.id } });
-    if (selected.value?.id !== icp.id) await openDetail(icp);
+    if (route.name === 'FindBuyers' && route.query.icp === icp.id && selected.value?.id !== icp.id) {
+      await openDetail(icp);
+    }
   } catch (error) {
-    createError.value = failureText(error);
+    if (current()) createError.value = failureText(error);
   } finally {
     creating.value = false;
   }
@@ -990,6 +1074,7 @@ function openEdit(): void {
     attributes: texts,
     otherAttributesText: JSON.stringify(other, null, 2),
   };
+  originalEditFields = otherEditFields();
   editError.value = null;
   editOpen.value = true;
 }
@@ -999,8 +1084,43 @@ function lines(text: string): string[] {
 function commas(text: string): string[] {
   return text.split(/[,，、\n]/).map((item) => item.trim()).filter(Boolean);
 }
+function reviewNewMarket(profile: Icp) {
+  if (otherEditFields() !== originalEditFields) {
+    editError.value = { title: $t('gainos.findBuyers.saveOtherFieldsFirst') };
+    return;
+  }
+  const markets = [...new Set(commas(editForm.value.targetMarkets).map(marketKey))];
+  const error = marketInputError(editForm.value.targetMarkets, true);
+  if (error) {
+    editError.value = { title: error };
+    return;
+  }
+  // Preserve the active profile. Only explicit confirmation can generate a new draft.
+  openCreate(profile.companyId);
+  marketSource.value = profile;
+  createTargetMarkets.value = markets.join(', ');
+  const products = marketProducts(profile);
+  selectedCreateOfferingIds.value = products.ids;
+  createProductLines.value = products.names.join(', ');
+  const scope = profile.companyAttributes?.product_scope;
+  if (scope && typeof scope === 'object' && !Array.isArray(scope)) {
+    const fields = scope as Record<string, unknown>;
+    const roles = roleValues(fields.selectedBuyerRoles);
+    createBuyerRoles.value = BUYER_ROLE_CODES.filter(code => roles.includes(code));
+    createStrictBuyerRoles.value = fields.strictBuyerRoles === true && createBuyerRoles.value.length > 0;
+    createScenario.value = PROCUREMENT_SCENARIO_CODES.find(code => code === fields.procurementScenario) ?? '';
+  }
+  editError.value = null;
+  editOpen.value = false;
+}
+function cancelCreate() {
+  if (creating.value) return;
+  if (marketSource.value && marketSource.value.id === selected.value?.id) editOpen.value = true;
+  marketSource.value = null;
+}
 async function saveEdit(): Promise<void> {
   if (!selected.value || !canManage.value || editing.value) return;
+  if (changesActiveMarket.value) return reviewNewMarket(selected.value);
   let other: Record<string, unknown>;
   try {
     const parsed = JSON.parse(editForm.value.otherAttributesText || '{}');
@@ -1169,7 +1289,7 @@ const companiesWithIcps = computed(() =>
 );
 
 function filterCompany(id: string): void {
-  if (editing.value || activating.value) return;
+  if (editing.value || activating.value || creating.value) return;
   const profile = selected.value;
   const query = {
     ...(id ? { companyId: id } : {}),
@@ -1398,7 +1518,7 @@ onMounted(() => {
           ]"
           :value="activeCompanyFilter"
           class="profile-company-filter"
-          :disabled="editing || activating"
+          :disabled="editing || activating || creating"
           data-gs="company-icp-switcher"
           @change="filterCompany(String($event ?? ''))"
         />
@@ -1408,7 +1528,7 @@ onMounted(() => {
               :aria-pressed="profile.id === selected?.id"
               class="profile-choice"
               data-gs="icp-card"
-              :disabled="editing || activating"
+              :disabled="editing || activating || creating"
               type="button"
               @click="switchProfile(profile.id)"
             >
@@ -1873,14 +1993,20 @@ onMounted(() => {
     <Modal
       v-model:open="createOpen"
       :confirm-loading="creating"
+      :closable="!creating"
+      :keyboard="!creating"
+      :mask-closable="!creating"
+      :cancel-button-props="{ disabled: creating }"
       :ok-button-props="{ disabled: !canCreateIcp }"
       :ok-text="isHypothesisPreviewCreate ? $t('gainos.findBuyers.generateHypothesisPreview') : $t('gainos.findBuyers.generate')"
       :title="$t('gainos.findBuyers.createTitle')"
       :width="680"
       data-gs="icp-create-modal"
       @ok="createIcp"
+      @cancel="cancelCreate"
     >
       <div class="fb-dialog">
+        <p v-if="marketSource" role="status">{{ $t('gainos.findBuyers.marketSwitchReview') }}</p>
         <p class="fb-muted">{{ $t(ICP_ADVANCED_HIDDEN ? 'gainos.findBuyers.createDescSimple' : 'gainos.findBuyers.createDesc') }}</p>
         <ErrorNotice
           v-if="createError"
@@ -1896,7 +2022,7 @@ onMounted(() => {
             :ariaLabel="$t('gainos.findBuyers.company')"
             class="w-full"
             data-gs="icp-company-select"
-            :disabled="orderedCompanies.length === 0"
+            :disabled="!!marketSource || orderedCompanies.length === 0"
             :options="companyOptions"
           />
         </label>
@@ -1958,14 +2084,18 @@ onMounted(() => {
           </p>
         </div>
         <label v-if="orderedCompanies.length > 0" class="fb-field">
-          <span>{{ $t('gainos.findBuyers.createTargetMarkets') }}</span>
+          <span>{{ marketSource ? $t('gainos.findBuyers.requiredTargetMarkets') : $t('gainos.findBuyers.createTargetMarkets') }}</span>
           <Input
             v-model:value="createTargetMarkets"
-            :placeholder="$t('gainos.findBuyers.createTargetMarketsHint')"
+            :placeholder="marketSource ? $t('gainos.findBuyers.marketsHint') : $t('gainos.findBuyers.createTargetMarketsHint')"
+            :aria-describedby="createMarketError ? createMarketErrorId : undefined"
+            :aria-invalid="Boolean(createMarketError)"
             data-gs="icp-create-markets"
           />
         </label>
-        <p v-if="confirmedCreateMarkets.length >= MAX_CREATE_MARKETS" class="fb-muted" role="status">
+        <p v-if="marketProductMissing" role="alert">{{ $t('gainos.findBuyers.marketProductMissing') }}</p>
+        <p v-if="createMarketError" :id="createMarketErrorId" role="alert">{{ createMarketError }}</p>
+        <p v-else-if="confirmedCreateMarkets.length === MAX_CREATE_MARKETS" class="fb-muted" role="status">
           {{ $t('gainosOb.setup.marketLimit', { limit: MAX_CREATE_MARKETS }) }}
         </p>
         <p v-if="createComtradeLoading" class="fb-muted" role="status">{{ $t('gainos.common.loading') }}</p>
@@ -1986,18 +2116,20 @@ onMounted(() => {
         <div v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ $t('gainos.findBuyers.createBuyerRoles') }}</span>
           <div class="fb-comtrade-chips" data-gs="icp-create-roles">
-            <button
+            <Button
               v-for="role in BUYER_ROLE_CODES"
               :key="role"
               :aria-pressed="createBuyerRoles.includes(role)"
               :class="{ active: createBuyerRoles.includes(role) }"
               :data-gs="`create-buyer-role-${role}`"
-              class="fb-pill fb-pill--sm"
-              type="button"
+              class="fb-pill"
+              html-type="button"
+              size="small"
+              shape="round"
               @click="toggleCreateBuyerRole(role)"
             >
               {{ createBuyerRoles.includes(role) ? '✓' : '+' }} {{ $t(`gainos.threeLayer.role.${role}`) }}
-            </button>
+            </Button>
           </div>
           <Checkbox
             v-model:checked="createStrictBuyerRoles"
@@ -2104,7 +2236,7 @@ onMounted(() => {
     <Modal
       v-model:open="editOpen"
       :confirm-loading="editing"
-      :ok-text="$t('gainos.findBuyers.saveChanges')"
+      :ok-text="changesActiveMarket ? $t('gainos.findBuyers.reviewMarket') : $t('gainos.findBuyers.saveChanges')"
       :title="$t('gainos.findBuyers.editTitle')"
       :width="760"
       @ok="saveEdit"
@@ -2466,23 +2598,13 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 6px;
 }
-.fb-pill {
-  padding: 5px 12px;
-  border: 1px solid var(--gs-divider, #d1d5db);
-  border-radius: 999px;
-  background: var(--gs-surface, #fff);
-  color: var(--gs-fg-2, #374151);
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.fb-pill--sm {
-  padding: 3px 9px;
-  font-size: 11.5px;
+.fb-pill:not(.active):hover {
+  color: var(--gs-accent-fg);
 }
 .fb-pill.active {
-  border-color: var(--gs-accent, #2563eb);
-  background: var(--gs-accent-soft, #eff6ff);
-  color: var(--gs-accent-fg, #1d4ed8);
+  border-color: var(--gs-accent);
+  background: var(--gs-accent-soft);
+  color: var(--gs-accent-fg);
   font-weight: 600;
 }
 .fb-fieldset {

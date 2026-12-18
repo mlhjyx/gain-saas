@@ -29,6 +29,7 @@ import {
   personalWhatsAppError,
 } from '#/api/channels';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
+import GsStatusIcon from '#/components/gainos/ui/gs-status-icon.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useChannelRefresh } from '#/composables/use-channel-refresh';
@@ -1559,7 +1560,7 @@ onUnmounted(() => {
         <!-- 步骤 3：从授权页回跳后自动核验绑定结果 -->
         <template v-else-if="connectStep === 'checking'">
           <div class="grid justify-items-center gap-3 py-6 text-center" role="status" aria-live="polite">
-            <div class="scm-status-icon scm-status-icon--info flex size-12 items-center justify-center rounded-full">
+            <div class="scm-status-icon bg-[var(--gs-accent-soft)] text-[var(--gs-accent-fg)] flex size-12 items-center justify-center rounded-full">
               <IconifyIcon icon="lucide:loader-2" class="size-5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
             </div>
             <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
@@ -1689,7 +1690,7 @@ onUnmounted(() => {
         <template v-else-if="connectStep === 'success'">
           <div class="grid justify-items-center gap-3 py-3 text-center" aria-live="polite" data-gs="channel-connect-success">
             <div class="scm-status-icon scm-status-icon--success flex size-12 items-center justify-center rounded-full">
-              <IconifyIcon icon="lucide:check" class="size-6" aria-hidden="true" />
+              <GsStatusIcon label="pass" tone="success" />
             </div>
             <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
               {{ $t('gainosChannels.settings.connectSuccessTitle') }}
@@ -1729,7 +1730,7 @@ onUnmounted(() => {
         <template v-else-if="connectStep === 'error'">
           <div class="grid justify-items-center gap-3 py-3 text-center" role="alert" data-gs="channel-connect-error">
             <div class="scm-status-icon scm-status-icon--danger flex size-12 items-center justify-center rounded-full">
-              <IconifyIcon icon="lucide:alert-circle" class="size-6" aria-hidden="true" />
+              <GsStatusIcon label="fail" tone="danger" />
             </div>
             <h3 class="m-0 text-[16px] font-semibold text-[var(--gs-fg)]">
               {{ $t('gainosChannels.settings.connectFailedTitle') }}
@@ -1951,19 +1952,17 @@ onUnmounted(() => {
   box-shadow: var(--gs-shadow-xs);
 }
 
-.scm-status-icon--info {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent);
+.scm-status-icon .gs-status-icon {
+  width: 24px;
+  height: 24px;
 }
 
 .scm-status-icon--success {
-  background: color-mix(in srgb, #16a34a 12%, transparent);
-  color: #16a34a;
+  background: var(--gs-success-bg);
 }
 
 .scm-status-icon--danger {
-  background: color-mix(in srgb, #dc2626 12%, transparent);
-  color: #dc2626;
+  background: var(--gs-danger-bg);
 }
 
 .scm-rail-item {

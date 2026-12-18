@@ -8,7 +8,7 @@ import { useRoute, useRouter } from 'vue-router';
 
 import { Alert, Button, Modal, Skeleton, Space, Table } from 'ant-design-vue';
 
-import { formatDate, formatDateTime, glossaryStatus, statusClass } from '@gain-saas/shared';
+import { BUYER_ROLE_CODES, EMBARGOED_COUNTRIES, formatDate, formatDateTime, glossaryStatus, isKnownIsoCountry, statusClass } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 
 import { $t } from '#/locales';
@@ -34,6 +34,7 @@ import {
   taskRunLocation,
   taskStatusLabelKey,
 } from '../runs/sourcing-navigation';
+import { planActionError } from './plan-action-error';
 import QueryPlanSummary from './query-plan-summary.vue';
 
 /**
@@ -61,6 +62,7 @@ const plans = ref<QueryPlan[]>([]);
 const plansLoading = ref(false);
 const plansError = ref<ReturnType<typeof failureText> | null>(null);
 const conflictedPlan = ref<QueryPlan | null>(null);
+const confirmationReceipt = ref<ReturnType<typeof readConfirmationReceipt>>(null);
 const operationError = ref<ReturnType<typeof failureText> | null>(null);
 const planBusy = ref(false);
 const pendingLaunch = ref<{ planId: string; taskRunId: string } | null>(null);
@@ -75,6 +77,7 @@ let selectionEpoch = 0;
 onBeforeUnmount(() => { selectionEpoch += 1; });
 watch([activeTab, () => route.query.icp, () => route.query.plan], () => {
   selectionEpoch += 1;
+  confirmationReceipt.value = null;
 }, { flush: 'sync' });
 let historySequence = 0;
 let planSequence = 0;
@@ -105,6 +108,48 @@ const newestRun = computed(() => recentTaskRuns(tasks.value)[0]);
 const activePlan = computed(() => {
   const id = queryValue(route.query.plan) || conflictedPlan.value?.id;
   return id ? plans.value.find((plan) => plan.id === id) : plans.value[0];
+});
+let confirmationEpoch = 0;
+watch([
+  () => planProfile.value?.id,
+  () => planProfile.value?.companyId,
+  () => planProfile.value?.status,
+  () => activePlan.value?.id,
+], () => {
+  confirmationEpoch += 1;
+  confirmationReceipt.value = null;
+}, { flush: 'sync' });
+watch(() => planProfile.value?.version, (version) => {
+  // A lagging list can catch up to the profile version returned by confirmation.
+  if (confirmationReceipt.value?.profileVersion !== version) confirmationReceipt.value = null;
+}, { flush: 'sync' });
+watch([() => activePlan.value?.version, () => activePlan.value?.status], () => {
+  const receipt = confirmationReceipt.value;
+  if (receipt && !matchesConfirmationVersion(activePlan.value, receipt.planVersion)) confirmationReceipt.value = null;
+}, { flush: 'sync' });
+
+const confirmationRows = computed(() => {
+  const receipt = confirmationReceipt.value;
+  if (!receipt) return [];
+  const label = (field: string) => $t(`gainosBuyerJourney.sourcing.confirmation.${field}`);
+  const unknown = label('unknown');
+  const unrestricted = label('unrestricted');
+  const separator = $t('gainosBuyerJourney.profile.listSeparator');
+  const version = (value: number) => $t('gainos.findBuyers.version', { version: value });
+  return [
+    [label('planVersion'), version(receipt.planVersion)],
+    [label('profileVersion'), version(receipt.profileVersion)],
+    [label('products'), receipt.products.map((product) => product ?? unknown).join(separator) || (receipt.productsUnrestricted ? unrestricted : unknown)],
+    [label('markets'), receipt.markets.map((market) => market ? regionName(market) : unknown).join(separator) || unknown],
+    [label('buyerRoles'), receipt.roles.map((role) => role ? $t(`gainos.threeLayer.role.${role}`) : unknown).join(separator) ||
+      (receipt.rolesUnrestricted ? unrestricted : unknown)],
+    [label('initialQueries'), receipt.queryCount ?? unknown],
+    [label('followUp'), unknown],
+    [label('costEstimate'), receipt.costCents === null ? unknown : new Intl.NumberFormat(preferences.app.locale, {
+      style: 'currency', currency: 'USD', currencyDisplay: 'code',
+    }).format(receipt.costCents / 100)],
+    [label('spendingLimit'), unknown],
+  ];
 });
 const launchLabel = computed(() => activePlan.value?.status === 'EXECUTED'
   ? $t('gainosBuyerJourney.sourcing.restart') : $t('gainos.findBuyers.executePlan'));
@@ -179,15 +224,28 @@ function planVersionLabel(plan: QueryPlan): string {
   return `${$t('gainos.findBuyers.version', { version: plan.version })} (${status})`;
 }
 
+function showPlanConflict(previous: QueryPlan, current: QueryPlan): void {
+  operationError.value = {
+    title: $t('gainosBuyerJourney.sourcing.planConflict'),
+    why: $t('gainosBuyerJourney.sourcing.planDifference', {
+      before: planVersionLabel(previous), after: planVersionLabel(current),
+    }),
+    next: $t('gainosBuyerJourney.sourcing.reviewUpdatedPlan'),
+  };
+}
+
 async function loadPlans(id: string): Promise<void> {
   const sequence = ++planSequence;
   const previous = conflictedPlan.value;
+  const epoch = selectionEpoch;
+  const isCurrent = () => sequence === planSequence && previous === conflictedPlan.value &&
+    (!previous || epoch === selectionEpoch);
   plansLoading.value = true;
   plansError.value = null;
   try {
     const data = await gainosApi.queryPlans(id);
     if (!Array.isArray(data)) throw new Error('Invalid plan list');
-    if (sequence !== planSequence || previous !== conflictedPlan.value) return;
+    if (!isCurrent()) return;
     const updated = newestPlans(data.filter((plan) => plan.icpId === id));
     if (previous) {
       const current = updated.find((plan) => plan.id === previous.id);
@@ -195,19 +253,13 @@ async function loadPlans(id: string): Promise<void> {
         plansError.value = { title: $t('gainosBuyerJourney.sourcing.planConflictUnavailable'), why: undefined, next: undefined };
         return;
       }
-      if (activePlan.value === previous) {
-        operationError.value = {
-          title: $t('gainosBuyerJourney.sourcing.planConflict'),
-          why: $t('gainosBuyerJourney.sourcing.planDifference', {
-            before: planVersionLabel(previous), after: planVersionLabel(current),
-          }),
-          next: $t('gainosBuyerJourney.sourcing.reviewUpdatedPlan'),
-        };
+      if (activePlan.value?.id === previous.id && activePlan.value.version === previous.version) {
+        showPlanConflict(previous, current);
       }
     }
     plans.value = updated;
   } catch (err) {
-    if (sequence === planSequence && previous === conflictedPlan.value) plansError.value = failureText(err);
+    if (isCurrent()) plansError.value = failureText(err);
   } finally {
     if (sequence === planSequence) plansLoading.value = false;
   }
@@ -274,21 +326,87 @@ async function generatePlan(): Promise<void> {
   }
 }
 
+function receiptCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function matchesConfirmationVersion(plan: QueryPlan | undefined, confirmedVersion: number): boolean {
+  return (plan?.status === 'READY' && plan.version === confirmedVersion) ||
+    (plan?.status === 'DRAFT' && plan.version === confirmedVersion - 1);
+}
+
+function readConfirmationReceipt(response: QueryPlan | undefined, plan: QueryPlan, profile: Icp) {
+  if (response?.id !== plan.id || response.icpId !== profile.id || response.status !== 'READY' ||
+      !Number.isSafeInteger(response.version) || response.version !== plan.version + 1 ||
+      !('scopeSummary' in response)) return null;
+  // The current contract pin predates this optional confirmation response field.
+  const value: unknown = response.scopeSummary;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { sellerCompanyId, icpVersion, planVersion, confirmedProducts, markets, buyerRoleLimit,
+    initialQueryCount, estimatedCostCents } = value as Record<string, unknown>;
+  const profileVersion = receiptCount(icpVersion);
+  if (!profile.companyId || sellerCompanyId !== profile.companyId || planVersion !== response.version ||
+      !Number.isSafeInteger(profile.version) || profileVersion === null || profileVersion < profile.version) return null;
+
+  const uuid = /[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/i;
+  return {
+    planVersion: response.version,
+    profileVersion,
+    profileChanged: profileVersion !== profile.version,
+    products: Array.isArray(confirmedProducts) ? [...new Set(confirmedProducts.map((product) =>
+      typeof product === 'string' && !uuid.test(product) ? product.trim() || null : null))] : [],
+    productsUnrestricted: Array.isArray(confirmedProducts) && confirmedProducts.length === 0,
+    // Display the plan scope independently of outreach eligibility.
+    markets: Array.isArray(markets) ? [...new Set(markets.map((market) => {
+      const code = typeof market === 'string' ? market.trim().toUpperCase() : '';
+      if (code === 'UK') return 'GB';
+      return isKnownIsoCountry(code) || EMBARGOED_COUNTRIES.has(code) || code === 'XK' ? code : null;
+    }))] : [],
+    roles: Array.isArray(buyerRoleLimit) ? [...new Set(buyerRoleLimit.map((value) =>
+      BUYER_ROLE_CODES.find((role) => role === value) ?? null))] : [],
+    rolesUnrestricted: buyerRoleLimit === null,
+    queryCount: receiptCount(initialQueryCount),
+    costCents: receiptCount(estimatedCostCents),
+  };
+}
+
 async function confirmPlan(): Promise<void> {
   const plan = activePlan.value;
-  if (plan?.status !== 'DRAFT' || !canChangePlans.value || planBusy.value) return;
+  const profile = planProfile.value;
+  if (!profile || plan?.status !== 'DRAFT' || plan.icpId !== profile.id || !canChangePlans.value ||
+      planBusy.value || confirmationReceipt.value) return;
+  const epoch = selectionEpoch;
+  const receiptEpoch = confirmationEpoch;
+  const sameTarget = () => epoch === selectionEpoch && receiptEpoch === confirmationEpoch && planProfile.value?.id === profile.id &&
+    planProfile.value.companyId === profile.companyId &&
+    planProfile.value.status === 'ACTIVE' && activePlan.value?.id === plan.id && activePlan.value.icpId === profile.id;
+  const sameSelection = () => sameTarget() && planProfile.value?.version === profile.version;
+  const sameDraft = () => sameSelection() && activePlan.value?.version === plan.version && activePlan.value.status === 'DRAFT';
   planBusy.value = true;
   operationError.value = null;
   try {
-    await gainosApi.confirmQueryPlan(plan.id, plan.version);
+    const response = await gainosApi.confirmQueryPlan(plan.id, plan.version);
     notifyChainChanged();
+    if (!sameSelection()) return;
+    const receipt = readConfirmationReceipt(response, plan, profile);
+    if (receipt && matchesConfirmationVersion(activePlan.value, receipt.planVersion)) {
+      confirmationReceipt.value = receipt;
+    } else if (!sameDraft()) return;
     feedback.message.success($t('gainos.findBuyers.planConfirmed'));
-    if (planProfile.value?.id === plan.icpId) await loadPlans(plan.icpId);
+    await loadPlans(plan.icpId);
   } catch (err) {
-    if (activePlan.value !== plan || planProfile.value?.id !== plan.icpId) return;
-    const failure = failureText(err);
-    if ((err as { response?: { status?: number } })?.response?.status === 409 && failure.code === 'VERSION_CONFLICT') {
-      // The proxy exposes only the code. Pin this plan even if a newer one sorts first.
+    // A refresh can reveal the change that caused this conflict before the POST returns.
+    const current = activePlan.value;
+    if (!sameTarget() || !current) return;
+    const conflict = (err as { response?: { status?: number } })?.response?.status === 409;
+    const failure = planActionError(err, 'confirm');
+    if (conflict && failure.code === 'VERSION_CONFLICT' && current.version > plan.version) {
+      showPlanConflict(plan, current);
+      return;
+    }
+    if (!sameDraft() && !(conflict && current.version === plan.version && current.status === 'DRAFT')) return;
+    if (conflict && failure.code === 'VERSION_CONFLICT') {
+      // Pin this plan even if a newer one sorts first.
       conflictedPlan.value = plan;
       await loadPlans(plan.icpId);
     } else {
@@ -381,7 +499,8 @@ async function launchPlan(): Promise<void> {
       await loadTasks();
     }
   } catch (err) {
-    if (sameSelection()) operationError.value = failureText(err);
+    if (!sameSelection()) return;
+    operationError.value = planActionError(err, 'launch');
   } finally {
     planBusy.value = false;
   }
@@ -550,6 +669,27 @@ const columns = computed(() => [
           />
           <p v-else-if="planProfile.status !== 'ACTIVE'" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.activeProfileRequired') }}</p>
           <p v-else-if="accessLoaded && !canManage" class="tk__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
+          <Alert
+            v-if="confirmationReceipt"
+            :message="$t('gainosBuyerJourney.sourcing.confirmation.title')"
+            data-gs="plan-confirmation-receipt"
+            type="info"
+          >
+            <template #description>
+              <dl class="m-0 mb-1 grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-3 gap-y-1">
+                <template v-for="[label, value] in confirmationRows" :key="label">
+                  <dt class="font-semibold">{{ label }}</dt>
+                  <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ value }}</dd>
+                </template>
+              </dl>
+              <p v-if="confirmationReceipt.profileChanged" class="text-[13px] text-[var(--gs-fg-2)]">
+                {{ $t('gainosBuyerJourney.sourcing.confirmation.profileChanged') }}
+              </p>
+              <p v-if="confirmationReceipt.costCents !== null" class="text-[13px] text-[var(--gs-fg-2)]">
+                {{ $t('gainosBuyerJourney.sourcing.confirmation.costNote') }}
+              </p>
+            </template>
+          </Alert>
           <div v-if="plansError" class="tasks-body">
             <ErrorNotice :title="$t('gainosBuyerJourney.sourcing.planError')" :next="plansError.title" />
             <Button class="justify-self-start" @click="loadPlans(planProfile.id)">{{ $t('gainos.common.retry') }}</Button>
@@ -587,6 +727,7 @@ const columns = computed(() => [
               }}</Button>
               <Button
                 v-if="canChangePlans && activePlan?.status === 'DRAFT'"
+                :disabled="Boolean(confirmationReceipt)"
                 :loading="planBusy"
                 type="primary"
                 @click="confirmPlan"
