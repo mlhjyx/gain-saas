@@ -311,7 +311,7 @@ const ADDRESS_WORD_RE = /^(?:all|everyone|there|sales|team|sir|madam|tous|toutes
 const ADDRESS_JOINER_RE = /^(?:or|and|und|et|à|y)$/iu;
 const CLAUSE_WORD_RE =
   /^(?:i|we|you|he|she|they|it|not|no|never|hardly|neither|nor|don't|doesn't|can't|cannot|won't|wouldn't|if|unless|until|only|except|without|maybe|perhaps|nous|vous|ne|pas|jamais|wir|ich|nicht|kein\p{L}*|non|nessun\p{L}*|nunca|ningún\p{L}*)$/iu;
-const SHORT_SIGNOFF_RE = /^(?:thanks|best|谢谢)[,!，！.。]?$/iu;
+const SHORT_COURTESY_RE = /^(?:(?:thanks|谢谢)[,!，！.。]?|best[,，])$/iu;
 
 function isSalutationLine(line: string): boolean {
   const folded = normalize(line);
@@ -333,24 +333,23 @@ function isSalutationLine(line: string): boolean {
   );
 }
 
-function isSignatureStart(line: string, nextLine: string | undefined): boolean {
-  if (isMailSignoffLine(line)) return true;
-  // Short thanks can itself be the reply. Use it as a boundary only with a name below.
-  if (!SHORT_SIGNOFF_RE.test(line.trim()) || !nextLine) return false;
-  const name = normalize(nextLine);
-  return /^\p{Script=Han}{1,8}$/u.test(name) ||
-    name.split(" ").every((word) => NAME_WORD_RE.test(word) && !CLAUSE_WORD_RE.test(word));
-}
-
 function collectSentences(text: string, sentences: Set<string>, segmenter: Intl.Segmenter) {
   for (const [index, paragraph] of text.trim().split(/\n\s*\n/u).entries()) {
     const lines = paragraph.split("\n");
     const start = lines.length > 1 && isSalutationLine(lines[0]!) ? 1 : 0;
     // A sign-off ends this paragraph's evidence. Later paragraphs can contain a postscript.
     const signoff = lines.findIndex((line, i) =>
-      i >= start && (index > 0 || i > 0) && isSignatureStart(line, lines[i + 1]),
+      i >= start && (index > 0 || i > 0) && isMailSignoffLine(line),
     );
-    const unwrapped = lines.slice(start, signoff < 0 ? undefined : signoff).join(" ");
+    const evidenceLines = lines.slice(start, signoff < 0 ? undefined : signoff);
+    // Keep every line around a short courtesy. A leading or sentence-ending
+    // courtesy can introduce an answer. In closing position, keep its name
+    // or other continuation attached to the courtesy.
+    const unwrapped = evidenceLines.map((line, i) => {
+      const trimmed = line.trim();
+      if (i === evidenceLines.length - 1 || !SHORT_COURTESY_RE.test(trimmed)) return line;
+      return i === 0 || /[.!。！]$/u.test(trimmed) ? `${line}\n` : `\n${line}`;
+    }).join(" ");
     for (const { segment } of segmenter.segment(unwrapped)) {
       const clean = normalize(segment);
       if (clean) sentences.add(clean);
@@ -503,7 +502,7 @@ export class MailCommunicationService {
       after.key,
       format,
       // An earlier HTML extraction may have assigned different text to the same piece index.
-      visibleHtml ? "html/v3" : original?.format ?? null,
+      visibleHtml ? "html/v4" : original?.format ?? null,
       original?.body ?? null,
     ]);
     if (expected && version !== expected) changed();
